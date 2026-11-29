@@ -178,6 +178,26 @@ pub enum Ty {
     /// (that is E2, #1250), no new IR type, and no GC root — a scalar token the
     /// library can carry (and, in a later phase, inspect).
     TypeVal(Box<Ty>),
+    /// A **first-class runtime `Type` handle** (#1730), the value `type(x)`
+    /// yields. Unlike [`Ty::TypeVal`] — the *compile-time* type value `Type[T]`
+    /// (#1527) that erases to an `int64` type-id — this is a *runtime* handle
+    /// backed by the value's `ZapTypeDesc` (#1726): it carries the live type
+    /// descriptor read from an `Any` receiver (`x.desc`) or folded from a static
+    /// receiver's known type. It exposes `.name` (the human type name, as `str`),
+    /// `==` / `!=` (descriptor **identity**, a pointer compare — ADR
+    /// `decisions/lang/1724-any-type.md` #7), and is usable as the second operand
+    /// of `isinstance` (reusing #1727's runtime descriptor compare).
+    ///
+    /// The surface spelling is the bare keyword `Type` (no arguments); `Type[T]`
+    /// stays the parameterized #1527 type value. At the IR level it erases to a
+    /// synthetic one-field reference struct `$type { const ZapTypeDesc* desc }`
+    /// (`Ty::Struct(type_sid)`), the descriptor-carrying counterpart of the `$any`
+    /// value. Equality / `isinstance` compare the `desc` field; two type values
+    /// are equal iff they name the same type (pointer identity within the
+    /// whole-program AOT binary). Construction from a handle (`t(...)`) and fuller
+    /// reflection over a `Type` are deliberately out of v1 scope (later #1383
+    /// follow-ups); the descriptor substrate leaves a clean seam for them.
+    TypeHandle,
     /// A user-defined type (struct/enum), treated opaquely for now.
     Named(String),
     /// A **generic interface instantiated at value positions** (#1428):
@@ -356,6 +376,9 @@ impl Ty {
             Ty::OSet(t) => format!("oset[{}]", t.display()),
             Ty::Optional(t) => format!("Optional[{}]", t.display()),
             Ty::TypeVal(t) => format!("Type[{}]", t.display()),
+            // The runtime handle prints as the bare keyword (#1730); `Type[T]`
+            // above is the compile-time type value.
+            Ty::TypeHandle => "Type".into(),
             Ty::VarTuple(t) => format!("tuple[{}]", t.display()),
             Ty::Tuple(ts) => {
                 let inner = ts
@@ -453,6 +476,11 @@ impl Ty {
             // `Type[T]` whose parameter is unresolved) keeps `Unknown` as its
             // argument, matching every other composite's un-bridgeable element.
             Ty::TypeVal(e) => named("Type", vec![e.to_ast_type()?]),
+            // The runtime `Type` handle (#1730) bridges to the bare annotation
+            // `Type` (no arguments); `resolve_type`/`resolve_ty` map an
+            // argument-free `Type` to this handle, while `Type[T]` (above) stays
+            // the #1527 type value, so the two round-trip distinctly.
+            Ty::TypeHandle => named("Type", vec![]),
             Ty::VarTuple(e) => named("tuple", vec![e.to_ast_type()?]),
             Ty::Chan(e) => named("channel", vec![e.to_ast_type()?]),
             Ty::AtomicArray(e) => named("AtomicArray", vec![e.to_ast_type()?]),

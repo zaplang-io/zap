@@ -933,6 +933,10 @@ const BUILTINS: &[&str] = &[
     // descriptor compare yielding `bool`. The `x as T` checked downcast is an
     // expression operator, not a builtin call.
     "isinstance",
+    // `type(x)` -> a first-class `Type` handle (#1730): a lightweight value
+    // backed by the receiver's runtime `ZapTypeDesc` (name + descriptor
+    // identity). The second operand of `isinstance` accepts one.
+    "type",
     "checkpoint",
     "BaseException",
     "Exception",
@@ -3748,8 +3752,10 @@ impl Checker {
                     // an incompatible raw payload slip past generic-consistency
                     // checking once `Type[T]` had bound `T`.
                     "Optional" => Ty::Optional(Box::new(elem(0))),
-                    // A first-class type value `Type[T]` (#1527) — resolve its
-                    // represented type in the same generic scope.
+                    // A bare `Type` is the runtime type handle (#1730); a
+                    // parameterized `Type[T]` is the #1527 type value — resolve
+                    // its represented type in the same generic scope.
+                    "Type" if args.is_empty() => Ty::TypeHandle,
                     "Type" => Ty::TypeVal(Box::new(elem(0))),
                     _ => self.resolve_type(t),
                 }
@@ -4212,12 +4218,17 @@ impl Checker {
                     }
                     Ty::Optional(Box::new(payload))
                 }
-                // A first-class type value `Type[T]` (#1527): the type a library
-                // parameter declares to receive a type argument. `T` is the
-                // represented type (a bare `Type[T]` with `T` a still-unresolved
-                // generic parameter carries `Unknown`, a wildcard that admits any
-                // concrete type value). A non-type argument in such a position is
-                // rejected by `assignable`/`coercible`, a precise error.
+                // `Type` names one of two distinct things by arity (#1730):
+                //   * a BARE `Type` (no arguments) is the runtime type **handle**
+                //     `type(x)` yields — descriptor-backed, with `.name`, identity
+                //     `==`, and `isinstance` usability (#1730);
+                //   * `Type[T]` (one argument) is the compile-time type **value**
+                //     (#1527), carrying the represented type `T` (a bare `Type[T]`
+                //     with `T` a still-unresolved generic parameter carries
+                //     `Unknown`, a wildcard admitting any concrete type value). A
+                //     non-type argument in such a position is rejected by
+                //     `assignable`/`coercible`, a precise error.
+                "Type" if args.is_empty() => Ty::TypeHandle,
                 "Type" => {
                     let inner = args
                         .first()
@@ -7275,6 +7286,30 @@ impl Checker {
                         return Ty::Bool;
                     }
                 }
+                // `Type` handle equality (#1730): `type(x) == type(y)` compares the
+                // two handles' descriptors by identity, yielding `bool`. Only
+                // `==` / `!=` are defined (no ordering); a `Type` handle paired
+                // with a non-handle operand is a precise error. An `Unknown`
+                // partner (an earlier error) is admitted so it does not cascade.
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && (matches!(l, Ty::TypeHandle) || matches!(r, Ty::TypeHandle))
+                {
+                    let other_ok = |t: &Ty| matches!(t, Ty::TypeHandle | Ty::Unknown);
+                    if other_ok(&l) && other_ok(&r) {
+                        return Ty::Bool;
+                    }
+                    let other = if matches!(l, Ty::TypeHandle) { &r } else { &l };
+                    self.error(
+                        ErrorCode::ZAP4012,
+                        format!(
+                            "a `Type` handle compares only with another `Type` \
+                             handle, found {} (#1730)",
+                            other.display()
+                        ),
+                        *span,
+                    );
+                    return Ty::Bool;
+                }
                 // Operator overloading on user structs (D-0047) takes precedence
                 // over the built-in-type rules.
                 if let Some(ty) = self.check_struct_binop(*op, &l, &r, *span) {
@@ -7523,6 +7558,24 @@ impl Checker {
                 // `.name` on an enum value yields its member name (D-0018).
                 if matches!(&b, Ty::Named(n) if self.enums.contains_key(n)) && name == "name" {
                     return Ty::Str;
+                }
+                // `.name` on a `Type` handle yields the human type name (#1730),
+                // read from the descriptor (#1726) at run time. It is the only
+                // attribute a `Type` handle exposes in v1 (construction and
+                // broader reflection are later #1383 follow-ups).
+                if matches!(&b, Ty::TypeHandle) {
+                    if name == "name" {
+                        return Ty::Str;
+                    }
+                    self.error(
+                        ErrorCode::ZAP4062,
+                        format!(
+                            "a `Type` handle has no attribute '{name}' (only `.name` \
+                             is available in this version, #1730)"
+                        ),
+                        *span,
+                    );
+                    return Ty::Unknown;
                 }
                 // A struct field read yields the field's declared type (#1337).
                 // Before this, a value-position field read fell through to
@@ -11440,12 +11493,15 @@ impl Checker {
                     return Ty::Complex;
                 }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
-                // descriptor compare yielding `bool`. The second argument names a
-                // *type* in expression position (a bare name for a scalar / `str`
-                // / struct / enum / interface, a generic `list[int64]` etc.),
-                // resolved here only to validate it; the runtime compare is
-                // emitted in lowering. Only an `Any` receiver is in scope for this
-                // slice (the static-receiver const-fold is #1383's deferred half).
+                // descriptor compare yielding `bool`. The second argument is
+                // either a *type* written in expression position (a bare name for
+                // a scalar / `str` / struct / enum / interface, a generic
+                // `list[int64]`, …) OR a first-class `Type` **handle** value
+                // (#1730) — `isinstance(x, t)` / `isinstance(x, type(y))` — which
+                // carries the expected descriptor at run time. Both are validated
+                // here; the runtime compare is emitted in lowering. Only an `Any`
+                // receiver is in scope (the static-receiver const-fold is #1383's
+                // deferred half).
                 "isinstance" => {
                     if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
                         self.error(
@@ -11461,19 +11517,10 @@ impl Checker {
                         return Ty::Bool;
                     }
                     let recv = self.infer(&args[0].value);
-                    let Some(ast_ty) = expr_type_arg(&args[1].value) else {
-                        self.error(
-                            ErrorCode::ZAP4093,
-                            "isinstance() second argument must name a type, e.g. \
-                             isinstance(x, Circle)"
-                                .to_string(),
-                            expr_span(&args[1].value),
-                        );
-                        return Ty::Bool;
-                    };
-                    let target = self.resolve_type(&ast_ty);
                     // The receiver must be an `Any` (an already-dynamic/erroneous
-                    // value is admitted so it does not cascade).
+                    // value is admitted so it does not cascade). Checked once for
+                    // both the type-name and the `Type`-handle second-argument
+                    // forms.
                     if !matches!(recv, Ty::Any | Ty::Unknown) {
                         self.error(
                             ErrorCode::ZAP4093,
@@ -11486,6 +11533,45 @@ impl Checker {
                             expr_span(&args[0].value),
                         );
                     }
+                    // Decide whether the second argument is a `Type` HANDLE value
+                    // or a type NAME. A bare name bound to a value (a local /
+                    // parameter / global), or any expression that is not a
+                    // type-name shape (e.g. a `type(y)` call), is a value; the
+                    // remaining shapes (`Circle`, `int64`, `list[int64]`) are type
+                    // names. Mirrors `zapc_ir::lower`'s `isinstance` dispatch so
+                    // sema and lowering agree.
+                    let second_is_value = match &args[1].value {
+                        Expr::Name(n, _) => self.lookup(n).is_some(),
+                        other => expr_type_arg(other).is_none(),
+                    };
+                    if second_is_value {
+                        let t2 = self.infer(&args[1].value);
+                        if !matches!(t2, Ty::TypeHandle | Ty::Unknown) {
+                            self.error(
+                                ErrorCode::ZAP4093,
+                                format!(
+                                    "isinstance() second argument must name a type \
+                                     (e.g. isinstance(x, Circle)) or be a `Type` \
+                                     handle (e.g. isinstance(x, type(y))), found {} \
+                                     (#1730)",
+                                    t2.display()
+                                ),
+                                expr_span(&args[1].value),
+                            );
+                        }
+                        return Ty::Bool;
+                    }
+                    let Some(ast_ty) = expr_type_arg(&args[1].value) else {
+                        self.error(
+                            ErrorCode::ZAP4093,
+                            "isinstance() second argument must name a type, e.g. \
+                             isinstance(x, Circle)"
+                                .to_string(),
+                            expr_span(&args[1].value),
+                        );
+                        return Ty::Bool;
+                    };
+                    let target = self.resolve_type(&ast_ty);
                     // `T` must be a type an `Any` can hold.
                     if !matches!(target, Ty::Unknown) && !self.any_boxable(&target) {
                         self.error(
@@ -11499,6 +11585,44 @@ impl Checker {
                         );
                     }
                     return Ty::Bool;
+                }
+                // `type(x)` -> a first-class `Type` handle (#1730, ADR
+                // `decisions/lang/1724-any-type.md` #6). The receiver is an `Any`
+                // (its descriptor is read at run time) or a statically-typed value
+                // whose type folds to a known descriptor; either way the result is
+                // a `Type` handle carrying the type's name + descriptor identity.
+                // The in-scope receivers are exactly the types an `Any` can carry
+                // (`any_boxable`) plus `Any` itself — the set with a canonical
+                // runtime descriptor; other receivers are a documented follow-up.
+                "type" => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "type() takes exactly one positional argument: type(value)".to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::TypeHandle;
+                    }
+                    let recv = self.infer(&args[0].value);
+                    if !matches!(recv, Ty::Any | Ty::Unknown) && !self.any_boxable(&recv) {
+                        self.error(
+                            ErrorCode::ZAP4093,
+                            format!(
+                                "type() does not yet support a receiver of type {} \
+                                 — the supported receivers are `Any` and the \
+                                 concrete types an `Any` can hold (scalars, `str`, \
+                                 `list`, `dict`, `set`, user struct/enum types); \
+                                 other receivers are a follow-up on epic #1724 \
+                                 (#1730)",
+                                recv.display()
+                            ),
+                            expr_span(&args[0].value),
+                        );
+                    }
+                    return Ty::TypeHandle;
                 }
                 // The universal `Any` box (#1724, ADR `decisions/lang/1724-any-type.md`).
                 // `Any(x)` is the one explicit `T -> Any` widening (locked #4):

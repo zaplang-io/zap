@@ -11640,6 +11640,16 @@ __attribute__((noreturn)) void zap_any_cast_fail(const ZapTypeDesc *actual,
     abort();
 }
 
+/* `type(x).name` (#1730): the human type name recorded on a value's descriptor
+ * (`ZapTypeDesc.name`, #1726), returned as a freshly allocated `str`. The `Type`
+ * handle wraps the `const ZapTypeDesc* desc`; this reads `desc->name` and copies
+ * it into an owned Zap string. A NULL descriptor (defensive — a malformed handle)
+ * yields the empty string rather than dereferencing null. */
+void *zap_type_name(const ZapTypeDesc *d) {
+    const char *name = (d && d->name) ? d->name : "";
+    return zap_str_new(name, (int64_t)strlen(name));
+}
+
 #ifdef ZAP_GC_IMMIX
 /* Custom root: the reflection registry is a static table (not a heap object)
  * holding ZapStr* names, so it must be enumerated explicitly at each GC. */
