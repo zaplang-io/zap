@@ -325,6 +325,11 @@ struct TyEnv<'a> {
     /// counterpart of an interface's `fat_sid`. The `Any` annotation resolves to
     /// `Ty::Struct(any_sid)`.
     any_sid: u32,
+    /// The synthetic one-field reference struct id (`$type`) that a `Type`
+    /// handle (#1730) has as its ZIR type: `$type { const ZapTypeDesc* desc }`.
+    /// A bare `Type` annotation (no arguments) resolves to `Ty::Struct(type_sid)`
+    /// (a parameterized `Type[T]` stays the #1527 `int64` type-value token).
+    type_sid: u32,
     /// Interner for anonymous tuple layouts (D-0049), shared so every
     /// `(T, U, ...)` type resolves to the same struct id across the module.
     tuples: &'a RefCell<TupleInterner>,
@@ -385,6 +390,11 @@ struct StructCtx {
     /// `Ty::Struct(fat_sid)`. Reserved once per module alongside the interface
     /// layouts.
     any_sid: u32,
+    /// The synthetic `$type` struct id (#1730): the ZIR type of every `Type`
+    /// handle value is `Ty::Struct(type_sid)`. Reserved once per module right
+    /// after `$any`; its single `$desc` field holds the descriptor pointer the
+    /// handle wraps.
+    type_sid: u32,
     /// Interface metadata, indexed by interface id (`iid`); `iid` is the position
     /// in this vector. Used to map a `fat_sid` back to its interface for dynamic
     /// dispatch and to build the per-method dispatch-table slots.
@@ -889,6 +899,7 @@ impl StructCtx {
             enums: &self.enums,
             ifaces: &self.ifaces,
             any_sid: self.any_sid,
+            type_sid: self.type_sid,
             tuples: &self.tuples,
             fn_sigs: &self.fn_sigs,
             nested: &self.nested,
@@ -1275,6 +1286,20 @@ pub fn lower_module_opts_with_types_located(
     let any_sid = names.len() as u32;
     names.push("$any".to_string());
 
+    // The first-class `Type` handle (#1730): one synthetic reference struct per
+    // module, `$type { const ZapTypeDesc* desc }`, the `type(x)` counterpart of
+    // the `$any` value — a single descriptor-pointer field (no inline data word,
+    // since a handle carries only the type's identity). Reserve its id right
+    // after `$any` (before the tuple interner captures `names.len()`), so a
+    // `Type`-typed field/parameter resolves and the id is claimed up front. Its
+    // layout name is `$type`, which never collides with a user type. It is an
+    // ordinary heap reference struct (not forced inline), so it is built with the
+    // usual `StructNew`/`FieldSet` and its one pointer field is traced by the
+    // generic precise descriptor — the descriptor it holds is a static global the
+    // collector's out-of-heap guard skips.
+    let type_sid = names.len() as u32;
+    names.push("$type".to_string());
+
     // Anonymous tuple layouts (D-0049) are interned after the named structs, so
     // their struct ids start at `names.len()`. The interner is shared across the
     // field/signature pre-passes and all body lowering, then its layouts are
@@ -1350,6 +1375,7 @@ pub fn lower_module_opts_with_types_located(
                                     enums: &enums,
                                     ifaces: &ifaces,
                                     any_sid,
+                                    type_sid,
                                     tuples: &tuples,
                                     fn_sigs: &fn_sigs,
                                     nested: &nested,
@@ -1430,6 +1456,7 @@ pub fn lower_module_opts_with_types_located(
             enums: &enums,
             ifaces: &ifaces,
             any_sid,
+            type_sid,
             tuples: &tuples,
             fn_sigs: &fn_sigs,
             nested: &nested,
@@ -1506,6 +1533,13 @@ pub fn lower_module_opts_with_types_located(
             ("$desc".to_string(), Ty::Ptr),
             ("$data".to_string(), Ty::Ptr),
         ];
+        // The `$type` handle's layout (#1730): a single `const ZapTypeDesc* desc`
+        // field. A `Type` handle carries only the type's identity (name +
+        // descriptor-pointer), so unlike `$any` there is no data word. Built with
+        // `StructNew` + `FieldSet`, read with `FieldGet`; the one pointer field is
+        // a static descriptor global the precise collector's out-of-heap guard
+        // skips, so no special tracing descriptor is needed (unlike `$any`).
+        fields[type_sid as usize] = vec![("$desc".to_string(), Ty::Ptr)];
     }
 
     // Build the interface metadata (D-0016): per interface, resolve each method's
@@ -1519,6 +1553,7 @@ pub fn lower_module_opts_with_types_located(
             enums: &enums,
             ifaces: &ifaces,
             any_sid,
+            type_sid,
             tuples: &tuples,
             fn_sigs: &fn_sigs,
             nested: &nested,
@@ -1757,6 +1792,7 @@ pub fn lower_module_opts_with_types_located(
         tuples,
         ifaces,
         any_sid,
+        type_sid,
         interfaces,
         fat_to_iid,
         generators: HashMap::new(),
@@ -2486,10 +2522,17 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // value is `Ty::Struct(fat_sid)`. Nullary — any arguments are ignored
             // (sema already rejects a meaningful `Any[T]`).
             "Any" => Ok(Ty::Struct(env.any_sid)),
-            // A first-class type value `Type[T]` (#1527) erases to a plain `int64`
-            // type-id token at the IR level — no runtime reflection graph, no new
-            // IR type, no GC root. The represented type is a compile-time-only
-            // distinction (sema `Ty::TypeVal`); every `Type[..]` is one scalar id.
+            // A BARE `Type` (no arguments) is the runtime type **handle** (#1730):
+            // its ZIR type is the synthetic `$type { const ZapTypeDesc* desc }`
+            // reference struct, the descriptor-carrying counterpart of the `$any`
+            // value. `type(x)` produces one; `.name` / `==` / `isinstance` consume
+            // it.
+            "Type" if args.is_empty() => Ok(Ty::Struct(env.type_sid)),
+            // A parameterized type value `Type[T]` (#1527) erases to a plain
+            // `int64` type-id token at the IR level — no runtime reflection graph,
+            // no new IR type, no GC root. The represented type is a compile-time-
+            // only distinction (sema `Ty::TypeVal`); every `Type[..]` is one
+            // scalar id.
             "Type" => Ok(Ty::I64),
             "list" => {
                 let e = match args.first() {
@@ -8103,23 +8146,46 @@ impl<'a> FnLower<'a> {
                  static-receiver form is a follow-up (#1383)",
             ));
         }
-        let target = resolve_ty(&expr_to_type(&args[1].value)?, &self.ctx.tyenv())?;
-        let desc = any_desc_for_ty(&target).ok_or_else(|| {
-            err(format!(
-                "isinstance() second argument resolves to IR type {target:?}, which \
-                 is not a type an `Any` can hold (#1727)"
-            ))
-        })?;
+        // `actual` = the boxed value's runtime descriptor word.
         let actual = self.new_value(Ty::Ptr);
         self.emit(Inst::AnyGetDesc {
             dest: actual,
             any: v,
         });
-        let expected = self.new_value(Ty::Ptr);
-        self.emit(Inst::AnyDescOf {
-            dest: expected,
-            desc,
-        });
+        // `expected` = the descriptor to compare against. It comes from a `Type`
+        // handle value (`isinstance(x, t)` / `isinstance(x, type(y))`, #1730) — the
+        // handle's `$desc` field — or from a type NAME (`isinstance(x, Circle)`,
+        // #1727) folded to its canonical `AnyDescOf`. The dispatch mirrors sema
+        // (`second_is_value`): a bare name bound to a local, or any non-type-name
+        // expression, is a handle value; otherwise a type name.
+        let second_is_value = match &args[1].value {
+            Expr::Name(n, _) => self.lookup(n).is_some(),
+            other => expr_to_type(other).is_err(),
+        };
+        let expected = if second_is_value {
+            let (tv, tvt) = self.expr(&args[1].value)?;
+            if tvt != Ty::Struct(self.ctx.type_sid) {
+                return Err(err(
+                    "isinstance() second argument is neither a type name nor a \
+                     `Type` handle (sema should have rejected this)",
+                ));
+            }
+            self.type_handle_desc(tv)
+        } else {
+            let target = resolve_ty(&expr_to_type(&args[1].value)?, &self.ctx.tyenv())?;
+            let desc = any_desc_for_ty(&target).ok_or_else(|| {
+                err(format!(
+                    "isinstance() second argument resolves to IR type {target:?}, \
+                     which is not a type an `Any` can hold (#1727)"
+                ))
+            })?;
+            let expected = self.new_value(Ty::Ptr);
+            self.emit(Inst::AnyDescOf {
+                dest: expected,
+                desc,
+            });
+            expected
+        };
         let out = self.new_value(Ty::I1);
         self.emit(Inst::ICmp {
             dest: out,
@@ -8128,6 +8194,70 @@ impl<'a> FnLower<'a> {
             rhs: expected,
         });
         Ok((out, Ty::I1))
+    }
+
+    /// Read the `const ZapTypeDesc* desc` word out of a `Type` handle value
+    /// (`Ty::Struct(type_sid)`), the single field the `$type` layout carries
+    /// (#1730). Shared by `isinstance(x, t)`, the `==` / `!=` identity compare,
+    /// and `t.name`.
+    fn type_handle_desc(&mut self, handle: Value) -> Value {
+        let desc = self.new_value(Ty::Ptr);
+        self.emit(Inst::FieldGet {
+            dest: desc,
+            base: handle,
+            sid: self.ctx.type_sid,
+            idx: 0,
+        });
+        desc
+    }
+
+    /// Lower `type(x)` to a first-class `Type` handle (#1730, ADR
+    /// `decisions/lang/1724-any-type.md` #6). The handle is the synthetic
+    /// `$type { const ZapTypeDesc* desc }` reference struct wrapping the
+    /// receiver's type descriptor: for an `Any` receiver, the descriptor is read
+    /// at run time (`AnyGetDesc`, `x.desc`); for a statically-typed receiver it is
+    /// the canonical descriptor its IR type folds to (`AnyDescOf`, the same
+    /// descriptor `Any(x)` / `isinstance` use), so the two paths agree. The
+    /// receiver is still evaluated (for its side effects) before its descriptor is
+    /// taken.
+    fn lower_type_of(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 1 {
+            return Err(err("type() takes exactly one argument"));
+        }
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        let (v, vt) = self.expr(&args[0].value)?;
+        let desc = if vt == any_ty {
+            // Dynamic receiver: read the live descriptor word off the `Any`.
+            let d = self.new_value(Ty::Ptr);
+            self.emit(Inst::AnyGetDesc { dest: d, any: v });
+            d
+        } else {
+            // Static receiver: fold to the canonical descriptor for the type.
+            let ad = any_desc_for_ty(&vt).ok_or_else(|| {
+                err(format!(
+                    "type() does not support a receiver of IR type {vt:?} yet — the \
+                     supported receivers are `Any` and the concrete types an `Any` \
+                     can hold (#1730)"
+                ))
+            })?;
+            let d = self.new_value(Ty::Ptr);
+            self.emit(Inst::AnyDescOf { dest: d, desc: ad });
+            d
+        };
+        // Wrap the descriptor pointer in the one-field `$type` handle struct.
+        let type_sid = self.ctx.type_sid;
+        let handle = self.new_value(Ty::Struct(type_sid));
+        self.emit(Inst::StructNew {
+            dest: handle,
+            sid: type_sid,
+        });
+        self.emit(Inst::FieldSet {
+            base: handle,
+            sid: type_sid,
+            idx: 0,
+            val: desc,
+        });
+        Ok((handle, Ty::Struct(type_sid)))
     }
 
     /// Lower an `expr as T` cast (#1727, ADR `decisions/lang/1724-any-type.md`).
@@ -8505,6 +8635,31 @@ impl<'a> FnLower<'a> {
             Expr::Binary { op, lhs, rhs, .. } => {
                 let (l, lt) = self.expr(lhs)?;
                 let (r, rt) = self.expr(rhs)?;
+                // `Type` handle identity (#1730): `type(x) == type(y)` compares the
+                // two handles' descriptor words by pointer identity (ADR #7). Both
+                // operands are `$type` structs; read each `$desc` and `ICmp`.
+                // Intercepted before the generic struct/`binop` path (the `$type`
+                // layout defines no `__eq__`). Sema has already rejected a
+                // handle-vs-non-handle comparison.
+                if matches!(op, AstBin::Eq | AstBin::Ne)
+                    && lt == Ty::Struct(self.ctx.type_sid)
+                    && rt == Ty::Struct(self.ctx.type_sid)
+                {
+                    let ld = self.type_handle_desc(l);
+                    let rd = self.type_handle_desc(r);
+                    let out = self.new_value(Ty::I1);
+                    self.emit(Inst::ICmp {
+                        dest: out,
+                        pred: if matches!(op, AstBin::Eq) {
+                            CmpPred::Eq
+                        } else {
+                            CmpPred::Ne
+                        },
+                        lhs: ld,
+                        rhs: rd,
+                    });
+                    return Ok((out, Ty::I1));
+                }
                 // Fast path (#374): skip the runtime guard when the right
                 // operand is a safe literal constant — a nonzero divisor for
                 // `/` (always float/true division), or a shift count in 0..63.
@@ -8762,6 +8917,22 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 let (bv, bty) = self.expr(base)?;
+                // `t.name` on a `Type` handle (#1730): read the `$desc` word and
+                // ask the runtime for the type's human name (`ZapTypeDesc.name`,
+                // #1726). Intercepted before the generic struct-field path, since
+                // the `$type` layout has no user-visible `name` field. Sema admits
+                // only `.name` on a handle, so any other attribute is unreachable
+                // here; guard on the name regardless.
+                if bty == Ty::Struct(self.ctx.type_sid) && name == "name" {
+                    let desc = self.type_handle_desc(bv);
+                    let d = self.new_value(Ty::Ptr);
+                    self.emit(Inst::Call {
+                        dest: Some(d),
+                        func: "zap_type_name".to_string(),
+                        args: vec![desc],
+                    });
+                    return Ok((d, Ty::Ptr));
+                }
                 if let Ty::Array(d, ndim) = bty {
                     return self.lower_array_attr(bv, d, ndim, name);
                 }
@@ -10286,6 +10457,11 @@ impl<'a> FnLower<'a> {
                 // descriptor compare `x.desc == &desc_T` yielding `bool`, unlike
                 // the static-receiver const-fold (#1383, deferred).
                 return self.lower_isinstance(args);
+            }
+            if fname == "type" {
+                // `type(x)` -> a first-class `Type` handle (#1730): wrap the
+                // receiver's descriptor in the `$type` struct.
+                return self.lower_type_of(args);
             }
             if fname == "Any" {
                 // Box a value into an `Any` (#1724): emit the two-word

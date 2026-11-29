@@ -2630,6 +2630,10 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // pointers' `name`). Never returns; called via `invoke` so `try`/`except`
         // catches it.
         self.declare_rt("zap_any_cast_fail", &[ptr.into(), ptr.into()], None);
+        // `type(x).name` (#1730): read the human type name recorded on a
+        // `ZapTypeDesc` (#1726) and return it as an owned `str`. The argument is
+        // the descriptor pointer a `Type` handle wraps.
+        self.declare_rt("zap_type_name", &[ptr.into()], Some(ptr.into()));
         self.declare_rt("zap_raise", &[ptr.into()], None);
         self.declare_rt(
             "zap_exception_new",

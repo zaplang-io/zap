@@ -788,6 +788,14 @@ atom          ::= literal
                      terminal as the #1237 nominal-type-name note below); the
                      type-value meaning is semantic. A *called* type name
                      (`int64(x)`, `str(y)`) is still the conversion, unchanged. *)
+                  (* `type(x)` (a plain call, no new grammar) yields a first-class
+                     runtime `Type` HANDLE (#1730,
+                     decisions/lang/1724-any-type.md #6): a descriptor-backed value
+                     with `.name` (`-> str`), identity `==` / `!=`, and usability
+                     as the second operand of `isinstance`. Its type is the bare
+                     keyword `Type` (no arguments) — distinct from the
+                     parameterized compile-time type value `Type[T]` (#1527)
+                     above. *)
                 | "<-" postfix                    (* channel receive, D-0031 *)
                 | "(" named_expression ")"        (* walrus assignment-expr, #600 *)
                 | "(" gen_exp ")"                 (* generator expression, #596 *)
