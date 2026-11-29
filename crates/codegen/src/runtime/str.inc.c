@@ -1177,6 +1177,8 @@ static int64_t zap_py_exception_type_id(const char *name) {
      * name to the dedicated id so it threads through the same hierarchy. */
     if (strcmp(name, "RegexError") == 0) return ZAP_EXC_REGEX_ERROR;
     if (strcmp(name, "TypeError") == 0) return ZAP_EXC_TYPE_ERROR;
+    /* #1731: `AttributeError` is flat `⊂ Exception`, like CPython's. */
+    if (strcmp(name, "AttributeError") == 0) return ZAP_EXC_ATTRIBUTE_ERROR;
     if (strcmp(name, "IndexError") == 0) return ZAP_EXC_INDEX_ERROR;
     if (strcmp(name, "KeyError") == 0) return ZAP_EXC_KEY_ERROR;
     if (strcmp(name, "ZeroDivisionError") == 0) return ZAP_EXC_ZERO_DIVISION_ERROR;

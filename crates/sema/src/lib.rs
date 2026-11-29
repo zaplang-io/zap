@@ -16,7 +16,8 @@ use zapc_syntax::fstring::{self, FStringPart, FormatSpec};
 use zapc_syntax::genanalysis;
 use zapc_syntax::span::Span;
 use zapc_syntax::{
-    BUILTIN_SHAREABLE_TYPES, DYNAMIC_MARKER, EXCEPTION_MARKER, SCOPED_MARKER, SHAREABLE_MARKER,
+    BUILTIN_SHAREABLE_TYPES, DYNAMIC_MARKER, EXCEPTION_MARKER, REFLECT_MARKER, SCOPED_MARKER,
+    SHAREABLE_MARKER,
 };
 
 mod scoped;
@@ -345,6 +346,7 @@ pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
     c.check_any_overuse(module);
     c.check_scoped(module);
     c.check_exceptions();
+    c.check_reflect(module);
     c.check_module(module);
     (c.errors, c.warnings)
 }
@@ -375,6 +377,7 @@ pub fn analyze_queryable(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, An
     c.check_any_overuse(module);
     c.check_scoped(module);
     c.check_exceptions();
+    c.check_reflect(module);
     c.check_module(module);
     let facts = c.analysis.take().unwrap_or_default();
     (c.errors, c.warnings, facts)
@@ -466,6 +469,7 @@ pub fn analyze_reflect(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, Refl
     c.check_any_overuse(module);
     c.check_scoped(module);
     c.check_exceptions();
+    c.check_reflect(module);
     c.check_module(module);
     let errors = std::mem::take(&mut c.errors);
     let warnings = std::mem::take(&mut c.warnings);
@@ -691,6 +695,15 @@ struct Checker {
     /// generic spelling is covered by its base. Consulted by the `@scoped`
     /// well-formedness, with-head-only, and escape checks (`crates/sema/src/scoped.rs`).
     scoped_types: HashSet<String>,
+    /// Structs marked `@reflect` (#1731, ADR `decisions/lang/1724-any-type.md`
+    /// point 10): the types opted into runtime-name attribute access
+    /// (`getattr`/`setattr`/`hasattr` with a runtime `str` name, returning/
+    /// accepting `Any`). A runtime-name accessor over a receiver whose base type
+    /// is not in this set is rejected (ZAP4095), keeping reflection
+    /// pay-only-where-used. Seeded in [`Checker::collect_types`]; well-formedness
+    /// (reference struct, all fields `Any`-boxable) is checked in
+    /// [`Checker::check_reflect`].
+    reflect_types: HashSet<String>,
     /// Structs marked `@exception` (#1278): the catchable exception types. Only a
     /// name in this set (or a built-in exception, [`is_exception_type`]) may be
     /// `raise`d or named in an `except` clause. Seeded in [`Checker::collect_types`].
@@ -961,6 +974,16 @@ const BUILTINS: &[&str] = &[
     "ResponseTooLargeError",
     "NullReferenceError",
     "RegexError",
+    "AttributeError",
+    // Runtime-name attribute access over an `@reflect` type (#1731, ADR
+    // `decisions/lang/1724-any-type.md` point 10): `getattr(obj, name)` /
+    // `setattr(obj, name, value)` / `hasattr(obj, name)` where `name` is a
+    // runtime `str`, returning/accepting the universal `Any` type. `delattr` is
+    // recognized only to reject it with a clear diagnostic (fixed layouts).
+    "getattr",
+    "setattr",
+    "hasattr",
+    "delattr",
     // REPL session-binding slot intrinsics (I#159): synthesized by the `zap repl`
     // driver to persist `let` values across entries, never written by users.
     "__repl_load_i64",
@@ -1020,6 +1043,7 @@ fn is_exception_type(name: &str) -> bool {
             | "ResponseTooLargeError"
             | "NullReferenceError"
             | "RegexError"
+            | "AttributeError"
     )
 }
 
@@ -1132,6 +1156,12 @@ const BUILTIN_DECORATORS: &[&str] = &[
     // generics. Pure lint metadata — no runtime/codegen effect. See
     // `check_any_overuse`.
     DYNAMIC_MARKER,
+    // Runtime-name reflection opt-in (#1731, ADR `decisions/lang/1724-any-type.md`
+    // point 10): `@reflect` on a `struct` enables runtime-name `getattr`/`setattr`/
+    // `hasattr` over its fields (returning/accepting `Any`). Pay-only-where-used —
+    // a non-`@reflect` type rejects a runtime-name accessor (ZAP4095). See
+    // `check_reflect`.
+    REFLECT_MARKER,
     // JSON codec hooks (ticket #346, D-0086): `@json(timestamp="epoch"|"iso8601")`
     // on a `DateTime` field selects its wire form; `@json(open)` on an enum marks
     // it an open (forward-compatible) string enum. See `design/0010-json.md`.
@@ -1763,6 +1793,7 @@ impl Checker {
             deprecated: HashMap::new(),
             shareable_types: HashSet::new(),
             scoped_types: HashSet::new(),
+            reflect_types: HashSet::new(),
             exception_types: HashSet::new(),
             exception_parents: HashMap::new(),
             scoped_self_base: None,
@@ -2252,6 +2283,13 @@ impl Checker {
                     // marked structs; contagion closes it in `check_scoped`.
                     if s.decorators.iter().any(|d| d.name == SCOPED_MARKER) {
                         self.scoped_types.insert(s.name.clone());
+                    }
+                    // Seed the `@reflect` set (#1731): the types opted into
+                    // runtime-name attribute access. Well-formedness (reference
+                    // struct, all fields `Any`-boxable) is validated once the whole
+                    // program is collected, in `check_reflect`.
+                    if s.decorators.iter().any(|d| d.name == REFLECT_MARKER) {
+                        self.reflect_types.insert(s.name.clone());
                     }
                     // Seed the `@exception` set (#1278) and record any
                     // `@exception(Parent)` family edge; `check_exceptions`
@@ -5058,6 +5096,20 @@ impl Checker {
                     );
                 }
             }
+            // Runtime-name reflection opt-in (#1731, ADR point 10). `@reflect`
+            // applies to a `struct` and takes no arguments; the well-formedness
+            // rules (reference struct, non-generic, all fields `Any`-boxable) are
+            // enforced in `check_reflect` (it needs the resolved field types).
+            REFLECT_MARKER => {
+                self.require_target(d, target, DecoTarget::Struct);
+                if !d.args.is_empty() {
+                    self.error(
+                        ErrorCode::ZAP5041,
+                        "@reflect takes no arguments".to_string(),
+                        d.span,
+                    );
+                }
+            }
             // `Any`-overuse lint escape hatch (#1729, ADR
             // `decisions/lang/1724-any-type.md`). `@dynamic` opts a declaration out
             // of the default-on ZAP5141 `Any`-overuse lint. It applies to a `fn`
@@ -5239,6 +5291,153 @@ impl Checker {
     /// form a forest — no cycles (ZAP5138). The runtime chain-walk this feeds is
     /// depth-agnostic, so multi-level families are supported directly; acyclicity
     /// is the only structural obligation (and it guarantees the walk terminates).
+    /// Validate every `@reflect` struct (#1731, ADR point 10). A type opted into
+    /// runtime-name attribute access must be well-formed for the accessors to
+    /// lower: it must be a **reference** struct (a `value struct` is copied on
+    /// receipt, so a `setattr` would mutate a dead copy), it must be
+    /// **non-generic** (the field set and each field's `Any` descriptor must be
+    /// statically known — generic reflection is a documented follow-up), and
+    /// **every field must be `Any`-boxable** (a `getattr` returns the field boxed
+    /// as `Any`; an unboxable field — an unsigned int, `bytes`, `bigint`,
+    /// `complex`, a tuple, a function value — has no descriptor in v1). Each
+    /// failure is reported at the `@reflect` decorator (or the offending field),
+    /// so the type is rejected at its declaration rather than at a use site.
+    fn check_reflect(&mut self, module: &Module) {
+        let mut diags: Vec<(ErrorCode, String, Span)> = Vec::new();
+        for item in &module.items {
+            let Item::Struct(s) = item else { continue };
+            let Some(deco) = s.decorators.iter().find(|d| d.name == REFLECT_MARKER) else {
+                continue;
+            };
+            if s.is_value {
+                diags.push((
+                    ErrorCode::ZAP4095,
+                    format!(
+                        "`@reflect` is not supported on a `value struct` ('{}'): a \
+                         value struct is copied when received, so a runtime-name \
+                         `setattr` would mutate a throwaway copy. Make it a \
+                         reference `struct` to opt into runtime-name attribute \
+                         access (#1731).",
+                        s.name
+                    ),
+                    deco.span,
+                ));
+            }
+            if !s.generics.is_empty() {
+                diags.push((
+                    ErrorCode::ZAP4095,
+                    format!(
+                        "`@reflect` is not supported on a generic struct ('{}') yet: \
+                         runtime-name attribute access needs each field's `Any` \
+                         descriptor to be statically known, which a type parameter \
+                         is not. Reflection over generic types is a follow-up on \
+                         epic #1724 (#1731).",
+                        s.name
+                    ),
+                    deco.span,
+                ));
+            }
+            for f in &s.fields {
+                let fty = self.resolve_type(&f.ty);
+                if matches!(fty, Ty::Unknown) {
+                    continue;
+                }
+                if matches!(fty, Ty::Any) {
+                    // An `Any`-typed field is excluded in v1: `getattr` already
+                    // returns `Any`, and an `Any` *field* is stored in boxed
+                    // (pointer) form while a `getattr` of a concrete field yields
+                    // an inline `Any` — reconciling the two representations across
+                    // the accessor's dispatch is a documented follow-up. The field
+                    // is still readable/writable by its literal name (`obj.field`).
+                    diags.push((
+                        ErrorCode::ZAP4095,
+                        format!(
+                            "field '{}' of `@reflect` struct '{}' is itself `Any`, \
+                             which runtime-name attribute access does not support in \
+                             v1 (#1731): `getattr` already returns `Any`. Use a \
+                             concrete field type, or access this field by its \
+                             literal name.",
+                            f.name, s.name
+                        ),
+                        f.span,
+                    ));
+                } else if !self.any_boxable(&fty) {
+                    diags.push((
+                        ErrorCode::ZAP4095,
+                        format!(
+                            "field '{}' of `@reflect` struct '{}' has type {}, which \
+                             an `Any` cannot hold (#1731): a runtime-name `getattr` \
+                             returns a field boxed as `Any`, so every field of a \
+                             `@reflect` type must be `Any`-boxable (a scalar, \
+                             `str`, `list`, `dict`, `set`, or a struct/enum type). \
+                             Remove `@reflect`, or change the field's type.",
+                            f.name,
+                            s.name,
+                            fty.display()
+                        ),
+                        f.span,
+                    ));
+                }
+            }
+        }
+        for (code, msg, span) in diags {
+            self.error(code, msg, span);
+        }
+    }
+
+    /// Validate that `recv` is a receiver opted into runtime-name attribute
+    /// access — an `@reflect` struct (#1731). Reports ZAP4095 otherwise. An
+    /// already-unknown/erroneous receiver is admitted silently so an upstream
+    /// error does not cascade into a second diagnostic here.
+    fn check_reflect_receiver(&mut self, fname: &str, recv: &Ty, span: Span) -> bool {
+        match recv {
+            Ty::Unknown => true,
+            Ty::Named(n) if self.reflect_types.contains(n) => true,
+            Ty::Named(n) if self.structs.contains_key(n) => {
+                self.error(
+                    ErrorCode::ZAP4095,
+                    format!(
+                        "{fname}() requires a receiver whose type opts into \
+                         runtime-name attribute access, but the struct '{n}' is not \
+                         marked `@reflect`; add `@reflect` to its declaration to opt \
+                         in (#1731)"
+                    ),
+                    span,
+                );
+                false
+            }
+            other => {
+                self.error(
+                    ErrorCode::ZAP4095,
+                    format!(
+                        "{fname}() requires an `@reflect` struct receiver, but its \
+                         receiver has type {} (#1731); runtime-name attribute access \
+                         is available only on a type that opts in with `@reflect`",
+                        other.display()
+                    ),
+                    span,
+                );
+                false
+            }
+        }
+    }
+
+    /// Validate that a runtime-name accessor's name argument is a `str` (#1731).
+    /// An unknown/erroneous type is admitted silently (no cascade).
+    fn check_attr_name_arg(&mut self, fname: &str, name_ty: &Ty, span: Span) {
+        if !matches!(name_ty, Ty::Str | Ty::Unknown) {
+            self.error(
+                ErrorCode::ZAP4095,
+                format!(
+                    "{fname}()'s attribute name must be a `str`, but it has type {} \
+                     (#1731)",
+                    name_ty.display()
+                ),
+                span,
+            );
+        }
+    }
+
     fn check_exceptions(&mut self) {
         // Collect diagnostics first (immutable reads of the family maps), then
         // emit — `self.error` needs `&mut self`, so it cannot run inside a borrow
@@ -11491,6 +11690,111 @@ impl Checker {
                         }
                     }
                     return Ty::Complex;
+                }
+                // Runtime-name attribute access over an `@reflect` type (#1731,
+                // ADR `decisions/lang/1724-any-type.md` point 10). The attribute
+                // name is a runtime `str`, so the result/stored value is the
+                // universal `Any`: `getattr(obj, name) -> Any`, `hasattr(obj,
+                // name) -> bool`, `setattr(obj, name, value: Any)`. The receiver
+                // must be an `@reflect` struct; otherwise ZAP4095. A miss raises a
+                // catchable `AttributeError`, and a `setattr` type mismatch a
+                // `TypeError` (#1727) — both at run time, emitted in lowering.
+                "getattr" => {
+                    if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "getattr() takes exactly two positional arguments: \
+                             getattr(obj, name)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Any;
+                    }
+                    let recv = self.infer(&args[0].value);
+                    let name_ty = self.infer(&args[1].value);
+                    self.check_reflect_receiver("getattr", &recv, expr_span(&args[0].value));
+                    self.check_attr_name_arg("getattr", &name_ty, expr_span(&args[1].value));
+                    return Ty::Any;
+                }
+                "hasattr" => {
+                    if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "hasattr() takes exactly two positional arguments: \
+                             hasattr(obj, name)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Bool;
+                    }
+                    let recv = self.infer(&args[0].value);
+                    let name_ty = self.infer(&args[1].value);
+                    self.check_reflect_receiver("hasattr", &recv, expr_span(&args[0].value));
+                    self.check_attr_name_arg("hasattr", &name_ty, expr_span(&args[1].value));
+                    return Ty::Bool;
+                }
+                "setattr" => {
+                    if args.len() != 3 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "setattr() takes exactly three positional arguments: \
+                             setattr(obj, name, value)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Unit;
+                    }
+                    let recv = self.infer(&args[0].value);
+                    let name_ty = self.infer(&args[1].value);
+                    let val_ty = self.infer(&args[2].value);
+                    self.check_reflect_receiver("setattr", &recv, expr_span(&args[0].value));
+                    self.check_attr_name_arg("setattr", &name_ty, expr_span(&args[1].value));
+                    // The stored value is type-erased: it is unboxed through the
+                    // field's descriptor at run time (a mismatch raises a catchable
+                    // `TypeError`, #1727), so the static type must be `Any`. This
+                    // keeps the one explicit-box discipline of the `Any` surface
+                    // (locked #4): `setattr(p, name, Any(3.0))`, never a bare value.
+                    if !matches!(val_ty, Ty::Any | Ty::Unknown) {
+                        self.error(
+                            ErrorCode::ZAP4095,
+                            format!(
+                                "setattr()'s value must be an `Any` (box it with \
+                                 `Any(x)` / `x as Any`), but it has type {}; the \
+                                 stored value is unboxed through the field's type at \
+                                 run time, raising a catchable `TypeError` on a \
+                                 mismatch (#1731/#1727)",
+                                val_ty.display()
+                            ),
+                            expr_span(&args[2].value),
+                        );
+                    }
+                    return Ty::Unit;
+                }
+                // `delattr` is never supported: Zap struct layouts are fixed
+                // (#1383/#1731), so a field cannot be removed at run time. Reject it
+                // with a clear diagnostic rather than leaving it an unknown name.
+                "delattr" => {
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                    self.error(
+                        ErrorCode::ZAP4095,
+                        "delattr() is not supported: Zap struct layouts are fixed, so \
+                         a field cannot be deleted at run time (#1731). Set the field \
+                         to a sentinel/`Optional` value instead."
+                            .to_string(),
+                        span,
+                    );
+                    return Ty::Unit;
                 }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
                 // descriptor compare yielding `bool`. The second argument is

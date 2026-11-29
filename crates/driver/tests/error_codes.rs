@@ -111,6 +111,22 @@ fn type_codes() {
     // `Any` as a hashed/ordered collection key (#1728): deferred, rejected.
     assert_code("def f(set[Any] s):\n    pass\n", "ZAP4094");
     assert_code("def f(dict[Any, int64] m):\n    pass\n", "ZAP4094");
+    // Runtime-name attribute access requires `@reflect` (#1731): a getattr over a
+    // non-`@reflect` struct, a non-`Any`-boxable `@reflect` field, and `delattr`.
+    assert_code(
+        "struct P:\n    int64 x\n\ndef main():\n    P p = P(1)\n    str f = \"x\"\n    \
+         print(getattr(p, f) as int64)\n",
+        "ZAP4095",
+    );
+    assert_code(
+        "@reflect\nstruct C:\n    uint64 n\n\ndef main():\n    C c = C(1)\n    \
+         print(hasattr(c, \"n\"))\n",
+        "ZAP4095",
+    );
+    assert_code(
+        "@reflect\nstruct P:\n    int64 x\n\ndef main():\n    P p = P(1)\n    delattr(p, \"x\")\n",
+        "ZAP4095",
+    );
 }
 
 #[test]

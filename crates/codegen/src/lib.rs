@@ -2630,6 +2630,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // pointers' `name`). Never returns; called via `invoke` so `try`/`except`
         // catches it.
         self.declare_rt("zap_any_cast_fail", &[ptr.into(), ptr.into()], None);
+        // Runtime-name attribute miss (#1731): raises a catchable `AttributeError`
+        // naming the receiver's type (a compile-time string constant) and the
+        // offending attribute (the runtime `str`). Never returns; called via
+        // `invoke` so `try`/`except` catches it.
+        self.declare_rt("zap_attribute_error", &[ptr.into(), ptr.into()], None);
         // `type(x).name` (#1730): read the human type name recorded on a
         // `ZapTypeDesc` (#1726) and return it as an owned `str`. The argument is
         // the descriptor pointer a `Type` handle wraps.

@@ -907,6 +907,17 @@ enum {
      * `except ValueError` handler. The message carries the PCRE2 diagnostic
      * (`regex error: <what>: <pcre2 message>`). Raised by `zap_regex_fail`. */
     ZAP_EXC_REGEX_ERROR = 23,
+    /* Raised when a runtime-name attribute accessor names a field the receiver's
+     * type does not have (#1731, decisions/lang/1724-any-type.md point 10):
+     * `getattr(obj, name)` / `setattr(obj, name, value)` on an `@reflect` type
+     * where the runtime `name` matches no field. A catchable exception directly
+     * under `Exception` (flat, like `TypeError` / `NullReferenceError`), mirroring
+     * CPython where `AttributeError` is a sibling of `TypeError` under `Exception`
+     * — so `except AttributeError` and `except Exception` both catch it. Distinct
+     * from the `TypeError` a `setattr` type-mismatch raises (#1727): a missing
+     * attribute is not a type mismatch. The message names the type and attribute,
+     * e.g. `'Point' object has no attribute 'z'`. Raised by `zap_attribute_error`. */
+    ZAP_EXC_ATTRIBUTE_ERROR = 24,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1019,7 +1030,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_SCOPE_TIMEOUT: case ZAP_EXC_TIMEOUT_ERROR:
     case ZAP_EXC_ASSERTION_ERROR: case ZAP_EXC_EOF_ERROR:
     case ZAP_EXC_MEMORY_ERROR: case ZAP_EXC_OS_ERROR:
-    case ZAP_EXC_NULL_REFERENCE_ERROR:
+    case ZAP_EXC_NULL_REFERENCE_ERROR: case ZAP_EXC_ATTRIBUTE_ERROR:
         return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
@@ -11636,6 +11647,39 @@ __attribute__((noreturn)) void zap_any_cast_fail(const ZapTypeDesc *actual,
         n = (int)sizeof(buf) - 1;
     }
     zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(buf, (int64_t)n));
+    /* zap_panic_typed never returns; satisfy the `noreturn` contract. */
+    abort();
+}
+
+/* Runtime-name attribute miss (epic #1724, issue #1731). A `getattr`/`setattr`
+ * over an `@reflect` type whose runtime `name` matches no field invokes this
+ * with the receiver's static type name (a compile-time string constant, first)
+ * and the offending attribute name (the runtime `str`, second). It raises a
+ * catchable `AttributeError` (`ZAP_EXC_ATTRIBUTE_ERROR`, flat `⊂ Exception`)
+ * whose message names both, CPython-style. It never returns (it unwinds), so it
+ * is called via `invoke` and a `try`/`except` catches it. Defined here, not in
+ * `any.inc.c`, for the same reason as `zap_any_cast_fail`: it needs the
+ * exception machinery the standalone descriptor unit test does not link. Both
+ * arguments are `ZapStr*`; a NULL (defensive) renders as the empty string. */
+__attribute__((noreturn)) void zap_attribute_error(const void *type_name,
+                                                   const void *attr_name) {
+    const ZapStr *tn = (const ZapStr *)type_name;
+    const ZapStr *an = (const ZapStr *)attr_name;
+    int tlen = (tn && tn->len > 0) ? (int)tn->len : 0;
+    const char *tdat = (tn && tn->len > 0) ? tn->data : "";
+    int alen = (an && an->len > 0) ? (int)an->len : 0;
+    const char *adat = (an && an->len > 0) ? an->data : "";
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     "'%.*s' object has no attribute '%.*s'",
+                     tlen, tdat, alen, adat);
+    if (n < 0) {
+        n = 0;
+    }
+    if ((size_t)n >= sizeof(buf)) {
+        n = (int)sizeof(buf) - 1;
+    }
+    zap_panic_typed(ZAP_EXC_ATTRIBUTE_ERROR, zap_str_new(buf, (int64_t)n));
     /* zap_panic_typed never returns; satisfy the `noreturn` contract. */
     abort();
 }

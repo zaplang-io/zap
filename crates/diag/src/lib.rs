@@ -568,6 +568,17 @@ define_codes! {
          *value* — `list[Any]`, a `dict` / `channel` value (e.g. \
          `dict[str, Any]`), and a tuple field — so key the collection by a \
          concrete `Hashable` type and keep the `Any` in the value position.";
+    ZAP4095 = 4095 : "runtime-name attribute access requires `@reflect`",
+        "Runtime-name attribute access (#1731, decisions/lang/1724-any-type.md): \
+         `getattr(obj, name)`, `setattr(obj, name, value)`, and `hasattr(obj, \
+         name)` — where `name` is a runtime `str` — read/write a field through \
+         the type's runtime field table, returning/accepting the universal `Any` \
+         type. They are available only on a type that OPTS IN with the \
+         `@reflect` marker (`@reflect` on the `struct`), so reflection stays \
+         pay-only-where-used and ordinary structs carry no field table. Add \
+         `@reflect` to the struct declaration, or access the field by its \
+         literal name (`obj.field`) when the name is known at compile time. \
+         `delattr` is never supported — Zap struct layouts are fixed.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",

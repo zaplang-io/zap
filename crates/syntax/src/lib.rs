@@ -76,6 +76,20 @@ pub const EXCEPTION_MARKER: &str = "exception";
 /// without a hard wall.
 pub const DYNAMIC_MARKER: &str = "dynamic";
 
+/// The `@reflect` opt-in marker for runtime-name attribute access (#1731, ADR
+/// `decisions/lang/1724-any-type.md`).
+///
+/// A nominal, metadata-only marker on a `struct` that opts the type into the
+/// runtime-name reflection surface: `getattr(obj, name)` / `setattr(obj, name,
+/// value)` / `hasattr(obj, name)` where `name` is a runtime `str`, returning and
+/// accepting the universal `Any` type (#1724). Only an opted-in type can be the
+/// receiver of a runtime-name accessor; a non-`@reflect` type is a compile error
+/// (ZAP4095), keeping reflection pay-only-where-used so ordinary structs stay
+/// lean. The accessors dispatch over the type's statically-known field set (the
+/// per-type "field table"), so the marker takes no arguments. The follow-up
+/// `vars(obj) -> dict[str, Any]` (#1732) reuses the same opt-in + field set.
+pub const REFLECT_MARKER: &str = "reflect";
+
 /// The built-in types that carry the `@shareable` marker implicitly (#664,
 /// D-0113): the concurrency primitives and concurrent collections whose whole
 /// purpose is safe concurrent shared access. Seeding the lint's one membership

@@ -545,6 +545,12 @@ struct StructCtx {
     /// shareable types (`Atomic`/`Mutex`/… in [`BUILTIN_SHAREABLE_TYPES`]) carry
     /// the marker implicitly and are recognized by [`StructCtx::name_is_shareable`].
     shareable_types: HashSet<String>,
+    /// User `struct`s marked `@reflect` (#1731, ADR point 10), by type name. A
+    /// runtime-name attribute accessor (`getattr`/`setattr`/`hasattr`) is lowered
+    /// only over a receiver whose type name is in this set; sema (ZAP4095) has
+    /// already rejected a non-`@reflect` receiver, so this is the lowering-side
+    /// gate that selects the opted-in field set to dispatch over.
+    reflect_types: HashSet<String>,
     /// Whether the runtime data-race detector (`--race`, #665, D-0114) is on for
     /// this lowering. When `false` (the default) lowering emits ZERO race hooks,
     /// so the output is byte-identical to a non-`--race` build (golden-safe).
@@ -1711,6 +1717,25 @@ pub fn lower_module_opts_with_types_located(
         })
         .collect();
 
+    // User `@reflect` struct names (#1731): the types opted into runtime-name
+    // attribute access. `lower_getattr`/`lower_hasattr`/`lower_setattr` dispatch
+    // over such a type's statically-known field set; sema has already rejected a
+    // runtime-name accessor over a non-`@reflect` receiver.
+    let reflect_types: HashSet<String> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Struct(s)
+                if s.decorators
+                    .iter()
+                    .any(|d| d.name == zapc_syntax::REFLECT_MARKER) =>
+            {
+                Some(s.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
     // `@scoped` struct ids (#876, D-0159): explicitly marked, closed under
     // contagion (a struct owning a `@scoped` field is itself `@scoped`). Drives
     // the with-lowering auto-teardown drop-glue. Computed before `names`/`fields`
@@ -1819,6 +1844,7 @@ pub fn lower_module_opts_with_types_located(
         globals: RefCell::new(Vec::new()),
         global_racy: RefCell::new(Vec::new()),
         shareable_types,
+        reflect_types,
         race,
         loc: loc.map(|l| LocInfo {
             file: l.file.to_string(),
@@ -8260,6 +8286,289 @@ impl<'a> FnLower<'a> {
         Ok((handle, Ty::Struct(type_sid)))
     }
 
+    /// `fld == "<name>"` as an `i1`: `zap_str_eq(fld, &"<name>") != 0`, the same
+    /// runtime string-content compare the `==` operator lowers to (#1731). `fld`
+    /// is the runtime attribute-name `str`; `name` is a compile-time field name.
+    fn attr_name_eq(&mut self, fld: Value, name: &str) -> Value {
+        let name_const = self.strconst(name);
+        let raw = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(raw),
+            func: "zap_str_eq".to_string(),
+            args: vec![fld, name_const],
+        });
+        let zero = self.iconst(Ty::I64, 0);
+        let d = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: d,
+            pred: CmpPred::Ne,
+            lhs: raw,
+            rhs: zero,
+        });
+        d
+    }
+
+    /// Box a value of IR type `vt` into an `Any` (the non-`None` half of
+    /// [`Self::lower_any_box`], reused by `getattr`, #1731). An already-`Any`
+    /// value is returned unchanged; every other (sema-guaranteed boxable) type is
+    /// stamped with its canonical descriptor via [`Inst::AnyMake`].
+    fn box_as_any(&mut self, v: Value, vt: Ty) -> Result<Value, LowerError> {
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        if vt == any_ty {
+            return Ok(v);
+        }
+        let desc = any_desc_for_ty(&vt)
+            .ok_or_else(|| err(format!("cannot box IR type {vt:?} into `Any` (#1731)")))?;
+        let d = self.new_value(any_ty);
+        self.emit(Inst::AnyMake {
+            dest: d,
+            data: v,
+            desc,
+        });
+        Ok(d)
+    }
+
+    /// The `@reflect` receiver of a runtime-name accessor (#1731): evaluate the
+    /// first argument, confirm it is a struct opted into reflection (sema has
+    /// already gated this with ZAP4095), and null-guard a reference receiver so a
+    /// runtime-name access on a null raises a catchable `NullReferenceError`
+    /// (#1489) just like a literal-name field access. Returns the receiver value
+    /// and its `sid`; the caller reads `self.ctx.fields[sid]` for the field set to
+    /// dispatch over.
+    fn reflect_receiver(
+        &mut self,
+        args: &[ast::Arg],
+        fname: &str,
+    ) -> Result<(Value, u32), LowerError> {
+        let (recv, rty) = self.expr(&args[0].value)?;
+        let Ty::Struct(sid) = rty else {
+            return Err(err(format!(
+                "{fname}() receiver is not a struct (sema should have rejected this)"
+            )));
+        };
+        // Backstop sema's ZAP4095: a runtime-name accessor lowers only over an
+        // opted-in `@reflect` type, so its field set is the one we dispatch over.
+        if !self
+            .ctx
+            .reflect_types
+            .contains(&self.ctx.names[sid as usize])
+        {
+            return Err(err(format!(
+                "{fname}() receiver is not an `@reflect` type (sema should have \
+                 rejected this)"
+            )));
+        }
+        if !self.ctx.is_value_struct(sid) {
+            let owner = self.ctx.names[sid as usize].clone();
+            self.null_deref_guard(
+                recv,
+                NullDerefSite::FieldRead,
+                None,
+                Some(&owner),
+                expr_span(&args[0].value),
+            );
+        }
+        Ok((recv, sid))
+    }
+
+    /// Evaluate the runtime attribute-name argument of a runtime-name accessor
+    /// (#1731) as a `str`. Sema (`check_attr_name_arg`) has already required the
+    /// `str` type.
+    fn attr_name_value(&mut self, args: &[ast::Arg], fname: &str) -> Result<Value, LowerError> {
+        let (fld, fldt) = self.expr(&args[1].value)?;
+        if fldt != Ty::Ptr {
+            return Err(err(format!(
+                "{fname}() name is not a str (sema should have rejected this)"
+            )));
+        }
+        Ok(fld)
+    }
+
+    /// Lower `getattr(obj, name) -> Any` over an `@reflect` type (#1731, ADR
+    /// `decisions/lang/1724-any-type.md` point 10). The runtime `name` is matched
+    /// against the type's statically-known field set: on a hit the field is read
+    /// and boxed as `Any` into a result slot; a miss raises a catchable
+    /// `AttributeError` (a `throwing_call`/`invoke`, so `try`/`except` catches it).
+    /// The per-field branches merge through a stack slot (the IR has no phi), the
+    /// same pattern `a if c else b` uses.
+    fn lower_getattr(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 2 {
+            return Err(err("getattr() takes exactly two arguments"));
+        }
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        let (recv, sid) = self.reflect_receiver(args, "getattr")?;
+        let fld = self.attr_name_value(args, "getattr")?;
+        let fields = self.ctx.fields[sid as usize].clone();
+        // Result slot, hoisted to the entry block so it dominates the merge.
+        let slot = self.entry_alloca(any_ty);
+        let done_bb = self.new_block();
+        for (idx, (fname, fty)) in fields.iter().enumerate() {
+            let eq = self.attr_name_eq(fld, fname);
+            let hit_bb = self.new_block();
+            let next_bb = self.new_block();
+            self.set_term(Term::BrIf {
+                cond: eq,
+                then_bb: hit_bb,
+                else_bb: next_bb,
+            });
+            self.position(hit_bb);
+            let fv = self.new_value(*fty);
+            self.emit(Inst::FieldGet {
+                dest: fv,
+                base: recv,
+                sid,
+                idx: idx as u32,
+            });
+            let boxed = self.box_as_any(fv, *fty)?;
+            self.store(slot, boxed);
+            self.set_term(Term::Br(done_bb));
+            self.position(next_bb);
+        }
+        // Miss: no field matched. Raise a catchable `AttributeError` naming the
+        // receiver's type (a compile-time constant) and the runtime attribute.
+        let type_name = self.strconst(&self.ctx.names[sid as usize].clone());
+        self.throwing_call(None, "zap_attribute_error", vec![type_name, fld]);
+        if !self.terminated() {
+            self.set_term(Term::Unreachable);
+        }
+        self.position(done_bb);
+        let out = self.load(slot, any_ty);
+        Ok((out, any_ty))
+    }
+
+    /// Lower `hasattr(obj, name) -> bool` over an `@reflect` type (#1731): an
+    /// OR-fold of the runtime field-name compares. Never raises (an unknown name
+    /// is simply `false`), so no `try` unwind edge is involved.
+    fn lower_hasattr(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 2 {
+            return Err(err("hasattr() takes exactly two arguments"));
+        }
+        let (_recv, sid) = self.reflect_receiver(args, "hasattr")?;
+        let fld = self.attr_name_value(args, "hasattr")?;
+        let fields = self.ctx.fields[sid as usize].clone();
+        let mut acc = self.bconst(false);
+        for (fname, _fty) in &fields {
+            let eq = self.attr_name_eq(fld, fname);
+            let next = self.new_value(Ty::I1);
+            self.emit(Inst::Bin {
+                dest: next,
+                op: BinOp::Or,
+                lhs: acc,
+                rhs: eq,
+            });
+            acc = next;
+        }
+        Ok((acc, Ty::I1))
+    }
+
+    /// Lower `setattr(obj, name, value: Any)` over an `@reflect` type (#1731). The
+    /// runtime `name` is matched against the field set; on a hit the `Any` value
+    /// is unboxed through the field's type — a checked downcast that raises a
+    /// catchable `TypeError` on a type mismatch (#1727) — and stored; a miss
+    /// raises a catchable `AttributeError`. Returns unit.
+    fn lower_setattr(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 3 {
+            return Err(err("setattr() takes exactly three arguments"));
+        }
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        let (recv, sid) = self.reflect_receiver(args, "setattr")?;
+        let fld = self.attr_name_value(args, "setattr")?;
+        let fields = self.ctx.fields[sid as usize].clone();
+        let (av, avt) = self.expr(&args[2].value)?;
+        if avt != any_ty {
+            return Err(err(
+                "setattr() value is not an `Any` (sema should have rejected this)",
+            ));
+        }
+        let done_bb = self.new_block();
+        for (idx, (fname, fty)) in fields.iter().enumerate() {
+            let eq = self.attr_name_eq(fld, fname);
+            let hit_bb = self.new_block();
+            let next_bb = self.new_block();
+            self.set_term(Term::BrIf {
+                cond: eq,
+                then_bb: hit_bb,
+                else_bb: next_bb,
+            });
+            self.position(hit_bb);
+            // Checked unbox of the `Any` value through the field's type: a runtime
+            // descriptor compare, unboxing on a match and raising a catchable
+            // `TypeError` (`zap_any_cast_fail`, #1727) on a mismatch.
+            let unboxed = self.checked_unbox(av, *fty)?;
+            let stored = self.box_elem_for_store(unboxed, *fty);
+            self.emit(Inst::FieldSet {
+                base: recv,
+                sid,
+                idx: idx as u32,
+                val: stored,
+            });
+            self.set_term(Term::Br(done_bb));
+            self.position(next_bb);
+        }
+        // Miss: raise a catchable `AttributeError`, like `getattr`.
+        let type_name = self.strconst(&self.ctx.names[sid as usize].clone());
+        self.throwing_call(None, "zap_attribute_error", vec![type_name, fld]);
+        if !self.terminated() {
+            self.set_term(Term::Unreachable);
+        }
+        self.position(done_bb);
+        // `setattr` is a statement with no value; return a discarded scalar (the
+        // same shape `print` uses for its unit result).
+        let unit = self.iconst(Ty::I64, 0);
+        Ok((unit, Ty::I64))
+    }
+
+    /// Checked unbox of an `Any` value `av` to the concrete IR type `target`
+    /// (#1731 / #1727): a runtime descriptor compare, unboxing the payload on a
+    /// match and raising a catchable `TypeError` (`zap_any_cast_fail`) on a
+    /// mismatch. Leaves the builder positioned in the match-continuation block and
+    /// returns the unboxed value — the extracted core of [`Self::lower_cast`]'s
+    /// downcast, reused per `setattr` field.
+    fn checked_unbox(&mut self, av: Value, target: Ty) -> Result<Value, LowerError> {
+        let desc = any_desc_for_ty(&target).ok_or_else(|| {
+            err(format!(
+                "cannot downcast `Any` to IR type {target:?} in setattr (#1731)"
+            ))
+        })?;
+        let actual = self.new_value(Ty::Ptr);
+        self.emit(Inst::AnyGetDesc {
+            dest: actual,
+            any: av,
+        });
+        let expected = self.new_value(Ty::Ptr);
+        self.emit(Inst::AnyDescOf {
+            dest: expected,
+            desc,
+        });
+        let matched = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: matched,
+            pred: CmpPred::Eq,
+            lhs: actual,
+            rhs: expected,
+        });
+        let ok_bb = self.new_block();
+        let fail_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: matched,
+            then_bb: ok_bb,
+            else_bb: fail_bb,
+        });
+        self.position(fail_bb);
+        self.throwing_call(None, "zap_any_cast_fail", vec![actual, expected]);
+        if !self.terminated() {
+            self.set_term(Term::Unreachable);
+        }
+        self.position(ok_bb);
+        let out = self.new_value(target);
+        self.emit(Inst::AnyGetData {
+            dest: out,
+            any: av,
+            desc,
+        });
+        Ok(out)
+    }
+
     /// Lower an `expr as T` cast (#1727, ADR `decisions/lang/1724-any-type.md`).
     /// `x as Any` boxes (`lower_any_box`); an `Any`-typed receiver cast to a
     /// concrete `T` is the **checked downcast**: a runtime descriptor compare
@@ -10468,6 +10777,25 @@ impl<'a> FnLower<'a> {
                 // `{desc, data}` value. Shared with the `x as Any` cast surface
                 // (#1727), so both widening spellings lower identically.
                 return self.lower_any_box(&args[0].value);
+            }
+            if fname == "getattr" {
+                // Runtime-name field read over an `@reflect` type (#1731): a chain
+                // of runtime name compares over the statically-known field set,
+                // boxing the matched field as `Any`; a miss raises a catchable
+                // `AttributeError`.
+                return self.lower_getattr(args);
+            }
+            if fname == "hasattr" {
+                // Runtime-name field presence test (#1731): an OR-fold of the field
+                // name compares, yielding `bool`. Never raises.
+                return self.lower_hasattr(args);
+            }
+            if fname == "setattr" {
+                // Runtime-name field write over an `@reflect` type (#1731): the
+                // matched field is set from the `Any` value unboxed through its
+                // type (a mismatch raises a catchable `TypeError`, #1727); a miss
+                // raises a catchable `AttributeError`.
+                return self.lower_setattr(args);
             }
             if fname == "complex" {
                 if args.is_empty() {
@@ -19025,6 +19353,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "ResponseTooLargeError" => 21,
         "NullReferenceError" => 22,
         "RegexError" => 23,
+        "AttributeError" => 24,
         _ => return None,
     })
 }
