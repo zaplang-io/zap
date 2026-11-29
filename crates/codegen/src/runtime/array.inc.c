@@ -1147,6 +1147,7 @@ ZAP_MATMUL_KERNEL(i, int64_t, DTYPE_I64, mm_load_i)
  * per band BEFORE spawning and passes each worker its slice; the workers (and the
  * bands) allocate nothing. Buffers are GC_MALLOC_ATOMIC (never scanned, not moved
  * while the ACTIVE caller blocks any collection), exactly as the scalar floor. */
+#include "accel/zap_cpu_features.h" /* zap_cpu_has + ZAP_CPU_* (guarded; #944) */
 #define ZAP_MM_MR 8
 #define ZAP_MM_NR 8
 #define ZAP_MM_MC 256
