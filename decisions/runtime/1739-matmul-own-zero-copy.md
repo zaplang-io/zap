@@ -43,14 +43,20 @@ integers stay exact.
 
 ## Rationale
 
-- **It is the identical, already-validated optimization.** #1735 showed the
-  per-element `mm_load_*` / `arr_store_*` marshalling — a `switch(dtype)` loop the
-  compiler cannot vectorize — was the entire avoidable overhead around the
-  vectorized inner loop. The own floor has the same wrapper around its `ikj`
-  SAXPY. On an AVX-512 box the own floor is the dispatched path for
-  `ZAP_ACCEL=native` and for all integer matmul; at n=1024 the redundant
-  materialization is ~24 MB per call (three accumulator-typed buffers), a real
-  fraction of a bandwidth/allocation-sensitive kernel's time.
+- **It removes redundant work, symmetric with #1735, and on-hardware it is a
+  wash-to-small-win — not a speedup to headline.** #1735 removed the same
+  per-element `mm_load_*` / `arr_store_*` marshalling from the BLAS tier. The own
+  floor has the same wrapper around its `ikj` SAXPY, so the change is the natural
+  counterpart. But unlike BLAS, the own floor's cost is dominated by the O(n³)
+  SAXPY itself: the eliminated copies are O(n²) (~24 MB/call at n=1024) — a
+  fraction of a percent of the compute. Measured on x86_64 (EC2 c7i.xlarge,
+  gcc -O2 runtime, OpenBLAS linked; `ZAP_ACCEL=native`), interleaved before/after:
+  contiguous f64 `@` is **performance-neutral** (the compiled inner SAXPY is
+  byte-identical before/after — gcc -O2 without `-march` emits the same scalar
+  loop either way) and `i64 @ i64` sees a **small win** (~3–13% at n=256–1024)
+  from dropping the operand/result copies. So the motivation is cleanliness,
+  reduced allocation pressure, and consistency with the BLAS tier — not a
+  benchmark number.
 - **The result copy-back is always removable when dtypes match; the operand copy
   only sometimes.** The result array is allocated by this function; when its dtype
   equals the accumulator (`i64`/`f64` out) the `ikj` loop can `+=` straight into
@@ -75,9 +81,11 @@ integers stay exact.
 
 ## Consequences
 
-- A contiguous `f64` `@` at `ZAP_ACCEL=native`, and every contiguous exact-integer
-  `@` (which never goes to BLAS), now costs essentially the `ikj` loop plus one
-  zeroing pass, with identical results.
+- A contiguous `f64` `@` at `ZAP_ACCEL=native` performs the same as before (the
+  inner SAXPY dominates and is unchanged), and every contiguous exact-integer `@`
+  (which never goes to BLAS) is the same or slightly faster from dropping the
+  operand/result copies — all with identical results. The win is modest by design;
+  this is a hygiene/consistency change, not a hot-loop optimization.
 - The promote-and-copy path still runs for a mixed-dtype operand (`f64 @ i32`,
   `i64 @ i32`, `f32 @ i16`, …), so those keep working with the narrower operand
   copied and the wider one read directly.
