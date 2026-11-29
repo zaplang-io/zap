@@ -7799,6 +7799,27 @@ impl Checker {
                         return f.ty.clone();
                     }
                 }
+                // Attribute access on a type that exposes no named attribute
+                // (#1837): a tuple, scalar, or built-in collection has no
+                // readable fields, so `t.foo` is a type error (Python raises
+                // `AttributeError`). Previously sema let it through to
+                // `Ty::Unknown`; for a fixed tuple, lowering then looked the
+                // interned tuple's struct id up in the declared-struct field
+                // table and panicked with an out-of-bounds index. This rejects
+                // it here with a located diagnostic. Method calls (`t.m(...)`)
+                // and module/enum/`Type`-handle member access are resolved on
+                // earlier paths (`check_call`, the member arms above), so they
+                // never reach here; the dynamic wildcards `Py`/`Any`/`Unknown`,
+                // user `Named`/interface types, arrays (typed loosely, #24), and
+                // every reference type with methods stay permissive below.
+                if ty_has_no_attributes(&b) {
+                    self.error(
+                        ErrorCode::ZAP4065,
+                        format!("value of type '{}' has no attribute '{name}'", b.display()),
+                        *span,
+                    );
+                    return Ty::Unknown;
+                }
                 // Attribute access on a Python handle yields another Python
                 // handle (D-0012); everything else is modeled loosely for now.
                 if matches!(b, Ty::Py) {
@@ -15640,6 +15661,60 @@ fn numeric_literal(e: &Expr) -> Option<f64> {
     }
 }
 
+/// Whether a value of type `ty` exposes **no** named attribute (`.field`)
+/// readable in value position (#1837). True for tuples (fixed and variadic),
+/// the scalar value types, and the built-in collections — none of which has a
+/// user-visible field; their operations are methods (resolved by `check_call`)
+/// or indexing. An attribute access on one of these is a type error, mirroring
+/// Python's `AttributeError`.
+///
+/// It is deliberately **fail-open**: it returns false for every type that
+/// might legitimately carry an attribute or is modeled loosely, so attribute
+/// inference stays exactly as before for them. That is — user `Named`
+/// struct/enum/type-parameter types and interface values (`Named`/`Iface`,
+/// whose fields/methods resolve on other paths), the `Type` handle and `Type[T]`
+/// value, arrays (typed loosely as `Unknown` in sema, #24), the dynamic
+/// wildcards `Py`/`Any`/`Unknown`, a regex `Match`, `Optional[T]`, and the
+/// remaining reference types (`channel`/`AtomicArray`/`ContextVar`/…) are all
+/// left permissive.
+fn ty_has_no_attributes(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::Uint8
+            | Ty::Uint16
+            | Ty::Uint32
+            | Ty::Uint64
+            | Ty::Usize
+            | Ty::Float64
+            | Ty::Float32
+            | Ty::Bool
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::ByteArray
+            | Ty::StrView
+            | Ty::BytesView
+            | Ty::Char
+            | Ty::Bigint
+            | Ty::Complex
+            | Ty::UntypedInt
+            | Ty::UntypedFloat
+            | Ty::Unit
+            | Ty::Range
+            | Ty::List(_)
+            | Ty::Dict(_, _)
+            | Ty::Set(_)
+            | Ty::Heap(_)
+            | Ty::Deque(_)
+            | Ty::OSet(_)
+            | Ty::Tuple(_)
+            | Ty::VarTuple(_)
+    )
+}
+
 /// Parse an integer literal string (decimal/hex/octal/binary with `_`
 /// separators) to an `i64`; `None` if it does not parse.
 fn parse_int_lit(s: &str) -> Option<i64> {
@@ -22543,6 +22618,156 @@ def main():
     #[test]
     fn swap_reassignment_type_checks() {
         ok(include_str!("../../../tests/golden/tuple_swap.zap"));
+    }
+
+    // --- attribute access on attribute-less types (#1837) ---
+    //
+    // A tuple, scalar, or built-in collection exposes no named field, so `x.foo`
+    // is a type error (ZAP4065), not a silently-accepted `Unknown`. For a fixed
+    // tuple this previously reached IR lowering, which indexed the interned
+    // tuple's struct id past the end of the declared-struct field table and
+    // panicked (`index out of bounds`). Sema must reject it with a located
+    // diagnostic naming the type and the unknown attribute.
+
+    /// Every rejected access reports exactly one ZAP4065 that names the
+    /// attribute and the type, and nothing else leaks through.
+    fn assert_no_attr(src: &str, ty_in_msg: &str) {
+        let e = errors(src);
+        assert_eq!(e.len(), 1, "expected exactly one error, got {e:?}");
+        assert_eq!(e[0].code, ErrorCode::ZAP4065, "got {e:?}");
+        assert!(
+            e[0].message.contains("has no attribute 'foo'"),
+            "message should name the attribute, got {e:?}"
+        );
+        assert!(
+            e[0].message.contains(ty_in_msg),
+            "message should name the type '{ty_in_msg}', got {e:?}"
+        );
+    }
+
+    #[test]
+    fn attr_on_two_element_tuple_is_error() {
+        // The exact repro from the issue: `.foo` on a 2-tuple.
+        assert_no_attr(
+            "def main():\n    auto r = (1.0, 2.0)\n    print(r.foo)\n",
+            "(float64, float64)",
+        );
+    }
+
+    #[test]
+    fn attr_on_one_element_tuple_is_error() {
+        assert_no_attr(
+            "def main():\n    auto r = (1.0,)\n    print(r.foo)\n",
+            "(float64,)",
+        );
+    }
+
+    #[test]
+    fn attr_on_three_element_tuple_is_error() {
+        assert_no_attr(
+            "def main():\n    auto r = (1, \"two\", 3.0)\n    print(r.foo)\n",
+            "(int64, str, float64)",
+        );
+    }
+
+    #[test]
+    fn attr_on_empty_tuple_is_error() {
+        // The empty tuple `()` is the unit value; it has no attributes either.
+        assert_no_attr("def main():\n    auto r = ()\n    print(r.foo)\n", "()");
+    }
+
+    #[test]
+    fn attr_on_tuple_with_annotated_target_is_error() {
+        // An annotated destination must not mask the error (issue note).
+        assert_no_attr(
+            "def main():\n    auto r = (1.0, 2.0)\n    float64 x = r.foo\n    print(x)\n",
+            "(float64, float64)",
+        );
+    }
+
+    #[test]
+    fn attr_on_tuple_returning_user_function_is_error() {
+        assert_no_attr(
+            "def pair() -> (float64, float64):\n    return (1.0, 2.0)\n\n\
+             def main():\n    auto fit = pair()\n    print(fit.foo)\n",
+            "(float64, float64)",
+        );
+    }
+
+    #[test]
+    fn attr_on_tuple_returning_builtin_call_is_error() {
+        // A built-in that returns a tuple (`divmod`) is the same shape as the
+        // `statistics.linear_regression(...).slope` repro in the issue, without
+        // a module import: the result is tuple-typed, so `.foo` is rejected.
+        assert_no_attr(
+            "def main():\n    auto qr = divmod(17, 5)\n    print(qr.foo)\n",
+            "(int64, int64)",
+        );
+    }
+
+    #[test]
+    fn attr_on_tuple_valued_struct_field_is_error() {
+        // A struct field that is itself a tuple: `s.pt` reads the field (fine),
+        // `s.pt.foo` accesses an attribute on the tuple value (rejected). Only
+        // the second access errors, so there is exactly one diagnostic.
+        assert_no_attr(
+            "struct S:\n    (int64, int64) pt\n\n\
+             def main():\n    auto s = S(pt=(1, 2))\n    print(s.pt.foo)\n",
+            "(int64, int64)",
+        );
+    }
+
+    #[test]
+    fn attr_on_variadic_tuple_is_error() {
+        // The variadic `tuple[T]` (`tuple(iterable)`) is likewise attribute-less.
+        assert_no_attr(
+            "def main():\n    auto t = tuple([1, 2, 3])\n    print(t.foo)\n",
+            "tuple[int64]",
+        );
+    }
+
+    #[test]
+    fn attr_on_scalar_and_collection_siblings_is_error() {
+        // The defect was general to non-attribute-bearing types; cover the
+        // scalar and built-in-collection siblings so none regresses to a silent
+        // `Unknown` (or, for a type interned like a tuple, a panic).
+        // An `int64`-annotated binding keeps its concrete scalar type; a bare
+        // `auto`-bound integer/float literal stays an untyped literal (`int` /
+        // `float`) until it meets a context, and the message reports whatever
+        // the value's type is at the access site.
+        assert_no_attr("def main():\n    int64 x = 1\n    print(x.foo)\n", "int64");
+        assert_no_attr(
+            "def main():\n    float64 x = 1.0\n    print(x.foo)\n",
+            "float64",
+        );
+        assert_no_attr("def main():\n    auto x = True\n    print(x.foo)\n", "bool");
+        assert_no_attr(
+            "def main():\n    auto x = \"hi\"\n    print(x.foo)\n",
+            "str",
+        );
+        assert_no_attr(
+            "def main():\n    list[int64] x = [1, 2]\n    print(x.foo)\n",
+            "list[int64]",
+        );
+        assert_no_attr(
+            "def main():\n    dict[int64, int64] x = {1: 2}\n    print(x.foo)\n",
+            "dict[int64, int64]",
+        );
+        assert_no_attr(
+            "def main():\n    set[int64] x = {1, 2}\n    print(x.foo)\n",
+            "set[int64]",
+        );
+    }
+
+    #[test]
+    fn valid_tuple_use_still_type_checks() {
+        // The fix must not disturb legitimate tuple operations: indexing,
+        // destructuring, iteration of a `tuple[T]`, and a genuine method call
+        // on a scalar/collection all stay accepted.
+        ok("def main():\n    auto t = (1, \"two\")\n    int64 a = t[0]\n    print(a)\n");
+        ok("def main():\n    auto (a, b) = (1, 2)\n    print(a + b)\n");
+        ok("def main():\n    auto s = \"hi\"\n    print(s.upper())\n");
+        ok("def main():\n    auto xs = [3, 1, 2]\n    xs.append(4)\n    print(xs)\n");
     }
 
     // --- iteration protocol (D-0048) ---
