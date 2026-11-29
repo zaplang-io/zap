@@ -559,6 +559,15 @@ define_codes! {
          #1383). `as` is not a general-purpose conversion: use a numeric \
          conversion (`int64(x)`, `float64(x)`, D-0020) to change a scalar's \
          type, or box with `Any(x)` / `x as Any` before downcasting.";
+    ZAP4094 = 4094 : "`Any` as a collection key",
+        "`Any` as a hashed/ordered collection *key* is not supported yet (#1728, \
+         decisions/lang/1724-any-type.md): `set[Any]`, `dict[Any, _]`, \
+         `heap[Any]`, and `oset[Any]` (and a tuple containing `Any` used as a \
+         key) need hash- and compare-through-descriptor dispatch, a deferred \
+         follow-up on the `Any` epic (#1724). `Any` IS supported as a container \
+         *value* — `list[Any]`, a `dict` / `channel` value (e.g. \
+         `dict[str, Any]`), and a tuple field — so key the collection by a \
+         concrete `Hashable` type and keep the `Any` in the value position.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",

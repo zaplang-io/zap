@@ -108,6 +108,9 @@ fn type_codes() {
         &format!("{MSG}def main():\n    auto b = Message.nope()\n"),
         "ZAP4087",
     );
+    // `Any` as a hashed/ordered collection key (#1728): deferred, rejected.
+    assert_code("def f(set[Any] s):\n    pass\n", "ZAP4094");
+    assert_code("def f(dict[Any, int64] m):\n    pass\n", "ZAP4094");
 }
 
 #[test]
