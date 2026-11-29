@@ -1110,6 +1110,7 @@ mod engine {
             | Expr::IfElse { span, .. }
             | Expr::Named { span, .. }
             | Expr::TypeArg { span, .. }
+            | Expr::Cast { span, .. }
             | Expr::Comptime { span, .. } => *span,
         }
     }
