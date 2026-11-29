@@ -931,6 +931,11 @@ double zap_array_dotf(void *ap, void *bp) {
     return acc;
 }
 
+/* The CPU budget (#905 / D-0176), defined later in zaprt.c (after this include);
+ * forward-declared so the threaded floor kernel below can size its worker pool to
+ * the same limit the BLAS hand-off pins OpenBLAS to. */
+static int zap_maxprocs(void);
+
 /* Blocked + SIMD matmul floor kernel (#913, D-0180). The D-0172 scalar triple
  * loop read every element through `mm_load_*` (a per-element dtype switch) and
  * walked B down a column (stride n), so it neither vectorized nor used cache.
@@ -961,7 +966,73 @@ double zap_array_dotf(void *ap, void *bp) {
  * EITHER WAY `C` must be zeroed first — unlike the BLAS `beta == 0` overwrite,
  * this kernel `+=`-accumulates, and `res->data` / the `zap_buf` scratch
  * (GC_MALLOC_ATOMIC) are not pre-zeroed. Results are unchanged (same order). */
+/* Threaded floor (#2004, decisions/runtime/2004-matmul-threaded-floor.md). The
+ * output-row (`i`) loop is embarrassingly parallel — each row of `C` depends
+ * only on all of `A[i]` and all of `B`, never on another row of `C` — so it is
+ * split across a small JOINED pool of raw worker threads over DISJOINT `i`-bands
+ * of the pre-allocated buffers. The per-cell `k`-accumulation order inside a band
+ * is the identical scalar `ikj` SAXPY, so results stay BIT-IDENTICAL (float, no
+ * reassociation) and EXACT (integer) to the serial kernel — the `k` reduction is
+ * never split or reordered.
+ *
+ * GC-safety (the reason this is a bespoke pool, not OpenMP): the workers do pure
+ * arithmetic over buffers that already exist and allocate nothing, never call
+ * `zap_mutator_register`, and never poll a safepoint. They are therefore invisible
+ * to the cooperative stop-the-world handshake (`zap_collect_now` only waits on
+ * registered mutators; `zap_safepoint` early-returns for a thread whose `zap_self`
+ * is NULL). The calling coroutine stays ACTIVE across the join — runtime C has no
+ * safepoints and does not mark itself BLOCKED here — so a collection requested on
+ * another thread while the bands run blocks in `zap_collect_now`'s "wait until no
+ * other mutator is ACTIVE" loop and never reaches the mark/sweep (or Immix
+ * evacuation) that could move `A`/`B`/`C` out from under a worker. Collection is
+ * merely deferred until the kernel returns and the caller parks at its next
+ * safepoint; the bands run in a de-facto no-GC window, the same invariant the
+ * serial runtime C already relies on. The scratch/operand buffers live only in C
+ * locals (not the shadow stack), which is sound precisely because no collection
+ * runs mid-kernel — unchanged from the serial kernel. Raw `pthread_create`/
+ * `pthread_join` (not the `zap_gc_pthread_*` wrappers) keep the workers out of the
+ * GC/Boehm thread table and off the allocator lock; both collectors are safe
+ * because the buffers are not moved (Immix: collector is blocked as above; Boehm:
+ * non-moving, and the operands/result stay live via the ACTIVE caller's roots).
+ *
+ * Worker count honors `zap_maxprocs()` (as the BLAS hand-off pins OpenBLAS), is
+ * clamped to the row count `m` and to `ZAP_MATMUL_MAX_THREADS`, and a FLOP size
+ * gate `ZAP_MATMUL_THREAD_FLOOR` keeps small products serial (thread spawn/join
+ * would regress them). A failed `pthread_create` degrades gracefully: its band is
+ * computed inline, so the result is always complete. */
+#define ZAP_MATMUL_MAX_THREADS 64
+#define ZAP_MATMUL_THREAD_FLOOR                                                 \
+    (64 * 64 * 64) /* m*n*kk below this stays serial; conservative, tunable */
 #define ZAP_MATMUL_KERNEL(suffix, acctype, dcode, load)                        \
+    /* Compute output rows [i0, i1) of C: zero each row, then the identical     \
+     * `ikj` SAXPY. Self-contained per band — touches only its own rows of C,   \
+     * so disjoint bands never share a write. */                               \
+    static void zap_matmul_band_##suffix(const acctype *A, const acctype *B,    \
+                                         acctype *C, int64_t i0, int64_t i1,     \
+                                         int64_t n, int64_t kk) {               \
+        for (int64_t i = i0; i < i1; i++) {                                    \
+            acctype *restrict crow = C + i * n;                               \
+            for (int64_t j = 0; j < n; j++)                                   \
+                crow[j] = (acctype)0;                                         \
+            for (int64_t t = 0; t < kk; t++) {                                \
+                acctype av = A[i * kk + t];                                   \
+                const acctype *restrict brow = B + t * n;                     \
+                for (int64_t j = 0; j < n; j++)                               \
+                    crow[j] += av * brow[j];                                  \
+            }                                                                  \
+        }                                                                      \
+    }                                                                          \
+    typedef struct {                                                           \
+        const acctype *A;                                                      \
+        const acctype *B;                                                      \
+        acctype *C;                                                            \
+        int64_t i0, i1, n, kk;                                                 \
+    } ZapMMArgs_##suffix;                                                      \
+    static void *zap_matmul_worker_##suffix(void *p) {                         \
+        ZapMMArgs_##suffix *w = (ZapMMArgs_##suffix *)p;                       \
+        zap_matmul_band_##suffix(w->A, w->B, w->C, w->i0, w->i1, w->n, w->kk);  \
+        return NULL;                                                           \
+    }                                                                          \
     static void zap_matmul_##suffix(ZapArray *a, ZapArray *b, ZapArray *res,    \
                                     int64_t m, int64_t n, int64_t kk) {         \
         int64_t na = m * kk, nb = kk * n, nc = m * n;                          \
@@ -986,21 +1057,55 @@ double zap_array_dotf(void *ap, void *bp) {
             B = tmpb;                                                          \
         }                                                                      \
         /* Accumulate into `res->data` when it is already `acctype`; else into a  \
-         * scratch buffer that `arr_store_##suffix` narrows back (f32 out). */    \
+         * scratch buffer that `arr_store_##suffix` narrows back (f32 out). Each  \
+         * band zeroes its own rows of C, so there is no separate full-C zeroing  \
+         * pass and no cross-band write. */                                      \
         int in_place = (res->dtype == (dcode));                                \
         acctype *C = in_place                                                  \
                          ? (acctype *)res->data                               \
                          : (acctype *)zap_buf(                                 \
                                (size_t)(nc > 0 ? nc : 0) * sizeof(acctype));    \
-        for (int64_t x = 0; x < nc; x++)                                       \
-            C[x] = (acctype)0;                                                 \
-        for (int64_t i = 0; i < m; i++) {                                      \
-            for (int64_t t = 0; t < kk; t++) {                                 \
-                acctype av = A[i * kk + t];                                    \
-                const acctype *restrict brow = B + t * n;                     \
-                acctype *restrict crow = C + i * n;                           \
-                for (int64_t j = 0; j < n; j++)                               \
-                    crow[j] += av * brow[j];                                   \
+        /* Thread-count + size gate. Honor the CPU budget, never more bands than  \
+         * rows, cap the fixed-size arrays, and stay serial below the floor. */   \
+        int nthreads = zap_maxprocs();                                         \
+        if ((int64_t)nthreads > m)                                            \
+            nthreads = (int)m;                                                \
+        if (nthreads > ZAP_MATMUL_MAX_THREADS)                               \
+            nthreads = ZAP_MATMUL_MAX_THREADS;                               \
+        if (nthreads < 1)                                                    \
+            nthreads = 1;                                                    \
+        double flop = (double)m * (double)n * (double)kk;                     \
+        if (nthreads <= 1 || flop < (double)ZAP_MATMUL_THREAD_FLOOR) {        \
+            zap_matmul_band_##suffix(A, B, C, 0, m, n, kk); /* serial */       \
+        } else {                                                              \
+            pthread_t th[ZAP_MATMUL_MAX_THREADS];                             \
+            int th_ok[ZAP_MATMUL_MAX_THREADS];                               \
+            ZapMMArgs_##suffix args[ZAP_MATMUL_MAX_THREADS];                  \
+            int64_t base = m / nthreads, rem = m % nthreads, lo = 0;          \
+            for (int w = 0; w < nthreads; w++) {                             \
+                int64_t rows = base + (w < rem ? 1 : 0);                      \
+                args[w].A = A;                                                \
+                args[w].B = B;                                                \
+                args[w].C = C;                                                \
+                args[w].i0 = lo;                                              \
+                args[w].i1 = lo + rows;                                       \
+                args[w].n = n;                                                \
+                args[w].kk = kk;                                              \
+                lo += rows;                                                   \
+                th_ok[w] = 0;                                                 \
+                if (w == 0)                                                   \
+                    continue; /* band 0 runs on the calling thread */         \
+                th_ok[w] = (pthread_create(&th[w], NULL,                      \
+                                           zap_matmul_worker_##suffix,         \
+                                           &args[w]) == 0);                    \
+            }                                                                  \
+            zap_matmul_band_##suffix(A, B, C, args[0].i0, args[0].i1, n, kk);  \
+            for (int w = 1; w < nthreads; w++) {                             \
+                if (th_ok[w])                                                 \
+                    pthread_join(th[w], NULL);                               \
+                else /* spawn failed: compute the band inline */              \
+                    zap_matmul_band_##suffix(A, B, C, args[w].i0, args[w].i1,  \
+                                             n, kk);                           \
             }                                                                  \
         }                                                                      \
         if (!in_place)                                                        \
