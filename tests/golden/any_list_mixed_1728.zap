@@ -8,6 +8,7 @@ struct Point:
     int64 x
     int64 y
 
+@dynamic
 def describe(Any x) -> str:
     if isinstance(x, bool):
         return "bool:" + str(x as bool)

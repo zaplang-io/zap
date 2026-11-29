@@ -15,7 +15,9 @@ use zapc_syntax::ast::*;
 use zapc_syntax::fstring::{self, FStringPart, FormatSpec};
 use zapc_syntax::genanalysis;
 use zapc_syntax::span::Span;
-use zapc_syntax::{BUILTIN_SHAREABLE_TYPES, EXCEPTION_MARKER, SCOPED_MARKER, SHAREABLE_MARKER};
+use zapc_syntax::{
+    BUILTIN_SHAREABLE_TYPES, DYNAMIC_MARKER, EXCEPTION_MARKER, SCOPED_MARKER, SHAREABLE_MARKER,
+};
 
 mod scoped;
 
@@ -340,6 +342,7 @@ pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
     c.check_bitfields(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
+    c.check_any_overuse(module);
     c.check_scoped(module);
     c.check_exceptions();
     c.check_module(module);
@@ -369,6 +372,7 @@ pub fn analyze_queryable(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, An
     c.check_bitfields(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
+    c.check_any_overuse(module);
     c.check_scoped(module);
     c.check_exceptions();
     c.check_module(module);
@@ -459,6 +463,7 @@ pub fn analyze_reflect(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, Refl
     c.check_bitfields(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
+    c.check_any_overuse(module);
     c.check_scoped(module);
     c.check_exceptions();
     c.check_module(module);
@@ -1117,6 +1122,12 @@ const BUILTIN_DECORATORS: &[&str] = &[
     // edge per member — no field/method inheritance (disjoint from #66). The parent
     // must itself be an `@exception`; cycles are rejected. See `check_exceptions`.
     EXCEPTION_MARKER,
+    // `Any`-overuse lint escape hatch (#1729, ADR `decisions/lang/1724-any-type.md`):
+    // `@dynamic` on a `fn`, a parameter, a struct field, or a `struct` opts that
+    // declaration out of the default-on ZAP5141 lint that nudges `Any` back onto
+    // generics. Pure lint metadata — no runtime/codegen effect. See
+    // `check_any_overuse`.
+    DYNAMIC_MARKER,
     // JSON codec hooks (ticket #346, D-0086): `@json(timestamp="epoch"|"iso8601")`
     // on a `DateTime` field selects its wire form; `@json(open)` on an enum marks
     // it an open (forward-compatible) string enum. See `design/0010-json.md`.
@@ -1294,6 +1305,24 @@ const ANY_KEY_MSG: &str =
      list[Any], a dict/channel value (e.g. dict[str, Any]), and a tuple field — so \
      key the collection by a concrete Hashable type and keep the `Any` in the value \
      position";
+/// The ZAP5141 `Any`-overuse lint message (#1729, ADR
+/// `decisions/lang/1724-any-type.md`). Emitted at each `Any` occurrence in a
+/// function parameter/return type or a struct field.
+const ANY_OVERUSE_MSG: &str =
+    "`Any` used where a type parameter would serve; `Any` is the dynamic-boundary \
+     escape hatch (#1724), not the default — it erases the static type and costs a \
+     box plus a runtime-checked unbox. Prefer a generic (e.g. `fn first[T](list[T] \
+     xs) -> T`). If this is a genuine dynamic boundary (decoding unknown data, \
+     serde, FFI, reflection), mark the declaration `@dynamic` to opt out, or \
+     suppress the site with `# noqa` (optionally `# noqa: ZAP5141`)";
+
+/// Does a declaration carry the `@dynamic` escape-hatch marker (#1729)? The one
+/// predicate the `Any`-overuse lint consults to opt a `fn`, parameter, struct
+/// field, or `struct` out of ZAP5141. Argument well-formedness (it takes none)
+/// is validated separately in [`Checker::check_builtin_decorator`].
+fn has_dynamic(decorators: &[zapc_syntax::ast::Decorator]) -> bool {
+    decorators.iter().any(|d| d.name == DYNAMIC_MARKER)
+}
 
 impl Checker {
     /// Representation-readiness gate for the element/key/value *positions* of the
@@ -1552,6 +1581,125 @@ impl Checker {
         }
         if let Some(span) = walk(ty, Pos::Free) {
             self.error(ErrorCode::ZAP4094, ANY_KEY_MSG.to_string(), span);
+        }
+    }
+
+    // --- `Any`-overuse lint (#1729, ADR `decisions/lang/1724-any-type.md`) ----
+
+    /// The default-on `Any`-overuse lint (ZAP5141, a non-fatal warning).
+    ///
+    /// `Any` is the dynamic-boundary escape hatch, not a general-purpose type
+    /// (ADR §3, "admissibility: lint-gated"). Generics are the advertised
+    /// default, so this pass fires wherever `Any` appears in a declaration's
+    /// type surface a type parameter `[T]` would usually have served:
+    ///
+    /// - a **function parameter** type,
+    /// - a **function return** type,
+    /// - a **struct field** type,
+    ///
+    /// whether the `Any` is bare in that position or nested as a **container
+    /// element** (`list[Any]`, `dict[str, Any]`, a tuple field, a `fn`-type
+    /// operand, …). Each distinct `Any` occurrence is reported once, at its own
+    /// span. Local and module-global variable annotations and expression-level
+    /// boxing (`Any(x)`, `x as Any`) are deliberately NOT linted: you may box a
+    /// value locally freely — the nudge targets the *surface* (signatures and
+    /// fields), where erasure propagates into every caller and container.
+    ///
+    /// A declaration opts out with the `@dynamic` marker (#1729): on a `fn` it
+    /// silences the whole signature; on a single parameter, just that parameter;
+    /// on a struct field, just that field; on a `struct`, all its fields. This
+    /// mirrors the `@shareable` / `@scoped` contagion-lint escape markers:
+    /// default-on, explicit opt-out. Per-site `# noqa` suppression also applies
+    /// (line-based, via [`apply_suppressions`]), like every other warning.
+    ///
+    /// Runs as its own module pass alongside [`Self::validate_decorators`] and
+    /// [`Self::check_scoped`].
+    fn check_any_overuse(&mut self, module: &Module) {
+        for item in &module.items {
+            match item {
+                Item::Function(f) => self.check_any_overuse_fn(f),
+                Item::Struct(s) => {
+                    // `@dynamic` on the struct blankets every field (a genuinely
+                    // dynamic record — e.g. a decoded JSON object wrapper).
+                    let struct_dynamic = has_dynamic(&s.decorators);
+                    if !struct_dynamic {
+                        for field in &s.fields {
+                            if !has_dynamic(&field.decorators) {
+                                self.lint_any_overuse_type(&field.ty);
+                            }
+                        }
+                    }
+                    // Methods carry their own `@dynamic`; a struct-level marker
+                    // only silences the record's fields, never its methods.
+                    for m in &s.methods {
+                        self.check_any_overuse_fn(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Lint a single function's (or method's) signature surface for `Any`
+    /// overuse. `@dynamic` on the function silences the whole signature;
+    /// otherwise each parameter may carry its own `@dynamic` to opt out
+    /// individually, and the return type is linted unless the function is
+    /// `@dynamic`. The function's generic type parameters are irrelevant here —
+    /// the point of the lint is that a *new* `[T]` would often remove the `Any`.
+    fn check_any_overuse_fn(&mut self, f: &Function) {
+        if has_dynamic(&f.decorators) {
+            return;
+        }
+        for p in &f.params {
+            if has_dynamic(&p.decorators) {
+                continue;
+            }
+            if let Some(ty) = &p.ty {
+                self.lint_any_overuse_type(ty);
+            }
+        }
+        if let Some(ret) = &f.ret {
+            self.lint_any_overuse_type(ret);
+        }
+    }
+
+    /// Report a ZAP5141 warning at the span of **every** `Any` occurrence inside
+    /// a linted type annotation. `Any` is the AST `Type::Named { name: "Any" }`
+    /// (bare or as a container element); the walk descends through container
+    /// generic arguments, tuple fields, and `fn`-type operands so a nested
+    /// `list[dict[str, Any]]` is caught at the inner `Any`. Each occurrence is
+    /// its own warning (one per `Any` span), so a multi-`Any` annotation names
+    /// each site a type parameter could replace.
+    fn lint_any_overuse_type(&mut self, ty: &Type) {
+        let mut spans = Vec::new();
+        fn collect(ty: &Type, out: &mut Vec<Span>) {
+            match ty {
+                Type::Named { name, args, span } => {
+                    if name == "Any" {
+                        out.push(*span);
+                    }
+                    for arg in args {
+                        collect(arg, out);
+                    }
+                }
+                Type::Tuple { elems, .. } => {
+                    for e in elems {
+                        collect(e, out);
+                    }
+                }
+                Type::Func { params, ret, .. } => {
+                    for p in params {
+                        collect(p, out);
+                    }
+                    if let Some(r) = ret {
+                        collect(r, out);
+                    }
+                }
+            }
+        }
+        collect(ty, &mut spans);
+        for span in spans {
+            self.warn(ErrorCode::ZAP5141, ANY_OVERUSE_MSG.to_string(), span);
         }
     }
 
@@ -4895,6 +5043,39 @@ impl Checker {
                     self.error(
                         ErrorCode::ZAP5041,
                         "@scoped takes no arguments".to_string(),
+                        d.span,
+                    );
+                }
+            }
+            // `Any`-overuse lint escape hatch (#1729, ADR
+            // `decisions/lang/1724-any-type.md`). `@dynamic` opts a declaration out
+            // of the default-on ZAP5141 `Any`-overuse lint. It applies to a `fn`
+            // (silences its whole signature), a single parameter, a struct field,
+            // or a `struct` (silences all its fields), and takes no arguments. It
+            // is pure lint metadata — read only by `check_any_overuse`, with no
+            // runtime or codegen effect.
+            DYNAMIC_MARKER => {
+                if !matches!(
+                    target,
+                    DecoTarget::Function
+                        | DecoTarget::Param
+                        | DecoTarget::Field
+                        | DecoTarget::Struct
+                ) {
+                    self.error(
+                        ErrorCode::ZAP5047,
+                        format!(
+                            "@dynamic applies to a function, a parameter, a struct \
+                             field, or a struct, not {}",
+                            target.describe()
+                        ),
+                        d.span,
+                    );
+                }
+                if !d.args.is_empty() {
+                    self.error(
+                        ErrorCode::ZAP5041,
+                        "@dynamic takes no arguments".to_string(),
                         d.span,
                     );
                 }

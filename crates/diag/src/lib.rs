@@ -932,6 +932,26 @@ define_codes! {
          exceptions can be caught. Mark `T` `@exception` if it is meant to be \
          raised and caught, or catch its `@exception` family parent / a built-in \
          exception instead.";
+    ZAP5141 = 5141 : "`Any` used where a type parameter would serve",
+        "A declaration uses the universal `Any` type in a position a generic \
+         type parameter `[T]` would usually cover — a function parameter type, a \
+         function return type, or a struct field — including as a container \
+         element (`list[Any]`, `dict[str, Any]`). `Any` is the \
+         dynamic-boundary escape hatch (#1724, ADR \
+         `decisions/lang/1724-any-type.md`), not the default: it erases the \
+         static type, costs a box plus a runtime-checked unbox, and spreads \
+         through every container and helper it touches — the very pre-generics \
+         `interface{}` sprawl Zap was designed to avoid. A type parameter \
+         monomorphizes with zero runtime type cost and keeps the type visible. \
+         This is a non-fatal advisory warning — `Any` stays legal — not a \
+         dialect switch. Prefer a generic (`fn first[T](list[T] xs) -> T`). If \
+         the boundary is genuinely dynamic (decoding data of unknown shape, \
+         serde, FFI, the reflection APIs), mark the declaration `@dynamic` (on \
+         the `fn`, a single parameter, a struct field, or the `struct`) to opt \
+         out, or suppress the one site with a `# noqa` (optionally `# noqa: \
+         ZAP5141`) pragma. A team may make it fatal in CI with \
+         `--warnings-as-errors` (off by default). Mirrors the `@shareable` / \
+         `@scoped` contagion lints.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

@@ -59,10 +59,19 @@ descriptor**. The eight locked points:
    `Optional[Any]` is redundant (rejected/linted).
 
 3. **Admissibility: lint-gated.** `Any` is an ordinary type, but a default-on
-   lint fires where a type parameter would serve (a param/return or a container
-   element a generic could cover) unless the declaration opts out (`@dynamic` or
-   the agreed marker). Generics remain the advertised default. This mirrors the
-   existing `@shareable` / `@scoped` contagion lints: teeth without a hard wall.
+   lint (`ZAP5141`, a non-fatal warning) fires where a type parameter would serve
+   — a **function parameter** type, a **function return** type, or a **struct
+   field**, whether the `Any` is bare or nested as a container element
+   (`list[Any]`, `dict[str, Any]`) — unless the declaration opts out with the
+   no-argument **`@dynamic`** marker (on a `fn`, silencing the whole signature;
+   on a single parameter; on a struct field; or on a `struct`, silencing all its
+   fields). Local and module-global variable annotations and the boxing
+   expressions (`Any(x)`, `x as Any`) are deliberately not linted — the nudge
+   targets the reusable API/record surface, where erasure propagates. The warning
+   is suppressible per-site with `# noqa` / `# noqa: ZAP5141` and promotable to a
+   fatal error with `--warnings-as-errors`. Generics remain the advertised
+   default. This mirrors the existing `@shareable` / `@scoped` contagion lints:
+   teeth without a hard wall (#1729).
 
 4. **No implicit widening.** `T` → `Any` requires an explicit box (`Any(x)` or
    `x as Any`), so every point where a static type is erased is visible in the

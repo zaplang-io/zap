@@ -59,6 +59,23 @@ pub const SCOPED_MARKER: &str = "scoped";
 /// `decisions/lang/1278-exception-families.md`.
 pub const EXCEPTION_MARKER: &str = "exception";
 
+/// The `@dynamic` escape-hatch marker for the `Any`-overuse lint (#1729, ADR
+/// `decisions/lang/1724-any-type.md`).
+///
+/// A nominal, metadata-only marker that opts a declaration out of the default-on
+/// `Any`-overuse lint (ZAP5141). `Any` is the dynamic-boundary escape hatch, not
+/// a general-purpose type, so the lint fires wherever `Any` appears in a
+/// declaration's type surface a generic type parameter could have served — a
+/// function parameter or return type, or a struct field — nudging toward
+/// `[T]`. `@dynamic` marks a *genuine* dynamic boundary (decoding data of
+/// unknown shape, serde, FFI, the reflection APIs) so no lint fires there. It
+/// attaches to a `fn` (silences its whole signature), a single parameter, a
+/// struct field, or a `struct` (silences all its fields); it takes no arguments
+/// and carries no runtime or codegen effect — it is read only by the lint. This
+/// mirrors the `@shareable` / `@scoped` contagion-lint escape markers: teeth
+/// without a hard wall.
+pub const DYNAMIC_MARKER: &str = "dynamic";
+
 /// The built-in types that carry the `@shareable` marker implicitly (#664,
 /// D-0113): the concurrency primitives and concurrent collections whose whole
 /// purpose is safe concurrent shared access. Seeding the lint's one membership

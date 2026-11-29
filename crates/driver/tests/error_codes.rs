@@ -114,6 +114,21 @@ fn type_codes() {
 }
 
 #[test]
+fn any_overuse_lint_code() {
+    // The `Any`-overuse lint (#1729, ADR `decisions/lang/1724-any-type.md`): a
+    // non-fatal ZAP5141 warning on `Any` in a function parameter, a return type,
+    // or a struct field — a position a type parameter `[T]` would serve.
+    // `check_source` surfaces warnings as well as errors, so the stable code is
+    // guarded here like the error codes.
+    assert_code("def f(Any x):\n    pass\n", "ZAP5141");
+    assert_code("def g(int64 n) -> Any:\n    return Any(n)\n", "ZAP5141");
+    assert_code("def h(list[Any] xs):\n    pass\n", "ZAP5141");
+    assert_code("struct S:\n    dict[str, Any] attrs\n", "ZAP5141");
+    // The `@dynamic` opt-out silences it: the program then carries no ZAP5141.
+    assert_no_code("@dynamic\ndef f(Any x):\n    pass\n", "ZAP5141");
+}
+
+#[test]
 fn semantic_codes() {
     // `@inject` stays reclassified/declined for core — dependency injection is
     // the `Depends(...)` adapter, not a core decorator — rejected with ZAP5055
