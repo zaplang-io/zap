@@ -1000,31 +1000,56 @@ void zap_accel_ensure_threads(void);
 #else
 #include <cblas.h>
 #endif
-/* BLAS gemm hand-off: materialize the operands as the gemm element type, pin the
- * provider pool to Zap's CPU budget (#905), then `cblas_{d,s}gemm`. BLAS packs
- * and blocks, so it reassociates the contraction — float results match the own
- * kernel only within fp tolerance (as NumPy's BLAS-backed `@` does); integers
- * never take this path, so they stay exact. */
-#define ZAP_MATMUL_BLAS(suffix, ctype, gemm)                                   \
+/* BLAS gemm hand-off: pin the provider pool to Zap's CPU budget (#905), then
+ * `cblas_{d,s}gemm`. BLAS packs and blocks, so it reassociates the contraction —
+ * float results match the own kernel only within fp tolerance (as NumPy's
+ * BLAS-backed `@` does); integers never take this path, so they stay exact.
+ *
+ * Zero-copy fast path (#1735): the operands have already been run through
+ * `zap_array_contig` by `zap_array_matmul`, so each is dense row-major (its only
+ * possible non-triviality is a non-zero `off` from a contiguous view). When an
+ * operand is already the gemm element type (`dcode`), we hand gemm its backing
+ * pointer (`data + off`) directly instead of materializing a fresh buffer and
+ * copying element-by-element through `mm_load_f`; the copy path is kept only for
+ * the genuinely-needed case of a narrower/integer operand promoting to `ctype`.
+ * The result array `res` is freshly allocated by the caller (dense, `off == 0`,
+ * dtype == the gemm type), so gemm writes straight into `res->data` — there is
+ * no separate `C` buffer and no element-by-element copy-back. This removes the
+ * ~2x overhead a contiguous-f64/f32 `@` otherwise paid over NumPy, which hands
+ * its own contiguous buffer to dgemm with no copies. Results are unchanged. */
+#define ZAP_MATMUL_BLAS(suffix, ctype, dcode, gemm)                            \
     static void zap_matmul_blas_##suffix(ZapArray *a, ZapArray *b,             \
                                          ZapArray *res, int64_t m, int64_t n,   \
                                          int64_t kk) {                          \
-        int64_t na = m * kk, nb = kk * n, nc = m * n;                          \
-        ctype *A = (ctype *)zap_buf((size_t)(na > 0 ? na : 0) * sizeof(ctype)); \
-        ctype *B = (ctype *)zap_buf((size_t)(nb > 0 ? nb : 0) * sizeof(ctype)); \
-        ctype *C = (ctype *)zap_buf((size_t)(nc > 0 ? nc : 0) * sizeof(ctype)); \
-        for (int64_t x = 0; x < na; x++)                                       \
-            A[x] = (ctype)mm_load_f(a, x);                                     \
-        for (int64_t x = 0; x < nb; x++)                                       \
-            B[x] = (ctype)mm_load_f(b, x);                                     \
+        int64_t na = m * kk, nb = kk * n;                                      \
+        const ctype *A;                                                        \
+        const ctype *B;                                                        \
+        if (a->dtype == (dcode)) {                                            \
+            A = (const ctype *)a->data + a->off; /* already the gemm type */   \
+        } else {                                                               \
+            ctype *tmp =                                                       \
+                (ctype *)zap_buf((size_t)(na > 0 ? na : 0) * sizeof(ctype));    \
+            for (int64_t x = 0; x < na; x++)                                   \
+                tmp[x] = (ctype)mm_load_f(a, x); /* promote narrower dtype */   \
+            A = tmp;                                                           \
+        }                                                                      \
+        if (b->dtype == (dcode)) {                                            \
+            B = (const ctype *)b->data + b->off;                               \
+        } else {                                                               \
+            ctype *tmp =                                                       \
+                (ctype *)zap_buf((size_t)(nb > 0 ? nb : 0) * sizeof(ctype));    \
+            for (int64_t x = 0; x < nb; x++)                                   \
+                tmp[x] = (ctype)mm_load_f(b, x);                               \
+            B = tmp;                                                           \
+        }                                                                      \
+        /* `res` is fresh + dense + off 0 (zap_array_new[_nd]); write in place. */ \
+        ctype *C = (ctype *)res->data;                                         \
         zap_accel_ensure_threads();                                            \
         gemm(CblasRowMajor, CblasNoTrans, CblasNoTrans, (int)m, (int)n,        \
              (int)kk, (ctype)1, A, (int)kk, B, (int)n, (ctype)0, C, (int)n);   \
-        for (int64_t x = 0; x < nc; x++)                                       \
-            arr_store_f(res, x, (double)C[x]);                                 \
     }
-ZAP_MATMUL_BLAS(f64, double, cblas_dgemm)
-ZAP_MATMUL_BLAS(f32, float, cblas_sgemm)
+ZAP_MATMUL_BLAS(f64, double, DTYPE_F64, cblas_dgemm)
+ZAP_MATMUL_BLAS(f32, float, DTYPE_F32, cblas_sgemm)
 
 /* --- linear algebra (#926, D-0183), LAPACK-backed ------------------------
  * `import linalg`: solve / inv / det via the Fortran LAPACK interface
