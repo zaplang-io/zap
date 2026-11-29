@@ -1143,10 +1143,12 @@ ZAP_MATMUL_KERNEL(i, int64_t, DTYPE_I64, mm_load_i)
  * GC-SAFETY (preserves the #2004 invariant): the register-blocked kernel needs
  * packed A/B scratch, but the #2036 worker pthreads are raw/unregistered and must
  * allocate nothing (they are invisible to the stop-the-world handshake). So the
- * orchestrator — the registered calling thread — allocates one packA+packB slab
- * per band BEFORE spawning and passes each worker its slice; the workers (and the
- * bands) allocate nothing. Buffers are GC_MALLOC_ATOMIC (never scanned, not moved
- * while the ACTIVE caller blocks any collection), exactly as the scalar floor. */
+ * orchestrator — the registered calling thread — sizes one packA+packB slab per
+ * band BEFORE spawning and passes each worker its slice; the workers (and the
+ * bands) allocate nothing. The slab comes from a thread-local pool (#2154,
+ * zap_mm_scratch): plain malloc/realloc scratch, pointer-free, never scanned,
+ * collected or moved — grown on demand and reused across calls, replacing the
+ * per-call GC_MALLOC_ATOMIC the scalar floor and #2105 used. */
 #include "accel/zap_cpu_features.h" /* zap_cpu_has + ZAP_CPU_* (guarded; #944) */
 #define ZAP_MM_MR 8
 #define ZAP_MM_NR 8
@@ -1304,6 +1306,44 @@ static void *zap_matmul_worker_f(void *p) {
     return NULL;
 }
 
+/* Pooled packing scratch (#2154). The register-blocked orchestrator needs
+ * band_count*(packA_sz+packB_sz) doubles of pointer-free scratch per `@` call.
+ * #2105 allocated it fresh every call (`zap_buf`, i.e. GC_MALLOC_ATOMIC) — ~4 MB
+ * of transient atomic garbage per matmul. Pooling it is perf-neutral on wall time
+ * (~1% on-hardware; the end-to-end cost is per-call worker create/join + result
+ * first-touch, not this alloc — see the re-scoped #2154); the point is to stop
+ * churning ~4 MB/call through the collector (GC pressure, large-block
+ * fragmentation). The pool reuses one buffer across calls:
+ *   - thread-local: the orchestrator runs the whole matmul synchronously on one
+ *     OS thread with no safepoint inside, so the calling coroutine cannot migrate
+ *     mid-call; concurrent matmuls on different Ms get independent pools. No lock
+ *     on the hot path, no cross-coroutine race, no reentrancy (matmul never calls
+ *     back into Zap).
+ *   - plain malloc/realloc, grown on demand, never freed (thread lifetime) — the
+ *     slabs are pure `double` scratch holding no GC pointers, so they are never a
+ *     GC root or a scanned/collected region, exactly like the scheduler-infra
+ *     arrays (ZAP_INFRA_ALLOC). Block sizes are fixed constants; only band_count
+ *     (1..ZAP_MATMUL_MAX_THREADS) varies, so after warmup the common
+ *     repeated-shape case reallocs zero times.
+ * Workers still allocate nothing — they receive slices of this pool — so the
+ * #2004/#2036 stop-the-world GC-safety invariant is unchanged. */
+static __thread double *zap_mm_pool = NULL;
+static __thread size_t zap_mm_pool_cap = 0; /* capacity in doubles */
+static double *zap_mm_scratch(size_t need_doubles) {
+    if (need_doubles > zap_mm_pool_cap) {
+        /* realloc takes the libc allocator lock; a SIGURG coroutine switch (#172)
+         * must not strand it, so grow inside a no-preempt window. */
+        int *np = zap_np_slot();
+        zap_np_begin(np);
+        double *p = (double *)realloc(zap_mm_pool, need_doubles * sizeof(double));
+        zap_np_end(np);
+        if (!p) zap_oom(NULL);
+        zap_mm_pool = p;
+        zap_mm_pool_cap = need_doubles;
+    }
+    return zap_mm_pool;
+}
+
 static void zap_matmul_f(ZapArray *a, ZapArray *b, ZapArray *res, int64_t m,
                          int64_t n, int64_t kk) {
     int64_t na = m * kk, nb = kk * n, nc = m * n;
@@ -1337,18 +1377,19 @@ static void zap_matmul_f(ZapArray *a, ZapArray *b, ZapArray *res, int64_t m,
 #if defined(ZAP_MM_HAVE_X86_AVX512)
     use_rb = (flop >= (double)ZAP_MM_RB_FLOOR) && zap_cpu_has(ZAP_CPU_X86_AVX512F);
 #endif
-    /* Orchestrator (registered thread) allocates per-band packing slabs up front;
-     * the raw worker pthreads then allocate nothing (preserves the #2004/#2036
-     * GC-safety invariant). */
+    /* Orchestrator (registered thread) hands the raw worker pthreads slices of a
+     * thread-local pooled scratch buffer (#2154, zap_mm_scratch above); the
+     * workers allocate nothing (preserves the #2004/#2036 GC-safety invariant).
+     * One pool holds both panel regions: packA_all first, then packB_all. */
     int band_count = serial ? 1 : nthreads;
     double *packA_all = NULL, *packB_all = NULL;
     size_t packA_sz = (size_t)ZAP_MM_MC * ZAP_MM_KC;
     size_t packB_sz = (size_t)ZAP_MM_KC * ZAP_MM_NC;
     if (use_rb) {
-        packA_all =
-            (double *)zap_buf((size_t)band_count * packA_sz * sizeof(double));
-        packB_all =
-            (double *)zap_buf((size_t)band_count * packB_sz * sizeof(double));
+        double *pool =
+            zap_mm_scratch((size_t)band_count * (packA_sz + packB_sz));
+        packA_all = pool;
+        packB_all = pool + (size_t)band_count * packA_sz;
     }
     if (serial) {
         if (use_rb)
