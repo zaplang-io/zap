@@ -782,7 +782,9 @@ fn child_exprs<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
             out.push(value);
             push_clauses(clauses, out);
         }
-        Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } => out.push(expr),
+        Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+            out.push(expr)
+        }
         Expr::Binary { lhs, rhs, .. } => {
             out.push(lhs);
             out.push(rhs);

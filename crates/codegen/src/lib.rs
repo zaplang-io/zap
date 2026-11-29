@@ -1901,6 +1901,14 @@ fn inst_dest(i: &zir::Inst) -> Option<u32> {
         | ClosureMake { dest, .. }
         | IfaceMake { dest, .. }
         | AnyMake { dest, .. }
+        // The `Any` unbox reads (#1727): `AnyGetDesc`/`AnyDescOf` define a
+        // descriptor pointer and `AnyGetData` a heap pointer (for a heap-shaped
+        // payload) — each must be rooted so a moving GC does not leave a stale
+        // reload. A non-pointer `AnyGetData` dest (an inline scalar) gets no root
+        // slot downstream, so rooting it unconditionally is harmless.
+        | AnyGetDesc { dest, .. }
+        | AnyDescOf { dest, .. }
+        | AnyGetData { dest, .. }
         | AtomicLoad { dest, .. }
         | AtomicRmw { dest, .. }
         | AtomicCas { dest, .. }
@@ -2617,6 +2625,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // `zap_uncaught` reports an exception that reached the top-level handler.
         self.declare_rt("zap_panic", &[ptr.into()], None);
         self.declare_rt("zap_panic_typed", &[i64t.into(), ptr.into()], None);
+        // `Any` checked-downcast failure (#1727): raises a catchable `TypeError`
+        // naming the actual + expected type (read from the two descriptor
+        // pointers' `name`). Never returns; called via `invoke` so `try`/`except`
+        // catches it.
+        self.declare_rt("zap_any_cast_fail", &[ptr.into(), ptr.into()], None);
         self.declare_rt("zap_raise", &[ptr.into()], None);
         self.declare_rt(
             "zap_exception_new",
@@ -4375,8 +4388,9 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     /// `{ i64 size; i32 kind; i32 n_ptrs; ptr ptr_offsets; i64 type_id; ptr name }`.
     /// The last two fields are the `Any`-epic widening (#1724/#1726): a stable
     /// name-hash and a human type name. Must stay in lockstep with the C struct in
-    /// `zaprt.c` (field order and count).
-    #[cfg(feature = "gc-immix")]
+    /// `zaprt.c` (field order and count). Available in both GC builds: the
+    /// precise build emits per-type descriptors with it, and the Boehm build uses
+    /// it for the `Any` identity descriptor (#1727, `any_struct_desc`).
     fn td_type(&self) -> inkwell::types::StructType<'ctx> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
@@ -4397,9 +4411,10 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     /// Emit a private, constant, NUL-terminated C string global and return a
     /// pointer to its first byte — a `const char*` suitable for the `name` field
     /// of a `ZapTypeDesc` (#1726). Internal linkage: each module carries its own
-    /// copy; the name string is cosmetic (read by a future `type(x).name`), so
-    /// per-module duplication is harmless and avoids a cross-module symbol.
-    #[cfg(feature = "gc-immix")]
+    /// copy; the name string is cosmetic (read by `type(x).name` and the #1727
+    /// `TypeError` message), so per-module duplication is harmless and avoids a
+    /// cross-module symbol. Available in both GC builds (the Boehm `Any` identity
+    /// descriptor uses it, #1727).
     fn emit_cstr_global(&self, s: &str, sym: &str) -> PointerValue<'ctx> {
         let i8t = self.ctx.i8_type();
         let mut bytes: Vec<inkwell::values::IntValue> = s
@@ -6658,6 +6673,101 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 b.build_store(data_gep, dataw).map_err(|e| e.to_string())?;
                 vals[*dest as usize] = Some(slot.into());
             }
+            Inst::AnyGetDesc { dest, any } => {
+                // Load word 0 (the type descriptor) of the two-word `Any` value
+                // (#1727), the inverse read of the descriptor `AnyMake` stamped.
+                // `any` is a pointer to the `{desc, data}` struct, exactly as an
+                // interface fat pointer is addressed.
+                let any_sid = match f.value_ty(*any) {
+                    Ty::Struct(sid) => sid,
+                    other => return Err(format!("AnyGetDesc operand is not an Any: {other:?}")),
+                };
+                let any_ty = self.structs[any_sid as usize];
+                let base = get(vals, *any).into_pointer_value();
+                let p = self.ctx.ptr_type(AddressSpace::default());
+                let gep = b
+                    .build_struct_gep(any_ty, base, 0, "any.desc.gep")
+                    .map_err(|e| e.to_string())?;
+                let d = b
+                    .build_load(p, gep, "any.desc")
+                    .map_err(|e| e.to_string())?;
+                vals[*dest as usize] = Some(d);
+            }
+            Inst::AnyDescOf { dest, desc } => {
+                // The canonical descriptor pointer for the target type (#1727):
+                // the SAME global `AnyMake` stamps for that type, so pointer
+                // identity against `AnyGetDesc` decides the match (ADR #7). A
+                // scalar/`None`/built-in reference leaf is a runtime `zap_desc_*`
+                // global; a user struct / tier-3 enum uses its per-type
+                // descriptor (emitted in both GC builds for identity).
+                let descp: PointerValue<'ctx> = match desc {
+                    zir::AnyDesc::Struct(sid) => self.any_struct_desc(*sid),
+                    other => {
+                        let sym = other
+                            .global_sym()
+                            .expect("non-struct AnyDesc names a runtime global");
+                        self.runtime_desc_global(sym)
+                    }
+                };
+                vals[*dest as usize] = Some(descp.into());
+            }
+            Inst::AnyGetData { dest, any, desc } => {
+                // Unbox word 1 (the payload) of the `Any` value (#1727), the
+                // inverse of `AnyMake`'s data store: an inline scalar's bits are
+                // pointer-to-int-cast and narrowed to the destination's width; a
+                // heap-shaped payload's word IS the heap pointer, loaded as-is.
+                let any_sid = match f.value_ty(*any) {
+                    Ty::Struct(sid) => sid,
+                    other => return Err(format!("AnyGetData operand is not an Any: {other:?}")),
+                };
+                let any_ty = self.structs[any_sid as usize];
+                let base = get(vals, *any).into_pointer_value();
+                let ptr = self.ctx.ptr_type(AddressSpace::default());
+                let i64t = self.ctx.i64_type();
+                let data_gep = b
+                    .build_struct_gep(any_ty, base, 1, "any.data.gep")
+                    .map_err(|e| e.to_string())?;
+                let word = b
+                    .build_load(ptr, data_gep, "any.dataw")
+                    .map_err(|e| e.to_string())?
+                    .into_pointer_value();
+                let out: BasicValueEnum<'ctx> = if desc.is_inline() {
+                    let bits = b
+                        .build_ptr_to_int(word, i64t, "any.p2i")
+                        .map_err(|e| e.to_string())?;
+                    match f.value_ty(*dest) {
+                        // f64 is bit-identical to its i64 word; f32 is the low
+                        // 32 bits (the box zero-extended an i32 bit-pattern).
+                        Ty::F64 => b
+                            .build_bit_cast(bits, self.ctx.f64_type(), "any.i2f")
+                            .map_err(|e| e.to_string())?,
+                        Ty::F32 => {
+                            let i32v = b
+                                .build_int_truncate(bits, self.ctx.i32_type(), "any.trunc")
+                                .map_err(|e| e.to_string())?;
+                            b.build_bit_cast(i32v, self.ctx.f32_type(), "any.i2f")
+                                .map_err(|e| e.to_string())?
+                        }
+                        // An integer-shaped scalar (`bool`/`char`/`int8..int64`):
+                        // truncate the word to the destination width (or keep the
+                        // full i64).
+                        other => {
+                            let it = self.int_ty(other);
+                            if it.get_bit_width() < 64 {
+                                b.build_int_truncate(bits, it, "any.trunc")
+                                    .map_err(|e| e.to_string())?
+                                    .into()
+                            } else {
+                                bits.into()
+                            }
+                        }
+                    }
+                } else {
+                    // Heap-shaped payload: the data word is the heap pointer.
+                    word.into()
+                };
+                vals[*dest as usize] = Some(out);
+            }
             Inst::IfaceCall {
                 dest,
                 iface,
@@ -6775,21 +6885,50 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     }
 
     /// The descriptor pointer for a user-struct / tier-3-enum `Any` payload of
-    /// struct id `sid` (#1724). Under the precise Immix build it is the per-type
-    /// descriptor codegen already emits (`struct_descs[sid]`), whose `PRECISE`
-    /// kind makes the `ZAP_TD_ANY` tracer treat the `Any`'s `data` word as a heap
-    /// pointer. Under the conservative Boehm build there is no per-type descriptor
-    /// (and none is needed — the collector scans conservatively), so a null word
-    /// is stored; the unbox epic (#1727) wires a Boehm descriptor if it requires
-    /// one for `x as T` type identity.
+    /// struct id `sid` (#1724/#1727). This single global is the type's runtime
+    /// identity: the SAME pointer is stamped by the box (`AnyMake`) and compared
+    /// by the unbox surface (`AnyDescOf` for `isinstance` / `x as T`), so pointer
+    /// identity is type identity (ADR #7).
+    ///
+    /// Under the precise Immix build it is the per-type descriptor codegen
+    /// already emits (`struct_descs[sid]`), whose `PRECISE` kind makes the
+    /// `ZAP_TD_ANY` tracer treat the `Any`'s `data` word as a heap pointer.
     #[cfg(feature = "gc-immix")]
     fn any_struct_desc(&self, sid: u32) -> PointerValue<'ctx> {
         self.struct_descs[sid as usize]
     }
 
+    /// Under the conservative Boehm build there is no GC header descriptor (the
+    /// collector scans conservatively), but `Any` identity still needs one stable
+    /// per-type global (#1727). Emit a minimal `ZapTypeDesc` carrying the type's
+    /// name + name-hash, deduped by symbol so the box and every
+    /// `isinstance` / `x as T` share one address; the GC never reads it, so its
+    /// size/kind/offsets are identity-only placeholders.
     #[cfg(not(feature = "gc-immix"))]
-    fn any_struct_desc(&self, _sid: u32) -> PointerValue<'ctx> {
-        self.ctx.ptr_type(AddressSpace::default()).const_null()
+    fn any_struct_desc(&self, sid: u32) -> PointerValue<'ctx> {
+        let sym = format!("zap.anydesc.struct.{sid}");
+        if let Some(g) = self.module.get_global(&sym) {
+            return g.as_pointer_value();
+        }
+        let name = self.struct_names[sid as usize].clone();
+        let i64t = self.ctx.i64_type();
+        let i32t = self.ctx.i32_type();
+        let p = self.ctx.ptr_type(AddressSpace::default());
+        let type_id = zir::lower::type_name_hash(&name);
+        let name_ptr = self.emit_cstr_global(&name, &format!("{sym}.tyname"));
+        let desc = self.td_type().const_named_struct(&[
+            i64t.const_int(0, false).into(), // size (identity-only; Boehm ignores)
+            i32t.const_int(0, false).into(), // kind ZAP_TD_PRECISE (unused by Boehm)
+            i32t.const_int(0, false).into(), // n_ptrs
+            p.const_null().into(),           // ptr_offsets
+            i64t.const_int(type_id, false).into(), // type_id (#1726 name-hash)
+            name_ptr.into(),                 // name (read by the TypeError message)
+        ]);
+        let g = self.module.add_global(self.td_type(), None, &sym);
+        g.set_initializer(&desc);
+        g.set_constant(true);
+        g.set_linkage(inkwell::module::Linkage::Internal);
+        g.as_pointer_value()
     }
 
     fn itable_global(&self, concrete_sid: u32, iid: u32) -> Result<PointerValue<'ctx>, String> {

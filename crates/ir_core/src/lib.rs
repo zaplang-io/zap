@@ -1181,6 +1181,43 @@ pub enum Inst {
         data: Value,
         desc: AnyDesc,
     },
+    /// Load the **type-descriptor word** of an `Any` value (epic #1724, issue
+    /// #1727): word 0 of the two-word `{ const ZapTypeDesc* desc, void* data }`
+    /// value `any`. `dest` is a raw `Ty::Ptr` to the canonical descriptor the box
+    /// stamped (`Inst::AnyMake`); within a whole-program AOT binary its pointer
+    /// identity *is* the boxed value's runtime type identity (ADR locked #7), so
+    /// `isinstance` / the checked `x as T` compare it against the expected
+    /// descriptor from [`Inst::AnyDescOf`]. It is also the `actual` argument to
+    /// the `TypeError`-raising helper (its `->name` names the actual type).
+    AnyGetDesc {
+        dest: Value,
+        any: Value,
+    },
+    /// Materialize the canonical **expected** `ZapTypeDesc` pointer for a concrete
+    /// type (epic #1724, issue #1727): the descriptor a box of that type would
+    /// stamp (a runtime `zap_desc_*` global for a scalar/`None`/built-in
+    /// reference leaf, or the per-type struct descriptor for a user struct /
+    /// tier-3 enum). `dest` is a raw `Ty::Ptr`. The right-hand operand of the
+    /// `isinstance` / `x as T` descriptor compare, so it is produced by the same
+    /// codegen paths as [`Inst::AnyMake`]'s descriptor word — pointer identity
+    /// against [`Inst::AnyGetDesc`] holds.
+    AnyDescOf {
+        dest: Value,
+        desc: AnyDesc,
+    },
+    /// Unbox the **payload** of an `Any` value (epic #1724, issue #1727): read
+    /// word 1 of `any` and reinterpret it as the concrete payload `desc` names —
+    /// the inverse of [`Inst::AnyMake`]. For an inline [`AnyDesc`] leaf the `data`
+    /// word's bits are pointer-to-int-cast and narrowed to the scalar's width
+    /// (`dest`'s type); for a heap-shaped payload the `data` word *is* the heap
+    /// pointer, loaded as-is. Emitted ONLY on the descriptor-match arm of a
+    /// checked `x as T` (the mismatch arm raises `TypeError` first), so it never
+    /// reinterprets a word under the wrong descriptor.
+    AnyGetData {
+        dest: Value,
+        any: Value,
+        desc: AnyDesc,
+    },
     /// **Dynamic dispatch** through an interface value (D-0016): load method slot
     /// `method` (interface-declaration order) from `iface`'s itable and call it
     /// with the fat pointer's `data` as `self`. The callee signature is the
@@ -1826,6 +1863,12 @@ fn fmt_inst(i: &Inst) -> String {
         Inst::AnyMake { dest, data, desc } => {
             let kind = if desc.is_inline() { "inline" } else { "ptr" };
             format!("%{dest} = anymake {desc:?}[{kind}] %{data}")
+        }
+        Inst::AnyGetDesc { dest, any } => format!("%{dest} = anygetdesc %{any}"),
+        Inst::AnyDescOf { dest, desc } => format!("%{dest} = anydescof {desc:?}"),
+        Inst::AnyGetData { dest, any, desc } => {
+            let kind = if desc.is_inline() { "inline" } else { "ptr" };
+            format!("%{dest} = anygetdata {desc:?}[{kind}] %{any}")
         }
         Inst::IfaceCall {
             dest,

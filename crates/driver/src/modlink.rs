@@ -864,7 +864,8 @@ fn expr_span(e: &Expr) -> Span {
         | Yield { span, .. }
         | IfElse { span, .. }
         | Named { span, .. }
-        | TypeArg { span, .. } => *span,
+        | TypeArg { span, .. }
+        | Cast { span, .. } => *span,
     }
 }
 

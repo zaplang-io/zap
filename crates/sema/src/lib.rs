@@ -924,6 +924,10 @@ const BUILTINS: &[&str] = &[
     "reflect_param_has_default",
     "reflect_param_annotations",
     "reflect_sig",
+    // Runtime type test on an `Any` receiver (#1727): `isinstance(x, T)` is a
+    // descriptor compare yielding `bool`. The `x as T` checked downcast is an
+    // expression operator, not a builtin call.
+    "isinstance",
     "checkpoint",
     "BaseException",
     "Exception",
@@ -6655,6 +6659,70 @@ impl Checker {
             // during monomorphization; a comptime-only operand (e.g. `f.index` on
             // a reflection record, or `reflect.type_info(T)`) infers `Unknown`.
             Expr::Comptime { expr, .. } => self.infer(expr),
+            // `expr as T` — the `Any` boundary cast (#1727, ADR
+            // `decisions/lang/1724-any-type.md`). Two directions, plus an error
+            // for anything else (numeric conversions use `int64(x)`, not `as`):
+            //   * `x as Any`  — the explicit `T -> Any` widening box (locked #4),
+            //     identical to `Any(x)`; result `Any`.
+            //   * `anyval as T` — the checked downcast of an `Any` receiver to a
+            //     concrete, boxable `T`; result `T` (a runtime descriptor
+            //     mismatch raises a catchable `TypeError`, surfaced in lowering).
+            Expr::Cast { expr, ty, span } => {
+                let from = self.infer(expr);
+                let target = self.resolve_type(ty);
+                if matches!(target, Ty::Any) {
+                    // `x as Any`: the widening box, the exact surface of `Any(x)`.
+                    // Re-boxing an `Any` is the identity; `None` boxes via the
+                    // none-descriptor (the literal infers to `Unknown`, so it is
+                    // recognized syntactically, as `Any(None)` is).
+                    if !matches!(from, Ty::Any)
+                        && !matches!(expr.as_ref(), Expr::None(_))
+                        && !self.any_boxable(&from)
+                    {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "cannot box a value of type {} into `Any` yet (#1724)",
+                                from.display()
+                            ),
+                            expr_span(expr),
+                        );
+                    }
+                    return Ty::Any;
+                }
+                // `anyval as T` — the checked downcast. Only an `Any` receiver is
+                // in scope for this slice (the static-receiver const-fold is
+                // #1383's deferred half); the target must be a boxable concrete
+                // type (the inverse of the `Any(x)` box surface), so a downcast to
+                // a payload lowering cannot represent is rejected up front.
+                if matches!(from, Ty::Any) {
+                    if !self.any_boxable(&target) {
+                        self.error(
+                            ErrorCode::ZAP4093,
+                            format!(
+                                "cannot downcast `Any` to {} with `as`; it is not a \
+                                 type an `Any` can hold (#1727)",
+                                target.display()
+                            ),
+                            type_span(ty),
+                        );
+                        return Ty::Unknown;
+                    }
+                    return target;
+                }
+                // Neither side is `Any`: `as` is not a general conversion.
+                self.error(
+                    ErrorCode::ZAP4093,
+                    format!(
+                        "`as` casts only to or from `Any`, but the operand has type \
+                         {} and the target is {}",
+                        from.display(),
+                        target.display()
+                    ),
+                    *span,
+                );
+                target
+            }
             Expr::Str {
                 bytes,
                 fstring,
@@ -11083,6 +11151,67 @@ impl Checker {
                     }
                     return Ty::Complex;
                 }
+                // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
+                // descriptor compare yielding `bool`. The second argument names a
+                // *type* in expression position (a bare name for a scalar / `str`
+                // / struct / enum / interface, a generic `list[int64]` etc.),
+                // resolved here only to validate it; the runtime compare is
+                // emitted in lowering. Only an `Any` receiver is in scope for this
+                // slice (the static-receiver const-fold is #1383's deferred half).
+                "isinstance" => {
+                    if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "isinstance() takes exactly two positional arguments: \
+                             isinstance(value, Type)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Bool;
+                    }
+                    let recv = self.infer(&args[0].value);
+                    let Some(ast_ty) = expr_type_arg(&args[1].value) else {
+                        self.error(
+                            ErrorCode::ZAP4093,
+                            "isinstance() second argument must name a type, e.g. \
+                             isinstance(x, Circle)"
+                                .to_string(),
+                            expr_span(&args[1].value),
+                        );
+                        return Ty::Bool;
+                    };
+                    let target = self.resolve_type(&ast_ty);
+                    // The receiver must be an `Any` (an already-dynamic/erroneous
+                    // value is admitted so it does not cascade).
+                    if !matches!(recv, Ty::Any | Ty::Unknown) {
+                        self.error(
+                            ErrorCode::ZAP4093,
+                            format!(
+                                "isinstance() currently requires an `Any` first \
+                                 argument, but it has type {} (#1727); the \
+                                 static-receiver form is a follow-up (#1383)",
+                                recv.display()
+                            ),
+                            expr_span(&args[0].value),
+                        );
+                    }
+                    // `T` must be a type an `Any` can hold.
+                    if !matches!(target, Ty::Unknown) && !self.any_boxable(&target) {
+                        self.error(
+                            ErrorCode::ZAP4093,
+                            format!(
+                                "isinstance() cannot test for {} — it is not a type \
+                                 an `Any` can hold (#1727)",
+                                target.display()
+                            ),
+                            type_span(&ast_ty),
+                        );
+                    }
+                    return Ty::Bool;
+                }
                 // The universal `Any` box (#1724, ADR `decisions/lang/1724-any-type.md`).
                 // `Any(x)` is the one explicit `T -> Any` widening (locked #4):
                 // there is NO implicit widening, so a bare `T` in an `Any` position
@@ -14524,7 +14653,43 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
         | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. }
         | Expr::Comptime { span, .. } => *span,
+    }
+}
+
+/// Convert a type written in *expression* position into an [`ast::Type`]
+/// (#1727): the second argument of `isinstance(x, T)` is a type name parsed as
+/// an ordinary expression (`Circle`, `int64`, `list[int64]`, `dict[str, int64]`).
+/// Only the shapes that denote a type are accepted — a bare name or a generic
+/// subscript whose base is a name; anything else yields `None` and the caller
+/// reports it. Mirrors `zapc_ir::lower::expr_to_type` so sema and lowering agree.
+fn expr_type_arg(e: &Expr) -> Option<Type> {
+    match e {
+        Expr::Name(n, span) => Some(Type::Named {
+            name: n.clone(),
+            args: Vec::new(),
+            span: *span,
+        }),
+        Expr::Index { base, index, span } => {
+            let Expr::Name(g, _) = base.as_ref() else {
+                return None;
+            };
+            let elems: Vec<&Expr> = match index.as_ref() {
+                Expr::Tuple(xs, _) => xs.iter().collect(),
+                other => vec![other],
+            };
+            let mut args = Vec::with_capacity(elems.len());
+            for el in elems {
+                args.push(expr_type_arg(el)?);
+            }
+            Some(Type::Named {
+                name: g.clone(),
+                args,
+                span: *span,
+            })
+        }
+        _ => None,
     }
 }
 

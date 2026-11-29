@@ -1841,6 +1841,13 @@ impl Rewriter<'_> {
                 expr: Box::new(self.expr(*expr)),
                 span,
             },
+            // `expr as T` — the `Any` boundary cast (#1727): rewrite the operand,
+            // keep the target type.
+            Expr::Cast { expr, ty, span } => Expr::Cast {
+                expr: Box::new(self.expr(*expr)),
+                ty,
+                span,
+            },
             Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
                 op,
                 lhs: Box::new(self.expr(*lhs)),

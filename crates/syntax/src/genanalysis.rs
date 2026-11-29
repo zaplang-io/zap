@@ -238,7 +238,10 @@ fn each_yield_in_expr<'a>(e: &'a Expr, visit: &mut dyn FnMut(&'a Expr)) {
             each_yield_in_expr(value, visit);
             each_yield_in_clauses(clauses, visit);
         }
-        Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } => each_yield_in_expr(expr, visit),
+        // A cast descends into its operand (`(yield x) as T`, #1727), like unary.
+        Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+            each_yield_in_expr(expr, visit)
+        }
         Expr::Binary { lhs, rhs, .. } => {
             each_yield_in_expr(lhs, visit);
             each_yield_in_expr(rhs, visit);

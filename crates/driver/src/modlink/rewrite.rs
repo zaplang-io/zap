@@ -467,7 +467,9 @@ impl Rewriter<'_> {
                     self.expr(part, locals);
                 }
             }
-            Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } => self.expr(expr, locals),
+            Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+                self.expr(expr, locals)
+            }
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs, locals);
                 self.expr(rhs, locals);

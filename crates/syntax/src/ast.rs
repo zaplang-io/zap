@@ -1090,6 +1090,23 @@ pub enum Expr {
         ty: Box<Type>,
         span: Span,
     },
+
+    /// `expr as T` — the `Any` boundary cast (epic #1724, issue #1727, ADR
+    /// `decisions/lang/1724-any-type.md`). It is the sole purpose of the `as`
+    /// expression operator: `x as Any` boxes a static value into an `Any` (the
+    /// one explicit `T -> Any` widening, ADR locked #4, equivalent to `Any(x)`),
+    /// and `anyval as T` is the **checked downcast** that, on a runtime
+    /// descriptor match, yields the unboxed `T`, and on a mismatch raises the
+    /// catchable `TypeError` (⊂ Exception, #1566 family). Numeric conversions use
+    /// the call spelling `int64(x)` (D-0020), never `as`, so `as` is unambiguous.
+    /// The parser binds it tighter than the binary operators and looser than the
+    /// unary ones (Rust-like), and never consumes the `with`/`import`/pattern
+    /// binding `as`.
+    Cast {
+        expr: Box<Expr>,
+        ty: Box<Type>,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1258,6 +1275,15 @@ pub fn render_expr(e: &Expr) -> String {
         Expr::Attr { base, name, .. } => format!("{}.{name}", render_expr(base)),
         Expr::Named { name, value, .. } => format!("({name} := {})", render_expr(value)),
         Expr::Comptime { expr, .. } => format!("comptime {}", render_expr(expr)),
+        Expr::Cast { expr, ty, .. } => {
+            // A best-effort type spelling for diagnostics (the common `x as T`
+            // names a bare type); nested generics fall back to a debug form.
+            let tyname = match ty.as_ref() {
+                Type::Named { name, args, .. } if args.is_empty() => name.clone(),
+                other => format!("{other:?}"),
+            };
+            format!("{} as {}", render_expr(expr), tyname)
+        }
         other => format!("{other:?}"),
     }
 }

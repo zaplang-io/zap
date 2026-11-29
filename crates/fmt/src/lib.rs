@@ -1307,7 +1307,8 @@ fn espan(e: &Expr) -> Span {
         | Expr::Yield { span, .. }
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
-        | Expr::TypeArg { span, .. } => *span,
+        | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. } => *span,
     }
 }
 
