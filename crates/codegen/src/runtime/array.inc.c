@@ -951,7 +951,8 @@ double zap_array_dotf(void *ap, void *bp) {
  * we read its backing pointer (`data + off`) directly instead of materializing a
  * fresh buffer and copying element-by-element through `load` (`mm_load_*`); the
  * copy-and-widen path is kept only for a narrower/mismatched operand that
- * genuinely promotes into `acctype` (f32/i32/i16/u*/bool). Likewise, when the
+ * genuinely promotes into `acctype` (f32/i32/i16, the unsigned types, bool).
+ * Likewise, when the
  * result array is already the accumulator dtype (`res->dtype == dcode`; always
  * true for i64/f64 out) the `ikj` loop accumulates straight into `res->data`
  * (freshly allocated by the caller: dense, `off == 0`), so there is no separate
