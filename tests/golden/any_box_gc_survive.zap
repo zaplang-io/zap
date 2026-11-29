@@ -15,6 +15,7 @@
 # is a fixed sentinel — no heap-byte assertions (non-deterministic across
 # collectors).
 
+@dynamic
 def keep(Any x) -> Any:
     return x
 

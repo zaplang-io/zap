@@ -274,6 +274,26 @@ not supported — it may change in **any** release, including a PATCH:
   the static rules are expected to graduate to Stable; they are Experimental until
   the #206 audit, and the affine checker's exact accepted/rejected boundary may
   tighten as composite consumers (#873) land.
+- **`@dynamic` marker + `Any`-overuse lint** (#1729, `decisions/lang/1724-any-type.md`)
+  — **Experimental**. `Any` is the dynamic-boundary escape hatch, not a
+  general-purpose type (epic #1724): generics are the advertised default. The
+  default-on **`ZAP5141`** lint raises a non-fatal warning wherever `Any` appears
+  in a declaration's type surface a type parameter `[T]` would usually have
+  served — a **function parameter** type, a **function return** type, or a
+  **struct field** — whether the `Any` is bare or nested as a container element
+  (`list[Any]`, `dict[str, Any]`). Local and module-global variable annotations
+  and the boxing expressions (`Any(x)`, `x as Any`) are **not** linted. The
+  no-argument **`@dynamic`** marker opts a genuine dynamic boundary (decoding
+  data of unknown shape, serde, FFI, the reflection APIs) out: on a `fn` it
+  silences the whole signature, on a single parameter just that parameter, on a
+  struct field just that field, and on a `struct` all its fields. The warning is
+  suppressible per-site with `# noqa` / `# noqa: ZAP5141`, and promotable to a
+  fatal error with `--warnings-as-errors` (off by default). It is advisory — the
+  program stays legal — and does not change what compiles. This mirrors the
+  `@shareable` / `@scoped` contagion-lint escape markers exactly. The marker
+  name, the warning code, the linted positions, and the suppression /
+  `--warnings-as-errors` mechanisms are expected to graduate to Stable; they are
+  Experimental until the #206 audit.
 - **Runtime data-race detector `--race`** (#665, D-0114) — **Experimental**. The
   `--race` flag (alias `-race`) on `run`/`build`/`ir`/`test` enables a test-time
   runtime data-race detector for the light concurrency model (epic #661); it is

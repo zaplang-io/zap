@@ -3245,7 +3245,15 @@ const DEFERRED_BUILTINS: &[&str] = &["default", "validate", "range"];
 /// (#1290, E3a) is a compile-time registration marker on a generic generator: it
 /// is collected by sema and consumed by the `@derive` forwarding-stub synthesis
 /// (E3b, #1291); the generator body lowers unchanged, so it too emits no ZIR.
-const DECORATED_NO_CODE: &[&str] = &["deprecated", "request_source", "derivable"];
+/// `@dynamic` (#1729, ADR `decisions/lang/1724-any-type.md`) is a sema-only
+/// `Any`-overuse-lint (ZAP5141) escape marker: it steers no codegen, so the
+/// decorated function/method (and its parameters) lowers unchanged.
+const DECORATED_NO_CODE: &[&str] = &[
+    "deprecated",
+    "request_source",
+    "derivable",
+    zapc_syntax::DYNAMIC_MARKER,
+];
 
 /// A trait requested via `@derive(...)`.
 #[derive(Clone, Copy, PartialEq)]
@@ -3714,7 +3722,11 @@ impl DecoratorPlan {
                     // other field decorator stays deferred.
                     for fld in &s.fields {
                         for d in &fld.decorators {
+                            // `@dynamic` (#1729) on a field is a sema-only
+                            // `Any`-overuse-lint escape marker — no ZIR, the field
+                            // lowers unchanged.
                             if !matches!(d.name.as_str(), "json" | "default" | "validate" | "range")
+                                && d.name != zapc_syntax::DYNAMIC_MARKER
                             {
                                 errors.push(err(format!(
                                     "field decorators are not implemented yet (deferred): \
@@ -3799,8 +3811,12 @@ impl DecoratorPlan {
                             // binds unchanged and the annotation is queryable via
                             // `reflect_param_annotations`. Behavioral wrap and any
                             // unknown name stay deferred (the latter already caught
-                            // by sema's ZAP5032; this is defensive).
-                            if !meta_names.contains(&d.name) {
+                            // by sema's ZAP5032; this is defensive). `@dynamic`
+                            // (#1729) is a sema-only `Any`-overuse-lint escape
+                            // marker — no code, the parameter binds unchanged.
+                            if !meta_names.contains(&d.name)
+                                && d.name != zapc_syntax::DYNAMIC_MARKER
+                            {
                                 errors.push(err(format!(
                                     "parameter decorators are not implemented yet (deferred): \
                                      '@{}' on '{}'",
@@ -4021,9 +4037,10 @@ fn defer_fn_decorators(
     for p in &f.params {
         for d in &p.decorators {
             // A declared annotation/decorator on a method parameter is reflectable
-            // metadata (I#458, D-0089), like top-level fn params; anything else
-            // stays deferred.
-            if !meta_names.contains(&d.name) {
+            // metadata (I#458, D-0089), like top-level fn params; `@dynamic`
+            // (#1729) is a sema-only lint escape marker; anything else stays
+            // deferred.
+            if !meta_names.contains(&d.name) && d.name != zapc_syntax::DYNAMIC_MARKER {
                 errors.push(err(format!(
                     "parameter decorators are not implemented yet (deferred): '@{}' on '{}'",
                     d.name, p.name
