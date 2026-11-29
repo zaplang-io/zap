@@ -1,0 +1,4 @@
+cannot cast Any value of type 'str' to 'float64'
+base caught
+1.0
+2.0
