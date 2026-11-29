@@ -542,6 +542,12 @@ define_codes! {
          user-defined type; they carry no semantics yet. (`usize` is implemented \
          and unaffected.) Use an available width — `int64`/`uint64`/`float64` or \
          a narrower one — until the reserved type lands.";
+    ZAP4092 = 4092 : "redundant Optional[Any]",
+        "`Optional[Any]` is redundant (#1724, decisions/lang/1724-any-type.md): \
+         the universal `Any` type already spans \"no value\" via its \
+         none-descriptor, so an `Any` value can itself be the boxed `None` \
+         (`Any(None)`). Write the type as `Any` and box an absent value with \
+         `Any(None)` instead of wrapping `Any` in `Optional`.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",

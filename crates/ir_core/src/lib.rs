@@ -758,6 +758,88 @@ pub enum AtomicRmwOp {
     Xchg,
 }
 
+/// The payload-type descriptor an [`Inst::AnyMake`] stamps into the `desc` word
+/// of a boxed `Any` value (epic #1724, issue #1725). It names the canonical
+/// `ZapTypeDesc` the box points at and, through [`AnyDesc::is_inline`], whether
+/// the `data` word holds the value INLINE (a word-size scalar or `None`, ADR
+/// locked #2) or a heap pointer the GC must trace.
+///
+/// The scalar/`None` leaves and the heap-reference descriptors are the canonical
+/// globals the #1726 substrate defines in `runtime/any.inc.c` and `zaprt.c`
+/// (`zap_desc_bool`, `zap_desc_int64`, `zap_desc_strobj`, `zap_desc_list`, …);
+/// pointer identity of that global *is* the payload's type identity within a
+/// whole-program AOT binary (ADR #7). A user struct / tier-3 enum payload uses
+/// the per-type descriptor codegen already emits for that layout
+/// ([`AnyDesc::Struct`] carries its struct id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyDesc {
+    // --- tagged-inline leaves: the value lives INLINE in `data`, no allocation
+    Bool,
+    Char,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    /// The `None` leaf: an `Any` bearing it spans "no value"; `data` is unused.
+    None,
+    // --- heap-shaped payloads: `data` is a heap pointer the GC traces
+    /// A `str` (`ZapStr*`): descriptor `zap_desc_strobj`.
+    Str,
+    /// A `list` object: descriptor `zap_desc_list`.
+    List,
+    /// A `dict` object: descriptor `zap_desc_dict`.
+    Dict,
+    /// A `set` object: descriptor `zap_desc_set`.
+    Set,
+    /// A user struct or tier-3 enum instance: the per-type descriptor codegen
+    /// emits for struct layout `sid` (its `ZapTypeDesc` is kind `PRECISE`, so the
+    /// tracer treats `data` as a heap pointer).
+    Struct(u32),
+}
+
+impl AnyDesc {
+    /// Whether the boxed value is stored INLINE in the `data` word (a word-size
+    /// scalar or `None`), so `data` is not a heap pointer and the GC skips it.
+    pub fn is_inline(&self) -> bool {
+        matches!(
+            self,
+            AnyDesc::Bool
+                | AnyDesc::Char
+                | AnyDesc::I8
+                | AnyDesc::I16
+                | AnyDesc::I32
+                | AnyDesc::I64
+                | AnyDesc::F32
+                | AnyDesc::F64
+                | AnyDesc::None
+        )
+    }
+
+    /// The external `ZapTypeDesc` global symbol this descriptor names, for the
+    /// leaves and built-in reference types. `None` for [`AnyDesc::Struct`], whose
+    /// descriptor is the per-type global codegen emits (not a fixed symbol).
+    pub fn global_sym(&self) -> Option<&'static str> {
+        Some(match self {
+            AnyDesc::Bool => "zap_desc_bool",
+            AnyDesc::Char => "zap_desc_char",
+            AnyDesc::I8 => "zap_desc_int8",
+            AnyDesc::I16 => "zap_desc_int16",
+            AnyDesc::I32 => "zap_desc_int32",
+            AnyDesc::I64 => "zap_desc_int64",
+            AnyDesc::F32 => "zap_desc_float32",
+            AnyDesc::F64 => "zap_desc_float64",
+            AnyDesc::None => "zap_desc_none",
+            AnyDesc::Str => "zap_desc_strobj",
+            AnyDesc::List => "zap_desc_list",
+            AnyDesc::Dict => "zap_desc_dict",
+            AnyDesc::Set => "zap_desc_set",
+            AnyDesc::Struct(_) => return Option::None,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Inst {
     IConst {
@@ -1082,6 +1164,22 @@ pub enum Inst {
         data: Value,
         iid: u32,
         concrete_sid: u32,
+    },
+    /// Box a value into an **`Any`** (epic #1724, issue #1725): materialize the
+    /// two-word `{ const ZapTypeDesc* desc, void* data }` value. `dest` is the
+    /// synthetic inline `$any` struct (`Ty::Struct(any_sid)`), the `Any`
+    /// counterpart of an interface value's `fat_sid` aggregate; `desc` names the
+    /// payload's canonical type descriptor and whether `data` is stored inline.
+    /// `data` is the already-lowered payload value: a word-size scalar for an
+    /// inline [`AnyDesc`] (codegen int-to-pointer-casts its bits into the `data`
+    /// word, no allocation, ADR locked #2), or a heap pointer for a heap-shaped
+    /// one (stored directly, traced by the GC through the `desc` word). `None` is
+    /// modelled as [`AnyDesc::None`] with a zero `data`. Unbox (`x as T`) is the
+    /// inverse and lands in #1727.
+    AnyMake {
+        dest: Value,
+        data: Value,
+        desc: AnyDesc,
     },
     /// **Dynamic dispatch** through an interface value (D-0016): load method slot
     /// `method` (interface-declaration order) from `iface`'s itable and call it
@@ -1724,6 +1822,10 @@ fn fmt_inst(i: &Inst) -> String {
             concrete_sid,
         } => {
             format!("%{dest} = ifacemake iface#{iid} struct#{concrete_sid} %{data}")
+        }
+        Inst::AnyMake { dest, data, desc } => {
+            let kind = if desc.is_inline() { "inline" } else { "ptr" };
+            format!("%{dest} = anymake {desc:?}[{kind}] %{data}")
         }
         Inst::IfaceCall {
             dest,

@@ -1900,6 +1900,7 @@ fn inst_dest(i: &zir::Inst) -> Option<u32> {
         | GlobalAddr { dest, .. }
         | ClosureMake { dest, .. }
         | IfaceMake { dest, .. }
+        | AnyMake { dest, .. }
         | AtomicLoad { dest, .. }
         | AtomicRmw { dest, .. }
         | AtomicCas { dest, .. }
@@ -4492,6 +4493,17 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     /// Emit the descriptor for struct id `sid`.
     #[cfg(feature = "gc-immix")]
     fn emit_struct_desc(&self, sid: u32, sl: &zir::ir::StructLayout) -> PointerValue<'ctx> {
+        // The synthetic `$any` value's descriptor is the runtime `zap_desc_any`
+        // global (kind `ZAP_TD_ANY`, #1724/#1726), NOT a generic precise
+        // descriptor: its two words are `{ const ZapTypeDesc* desc, void* data }`
+        // where `desc` is a static global (never traced) and `data` is inline or
+        // a heap pointer depending on `desc`. A precise offset list cannot express
+        // that conditional walk, so the GC tracer special-cases `ZAP_TD_ANY`
+        // (`runtime/gc.inc.c`). Pointing this layout's descriptor at `zap_desc_any`
+        // is what routes an `Any` value's aggregate-root trace through that logic.
+        if sl.name == "$any" {
+            return self.runtime_desc_global("zap_desc_any");
+        }
         let flags: Vec<bool> = sl.fields.iter().map(|t| t.is_ptr()).collect();
         self.emit_precise_desc(
             self.structs[sid as usize],
@@ -6568,6 +6580,84 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     .map_err(|e| e.to_string())?;
                 vals[*dest as usize] = Some(slot.into());
             }
+            Inst::AnyMake { dest, data, desc } => {
+                // Build the two-word `{ const ZapTypeDesc* desc, void* data }`
+                // `Any` value on the stack (#1724), the `Any` counterpart of the
+                // interface fat pointer above. `dest`'s ZIR type is the synthetic
+                // inline `$any` struct, so — exactly like an interface value — it
+                // is passed/returned by value and addressed by pointer in the body.
+                let any_sid = match f.value_ty(*dest) {
+                    Ty::Struct(sid) => sid,
+                    other => return Err(format!("AnyMake dest is not a struct: {other:?}")),
+                };
+                let any_ty = self.structs[any_sid as usize];
+                let slot = self.entry_alloca(any_ty.into(), "any")?;
+                let ptr = self.ctx.ptr_type(AddressSpace::default());
+                let i64t = self.ctx.i64_type();
+                // Word 0: the payload's canonical type descriptor. A scalar/None
+                // leaf and the built-in reference types are static runtime globals
+                // (`zap_desc_*`), declared `extern`; a user struct / tier-3 enum
+                // uses the per-type descriptor codegen emits for its layout (only
+                // under the precise build — the conservative Boehm collector needs
+                // no descriptor, so a null is stored there and the unbox epic
+                // (#1727) wires a Boehm descriptor if it needs one).
+                let descp: PointerValue<'ctx> = match desc {
+                    zir::AnyDesc::Struct(sid) => self.any_struct_desc(*sid),
+                    other => {
+                        let sym = other
+                            .global_sym()
+                            .expect("non-struct AnyDesc names a runtime global");
+                        self.runtime_desc_global(sym)
+                    }
+                };
+                let desc_gep = b
+                    .build_struct_gep(any_ty, slot, 0, "any.desc")
+                    .map_err(|e| e.to_string())?;
+                b.build_store(desc_gep, descp).map_err(|e| e.to_string())?;
+                // Word 1: the payload. `None` stores a null word; a tagged-inline
+                // scalar stores its bits int-to-pointer-cast into the word (no
+                // allocation, ADR locked #2); a heap-shaped payload stores its
+                // pointer directly (the GC traces it through the `desc` word).
+                let dataw: PointerValue<'ctx> = if matches!(desc, zir::AnyDesc::None) {
+                    ptr.const_null()
+                } else if desc.is_inline() {
+                    let dv = get(vals, *data);
+                    // Narrow the payload to an `i64` bit pattern, then int-to-ptr.
+                    let bits: inkwell::values::IntValue<'ctx> = if dv.is_float_value() {
+                        let fv = dv.into_float_value();
+                        // f64 -> i64 (bit-identical); f32 -> i32 -> zext i64.
+                        if matches!(desc, zir::AnyDesc::F64) {
+                            b.build_bit_cast(fv, i64t, "any.f2i")
+                                .map_err(|e| e.to_string())?
+                                .into_int_value()
+                        } else {
+                            let i32v = b
+                                .build_bit_cast(fv, self.ctx.i32_type(), "any.f2i")
+                                .map_err(|e| e.to_string())?
+                                .into_int_value();
+                            b.build_int_z_extend(i32v, i64t, "any.zext")
+                                .map_err(|e| e.to_string())?
+                        }
+                    } else {
+                        let iv = dv.into_int_value();
+                        if iv.get_type().get_bit_width() < 64 {
+                            b.build_int_z_extend(iv, i64t, "any.zext")
+                                .map_err(|e| e.to_string())?
+                        } else {
+                            iv
+                        }
+                    };
+                    b.build_int_to_ptr(bits, ptr, "any.i2p")
+                        .map_err(|e| e.to_string())?
+                } else {
+                    get(vals, *data).into_pointer_value()
+                };
+                let data_gep = b
+                    .build_struct_gep(any_ty, slot, 1, "any.data")
+                    .map_err(|e| e.to_string())?;
+                b.build_store(data_gep, dataw).map_err(|e| e.to_string())?;
+                vals[*dest as usize] = Some(slot.into());
+            }
             Inst::IfaceCall {
                 dest,
                 iface,
@@ -6667,6 +6757,41 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     /// when a type-erased interface value is rendered. A concrete type with no
     /// recorded renderer (not reachable for the field types D-0124 supports) gets
     /// a null renderer slot. Built once per pair and cached.
+    /// A pointer to the external runtime `ZapTypeDesc` global named `sym` (e.g.
+    /// `zap_desc_int64`, `zap_desc_strobj`), the descriptor word an [`Inst::AnyMake`]
+    /// stamps into an `Any` (#1724). Declared `extern` and cached by name; its
+    /// real definition lives in the runtime C (`runtime/any.inc.c` / `zaprt.c`),
+    /// compiled into both GC builds, so only the symbol address matters here and
+    /// the declared value type is irrelevant (opaque pointers). Idempotent: a
+    /// repeated box of the same type reuses the one declaration.
+    fn runtime_desc_global(&self, sym: &str) -> PointerValue<'ctx> {
+        if let Some(g) = self.module.get_global(sym) {
+            return g.as_pointer_value();
+        }
+        let g = self.module.add_global(self.ctx.i8_type(), None, sym);
+        g.set_linkage(inkwell::module::Linkage::External);
+        g.set_constant(true);
+        g.as_pointer_value()
+    }
+
+    /// The descriptor pointer for a user-struct / tier-3-enum `Any` payload of
+    /// struct id `sid` (#1724). Under the precise Immix build it is the per-type
+    /// descriptor codegen already emits (`struct_descs[sid]`), whose `PRECISE`
+    /// kind makes the `ZAP_TD_ANY` tracer treat the `Any`'s `data` word as a heap
+    /// pointer. Under the conservative Boehm build there is no per-type descriptor
+    /// (and none is needed — the collector scans conservatively), so a null word
+    /// is stored; the unbox epic (#1727) wires a Boehm descriptor if it requires
+    /// one for `x as T` type identity.
+    #[cfg(feature = "gc-immix")]
+    fn any_struct_desc(&self, sid: u32) -> PointerValue<'ctx> {
+        self.struct_descs[sid as usize]
+    }
+
+    #[cfg(not(feature = "gc-immix"))]
+    fn any_struct_desc(&self, _sid: u32) -> PointerValue<'ctx> {
+        self.ctx.ptr_type(AddressSpace::default()).const_null()
+    }
+
     fn itable_global(&self, concrete_sid: u32, iid: u32) -> Result<PointerValue<'ctx>, String> {
         if let Some(g) = self.itables.borrow().get(&(concrete_sid, iid)) {
             return Ok(*g);

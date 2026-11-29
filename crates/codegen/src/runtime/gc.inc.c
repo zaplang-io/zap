@@ -1246,6 +1246,20 @@ static void zap_mark_shadow_chain(void *head) {
             if (!base || !d || zap_is_heap_ptr(base)) {
                 continue;
             }
+            /* An inline `Any` value (#1724, #1725) spilled by value: its descriptor
+             * is `zap_desc_any` (ZAP_TD_ANY), whose two-word `{desc, data}` walk is
+             * CONDITIONAL on the payload descriptor in word 0 and so cannot be a
+             * precise offset list. Its `desc` word is a static global (never
+             * traced); its `data` word is traced only when the payload is
+             * heap-shaped (a tagged-inline scalar / None stores its value inline).
+             * This mirrors the `ZAP_TD_ANY` case of `zap_trace_children` for a
+             * heap-resident boxed cell. */
+            if (d->kind == ZAP_TD_ANY) {
+                void **cell = (void **)base;
+                const ZapTypeDesc *vdesc = (const ZapTypeDesc *)cell[ZAP_ANY_DESC_WORD];
+                zap_any_process_slot(vdesc, &cell[ZAP_ANY_DATA_WORD]);
+                continue;
+            }
             for (int32_t k = 0; k < d->n_ptrs; k++) {
                 zap_process_slot((void **)((char *)base + d->ptr_offsets[k]));
             }

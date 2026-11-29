@@ -20,8 +20,8 @@ pub use lower::{
     lower_module_opts_with_types_located, SourceLoc,
 };
 pub use zapc_ir_core::{
-    ArrayMathOp, AtomicOrd, AtomicRmwOp, BinOp, Block, BlockId, CastKind, CmpPred, Dtype, Elem,
-    FpPolicy, Func, Inst, Module, MvGroup, MvTier, Owner, Term, Ty, UnOp, Value,
+    AnyDesc, ArrayMathOp, AtomicOrd, AtomicRmwOp, BinOp, Block, BlockId, CastKind, CmpPred, Dtype,
+    Elem, FpPolicy, Func, Inst, Module, MvGroup, MvTier, Owner, Term, Ty, UnOp, Value,
 };
 // `LowerError` moved to `zapc_mono` with monomorphization (#129); re-export it
 // here (and at `zapc_ir::lower::LowerError`, via `lower.rs`) unchanged.
@@ -43,6 +43,16 @@ mod tests {
         let (module, errs) = lower_module(&ast);
         assert!(errs.is_empty(), "lower errors: {errs:?}");
         module
+    }
+
+    /// Count the *user-visible* struct layouts, excluding the synthetic ones the
+    /// lowering reserves per module (their names are `$`-prefixed): interface
+    /// `$iface:…` fat pointers and the universal `$any` value layout (#1724).
+    fn user_structs(m: &Module) -> usize {
+        m.structs
+            .iter()
+            .filter(|s| !s.name.starts_with('$'))
+            .count()
     }
 
     // --- @multiversion clone expansion (#944, epic #139) ----------------------
@@ -1584,7 +1594,9 @@ mod tests {
     #[test]
     fn lower_structs() {
         let m = lower_ok(include_str!("../../../tests/golden/point.zap"));
-        assert_eq!(m.structs.len(), 1);
+        // Exactly one *user* struct (the synthetic `$any` layout, #1724, is
+        // reserved per module and excluded here by its `$` prefix).
+        assert_eq!(user_structs(&m), 1);
         assert_eq!(m.structs[0].name, "Point");
         assert_eq!(m.structs[0].fields, vec![Ty::F64, Ty::F64]);
         assert!(m.funcs.iter().any(|f| f.name == "Point__sumsq"));
@@ -1648,9 +1660,11 @@ mod tests {
              \x20   print(Color.GREEN.name)\n\x20   for color in Color:\n\
              \x20       print(color.name)\n",
         );
-        // No tagged struct is allocated for a tier-1 enum.
-        assert!(
-            m.structs.is_empty(),
+        // No tagged struct is allocated for a tier-1 enum (the synthetic `$any`
+        // layout, #1724, is excluded).
+        assert_eq!(
+            user_structs(&m),
+            0,
             "tier-1 enum should not allocate a struct"
         );
         let classify = m
@@ -1699,7 +1713,8 @@ mod tests {
              \x20   print(area(Shape.Unit))\n",
         );
         // One tagged struct: tag(i32) + Circle.r + Rect.w + Rect.h (flattened).
-        assert_eq!(m.structs.len(), 1, "one tagged struct for the sum type");
+        // (The synthetic `$any` layout, #1724, is excluded.)
+        assert_eq!(user_structs(&m), 1, "one tagged struct for the sum type");
         assert_eq!(m.structs[0].name, "Shape");
         assert_eq!(
             m.structs[0].fields,
@@ -1742,7 +1757,7 @@ mod tests {
              \x20       case Expr.Add(l, r):\n            return eval(l) + eval(r)\n\n\
              def main():\n    print(eval(Expr.Add(Expr.Num(2), Expr.Num(3))))\n",
         );
-        assert_eq!(m.structs.len(), 1);
+        assert_eq!(user_structs(&m), 1);
         // Layout: [tag:i32, Num.v:i64, Add.l:struct#0, Add.r:struct#0]. The
         // recursive fields point back to the same tagged struct.
         assert_eq!(
@@ -4590,6 +4605,114 @@ def main():\n    \
 
     // --- tuples (ticket #54, D-0049) ---
 
+    // --- the universal `Any` type (epic #1724, issue #1725) ------------------
+
+    #[test]
+    fn lower_any_box_scalar_is_inline() {
+        // `Any(42)` boxes into the synthetic `$any` value with the `int64`
+        // descriptor and INLINE storage (no allocation, ADR locked #2).
+        let m = lower_ok("def main():\n    Any a = Any(42)\n    print(1)\n");
+        let text = format!("{m}");
+        assert!(
+            text.contains("anymake I64[inline]"),
+            "scalar box is inline:\n{text}"
+        );
+        // Every module reserves the synthetic `$any` layout `{desc, data}`.
+        let any = m
+            .structs
+            .iter()
+            .find(|s| s.name == "$any")
+            .expect("$any layout");
+        assert_eq!(
+            any.fields,
+            vec![Ty::Ptr, Ty::Ptr],
+            "$any is a two-pointer {{desc, data}} value"
+        );
+        assert!(
+            any.inline,
+            "$any is passed by value like an interface fat ptr"
+        );
+    }
+
+    #[test]
+    fn lower_any_box_each_scalar_kind_is_inline() {
+        // Each tagged-inline leaf selects its own descriptor, all inline.
+        for (src_ty, init, desc) in [
+            ("bool", "True", "Bool"),
+            ("int8", "int8(1)", "I8"),
+            ("int16", "int16(1)", "I16"),
+            ("int32", "int32(1)", "I32"),
+            ("int64", "1", "I64"),
+            ("float32", "float32(1.0)", "F32"),
+            ("float64", "1.0", "F64"),
+        ] {
+            let src =
+                format!("def main():\n    {src_ty} v = {init}\n    Any a = Any(v)\n    print(1)\n");
+            let text = format!("{}", lower_ok(&src));
+            assert!(
+                text.contains(&format!("anymake {desc}[inline]")),
+                "{src_ty} should box as {desc}[inline]:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn lower_any_box_heap_payloads_are_pointers() {
+        // A `str`/`list`/`dict`/`set` keeps a heap pointer in `data`.
+        for (init, desc) in [
+            ("\"hi\"", "Str"),
+            ("[1, 2]", "List"),
+            ("{1: 2}", "Dict"),
+            ("{1, 2}", "Set"),
+        ] {
+            let src = format!("def main():\n    Any a = Any({init})\n    print(1)\n");
+            let text = format!("{}", lower_ok(&src));
+            assert!(
+                text.contains(&format!("anymake {desc}[ptr]")),
+                "{init} should box as {desc}[ptr]:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn lower_any_box_struct_uses_per_type_descriptor() {
+        // A user struct boxes to a heap pointer with its own struct descriptor.
+        let m = lower_ok(
+            "struct P:\n    int64 x\n\
+             def main():\n    Any a = Any(P(x=1))\n    print(1)\n",
+        );
+        let text = format!("{m}");
+        // `P` is struct#0 (user structs precede the synthetic `$any`).
+        assert_eq!(m.structs[0].name, "P");
+        assert!(
+            text.contains("anymake Struct(0)[ptr]"),
+            "struct box names its per-type descriptor:\n{text}"
+        );
+    }
+
+    #[test]
+    fn lower_any_box_none_is_the_none_leaf() {
+        let m = lower_ok("def main():\n    Any a = Any(None)\n    print(1)\n");
+        let text = format!("{m}");
+        assert!(
+            text.contains("anymake None[inline]"),
+            "None boxes as the none leaf:\n{text}"
+        );
+    }
+
+    #[test]
+    fn lower_any_rebox_is_the_identity() {
+        // `Any(x)` where `x` is already `Any` emits no second box.
+        let m = lower_ok("def main():\n    Any a = Any(1)\n    Any b = Any(a)\n    print(1)\n");
+        let text = format!("{m}");
+        // Exactly one `anymake` (the original `Any(1)`), not two.
+        assert_eq!(
+            text.matches("anymake").count(),
+            1,
+            "re-boxing an Any is the identity:\n{text}"
+        );
+    }
+
     #[test]
     fn lower_tuple_literal_and_const_index() {
         // A tuple literal lowers to an anonymous-struct aggregate: `structnew`
@@ -4600,9 +4723,11 @@ def main():\n    \
         assert!(text.contains("structnew"), "text:\n{text}");
         assert!(text.contains("fieldset"), "text:\n{text}");
         assert!(text.contains("fieldget"), "text:\n{text}");
-        // One tuple layout `(int64, int64, int64)` was interned as a struct.
-        assert_eq!(m.structs.len(), 1, "one interned tuple layout");
-        assert_eq!(m.structs[0].fields, vec![Ty::I64, Ty::I64, Ty::I64]);
+        // One tuple layout `(int64, int64, int64)` was interned as a struct
+        // (besides the synthetic `$any` layout, #1724).
+        let tuples: Vec<_> = m.structs.iter().filter(|s| s.name == "(tuple)").collect();
+        assert_eq!(tuples.len(), 1, "one interned tuple layout");
+        assert_eq!(tuples[0].fields, vec![Ty::I64, Ty::I64, Ty::I64]);
     }
 
     #[test]
@@ -4900,8 +5025,19 @@ def main():
         let text = format!("{m}");
         assert!(text.contains("@Range____iter__"), "text:\n{text}");
         assert!(text.contains("@RangeIter____next__"), "text:\n{text}");
-        // The loop reads both fields of the `(int64, bool)` result tuple.
-        assert!(text.contains("fieldget struct#2 %"), "text:\n{text}");
+        // The loop reads both fields of the `(int64, bool)` result tuple. Locate
+        // that tuple's struct id dynamically (the synthetic `$any` layout, #1724,
+        // reserved per module, shifts the interned-tuple ids), rather than pinning
+        // a literal `struct#N`.
+        let tsid = m
+            .structs
+            .iter()
+            .position(|s| s.fields == vec![Ty::I64, Ty::I1])
+            .expect("the (int64, bool) comma-ok tuple layout");
+        assert!(
+            text.contains(&format!("fieldget struct#{tsid} %")),
+            "text:\n{text}"
+        );
     }
 
     #[test]

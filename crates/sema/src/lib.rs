@@ -781,6 +781,13 @@ struct Checker {
     /// returning `Ty::Unknown` — is what keeps a reserved name from being
     /// mistaken for a user type or an opaque unknown.
     reserved_type_hits: RefCell<Vec<(String, Span)>>,
+    /// Spans of `Optional[Any]` annotations (#1724). `Any` already spans "no
+    /// value" via its none-descriptor (ADR locked #2), so wrapping it in
+    /// `Optional` is redundant and rejected. Recorded here through interior
+    /// mutability for the same reason as [`Self::reserved_type_hits`]
+    /// ([`Self::resolve_type`] is `&self`), and drained once into a single
+    /// `ZAP4092` per distinct use site by [`Self::finalize_reserved_type_names`].
+    optional_any_hits: RefCell<Vec<Span>>,
 }
 
 /// The resolver state retained in analysis mode (I#228), handed to
@@ -1510,6 +1517,7 @@ impl Checker {
             def_scopes: Vec::new(),
             comp_scopes: Vec::new(),
             reserved_type_hits: RefCell::new(Vec::new()),
+            optional_any_hits: RefCell::new(Vec::new()),
         }
     }
 
@@ -1550,6 +1558,25 @@ impl Checker {
                     "type `{name}` is reserved for a future version of Zap and \
                      is not yet available"
                 ),
+                span,
+            );
+        }
+        // `Optional[Any]` is redundant (#1724): `Any` already spans "no value"
+        // via its none-descriptor, so reject it with a single ZAP4092 per use
+        // site. Drained here alongside the reserved-name hits — both are recorded
+        // by the `&self` `resolve_type`.
+        let opt_any = std::mem::take(&mut *self.optional_any_hits.borrow_mut());
+        let mut seen_any: HashSet<(u32, u32)> = HashSet::new();
+        for span in opt_any {
+            if !seen_any.insert((span.start, span.end)) {
+                continue;
+            }
+            self.error(
+                ErrorCode::ZAP4092,
+                "`Optional[Any]` is redundant: `Any` already represents \
+                 the absence of a value (write `Any`, and box `None` with \
+                 `Any(None)`)"
+                    .to_string(),
                 span,
             );
         }
@@ -2467,6 +2494,53 @@ impl Checker {
     /// structural interface conformance (D-0016) in addition to ordinary
     /// [`assignable`] widening? A concrete struct conforms to an interface iff it
     /// provides every interface method with a matching signature.
+    /// Whether a value of type `t` can be boxed into `Any` in v1 (#1724). The
+    /// supported payloads are the tagged-inline scalars (ADR locked #2), the
+    /// heap reference types that carry a canonical runtime descriptor (`str`,
+    /// `list`, `dict`, `set`), and user struct / enum types. `Unknown`/`Py`
+    /// (dynamic) and `Any` itself (idempotent re-box) are admitted so an already-
+    /// erroneous or dynamic value does not cascade. Every other payload (unsigned
+    /// ints, `usize`, `bigint`, `complex`, `bytes`/`bytearray`, the affine views,
+    /// `tuple`, `heap`/`deque`/`oset`, `channel`, interface and function values)
+    /// is a documented follow-up on epic #1724 and rejected here (ZAP4024) so the
+    /// surface never accepts a payload lowering cannot represent. `None` is
+    /// handled at the call site (the literal infers to `Unknown`).
+    fn any_boxable(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Bool
+            | Ty::Char
+            | Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::UntypedInt
+            | Ty::Float32
+            | Ty::Float64
+            | Ty::UntypedFloat
+            | Ty::Str
+            | Ty::List(_)
+            | Ty::Dict(_, _)
+            | Ty::Set(_)
+            | Ty::Unknown
+            | Ty::Py
+            | Ty::Any => true,
+            // A user struct, or a tier-3 (data-carrying) enum, boxes to a heap
+            // pointer. An interface value (also a `Ty::Named`) is deferred to the
+            // unbox epic (#1727); a tier-1 enum is a scalar discriminant with no
+            // dedicated descriptor yet, so it too is a documented follow-up.
+            Ty::Named(n) => {
+                if self.is_interface(n) {
+                    return false;
+                }
+                match self.enums.get(n) {
+                    Some(e) => e.is_sum,
+                    None => true,
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn coercible(&self, from: &Ty, to: &Ty) -> bool {
         if assignable(from, to) {
             return true;
@@ -2582,6 +2656,14 @@ impl Checker {
             // conformance position, so they are not descended.
             (Ty::List(a), Ty::List(b)) => self.conformance_detail(a, b),
             (Ty::Dict(_, a), Ty::Dict(_, b)) => self.conformance_detail(a, b),
+            // `Any` has no implicit widening (#1724, ADR locked #4): point the
+            // user at the explicit box so the type-mismatch diagnostic is
+            // actionable rather than a bare "cannot assign".
+            (from, Ty::Any) if !matches!(from, Ty::Any | Ty::Unknown | Ty::Py) => {
+                " (`Any` has no implicit widening; box the value explicitly with \
+                 `Any(x)`)"
+                    .to_string()
+            }
             _ => String::new(),
         }
     }
@@ -3752,6 +3834,14 @@ impl Checker {
                 "complex" => Ty::Complex,
                 "Match" => Ty::Match,
                 "pyobject" => Ty::Py,
+                // The universal `Any` type (#1724, ADR
+                // `decisions/lang/1724-any-type.md`). A reserved builtin type name
+                // (matched here before the `other =>` user-type fall-through, like
+                // `Optional`/`Type`/`Match`), so it is never mistaken for a
+                // user-defined type. Any type arguments are ignored: `Any` is
+                // nullary (`Any[T]` carries no meaning), mirroring how a bare
+                // `pyobject` ignores arguments.
+                "Any" => Ty::Any,
                 "list" => {
                     let el = args
                         .first()
@@ -3853,6 +3943,14 @@ impl Checker {
                         .first()
                         .map(|a| self.resolve_type(a))
                         .unwrap_or(Ty::Unknown);
+                    // `Optional[Any]` is redundant: `Any` already spans "no value"
+                    // via its none-descriptor (#1724, ADR locked #2), so record the
+                    // use site for a single ZAP4092 at the end of checking. The
+                    // type still resolves to `Optional[Any]` so dependent checking
+                    // does not cascade.
+                    if matches!(payload, Ty::Any) {
+                        self.optional_any_hits.borrow_mut().push(*span);
+                    }
                     Ty::Optional(Box::new(payload))
                 }
                 // A first-class type value `Type[T]` (#1527): the type a library
@@ -10984,6 +11082,51 @@ impl Checker {
                         }
                     }
                     return Ty::Complex;
+                }
+                // The universal `Any` box (#1724, ADR `decisions/lang/1724-any-type.md`).
+                // `Any(x)` is the one explicit `T -> Any` widening (locked #4):
+                // there is NO implicit widening, so a bare `T` in an `Any` position
+                // is rejected by `coercible` (ZAP4001). The result is `Any`; the
+                // representation (tagged-inline scalar vs heap-pointer `data`) is
+                // chosen in IR lowering from the argument's type. Unbox (`x as T`)
+                // is #1727.
+                "Any" => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "Any() takes exactly one positional argument".to_string(),
+                            span,
+                        );
+                        // Still infer any argument so nested errors surface.
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Any;
+                    }
+                    let arg = &args[0].value;
+                    // `Any(None)` boxes the absent value via the none-descriptor —
+                    // the `None` literal infers to `Unknown`, so recognize it
+                    // syntactically (lowering does the same).
+                    if matches!(arg, Expr::None(_)) {
+                        return Ty::Any;
+                    }
+                    let at = self.infer(arg);
+                    if !self.any_boxable(&at) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "cannot box a value of type {} into `Any` yet; the \
+                                 boxable payloads are the scalar types \
+                                 (`bool`/`char`/`int8`/`int16`/`int32`/`int64`/\
+                                 `float32`/`float64`), `None`, `str`, `list`, \
+                                 `dict`, `set`, and user struct/enum types \
+                                 (other payloads are a follow-up on epic #1724)",
+                                at.display()
+                            ),
+                            expr_span(arg),
+                        );
+                    }
+                    return Ty::Any;
                 }
                 "int8" | "int16" | "int32" | "int64" | "i8" | "i16" | "i32" | "i64" | "float32"
                 | "float64" | "f32" | "f64" | "uint8" | "uint16" | "uint32" | "uint64" | "u8"
@@ -22485,6 +22628,146 @@ def main():
 
     fn has_code(src: &str, code: ErrorCode) -> bool {
         errors(src).iter().any(|e| e.code == code)
+    }
+
+    // --- the universal `Any` type (epic #1724, issue #1725) --------------------
+
+    #[test]
+    fn any_is_a_resolvable_type() {
+        // `Any` resolves as a parameter, return, and binding type.
+        ok("def id(Any a) -> Any:\n    return a\ndef main():\n    print(1)\n");
+        ok("def main():\n    Any a = Any(1)\n    print(1)\n");
+        // `Any` unifies with `Any`: an `Any` value flows into another `Any` slot.
+        ok("def main():\n    Any a = Any(1)\n    Any b = a\n    print(1)\n");
+        // A function returning `Any` feeds an `Any` binding.
+        ok("def box(int64 n) -> Any:\n    return Any(n)\n\
+            def main():\n    Any a = box(5)\n    print(1)\n");
+    }
+
+    #[test]
+    fn any_box_accepts_every_scalar_kind() {
+        // Each tagged-inline scalar leaf (ADR locked #2) is boxable.
+        ok("def main():\n    Any a = Any(True)\n    print(1)\n");
+        ok("def main():\n    int8 n = 1\n    Any a = Any(n)\n    print(1)\n");
+        ok("def main():\n    int16 n = 1\n    Any a = Any(n)\n    print(1)\n");
+        ok("def main():\n    int32 n = 1\n    Any a = Any(n)\n    print(1)\n");
+        ok("def main():\n    int64 n = 1\n    Any a = Any(n)\n    print(1)\n");
+        ok("def main():\n    Any a = Any(1)\n    print(1)\n"); // untyped int -> int64
+        ok("def main():\n    float32 f = 1.0\n    Any a = Any(f)\n    print(1)\n");
+        ok("def main():\n    float64 f = 1.0\n    Any a = Any(f)\n    print(1)\n");
+        ok("def main():\n    Any a = Any(1.5)\n    print(1)\n"); // untyped float -> float64
+                                                                 // `char` arises from string indexing.
+        ok("def main():\n    str s = \"hi\"\n    Any a = Any(s[0])\n    print(1)\n");
+    }
+
+    #[test]
+    fn any_box_accepts_heap_shaped_payloads() {
+        // `str`, `list`, `dict`, `set` carry a canonical runtime descriptor.
+        ok("def main():\n    Any a = Any(\"hello\")\n    print(1)\n");
+        ok("def main():\n    Any a = Any([1, 2, 3])\n    print(1)\n");
+        ok("def main():\n    Any a = Any({1: 2})\n    print(1)\n");
+        ok("def main():\n    Any a = Any({1, 2, 3})\n    print(1)\n");
+        // A user struct and a tier-3 (data-carrying) enum box to a heap pointer.
+        ok("struct P:\n    int64 x\n\
+            def main():\n    Any a = Any(P(x=1))\n    print(1)\n");
+        ok("enum Shape:\n    Circle(f64 r)\n    Unit\n\
+            def main():\n    Any a = Any(Shape.Circle(r=2.0))\n    print(1)\n");
+    }
+
+    #[test]
+    fn any_box_accepts_none() {
+        // `Any(None)` boxes the absent value via the none-descriptor.
+        ok("def main():\n    Any a = Any(None)\n    print(1)\n");
+    }
+
+    #[test]
+    fn any_has_no_implicit_widening() {
+        // A bare `T` in an `Any` position is a compile error (ADR locked #4): the
+        // box must be explicit. This is the central negative of the feature.
+        assert!(has_code(
+            "def main():\n    Any a = 5\n    print(1)\n",
+            ErrorCode::ZAP4001
+        ));
+        assert!(has_code(
+            "def main():\n    Any a = \"x\"\n    print(1)\n",
+            ErrorCode::ZAP4001
+        ));
+        assert!(has_code(
+            "def main():\n    int64 n = 1\n    Any a = n\n    print(1)\n",
+            ErrorCode::ZAP4001
+        ));
+        // The reverse — an `Any` value where a concrete type is expected — is also
+        // rejected (no implicit unbox; `x as T` is #1727).
+        assert!(has_code(
+            "def main():\n    Any a = Any(1)\n    int64 n = a\n    print(1)\n",
+            ErrorCode::ZAP4001
+        ));
+        // The explicit box is the accepted form.
+        ok("def main():\n    Any a = Any(5)\n    print(1)\n");
+    }
+
+    #[test]
+    fn any_box_rejects_unrepresentable_payloads() {
+        // Payloads with no v1 representation are rejected (ZAP4024), a documented
+        // follow-up on epic #1724 rather than a silent accept lowering can't honor.
+        assert!(has_code(
+            "def main():\n    uint8 u = 1\n    Any a = Any(u)\n    print(1)\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "def main():\n    complex z = complex(1.0, 2.0)\n    Any a = Any(z)\n    print(1)\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "def main():\n    bigint b = bigint(1)\n    Any a = Any(b)\n    print(1)\n",
+            ErrorCode::ZAP4024
+        ));
+        // An interface value is deferred to the unbox epic (#1727).
+        assert!(has_code(
+            "interface Shape:\n    def area(self) -> f64\n\
+             struct Circle:\n    f64 r\n    def area(self) -> f64:\n        return self.r\n\
+             def main():\n    Shape s = Circle(r=1.0)\n    Any a = Any(s)\n    print(1)\n",
+            ErrorCode::ZAP4024
+        ));
+        // A tier-1 enum (scalar discriminant) is likewise a follow-up.
+        assert!(has_code(
+            "enum Color:\n    Red\n    Green\n\
+             def main():\n    Color c = Color.Red\n    Any a = Any(c)\n    print(1)\n",
+            ErrorCode::ZAP4024
+        ));
+    }
+
+    #[test]
+    fn any_box_arity_is_exactly_one_positional() {
+        assert!(has_code(
+            "def main():\n    Any a = Any()\n    print(1)\n",
+            ErrorCode::ZAP4025
+        ));
+        assert!(has_code(
+            "def main():\n    Any a = Any(1, 2)\n    print(1)\n",
+            ErrorCode::ZAP4025
+        ));
+    }
+
+    #[test]
+    fn optional_any_is_rejected() {
+        // `Optional[Any]` is redundant — `Any` already spans "no value" (#1724).
+        assert!(has_code(
+            "def main():\n    Optional[Any] a = Any(1)\n    print(1)\n",
+            ErrorCode::ZAP4092
+        ));
+        assert!(has_code(
+            "def f(Optional[Any] a) -> int64:\n    return 0\n\
+             def main():\n    print(1)\n",
+            ErrorCode::ZAP4092
+        ));
+        assert!(has_code(
+            "def f() -> Optional[Any]:\n    return Any(1)\n\
+             def main():\n    print(1)\n",
+            ErrorCode::ZAP4092
+        ));
+        // A plain `Any` type (no `Optional` wrapper) is fine.
+        ok("def main():\n    Any a = Any(None)\n    print(1)\n");
     }
 
     #[test]
