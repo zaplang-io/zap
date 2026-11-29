@@ -660,6 +660,11 @@ def f(Opt o):
     auto y = a * b
     print(str(y))
 "#),
+    cov("cast_expr",         Compiles , r#"def f():
+    Any a = Any(1)
+    auto x = a as int64
+    print(str(x))
+"#),
     cov("factor",            Compiles , r#"def f(int64 a):
     auto y = -a
     print(str(y))
