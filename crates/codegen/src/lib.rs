@@ -724,6 +724,11 @@ const RUNTIME_C: &str = include_str!("zaprt.c");
 /// The precise Immix collector, `#include`d by `zaprt.c` under `ZAP_GC_IMMIX`
 /// (ticket #48). Written next to the runtime so the relative include resolves.
 const RUNTIME_GC_C: &str = include_str!("runtime/gc.inc.c");
+/// The `Any` descriptor substrate (epic #1724, #1726): the inline-scalar leaves,
+/// the none-descriptor, the boxed-pair cell descriptor, and `zap_td_is_inline`.
+/// `#include`d unconditionally by `zaprt.c` (both GC builds). Written next to the
+/// runtime so the relative include resolves.
+const RUNTIME_ANY_C: &str = include_str!("runtime/any.inc.c");
 /// The runtime data-race detector hooks (`--race`, #677, epic #665, D-0114),
 /// `#include`d unconditionally by `zaprt.c`. Written next to the runtime so the
 /// relative include resolves. Slice 2 (#678) replaces the slice-1 no-op stubs
@@ -4366,26 +4371,68 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     // --- precise GC (ticket #48) codegen helpers (gc-immix only) ---
 
     /// The LLVM layout of the runtime `ZapTypeDesc`:
-    /// `{ i64 size; i32 kind; i32 n_ptrs; ptr ptr_offsets }`.
+    /// `{ i64 size; i32 kind; i32 n_ptrs; ptr ptr_offsets; i64 type_id; ptr name }`.
+    /// The last two fields are the `Any`-epic widening (#1724/#1726): a stable
+    /// name-hash and a human type name. Must stay in lockstep with the C struct in
+    /// `zaprt.c` (field order and count).
     #[cfg(feature = "gc-immix")]
     fn td_type(&self) -> inkwell::types::StructType<'ctx> {
         let i64t = self.ctx.i64_type();
         let i32t = self.ctx.i32_type();
         let p = self.ctx.ptr_type(AddressSpace::default());
-        self.ctx
-            .struct_type(&[i64t.into(), i32t.into(), i32t.into(), p.into()], false)
+        self.ctx.struct_type(
+            &[
+                i64t.into(),
+                i32t.into(),
+                i32t.into(),
+                p.into(),
+                i64t.into(), // type_id (#1726)
+                p.into(),    // name    (#1726)
+            ],
+            false,
+        )
+    }
+
+    /// Emit a private, constant, NUL-terminated C string global and return a
+    /// pointer to its first byte — a `const char*` suitable for the `name` field
+    /// of a `ZapTypeDesc` (#1726). Internal linkage: each module carries its own
+    /// copy; the name string is cosmetic (read by a future `type(x).name`), so
+    /// per-module duplication is harmless and avoids a cross-module symbol.
+    #[cfg(feature = "gc-immix")]
+    fn emit_cstr_global(&self, s: &str, sym: &str) -> PointerValue<'ctx> {
+        let i8t = self.ctx.i8_type();
+        let mut bytes: Vec<inkwell::values::IntValue> = s
+            .bytes()
+            .map(|b| i8t.const_int(u64::from(b), false))
+            .collect();
+        bytes.push(i8t.const_int(0, false)); // NUL terminator
+        let arr = i8t.const_array(&bytes);
+        let g = self.module.add_global(arr.get_type(), None, sym);
+        g.set_initializer(&arr);
+        g.set_constant(true);
+        g.set_linkage(inkwell::module::Linkage::Internal);
+        g.as_pointer_value()
     }
 
     /// Emit a PRECISE `ZapTypeDesc` global for the LLVM struct `st`: payload size
     /// `td.get_abi_size(st)`, and the byte offsets of the fields flagged pointer
     /// in `field_is_ptr` (computed from the struct's real LLVM layout). Returns a
     /// pointer to the descriptor. Used for user structs and spawn closures.
+    ///
+    /// `name` is the LLVM global symbol name for the descriptor. `type_name` is
+    /// the human Zap type name recorded on the descriptor (`ZapTypeDesc.name`)
+    /// together with its stable name-hash (`type_id`), both part of the `Any`
+    /// widening (#1724/#1726): `Some` for a user type/struct (so a future runtime
+    /// `type(x).name`/unbox can read them), `None` for an internal descriptor with
+    /// no Zap-level type identity (a spawn-closure environment), which records a
+    /// null name and a zero id.
     #[cfg(feature = "gc-immix")]
     fn emit_precise_desc(
         &self,
         st: inkwell::types::StructType<'ctx>,
         field_is_ptr: &[bool],
         name: &str,
+        type_name: Option<&str>,
     ) -> PointerValue<'ctx> {
         let td = self.target_data.as_ref().expect("target data set");
         let i32t = self.ctx.i32_type();
@@ -4414,11 +4461,26 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             g.as_pointer_value()
         };
         let size = td.get_abi_size(&st);
+        // `Any` widening (#1726): the stable name-hash + the human type name. For
+        // a descriptor with a Zap-level type name, emit the hash (mirroring custom
+        // exception type-ids, `zir::lower::type_name_hash`) and a private global
+        // string; an internal descriptor (no type name) records id 0 and a null
+        // name pointer.
+        let (type_id, name_ptr) = match type_name {
+            Some(tn) => {
+                let id = zir::lower::type_name_hash(tn);
+                let s = self.emit_cstr_global(tn, &format!("{name}.tyname"));
+                (id, s)
+            }
+            None => (0u64, p.const_null()),
+        };
         let desc = self.td_type().const_named_struct(&[
             i64t.const_int(size, false).into(),
             i32t.const_int(0, false).into(), // ZAP_TD_PRECISE
             i32t.const_int(n as u64, false).into(),
             offsets_ptr.into(),
+            i64t.const_int(type_id, false).into(),
+            name_ptr.into(),
         ]);
         let g = self.module.add_global(self.td_type(), None, name);
         g.set_initializer(&desc);
@@ -4435,6 +4497,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             self.structs[sid as usize],
             &flags,
             &format!("zap.desc.struct.{sid}"),
+            Some(&sl.name),
         )
     }
 
@@ -6239,6 +6302,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                             env_struct,
                             &flags,
                             &format!("zap.desc.env.{func}"),
+                            None, // spawn-closure env: no Zap-level type identity
                         );
                         let alloc = self.fns["zap_alloc_typed"];
                         b.build_call(alloc, &[desc.into()], "spawnenv")
@@ -6366,6 +6430,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                             env_struct,
                             &flags,
                             &format!("zap.desc.closure.{env_sid}"),
+                            None, // closure env: no Zap-level type identity
                         );
                         let alloc = self.fns["zap_alloc_typed"];
                         b.build_call(alloc, &[desc.into()], "closure")

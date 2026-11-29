@@ -58,6 +58,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/any.inc.c",
+        text: crate::RUNTIME_ANY_C,
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/race.inc.c",
         text: crate::RUNTIME_RACE_C,
         in_tu: true,
