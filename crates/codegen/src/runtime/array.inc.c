@@ -1112,8 +1112,287 @@ static int zap_maxprocs(void);
             for (int64_t x = 0; x < nc; x++)                                   \
                 arr_store_##suffix(res, x, C[x]);                             \
     }
-ZAP_MATMUL_KERNEL(f, double, DTYPE_F64, mm_load_f)
 ZAP_MATMUL_KERNEL(i, int64_t, DTYPE_I64, mm_load_i)
+
+/* ===== f64 register-blocked GEBP floor (#2105, RFC discussion #2077 option 2) ===
+ * The scalar `ikj` band above (generated for i64) is memory-bound: it loads+stores
+ * the C accumulator every `k` step (24x the L1 misses of a blocked kernel; #2006
+ * asm/perf). This de-templated f64 path replaces the band compute with a packed
+ * register-blocked microkernel: an 8x8 C tile held resident in AVX-512 zmm
+ * registers across the whole `k` reduction, fed from packed A/B panels with
+ * 3-level cache blocking (MC/KC/NC) and software prefetch. On-hardware (#2006,
+ * c7i.xlarge, n=1024 f64) this is ~44 ms vs the scalar floor's ~499 ms (1 core).
+ *
+ * MULTIVERSIONING (#944, memchr.inc.c pilot): the AVX-512 microkernel carries
+ * `__attribute__((target("avx512f")))` and a `_mvsimd_` name — the name marks it
+ * for the I#841 `strip_target_attrs_bitcode` EXEMPTION so LTO keeps the `+avx512f`
+ * attribute (else the backend cannot legalize the AVX-512 ops the bitcode carries;
+ * the #845 broken-LTO failure). Dispatch reads the shared `cpu_features` detector
+ * (`zap_cpu_has`, in scope: array.inc.c is #included after accel/cpu.inc.c). A CPU
+ * without AVX-512, a shape below the size gate, and every non-x86 arch fall back
+ * to the identical scalar `ikj` band (`zap_matmul_band_f_scalar`) — ARM NEON/SVE
+ * and f32/i64 register-blocking are follow-up increments on #2105.
+ *
+ * FMA (#2105, user-approved): the microkernel fuses (`vfmadd`, one rounding) and
+ * edge tiles use `__builtin_fma` (one rounding) — matching NumPy/BLAS. This
+ * changes x86 float-matmul results vs the old two-rounding scalar floor (goldens
+ * regenerated); ARM's scalar floor already contracts to `fmadd`, so it is
+ * unaffected. Per-cell `k` order stays strictly increasing (within the KC panel
+ * and across KC panels), so there is no reassociation — only the fuse changes.
+ *
+ * GC-SAFETY (preserves the #2004 invariant): the register-blocked kernel needs
+ * packed A/B scratch, but the #2036 worker pthreads are raw/unregistered and must
+ * allocate nothing (they are invisible to the stop-the-world handshake). So the
+ * orchestrator — the registered calling thread — allocates one packA+packB slab
+ * per band BEFORE spawning and passes each worker its slice; the workers (and the
+ * bands) allocate nothing. Buffers are GC_MALLOC_ATOMIC (never scanned, not moved
+ * while the ACTIVE caller blocks any collection), exactly as the scalar floor. */
+#include "accel/zap_cpu_features.h" /* zap_cpu_has + ZAP_CPU_* (guarded; #944) */
+#define ZAP_MM_MR 8
+#define ZAP_MM_NR 8
+#define ZAP_MM_MC 256
+#define ZAP_MM_KC 256
+#define ZAP_MM_NC 256
+#define ZAP_MM_RB_FLOOR (64 * 64 * 64) /* m*n*kk below this stays on the scalar band */
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define ZAP_MM_HAVE_X86_AVX512 1
+/* 8x8 f64 microkernel: C tile (8 rows x 8 cols) resident in 8 zmm across KCb.
+ * `Ap` is an MR-tall packed panel [p*MR + r]; `Bp` an NR-wide packed panel
+ * [p*NR + c]. Accumulates INTO C (caller zeroed it / prior KC panels), so KC
+ * panels chain in increasing k. C is row-major, leading dimension n. */
+__attribute__((target("avx512f"))) static void
+zap_mm_micro_f64_mvsimd_avx512(const double *Ap, const double *Bp, int64_t KCb,
+                               double *C, int64_t n) {
+    __m512d c0 = _mm512_loadu_pd(C + 0 * n), c1 = _mm512_loadu_pd(C + 1 * n);
+    __m512d c2 = _mm512_loadu_pd(C + 2 * n), c3 = _mm512_loadu_pd(C + 3 * n);
+    __m512d c4 = _mm512_loadu_pd(C + 4 * n), c5 = _mm512_loadu_pd(C + 5 * n);
+    __m512d c6 = _mm512_loadu_pd(C + 6 * n), c7 = _mm512_loadu_pd(C + 7 * n);
+    for (int64_t p = 0; p < KCb; p++) {
+        __m512d b = _mm512_loadu_pd(Bp + p * ZAP_MM_NR);
+        _mm_prefetch((const char *)(Bp + (p + 8) * ZAP_MM_NR), _MM_HINT_T0);
+        const double *a = Ap + p * ZAP_MM_MR;
+        c0 = _mm512_fmadd_pd(_mm512_set1_pd(a[0]), b, c0);
+        c1 = _mm512_fmadd_pd(_mm512_set1_pd(a[1]), b, c1);
+        c2 = _mm512_fmadd_pd(_mm512_set1_pd(a[2]), b, c2);
+        c3 = _mm512_fmadd_pd(_mm512_set1_pd(a[3]), b, c3);
+        c4 = _mm512_fmadd_pd(_mm512_set1_pd(a[4]), b, c4);
+        c5 = _mm512_fmadd_pd(_mm512_set1_pd(a[5]), b, c5);
+        c6 = _mm512_fmadd_pd(_mm512_set1_pd(a[6]), b, c6);
+        c7 = _mm512_fmadd_pd(_mm512_set1_pd(a[7]), b, c7);
+    }
+    _mm512_storeu_pd(C + 0 * n, c0); _mm512_storeu_pd(C + 1 * n, c1);
+    _mm512_storeu_pd(C + 2 * n, c2); _mm512_storeu_pd(C + 3 * n, c3);
+    _mm512_storeu_pd(C + 4 * n, c4); _mm512_storeu_pd(C + 5 * n, c5);
+    _mm512_storeu_pd(C + 6 * n, c6); _mm512_storeu_pd(C + 7 * n, c7);
+}
+#endif /* x86-64 */
+
+#if defined(ZAP_MM_HAVE_X86_AVX512)
+/* Pack an MCb x KCb block of A (row-major, leading dim `lda` == kk) into MR-tall
+ * panels [pr][p][MR]; the last partial panel is zero-padded to MR for a fixed
+ * MR*KCb panel stride (padded rows are only ever read by the microkernel on a
+ * FULL tile, never stored, so the pad is inert). */
+static void zap_mm_packA_f64(const double *A, int64_t lda, int64_t ic, int64_t pc,
+                             int64_t MCb, int64_t KCb, double *Ap) {
+    double *dst = Ap;
+    for (int64_t ir = 0; ir < MCb; ir += ZAP_MM_MR) {
+        int64_t mr = (MCb - ir < ZAP_MM_MR) ? (MCb - ir) : ZAP_MM_MR;
+        for (int64_t p = 0; p < KCb; p++)
+            for (int64_t r = 0; r < ZAP_MM_MR; r++)
+                *dst++ = (r < mr) ? A[(ic + ir + r) * lda + (pc + p)] : 0.0;
+    }
+}
+/* Pack a KCb x NCb block of B (row-major, leading dim `ldb` == n) into NR-wide
+ * panels [pj][p][NR]; the last partial panel is zero-padded to NR. */
+static void zap_mm_packB_f64(const double *B, int64_t ldb, int64_t pc, int64_t jc,
+                             int64_t KCb, int64_t NCb, double *Bp) {
+    double *dst = Bp;
+    for (int64_t jr = 0; jr < NCb; jr += ZAP_MM_NR) {
+        int64_t nr = (NCb - jr < ZAP_MM_NR) ? (NCb - jr) : ZAP_MM_NR;
+        for (int64_t p = 0; p < KCb; p++)
+            for (int64_t c = 0; c < ZAP_MM_NR; c++)
+                *dst++ = (c < nr) ? B[(pc + p) * ldb + (jc + jr + c)] : 0.0;
+    }
+}
+/* Edge tile (mr<MR or nr<NR): scalar fma accumulate from the packed panels, same
+ * increasing-k order and single rounding (`__builtin_fma`) as the microkernel. */
+static void zap_mm_edge_f64(const double *Ap, const double *Bp, int64_t KCb,
+                            int64_t mr, int64_t nr, double *C, int64_t n) {
+    for (int64_t r = 0; r < mr; r++)
+        for (int64_t c = 0; c < nr; c++) {
+            double s = C[r * n + c];
+            for (int64_t p = 0; p < KCb; p++)
+                s = __builtin_fma(Ap[p * ZAP_MM_MR + r], Bp[p * ZAP_MM_NR + c], s);
+            C[r * n + c] = s;
+        }
+}
+/* Register-blocked band: output rows [i0,i1) of C, zeroed then GEBP over packed
+ * panels. A is m x kk (lda=kk); B is kk x n (ldb=n); C is m x n. Full MR x NR
+ * tiles go through the AVX-512 microkernel, boundary tiles through the fma edge
+ * path — each tile consistently one or the other for all its KC panels. */
+static void zap_mm_band_rb_f64(const double *A, const double *B, double *C,
+                               int64_t i0, int64_t i1, int64_t n, int64_t kk,
+                               double *packA, double *packB) {
+    for (int64_t i = i0; i < i1; i++) {
+        double *crow = C + i * n;
+        for (int64_t j = 0; j < n; j++) crow[j] = 0.0;
+    }
+    for (int64_t jc = 0; jc < n; jc += ZAP_MM_NC) {
+        int64_t NCb = (n - jc < ZAP_MM_NC) ? (n - jc) : ZAP_MM_NC;
+        for (int64_t pc = 0; pc < kk; pc += ZAP_MM_KC) {
+            int64_t KCb = (kk - pc < ZAP_MM_KC) ? (kk - pc) : ZAP_MM_KC;
+            zap_mm_packB_f64(B, n, pc, jc, KCb, NCb, packB);
+            for (int64_t ic = i0; ic < i1; ic += ZAP_MM_MC) {
+                int64_t MCb = (i1 - ic < ZAP_MM_MC) ? (i1 - ic) : ZAP_MM_MC;
+                zap_mm_packA_f64(A, kk, ic, pc, MCb, KCb, packA);
+                for (int64_t jr = 0; jr < NCb; jr += ZAP_MM_NR) {
+                    int64_t nr = (NCb - jr < ZAP_MM_NR) ? (NCb - jr) : ZAP_MM_NR;
+                    const double *bp = packB + (jr / ZAP_MM_NR) * (ZAP_MM_NR * KCb);
+                    for (int64_t ir = 0; ir < MCb; ir += ZAP_MM_MR) {
+                        int64_t mr = (MCb - ir < ZAP_MM_MR) ? (MCb - ir) : ZAP_MM_MR;
+                        const double *ap =
+                            packA + (ir / ZAP_MM_MR) * (ZAP_MM_MR * KCb);
+                        double *cc = C + (ic + ir) * n + (jc + jr);
+                        if (mr == ZAP_MM_MR && nr == ZAP_MM_NR)
+                            zap_mm_micro_f64_mvsimd_avx512(ap, bp, KCb, cc, n);
+                        else
+                            zap_mm_edge_f64(ap, bp, KCb, mr, nr, cc, n);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif /* ZAP_MM_HAVE_X86_AVX512 */
+
+/* Scalar fallback band — the identical `ikj` SAXPY the macro generates, kept as
+ * the no-AVX-512 / small-shape / non-x86 path (bit-identical to the old floor). */
+static void zap_matmul_band_f_scalar(const double *A, const double *B, double *C,
+                                     int64_t i0, int64_t i1, int64_t n,
+                                     int64_t kk) {
+    for (int64_t i = i0; i < i1; i++) {
+        double *restrict crow = C + i * n;
+        for (int64_t j = 0; j < n; j++) crow[j] = 0.0;
+        for (int64_t t = 0; t < kk; t++) {
+            double av = A[i * kk + t];
+            const double *restrict brow = B + t * n;
+            for (int64_t j = 0; j < n; j++) crow[j] += av * brow[j];
+        }
+    }
+}
+
+typedef struct {
+    const double *A;
+    const double *B;
+    double *C;
+    int64_t i0, i1, n, kk;
+    int use_rb;
+    double *packA, *packB;
+} ZapMMArgsF;
+static void *zap_matmul_worker_f(void *p) {
+    ZapMMArgsF *w = (ZapMMArgsF *)p;
+    if (w->use_rb) {
+#if defined(ZAP_MM_HAVE_X86_AVX512)
+        zap_mm_band_rb_f64(w->A, w->B, w->C, w->i0, w->i1, w->n, w->kk, w->packA,
+                           w->packB);
+#endif
+    } else {
+        zap_matmul_band_f_scalar(w->A, w->B, w->C, w->i0, w->i1, w->n, w->kk);
+    }
+    return NULL;
+}
+
+static void zap_matmul_f(ZapArray *a, ZapArray *b, ZapArray *res, int64_t m,
+                         int64_t n, int64_t kk) {
+    int64_t na = m * kk, nb = kk * n, nc = m * n;
+    const double *A;
+    const double *B;
+    if (a->dtype == DTYPE_F64) {
+        A = (const double *)a->data + a->off;
+    } else {
+        double *tmpa = (double *)zap_buf((size_t)(na > 0 ? na : 0) * sizeof(double));
+        for (int64_t x = 0; x < na; x++) tmpa[x] = (double)mm_load_f(a, x);
+        A = tmpa;
+    }
+    if (b->dtype == DTYPE_F64) {
+        B = (const double *)b->data + b->off;
+    } else {
+        double *tmpb = (double *)zap_buf((size_t)(nb > 0 ? nb : 0) * sizeof(double));
+        for (int64_t x = 0; x < nb; x++) tmpb[x] = (double)mm_load_f(b, x);
+        B = tmpb;
+    }
+    int in_place = (res->dtype == DTYPE_F64);
+    double *C = in_place
+                    ? (double *)res->data
+                    : (double *)zap_buf((size_t)(nc > 0 ? nc : 0) * sizeof(double));
+    int nthreads = zap_maxprocs();
+    if ((int64_t)nthreads > m) nthreads = (int)m;
+    if (nthreads > ZAP_MATMUL_MAX_THREADS) nthreads = ZAP_MATMUL_MAX_THREADS;
+    if (nthreads < 1) nthreads = 1;
+    double flop = (double)m * (double)n * (double)kk;
+    int serial = (nthreads <= 1 || flop < (double)ZAP_MATMUL_THREAD_FLOOR);
+    int use_rb = 0;
+#if defined(ZAP_MM_HAVE_X86_AVX512)
+    use_rb = (flop >= (double)ZAP_MM_RB_FLOOR) && zap_cpu_has(ZAP_CPU_X86_AVX512F);
+#endif
+    /* Orchestrator (registered thread) allocates per-band packing slabs up front;
+     * the raw worker pthreads then allocate nothing (preserves the #2004/#2036
+     * GC-safety invariant). */
+    int band_count = serial ? 1 : nthreads;
+    double *packA_all = NULL, *packB_all = NULL;
+    size_t packA_sz = (size_t)ZAP_MM_MC * ZAP_MM_KC;
+    size_t packB_sz = (size_t)ZAP_MM_KC * ZAP_MM_NC;
+    if (use_rb) {
+        packA_all =
+            (double *)zap_buf((size_t)band_count * packA_sz * sizeof(double));
+        packB_all =
+            (double *)zap_buf((size_t)band_count * packB_sz * sizeof(double));
+    }
+    if (serial) {
+        if (use_rb)
+#if defined(ZAP_MM_HAVE_X86_AVX512)
+            zap_mm_band_rb_f64(A, B, C, 0, m, n, kk, packA_all, packB_all);
+#else
+            (void)0;
+#endif
+        else
+            zap_matmul_band_f_scalar(A, B, C, 0, m, n, kk);
+    } else {
+        pthread_t th[ZAP_MATMUL_MAX_THREADS];
+        int th_ok[ZAP_MATMUL_MAX_THREADS];
+        ZapMMArgsF args[ZAP_MATMUL_MAX_THREADS];
+        int64_t base = m / nthreads, rem = m % nthreads, lo = 0;
+        for (int w = 0; w < nthreads; w++) {
+            int64_t rows = base + (w < rem ? 1 : 0);
+            args[w].A = A;
+            args[w].B = B;
+            args[w].C = C;
+            args[w].i0 = lo;
+            args[w].i1 = lo + rows;
+            args[w].n = n;
+            args[w].kk = kk;
+            args[w].use_rb = use_rb;
+            args[w].packA = use_rb ? packA_all + (size_t)w * packA_sz : NULL;
+            args[w].packB = use_rb ? packB_all + (size_t)w * packB_sz : NULL;
+            lo += rows;
+            th_ok[w] = 0;
+            if (w == 0) continue; /* band 0 runs on the calling thread */
+            th_ok[w] = (pthread_create(&th[w], NULL, zap_matmul_worker_f,
+                                       &args[w]) == 0);
+        }
+        zap_matmul_worker_f(&args[0]);
+        for (int w = 1; w < nthreads; w++) {
+            if (th_ok[w])
+                pthread_join(th[w], NULL);
+            else /* spawn failed: compute the band inline */
+                zap_matmul_worker_f(&args[w]);
+        }
+    }
+    if (!in_place)
+        for (int64_t x = 0; x < nc; x++) arr_store_f(res, x, C[x]);
+}
 
 /* Numeric acceleration seam (#912, D-0179), defined in zapblas.inc.c at the end
  * of this file. Forward-declared here so the matmul dispatch can consult the
