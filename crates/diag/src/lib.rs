@@ -477,6 +477,11 @@ define_codes! {
         "A variant field name does not exist on the variant.";
     ZAP4064 = 4064 : "variant field type mismatch",
         "A value given for a variant field has the wrong type.";
+    ZAP4065 = 4065 : "type has no such attribute",
+        "Attribute (`.name`) access was used on a value whose type exposes no \
+         such attribute. A tuple, scalar, or built-in collection has no named \
+         fields — index a tuple with `t[0]` and call a method with `t.m(...)`. \
+         (Python raises `AttributeError` here.)";
     ZAP4070 = 4070 : "type is not iterable",
         "A value used in a `for`/iteration context is of a type that defines no \
          `__iter__`.";

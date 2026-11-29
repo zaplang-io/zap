@@ -891,8 +891,16 @@ impl StructCtx {
     }
 
     /// Index and type of `name` in struct `sid`.
+    ///
+    /// Uses a checked `get` rather than a bare index: an interned tuple's struct
+    /// id lies past the end of the declared-struct `fields` table, and an
+    /// attribute access on a tuple that reached lowering (sema rejects it first,
+    /// #1837) would otherwise panic with an out-of-bounds index. A sid with no
+    /// field table (a tuple, or any id outside the declared structs) simply has
+    /// no such field, so the caller reports a clean "no field" error.
     fn field(&self, sid: u32, name: &str) -> Option<(u32, Ty)> {
-        self.fields[sid as usize]
+        self.fields
+            .get(sid as usize)?
             .iter()
             .enumerate()
             .find(|(_, (n, _))| n == name)
