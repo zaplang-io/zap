@@ -934,26 +934,64 @@ double zap_array_dotf(void *ap, void *bp) {
 /* Blocked + SIMD matmul floor kernel (#913, D-0180). The D-0172 scalar triple
  * loop read every element through `mm_load_*` (a per-element dtype switch) and
  * walked B down a column (stride n), so it neither vectorized nor used cache.
- * Here we materialize A (m×kk) and B (kk×n) into contiguous accumulator-typed
- * buffers ONCE, then run the cache-friendly `ikj` order: the innermost loop is a
- * contiguous SAXPY over a result row (`C[i,j] += a * B[t,j]`), which the compiler
- * vectorizes at -O2. Per output cell the k-accumulation keeps its increasing-`t`
- * order, so results are BIT-IDENTICAL to the scalar kernel for every dtype (no
- * floating-point reassociation). This is the own-kernel FLOOR (#914): simple,
- * exact, portable; register/cache tiling and the BLAS hand-off are the ceiling,
- * dispatched at #904. Accumulator is `double` (float out) or `int64_t` (integer
- * out), matching D-0172; `arr_store_*` narrows to the result dtype. */
-#define ZAP_MATMUL_KERNEL(suffix, acctype, load)                               \
+ * Here we run the cache-friendly `ikj` order over contiguous accumulator-typed
+ * buffers: the innermost loop is a contiguous SAXPY over a result row
+ * (`C[i,j] += a * B[t,j]`), which the compiler vectorizes at -O2. Per output
+ * cell the k-accumulation keeps its increasing-`t` order, so results are
+ * BIT-IDENTICAL to the scalar kernel for every dtype (no floating-point
+ * reassociation). This is the own-kernel FLOOR (#914): simple, exact, portable;
+ * register/cache tiling and the BLAS hand-off are the ceiling, dispatched at
+ * #904. Accumulator is `double` (float out) or `int64_t` (integer out), matching
+ * D-0172; `arr_store_*` narrows to the result dtype.
+ *
+ * Zero-copy fast path (#1739, mirroring the #1735 BLAS change): the operands have
+ * already been run through `zap_array_contig` by `zap_array_matmul`, so each is
+ * dense row-major (its only possible non-triviality is a non-zero `off` from a
+ * contiguous view). When an operand is already the accumulator dtype (`dcode`)
+ * we read its backing pointer (`data + off`) directly instead of materializing a
+ * fresh buffer and copying element-by-element through `load` (`mm_load_*`); the
+ * copy-and-widen path is kept only for a narrower/mismatched operand that
+ * genuinely promotes into `acctype` (f32/i32/i16, the unsigned types, bool).
+ * Likewise, when the
+ * result array is already the accumulator dtype (`res->dtype == dcode`; always
+ * true for i64/f64 out) the `ikj` loop accumulates straight into `res->data`
+ * (freshly allocated by the caller: dense, `off == 0`), so there is no separate
+ * `C` buffer and no element-by-element copy-back; an f32 result (acctype is
+ * `double`) still needs a scratch `C` and the narrowing `arr_store_f` copy-back.
+ * EITHER WAY `C` must be zeroed first — unlike the BLAS `beta == 0` overwrite,
+ * this kernel `+=`-accumulates, and `res->data` / the `zap_buf` scratch
+ * (GC_MALLOC_ATOMIC) are not pre-zeroed. Results are unchanged (same order). */
+#define ZAP_MATMUL_KERNEL(suffix, acctype, dcode, load)                        \
     static void zap_matmul_##suffix(ZapArray *a, ZapArray *b, ZapArray *res,    \
                                     int64_t m, int64_t n, int64_t kk) {         \
         int64_t na = m * kk, nb = kk * n, nc = m * n;                          \
-        acctype *A = (acctype *)zap_buf((size_t)(na > 0 ? na : 0) * sizeof(acctype)); \
-        acctype *B = (acctype *)zap_buf((size_t)(nb > 0 ? nb : 0) * sizeof(acctype)); \
-        acctype *C = (acctype *)zap_buf((size_t)(nc > 0 ? nc : 0) * sizeof(acctype)); \
-        for (int64_t x = 0; x < na; x++)                                       \
-            A[x] = (acctype)load(a, x);                                        \
-        for (int64_t x = 0; x < nb; x++)                                       \
-            B[x] = (acctype)load(b, x);                                        \
+        const acctype *A;                                                      \
+        const acctype *B;                                                      \
+        if (a->dtype == (dcode)) {                                            \
+            A = (const acctype *)a->data + a->off; /* already acctype, dense */ \
+        } else {                                                              \
+            acctype *tmpa =                                                    \
+                (acctype *)zap_buf((size_t)(na > 0 ? na : 0) * sizeof(acctype)); \
+            for (int64_t x = 0; x < na; x++)                                   \
+                tmpa[x] = (acctype)load(a, x); /* promote narrower dtype */     \
+            A = tmpa;                                                          \
+        }                                                                      \
+        if (b->dtype == (dcode)) {                                            \
+            B = (const acctype *)b->data + b->off;                             \
+        } else {                                                              \
+            acctype *tmpb =                                                    \
+                (acctype *)zap_buf((size_t)(nb > 0 ? nb : 0) * sizeof(acctype)); \
+            for (int64_t x = 0; x < nb; x++)                                   \
+                tmpb[x] = (acctype)load(b, x);                                 \
+            B = tmpb;                                                          \
+        }                                                                      \
+        /* Accumulate into `res->data` when it is already `acctype`; else into a  \
+         * scratch buffer that `arr_store_##suffix` narrows back (f32 out). */    \
+        int in_place = (res->dtype == (dcode));                                \
+        acctype *C = in_place                                                  \
+                         ? (acctype *)res->data                               \
+                         : (acctype *)zap_buf(                                 \
+                               (size_t)(nc > 0 ? nc : 0) * sizeof(acctype));    \
         for (int64_t x = 0; x < nc; x++)                                       \
             C[x] = (acctype)0;                                                 \
         for (int64_t i = 0; i < m; i++) {                                      \
@@ -965,11 +1003,12 @@ double zap_array_dotf(void *ap, void *bp) {
                     crow[j] += av * brow[j];                                   \
             }                                                                  \
         }                                                                      \
-        for (int64_t x = 0; x < nc; x++)                                       \
-            arr_store_##suffix(res, x, C[x]);                                  \
+        if (!in_place)                                                        \
+            for (int64_t x = 0; x < nc; x++)                                   \
+                arr_store_##suffix(res, x, C[x]);                             \
     }
-ZAP_MATMUL_KERNEL(f, double, mm_load_f)
-ZAP_MATMUL_KERNEL(i, int64_t, mm_load_i)
+ZAP_MATMUL_KERNEL(f, double, DTYPE_F64, mm_load_f)
+ZAP_MATMUL_KERNEL(i, int64_t, DTYPE_I64, mm_load_i)
 
 /* Numeric acceleration seam (#912, D-0179), defined in zapblas.inc.c at the end
  * of this file. Forward-declared here so the matmul dispatch can consult the
