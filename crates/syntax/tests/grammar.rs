@@ -425,6 +425,11 @@ const CORPUS: &[Case] = &[
     // ---- expressions ----
     case("lambda", Accept, "auto f = lambda x: x + 1\n"),                       // D-0026
     case("ternary", Accept, "auto y = a if b else c\n"),
+    case("cast_expr", Accept, "auto n = a as int64\n"), // Any downcast, #1727
+    case("cast_expr", Accept, "auto a = x as Any\n"),   // Any widening box, #1727
+    case("cast_expr", Accept, "auto xs = a as list[int64]\n"), // generic target, #1727
+    // The `with EXPR as NAME` binding `as` is NOT the cast — it still binds a name.
+    case("with_stmt", Accept, "with f() as g:\n    pass\n"),
     case("comp_for", Accept, "auto xs = [x for x in ys]\n"),                    // comprehension
     case("dict_comp", Accept, "auto d = {k: v for k in ks}\n"),
     case("dict_items", Accept, "auto d = {1: 2, 3: 4}\n"),

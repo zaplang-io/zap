@@ -288,7 +288,8 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::Yield { span, .. }
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
-        | Expr::TypeArg { span, .. } => *span,
+        | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. } => *span,
     }
 }
 
@@ -4171,6 +4172,24 @@ impl Mono<'_> {
             // must be *folded* at mono — e.g. `comptime len(info.fields)` outside a
             // loop — is a follow-up; v1 unwraps.)
             Expr::Comptime { expr, .. } => self.rewrite_expr(expr, env, expected),
+            // `expr as T` — the `Any` boundary cast (#1727). Rewrite the operand
+            // and substitute the target type, so a cast whose target is a generic
+            // type parameter (`x as T` inside a `[T]` helper) monomorphizes to the
+            // concrete type; the expression's type is that (possibly substituted)
+            // target — `Any` for a box, the concrete type for a checked downcast.
+            Expr::Cast { expr, ty, span } => {
+                let (inner, _) = self.rewrite_expr(expr, env, None)?;
+                let ty2 = self.apply_subst(ty);
+                let cty = CTy::Ty(ty2.clone());
+                Ok((
+                    Expr::Cast {
+                        expr: Box::new(inner),
+                        ty: Box::new(ty2),
+                        span: *span,
+                    },
+                    cty,
+                ))
+            }
             Expr::Binary { op, lhs, rhs, span } => {
                 // Infer the operands so a binary expression carries a type into
                 // generic-argument unification (#1128), mirroring sema's binary

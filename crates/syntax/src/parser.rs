@@ -4443,6 +4443,15 @@ struct Parser {
     /// The original source, kept so a node can echo its exact spelling by span
     /// (power-assert, D-0054). Empty when the source was not supplied.
     src: String,
+    /// Whether an `expr as T` cast (#1727) may be consumed at the current
+    /// expression's top level. `true` normally; set `false` only while parsing
+    /// the subject of a `with EXPR as NAME` / `case comptime … in ITER as BIND`
+    /// head, where the trailing `as` binds a *name*, not a type, and is consumed
+    /// by those parsers themselves. Reset to `true` on entry to every nested
+    /// expression (`parse_expr`), so a parenthesized / call-argument cast inside
+    /// such a head still parses — only the head's own top-level `as` is left for
+    /// the binding. See [`Parser::parse_cast`].
+    allow_as_cast: bool,
 }
 
 impl Parser {
@@ -4456,6 +4465,7 @@ impl Parser {
             pos: 0,
             errors: Vec::new(),
             src: src.to_string(),
+            allow_as_cast: true,
         }
     }
 
@@ -6198,7 +6208,9 @@ impl Parser {
             }
         };
         self.expect_kw(Keyword::In, "'in'");
-        let iter = self.parse_expr();
+        // The trailing `as BIND` here binds the comptime per-variant handle, not
+        // a cast (#1727), so the subject's top-level `as` is left for us.
+        let iter = self.parse_expr_nocast();
         let bind = if self.eat_kw(Keyword::As) {
             Some(self.pattern_capture_name())
         } else {
@@ -6334,7 +6346,9 @@ impl Parser {
         let mut items = Vec::new();
         loop {
             let istart = self.peek_span().start;
-            let expr = self.parse_expr();
+            // The `with EXPR as NAME` alias binds a name, not a cast target
+            // (#1727), so the subject's top-level `as` is left for us here.
+            let expr = self.parse_expr_nocast();
             let alias = if self.eat_kw(Keyword::As) {
                 Some(self.ident("binding name"))
             } else {
@@ -6895,11 +6909,32 @@ impl Parser {
     // --- expressions ---
 
     fn parse_expr(&mut self) -> Expr {
+        self.parse_expr_impl(true)
+    }
+
+    /// Parse an expression whose **top-level** `as` is NOT a cast: the subject of
+    /// a `with EXPR as NAME` / `case comptime … in ITER as BIND` head, where the
+    /// trailing `as` binds a name and those parsers consume it. A cast nested in
+    /// parentheses / call arguments still parses (every nested `parse_expr`
+    /// re-enables casts). See [`Parser::parse_cast`] and the `allow_as_cast`
+    /// field (#1727).
+    fn parse_expr_nocast(&mut self) -> Expr {
+        self.parse_expr_impl(false)
+    }
+
+    fn parse_expr_impl(&mut self, allow_cast: bool) -> Expr {
         if self.is_kw(Keyword::Lambda) {
             return self.parse_lambda();
         }
         let start = self.peek_span().start;
+        // The cast operator (`expr as T`, #1727) is consumed down in
+        // [`Parser::parse_cast`]; gate it for just this expression's own level by
+        // toggling the flag around the operand parse, then restoring it so the
+        // ternary branches and any enclosing context are unaffected.
+        let prev = self.allow_as_cast;
+        self.allow_as_cast = allow_cast;
         let value = self.parse_or_expr();
+        self.allow_as_cast = prev;
         if self.eat_kw(Keyword::If) {
             let cond = self.parse_or_expr();
             self.expect_kw(Keyword::Else, "'else'");
@@ -6912,6 +6947,29 @@ impl Parser {
             };
         }
         value
+    }
+
+    /// `operand [as TYPE]*` — the `Any` boundary cast (#1727, ADR
+    /// `decisions/lang/1724-any-type.md`). It binds tighter than the binary
+    /// operators (it wraps a single operand, so `a + x as T` is `a + (x as T)`
+    /// and `x as T + 1` is `(x as T) + 1`) and looser than the unary prefixes
+    /// (`parse_operand` consumes those first), matching Rust's `as`. Only
+    /// consumed while [`Parser::allow_as_cast`] holds, so the `with`/`import`/
+    /// pattern binding `as` is never stolen. The target is a full type
+    /// ([`Parser::parse_type`]), so `x as list[int64]` / `x as (A, B)` parse.
+    fn parse_cast(&mut self) -> Expr {
+        let start = self.peek_span().start;
+        let mut e = self.parse_operand();
+        while self.allow_as_cast && self.is_kw(Keyword::As) {
+            self.bump();
+            let ty = self.parse_type();
+            e = Expr::Cast {
+                expr: Box::new(e),
+                ty: Box::new(ty),
+                span: self.span_from(start),
+            };
+        }
+        e
     }
 
     fn parse_lambda(&mut self) -> Expr {
@@ -7004,7 +7062,7 @@ impl Parser {
     /// (see [`is_chain_cmp`] and [`Expr::Compare`]).
     fn parse_bin(&mut self, min_bp: u8) -> Expr {
         let start = self.peek_span().start;
-        let mut lhs = self.parse_operand();
+        let mut lhs = self.parse_cast();
         loop {
             // Regex bind (`=~` / `!~`) at comparison precedence.
             if matches!(self.peek(), TokenKind::RegexBind | TokenKind::RegexNotBind) {

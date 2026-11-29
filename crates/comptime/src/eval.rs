@@ -58,6 +58,12 @@ impl<'a> Evaluator<'a> {
             Expr::Imaginary(_, span) => {
                 Err(CtError::not_available("imaginary/complex value", *span))
             }
+            // `expr as T` — the `Any` boundary cast (#1727) is a runtime
+            // box/unbox (a descriptor compare, possibly raising `TypeError`), so
+            // it has no compile-time value.
+            Expr::Cast { span, .. } => {
+                Err(CtError::not_available("`as` cast (Any box/unbox)", *span))
+            }
             Expr::Str {
                 value,
                 bytes,
@@ -1379,6 +1385,7 @@ pub(crate) fn expr_span(e: &Expr) -> Span {
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
         | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. }
         | Expr::Comptime { span, .. } => *span,
     }
 }

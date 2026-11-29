@@ -1465,7 +1465,9 @@ impl Walk {
                 self.expr(key);
                 self.expr(value);
             }
-            Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } => self.expr(expr),
+            Expr::Comptime { expr, .. } | Expr::Unary { expr, .. } | Expr::Cast { expr, .. } => {
+                self.expr(expr)
+            }
             Expr::Binary { lhs, rhs, .. } => {
                 self.expr(lhs);
                 self.expr(rhs);
@@ -1592,6 +1594,7 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::Yield { span, .. }
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
-        | Expr::TypeArg { span, .. } => *span,
+        | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. } => *span,
     }
 }

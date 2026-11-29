@@ -409,6 +409,13 @@ fn visit_non_slot_operands(i: &Inst, f: &mut dyn FnMut(Value)) {
         // `Any(x)` stores its payload into the two-word box (#1724), exactly as
         // `IfaceMake` stores `data` into the fat pointer.
         Inst::AnyMake { data, .. } => f(*data),
+        // Unbox reads (`isinstance` / `x as T`, #1727) take the `Any` value as a
+        // real operand — visiting it conservatively demotes its alloca, exactly
+        // as the dispatch reads of a fat pointer do (heap-safe: the two-word box
+        // is never wrongly stack-promoted out from under the GC tracer).
+        Inst::AnyGetDesc { any, .. } | Inst::AnyGetData { any, .. } => f(*any),
+        // `AnyDescOf` names a static descriptor global — no value operand.
+        Inst::AnyDescOf { .. } => {}
         Inst::IfaceCall { iface, args, .. } | Inst::IfaceInvoke { iface, args, .. } => {
             f(*iface);
             for a in args {

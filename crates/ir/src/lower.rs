@@ -2405,6 +2405,35 @@ fn subst_self(t: &ast::Type, self_name: &str) -> ast::Type {
     }
 }
 
+/// The canonical [`AnyDesc`] an IR payload type boxes to (#1724/#1727), the one
+/// shared by the `Any` box ([`Inst::AnyMake`]) and the unbox surface
+/// ([`Inst::AnyGetData`] / [`Inst::AnyDescOf`]): a box and a later `isinstance`
+/// / `x as T` on the same type therefore name the *same* descriptor, so the
+/// runtime pointer-identity compare holds. `None` for a payload the `Any`
+/// surface does not admit — sema rejects those up front, so a `None` here is a
+/// lowering-internal invariant violation, surfaced as a clean error.
+fn any_desc_for_ty(ty: &Ty) -> Option<AnyDesc> {
+    Some(match ty {
+        Ty::I1 => AnyDesc::Bool,
+        Ty::Char => AnyDesc::Char,
+        Ty::I8 => AnyDesc::I8,
+        Ty::I16 => AnyDesc::I16,
+        Ty::I32 => AnyDesc::I32,
+        Ty::I64 => AnyDesc::I64,
+        Ty::F32 => AnyDesc::F32,
+        Ty::F64 => AnyDesc::F64,
+        // `str` is the pointer-shaped scalar leaf the surface admits (the other
+        // `Ty::Ptr` payloads are rejected by sema's `any_boxable`).
+        Ty::Ptr => AnyDesc::Str,
+        Ty::List(_) => AnyDesc::List,
+        Ty::Dict(_, _) => AnyDesc::Dict,
+        Ty::Set(_) => AnyDesc::Set,
+        // A user struct or a tier-3 enum's tagged-struct pointer.
+        Ty::Struct(sid) => AnyDesc::Struct(*sid),
+        _ => return Option::None,
+    })
+}
+
 fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
     match t {
         ast::Type::Named { name, args, .. } => match name.as_str() {
@@ -7969,6 +7998,162 @@ impl<'a> FnLower<'a> {
 
     // --- expressions ---
 
+    /// Box a value into an `Any` (#1724): emit the two-word `{desc, data}`
+    /// value. `None` is the none-descriptor leaf (recognized syntactically, as
+    /// the literal infers to `Unknown`); otherwise the payload's IR type selects
+    /// the descriptor and inline-vs-heap storage. Re-boxing an `Any` is the
+    /// identity. Shared by the `Any(x)` call and the `x as Any` cast (#1727), so
+    /// both widening spellings lower identically.
+    fn lower_any_box(&mut self, arg: &Expr) -> Result<(Value, Ty), LowerError> {
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        if matches!(arg, Expr::None(_)) {
+            let data = self.iconst(Ty::I64, 0);
+            let d = self.new_value(any_ty);
+            self.emit(Inst::AnyMake {
+                dest: d,
+                data,
+                desc: AnyDesc::None,
+            });
+            return Ok((d, any_ty));
+        }
+        let (v, vt) = self.expr(arg)?;
+        // Idempotent: `Any(x)` / `x as Any` where `x` is already an `Any` is `x`.
+        if vt == any_ty {
+            return Ok((v, any_ty));
+        }
+        let desc = any_desc_for_ty(&vt).ok_or_else(|| {
+            err(format!(
+                "cannot box a value of IR type {vt:?} into `Any` yet (#1724)"
+            ))
+        })?;
+        let d = self.new_value(any_ty);
+        self.emit(Inst::AnyMake {
+            dest: d,
+            data: v,
+            desc,
+        });
+        Ok((d, any_ty))
+    }
+
+    /// Lower `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
+    /// descriptor compare `x.desc == &desc_T` yielding `bool`. The second
+    /// argument is a *type* written in expression position, converted to an
+    /// [`ast::Type`] (`expr_to_type`) and resolved to its canonical descriptor.
+    /// Only an `Any` receiver is supported in this slice (the static-receiver
+    /// const-fold is #1383's deferred half).
+    fn lower_isinstance(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 2 {
+            return Err(err("isinstance() takes exactly two arguments"));
+        }
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        let (v, vt) = self.expr(&args[0].value)?;
+        if vt != any_ty {
+            return Err(err(
+                "isinstance() currently requires an `Any` receiver (#1727); the \
+                 static-receiver form is a follow-up (#1383)",
+            ));
+        }
+        let target = resolve_ty(&expr_to_type(&args[1].value)?, &self.ctx.tyenv())?;
+        let desc = any_desc_for_ty(&target).ok_or_else(|| {
+            err(format!(
+                "isinstance() second argument resolves to IR type {target:?}, which \
+                 is not a type an `Any` can hold (#1727)"
+            ))
+        })?;
+        let actual = self.new_value(Ty::Ptr);
+        self.emit(Inst::AnyGetDesc {
+            dest: actual,
+            any: v,
+        });
+        let expected = self.new_value(Ty::Ptr);
+        self.emit(Inst::AnyDescOf {
+            dest: expected,
+            desc,
+        });
+        let out = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: out,
+            pred: CmpPred::Eq,
+            lhs: actual,
+            rhs: expected,
+        });
+        Ok((out, Ty::I1))
+    }
+
+    /// Lower an `expr as T` cast (#1727, ADR `decisions/lang/1724-any-type.md`).
+    /// `x as Any` boxes (`lower_any_box`); an `Any`-typed receiver cast to a
+    /// concrete `T` is the **checked downcast**: a runtime descriptor compare
+    /// (`x.desc == &desc_T` — pointer identity *is* type identity, ADR #7),
+    /// unboxing the payload on a match and raising a catchable `TypeError` on a
+    /// mismatch. The raise is a `throwing_call` (invoke), so an active
+    /// `try`/`except` catches it rather than the program terminating.
+    fn lower_cast(&mut self, expr: &Expr, ty: &ast::Type) -> Result<(Value, Ty), LowerError> {
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        let target = resolve_ty(ty, &self.ctx.tyenv())?;
+        // `x as Any` — the explicit widening box.
+        if target == any_ty {
+            return self.lower_any_box(expr);
+        }
+        // `anyval as T` — the checked downcast. Sema guarantees the receiver is
+        // an `Any` and the target a boxable payload; re-check defensively.
+        let (v, vt) = self.expr(expr)?;
+        if vt != any_ty {
+            return Err(err(
+                "`as` cast operand is not an `Any` (sema should have rejected this)",
+            ));
+        }
+        let desc = any_desc_for_ty(&target).ok_or_else(|| {
+            err(format!(
+                "cannot downcast `Any` to IR type {target:?} (#1727)"
+            ))
+        })?;
+        // actual = the boxed value's descriptor word; expected = the canonical
+        // descriptor for `T`. Within the whole-program AOT binary a single
+        // pointer compare decides the match (ADR #7).
+        let actual = self.new_value(Ty::Ptr);
+        self.emit(Inst::AnyGetDesc {
+            dest: actual,
+            any: v,
+        });
+        let expected = self.new_value(Ty::Ptr);
+        self.emit(Inst::AnyDescOf {
+            dest: expected,
+            desc,
+        });
+        let matched = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: matched,
+            pred: CmpPred::Eq,
+            lhs: actual,
+            rhs: expected,
+        });
+        let ok_bb = self.new_block();
+        let fail_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: matched,
+            then_bb: ok_bb,
+            else_bb: fail_bb,
+        });
+        // Mismatch: raise `TypeError` naming the actual + expected type (the
+        // runtime helper reads both descriptors' `name`, #1726). A throwing call
+        // so `try`/`except` can catch it; the normal edge is never taken.
+        self.position(fail_bb);
+        self.throwing_call(None, "zap_any_cast_fail", vec![actual, expected]);
+        if !self.terminated() {
+            self.set_term(Term::Unreachable);
+        }
+        // Match: unbox the payload word as `T` (inline-scalar load or heap
+        // pointer read, mirroring the box, #1725).
+        self.position(ok_bb);
+        let out = self.new_value(target);
+        self.emit(Inst::AnyGetData {
+            dest: out,
+            any: v,
+            desc,
+        });
+        Ok((out, target))
+    }
+
     fn expr(&mut self, e: &Expr) -> Result<(Value, Ty), LowerError> {
         match e {
             Expr::Int(s, _) => {
@@ -8687,6 +8872,10 @@ impl<'a> FnLower<'a> {
             // types; it is lowered where that type is available (a call argument,
             // an annotated binding, or a `fn(...)`-returning `return`). A lambda
             // in an un-annotated context cannot be typed.
+            // `expr as T` — the `Any` boundary cast (#1727, ADR
+            // `decisions/lang/1724-any-type.md`). `x as Any` boxes (reusing the
+            // `Any(x)` path); `anyval as T` is the checked downcast.
+            Expr::Cast { expr, ty, .. } => self.lower_cast(expr, ty),
             Expr::Lambda { .. } => Err(err(
                 "cannot infer this lambda's type here; give it a function-typed \
                  context, e.g. a `fn(T)->R` parameter, annotation, or return type",
@@ -10042,60 +10231,17 @@ impl<'a> FnLower<'a> {
                 }
                 return Ok((self.coerce(v, vt, Ty::Bigint), Ty::Bigint));
             }
+            if fname == "isinstance" {
+                // `isinstance(x, T)` on an `Any` receiver (#1727): a RUNTIME
+                // descriptor compare `x.desc == &desc_T` yielding `bool`, unlike
+                // the static-receiver const-fold (#1383, deferred).
+                return self.lower_isinstance(args);
+            }
             if fname == "Any" {
                 // Box a value into an `Any` (#1724): emit the two-word
-                // `{desc, data}` value. `None` is the none-descriptor leaf
-                // (recognized syntactically, as the literal infers to `Unknown`);
-                // otherwise the payload's IR type selects the descriptor and the
-                // inline-vs-heap storage. Re-boxing an `Any` is the identity.
-                let any_ty = Ty::Struct(self.ctx.any_sid);
-                if matches!(&args[0].value, Expr::None(_)) {
-                    let data = self.iconst(Ty::I64, 0);
-                    let d = self.new_value(any_ty);
-                    self.emit(Inst::AnyMake {
-                        dest: d,
-                        data,
-                        desc: AnyDesc::None,
-                    });
-                    return Ok((d, any_ty));
-                }
-                let (v, vt) = self.expr(&args[0].value)?;
-                // Idempotent: `Any(x)` where `x` is already an `Any` is `x`.
-                if vt == any_ty {
-                    return Ok((v, any_ty));
-                }
-                let desc = match vt {
-                    Ty::I1 => AnyDesc::Bool,
-                    Ty::Char => AnyDesc::Char,
-                    Ty::I8 => AnyDesc::I8,
-                    Ty::I16 => AnyDesc::I16,
-                    Ty::I32 => AnyDesc::I32,
-                    Ty::I64 => AnyDesc::I64,
-                    Ty::F32 => AnyDesc::F32,
-                    Ty::F64 => AnyDesc::F64,
-                    // `str` is the only pointer-shaped payload the surface admits
-                    // here (sema rejects the other `Ty::Ptr` payloads — `py`,
-                    // function values — as not-yet-boxable).
-                    Ty::Ptr => AnyDesc::Str,
-                    Ty::List(_) => AnyDesc::List,
-                    Ty::Dict(_, _) => AnyDesc::Dict,
-                    Ty::Set(_) => AnyDesc::Set,
-                    // A user struct or a tier-3 enum's tagged-struct pointer: use
-                    // the per-type descriptor codegen emits for that layout.
-                    Ty::Struct(sid) => AnyDesc::Struct(sid),
-                    other => {
-                        return Err(err(format!(
-                            "cannot box a value of IR type {other:?} into `Any` yet (#1724)"
-                        )));
-                    }
-                };
-                let d = self.new_value(any_ty);
-                self.emit(Inst::AnyMake {
-                    dest: d,
-                    data: v,
-                    desc,
-                });
-                return Ok((d, any_ty));
+                // `{desc, data}` value. Shared with the `x as Any` cast surface
+                // (#1727), so both widening spellings lower identically.
+                return self.lower_any_box(&args[0].value);
             }
             if fname == "complex" {
                 if args.is_empty() {
@@ -18680,6 +18826,7 @@ fn expr_span(e: &Expr) -> Span {
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
         | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. }
         | Expr::Comptime { span, .. } => *span,
     }
 }
@@ -18898,6 +19045,9 @@ fn collect_free_names(
             }
         }
         Expr::Comptime { expr, .. } => collect_free_names(expr, bound, out, seen),
+        // `expr as T` (#1727): the target type has no free value names; descend
+        // into the operand only.
+        Expr::Cast { expr, .. } => collect_free_names(expr, bound, out, seen),
         Expr::Int(..)
         | Expr::Float(..)
         | Expr::Imaginary(..)

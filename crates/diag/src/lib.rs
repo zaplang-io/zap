@@ -548,6 +548,17 @@ define_codes! {
          none-descriptor, so an `Any` value can itself be the boxed `None` \
          (`Any(None)`). Write the type as `Any` and box an absent value with \
          `Any(None)` instead of wrapping `Any` in `Optional`.";
+    ZAP4093 = 4093 : "invalid `Any` downcast",
+        "The `Any` unbox surface (#1727, decisions/lang/1724-any-type.md) gets a \
+         concrete type back out of an `Any`: `anyval as T` is the checked \
+         downcast (raising a catchable `TypeError` on a runtime type mismatch), \
+         `x as Any` is the widening box (equivalent to `Any(x)`), and \
+         `isinstance(anyval, T)` tests the held type at run time. In this slice \
+         the downcast/`isinstance` receiver must be an `Any`, and `T` must be a \
+         type an `Any` can hold (the static-receiver form is a follow-up, \
+         #1383). `as` is not a general-purpose conversion: use a numeric \
+         conversion (`int64(x)`, `float64(x)`, D-0020) to change a scalar's \
+         type, or box with `Any(x)` / `x as Any` before downcasting.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",

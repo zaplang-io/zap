@@ -11613,6 +11613,33 @@ const ZapTypeDesc zap_desc_ctxtoken = {(int64_t)sizeof(ZapCtxToken), ZAP_TD_PREC
  * below) consults `zap_td_is_inline` for the precise-collector `Any` trace. */
 #include "runtime/any.inc.c"
 
+/* `Any` checked-downcast failure (epic #1724, issue #1727). The checked cast
+ * `anyval as T` compares the boxed value's descriptor against the expected
+ * type's; on a mismatch, codegen invokes this with the two `ZapTypeDesc*`
+ * (actual first, expected second) and it raises a catchable `TypeError`
+ * (`ZAP_EXC_TYPE_ERROR`, flat `⊂ Exception`, #1566 family) whose message names
+ * both types. It never returns (it unwinds), so it is called via `invoke` and a
+ * `try`/`except` catches it. Defined here, not in `any.inc.c`, because it needs
+ * the exception machinery (`zap_panic_typed` / `zap_str_new`) that the
+ * standalone descriptor unit test deliberately does not link. */
+__attribute__((noreturn)) void zap_any_cast_fail(const ZapTypeDesc *actual,
+                                                 const ZapTypeDesc *expected) {
+    const char *an = (actual && actual->name) ? actual->name : "?";
+    const char *en = (expected && expected->name) ? expected->name : "?";
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     "cannot cast Any value of type '%s' to '%s'", an, en);
+    if (n < 0) {
+        n = 0;
+    }
+    if ((size_t)n >= sizeof(buf)) {
+        n = (int)sizeof(buf) - 1;
+    }
+    zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(buf, (int64_t)n));
+    /* zap_panic_typed never returns; satisfy the `noreturn` contract. */
+    abort();
+}
+
 #ifdef ZAP_GC_IMMIX
 /* Custom root: the reflection registry is a static table (not a heap object)
  * holding ZapStr* names, so it must be enumerated explicitly at each GC. */

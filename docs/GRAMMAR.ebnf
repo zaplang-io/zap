@@ -716,7 +716,22 @@ bit_xor       ::= bit_and { "^" bit_and } ;
 bit_and       ::= shift { "&" shift } ;
 shift         ::= add { ( "<<" | ">>" ) add } ;
 add           ::= term { ( "+" | "-" ) term } ;
-term          ::= factor { ( "*" | "/" | "//" | "%" | "@" ) factor } ;  (* "@" matrix multiply, PEP 465, #509 *)
+term          ::= cast_expr { ( "*" | "/" | "//" | "%" | "@" ) cast_expr } ;  (* "@" matrix multiply, PEP 465, #509 *)
+cast_expr     ::= factor { "as" type } ;
+                  (* The `Any` boundary cast (#1727, decisions/lang/
+                     1724-any-type.md). `x as Any` boxes a value into an `Any`
+                     (the one explicit widening, equivalent to `Any(x)`), and
+                     `anyval as T` is the checked downcast back to a concrete
+                     type `T` (raising a catchable `TypeError` on a runtime type
+                     mismatch). It binds tighter than every binary operator and
+                     looser than the unary prefixes (`factor`), matching Rust's
+                     `as`: `a + x as T` is `a + (x as T)`, `x as T + 1` is
+                     `(x as T) + 1`, `-x as T` is `(-x) as T`. It is NOT a
+                     general-purpose conversion — a numeric conversion is the
+                     explicit call form `int64(x)` (D-0020). The `with EXPR as
+                     NAME` / `import … as NAME` / pattern `as NAME` bindings are
+                     a separate `as`, consumed by those productions, never this
+                     cast. *)
 factor        ::= ( "+" | "-" | "~" ) factor | power ;
 power         ::= postfix [ "**" factor ] ;
 postfix       ::= atom { trailer } ;

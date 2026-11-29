@@ -55,6 +55,13 @@ where
             expr: Box::new(f(expr)?),
             span: *span,
         },
+        // `expr as T` — the `Any` boundary cast (#1727): map the operand, keep
+        // the target type as written.
+        Expr::Cast { expr, ty, span } => Expr::Cast {
+            expr: Box::new(f(expr)?),
+            ty: ty.clone(),
+            span: *span,
+        },
         Expr::Binary { op, lhs, rhs, span } => Expr::Binary {
             op: *op,
             lhs: Box::new(f(lhs)?),

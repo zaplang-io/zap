@@ -692,7 +692,8 @@ fn expr_start(e: &Expr) -> u32 {
         | Expr::Yield { span, .. }
         | Expr::IfElse { span, .. }
         | Expr::Named { span, .. }
-        | Expr::TypeArg { span, .. } => span.start,
+        | Expr::TypeArg { span, .. }
+        | Expr::Cast { span, .. } => span.start,
     }
 }
 

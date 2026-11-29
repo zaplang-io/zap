@@ -15,6 +15,12 @@ const P_TERNARY: u8 = 1;
 const P_SEND: u8 = 5;
 const P_CMP: u8 = 6;
 const P_NOT: u8 = 4;
+// The `Any` boundary cast `expr as T` (#1727): binds tighter than every binary
+// operator (max `Mul` = 12) and looser than the unary prefixes (13), matching
+// the parser. Sharing 12 with `Mul` is only an ordering, not a conflict — it
+// parenthesizes a cast under a unary operator (`-(x as T)`) and leaves it bare
+// as a binary operand (`x as T + 1`), both round-tripping through the parser.
+const P_CAST: u8 = 12;
 const P_UNARY: u8 = 13;
 const P_POW: u8 = 14;
 const P_POSTFIX: u8 = 15;
@@ -51,6 +57,7 @@ fn prec(e: &Expr) -> u8 {
         Expr::Binary { op, .. } => binop_prec(*op).0,
         Expr::Compare { .. } => P_CMP,
         Expr::Unary { op: UnOp::Not, .. } | Expr::Comptime { .. } => P_NOT,
+        Expr::Cast { .. } => P_CAST,
         Expr::Unary { .. } | Expr::ChanRecv { .. } => P_UNARY,
         Expr::IfElse { .. } => P_TERNARY,
         Expr::Lambda { .. } => P_LAMBDA,
@@ -127,6 +134,11 @@ pub fn render(e: &Expr) -> String {
 
         // `comptime <expr>` (#1297): a keyword prefix, formatted like `not`.
         Expr::Comptime { expr, .. } => format!("comptime {}", pexpr(expr, P_NOT)),
+        // `expr as T` — the `Any` boundary cast (#1727). The operand renders at
+        // `P_CAST`, so a looser-binding operand (`(a + b) as T`) is parenthesized
+        // while a bare value or unary is not; the target uses the shared type
+        // renderer (`x as list[int64]`, `x as Any`).
+        Expr::Cast { expr, ty, .. } => format!("{} as {}", pexpr(expr, P_CAST), type_str(ty)),
         Expr::Unary { op, expr, .. } => match op {
             UnOp::Not => format!("not {}", pexpr(expr, P_NOT)),
             UnOp::Neg => format!("-{}", pexpr(expr, P_UNARY)),
