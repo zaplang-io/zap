@@ -18680,12 +18680,23 @@ fn exc_obj_key(name: &str) -> String {
 /// Stable per-name ids for user exception types. They use a disjoint range from
 /// the built-ins and have `Exception` as their implicit parent in the runtime.
 fn custom_exception_type_id(name: &str) -> i64 {
+    type_name_hash(name) as i64
+}
+
+/// The stable runtime type-id name-hash: 64-bit FNV-1a over the name bytes, masked
+/// to 61 bits, then offset by 1024 (ids < 1024 are reserved for the built-in
+/// exception hierarchy). This is the single source of truth shared by custom
+/// exception type-ids (I#471/#1278) and the `Any` descriptor `type_id` widening
+/// (epic #1724, #1726, ADR locked #7 — "a name-hash, mirroring custom exception
+/// type-ids"). The runtime mirrors this formula for its static leaf descriptors
+/// in `crates/codegen/src/runtime/any.inc.c`; codegen emits it for user types.
+pub fn type_name_hash(name: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in name.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    ((hash & 0x1fff_ffff_ffff_ffff) + 1024) as i64
+    (hash & 0x1fff_ffff_ffff_ffff) + 1024
 }
 
 /// The free variables of a lambda body (I#163), in first-seen order: every name

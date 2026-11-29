@@ -37,7 +37,9 @@ leave alone): `zap_ctx_win_x64.c`, `zap_win_a3.c`, `zap_np_iocp.{c,h}`, `zapfft.
   `array`, `str`, `os_fs`, `crypto`, `bytes`, `time_datetime`, `math_random`,
   `json`, `xml`, `url`, `collections`, `logging_argparse`, `csv`, `yaml`, `zlib`,
   `sync`, `net_http`, `tls`, `crypto_jose`, `threading`, `profile`, plus the core
-  fragments `gc.inc.c` and `race.inc.c`.
+  fragments `gc.inc.c`, `race.inc.c`, and `any.inc.c` (the `Any` type's descriptor
+  substrate — inline-scalar / none / boxed-pair leaf descriptors and
+  `zap_td_is_inline`; epic #1724).
 - `runtime/accel/` — the #139 ISA-acceleration + numeric family: `blas`, `random`,
   `cpu`, `memchr`, `arch`, `sortaccel` (`.inc.c`) and the headers `zap_cpu_features.h`
   and `ziggurat_constants.h` that those fragments `#include` (kept beside them so the

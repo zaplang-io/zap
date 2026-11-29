@@ -303,6 +303,19 @@ typedef struct ZapTypeDesc {
     int32_t kind;               /* ZAP_TD_* (see below)                         */
     int32_t n_ptrs;             /* PRECISE: number of pointer offsets           */
     const int32_t *ptr_offsets; /* PRECISE: pointer field byte offsets in payload */
+    /* Stable runtime type identity (Any epic #1724, locked #7). `type_id` is a
+     * name-hash computed exactly like a custom exception's type-id
+     * (`crates/ir/src/lower.rs` `custom_exception_type_id`: FNV-1a, masked to 61
+     * bits, +1024). `name` is the human type name. Both are per-type static costs
+     * carried on the descriptor itself (not a side table), shared by both GC
+     * builds and by codegen's emitted descriptors. Within a whole-program AOT
+     * binary, pointer identity of the descriptor *is* type identity (so unbox is a
+     * single pointer compare); `type_id` is reserved for a future cross-TU /
+     * dynamic-loading need and is NOT consumed by v1 dispatch. Appended at the END
+     * so older positional initializers that omit them remain valid (the omitted
+     * fields zero-initialise: `type_id == 0`, `name == NULL`). */
+    uint64_t type_id;
+    const char *name;
 } ZapTypeDesc;
 
 enum {
@@ -319,7 +332,24 @@ enum {
     ZAP_TD_SCOPE = 10, /* Scope: excs buffer of ZapStr* pending failures        */
     ZAP_TD_ATOMICARRAY = 11, /* ZapAtomicArray: slots buffer of CAS-able words  */
     ZAP_TD_DEQUE = 12, /* ZapDeque: ring buffer of element words (#983)         */
-    ZAP_TD_BYTEARRAY = 13 /* ZapByteArray: {len,cap,data}; forward the atomic data slot (#1385) */
+    ZAP_TD_BYTEARRAY = 13, /* ZapByteArray: {len,cap,data}; forward the atomic data slot (#1385) */
+    /* Any epic #1724. A tagged-inline `Any` scalar leaf (`bool`/`char`/`int*`/
+     * `float*`): its value is stored INLINE in the `Any`'s `data` word, never
+     * heap-allocated, so an `Any` slot bearing this descriptor carries NO heap
+     * pointer and the tracer must skip its `data` word. These descriptors are
+     * never stamped into a heap object's header (there is no SCALAR heap object);
+     * they only appear as an `Any`'s `desc`. */
+    ZAP_TD_SCALAR = 14,
+    /* Any epic #1724. The `None` leaf: an `Any` bearing the none-descriptor spans
+     * "no value" (so `Optional[Any]` is redundant). Like a scalar leaf, its `data`
+     * word carries no heap pointer and the tracer skips it. */
+    ZAP_TD_NONE = 15,
+    /* Any epic #1724. A boxed `Any` pair `{ const ZapTypeDesc* desc, void* data }`
+     * materialised as its own heap cell (e.g. a `list[Any]` element word points at
+     * one). The tracer skips word 0 (`desc` is a static global, like an interface
+     * `itable`) and consults it to decide whether word 1 (`data`) is a heap
+     * pointer to trace/relocate or an inline scalar to skip. */
+    ZAP_TD_ANY = 16
 };
 
 /* Runtime-internal container descriptors (defined at the bottom of this file). */
@@ -343,6 +373,26 @@ extern const ZapTypeDesc zap_desc_bytearray; /* ZapByteArray (#1385): {len,cap,d
 extern const ZapTypeDesc zap_desc_ctxvar;  /* ContextVar[T] key object (#1237)   */
 extern const ZapTypeDesc zap_desc_ctxnode; /* ContextVar binding node (#1237)    */
 extern const ZapTypeDesc zap_desc_ctxtoken;/* ContextVar reset token (#1237)     */
+
+/* Any epic #1724 (`runtime/any.inc.c`). The finite set of inline-scalar leaf
+ * descriptors an `Any` can tag, the none-descriptor, and the boxed-pair cell
+ * descriptor. Each is a single canonical static global, so pointer identity of
+ * the descriptor is type identity within the AOT binary. */
+extern const ZapTypeDesc zap_desc_bool;
+extern const ZapTypeDesc zap_desc_char;
+extern const ZapTypeDesc zap_desc_int8;
+extern const ZapTypeDesc zap_desc_int16;
+extern const ZapTypeDesc zap_desc_int32;
+extern const ZapTypeDesc zap_desc_int64;
+extern const ZapTypeDesc zap_desc_float32;
+extern const ZapTypeDesc zap_desc_float64;
+extern const ZapTypeDesc zap_desc_none; /* the `None` leaf                        */
+extern const ZapTypeDesc zap_desc_any;  /* a boxed `Any` pair {desc,data} cell    */
+/* True when an `Any` bearing descriptor `d` stores its value INLINE in the `data`
+ * word (a scalar leaf or `None`) rather than as a heap pointer. The GC tracer and
+ * the unbox path (#1727) consult this to decide whether an `Any`'s `data` word is
+ * a heap pointer. Defined in `runtime/any.inc.c`. */
+static inline int zap_td_is_inline(const ZapTypeDesc *d);
 
 /* Preemption guard (ticket #172): mark a window in which the current coroutine
  * must not be async-preempted (it is inside a runtime critical section that
@@ -760,7 +810,7 @@ static const int32_t zap_exc_ptr_offsets[] = {
     (int32_t)offsetof(ZapException, payload),
 };
 static const ZapTypeDesc zap_desc_exception = {
-    (int64_t)sizeof(ZapException), ZAP_TD_PRECISE, 4, zap_exc_ptr_offsets};
+    (int64_t)sizeof(ZapException), ZAP_TD_PRECISE, 4, zap_exc_ptr_offsets, 0, "Exception"};
 static void *zap_current_exc;
 
 enum {
@@ -11513,40 +11563,55 @@ static const int32_t zap_off_ctxtoken[] = {
     (int32_t)offsetof(ZapCtxToken, var),
 };
 
-const ZapTypeDesc zap_desc_atomic = {0, ZAP_TD_ATOMIC, 0, NULL};
-const ZapTypeDesc zap_desc_ptrs = {0, ZAP_TD_ATOMIC, 0, NULL};
-const ZapTypeDesc zap_desc_gstack = {0, ZAP_TD_ATOMIC, 0, NULL};
-const ZapTypeDesc zap_desc_list = {(int64_t)sizeof(ZapList), ZAP_TD_LIST, 0, NULL};
-const ZapTypeDesc zap_desc_dict = {(int64_t)sizeof(ZapDict), ZAP_TD_DICT, 0, NULL};
-const ZapTypeDesc zap_desc_set = {(int64_t)sizeof(ZapSet), ZAP_TD_SET, 0, NULL};
-const ZapTypeDesc zap_desc_heap = {(int64_t)sizeof(ZapHeap), ZAP_TD_HEAP, 0, NULL};
-const ZapTypeDesc zap_desc_chan = {(int64_t)sizeof(ZapChan), ZAP_TD_CHAN, 0, NULL};
-const ZapTypeDesc zap_desc_array = {(int64_t)sizeof(ZapArray), ZAP_TD_ARRAY, 0, NULL};
-const ZapTypeDesc zap_desc_matchobj = {(int64_t)sizeof(ZapMatch), ZAP_TD_MATCH, 0, NULL};
-const ZapTypeDesc zap_desc_scope = {(int64_t)sizeof(Scope), ZAP_TD_SCOPE, 0, NULL};
+/* `name` (6th field) is populated for the human-facing container types so a
+ * future `type(x).name` reads naturally; `type_id` (5th) stays 0 on these
+ * runtime-internal descriptors — v1 identity is pointer-identity and `type_id`
+ * is reserved for a future cross-TU need (Any ADR #1724, locked #7). The finite
+ * `Any`-boxable scalar/none/pair leaves, which DO carry a real name-hash, live in
+ * `runtime/any.inc.c`. */
+const ZapTypeDesc zap_desc_atomic = {0, ZAP_TD_ATOMIC, 0, NULL, 0, "atomic"};
+const ZapTypeDesc zap_desc_ptrs = {0, ZAP_TD_ATOMIC, 0, NULL, 0, "ptrs"};
+const ZapTypeDesc zap_desc_gstack = {0, ZAP_TD_ATOMIC, 0, NULL, 0, "gstack"};
+const ZapTypeDesc zap_desc_list = {(int64_t)sizeof(ZapList), ZAP_TD_LIST, 0, NULL, 0, "list"};
+const ZapTypeDesc zap_desc_dict = {(int64_t)sizeof(ZapDict), ZAP_TD_DICT, 0, NULL, 0, "dict"};
+const ZapTypeDesc zap_desc_set = {(int64_t)sizeof(ZapSet), ZAP_TD_SET, 0, NULL, 0, "set"};
+const ZapTypeDesc zap_desc_heap = {(int64_t)sizeof(ZapHeap), ZAP_TD_HEAP, 0, NULL, 0, "heap"};
+const ZapTypeDesc zap_desc_chan = {(int64_t)sizeof(ZapChan), ZAP_TD_CHAN, 0, NULL, 0, "chan"};
+const ZapTypeDesc zap_desc_array = {(int64_t)sizeof(ZapArray), ZAP_TD_ARRAY, 0, NULL, 0, "array"};
+const ZapTypeDesc zap_desc_matchobj =
+    {(int64_t)sizeof(ZapMatch), ZAP_TD_MATCH, 0, NULL, 0, "Match"};
+const ZapTypeDesc zap_desc_scope = {(int64_t)sizeof(Scope), ZAP_TD_SCOPE, 0, NULL, 0, "Scope"};
 const ZapTypeDesc zap_desc_atomicarray =
-    {(int64_t)sizeof(ZapAtomicArray), ZAP_TD_ATOMICARRAY, 0, NULL};
+    {(int64_t)sizeof(ZapAtomicArray), ZAP_TD_ATOMICARRAY, 0, NULL, 0, "AtomicArray"};
 /* bytearray (#1385): a fixed-size header {len, cap, data}; the `data` buffer is
  * a separate atomic leaf, forwarded by the ZAP_TD_BYTEARRAY trace case. */
 const ZapTypeDesc zap_desc_bytearray =
-    {(int64_t)sizeof(ZapByteArray), ZAP_TD_BYTEARRAY, 0, NULL};
+    {(int64_t)sizeof(ZapByteArray), ZAP_TD_BYTEARRAY, 0, NULL, 0, "bytearray"};
 /* ZapPy wraps a borrowed CPython reference, not a GC pointer, so it is a leaf. */
-const ZapTypeDesc zap_desc_pyobj = {(int64_t)sizeof(ZapPy), ZAP_TD_ATOMIC, 0, NULL};
+const ZapTypeDesc zap_desc_pyobj = {(int64_t)sizeof(ZapPy), ZAP_TD_ATOMIC, 0, NULL, 0, "pyobj"};
 /* One-object string (#837, D-0145): header + inline byte payload. ATOMIC — the
  * inline bytes carry no pointers, so the collector never scans them and copies
  * the whole object by its stored object size on evacuation. `.size` is the
  * header only (the real size is per-object, via zap_gc_alloc_var). */
 const ZapTypeDesc zap_desc_strobj = {(int64_t)sizeof(ZapStr), ZAP_TD_ATOMIC, 0,
-                                     NULL};
-const ZapTypeDesc zap_desc_gobj = {(int64_t)sizeof(G), ZAP_TD_PRECISE, 5, zap_off_gobj};
+                                     NULL, 0, "str"};
+const ZapTypeDesc zap_desc_gobj =
+    {(int64_t)sizeof(G), ZAP_TD_PRECISE, 5, zap_off_gobj, 0, "G"};
 const ZapTypeDesc zap_desc_sigsub = {(int64_t)sizeof(SigSub), ZAP_TD_PRECISE, 2,
-                                     zap_off_sigsub};
+                                     zap_off_sigsub, 0, "SigSub"};
 const ZapTypeDesc zap_desc_ctxvar = {(int64_t)sizeof(ZapCtxVar), ZAP_TD_PRECISE, 2,
-                                     zap_off_ctxvar};
+                                     zap_off_ctxvar, 0, "ContextVar"};
 const ZapTypeDesc zap_desc_ctxnode = {(int64_t)sizeof(ZapCtxNode), ZAP_TD_PRECISE, 3,
-                                      zap_off_ctxnode};
+                                      zap_off_ctxnode, 0, "ctxnode"};
 const ZapTypeDesc zap_desc_ctxtoken = {(int64_t)sizeof(ZapCtxToken), ZAP_TD_PRECISE, 2,
-                                       zap_off_ctxtoken};
+                                       zap_off_ctxtoken, 0, "ctxtoken"};
+
+/* The `Any` descriptor substrate (epic #1724, #1726): the inline-scalar leaves,
+ * the none-descriptor, the boxed-pair cell descriptor, and `zap_td_is_inline`.
+ * Included here (not under ZAP_GC_IMMIX) so the descriptors exist in both GC
+ * builds and after the container descriptors above; `runtime/gc.inc.c` (included
+ * below) consults `zap_td_is_inline` for the precise-collector `Any` trace. */
+#include "runtime/any.inc.c"
 
 #ifdef ZAP_GC_IMMIX
 /* Custom root: the reflection registry is a static table (not a heap object)

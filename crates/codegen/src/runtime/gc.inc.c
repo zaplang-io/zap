@@ -879,6 +879,25 @@ static void zap_process_word(int64_t *slot) {
     }
 }
 
+/* Trace the `data` word of an `Any` pair whose value-descriptor is `vdesc`
+ * (tagged-inline, #1724). Under tagged-inline, an `Any`'s `data` word is a heap
+ * pointer ONLY when `vdesc` is heap-shaped; a scalar leaf or the none-descriptor
+ * stores its value INLINE in `data`, so `data` is not a pointer and MUST be
+ * skipped. This is a correctness requirement, not an optimization: an inline
+ * scalar's bit pattern can coincidentally fall inside the GC heap's address
+ * range, so blindly running it through the pointer path (as an interface `data`
+ * word is) could mis-trace or relocate a non-pointer and corrupt the value. The
+ * `vdesc` word itself is a static global the tracer never follows (exactly like
+ * an interface `itable`). A NULL `vdesc` (a malformed / zero-initialised `Any`)
+ * is skipped rather than chased. Move-aware: `zap_process_slot` rewrites the slot
+ * in place if a heap-shaped target was evacuated. */
+static void zap_any_process_slot(const ZapTypeDesc *vdesc, void **data_slot) {
+    if (vdesc == NULL || zap_td_is_inline(vdesc)) {
+        return;
+    }
+    zap_process_slot(data_slot);
+}
+
 /* Trace one already-live object: process each of its references for the (moving)
  * collector. A genuine pointer field or buffer-pointer slot goes through
  * `zap_process_slot` so it is rewritten in place if its target was evacuated; a
@@ -1098,6 +1117,26 @@ static void zap_trace_children(void *payload) {
     case ZAP_TD_GSTACK:
         return; /* a raw stack buffer: its live pointers are reached via the G's
                  * shadow chain, not by scanning the stack bytes. */
+    case ZAP_TD_ANY: {
+        /* A boxed `Any` pair cell { const ZapTypeDesc* desc, void* data } (#1724,
+         * #1725). The `desc` word is a static descriptor global — never a heap
+         * pointer, so it is skipped (as an interface `itable` is). The `data` word
+         * is traced only when its own descriptor is heap-shaped; a tagged-inline
+         * scalar or None stores its value inline in `data` with no pointer. The
+         * two-word order lives in `runtime/any.inc.c` (ZAP_ANY_*_WORD). */
+        void **cell = (void **)payload;
+        const ZapTypeDesc *vdesc = (const ZapTypeDesc *)cell[ZAP_ANY_DESC_WORD];
+        zap_any_process_slot(vdesc, &cell[ZAP_ANY_DATA_WORD]);
+        return;
+    }
+    case ZAP_TD_SCALAR:
+    case ZAP_TD_NONE:
+        /* A scalar leaf / none descriptor only ever tags an `Any`'s inline value;
+         * it never heads a heap object of its own, so this is unreachable as a
+         * traced object's kind. Handled explicitly (returning no children) so the
+         * switch is exhaustive over the `Any` kinds and an accidental such object
+         * is a safe no-op rather than undefined. */
+        return;
     default:
         return;
     }

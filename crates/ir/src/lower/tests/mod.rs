@@ -20,3 +20,4 @@ mod null_reference_tests;
 mod reduction_tests;
 mod shape_ops_tests;
 mod strided_view_tests;
+mod type_name_hash_tests;
