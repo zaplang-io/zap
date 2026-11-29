@@ -2733,7 +2733,23 @@ enum ElemKey {
 /// The runtime representation of a collection element/key/value given its
 /// source type.
 fn elem_of(t: &ast::Type, env: &TyEnv) -> Result<Elem, LowerError> {
-    elem_kind(resolve_ty(t, env)?, env.nested)
+    let ty = resolve_ty(t, env)?;
+    // `Any` as a hashed/ordered collection KEY (#1728) — a `dict`/`set`/`oset`
+    // key — is a deferred follow-up (it needs hash/compare-through-descriptor
+    // dispatch). Sema reports this as a clean `ZAP4094`; this is the lowering
+    // backstop so a key `Any` never reaches the struct-key `__hash__` path (whose
+    // error would be confusing). `Any` as a container VALUE is admitted — the
+    // value-position resolvers (`value_elem_of` / `list_elem_of`) do not route
+    // through this key-position gate.
+    if ty == Ty::Struct(env.any_sid) {
+        return Err(err(
+            "`Any` as a collection key (set[Any] / dict[Any, _] / oset[Any]) is not \
+             supported yet (#1728): it needs hash/compare-through-descriptor \
+             dispatch, a deferred follow-up on the `Any` epic (#1724); `Any` is \
+             supported as a container value (list[Any], dict[str, Any], a tuple field)",
+        ));
+    }
+    elem_kind(ty, env.nested)
 }
 
 /// The element kind of a `list[T]` element type. Identical to [`elem_of`] except
@@ -7925,6 +7941,23 @@ impl<'a> FnLower<'a> {
     /// `Ty::Struct(fat_sid)` the dispatch (`IfaceCall`) and render paths expect.
     fn box_elem_for_store(&mut self, v: Value, ty: Ty) -> Value {
         if let Ty::Struct(sid) = ty {
+            // An `Any` element/value (#1728) is a two-word `{desc, data}` pair
+            // physically built on a stack alloca (the `Any` counterpart of an
+            // interface fat pointer, #1724/#1725). A uniform collection cell is one
+            // word, so — exactly like an interface element — copy the pair into a
+            // heap cell so the element word is a stable, GC-traced pointer to the
+            // pair instead of a dangling stack address once the building frame
+            // returns. The cell is allocated with the `$any` layout, whose
+            // descriptor codegen stamps as the runtime `zap_desc_any` (kind
+            // `ZAP_TD_ANY`, #1726): the moving collector walks the cell with the
+            // conditional `Any` logic (its `data` word is traced only when the
+            // `desc` word is heap-shaped, skipped for an inline scalar / `None`),
+            // so a boxed inline-scalar `Any` is never mis-dereferenced. Read-back
+            // reconstitutes `Ty::Struct(any_sid)` (an `Any` value), which the
+            // unbox surface (`isinstance` / `x as T`, #1727) consumes.
+            if sid == self.ctx.any_sid {
+                return self.copy_value_struct(v, sid);
+            }
             if self.ctx.iid_of_fat_sid(sid).is_some() {
                 return self.copy_value_struct(v, sid);
             }
@@ -14859,10 +14892,25 @@ impl<'a> FnLower<'a> {
                 }
             }
         }
+        // An `Any` tuple field (#1728) is physically a pointer to the two-word
+        // `{desc, data}` pair (every struct-typed field is a pointer, `basic()`),
+        // but the `Any` value is produced on a stack alloca, so store a heap copy
+        // of the pair into the field — the same heap-box collections do
+        // ([`box_elem_for_store`]) — so the field holds a stable, GC-traced
+        // pointer to a `zap_desc_any` cell rather than a dangling stack address.
+        // The tuple's own precise descriptor marks the field offset as a pointer,
+        // so the collector traces into the `Any` cell and walks it conditionally.
+        let any_sid = self.ctx.any_sid;
+        let any_field: Vec<bool> = tys.iter().map(|t| *t == Ty::Struct(any_sid)).collect();
         let sid = self.ctx.tuples.borrow_mut().intern(tys);
         let dest = self.new_value(Ty::Struct(sid));
         self.emit(Inst::StructNew { dest, sid });
         for (idx, v) in vals.into_iter().enumerate() {
+            let v = if any_field[idx] {
+                self.copy_value_struct(v, any_sid)
+            } else {
+                v
+            };
             self.emit(Inst::FieldSet {
                 base: dest,
                 sid,

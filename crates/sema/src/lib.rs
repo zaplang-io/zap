@@ -1286,6 +1286,14 @@ const BIGINT_COMPLEX_COLLECTION_MSG: &str =
     "bigint is not supported as a collection element, and complex only as a list \
      element / dict value / channel element (not a dict/set key, heap element, or \
      array dtype), yet";
+const ANY_KEY_MSG: &str =
+    "`Any` as a hashed/ordered collection key is not supported yet (set[Any], \
+     dict[Any, _], heap[Any], oset[Any], or a tuple containing Any used as a key): \
+     an `Any` key needs hash/compare-through-descriptor dispatch, a deferred \
+     follow-up on the `Any` epic (#1724). `Any` is supported as a container value — \
+     list[Any], a dict/channel value (e.g. dict[str, Any]), and a tuple field — so \
+     key the collection by a concrete Hashable type and keep the `Any` in the value \
+     position";
 
 impl Checker {
     /// Representation-readiness gate for the element/key/value *positions* of the
@@ -1307,6 +1315,9 @@ impl Checker {
     /// [`Self::check_float_container_value`] / [`Self::check_numeric_container_value`]
     /// are the resolved-type (`Ty`) gate run on expressions.
     fn check_numeric_container_type(&mut self, ty: &Type) {
+        // `Any` as a hashed/ordered KEY (#1728) is gated on the same syntactic
+        // walk, since every collection type annotation flows through here.
+        self.check_any_key_type(ty);
         let span = match ty {
             Type::Named { span, .. } | Type::Tuple { span, .. } | Type::Func { span, .. } => *span,
         };
@@ -1408,6 +1419,9 @@ impl Checker {
     /// Resolved-type (`Ty`) sibling of the `bigint`/`complex` representation gate
     /// (D-0139/#807): `bigint`/`complex` have no collection slot in any container.
     fn check_numeric_container_value(&mut self, ty: &Ty, span: Span) {
+        // `Any` as a hashed/ordered KEY (#1728) is gated on the same resolved-type
+        // walk, since every collection expression's type flows through here.
+        self.check_any_key_value(ty, span);
         // `complex` is admitted as a *value* element (#928): a `list` element, a
         // `dict` VALUE, or a `channel` element — but not as a `dict`/`set` key or a
         // `heap` element (a hashed/ordered position; complex-as-key is a follow-up).
@@ -1445,6 +1459,99 @@ impl Checker {
                 BIGINT_COMPLEX_COLLECTION_MSG.to_string(),
                 span,
             );
+        }
+    }
+
+    /// Reject `Any` in a hashed/ordered collection **key** position (#1728,
+    /// ADR `decisions/lang/1724-any-type.md`): `set[Any]`, `dict[Any, _]`,
+    /// `heap[Any]`, `oset[Any]`, and a `tuple` holding an `Any` that is itself
+    /// used as a key. `Any` as a container **value** — `list[Any]`, a `dict` /
+    /// `channel` value (`dict[str, Any]`), and a tuple field in a value/free
+    /// position — is supported and left untouched; only the key positions that
+    /// need hash/compare-through-descriptor dispatch (a deferred follow-up on
+    /// epic #1724) are a clean `ZAP4094` here rather than a confusing lowering
+    /// failure. Resolved-type (`Ty`) sibling of [`Self::check_any_key_type`],
+    /// run on every collection expression's inferred type.
+    fn check_any_key_value(&mut self, ty: &Ty, span: Span) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Pos {
+            Free,
+            Value,
+            Key,
+        }
+        fn bad(ty: &Ty, pos: Pos) -> bool {
+            match ty {
+                // `Any` is a key only when it reached here through a key position.
+                Ty::Any => pos == Pos::Key,
+                // Value-position containers descend as a value.
+                Ty::List(e) | Ty::Chan(e) | Ty::Deque(e) => bad(e, Pos::Value),
+                // Hashed/ordered containers put their element in a key position.
+                Ty::Set(e) | Ty::Heap(e) | Ty::OSet(e) => bad(e, Pos::Key),
+                Ty::Dict(k, v) => bad(k, Pos::Key) || bad(v, Pos::Value),
+                // A tuple is transparent to position: its fields hash as keys only
+                // when the tuple itself is a key, so a `list[tuple(Any, int)]`
+                // value tuple is fine but a `set[tuple(Any, int)]` / `dict[tuple(
+                // Any, int), _]` key tuple carries the `Any` into a key position.
+                Ty::Tuple(elems) => elems.iter().any(|e| bad(e, pos)),
+                _ => false,
+            }
+        }
+        if bad(ty, Pos::Free) {
+            self.error(ErrorCode::ZAP4094, ANY_KEY_MSG.to_string(), span);
+        }
+    }
+
+    /// Syntactic (`Type`) sibling of [`Self::check_any_key_value`] (#1728): the
+    /// same key/value position walk over a type *annotation*, so `set[Any]`,
+    /// `dict[Any, _]`, `heap[Any]`, `oset[Any]`, and a key tuple holding `Any`
+    /// are rejected at the annotation (`struct` field, parameter, variable,
+    /// return) before any value is seen. A container value position — `list`,
+    /// `channel`, `deque`, a `dict` value — descends as a value and admits
+    /// `Any`.
+    fn check_any_key_type(&mut self, ty: &Type) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Pos {
+            Free,
+            Value,
+            Key,
+        }
+        fn walk(ty: &Type, pos: Pos) -> Option<Span> {
+            match ty {
+                Type::Named { name, args, span } => {
+                    if name == "Any" && pos == Pos::Key {
+                        return Some(*span);
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        let p = match name.as_str() {
+                            "list" | "channel" | "deque" => Pos::Value,
+                            "set" | "heap" | "oset" => Pos::Key,
+                            "dict" => {
+                                if i == 0 {
+                                    Pos::Key
+                                } else {
+                                    Pos::Value
+                                }
+                            }
+                            // A non-container generic propagates the current
+                            // position (it is not itself a collection slot).
+                            _ => pos,
+                        };
+                        if let Some(s) = walk(arg, p) {
+                            return Some(s);
+                        }
+                    }
+                    None
+                }
+                // A tuple is transparent to position (see `check_any_key_value`).
+                Type::Tuple { elems, .. } => elems.iter().find_map(|e| walk(e, pos)),
+                Type::Func { params, ret, .. } => params
+                    .iter()
+                    .find_map(|p| walk(p, pos))
+                    .or_else(|| ret.as_deref().and_then(|r| walk(r, pos))),
+            }
+        }
+        if let Some(span) = walk(ty, Pos::Free) {
+            self.error(ErrorCode::ZAP4094, ANY_KEY_MSG.to_string(), span);
         }
     }
 
