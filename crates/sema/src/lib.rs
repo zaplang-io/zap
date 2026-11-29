@@ -984,6 +984,12 @@ const BUILTINS: &[&str] = &[
     "setattr",
     "hasattr",
     "delattr",
+    // `vars(obj) -> dict[str, Any]` (#1732): a read-only snapshot of an
+    // `@reflect` object's data fields as a `name -> value` dict, each value
+    // boxed into the universal `Any`. The final sub-issue of the `Any` epic
+    // (#1724); reuses the same `@reflect` opt-in and per-type field set #1731's
+    // accessors dispatch over.
+    "vars",
     // REPL session-binding slot intrinsics (I#159): synthesized by the `zap repl`
     // driver to persist `let` values across entries, never written by users.
     "__repl_load_i64",
@@ -11795,6 +11801,31 @@ impl Checker {
                         span,
                     );
                     return Ty::Unit;
+                }
+                // `vars(obj) -> dict[str, Any]` (#1732, ADR
+                // `decisions/lang/1724-any-type.md` point 10): a read-only snapshot of
+                // the object's data fields as a `name -> value` dict, each value boxed
+                // into the universal `Any`. Available only on a type that opts into
+                // runtime field reflection (`@reflect`, shared with #1731); a
+                // non-`@reflect` receiver is ZAP4095. The returned dict is an
+                // independent snapshot — mutating it does not write back to the object.
+                // The heterogeneous-value problem that blocked `vars` in #1383 is solved
+                // by `Any`.
+                "vars" => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "vars() takes exactly one positional argument: vars(obj)".to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Any));
+                    }
+                    let recv = self.infer(&args[0].value);
+                    self.check_reflect_receiver("vars", &recv, expr_span(&args[0].value));
+                    return Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Any));
                 }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
                 // descriptor compare yielding `bool`. The second argument is

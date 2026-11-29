@@ -8518,6 +8518,63 @@ impl<'a> FnLower<'a> {
         Ok((unit, Ty::I64))
     }
 
+    /// Lower `vars(obj) -> dict[str, Any]` over an `@reflect` type (#1732, ADR
+    /// `decisions/lang/1724-any-type.md` point 10 — the final sub-issue of the
+    /// `Any` epic #1724). Walks the type's statically-known data-field set
+    /// (`self.ctx.fields[sid]`, the same per-type field set #1731's accessors
+    /// dispatch over), reads each field, boxes it into `Any` (#1725 `AnyMake`,
+    /// via [`Self::box_as_any`]), and inserts it into a fresh `dict[str, Any]`
+    /// keyed by the field name. The result is an **independent read-only
+    /// snapshot**: each boxed `Any` pair is copied into the dict's own heap cell
+    /// ([`Self::box_elem_for_store`]), so mutating the returned dict never writes
+    /// back to the object. An empty struct yields an empty dict. A nested struct
+    /// field is boxed as an `Any` holding the nested struct (not flattened),
+    /// since [`Self::box_as_any`] boxes the field by its own type. There is no
+    /// miss / `AttributeError` path — `vars` enumerates every field rather than
+    /// matching a runtime name — and no new ZIR `Inst`: this reuses the same
+    /// `zap_dict_new` / `zap_dict_set_str_ptr` construction a `dict[str, Any]`
+    /// literal lowers to, so the dict and its boxed `Any` values are GC-rooted by
+    /// the existing `inst_dest` coverage.
+    fn lower_vars(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 1 {
+            return Err(err("vars() takes exactly one argument"));
+        }
+        let any_ty = Ty::Struct(self.ctx.any_sid);
+        let (recv, sid) = self.reflect_receiver(args, "vars")?;
+        let fields = self.ctx.fields[sid as usize].clone();
+        // A `str`-keyed, `Any`-valued dict: the value word is a boxed `Any` pair
+        // stored through the `_ptr` path (`Elem::Struct(any_sid).val_suffix()` is
+        // `"ptr"`), exactly as a `dict[str, Any]` literal (#1728) is represented.
+        let dict_ty = Ty::Dict(Elem::Ptr, Elem::Struct(self.ctx.any_sid));
+        let dict = self.new_value(dict_ty);
+        self.emit(Inst::Call {
+            dest: Some(dict),
+            func: "zap_dict_new".to_string(),
+            args: vec![],
+        });
+        for (idx, (fname, fty)) in fields.iter().enumerate() {
+            let key = self.strconst(fname);
+            let fv = self.new_value(*fty);
+            self.emit(Inst::FieldGet {
+                dest: fv,
+                base: recv,
+                sid,
+                idx: idx as u32,
+            });
+            let boxed = self.box_as_any(fv, *fty)?;
+            // Copy the stack-built `Any` pair into a heap cell so the dict's
+            // element word is a stable, GC-traced pointer (the same box a
+            // `dict[str, Any]` literal applies to each value, #1728).
+            let stored = self.box_elem_for_store(boxed, any_ty);
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_dict_set_str_ptr".to_string(),
+                args: vec![dict, key, stored],
+            });
+        }
+        Ok((dict, dict_ty))
+    }
+
     /// Checked unbox of an `Any` value `av` to the concrete IR type `target`
     /// (#1731 / #1727): a runtime descriptor compare, unboxing the payload on a
     /// match and raising a catchable `TypeError` (`zap_any_cast_fail`) on a
@@ -10796,6 +10853,12 @@ impl<'a> FnLower<'a> {
                 // type (a mismatch raises a catchable `TypeError`, #1727); a miss
                 // raises a catchable `AttributeError`.
                 return self.lower_setattr(args);
+            }
+            if fname == "vars" {
+                // Snapshot an `@reflect` object's data fields into a fresh
+                // `dict[str, Any]` (#1732): walk the statically-known field set,
+                // box each field as `Any`, and insert it keyed by field name.
+                return self.lower_vars(args);
             }
             if fname == "complex" {
                 if args.is_empty() {
