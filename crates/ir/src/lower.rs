@@ -320,6 +320,11 @@ struct TyEnv<'a> {
     /// `{ptr data, ptr itable}` struct id (`fat_sid`) that an interface value has
     /// as its ZIR type. An interface-typed annotation resolves to this.
     ifaces: &'a HashMap<String, u32>,
+    /// The synthetic inline `{ const ZapTypeDesc* desc, void* data }` struct id
+    /// (`$any`) that an `Any`-typed value has as its ZIR type (#1724), the `Any`
+    /// counterpart of an interface's `fat_sid`. The `Any` annotation resolves to
+    /// `Ty::Struct(any_sid)`.
+    any_sid: u32,
     /// Interner for anonymous tuple layouts (D-0049), shared so every
     /// `(T, U, ...)` type resolves to the same struct id across the module.
     tuples: &'a RefCell<TupleInterner>,
@@ -375,6 +380,11 @@ struct StructCtx {
     /// inline `{ptr data, ptr itable}` struct layout id). An interface value's
     /// ZIR type is `Ty::Struct(fat_sid)`.
     ifaces: HashMap<String, u32>,
+    /// The synthetic `$any` struct id (#1724): the ZIR type of every `Any`-typed
+    /// value is `Ty::Struct(any_sid)`, mirroring how an interface value is
+    /// `Ty::Struct(fat_sid)`. Reserved once per module alongside the interface
+    /// layouts.
+    any_sid: u32,
     /// Interface metadata, indexed by interface id (`iid`); `iid` is the position
     /// in this vector. Used to map a `fat_sid` back to its interface for dynamic
     /// dispatch and to build the per-method dispatch-table slots.
@@ -878,6 +888,7 @@ impl StructCtx {
             ids: &self.ids,
             enums: &self.enums,
             ifaces: &self.ifaces,
+            any_sid: self.any_sid,
             tuples: &self.tuples,
             fn_sigs: &self.fn_sigs,
             nested: &self.nested,
@@ -1254,6 +1265,16 @@ pub fn lower_module_opts_with_types_located(
         }
     }
 
+    // The universal `Any` type (#1724): one synthetic inline
+    // `{ const ZapTypeDesc* desc, void* data }` struct per module — the `Any`
+    // counterpart of an interface's `fat_sid`. Reserve its id up front (like the
+    // interface layouts) so an `Any`-typed field/parameter resolves and the id is
+    // claimed BEFORE the tuple interner captures `names.len()`. Its layout name is
+    // `$any`, which never collides with a user type and which codegen recognizes
+    // to stamp the `zap_desc_any` descriptor (kind `ZAP_TD_ANY`) for GC tracing.
+    let any_sid = names.len() as u32;
+    names.push("$any".to_string());
+
     // Anonymous tuple layouts (D-0049) are interned after the named structs, so
     // their struct ids start at `names.len()`. The interner is shared across the
     // field/signature pre-passes and all body lowering, then its layouts are
@@ -1328,6 +1349,7 @@ pub fn lower_module_opts_with_types_located(
                                     ids: &ids,
                                     enums: &enums,
                                     ifaces: &ifaces,
+                                    any_sid,
                                     tuples: &tuples,
                                     fn_sigs: &fn_sigs,
                                     nested: &nested,
@@ -1407,6 +1429,7 @@ pub fn lower_module_opts_with_types_located(
             ids: &ids,
             enums: &enums,
             ifaces: &ifaces,
+            any_sid,
             tuples: &tuples,
             fn_sigs: &fn_sigs,
             nested: &nested,
@@ -1472,6 +1495,17 @@ pub fn lower_module_opts_with_types_located(
                 ("$itable".to_string(), Ty::Ptr),
             ];
         }
+        // The `$any` value's layout: `{ const ZapTypeDesc* desc, void* data }`
+        // (#1724). Two pointer-width words in descriptor-then-data order (the
+        // `ZAP_ANY_*_WORD` order the runtime fixes). `desc` holds a static
+        // descriptor global (never traced); `data` is an inline scalar or a heap
+        // pointer, disambiguated by `desc` — codegen stamps the `zap_desc_any`
+        // descriptor on this layout so the GC walks it with the conditional
+        // `ZAP_TD_ANY` logic rather than the generic precise offset list.
+        fields[any_sid as usize] = vec![
+            ("$desc".to_string(), Ty::Ptr),
+            ("$data".to_string(), Ty::Ptr),
+        ];
     }
 
     // Build the interface metadata (D-0016): per interface, resolve each method's
@@ -1484,6 +1518,7 @@ pub fn lower_module_opts_with_types_located(
             ids: &ids,
             enums: &enums,
             ifaces: &ifaces,
+            any_sid,
             tuples: &tuples,
             fn_sigs: &fn_sigs,
             nested: &nested,
@@ -1721,6 +1756,7 @@ pub fn lower_module_opts_with_types_located(
         arch_imports,
         tuples,
         ifaces,
+        any_sid,
         interfaces,
         fat_to_iid,
         generators: HashMap::new(),
@@ -2285,6 +2321,10 @@ pub fn lower_module_opts_with_types_located(
         out.structs[sid].inline = ctx.inline_eligible(sid as u32);
     }
 
+    // The `$any` two-word value is likewise passed/returned by value, exactly
+    // like an interface fat pointer (#1724): force its `{desc, data}` layout
+    // inline so an `Any` scalar box needs no heap allocation (ADR locked #2).
+    out.structs[ctx.any_sid as usize].inline = true;
     // Interface fat pointers are passed/returned by value exactly like an inline
     // value aggregate (D-0016, design/0006 §2.4: "the one reference type wider
     // than a single word"), so force their synthetic `{ptr, ptr}` layout inline.
@@ -2412,6 +2452,11 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             "bigint" => Ok(Ty::Bigint),
             "complex" => Ok(Ty::Complex),
             "pyobject" => Ok(Ty::Py),
+            // The universal `Any` type (#1724): its ZIR type is the synthetic
+            // inline `{desc, data}` `$any` struct, mirroring how an interface
+            // value is `Ty::Struct(fat_sid)`. Nullary — any arguments are ignored
+            // (sema already rejects a meaningful `Any[T]`).
+            "Any" => Ok(Ty::Struct(env.any_sid)),
             // A first-class type value `Type[T]` (#1527) erases to a plain `int64`
             // type-id token at the IR level — no runtime reflection graph, no new
             // IR type, no GC root. The represented type is a compile-time-only
@@ -9996,6 +10041,61 @@ impl<'a> FnLower<'a> {
                     return Ok((d, Ty::Bigint));
                 }
                 return Ok((self.coerce(v, vt, Ty::Bigint), Ty::Bigint));
+            }
+            if fname == "Any" {
+                // Box a value into an `Any` (#1724): emit the two-word
+                // `{desc, data}` value. `None` is the none-descriptor leaf
+                // (recognized syntactically, as the literal infers to `Unknown`);
+                // otherwise the payload's IR type selects the descriptor and the
+                // inline-vs-heap storage. Re-boxing an `Any` is the identity.
+                let any_ty = Ty::Struct(self.ctx.any_sid);
+                if matches!(&args[0].value, Expr::None(_)) {
+                    let data = self.iconst(Ty::I64, 0);
+                    let d = self.new_value(any_ty);
+                    self.emit(Inst::AnyMake {
+                        dest: d,
+                        data,
+                        desc: AnyDesc::None,
+                    });
+                    return Ok((d, any_ty));
+                }
+                let (v, vt) = self.expr(&args[0].value)?;
+                // Idempotent: `Any(x)` where `x` is already an `Any` is `x`.
+                if vt == any_ty {
+                    return Ok((v, any_ty));
+                }
+                let desc = match vt {
+                    Ty::I1 => AnyDesc::Bool,
+                    Ty::Char => AnyDesc::Char,
+                    Ty::I8 => AnyDesc::I8,
+                    Ty::I16 => AnyDesc::I16,
+                    Ty::I32 => AnyDesc::I32,
+                    Ty::I64 => AnyDesc::I64,
+                    Ty::F32 => AnyDesc::F32,
+                    Ty::F64 => AnyDesc::F64,
+                    // `str` is the only pointer-shaped payload the surface admits
+                    // here (sema rejects the other `Ty::Ptr` payloads — `py`,
+                    // function values — as not-yet-boxable).
+                    Ty::Ptr => AnyDesc::Str,
+                    Ty::List(_) => AnyDesc::List,
+                    Ty::Dict(_, _) => AnyDesc::Dict,
+                    Ty::Set(_) => AnyDesc::Set,
+                    // A user struct or a tier-3 enum's tagged-struct pointer: use
+                    // the per-type descriptor codegen emits for that layout.
+                    Ty::Struct(sid) => AnyDesc::Struct(sid),
+                    other => {
+                        return Err(err(format!(
+                            "cannot box a value of IR type {other:?} into `Any` yet (#1724)"
+                        )));
+                    }
+                };
+                let d = self.new_value(any_ty);
+                self.emit(Inst::AnyMake {
+                    dest: d,
+                    data: v,
+                    desc,
+                });
+                return Ok((d, any_ty));
             }
             if fname == "complex" {
                 if args.is_empty() {

@@ -406,6 +406,9 @@ fn visit_non_slot_operands(i: &Inst, f: &mut dyn FnMut(Value)) {
             }
         }
         Inst::IfaceMake { data, .. } => f(*data),
+        // `Any(x)` stores its payload into the two-word box (#1724), exactly as
+        // `IfaceMake` stores `data` into the fat pointer.
+        Inst::AnyMake { data, .. } => f(*data),
         Inst::IfaceCall { iface, args, .. } | Inst::IfaceInvoke { iface, args, .. } => {
             f(*iface);
             for a in args {

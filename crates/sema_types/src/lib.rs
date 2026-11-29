@@ -208,6 +208,24 @@ pub enum Ty {
     /// the boundary). Explicit conversions (`int64(x)`, `float64(x)`) and
     /// `print` marshal it back to a Zap value.
     Py,
+    /// The universal **`Any`** type (epic #1724, ADR `decisions/lang/1724-any-type.md`):
+    /// a type-erased dynamic-boundary value that carries its type at run time. It
+    /// is a two-word `{ const ZapTypeDesc* desc, void* data }` value — the
+    /// interface `{data, itable}` fat pointer (D-0016) with the itable slot
+    /// repurposed as a type descriptor — so at the IR level it is a synthetic
+    /// inline 2-word struct (`$any`), exactly as an interface value is
+    /// `Ty::Struct(fat_sid)`.
+    ///
+    /// `Any` is **not** `Ty::Unknown`/`Ty::Py`: those are dynamic wildcards that
+    /// assign to and from anything, whereas `Any` has **no implicit widening**
+    /// (ADR locked #4). A concrete `T` reaches `Any` only through an explicit box
+    /// (`Any(x)`); `assignable`/`coercible` reject a bare `T → Any`, so every
+    /// erasure point is visible in the source. `Any` unifies only with `Any`
+    /// (the `from == to` fast path in [`assignable`]; every other pair falls to
+    /// the `_ => false` default). `None` is representable via a none-descriptor,
+    /// so `Any` spans "no value" and `Optional[Any]` is redundant — rejected at
+    /// the checker (ZAP4092).
+    Any,
     /// Not inferable yet — assignable to and from anything to avoid cascading
     /// errors.
     Unknown,
@@ -370,6 +388,7 @@ impl Ty {
             }
             Ty::Match => "Match".into(),
             Ty::Py => "py".into(),
+            Ty::Any => "Any".into(),
             Ty::Unknown => "<unknown>".into(),
         }
     }
@@ -476,6 +495,11 @@ impl Ty {
                 }
                 named(n, out)
             }
+            // `Any` (#1724) bridges to the bare annotation `Any`, so a generic
+            // argument that infers to `Any` mangles identically to a hand-written
+            // `Any` annotation (monomorphization treats it like any other nullary
+            // named type).
+            Ty::Any => named("Any", vec![]),
             Ty::Unit | Ty::StrView | Ty::BytesView | Ty::Match | Ty::Py | Ty::Unknown => {
                 return None
             }
