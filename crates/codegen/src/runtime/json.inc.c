@@ -13,11 +13,20 @@
  * seam primitives — so JSON<->JsonValue construction stays in compiler-emitted
  * code and this C never needs to know the JsonValue struct layout.
  *
- * The cursor is a pointer-free leaf (zap_buf): it keeps a raw pointer into the
- * source ZapStr's byte buffer (the caller keeps the source live across the
- * parse), plus the current token's kind and decoded scalar value.
+ * The cursor is a GC-traced object (#1799): it holds the source ZapStr* in a
+ * precisely-traced pointer slot (`src`), so the collector both keeps the source
+ * reachable for the cursor's whole lifetime AND rewrites the slot if a moving
+ * collection relocates the string. Every lex step re-reads the byte buffer from
+ * `src` (never caching a raw interior pointer across a call), and the current
+ * STR token is recorded as a byte OFFSET into the source rather than a raw
+ * pointer — so no interior pointer into a movable object is ever retained across
+ * a safepoint. (The earlier design stored raw `data`/`sdata` pointers in a
+ * pointer-free `zap_buf` leaf; under the precise moving Immix collector that
+ * cursor could read freed or relocated bytes, and the source could be reclaimed
+ * out from under a live scanner — see #1799.)
  * ======================================================================== */
 #include <errno.h>
+#include <stddef.h> /* offsetof */
 
 enum {
     ZAP_JTOK_END = 0,
@@ -37,16 +46,28 @@ enum {
 };
 
 typedef struct {
-    const char *data;
-    int64_t len;
+    void *src;         /* source ZapStr* — a precisely-traced slot (offset 0, see
+                        * zap_desc_jsonlex): keeps the source reachable and is
+                        * rewritten by a moving collection. MUST stay first. */
     int64_t pos;
     int64_t kind;      /* current token kind (ZAP_JTOK_*) */
     int64_t ival;      /* ZAP_JTOK_INT value */
     double fval;       /* ZAP_JTOK_FLOAT value */
-    const char *sdata; /* ZAP_JTOK_STR: start of raw content (inside the quotes) */
+    int64_t soff;      /* ZAP_JTOK_STR: offset of raw content (inside the quotes)
+                        * from the source bytes — NOT a raw pointer, so it stays
+                        * valid if the source string is relocated (#1799) */
     int64_t slen;      /* ZAP_JTOK_STR: raw content length */
     int64_t has_esc;   /* ZAP_JTOK_STR: content contains backslash escapes */
 } ZapJsonLex;
+
+/* The cursor is a PRECISE GC object with exactly one pointer field, `src`
+ * (offset 0). ZAP_TD_PRECISE marks the header in place (the cursor is never
+ * moved, so a JsonScanner handle held by user code stays stable), while the
+ * tracer forwards the `src` slot — keeping the source ZapStr alive and
+ * relocating the slot whenever a moving collection moves the string (#1799). */
+static const int32_t zap_json_lex_ptr_offsets[] = {(int32_t)offsetof(ZapJsonLex, src)};
+static const ZapTypeDesc zap_desc_jsonlex = {(int64_t)sizeof(ZapJsonLex), ZAP_TD_PRECISE, 1,
+                                             zap_json_lex_ptr_offsets, 0, "JsonScanner"};
 
 /* Open a cursor over a str/bytes source (a ZapStr*). */
 /* Validate a complete RFC 8259 document before exposing a cursor. The prelude
@@ -192,14 +213,17 @@ void *zap_json_lex_new(void *s) {
     if (!zap_json_document_valid((const unsigned char *)z->data, z->len)) {
         zap_panic(zap_str_new("invalid JSON document or nesting exceeds 128", 44));
     }
-    ZapJsonLex *lx = (ZapJsonLex *)zap_buf((int64_t)sizeof(ZapJsonLex));
-    lx->data = z->data;
-    lx->len = z->len;
+    /* zap_obj (unlike the old zap_buf leaf) gives the cursor a traced `src`
+     * slot. No safepoint runs inside this C call, so `s` is still the valid
+     * source pointer after the allocation; store it, and the collector takes
+     * over keeping it live / relocating it from here on. */
+    ZapJsonLex *lx = (ZapJsonLex *)zap_obj(&zap_desc_jsonlex);
+    lx->src = s;
     lx->pos = 0;
     lx->kind = ZAP_JTOK_END;
     lx->ival = 0;
     lx->fval = 0.0;
-    lx->sdata = NULL;
+    lx->soff = 0;
     lx->slen = 0;
     lx->has_esc = 0;
     return lx;
@@ -212,8 +236,12 @@ static int zap_json_is_ws(char c) {
 /* Advance to and classify the next token; returns (and stores) its kind. */
 int64_t zap_json_lex_next(void *h) {
     ZapJsonLex *lx = (ZapJsonLex *)h;
-    const char *d = lx->data;
-    int64_t n = lx->len;
+    /* Re-read the byte buffer from the traced source each call: a moving
+     * collection between calls may have relocated the string, updating lx->src
+     * (never a stale raw pointer cached in the cursor) — #1799. */
+    ZapStr *z = (ZapStr *)lx->src;
+    const char *d = z->data;
+    int64_t n = z->len;
     int64_t i = lx->pos;
     while (i < n && zap_json_is_ws(d[i])) {
         i++;
@@ -243,7 +271,7 @@ int64_t zap_json_lex_next(void *h) {
                 j++;
             }
         }
-        lx->sdata = d + start;
+        lx->soff = start;
         lx->slen = (j <= n ? j : n) - start;
         lx->has_esc = esc;
         lx->kind = ZAP_JTOK_STR;
@@ -331,7 +359,10 @@ double zap_json_lex_float(void *h) { return ((ZapJsonLex *)h)->fval; }
  * length is a safe output capacity. */
 void *zap_json_lex_str(void *h) {
     ZapJsonLex *lx = (ZapJsonLex *)h;
-    const char *s = lx->sdata;
+    /* Resolve the STR token's bytes from the traced source + recorded offset, so
+     * a relocation of the source between _lex_next and _lex_str is observed via
+     * the updated lx->src rather than a dangling interior pointer (#1799). */
+    const char *s = ((ZapStr *)lx->src)->data + lx->soff;
     int64_t n = lx->slen;
     if (!lx->has_esc) {
         return zap_str_new(s, n);
