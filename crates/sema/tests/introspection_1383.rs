@@ -65,6 +65,15 @@ fn code(src: &str, want: &str) {
     );
 }
 
+#[track_caller]
+fn err_with(src: &str, want: &str, needle: &str) {
+    let e = errors(src);
+    assert!(
+        e.iter().any(|(c, m)| c == want && m.contains(needle)),
+        "expected a {want} error whose message contains {needle:?}, got: {e:?}",
+    );
+}
+
 const POINT: &str = "struct Point:\n    int64 x\n    int64 y\n\n";
 const COLOR: &str = "enum Color:\n    Red\n    Green\n    Blue\n\n";
 
@@ -395,17 +404,94 @@ fn isinstance_static_tier1_enum_against_a_nonconforming_interface_is_decidable()
     assert!(warns(src).iter().any(|c| c == "ZAP5142"));
 }
 
+// ======================================================================
+// #2190 (locked): runtime type recovery of a TIER-1 enum is UNSUPPORTED BY
+// DESIGN — a tier-1 enum is a bare scalar discriminant with no heap object and
+// no runtime type descriptor, so it is deliberately not `any_boxable` and
+// carries no identity to recover at run time. Every surface that would try to
+// recover its type at run time (`Any(e)`, `e as Any`, a runtime `isinstance`,
+// `type(e)`) is rejected with a CLEAN, decision-documenting diagnostic that
+// names the scalar-vs-reference distinction and points at the static form / a
+// tier-3 enum. Never an ICE, never a silently-wrong answer. A TIER-3
+// (data-carrying) enum, which does carry a header descriptor, stays accepted.
+// These tests are the walled garden pinning that decision.
+// ======================================================================
+
 #[test]
-fn isinstance_any_boxed_enum_against_its_type_is_a_runtime_followup() {
-    // #2190 deferred runtime half: an `Any`-boxed TIER-1 enum value cannot be
-    // refined at run time — a bare discriminant carries no per-enum descriptor
-    // (`any_boxable` is false for a tier-1 enum, so it cannot be boxed into
-    // `Any` in the first place). Boxing it is therefore rejected (ZAP4024),
-    // documenting that the runtime path needs a representation decision.
-    code(
+fn box_tier1_enum_into_any_via_call_is_rejected_by_design() {
+    // `Any(c)` on a tier-1 enum: ZAP4024, by-design message (not "yet").
+    err_with(
         &format!("{COLOR}def main():\n    Color c = Color.Red\n    Any a = Any(c)\n"),
         "ZAP4024",
+        "tier-1 enum",
     );
+    err_with(
+        &format!("{COLOR}def main():\n    Color c = Color.Red\n    Any a = Any(c)\n"),
+        "ZAP4024",
+        "by design",
+    );
+}
+
+#[test]
+fn box_tier1_enum_into_any_via_as_cast_is_rejected_by_design() {
+    // `c as Any` (the Cast surface) is the same box and the same rejection.
+    err_with(
+        &format!("{COLOR}def main():\n    Color c = Color.Red\n    Any a = c as Any\n"),
+        "ZAP4024",
+        "tier-1 enum",
+    );
+}
+
+#[test]
+fn runtime_isinstance_of_a_tier1_enum_is_rejected_by_design() {
+    // Static `isinstance(c, Color)` (type NAME) folds to a compile-time bool
+    // (ZAP5142) — tested elsewhere. A RUNTIME recovery — the second operand is
+    // a `Type` HANDLE value, not a type name — has no tier-1 carrier, so it is
+    // rejected (ZAP4093) with the scalar-vs-reference message, not folded and
+    // not an ICE.
+    let src = format!(
+        "{POINT}{COLOR}def main():\n    Any a = Any(Point(1, 2))\n    Type t = type(a)\n    \
+         Color c = Color.Red\n    bool b = isinstance(c, t)\n"
+    );
+    err_with(&src, "ZAP4093", "tier-1 enum");
+    err_with(&src, "ZAP4093", "unsupported by design");
+}
+
+#[test]
+fn type_of_a_tier1_enum_value_is_rejected_by_design() {
+    // `type(c)` on a tier-1 enum is runtime type recovery with no carrier.
+    err_with(
+        &format!("{COLOR}def main():\n    Color c = Color.Red\n    Type t = type(c)\n"),
+        "ZAP4093",
+        "tier-1 enum",
+    );
+}
+
+#[test]
+fn tier1_enum_runtime_diagnostics_point_at_the_static_form() {
+    // The diagnostic must suggest the supported static alternative, so a user
+    // is steered to it rather than left at a dead end.
+    err_with(
+        &format!("{COLOR}def main():\n    Color c = Color.Red\n    Any a = Any(c)\n"),
+        "ZAP4024",
+        "isinstance(e, Color)",
+    );
+    err_with(
+        &format!("{COLOR}def main():\n    Color c = Color.Red\n    Type t = type(c)\n"),
+        "ZAP4093",
+        "isinstance(e, Color)",
+    );
+}
+
+#[test]
+fn tier3_enum_can_be_boxed_and_runtime_tested_unlike_tier1() {
+    // Contrast: a TIER-3 (data-carrying) enum DOES carry a header descriptor,
+    // so boxing, `type()`, and the runtime isinstance path all type-check. This
+    // pins that the by-design rejection is specific to the tier-1 scalar form.
+    ok("enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Dot\n    Any a = Any(s)\n");
+    ok("enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Dot\n    Type t = type(s)\n");
 }
 
 #[test]

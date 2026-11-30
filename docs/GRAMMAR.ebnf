@@ -822,9 +822,17 @@ atom          ::= literal
                      rather than being an error; against an INTERFACE target it
                      folds compile-time conformance the same way (#2189), and a
                      statically-typed ENUM receiver (tier-1 or tier-3) folds to a
-                     constant through the same channel (#2190). The RUNTIME enum
-                     refinement — a tier-1 enum carries no descriptor — stays a
-                     follow-up. `callable(x)`
+                     constant through the same channel (#2190). RUNTIME type
+                     recovery of a TIER-1 enum value (`Any(e)` / `e as Any`, a
+                     runtime `isinstance`, or `type(e)`) is UNSUPPORTED BY DESIGN
+                     — a tier-1 enum is a bare scalar discriminant with no runtime
+                     descriptor and is deliberately not `Any`-boxable, so it is
+                     rejected in sema (ZAP4024 / ZAP4093) with a message pointing
+                     at the static form; a tier-3 (data-carrying) enum carries a
+                     header descriptor and IS runtime type-testable (#2190,
+                     locked). Variant-level refinement
+                     (`isinstance(c, Color.Green)`) is a separate surface-syntax
+                     question split out to #2212. `callable(x)`
                      (decisions/lang/1383-fn-value-typing-callable.md) is a
                      compile-time `bool`: true for a free function, a function
                      value (`fn(...)->...`), a `lambda`, a constructible
