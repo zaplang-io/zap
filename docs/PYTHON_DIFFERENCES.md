@@ -125,6 +125,30 @@ object. Compile-time code generation is served by `decorator` / `annotation`
 (Part B) and conditional compilation, not by a runtime type-construction
 protocol.
 
+### `bool` is not an integer (no bool-as-int arithmetic)
+
+In CPython `bool` is a **subtype of `int`**, so booleans participate in
+arithmetic: `True + 1` is `2`, `True * 3` is `3`, `sum([True, False, True])` is
+`2`. Zap deliberately does **not** adopt that relation — `bool` is a distinct
+value type (D-0023) and is **not** numeric, so an arithmetic operator on a `bool`
+operand is a **compile error** (`ZAP4012`), not a value (#2180,
+`decisions/lang/2180-bool-not-integer.md`; part of the parity sweep #2171, spec
+#1211):
+
+```zap
+def main():
+    print(True + 1)         # error[ZAP4012]: cannot add bool and int
+    # Python: 2
+```
+
+To count a boolean as `0`/`1`, convert it explicitly — `int64(flag)` (`False → 0`,
+`True → 1`) — so the integer enters the expression by intent rather than by an
+implicit subtype coercion. `bool` remains fully usable in conditions, logical
+`and`/`or`/`not`, and `==`/`!=`; it simply does not silently become an `int`. This
+keeps intent visible at the use site and avoids the one implicit numeric coercion
+CPython's `bool ⊂ int` would introduce into an otherwise coercion-free arithmetic
+lattice.
+
 ---
 
 ## Deferred, not omitted
