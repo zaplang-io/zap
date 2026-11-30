@@ -773,6 +773,15 @@ struct Checker {
     /// (D-0112, #658 Phase 1) live in the outermost frame, so a reassignment from
     /// inside any function is caught too.
     const_scopes: Vec<HashSet<String>>,
+    /// Flow-narrowed bindings per frame, parallel to `scopes` (#2175, D-0014). A
+    /// frame's set holds the names in the same `scopes` frame whose entry is a
+    /// *narrowing shadow* — a refined type installed by a guard (e.g. `a` unwrapped
+    /// from `Optional[int64]` to `int64` inside `if a is not None:`), not a real
+    /// declaration. Maintained alongside `scopes` in `push_scope` / `pop_scope`.
+    /// A plain reassignment of such a name invalidates the narrowing (the guard's
+    /// refinement no longer holds), so the shadow is removed and the name reverts
+    /// to its declared type.
+    narrowed: Vec<HashSet<String>>,
     /// Interface bounds on the type parameters of the declaration currently being
     /// checked (I#164): type-parameter name -> bound interface name. Set while
     /// checking a bounded generic body so that a method call on a value of a
@@ -1880,6 +1889,7 @@ impl Checker {
             share_lint_globals: HashSet::new(),
             scopes: Vec::new(),
             const_scopes: Vec::new(),
+            narrowed: Vec::new(),
             tyvar_bounds: HashMap::new(),
             enclosing_type_bounds: Vec::new(),
             enclosing_type_params: Vec::new(),
@@ -1962,6 +1972,7 @@ impl Checker {
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
         self.const_scopes.push(HashSet::new());
+        self.narrowed.push(HashSet::new());
         if self.analysis.is_some() {
             self.def_scopes.push(HashMap::new());
         }
@@ -1970,8 +1981,38 @@ impl Checker {
     fn pop_scope(&mut self) {
         self.scopes.pop();
         self.const_scopes.pop();
+        self.narrowed.pop();
         if self.analysis.is_some() {
             self.def_scopes.pop();
+        }
+    }
+
+    /// Install a flow-narrowed type for `name` in the innermost frame (#2175,
+    /// D-0014). The entry shadows the name's declared binding for the extent of
+    /// the frame (a guarded branch body, the right operand of `and`, or the code
+    /// after a diverging guard). The frame is marked so the shadow is recognized
+    /// as a refinement rather than a real declaration — a plain reassignment of
+    /// the name clears it (see [`clear_narrowing`]), and analysis facts are left
+    /// untouched (narrowing refines a use, it is not a new definition).
+    fn narrow_binding(&mut self, name: &str, ty: Ty) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), ty);
+        }
+        if let Some(frame) = self.narrowed.last_mut() {
+            frame.insert(name.to_string());
+        }
+    }
+
+    /// Invalidate any flow-narrowing of `name` (#2175): a reassignment means the
+    /// guard's refinement no longer holds, so every narrowing shadow of the name
+    /// is removed and the name reverts to its declared type for subsequent uses.
+    /// Real declarations (frames where the name is not marked narrowed) are left
+    /// in place, so an inner shadowing *declaration* is unaffected.
+    fn clear_narrowing(&mut self, name: &str) {
+        for (vars, narrowed) in self.scopes.iter_mut().zip(self.narrowed.iter_mut()) {
+            if narrowed.remove(name) {
+                vars.remove(name);
+            }
         }
     }
 
@@ -6373,6 +6414,12 @@ impl Checker {
                     }
                     // Sharing lint: writing a shared mutable global (#664/D-0113).
                     self.note_share_access(n, *span);
+                    // Reassignment invalidates any flow-narrowing of `n` (#2175):
+                    // the guard that refined it no longer holds, so the binding
+                    // reverts to its declared type and the RHS is checked against
+                    // that type (not the narrowed one — a plain `a = <Optional>`
+                    // inside the guarded branch is legal and un-narrows `a`).
+                    self.clear_narrowing(n);
                     match self.lookup(n) {
                         Some(dt) => {
                             if !self.coercible(&vt, &dt) {
@@ -6421,6 +6468,8 @@ impl Checker {
                             // Sharing lint: writing a shared mutable global
                             // (#664/D-0113).
                             self.note_share_access(n, *span);
+                            // Reassignment invalidates any flow-narrowing (#2175).
+                            self.clear_narrowing(n);
                             match self.lookup(n) {
                                 Some(dt) => {
                                     if !self.coercible(&vt, &dt) {
@@ -6555,12 +6604,53 @@ impl Checker {
                 else_block,
                 ..
             } => {
+                // Flow typing (#2175, D-0014): a `None`-guard narrows the guarded
+                // name inside the branch it protects. A branch body is reached
+                // only when its condition is truthy (and every earlier condition
+                // was falsy), so it is checked with the condition's truthy
+                // narrowings installed — `if a is not None:` unwraps `a` from
+                // `Optional[T]` to `T` for the body. The narrowings live in the
+                // body's own pushed scope, so they are scoped to the branch.
                 for (cond, body) in branches {
                     self.infer(cond);
-                    self.check_block(body);
+                    self.push_scope();
+                    for (n, t) in self.truthy_narrowings(cond) {
+                        self.narrow_binding(&n, t);
+                    }
+                    for st in &body.stmts {
+                        self.check_stmt(st);
+                    }
+                    self.pop_scope();
                 }
                 if let Some(b) = else_block {
-                    self.check_block(b);
+                    // The `else` is reached only when every branch condition was
+                    // falsy, so every condition's falsy narrowings hold there
+                    // (`if a is None: ... else: <a narrowed to T>`).
+                    self.push_scope();
+                    for (cond, _) in branches {
+                        for (n, t) in self.falsy_narrowings(cond) {
+                            self.narrow_binding(&n, t);
+                        }
+                    }
+                    for st in &b.stmts {
+                        self.check_stmt(st);
+                    }
+                    self.pop_scope();
+                } else if !branches.is_empty()
+                    && branches.iter().all(|(_, body)| block_diverges(body))
+                {
+                    // After-guard narrowing (early-return idiom): with no `else`
+                    // and every branch body diverging, the code after the `if` is
+                    // reached only when every condition was falsy. Install those
+                    // falsy narrowings into the *enclosing* scope so the rest of
+                    // the block sees the refined type (`if a is None: return` then
+                    // `a` is `T` below). Scoped to the enclosing block, which pops
+                    // normally.
+                    for (cond, _) in branches {
+                        for (n, t) in self.falsy_narrowings(cond) {
+                            self.narrow_binding(&n, t);
+                        }
+                    }
                 }
             }
             Stmt::While { cond, body, .. } => {
@@ -7713,6 +7803,36 @@ impl Checker {
                 }
             }
             Expr::Binary { op, lhs, rhs, span } => {
+                // Short-circuit `and` / `or` narrow their right operand by the
+                // left guard (#2175, D-0014): in `a is not None and a + 1 > 0`
+                // the right operand runs only when the left is truthy, so `a` is
+                // narrowed to its payload while it is checked; `or` is the dual
+                // (the right operand runs only when the left is falsy). The
+                // narrowing is confined to the right operand via a temporary
+                // scope. The result type is unchanged (`and`/`or` yield `bool`).
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let l = self.infer(lhs);
+                    let narrowings = if matches!(op, BinOp::And) {
+                        self.truthy_narrowings(lhs)
+                    } else {
+                        self.falsy_narrowings(lhs)
+                    };
+                    let r = if narrowings.is_empty() {
+                        self.infer(rhs)
+                    } else {
+                        self.push_scope();
+                        for (n, t) in narrowings {
+                            self.narrow_binding(&n, t);
+                        }
+                        let r = self.infer(rhs);
+                        self.pop_scope();
+                        r
+                    };
+                    return match self.check_struct_binop(*op, &l, &r, *span) {
+                        Some(ty) => ty,
+                        None => self.arith_result(*op, &l, &r, *span),
+                    };
+                }
                 let l = self.infer(lhs);
                 let r = self.infer(rhs);
                 // `is` / `is not` (#611, D18) are not operator-overloadable and
@@ -9282,6 +9402,92 @@ impl Checker {
     fn is_optional_ty(t: &Ty) -> bool {
         matches!(t, Ty::Optional(_))
             || matches!(t, Ty::Named(n) if n == "Optional" || n.starts_with("Optional$"))
+    }
+
+    /// The payload type `T` of a currently-visible binding `name` typed
+    /// `Optional[T]` (#2175, D-0014) — the type `name` narrows to once a guard
+    /// has ruled out `None`. Reads the *current* type of the binding, so a name
+    /// already narrowed (no longer `Ty::Optional`) yields `None` and is not
+    /// re-narrowed. The legacy payload-less `Named("Optional")` spelling carries
+    /// no statically-known payload, so it does not narrow here either.
+    fn optional_payload(&self, name: &str) -> Option<Ty> {
+        match self.lookup(name)? {
+            Ty::Optional(inner) => Some(*inner),
+            _ => None,
+        }
+    }
+
+    /// Flow-narrowings that hold when `cond` is **truthy** (#2175, D-0014): the
+    /// refinements to apply inside an `if cond:` branch body (and to the right
+    /// operand of `cond and …`). Recognizes the `None`-guard forms
+    /// `x is not None` / `x != None` on an `Optional[T]` name — narrowing `x` to
+    /// `T` — and distributes over `and` (both conjuncts hold when the whole is
+    /// truthy). Any other shape contributes no narrowing.
+    fn truthy_narrowings(&self, cond: &Expr) -> Vec<(String, Ty)> {
+        match cond {
+            Expr::Binary {
+                op: BinOp::IsNot | BinOp::Ne,
+                lhs,
+                rhs,
+                ..
+            } => self.none_guard_narrowing(lhs, rhs),
+            Expr::Binary {
+                op: BinOp::And,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let mut v = self.truthy_narrowings(lhs);
+                v.extend(self.truthy_narrowings(rhs));
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Flow-narrowings that hold when `cond` is **falsy** (#2175, D-0014): the
+    /// refinements to apply in the `else` of `if cond:` and — when the guarded
+    /// branch always diverges — to the code after the `if`. The dual of
+    /// [`truthy_narrowings`]: the `None`-guard forms `x is None` / `x == None`
+    /// narrow `x` to its payload here (the branch that did *not* match `None`),
+    /// and the distribution is over `or` (both disjuncts are false when the whole
+    /// is falsy).
+    fn falsy_narrowings(&self, cond: &Expr) -> Vec<(String, Ty)> {
+        match cond {
+            Expr::Binary {
+                op: BinOp::Is | BinOp::Eq,
+                lhs,
+                rhs,
+                ..
+            } => self.none_guard_narrowing(lhs, rhs),
+            Expr::Binary {
+                op: BinOp::Or,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let mut v = self.falsy_narrowings(lhs);
+                v.extend(self.falsy_narrowings(rhs));
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// For a `None` comparison `x <op> None` (either operand order), the single
+    /// narrowing `(x, T)` when `x` is a visible `Optional[T]` name; empty
+    /// otherwise. Shared by [`truthy_narrowings`] / [`falsy_narrowings`] — which
+    /// comparison operator reached here already decided the guard's polarity.
+    fn none_guard_narrowing(&self, lhs: &Expr, rhs: &Expr) -> Vec<(String, Ty)> {
+        let name = match (lhs, rhs) {
+            (Expr::Name(n, _), Expr::None(_)) => n,
+            (Expr::None(_), Expr::Name(n, _)) => n,
+            _ => return Vec::new(),
+        };
+        match self.optional_payload(name) {
+            Some(t) => vec![(name.clone(), t)],
+            None => Vec::new(),
+        }
     }
 
     /// Whether a value of type `t` can hold `None` — the operand rule for
@@ -16132,6 +16338,32 @@ fn is_negative_int_literal(e: &Expr) -> bool {
         e,
         Expr::Unary { op: UnOp::Neg, expr, .. } if matches!(expr.as_ref(), Expr::Int(_, _))
     )
+}
+
+/// Whether control can never fall off the end of `b` — every path through the
+/// block ends in a jump out of it (#2175, D-0014). Used for after-guard flow
+/// narrowing: once a guarded `if` branch provably diverges, the statements that
+/// follow the `if` are reached only when the guard was false, so the guard's
+/// `else`-narrowing applies to them. Conservative — only the statically obvious
+/// terminators are recognized; anything else is treated as able to fall through.
+fn block_diverges(b: &Block) -> bool {
+    b.stmts.last().is_some_and(stmt_diverges)
+}
+
+/// Whether a single statement unconditionally transfers control out of its
+/// enclosing block (companion to [`block_diverges`]). `return`/`raise`/`break`/
+/// `continue` always do; an `if` does only when it has an `else` and every arm
+/// (each branch body and the `else`) diverges.
+fn stmt_diverges(st: &Stmt) -> bool {
+    match st {
+        Stmt::Return { .. } | Stmt::Raise { .. } | Stmt::Break(_) | Stmt::Continue(_) => true,
+        Stmt::If {
+            branches,
+            else_block: Some(else_block),
+            ..
+        } => branches.iter().all(|(_, body)| block_diverges(body)) && block_diverges(else_block),
+        _ => false,
+    }
 }
 
 fn expr_span(e: &Expr) -> Span {
@@ -24388,6 +24620,171 @@ def main():
     Optional[int64] a = None
     bool r = None is a
 "#);
+    }
+
+    // --- flow-narrowing of Optional through a None-guard (#2175, D-0014) -------
+
+    #[test]
+    fn narrow_is_not_none_unwraps_optional_for_use() {
+        // The headline repro (#2175): inside `if a is not None:` the guarded
+        // `Optional[int64]` narrows to `int64`, so arithmetic on it type-checks
+        // (CPython prints `6`). Without the guard the same use is ZAP4012.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    if a is not None:
+        print(a + 1)
+"#);
+        // `!= None` is the `==`/`!=` spelling of the same guard.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    if a != None:
+        print(a + 1)
+"#);
+        // `None is not a` (operand order swapped) narrows `a` too.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    if None != a:
+        print(a + 1)
+"#);
+    }
+
+    #[test]
+    fn narrow_requires_the_guard() {
+        // Regression wall: an un-guarded use of an `Optional[int64]` in
+        // arithmetic is still the ZAP4012 the issue reports, and the narrowing
+        // is confined to the guarded branch — it does not leak to the code after
+        // the `if` (which is reached whether or not `a` was None).
+        let e = errors("def main():\n    Optional[int64] a = 5\n    print(a + 1)\n");
+        assert!(
+            e.iter().any(|x| x.code == ErrorCode::ZAP4012),
+            "expected ZAP4012 for un-guarded Optional arithmetic, got {e:?}"
+        );
+        let e = errors(
+            "def main():\n    Optional[int64] a = 5\n    if a is not None:\n        print(a + 1)\n    print(a + 1)\n",
+        );
+        assert!(
+            e.iter().any(|x| x.code == ErrorCode::ZAP4012),
+            "narrowing must not leak past the guarded branch, got {e:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_is_none_early_return_then_use() {
+        // The early-return idiom: after `if a is None: return`, control reaches
+        // the rest of the block only when `a` was not None, so `a` narrows to its
+        // payload there. `raise` / `break` / `continue` are diverging too.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    if a is None:
+        return
+    print(a + 1)
+"#);
+        // Does NOT narrow when the guard body can fall through (no diverging
+        // terminator): `a` is still `Optional[int64]` after the `if`.
+        let e = errors(
+            "def main():\n    Optional[int64] a = 5\n    if a is None:\n        print(\"nil\")\n    print(a + 1)\n",
+        );
+        assert!(
+            e.iter().any(|x| x.code == ErrorCode::ZAP4012),
+            "a non-diverging guard body must not narrow after the if, got {e:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_else_branch_of_is_none() {
+        // The `else` of `if a is None:` is reached only when `a` is not None, so
+        // `a` narrows to its payload in the `else`.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    if a is None:
+        print("nil")
+    else:
+        print(a + 1)
+"#);
+    }
+
+    #[test]
+    fn narrow_and_combined_guard() {
+        // `and` short-circuits: the right operand of `a is not None and <...>` is
+        // evaluated only when the left holds, so `a` is narrowed while the right
+        // operand is checked, and in the guarded branch body.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    if a is not None and a > 0:
+        print(a + 1)
+"#);
+    }
+
+    #[test]
+    fn narrow_method_call_and_index() {
+        // Narrowing a reference-payload (niche) Optional: a method on the
+        // unwrapped `str`, and indexing an unwrapped `list[int64]`.
+        ok(r#"
+def main():
+    Optional[str] s = "hi"
+    if s is not None:
+        print(s.upper())
+"#);
+        ok(r#"
+def main():
+    Optional[list[int64]] xs = [1, 2, 3]
+    if xs is not None:
+        print(xs[0])
+"#);
+    }
+
+    #[test]
+    fn narrow_user_struct_field_access() {
+        // An `Optional[Node]` narrows to `Node`, so a field read type-checks.
+        ok(r#"
+struct Node:
+    int64 v
+def main():
+    Optional[Node] n = Node(v=1)
+    if n is not None:
+        print(n.v)
+"#);
+    }
+
+    #[test]
+    fn narrow_nested_guards() {
+        // Nested guards each narrow their own binding; the inner body sees both.
+        ok(r#"
+def main():
+    Optional[int64] a = 5
+    Optional[int64] b = 7
+    if a is not None:
+        if b is not None:
+            print(a + b)
+"#);
+    }
+
+    #[test]
+    fn narrow_is_invalidated_by_reassignment() {
+        // Reassigning the narrowed name to a possibly-None value invalidates the
+        // narrowing: the binding reverts to `Optional[int64]`, so a later use is
+        // ZAP4012 again. (The reassignment itself is legal — an `Optional` value
+        // assigns back to an `Optional` binding.)
+        let e = errors(
+            "def main():\n    Optional[int64] a = 5\n    if a is not None:\n        print(a + 1)\n        a = None\n        print(a + 1)\n",
+        );
+        assert!(
+            e.iter().any(|x| x.code == ErrorCode::ZAP4012),
+            "reassignment must invalidate the narrowing, got {e:?}"
+        );
+        // The use *before* the reassignment still type-checks (narrowing held
+        // there); only the use after it fails. Exactly one ZAP4012.
+        assert_eq!(
+            e.iter().filter(|x| x.code == ErrorCode::ZAP4012).count(),
+            1,
+            "only the post-reassignment use should fail, got {e:?}"
+        );
     }
 
     #[test]
