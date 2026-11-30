@@ -67,6 +67,17 @@ user `__hash__`/`__eq__` raising.
   `Name.X`), and a struct/tuple (`fn`) key uses a generic `<key>` placeholder
   rather than running its `__repr__` from the runtime. The exception *type* and
   catchability are exact for every key kind.
+- **Perf (opt-in LTO only):** because the typed `zap_dict_index_*` wrapper can
+  now throw, it is no longer `nounwind`, so whole-program LTO (`ZAP_LTO=1`, OFF
+  by default) under the precise Immix collector does not fold the hot `d[k]`
+  read across the program↔runtime boundary the way it folds the non-raising
+  `zap_dict_get_*`. The wrapper keeps `zap_dict_get`'s `always_inline` fast /
+  `noinline`-`cold` slow split, so the probe is still cheap, and the default
+  object-link build calls the wrapper out of line either way — so there is no
+  change to the default build. The `.get()` / `in` / equality / iteration probe
+  (`zap_dict_get_*`) still inlines under LTO; the `lto` regression test tracks
+  that path. Restoring the cross-boundary LTO fold for the raising read (e.g. a
+  `nounwind` probe + separate cold raise) is a possible follow-up.
 - **Out of scope / follow-up:** `del d[k]` on a missing key stays a silent no-op
   (CPython raises `KeyError` there too); aligning it is a separate change. The
   read path — the silent wrong-answer — is the dangerous half and is fixed here.
