@@ -4843,6 +4843,16 @@ fn is_arena_call(e: &Expr) -> bool {
     matches!(e, Expr::Call { callee, .. } if is_name(callee, "arena"))
 }
 
+/// Whether a sema type is the prelude `Optional[T]` (#2175, D-0014): the
+/// payload-aware `Optional(_)` the checker produces, or a legacy / mangled
+/// `Named("Optional"|"Optional$…")`. Mirrors `zapc_sema`'s own `is_optional_ty`,
+/// and is the sema-type counterpart of [`optional_layout`]'s ZIR-side recognizer.
+fn sema_ty_is_optional(t: &crate::mono::SemaTy) -> bool {
+    use crate::mono::SemaTy;
+    matches!(t, SemaTy::Optional(_))
+        || matches!(t, SemaTy::Named(n) if n == "Optional" || n.starts_with("Optional$"))
+}
+
 /// Recognize a field type that is a monomorphized `Optional[T]` instance (by its
 /// mangled name `Optional` / `Optional$…`) and return its layout, else `None`.
 fn optional_layout(ctx: &StructCtx, fty: Ty) -> Option<OptionalLayout> {
@@ -9038,7 +9048,22 @@ impl<'a> FnLower<'a> {
             }
             Expr::Name(n, span) => {
                 if let Some((ptr, ty)) = self.lookup(n) {
-                    return Ok((self.load(ptr, ty), ty));
+                    let v = self.load(ptr, ty);
+                    // Flow-narrowing (#2175, D-0014): sema narrowed this use of an
+                    // `Optional[T]`-typed local to its payload `T` (`if a is not
+                    // None: a + 1`). The slot is physically the tagged/niche
+                    // `Optional`; unwrap it to the payload here so the narrowed
+                    // value flows as `T`. Recognized by the sema type recorded for
+                    // *this* occurrence being a concrete non-`Optional` type while
+                    // the binding is physically an `Optional` — the only way the
+                    // two disagree is a guard that ruled out `None`.
+                    if self.sema_narrows_optional(*span) {
+                        if let Some(opt) = optional_layout(self.ctx, ty) {
+                            let payload = gen_opt_payload(self, &opt, v);
+                            return Ok((payload, opt.payload_ty));
+                        }
+                    }
+                    return Ok((v, ty));
                 }
                 // A module-level `const` (D-0112, #658 Phase 1): read its global
                 // slot — the slot address followed by a load, exactly as a local
@@ -13321,6 +13346,21 @@ impl<'a> FnLower<'a> {
         match self.ctx.types.type_at(span)? {
             crate::mono::SemaTy::List(elem) => self.sema_nested_elem(elem),
             _ => None,
+        }
+    }
+
+    /// Whether sema recorded a flow-narrowed, non-`Optional` type for the
+    /// expression occurrence at `span` (#2175, D-0014). A binding declared
+    /// `Optional[T]` is inferred as `Optional` at every ordinary use and as `T`
+    /// only inside a guard that ruled out `None`; so a recorded concrete,
+    /// non-`Optional`, non-`Unknown` type for an occurrence of such a binding is
+    /// exactly a narrowing, and the use must unwrap the physical `Optional` to its
+    /// payload. Returns `false` when no sema type map is present (the host
+    /// `lower_module` path) or the recorded type is itself `Optional`/`Unknown`.
+    fn sema_narrows_optional(&self, span: Span) -> bool {
+        match self.ctx.types.type_at(span) {
+            Some(t) => !sema_ty_is_optional(t) && !matches!(t, crate::mono::SemaTy::Unknown),
+            None => false,
         }
     }
 
