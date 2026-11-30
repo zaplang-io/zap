@@ -53,5 +53,5 @@ def main():
         print("slice ValueError")
 
     # the bytearray is intact after the caught faults.
-    print(str(bytes(a)))  # abc
+    print(str(bytes(a), "utf-8"))  # abc
     print(len(a))  # 3

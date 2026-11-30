@@ -2,9 +2,8 @@
 #
 # bytearray parity (#1385): construction, indexing (-> int), append, extend, +=,
 # `a + b`, len, equality against bytes/bytearray, and byte-wise iteration all
-# match CPython's `bytearray`. str(bytes) is deliberately NOT exercised here —
-# Zap's str(bytes) decodes UTF-8 while CPython returns the repr (a documented
-# divergence covered elsewhere), so this case prints only ints and booleans.
+# match CPython's `bytearray`. str(bytes)/repr(bytes) rendering is exercised in
+# bytes_repr.zap (#2178); this case prints only ints and booleans.
 def main():
     auto a = bytearray(b"abc")
     print(len(a))  # 3

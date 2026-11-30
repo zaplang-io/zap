@@ -27,4 +27,4 @@ def main():
 
     # a valid table still works after the caught faults (state is intact).
     auto ok = bytes.maketrans(b"a", b"Z")
-    print(str(b"banana".translate(ok)))  # bZnZnZ
+    print(str(b"banana".translate(ok), "utf-8"))  # bZnZnZ

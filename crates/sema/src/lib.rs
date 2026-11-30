@@ -11981,8 +11981,10 @@ impl Checker {
                             }
                         }
                     } else {
-                        // `str(bytes)` decodes UTF-8 (I#337); invalid UTF-8 faults
-                        // at runtime. A user struct/enum (`Named`), a tuple, and a
+                        // 1-arg `str(bytes)` renders the Python `b'…'` repr
+                        // (#2178), matching CPython — an explicit decode is the
+                        // 2-arg `str(bytes, encoding)` form above. A user
+                        // struct/enum (`Named`), a tuple, and a
                         // `list`/`dict`/`set` all render through the general
                         // Display protocol (#274, D-0124): the lowerer picks
                         // `__str__`/`__repr__`/`@derive(Repr)`, the tier-3-enum

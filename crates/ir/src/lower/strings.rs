@@ -42,19 +42,20 @@ impl<'a> FnLower<'a> {
         vt: Ty,
         mode: RenderMode,
     ) -> Result<Value, LowerError> {
-        // `bytes`: `str` mode decodes the UTF-8 bytes (I#337, may raise on invalid
-        // UTF-8, so it routes through `throwing_call`); `repr` mode renders the
-        // Python `b'…'` byte-string form (no decode, never raises).
+        // `bytes` (#2178): both `str` and `repr` modes render the Python `b'…'`
+        // byte-string form, matching CPython where `str(b"ab")`, `repr(b"ab")`,
+        // `print(b"ab")`, and `f"{b'ab'}"` all produce `b'ab'` (bytes has no
+        // decoding `__str__` — the implicit-UTF-8-decode of 1-arg `str(bytes)`
+        // was non-Python). An explicit decode stays the 2-arg `str(bytes,
+        // encoding)` form (`zap_str_decode`), which is unaffected. The `b'…'`
+        // renderer performs no decode and never raises.
         if matches!(vt, Ty::Bytes) {
             let d = self.new_value(Ty::Ptr);
-            match mode {
-                RenderMode::Str => self.throwing_call(Some(d), "zap_bytes_to_str", vec![v]),
-                RenderMode::Repr => self.emit(Inst::Call {
-                    dest: Some(d),
-                    func: "zap_bytes_repr".to_string(),
-                    args: vec![v],
-                }),
-            }
+            self.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_bytes_repr".to_string(),
+                args: vec![v],
+            });
             return Ok(d);
         }
         // `Optional[T]` renders its payload when `Some`, and the literal

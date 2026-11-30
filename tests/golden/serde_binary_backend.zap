@@ -122,7 +122,7 @@ struct BinReader:
         list[int64] raw = []
         for i in range(n):
             raw.append(self._byte())
-        return str(bytes(raw))
+        return str(bytes(raw), "utf-8")
 
     def read_bool(self, str field) -> bool:
         auto _t = self._byte()

@@ -1,1 +1,1 @@
-Uncaught exception: str(bytes): invalid UTF-8
+Uncaught exception: 'utf-8' codec can't decode byte: invalid UTF-8
