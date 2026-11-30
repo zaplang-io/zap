@@ -12816,27 +12816,19 @@ impl Checker {
                         self.infer(arg)
                     };
                     // v1 scope: any struct/enum *type name* (`dir(Point)` /
-                    // `dir(Color)`), and a *struct value* (`dir(p)`). An enum
-                    // *value* is deferred — mapping it back to its enum from the
-                    // erased tier-1 tag / tier-3 tagged struct in lowering is a
-                    // #1383 follow-up — so it is rejected with a precise nudge to
-                    // the type-name form. `Unknown` is admitted so an upstream
-                    // error does not cascade.
+                    // `dir(Color)`), a *struct value* (`dir(p)`), and — since
+                    // #2190 — an *enum value* (`dir(c)`). An enum value's member
+                    // set depends only on its enum type, which sema knows
+                    // statically; lowering recovers the enum name from the ZIR
+                    // type a value carries (a tier-1 scalar's `Enum(id)` or a
+                    // tier-3 tagged struct's `Struct(sid)`) via the enum registry,
+                    // so no runtime type recovery is needed. `Unknown` is admitted
+                    // so an upstream error does not cascade.
                     match &subject {
                         Ty::Unknown => {}
                         Ty::Named(n) if self.structs.contains_key(n) => {}
                         Ty::Named(n) if self.enums.contains_key(n) => {
-                            if arg_is_value {
-                                self.error(
-                                    ErrorCode::ZAP4096,
-                                    format!(
-                                        "dir() on an enum value is a #1383 \
-                                         follow-up; list the variants via the enum \
-                                         type name instead, e.g. dir({n})"
-                                    ),
-                                    expr_span(arg),
-                                );
-                            }
+                            let _ = n;
                         }
                         // An interface *type name* (#2188): `dir(Shape)` lists the
                         // interface's required-method names (its own plus the
@@ -12998,6 +12990,61 @@ impl Checker {
                     // does not cascade; a value whose static type has no canonical
                     // descriptor (a tuple, a function value, …) cannot be tested.
                     let recv_dynamic = matches!(recv, Ty::Any | Ty::Unknown);
+                    // #2190: a statically-typed ENUM receiver against a type NAME.
+                    // The test is decided entirely from the known static enum type:
+                    // `isinstance(e, T)` is true iff `T` is that same enum, or an
+                    // interface the enum conforms to (D-0016/D-0139) — exactly the
+                    // `issubclass` relation. A **tier-1** enum is a bare scalar
+                    // discriminant with NO runtime descriptor (`any_boxable` is
+                    // false for it, and `AnyDesc` has no enum leaf), so it cannot
+                    // take the descriptor-identity compare the struct / scalar /
+                    // tier-3 path uses. Because the outcome is statically known,
+                    // fold it to a compile-time `bool` here and carry it through the
+                    // `const_bools` channel (like `issubclass` and the #2189
+                    // interface fold); lowering emits the constant and evaluates no
+                    // descriptor. This covers both tiers uniformly. A `Type` HANDLE
+                    // second operand is a genuine runtime compare and a tier-1 enum
+                    // has no descriptor for it, so it is left to the general path
+                    // (which rejects the tier-1 case); the *runtime* refinement of
+                    // an `Any`-boxed enum value is a deferred #2190 follow-up that
+                    // needs a per-enum descriptor representation decision.
+                    if !recv_dynamic {
+                        if let Ty::Named(rn) = &recv {
+                            if self.enums.contains_key(rn) {
+                                let second_is_value = match &args[1].value {
+                                    Expr::Name(n, _) => self.lookup(n).is_some(),
+                                    other => expr_type_arg(other).is_none(),
+                                };
+                                if !second_is_value {
+                                    if let Some(ast_ty) = expr_type_arg(&args[1].value) {
+                                        let target = self.resolve_type(&ast_ty);
+                                        if !matches!(target, Ty::Unknown) {
+                                            let holds = self.issubclass_holds(&recv, &target);
+                                            self.record_const_bool(expr_span(callee), holds);
+                                            self.warn(
+                                                ErrorCode::ZAP5142,
+                                                format!(
+                                                    "isinstance() with a \
+                                                     statically-typed enum first \
+                                                     argument of type {} against {} \
+                                                     is decided at compile time — it \
+                                                     is always {}; use `isinstance` \
+                                                     on an `Any` value for a runtime \
+                                                     test, or remove the redundant \
+                                                     check (#1383/#2190)",
+                                                    recv.display(),
+                                                    target.display(),
+                                                    if holds { "True" } else { "False" }
+                                                ),
+                                                span,
+                                            );
+                                        }
+                                        return Ty::Bool;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !recv_dynamic && !self.any_boxable(&recv) {
                         self.error(
                             ErrorCode::ZAP4093,
