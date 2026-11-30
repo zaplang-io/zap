@@ -13,6 +13,19 @@ use std::collections::HashMap;
 use zapc_syntax::ast::{BinOp, Type};
 use zapc_syntax::span::Span;
 
+/// Which streaming-crypto context family an opaque [`Ty::CryptoCtx`] handle
+/// belongs to (#1942). Two handles of different kinds are distinct types (an
+/// HMAC context cannot stand in for a hash context and vice versa), which is
+/// what lets a single opaque-handle mechanism cover both without letting one be
+/// mistaken for the other. `Hmac` is the HMAC streaming context
+/// (`crypto.hmac_new`); the streaming-hash context (`crypto.sha256_new`, #1934)
+/// is a separate kind, to be added when that sibling bug is fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CryptoCtxKind {
+    /// A streaming HMAC context (`crypto.hmac_new(hash_name, key)`).
+    Hmac,
+}
+
 /// A resolved type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -198,6 +211,25 @@ pub enum Ty {
     /// reflection over a `Type` are deliberately out of v1 scope (later #1383
     /// follow-ups); the descriptor substrate leaves a clean seam for them.
     TypeHandle,
+    /// An **opaque streaming-crypto context handle** (#1942): the value
+    /// `crypto.hmac_new` returns, consumed only by `crypto.hmac_update` /
+    /// `hmac_digest` / `hmac_hexdigest`. Previously these handles were typed as
+    /// plain [`Ty::Bytes`], so (a) any `bytes`/`str`/`int`/other value was
+    /// silently accepted where a context was expected — the runtime then cast
+    /// the raw payload straight to its C context struct and read out of bounds —
+    /// and (b) the handle *was* the raw context buffer, which stores the key
+    /// (`key XOR opad`) inline, so ordinary `bytes` operations (`h[a:b]`,
+    /// `bytes(h)`, `print(h)`, …) read the key back out.
+    ///
+    /// Modeling the handle as a **distinct, non-forgeable reference type** closes
+    /// both: no other type is [`assignable`] to it (only `Unknown`/`Py` wildcards
+    /// and an identical handle), so a forged value is a compile error, and it
+    /// exposes **no** `bytes`/`str` operations and does not bridge to any AST
+    /// annotation ([`Ty::to_ast_type`] returns `None`), so the key material can
+    /// never be sliced, decoded, or printed out. The [`CryptoCtxKind`] keeps the
+    /// handle families distinct (an HMAC context is not a hash context), so the
+    /// one mechanism also covers the streaming-hash handle (#1934).
+    CryptoCtx(CryptoCtxKind),
     /// A user-defined type (struct/enum), treated opaquely for now.
     Named(String),
     /// A **generic interface instantiated at value positions** (#1428):
@@ -397,6 +429,10 @@ impl Ty {
             Ty::AtomicArray(t) => format!("AtomicArray[{}]", t.display()),
             Ty::ContextVar(t) => format!("ContextVar[{}]", t.display()),
             Ty::CtxToken => "ContextToken".into(),
+            // The opaque HMAC handle (#1942) names the surface it comes from, so
+            // a rejection diagnostic reads "found HMAC context handle" rather
+            // than an internal spelling.
+            Ty::CryptoCtx(CryptoCtxKind::Hmac) => "HMAC context handle".into(),
             Ty::Named(n) => n.clone(),
             // A generic interface instantiation prints `Iface[A, B]` (#1428),
             // the spelling a diagnostic names so a conformance failure points at
@@ -528,6 +564,13 @@ impl Ty {
             // `Any` annotation (monomorphization treats it like any other nullary
             // named type).
             Ty::Any => named("Any", vec![]),
+            // The opaque streaming-crypto handle (#1942) is deliberately
+            // **unspellable**: there is no AST annotation for it, and it must
+            // never bridge into monomorphization (fail-closed, like `Match` and
+            // the affine views). A `crypto.hmac_new` handle can still be bound
+            // with `auto` and passed to the HMAC functions — those flows never
+            // need an AST form — it simply cannot appear as a generic argument.
+            Ty::CryptoCtx(_) => return None,
             Ty::Unit | Ty::StrView | Ty::BytesView | Ty::Match | Ty::Py | Ty::Unknown => {
                 return None
             }

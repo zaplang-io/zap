@@ -62,7 +62,11 @@ use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
 use super::{expect_argc, ModuleCheck};
-use crate::{assignable, expr_span, Checker, Ty};
+use crate::{assignable, expr_span, Checker, CryptoCtxKind, Ty};
+
+/// The opaque streaming-HMAC context handle type `crypto.hmac_new` returns and
+/// `hmac_update` / `hmac_digest` / `hmac_hexdigest` consume (#1942).
+const HMAC_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::Hmac);
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "crypto",
@@ -96,6 +100,26 @@ fn expect_int(checker: &mut Checker, func: &str, arg: &Arg) {
         checker.error(
             ErrorCode::ZAP4024,
             format!("{func}() expects an int argument, found {}", t.display()),
+            expr_span(&arg.value),
+        );
+    }
+}
+
+/// The HMAC-context-handle argument of `hmac_update` / `hmac_digest` /
+/// `hmac_hexdigest` (#1942). Only the opaque handle `crypto.hmac_new` returns is
+/// accepted — no `bytes`/`str`/`int`/hash handle (nor any other value) stands in
+/// for a context, closing the "any value is read as a context" memory-safety
+/// hole. Infers the argument so it is still type-checked (and `Unknown`/`Py`
+/// stay permissive, avoiding a cascade after an earlier error).
+fn expect_hmac_ctx(checker: &mut Checker, func: &str, arg: &Arg) {
+    let t = checker.infer(&arg.value);
+    if !assignable(&t, &HMAC_CTX) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!(
+                "{func}() expects an HMAC context handle from crypto.hmac_new(), found {}",
+                t.display()
+            ),
             expr_span(&arg.value),
         );
     }
@@ -605,7 +629,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Str)
         }
         // Streaming HMAC (#766), mirroring the streaming-hash handle surface.
-        // crypto.hmac_new(hash_name, key) -> bytes (an opaque context handle).
+        // crypto.hmac_new(hash_name, key) -> an opaque, non-forgeable HMAC
+        // context handle (#1942). The handle is a distinct reference type, not
+        // `bytes`: no other value converts to it (so a stray value can no longer
+        // be read as a context) and it exposes no `bytes` operations (so the
+        // key it wraps cannot be sliced, decoded, or printed back out).
         "hmac_new" => {
             if args.len() != 2 {
                 checker.error(
@@ -623,9 +651,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_data(checker, method, &args[0]);
                 expect_data(checker, method, &args[1]);
             }
-            Some(Ty::Bytes)
+            Some(HMAC_CTX)
         }
-        // crypto.hmac_update(handle, data): feed more input into a streaming HMAC.
+        // crypto.hmac_update(handle, data): feed more input into a streaming
+        // HMAC. The handle must be an `hmac_new` context (#1942) — previously
+        // its type was inferred but never checked, so any value was accepted.
         "hmac_update" => {
             if args.len() != 2 {
                 checker.error(
@@ -640,19 +670,33 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     checker.infer(&a.value);
                 }
             } else {
-                checker.infer(&args[0].value);
+                expect_hmac_ctx(checker, "hmac_update", &args[0]);
                 expect_data(checker, "hmac_update", &args[1]);
             }
             Some(Ty::Unit)
         }
-        // crypto.hmac_hexdigest(handle) -> str / crypto.hmac_digest(handle) -> bytes.
-        "hmac_hexdigest" => {
-            expect_argc(checker, "crypto", "hmac_hexdigest", args, 1, span);
-            Some(Ty::Str)
-        }
-        "hmac_digest" => {
-            expect_argc(checker, "crypto", "hmac_digest", args, 1, span);
-            Some(Ty::Bytes)
+        // crypto.hmac_hexdigest(handle) -> str / crypto.hmac_digest(handle) ->
+        // bytes. The handle must be an `hmac_new` context (#1942) — previously
+        // only the argument count was checked, so any value (an `int`, a `str`,
+        // a hash handle) was read as a context and over-read in the runtime.
+        "hmac_hexdigest" | "hmac_digest" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!("crypto.{method}(h) takes 1 argument, found {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_hmac_ctx(checker, method, &args[0]);
+            }
+            Some(if method == "hmac_hexdigest" {
+                Ty::Str
+            } else {
+                Ty::Bytes
+            })
         }
         // crypto.randbelow(n) -> int (#767): uniform in [0, n); n must be int.
         "randbelow" => {

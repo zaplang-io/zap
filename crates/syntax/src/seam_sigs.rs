@@ -216,6 +216,15 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         "chacha20poly1305_decrypt",
         &["key", "nonce", "data", "aad"],
     ),
+    // Streaming HMAC (#766); the handle parameter `h` is the opaque context
+    // `hmac_new` returns (#1942). Rows added so the context argument can be bound
+    // by keyword and a misspelled keyword is rejected (D-0213), and so a forged
+    // value passed by keyword still reorders into the handle slot and is
+    // type-checked against the opaque handle type.
+    ("crypto", "hmac_new", &["hash_name", "key"]),
+    ("crypto", "hmac_update", &["h", "data"]),
+    ("crypto", "hmac_hexdigest", &["h"]),
+    ("crypto", "hmac_digest", &["h"]),
     // ---- os (ticket #97): environment + filesystem path helpers ----
     // (getpid/getcwd take no args, so no row.) These keyword names are newly
     // introduced (the seam checker used positional arity only) — reviewable.

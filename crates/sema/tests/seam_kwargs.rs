@@ -545,6 +545,38 @@ fn crypto_positional_unchanged() {
     ));
 }
 
+// Streaming HMAC (#1942): the four hmac_* functions gained seam rows so the
+// opaque context handle binds by keyword and a misspelled keyword is rejected.
+#[test]
+fn crypto_hmac_streaming_keyword_binding() {
+    assert_ok(&prog(
+        "    auto h = crypto.hmac_new(hash_name=\"sha256\", key=\"k\")\n\
+         \x20   crypto.hmac_update(h=h, data=\"m\")\n\
+         \x20   auto d = crypto.hmac_hexdigest(h=h)\n\
+         \x20   auto r = crypto.hmac_digest(h=h)\n",
+    ));
+    // Reordered keywords still land in the right slots.
+    assert_ok(&prog(
+        "    auto h = crypto.hmac_new(key=\"k\", hash_name=\"sha256\")\n\
+         \x20   crypto.hmac_update(data=\"m\", h=h)\n",
+    ));
+}
+
+#[test]
+fn crypto_hmac_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto h = crypto.hmac_new(hash_name=\"sha256\", keyy=\"k\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(
+            "    auto h = crypto.hmac_new(\"sha256\", \"k\")\n\
+             \x20   auto d = crypto.hmac_hexdigest(handle=h)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // os / fs — environment + filesystem helpers.
 // ---------------------------------------------------------------------------
