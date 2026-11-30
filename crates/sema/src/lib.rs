@@ -13963,6 +13963,32 @@ impl Checker {
                     return ret;
                 }
             }
+            // A method call on a fixed or variadic tuple (#2059): a tuple is an
+            // anonymous aggregate that exposes no methods, so `t.m(...)` is a
+            // located type error (the same family as the `#1837` attribute-read
+            // rejection — `ty_has_no_attributes` covers `Ty::Tuple`/`VarTuple`).
+            // Without this the call fell through to the loose `Unknown` fallback
+            // below and then panicked IR lowering, which looked the interned
+            // tuple's struct id up in the declared-struct name table. CPython
+            // exposes `.count` / `.index`; Zap tuples are statically typed and
+            // heterogeneous, so these are deliberately unsupported for now — index
+            // with `t[i]`, and use `len(t)` / `x in t`. Arguments are still
+            // inferred so a mistake inside them does not cascade a second error.
+            if matches!(bt, Ty::Tuple(_) | Ty::VarTuple(_)) {
+                self.error(
+                    ErrorCode::ZAP4065,
+                    format!(
+                        "value of type '{}' has no method '{name}' — index a tuple \
+                         with `t[i]`, and use `len(t)` / `x in t`",
+                        bt.display()
+                    ),
+                    *span,
+                );
+                for a in args {
+                    self.infer(&a.value);
+                }
+                return Ty::Unknown;
+            }
             // A method call on a user struct `recv.method(args)` is typed by the
             // method's declared return type (D-0009). The struct's method table
             // already carries the resolved signature, with `self`/`Self` bound to
@@ -24511,6 +24537,114 @@ def main():
         ok("def main():\n    auto (a, b) = (1, 2)\n    print(a + b)\n");
         ok("def main():\n    auto s = \"hi\"\n    print(s.upper())\n");
         ok("def main():\n    auto xs = [3, 1, 2]\n    xs.append(4)\n    print(xs)\n");
+    }
+
+    // --- tuple method calls are rejected (#2059) -------------------------------
+    //
+    // A fixed (or variadic) tuple exposes no methods, so `t.m(...)` is a located
+    // ZAP4065 — the same family as the `#1837` attribute-read rejection. Before
+    // this it fell through to a loose `Unknown` and then panicked IR lowering,
+    // which indexed the interned tuple's struct id past the declared-struct name
+    // table. CPython has `.count` / `.index`; Zap defers them (heterogeneous,
+    // statically typed), so the message points at `t[i]` / `len(t)` / `x in t`.
+
+    /// A method call on a tuple reports exactly one ZAP4065 naming the method and
+    /// the tuple type, and nothing else leaks through.
+    fn assert_no_method(src: &str, method: &str, ty_in_msg: &str) {
+        let e = errors(src);
+        assert_eq!(e.len(), 1, "expected exactly one error, got {e:?}");
+        assert_eq!(e[0].code, ErrorCode::ZAP4065, "got {e:?}");
+        assert!(
+            e[0].message.contains(&format!("has no method '{method}'")),
+            "message should name the method '{method}', got {e:?}"
+        );
+        assert!(
+            e[0].message.contains(ty_in_msg),
+            "message should name the type '{ty_in_msg}', got {e:?}"
+        );
+    }
+
+    #[test]
+    fn tuple_count_method_is_error() {
+        // The `.count` form from the issue table.
+        assert_no_method(
+            "def main():\n    auto t = (1, 2)\n    print(t.count(1))\n",
+            "count",
+            "(int64, int64)",
+        );
+    }
+
+    #[test]
+    fn tuple_index_method_is_error() {
+        assert_no_method(
+            "def main():\n    auto t = (1, 2)\n    print(t.index(2))\n",
+            "index",
+            "(int64, int64)",
+        );
+    }
+
+    #[test]
+    fn tuple_dunder_len_method_is_error() {
+        // `t.__len__()` — the method form of `len(t)` (which is accepted).
+        assert_no_method(
+            "def main():\n    auto t = (1, 2)\n    print(t.__len__())\n",
+            "__len__",
+            "(int64, int64)",
+        );
+    }
+
+    #[test]
+    fn tuple_method_rejected_for_every_shape() {
+        // Single-element, mixed-type, nested, and a tuple-typed parameter all
+        // reject a method call the same way.
+        assert_no_method(
+            "def main():\n    auto t = (7,)\n    print(t.count(7))\n",
+            "count",
+            "(int64,)",
+        );
+        assert_no_method(
+            "def main():\n    auto t = (1, \"a\", 3.0)\n    print(t.index(1))\n",
+            "index",
+            "(int64, str, float64)",
+        );
+        assert_no_method(
+            "def f((int64, int64) t):\n    print(t.count(1))\n",
+            "count",
+            "(int64, int64)",
+        );
+    }
+
+    #[test]
+    fn variadic_tuple_method_is_error() {
+        // The variadic `tuple[T]` (`tuple(iterable)`) likewise has no methods.
+        assert_no_method(
+            "def main():\n    auto t = tuple([1, 2, 3])\n    print(t.count(1))\n",
+            "count",
+            "tuple[int64]",
+        );
+    }
+
+    // --- tuple ordering type-checks to bool (#1870) ----------------------------
+
+    #[test]
+    fn tuple_ordering_type_checks() {
+        // All four operators over fixed tuples of orderable elements are accepted
+        // and yield `bool` (the #1870 repro and its listed shapes). Runtime values
+        // are covered by the CPython-differential fixture `tests/diff/tuple_order`.
+        ok("def main():\n    print((1, 2) < (1, 3))\n");
+        ok("def main():\n    auto t = (1, 2)\n    print(t <= t)\n");
+        ok("def main():\n    print((1,) > (2,))\n");
+        ok("def main():\n    print((1, 2, 3) >= (1, 2, 4))\n");
+        ok("def main():\n    print((\"a\", \"b\") < (\"a\", \"c\"))\n");
+        ok("def main():\n    print((1, \"a\") < (2, \"b\"))\n");
+        ok("def main():\n    print(((1, 2), (3, 4)) < ((1, 2), (3, 5)))\n");
+        // A bool-typed destination is satisfied by the `<` result.
+        ok("def main():\n    bool b = (1, 2) < (1, 3)\n    print(b)\n");
+        // Through a tuple-typed parameter (the #1870 parameter form).
+        ok("def lt((int64, int64) a, (int64, int64) b) -> bool:\n\
+             \x20   return a < b\n\
+             def main():\n\
+             \x20   print(lt((1, 2), (1, 3)))\n");
     }
 
     // --- iteration protocol (D-0048) ---

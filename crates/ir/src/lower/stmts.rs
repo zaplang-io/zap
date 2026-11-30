@@ -1471,6 +1471,15 @@ impl<'a> FnLower<'a> {
                  protocol (`__enter__`/`__exit__`)",
             ));
         };
+        // A fixed tuple is an anonymous struct with no `__enter__`/`__exit__` and
+        // no `ctx.names` entry (#2059): reject it with the same clear
+        // context-manager message rather than indexing out of bounds below.
+        if self.ctx.tuples.borrow().is_tuple(sid) {
+            return Err(err(
+                "`with` manager must be a value implementing the context-manager \
+                 protocol (`__enter__`/`__exit__`); a tuple is not a context manager",
+            ));
+        }
         let name = self.ctx.names[sid as usize].clone();
         let enter_m = format!("{}__{}", name, "__enter__");
         let exit_m = format!("{}__{}", name, "__exit__");
