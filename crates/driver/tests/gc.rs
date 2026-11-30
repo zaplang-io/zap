@@ -526,3 +526,182 @@ def main():
          collections; stdout={stdout:?} stderr={stderr:?}"
     );
 }
+
+// --- gc.stats() figures: single snapshot, free excludes allocated/reserved ---
+// (#2080). These run under the precise Immix collector (where the bug lived:
+// everything allocated-but-not-yet-swept, and all arena reservations, were
+// reported as `free`). They assert RELATIONS between the MemStats fields, never
+// exact byte counts (acceptance: byte counts are allocation-dependent). The
+// cross-collector invariants that must also hold on Boehm live in the ordinary
+// golden `gc_stats_consistency` (CI collector matrix).
+
+/// Before the first collection, a live set of ~1000 small strings (well under
+/// the 4 MiB initial trigger) must NOT be reported as free. Pre-#2080,
+/// `live_bytes` was 0 and `free_bytes == heap_bytes` however much was allocated,
+/// because free was computed as `heap - live` and `live` is only assigned by the
+/// sweep. The fix counts bytes handed to mutators since the last collection as
+/// used, so `free_bytes < heap_bytes` once anything is allocated.
+#[test]
+fn immix_stats_allocations_before_first_collection_are_not_free() {
+    let src = "import gc\n\
+               def main():\n    \
+                   list[str] keep = []\n    \
+                   for i in range(0, 1000):\n        \
+                       keep.append(\"item-\" + str(i))\n    \
+                   auto m = gc.stats()\n    \
+                   print(m.gc_count, m.live_bytes, m.free_bytes < m.heap_bytes)\n    \
+                   print(len(keep))\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    // No collection yet (gc_count 0), nothing swept so live is 0, but the 1000
+    // live strings are accounted as used, so free is strictly below heap.
+    assert_eq!(
+        stdout.trim_end(),
+        "0 0 True\n1000",
+        "allocations before the first collection must not be reported free; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// After an explicit collection the fields stay mutually consistent from one
+/// snapshot: a non-empty live set is counted as live (not free), a collection is
+/// recorded, and `live + free <= heap` with each term within the heap.
+#[test]
+fn immix_stats_after_collection_are_consistent() {
+    let src = "import gc\n\
+               def main():\n    \
+                   list[str] keep = []\n    \
+                   for i in range(0, 20000):\n        \
+                       keep.append(\"payload-\" + str(i))\n    \
+                   gc.collect()\n    \
+                   auto m = gc.stats()\n    \
+                   print(m.gc_count >= 1)\n    \
+                   print(m.live_bytes > 0)\n    \
+                   print(m.heap_bytes >= m.live_bytes)\n    \
+                   print(m.heap_bytes >= m.free_bytes)\n    \
+                   print(m.live_bytes + m.free_bytes <= m.heap_bytes)\n    \
+                   print(len(keep))\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "True\nTrue\nTrue\nTrue\nTrue\n20000",
+        "post-collection snapshot must be self-consistent; stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// Reserved arena memory must not appear in `free_bytes` (#2080 repro 2). An
+/// 8 MiB arena holds a 4 MiB buffer; the reserved regions count towards
+/// `heap_bytes` but the sweep never adds them to `live`, so pre-fix they fell
+/// into `free`. After the fix the open arena's reservation is excluded from
+/// free, and closing the arena returns that memory, so free grows.
+#[test]
+fn immix_stats_open_arena_is_not_free_closed_arena_returns() {
+    let src = "import gc\n\
+               def main():\n    \
+                   int64 free_open = 0\n    \
+                   with arena(size=8388608) as a:\n        \
+                       auto buf = a.alloc(bytes, 4194304)\n        \
+                       gc.collect()\n        \
+                       auto m = gc.stats()\n        \
+                       free_open = m.free_bytes\n        \
+                       print(m.free_bytes >= 8388608, m.live_bytes >= 8388608)\n        \
+                       print(len(buf))\n    \
+                   gc.collect()\n    \
+                   auto m2 = gc.stats()\n    \
+                   print(m2.free_bytes >= free_open)\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    // Open arena: its 8 MiB reservation is NOT free, and the buffer is not live
+    // marked data (arena blocks are skipped by the sweep) -> both False. After
+    // the arena closes, the pooled regions return to the free pool, so free does
+    // not shrink.
+    assert_eq!(
+        stdout.trim_end(),
+        "False False\n4194304\nTrue",
+        "reserved arena memory must be excluded from free; stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// A large (LOS) object allocated and kept raises `live_bytes`; once it is
+/// unreachable and collected, `live_bytes` falls again. This exercises the
+/// large-object leg of the live accounting from a single snapshot each time.
+#[test]
+fn immix_stats_large_object_live_then_reclaimed() {
+    let src = "import gc\n\
+               def main():\n    \
+                   list[int64] big = [0 for _ in range(0, 1048576)]\n    \
+                   gc.collect()\n    \
+                   auto held = gc.stats().live_bytes\n    \
+                   auto s = big[0] + big[1048575]\n    \
+                   big = []\n    \
+                   gc.collect()\n    \
+                   auto dropped = gc.stats().live_bytes\n    \
+                   print(held > dropped)\n    \
+                   print(s)\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "True\n0",
+        "a reclaimed large object must lower live_bytes; stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// Under concurrent allocation by several coroutines, every `gc.stats()`
+/// snapshot must stay internally consistent: `free + live <= heap`, each term
+/// non-negative and within the heap. Pre-#2080 the three byte fields were read
+/// from three separate `zap_gc_stats` calls, so a collection or a concurrent
+/// allocation between them could break `live + free <= heap`; the single-call
+/// snapshot cannot.
+#[test]
+fn immix_stats_single_snapshot_under_concurrent_allocation() {
+    let src = "import gc\n\
+               def churn(channel[int64] done):\n    \
+                   auto n = 0\n    \
+                   for i in range(0, 200000):\n        \
+                       auto xs = [i, i, i]\n        \
+                       n = n + xs[0]\n    \
+                   done <- n\n\n\
+               def main():\n    \
+                   auto d1 = channel[int64]()\n    \
+                   auto d2 = channel[int64]()\n    \
+                   spawn churn(d1)\n    \
+                   spawn churn(d2)\n    \
+                   auto ok = True\n    \
+                   for _ in range(0, 500):\n        \
+                       auto m = gc.stats()\n        \
+                       if m.live_bytes < 0 or m.free_bytes < 0 or m.heap_bytes < 0:\n            \
+                           ok = False\n        \
+                       if m.live_bytes + m.free_bytes > m.heap_bytes:\n            \
+                           ok = False\n        \
+                       if m.live_bytes > m.heap_bytes or m.free_bytes > m.heap_bytes:\n            \
+                           ok = False\n    \
+                   auto a = <-d1\n    \
+                   auto b = <-d2\n    \
+                   print(ok)\n    \
+                   print(a == b)\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "True\nTrue",
+        "every snapshot under concurrent allocation must be consistent; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
