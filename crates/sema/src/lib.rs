@@ -946,6 +946,14 @@ const BUILTINS: &[&str] = &[
     // descriptor compare yielding `bool`. The `x as T` checked downcast is an
     // expression operator, not a builtin call.
     "isinstance",
+    // `dir(x)` / `dir(T) -> list[str]` (#1383): a compile-time list of an
+    // aggregate's data-field names (struct, declaration order) or variant names
+    // (enum, declaration order) — the static-introspection complement to the
+    // `Any` surface. Folds to a literal `list[str]`; needs no `Any`. The static
+    // `isinstance` const-fold (below) is the other #1383 piece shipped here;
+    // `issubclass`, `callable`, the zero-cost const-name `getattr`/`hasattr`/
+    // `setattr` form, and `id` are tracked follow-ups.
+    "dir",
     // `type(x)` -> a first-class `Type` handle (#1730): a lightweight value
     // backed by the receiver's runtime `ZapTypeDesc` (name + descriptor
     // identity). The second operand of `isinstance` accepts one.
@@ -11848,6 +11856,79 @@ impl Checker {
                     self.check_reflect_receiver("vars", &recv, expr_span(&args[0].value));
                     return Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Any));
                 }
+                // `dir(x)` / `dir(T) -> list[str]` (#1383): a compile-time list of
+                // the subject's member names — a struct's data-field names in
+                // declaration order, or an enum's variant names in declaration
+                // order. The argument is a VALUE (its static type is listed) or a
+                // bare TYPE NAME (`dir(Point)`); the dispatch mirrors
+                // `isinstance`. Unlike `vars`/`getattr`, `dir` reads only the
+                // statically-known member *set*, so it needs no `@reflect` opt-in
+                // and no `Any`. Listing methods, interface members, or the members
+                // of non-aggregate types are #1383 follow-ups.
+                "dir" => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4096,
+                            "dir() takes exactly one positional argument: dir(value) \
+                             or dir(Type)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::List(Box::new(Ty::Str));
+                    }
+                    let arg = &args[0].value;
+                    let arg_is_value = match arg {
+                        Expr::Name(n, _) => self.lookup(n).is_some(),
+                        other => expr_type_arg(other).is_none(),
+                    };
+                    let subject = if arg_is_value {
+                        self.infer(arg)
+                    } else if let Some(ast_ty) = expr_type_arg(arg) {
+                        self.resolve_type(&ast_ty)
+                    } else {
+                        self.infer(arg)
+                    };
+                    // v1 scope: any struct/enum *type name* (`dir(Point)` /
+                    // `dir(Color)`), and a *struct value* (`dir(p)`). An enum
+                    // *value* is deferred — mapping it back to its enum from the
+                    // erased tier-1 tag / tier-3 tagged struct in lowering is a
+                    // #1383 follow-up — so it is rejected with a precise nudge to
+                    // the type-name form. `Unknown` is admitted so an upstream
+                    // error does not cascade.
+                    match &subject {
+                        Ty::Unknown => {}
+                        Ty::Named(n) if self.structs.contains_key(n) => {}
+                        Ty::Named(n) if self.enums.contains_key(n) => {
+                            if arg_is_value {
+                                self.error(
+                                    ErrorCode::ZAP4096,
+                                    format!(
+                                        "dir() on an enum value is a #1383 \
+                                         follow-up; list the variants via the enum \
+                                         type name instead, e.g. dir({n})"
+                                    ),
+                                    expr_span(arg),
+                                );
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                ErrorCode::ZAP4096,
+                                format!(
+                                    "dir() expects a struct or enum type name, or a \
+                                     struct value; found {} — listing members of \
+                                     other types is a #1383 follow-up",
+                                    subject.display()
+                                ),
+                                expr_span(arg),
+                            );
+                        }
+                    }
+                    return Ty::List(Box::new(Ty::Str));
+                }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
                 // descriptor compare yielding `bool`. The second argument is
                 // either a *type* written in expression position (a bare name for
@@ -11873,17 +11954,24 @@ impl Checker {
                         return Ty::Bool;
                     }
                     let recv = self.infer(&args[0].value);
-                    // The receiver must be an `Any` (an already-dynamic/erroneous
-                    // value is admitted so it does not cascade). Checked once for
-                    // both the type-name and the `Type`-handle second-argument
-                    // forms.
-                    if !matches!(recv, Ty::Any | Ty::Unknown) {
+                    // The receiver is either an `Any` (the runtime type test,
+                    // #1727 — its descriptor is read at run time) or a
+                    // statically-typed value (#1383 — the test is decided from the
+                    // known static type via descriptor identity, and warned as
+                    // statically decidable below). Either way the result is
+                    // `bool`. An erroneous `Unknown` is admitted silently so it
+                    // does not cascade; a value whose static type has no canonical
+                    // descriptor (a tuple, a function value, …) cannot be tested.
+                    let recv_dynamic = matches!(recv, Ty::Any | Ty::Unknown);
+                    if !recv_dynamic && !self.any_boxable(&recv) {
                         self.error(
                             ErrorCode::ZAP4093,
                             format!(
-                                "isinstance() currently requires an `Any` first \
-                                 argument, but it has type {} (#1727); the \
-                                 static-receiver form is a follow-up (#1383)",
+                                "isinstance()'s first argument has type {}, whose \
+                                 type cannot be introspected; the supported \
+                                 receivers are `Any` and the concrete types with a \
+                                 canonical descriptor (scalars, `str`, collections, \
+                                 user struct/enum values) (#1383)",
                                 recv.display()
                             ),
                             expr_span(&args[0].value),
@@ -11928,16 +12016,51 @@ impl Checker {
                         return Ty::Bool;
                     };
                     let target = self.resolve_type(&ast_ty);
-                    // `T` must be a type an `Any` can hold.
+                    // `T` must be a type with a canonical descriptor (one an `Any`
+                    // can hold). An interface target needs a conformance decision
+                    // rather than a descriptor-identity compare — a #1383
+                    // follow-up — so it is called out specifically.
                     if !matches!(target, Ty::Unknown) && !self.any_boxable(&target) {
-                        self.error(
-                            ErrorCode::ZAP4093,
+                        let is_iface = match &target {
+                            Ty::Named(n) => self.is_interface(n),
+                            Ty::Iface(..) => true,
+                            _ => false,
+                        };
+                        let msg = if is_iface {
+                            format!(
+                                "isinstance() against the interface {} is not yet \
+                                 supported — testing whether a value's type conforms \
+                                 to an interface is a #1383 follow-up; test against a \
+                                 concrete type instead",
+                                target.display()
+                            )
+                        } else {
                             format!(
                                 "isinstance() cannot test for {} — it is not a type \
-                                 an `Any` can hold (#1727)",
+                                 with a canonical descriptor an `Any` can hold \
+                                 (#1727)",
                                 target.display()
+                            )
+                        };
+                        self.error(ErrorCode::ZAP4093, msg, type_span(&ast_ty));
+                    } else if !recv_dynamic && !matches!(target, Ty::Unknown) {
+                        // Static receiver + a concrete type target: Zap already
+                        // knows the answer from the receiver's static type, so the
+                        // test is decided at compile time (it lowers to a
+                        // descriptor-identity compare that is always the same
+                        // value). Warn that it is statically decidable (#1383) —
+                        // unlike Python, where this would be a genuine runtime test.
+                        self.warn(
+                            ErrorCode::ZAP5142,
+                            format!(
+                                "isinstance() with a statically-typed first argument \
+                                 of type {} is decided at compile time — it is \
+                                 always {}; use `isinstance` on an `Any` value for a \
+                                 runtime test, or remove the redundant check (#1383)",
+                                recv.display(),
+                                if recv == target { "True" } else { "False" }
                             ),
-                            type_span(&ast_ty),
+                            span,
                         );
                     }
                     return Ty::Bool;

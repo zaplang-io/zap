@@ -1,0 +1,274 @@
+//! Compile-time introspection complements — sema (type-check) behaviour for
+//! #1383, layered on the merged `Any` surface (epic #1724).
+//!
+//! Host-only (parse + sema, no LLVM). This slice adds two static-introspection
+//! builtins that need no `Any` box:
+//!
+//! * `dir(T)` / `dir(structvalue) -> list[str]` — the member *names* of a
+//!   struct (data fields) or enum (variants), in declaration order. v1 accepts
+//!   any struct/enum *type name* and a *struct value*; an enum *value* is a
+//!   deferred follow-up (ZAP4096), as are non-aggregate receivers.
+//! * static-receiver `isinstance(x, T)` — the #1727 runtime test on an `Any`
+//!   receiver, extended to a *statically-typed* receiver whose answer Zap
+//!   already knows at compile time. It is no longer the ZAP4093 error #1727
+//!   alone made it; instead it type-checks to `bool` and raises the non-fatal
+//!   ZAP5142 "statically decidable" advisory. The interface-target form (a
+//!   conformance test) stays a ZAP4093 follow-up.
+//!
+//! The lowered IR (the `dir` list materialization and the `isinstance`
+//! descriptor-identity compare) is pinned by `crates/ir/tests/introspection_1383.rs`.
+
+use zapc_sema::{check_str, warnings_str};
+
+#[track_caller]
+fn errors(src: &str) -> Vec<(String, String)> {
+    let (terrs, perrs, lerrs) = check_str(src);
+    assert!(lerrs.is_empty(), "unexpected lex errors: {lerrs:?}");
+    assert!(perrs.is_empty(), "unexpected parse errors: {perrs:?}");
+    terrs
+        .into_iter()
+        .map(|e| (e.code.to_string(), e.message))
+        .collect()
+}
+
+#[track_caller]
+fn warns(src: &str) -> Vec<String> {
+    let (terrs, perrs, lerrs) = check_str(src);
+    assert!(lerrs.is_empty(), "unexpected lex errors: {lerrs:?}");
+    assert!(perrs.is_empty(), "unexpected parse errors: {perrs:?}");
+    assert!(
+        terrs.is_empty(),
+        "expected no errors (only a warning), got: {:?}",
+        terrs
+            .iter()
+            .map(|e| (e.code.to_string(), &e.message))
+            .collect::<Vec<_>>()
+    );
+    warnings_str(src)
+        .iter()
+        .map(|e| e.code.to_string())
+        .collect()
+}
+
+#[track_caller]
+fn ok(src: &str) {
+    let e = errors(src);
+    assert!(e.is_empty(), "expected no sema errors, got: {e:?}");
+}
+
+#[track_caller]
+fn code(src: &str, want: &str) {
+    let e = errors(src);
+    assert!(
+        e.iter().any(|(c, _)| c == want),
+        "expected a {want} error, got: {e:?}",
+    );
+}
+
+const POINT: &str = "struct Point:\n    int64 x\n    int64 y\n\n";
+const COLOR: &str = "enum Color:\n    Red\n    Green\n    Blue\n\n";
+
+// ======================================================================
+// dir(...) -> list[str]
+// ======================================================================
+
+#[test]
+fn dir_of_a_struct_type_name_is_list_str() {
+    ok(&format!(
+        "{POINT}def main():\n    list[str] d = dir(Point)\n"
+    ));
+}
+
+#[test]
+fn dir_of_a_struct_value_is_list_str() {
+    ok(&format!(
+        "{POINT}def main():\n    Point p = Point(1, 2)\n    list[str] d = dir(p)\n"
+    ));
+}
+
+#[test]
+fn dir_of_an_enum_type_name_is_list_str() {
+    ok(&format!(
+        "{COLOR}def main():\n    list[str] d = dir(Color)\n"
+    ));
+}
+
+#[test]
+fn dir_result_is_specifically_list_str_not_another_type() {
+    // A wrong annotation on `dir(...)`'s result is a type mismatch, pinning the
+    // return type as exactly `list[str]`.
+    assert!(
+        !errors(&format!(
+            "{POINT}def main():\n    list[int64] d = dir(Point)\n"
+        ))
+        .is_empty(),
+        "dir() must not be assignable to list[int64]"
+    );
+    assert!(
+        !errors(&format!("{POINT}def main():\n    str d = dir(Point)\n")).is_empty(),
+        "dir() must not be assignable to str"
+    );
+}
+
+#[test]
+fn dir_of_an_enum_value_is_a_deferred_followup() {
+    code(
+        &format!("{COLOR}def main():\n    auto c = Color.Red\n    list[str] d = dir(c)\n"),
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn dir_of_a_scalar_value_is_rejected() {
+    code(
+        "def main():\n    int64 n = 5\n    list[str] d = dir(n)\n",
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn dir_of_a_collection_value_is_rejected() {
+    code(
+        "def main():\n    list[int64] xs = [1, 2]\n    list[str] d = dir(xs)\n",
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn dir_of_an_interface_type_name_is_rejected() {
+    code(
+        &format!(
+            "interface Shape:\n    def area(self) -> int64\n\n{POINT}\
+             def main():\n    list[str] d = dir(Shape)\n"
+        ),
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn dir_wrong_arity_is_rejected() {
+    code(
+        &format!("{POINT}def main():\n    list[str] d = dir()\n"),
+        "ZAP4096",
+    );
+    code(
+        &format!("{POINT}def main():\n    list[str] d = dir(Point, Point)\n"),
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn dir_rejects_a_keyword_argument() {
+    code(
+        &format!("{POINT}def main():\n    list[str] d = dir(x=Point)\n"),
+        "ZAP4096",
+    );
+}
+
+// ======================================================================
+// static-receiver isinstance(x, T)
+// ======================================================================
+
+#[test]
+fn isinstance_static_same_type_is_bool_and_decidable() {
+    let src = format!(
+        "{POINT}def main():\n    Point p = Point(1, 2)\n    bool b = isinstance(p, Point)\n"
+    );
+    ok(&src);
+    assert!(
+        warns(&src).iter().any(|c| c == "ZAP5142"),
+        "a statically-decidable isinstance must warn ZAP5142"
+    );
+}
+
+#[test]
+fn isinstance_static_different_type_is_still_decidable() {
+    let src = format!(
+        "{POINT}struct Line:\n    int64 a\n\n\
+         def main():\n    Point p = Point(1, 2)\n    bool b = isinstance(p, Line)\n"
+    );
+    ok(&src);
+    assert!(
+        warns(&src).iter().any(|c| c == "ZAP5142"),
+        "an always-false static isinstance must still warn ZAP5142"
+    );
+}
+
+#[test]
+fn isinstance_static_scalar_receiver_is_decidable() {
+    let src = "def main():\n    int64 n = 5\n    bool b = isinstance(n, int64)\n";
+    ok(src);
+    assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_on_an_any_receiver_does_not_warn() {
+    // The genuine runtime test (#1727) must stay quiet — it is not statically
+    // decidable.
+    let src = "def main():\n    Any a = Any(42)\n    bool b = isinstance(a, int64)\n";
+    ok(src);
+    assert!(
+        !warns(src).iter().any(|c| c == "ZAP5142"),
+        "an Any-receiver isinstance must not warn ZAP5142"
+    );
+}
+
+#[test]
+fn isinstance_static_against_an_interface_is_a_followup() {
+    code(
+        &format!(
+            "interface Shape:\n    def area(self) -> int64\n\n{POINT}\
+             def main():\n    Point p = Point(1, 2)\n    bool b = isinstance(p, Shape)\n"
+        ),
+        "ZAP4093",
+    );
+}
+
+#[test]
+fn isinstance_receiver_without_a_descriptor_is_rejected() {
+    // A tuple value has no canonical descriptor, so it cannot be introspected.
+    code(
+        "def main():\n    auto t = (1, 2)\n    bool b = isinstance(t, int64)\n",
+        "ZAP4093",
+    );
+}
+
+#[test]
+fn isinstance_static_receiver_with_a_type_handle_is_a_runtime_compare() {
+    // Static receiver + a `Type` handle (#1730) second operand: a legitimate
+    // runtime descriptor compare (the handle's descriptor is only known at run
+    // time), so it type-checks and does NOT raise the statically-decidable
+    // advisory.
+    let src = format!(
+        "{POINT}def main():\n    Any a = Any(Point(1, 2))\n    Type t = type(a)\n    \
+         Point p = Point(3, 4)\n    bool b = isinstance(p, t)\n"
+    );
+    ok(&src);
+    assert!(
+        !warns(&src).iter().any(|c| c == "ZAP5142"),
+        "static receiver + handle is a runtime compare, not statically decidable"
+    );
+}
+
+#[test]
+fn isinstance_wrong_arity_still_rejected() {
+    code(
+        "def main():\n    int64 n = 5\n    bool b = isinstance(n)\n",
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn isinstance_statically_decidable_warning_is_suppressible_with_noqa() {
+    // Per-site `# noqa` / `# noqa: ZAP5142` suppresses the advisory like any
+    // other warning (the mechanism the goldens rely on to stay quiet).
+    let bare = "def main():\n    int64 n = 5\n    bool b = isinstance(n, int64)\n";
+    assert!(warns(bare).iter().any(|c| c == "ZAP5142"));
+
+    let suppressed =
+        "def main():\n    int64 n = 5\n    bool b = isinstance(n, int64)  # noqa: ZAP5142\n";
+    assert!(
+        !warns(suppressed).iter().any(|c| c == "ZAP5142"),
+        "# noqa: ZAP5142 must suppress the advisory"
+    );
+}

@@ -584,6 +584,13 @@ define_codes! {
          `@reflect` to the struct declaration, or access the field by its \
          literal name (`obj.field`) when the name is known at compile time. \
          `delattr` is never supported — Zap struct layouts are fixed.";
+    ZAP4096 = 4096 : "invalid introspection argument",
+        "A compile-time introspection built-in (#1383) was given an argument of \
+         the wrong shape. `issubclass(A, B)` takes two *type names* (a struct, \
+         enum, interface, or scalar type), not values. `dir(x)` takes exactly \
+         one argument — a value or a type name. `isinstance(x, T)`'s second \
+         argument must name a type an `Any` can hold, or be a `Type` handle. \
+         Pass a type where a type is required, e.g. `issubclass(Circle, Shape)`.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",
@@ -968,6 +975,16 @@ define_codes! {
          ZAP5141`) pragma. A team may make it fatal in CI with \
          `--warnings-as-errors` (off by default). Mirrors the `@shareable` / \
          `@scoped` contagion lints.";
+    ZAP5142 = 5142 : "`isinstance` is statically decidable",
+        "An `isinstance(x, T)` test has a statically-typed (non-`Any`) first \
+         argument, so Zap already knows the answer at compile time and folds it \
+         to a constant `True`/`False` (#1383). Unlike Python, a value's static \
+         type is fixed and known, so the test is not a runtime decision — it is \
+         either always true or always false, which usually signals dead code or \
+         a misunderstanding. This is a non-fatal advisory warning; the program \
+         stays legal. Use `isinstance` on an `Any` value for a genuine runtime \
+         type test, or drop the redundant check. Suppress the site with a \
+         `# noqa` (optionally `# noqa: ZAP5142`) pragma.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

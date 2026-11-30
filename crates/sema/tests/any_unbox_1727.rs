@@ -122,11 +122,12 @@ fn downcast_to_a_non_boxable_type_is_rejected() {
 }
 
 #[test]
-fn isinstance_requires_an_any_receiver() {
-    code(
-        "def main():\n    int64 n = 5\n    bool b = isinstance(n, int64)\n",
-        "ZAP4093",
-    );
+fn isinstance_on_a_static_receiver_is_now_allowed_and_decidable() {
+    // #1383 superseded the #1727 "requires an `Any` receiver" rule: a
+    // statically-typed receiver is allowed and the test is decided at compile
+    // time (a non-fatal ZAP5142 advisory, pinned in `introspection_1383.rs`),
+    // so this is no longer the ZAP4093 error it was under #1727 alone.
+    ok("def main():\n    int64 n = 5\n    bool b = isinstance(n, int64)\n");
 }
 
 #[test]

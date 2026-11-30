@@ -8174,18 +8174,32 @@ impl<'a> FnLower<'a> {
         }
         let any_ty = Ty::Struct(self.ctx.any_sid);
         let (v, vt) = self.expr(&args[0].value)?;
-        if vt != any_ty {
-            return Err(err(
-                "isinstance() currently requires an `Any` receiver (#1727); the \
-                 static-receiver form is a follow-up (#1383)",
-            ));
-        }
-        // `actual` = the boxed value's runtime descriptor word.
+        // `actual` = the receiver's descriptor word. For an `Any` receiver it is
+        // read from the box at run time (`AnyGetDesc`, #1727). For a
+        // statically-typed receiver (#1383) it folds to the canonical descriptor
+        // the receiver's type maps to (`AnyDescOf`) — the same descriptor
+        // `type(x)` / `Any(x)` use — so the test becomes a descriptor-identity
+        // compare decided entirely from the static type (sema has already warned
+        // it is statically decidable, ZAP5142). The receiver value `v` is still
+        // materialized above for its side effects.
         let actual = self.new_value(Ty::Ptr);
-        self.emit(Inst::AnyGetDesc {
-            dest: actual,
-            any: v,
-        });
+        if vt == any_ty {
+            self.emit(Inst::AnyGetDesc {
+                dest: actual,
+                any: v,
+            });
+        } else {
+            let ad = any_desc_for_ty(&vt).ok_or_else(|| {
+                err(format!(
+                    "isinstance() receiver of IR type {vt:?} has no canonical \
+                     descriptor (sema should have rejected this) (#1383)"
+                ))
+            })?;
+            self.emit(Inst::AnyDescOf {
+                dest: actual,
+                desc: ad,
+            });
+        }
         // `expected` = the descriptor to compare against. It comes from a `Type`
         // handle value (`isinstance(x, t)` / `isinstance(x, type(y))`, #1730) — the
         // handle's `$desc` field — or from a type NAME (`isinstance(x, Circle)`,
@@ -8292,6 +8306,91 @@ impl<'a> FnLower<'a> {
             val: desc,
         });
         Ok((handle, Ty::Struct(type_sid)))
+    }
+
+    /// Lower `dir(T)` / `dir(structvalue)` to a fresh `list[str]` of the
+    /// subject's member names (#1383), in declaration order: a struct's
+    /// data-field names, or an enum's variant names. The member set is a static
+    /// property of the type, so this allocates a new list and pushes one
+    /// interned name constant per member — no runtime reflection graph. A struct
+    /// value argument is still evaluated for its side effects; its ZIR type
+    /// (`Struct(sid)`) selects the field set. A type-name argument resolves the
+    /// name through the struct / enum registries. An enum *value* is rejected by
+    /// sema (its enum is not recoverable from the erased tier-1/tier-3 ZIR type —
+    /// a #1383 follow-up), so it never reaches here.
+    fn lower_dir(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 1 {
+            return Err(err("dir() takes exactly one argument"));
+        }
+        let arg = &args[0].value;
+        let arg_is_value = match arg {
+            Expr::Name(n, _) => self.lookup(n).is_some(),
+            other => expr_to_type(other).is_err(),
+        };
+        let names: Vec<String> = if arg_is_value {
+            // A struct value: evaluate it (side effects) and take its field set
+            // from the ZIR struct id.
+            let (_v, vt) = self.expr(arg)?;
+            match vt {
+                Ty::Struct(sid) => self
+                    .ctx
+                    .fields
+                    .get(sid as usize)
+                    .map(|fs| fs.iter().map(|(n, _)| n.clone()).collect())
+                    .ok_or_else(|| err(format!("dir(): unknown struct id {sid} (#1383)")))?,
+                other => {
+                    return Err(err(format!(
+                        "dir() value argument lowered to IR type {other:?}, expected \
+                         a struct (sema should have restricted this) (#1383)"
+                    )));
+                }
+            }
+        } else {
+            // A struct / enum type name.
+            let at = expr_to_type(arg).map_err(|_| {
+                err("dir() expects a struct/enum type name or a struct value (#1383)")
+            })?;
+            let name = match &at {
+                ast::Type::Named { name, .. } => name.clone(),
+                _ => return Err(err("dir() expects a struct or enum type name (#1383)")),
+            };
+            if let Some(&sid) = self.ctx.ids.get(&name) {
+                self.ctx.fields[sid as usize]
+                    .iter()
+                    .map(|(n, _)| n.clone())
+                    .collect()
+            } else if let Some(el) = self.ctx.enums.get(&name) {
+                // Tier-3 (tagged) enums carry `variants`; tier-1 (unboxed-integer)
+                // enums carry `members`. Either way, declaration order.
+                if el.sid.is_some() {
+                    el.variants.iter().map(|v| v.name.clone()).collect()
+                } else {
+                    el.members.iter().map(|(n, _)| n.clone()).collect()
+                }
+            } else {
+                return Err(err(format!(
+                    "dir(): '{name}' is not a struct or enum (sema should have \
+                     rejected this) (#1383)"
+                )));
+            }
+        };
+        // Build the `list[str]`: a fresh empty list, then one interned name per
+        // member, pushed in declaration order.
+        let list = self.new_value(Ty::List(Elem::Ptr));
+        self.emit(Inst::Call {
+            dest: Some(list),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        for n in &names {
+            let s = self.strconst(n);
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_list_push_ptr".to_string(),
+                args: vec![list, s],
+            });
+        }
+        Ok((list, Ty::List(Elem::Ptr)))
     }
 
     /// `fld == "<name>"` as an `i1`: `zap_str_eq(fld, &"<name>") != 0`, the same
@@ -10836,6 +10935,13 @@ impl<'a> FnLower<'a> {
                 // `type(x)` -> a first-class `Type` handle (#1730): wrap the
                 // receiver's descriptor in the `$type` struct.
                 return self.lower_type_of(args);
+            }
+            if fname == "dir" {
+                // `dir(T)` / `dir(structvalue)` -> a fresh `list[str]` of the
+                // subject's member names, from the statically-known member set
+                // (#1383): a struct's data-field names or an enum's variant names,
+                // in declaration order.
+                return self.lower_dir(args);
             }
             if fname == "Any" {
                 // Box a value into an `Any` (#1724): emit the two-word
