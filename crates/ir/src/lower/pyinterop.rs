@@ -145,11 +145,24 @@ impl<'a> FnLower<'a> {
         dunder: &str,
         args: Vec<(Value, Ty)>,
     ) -> Result<(Value, Ty), LowerError> {
-        let mangled = format!("{}__{}", self.ctx.names[sid as usize], dunder);
+        // Guard the struct-name lookup (#2059): an anonymous aggregate layout (a
+        // tuple, `strview`/`bytesview`, or a closure-environment record) has a sid
+        // past the end of `ctx.names` and defines no operator dunder, so a missing
+        // entry is a clean "operator not supported" error rather than an
+        // out-of-bounds panic. (Tuple operators that are supported — `==`/`!=`,
+        // ordering, membership, truthiness — are intercepted before any
+        // `call_dunder`; the operand-specific call sites reject the rest with
+        // tailored messages, so this is the defensive backstop.)
+        let Some(tyname) = self.ctx.names.get(sid as usize).cloned() else {
+            return Err(err(format!(
+                "this value's type does not define '{dunder}' (required by this \
+                 operator; D-0047)"
+            )));
+        };
+        let mangled = format!("{tyname}__{dunder}");
         let (ptys, ret) = self.sigs.get(&mangled).cloned().ok_or_else(|| {
             err(format!(
-                "type '{}' does not define '{}' (required by this operator; D-0047)",
-                self.ctx.names[sid as usize], dunder
+                "type '{tyname}' does not define '{dunder}' (required by this operator; D-0047)"
             ))
         })?;
         let mut argvals = Vec::with_capacity(args.len());
@@ -174,7 +187,7 @@ impl<'a> FnLower<'a> {
                         "argument {i} to `{}.{dunder}` has type `{}`, which is not \
                          compatible with the parameter type `{}` (the index/value \
                          type does not match the overload's declared type; D-0047)",
-                        self.ctx.names[sid as usize],
+                        tyname,
                         self.render_ty(&vt),
                         self.render_ty(&target),
                     ),

@@ -12072,6 +12072,12 @@ impl<'a> FnLower<'a> {
             // (#1228): `__call__` is an ordinary method, and the dateutil-style
             // `MO()` default-argument call is the motivating case.
             if let Some((slot, Ty::Struct(sid))) = self.lookup(fname) {
+                // A tuple is an anonymous struct with no `__call__` and no
+                // `ctx.names` entry: reject the call cleanly rather than indexing
+                // out of bounds (#2059). CPython raises `TypeError` here.
+                if self.ctx.tuples.borrow().is_tuple(sid) {
+                    return Err(err("a tuple is not callable"));
+                }
                 let recv = self.load(slot, Ty::Struct(sid));
                 let mangled = format!("{}____call__", self.ctx.names[sid as usize]);
                 return self.call_resolved_method(recv, "__call__", mangled, args);
@@ -12086,6 +12092,9 @@ impl<'a> FnLower<'a> {
             // imported constant, which modlink rewrites to its mangled global name,
             // resolves through this very path (`mod.MO(args)` → `<prefix>MO(args)`).
             if let Some((idx, Ty::Struct(sid))) = self.ctx.global(fname) {
+                if self.ctx.tuples.borrow().is_tuple(sid) {
+                    return Err(err("a tuple is not callable"));
+                }
                 let slot = self.new_value(Ty::Ptr);
                 self.emit(Inst::GlobalAddr { dest: slot, idx });
                 self.emit_race_access(fname, slot, false, *fspan);
@@ -12260,6 +12269,21 @@ impl<'a> FnLower<'a> {
             }
             if self.is_bytesview_sid(sid) {
                 return self.lower_bytesview_method(recv, name, args);
+            }
+            // A fixed tuple is an anonymous struct with no methods and no
+            // `ctx.names` entry (#2059 / #1837). Reject a method call cleanly —
+            // the lowering safety net behind sema's located `ZAP4065` — before
+            // the generic struct path indexes `ctx.names[sid]` out of bounds.
+            // `strview` / `bytesview` share the interned-layout range but are
+            // intercepted just above, so only a genuine tuple reaches here.
+            // CPython exposes `.count` / `.index`; Zap tuples are statically
+            // typed and heterogeneous, so these are deliberately unsupported for
+            // now — use `t[i]`, `len(t)`, and `x in t`.
+            if self.ctx.tuples.borrow().is_tuple(sid) {
+                return Err(err(format!(
+                    "a tuple has no method '{name}'; index it with `t[i]`, and use \
+                     `len(t)` / `x in t`"
+                )));
             }
             // Arena (#553, D-0158): `a.alloc(bytes, n)` / `a.new(T, ...)` on an
             // arena handle lower to the runtime region allocator, not a struct
@@ -16197,6 +16221,134 @@ impl<'a> FnLower<'a> {
         Ok((acc, Ty::I1))
     }
 
+    /// Lexicographic fixed-tuple ordering (#1870 / #2059): `a < b` / `<=` / `>` /
+    /// `>=` compare two tuples element by element — the first differing pair
+    /// decides (via that element's own `<` / `>`) — matching Python's sequence
+    /// ordering, which `decisions/lang/1475-vartuple-ordering-concat-slice.md`
+    /// already specifies a `tuple[T]` follows "like a fixed tuple". Both operands
+    /// are the *same* interned tuple layout (sema types `t1 < t2` as `bool` only
+    /// when the element types match and are themselves orderable), so the two
+    /// tuples always have equal arity and no trailing length comparison is
+    /// needed; the comparison is fully unrolled over the known fields.
+    ///
+    /// A 3-way sign is accumulated in a slot (`-1` / `0` / `1`), like `zap_str_cmp`
+    /// and [`FnLower::list_order_cmp`]; each still-undecided field compares its two
+    /// values through `binop(Lt/Gt, ..)`, so every element type reuses scalar
+    /// `<` / `>` (numeric joins, `str` by contents, a nested tuple's own ordering)
+    /// and a non-orderable element type raises a clean error there (it names the
+    /// element type) rather than panicking. The accumulated sign is then mapped to
+    /// the operator by comparing against `0`. Lowered entirely in-IR — no runtime
+    /// entry point and no new ZIR `Inst` — so no new codegen surface.
+    fn tuple_order_cmp(
+        &mut self,
+        op: AstBin,
+        l: Value,
+        ls: u32,
+        r: Value,
+        rt: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        let Ty::Struct(rs) = rt else {
+            return Err(err(
+                "a tuple's `< <= > >=` (lexicographic) compares only with another tuple",
+            ));
+        };
+        if !self.ctx.tuples.borrow().is_tuple(rs) {
+            return Err(err(
+                "a tuple's `< <= > >=` (lexicographic) compares only with another tuple",
+            ));
+        }
+        if ls != rs {
+            return Err(err("cannot compare tuples of different types"));
+        }
+        let field_tys = self
+            .ctx
+            .tuples
+            .borrow()
+            .fields(ls)
+            .ok_or_else(|| err("not a tuple"))?;
+
+        // `cmp` holds the running 3-way sign; `0` until the first differing
+        // element sets it to `-1` (left smaller) or `1` (left greater).
+        let cmp = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(cmp, zero);
+        let final_bb = self.new_block();
+
+        for (i, fty) in field_tys.iter().enumerate() {
+            let body_bb = self.new_block();
+            let neg_bb = self.new_block();
+            let checkgt_bb = self.new_block();
+            let pos_bb = self.new_block();
+            let cont_bb = self.new_block();
+
+            // Short-circuit: once a differing element has set the sign, skip the
+            // rest and go straight to the final map.
+            let cur = self.load(cmp, Ty::I64);
+            let still_zero = self.new_value(Ty::I1);
+            self.emit(Inst::ICmp {
+                dest: still_zero,
+                pred: CmpPred::Eq,
+                lhs: cur,
+                rhs: zero,
+            });
+            self.set_term(Term::BrIf {
+                cond: still_zero,
+                then_bb: body_bb,
+                else_bb: final_bb,
+            });
+
+            self.position(body_bb);
+            let lf = self.field_get(l, ls, i as u32, *fty);
+            let rf = self.field_get(r, rs, i as u32, *fty);
+            let (lt_bit, _) = self.binop(AstBin::Lt, lf, *fty, rf, *fty)?;
+            self.set_term(Term::BrIf {
+                cond: lt_bit,
+                then_bb: neg_bb,
+                else_bb: checkgt_bb,
+            });
+
+            self.position(neg_bb);
+            let neg = self.iconst(Ty::I64, -1);
+            self.store(cmp, neg);
+            self.set_term(Term::Br(cont_bb));
+
+            self.position(checkgt_bb);
+            let (gt_bit, _) = self.binop(AstBin::Gt, lf, *fty, rf, *fty)?;
+            self.set_term(Term::BrIf {
+                cond: gt_bit,
+                then_bb: pos_bb,
+                else_bb: cont_bb,
+            });
+
+            self.position(pos_bb);
+            let pos = self.iconst(Ty::I64, 1);
+            self.store(cmp, pos);
+            self.set_term(Term::Br(cont_bb));
+
+            // Positioned at the continuation so the next field's guard emits here.
+            self.position(cont_bb);
+        }
+        self.set_term(Term::Br(final_bb));
+
+        self.position(final_bb);
+        let c = self.load(cmp, Ty::I64);
+        let pred = match op {
+            AstBin::Lt => CmpPred::Lt,
+            AstBin::Le => CmpPred::Le,
+            AstBin::Gt => CmpPred::Gt,
+            AstBin::Ge => CmpPred::Ge,
+            _ => unreachable!("tuple_order_cmp only handles < <= > >="),
+        };
+        let d = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: d,
+            pred,
+            lhs: c,
+            rhs: zero,
+        });
+        Ok((d, Ty::I1))
+    }
+
     /// Structural list equality (#1239): `a == b` / `a != b` on two lists is an
     /// element-wise, order- and length-sensitive comparison — Python's value
     /// semantics for sequences — not a pointer-identity test (`is` / `is not`
@@ -18066,6 +18218,15 @@ impl<'a> FnLower<'a> {
                 Ok(())
             }
             Ty::Struct(sid) => {
+                // A fixed tuple is immutable (#2059): `t[i] = v` is rejected
+                // cleanly rather than dispatching to a non-existent `__setitem__`
+                // and indexing `ctx.names[sid]` out of bounds. CPython raises
+                // `TypeError: 'tuple' object does not support item assignment`.
+                if self.ctx.tuples.borrow().is_tuple(sid) {
+                    return Err(err(
+                        "a tuple is immutable and does not support item assignment (`t[i] = v`)",
+                    ));
+                }
                 // Indexed-assignment overloading (D-0047):
                 // `a[i] = v` -> `a.__setitem__(i, v)`.
                 let (iv, it) = self.expr(index)?;
@@ -19877,7 +20038,16 @@ impl<'a> FnLower<'a> {
     /// possibly monomorphized, signature exists). Used to decide operator
     /// dispatch — forward on the left, reflected on the right (#1180).
     fn struct_has_dunder(&self, sid: u32, dunder: &str) -> bool {
-        let mangled = format!("{}__{}", self.ctx.names[sid as usize], dunder);
+        // An anonymous aggregate layout (a tuple, `strview`/`bytesview`, or a
+        // closure-environment record) has a sid past the end of `ctx.names`
+        // (which holds only user structs + tier-3 enums). Such a value carries
+        // no dunder symbols, so a missing name entry means "no dunder" — guard
+        // the lookup instead of indexing out of bounds (#2059 / #1870: a tuple
+        // reached here through operator dispatch and panicked).
+        let Some(name) = self.ctx.names.get(sid as usize) else {
+            return false;
+        };
+        let mangled = format!("{name}__{dunder}");
         self.sigs.contains_key(&mangled)
     }
 
@@ -19889,7 +20059,13 @@ impl<'a> FnLower<'a> {
     /// here the type variable has been substituted, so `self.sigs` holds the
     /// real parameter type. An arity-short (malformed) signature accepts nothing.
     fn forward_param_accepts(&self, sid: u32, dunder: &str, arg: Ty) -> bool {
-        let mangled = format!("{}__{}", self.ctx.names[sid as usize], dunder);
+        // Guard the name lookup exactly as `struct_has_dunder` does: an anonymous
+        // layout (tuple / view / closure env) has no `ctx.names` entry and no
+        // dunder, so it accepts nothing (#2059 / #1870).
+        let Some(name) = self.ctx.names.get(sid as usize) else {
+            return false;
+        };
+        let mangled = format!("{name}__{dunder}");
         match self.sigs.get(&mangled) {
             Some((ptys, _)) => match ptys.get(1) {
                 Some(param) => self.op_param_accepts(arg, *param),

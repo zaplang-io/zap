@@ -1024,6 +1024,46 @@ impl<'a> FnLower<'a> {
             }
         }
 
+        // Lexicographic tuple ordering (#1870 / #2059): `t1 < t2` / `<=` / `>` /
+        // `>=` compare two fixed tuples element-wise, the first differing element
+        // deciding — Python's sequence ordering. Like the `Eq | Ne` interception
+        // above, this must precede the operator-overloading dispatch below: a
+        // tuple is an anonymous struct with no dunder methods, so without this the
+        // operands fall through to that path, which looks the tuple's (interned,
+        // out-of-range) struct id up in `ctx.names` and panics. Ordering is not
+        // symmetric, so the tuple must be the left operand; a non-tuple left with
+        // a tuple right is a type error either way.
+        if matches!(op, Lt | Le | Gt | Ge) {
+            if let Ty::Struct(ls) = lt {
+                if self.ctx.tuples.borrow().is_tuple(ls) {
+                    return self.tuple_order_cmp(op, l, ls, r, rt);
+                }
+            }
+        }
+
+        // Ordering a tuple on the RIGHT against a non-tuple left (`5 < t`) is a
+        // type error — not a silent scalar/pointer comparison (#2059), matching
+        // CPython, which raises `TypeError` for `5 < (1, 2)`. The tuple-left
+        // interception above handles every valid tuple/tuple ordering, so a tuple
+        // reaching here as the right ordering operand has no comparable left.
+        // Before the struct-table lookups were hardened this fell into the
+        // reflected-dunder path and panicked on the tuple's out-of-range struct
+        // id; without this guard it would instead `ptrtoint`-compare a scalar
+        // against the tuple's pointer, a meaningless result. A dynamically-typed
+        // (`py`) left stays permissive. `==` / `!=` are NOT included: a tuple and
+        // a non-tuple are simply unequal (CPython `5 == (1, 2)` is `False`), which
+        // the cross-type equality path (#2179) already lowers correctly. The
+        // matching `t < 5` form is rejected inside `tuple_order_cmp`.
+        if matches!(op, Lt | Le | Gt | Ge) && !matches!(lt, Ty::Py) {
+            if let Ty::Struct(rs) = rt {
+                if self.ctx.tuples.borrow().is_tuple(rs) {
+                    return Err(err(
+                        "a tuple's `< <= > >=` (lexicographic) compares only with another tuple",
+                    ));
+                }
+            }
+        }
+
         // Structural list equality (#1239): `l1 == l2` / `l1 != l2` compares the
         // two lists element-wise (order- and length-sensitive), the Python value
         // semantics for sequences, rather than by pointer identity. Must precede
