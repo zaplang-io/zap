@@ -1,4 +1,4 @@
-== case: reacquire_churn ==
-total 120
 == case: lockthread ==
 total 66
+== case: reacquire_churn ==
+total 120
