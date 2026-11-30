@@ -488,6 +488,13 @@ void zap_gc_stats(int64_t *heap_bytes, int64_t *live_bytes);
  * Defined in zapgc.inc.c under gc-immix, here under Boehm. */
 void zap_gc_mem_stats(int64_t *heap_bytes, int64_t *live_bytes, int64_t *free_bytes,
                       int64_t *gc_count);
+/* Automatic-collection control (#2082): defined in zapgc.inc.c under gc-immix,
+ * here under Boehm. disable/enable toggle a process-wide flag; is_enabled and
+ * bytes_since return an i64 word. */
+void zap_gc_disable(void);
+void zap_gc_enable(void);
+int64_t zap_gc_is_enabled(void);
+int64_t zap_gc_bytes_since(void);
 /* Finalizers (ticket #92): register cleanup for an object, run once when it
  * becomes unreachable. `zap_py_wrap` uses it for the CPython-ref DECREF. */
 void zap_gc_register_finalizer(void *payload, void (*fn)(void *obj, void *cd), void *cd);
@@ -592,6 +599,29 @@ static inline void zap_gc_register_finalizer(void *payload,
     zap_np_begin(np);
     GC_register_finalizer(payload, (GC_finalization_proc)fn, cd, NULL, NULL);
     zap_np_end(np);
+}
+/* gc.disable()/enable() control (#2082). GC_disable/GC_enable take the allocator
+ * lock (they bump GC_dont_gc under it), so they belong in the guarded layer; the
+ * caller (zap_gc_disable/enable in zaprt.c) keeps the calls balanced. */
+static inline void zap_gc_disable_guarded(void) {
+    int *np = zap_np_slot();
+    zap_np_begin(np);
+    GC_disable();
+    zap_np_end(np);
+}
+static inline void zap_gc_enable_guarded(void) {
+    int *np = zap_np_slot();
+    zap_np_begin(np);
+    GC_enable();
+    zap_np_end(np);
+}
+/* Bytes allocated since the last collection — backs gc.get_count() (#2082). */
+static inline int64_t zap_gc_bytes_since_guarded(void) {
+    int *np = zap_np_slot();
+    zap_np_begin(np);
+    int64_t n = (int64_t)GC_get_bytes_since_gc();
+    zap_np_end(np);
+    return n;
 }
 /* ZAP_GC_GUARDED_LAYER_END */
 
@@ -1110,7 +1140,54 @@ void *zap_alloc(int64_t size) {
  * ones wrap bdwgc here. */
 int64_t zap_gc_count(void);
 #ifndef ZAP_GC_IMMIX
-void zap_gc_collect(void) { zap_gc_collect_guarded(); } /* I#888: no-preempt window */
+/* gc.disable()/enable() control (#2082). A plain process-wide flag (Python's
+ * model, not a nesting counter). bdwgc's GC_disable/GC_enable form a counter, so
+ * we only ever toggle it on a real state change (CAS-free: the ctl mutex
+ * serializes the flag and the paired libgc calls) to keep that counter balanced.
+ * zap_gc_ctl_mu is a leaf lock — never taken by the allocator and never held
+ * across a coroutine park — so holding it across the guarded GC_gcollect in
+ * zap_gc_collect cannot self-deadlock an M. */
+static int zap_gc_user_disabled = 0;
+static pthread_mutex_t zap_gc_ctl_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Force a full collection NOW even while automatic collection is disabled: under
+ * GC_disable bdwgc's GC_gcollect is a no-op, so bracket it with a matched
+ * enable/disable (net-zero on bdwgc's counter) while holding the ctl mutex so no
+ * concurrent disable/enable can unbalance it. Python collects while disabled;
+ * this gives both backends that behaviour. */
+void zap_gc_collect(void) {
+    pthread_mutex_lock(&zap_gc_ctl_mu);
+    if (zap_gc_user_disabled) {
+        zap_gc_enable_guarded();
+        zap_gc_collect_guarded(); /* I#888: no-preempt window inside */
+        zap_gc_disable_guarded();
+    } else {
+        zap_gc_collect_guarded(); /* I#888: no-preempt window inside */
+    }
+    pthread_mutex_unlock(&zap_gc_ctl_mu);
+}
+void zap_gc_disable(void) {
+    pthread_mutex_lock(&zap_gc_ctl_mu);
+    if (!zap_gc_user_disabled) {
+        zap_gc_user_disabled = 1;
+        zap_gc_disable_guarded();
+    }
+    pthread_mutex_unlock(&zap_gc_ctl_mu);
+}
+void zap_gc_enable(void) {
+    pthread_mutex_lock(&zap_gc_ctl_mu);
+    if (zap_gc_user_disabled) {
+        zap_gc_user_disabled = 0;
+        zap_gc_enable_guarded();
+    }
+    pthread_mutex_unlock(&zap_gc_ctl_mu);
+}
+int64_t zap_gc_is_enabled(void) {
+    pthread_mutex_lock(&zap_gc_ctl_mu);
+    int64_t on = zap_gc_user_disabled ? 0 : 1;
+    pthread_mutex_unlock(&zap_gc_ctl_mu);
+    return on;
+}
+int64_t zap_gc_bytes_since(void) { return zap_gc_bytes_since_guarded(); }
 void zap_gc_stats(int64_t *heap_bytes, int64_t *live_bytes) {
     size_t heap, freeb;
     zap_gc_heap_sizes(&heap, &freeb);
