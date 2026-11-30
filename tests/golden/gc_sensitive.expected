@@ -1,0 +1,4 @@
+== case: gc_alloc_stress ==
+60000300000
+== case: gc_switch_alloc_stress ==
+31931200

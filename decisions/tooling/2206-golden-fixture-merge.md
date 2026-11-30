@@ -82,8 +82,14 @@ that enforces the convention.
 4. **What is *not* merged (stays one-per-file).** Negative fixtures
    (`.exit`/`.stderr`); fixtures with an `.env` sidecar (the env applies to the
    whole process, so merging would change siblings' behavior — e.g.
-   `ZAP_ACCEL`, `MAXPROCS`, `TZ`); any `.skip_arch` member; and the
-   `tests/race/*` corpus (out of scope).
+   `ZAP_ACCEL`, `MAXPROCS`, `TZ`); any `.skip_arch` member; fixtures referenced
+   by name outside the harness (`include_str!` examples in
+   `crates/{ir,sema,syntax,driver}`, or named in docs) — deleting them breaks the
+   build; cases whose output embeds a renamed symbol (reflection/`repr`) or that
+   emit output during module-init before any banner; fixtures that define a
+   top-level type named like a stdlib generic parameter (`T`/`K`/`V`), which
+   cannot share a module with the pervasive `Optional`/collection users until
+   zaplang-io/zap#2215 is fixed; and the `tests/race/*` corpus (out of scope).
 
 5. **Correctness bar.** For every merged file the concatenated per-case output
    must be **byte-identical** to the sum of the original per-case outputs. Each

@@ -1,0 +1,21 @@
+== case: arena_basic ==
+7
+8
+== case: arena_cap ==
+1
+== case: arena_gc_survive ==
+42
+128
+== case: arena_grow ==
+320000
+== case: arena_memory_error ==
+MemoryError: arena allocation exceeds its cap or the heap is exhausted
+1
+== case: arena_memory_error_hierarchy ==
+caught-as-exception
+propagated-to-memoryerror
+== case: arena_nested ==
+30
+10
+== case: arena_size_cap ==
+1

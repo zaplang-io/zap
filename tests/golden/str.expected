@@ -1,0 +1,173 @@
+== case: str_codepoint_methods ==
+3
+2
+1
+4
+2
+1
+0
+é       A
+9
+éé  x
+17
+7
+x
+βγ
+βγ
+βγ
+αβ
+β
+
+0
+hi
+cafe
+kafé
+αγ
+αXYγ
+αβγ
+a-b
+== case: str_decode ==
+hi
+1
+233
+utf8-strict:valueerror
+1
+0
+65533
+hi
+ascii-strict:valueerror
+0
+65533
+233
+255
+unknown-encoding:valueerror
+unknown-errors:valueerror
+== case: str_find_simd ==
+0
+16
+3
+-1
+True
+False
+dog_in_tail
+== case: str_literal_interning ==
+True
+True
+intern_me!
+intern_me
+9
+True
+intern_me
+== case: str_one_object_layout ==
+11
+11
+233
+246
+héllo
+wörld
+True
+False
+True
+0
+True
+13
+200
+ab
+héllo wörld has 11
+[5]
+== case: str_pad_multibyte ==
+xéé
+ééx
+éxé
+3
+3
+x€€
+€€x
+3
+x😀😀
+3
+ααéαα
+5
+αβγγ
+γγαβ
+éxéé
+4
+ééabé
+[hi   ]
+***hi
+--hi--
+héllo
+héllo
+5
+ééé
+4
+multi-char-fill-caught
+empty-fill-caught
+multi-cp-fill-caught
+short-width-still-validates
+== case: str_partition ==
+a
+=
+b=c
+a=b
+=
+c
+abc
+0
+0
+0
+0
+abc
+empty-sep-caught
+éxé
+x
+0
+é=é
+=
+é
+== case: str_rsearch_codepoints ==
+2
+1
+1
+1
+1
+2
+2
+x
+x
+0
+0
+4
+1
+3
+2
+2
+éx
+2
+3
+2
+1
+-1
+-1
+-1
+-1
+rindex-miss-caught
+empty-rindex-miss-caught
+== case: str_to_bigint_complex ==
+123456789012345678901234567890
+(1+2j)
+(0+3j)
+(-1.5-2000j)
+bad-bigint
+bad-complex
+== case: str_translate ==
+a   b
+ab  c
+17
+xy
+ACCd
+zzz
+zap-42
+{literal}
+key-error-caught
+value-error-caught

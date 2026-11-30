@@ -1,0 +1,35 @@
+== case: derive_generic ==
+10
+20
+== case: derive_hash_shadow ==
+True
+True
+True
+True
+== case: derive_json_codec_shadow ==
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+== case: derive_json_dict_field ==
+1
+2
+2
+v
+1
+7
+1
+0
+0
+0
+== case: derive_json_encode_enum ==
+True
+True
+True
+True

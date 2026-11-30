@@ -1,0 +1,45 @@
+== case: behavioral_decorator_args ==
+tag payments charge
+level 2 100
+done 100
+== case: behavioral_decorator_before_after ==
+enter add
+body 2 3
+exit add 5
+result 5
+== case: behavioral_decorator_exception ==
+before risky
+after 5
+5
+before risky
+caught negative
+== case: behavioral_decorator_stacking ==
+outer before
+inner before
+compute body
+inner after 10
+outer after 10
+final 10
+== case: behavioral_decorator_wrap_retry ==
+compute 21
+ok result 42
+try 5
+retry attempt 0
+try 5
+retry attempt 1
+try 5
+retry attempt 2
+gave up boom
+== case: behavioral_decorator_wrap_stacking ==
+enter step
+body 10
+body 10
+exit step 11
+final 11
+== case: behavioral_decorator_wrap_threading ==
+combine 1 2 3
+result 12
+== case: behavioral_decorator_wrap_void ==
+before
+act hi
+after
