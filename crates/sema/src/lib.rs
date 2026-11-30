@@ -8805,19 +8805,39 @@ impl Checker {
                 ("__cmp__", "__rcmp__", "Ord")
             };
             let left_is_struct = self.struct_info(l).is_some();
-            // Left wins: a struct left that defines the forward dunder by name.
-            if left_is_struct && self.lookup_dunder(l, fwd).is_some() {
+            // 1. Forward on the left, parameter-aware (#1850, mirroring the
+            //    arithmetic path #1200). A struct left that defines the forward
+            //    comparison dunder by name owns the operator only when that
+            //    dunder's parameter accepts the RHS. An erased/`Unknown`
+            //    parameter is accepted (permissive), so a generic left keeps the
+            //    forward commit and the concrete decision is deferred to
+            //    lowering; the fall-through below is reached only when the
+            //    forward parameter provably rejects the RHS — a case that
+            //    previously typed the comparison `bool` by name and let lowering
+            //    compare a mismatched (pointer) operand.
+            let mut forward_rejected = false;
+            if left_is_struct {
+                if let Some(fsig) = self.lookup_dunder(l, fwd) {
+                    if self.forward_accepts(&fsig, r) {
+                        return Some(Ty::Bool);
+                    }
+                    forward_rejected = true;
+                }
+            }
+            // 1b. Forward-via-bound (#1199): the left operand is a value of a type
+            //     parameter whose bound provides `__eq__`/`__cmp__` accepting the
+            //     right operand (e.g. `[T: Ord[T]]`, or the built-in
+            //     `Comparable`). A relational result is always `bool`, whatever
+            //     the dunder returns. Only reached when the left did not define
+            //     the forward dunder by name (a struct left is never a bound
+            //     tyvar), matching the arithmetic path's ordering.
+            if !forward_rejected && self.bound_dunder_sig(l, r, fwd).is_some() {
                 return Some(Ty::Bool);
             }
-            // Forward-via-bound (#1199): the left operand is a value of a type
-            // parameter whose bound provides `__eq__`/`__cmp__` accepting the
-            // right operand (e.g. `[T: Ord[T]]`, or the built-in `Comparable`).
-            // A relational result is always `bool`, whatever the dunder returns.
-            if self.bound_dunder_sig(l, r, fwd).is_some() {
-                return Some(Ty::Bool);
-            }
-            // Reflected fallback: the right operand is a struct whose reflected
-            // comparison dunder accepts the left operand's type.
+            // 2. Reflected fallback: the right operand is a struct whose reflected
+            //    comparison dunder accepts the left operand's type. Reached when
+            //    the left defines no forward dunder, or (since #1850) when the
+            //    left's forward dunder provably rejects this RHS.
             if self.struct_info(r).is_some() {
                 if let Some(sig) = self.lookup_dunder(r, rfl) {
                     if self.reflected_accepts(&sig, l) {
@@ -8825,19 +8845,68 @@ impl Checker {
                     }
                 }
             }
-            // Reflected-via-bound (#1199): the right operand's bound provides
-            // `__req__`/`__rcmp__` accepting the left operand.
+            // 2b. Reflected-via-bound (#1199): the right operand's bound provides
+            //     `__req__`/`__rcmp__` accepting the left operand.
             if self.bound_dunder_sig(r, l, rfl).is_some() {
                 return Some(Ty::Bool);
             }
-            // A struct left with neither a forward dunder nor a reflected handler
-            // on the right: the original "operator not supported" error.
+            // 3. The left's forward comparison dunder provably rejects this RHS
+            //    and no reflected handler applies (#1850): a clear error naming
+            //    both escape hatches. This replaces the former commit-by-name,
+            //    which typed the comparison `bool` and let lowering compare a
+            //    mismatched pointer operand against the struct.
+            if forward_rejected {
+                self.error(
+                    ErrorCode::ZAP4071,
+                    format!(
+                        "type '{}' does not support operator '{}' with operand \
+                         type '{}': its '{}' does not accept this operand, and \
+                         '{}' defines no '{}' that accepts '{}' \
+                         (D-0047 reflected operators, #1850)",
+                        l.display(),
+                        binop_symbol(op),
+                        r.display(),
+                        fwd,
+                        r.display(),
+                        rfl,
+                        l.display(),
+                    ),
+                    span,
+                );
+                return Some(Ty::Bool);
+            }
+            // 3b. A struct left with no forward dunder and no reflected handler
+            //     on the right: the original "operator not supported" error
+            //     naming the forward dunder/interface.
             if left_is_struct {
                 self.require_dunder(l, fwd, iface, binop_symbol(op), span);
                 return Some(Ty::Bool);
             }
-            // A built-in left with no reflected handler: built-in comparison
-            // rules apply.
+            // 3c. A built-in (non-struct) left compared with a struct right that
+            //     has no matching reflected dunder (#1850). The former built-in
+            //     fall-through compared a scalar against the object pointer
+            //     (`2 == d`, `x < p`). A comparison with a struct operand must
+            //     resolve through a dunder, so this is a located error rather
+            //     than a silent pointer compare.
+            if self.struct_info(r).is_some() {
+                self.error(
+                    ErrorCode::ZAP4071,
+                    format!(
+                        "type '{}' does not support operator '{}' with operand \
+                         type '{}': '{}' defines no '{}' that accepts '{}' \
+                         (D-0047 reflected operators, #1850)",
+                        l.display(),
+                        binop_symbol(op),
+                        r.display(),
+                        r.display(),
+                        rfl,
+                        l.display(),
+                    ),
+                    span,
+                );
+                return Some(Ty::Bool);
+            }
+            // 4. Neither operand is a struct: built-in comparison rules apply.
             return None;
         }
         // Logical / send (and any remaining operator) dispatch on the left
@@ -10033,6 +10102,32 @@ impl Checker {
                     let elem = match self.iterable_elem(&t) {
                         Some(e) if e.is_numeric() && !matches!(e, Ty::Bigint | Ty::Complex) => {
                             default_type(e)
+                        }
+                        // A *known, concrete* non-numeric element type is a
+                        // located error (#1851): `sum` reduces with numeric
+                        // addition, so a `str`, `list`, `dict`, `tuple`, struct
+                        // or `Optional` element has no definition here. Before,
+                        // this fell through to `Unknown` and lowering emitted an
+                        // integer `Add` of the element *pointers* — a
+                        // memory-unsafe miscompile. `bool` is accepted (it is an
+                        // int-valued scalar, like Python's `sum([True, False])`);
+                        // supporting struct / `Decimal` totals is tracked in
+                        // #1858. `Unknown` elements (a loosely-typed `array`, a
+                        // generator) and `bigint` / `complex` stay loose, so the
+                        // lowering computes the real scalar there.
+                        Some(e) if !e.is_numeric() && !matches!(e, Ty::Unknown | Ty::Bool) => {
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "sum() requires numeric elements, got an \
+                                     iterable of '{}'; sum reduces with numeric \
+                                     addition (struct / Decimal totals are a \
+                                     follow-up, #1858)",
+                                    e.display()
+                                ),
+                                span,
+                            );
+                            Ty::Unknown
                         }
                         _ => Ty::Unknown,
                     };
@@ -20083,6 +20178,161 @@ def main():
             auto down = base - Delta(k=3)\n    print(up.v + down.v)\n");
     }
 
+    // --- #1850: comparison operators are parameter-aware --------------------
+    //
+    // Before #1850 a struct left that defined `__eq__`/`__cmp__` *by name* owned
+    // the operator against ANY right operand, and a built-in left paired with a
+    // struct right fell through to the built-in compare rules. Both let a scalar
+    // meet a struct and lowering compared the scalar against the object pointer.
+    // Comparisons are now parameter-aware exactly like arithmetic (#1200): the
+    // forward dunder's parameter must accept the RHS, else the reflected dunder
+    // is consulted, else it is a located ZAP4071.
+
+    // A struct whose comparison dunders accept only its own type. `Q` is an
+    // unrelated struct with no comparison surface at all.
+    const CMP_P_DECL: &str = "struct P:\n    int64 v\n\n    \
+        def __eq__(self, P o) -> bool:\n        return self.v == o.v\n\n    \
+        def __cmp__(self, P o) -> int64:\n        return self.v - o.v\n\n\
+        struct Q:\n    int64 w\n\n";
+
+    #[test]
+    fn compare_struct_rejects_unrelated_operand_both_orders() {
+        // Exhaustive: every comparison operator, in both operand orders, against
+        // int / float / str / bool / an unrelated struct, is a located ZAP4071.
+        let ops = ["==", "!=", "<", "<=", ">", ">="];
+        let others = ["2", "2.0", "\"x\"", "True", "Q(w=1)"];
+        for op in ops {
+            for other in others {
+                let left = format!(
+                    "{CMP_P_DECL}def main():\n    auto p = P(v=1)\n    \
+                     if p {op} {other}:\n        print(1)\n"
+                );
+                let e = errors(&left);
+                assert!(
+                    e.iter().any(|x| x.code == ErrorCode::ZAP4071),
+                    "struct-left `p {op} {other}` must be ZAP4071, got {e:?}"
+                );
+                let right = format!(
+                    "{CMP_P_DECL}def main():\n    auto p = P(v=1)\n    \
+                     if {other} {op} p:\n        print(1)\n"
+                );
+                let e = errors(&right);
+                assert!(
+                    e.iter().any(|x| x.code == ErrorCode::ZAP4071),
+                    "struct-right `{other} {op} p` must be ZAP4071, got {e:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn compare_struct_accepts_matching_operand() {
+        // Regression: a comparison whose operand the dunder does accept still
+        // resolves to `bool` for all six operators — the param-aware check must
+        // not reject the legitimate self-type comparison.
+        ok("struct P:\n    int64 v\n\n    \
+            def __eq__(self, P o) -> bool:\n        return self.v == o.v\n\n    \
+            def __cmp__(self, P o) -> int64:\n        return self.v - o.v\n\n\
+            def main():\n    auto a = P(v=1)\n    auto b = P(v=2)\n    \
+            if a == b:\n        print(1)\n    if a != b:\n        print(2)\n    \
+            if a < b:\n        print(3)\n    if a <= b:\n        print(4)\n    \
+            if a > b:\n        print(5)\n    if a >= b:\n        print(6)\n");
+    }
+
+    #[test]
+    fn compare_builtin_left_struct_right_no_reflected_errors() {
+        // The built-in-left half of #1850 in isolation: `2 == p` / `3 < p` where
+        // `p`'s type has no `__req__`/`__rcmp__`. Previously this fell through to
+        // the built-in compare rules (scalar vs object pointer); now ZAP4071.
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            let src = format!(
+                "{CMP_P_DECL}def main():\n    int64 x = 5\n    auto p = P(v=1)\n    \
+                 if x {op} p:\n        print(1)\n"
+            );
+            let e = errors(&src);
+            assert!(
+                e.iter().any(|x| x.code == ErrorCode::ZAP4071),
+                "`x {op} p` (builtin left, struct right) must be ZAP4071, got {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compare_unrelated_structs_both_without_surface_errors() {
+        // Two unrelated structs, neither defining a comparison dunder for the
+        // other: the forward-dunder requirement error (naming `__eq__`/`__cmp__`).
+        let e = errors(
+            "struct A:\n    int64 a\n\nstruct B:\n    int64 b\n\n\
+             def main():\n    auto x = A(a=1)\n    auto y = B(b=2)\n    \
+             if x == y:\n        print(1)\n",
+        );
+        assert!(
+            e.iter().any(|x| x.code == ErrorCode::ZAP4071),
+            "unrelated-struct `==` must be ZAP4071, got {e:?}"
+        );
+    }
+
+    #[test]
+    fn compare_reflected_still_resolves_after_param_check() {
+        // #1198 reflected comparison is unchanged: a left with no forward dunder
+        // and a right that supplies `__req__`/`__rcmp__` accepting the left still
+        // resolves. (Pins that the #1850 tightening is additive.)
+        ok("value struct DT:\n    int64 month\n\n\
+            struct Rel:\n    int64 months\n\n    \
+            def __rcmp__(self, DT dt) -> int64:\n        return 0\n\n    \
+            def __req__(self, DT dt) -> bool:\n        return True\n\n\
+            def main():\n    auto dt = DT(month=1)\n    auto rd = Rel(months=1)\n    \
+            if dt < rd:\n        print(1)\n    if dt == rd:\n        print(2)\n");
+    }
+
+    #[test]
+    fn compare_bounded_generic_unchanged_by_param_check() {
+        // #1199 forward-via-bound comparison is unchanged: `a < b` / `a == b`
+        // under an `Ord`/`Eq` bound still type-checks (the left is a bound type
+        // variable, never a struct, so the param-aware struct path is not taken).
+        ok("struct Money:\n    int64 cents\n\n    \
+            def __cmp__(self, Money o) -> int64:\n        return self.cents - o.cents\n\n\
+            def less[T: Ord[T]](T a, T b) -> bool:\n    return a < b\n\n\
+            def main():\n    print(str(less(Money(cents=1), Money(cents=2))))\n");
+        ok(
+            "def less[T: Comparable](T a, T b) -> bool:\n    return a < b\n\n\
+            def main():\n    print(str(less(1, 2)))\n",
+        );
+    }
+
+    #[test]
+    fn compare_value_struct_auto_eq_is_param_aware() {
+        // A value struct auto-derives `__eq__(self, Self)` (D-0139). That derived
+        // dunder is parameter-aware too, so `v == 2` / `v == "x"` against an
+        // unrelated operand is ZAP4071 — this is the shape of the `decimal`
+        // reproducer in #1850. `v == v2` (both the value struct) still resolves.
+        ok("value struct Money:\n    int64 cents\n\n\
+            def main():\n    auto a = Money(cents=1)\n    auto b = Money(cents=2)\n    \
+            if a == b:\n        print(1)\n    if a != b:\n        print(2)\n");
+        for other in ["2", "\"x\"", "1.5"] {
+            let src = format!(
+                "value struct Money:\n    int64 cents\n\n\
+                 def main():\n    auto a = Money(cents=1)\n    \
+                 if a == {other}:\n        print(1)\n"
+            );
+            let e = errors(&src);
+            assert!(
+                e.iter().any(|x| x.code == ErrorCode::ZAP4071),
+                "value-struct auto-eq `a == {other}` must be ZAP4071, got {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compare_struct_eq_none_unchanged() {
+        // #1368 / #374: `== None` on a nullable value is the null-check path,
+        // handled before the struct/built-in dispatch, so it is unaffected. A
+        // reference struct is nullable, so `p == None` stays valid.
+        ok("struct P:\n    int64 v\n\n    \
+            def __eq__(self, P o) -> bool:\n        return self.v == o.v\n\n\
+            def main():\n    auto p = P(v=1)\n    if p == None:\n        print(1)\n");
+    }
+
     #[test]
     fn user_struct_method_return_type_is_resolved() {
         // A user-struct method call `recv.method(args)` is typed by the method's
@@ -24140,6 +24390,87 @@ def main():
             "def main():\n    print(sum([1], 2, 3))\n",
             ErrorCode::ZAP4025
         ));
+    }
+
+    // --- #1851: sum() over non-numeric elements is a located error -----------
+    //
+    // Before #1851 a non-numeric element type was swallowed as `Unknown`,
+    // leaving lowering to accumulate the element *pointers* with an integer
+    // `Add` — a memory-unsafe miscompile (`str`/`list`/struct pointers summed as
+    // integers). `sum` reduces with numeric addition, so a known, concrete
+    // non-numeric element is now ZAP4024.
+
+    #[test]
+    fn sum_over_non_numeric_elements_errors() {
+        // Exhaustive over the reference types the audit named: str, list, dict,
+        // tuple, a plain struct, and a struct that defines `__add__` (which is
+        // never called — supporting it is #1858). All must be ZAP4024.
+        assert!(has_code(
+            "def main():\n    print(sum([\"a\", \"b\"]))\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "def main():\n    print(sum([[1], [2]]))\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "def main():\n    auto ds = [{1: 2}, {3: 4}]\n    print(sum(ds))\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "def main():\n    auto ts = [(1, 2), (3, 4)]\n    print(sum(ts))\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "struct P:\n    int64 v\n\ndef main():\n    \
+             auto ps = [P(v=1), P(v=2)]\n    print(sum(ps))\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "struct P:\n    int64 v\n\n    \
+             def __add__(self, P o) -> P:\n        return P(v=self.v + o.v)\n\n\
+             def main():\n    auto ps = [P(v=1), P(v=2)]\n    print(sum(ps))\n",
+            ErrorCode::ZAP4024
+        ));
+    }
+
+    #[test]
+    fn sum_over_optional_elements_errors() {
+        // An `Optional` element is non-numeric (and summing it would deref a
+        // possibly-None payload): ZAP4024, with and without a start value.
+        assert!(has_code(
+            "def main():\n    list[Optional[int64]] xs = [1, None]\n    print(sum(xs))\n",
+            ErrorCode::ZAP4024
+        ));
+        assert!(has_code(
+            "def main():\n    list[Optional[int64]] xs = [1, None]\n    \
+             print(sum(xs, 0))\n",
+            ErrorCode::ZAP4024
+        ));
+    }
+
+    #[test]
+    fn sum_over_non_numeric_errors_regardless_of_start() {
+        // The element-type check fires independently of the start value: a
+        // non-numeric element with a numeric start is still ZAP4024 (the start
+        // check alone would have missed it).
+        assert!(has_code(
+            "def main():\n    print(sum([\"a\", \"b\"], 0))\n",
+            ErrorCode::ZAP4024
+        ));
+    }
+
+    #[test]
+    fn sum_over_numeric_and_loose_is_unchanged() {
+        // Numeric element lists (int, float, bigint via `Unknown`), a bool list
+        // (int-valued, Python-summable), a generator, and a loose array stay
+        // accepted — the #1851 tightening touches only known non-numeric
+        // elements.
+        ok("def main():\n    int64 s = sum([1, 2, 3])\n    print(s)\n");
+        ok("def main():\n    float64 s = sum([1.5, 2.5])\n    print(s)\n");
+        ok("def main():\n    print(sum([True, False, True]))\n");
+        ok("def main():\n    print(sum(x for x in [1, 2, 3]))\n");
+        ok("def main():\n    int64 s = sum([1, 2, 3], 10)\n    print(s)\n");
     }
 
     // --- any / all / reversed (#1285) ------------------------------------------
