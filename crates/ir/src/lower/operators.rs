@@ -866,6 +866,78 @@ impl<'a> FnLower<'a> {
             return Ok((d, Ty::List(le)));
         }
 
+        // Sequence repetition `seq * int` / `int * seq` (#2176, part of #2171):
+        // CPython's `*` repeats a `str`, `bytes`, or `list[T]` `count` times into
+        // a FRESH, GC-managed value — `count <= 0` yields an empty sequence, and
+        // the result never aliases or mutates the operand (each element word /
+        // payload byte is copied; a reference element copies the reference, a
+        // shallow repeat). sema (`arith_result`) has already accepted `*` here
+        // only for exactly one sequence operand and one integer count, in either
+        // order. Must precede the numeric fall-through below, which would coerce
+        // the sequence header pointer to an integer and `mul` it.
+        //
+        // `str` lowers to `Ty::Ptr` at this tier (as in the `+` concat path),
+        // so a `Ptr` operand paired with an integer count is a `str`; `bytes`
+        // keeps `Ty::Bytes`. `str` and `bytes` share the one-buffer `ZapStr`
+        // layout, so both repeat through `zap_str_repeat`. A `list[T]` repeats
+        // through `zap_list_repeat`, which — like `zap_vartuple_concat` — copies
+        // by the element-kind tag (0 = plain i64 word, 1 = `f64`, 2 = pointer
+        // word), taken from the element's physical word (`Elem::val_suffix`),
+        // which classifies every list element kind. The fresh value is an
+        // `Inst::Call` with a `dest`, already GC-rooted by `inst_dest`; no new
+        // ZIR `Inst`. Aug-assign `s *= n` / `xs *= n` reaches this same path via
+        // `aug_combine` and rebinds to the repeated value.
+        if matches!(op, Mul) {
+            // A genuine integer count — any fixed-width signed/unsigned integer,
+            // but not `bool` / `char` / a tier-1 enum word (all of which also
+            // carry an `int_width`). sema has already excluded `bigint` (a repeat
+            // that large is not materializable; CPython raises `OverflowError`).
+            let is_count =
+                |t: &Ty| t.int_width().is_some() && !matches!(t, Ty::I1 | Ty::Char | Ty::Enum(_));
+            // (sequence value, sequence type, count value, count type), taking
+            // the sequence from whichever side it is on.
+            let rep = if matches!(lt, Ty::List(_) | Ty::Bytes | Ty::Ptr) && is_count(&rt) {
+                Some((l, lt, r, rt))
+            } else if matches!(rt, Ty::List(_) | Ty::Bytes | Ty::Ptr) && is_count(&lt) {
+                Some((r, rt, l, lt))
+            } else {
+                None
+            };
+            if let Some((seqv, seqt, cntv, cntt)) = rep {
+                // The runtime repeat helpers take an `i64` count; a narrower or
+                // unsigned count widens losslessly, and a negative count yields
+                // an empty sequence (the runtime clamps `count <= 0` to zero).
+                let count = self.coerce(cntv, cntt, Ty::I64);
+                match seqt {
+                    Ty::List(le) => {
+                        let tag = match le.val_suffix() {
+                            "f64" => 1,
+                            "ptr" => 2,
+                            _ => 0,
+                        };
+                        let kind = self.iconst(Ty::I32, tag);
+                        let d = self.new_value(Ty::List(le));
+                        // Raises `MemoryError` if `len * count` overflows (an
+                        // unmaterializable repeat), so it must be a throwing call
+                        // for a surrounding `try/except` to catch it.
+                        self.throwing_call(Some(d), "zap_list_repeat", vec![seqv, count, kind]);
+                        return Ok((d, Ty::List(le)));
+                    }
+                    Ty::Bytes => {
+                        let d = self.new_value(Ty::Bytes);
+                        self.throwing_call(Some(d), "zap_str_repeat", vec![seqv, count]);
+                        return Ok((d, Ty::Bytes));
+                    }
+                    // `str`, lowered to `Ty::Ptr`.
+                    _ => {
+                        let d = self.new_value(Ty::Ptr);
+                        self.throwing_call(Some(d), "zap_str_repeat", vec![seqv, count]);
+                        return Ok((d, Ty::Ptr));
+                    }
+                }
+            }
+        }
+
         // Structural dict equality (#1328): `==` / `!=` on two dicts compares
         // entries, order-independent (Python mapping semantics), rather than by
         // pointer identity (which the generic fall-through would do). Equality is

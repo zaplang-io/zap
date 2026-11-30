@@ -3747,6 +3747,17 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), self.ctx.i32_type().into()],
             Some(p.into()),
         );
+        // Sequence repetition (#2176): `str`/`bytes` `* n` and `list[T] * n`.
+        // Both allocate a fresh value and may raise `MemoryError` on an
+        // `int64_t` overflow, so the lowering invokes them (throwing calls).
+        // (s, count) -> new str/bytes.
+        self.declare_rt("zap_str_repeat", &[p.into(), i.into()], Some(p.into()));
+        // (list, count, kind) -> new list[T].
+        self.declare_rt(
+            "zap_list_repeat",
+            &[p.into(), i.into(), self.ctx.i32_type().into()],
+            Some(p.into()),
+        );
         // Power-assert value rendering (ticket #73, D-0054).
         self.declare_rt("zap_f64_to_str", &[f.into()], Some(p.into()));
         self.declare_rt("zap_bool_to_str", &[i.into()], Some(p.into()));

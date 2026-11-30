@@ -8309,7 +8309,42 @@ impl Checker {
                     Ty::Unknown
                 }
             }
-            Sub | Mul | Pow => {
+            Mul => {
+                // CPython sequence repetition (#2176, part of #2171): `seq * int`
+                // and `int * seq` repeat a `str`, `bytes`, or `list[T]` `count`
+                // times into a fresh value of the SAME type (`count <= 0` yields
+                // an empty sequence; the result never aliases either operand). The
+                // count is any integer except `bigint` — a repeat count that large
+                // cannot be materialized (CPython itself raises `OverflowError`),
+                // and the runtime takes an `i64`. Checked before the numeric path
+                // so a sequence operand is accepted rather than rejected with
+                // "needs numbers". Numeric `*` (including `Unknown`, which types
+                // loosely) is unchanged.
+                let is_count = |t: &Ty| t.is_int() && !matches!(t, Ty::Bigint);
+                let is_seq = |t: &Ty| matches!(t, Ty::Str | Ty::Bytes | Ty::List(_));
+                if numeric {
+                    num_join(l, r)
+                } else if matches!(l, Ty::Unknown) || matches!(r, Ty::Unknown) {
+                    Ty::Unknown
+                } else if is_seq(l) && is_count(r) {
+                    l.clone()
+                } else if is_seq(r) && is_count(l) {
+                    r.clone()
+                } else {
+                    self.error(
+                        ErrorCode::ZAP4012,
+                        format!(
+                            "cannot multiply {} and {} ('*' needs two numbers, or a \
+                             str/bytes/list and an integer repeat count)",
+                            l.display(),
+                            r.display()
+                        ),
+                        span,
+                    );
+                    Ty::Unknown
+                }
+            }
+            Sub | Pow => {
                 if numeric {
                     num_join(l, r)
                 } else {
