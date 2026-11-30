@@ -66,14 +66,26 @@ diverges from CPython, is lossy/raising on non-text bytes, and splits the
 
 No new ZIR `Inst` variant, no new codegen arm, and **no runtime change**: the
 `b'...'` renderer `zap_bytes_repr` already existed (it served nested/`repr`-mode
-rendering and container elements, which were already correct). The fix is a
-two-line change in IR lowering (`crates/ir/src/lower/strings.rs`): the
-`Ty::Bytes` arm of `render_value` now dispatches to `zap_bytes_repr` in **both**
-`RenderMode::Str` and `RenderMode::Repr`, where `Str` mode previously called the
-decoding `zap_bytes_to_str`. Because `zap_bytes_repr` performs no decode and
-never raises, the call is a plain (non-throwing) `Inst::Call`. `zap_bytes_to_str`
-is retained for any future use but is no longer reached by the render path;
-container-of-`bytes` rendering was already `b'...'` and is unaffected.
+rendering and container elements, which were already correct). Three IR/sema
+touch points route `bytes` to it:
+
+- `crates/ir/src/lower/strings.rs`: the `Ty::Bytes` arm of `render_value` now
+  dispatches to `zap_bytes_repr` in **both** `RenderMode::Str` and
+  `RenderMode::Repr` (where `Str` previously called the decoding
+  `zap_bytes_to_str`). This is the `str()`/`repr()`, f-string-field, and
+  keyword-`print` path. Because `zap_bytes_repr` performs no decode and never
+  raises, the call is a plain (non-throwing) `Inst::Call`.
+- `crates/ir/src/lower.rs`: the bare `print(...)` fast path (`Inst::Print`) kept
+  `bytes` on the raw write path (emitting the decoded bytes); it now routes
+  `Ty::Bytes` — and a materialized `bytesview` — through `render_str` too, so
+  `print(b"ab")` equals `print(str(b"ab"))`. A bare `str` still writes unquoted.
+- `crates/sema/src/lib.rs`: the f-string renderability gate (`check_renderable`,
+  `ZAP4024`) did not list `Ty::Bytes`, so `f"{some_bytes}"` was a compile error;
+  it now accepts `bytes`, matching the renderer.
+
+`zap_bytes_to_str` is retained for any future use but is no longer reached by the
+render path; container-of-`bytes` rendering was already `b'...'` and is
+unaffected.
 
 ## Consequences
 
