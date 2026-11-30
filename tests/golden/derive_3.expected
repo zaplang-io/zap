@@ -1,0 +1,36 @@
+== case: derive_json_decode ==
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+== case: derive_json_encode_collections ==
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+== case: derive_ord_shadow ==
+True
+True
+True
+True
+True
+True
+False
+False

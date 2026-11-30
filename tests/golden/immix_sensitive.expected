@@ -1,0 +1,4 @@
+== case: immix_per_p_alloc_stress ==
+2405160000
+== case: immix_spawn_contention_stress ==
+240

@@ -1,0 +1,38 @@
+== case: time_after_exit_no_stall ==
+exited without waiting
+== case: time_after_fires ==
+fired
+== case: time_after_many ==
+all fired: 200
+== case: time_after_select_ready_wins ==
+7
+== case: time_after_zero_neg ==
+zero fired
+negative fired
+== case: time_basic ==
+1500000000
+250000000
+7000
+42
+2.0
+5.0
+1
+1
+== case: time_sleep_edge ==
+zero/neg returned
+huge deadline cancelled promptly
+== case: time_sleep_many ==
+all slept: 200
+== case: time_sleep_normal ==
+main slept
+coroutine slept
+== case: time_ticker_fires ==
+ticks: 3
+== case: time_ticker_many ==
+all ticked: 100
+== case: time_ticker_select ==
+selected ticks: 2
+== case: time_ticker_slow_consumer ==
+slow consumer got: 3
+== case: time_ticker_stop ==
+stopped

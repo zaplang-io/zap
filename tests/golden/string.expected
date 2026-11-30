@@ -1,0 +1,131 @@
+== case: string_compare ==
+eq
+ne
+lt
+le
+gt
+ge
+in
+notin
+2
+== case: string_convert ==
+42
+-7
+A
+True
+3.5
+124
+-42
+3
+65
+66
+67
+== case: string_index_slice ==
+72
+87
+100
+12
+Hello
+World
+Hello
+World
+Hlo ol
+dlroW ,olleH
+World
+H
+== case: string_methods ==
+HELLO
+hello
+hi
+hi
+hi
+3
+a
+c
+a-b-c
+6
+-1
+4
+bbbbbb
+f00bar
+sw
+ew
+has
+== case: string_methods_ext ==
+a|b|c
+0
+0
+a|b c
+a|b|c,d
+a||b
+3
+a b|c
+a|b|c
+a.b|c
+a|b|c|d
+4
+a|b
+a||b
+0
+3
+2
+0
+4
+4
+-1
+3
+bar
+foobar
+foo
+foobar
+hi
+hixx
+xxhi
+c
+hi
+[hi   ]
+hi***
+***hi
+--hi--
+--hi-
+00042
+-0042
+hello
+Hello World
+Abc-Def Ghi
+Hello
+mixedcase
+hELLO wORLD
+True
+False
+False
+True
+False
+True
+False
+True
+False
+True
+False
+False
+True
+False
+== case: string_truthiness ==
+full-str-truthy
+empty-str-falsy
+empty-str-else
+full-str-if
+while-str-truthy
+while-empty-skipped
+and-both-truthy
+or-picks-truthy
+and-short-circuits
+ternary-full
+ternary-empty
+== case: string_utf8 ==
+7
+7
+233
+8364
+héllo
+€

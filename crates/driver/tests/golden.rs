@@ -112,6 +112,93 @@ fn fixtures_are_paired() {
     }
 }
 
+/// Merged-fixture convention guard (zaplang-io/zap#2206,
+/// decisions/tooling/2206-golden-fixture-merge.md). A *merged* fixture
+/// concatenates several same-class positive programs into one
+/// compile+link+run cycle to cut the per-fixture link/spawn/LLVM-setup
+/// overhead. Each case prints a `== case: <stem> ==` banner to stdout before
+/// its own output, so a golden diff still localizes to the exact case. A merged
+/// fixture is detected by its `.expected` carrying two or more such banners.
+///
+/// This test enforces the convention on every merged fixture WITHOUT LLVM, so
+/// it runs in the host gate (not only the codegen matrix):
+///
+/// * banner stems are unique and in **sorted order** — determinism and the
+///   walled-garden property (a case can't silently drift position or be
+///   duplicated);
+/// * a merged fixture is **positive** (no `.exit`/`.stderr` sidecar): a negative
+///   stays one-per-file, because the first case to abort or `SIGSEGV` would kill
+///   every sibling after it in the shared `main`;
+/// * a merged fixture that is named `*_sensitive` runs in the **conservative
+///   lane**: it must carry a `.serial` sidecar (or a name the sensitivity policy
+///   already classifies via [`common::is_sensitive_name`]), so merging never
+///   demotes a sensitive member off the conservative pool (see
+///   `common/mod.rs`, decisions/tooling/1305).
+#[test]
+fn merged_fixtures_follow_convention() {
+    /// A line of the form `== case: <stem> ==` → `Some(stem)`.
+    fn banner_stem(line: &str) -> Option<&str> {
+        let l = line.trim();
+        let inner = l.strip_prefix("== case: ")?.strip_suffix(" ==")?;
+        if inner.is_empty() || inner.contains(' ') {
+            return None;
+        }
+        Some(inner)
+    }
+
+    let mut checked = 0usize;
+    for zap in zap_fixtures() {
+        let expected = match std::fs::read_to_string(zap.with_extension("expected")) {
+            Ok(s) => s,
+            Err(_) => continue, // paired-ness is asserted elsewhere
+        };
+        let stems: Vec<&str> = expected.lines().filter_map(banner_stem).collect();
+        if stems.len() < 2 {
+            continue; // not a merged fixture
+        }
+        checked += 1;
+        let disp = zap.display();
+
+        // Unique + sorted.
+        let mut sorted = stems.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            stems, sorted,
+            "{disp}: merged-fixture case banners must be in sorted stem order; got {stems:?}"
+        );
+        sorted.dedup();
+        assert_eq!(
+            sorted.len(),
+            stems.len(),
+            "{disp}: merged-fixture case banners must be unique; got {stems:?}"
+        );
+
+        // Positive only.
+        assert!(
+            !zap.with_extension("exit").exists() && !zap.with_extension("stderr").exists(),
+            "{disp}: a merged fixture must be positive — negatives (.exit/.stderr) stay one-per-file"
+        );
+
+        // A `*_sensitive` merged file must be pinned to the conservative lane.
+        let stem = zap.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        if stem.ends_with("_sensitive") {
+            let pinned = zap.with_extension("serial").exists()
+                || common::is_sensitive_name(&zap.to_string_lossy());
+            assert!(
+                pinned,
+                "{disp}: a `*_sensitive` merged fixture must carry a `.serial` sidecar \
+                 (or a name the sensitivity policy classifies) so merging does not demote \
+                 its sensitive members to the wide lane"
+            );
+        }
+    }
+    assert!(
+        checked > 0,
+        "expected at least one merged fixture (zaplang-io/zap#2206); none found — \
+         did the Tier 1 migration land?"
+    );
+}
+
 /// Optional `*.skip_arch` sidecar: whitespace/newline-separated architecture
 /// names (matched against `std::env::consts::ARCH`; `#` starts a comment). A
 /// fixture whose sidecar names the architecture this test binary runs on is

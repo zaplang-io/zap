@@ -1,0 +1,212 @@
+== case: array_broadcast ==
+rowb 11 33 25 141
+colb 101 206 921
+oneb 20 105
+outer 2 2 3 13 21 102
+equal 42
+fbroad 70.0
+broadcast error
+== case: array_broadcast_vectorized ==
+R 570 0 38
+C 465 0 31
+O 165 0 11
+T3 312 0 26
+T3c 300 0 25
+MF 570.0 38.0
+BS 18 5 7
+D 0.0 5.5 4.8
+== case: array_complex ==
+get (3+4j) (0-5j) 2 1
+real (5+0j) (2+0j)
+add (3+5j) (1-5j)
+sub (3+3j)
+mul (-4+3j) (0-5j)
+div (4-3j)
+scal (6+8j) (-4+3j)
+neg (-3-4j)
+conj (3-4j)
+abs 5.0 5.0
+sum (3-1j)
+mix (8+4j)
+== case: array_constructors ==
+zeros 0.0 0
+ones 5 4.0
+ones_shape 2 2 3 1
+full 28 7
+full_f 4.5
+arange 5 0 8 20
+arange_dflt 10
+arange_f 4 0.0 0.75
+arange_empty 0
+linspace 5 0.0 0.5 1.0
+linspace_one 1
+step error
+== case: array_dtypes_wide ==
+f32 1.5 7.0 14.0 14.0
+i32 10 20 4
+i8wrap -119 118
+u16 0 65536
+u32 60 20
+u64 300 100
+i16nd 6 6 21
+== case: array_ewise_simd_width ==
+i8 1 32 33 64 65 70
+i16 1 16 17 38
+i32 1 8 9 22
+f32 1.0 8.0 9.0 22.0
+i64 1 4 5 14
+f64 1.0 4.0 14.0
+scalar 100 107 108 121
+bcast 0 42 44 86
+== case: array_fft ==
+fft (1+0j) (1+0j) (1+0j) (1+0j)
+fftc (4+0j) (0+0j)
+ifft (1+0j) (0+0j) (0+0j) (0+0j)
+ortho (0.5+0j) (0.5+0j)
+rfft 3 (1+0j) (1+0j)
+irfft 1.0 0.0 1
+freq 0.0 0.25 -0.5 -0.25
+rfreq 0.0 0.25 0.5 3
+fft2 (1+0j) (1+0j)
+== case: array_linalg ==
+det -2.0
+detd 8.0
+deti -2.0
+solve 3.0 2.0
+solvet 2.0 1.0
+solvem 1.0 3.0 1.0 2.0
+inv 0.5 0.25
+invu 1.0 -1.0 1.0
+singular raises
+== case: array_linalg_decomp ==
+chol 2.0 0.0 1.0 2.0
+qrshape 2 2 2 2 2
+qrzero 0.0
+qr32 3 2 2 2
+svdshape 2 2 2 2 2
+svds 3.0 2.0 5.0
+not-pd raises
+== case: array_linalg_eig ==
+eigvals (0+1j) (0-1j) 2
+eigw (2+0j) (3+0j)
+eigv (1+0j) (0+0j) (0+0j) (1+0j) 2
+eigh 2.0 3.0 2 2
+eigvalsh 2.0 3.0
+lstsq 1 2 2 1 2
+vnorm 5.0 7.0 4.0
+mnorm 6.0 7.0
+pinv 2 3 1.0 1.0
+mpow 8.0 1.0
+mpowinv 0.5 0.25
+mpow0 1.0 0.0 0.0 1.0
+== case: array_math ==
+sqrt 2.0 3.0 4.0 9.0
+sqrt_i 6.0
+exp 1.0
+log 0.0
+trig 0.0 1.0 0.0
+fabs 6.0
+fabs_i 5.0
+nd 2 5.0 14.0
+scalar 1
+== case: array_matmul_blocked ==
+ones 1024 300
+onesf 1024.0 640.0
+rowsum 6 38 132
+colsum 18 26 132
+mixed 6.0 22.0 38.0
+== case: array_matmul_dispatch ==
+intbig 262144
+fsmall 6.0 38.0 132.0
+fbig 64.0 262144.0
+== case: array_nd ==
+shape 2 3
+ndim 2
+size 6
+len 2
+elem 1 3 5
+sum 21
+row 3 4 6
+alias 40
+set 20 106
+add 110
+mul 20
+promote 12.0
+cube 3 8 6 3
+plane 2 2 2 4
+== case: array_nd_dtypes ==
+f 1.0 4.0
+fadd 20.0
+fmul 20.0
+img 250 5
+isum 266
+iscalar 260
+iwrap 50
+mask 1 0
+msum 3
+== case: array_promote_matrix ==
+u8_i8 300
+u16_i16 70000
+u32_i32 4000000001
+i32_f32 7.5
+i64_f32 2.25
+u8_i64 1250
+f32_f64 1.75
+bool_bool 3
+== case: array_reductions_vectorized ==
+i64 40 1 21 21 2.0
+f64 40.0 1.0 21.0 21.0 2.0
+f32 40.0 21.0 2.0
+i32wide 4000000000
+arange 780 0 39
+strided 380 0 38
+sum0 15 18 21 24
+sum1 10 26 42
+max0 42
+min1 15
+prod0 780
+mean1 2.5 6.5 10.5
+big0 20 20 58 780
+big1 780
+f0 5.0 7.0 9.0
+fm 2.5 3.5 4.5
+== case: array_searching ==
+ss 3 3 4
+ssa 0 3 6
+uval 1 5 4
+uidx 1 0
+uinv 2 2
+ucnt 2 3
+ucnt2 5 1
+am 4 2
+am_ax 0 1 0
+part 3 0 9
+argpart 3
+partseq 2 7
+partip 3
+== case: array_slice ==
+4
+2
+5
+14
+20
+30
+59
+6
+66
+== case: array_sort ==
+inplace -3 0 8
+copy -3 0 2 5 7 8
+args 1 3 6 4 7 0 5 2
+fsort -7.0 -1.5 2.0 3.0 nan
+fargs 2 7 3 4 5 0 1 6
+ax1 1 2 3 -1 4 9
+ax0 3 -1 2 9 1 4
+axN -1 1 2 3 4 9 1
+ax1arg 1 2 0 1 2 0
+u8 0 1 7 128 255
+i32 -2147483648 -1 0 1 2147483647
+== case: array_sort_simd ==
+isort 4379 4890 506329 999104
+argsort 4379 999104
+fsort 0.0037342420520759534 0.521166129026224 0.9990587554798158

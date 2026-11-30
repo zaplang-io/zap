@@ -1,0 +1,27 @@
+== case: gc_collection_control ==
+True
+False
+False
+True
+True
+True
+False
+True
+True
+10000
+== case: gc_large_live_set ==
+1249975000
+== case: gc_parked_coroutine ==
+4999950000
+alpha
+beta
+== case: gc_stats_consistency ==
+True
+True
+True
+True
+True
+True
+True
+True
+2000

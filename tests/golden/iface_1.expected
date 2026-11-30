@@ -1,0 +1,18 @@
+== case: iface_coll_enum_elem ==
+1
+7
+7
+== case: iface_coll_single_elem ==
+3
+3
+3
+3
+4
+3
+== case: iface_optional_return ==
+True
+False
+5
+-1
+True
+0

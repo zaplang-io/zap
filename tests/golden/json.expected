@@ -1,0 +1,132 @@
+== case: json_aws_blob ==
+{"data":"Zm9vYmFy"}
+foobar
+{"data":"+/8="}
++/8=
+== case: json_aws_open_enum ==
+"Vanilla"
+"Strawberry"
+"Chocolate"
+"Mango"
+{"flavor":"Mango","count":2}
+{"flavor":"Vanilla","count":5}
+== case: json_aws_timestamp ==
+{"name":"boot","at":1700000000,"seen":"2023-11-14T22:13:20"}
+boot
+1700000000
+1700000000
+== case: json_derive_from ==
+srv
+8080
+{"host":"srv","port":8080,"debug":true,"ratio":0.5}
+{"tag":"x","inner":{"a":9}}
+== case: json_derive_name_field ==
+ada
+7
+{"name":"ada","id":7}
+== case: json_derive_optional ==
+ada
+36
+countess
+{"name":"ada","age":36,"nick":"countess"}
+age-none
+nick-none
+{"name":"bob"}
+r-age-none
+r-nick-none
+{"name":"cas"}
+7
+s-nick-none
+{"name":"dot","age":7}
+== case: json_derive_optional_payloads ==
+r1
+10
+us
+ratio-ok
+enabled
+a
+b
+2
+env
+prod
+"Active"
+{"name":"r1","size":10,"region":"us","ratio":1.5,"enabled":true,"zones":["a","b"],"primary_tag":{"key":"env","value":"prod"},"status":"Active"}
+size-none
+region-none
+ratio-none
+enabled-none
+zones-none
+tag-none
+status-none
+{"name":"r2"}
+n-size-none
+n-tag-none
+n-zones-none
+{"name":"r3"}
+== case: json_derive_to ==
+{"x":3,"y":-4}
+{"name":"A\"da","level":7,"score":1.5,"active":true,"pos":{"x":1,"y":2}}
+== case: json_dumps ==
+null
+true
+42
+"hi"
+"a\"b\nc"
+[1,2,null]
+{"k":false}
+[true,3,"x"]
+== case: json_loads_gc_escaped_1799 ==
+3000
+péq"r0
+péq"r2999
+== case: json_loads_nested ==
+3
+10
+30
+array
+2
+1
+hi
+object
+array
+== case: json_loads_scalars ==
+null
+bool
+bool
+int
+float
+str
+-7
+a
+b
+== case: json_scan ==
+{
+str
+:
+[
+int
+,
+bool
+]
+}
+== case: json_scan_gc_struct_list_1799 ==
+kept
+3
+aa
+bbb
+cccc
+9
+== case: json_scan_gc_temp_source_1799 ==
+2
+hello
+world
+== case: json_strict ==
+strict JSON: PASS
+== case: json_value_dom ==
+null
+bool
+int
+float
+str
+array
+object

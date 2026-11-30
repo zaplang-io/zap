@@ -1,0 +1,9 @@
+== case: repr_iface_struct ==
+Circle(r=2.0)
+Circle(r=2.0)
+[Circle(r=2.0)]
+Square(side=3.0)
+Circle(r=1.0)
+Square(side=4.0)
+== case: repr_nested_struct ==
+Line(a=Point(x=1, y=2), b=Point(x=3, y=4))

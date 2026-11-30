@@ -1,0 +1,81 @@
+== case: generics_assoc_output_type ==
+42
+== case: generics_bounds ==
+hello
+stamped
+boxed-greeter
+boxed-stamp
+== case: generics_collections_interop ==
+10
+a
+-1
+3
+3
+8
+2
+two
+one
+== case: generics_fn_identity ==
+5
+hi
+9
+7
+x
+== case: generics_fn_nested ==
+5
+hi
+8
+8
+== case: generics_fn_option ==
+10
+a
+-1
+7
+seven
+== case: generics_iface_conformance ==
+7
+boxed
+== case: generics_method ==
+yes
+defaulted
+3
+swapped
+99
+== case: generics_operator_iface ==
+2.0
+4.0
+6.0
+8.0
+3.0
+4.0
+True
+False
+== case: generics_option ==
+42
+42
+7
+some
+none
+a-some
+b-none
+hello
+fallback
+== case: generics_option_niche ==
+niche
+niche
+fallback
+7
+42
+deep
+inner-was-none
+== case: generics_pair ==
+1
+x
+y
+2
+3
+9
+nested
+== case: generics_param_ref_bound ==
+12.0
+10.0

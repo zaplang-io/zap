@@ -1,0 +1,92 @@
+== case: enum_derive_enum_recurse ==
+42
+7
+9
+30
+== case: enum_derive_kindswitch ==
+30
+0
+5
+7
+== case: enum_derive_nested ==
+7
+0
+== case: enum_derive_ordinal ==
+0
+1
+2
+== case: enum_derive_sum ==
+0
+5
+7
+== case: enum_derive_tag ==
+Red
+Green
+Blue
+== case: enum_expr ==
+14
+== case: enum_iface_mixed ==
+3
+4
+5
+7
+3
+4
+9
+== case: enum_iface_tier1 ==
+2
+1
+3
+2
+1
+2
+3
+== case: enum_iface_tier1_gc ==
+360000
+== case: enum_iface_tier3 ==
+3
+5
+42
+30
+7
+== case: enum_name_with_struct_name ==
+x
+1
+== case: enum_tier1 ==
+0
+1
+4
+1
+== case: enum_tier1_key ==
+1
+2
+2
+2
+True
+== case: enum_tier1_method ==
+0
+90
+270
+90
+180
+0
+== case: enum_tier3_key ==
+10
+20
+2
+3
+99
+3
+== case: enum_variant_none ==
+True
+True
+3
+True
+True
+hi
+True
+-5
+7
+-1
+w-none
+hey

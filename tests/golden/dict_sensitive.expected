@@ -1,0 +1,31 @@
+== case: dict_collision_stress ==
+2000
+1999000
+1000
+1000
+1000
+1000000
+-1
+-1
+True
+== case: dict_int_stress ==
+5000
+37492500
+37497500
+2500
+2500
+5000
+28146250
+-7
+False
+== case: dict_string_keys_stress ==
+3000
+4498500
+4501500
+2000
+False
+True
+-1
+3000
+1501
+4001000

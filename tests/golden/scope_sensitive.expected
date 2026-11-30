@@ -1,0 +1,17 @@
+== case: scope_cancel_signal ==
+start
+shutdown
+== case: scope_enclosing_deadline_cancels_nested ==
+enclosing deadline cancelled the nested sleep as Cancelled
+iterations: 8
+== case: scope_nested_deadline_variants ==
+A: innermost of three nested scopes woke the sleep
+B: flat scope deadline still wakes the sleep
+C: channel-parked sibling still cancelled by the deadline
+variants: 3
+== case: scope_nested_deadline_wakes_sleep ==
+nested scope deadline woke and drained the sleep
+iterations: 8
+== case: scope_timer_heap_stale_cancel ==
+deadline heap stayed correct under stale entries
+iterations: 40

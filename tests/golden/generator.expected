@@ -1,0 +1,19 @@
+== case: generator_exhaust ==
+10
+20
+30
+999
+== case: generator_for ==
+10
+== case: generator_gc_ptr ==
+10
+== case: generator_method_paginator ==
+4
+9
+== case: generator_method_struct ==
+4
+9
+== case: generator_nested_for_while ==
+306
+== case: generator_state ==
+88

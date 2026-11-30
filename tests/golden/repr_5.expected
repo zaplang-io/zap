@@ -1,0 +1,11 @@
+== case: repr_iface_value_struct ==
+Rect(w=2.0, h=3.0)
+Rect(w=100.0, h=3.0)
+== case: repr_tuple ==
+(1, 2)
+(9,)
+(1, (2, 3))
+(Point(x=1, y=2), 'k')
+(True, 3.5)
+(True, 3.5)
+bare

@@ -1,0 +1,110 @@
+== case: repr_ascii_bases ==
+'hi'
+"it's"
+'a\nb'
+42
+True
+False
+1.5
+'A'
+b'hi'
+[1, 2, 3]
+['a', 'b']
+[1.5, 2.5]
+(1, 'x')
+[]
+'abc'
+'caf\xe9'
+'\u65e5\u672c'
+'\U0001f600'
+42
+0b1010
+0o12
+0xff
+0b0
+0o0
+0x0
+-0b101
+-0o11
+-0xff
+0xff
+0xffffffffffffffff
+-0x8000000000000000
+0xff
+-0xff
+0b1010
+0o10
+0x100000000
+== case: repr_bool_elements ==
+[True, False, True]
+{True}
+{'on': True}
+[True, False, True]
+[1, 0]
+== case: repr_containers ==
+[1, 2, 3]
+['a', 'b']
+[]
+{'k': 1}
+{}
+{7}
+set()
+[Point(x=1, y=2)]
+[[1], [2, 3]]
+[1, 2, 3]
+['a', 'b']
+== case: repr_default_value_struct ==
+V(a=3, b=4)
+V(a=3, b=4)
+v=V(a=3, b=4)
+== case: repr_dunder_preference ==
+STR
+REPR
+STR
+STR
+[REPR]
+[REPR]
+R_ONLY
+R_ONLY
+S_ONLY
+S_ONLY
+== case: repr_enum_tier1 ==
+Color.RED
+Color.GREEN
+Color.BLUE
+Color.GREEN
+c=Color.BLUE
+== case: repr_enum_tier3 ==
+Shape.Circle(r=2.0)
+Shape.Rect(w=3.0, h=4.0)
+Shape.Unit
+Shape.Circle(r=2.0)
+s=Shape.Rect(w=1.0, h=2.0)
+[Shape.Unit]
+== case: repr_enum_tier3_niche ==
+MaybeBox.Has(b=Box(v=9))
+MaybeBox.Nope
+MaybeBox.Has(b=Box(v=-1))
+m=MaybeBox.Nope
+== case: repr_enum_tier3_override ==
+MONEY
+MONEY
+MONEY
+TICKET
+TICKET
+== case: repr_enum_tier3_recursive ==
+Expr.Add(l=Expr.Lit(v=1), r=Expr.Lit(v=2))
+Expr.Add(l=Expr.Add(l=Expr.Lit(v=1), r=Expr.Lit(v=2)), r=Expr.Lit(v=3))
+Expr.Neg(e=Expr.Neg(e=Expr.Lit(v=5)))
+e=Expr.Lit(v=42)
+== case: repr_override ==
+STR
+STR
+STR
+ONLY_REPR
+== case: repr_string_quoting ==
+Rec(name='ada', blob=b'hi')
+ada
+ada
+['ada']
+Rec(name='ada', blob=b'hi')
