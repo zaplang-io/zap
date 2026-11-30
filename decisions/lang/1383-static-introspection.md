@@ -1,5 +1,5 @@
 ---
-title: Static introspection complements — dir + static-receiver isinstance
+title: Static introspection complements — dir, issubclass, static isinstance
 status: Accepted
 issue: 1383
 pr:
@@ -9,7 +9,7 @@ supersedes:
 superseded-by:
 ---
 
-# Static introspection complements — `dir` + static-receiver `isinstance`
+# Static introspection complements — `dir`, `issubclass`, static `isinstance`
 
 **Status:** Accepted — records the first, static-only slice of the #1383
 introspection builtins, layered on the merged `Any` surface (epic #1724). It is
@@ -39,8 +39,7 @@ without new infrastructure.
 
 ## Decision
 
-Two builtins, both compile-time in nature and both needing no new runtime
-machinery:
+Three builtins, all compile-time in nature:
 
 ### `dir(T)` / `dir(structvalue) -> list[str]`
 
@@ -65,6 +64,32 @@ compare, `AnyDescOf(desc(recv)) == AnyDescOf(desc(T))`, the same compare the
 `Any` form uses). Because the outcome is fixed, the site raises the non-fatal
 **ZAP5142** "statically decidable" advisory (suppressible with `# noqa`), unlike
 Python where this is a genuine runtime branch.
+
+### `issubclass(A, B) -> bool`
+
+A fully static type/type subtype test. Both operands are **type names**, not
+values. `issubclass(A, B)` is true iff:
+
+- `A` and `B` are the same type; or
+- `B` is an interface and `A` conforms to it — a **struct/enum** by structural
+  conformance (D-0016), a **refining interface** by its supertype closure
+  (D-0139).
+
+Zap has no concrete-type inheritance, so any non-identity relation goes through
+an interface `B`; distinct structs are never subtypes of one another, and a
+non-interface `B` only matches `A == B`. A value argument, or a non-type operand,
+is ZAP4096.
+
+The value is **interface conformance, which only the checker computes**
+(`conforms` / refinement walk). Lowering has no signature-checked conformance
+oracle — it builds itables by name only — so re-deriving the answer there would
+be a second, divergence-prone implementation. Instead the checker folds the
+boolean and records it in `AnalysisFacts::const_bools`, carried to lowering
+through the existing `TypeMap` channel (keyed by the `issubclass` callee span,
+the one span both layers share for the call); lowering emits it as an `i1`
+constant and evaluates nothing at runtime. On the bare host lowering path (no
+analysis facts) the constant is absent and lowering errors rather than guessing —
+the normal compile / `zap ir` / codegen paths always thread a populated map.
 
 Scope and boundaries:
 
@@ -102,18 +127,24 @@ Scope and boundaries:
 
 - `isinstance` on a concrete value is no longer a ZAP4093 error (the #1727 test
   `isinstance_requires_an_any_receiver` was retired accordingly).
-- Arguments stay **positional** (`isinstance(x, T)`, `dir(x)`): Python-builtin
-  shape, nothing to bind by name, so `seam_sigs.rs` is unchanged.
+- Arguments stay **positional** (`isinstance(x, T)`, `dir(x)`, `issubclass(A, B)`):
+  Python-builtin shape, nothing to bind by name, so `seam_sigs.rs` is unchanged.
+- A general checker→lowering constant-fold channel now exists
+  (`AnalysisFacts::const_bools` → `TypeMap::const_bool_at`), reusable by future
+  compile-time folds beyond `issubclass`.
 - New diagnostics: **ZAP4096** (invalid introspection argument — `dir` /
   `issubclass`) and **ZAP5142** (statically-decidable `isinstance`, a warning).
 
 ## Tracked follow-ups (NOT in this slice)
 
-- **`issubclass(A, B)`** — a type/type subtype test whose value is interface
-  conformance; needs a cross-layer conformance channel done properly.
-- **`callable(f)`** — needs a first-class-function type predicate that neither
-  sema nor the IR exposes today (function values are closure records, not a
-  distinct callable type).
+- **`callable(f)`** — needs sema to actually type function values. Today
+  `resolve_type` maps a `fn(...)->...` annotation to `Ty::Unknown` (a deliberate
+  deferral, D-0067: "sema stays permissive … the lowerer owns the real
+  signatures via `Ty::Func`"), so a fn-valued binding is indistinguishable from
+  an error value in sema. A sound `callable` needs a real `Ty::Func` in sema (a
+  new `Ty` variant rippling through every exhaustive match) — a separate feature,
+  not bundled here. A guessing version that mis-answers `callable(fn_value)` is
+  not acceptable.
 - **`dir` on an enum value**, and **`dir` listing methods / interface members**.
 - **Static `isinstance` against an interface** (conformance) and the
   **enum-variant runtime refinement**.

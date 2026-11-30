@@ -8393,6 +8393,29 @@ impl<'a> FnLower<'a> {
         Ok((list, Ty::List(Elem::Ptr)))
     }
 
+    /// Lower `issubclass(A, B)` to the compile-time boolean the checker folded
+    /// (#1383). The value is interface conformance, which only sema computes
+    /// (`conforms` / refinement), so it is read back from the type map by the
+    /// callee (`issubclass`) span — the span both layers share for this call —
+    /// and emitted as an `i1` constant. The operands are types, so nothing is
+    /// evaluated. A missing constant means this is the bare host lowering path
+    /// (no analysis facts); the normal compile / `zap ir` / codegen paths always
+    /// thread a populated map, so this errors rather than guessing.
+    fn lower_issubclass(&mut self, callee: &Expr) -> Result<(Value, Ty), LowerError> {
+        let val = self
+            .ctx
+            .types
+            .const_bool_at(expr_span(callee))
+            .ok_or_else(|| {
+                err(
+                    "issubclass() is folded by the type-checker and has no constant on \
+                 this lowering path (#1383); compile through the normal front end",
+                )
+            })?;
+        let d = self.iconst(Ty::I1, if val { 1 } else { 0 });
+        Ok((d, Ty::I1))
+    }
+
     /// `fld == "<name>"` as an `i1`: `zap_str_eq(fld, &"<name>") != 0`, the same
     /// runtime string-content compare the `==` operator lowers to (#1731). `fld`
     /// is the runtime attribute-name `str`; `name` is a compile-time field name.
@@ -10942,6 +10965,12 @@ impl<'a> FnLower<'a> {
                 // (#1383): a struct's data-field names or an enum's variant names,
                 // in declaration order.
                 return self.lower_dir(args);
+            }
+            if fname == "issubclass" {
+                // `issubclass(A, B) -> bool` (#1383): a compile-time constant the
+                // checker folded (interface conformance) and carried through the
+                // type map; emit it directly.
+                return self.lower_issubclass(callee);
             }
             if fname == "Any" {
                 // Box a value into an `Any` (#1724): emit the two-word

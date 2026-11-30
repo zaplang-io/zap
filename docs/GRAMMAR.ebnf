@@ -796,15 +796,19 @@ atom          ::= literal
                      keyword `Type` (no arguments) — distinct from the
                      parameterized compile-time type value `Type[T]` (#1527)
                      above. *)
-                  (* `dir(T)` / `dir(structvalue)` and the static-receiver form of
-                     `isinstance(x, T)` (both plain calls, no new grammar — #1383,
+                  (* `dir(T)` / `dir(structvalue)`, `issubclass(A, B)`, and the
+                     static-receiver form of `isinstance(x, T)` (all plain calls,
+                     no new grammar — #1383,
                      decisions/lang/1383-static-introspection.md): `dir` yields a
                      `list[str]` of a struct's data-field names or an enum's
                      variant names, in declaration order (a struct value or any
-                     struct/enum type name; an enum value is a follow-up). A
-                     statically-typed first argument to `isinstance` (not an `Any`)
-                     is decided from the known type at compile time — a non-fatal
-                     ZAP5142 advisory — rather than being an error. *)
+                     struct/enum type name; an enum value is a follow-up).
+                     `issubclass(A, B)` is a compile-time `bool` subtype test over
+                     two type names (identity, or struct/enum/refining-interface
+                     conformance to an interface `B`). A statically-typed first
+                     argument to `isinstance` (not an `Any`) is decided from the
+                     known type at compile time — a non-fatal ZAP5142 advisory —
+                     rather than being an error. *)
                 | "<-" postfix                    (* channel receive, D-0031 *)
                 | "(" named_expression ")"        (* walrus assignment-expr, #600 *)
                 | "(" gen_exp ")"                 (* generator expression, #596 *)

@@ -258,6 +258,86 @@ fn isinstance_wrong_arity_still_rejected() {
     );
 }
 
+// ======================================================================
+// issubclass(A, B) -> bool
+// ======================================================================
+
+const SHAPE: &str = "interface Shape:\n    def area(self) -> int64\n\n";
+
+#[test]
+fn issubclass_identity_type_names_is_bool() {
+    ok(&format!(
+        "{POINT}def main():\n    bool b = issubclass(Point, Point)\n"
+    ));
+}
+
+#[test]
+fn issubclass_scalar_identity_is_bool() {
+    ok("def main():\n    bool b = issubclass(int64, int64)\n");
+}
+
+#[test]
+fn issubclass_struct_against_interface_is_bool() {
+    // Both the conforming and non-conforming cases are well-formed at sema (the
+    // *value* differs; it is pinned by the e2e golden).
+    ok(&format!(
+        "{SHAPE}struct Circle:\n    int64 r\n    def area(self) -> int64:\n        return self.r\n\n\
+         def main():\n    bool b = issubclass(Circle, Shape)\n"
+    ));
+    ok(&format!(
+        "{SHAPE}{POINT}def main():\n    bool b = issubclass(Point, Shape)\n"
+    ));
+}
+
+#[test]
+fn issubclass_interface_refinement_is_bool() {
+    ok(&format!(
+        "{SHAPE}interface Solid: Shape\n    def volume(self) -> int64\n\n\
+         def main():\n    bool b = issubclass(Solid, Shape)\n"
+    ));
+}
+
+#[test]
+fn issubclass_result_is_specifically_bool() {
+    assert!(
+        !errors(&format!(
+            "{POINT}def main():\n    int64 b = issubclass(Point, Point)\n"
+        ))
+        .is_empty(),
+        "issubclass() must not be assignable to int64"
+    );
+}
+
+#[test]
+fn issubclass_rejects_a_value_argument() {
+    code(
+        &format!(
+            "{SHAPE}{POINT}def main():\n    Point p = Point(1, 2)\n    bool b = issubclass(p, Shape)\n"
+        ),
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn issubclass_rejects_a_non_type_literal() {
+    code(
+        &format!("{POINT}def main():\n    bool b = issubclass(3, Point)\n"),
+        "ZAP4096",
+    );
+}
+
+#[test]
+fn issubclass_wrong_arity_is_rejected() {
+    code(
+        &format!("{POINT}def main():\n    bool b = issubclass(Point)\n"),
+        "ZAP4096",
+    );
+    code(
+        &format!("{POINT}def main():\n    bool b = issubclass(Point, Point, Point)\n"),
+        "ZAP4096",
+    );
+}
+
 #[test]
 fn isinstance_statically_decidable_warning_is_suppressible_with_noqa() {
     // Per-site `# noqa` / `# noqa: ZAP5142` suppresses the advisory like any

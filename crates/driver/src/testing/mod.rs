@@ -499,6 +499,42 @@ mod tests {
     }
 
     #[test]
+    fn issubclass_folds_through_the_typed_lowering_path() {
+        // #1383: `issubclass(A, B)` is folded by the checker (interface
+        // conformance) and carried to lowering through the `TypeMap`
+        // const-bool channel. WITH sema's types it lowers cleanly; WITHOUT them
+        // (the bare host path) lowering has no constant and errors — proving the
+        // checker is the single source of the answer, not a re-derived
+        // lowering-side conformance check.
+        use zapc_ir::{lower_module, lower_module_opts_with_types};
+        use zapc_sema::analyze_types;
+
+        let src = "interface Shape:\n    def area(self) -> int64\n\n\
+                   struct Circle:\n    int64 r\n    def area(self) -> int64:\n        return self.r\n\n\
+                   struct Point:\n    int64 x\n\n\
+                   def main():\n\
+                   \x20   print(issubclass(Circle, Shape))\n\
+                   \x20   print(issubclass(Point, Shape))\n\
+                   \x20   print(issubclass(Point, Point))\n";
+        let m = module(src);
+        let (serrs, _warns, types) = analyze_types(&m);
+        assert!(serrs.is_empty(), "sema errors: {serrs:?}");
+
+        let (_zir, with_errs) = lower_module_opts_with_types(&m, false, &types);
+        assert!(
+            with_errs.is_empty(),
+            "issubclass must lower WITH sema types (#1383): {with_errs:?}"
+        );
+
+        let (_zir, without_errs) = lower_module(&m);
+        assert!(
+            !without_errs.is_empty(),
+            "issubclass lowered WITHOUT sema types unexpectedly — the fold must \
+             come from the checker, not a lowering-side conformance guess"
+        );
+    }
+
+    #[test]
     fn harness_infers_optional_some_from_explicit_int64_cast() {
         // #1308's exact reproduction: `Optional.Some(int64(0))` in a @test body.
         // `int64(0)` is an explicit conversion whose result type the mono inferer
