@@ -1761,6 +1761,35 @@ void *zap_str_concat(void *a, void *b) {
     return s;
 }
 
+/* `str * n` / `bytes * n` repetition (#2176, part of #2171): a fresh `ZapStr`
+ * whose payload is the operand's bytes repeated `count` times — CPython
+ * sequence-repetition semantics. `str` and `bytes` share the one-buffer
+ * `ZapStr` layout, so one helper serves both (the caller types the result as
+ * `str` or `bytes`). `count <= 0` (or an empty operand) yields the empty
+ * sequence. The result is a NEW object that never aliases the operand.
+ * Allocation never collects mid-call, so `s` stays put while we copy (#837).
+ * A `len * count` that overflows `int64_t` is an unmaterializable repeat and
+ * raises a catchable `MemoryError` (CPython raises `OverflowError`/`MemoryError`
+ * here); the lowering calls this through an invoke so `try/except` can catch. */
+void *zap_str_repeat(void *sp, int64_t count) {
+    ZapStr *s = (ZapStr *)sp;
+    if (count <= 0 || s->len == 0) {
+        return zap_str_alloc(0);
+    }
+    int64_t n;
+    if (__builtin_mul_overflow(s->len, count, &n)) {
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                        zap_str_new("repeated sequence is too long", 29));
+    }
+    ZapStr *out = zap_str_alloc(n);
+    char *dst = out->data;
+    for (int64_t i = 0; i < count; i++) {
+        memcpy(dst, s->data, (size_t)s->len);
+        dst += s->len;
+    }
+    return out;
+}
+
 /* Single-pass join of `n` strings into one heap `ZapStr` (#839; folds in the
  * #837 lever-3(b) f-string join: one allocation for the whole fold, not one per
  * pairwise concat). Distinct from `zap_str_join` (the `str.join(list)` method
@@ -3011,6 +3040,46 @@ void *zap_vartuple_concat(void *a, void *b, int32_t kind) {
                 break;
             default: /* 0: plain 64-bit word */
                 zap_list_push_i64(out, zap_list_get_i64(src, i));
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+/* `list[T] * n` repetition (#2176, part of #2171): a fresh `list[T]` holding the
+ * operand's elements repeated `count` times — CPython sequence-repetition
+ * semantics. `count <= 0` yields an empty list, and the result is a NEW list
+ * that never aliases or mutates the operand (each element word is copied; a
+ * reference element copies the reference, a shallow repeat). Elements copy by
+ * the element-kind tag (0 = plain i64 word, 1 = `f64`, 2 = pointer word),
+ * exactly like `zap_vartuple_concat`. A `len * count` that overflows `int64_t`
+ * raises a catchable `MemoryError` (the lowering invokes this so `try/except`
+ * can catch). The fresh list's buffer is a GC root, so the copied reference
+ * elements stay live. */
+void *zap_list_repeat(void *lp, int64_t count, int32_t kind) {
+    void *out = zap_list_new();
+    int64_t n = zap_list_len(lp);
+    if (count <= 0 || n == 0) {
+        return out;
+    }
+    int64_t total;
+    if (__builtin_mul_overflow(n, count, &total)) {
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                        zap_str_new("repeated sequence is too long", 29));
+    }
+    (void)total; /* only the overflow flag matters; growth re-amortizes cap */
+    for (int64_t rep = 0; rep < count; rep++) {
+        for (int64_t i = 0; i < n; i++) {
+            switch (kind) {
+            case 1:
+                zap_list_push_f64(out, zap_list_get_f64(lp, i));
+                break;
+            case 2:
+                zap_list_push_ptr(out, zap_list_get_ptr(lp, i));
+                break;
+            default: /* 0: plain 64-bit word */
+                zap_list_push_i64(out, zap_list_get_i64(lp, i));
                 break;
             }
         }

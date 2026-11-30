@@ -538,10 +538,14 @@ fn str_method_limits_are_rejected() {
 }
 
 #[test]
-fn str_times_int_is_rejected() {
-    // `str * int` repetition is a FEATURE-GAP (not in SPEC §8 yet, #374): it is
-    // rejected at compile time rather than silently supported.
-    assert_code("def main():\n    print(\"ab\" * 3)\n", "ZAP4012");
+fn sequence_times_non_int_is_rejected() {
+    // `str * int` repetition is now supported (#2176, CPython parity), but `*`
+    // between a sequence and a NON-integer operand, or between two sequences,
+    // is still a type error (ZAP4012) — CPython's "can't multiply sequence by
+    // non-int" / "non-int type".
+    assert_code("def main():\n    print(\"ab\" * 1.5)\n", "ZAP4012"); // float count
+    assert_code("def main():\n    print(\"ab\" * \"cd\")\n", "ZAP4012"); // two strs
+    assert_code("def main():\n    print([1] * [2])\n", "ZAP4012"); // two lists
 }
 
 #[test]
