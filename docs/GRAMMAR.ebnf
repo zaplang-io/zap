@@ -803,16 +803,22 @@ atom          ::= literal
                   (* `dir(T)` / `dir(structvalue)`, `issubclass(A, B)`, and the
                      static-receiver form of `isinstance(x, T)` (all plain calls,
                      no new grammar — #1383,
-                     decisions/lang/1383-static-introspection.md): `dir` yields a
-                     `list[str]` of a struct's data-field names or an enum's
-                     variant names, in declaration order (a struct value or any
-                     struct/enum type name; an enum value is a follow-up).
+                     decisions/lang/1383-static-introspection.md and
+                     decisions/lang/1383-dir-members-static-isinstance-interface.md):
+                     `dir` yields a `list[str]` of a type's member names, data
+                     members first then methods, each in declaration order — a
+                     struct's fields then methods, an enum's variants then
+                     methods, or an interface type name's required methods (own
+                     then its refining-supertype closure, de-duplicated, #2188);
+                     a struct value or any struct/enum/interface type name (an
+                     enum / interface value is a follow-up).
                      `issubclass(A, B)` is a compile-time `bool` subtype test over
                      two type names (identity, or struct/enum/refining-interface
                      conformance to an interface `B`). A statically-typed first
                      argument to `isinstance` (not an `Any`) is decided from the
                      known type at compile time — a non-fatal ZAP5142 advisory —
-                     rather than being an error. `callable(x)`
+                     rather than being an error; against an INTERFACE target it
+                     folds compile-time conformance the same way (#2189). `callable(x)`
                      (decisions/lang/1383-fn-value-typing-callable.md) is a
                      compile-time `bool`: true for a free function, a function
                      value (`fn(...)->...`), a `lambda`, a constructible

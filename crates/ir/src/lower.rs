@@ -566,6 +566,18 @@ struct StructCtx {
     /// dispatches here; registered alongside `sigs`/`call_params`, whose entries
     /// for these names carry the full parameter list (no implicit `self` dropped).
     associated_fns: HashSet<String>,
+    /// `dir(...)` member-name lists (#2188), by type name. For a struct: its
+    /// data-field names followed by its source-declared method names; for an
+    /// enum: its variant names followed by its method names; for an interface:
+    /// its required-method names — its own then every method inherited from its
+    /// transitive refined supertypes (D-0139), de-duplicated. Each group is in
+    /// declaration order (the AST order for data members and methods, the
+    /// already-folded dispatch-table order for an interface's effective
+    /// methods). The member set is a static property of the type (#1383), so
+    /// `dir` reads this table and emits one interned string constant per name —
+    /// no runtime reflection. `@derive`-synthesized dunders are not source
+    /// members and do not appear.
+    dir_members: HashMap<String, Vec<String>>,
     /// Sema's inferred type for every expression it visited (#1167), span-keyed.
     /// Lowering's own collection-literal inference reads the element type off the
     /// *first* element, which a leading empty/ambiguous element (`[[], [..]]`)
@@ -1803,6 +1815,33 @@ pub fn lower_module_opts_with_types_located(
         })
         .collect();
 
+    // `dir(...)` member-name lists (#2188), keyed by type name: data members
+    // then methods, each in declaration order (an interface contributes its
+    // folded, de-duplicated required-method closure). Built from the AST and the
+    // already-folded interface tables so `lower_dir` only looks the list up.
+    let mut dir_members: HashMap<String, Vec<String>> = HashMap::new();
+    for item in &module.items {
+        match item {
+            ast::Item::Struct(s) => {
+                let mut ms: Vec<String> = s.fields.iter().map(|f| f.name.clone()).collect();
+                ms.extend(s.methods.iter().map(|m| m.name.clone()));
+                dir_members.insert(s.name.clone(), ms);
+            }
+            ast::Item::Enum(e) => {
+                let mut ms: Vec<String> = e.variants.iter().map(|v| v.name.clone()).collect();
+                ms.extend(e.methods.iter().map(|m| m.name.clone()));
+                dir_members.insert(e.name.clone(), ms);
+            }
+            _ => {}
+        }
+    }
+    for iface in &interfaces {
+        dir_members.insert(
+            iface.name.clone(),
+            iface.methods.iter().map(|m| m.name.clone()).collect(),
+        );
+    }
+
     let mut ctx = StructCtx {
         ids,
         names,
@@ -1851,6 +1890,7 @@ pub fn lower_module_opts_with_types_located(
             index: zapc_diag::render::LineIndex::new(l.src),
         }),
         associated_fns: HashSet::new(),
+        dir_members,
         types: types.clone(),
     };
 
@@ -8300,9 +8340,29 @@ impl<'a> FnLower<'a> {
     /// [`ast::Type`] (`expr_to_type`) and resolved to its canonical descriptor.
     /// Only an `Any` receiver is supported in this slice (the static-receiver
     /// const-fold is #1383's deferred half).
-    fn lower_isinstance(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    fn lower_isinstance(
+        &mut self,
+        callee: &Expr,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
         if args.len() != 2 {
             return Err(err("isinstance() takes exactly two arguments"));
+        }
+        // Static receiver + INTERFACE target (#2189): an interface has no
+        // canonical descriptor to compare, so whether the receiver's static
+        // type conforms to it is decided by the checker (structural conformance
+        // / refining-supertype closure) and folded to a compile-time `bool`,
+        // carried through the type map keyed on the callee span — identical
+        // plumbing to `issubclass`. Evaluate the receiver for its side effects
+        // (matching the concrete static-receiver path), then emit the constant;
+        // the interface type name is not a runtime value, so it is not
+        // evaluated. Only this case records a constant: the `Any`-receiver and
+        // concrete static-receiver forms record none and fall through to the
+        // descriptor compare below.
+        if let Some(val) = self.ctx.types.const_bool_at(expr_span(callee)) {
+            let _ = self.expr(&args[0].value)?;
+            let d = self.iconst(Ty::I1, if val { 1 } else { 0 });
+            return Ok((d, Ty::I1));
         }
         let any_ty = Ty::Struct(self.ctx.any_sid);
         let (v, vt) = self.expr(&args[0].value)?;
@@ -8441,15 +8501,18 @@ impl<'a> FnLower<'a> {
     }
 
     /// Lower `dir(T)` / `dir(structvalue)` to a fresh `list[str]` of the
-    /// subject's member names (#1383), in declaration order: a struct's
-    /// data-field names, or an enum's variant names. The member set is a static
-    /// property of the type, so this allocates a new list and pushes one
-    /// interned name constant per member — no runtime reflection graph. A struct
-    /// value argument is still evaluated for its side effects; its ZIR type
-    /// (`Struct(sid)`) selects the field set. A type-name argument resolves the
-    /// name through the struct / enum registries. An enum *value* is rejected by
-    /// sema (its enum is not recoverable from the erased tier-1/tier-3 ZIR type —
-    /// a #1383 follow-up), so it never reaches here.
+    /// subject's member names (#1383/#2188), in declaration order: a struct's
+    /// data-field names followed by its method names, an enum's variant names
+    /// followed by its method names, or an interface's required-method names
+    /// (its own then its transitive refined supertypes', de-duplicated). The
+    /// member set is a static property of the type, so this allocates a new list
+    /// and pushes one interned name constant per member — no runtime reflection
+    /// graph. A struct value argument is still evaluated for its side effects;
+    /// its ZIR type (`Struct(sid)`) recovers the struct name whose member list
+    /// is looked up. A type-name argument looks the name up directly. The member
+    /// lists are precomputed in [`StructCtx::dir_members`]. An enum *value* and
+    /// an interface *value* are rejected by sema (neither is recoverable from
+    /// the erased ZIR type — a #1383 follow-up), so neither reaches here.
     fn lower_dir(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
         if args.len() != 1 {
             return Err(err("dir() takes exactly one argument"));
@@ -8460,16 +8523,22 @@ impl<'a> FnLower<'a> {
             other => expr_to_type(other).is_err(),
         };
         let names: Vec<String> = if arg_is_value {
-            // A struct value: evaluate it (side effects) and take its field set
-            // from the ZIR struct id.
+            // A struct value: evaluate it (side effects) and recover its type
+            // name from the ZIR struct id to look up its member list.
             let (_v, vt) = self.expr(arg)?;
             match vt {
-                Ty::Struct(sid) => self
-                    .ctx
-                    .fields
-                    .get(sid as usize)
-                    .map(|fs| fs.iter().map(|(n, _)| n.clone()).collect())
-                    .ok_or_else(|| err(format!("dir(): unknown struct id {sid} (#1383)")))?,
+                Ty::Struct(sid) => {
+                    let name =
+                        self.ctx.names.get(sid as usize).cloned().ok_or_else(|| {
+                            err(format!("dir(): unknown struct id {sid} (#1383)"))
+                        })?;
+                    self.ctx.dir_members.get(&name).cloned().ok_or_else(|| {
+                        err(format!(
+                            "dir(): no member list for struct {name} (sema should \
+                             have restricted this) (#1383)"
+                        ))
+                    })?
+                }
                 other => {
                     return Err(err(format!(
                         "dir() value argument lowered to IR type {other:?}, expected \
@@ -8478,33 +8547,24 @@ impl<'a> FnLower<'a> {
                 }
             }
         } else {
-            // A struct / enum type name.
+            // A struct / enum / interface type name.
             let at = expr_to_type(arg).map_err(|_| {
-                err("dir() expects a struct/enum type name or a struct value (#1383)")
+                err("dir() expects a struct/enum/interface type name or a struct value (#1383)")
             })?;
             let name = match &at {
                 ast::Type::Named { name, .. } => name.clone(),
-                _ => return Err(err("dir() expects a struct or enum type name (#1383)")),
-            };
-            if let Some(&sid) = self.ctx.ids.get(&name) {
-                self.ctx.fields[sid as usize]
-                    .iter()
-                    .map(|(n, _)| n.clone())
-                    .collect()
-            } else if let Some(el) = self.ctx.enums.get(&name) {
-                // Tier-3 (tagged) enums carry `variants`; tier-1 (unboxed-integer)
-                // enums carry `members`. Either way, declaration order.
-                if el.sid.is_some() {
-                    el.variants.iter().map(|v| v.name.clone()).collect()
-                } else {
-                    el.members.iter().map(|(n, _)| n.clone()).collect()
+                _ => {
+                    return Err(err(
+                        "dir() expects a struct, enum, or interface type name (#1383)",
+                    ))
                 }
-            } else {
-                return Err(err(format!(
-                    "dir(): '{name}' is not a struct or enum (sema should have \
-                     rejected this) (#1383)"
-                )));
-            }
+            };
+            self.ctx.dir_members.get(&name).cloned().ok_or_else(|| {
+                err(format!(
+                    "dir(): '{name}' is not a struct, enum, or interface (sema \
+                     should have rejected this) (#1383)"
+                ))
+            })?
         };
         // Build the `list[str]`: a fresh empty list, then one interned name per
         // member, pushed in declaration order.
@@ -11097,10 +11157,15 @@ impl<'a> FnLower<'a> {
                 return Ok((self.coerce(v, vt, Ty::Bigint), Ty::Bigint));
             }
             if fname == "isinstance" {
-                // `isinstance(x, T)` on an `Any` receiver (#1727): a RUNTIME
-                // descriptor compare `x.desc == &desc_T` yielding `bool`, unlike
-                // the static-receiver const-fold (#1383, deferred).
-                return self.lower_isinstance(args);
+                // `isinstance(x, T)`: on an `Any` receiver (#1727) a RUNTIME
+                // descriptor compare `x.desc == &desc_T`; on a static receiver
+                // with a concrete target (#1383) a folded descriptor-identity
+                // compare; on a static receiver with an INTERFACE target
+                // (#2189) a checker-folded conformance `bool` carried through
+                // the type map (the interface has no descriptor to compare), so
+                // that case is handled inside `lower_isinstance` via the callee
+                // span.
+                return self.lower_isinstance(callee, args);
             }
             if fname == "type" {
                 // `type(x)` -> a first-class `Type` handle (#1730): wrap the

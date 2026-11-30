@@ -135,13 +135,43 @@ fn dir_of_a_collection_value_is_rejected() {
 }
 
 #[test]
-fn dir_of_an_interface_type_name_is_rejected() {
+fn dir_of_an_interface_type_name_is_list_str() {
+    // #2188: an interface type name lists its required-method names.
+    ok(&format!(
+        "interface Shape:\n    def area(self) -> int64\n\n{POINT}\
+         def main():\n    list[str] d = dir(Shape)\n"
+    ));
+}
+
+#[test]
+fn dir_of_an_interface_value_is_a_deferred_followup() {
+    // #2188: an interface *value* (as opposed to the type name) is not
+    // recoverable from the erased fat-pointer type — a #1383 follow-up.
     code(
-        &format!(
-            "interface Shape:\n    def area(self) -> int64\n\n{POINT}\
-             def main():\n    list[str] d = dir(Shape)\n"
-        ),
+        "interface Shape:\n    def area(self) -> int64\n\n\
+         struct Circle:\n    int64 r\n    def area(self) -> int64:\n        return self.r\n\n\
+         def main():\n    Shape s = Circle(1)\n    list[str] d = dir(s)\n",
         "ZAP4096",
+    );
+}
+
+#[test]
+fn dir_of_a_struct_with_methods_is_list_str() {
+    // #2188: a struct with methods still type-checks to list[str] (the method
+    // names are materialized in lowering; sema only validates the kind).
+    ok(
+        "struct Point:\n    int64 x\n    int64 y\n    def norm(self) -> int64:\n        \
+        return self.x * self.x + self.y * self.y\n\n\
+        def main():\n    list[str] d = dir(Point)\n",
+    );
+}
+
+#[test]
+fn dir_of_an_enum_with_methods_is_list_str() {
+    // #2188: an enum carrying methods type-checks to list[str] on its type name.
+    ok(
+        "enum Dir:\n    North\n    South\n    def flip(self) -> int64:\n        return 0\n\n\
+        def main():\n    list[str] d = dir(Dir)\n",
     );
 }
 
@@ -214,11 +244,66 @@ fn isinstance_on_an_any_receiver_does_not_warn() {
 }
 
 #[test]
-fn isinstance_static_against_an_interface_is_a_followup() {
+fn isinstance_static_conformer_against_an_interface_is_decidable() {
+    // #2189: a struct value that conforms to the interface folds to True and
+    // warns ZAP5142 (statically decidable).
+    let src = "interface Shape:\n    def area(self) -> int64\n\n\
+        struct Circle:\n    int64 r\n    def area(self) -> int64:\n        return self.r * self.r\n\n\
+        def main():\n    Circle c = Circle(1)\n    bool b = isinstance(c, Shape)\n";
+    ok(src);
+    assert!(
+        warns(src).iter().any(|c| c == "ZAP5142"),
+        "a statically-decidable interface conformance must warn ZAP5142"
+    );
+}
+
+#[test]
+fn isinstance_static_nonconformer_against_an_interface_is_decidable() {
+    // #2189: a struct value that does NOT conform (no `area`) folds to False and
+    // still warns ZAP5142 — no error.
+    let src = format!(
+        "interface Shape:\n    def area(self) -> int64\n\n{POINT}\
+         def main():\n    Point p = Point(1, 2)\n    bool b = isinstance(p, Shape)\n"
+    );
+    ok(&src);
+    assert!(
+        warns(&src).iter().any(|c| c == "ZAP5142"),
+        "an always-false interface conformance must still warn ZAP5142"
+    );
+}
+
+#[test]
+fn isinstance_static_against_a_refining_interface_is_decidable() {
+    // #2189: conformance is checked against the full supertype closure
+    // (D-0139). `Solid` refines `Shape`; `Ball` provides both `area` and
+    // `volume`, so it conforms to `Solid` — folds True, warns ZAP5142.
+    let src = "interface Shape:\n    def area(self) -> int64\n\n\
+        interface Solid: Shape\n    def volume(self) -> int64\n\n\
+        struct Ball:\n    int64 r\n    def area(self) -> int64:\n        return self.r\n    \
+        def volume(self) -> int64:\n        return self.r\n\n\
+        def main():\n    Ball b = Ball(1)\n    bool ok1 = isinstance(b, Solid)\n";
+    ok(src);
+    assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_static_enum_conformer_against_an_interface_is_decidable() {
+    // #2189: a data-carrying (tier-3) enum value that conforms folds and warns.
+    let src = "interface Named:\n    def tag(self) -> int64\n\n\
+        enum Shape:\n    Dot\n    Box(int64 w)\n    def tag(self) -> int64:\n        return 1\n\n\
+        def main():\n    Shape s = Shape.Dot\n    bool b = isinstance(s, Named)\n";
+    ok(src);
+    assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_any_receiver_against_an_interface_is_a_followup() {
+    // #2189 scope: an `Any` receiver + interface target is a genuine RUNTIME
+    // conformance test (needs itable support) — still a tracked follow-up.
     code(
         &format!(
             "interface Shape:\n    def area(self) -> int64\n\n{POINT}\
-             def main():\n    Point p = Point(1, 2)\n    bool b = isinstance(p, Shape)\n"
+             def main():\n    Any a = Any(Point(1, 2))\n    bool b = isinstance(a, Shape)\n"
         ),
         "ZAP4093",
     );
