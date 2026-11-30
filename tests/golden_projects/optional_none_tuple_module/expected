@@ -1,5 +1,5 @@
 True
 True
 True
-value
-42
+b'value'
+b'42'

@@ -31,7 +31,11 @@ struct Sink:
         self.toks.append(str(v))
 
     def emit_bytes(self, bytes v):
-        self.toks.append(str(v))
+        # Wire-encode the bytes as decoded text (round-tripped by `read_bytes`'s
+        # `bytes(t)`); since #2178 the 1-arg `str(bytes)` is the `b'…'` repr, so
+        # the decode must be explicit to keep this backend's round-trip an
+        # identity.
+        self.toks.append(str(v, "utf-8"))
 
     def emit_uint(self, uint64 v):
         self.toks.append(str(v))

@@ -11,5 +11,5 @@ def main():
 
     auto hv, hc = cache.gets_hit()
     print(hv.is_some())  # True
-    print(hv.unwrap())  # value
-    print(hc.unwrap())  # 42
+    print(hv.unwrap())  # b'value'
+    print(hc.unwrap())  # b'42'

@@ -9,7 +9,7 @@ def main():
     print(n)  # 5
     p.close_stdin()
     auto out = p.read_stdout_all()
-    print(out)  # hello
+    print(out)  # b'hello'
     print(p.wait())  # 0
 
     # 100_000 bytes of stdout — far past one pipe buffer. The netpoller-parked
@@ -22,7 +22,7 @@ def main():
     # Separate stderr stream (printf -> no trailing newline).
     auto es = process.Popen(["/bin/sh", "-c", "printf E 1>&2"])
     auto errout = es.read_stderr_all()
-    print(errout)  # E
+    print(errout)  # b'E'
     print(es.wait())  # 0
 
     # poll() before exit is the running sentinel; returncode after wait is 0.
