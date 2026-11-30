@@ -10575,12 +10575,19 @@ impl<'a> FnLower<'a> {
                             func: "zap_strview_to_str".to_string(),
                             args: vec![base, off, len],
                         });
-                        // Both `str` and `bytes` print on the raw path (no special
-                        // Display form), so push the materialized value directly.
-                        vals.push(s);
+                        // A materialized `strview` stays an unquoted string on the
+                        // raw path (`render_str` is a passthrough for `Ty::Ptr` in
+                        // `Str` mode); a materialized `bytesview` renders its
+                        // CPython `b'…'` repr (#2178), like `print(bytes)`.
+                        vals.push(self.render_str(s, out_ty)?);
                     } else if matches!(
                         vt,
-                        Ty::Struct(_) | Ty::List(_) | Ty::Dict(_, _) | Ty::Set(_) | Ty::VarTuple(_)
+                        Ty::Struct(_)
+                            | Ty::List(_)
+                            | Ty::Dict(_, _)
+                            | Ty::Set(_)
+                            | Ty::VarTuple(_)
+                            | Ty::Bytes
                     ) || vt == Ty::Complex
                         || vt == Ty::Bigint
                         || vt.is_float()
@@ -10605,9 +10612,12 @@ impl<'a> FnLower<'a> {
                         //     `print(s[0])` -> `H`, not the decimal codepoint),
                         //     Python-style, now that `char` is a distinct IR type
                         //     (#709).
-                        // `int`/`str`/`bytes` already print correctly natively
-                        // (and a bare top-level string stays UNQUOTED), so they
-                        // stay on the raw path below.
+                        //   * `bytes` renders its CPython `b'…'` repr (#2178),
+                        //     the same as `str(bytes)`/`repr(bytes)` — so
+                        //     `print(b"ab")` is `b'ab'`, not the decoded text.
+                        // `int`/`str` already print correctly natively (and a
+                        // bare top-level string stays UNQUOTED), so they stay on
+                        // the raw path below.
                         vals.push(self.render_str(v, vt)?);
                     } else {
                         vals.push(v);

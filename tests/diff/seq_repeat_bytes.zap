@@ -1,11 +1,10 @@
 # diff: match
 # `bytes * n` / `n * bytes` repetition matches CPython (#2176, part of #2171): a
 # fresh `bytes` with the operand's payload repeated `n` times (`n <= 0` yields
-# empty). Zap's `print(bytes)` decodes UTF-8 rather than printing the `b'...'`
-# repr (a documented divergence, see `bytearray_basic.zap`), so the result is
-# probed by length, byte indexing (-> int), and equality against a literal
-# `bytes` — all of which print ints / booleans that are byte-identical to
-# CPython. Covered: both operand orders, counts 1 / 0 / negative, and an empty
+# empty). The result is probed by length, byte indexing (-> int), and equality
+# against a literal `bytes`, keeping this case focused on the repetition
+# semantics; direct `b'...'` rendering of bytes is covered by `bytes_repr.zap`
+# (#2178). Covered: both operand orders, counts 1 / 0 / negative, and an empty
 # operand.
 def main():
     bytes bs = b"ab" * 3

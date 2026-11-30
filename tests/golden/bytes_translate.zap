@@ -8,29 +8,29 @@
 def main():
     # --- identity table: output == input --------------------------------
     auto ident = bytes.maketrans(b"", b"")
-    print(str(b"hello".translate(ident)))  # hello
+    print(str(b"hello".translate(ident), "utf-8"))  # hello
     print(len(ident))  # 256
 
     # --- single-byte remap ----------------------------------------------
     auto t = bytes.maketrans(b"ab", b"AB")
-    print(str(b"abcab".translate(t)))  # ABcAB
-    print(str(b"zzz".translate(t)))  # zzz  (no source byte matches)
+    print(str(b"abcab".translate(t), "utf-8"))  # ABcAB
+    print(str(b"zzz".translate(t), "utf-8"))  # zzz  (no source byte matches)
 
     # --- DNA complement (the issue's reverse-complement leg) ------------
     auto comp = bytes.maketrans(b"ACGTacgt", b"TGCATGCA")
-    print(str(b"ACGTacgt".translate(comp)))  # TGCATGCA
-    print(str(b"GATTACA".translate(comp)))  # CTAATGT
+    print(str(b"ACGTacgt".translate(comp), "utf-8"))  # TGCATGCA
+    print(str(b"GATTACA".translate(comp), "utf-8"))  # CTAATGT
 
     # --- empty input -> empty output ------------------------------------
     print(len(b"".translate(comp)))  # 0
 
     # --- delete set: non-overlapping with the table ---------------------
-    print(str(b"a\nb\nc".translate(ident, b"\n")))  # abc
+    print(str(b"a\nb\nc".translate(ident, b"\n"), "utf-8"))  # abc
 
     # --- delete set overlapping the remapped bytes: deletion WINS -------
     # `a` is remapped to `A` by `t`, but also in the delete set, so it is
     # dropped rather than translated (CPython parity).
-    print(str(b"abcab".translate(t, b"a")))  # Bc B  -> "BcB"
+    print(str(b"abcab".translate(t, b"a"), "utf-8"))  # Bc B  -> "BcB"
     print(str(b"abcab".translate(t, b"a") == b"BcB"))  # True
 
     # --- empty delete set behaves like no delete set --------------------

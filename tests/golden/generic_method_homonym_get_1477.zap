@@ -68,23 +68,23 @@ def main():
     # Field-receiver dispatch through `Pool.get` -> `Lease.client.get`: the
     # original reproducer. Two-arg form, result consumed by `.unwrap()`.
     auto pool = Pool(Client(0))
-    print(pool.get(b"k", Optional.Some(b"fallback")).unwrap())  # fallback
+    print(pool.get(b"k", Optional.Some(b"fallback")).unwrap())  # b'fallback'
 
     # Two-arg user `get` bound to an explicit `Optional[bytes]` local.
     auto client = Client(0)
     Optional[bytes] bound = client.get(b"k", Optional.Some(b"bound"))
-    print(bound.unwrap())  # bound
+    print(bound.unwrap())  # b'bound'
 
     # One-arg user `get` bound to `Optional[bytes]` (defaulted `None`).
     Optional[bytes] one = client.get(b"k")
     print(one.is_none())  # True
 
     # Return-context user `get`.
-    print(fetch(client).unwrap())  # ret
+    print(fetch(client).unwrap())  # b'ret'
 
     # A user enum method named `get`.
     auto full = Store.Full(b"stored")
-    print(full.get(b"k").unwrap())  # stored
+    print(full.get(b"k").unwrap())  # b'stored'
     auto empty = Store.Empty
     print(empty.get(b"k").is_none())  # True
 
@@ -94,9 +94,9 @@ def main():
     dict[bytes, bytes] words = {}
     words[b"a"] = b"alpha"
     Optional[bytes] wa = words.get(b"a")
-    print(wa.unwrap())  # alpha
+    print(wa.unwrap())  # b'alpha'
     print(words.get(b"z").is_none())  # True
-    print(words.get(b"z", b"def"))  # def
+    print(words.get(b"z", b"def"))  # b'def'
 
     dict[bytes, int64] counts = {}
     counts[b"a"] = 7

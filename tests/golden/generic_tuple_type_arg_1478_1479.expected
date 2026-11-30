@@ -1,8 +1,8 @@
-v t
-value token
+b'v' b't'
+b'value' b'token'
 True True
-hit True
+b'hit' True
 7 True
-a b
-p q
+b'a' b'b'
+b'p' b'q'
 11

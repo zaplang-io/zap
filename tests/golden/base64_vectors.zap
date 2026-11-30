@@ -14,7 +14,7 @@ def main():
     print(base64.encode(bytes([251, 255])))  # +/8=
     print(base64.urlsafe_encode(bytes([251, 255])))  # -_8=
     print(base64.urlsafe_encode_nopad(bytes([251, 255])))  # -_8
-    print(str(base64.decode("Zm9vYmFy")))  # foobar
-    print(str(base64.decode("Zg==")))  # f
-    print(str(base64.decode("Zg")))  # f  (missing padding tolerated)
+    print(str(base64.decode("Zm9vYmFy"), "utf-8"))  # foobar
+    print(str(base64.decode("Zg=="), "utf-8"))  # f
+    print(str(base64.decode("Zg"), "utf-8"))  # f  (missing padding tolerated)
     print(hex.encode(base64.urlsafe_decode("-_8=")))  # fbff

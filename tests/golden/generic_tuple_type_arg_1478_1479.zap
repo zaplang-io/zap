@@ -72,11 +72,11 @@ def main():
 
     # #1478 reducer: the action returns the present pair, so both unwrap.
     auto value, token = router.pair()
-    print(value.unwrap(), token.unwrap())  # v t
+    print(value.unwrap(), token.unwrap())  # b'v' b't'
 
     # #1479 reducer: the dict-of-tuple value round-trips.
     auto dv, dt = router.pairs()[b"k"]
-    print(dv, dt)  # value token
+    print(dv, dt)  # b'value' b'token'
 
     # #1478 direct: a one-parameter generic bound to a tuple of options, all
     # absent (pointer payload). Both elements are `None`.
@@ -87,7 +87,7 @@ def main():
     # A present + absent mix.
     auto mixed = pick[Optional[bytes], Optional[bytes]]((Optional.Some(b"hit"), None))
     auto xa, xb = mixed
-    print(xa.unwrap(), xb.is_none())  # hit True
+    print(xa.unwrap(), xb.is_none())  # b'hit' True
 
     # Scalar (int64) option payload through a tuple type argument.
     auto nums = pick[Optional[int64], Optional[int64]]((Optional.Some(7), None))
@@ -99,12 +99,12 @@ def main():
     auto xs = pick[list[bytes, bytes]](seed)
     xs.append((b"a", b"b"))
     auto la, lb = xs[0]
-    print(la, lb)  # a b
+    print(la, lb)  # b'a' b'b'
 
     # Nested tuple inside an `Optional` type argument.
     auto opt = pick[Optional[bytes, bytes]](Optional.Some((b"p", b"q")))
     auto oa, ob = opt.unwrap()
-    print(oa, ob)  # p q
+    print(oa, ob)  # b'p' b'q'
 
     # The two-parameter generic still splits its index into two arguments.
     print(first[int64, str](11, "x"))  # 11

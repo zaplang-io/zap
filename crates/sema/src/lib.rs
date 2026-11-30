@@ -7562,7 +7562,8 @@ impl Checker {
     }
 
     /// A value is renderable to text (via `str()` / an f-string field) when it
-    /// is a scalar, char, bool or string; an `Optional[T]` (rendered as its
+    /// is a scalar, char, bool, string, or `bytes` (the `b'…'` repr, #2178); an
+    /// `Optional[T]` (rendered as its
     /// payload when present, `None` when absent — #498, matching Python's
     /// `f"{d.get(k)}"`); or — since the general Display protocol landed (#274,
     /// D-0124) — a **user struct/enum** (`Named`), a **tuple**, or a
@@ -7583,6 +7584,7 @@ impl Checker {
         if !matches!(
             ty,
             Ty::Str
+                | Ty::Bytes
                 | Ty::Char
                 | Ty::Bool
                 | Ty::Unknown
@@ -7597,7 +7599,7 @@ impl Checker {
             self.error(
                 ErrorCode::ZAP4024,
                 format!(
-                    "cannot render {} in an f-string: scalars, char, bool, str, and \
+                    "cannot render {} in an f-string: scalars, char, bool, str, bytes, and \
                      user struct/enum/tuple and list/dict/set values are supported",
                     ty.display()
                 ),
@@ -11981,8 +11983,10 @@ impl Checker {
                             }
                         }
                     } else {
-                        // `str(bytes)` decodes UTF-8 (I#337); invalid UTF-8 faults
-                        // at runtime. A user struct/enum (`Named`), a tuple, and a
+                        // 1-arg `str(bytes)` renders the Python `b'…'` repr
+                        // (#2178), matching CPython — an explicit decode is the
+                        // 2-arg `str(bytes, encoding)` form above. A user
+                        // struct/enum (`Named`), a tuple, and a
                         // `list`/`dict`/`set` all render through the general
                         // Display protocol (#274, D-0124): the lowerer picks
                         // `__str__`/`__repr__`/`@derive(Repr)`, the tier-3-enum

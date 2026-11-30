@@ -10,7 +10,7 @@ def main():
     print(Blob(data=b"foobar").to_json())  # {"data":"Zm9vYmFy"}
 
     auto a = Blob.from_json("{\"data\":\"Zm9vYmFy\"}")
-    print(str(a.data))  # foobar
+    print(str(a.data, "utf-8"))  # foobar
 
     # Binary (non-UTF-8) bytes round-trip exactly.
     auto b1 = Blob(data=bytes([251, 255]))

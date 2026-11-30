@@ -61,13 +61,13 @@ def main():
     # Pointer payload (bytes): all present — the control that already worked.
     auto hv, hc = hit_bytes()
     print(hv.is_some())  # True
-    print(hv.unwrap())  # value
-    print(hc.unwrap())  # cas
+    print(hv.unwrap())  # b'value'
+    print(hc.unwrap())  # b'cas'
 
     # Pointer payload (bytes): present + missing in one tuple.
     auto mv, mc = mixed_bytes()
     print(mv.is_some())  # True
-    print(mv.unwrap())  # value
+    print(mv.unwrap())  # b'value'
     print(mc.is_none())  # True
 
     # Pointer payload (str): both missing.

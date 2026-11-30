@@ -14,7 +14,7 @@ def main():
     # indexed set, in place.
     a[0] = 65
     print(a[0])  # 65
-    print(str(bytes(a)))  # Abc
+    print(str(bytes(a), "utf-8"))  # Abc
 
     # append one byte; extend with bytes / bytearray / list[int].
     a.append(100)  # d
@@ -22,24 +22,24 @@ def main():
     auto other = bytearray([103, 104])  # gh
     a.extend(other)
     a.extend([105, 106])  # ij
-    print(str(bytes(a)))  # Abcdefghij
+    print(str(bytes(a), "utf-8"))  # Abcdefghij
     print(len(a))  # 10
 
     # += (in-place extend): bytes, bytearray, list[int].
     a += b"KL"
     a += other  # gh
     a += [77]  # M
-    print(str(bytes(a)))  # AbcdefghijKLghM
+    print(str(bytes(a), "utf-8"))  # AbcdefghijKLghM
     print(len(a))  # 15
 
     # a + b -> a NEW bytearray; the operands are unchanged.
     auto p = bytearray(b"foo")
     auto q = bytearray(b"bar")
     auto r = p + q
-    print(str(bytes(r)))  # foobar
-    print(str(bytes(p)))  # foo  (unchanged)
+    print(str(bytes(r), "utf-8"))  # foobar
+    print(str(bytes(p), "utf-8"))  # foo  (unchanged)
     auto r2 = p + b"XYZ"  # bytearray + bytes
-    print(str(bytes(r2)))  # fooXYZ
+    print(str(bytes(r2), "utf-8"))  # fooXYZ
 
     # zero-filled, empty, from list[int], from str.
     auto z = bytearray(4)
@@ -48,9 +48,9 @@ def main():
     auto e = bytearray()
     print(len(e))  # 0
     auto fl = bytearray([120, 121, 122])
-    print(str(bytes(fl)))  # xyz
+    print(str(bytes(fl), "utf-8"))  # xyz
     auto fs = bytearray("hi")
-    print(str(bytes(fs)))  # hi
+    print(str(bytes(fs), "utf-8"))  # hi
 
     # equality vs bytes and bytearray, by content.
     print(str(p == b"foo"))  # True
@@ -67,5 +67,5 @@ def main():
 
     # slice read -> a fresh bytearray.
     auto sub = s[1:3]
-    print(str(bytes(sub)))  # BC
+    print(str(bytes(sub), "utf-8"))  # BC
     print(len(sub))  # 2

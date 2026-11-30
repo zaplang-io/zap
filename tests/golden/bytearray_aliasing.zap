@@ -8,19 +8,19 @@ def main():
     auto a = bytearray(src)
     a[0] = 90  # Z
     a.append(33)  # !
-    print(str(src))  # abc   (source bytes unchanged)
-    print(str(bytes(a)))  # Zbc!
+    print(str(src, "utf-8"))  # abc   (source bytes unchanged)
+    print(str(bytes(a), "utf-8"))  # Zbc!
 
     # bytes(bytearray) snapshots: mutating the bytearray afterwards does not
     # change the returned bytes.
     auto snap = bytes(a)
     a[0] = 65  # A
     a.append(63)  # ?
-    print(str(snap))  # Zbc!  (snapshot unchanged)
-    print(str(bytes(a)))  # Abc!?
+    print(str(snap, "utf-8"))  # Zbc!  (snapshot unchanged)
+    print(str(bytes(a), "utf-8"))  # Abc!?
 
     # bytearray(bytearray) copies: the copy is independent of the original.
     auto b = bytearray(a)
     b[0] = 88  # X
-    print(str(bytes(a)))  # Abc!?  (original unchanged)
-    print(str(bytes(b)))  # Xbc!?
+    print(str(bytes(a), "utf-8"))  # Abc!?  (original unchanged)
+    print(str(bytes(b), "utf-8"))  # Xbc!?
