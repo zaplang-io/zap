@@ -824,6 +824,48 @@ impl<'a> FnLower<'a> {
             return self.list_order_cmp(op, l, lelem, r, relem);
         }
 
+        // `list[T] + list[T]` concatenation (#2173, part of #2171): a fresh,
+        // GC-managed list holding the left operand's elements followed by the
+        // right's — CPython sequence `+` semantics (a NEW list, a shallow copy
+        // of each element word, never aliasing or mutating either operand).
+        // Must precede the generic numeric/reference fall-through below, which
+        // lowers `+` as integer arithmetic and `ptrtoint`-adds the two list
+        // header pointers — the inkwell codegen ICE in #2173 ("Found
+        // PointerValue but expected the IntValue variant"). Reuses
+        // `zap_vartuple_concat`, which builds a fresh list buffer by element-
+        // kind tag (0 = plain i64 word, 1 = f64, 2 = pointer word) — physically
+        // identical storage to a `list`, so the tuple concat runtime applies
+        // verbatim. The tag is taken from the element kind's physical word
+        // (`val_suffix`), which classifies every list element kind — ints,
+        // `bool`/`char`/enum, `f64`, and all pointer-word kinds (`str`, `bytes`,
+        // nested collections, structs, `complex`, function values). An empty
+        // operand contributes zero elements, so taking the kind from the left
+        // operand is correct even when the right is an empty `[]` literal whose
+        // own element type is still unresolved; sema (`arith_result`) has
+        // already accepted `+` only on two `list[T]` with matching element
+        // types. Aug-assign `a += b` reaches this same path via `aug_combine`.
+        if matches!(op, Add) && (matches!(lt, Ty::List(_)) || matches!(rt, Ty::List(_))) {
+            let Ty::List(le) = lt else {
+                return Err(err("a list concatenates with `+` only with another list"));
+            };
+            if !matches!(rt, Ty::List(_)) {
+                return Err(err("a list concatenates with `+` only with another list"));
+            }
+            let tag = match le.val_suffix() {
+                "f64" => 1,
+                "ptr" => 2,
+                _ => 0,
+            };
+            let kind = self.iconst(Ty::I32, tag);
+            let d = self.new_value(Ty::List(le));
+            self.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_vartuple_concat".to_string(),
+                args: vec![l, r, kind],
+            });
+            return Ok((d, Ty::List(le)));
+        }
+
         // Structural dict equality (#1328): `==` / `!=` on two dicts compares
         // entries, order-independent (Python mapping semantics), rather than by
         // pointer identity (which the generic fall-through would do). Equality is

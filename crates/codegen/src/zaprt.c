@@ -2983,9 +2983,12 @@ int64_t zap_vartuple_hash(void *buf, int32_t kind) {
     return acc;
 }
 
-/* `tuple[T] + tuple[T]` concatenation (#1475): a fresh frozen list buffer with
- * `a`'s elements then `b`'s, copied by the element-kind tag (0 = i64 word,
- * 1 = f64, 2 = str/bytes pointer). Both operands share the element kind (sema). */
+/* `tuple[T] + tuple[T]` (#1475) and `list[T] + list[T]` (#2173) concatenation:
+ * a fresh list buffer with `a`'s elements then `b`'s, copied by the element-kind
+ * tag (0 = i64 word, 1 = f64, 2 = any pointer word — str/bytes/nested/struct).
+ * A `tuple[T]` and a `list[T]` share the same underlying buffer representation,
+ * so the one runtime serves both; the result is a plain list buffer (the caller
+ * types it as a tuple or a list). Both operands share the element kind (sema). */
 void *zap_vartuple_concat(void *a, void *b, int32_t kind) {
     void *out = zap_list_new();
     void *srcs[2] = {a, b};
