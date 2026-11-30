@@ -7792,14 +7792,15 @@ impl Checker {
                         && !matches!(expr.as_ref(), Expr::None(_))
                         && !self.any_boxable(&from)
                     {
-                        self.error(
-                            ErrorCode::ZAP4024,
+                        let msg = if self.is_tier1_enum(&from) {
+                            tier1_enum_box_msg(&from)
+                        } else {
                             format!(
                                 "cannot box a value of type {} into `Any` yet (#1724)",
                                 from.display()
-                            ),
-                            expr_span(expr),
-                        );
+                            )
+                        };
+                        self.error(ErrorCode::ZAP4024, msg, expr_span(expr));
                     }
                     return Ty::Any;
                 }
@@ -13210,18 +13211,20 @@ impl Checker {
                         }
                     }
                     if !recv_dynamic && !self.any_boxable(&recv) {
-                        self.error(
-                            ErrorCode::ZAP4093,
+                        let msg = if self.is_tier1_enum(&recv) {
+                            tier1_enum_runtime_msg(&recv, "isinstance()'s first argument")
+                        } else {
                             format!(
                                 "isinstance()'s first argument has type {}, whose \
                                  type cannot be introspected; the supported \
                                  receivers are `Any` and the concrete types with a \
                                  canonical descriptor (scalars, `str`, collections, \
-                                 user struct/enum values) (#1383)",
+                                 user struct values, data-carrying (tier-3) enum \
+                                 values) (#1383)",
                                 recv.display()
-                            ),
-                            expr_span(&args[0].value),
-                        );
+                            )
+                        };
+                        self.error(ErrorCode::ZAP4093, msg, expr_span(&args[0].value));
                     }
                     // Decide whether the second argument is a `Type` HANDLE value
                     // or a type NAME. A bare name bound to a value (a local /
@@ -13373,19 +13376,20 @@ impl Checker {
                     }
                     let recv = self.infer(&args[0].value);
                     if !matches!(recv, Ty::Any | Ty::Unknown) && !self.any_boxable(&recv) {
-                        self.error(
-                            ErrorCode::ZAP4093,
+                        let msg = if self.is_tier1_enum(&recv) {
+                            tier1_enum_runtime_msg(&recv, "type()'s argument")
+                        } else {
                             format!(
                                 "type() does not yet support a receiver of type {} \
                                  — the supported receivers are `Any` and the \
                                  concrete types an `Any` can hold (scalars, `str`, \
-                                 `list`, `dict`, `set`, user struct/enum types); \
-                                 other receivers are a follow-up on epic #1724 \
-                                 (#1730)",
+                                 `list`, `dict`, `set`, user struct values, \
+                                 data-carrying (tier-3) enum values); other \
+                                 receivers are a follow-up on epic #1724 (#1730)",
                                 recv.display()
-                            ),
-                            expr_span(&args[0].value),
-                        );
+                            )
+                        };
+                        self.error(ErrorCode::ZAP4093, msg, expr_span(&args[0].value));
                     }
                     return Ty::TypeHandle;
                 }
@@ -13418,19 +13422,21 @@ impl Checker {
                     }
                     let at = self.infer(arg);
                     if !self.any_boxable(&at) {
-                        self.error(
-                            ErrorCode::ZAP4024,
+                        let msg = if self.is_tier1_enum(&at) {
+                            tier1_enum_box_msg(&at)
+                        } else {
                             format!(
                                 "cannot box a value of type {} into `Any` yet; the \
                                  boxable payloads are the scalar types \
                                  (`bool`/`char`/`int8`/`int16`/`int32`/`int64`/\
                                  `float32`/`float64`), `None`, `str`, `list`, \
-                                 `dict`, `set`, and user struct/enum types \
-                                 (other payloads are a follow-up on epic #1724)",
+                                 `dict`, `set`, user struct values, and \
+                                 data-carrying (tier-3) enum values (other \
+                                 payloads are a follow-up on epic #1724)",
                                 at.display()
-                            ),
-                            expr_span(arg),
-                        );
+                            )
+                        };
+                        self.error(ErrorCode::ZAP4024, msg, expr_span(arg));
                     }
                     return Ty::Any;
                 }
@@ -16820,6 +16826,50 @@ fn stmt_diverges(st: &Stmt) -> bool {
         } => branches.iter().all(|(_, body)| block_diverges(body)) && block_diverges(else_block),
         _ => false,
     }
+}
+
+/// Diagnostic for an attempt to **box a tier-1 enum into `Any`** (`Any(e)` or
+/// `e as Any`). A tier-1 enum is a bare scalar discriminant with no heap object
+/// and no runtime type descriptor, so it has no carrier for its enum-type
+/// identity — recovering that type at run time is **unsupported by design**
+/// (#2190, locked: the hot scalar path gains no tag). The message states the
+/// scalar-vs-reference distinction, says it is by design (not a pending #1724
+/// follow-up), and points at the supported alternatives: the static
+/// compile-time `isinstance(e, EnumType)` / `dir(e)` forms (PR #2205) or a
+/// data-carrying (tier-3) enum, which does carry a header descriptor.
+fn tier1_enum_box_msg(t: &Ty) -> String {
+    format!(
+        "cannot box a tier-1 enum value of type {ty} into `Any`: a tier-1 enum \
+         is a bare scalar discriminant with no heap object and no runtime type \
+         descriptor, so it carries no type identity to recover at run time. \
+         This is by design — tier-1 enums are the hot scalar path and gain no \
+         type carrier, so an `Any`-boxed tier-1 enum (and any runtime type \
+         recovery from it) is unsupported, not a pending follow-up (#2190). Use \
+         the static form `isinstance(e, {ty})` or `dir(e)`, which are decided at \
+         compile time (PR #2205); a data-carrying (tier-3) enum does carry a \
+         header descriptor and can be boxed and runtime-type-tested",
+        ty = t.display()
+    )
+}
+
+/// Diagnostic for an attempt to **recover a tier-1 enum's type at run time**
+/// through a runtime-receiver builtin (`isinstance(e, …)` against a `Type`
+/// handle / value second argument, or `type(e)`). `what` names the offending
+/// position (e.g. `"isinstance()'s first argument"`). Same decision as
+/// [`tier1_enum_box_msg`]: unsupported by design, use the static form or a
+/// tier-3 enum. (The static `isinstance(e, EnumType)` name form is folded to a
+/// compile-time `bool` *before* this surface is reached, so this fires only for
+/// a genuine runtime recovery.)
+fn tier1_enum_runtime_msg(t: &Ty, what: &str) -> String {
+    format!(
+        "{what} is a tier-1 enum of type {ty}, a bare scalar discriminant with \
+         no runtime type descriptor; recovering its enum type (or variant) at \
+         run time is unsupported by design — tier-1 enums are the hot scalar \
+         path and carry no type tag (#2190). Use the static form \
+         `isinstance(e, {ty})` for a compile-time check (PR #2205), box and test \
+         a data-carrying (tier-3) enum, or type-test an `Any` value (#1727)",
+        ty = t.display()
+    )
 }
 
 fn expr_span(e: &Expr) -> Span {
