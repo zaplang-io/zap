@@ -28,6 +28,19 @@ fn lower(
         ))),
         "profile_start" => Ok(Some(call0(lowerer, "zap_profile_start", Ty::Void))),
         "profile_stop" => Ok(Some(call0(lowerer, "zap_profile_stop", Ty::Void))),
+        // FFI-0 P-handoff test hook (#540): runtime._syscall_sleep_ns(ns) — a
+        // simulated blocking C call (nanosleep bracketed in the handoff
+        // primitive). One positional int64; does not raise, so a plain Call.
+        "_syscall_sleep_ns" => {
+            let (v, vt) = lowerer.expr(&_args[0].value)?;
+            let a = lowerer.coerce(v, vt, Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: None,
+                func: "zap_runtime_syscall_sleep_ns".to_string(),
+                args: vec![a],
+            });
+            Ok(Some((lowerer.iconst(Ty::I32, 0), Ty::I32)))
+        }
         _ => Ok(None),
     }
 }

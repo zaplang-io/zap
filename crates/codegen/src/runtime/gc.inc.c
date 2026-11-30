@@ -669,15 +669,20 @@ enum { ZAP_MUT_ACTIVE = 0, ZAP_MUT_PARKED = 1, ZAP_MUT_BLOCKED = 2 };
 typedef struct ZapMutator {
     struct ZapMutator *next;
     int state;
-    /* Per-P (per-mutator) lock-free allocation buffer (ticket #119). M:P is 1:1
-     * and P is pinned to its M, so one buffer per mutator thread == one per P
-     * (plus one for the main/aux threads that have no M). `block` is the Immix
-     * line allocator's current block (hole-walked, recyclable); `overflow` is a
-     * fresh block used to bump medium objects that do not fit `block`'s current
-     * hole. Hole/bump state lives in each ZapBlock (single owner at a time), so
-     * the common-case allocation is a pointer bump with NO lock; only refilling
-     * an exhausted buffer takes zap_heap_mu. Both are reset to NULL by the
-     * collector at stop-the-world (see zap_reset_alloc_bufs). */
+    /* Per-mutator lock-free allocation buffer (ticket #119). The buffer lives in
+     * THIS node, keyed by the `zap_self` thread-local — i.e. it is per-OS-thread
+     * (== per-M for a worker, plus one for each main/aux thread that has no M),
+     * NEVER in the P. The "per-P == per-mutator" phrasing predating FFI-0 (#540)
+     * was an artifact of the old M:P 1:1 pinning; under P-handoff a P migrates
+     * between Ms, but allocation state does NOT move with it — each M keeps
+     * bumping from its own buffer whichever P it currently owns, so the handoff
+     * needs no allocator cooperation and this fast path is unchanged. `block` is
+     * the Immix line allocator's current block (hole-walked, recyclable);
+     * `overflow` is a fresh block used to bump medium objects that do not fit
+     * `block`'s current hole. Hole/bump state lives in each ZapBlock (single
+     * owner at a time), so the common-case allocation is a pointer bump with NO
+     * lock; only refilling an exhausted buffer takes zap_heap_mu. Both are reset
+     * to NULL by the collector at stop-the-world (see zap_reset_alloc_bufs). */
     ZapBlock *block;
     ZapBlock *overflow;
     /* Flushed shadow-stack head for a non-M OS thread that runs Zap (the main

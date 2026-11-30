@@ -15,6 +15,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_runtime_maxprocs", &[], Some(i.into()));
     cg.declare_rt("zap_runtime_lock_os_thread", &[], None);
     cg.declare_rt("zap_runtime_unlock_os_thread", &[], None);
+    // FFI-0 P-handoff test hook (#540): a simulated blocking C call (nanosleep
+    // bracketed in zap_entersyscall/zap_exitsyscall) that drives the scheduler
+    // P-handoff from the stress goldens. Underscore-internal; the primitive's
+    // only caller until the FFI-3 extern-call boundary wires it for real.
+    cg.declare_rt("zap_runtime_syscall_sleep_ns", &[i.into()], None);
     // CPU profiler controls (ticket #78, D-0058): start/stop sampling; folded
     // output is written at stop. The SIGUSR2 signal toggles the same machinery.
     cg.declare_rt("zap_profile_start", &[], None);

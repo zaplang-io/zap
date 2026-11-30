@@ -1,10 +1,11 @@
 //! `runtime` module — sema facet (ticket #77, D-0058).
 
+use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
 use super::{expect_argc, ModuleCheck};
-use crate::{Checker, Ty};
+use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "runtime",
@@ -49,6 +50,38 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // runtime.profile_stop(): stop CPU profiling and write the folded output.
         "profile_stop" => {
             expect_argc(checker, "runtime", "profile_stop", args, 0, span);
+            Some(Ty::Unit)
+        }
+        // runtime._syscall_sleep_ns(ns): FFI-0 P-handoff test hook (#540) — a
+        // simulated blocking C call (nanosleep bracketed in the handoff
+        // primitive), used by the scheduler stress goldens. Underscore-internal:
+        // not a user-facing API, but typed like any one-int-arg method.
+        "_syscall_sleep_ns" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "runtime._syscall_sleep_ns() takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                let at = checker.infer(&args[0].value);
+                if !at.is_numeric() && !matches!(at, Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "runtime._syscall_sleep_ns() expects a number, found {}",
+                            at.display()
+                        ),
+                        expr_span(&args[0].value),
+                    );
+                }
+            }
             Some(Ty::Unit)
         }
         _ => None,
