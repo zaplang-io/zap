@@ -378,6 +378,12 @@ struct StructCtx {
     /// (`x86`) through this map to the registry name (`arch.x86_64`), matching
     /// the sema dispatch. Empty unless the file imports an `arch.*` module.
     arch_imports: HashMap<String, &'static str>,
+    /// Alias → canonical stdlib module name, from a non-arch `import <stdlib> as
+    /// <alias>` (#2078). A call/const access on the alias (`m.sqrt`, `m.pi`)
+    /// lowers by resolving its receiver through this map to the module's literal
+    /// name, matching the sema dispatch. Empty unless the file aliases a stdlib
+    /// import.
+    module_aliases: HashMap<String, String>,
     /// Interned anonymous tuple layouts (D-0049), appended to [`Module::structs`]
     /// after lowering.
     tuples: RefCell<TupleInterner>,
@@ -1708,6 +1714,28 @@ pub fn lower_module_opts_with_types_located(
             .into_iter()
             .map(|(name, arch)| (name, zapc_syntax::arch::arch_module_name(arch)))
             .collect();
+    // Stdlib import aliases (#2078): a non-arch `import <stdlib> as <alias>`
+    // binds `<alias>` to the module, mirroring the sema dispatch. The arch
+    // family is covered by `arch_imports` above, so it is excluded here. Only
+    // arch and aliased-stdlib imports survive the linker (modlink `merge`), so a
+    // surviving non-arch aliased `Import::Module` is by construction a stdlib
+    // alias; the ir crate does not depend on the checker (its `is_builtin_module`
+    // is unavailable), and an alias that is not a real module simply dispatches
+    // to `None` in `lower_builtin_module_call` and falls through unchanged.
+    let module_aliases: HashMap<String, String> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Import(ast::Import::Module {
+                path,
+                alias: Some(alias),
+                ..
+            }) if zapc_syntax::arch::arch_submodule(path).is_none() => {
+                Some((alias.clone(), path.clone()))
+            }
+            _ => None,
+        })
+        .collect();
 
     // User `@shareable` struct names (#664, D-0113), for the `--race`
     // instrumentation predicate (#677): a mutable module global of such a type is
@@ -1852,6 +1880,7 @@ pub fn lower_module_opts_with_types_located(
         enums,
         py,
         arch_imports,
+        module_aliases,
         tuples,
         ifaces,
         any_sid,
@@ -9824,7 +9853,17 @@ impl<'a> FnLower<'a> {
                     // (module names are not bindings). Not intercepted when
                     // shadowed by a local of the same name.
                     if self.lookup(tyname).is_none() {
-                        if let Some(r) = modules::lower_builtin_module_const(self, tyname, name) {
+                        // Resolve a stdlib import alias (`m.pi` → `math.pi`,
+                        // #2078) to the canonical module name, matching sema.
+                        let module_name = self
+                            .ctx
+                            .module_aliases
+                            .get(tyname)
+                            .map(String::as_str)
+                            .unwrap_or(tyname.as_str());
+                        if let Some(r) =
+                            modules::lower_builtin_module_const(self, module_name, name)
+                        {
                             return Ok(r);
                         }
                     }
@@ -10165,16 +10204,18 @@ impl<'a> FnLower<'a> {
                 // (these module names are not value bindings). Not intercepted
                 // when shadowed by a local of the same name.
                 if self.lookup(tyname).is_none() {
-                    // Resolve an `arch.*` import alias (`x86` → `arch.x86_64`,
-                    // D-0199) to its registry name, matching the sema dispatch.
+                    // Resolve an import alias to its canonical module name — an
+                    // `arch.*` alias (`x86` → `arch.x86_64`, D-0199) or a stdlib
+                    // alias (`m` → `math`, #2078) — matching the sema dispatch.
                     let module_name = self
                         .ctx
                         .arch_imports
                         .get(tyname)
-                        .copied()
-                        .unwrap_or(tyname.as_str());
+                        .map(|s| (*s).to_string())
+                        .or_else(|| self.ctx.module_aliases.get(tyname).cloned())
+                        .unwrap_or_else(|| tyname.clone());
                     if let Some(r) =
-                        modules::lower_builtin_module_call(self, module_name, name, args)?
+                        modules::lower_builtin_module_call(self, &module_name, name, args)?
                     {
                         return Ok(r);
                     }

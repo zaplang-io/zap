@@ -1007,3 +1007,215 @@ def main():
         assert!(fn_names(&m).contains(&"main".to_string()));
     }
 }
+
+// --- #2078: dotted stdlib imports are checked; stdlib aliases bind -----------
+//
+// Three defects, each exercised in single, comma, and grouped import forms:
+//   1. a dotted path under a stdlib module that is not a real submodule is a
+//      LOCATED compile error at the import (not silently accepted),
+//   2. the `arch.x86_64` / `arch.aarch64` submodule family keeps working,
+//   3. an alias on a stdlib import survives the merge so sema can bind it
+//      (the alias→canonical-name binding itself is checked in sema's tests).
+
+/// Every diagnostic the linker reports for a one-line program body.
+fn diags_for(tag: &str, body: &str) -> Vec<ModDiag> {
+    let p = Project::new(tag);
+    p.write("src/main.zap", body);
+    match load_program(&p.entry("src/main.zap"), &target()) {
+        Ok(_) => Vec::new(),
+        Err(e) => e,
+    }
+}
+
+/// Assert exactly that a ZAP3010 is reported, and return its message.
+fn expect_zap3010(tag: &str, body: &str) -> String {
+    let err = diags_for(tag, body);
+    let d = err
+        .iter()
+        .find(|d| d.code == ErrorCode::ZAP3010)
+        .unwrap_or_else(|| panic!("expected ZAP3010 for {body:?}, got {err:?}"));
+    // The diagnostic is located at the import, not at span (0, 0).
+    assert!(
+        d.span != Span::new(0, 0),
+        "diagnostic should be located at the import line, got {:?}",
+        d.span
+    );
+    d.message.clone()
+}
+
+#[test]
+fn dotted_stdlib_submodule_is_a_located_error_single() {
+    // Defect 1: a dotted path under a stdlib name that is not a real submodule.
+    for body in [
+        "import math.nonsense\n\ndef main():\n    print(1)\n",
+        "import math.sqrt\n\ndef main():\n    print(1)\n", // a function, not a module
+        "import arch.bogus\n\ndef main():\n    print(1)\n",
+        "import os.path\n\ndef main():\n    print(1)\n",
+        "import collections.abc\n\ndef main():\n    print(1)\n",
+        "import xml.etree.ElementTree\n\ndef main():\n    print(1)\n",
+        "import concurrent.futures\n\ndef main():\n    print(1)\n",
+    ] {
+        let msg = expect_zap3010("dotstd", body);
+        assert!(
+            msg.contains("built-in stdlib module") && msg.contains("submodule"),
+            "message should explain the stdlib module has no such submodule: {msg:?}"
+        );
+    }
+}
+
+#[test]
+fn dotted_stdlib_submodule_is_a_located_error_comma_and_grouped() {
+    // The comma list and grouped forms each report the bad member; `sys` is a
+    // valid bare stdlib import that must not itself be flagged.
+    let comma = "import math.bogus, os.also_bogus.deeper, sys\n\ndef main():\n    print(1)\n";
+    let grouped = "import (math.bogus, os.also_bogus.deeper, sys)\n\ndef main():\n    print(1)\n";
+    for (tag, body) in [("dotcomma", comma), ("dotgroup", grouped)] {
+        let err = diags_for(tag, body);
+        let bad: Vec<_> = err
+            .iter()
+            .filter(|d| d.code == ErrorCode::ZAP3010)
+            .collect();
+        assert_eq!(
+            bad.len(),
+            2,
+            "both bad members should be flagged, not the valid `sys`: {err:?}"
+        );
+        assert!(
+            bad.iter().all(|d| d.span != Span::new(0, 0)),
+            "each diagnostic should be located: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn dotted_stdlib_submodule_names_local_precedence() {
+    // Defect 1, D-0081 clause: when a local file of that dotted path exists, the
+    // message says the stdlib name takes precedence over the local file.
+    let p = Project::new("dotlocalprec");
+    p.write("src/math/helper.zap", "def f() -> int64:\n    return 1\n");
+    p.write(
+        "src/main.zap",
+        "import math.helper\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    let d = err
+        .iter()
+        .find(|d| d.code == ErrorCode::ZAP3010)
+        .unwrap_or_else(|| panic!("expected ZAP3010, got {err:?}"));
+    assert!(
+        d.message.contains("precedence") && d.message.contains("math"),
+        "message should say the stdlib `math` takes precedence over the local file: {:?}",
+        d.message
+    );
+    // And a non-stdlib directory name still resolves to the local file.
+    let p2 = Project::new("dotlocalok");
+    p2.write("src/pkg/helper.zap", "def f() -> int64:\n    return 1\n");
+    p2.write(
+        "src/main.zap",
+        "import pkg.helper\n\ndef main():\n    print(pkg_helper_f())\n",
+    );
+    load_program(&p2.entry("src/main.zap"), &target())
+        .expect("a non-stdlib dotted local module still resolves");
+}
+
+#[test]
+fn bare_stdlib_import_still_accepted_all_forms() {
+    // The bare `import <stdlib>` stays a no-op accept in every form (unchanged).
+    let p = Project::new("barestd1");
+    p.write("src/main.zap", "import math\n\ndef main():\n    print(1)\n");
+    load_program(&p.entry("src/main.zap"), &target()).expect("bare single stdlib import");
+    let p = Project::new("barestd2");
+    p.write(
+        "src/main.zap",
+        "import math, os, sys\n\ndef main():\n    print(1)\n",
+    );
+    load_program(&p.entry("src/main.zap"), &target()).expect("bare comma stdlib imports");
+    let p = Project::new("barestd3");
+    p.write(
+        "src/main.zap",
+        "import (math, os, sys)\n\ndef main():\n    print(1)\n",
+    );
+    load_program(&p.entry("src/main.zap"), &target()).expect("bare grouped stdlib imports");
+}
+
+/// The surviving aliased stdlib imports in a merged module, as (alias, path).
+fn surviving_stdlib_aliases(m: &Module) -> Vec<(String, String)> {
+    m.items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Import(Import::Module {
+                path,
+                alias: Some(a),
+                ..
+            }) if zapc_sema::is_builtin_module(path) => Some((a.clone(), path.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn aliased_stdlib_import_survives_merge_single() {
+    // Defect 3: an aliased stdlib import survives the linker so sema can bind
+    // the alias (a bare stdlib import is still consumed).
+    let p = Project::new("aliassurv");
+    p.write(
+        "src/main.zap",
+        "import math as m\nimport datetime as dt\nimport os\n\ndef main():\n    print(1)\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let mut surv = surviving_stdlib_aliases(&m);
+    surv.sort();
+    assert_eq!(
+        surv,
+        vec![
+            ("dt".to_string(), "datetime".to_string()),
+            ("m".to_string(), "math".to_string()),
+        ],
+        "aliased stdlib imports survive; the bare `import os` does not"
+    );
+}
+
+#[test]
+fn aliased_stdlib_import_survives_merge_comma_and_grouped() {
+    for (tag, body) in [
+        (
+            "aliascomma",
+            "import math as m, os as o\n\ndef main():\n    print(1)\n",
+        ),
+        (
+            "aliasgroup",
+            "import (math as m, os as o,)\n\ndef main():\n    print(1)\n",
+        ),
+    ] {
+        let p = Project::new(tag);
+        p.write("src/main.zap", body);
+        let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+        let mut surv = surviving_stdlib_aliases(&m);
+        surv.sort();
+        assert_eq!(
+            surv,
+            vec![
+                ("m".to_string(), "math".to_string()),
+                ("o".to_string(), "os".to_string()),
+            ],
+            "both aliased stdlib imports survive in {tag}"
+        );
+    }
+}
+
+#[test]
+fn local_module_alias_does_not_leak_as_stdlib_alias() {
+    // A user-module alias is consumed by the linker (rewritten away), never kept
+    // as a surviving stdlib alias.
+    let p = Project::new("localaliasnoleak");
+    p.write("src/a.zap", "def helper() -> int64:\n    return 7\n");
+    p.write(
+        "src/main.zap",
+        "import a as b\n\ndef main():\n    print(b.helper())\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    assert!(
+        surviving_stdlib_aliases(&m).is_empty(),
+        "a user-module alias must not survive as a stdlib alias"
+    );
+}

@@ -285,8 +285,40 @@ impl<'t> Loader<'t> {
             }
             return None;
         }
-        // (1) stdlib — left to the built-in handling.
+        // (1) stdlib. A bare `import <name>` whose leading segment is a built-in
+        // module is left to the built-in handling (member access resolves by the
+        // literal module name; the import line is optional — I#70/I#121). A
+        // *dotted* path under a stdlib name, however, is only valid for the
+        // architecture intrinsics submodules (`arch.x86_64`/`arch.aarch64`,
+        // already handled at (0) above). Every other dotted path does not name a
+        // real stdlib submodule, so it is a located error here (#2078) rather
+        // than being silently accepted and then providing nothing. The stdlib
+        // name takes precedence over a same-named local file (D-0081), so when
+        // such a file exists the message says so explicitly.
         if zapc_sema::is_builtin_module(first) {
+            if path == first {
+                return None;
+            }
+            let local: PathBuf = {
+                let rel: PathBuf = path.split('.').collect();
+                importer_root.join(rel).with_extension("zap")
+            };
+            let msg = if local.exists() {
+                format!(
+                    "cannot `import {path}`: `{first}` is a built-in stdlib module and takes \
+                     precedence over the local file `{}` (D-0081). A stdlib module has no \
+                     importable submodule, so `{path}` resolves to nothing; rename the local \
+                     module tree so its leading segment is not the stdlib name `{first}`.",
+                    local.display()
+                )
+            } else {
+                format!(
+                    "cannot `import {path}`: `{first}` is a built-in stdlib module and has no \
+                     submodule `{path}`. Write `import {first}` and access members as \
+                     `{first}.<name>`."
+                )
+            };
+            self.diag(ErrorCode::ZAP3010, msg, span, file);
             return None;
         }
         // (1b) bundled pure-Zap stdlib module (Option B, a D-0081 extension): a
@@ -647,15 +679,22 @@ impl<'t> Loader<'t> {
                 // (stdlib member access resolves by the literal base name, so
                 // the import line is not load-bearing — I#70/I#121).
                 //
-                // EXCEPTION: an `arch.x86_64` / `arch.aarch64` intrinsics import
-                // (I#139 Tier 2, D-0199) IS load-bearing — its alias is the
-                // receiver name a call dispatches on (`x86.crc32c_u64`), with no
-                // literal module name to fall back on — so it must survive to
-                // sema and lowering, which build the alias map from it
-                // (`zapc_syntax::arch::collect_arch_imports`). Lowering skips it
-                // like any import (it emits no code).
-                if let Item::Import(Import::Module { path, .. }) = item {
-                    if zapc_syntax::arch::arch_submodule(path).is_none() {
+                // EXCEPTIONS — two kinds of stdlib `Import::Module` survive so
+                // sema can build the receiver-name → canonical-module-name map
+                // (lowering skips either like any import — it emits no code):
+                //   * an `arch.x86_64` / `arch.aarch64` intrinsics import (I#139
+                //     Tier 2, D-0199): its alias is the receiver a call
+                //     dispatches on (`x86.crc32c_u64`), with no literal module
+                //     name to fall back on;
+                //   * an *aliased* stdlib import (`import datetime as dt`,
+                //     #2078): the alias binds the module just like the literal
+                //     name does, so it must reach sema. A *bare* stdlib import
+                //     stays dropped (the literal name already resolves), as does
+                //     every non-stdlib Zap import (consumed by the linker).
+                if let Item::Import(Import::Module { path, alias, .. }) = item {
+                    let is_arch = zapc_syntax::arch::arch_submodule(path).is_some();
+                    let is_aliased_stdlib = alias.is_some() && zapc_sema::is_builtin_module(path);
+                    if !is_arch && !is_aliased_stdlib {
                         continue;
                     }
                 }

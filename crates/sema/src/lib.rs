@@ -701,6 +701,15 @@ struct Checker {
     /// are reachable only through an explicit `arch.*` import (off the default
     /// surface). Empty unless the file imports an `arch.*` module.
     arch_imports: HashMap<String, &'static str>,
+    /// Alias → canonical stdlib module name, for a non-arch `import <stdlib> as
+    /// <alias>` (#2078). Member access on the alias (`m.sqrt`, `m.pi`) is
+    /// dispatched by resolving its receiver through this map to the module's
+    /// literal name, exactly as the arch map does for intrinsics. Built from the
+    /// module's surviving aliased stdlib imports; the canonical name keeps
+    /// resolving import-free (I#70/I#121), so an alias ADDS a binding rather than
+    /// hiding the original (a documented divergence from CPython — see
+    /// `decisions/lang/2078`). Empty unless the file aliases a stdlib import.
+    module_aliases: HashMap<String, String>,
     /// Nesting depth of the `unsafe:` blocks currently being checked (I#139,
     /// D-0200). A call to a `@target_feature` function (unsafe to call directly —
     /// a SIGILL risk the type system cannot verify) is permitted only when this
@@ -1898,6 +1907,7 @@ impl Checker {
                 .map(|t| (t.to_string(), DerivableEntry::Builtin))
                 .collect(),
             arch_imports: HashMap::new(),
+            module_aliases: HashMap::new(),
             unsafe_depth: 0,
             target_feature_fns: HashSet::new(),
             deprecated: HashMap::new(),
@@ -6074,6 +6084,26 @@ impl Checker {
             .into_iter()
             .map(|(name, arch)| (name, zapc_syntax::arch::arch_module_name(arch)))
             .collect();
+        // Stdlib import aliases (#2078): a non-arch `import <stdlib> as <alias>`
+        // binds `<alias>` to the module, so `<alias>.member` dispatches to the
+        // canonical module name. Only aliased stdlib imports survive the linker
+        // (D-0081), and the arch family is handled by `arch_imports` above, so it
+        // is excluded here to avoid a redundant entry.
+        self.module_aliases.clear();
+        for item in &module.items {
+            if let Item::Import(Import::Module {
+                path,
+                alias: Some(alias),
+                ..
+            }) = item
+            {
+                if zapc_syntax::arch::arch_submodule(path).is_none()
+                    && modules::is_builtin_module(path)
+                {
+                    self.module_aliases.insert(alias.clone(), path.clone());
+                }
+            }
+        }
         // Module-level declarations (D-0112): `const T NAME = expr` (immutable,
         // #658 Phase 1) and `T NAME = expr` (mutable, #662 Phase 2). Declared up
         // front — before any function body is checked — so a reference resolves
@@ -8446,7 +8476,17 @@ impl Checker {
                     // shadowed by a local value, and intercepted before the base
                     // is resolved as a value (module names are not bindings).
                     if self.lookup(tyname).is_none() {
-                        if let Some(ty) = modules::check_builtin_module_const(tyname, name) {
+                        // Resolve a stdlib import alias (`m.pi` → `math.pi`,
+                        // #2078) to the canonical module name before the constant
+                        // lookup; a non-alias receiver is unchanged. (The arch
+                        // family exposes no constants, so only `module_aliases`
+                        // is consulted here.)
+                        let module_name = self
+                            .module_aliases
+                            .get(tyname)
+                            .map(String::as_str)
+                            .unwrap_or(tyname.as_str());
+                        if let Some(ty) = modules::check_builtin_module_const(module_name, name) {
                             return ty;
                         }
                     }
@@ -10275,16 +10315,18 @@ impl Checker {
                 // local value, and is intercepted before the base is resolved as
                 // a value (these module names are not value bindings).
                 if self.lookup(tyname).is_none() {
-                    // Resolve an `arch.*` import alias (`x86` → `arch.x86_64`,
-                    // D-0199) to its canonical registry name; a non-arch receiver
+                    // Resolve an import alias to its canonical module name: an
+                    // `arch.*` alias (`x86` → `arch.x86_64`, D-0199) or a stdlib
+                    // alias (`m` → `math`, #2078); a receiver that is neither
                     // dispatches under its own name unchanged.
                     let module_name = self
                         .arch_imports
                         .get(tyname)
-                        .copied()
-                        .unwrap_or(tyname.as_str());
+                        .map(|s| (*s).to_string())
+                        .or_else(|| self.module_aliases.get(tyname).cloned())
+                        .unwrap_or_else(|| tyname.clone());
                     if let Some(ty) =
-                        modules::check_builtin_module_call(self, module_name, name, args, span)
+                        modules::check_builtin_module_call(self, &module_name, name, args, span)
                     {
                         return ty;
                     }
@@ -17399,6 +17441,46 @@ mod tests {
     }
 
     // --- math.fma (#946, D-0196) -----------------------------------------------
+
+    // --- #2078: a stdlib import alias binds the alias to the module ----------
+    #[test]
+    fn stdlib_import_alias_binds_single() {
+        // `import <stdlib> as <name>` makes `<name>.member` dispatch to the
+        // canonical stdlib module (#2078), for calls and for constants.
+        ok("import math as m\n\ndef main():\n    float64 r = m.sqrt(4.0)\n    print(r)\n");
+        ok("import math as m\n\ndef main():\n    float64 p = m.pi\n    print(p)\n");
+        ok("import datetime as dt\n\ndef main():\n    auto t = dt.now()\n    print(1)\n");
+        // The alias participates in argument checking exactly like the module:
+        // `sqrt` takes one argument, so a wrong arity through the alias errors.
+        assert!(
+            !errors("import math as m\n\ndef main():\n    print(m.sqrt())\n").is_empty(),
+            "alias dispatch must still check arity"
+        );
+    }
+
+    #[test]
+    fn stdlib_import_alias_binds_comma_and_grouped() {
+        ok("import math as m, os as o\n\ndef main():\n    float64 r = m.sqrt(4.0)\n    int64 p = o.getpid()\n    print(p)\n");
+        ok("import (math as m, os as o,)\n\ndef main():\n    float64 r = m.sqrt(4.0)\n    int64 p = o.getpid()\n    print(p)\n");
+    }
+
+    #[test]
+    fn stdlib_alias_shadowing_another_stdlib_name_resolves_to_the_target() {
+        // `import math as os` binds `os` to math (CPython `as` semantics); the
+        // alias target wins, so `os.sqrt` resolves even though `os` is itself a
+        // stdlib module name.
+        ok("import math as os\n\ndef main():\n    float64 r = os.sqrt(4.0)\n    print(r)\n");
+    }
+
+    #[test]
+    fn stdlib_canonical_name_stays_usable_import_free() {
+        // Zap's import-optional stdlib model (I#70/I#121): the canonical module
+        // name resolves with no import at all, and an alias ADDS a binding
+        // rather than hiding the original (a documented divergence from CPython,
+        // decisions/lang/2078). Both hold here.
+        ok("def main():\n    float64 r = math.sqrt(4.0)\n    print(r)\n");
+        ok("import math as m\n\ndef main():\n    float64 a = m.sqrt(4.0)\n    float64 b = math.sqrt(9.0)\n    print(a)\n    print(b)\n");
+    }
 
     #[test]
     fn math_fma_takes_three_floats_and_returns_float() {
