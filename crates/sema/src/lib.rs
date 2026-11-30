@@ -8467,6 +8467,18 @@ impl Checker {
             | Ty::Deque(t)
             | Ty::OSet(t)
             | Ty::VarTuple(t) => Some((**t).clone()),
+            // A fixed tuple iterates its fields in order (#2172), with CPython
+            // semantics, when it is **homogeneous** — every element shares one
+            // type, so the loop variable has a single static type. The empty
+            // tuple iterates zero times (its element type is never observed, so
+            // `Unknown`). A mixed-type tuple is deliberately not iterable (there
+            // is no single element type in a statically-typed language): index
+            // its fields or build a list. `iter_element` turns the `None` here
+            // into a tuple-specific diagnostic.
+            Ty::Tuple(elems) => match elems.split_first() {
+                None => Some(Ty::Unknown),
+                Some((first, rest)) => rest.iter().all(|t| t == first).then(|| first.clone()),
+            },
             // Iterating a dict yields its keys (Python semantics, ticket #299);
             // `for k, v` uses `d.items()`. Order is unspecified (hash order).
             Ty::Dict(k, _) => Some((**k).clone()),
@@ -8760,15 +8772,25 @@ impl Checker {
         match self.iterable_elem(it) {
             Some(e) => e,
             None => {
-                self.error(
-                    ErrorCode::ZAP4070,
+                // A mixed-type tuple reaches here (#2172): a fixed tuple is
+                // iterable only when homogeneous, so a tuple whose elements do
+                // not all share one type gets a tuple-specific message rather
+                // than the generic "define '__iter__'" (which does not apply).
+                let msg = if matches!(it, Ty::Tuple(_)) {
+                    format!(
+                        "a tuple is iterable only when all its elements share one \
+                         type; '{}' mixes element types — index its fields \
+                         (t[0], t[1], …) or build a list to iterate it (#2172)",
+                        it.display()
+                    )
+                } else {
                     format!(
                         "type '{}' is not iterable: it must define '__iter__' \
                          (the 'Iterable' interface, D-0048)",
                         it.display()
-                    ),
-                    span,
-                );
+                    )
+                };
+                self.error(ErrorCode::ZAP4070, msg, span);
                 Ty::Unknown
             }
         }
@@ -16283,6 +16305,59 @@ mod tests {
     fn ok(src: &str) {
         let e = errors(src);
         assert!(e.is_empty(), "unexpected type errors: {e:?}");
+    }
+
+    // --- tuple builtin protocol (#2172) ----------------------------------------
+
+    #[test]
+    fn tuple_membership_truthiness_len_type_check() {
+        // `in` / truthiness / `len` over a fixed tuple all type-check (#2172):
+        // they previously ICE'd lowering but were accepted by sema; sema stays
+        // accepting and lowering now implements them.
+        ok("def main():\n    auto c = (1, 2, 3)\n    print(str(2 in c))\n");
+        ok("def main():\n    auto c = (1, 2, 3)\n    print(\"T\" if c else \"F\")\n");
+        ok("def main():\n    print(len((1, 2, 3)))\n");
+        // Empty / nested / mixed-type tuples are all valid for these three.
+        ok("def main():\n    auto c = ()\n    print(str(1 in c))\n    print(len(c))\n");
+        ok("def main():\n    auto c = (1, \"a\", 3.0)\n    print(len(c))\n    print(\"T\" if c else \"F\")\n");
+    }
+
+    #[test]
+    fn homogeneous_tuple_is_iterable() {
+        // A homogeneous fixed tuple iterates its fields in order (#2172).
+        ok("def main():\n    auto s = 0\n    for x in (1, 2, 3):\n        s = s + x\n    print(s)\n");
+        // str elements.
+        ok("def main():\n    for w in (\"a\", \"b\"):\n        print(w)\n");
+        // A nested tuple is homogeneous when its element tuples share a type.
+        ok("def main():\n    for p in ((1, 2), (3, 4)):\n        print(str(p))\n");
+        // Comprehensions / `sum` / `list(...)` over a homogeneous tuple.
+        ok("def main():\n    print(str([x * 2 for x in (1, 2, 3)]))\n");
+        ok("def main():\n    print(sum((1, 2, 3)))\n");
+    }
+
+    #[test]
+    fn empty_tuple_is_iterable_zero_times() {
+        // Iterating `()` is valid and runs zero times (#2172).
+        ok("def main():\n    for x in ():\n        print(x)\n    print(\"done\")\n");
+    }
+
+    #[test]
+    fn mixed_type_tuple_is_not_iterable() {
+        // A deliberate decision (#2172): a mixed-type tuple is NOT iterable (no
+        // single static element type) — a clean ZAP4070, not an ICE, with a
+        // tuple-specific message pointing at indexing / building a list.
+        let e = errors("def main():\n    for x in (1, \"a\"):\n        print(str(x))\n");
+        assert_eq!(e.len(), 1, "expected one not-iterable error, got {e:?}");
+        assert_eq!(e[0].code, ErrorCode::ZAP4070);
+        assert!(
+            e[0].message.contains("share one type"),
+            "expected a tuple-specific message, got {:?}",
+            e[0].message
+        );
+        // int/float mix is also heterogeneous (int64 vs float64).
+        let e = errors("def main():\n    for x in (1, 2.0):\n        print(str(x))\n");
+        assert_eq!(e.len(), 1, "expected one not-iterable error, got {e:?}");
+        assert_eq!(e[0].code, ErrorCode::ZAP4070);
     }
 
     // --- math.fma (#946, D-0196) -----------------------------------------------

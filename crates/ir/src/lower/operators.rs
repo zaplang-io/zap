@@ -1058,6 +1058,46 @@ impl<'a> FnLower<'a> {
                 _ => {}
             }
         }
+        // Tuple membership: `x in (a, b, c)` (#2172) is the disjunction of the
+        // per-field equalities `x == a | x == b | x == c` — CPython's tuple `in`,
+        // which compares the probe to each element in order. Each comparison
+        // routes through `binop(Eq, ..)`, so elements use the same equality
+        // semantics as `==` (numeric joins, `str`/`bytes` by contents, a struct's
+        // `__eq__`), and an element whose type cannot be compared with the probe
+        // surfaces `binop`'s normal type error — exactly as a direct `x == elem`
+        // would. The empty tuple yields a constant `false`. Recognized before the
+        // generic struct `__contains__` path, which a tuple does not define and
+        // whose `ctx.names[sid]` lookup would panic on a tuple sid.
+        if matches!(op, In) {
+            if let Ty::Struct(sid) = rt {
+                if let Some(fields) = self.plain_tuple_fields(sid) {
+                    let mut acc = self.new_value(Ty::I1);
+                    self.emit(Inst::BConst {
+                        dest: acc,
+                        val: false,
+                    });
+                    for (idx, &fty) in fields.iter().enumerate() {
+                        let fv = self.new_value(fty);
+                        self.emit(Inst::FieldGet {
+                            dest: fv,
+                            base: r,
+                            sid,
+                            idx: idx as u32,
+                        });
+                        let (eq, _) = self.binop(AstBin::Eq, l, lt, fv, fty)?;
+                        let next = self.new_value(Ty::I1);
+                        self.emit(Inst::Bin {
+                            dest: next,
+                            op: BinOp::Or,
+                            lhs: acc,
+                            rhs: eq,
+                        });
+                        acc = next;
+                    }
+                    return Ok((acc, Ty::I1));
+                }
+            }
+        }
         if matches!(op, In) {
             if let Ty::Struct(sid) = rt {
                 let contains = format!("{}__{}", self.ctx.names[sid as usize], "__contains__");
