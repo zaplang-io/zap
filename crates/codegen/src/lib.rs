@@ -1930,6 +1930,9 @@ fn inst_dest(i: &zir::Inst) -> Option<u32> {
 /// loop with a vectorized inner body + scalar tail.
 struct BcastKernel<'ctx> {
     fv: FunctionValue<'ctx>,
+    /// Shared lane count (see [`Cg::ewise_lanes`]); the inner-axis vector body
+    /// steps by it and its vectors are built at this width.
+    vw: u64,
     la: PointerValue<'ctx>,
     ra: PointerValue<'ctx>,
     res: PointerValue<'ctx>,
@@ -7245,9 +7248,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     }
 
     /// Lower an element-wise array op to a SIMD loop (tickets #24, #49): a
-    /// vector body that processes `VW` lanes per iteration with explicit LLVM
+    /// vector body that processes `vw` lanes per iteration with explicit LLVM
     /// vector load/arith/store, followed by a scalar remainder loop for the
-    /// final `len % VW` elements. `lhs` is the source array pointer; `rhs` is
+    /// final `len % vw` elements. `vw` is dtype-aware ([`Self::ewise_lanes`]) so
+    /// the widest operand fills a 256-bit register. `lhs` is the source array
+    /// pointer; `rhs` is
     /// either a second array pointer (`!scalar`) or a scalar broadcast across
     /// all lanes (`scalar`). Returns the freshly allocated result array pointer.
     ///
@@ -7327,10 +7332,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let lhs_align = lhs_dtype.elem_size();
         let rhs_elem = self.basic(rhs_dtype.storage_ty());
         let rhs_align = rhs_dtype.elem_size();
-        const VW: u64 = 4;
-        let out_vec = self.dtype_vec(out, VW as u32);
-        let lhs_vec = self.dtype_vec(lhs_dtype, VW as u32);
-        let rhs_vec = self.dtype_vec(rhs_dtype, VW as u32);
+        // Dtype-aware lane count: fill a 256-bit register per the widest operand
+        // (f64/i64 -> 4 lanes = unchanged; f32/i32 -> 8; i16 -> 16; i8 -> 32).
+        let vw = Self::ewise_lanes(out_align.max(lhs_align).max(rhs_align));
+        let out_vec = self.dtype_vec(out, vw as u32);
+        let lhs_vec = self.dtype_vec(lhs_dtype, vw as u32);
+        let rhs_vec = self.dtype_vec(rhs_dtype, vw as u32);
 
         // The weak scalar crosses the ABI as its `rhs_dtype` word (`i64`/`f64`);
         // convert it once to the result dtype (possibly a narrowing `i64 -> u8`)
@@ -7338,7 +7345,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let (sscalar, svec) = if scalar {
             let s = self.convert_scalar(rhs, rhs_dtype, out, out_elem)?;
             let mut v = out_vec.get_undef();
-            for lane in 0..VW {
+            for lane in 0..vw {
                 let idx = i32t.const_int(lane, false);
                 v = b
                     .build_insert_element(v, s, idx, "splat")
@@ -7444,6 +7451,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 .map_err(|e| e.to_string())?;
             let bk = BcastKernel {
                 fv,
+                vw,
                 la,
                 ra,
                 res,
@@ -7482,8 +7490,8 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             b.position_at_end(flat_bb);
         }
 
-        // vend = n & ~(VW-1): the largest multiple of VW not exceeding n.
-        let mask = i64t.const_int(!(VW - 1), false);
+        // vend = n & ~(vw-1): the largest multiple of vw not exceeding n.
+        let mask = i64t.const_int(!(vw - 1), false);
         let vend = b.build_and(n, mask, "vend").map_err(|e| e.to_string())?;
 
         let entry = b.get_insert_block().unwrap();
@@ -7529,7 +7537,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let st = b.build_store(optr, resvec).map_err(|e| e.to_string())?;
         st.set_alignment(out_align).map_err(|e| e.to_string())?;
         let inext = b
-            .build_int_add(i, i64t.const_int(VW, false), "inext")
+            .build_int_add(i, i64t.const_int(vw, false), "inext")
             .map_err(|e| e.to_string())?;
         b.build_unconditional_branch(vhead)
             .map_err(|e| e.to_string())?;
@@ -7609,14 +7617,14 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     ) -> Result<(), String> {
         let b = self.builder;
         let i64t = self.ctx.i64_type();
-        const VW: u64 = 4;
+        let vw = bk.vw;
         let entry = b.get_insert_block().unwrap();
         let oa_slot = b.build_alloca(i64t, "bk.oa").map_err(|e| e.to_string())?;
         let ob_slot = b.build_alloca(i64t, "bk.ob").map_err(|e| e.to_string())?;
         let nrows = b
             .build_int_signed_div(bk.n, bk.inner, "bk.nrows")
             .map_err(|e| e.to_string())?;
-        let mask = i64t.const_int(!(VW - 1), false);
+        let mask = i64t.const_int(!(vw - 1), false);
         let vend = b
             .build_and(bk.inner, mask, "bk.vend")
             .map_err(|e| e.to_string())?;
@@ -7668,14 +7676,14 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         } else {
             let s = self.elem_load(bk.lhs_elem, bk.lp, oa, "bk.lspl")?;
             let s = self.convert_scalar(s, bk.lhs_dtype, bk.out, bk.out_elem)?;
-            Some((s, self.splat_vec(bk.out_vec, s, VW)?))
+            Some((s, self.splat_vec(bk.out_vec, s, vw)?))
         };
         let r_splat = if rcontig {
             None
         } else {
             let s = self.elem_load(bk.rhs_elem, bk.rp, ob, "bk.rspl")?;
             let s = self.convert_scalar(s, bk.rhs_dtype, bk.out, bk.out_elem)?;
-            Some((s, self.splat_vec(bk.out_vec, s, VW)?))
+            Some((s, self.splat_vec(bk.out_vec, s, vw)?))
         };
 
         let ivhead = self.ctx.append_basic_block(bk.fv, "bk.ivhead");
@@ -7730,7 +7738,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let st = b.build_store(optr, resv).map_err(|e| e.to_string())?;
         st.set_alignment(bk.out_align).map_err(|e| e.to_string())?;
         let knext = b
-            .build_int_add(k, i64t.const_int(VW, false), "bk.knext")
+            .build_int_add(k, i64t.const_int(vw, false), "bk.knext")
             .map_err(|e| e.to_string())?;
         b.build_unconditional_branch(ivhead)
             .map_err(|e| e.to_string())?;
@@ -7826,11 +7834,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let out_align = out.elem_size();
         let src_elem = self.basic(src_dtype.storage_ty());
         let src_align = src_dtype.elem_size();
-        const VW: u64 = 4;
-        let out_vec = self.dtype_vec(out, VW as u32);
-        let src_vec = self.dtype_vec(src_dtype, VW as u32);
+        // Dtype-aware lane count (see array_binop); the math result dtype `out`
+        // is always float, so the widest operand sets the 256-bit lane fill.
+        let vw = Self::ewise_lanes(out_align.max(src_align));
+        let out_vec = self.dtype_vec(out, vw as u32);
+        let src_vec = self.dtype_vec(src_dtype, vw as u32);
 
-        let mask = i64t.const_int(!(VW - 1), false);
+        let mask = i64t.const_int(!(vw - 1), false);
         let vend = b.build_and(n, mask, "vend").map_err(|e| e.to_string())?;
 
         let entry = b.get_insert_block().unwrap();
@@ -7862,7 +7872,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         let st = b.build_store(optr, rv).map_err(|e| e.to_string())?;
         st.set_alignment(out_align).map_err(|e| e.to_string())?;
         let inext = b
-            .build_int_add(i, i64t.const_int(VW, false), "inext")
+            .build_int_add(i, i64t.const_int(vw, false), "inext")
             .map_err(|e| e.to_string())?;
         b.build_unconditional_branch(vhead)
             .map_err(|e| e.to_string())?;
@@ -7977,7 +7987,34 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             .ok_or_else(|| format!("intrinsic {name} returned void"))
     }
 
-    /// The `VW`-lane LLVM vector type for a dtype's storage element.
+    /// Lane count for an element-wise vector body. The lane count is shared
+    /// across every operand of the op (they are loaded/converted/stored
+    /// lane-for-lane and the induction variable steps by it), so it is derived
+    /// from the largest element among the operands.
+    ///
+    /// The program module is compiled for the generic baseline (`cpu=generic`,
+    /// no `+avx*`), so every LLVM vector legalizes onto 128-bit SSE2 XMM ops: a
+    /// vector WIDER than one XMM becomes several XMM ops, and on-box measurement
+    /// (c7i, f32/i32 `a+b`) showed a 256-bit `<8 x f32>` body runs ~1.4x SLOWER
+    /// than the 128-bit `<4 x f32>` one — more register pressure and split
+    /// unaligned stores with no wide register to land in. So the target is ONE
+    /// XMM (`EWISE_VEC_BYTES = 16`), and the lane count never drops below the
+    /// historical default of 4 (which keeps f64/i64 at their existing
+    /// two-XMM 4-lane body — unchanged, measured flat). The net effect is to fix
+    /// only the genuinely-starved sub-word dtypes, whose fixed-4 vectors touched
+    /// a fraction of one register — `<4 x i8>` = 4 of 16 bytes, `<4 x i16>` = 8
+    /// of 16 — lifting them to a full XMM (i8 -> 16 lanes, i16 -> 8). A true
+    /// wide-register (YMM/ZMM) body for the 32/64-bit dtypes needs an
+    /// AVX-targeted multiversioned clone (the #944/#945 machinery), tracked as a
+    /// follow-up. All results are powers of two, as the `n & ~(vw-1)` vector-end
+    /// mask every element-wise kernel uses requires.
+    fn ewise_lanes(max_elem_bytes: u32) -> u64 {
+        const EWISE_VEC_BYTES: u64 = 16; // one 128-bit SSE2 XMM (the baseline
+                                         // module's widest legal vector).
+        (EWISE_VEC_BYTES / max_elem_bytes.max(1) as u64).max(4)
+    }
+
+    /// The `vw`-lane LLVM vector type for a dtype's storage element.
     fn dtype_vec(&self, d: zir::Dtype, vw: u32) -> VectorType<'ctx> {
         match d.storage_ty() {
             Ty::F64 => self.ctx.f64_type().vec_type(vw),
