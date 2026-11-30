@@ -693,6 +693,27 @@ impl TypeMap {
 
 /// Is a value of type `from` assignable where `to` is expected? Implements
 /// implicit widening (D-0020); narrowing is rejected.
+/// Payload comparison for the **invariant** container arms (`Optional[_]`,
+/// `Type[_]`): the payloads must be *identical*, not merely assignable (#1452
+/// reject-on-mismatch, #1527 type-value invariance) — with two wildcards.
+///
+/// `Ty::Unknown` is a wildcard (a bare `Optional`/`Optional.None` and a
+/// `Type[T]` parameter carry `Unknown`). A **function value** payload is a
+/// wildcard too: function values stay permissively assignable (I#163/D-0067),
+/// and that permissiveness must survive being nested in a payload, exactly as
+/// it did before `Ty::Func` existed, when a function value was modeled as
+/// `Ty::Unknown` and so already matched the `Unknown` wildcard here. Without
+/// this, `Optional[fn(..)->..]` built from an annotation (whose inner `FnSig`
+/// has empty param names) fails structural equality against one built from a
+/// named function value (whose `FnSig` carries real param names) even though
+/// the two display identically — the #1383 fn-type-slice regression this
+/// restores. The top-level `Ty::Func` early-return in [`assignable`] only
+/// covers a *directly* function-typed `from`/`to`, not a nested payload.
+#[inline]
+fn payload_wildcard_match(a: &Ty, b: &Ty) -> bool {
+    a == b || matches!(a, Ty::Unknown | Ty::Func(_)) || matches!(b, Ty::Unknown | Ty::Func(_))
+}
+
 pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if from == to {
         return true;
@@ -775,9 +796,7 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // exists to REJECT a differing concrete payload (which would otherwise fall
         // through to `false` — the intended behaviour — but is spelled out so the
         // `Unknown` wildcard and the intent are explicit).
-        (Ty::Optional(a), Ty::Optional(b)) => {
-            **a == **b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown)
-        }
+        (Ty::Optional(a), Ty::Optional(b)) => payload_wildcard_match(a, b),
         // A type value `Type[U]` is assignable to `Type[T]` iff the represented
         // types are identical — type values are **invariant** (no widening, so
         // `Type[int32]` does NOT fit `Type[int64]`), the distinguishability #1527
@@ -785,9 +804,7 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // `Type[T]` parameter resolves to `Type[Unknown]`, so any concrete type
         // value binds to it (and the non-type reject still holds — a non-`TypeVal`
         // `from` never reaches this arm). (#1527)
-        (Ty::TypeVal(a), Ty::TypeVal(b)) => {
-            **a == **b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown)
-        }
+        (Ty::TypeVal(a), Ty::TypeVal(b)) => payload_wildcard_match(a, b),
         (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => assignable(ak, bk) && assignable(av, bv),
         // A tuple is assignable to a tuple of the same arity when each element is
         // (covariantly) assignable — this covers returning untyped literals into
@@ -1557,6 +1574,77 @@ mod tests {
         // not a spellable generic-argument AST type here (its IR form is rebuilt
         // from `ir_core::Ty::Func` on the lowering side).
         assert!(fn_ty(vec![Ty::Int64], Ty::Bool).to_ast_type().is_none());
+    }
+
+    fn named_fn_ty(params: Vec<(&str, Ty)>, ret: Ty) -> Ty {
+        Ty::Func(Box::new(FnSig {
+            params: params
+                .into_iter()
+                .map(|(n, t)| ParamInfo {
+                    name: n.to_string(),
+                    ty: t,
+                    has_default: false,
+                    variadic: false,
+                    kwargs: false,
+                    keyword_only: false,
+                    positional_only: false,
+                })
+                .collect(),
+            ret,
+        }))
+    }
+
+    #[test]
+    fn optional_of_func_payload_is_a_wildcard_regardless_of_param_names() {
+        // Regression (#1383 fn-type slice): `Optional[fn(..)->..]` built from an
+        // annotation (empty inner param names) must stay assignable to/from one
+        // built from a *named* function value — they display identically and were
+        // both `Optional[Unknown]` before `Ty::Func` existed. The `Optional` arm
+        // compares payloads by identity (invariance, #1452), so without the
+        // function-value wildcard the differing `ParamInfo.name`s would reject a
+        // valid first-class-fn call (the exact `datetime_tzresolver_box_1400`
+        // golden failure: `fn(Optional[str], Optional[int64]) -> Optional[...]`).
+        let anon = fn_ty(vec![Ty::Str, Ty::Int64], Ty::Bool);
+        let named = named_fn_ty(vec![("name", Ty::Str), ("offset", Ty::Int64)], Ty::Bool);
+        assert_ne!(anon, named, "param names make the bare FnSigs unequal");
+
+        let opt_anon = Ty::Optional(Box::new(anon.clone()));
+        let opt_named = Ty::Optional(Box::new(named.clone()));
+        assert!(assignable(&opt_anon, &opt_named));
+        assert!(assignable(&opt_named, &opt_anon));
+
+        // A differently-*signed* nested function is admitted too (permissive,
+        // D-0067) — the payload wildcard is signature-agnostic, like top level.
+        let opt_other = Ty::Optional(Box::new(fn_ty(vec![Ty::Float64], Ty::Str)));
+        assert!(assignable(&opt_anon, &opt_other));
+        assert!(assignable(&opt_other, &opt_anon));
+
+        // The wildcard is symmetric with the `None`/bare-`Optional` `Unknown`
+        // wildcard it mirrors.
+        let opt_unknown = Ty::Optional(Box::new(Ty::Unknown));
+        assert!(assignable(&opt_anon, &opt_unknown));
+        assert!(assignable(&opt_unknown, &opt_named));
+
+        // `Type[fn..]` gets the same treatment (the other invariant arm), faithful
+        // to the old `Type[Unknown]` modeling of a function type value.
+        let ty_anon = Ty::TypeVal(Box::new(anon));
+        let ty_named = Ty::TypeVal(Box::new(named));
+        assert!(assignable(&ty_anon, &ty_named) && assignable(&ty_named, &ty_anon));
+    }
+
+    #[test]
+    fn optional_invariance_still_rejects_a_differing_concrete_payload() {
+        // The function-value wildcard must NOT relax `Optional` invariance for
+        // ordinary payloads: `Optional[int32]` still does not fit
+        // `Optional[int64]` (#1452 reject-on-mismatch), and a non-`Optional`
+        // never masquerades as one.
+        let a = Ty::Optional(Box::new(Ty::Int32));
+        let b = Ty::Optional(Box::new(Ty::Int64));
+        assert!(!assignable(&a, &b) && !assignable(&b, &a));
+        assert!(!assignable(
+            &Ty::TypeVal(Box::new(Ty::Int32)),
+            &Ty::TypeVal(Box::new(Ty::Int64))
+        ));
     }
 
     #[test]

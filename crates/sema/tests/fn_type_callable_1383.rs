@@ -65,6 +65,39 @@ fn auto_bound_function_value_still_type_checks() {
     ));
 }
 
+#[test]
+fn optional_boxed_function_value_still_type_checks() {
+    // Regression (#1383 fn-type slice): a function value boxed in `Optional` and
+    // passed to a parameter annotated `Optional[fn(..)->..]` must still check.
+    // The annotation's inner fn type has no param names; the named function value
+    // carries real ones, so the two inner `FnSig`s are structurally unequal and
+    // `Optional` invariance (#1452) would reject them without the function-value
+    // payload wildcard. This is the shape of the `datetime_tzresolver_box_1400`
+    // golden that failed in the merge queue (host build can't catch codegen, but
+    // this *sema* check reproduces the type error directly).
+    ok(
+        "def pick(Optional[str] name, Optional[int64] offset) -> Optional[int64]:\n    \
+            return offset\n\n\
+         def run(Optional[fn(Optional[str], Optional[int64]) -> Optional[int64]] cb) -> bool:\n    \
+            return cb.is_none()\n\n\
+         def main():\n    bool b = run(Optional.Some(pick))\n",
+    );
+}
+
+#[test]
+fn optional_boxed_function_value_accepts_a_none_and_a_binding() {
+    // The `None`/bare-`Optional` path (an `Unknown` payload) and a round-trip
+    // through a typed binding both stay accepted alongside the boxed value.
+    ok(
+        "def pick(Optional[str] name) -> Optional[int64]:\n    return Optional.None\n\n\
+         def run(Optional[fn(Optional[str]) -> Optional[int64]] cb) -> bool:\n    \
+            return cb.is_none()\n\n\
+         def main():\n    \
+            Optional[fn(Optional[str]) -> Optional[int64]] r = None\n    \
+            bool b = run(r)\n    bool c = run(Optional.Some(pick))\n",
+    );
+}
+
 // ---- callable(x) ------------------------------------------------------------
 
 #[test]
