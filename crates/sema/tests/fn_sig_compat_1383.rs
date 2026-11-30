@@ -256,3 +256,172 @@ fn a_nested_function_typed_parameter_mismatch_is_rejected() {
         &["parameter 1 is"],
     );
 }
+
+// ===========================================================================
+// #2193 — tuple-destructure coercion sites
+//
+// A function value bound (`LetTuple`) or reassigned (`AssignTuple`) through a
+// tuple destructure reached sema via the whole-tuple `assignable` path, where
+// `Ty::Func` stays universally assignable, so a signature mismatch was caught
+// only at the AST→ZIR lowering backstop (`check_fn_coercion`) — a diagnostic-
+// timing gap, not a soundness hole. These sites now funnel each slot through
+// the same Func/Func interception (`tuple_slot_coercible`) the scalar sites use,
+// so the mismatch is a check-time ZAP4001 with a source span. The walled garden
+// below pins that it never over-rejects relative to that backstop — the exact
+// counterpart of the scalar no-over-reject cases above.
+// ===========================================================================
+
+// `inc` : fn(int64) -> int64   `two` : fn(int64, int64) -> int64
+// `narrow` : fn(int32) -> int64   `good` : fn(Req) -> Resp
+const TDEFS: &str = "struct Req:\n    str path\n\n\
+                     struct Resp:\n    int64 status\n\n\
+                     def inc(int64 x) -> int64:\n    return x + 1\n\n\
+                     def two(int64 a, int64 b) -> int64:\n    return a + b\n\n\
+                     def narrow(int32 x) -> int64:\n    return 0\n\n\
+                     def good(Req r) -> Resp:\n    return Resp(200)\n\n";
+
+// ---- REJECT at the tuple-let declaration site (ZAP4001) --------------------
+
+#[test]
+fn tuple_let_incompatible_function_slot_arity_is_a_check_time_error() {
+    // `two` is fn(int64,int64)->int64 bound into an `fn(int64)->int64` slot of a
+    // typed tuple declaration: a check-time arity mismatch, not a lowering-only
+    // one. The second slot (`int64 n = 5`) is a clean untyped-literal widening,
+    // so EXACTLY ONE error is reported — the function slot.
+    rejects(
+        &format!(
+            "{TDEFS}def main():\n    \
+             (fn(int64) -> int64, int64) g, n = two, 5\n"
+        ),
+        "ZAP4001",
+        &[
+            "fn(int64, int64) -> int64",
+            "fn(int64) -> int64",
+            "it takes 2 argument(s), but 1 argument(s) are expected",
+        ],
+    );
+}
+
+#[test]
+fn tuple_let_incompatible_function_slot_parameter_type_is_a_check_time_error() {
+    rejects(
+        &format!(
+            "{TDEFS}def main():\n    \
+             (int64, fn(int64) -> int64) n, g = 5, narrow\n"
+        ),
+        "ZAP4001",
+        &[
+            "fn(int32) -> int64",
+            "fn(int64) -> int64",
+            "parameter 1 is int32, but int64 is expected",
+        ],
+    );
+}
+
+// ---- REJECT at the tuple reassignment site (ZAP4001) -----------------------
+
+#[test]
+fn tuple_reassignment_incompatible_function_slot_is_a_check_time_error() {
+    // `g` is a pre-declared `fn(int64)->int64` lvalue; reassigning `two` into it
+    // through a tuple destructure must be rejected at check time, like the
+    // scalar `f = two` reassignment (`incompatible_reassignment_...` above).
+    rejects(
+        &format!(
+            "{TDEFS}def main():\n    \
+             fn(int64) -> int64 g = inc\n    \
+             int64 n = 0\n    \
+             g, n = two, 5\n"
+        ),
+        "ZAP4001",
+        &[
+            "fn(int64, int64) -> int64",
+            "fn(int64) -> int64",
+            "it takes 2 argument(s), but 1 argument(s) are expected",
+        ],
+    );
+}
+
+// ---- EXACTNESS inside a tuple slot: invariant, not assignable-widening -----
+
+#[test]
+fn tuple_slot_parameter_type_is_matched_invariantly_not_widened() {
+    // `fn(int32)->int64` must NOT satisfy an `fn(int64)->int64` tuple slot even
+    // though `int32` is assignable to `int64` — a function value's ABI is exact,
+    // exactly as at the scalar sites.
+    rejects(
+        &format!(
+            "{TDEFS}def main():\n    \
+             (fn(int64) -> int64, int64) g, n = narrow, 1\n"
+        ),
+        "ZAP4001",
+        &["parameter 1 is int32, but int64 is expected"],
+    );
+}
+
+// ---- NEVER OVER-REJECT: the tuple walled garden ----------------------------
+
+#[test]
+fn tuple_let_exact_match_passes_even_when_parameter_names_differ() {
+    // `good` : fn(Req)->Resp (named params) into an anonymous `fn(Req)->Resp`
+    // tuple slot — compatible by TYPE only, must pass.
+    ok(&format!(
+        "{TDEFS}def main():\n    \
+         (fn(Req) -> Resp, int64) g, n = good, 7\n"
+    ));
+}
+
+#[test]
+fn tuple_reassignment_exact_match_passes() {
+    ok(&format!(
+        "{TDEFS}def main():\n    \
+         fn(int64) -> int64 g = inc\n    \
+         int64 n = 0\n    \
+         g, n = inc, 9\n"
+    ));
+}
+
+#[test]
+fn tuple_let_lambda_slot_passes() {
+    // A `lambda` infers to `Unknown`, so the "both concrete `Ty::Func`" guard
+    // never fires — it adopts the slot's signature in lowering and must pass.
+    ok(&format!(
+        "{TDEFS}def main():\n    \
+         (int64, fn(int64) -> int64) n, g = 5, lambda x: x + 1\n"
+    ));
+}
+
+#[test]
+fn tuple_let_signature_erased_collection_round_trip_slot_passes() {
+    // A function value read back from a `list` element has lost its concrete
+    // signature (uniform reference word), so re-attaching the slot's call
+    // signature through the tuple destructure is the legitimate D-0067 round-
+    // trip, owned by the lowering backstop — the check stays permissive.
+    ok(&format!(
+        "{TDEFS}def main():\n    \
+         auto ops = [inc]\n    \
+         (fn(int64) -> int64, int64) g, n = ops[0], 5\n"
+    ));
+}
+
+#[test]
+fn tuple_let_nested_function_in_collection_slot_stays_permissive() {
+    // A tuple slot that is itself a collection of function values
+    // (`list[fn(int64)->int64]`) is compared by `assignable`, which keeps
+    // `Ty::Func` permissive at any depth — the signature-erased round-trip the
+    // backstop owns — so a legitimately-compatible nested value still passes.
+    ok(&format!(
+        "{TDEFS}def main():\n    \
+         (list[fn(int64) -> int64], int64) fs, n = [inc], 3\n"
+    ));
+}
+
+#[test]
+fn tuple_let_untyped_binding_of_a_function_slot_passes() {
+    // No tuple type annotation → no concrete target `Ty::Func` to compare, so
+    // the function value binds without a compatibility check (mirrors the scalar
+    // `auto` binding).
+    ok(&format!(
+        "{TDEFS}def main():\n    \
+         auto g, n = inc, 4\n    auto r = g(n)\n"
+    ));
+}

@@ -3142,6 +3142,42 @@ impl Checker {
         }
     }
 
+    /// Element-level compatibility for a **tuple-destructure slot** (#2193): the
+    /// same tightening `coercible` applies at the scalar coercion sites, reduced
+    /// to exactly the function-value case. When *both* the destructured value's
+    /// element type and its declared slot type are a concrete `Ty::Func`, require
+    /// exact signature compatibility (`fn_sigs_compatible`); otherwise fall back
+    /// to the permissive `assignable` rule, unchanged.
+    ///
+    /// This closes the diagnostic-timing gap (`decisions/lang/1383-fn-sig-check.md`,
+    /// Consequences): a function value bound through `LetTuple` / `AssignTuple`
+    /// reached sema via the whole-tuple `assignable` path (Func stays universally
+    /// assignable there), so a signature mismatch was caught only at the AST→ZIR
+    /// lowering backstop (`check_fn_coercion`), never at `zap check`. The scalar
+    /// sites (ZAP4001/4003/4021) already funnel through `coercible`'s
+    /// `(Ty::Func, Ty::Func)` arm; this gives the destructure sites the same
+    /// check-time rejection with a source span.
+    ///
+    /// It deliberately does NOT route through the full `coercible` — only the
+    /// Func/Func interception is lifted in. The other `coercible`-only widenings
+    /// (struct→interface conformance, bare-payload→`Optional`) are not admitted
+    /// at tuple-element positions by lowering, so mirroring plain `assignable`
+    /// for every non-Func element keeps check-time acceptance exactly aligned
+    /// with the backstop — never over- *or* under-rejecting relative to it.
+    /// The Func/Func tightening itself never over-rejects: it fires only when
+    /// both sides are known concrete functions, so a `lambda` (infers to
+    /// `Unknown`), a signature-erased round-trip (`Unknown`/`ptr`), a nested
+    /// function inside a collection element (compared by `assignable`, which
+    /// stays permissive for `Ty::Func`), and an unresolved generic
+    /// (`fn() -> <unknown>`) all remain permissive, exactly as at the scalar
+    /// sites — deferring those to the backstop per the governing invariant.
+    fn tuple_slot_coercible(&self, from: &Ty, to: &Ty) -> bool {
+        if let (Ty::Func(a), Ty::Func(b)) = (from, to) {
+            return fn_sigs_compatible(a, b);
+        }
+        assignable(from, to)
+    }
+
     /// A parenthetical explaining *why* a struct→interface coercion failed, for
     /// appending to a type-mismatch diagnostic. Empty unless `to` is an interface
     /// and `from` a struct that does not conform; otherwise it lists the concrete
@@ -7335,16 +7371,50 @@ impl Checker {
                     Some(t) => {
                         self.check_numeric_container_type(t);
                         let dt = self.resolve_type(t);
-                        if !assignable(&vt, &dt) {
-                            self.error(
-                                ErrorCode::ZAP4001,
-                                format!(
-                                    "cannot assign value of type {} to {}",
-                                    vt.display(),
-                                    dt.display()
-                                ),
-                                expr_span(value),
-                            );
+                        // #2193: when both the value and the declared slot are a
+                        // tuple of equal arity, compare element-wise through
+                        // `tuple_slot_coercible` so a function value in any slot is
+                        // signature-checked at `zap check` (the whole-tuple
+                        // `assignable` path keeps `Ty::Func` universally assignable
+                        // and would defer the mismatch to the lowering backstop).
+                        // Each failing slot reports at its own value-expression span
+                        // when the RHS is a tuple literal, else the whole value span.
+                        match (&vt, &dt) {
+                            (Ty::Tuple(vts), Ty::Tuple(dts)) if vts.len() == dts.len() => {
+                                for (i, (vet, det)) in vts.iter().zip(dts.iter()).enumerate() {
+                                    if !self.tuple_slot_coercible(vet, det) {
+                                        let elem_span = match value {
+                                            Expr::Tuple(elems, _) if elems.len() == vts.len() => {
+                                                expr_span(&elems[i])
+                                            }
+                                            _ => expr_span(value),
+                                        };
+                                        self.error(
+                                            ErrorCode::ZAP4001,
+                                            format!(
+                                                "cannot assign value of type {} to {}{}",
+                                                vet.display(),
+                                                det.display(),
+                                                self.conformance_detail(vet, det),
+                                            ),
+                                            elem_span,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                if !assignable(&vt, &dt) {
+                                    self.error(
+                                        ErrorCode::ZAP4001,
+                                        format!(
+                                            "cannot assign value of type {} to {}",
+                                            vt.display(),
+                                            dt.display()
+                                        ),
+                                        expr_span(value),
+                                    );
+                                }
+                            }
                         }
                         dt
                     }
@@ -7377,14 +7447,21 @@ impl Checker {
                     // otherwise it is an ordinary reassignment.
                     match self.lookup(n) {
                         Some(dt) => {
-                            if !assignable(ty, &dt) {
+                            // #2193: route the per-leaf check through
+                            // `tuple_slot_coercible` so a function value reassigned
+                            // through a tuple destructure is signature-checked at
+                            // `zap check` time (ZAP4001), not only at the lowering
+                            // backstop. Non-function leaves keep the exact
+                            // `assignable` behaviour.
+                            if !self.tuple_slot_coercible(ty, &dt) {
                                 self.error(
                                     ErrorCode::ZAP4001,
                                     format!(
-                                        "cannot assign value of type {} to {} of type {}",
+                                        "cannot assign value of type {} to {} of type {}{}",
                                         ty.display(),
                                         n,
-                                        dt.display()
+                                        dt.display(),
+                                        self.conformance_detail(ty, &dt),
                                     ),
                                     *nspan,
                                 );
