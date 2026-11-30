@@ -1020,9 +1020,16 @@ const BUILTINS: &[&str] = &[
     // enum, or refining interface) conforms to. Both operands are *type names*,
     // not values. The answer is interface conformance, which only the checker
     // computes (`conforms`), so it is folded here and carried to lowering via the
-    // `AnalysisFacts` const-bool channel. `callable`, the zero-cost const-name
-    // `getattr`/`hasattr`/`setattr` form, and `id` remain tracked follow-ups.
+    // `AnalysisFacts` const-bool channel. `callable` and the zero-cost
+    // const-name `getattr`/`hasattr`/`setattr` form remain tracked follow-ups.
     "issubclass",
+    // `id(x) -> int64` (#2192): the stable object identity of a heap/reference
+    // value — unique among simultaneously-live objects, stable for the object's
+    // lifetime, with `a is b` iff `id(a) == id(b)`. A value type (a scalar, a
+    // `value struct`, a by-value tuple, …) has no heap identity and is a
+    // compile-time error. Under the moving collector the identity is a lazily
+    // assigned hash, not an address (the runtime `zap_object_id`, #2192).
+    "id",
     // `callable(x) -> bool` (#1383): true iff `x` is a function value — a free
     // function name, a `lambda`, or a value of a `fn(...)->...` type (`Ty::Func`,
     // #163/D-0067) — or a constructible type name (a struct/enum) or a built-in.
@@ -3046,6 +3053,42 @@ impl Checker {
         }
     }
 
+    /// Does a value of type `t` have a stable heap **object identity** that
+    /// `id(x)` can report (#2192)? `id`'s domain is a **superset** of the `is`
+    /// operator's identity domain ([`is_identity_ty`]): it admits everything
+    /// `is` admits — so wherever `a is b` type-checks, `id(a)`/`id(b)` do too and
+    /// the locked guarantee `a is b  <=>  id(a) == id(b)` is always expressible —
+    /// plus the additional heap reference objects that `is` currently treats as
+    /// value-like (strings/bytes and a `tuple[T]`/data-carrying enum): `id` is
+    /// still well-defined for them (Python's `id("x")` works), and because `is`
+    /// rejects them the biconditional is vacuous there, never incoherent.
+    ///
+    /// False for genuine value types — a bare scalar, a `value struct`, a
+    /// by-value `tuple`, the borrowed `strview`/`bytesview` pairs, an `Any` pair,
+    /// an interface fat pointer, a tier-1 (scalar-tag) `enum`, a function value —
+    /// which have no per-value heap identity (two equal values are
+    /// indistinguishable). `Unknown`/`Py` are admitted (dynamic) via
+    /// `is_identity_ty`, so an already-errored value does not cascade and a `py`
+    /// handle falls back to its stable address. The matrix is recorded in
+    /// `decisions/lang/2192-object-id.md`.
+    fn id_has_object_identity(&self, t: &Ty) -> bool {
+        // Superset of the `is` domain: keeps `a is b <=> id(a)==id(b)` expressible.
+        if self.is_identity_ty(t) {
+            return true;
+        }
+        match t {
+            // Heap reference objects `is` treats as value-like but which are real,
+            // single heap allocations with a stable identity.
+            Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::VarTuple(_) => true,
+            // A data-carrying (tier-3) enum boxes to a heap object; a `value
+            // struct` and an interface value are handled by `is_identity_ty`
+            // (which admits only non-value `struct`s), so only the enum case is
+            // left to decide here, and a tier-1 (scalar-tag) enum stays rejected.
+            Ty::Named(n) => matches!(self.enums.get(n), Some(e) if e.is_sum),
+            _ => false,
+        }
+    }
+
     fn coercible(&self, from: &Ty, to: &Ty) -> bool {
         // Function values: when BOTH sides are a concrete `Ty::Func`, require
         // exact signature compatibility (`fn_sigs_compatible`) rather than the
@@ -3140,6 +3183,42 @@ impl Checker {
             }
             _ => false,
         }
+    }
+
+    /// Element-level compatibility for a **tuple-destructure slot** (#2193): the
+    /// same tightening `coercible` applies at the scalar coercion sites, reduced
+    /// to exactly the function-value case. When *both* the destructured value's
+    /// element type and its declared slot type are a concrete `Ty::Func`, require
+    /// exact signature compatibility (`fn_sigs_compatible`); otherwise fall back
+    /// to the permissive `assignable` rule, unchanged.
+    ///
+    /// This closes the diagnostic-timing gap (`decisions/lang/1383-fn-sig-check.md`,
+    /// Consequences): a function value bound through `LetTuple` / `AssignTuple`
+    /// reached sema via the whole-tuple `assignable` path (Func stays universally
+    /// assignable there), so a signature mismatch was caught only at the AST→ZIR
+    /// lowering backstop (`check_fn_coercion`), never at `zap check`. The scalar
+    /// sites (ZAP4001/4003/4021) already funnel through `coercible`'s
+    /// `(Ty::Func, Ty::Func)` arm; this gives the destructure sites the same
+    /// check-time rejection with a source span.
+    ///
+    /// It deliberately does NOT route through the full `coercible` — only the
+    /// Func/Func interception is lifted in. The other `coercible`-only widenings
+    /// (struct→interface conformance, bare-payload→`Optional`) are not admitted
+    /// at tuple-element positions by lowering, so mirroring plain `assignable`
+    /// for every non-Func element keeps check-time acceptance exactly aligned
+    /// with the backstop — never over- *or* under-rejecting relative to it.
+    /// The Func/Func tightening itself never over-rejects: it fires only when
+    /// both sides are known concrete functions, so a `lambda` (infers to
+    /// `Unknown`), a signature-erased round-trip (`Unknown`/`ptr`), a nested
+    /// function inside a collection element (compared by `assignable`, which
+    /// stays permissive for `Ty::Func`), and an unresolved generic
+    /// (`fn() -> <unknown>`) all remain permissive, exactly as at the scalar
+    /// sites — deferring those to the backstop per the governing invariant.
+    fn tuple_slot_coercible(&self, from: &Ty, to: &Ty) -> bool {
+        if let (Ty::Func(a), Ty::Func(b)) = (from, to) {
+            return fn_sigs_compatible(a, b);
+        }
+        assignable(from, to)
     }
 
     /// A parenthetical explaining *why* a struct→interface coercion failed, for
@@ -7335,16 +7414,50 @@ impl Checker {
                     Some(t) => {
                         self.check_numeric_container_type(t);
                         let dt = self.resolve_type(t);
-                        if !assignable(&vt, &dt) {
-                            self.error(
-                                ErrorCode::ZAP4001,
-                                format!(
-                                    "cannot assign value of type {} to {}",
-                                    vt.display(),
-                                    dt.display()
-                                ),
-                                expr_span(value),
-                            );
+                        // #2193: when both the value and the declared slot are a
+                        // tuple of equal arity, compare element-wise through
+                        // `tuple_slot_coercible` so a function value in any slot is
+                        // signature-checked at `zap check` (the whole-tuple
+                        // `assignable` path keeps `Ty::Func` universally assignable
+                        // and would defer the mismatch to the lowering backstop).
+                        // Each failing slot reports at its own value-expression span
+                        // when the RHS is a tuple literal, else the whole value span.
+                        match (&vt, &dt) {
+                            (Ty::Tuple(vts), Ty::Tuple(dts)) if vts.len() == dts.len() => {
+                                for (i, (vet, det)) in vts.iter().zip(dts.iter()).enumerate() {
+                                    if !self.tuple_slot_coercible(vet, det) {
+                                        let elem_span = match value {
+                                            Expr::Tuple(elems, _) if elems.len() == vts.len() => {
+                                                expr_span(&elems[i])
+                                            }
+                                            _ => expr_span(value),
+                                        };
+                                        self.error(
+                                            ErrorCode::ZAP4001,
+                                            format!(
+                                                "cannot assign value of type {} to {}{}",
+                                                vet.display(),
+                                                det.display(),
+                                                self.conformance_detail(vet, det),
+                                            ),
+                                            elem_span,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                if !assignable(&vt, &dt) {
+                                    self.error(
+                                        ErrorCode::ZAP4001,
+                                        format!(
+                                            "cannot assign value of type {} to {}",
+                                            vt.display(),
+                                            dt.display()
+                                        ),
+                                        expr_span(value),
+                                    );
+                                }
+                            }
                         }
                         dt
                     }
@@ -7377,14 +7490,21 @@ impl Checker {
                     // otherwise it is an ordinary reassignment.
                     match self.lookup(n) {
                         Some(dt) => {
-                            if !assignable(ty, &dt) {
+                            // #2193: route the per-leaf check through
+                            // `tuple_slot_coercible` so a function value reassigned
+                            // through a tuple destructure is signature-checked at
+                            // `zap check` time (ZAP4001), not only at the lowering
+                            // backstop. Non-function leaves keep the exact
+                            // `assignable` behaviour.
+                            if !self.tuple_slot_coercible(ty, &dt) {
                                 self.error(
                                     ErrorCode::ZAP4001,
                                     format!(
-                                        "cannot assign value of type {} to {} of type {}",
+                                        "cannot assign value of type {} to {} of type {}{}",
                                         ty.display(),
                                         n,
-                                        dt.display()
+                                        dt.display(),
+                                        self.conformance_detail(ty, &dt),
                                     ),
                                     *nspan,
                                 );
@@ -12959,6 +13079,46 @@ impl Checker {
                     let is_callable = self.is_callable_expr(&args[0].value);
                     self.record_const_bool(expr_span(callee), is_callable);
                     return Ty::Bool;
+                }
+                // `id(x) -> int64` (#2192): the stable object identity of a
+                // heap/reference value. A value type (scalar, `value struct`,
+                // by-value tuple, view, `Any`, interface, tier-1 enum, function
+                // value) has no per-value heap identity, so it is a compile-time
+                // error (ZAP4024) naming the reference-vs-value distinction. The
+                // receiver is evaluated for its errors either way; the result
+                // type is always `int64`.
+                //
+                // `id` is a SOFT builtin: `id` is a very common identity-function
+                // name, so a user-defined `id` (`def id[T](T x) -> T`) shadows the
+                // builtin — the guard yields to the `_` arm's free-function
+                // resolution when any `id` is in scope, matching the pre-#2192
+                // behaviour where user code could define `id` freely.
+                "id" if !self.sigs.contains_key("id") => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "id() takes exactly one positional argument: id(x)".to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Int64;
+                    }
+                    let at = self.infer(&args[0].value);
+                    if !self.id_has_object_identity(&at) {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "id() is defined for reference (heap) objects only; {} is a \
+                                 value type with no stable object identity — two equal values \
+                                 are indistinguishable (#2192)",
+                                at.display()
+                            ),
+                            expr_span(&args[0].value),
+                        );
+                    }
+                    return Ty::Int64;
                 }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
                 // descriptor compare yielding `bool`. The second argument is

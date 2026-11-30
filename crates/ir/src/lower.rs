@@ -9069,6 +9069,28 @@ impl<'a> FnLower<'a> {
         Ok((dict, dict_ty))
     }
 
+    /// `id(x) -> int64` (#2192): the stable object identity of a heap/reference
+    /// value. Lower the receiver to its pointer value and hand it to the runtime
+    /// `zap_object_id`, which returns a lazily-assigned, relocation-stable
+    /// identity hash (never a raw address — the collector moves objects). Sema
+    /// (`id_has_object_identity`) has already rejected value-type receivers, so
+    /// the lowered value is a reference word; `zap_object_id` is total for a null
+    /// or non-GC pointer (identity 0 / its stable address), so no null-deref
+    /// guard is needed and the call never raises.
+    fn lower_id(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+        if args.len() != 1 {
+            return Err(err("id() takes exactly one argument"));
+        }
+        let (recv, _rty) = self.expr(&args[0].value)?;
+        let d = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_object_id".to_string(),
+            args: vec![recv],
+        });
+        Ok((d, Ty::I64))
+    }
+
     /// Checked unbox of an `Any` value `av` to the concrete IR type `target`
     /// (#1731 / #1727): a runtime descriptor compare, unboxing the payload on a
     /// match and raising a catchable `TypeError` (`zap_any_cast_fail`) on a
@@ -11384,6 +11406,15 @@ impl<'a> FnLower<'a> {
                 // `type(x)` -> a first-class `Type` handle (#1730): wrap the
                 // receiver's descriptor in the `$type` struct.
                 return self.lower_type_of(args);
+            }
+            if fname == "id" && !self.sigs.contains_key(fname) {
+                // `id(x) -> int64` (#2192): the stable object identity of a
+                // heap/reference value under the moving collector — a runtime
+                // lazy-hash lookup keyed on the object. Sema has already rejected
+                // value-type receivers. `id` is a SOFT builtin: a user-defined
+                // `id` function shadows it (the guard yields to the free-function
+                // call path below), matching sema's resolution.
+                return self.lower_id(args);
             }
             if fname == "dir" {
                 // `dir(T)` / `dir(structvalue)` -> a fresh `list[str]` of the

@@ -116,10 +116,26 @@ cannot see (above all the erased round-trip and monomorphized generics), and the
   covered by `crates/sema/tests/fn_sig_compat_1383.rs` (rejection at every site,
   exactness, and the no-over-reject walled garden) and
   `fn_sigs_compatible`'s unit tests.
-- **Tuple-destructure of a function value** (`a, b = ...`) is not routed through
-  `coercible` (it uses `assignable` directly) and so is not check-time-verified;
-  a function value is near-never tuple-bound, and lowering still backstops it.
-  A tracked, vanishingly-rare follow-up.
+- **Tuple-destructure of a function value** (`a, b = ...`) — closed by #2193.
+  The `LetTuple` / `AssignTuple` sites reached sema via the whole-tuple
+  `assignable` path (where `Ty::Func` stays universally assignable), so a
+  function value bound through a destructure was signature-checked only at the
+  lowering backstop, not at `zap check`. Each destructure slot now funnels
+  through `tuple_slot_coercible` (`crates/sema/src/lib.rs`), which lifts in the
+  same `(Ty::Func, Ty::Func) → fn_sigs_compatible` interception `coercible`
+  applies at the scalar sites — reduced to *exactly* the Func/Func case, so
+  every non-function slot keeps plain `assignable` and the other `coercible`-only
+  widenings (struct→interface, bare-payload→`Optional`) are **not** newly
+  admitted at tuple-element positions. A mismatch is now a check-time `ZAP4001`
+  with the slot's source span (its own value-expression span when the RHS is a
+  tuple literal), carrying the shared `conformance_detail` tail. The governing
+  invariant is preserved: the tightening fires only when both slots are concrete
+  functions, so a `lambda`, a signature-erased collection round-trip, a function
+  nested inside a collection slot, and an unresolved generic all stay permissive
+  and defer to the backstop. Covered by the tuple section of
+  `crates/sema/tests/fn_sig_compat_1383.rs` (rejection at both `LetTuple` and
+  `AssignTuple`, exactness `int32 ↛ int64`, and the no-over-reject walled
+  garden).
 
 <!-- Related: the `Ty::Func` + `callable` slice (decisions/lang/1383-fn-value-typing-callable.md);
 I#465 / D-0067 first-class functions and the lowering backstop `check_fn_coercion`;

@@ -131,6 +131,20 @@ enum { ZAP_BK_SMALL = 0, ZAP_BK_LOS = 1 };
         ((void **)(payload))[-1] = (np);                                                           \
     } while (0)
 
+/* Object identity (`id()`, #2192). Bit 2 (value 4) is the LAST free low bit of
+ * the descriptor word (bit 0 = mark, bit 1 = forward; `ZAP_DESC` masks all of
+ * bits 0..2 with `& ~7`). It is the lazily-set "this object has been assigned an
+ * identity hash" flag: clear on a fresh allocation (the allocator writes the raw
+ * descriptor into the whole word), set on the first `id(x)` for that object, and
+ * never cleared for the object's lifetime (mark/forward only touch bits 0/1; an
+ * evacuation `memcpy`s the whole header, so a moved object keeps the flag). It is
+ * a pure fast-path witness for the evacuator: a moved object with the flag clear
+ * needs no identity-table work at all. The hash TOKEN itself lives out of line in
+ * `zap_id_*` (there is no spare header word), keyed by the object's current
+ * address and migrated on a move. See the identity subsystem below. */
+#define ZAP_IDHASH_BIT 4u
+#define ZAP_HAS_IDHASH(payload) (ZAP_HDR(payload) & ZAP_IDHASH_BIT)
+
 /* ---- heap globals --------------------------------------------------------- */
 static pthread_mutex_t zap_heap_mu = PTHREAD_MUTEX_INITIALIZER;
 static ZapBlock *zap_free_blocks = NULL;    /* fully-free small blocks, reusable */
@@ -313,6 +327,249 @@ __attribute__((constructor)) static void zap_gc_read_env(void) {
     if (ne && ne[0] && ne[0] != '0') {
         zap_evac_disabled = 1;
     }
+}
+
+/* ===== object identity: id(x) under the moving collector (#2192) ========= *
+ * `id(x)` returns a unique integer identity, stable for the object's lifetime,
+ * with `a is b  <=>  id(a) == id(b)`. A raw address cannot be the identity: the
+ * precise Immix collector relocates live objects (string / atomic leaf buffers
+ * today; the forwarding protocol is general), so an address is not stable.
+ *
+ * Strategy (GC-owner-approved, decisions/lang/2192-object-id.md): a LAZY identity
+ * HASH assigned on the first `id(x)` for an object and stored OUT OF LINE in a
+ * side table keyed by the object's current payload address. The header carries
+ * only one bit (`ZAP_IDHASH_BIT`, the single remaining free descriptor-word bit)
+ * as the "has an identity hash" witness, so the common object — never queried by
+ * `id` — costs exactly that one already-free bit and nothing else, and the
+ * evacuator skips it with a single bit test.
+ *
+ * The token is a HASH, not a monotonic counter: a counter would leak allocation
+ * order and the live-object count. It is drawn address-independently (an
+ * xorshift PRNG stream), so it survives relocation unchanged. To keep the `is`
+ * equivalence despite a hash's theoretical collisions, the first assignment
+ * draws a token that is UNIQUE among the tokens currently live in the table,
+ * redrawing on the (astronomically rare) collision. Uniqueness among
+ * simultaneously-live objects is exactly what `a is b <=> id(a)==id(b)` needs;
+ * a dead object's lingering token is only ever treated as still-taken, which is
+ * conservative (never wrong), and the sweep purges it.
+ *
+ * Concurrency: one mutex (`zap_id_mu`) serializes every table operation and the
+ * first-assignment of the flag, so concurrent `id(x)` on the same object from
+ * several threads is race-free — the first caller commits the token under the
+ * lock and sets the bit; the rest observe the bit (or simply find the entry) and
+ * read the committed token. The critical section performs no Zap allocation and
+ * polls no safepoint, so a mutator never parks while holding `zap_id_mu`; the
+ * collector therefore never blocks on it at stop-the-world, and the only lock
+ * order is heap_mu -> id_mu (never the reverse), so there is no deadlock.
+ *
+ * Relocation & reclamation: the evacuator's per-move hook (`zap_id_on_move`,
+ * called from `zap_evac_copy`) re-keys an object's entry from its old to its new
+ * address when — and only when — the flag bit is set; the stop-the-world sweep
+ * (`zap_id_sweep`) drops the entries of objects that did not survive. Both run
+ * with the world stopped (single collector thread), so they take `zap_id_mu`
+ * only for uniformity, never under contention.
+ *
+ * `#1730` / `Any` coexistence: type identity uses the descriptor pointer (the
+ * word-0 high bits) plus the descriptor's `type_id`; bit 2 is independent of
+ * both, so the identity flag does not perturb `type()` / `Any`. */
+
+static pthread_mutex_t zap_id_mu = PTHREAD_MUTEX_INITIALIZER;
+/* Open-addressing map: payload address -> identity token. Parallel arrays; a
+ * key of 0 is an empty slot and 1 a tombstone, so a real payload key is always
+ * > 1 (payloads are 16-byte aligned, far above 1). */
+static uintptr_t *zap_id_keys = NULL;
+static int64_t *zap_id_tok = NULL;
+static size_t zap_id_cap = 0; /* always a power of two, or 0 */
+static size_t zap_id_len = 0; /* live (non-empty, non-tomb) entries */
+/* xorshift64* identity-hash stream; only ever stepped while holding zap_id_mu. */
+static uint64_t zap_id_rng_state = 0x9E3779B97F4A7C15ULL;
+
+static void zap_id_insert_raw(uintptr_t key, int64_t tok); /* fwd */
+
+static void zap_id_grow(void) {
+    size_t ncap = zap_id_cap ? zap_id_cap * 2 : 64;
+    uintptr_t *okeys = zap_id_keys;
+    int64_t *otok = zap_id_tok;
+    size_t ocap = zap_id_cap;
+    zap_id_keys = (uintptr_t *)calloc(ncap, sizeof(uintptr_t));
+    zap_id_tok = (int64_t *)calloc(ncap, sizeof(int64_t));
+    if (!zap_id_keys || !zap_id_tok) {
+        fprintf(stderr, "zap: out of memory growing the id() identity table\n");
+        fflush(stderr);
+        _exit(70);
+    }
+    zap_id_cap = ncap;
+    zap_id_len = 0;
+    for (size_t i = 0; i < ocap; i++) {
+        if (okeys[i] > 1) {
+            zap_id_insert_raw(okeys[i], otok[i]);
+        }
+    }
+    free(okeys);
+    free(otok);
+}
+
+/* Insert a brand-new (key, token); the key must not already be present. */
+static void zap_id_insert_raw(uintptr_t key, int64_t tok) {
+    if ((zap_id_len + 1) * 10 >= zap_id_cap * 7) {
+        zap_id_grow();
+    }
+    size_t mask = zap_id_cap - 1;
+    size_t i = (key >> 4) & mask;
+    size_t first_tomb = (size_t)-1;
+    while (zap_id_keys[i] != 0) {
+        if (zap_id_keys[i] == 1 && first_tomb == (size_t)-1) {
+            first_tomb = i;
+        }
+        i = (i + 1) & mask;
+    }
+    if (first_tomb != (size_t)-1) {
+        i = first_tomb;
+    }
+    zap_id_keys[i] = key;
+    zap_id_tok[i] = tok;
+    zap_id_len++;
+}
+
+/* Look up `key`; on a hit store its token in *out and return 1, else return 0. */
+static int zap_id_lookup(uintptr_t key, int64_t *out) {
+    if (!zap_id_cap) {
+        return 0;
+    }
+    size_t mask = zap_id_cap - 1;
+    size_t i = (key >> 4) & mask;
+    while (zap_id_keys[i] != 0) {
+        if (zap_id_keys[i] == key) {
+            *out = zap_id_tok[i];
+            return 1;
+        }
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+
+/* Remove `key` if present, returning its token in *out (1 = removed, 0 = absent).
+ * Leaves a tombstone so probe chains past it stay intact. */
+static int zap_id_take(uintptr_t key, int64_t *out) {
+    if (!zap_id_cap) {
+        return 0;
+    }
+    size_t mask = zap_id_cap - 1;
+    size_t i = (key >> 4) & mask;
+    while (zap_id_keys[i] != 0) {
+        if (zap_id_keys[i] == key) {
+            *out = zap_id_tok[i];
+            zap_id_keys[i] = 1; /* tombstone */
+            zap_id_len--;
+            return 1;
+        }
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+
+/* Is `tok` already assigned to a live object? A linear scan — `id()` is cold and
+ * the table small, and this runs only at a first assignment (and its vanishingly
+ * rare collision redraw), so an auxiliary token index would be all cost. */
+static int zap_id_token_in_use(int64_t tok) {
+    for (size_t i = 0; i < zap_id_cap; i++) {
+        if (zap_id_keys[i] > 1 && zap_id_tok[i] == tok) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* One step of the xorshift64* stream, folded to a positive, nonzero int64 (a
+ * Python `id` is a nonnegative int; 0 is reserved for the null object). */
+static int64_t zap_id_draw_raw(void) {
+    uint64_t x = zap_id_rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    zap_id_rng_state = x;
+    uint64_t r = (x * 0x2545F4914F6CDD1DULL) & 0x7FFFFFFFFFFFFFFFULL;
+    return (int64_t)(r ? r : 1);
+}
+
+/* Draw a token not currently live in the table (collision redraw, #2192). */
+static int64_t zap_id_fresh_token(void) {
+    int64_t t = zap_id_draw_raw();
+    while (zap_id_token_in_use(t)) {
+        t = zap_id_draw_raw();
+    }
+    return t;
+}
+
+/* The `id(x)` runtime entry: the stable identity of a heap object `payload`.
+ * NULL is identity 0. A pointer that is not one of our GC objects (a `py` handle
+ * or any non-heap value reached through a dynamic receiver) never moves under our
+ * collector, so its address is already stable — return it folded to a positive
+ * int64 rather than entering it into the (sweep-managed) table, where it could
+ * never be marked live and would be purged. Never raises. */
+int64_t zap_object_id(void *payload) {
+    if (payload == NULL) {
+        return 0;
+    }
+    if (!zap_is_heap_ptr(payload)) {
+        return (int64_t)((uintptr_t)payload & 0x7FFFFFFFFFFFFFFFULL);
+    }
+    pthread_mutex_lock(&zap_id_mu);
+    int64_t tok;
+    if (ZAP_HAS_IDHASH(payload)) {
+        if (!zap_id_lookup((uintptr_t)payload, &tok)) {
+            /* The flag says there is a token but the entry is gone — unreachable
+             * under the invariants (migrate re-keys, sweep clears the flag's
+             * object with it). Re-establish one defensively rather than return a
+             * stale value. */
+            tok = zap_id_fresh_token();
+            zap_id_insert_raw((uintptr_t)payload, tok);
+        }
+    } else {
+        tok = zap_id_fresh_token();
+        zap_id_insert_raw((uintptr_t)payload, tok);
+        ZAP_HDR(payload) |= ZAP_IDHASH_BIT;
+    }
+    pthread_mutex_unlock(&zap_id_mu);
+    return tok;
+}
+
+/* Evacuator hook: an object with an identity hash moved from `old_payload` to
+ * `new_payload` (its header, hence its flag bit, was already memcpy'd). Re-key
+ * its table entry; the token is address-independent and unchanged. A no-op for
+ * the overwhelming majority of objects (flag clear), so a plain move pays only a
+ * bit test. Called from `zap_evac_copy` with the world stopped. */
+static void zap_id_on_move(void *old_payload, void *new_payload) {
+    if (!ZAP_HAS_IDHASH(old_payload)) {
+        return;
+    }
+    pthread_mutex_lock(&zap_id_mu);
+    int64_t tok;
+    if (zap_id_take((uintptr_t)old_payload, &tok)) {
+        zap_id_insert_raw((uintptr_t)new_payload, tok);
+    }
+    pthread_mutex_unlock(&zap_id_mu);
+}
+
+/* Stop-the-world sweep of the identity table: drop the entry of every object
+ * that did not survive this collection. Run after the final mark drain (so the
+ * mark bit reflects the true live set, including objects kept alive this cycle by
+ * the finalizer queue) and before the survivor mark bits are cleared. A moved
+ * survivor has already been re-keyed to its new, marked address, so its old key
+ * is gone; a dead object's memory is still mapped (the block sweep has not run),
+ * so reading its clear mark bit is safe. */
+static void zap_id_sweep(void) {
+    if (!zap_id_cap) {
+        return;
+    }
+    pthread_mutex_lock(&zap_id_mu);
+    for (size_t i = 0; i < zap_id_cap; i++) {
+        if (zap_id_keys[i] > 1 && !ZAP_MARKED((void *)zap_id_keys[i])) {
+            zap_id_keys[i] = 1; /* tombstone the dead object's identity */
+            zap_id_len--;
+        }
+    }
+    pthread_mutex_unlock(&zap_id_mu);
 }
 
 /* Per-thread "currently active" shadow head, maintained by compiled code. The
@@ -825,6 +1082,10 @@ static void *zap_evac_copy(void *payload) {
      * the moving Immix backend ever reaches here. The payload size is `osize`
      * minus the header. */
     zap_race_on_move(payload, np, (int64_t)(osize - ZAP_HEADER_BYTES));
+    /* id() (#2192): migrate this object's identity-table entry to its new
+     * address if it has one (a single bit test for the common no-identity case),
+     * before forwarding clobbers the old header slots. */
+    zap_id_on_move(payload, np);
     ZAP_SET_FWD(payload, np); /* original is now a forwarding stub (dead) */
     zap_evac_moved++;
     return np;
@@ -2134,6 +2395,7 @@ static void zap_mark_sweep(void) {
     zap_mark_drain();
     zap_finalize_prepare(); /* queue now-unreachable finalizable objects (#92) */
     zap_mark_drain();       /* keep queued objects + their referents alive       */
+    zap_id_sweep();         /* drop identities of objects that did not survive (#2192) */
     zap_mark_reset();       /* clear survivor header bits for the next cycle      */
     zap_sweep();
     zap_bytes_since_gc = 0;

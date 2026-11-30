@@ -727,6 +727,126 @@ static ZapStr *zap_str_alloc(int64_t len) {
 }
 
 #ifndef ZAP_GC_IMMIX
+/* ===== object identity: id(x) under Boehm (#2192) ======================== *
+ * Boehm is a NON-MOVING collector, so an object's address is stable for its
+ * lifetime — yet `id` must behave identically to the moving backend so programs
+ * are portable across GC choices (decisions/lang/2192-object-id.md): it returns
+ * a lazily-assigned identity HASH, never a raw address. The mechanism is the
+ * moving backend's, minus the two parts a non-moving collector does not need:
+ *   - NO header-bit flag — Boehm objects carry no Zap object header, so table
+ *     PRESENCE is the "has an identity" witness (lookup by address, insert on the
+ *     first miss);
+ *   - NO relocation migration — addresses never change.
+ * The token draw (an xorshift64* stream) and the collision-redraw that keeps the
+ * `a is b <=> id(a)==id(b)` uniqueness are identical to the Immix path. The
+ * entries are not purged (the conservative collector runs no Zap sweep hook);
+ * this is a bounded growth over the set of distinct addresses ever passed to
+ * `id` (freed addresses are reused, and a reused address simply re-serves its
+ * entry to the new, now-sole-live occupant — still unique among live objects),
+ * acceptable for the non-default backend and tracked as a follow-up. */
+static pthread_mutex_t zap_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static uintptr_t *zap_id_keys = NULL; /* 0 = empty (no tombstones: nothing removed) */
+static int64_t *zap_id_tok = NULL;
+static size_t zap_id_cap = 0;
+static size_t zap_id_len = 0;
+static uint64_t zap_id_rng_state = 0x9E3779B97F4A7C15ULL;
+
+static void zap_id_insert_raw(uintptr_t key, int64_t tok);
+
+static void zap_id_grow(void) {
+    size_t ncap = zap_id_cap ? zap_id_cap * 2 : 64;
+    uintptr_t *okeys = zap_id_keys;
+    int64_t *otok = zap_id_tok;
+    size_t ocap = zap_id_cap;
+    zap_id_keys = (uintptr_t *)calloc(ncap, sizeof(uintptr_t));
+    zap_id_tok = (int64_t *)calloc(ncap, sizeof(int64_t));
+    if (!zap_id_keys || !zap_id_tok) {
+        fprintf(stderr, "zap: out of memory growing the id() identity table\n");
+        fflush(stderr);
+        _exit(70);
+    }
+    zap_id_cap = ncap;
+    zap_id_len = 0;
+    for (size_t i = 0; i < ocap; i++) {
+        if (okeys[i] != 0) {
+            zap_id_insert_raw(okeys[i], otok[i]);
+        }
+    }
+    free(okeys);
+    free(otok);
+}
+
+static void zap_id_insert_raw(uintptr_t key, int64_t tok) {
+    if ((zap_id_len + 1) * 10 >= zap_id_cap * 7) {
+        zap_id_grow();
+    }
+    size_t mask = zap_id_cap - 1;
+    size_t i = (key >> 4) & mask;
+    while (zap_id_keys[i] != 0) {
+        i = (i + 1) & mask;
+    }
+    zap_id_keys[i] = key;
+    zap_id_tok[i] = tok;
+    zap_id_len++;
+}
+
+static int zap_id_lookup(uintptr_t key, int64_t *out) {
+    if (!zap_id_cap) {
+        return 0;
+    }
+    size_t mask = zap_id_cap - 1;
+    size_t i = (key >> 4) & mask;
+    while (zap_id_keys[i] != 0) {
+        if (zap_id_keys[i] == key) {
+            *out = zap_id_tok[i];
+            return 1;
+        }
+        i = (i + 1) & mask;
+    }
+    return 0;
+}
+
+static int zap_id_token_in_use(int64_t tok) {
+    for (size_t i = 0; i < zap_id_cap; i++) {
+        if (zap_id_keys[i] != 0 && zap_id_tok[i] == tok) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int64_t zap_id_draw_raw(void) {
+    uint64_t x = zap_id_rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    zap_id_rng_state = x;
+    uint64_t r = (x * 0x2545F4914F6CDD1DULL) & 0x7FFFFFFFFFFFFFFFULL;
+    return (int64_t)(r ? r : 1);
+}
+
+static int64_t zap_id_fresh_token(void) {
+    int64_t t = zap_id_draw_raw();
+    while (zap_id_token_in_use(t)) {
+        t = zap_id_draw_raw();
+    }
+    return t;
+}
+
+int64_t zap_object_id(void *payload) {
+    if (payload == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&zap_id_mu);
+    int64_t tok;
+    if (!zap_id_lookup((uintptr_t)payload, &tok)) {
+        tok = zap_id_fresh_token();
+        zap_id_insert_raw((uintptr_t)payload, tok);
+    }
+    pthread_mutex_unlock(&zap_id_mu);
+    return tok;
+}
+
 /* Boehm arena (#553, D-0158). The conservative collector is non-moving, so arena
  * objects are "pinned" automatically and there is no region pool to draw from:
  * the arena is a cap-accounting control block over ordinary GC allocations. Leaf-

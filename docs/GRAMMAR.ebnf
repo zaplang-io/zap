@@ -843,6 +843,20 @@ atom          ::= literal
                      or an `@reflect`/`Any` receiver, instead takes the dynamic
                      runtime-name path (#1731, decisions/lang/1724-any-type.md
                      point 10), which returns/accepts `Any`. *)
+                  (* `id(x)` (a plain call, no new grammar — #2192,
+                     decisions/lang/2192-object-id.md) yields the stable object
+                     identity of a heap/reference value as an `int64`: unique
+                     among simultaneously-live objects, stable for the object's
+                     lifetime, with `a is b` iff `id(a) == id(b)`. Under the
+                     precise MOVING collector the identity is a lazily assigned
+                     hash (not an address — objects relocate), carried through a
+                     relocation. `id`'s receiver domain is a superset of the `is`
+                     operator's: every reference type `is` accepts, plus the heap
+                     objects `is` treats as value-like (`str`/`bytes`/`bytearray`,
+                     a `tuple[T]`, a data-carrying enum). A value type — a bare
+                     scalar, a `value struct`, a by-value tuple, a view, an
+                     interface value, a tier-1 enum, a function value — has no
+                     per-value identity and is a compile-time error (ZAP4024). *)
                 | "<-" postfix                    (* channel receive, D-0031 *)
                 | "(" named_expression ")"        (* walrus assignment-expr, #600 *)
                 | "(" gen_exp ")"                 (* generator expression, #596 *)
