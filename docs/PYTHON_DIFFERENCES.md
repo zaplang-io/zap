@@ -98,6 +98,17 @@ SPEC §13). This keeps every name's origin visible at its use site and keeps
 module resolution reproducible and decentralized (MVS). Aliasing is available
 (`import a.b as c`) and imports may be grouped (`import (a, b as c)`).
 
+A built-in stdlib module is a single logical module with **no importable
+submodules** (the one exception is the architecture-intrinsics family,
+`import arch.x86_64` / `import arch.aarch64`). A dotted import under a stdlib
+name — `import math.nonsense`, `import os.path`, `import collections.abc`,
+`import xml.etree.ElementTree` — is therefore a compile error at the import line,
+not a silently-accepted no-op (#2078). Access members through the flat module
+name instead (`import os` then `os.path_join(...)`, say). The stdlib name also
+**takes precedence over a same-named local module tree** (D-0081): with a local
+`math/helper.zap`, `import math.helper` is the same error, and the diagnostic
+says to rename the local tree so its leading segment is not a stdlib name.
+
 ### `async` / `await`, `async for` / `async with`, async comprehensions
 
 Zap's concurrency is **CSP-style coroutines** on an M:N scheduler, with
@@ -185,6 +196,7 @@ Zap → note*.
 |---|---|---|---|
 | Use a module member | `from math import sqrt` then `sqrt(x)` | `import math` then `math.sqrt(x)` | Always qualified; see Part A. |
 | Alias | `import numpy as np` | `import a.b as np` | Last path segment is the default name. |
+| Stdlib alias keeps the original name | `import math as m` hides `math` | `import math as m` binds `m` **and** leaves `math` usable | A stdlib module resolves by its literal name with no import at all (I#70/I#121), so an alias *adds* a binding rather than hiding the original (#2078, decisions/lang/2078). The alias target still wins when it collides: `import math as os` makes `os` mean `math`. |
 | CPython interop | *(n/a)* | `import python "numpy" as np` | Explicit interop import (D-0012). |
 
 ### Concurrency
