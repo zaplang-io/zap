@@ -10,7 +10,183 @@
 
 use super::*;
 
+/// The CPython value "kind" of an operand, for cross-type `==` / `!=` (#2179).
+///
+/// Two operands whose kinds differ can never be equal, so `==` folds to a
+/// constant `false` (and `!=` to `true`) rather than erroring or comparing
+/// mismatched representations. Every numeric type (`int` family, `bool`,
+/// `char`, tier-1 `enum`, `float`, `bigint`, `complex`) shares one kind so the
+/// existing by-value numeric path handles `1 == 1.0` / `1 == True`. `bytes` and
+/// `bytearray` share a kind (they compare by content, as in CPython). Types
+/// with no CPython value-equality meaning here — a user struct (D-0047 dunder
+/// dispatch owns it), a borrowed `strview`/`bytesview`, a `heap` (#1328: no
+/// value equality), a Python handle, a function value, and the other opaque
+/// references — have *no* kind (`None`), so the pair is left for the existing
+/// dispatch (a dunder, or a deliberate located error) instead of being folded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EqKind {
+    Numeric,
+    Str,
+    Bytes,
+    List,
+    Dict,
+    Set,
+    OSet,
+    Deque,
+    VarTuple,
+    Tuple,
+}
+
 impl<'a> FnLower<'a> {
+    /// The [`EqKind`] of a lowered operand type, or `None` when the type has no
+    /// CPython value-equality kind here (a user struct, a borrowed view, a heap,
+    /// or an opaque reference) and so must keep its existing dispatch.
+    fn eq_kind(&self, t: &Ty) -> Option<EqKind> {
+        match t {
+            Ty::I1
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Char
+            | Ty::Enum(_)
+            | Ty::F32
+            | Ty::F64
+            | Ty::Bigint
+            | Ty::Complex => Some(EqKind::Numeric),
+            // `str` lowers to `Ptr` at this tier (as in the concat/compare paths).
+            Ty::Ptr => Some(EqKind::Str),
+            // `bytes` and `bytearray` compare by content with each other (CPython
+            // `b"a" == bytearray(b"a")` is `True`), so they share one kind.
+            Ty::Bytes | Ty::ByteArray => Some(EqKind::Bytes),
+            Ty::List(_) => Some(EqKind::List),
+            Ty::Dict(..) => Some(EqKind::Dict),
+            Ty::Set(_) => Some(EqKind::Set),
+            Ty::OSet(_) => Some(EqKind::OSet),
+            Ty::Deque(_) => Some(EqKind::Deque),
+            Ty::VarTuple(_) => Some(EqKind::VarTuple),
+            // A fixed heterogeneous tuple is a struct layout; an `Optional` and a
+            // user struct are also `Ty::Struct`, so only genuine tuple layouts get
+            // the `Tuple` kind (the caller handles `Optional` before this, and a
+            // user struct intentionally has no kind so its `__eq__` still runs).
+            Ty::Struct(sid) if self.ctx.tuples.borrow().is_tuple(*sid) => Some(EqKind::Tuple),
+            _ => None,
+        }
+    }
+
+    /// Emit the constant result of a provably-unequal cross-type `==` / `!=`:
+    /// `false` for `==`, `true` for `!=` (#2179). CPython never raises for such a
+    /// pair, and the two operands' kinds guarantee inequality.
+    fn const_eq_result(&mut self, op: AstBin) -> (Value, Ty) {
+        let d = self.new_value(Ty::I1);
+        self.emit(Inst::BConst {
+            dest: d,
+            val: matches!(op, AstBin::Ne),
+        });
+        (d, Ty::I1)
+    }
+
+    /// Two differently-typed `Optional` values (`Optional[int] == Optional[str]`):
+    /// equal iff **both** are `None` — no `Some` of one payload kind can equal a
+    /// `Some` of the other, and neither can equal the counterpart's `None`
+    /// (#2179). Only the empty-variant bits are read, so the mismatched payloads
+    /// are never compared.
+    fn optional_both_none_eq(
+        &mut self,
+        op: AstBin,
+        lopt: &OptionalLayout,
+        l: Value,
+        ropt: &OptionalLayout,
+        r: Value,
+    ) -> (Value, Ty) {
+        let l_none = gen_opt_is_none(self, lopt, l);
+        let r_none = gen_opt_is_none(self, ropt, r);
+        let both = self.new_value(Ty::I1);
+        self.emit(Inst::Bin {
+            dest: both,
+            op: BinOp::And,
+            lhs: l_none,
+            rhs: r_none,
+        });
+        if matches!(op, AstBin::Ne) {
+            let d = self.new_value(Ty::I1);
+            self.emit(Inst::Un {
+                dest: d,
+                op: UnOp::Not,
+                val: both,
+            });
+            (d, Ty::I1)
+        } else {
+            (both, Ty::I1)
+        }
+    }
+
+    /// Cross-type `==` / `!=` dispatch (#2179), CPython-matching and total over
+    /// the value/reference kinds: numbers, `str`, `bytes`/`bytearray`, `list`,
+    /// `dict`, `set`, `oset`, `deque`, tuples, and `Optional[T]` of any of these.
+    ///
+    /// Returns `Ok(Some(..))` when it resolves the comparison (a constant for a
+    /// provably-unequal pair, or an `Optional` payload comparison), and
+    /// `Ok(None)` when the pair should fall through to the existing structural /
+    /// numeric / dunder arms (a same-kind pair, or a pair where a user struct's
+    /// operator overload must decide). A literal `None` operand is intercepted
+    /// before `binop`, so neither operand is a bare `None` here.
+    fn try_cross_type_eq(
+        &mut self,
+        op: AstBin,
+        l: Value,
+        lt: Ty,
+        r: Value,
+        rt: Ty,
+    ) -> Result<Option<(Value, Ty)>, LowerError> {
+        let lopt = optional_layout(self.ctx, lt);
+        let ropt = optional_layout(self.ctx, rt);
+        match (lopt, ropt) {
+            (Some(lo), Some(ro)) => {
+                if lo.sid == ro.sid {
+                    // Same `Optional[T]`: the existing structural path (#1368).
+                    Ok(Some(self.optional_binop(op, &lo, l, r, rt)?))
+                } else {
+                    // `Optional[T] == Optional[U]`, `T != U`: equal iff both None.
+                    Ok(Some(self.optional_both_none_eq(op, &lo, l, &ro, r)))
+                }
+            }
+            (Some(lo), None) => {
+                // `Optional[T] == X` where `X` is a non-`Optional`, non-`None`
+                // value. `X` can equal the `Optional` only when it matches the
+                // payload kind (then compare the payload; a `None` receiver is
+                // unequal). A different value kind is never equal; a non-value
+                // kind (a user struct) is left to the existing dispatch.
+                match (self.eq_kind(&lo.payload_ty), self.eq_kind(&rt)) {
+                    (Some(pk), Some(rk)) if pk == rk => {
+                        Ok(Some(self.optional_binop(op, &lo, l, r, rt)?))
+                    }
+                    (Some(_), Some(_)) => Ok(Some(self.const_eq_result(op))),
+                    _ => Ok(None),
+                }
+            }
+            (None, Some(ro)) => {
+                // Symmetric to the above; route with the `Optional` as receiver
+                // (`==` / `!=` are symmetric).
+                match (self.eq_kind(&ro.payload_ty), self.eq_kind(&lt)) {
+                    (Some(pk), Some(lk)) if pk == lk => {
+                        Ok(Some(self.optional_binop(op, &ro, r, l, lt)?))
+                    }
+                    (Some(_), Some(_)) => Ok(Some(self.const_eq_result(op))),
+                    _ => Ok(None),
+                }
+            }
+            (None, None) => match (self.eq_kind(&lt), self.eq_kind(&rt)) {
+                (Some(lk), Some(rk)) if lk != rk => Ok(Some(self.const_eq_result(op))),
+                _ => Ok(None),
+            },
+        }
+    }
+
     /// Desugar a binary operator whose left operand is a user struct to the
     /// matching dunder (D-0047). Equality/relational operators derive from
     /// `__eq__` / `__cmp__`; `and`/`or` use truthiness; the rest call their
@@ -520,6 +696,27 @@ impl<'a> FnLower<'a> {
                 rhs: r,
             });
             return Ok((d, Ty::I1));
+        }
+
+        // Cross-type `==` / `!=` (#2179, part of #2171; spec #1211 scope-point 1):
+        // Zap matches CPython — heterogeneous equality is permitted and NEVER
+        // raises. Two operands whose value kinds cannot be equal (a number vs a
+        // string, a string vs a list, `Optional[int]` vs `str`, …) compare to a
+        // constant `false` for `==` / `true` for `!=`, without evaluating a bogus
+        // same-type comparison. Numeric-vs-numeric (`1 == 1.0`, `1 == True`) and
+        // same-kind pairs fall through to the existing by-value / structural
+        // arms; `Optional[T]` is unwrapped to its payload kind (an `Optional`
+        // never equals a differently-kinded value, and two differently-typed
+        // `Optional`s are equal only when both are `None`). A `None` literal
+        // operand is intercepted earlier (`lower_is_none`), and a user struct
+        // keeps D-0047 `__eq__`/`__req__` dispatch — so this runs ahead of every
+        // structural arm below but defers whenever a dunder could apply. Sema
+        // already types every such pair a strict `bool` (D-0022), so this is a
+        // lowering-only completion.
+        if matches!(op, Eq | Ne) {
+            if let Some(res) = self.try_cross_type_eq(op, l, lt, r, rt)? {
+                return Ok(res);
+            }
         }
 
         // `==` / `!=` on two variadic `tuple[T]` values (#1474): element-wise
