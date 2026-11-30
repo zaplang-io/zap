@@ -816,6 +816,74 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     }
 }
 
+/// Exact structural compatibility of two **function-value** signatures, by
+/// parameter TYPE sequence and return TYPE only.
+///
+/// This is the check-time (sema) mirror of the ZIR interned-signature compare
+/// in `check_fn_coercion` (`crates/ir/src/lower.rs`), which is the soundness
+/// backstop for first-class function values (I#465, D-0067): the `<fn>$fnval`
+/// thunk is emitted to the source function's own signature while the indirect
+/// call site uses the *expected* `fn`-type, so a differing arity, parameter
+/// type, or return type miscompiles under codegen. Now that sema carries the
+/// structural [`FnSig`] (the `Ty::Func` slice, #1383), that same rejection can
+/// surface at `zap check` time — earlier, and with a source span — instead of
+/// only at AST→ZIR lowering.
+///
+/// Compatibility is **exact** (invariant), not assignability-based: the thunk
+/// is a fixed ABI, so `fn(int32) -> R` is *not* compatible with `fn(int64) -> R`
+/// even though `int32` is assignable to `int64`. The comparison is over
+/// parameter **types** and the return type; parameter **names** and defaults
+/// are not part of a callable's shape (an annotation builds empty inner names,
+/// a named function value carries real ones, yet the two are the same callable
+/// — the nested-`Optional` payload bug this avoids by construction). Nested
+/// `Ty::Func` parameter types are themselves name-insensitive here: both an
+/// annotation and a `resolve_type`'d parameter build their inner signatures
+/// with empty names, so a plain `==` on the parameter type is already
+/// name-safe (a function value's own real-name signature only ever appears as
+/// a *top-level* operand, never nested inside another type's parameter).
+///
+/// A component (a parameter type or the return type) is compatible iff it is
+/// exactly equal OR either side **mentions `Unknown`/`Py`** anywhere within it.
+/// `Unknown` here is an *unresolved generic* — a generic seam's factory
+/// parameter is `fn() -> T`, which at check time is `fn() -> <unknown>` while
+/// the ZIR backstop compares the *monomorphized* `fn() -> int64`. Treating a
+/// dynamic-bearing component as a wildcard defers exactly those cases to the
+/// backstop, so this check is only ever *more* permissive than lowering, never
+/// less (the cardinal rule: never reject what lowering would accept). Fully
+/// concrete components stay **exact** — `int32` is not `int64` even though it
+/// is assignable to it, because the `$fnval` thunk is a fixed ABI.
+pub fn fn_sigs_compatible(a: &FnSig, b: &FnSig) -> bool {
+    fn mentions_dynamic(t: &Ty) -> bool {
+        match t {
+            Ty::Unknown | Ty::Py => true,
+            Ty::List(e)
+            | Ty::Set(e)
+            | Ty::Heap(e)
+            | Ty::Deque(e)
+            | Ty::OSet(e)
+            | Ty::VarTuple(e)
+            | Ty::AtomicArray(e)
+            | Ty::Optional(e)
+            | Ty::TypeVal(e) => mentions_dynamic(e),
+            Ty::Dict(k, v) => mentions_dynamic(k) || mentions_dynamic(v),
+            Ty::Tuple(xs) => xs.iter().any(mentions_dynamic),
+            Ty::Func(s) => {
+                s.params.iter().any(|p| mentions_dynamic(&p.ty)) || mentions_dynamic(&s.ret)
+            }
+            _ => false,
+        }
+    }
+    fn component_match(a: &Ty, b: &Ty) -> bool {
+        a == b || mentions_dynamic(a) || mentions_dynamic(b)
+    }
+    a.params.len() == b.params.len()
+        && a.params
+            .iter()
+            .zip(&b.params)
+            .all(|(x, y)| component_match(&x.ty, &y.ty))
+        && component_match(&a.ret, &b.ret)
+}
+
 /// The primitive **type value** a bare type name denotes in value position
 /// (#1527), or `None` if `name` is not one of the v1 primitive scalar types.
 ///
@@ -1630,6 +1698,38 @@ mod tests {
         let ty_anon = Ty::TypeVal(Box::new(anon));
         let ty_named = Ty::TypeVal(Box::new(named));
         assert!(assignable(&ty_anon, &ty_named) && assignable(&ty_named, &ty_anon));
+    }
+
+    #[test]
+    fn fn_sigs_compatible_is_exact_over_types_and_name_insensitive() {
+        let Ty::Func(a) = fn_ty(vec![Ty::Int64, Ty::Str], Ty::Bool) else {
+            unreachable!()
+        };
+        // Identical shape, different parameter NAMES → compatible (names and
+        // defaults are not part of a callable's shape; this is what keeps a
+        // named function value assignable to an anonymous `fn(..)->..`).
+        let Ty::Func(named) = named_fn_ty(vec![("x", Ty::Int64), ("s", Ty::Str)], Ty::Bool) else {
+            unreachable!()
+        };
+        assert!(fn_sigs_compatible(&a, &named));
+
+        // Arity, a parameter type, or the return type differing → incompatible.
+        let Ty::Func(arity) = fn_ty(vec![Ty::Int64], Ty::Bool) else {
+            unreachable!()
+        };
+        let Ty::Func(ptype) = fn_ty(vec![Ty::Int32, Ty::Str], Ty::Bool) else {
+            unreachable!()
+        };
+        let Ty::Func(rtype) = fn_ty(vec![Ty::Int64, Ty::Str], Ty::Int64) else {
+            unreachable!()
+        };
+        assert!(!fn_sigs_compatible(&a, &arity), "arity differs");
+        assert!(
+            !fn_sigs_compatible(&a, &ptype),
+            "a parameter type differs — exact, so int32 != int64 even though \
+             int32 is *assignable* to int64"
+        );
+        assert!(!fn_sigs_compatible(&a, &rtype), "return type differs");
     }
 
     #[test]

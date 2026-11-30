@@ -50,9 +50,10 @@ IR form is reconstructed from `ir_core::Ty::Func`. No new `Ty` match arm was
 required beyond `display`/`to_ast_type` (every other `Ty` match carries a `_`),
 and there is **no IR/codegen/GC change**.
 
-Full signature-compatible bidirectional checking (reject `fn(int64)->bool` where
-`fn(str)->bool` is expected, lambda-param inference diagnostics) remains the
-D-0067 follow-up — intentionally **not** in this change.
+Full signature-compatible checking (reject `fn(int64)->bool` where
+`fn(str)->bool` is expected) was intentionally **not** in this change; it ships
+as its own slice now that sema carries the structural signature — see
+decisions/lang/1383-fn-sig-check.md.
 
 ### 2. `callable(x) -> bool`
 
@@ -90,9 +91,11 @@ The boolean is folded in the checker and carried to lowering through the #1383
 - `callable` is live; `decisions/lang/1383-static-introspection.md`'s `callable`
   follow-up is resolved.
 - `FnSig` / `ParamInfo` gained `Debug`/`PartialEq` derives (required by `Ty`'s).
-- Interim-permissive assignability is a deliberate, documented gap: a wrongly-
-  typed function assignment is not yet rejected. Tracked follow-up: full
-  signature-compatible checking (the remaining half of D-0067).
+- Interim-permissive assignability was a deliberate, documented gap: a wrongly-
+  typed function assignment was not yet rejected at check time. Now closed by
+  decisions/lang/1383-fn-sig-check.md (the remaining half of D-0067): a concrete
+  signature mismatch is a check-time error, while `assignable` itself stays
+  permissive (the tightening lives in `coercible`).
 - `callable` on a bound method expression (`obj.method` without a call) and on a
   primitive type-value (`Type[T]`, #1527) returns false today — refine if a use
   case appears.

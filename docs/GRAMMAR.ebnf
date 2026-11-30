@@ -337,7 +337,11 @@ type_name     ::= IDENT { "." IDENT }         (* `Point`, or module-qualified
 tuple_type    ::= "(" [ type { "," type } ] ")" ;
 func_type     ::= "fn" "(" [ type { "," type } ] ")" [ "->" type ] ;
                   (* first-class function value, I#163/D-0067; "fn" is a soft
-                     keyword recognized only in type position (followed by "(") *)
+                     keyword recognized only in type position (followed by "(").
+                     Coercing one function value to a func_type is signature-
+                     checked at compile time — exact arity, parameter types and
+                     return type (no new syntax — #1383,
+                     decisions/lang/1383-fn-sig-check.md) *)
 
 (* ---------- Statements ---------- *)
 
