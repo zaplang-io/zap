@@ -281,6 +281,12 @@ static size_t zap_gc_threshold = 4u * 1024u * 1024u; /* initial trigger (4 MiB) 
 static size_t zap_heap_limit = 0;           /* hard cap (ZAP_GC_HEAP_LIMIT), 0=off */
 static size_t zap_total_mapped = 0;
 static int64_t zap_gc_cycles = 0;           /* collections completed (ticket #77) */
+/* Bytes currently reserved by open `with arena(...)` scopes (#553, D-0158).
+ * Arena blocks are mapped (so they count in zap_total_mapped) but the sweep never
+ * adds them to zap_live_estimate, so without this counter a snapshot would report
+ * reserved arena memory as free (#2080). Mutated only under zap_heap_mu, alongside
+ * the matching ZapArena->reserved update, and read under the same lock. */
+static size_t zap_arena_reserved = 0;
 
 /* Read the optional hard heap cap (ZAP_GC_HEAP_LIMIT, in bytes) once at startup;
  * 0 (the default) disables it. Used by the GC reclamation tests. */
@@ -1558,6 +1564,50 @@ void zap_gc_stats(int64_t *heap_bytes, int64_t *live_bytes) {
     }
 }
 
+/* Full `gc.stats()` snapshot (#2080): heap, live, free and the GC cycle count,
+ * all read under ONE zap_heap_mu acquisition so the four figures describe the
+ * same instant. Backing `gc.stats() -> MemStats`; the lowerer fills the struct
+ * from the four out-params in one call (no per-field re-snapshot).
+ *
+ * Field meanings on the Immix collector:
+ *   heap_bytes  mapped bytes reserved from the OS (small blocks, large objects
+ *               and arena regions alike).
+ *   live_bytes  bytes reachable AS OF THE LAST COLLECTION (marked lines + large
+ *               objects). Allocations since then and arena reservations are NOT
+ *               live; gc_count == 0 means no collection has run and live is 0.
+ *   free_bytes  mapped bytes that nothing claims: heap minus live, minus bytes
+ *               handed to mutators since the last collection, minus bytes
+ *               reserved by open arenas. So free NEVER counts allocated or
+ *               reserved memory; it can slightly UNDER-count (block-granularity
+ *               since-GC accounting rounds up), the safe direction.
+ *   gc_count    completed collections.
+ * Hence heap_bytes >= live_bytes + free_bytes, the gap being since-GC
+ * allocations and arena reservations. */
+void zap_gc_mem_stats(int64_t *heap_bytes, int64_t *live_bytes, int64_t *free_bytes,
+                      int64_t *gc_count) {
+    pthread_mutex_lock(&zap_heap_mu);
+    size_t mapped = zap_total_mapped;
+    size_t live = zap_live_estimate;
+    size_t since = zap_bytes_since_gc;
+    size_t arena = zap_arena_reserved;
+    int64_t cycles = zap_gc_cycles;
+    pthread_mutex_unlock(&zap_heap_mu);
+    size_t used = live + since + arena;
+    size_t freeb = mapped > used ? mapped - used : 0;
+    if (heap_bytes) {
+        *heap_bytes = (int64_t)mapped;
+    }
+    if (live_bytes) {
+        *live_bytes = (int64_t)live;
+    }
+    if (free_bytes) {
+        *free_bytes = (int64_t)freeb;
+    }
+    if (gc_count) {
+        *gc_count = cycles;
+    }
+}
+
 /* ---- block / object allocation -------------------------------------------- */
 static ZapBlock *zap_map_block(void) {
     void *mem = NULL;
@@ -1834,6 +1884,7 @@ static ZapBlock *zap_arena_claim_block(ZapArena *a) {
     a->blocks = b;
     a->cur = b;
     a->reserved += ZAP_BLOCK;
+    zap_arena_reserved += ZAP_BLOCK; /* snapshot accounting (#2080) */
     return b;
 }
 
@@ -1870,6 +1921,7 @@ static void *zap_arena_alloc_raw(ZapArena *a, const ZapTypeDesc *desc, size_t pa
         b->next = a->blocks; /* arena chain (not a bump region) */
         a->blocks = b;
         a->reserved += total;
+        zap_arena_reserved += total; /* snapshot accounting (#2080) */
         hdr = (char *)b + ZAP_RESERVED_BYTES;
     } else {
         ZapBlock *b = a->cur;
@@ -1976,11 +2028,13 @@ void zap_arena_close(void *arena) {
             size_t total =
                 ((b->los_size + ZAP_RESERVED_BYTES + ZAP_BLOCK - 1) / ZAP_BLOCK) * ZAP_BLOCK;
             zap_total_mapped -= total;
+            zap_arena_reserved -= total; /* snapshot accounting (#2080) */
             zap_os_aligned_free(b);
         } else {
             /* Pooled region: reset to a pristine free block and return to the pool
              * (it stays on zap_all_blocks + the registry). A later sweep rebuilds
              * the free list from zap_all_blocks and re-adds it consistently. */
+            zap_arena_reserved -= ZAP_BLOCK; /* returned to the free pool (#2080) */
             b->arena = 0;
             b->kind = ZAP_BK_SMALL;
             zap_block_reset_marks(b);

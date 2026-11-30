@@ -145,6 +145,14 @@ enum Signal:
     SIGTSTP = 20
     SIGWINCH = 28
 
+# `gc.stats()` snapshot (#2080). All four byte/count fields are read from one
+# consistent reading. heap_bytes: bytes mapped from the OS for the heap.
+# live_bytes: bytes reachable as of the last collection (0 until gc_count >= 1);
+# allocations since then and open-arena reservations are not live. free_bytes:
+# mapped bytes that nothing claims, so it never counts allocated or reserved
+# memory (heap_bytes >= live_bytes + free_bytes). gc_count: completed
+# collections. coroutines: live coroutines. On the Boehm fallback live_bytes is
+# heap_bytes - free_bytes and so includes not-yet-collected garbage.
 value struct MemStats:
     int64 heap_bytes
     int64 live_bytes

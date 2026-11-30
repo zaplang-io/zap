@@ -484,6 +484,10 @@ void zap_gc_collect(void);
  * (the ticket-#77 SIGUSR1 stats handler), so it needs a forward prototype under
  * gc-immix to avoid an implicit-declaration / conflicting-types warning. */
 void zap_gc_stats(int64_t *heap_bytes, int64_t *live_bytes);
+/* Full `gc.stats()` snapshot (#2080): heap/live/free/gc_count from one reading.
+ * Defined in zapgc.inc.c under gc-immix, here under Boehm. */
+void zap_gc_mem_stats(int64_t *heap_bytes, int64_t *live_bytes, int64_t *free_bytes,
+                      int64_t *gc_count);
 /* Finalizers (ticket #92): register cleanup for an object, run once when it
  * becomes unreachable. `zap_py_wrap` uses it for the CPython-ref DECREF. */
 void zap_gc_register_finalizer(void *payload, void (*fn)(void *obj, void *cd), void *cd);
@@ -1098,6 +1102,9 @@ void *zap_alloc(int64_t size) {
  *   - zap_gc_collect(): force a full collection now.
  *   - zap_gc_stats(heap_bytes, live_bytes): current mapped-heap bytes and the
  *     live/used bytes as of the last collection (best-effort per backend).
+ *   - zap_gc_mem_stats(heap, live, free, gc_count): the full `gc.stats()`
+ *     snapshot, all four read from one reading so they are mutually consistent
+ *     (#2080).
  *   - zap_gc_count(): number of collections run so far (GC cycle count).
  * The Immix implementations live in zapgc.inc.c (included below); the Boehm
  * ones wrap bdwgc here. */
@@ -1115,6 +1122,30 @@ void zap_gc_stats(int64_t *heap_bytes, int64_t *live_bytes) {
     }
 }
 int64_t zap_gc_count(void) { return (int64_t)GC_get_gc_no(); }
+/* Full `gc.stats()` snapshot (#2080). bdwgc reports genuinely-free bytes, so on
+ * Boehm free_bytes never counts allocated or reserved memory; live_bytes is
+ * heap - free and therefore INCLUDES unreachable garbage not yet collected (the
+ * documented cross-collector difference — Immix's live_bytes is marked bytes as
+ * of the last collection). heap, free and the cycle count are read back-to-back
+ * (bdwgc has no single combined query); arena objects under Boehm are ordinary
+ * GC allocations, live while reachable, so they are never in free_bytes. */
+void zap_gc_mem_stats(int64_t *heap_bytes, int64_t *live_bytes, int64_t *free_bytes,
+                      int64_t *gc_count) {
+    size_t heap, freeb;
+    zap_gc_heap_sizes(&heap, &freeb);
+    if (heap_bytes) {
+        *heap_bytes = (int64_t)heap;
+    }
+    if (live_bytes) {
+        *live_bytes = (int64_t)(heap > freeb ? heap - freeb : 0);
+    }
+    if (free_bytes) {
+        *free_bytes = (int64_t)freeb;
+    }
+    if (gc_count) {
+        *gc_count = (int64_t)GC_get_gc_no();
+    }
+}
 #endif
 
 /* Descriptor-typed allocation the compiler calls for struct / closure objects
@@ -10752,25 +10783,6 @@ int64_t zap_runtime_num_coroutines(void) {
     int64_t n = g_all_len;
     zap_np_unlock(&g_all_mu);
     return n;
-}
-
-/* Scalar GC byte getters that back `gc.stats() -> MemStats` field-by-field
- * (so the lowerer builds the struct from plain i64 calls, no out-params). All
- * route through the backend-agnostic zap_gc_stats. */
-int64_t zap_gc_heap_bytes(void) {
-    int64_t h = 0, l = 0;
-    zap_gc_stats(&h, &l);
-    return h;
-}
-int64_t zap_gc_live_bytes(void) {
-    int64_t h = 0, l = 0;
-    zap_gc_stats(&h, &l);
-    return l;
-}
-int64_t zap_gc_free_bytes(void) {
-    int64_t h = 0, l = 0;
-    zap_gc_stats(&h, &l);
-    return h > l ? h - l : 0;
 }
 
 /* Dump every live coroutine + a scheduler summary to `f`. v1 reports per-G
