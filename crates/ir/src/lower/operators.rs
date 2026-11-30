@@ -69,11 +69,19 @@ impl<'a> FnLower<'a> {
             Ty::OSet(_) => Some(EqKind::OSet),
             Ty::Deque(_) => Some(EqKind::Deque),
             Ty::VarTuple(_) => Some(EqKind::VarTuple),
-            // A fixed heterogeneous tuple is a struct layout; an `Optional` and a
-            // user struct are also `Ty::Struct`, so only genuine tuple layouts get
-            // the `Tuple` kind (the caller handles `Optional` before this, and a
-            // user struct intentionally has no kind so its `__eq__` still runs).
-            Ty::Struct(sid) if self.ctx.tuples.borrow().is_tuple(*sid) => Some(EqKind::Tuple),
+            // A fixed heterogeneous tuple is a struct layout; an `Optional`, a
+            // user struct, and a borrowed `strview`/`bytesview` are also
+            // `Ty::Struct`, so only genuine tuple layouts get the `Tuple` kind.
+            // A view is itself backed by a tuple layout (`{buf, offset, len}`),
+            // so it must be excluded explicitly — it has its own equality arm
+            // (`view == str`/`bytes`/`view`, #1082) and so takes no kind here.
+            // The caller handles `Optional` before this, and a user struct
+            // intentionally has no kind so its `__eq__` still runs.
+            Ty::Struct(sid)
+                if self.ctx.tuples.borrow().is_tuple(*sid) && !self.is_any_view_sid(*sid) =>
+            {
+                Some(EqKind::Tuple)
+            }
             _ => None,
         }
     }

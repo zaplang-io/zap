@@ -191,6 +191,22 @@ fn same_optional_type_still_structural() {
     );
 }
 
+// ----- a borrowed strview/bytesview keeps its own equality arm (#1082) -----
+
+#[test]
+fn borrowed_views_keep_their_equality_arm() {
+    // A `strview`/`bytesview` is backed by a tuple layout, so it must NOT be
+    // classified as a tuple and folded against a `str`/`bytes` operand — it has
+    // its own content-compare arm (`view == str`/`bytes`/`view`). Regression for
+    // the golden `strview_basic` / `bytesview_basic` fixtures.
+    lower_main(
+        "    str s = \"hello\"\n    strview v = s.view(0, 5)\n\
+         \x20   print(v == \"hello\")\n    print(v != \"world\")\n\
+         \x20   bytes b = b\"abc\"\n    bytesview bv = b.view(0, 3)\n\
+         \x20   print(bv == b\"abc\")\n    print(bv != b\"xyz\")\n",
+    );
+}
+
 // ----- a user struct's own `__eq__` / `__req__` still governs (D-0047) -----
 
 #[test]
