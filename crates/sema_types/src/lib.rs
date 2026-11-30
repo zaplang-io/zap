@@ -278,6 +278,23 @@ pub enum Ty {
     /// so `Any` spans "no value" and `Optional[Any]` is redundant — rejected at
     /// the checker (ZAP4092).
     Any,
+    /// A **first-class function value** `fn(P, …) -> R` (I#163, D-0067): the
+    /// resolved type of a `fn(...)->...` annotation, a bare function name used as
+    /// a value, or a `lambda`. Carries the call signature (`FnSig`: parameter
+    /// types + return) so the value is *distinguishable* from other types — which
+    /// is what `callable(f)` and future checking need.
+    ///
+    /// D-0067 deliberately kept sema permissive by resolving `fn(...)->...` to
+    /// `Ty::Unknown`; this variant replaces that modeling with a distinct type.
+    /// For now assignability stays permissive (a `Ty::Func` is assignable to and
+    /// from anything, exactly as the old `Unknown` was), so no first-class-fn
+    /// program regresses — only the *identity* is new. Full signature-compatible
+    /// bidirectional checking remains a follow-up. At the IR level a function
+    /// value is `zapc_ir_core::Ty::Func(idx)` (signature interned in
+    /// `Module::fn_sigs`); this sema type erases to that single-pointer closure
+    /// record, so there is no codegen/GC change. Boxed because `FnSig` contains a
+    /// `Ty` (the return) by value.
+    Func(Box<FnSig>),
     /// Not inferable yet — assignable to and from anything to avoid cascading
     /// errors.
     Unknown,
@@ -399,6 +416,19 @@ impl Ty {
             Ty::UntypedInt => "int".into(),
             Ty::UntypedFloat => "float".into(),
             Ty::Unit => "()".into(),
+            Ty::Func(sig) => {
+                let ps = sig
+                    .params
+                    .iter()
+                    .map(|p| p.ty.display())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if matches!(sig.ret, Ty::Unit) {
+                    format!("fn({ps})")
+                } else {
+                    format!("fn({ps}) -> {}", sig.ret.display())
+                }
+            }
             Ty::Range => "range".into(),
             Ty::List(t) => format!("list[{}]", t.display()),
             Ty::Dict(k, v) => format!("dict[{}, {}]", k.display(), v.display()),
@@ -571,6 +601,11 @@ impl Ty {
             // with `auto` and passed to the HMAC functions — those flows never
             // need an AST form — it simply cannot appear as a generic argument.
             Ty::CryptoCtx(_) => return None,
+            // A function value has no spellable generic-argument AST form here and
+            // must not bridge into monomorphization (fail-closed, exactly as the
+            // old `Ty::Unknown` modeling did). Its IR type is reconstructed from
+            // `zapc_ir_core::Ty::Func` on the lowering side, not through this path.
+            Ty::Func(_) => return None,
             Ty::Unit | Ty::StrView | Ty::BytesView | Ty::Match | Ty::Py | Ty::Unknown => {
                 return None
             }
@@ -665,6 +700,16 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if matches!(from, Ty::Unknown | Ty::Py) || matches!(to, Ty::Unknown | Ty::Py) {
         // Python handles (D-0012) are dynamic: values marshal across the
         // boundary, so a `py` value fits anywhere and anything fits into `py`.
+        return true;
+    }
+    // Function values stay permissively assignable in both directions (I#163,
+    // D-0067): sema does not yet do signature-compatible checking of first-class
+    // functions, so a `Ty::Func` behaves exactly like the old `Ty::Unknown`
+    // modeling it replaces. This preserves every existing first-class-fn program;
+    // the `Ty::Func` variant adds only *identity* (so `callable` can classify a
+    // value), not stricter checking. Tightening to real signature compatibility
+    // is the deferred follow-up (PR C / D-0067 "full bidirectional checking").
+    if matches!(from, Ty::Func(_)) || matches!(to, Ty::Func(_)) {
         return true;
     }
     match (from, to) {
@@ -1072,7 +1117,7 @@ pub fn join(a: &Ty, b: &Ty) -> Ty {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParamInfo {
     pub name: String,
     pub ty: Ty,
@@ -1091,7 +1136,7 @@ pub struct ParamInfo {
     pub positional_only: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FnSig {
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
@@ -1448,6 +1493,71 @@ pub fn primitive_name(ty: &Ty) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fn_ty(params: Vec<Ty>, ret: Ty) -> Ty {
+        Ty::Func(Box::new(FnSig {
+            params: params
+                .into_iter()
+                .map(|t| ParamInfo {
+                    name: String::new(),
+                    ty: t,
+                    has_default: false,
+                    variadic: false,
+                    kwargs: false,
+                    keyword_only: false,
+                    positional_only: false,
+                })
+                .collect(),
+            ret,
+        }))
+    }
+
+    #[test]
+    fn func_type_display() {
+        // #163/#1383: a function value renders as `fn(P, ...) -> R`; a void
+        // return drops the arrow.
+        assert_eq!(
+            fn_ty(vec![Ty::Int64, Ty::Str], Ty::Bool).display(),
+            "fn(int64, str) -> bool"
+        );
+        assert_eq!(fn_ty(vec![], Ty::Int64).display(), "fn() -> int64");
+        assert_eq!(fn_ty(vec![Ty::Int64], Ty::Unit).display(), "fn(int64)");
+    }
+
+    #[test]
+    fn func_type_assignability_is_permissive_both_ways() {
+        // D-0067 interim: `Ty::Func` behaves like the old `Unknown` for
+        // assignability (no signature-compatible checking yet), so no
+        // first-class-fn program regresses. It is assignable to/from anything,
+        // including a differently-signed function.
+        let f = fn_ty(vec![Ty::Int64], Ty::Bool);
+        let g = fn_ty(vec![Ty::Str], Ty::Int64);
+        assert!(assignable(&f, &g) && assignable(&g, &f));
+        assert!(assignable(&f, &Ty::Int64) && assignable(&Ty::Int64, &f));
+        assert!(assignable(&f, &Ty::Str) && assignable(&Ty::Str, &f));
+    }
+
+    #[test]
+    fn func_type_equality_is_structural() {
+        // Identity (what `callable`/matching rely on) is structural over the
+        // signature, unlike the old all-`Unknown` collapse.
+        assert_eq!(
+            fn_ty(vec![Ty::Int64], Ty::Bool),
+            fn_ty(vec![Ty::Int64], Ty::Bool)
+        );
+        assert_ne!(
+            fn_ty(vec![Ty::Int64], Ty::Bool),
+            fn_ty(vec![Ty::Str], Ty::Bool)
+        );
+    }
+
+    #[test]
+    fn func_type_does_not_bridge_to_an_ast_generic_argument() {
+        // Fail-closed, exactly as the old `Unknown` modeling: a function value is
+        // not a spellable generic-argument AST type here (its IR form is rebuilt
+        // from `ir_core::Ty::Func` on the lowering side).
+        assert!(fn_ty(vec![Ty::Int64], Ty::Bool).to_ast_type().is_none());
+    }
 
     #[test]
     fn unsigned_classification() {

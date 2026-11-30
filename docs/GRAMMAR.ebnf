@@ -808,7 +808,11 @@ atom          ::= literal
                      conformance to an interface `B`). A statically-typed first
                      argument to `isinstance` (not an `Any`) is decided from the
                      known type at compile time — a non-fatal ZAP5142 advisory —
-                     rather than being an error. *)
+                     rather than being an error. `callable(x)`
+                     (decisions/lang/1383-fn-value-typing-callable.md) is a
+                     compile-time `bool`: true for a free function, a function
+                     value (`fn(...)->...`), a `lambda`, a constructible
+                     struct/enum type, or a built-in. *)
                 | "<-" postfix                    (* channel receive, D-0031 *)
                 | "(" named_expression ")"        (* walrus assignment-expr, #600 *)
                 | "(" gen_exp ")"                 (* generator expression, #596 *)

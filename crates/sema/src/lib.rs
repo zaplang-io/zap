@@ -1014,6 +1014,12 @@ const BUILTINS: &[&str] = &[
     // `AnalysisFacts` const-bool channel. `callable`, the zero-cost const-name
     // `getattr`/`hasattr`/`setattr` form, and `id` remain tracked follow-ups.
     "issubclass",
+    // `callable(x) -> bool` (#1383): true iff `x` is a function value — a free
+    // function name, a `lambda`, or a value of a `fn(...)->...` type (`Ty::Func`,
+    // #163/D-0067) — or a constructible type name (a struct/enum) or a built-in.
+    // A compile-time constant (Zap knows statically whether a value is callable),
+    // folded via the same const-bool channel as `issubclass`.
+    "callable",
     // `type(x)` -> a first-class `Type` handle (#1730): a lightweight value
     // backed by the receiver's runtime `ZapTypeDesc` (name + descriptor
     // identity). The second operand of `isinstance` accepts one.
@@ -2914,6 +2920,30 @@ impl Checker {
         }
     }
 
+    /// Is expression `e` callable (#1383)? Sound and compile-time: a `lambda`
+    /// literal; a non-local name that is a free function, a built-in, or a
+    /// constructible struct/enum type; or any other expression whose inferred
+    /// type is a first-class function (`Ty::Func`, #163/D-0067). Everything else
+    /// — a concrete non-function value, an interface or primitive type name, an
+    /// unknown name (which the `infer` fall-through also reports) — is not
+    /// callable. The `infer` fall-through also classifies a local binding that
+    /// holds a function value (its type is `Ty::Func`).
+    fn is_callable_expr(&mut self, e: &Expr) -> bool {
+        match e {
+            Expr::Lambda { .. } => true,
+            Expr::Name(n, _)
+                if self.lookup(n).is_none()
+                    && (self.sigs.contains_key(n)
+                        || BUILTINS.contains(&n.as_str())
+                        || self.structs.contains_key(n)
+                        || self.enums.contains_key(n)) =>
+            {
+                true
+            }
+            _ => matches!(self.infer(e), Ty::Func(_)),
+        }
+    }
+
     /// Record a checker-folded compile-time boolean at `span` (#1383), in
     /// analysis mode only, so lowering can read it back through the `TypeMap`
     /// (the normal compile path always runs analysis; the bare host lowering
@@ -4462,7 +4492,31 @@ impl Checker {
             Type::Tuple { elems, .. } => {
                 Ty::Tuple(elems.iter().map(|e| self.resolve_type(e)).collect())
             }
-            Type::Func { .. } => Ty::Unknown,
+            // A first-class function type `fn(P, …) -> R` (I#163, D-0067): resolve
+            // each parameter type and the return (absent `->` is a `void` result,
+            // `Ty::Unit`) into a `FnSig`, so the annotation now carries a distinct
+            // `Ty::Func` identity instead of erasing to `Ty::Unknown`. Parameter
+            // names/defaults are not part of a function *type*, so the `ParamInfo`
+            // records carry only the resolved type.
+            Type::Func { params, ret, .. } => {
+                let params = params
+                    .iter()
+                    .map(|p| ParamInfo {
+                        name: String::new(),
+                        ty: self.resolve_type(p),
+                        has_default: false,
+                        variadic: false,
+                        kwargs: false,
+                        keyword_only: false,
+                        positional_only: false,
+                    })
+                    .collect();
+                let ret = ret
+                    .as_ref()
+                    .map(|r| self.resolve_type(r))
+                    .unwrap_or(Ty::Unit);
+                Ty::Func(Box::new(FnSig { params, ret }))
+            }
         }
     }
 
@@ -7410,8 +7464,16 @@ impl Checker {
                     // conversion. Additive: a bare primitive name was `ZAP3001`
                     // (or an unlowerable `Unknown`) before.
                     Ty::TypeVal(Box::new(inner))
-                } else if self.sigs.contains_key(n) || BUILTINS.contains(&n.as_str()) {
-                    Ty::Unknown // a function used as a value
+                } else if let Some(sig) = self.sigs.get(n) {
+                    // A free function used as a value is a first-class function
+                    // (#163, D-0067): its type is `fn(params) -> ret`, taken from
+                    // its registered signature. Assignability stays permissive, so
+                    // this is behavior-preserving versus the old `Ty::Unknown`
+                    // modeling — it only makes the value's function-ness visible
+                    // (e.g. to `callable`).
+                    Ty::Func(Box::new(sig.clone()))
+                } else if BUILTINS.contains(&n.as_str()) {
+                    Ty::Unknown // a builtin used as a value has no first-class signature
                 } else {
                     self.error(ErrorCode::ZAP3001, format!("unknown name '{n}'"), *span);
                     Ty::Unknown
@@ -12260,6 +12322,26 @@ impl Checker {
                             self.record_const_bool(expr_span(callee), holds);
                         }
                     }
+                    return Ty::Bool;
+                }
+                // `callable(x) -> bool` (#1383): a compile-time constant — Zap
+                // knows statically whether a value is callable. Folded and
+                // recorded on the callee span like `issubclass`.
+                "callable" => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "callable() takes exactly one positional argument: callable(x)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Bool;
+                    }
+                    let is_callable = self.is_callable_expr(&args[0].value);
+                    self.record_const_bool(expr_span(callee), is_callable);
                     return Ty::Bool;
                 }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime

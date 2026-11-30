@@ -137,14 +137,9 @@ Scope and boundaries:
 
 ## Tracked follow-ups (NOT in this slice)
 
-- **`callable(f)`** — needs sema to actually type function values. Today
-  `resolve_type` maps a `fn(...)->...` annotation to `Ty::Unknown` (a deliberate
-  deferral, D-0067: "sema stays permissive … the lowerer owns the real
-  signatures via `Ty::Func`"), so a fn-valued binding is indistinguishable from
-  an error value in sema. A sound `callable` needs a real `Ty::Func` in sema (a
-  new `Ty` variant rippling through every exhaustive match) — a separate feature,
-  not bundled here. A guessing version that mis-answers `callable(fn_value)` is
-  not acceptable.
+- **`callable(f)`** — DONE as a follow-up in
+  `decisions/lang/1383-fn-value-typing-callable.md`: sema gained a `Ty::Func`
+  type (the D-0067 deferral), so `callable` classifies function values soundly.
 - **`dir` on an enum value**, and **`dir` listing methods / interface members**.
 - **Static `isinstance` against an interface** (conformance) and the
   **enum-variant runtime refinement**.
