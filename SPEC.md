@@ -826,6 +826,18 @@ connect("localhost", tls=True)
 connect(host="localhost", port=80)
 ```
 
+**Argument evaluation order (I#1922)** — a call's argument expressions are
+evaluated **left to right in the order they are written**, regardless of which
+parameter each binds to; the resulting values are only then placed into their
+parameter slots. So in `h(y=f(), x=g())` the side effects of `f()` run before
+`g()`, even though `x` precedes `y` in the declaration (matching CPython). This
+holds for every call form — free functions, methods, generic and
+interface-bounded calls, `*`/`**` spreads, the `**`-collector, and built-in
+module calls — and determines which argument's exception propagates when more
+than one can raise (the first-written one). An omitted parameter's **default**
+(D-0038) is evaluated per call **after** every explicit argument, in parameter
+order.
+
 **Keyword-only parameters (D-0095, I#496)** — a bare `*` separator in the
 parameter list makes every parameter after it keyword-only: it may only be
 supplied by name at a call site, never positionally (Python semantics). A
