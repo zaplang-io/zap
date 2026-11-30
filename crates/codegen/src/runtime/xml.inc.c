@@ -27,18 +27,36 @@ enum {
     ZAP_XTOK_ERR = -1
 };
 
+/* The cursor holds its UTF-8 source as a TRACED reference (`src`, a `ZapStr*`),
+ * not a raw interior pointer, and locates every slice by BYTE OFFSET into
+ * `src->data`. This is what keeps it sound under the precise moving Immix
+ * collector (#2115): the prelude builder (`__xml_parse` / `__xml_build`) allocates
+ * on nearly every token while the cursor is live, so a safepoint between two
+ * cursor calls can evacuate the movable `str`/`bytes` source. Because the cursor
+ * is a PRECISE object whose first (and only) pointer field is `src`, the collector
+ * rewrites `src` on a move (and marks the source reachable on both collectors);
+ * each cursor call re-derives `src->data` fresh, so no pointer is ever cached
+ * across a safepoint. A single cursor call never polls a safepoint, so `src->data`
+ * stays valid for that call's duration even across its own allocations. */
 typedef struct {
-    const char *data;
+    ZapStr *src;     /* traced: the source str/bytes object (MUST be field 0)   */
     int64_t len;
     int64_t pos;
     int64_t kind;    /* current token kind (ZAP_XTOK_*)                        */
-    int in_tag;      /* inside a start tag (expecting attrs / `>` / `/>`)       */
-    const char *nm;  /* current token name slice (OPEN / ATTR / CLOSE)         */
+    int64_t in_tag;  /* inside a start tag (expecting attrs / `>` / `/>`)       */
+    int64_t nmoff;   /* current token name slice: byte offset into src->data   */
     int64_t nmlen;
-    const char *vl;  /* current token value slice (ATTR value / TEXT), raw     */
+    int64_t vloff;   /* current token value slice: byte offset into src->data  */
     int64_t vllen;
-    int has_ent;     /* value slice contains `&` entities to decode            */
+    int64_t has_ent; /* value slice contains `&` entities to decode            */
 } ZapXmlLex;
+
+/* Precise descriptor: one traced pointer (`src`) at offset 0; the rest is leaf
+ * scalar state. Marking the cursor marks `src`, keeping the source reachable and
+ * (under the moving collector) rewriting `src` when the source is evacuated. */
+static const int32_t zap_off_xmllex[] = {(int32_t)offsetof(ZapXmlLex, src)};
+static const ZapTypeDesc zap_desc_xmllex = {(int64_t)sizeof(ZapXmlLex), ZAP_TD_PRECISE, 1,
+                                            zap_off_xmllex};
 
 static int zap_xml_is_ws(char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r';
@@ -50,27 +68,30 @@ static int zap_xml_is_name(char c) {
     return !zap_xml_is_ws(c) && c != '>' && c != '/' && c != '=';
 }
 
-/* Open a cursor over a str/bytes source (a ZapStr*). */
+/* Open a cursor over a str/bytes source (a ZapStr*). The source is retained via
+ * the cursor's traced `src` field (see the ZapXmlLex note) rather than cached as a
+ * raw interior pointer, so it survives / is relocated correctly by a moving GC. */
 void *zap_xml_lex_new(void *s) {
     ZapStr *z = (ZapStr *)s;
-    ZapXmlLex *lx = (ZapXmlLex *)zap_buf((int64_t)sizeof(ZapXmlLex));
-    lx->data = z->data;
+    ZapXmlLex *lx = (ZapXmlLex *)zap_obj(&zap_desc_xmllex);
+    lx->src = z;
     lx->len = z->len;
     lx->pos = 0;
     lx->kind = ZAP_XTOK_END;
     lx->in_tag = 0;
-    lx->nm = NULL;
+    lx->nmoff = 0;
     lx->nmlen = 0;
-    lx->vl = NULL;
+    lx->vloff = 0;
     lx->vllen = 0;
     lx->has_ent = 0;
     return lx;
 }
 
-/* Advance to and classify the next token; returns (and stores) its kind. */
+/* Advance to and classify the next token; returns (and stores) its kind. `d` is
+ * re-derived from the traced source on entry and is never cached across a call. */
 int64_t zap_xml_lex_next(void *h) {
     ZapXmlLex *lx = (ZapXmlLex *)h;
-    const char *d = lx->data;
+    const char *d = lx->src->data;
     int64_t n = lx->len;
 
     if (lx->in_tag) {
@@ -103,7 +124,7 @@ int64_t zap_xml_lex_next(void *h) {
         while (ne < n && zap_xml_is_name(d[ne])) {
             ne++;
         }
-        lx->nm = d + ns;
+        lx->nmoff = ns;
         lx->nmlen = ne - ns;
         int64_t j = ne;
         while (j < n && zap_xml_is_ws(d[j])) {
@@ -125,7 +146,7 @@ int64_t zap_xml_lex_next(void *h) {
                     }
                     j++;
                 }
-                lx->vl = d + vs;
+                lx->vloff = vs;
                 lx->vllen = j - vs;
                 lx->has_ent = ent;
                 lx->pos = (j < n) ? j + 1 : n; /* consume the closing quote */
@@ -139,14 +160,14 @@ int64_t zap_xml_lex_next(void *h) {
                     }
                     j++;
                 }
-                lx->vl = d + vs;
+                lx->vloff = vs;
                 lx->vllen = j - vs;
                 lx->has_ent = ent;
                 lx->pos = j;
             }
         } else {
             /* value-less attribute (lenient). */
-            lx->vl = d + ne;
+            lx->vloff = ne;
             lx->vllen = 0;
             lx->has_ent = 0;
             lx->pos = j;
@@ -173,7 +194,7 @@ int64_t zap_xml_lex_next(void *h) {
                 }
                 i++;
             }
-            lx->vl = d + ts;
+            lx->vloff = ts;
             lx->vllen = i - ts;
             lx->has_ent = ent;
             lx->pos = i;
@@ -206,7 +227,7 @@ int64_t zap_xml_lex_next(void *h) {
             while (ce < n && !(ce + 2 < n && d[ce] == ']' && d[ce + 1] == ']' && d[ce + 2] == '>')) {
                 ce++;
             }
-            lx->vl = d + cs;
+            lx->vloff = cs;
             lx->vllen = ce - cs;
             lx->has_ent = 0;
             lx->pos = (ce + 2 < n) ? ce + 3 : n;
@@ -230,7 +251,7 @@ int64_t zap_xml_lex_next(void *h) {
             while (ne < n && zap_xml_is_name(d[ne])) {
                 ne++;
             }
-            lx->nm = d + ns;
+            lx->nmoff = ns;
             lx->nmlen = ne - ns;
             int64_t j = ne;
             while (j < n && d[j] != '>') {
@@ -246,7 +267,7 @@ int64_t zap_xml_lex_next(void *h) {
         while (ne < n && zap_xml_is_name(d[ne])) {
             ne++;
         }
-        lx->nm = d + ns;
+        lx->nmoff = ns;
         lx->nmlen = ne - ns;
         lx->pos = ne;
         lx->in_tag = 1;
@@ -255,10 +276,12 @@ int64_t zap_xml_lex_next(void *h) {
     }
 }
 
-/* The current token's name (OPEN / ATTR / CLOSE). */
+/* The current token's name (OPEN / ATTR / CLOSE). The source pointer is re-derived
+ * from the traced `src` here (never cached across the earlier `_lex_next`), and the
+ * copy in `zap_str_new` runs within this one call, so no move can invalidate it. */
 void *zap_xml_lex_name(void *h) {
     ZapXmlLex *lx = (ZapXmlLex *)h;
-    return zap_str_new(lx->nm, lx->nmlen);
+    return zap_str_new(lx->src->data + lx->nmoff, lx->nmlen);
 }
 
 /* Encode a Unicode code point as UTF-8 into `out`; returns the byte count. */
@@ -366,14 +389,16 @@ static int64_t zap_xml_decode(const char *s, int64_t n, char *out) {
     return o;
 }
 
-/* The current token's value (ATTR value / TEXT content), entity-decoded. */
+/* The current token's value (ATTR value / TEXT content), entity-decoded. The
+ * source pointer is re-derived from the traced `src` at each use (after `zap_buf`
+ * in the entity path), so no allocation in this call can leave it dangling. */
 void *zap_xml_lex_value(void *h) {
     ZapXmlLex *lx = (ZapXmlLex *)h;
     if (!lx->has_ent) {
-        return zap_str_new(lx->vl, lx->vllen);
+        return zap_str_new(lx->src->data + lx->vloff, lx->vllen);
     }
     char *out = (char *)zap_buf(lx->vllen > 0 ? lx->vllen : 1);
-    int64_t o = zap_xml_decode(lx->vl, lx->vllen, out);
+    int64_t o = zap_xml_decode(lx->src->data + lx->vloff, lx->vllen, out);
     return zap_str_new(out, o);
 }
 
