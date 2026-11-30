@@ -1,0 +1,37 @@
+== case: deque_basic ==
+3
+0
+2
+0
+2
+1
+1
+9
+8
+1
+0
+== case: deque_generic_body ==
+202
+203
+== case: deque_maxlen ==
+3
+2
+4
+3
+0
+3
+3
+== case: deque_str ==
+3
+a
+c
+a
+b
+c
+a
+c
+1
+0
+y
+z
+2

@@ -1,0 +1,63 @@
+== case: id_stable_across_gc_2192 ==
+True
+True
+True
+True
+ok
+== case: omitted_default_infer ==
+False
+True
+message
+42
+-1
+7
+False
+named
+== case: operator_derive ==
+p == q
+p < r
+Point(x=1, tag='a')
+2
+q in s
+t not in s
+100
+200
+== case: operator_index_call ==
+15
+40
+3
+11 in g
+99 not in g
+== case: reflected_ops_runtime ==
+13
+7
+8.0
+8
+16
+True
+False
+True
+False
+21
+caught over limit
+== case: type_alias ==
+42
+3
+4
+7
+6
+9
+== case: typed_attr_2191_set ==
+42
+new
+42
+new
+142
+== case: variadic_args ==
+0
+6
+30
+18
+0
+4
+9

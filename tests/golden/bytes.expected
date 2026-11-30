@@ -1,0 +1,42 @@
+== case: bytes_basics ==
+5
+104
+111
+111
+ell
+3
+hlo
+2
+104
+hi
+True
+False
+abcd
+0
+café
+True
+== case: bytes_sha256 ==
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+3c48591d8d098a4538f5e013dfcf406e948eac4d3277b10bf614e295d6068179
+== case: bytes_translate ==
+hello
+256
+ABcAB
+zzz
+TGCATGCA
+CTAATGT
+0
+abc
+BcB
+True
+True
+1
+0
+2
+True
+== case: bytes_translate_reject ==
+short-table-caught
+long-table-caught
+maketrans-len-caught
+bZnZnZ

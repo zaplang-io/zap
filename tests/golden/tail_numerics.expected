@@ -1,0 +1,332 @@
+== case: bigint_division ==
+ss_q=80004
+ss_r=4941
+ms_q=123456788148148161864197434840
+ms_r=741412909
+near_q=3
+near_r=1
+big_q=2187250724783011924359533513123041951465806375068497877585560900622632995714409524366285591097114623
+big_r=1161668620983107321862
+longdiv_q=0
+longdiv_r=5
+addback_q=640053447
+addback_r=52507287660550035351322038001
+sgn_pp_q=800000007290000066
+sgn_pp_r=42039580317993957966
+sgn_pp_id=0
+sgn_pn_q=-800000007290000067
+sgn_pn_r=-81417208694351720935
+sgn_pn_id=0
+sgn_np_q=-800000007290000067
+sgn_np_r=81417208694351720935
+sgn_np_id=0
+sgn_nn_q=800000007290000066
+sgn_nn_r=-42039580317993957966
+sgn_nn_id=0
+by1_q=2037035976334486086268445688409378161051468393665936250636142984655581756222139699589808905
+by1_r=0
+bym1_q=-2037035976334486086268445688409378161051468393665936250636142984655581756222139699589808905
+bym1_r=0
+zero_q=0
+zero_r=0
+eq_q=1
+eq_r=0
+eqneg_q=-1
+eqneg_r=0
+p2_limb_q=18446744073709551616
+p2_limb_r=0
+p2_mid_q=158456325028528675187087900672
+p2_mid_r=5
+p2_off_q=87112285931760246641901533019663016919295
+p2_off_r=18446744073709551361
+loop_sum=3000
+divzero_q=caught
+divzero_r=caught
+== case: bitfield_pack ==
+7
+-8
+1
+1
+-1
+7
+5
+1
+1
+0
+7
+5
+7
+-1
+1
+2
+1
+3
+-4
+1
+0
+== case: decimal_module ==
+exact_sum 0.3 True
+parse_fixed 1.50 -0.001
+parse_int 42 -7
+parse_leadzero 123 0.5
+parse_dot 1 42
+parse_ws 3.14
+parse_sci 1.5E+3 0.01
+parse_bigexp 9.99E+5 1E+10
+zero_scale 0.00 0
+big_sum 123456789012345678901234567890.12350
+big_mul 9999999999999999999800000000000000000001
+add_scale 3.75
+sub 3.90
+sub_neg -2
+mul_scale 2.2500
+mul_zero 0.00
+div_exact 0.5 0.25
+div_ten 0.1
+div_third_28 0.3333333333333333333333333333
+div_third_5 0.33333
+div_seventh_10 0.1428571429
+div_neg -1.666666666666666666666666667
+div_rounding 0.7
+round_half_even 2 4
+round_half_up 3
+round_half_down 2
+round_down 2
+round_up 3
+round_floor -3 2
+round_ceiling -2 3
+round_05up 1 2
+cents_even 1.00
+cents_default 20.00
+cents_neg -1.01
+scale_up 1.5000
+to_integral 3
+eq_scale True
+cmp True True
+ne True
+cmp_neg True True
+to_int_trunc 1 -1
+to_int_big 999
+exponent -3 0
+is_zero True False
+from_float 1.25 0.5
+cart_total 15.00
+caught_parse
+caught_divzero
+caught_badmode
+== case: divide_by_zero_caught ==
+before
+caught div
+integer division or modulo by zero
+cleanup
+caught mod
+after
+== case: duration ==
+2000000000
+500000000
+2500000000
+1500000000
+1500000000
+False
+True
+True
+2.0
+500.0
+7.0
+2021-01-02T01:01:01
+90061000000000
+90061.0
+1609459201
+== case: float_div_zero_raises ==
+caught
+== case: float_format_wide ==
+102
+== case: float_shortest_repr ==
+0.3333333333333333
+0.30000000000000004
+1000000000000000.0
+1e+16
+0.0001
+1e-05
+-0.0
+5e-324
+1.7976931348623157e+308
+== case: floored_modulo ==
+1
+-1
+2
+-3
+1
+-7
+7
+-1
+9
+7
+== case: hex_codec ==
+666f6f626172
+00ff10
+deadbeef
+hello
+255
+3
+== case: int32_decimal ==
+72
+72
+72
+Box(n=65, c='Z')
+(72, 'Z')
+[72, 65]
+{'k': 90}
+== case: int8_int16_scalars ==
+-106
+56
+-56
+106
+-126
+44
+126
+-128
+-5536
+5536
+4464
+30100
+-5
+-5
+True
+== case: int_base_bytes_print ==
+255
+10
+511
+35
+5
+255
+-2
+42
+int-empty:valueerror
+int-baddigit:valueerror
+int-badbase:valueerror
+0
+4
+bytes-neg:valueerror
+a, b
+xy
+a-b-c!
+end-only
+123
+flushed
+file:to-file
+== case: int_pow_negative_raises ==
+caught
+== case: intmin_floordiv_wrap ==
+-9223372036854775808
+-9223372036854775808
+0
+== case: math_fma ==
+10.0
+0.25
+0.0
+3.5
+105
+== case: math_module ==
+1.4142135623730951
+1024.0
+3.0
+4.0
+-2.0
+5.0
+5.5
+1.0
+3.141592653589793
+3
+3
+4
+100
+== case: shift_overflow_defined ==
+0
+-1
+== case: shift_valuerror_negative ==
+caught
+== case: statistics_module ==
+mean 2.5 3.0
+fmean 2.5 0.1
+hmean_exact 2.0
+median 2.0 2.5
+median_lohi 2.0 3.0 2.0 2.0
+mode 3.0 1.0 5.0 1.0
+multimode_ties [1.0, 2.0]
+multimode_all [1.0, 2.0, 3.0]
+multimode_empty []
+variance 2.5 2.0
+variance_xbar 1.0
+pvariance_mu 1.0
+q_default [1.25, 2.5, 3.75]
+q_excl [1.25, 2.5, 3.75]
+q_incl [1.75, 2.5, 3.25]
+q_incl_defn [1.75, 2.5, 3.25]
+cov 1.0
+corr 1.0 -1.0
+linreg 2.0 0.0
+linreg_prop 2.0 0.0
+geomean_ok
+geomean_exact_ok
+hmean_ok
+stdev_ok
+stdev_xbar_ok
+mean_empty
+mode_empty
+variance_one
+stdev_one
+geomean_nonpos
+geomean_zero
+hmean_nonpos
+quantiles_one
+quantiles_n0
+quantiles_method
+cov_one
+cov_mismatch
+corr_constant
+linreg_constant
+== case: unsigned_index ==
+99
+20
+50
+40
+50
+10
+list index 9223372036854775807 out of range (len 5)
+40
+7
+200
+== case: unsigned_ints ==
+255
+65535
+4294967295
+18446744073709551615
+44
+44
+True
+False
+9223372036854775807
+1
+9223372036854775807
+15
+15
+1024
+-1
+100
+14
+250
+== case: width_stable_ints ==
+44
+206
+32
+4464
+705032704
+-294967296
+4
+700
+4000000000
+0
+0
+-2147483648
+0

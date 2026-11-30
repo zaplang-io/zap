@@ -1,0 +1,257 @@
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 5 cases,
+# one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
+# Strategy: bin-packed (no symbol rename).
+
+# === case: yaml_derive_optional ===
+# Golden fixture: `@derive(Yaml)` round-trips a top-level `Optional[T]` field
+# (#1514). Regression for the miscompile where an `Optional` field lowered to a
+# call to a non-existent `Optional$T__to_yaml` — an unresolved external symbol
+# that only the LLVM build caught, because `gen_yaml_to_method` recursed into the
+# `Optional` aggregate as if it were a nested `@derive(Yaml)` struct.
+#
+# The fix gives Yaml parity with `@derive(Json)` (I#165 / D-0065): `to_yaml` emits
+# `name: <inner>` when `Some` and `name: null` when `None`; `from_yaml` — which
+# shares the JSON `from_json_value` decode core — maps an absent key or an
+# explicit `null` back to `None`, so the field round-trips. Covers a scalar
+# payload and a nested `@derive(Yaml)` struct payload, both `Some` and `None`.
+@derive(Yaml)
+struct Addr:
+    str city
+    int64 zip
+
+@derive(Yaml)
+struct Rec:
+    str name
+    Optional[int64] age
+    Optional[Addr] addr
+
+def c0_main():
+    # Some scalar + Some nested struct: the scalar encodes inline, the struct as
+    # an indented block.
+    auto r = Rec(
+        name="ada",
+        age=Optional.Some(42),
+        addr=Optional.Some(Addr(city="paris", zip=75001)),
+    )
+    print(r.to_yaml())
+    auto v = Rec.from_yaml(r.to_yaml())
+    print(v.name)  # ada
+    print(v.age.unwrap())  # 42
+    print(v.addr.unwrap().city)  # paris
+    print(v.addr.unwrap().zip)  # 75001
+
+    # None scalar + None nested struct: both emit `null`, decode back to `None`.
+    auto r2 = Rec(name="bob", age=None, addr=None)
+    print(r2.to_yaml())
+    auto v2 = Rec.from_yaml(r2.to_yaml())
+    print(v2.name)  # bob
+    print(v2.age.is_none())  # True
+    print(v2.addr.is_none())  # True
+
+# === case: yaml_dump_load ===
+# Golden fixture: yaml.dump -> yaml.load round-trip over the JsonValue DOM
+# (I#149, D-0063). `dump` emits block YAML (nested mapping + a nested block
+# sequence); re-`load`ing that text must reproduce the same values.
+
+def c1_main():
+    auto v1 = yaml.load(
+        "name: svc\nport: 90\nnested:\n  flag: false\n  items:\n    - 1\n    - 2\n",
+    )
+    auto text = yaml.dump(v1)
+    auto v2 = yaml.load(text)
+    match v2:
+        case JsonValue.Object(m):
+            match m["name"]:
+                case JsonValue.Str(s):
+                    print(s)  # svc
+                case _:
+                    print("?")
+            match m["port"]:
+                case JsonValue.Int(i):
+                    print(i)  # 90
+                case _:
+                    print("?")
+            match m["nested"]:
+                case JsonValue.Object(inner):
+                    match inner["flag"]:
+                        case JsonValue.Bool(b):
+                            if b:
+                                print(1)
+                            else:
+                                print(0)  # 0
+                        case _:
+                            print("?")
+                    match inner["items"]:
+                        case JsonValue.Array(xs):
+                            print(len(xs))  # 2
+                            match xs[1]:
+                                case JsonValue.Int(i):
+                                    print(i)  # 2
+                                case _:
+                                    print("?")
+                        case _:
+                            print("?")
+                case _:
+                    print("?")
+        case _:
+            print("notobject")
+
+# === case: yaml_flow ===
+# Golden fixture: yaml.load flow style (I#149, D-0063). The supported flow
+# subset is JSON-compatible, so flow collections pass through the YAML->JSON
+# transpiler verbatim and parse via the json tokenizer.
+
+def c2_main():
+    auto d = yaml.load("{\"a\": 1, \"b\": [10, 20, 30], \"c\": \"hi\"}")
+    match d:
+        case JsonValue.Object(m):
+            match m["a"]:
+                case JsonValue.Int(i):
+                    print(i)  # 1
+                case _:
+                    print("?")
+            match m["b"]:
+                case JsonValue.Array(xs):
+                    print(len(xs))  # 3
+                    match xs[2]:
+                        case JsonValue.Int(i):
+                            print(i)  # 30
+                        case _:
+                            print("?")
+                case _:
+                    print("?")
+            match m["c"]:
+                case JsonValue.Str(s):
+                    print(s)  # hi
+                case _:
+                    print("?")
+        case _:
+            print("notobject")
+
+# === case: yaml_load_config ===
+# Golden fixture: yaml.load over a representative config (I#149, D-0063) — a
+# block mapping with a nested mapping, a block sequence, scalars of every kind,
+# and a comment. Asserts the shared JsonValue DOM the YAML->JSON transpiler
+# builds (YAML 1.2 is a JSON superset, so `load` reuses JsonValue).
+
+def describe(JsonValue v) -> str:
+    match v:
+        case JsonValue.Null:
+            return "null"
+        case JsonValue.Bool(b):
+            return "bool"
+        case JsonValue.Int(i):
+            return "int"
+        case JsonValue.Float(f):
+            return "float"
+        case JsonValue.Str(s):
+            return "str"
+        case JsonValue.Array(items):
+            return "array"
+        case JsonValue.Object(fields):
+            return "object"
+
+def c3_main():
+    auto doc = yaml.load(
+        "# service config\nname: web\nport: 8080\ndebug: true\nratio: 1.5\ntags:\n  - alpha\n  - beta\ndb:\n  host: localhost\n  pool: 5\n",
+    )
+    match doc:
+        case JsonValue.Object(fields):
+            match fields["name"]:
+                case JsonValue.Str(s):
+                    print(s)  # web
+                case _:
+                    print("?")
+            match fields["port"]:
+                case JsonValue.Int(i):
+                    print(i)  # 8080
+                case _:
+                    print("?")
+            match fields["debug"]:
+                case JsonValue.Bool(b):
+                    if b:
+                        print(1)  # 1
+                    else:
+                        print(0)
+                case _:
+                    print("?")
+            print(describe(fields["ratio"]))  # float
+            print(describe(fields["tags"]))  # array
+            match fields["tags"]:
+                case JsonValue.Array(items):
+                    print(len(items))  # 2
+                    match items[0]:
+                        case JsonValue.Str(s):
+                            print(s)  # alpha
+                        case _:
+                            print("?")
+                case _:
+                    print("?")
+            match fields["db"]:
+                case JsonValue.Object(inner):
+                    match inner["host"]:
+                        case JsonValue.Str(s):
+                            print(s)  # localhost
+                        case _:
+                            print("?")
+                    match inner["pool"]:
+                        case JsonValue.Int(i):
+                            print(i)  # 5
+                        case _:
+                            print("?")
+                case _:
+                    print("?")
+        case _:
+            print("notobject")
+
+# === case: yaml_load_gc_1799 ===
+# #1799 — `yaml.load` shares the JSON tokenizer (it converts the YAML source to
+# JSON text and drives the same cursor through the prelude DOM builders). So the
+# same traced-source fix must hold for YAML: the (temporary) converted-JSON
+# source must stay reachable and valid across any moving collection during the
+# parse. We fragment the heap, load a block mapping with a nested string
+# sequence, force collections around it, and read the decoded scalars back.
+
+def churn(int64 n):
+    for i in range(0, n):
+        auto s = "yaml-churn-yaml-churn" + str(i)
+        auto t = [s, s]
+
+
+def c4_main():
+    churn(60000)
+    auto v = yaml.load("name: service\nitems:\n  - alpha\n  - beta\n  - gamma\n")
+    gc.collect()
+    churn(60000)
+    gc.collect()
+    match v:
+        case JsonValue.Object(m):
+            match m["name"]:
+                case JsonValue.Str(s):
+                    print(s)
+                case _:
+                    print("?")
+            match m["items"]:
+                case JsonValue.Array(xs):
+                    print(len(xs))
+                    match xs[1]:
+                        case JsonValue.Str(s):
+                            print(s)
+                        case _:
+                            print("?")
+                case _:
+                    print("?")
+        case _:
+            print("notobject")
+
+def main():
+    print("== case: yaml_derive_optional ==")
+    c0_main()
+    print("== case: yaml_dump_load ==")
+    c1_main()
+    print("== case: yaml_flow ==")
+    c2_main()
+    print("== case: yaml_load_config ==")
+    c3_main()
+    print("== case: yaml_load_gc_1799 ==")
+    c4_main()

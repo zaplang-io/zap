@@ -1,0 +1,44 @@
+== case: soft_contextual_keywords_tier2 ==
+w
+build
+False
+now
+3.12
+w/3.12
+3
+unsafe-ok
+when-ok
+w
+== case: type_handle_1730 ==
+int64
+float64
+bool
+str
+list
+Point
+Shape
+int64
+str
+Point
+True
+False
+True
+True
+True
+True
+True
+False
+int64
+True
+True
+False
+True
+True
+False
+== case: type_handle_gc_survive_1730 ==
+int64
+str
+list
+True
+True
+ok

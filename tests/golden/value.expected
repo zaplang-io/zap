@@ -1,0 +1,26 @@
+== case: value_struct_abi ==
+3.0
+4.0
+4.0
+3.0
+10
+10
+109
+== case: value_struct_autokey ==
+100
+200
+1
+True
+False
+2
+hi
+1
+7
+1
+== case: value_struct_interface ==
+6.0
+10000.0
+rect
+20.0
+square
+36.0

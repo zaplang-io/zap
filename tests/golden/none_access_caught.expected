@@ -1,7 +1,0 @@
-before
-caught NullReferenceError
-cleanup
-caught as Exception
-propagated past ValueError
-3
-after

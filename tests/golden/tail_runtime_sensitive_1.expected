@@ -1,0 +1,12 @@
+== case: atomicarray_cas_stress ==
+100000
+== case: coroutine_switch_gc_stress ==
+total 95872
+== case: select_enclosing_deadline_cancels ==
+enclosing deadline cancelled the parked select as Cancelled
+iterations: 8
+== case: select_scope_cancel_variants ==
+A: innermost of three nested scopes woke the select
+B: multi-case select woken exactly once by the deadline
+C: sibling failure cancelled and drained the parked select
+variants: 3

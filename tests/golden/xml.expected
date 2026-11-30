@@ -1,0 +1,47 @@
+== case: xml_aws_shapes ==
+2
+a
+b
+3
+x
+y
+z
+<Object key="photo.jpg"/>
+photo.jpg
+<CreateBucketConfiguration><LocationConstraint>us-west-2</LocationConstraint></CreateBucketConfiguration>
+urn:aws
+AccessDenied
+denied
+abc
+NoSuchKey
+missing
+== case: xml_cursor_gc_survive ==
+A 30000 0
+B 0
+C 0
+D 0
+== case: xml_parse ==
+Root
+urn:ex
+1
+urn:ex
+Alice
+2
+Alice
+Bob
+no-nope
+r:Root
+Root
+urn:r
+Child
+urn:r
+x<y&z
+1 < 2 & 3 A B
+== case: xml_roundtrip ==
+<Config xmlns="urn:s3"><Name>my-bucket</Name><Versioning/></Config>
+roundtrip-ok
+<Msg>a &lt; b &amp; c &gt; d</Msg>
+a < b & c > d
+<E v="x&lt;y&amp;z&quot;w"/>
+x<y&z"w
+<D k="2"/>

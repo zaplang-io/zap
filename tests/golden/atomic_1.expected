@@ -1,0 +1,19 @@
+== case: atomic_cas ==
+80000
+== case: atomic_field_default ==
+0
+7
+0
+42
+client
+5
+10
+99
+10
+1
+0
+7
+0
+0
+7
+5

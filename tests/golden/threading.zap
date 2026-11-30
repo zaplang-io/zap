@@ -1,0 +1,124 @@
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 4 cases,
+# one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
+# Strategy: bin-packed (no symbol rename).
+
+import time
+
+# === case: threading_counter ===
+# Golden (I#175): N Python-threading-shaped OS threads each do atomic add(1) on
+# ONE shared Atomic[int64] box, joined by the caller. Mirrors atomic_counter but
+# over real OS threads instead of coroutines: each Thread is a coroutine pinned
+# to its own dedicated OS thread (beyond MAXPROCS), so the shared box is reached
+# through the ordinary shadow-stack roots and the add is still an indivisible
+# atomicrmw. The exact total (8 * 10000) proves no lost updates and a clean join
+# across both collectors; no heap-byte assertions (order-independent sum).
+def worker(Atomic[int64] a, int64 iters):
+    for i in range(0, iters):
+        a.add(1)
+
+def c0_main() -> int64:
+    Atomic[int64] a = Atomic(0)
+    auto iters = 10000
+    list[Thread] ts = []
+    for k in range(0, 8):
+        ts.append(threading.Thread(target=lambda: worker(a, iters)))
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    print(a.load())
+    return 0
+
+# === case: threading_daemon ===
+# Golden (I#175): a daemon thread must NOT keep the program alive. main starts a
+# daemon Thread that sleeps forever and never join()s it, then returns. A daemon
+# thread's dedicated OS thread is excluded from every program-exit join barrier
+# (ded_joinable=0 and not registered in g_live), so the process exits promptly
+# and prints only "main done" — if daemon exclusion were broken this would hang
+# until the 60s harness timeout. Deterministic output; no heap-byte assertions.
+
+def spin():
+    while True:
+        time.sleep(0.05)
+
+def c1_main() -> int64:
+    auto t = threading.Thread(target=spin, daemon=True)
+    t.start()
+    print("main done")
+    return 0
+
+# === case: threading_event ===
+# Golden (I#175): cross-thread Event signaling. A worker thread blocks in
+# e.wait() until main calls e.set_(); the join then guarantees the worker ran,
+# so the shared cell reads 7 deterministically regardless of which side reaches
+# the event first.
+def waiter(Event e, list[int64] out):
+    e.wait()
+    out[0] = 7
+
+def c2_main() -> int64:
+    auto e = threading.Event()
+    list[int64] out = [0]
+    auto t = threading.Thread(target=lambda: waiter(e, out))
+    t.start()
+    e.set_()
+    t.join()
+    print(out[0])
+    return 0
+
+# === case: threading_primitives ===
+# Golden (I#175): single-thread mechanics of the shared sync primitives through
+# the Python-shaped threading surface — RLock reentrancy, Semaphore permit
+# counting with a timed acquire, Event set/clear/is_set/timed-wait, and the
+# Condition acquire/notify/release path with no waiter. Deterministic outcomes
+# (the two timed waits elapse their short timeout and report False); no
+# heap-byte assertions.
+def b2i(bool x) -> int64:
+    if x:
+        return 1
+    return 0
+
+def c3_main() -> int64:
+    auto r = threading.RLock()
+    r.acquire()
+    r.acquire()
+    print(b2i(r.try_acquire()))
+    r.release()
+    r.release()
+    r.release()
+
+    auto s = threading.Semaphore(2)
+    s.acquire()
+    s.acquire()
+    print(b2i(s.acquire_timeout(0.01)))
+    s.release()
+    print(b2i(s.acquire_timeout(0.01)))
+
+    auto e = threading.Event()
+    print(b2i(e.is_set()))
+    e.set_()
+    print(b2i(e.is_set()))
+    e.wait()
+    print(b2i(e.wait_timeout(0.01)))
+    e.clear()
+    print(b2i(e.is_set()))
+    print(b2i(e.wait_timeout(0.01)))
+
+    auto c = threading.Condition()
+    c.acquire()
+    c.notify(1)
+    c.notify_all()
+    c.release()
+
+    print(999)
+    return 0
+
+def main():
+    print("== case: threading_counter ==")
+    c0_main()
+    print("== case: threading_daemon ==")
+    c1_main()
+    print("== case: threading_event ==")
+    c2_main()
+    print("== case: threading_primitives ==")
+    c3_main()

@@ -1,0 +1,20 @@
+== case: vars_basic_1732 ==
+1.0
+2.0
+origin
+7
+True
+5
+== case: vars_empty_1732 ==
+0
+False
+== case: vars_nested_1732 ==
+2
+42
+deep
+t
+== case: vars_snapshot_1732 ==
+99
+1
+7
+99

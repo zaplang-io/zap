@@ -1,0 +1,9 @@
+== case: with_early_return ==
+enter
+in with
+exit
+42
+== case: with_expect_raises ==
+raise was caught
+== case: with_lock ==
+40000

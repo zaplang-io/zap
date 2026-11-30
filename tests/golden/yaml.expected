@@ -1,0 +1,43 @@
+== case: yaml_derive_optional ==
+name: "ada"
+age: 42
+addr:
+  city: "paris"
+  zip: 75001
+
+ada
+42
+paris
+75001
+name: "bob"
+age: null
+addr: null
+
+bob
+True
+True
+== case: yaml_dump_load ==
+svc
+90
+0
+2
+2
+== case: yaml_flow ==
+1
+3
+30
+hi
+== case: yaml_load_config ==
+web
+8080
+1
+float
+array
+2
+alpha
+localhost
+5
+== case: yaml_load_gc_1799 ==
+service
+3
+beta

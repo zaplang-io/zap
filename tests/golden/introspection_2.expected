@@ -1,0 +1,20 @@
+== case: introspection_dir_members ==
+4
+x
+y
+norm
+scaled
+--
+Dot
+Box
+kind
+--
+volume
+area
+== case: introspection_isinstance_enum ==
+True
+False
+False
+True
+True
+False

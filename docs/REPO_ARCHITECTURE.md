@@ -215,6 +215,31 @@ should land with one or more. Two rules bite people:
   `zap fmt --check tests/golden`. The **doctest** runner (`zap test --doc`,
   D-0074) executes ` ```zap ` docstring blocks via the REPL session.
 
+### Merged fixtures (epic #2206, decisions/tooling/2206-golden-fixture-merge.md)
+
+To cut the per-fixture link + process-spawn + LLVM-setup overhead — which the
+harness pays once per fixture and which dominates the heavy CI legs — many
+same-class **positive** fixtures are concatenated into a single `.zap`/`.expected`
+that compiles, links and runs **once**. Each case prints a `== case: <stem> ==`
+banner to stdout before its own output, so a golden diff still localizes to the
+exact case; cases are in sorted stem order. A merged file is produced one of two
+ways: colliding top-level symbols are per-case renamed `c<idx>_<name>` by
+lexer-token span (string/comment text untouched), or — where a class renders
+symbol names at runtime (`repr`/reflection) or a reference would mis-bind — the
+cases are **bin-packed** into files whose top-level names are disjoint, with no
+rename. The guard test `merged_fixtures_follow_convention` (in `golden.rs`, host
+gate) enforces the banners are unique and sorted and a `*_sensitive` merged file
+carries a `.serial` sidecar (conservative lane, decisions/tooling/1305).
+
+Kept **one-per-file** (never merged): negative fixtures (`.exit`/`.stderr` — a
+case that aborts would kill its siblings in the shared `main`); `.env` fixtures
+(env is process-wide); `.skip_arch` fixtures; CLI classes whose help/usage/error
+paths call process-exit (`argparse`, `cli`); fixtures referenced by name outside
+the harness (`include_str!` examples, doc references); fixtures that define a
+top-level type named like a stdlib generic parameter (`T`/`K`/`V`, blocked on
+zaplang-io/zap#2215); and the `tests/race/*` corpus. Every merged file's
+concatenated output is verified byte-identical to the sum of its originals.
+
 Build, collector, and CI-gate mechanics (dev container, `make` targets, the two
 `push`/`pull_request` triggers, clippy/fmt gates) are in
 [`CONTRIBUTING.md`](../CONTRIBUTING.md).

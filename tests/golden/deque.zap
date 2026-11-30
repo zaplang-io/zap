@@ -1,0 +1,116 @@
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 4 cases,
+# one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
+# Strategy: bin-packed (no symbol rename).
+
+# === case: deque_basic ===
+# Golden fixture: deque both-end ops as a generic collection type (#983).
+#
+# append/appendleft push at the two ends; pop/popleft remove from them; get(i)
+# indexes from the left (0 == leftmost). `deque[int64]()` is the generic
+# constructor; the old int64-only `deque.new()` module API is gone (D-0208).
+def c0_main():
+    auto d = deque[int64]()
+    d.append(1)
+    d.append(2)
+    d.appendleft(0)
+    # d == [0, 1, 2]
+    print(len(d))
+    print(d[0])
+    print(d[2])
+    print(d.popleft())
+    print(d.pop())
+    print(len(d))
+    print(d.get(0))
+    d.appendleft(9)
+    d.append(8)
+    # d == [9, 1, 8]
+    print(d.popleft())
+    print(d.pop())
+    print(d.pop())
+    print(len(d))
+
+# === case: deque_generic_body ===
+# Golden fixture: a collection constructor over a type parameter (#983, #1013).
+#
+# `deque[T]()` / `oset[T]()` inside a generic body must monomorphise to the
+# concrete element type per instantiation — the same mechanism that makes
+# `list[T]()` work (#1013) — so a single generic helper serves int64 and str.
+def seen[T](T a, T b, T c) -> int64:
+    auto d = deque[T]()
+    d.append(a)
+    d.appendleft(b)
+    auto s = oset[T]()
+    s.add(a)
+    s.add(b)
+    s.add(c)
+    s.add(a)
+    return len(d) * 100 + len(s)
+
+def c1_main():
+    print(seen[int64](1, 2, 1))
+    print(seen[str]("x", "y", "z"))
+
+# === case: deque_maxlen ===
+# Golden fixture: bounded deque (maxlen ring) as a generic collection (#983).
+#
+# `deque[T](maxlen=n)` is a fixed n-slot ring: once full, append drops the
+# leftmost element and appendleft drops the rightmost (Python's maxlen
+# semantics). Replaces the old int64-only `deque.bounded(n)` module API (D-0208).
+def c2_main():
+    auto d = deque[int64](maxlen=3)
+    d.append(1)
+    d.append(2)
+    d.append(3)
+    print(len(d))
+    d.append(4)
+    # full: 1 dropped -> [2, 3, 4]
+    print(d.get(0))
+    print(d.get(2))
+    print(len(d))
+    d.appendleft(0)
+    # full: 4 dropped -> [0, 2, 3]
+    print(d.get(0))
+    print(d.get(2))
+    print(len(d))
+
+# === case: deque_str ===
+# Golden fixture: a deque of strings + iteration + bounded eviction (#983).
+#
+# The re-skinned `deque[T]` is generic over its element type, so a `deque[str]`
+# stores pointer (string) elements — GC-traced via the ZAP_TD_DEQUE arm — and
+# `for x in d` walks a left-to-right snapshot. Bounded eviction works for any T.
+def c3_main():
+    auto d = deque[str]()
+    d.append("b")
+    d.append("c")
+    d.appendleft("a")
+    # d == [a, b, c]
+    print(len(d))
+    print(d.get(0))
+    print(d.get(2))
+    for x in d:
+        print(x)
+    print(d.popleft())
+    print(d.pop())
+    print(len(d))
+    d.clear()
+    print(len(d))
+    # bounded: a 2-slot ring evicts the far end on overflow
+    auto q = deque[str](maxlen=2)
+    q.append("x")
+    q.append("y")
+    q.append("z")
+    # full: "x" dropped -> [y, z]
+    print(q.get(0))
+    print(q.get(1))
+    print(len(q))
+
+def main():
+    print("== case: deque_basic ==")
+    c0_main()
+    print("== case: deque_generic_body ==")
+    c1_main()
+    print("== case: deque_maxlen ==")
+    c2_main()
+    print("== case: deque_str ==")
+    c3_main()

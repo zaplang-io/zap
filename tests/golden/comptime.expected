@@ -1,0 +1,15 @@
+== case: comptime_early_return_fold ==
+ok
+supported
+fallback-ran
+unsupported
+caught
+== case: comptime_for_fields ==
+10
+20
+== case: comptime_kind_guard ==
+10
+20
+== case: comptime_recursive_element_codec ==
+True
+True

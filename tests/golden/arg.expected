@@ -1,0 +1,10 @@
+== case: arg_eval_order_bounded_method ==
+b
+a
+x=1 y=2
+12
+== case: arg_eval_order_exception ==
+y-written-first
+== case: arg_eval_order_value_struct_copy ==
+first.n=1 second=0
+999

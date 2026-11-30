@@ -1,0 +1,24 @@
+== case: introspection_callable ==
+True
+True
+True
+True
+True
+False
+False
+== case: introspection_dir_enumvalue ==
+3
+Red
+Green
+Blue
+2
+Dot
+Box
+2
+Dot
+Box
+3
+North
+South
+flip
+True

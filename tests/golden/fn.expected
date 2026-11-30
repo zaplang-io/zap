@@ -1,0 +1,13 @@
+== case: fn_decorator_bind_object ==
+run cmd:greet
+opt --count
+Hello World
+== case: fn_decorator_reflect ==
+list_users @Route
+list_users @audited
+no @Nope
+Route, audited
+== case: fn_decorator_register ==
+registered /hello -> hello world
+registered /bye -> bye world
+ready

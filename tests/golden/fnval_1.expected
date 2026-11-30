@@ -1,0 +1,12 @@
+== case: fnval_apply ==
+11
+20
+7
+== case: fnval_closure_capture ==
+15
+110
+6
+== case: fnval_struct_handler ==
+200
+404
+201
