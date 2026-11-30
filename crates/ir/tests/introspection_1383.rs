@@ -135,6 +135,59 @@ fn dir_of_an_enum_type_name_builds_a_list_of_variant_names() {
 }
 
 #[test]
+fn dir_of_a_tier1_enum_value_builds_the_variant_name_list() {
+    // #2190: an enum VALUE yields the same variant-name list as the type name.
+    // A tier-1 enum's value carries a bare-discriminant ZIR type (`Enum(id)`),
+    // from which lowering recovers the enum name via the registry — no runtime
+    // type recovery, so this works on the bare host-lowering path (empty map).
+    let insts = lower_main_insts(&format!(
+        "{COLOR}def main():\n    Color c = Color.Green\n    auto d = dir(c)\n"
+    ));
+    assert_eq!(calls_to(&insts, "zap_list_new"), 1);
+    assert_eq!(
+        calls_to(&insts, "zap_list_push_ptr"),
+        3,
+        "Color has three variants"
+    );
+    assert_eq!(dir_pushed_names(&insts), vec!["Red", "Green", "Blue"]);
+}
+
+#[test]
+fn dir_of_a_tier3_enum_value_builds_the_variant_name_list() {
+    // #2190: a tier-3 (data-carrying) enum value is a tagged-struct pointer whose
+    // `sid` maps back to the enum (not the synthetic struct fields) via the
+    // registry, so `dir` lists the variant names.
+    let src = "enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Dot\n    auto d = dir(s)\n";
+    let insts = lower_main_insts(src);
+    assert_eq!(calls_to(&insts, "zap_list_new"), 1);
+    assert_eq!(calls_to(&insts, "zap_list_push_ptr"), 2);
+    assert_eq!(dir_pushed_names(&insts), vec!["Dot", "Box"]);
+}
+
+#[test]
+fn dir_of_a_data_carrying_tier3_enum_value_still_lists_variants() {
+    // The payload-carrying variant constructor yields the same tier-3 ZIR type,
+    // so the recovered member list is identical.
+    let src = "enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Box(7)\n    auto d = dir(s)\n";
+    let insts = lower_main_insts(src);
+    assert_eq!(dir_pushed_names(&insts), vec!["Dot", "Box"]);
+}
+
+#[test]
+fn dir_of_an_enum_value_lists_variants_then_methods() {
+    // #2190 + #2188: the value form lists variants then method names, matching
+    // the type-name form.
+    let src = "enum Dir:\n    North\n    South\n    \
+        def flip(self) -> int64:\n        return 0\n\n\
+        def main():\n    Dir d = Dir.North\n    auto names = dir(d)\n";
+    let insts = lower_main_insts(src);
+    assert_eq!(calls_to(&insts, "zap_list_push_ptr"), 3);
+    assert_eq!(dir_pushed_names(&insts), vec!["North", "South", "flip"]);
+}
+
+#[test]
 fn dir_of_a_struct_lists_fields_then_methods_in_order() {
     // #2188: a struct's data fields (declaration order) then its method names
     // (declaration order).

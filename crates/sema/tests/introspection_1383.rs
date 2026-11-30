@@ -111,10 +111,47 @@ fn dir_result_is_specifically_list_str_not_another_type() {
 }
 
 #[test]
-fn dir_of_an_enum_value_is_a_deferred_followup() {
-    code(
-        &format!("{COLOR}def main():\n    auto c = Color.Red\n    list[str] d = dir(c)\n"),
-        "ZAP4096",
+fn dir_of_a_tier1_enum_value_is_list_str() {
+    // #2190: a tier-1 (scalar-discriminant) enum *value* now type-checks to
+    // `list[str]`, exactly like the type-name form — its member set depends only
+    // on the enum type, which sema knows statically.
+    ok(&format!(
+        "{COLOR}def main():\n    Color c = Color.Red\n    list[str] d = dir(c)\n"
+    ));
+    ok(&format!(
+        "{COLOR}def main():\n    auto c = Color.Green\n    list[str] d = dir(c)\n"
+    ));
+}
+
+#[test]
+fn dir_of_a_tier3_enum_value_is_list_str() {
+    // #2190: a tier-3 (data-carrying) enum value is accepted too — the recovery
+    // from the tagged-struct ZIR type is uniform with the tier-1 case.
+    ok("enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Dot\n    list[str] d = dir(s)\n");
+    ok("enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Box(3)\n    list[str] d = dir(s)\n");
+}
+
+#[test]
+fn dir_of_an_enum_value_with_methods_is_list_str() {
+    // The value form of #2188: variants then methods are listed from the type,
+    // whether the subject is a type name or a value.
+    ok(
+        "enum Dir:\n    North\n    South\n    def flip(self) -> int64:\n        return 0\n\n\
+        def main():\n    Dir d = Dir.North\n    list[str] names = dir(d)\n",
+    );
+}
+
+#[test]
+fn dir_of_an_enum_value_is_not_assignable_to_other_types() {
+    // The `list[str]` result type is unchanged for the value form.
+    assert!(
+        !errors(&format!(
+            "{COLOR}def main():\n    Color c = Color.Red\n    list[int64] d = dir(c)\n"
+        ))
+        .is_empty(),
+        "dir(enumvalue) must not be assignable to list[int64]"
     );
 }
 
@@ -294,6 +331,81 @@ fn isinstance_static_enum_conformer_against_an_interface_is_decidable() {
         def main():\n    Shape s = Shape.Dot\n    bool b = isinstance(s, Named)\n";
     ok(src);
     assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_static_tier1_enum_against_its_own_type_is_decidable() {
+    // #2190: a tier-1 enum value tested against its own enum type folds to a
+    // compile-time `True` (no runtime descriptor exists for a bare discriminant,
+    // so the outcome is folded, not descriptor-compared) and warns ZAP5142.
+    let src = format!(
+        "{COLOR}def main():\n    Color c = Color.Green\n    bool b = isinstance(c, Color)\n"
+    );
+    ok(&src);
+    assert!(
+        warns(&src).iter().any(|c| c == "ZAP5142"),
+        "a statically-decidable enum isinstance must warn ZAP5142"
+    );
+}
+
+#[test]
+fn isinstance_static_tier1_enum_against_a_different_type_is_decidable() {
+    // Against a different enum, or a scalar, the fold is `False` — still a valid,
+    // decidable test (not a ZAP4093 "no descriptor" rejection).
+    let diff = "enum Mood:\n    Happy\n    Sad\n\n";
+    let src = format!(
+        "{COLOR}{diff}def main():\n    Color c = Color.Red\n    bool b = isinstance(c, Mood)\n"
+    );
+    ok(&src);
+    assert!(warns(&src).iter().any(|c| c == "ZAP5142"));
+    let src2 =
+        format!("{COLOR}def main():\n    Color c = Color.Red\n    bool b = isinstance(c, int64)\n");
+    ok(&src2);
+    assert!(warns(&src2).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_static_tier3_enum_against_its_own_type_is_decidable() {
+    // A tier-3 (data-carrying) enum value against its own type folds too.
+    let src = "enum Shape:\n    Dot\n    Box(int64 w)\n\n\
+        def main():\n    Shape s = Shape.Box(2)\n    bool b = isinstance(s, Shape)\n";
+    ok(src);
+    assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_static_tier1_enum_against_a_conforming_interface_is_decidable() {
+    // A tier-1 enum carrying the required method conforms; the fold routes
+    // through the same `issubclass`-style conformance oracle as the tier-3 case.
+    let src = "interface Named:\n    def tag(self) -> int64\n\n\
+        enum Color:\n    Red\n    Green\n    def tag(self) -> int64:\n        return 0\n\n\
+        def main():\n    Color c = Color.Red\n    bool b = isinstance(c, Named)\n";
+    ok(src);
+    assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_static_tier1_enum_against_a_nonconforming_interface_is_decidable() {
+    // A method-less tier-1 enum does not conform; the fold is `False`, still
+    // decidable rather than a rejection.
+    let src = "interface Named:\n    def tag(self) -> int64\n\n\
+        enum Color:\n    Red\n    Green\n\n\
+        def main():\n    Color c = Color.Red\n    bool b = isinstance(c, Named)\n";
+    ok(src);
+    assert!(warns(src).iter().any(|c| c == "ZAP5142"));
+}
+
+#[test]
+fn isinstance_any_boxed_enum_against_its_type_is_a_runtime_followup() {
+    // #2190 deferred runtime half: an `Any`-boxed TIER-1 enum value cannot be
+    // refined at run time — a bare discriminant carries no per-enum descriptor
+    // (`any_boxable` is false for a tier-1 enum, so it cannot be boxed into
+    // `Any` in the first place). Boxing it is therefore rejected (ZAP4024),
+    // documenting that the runtime path needs a representation decision.
+    code(
+        &format!("{COLOR}def main():\n    Color c = Color.Red\n    Any a = Any(c)\n"),
+        "ZAP4024",
+    );
 }
 
 #[test]

@@ -8517,12 +8517,14 @@ impl<'a> FnLower<'a> {
     /// (its own then its transitive refined supertypes', de-duplicated). The
     /// member set is a static property of the type, so this allocates a new list
     /// and pushes one interned name constant per member — no runtime reflection
-    /// graph. A struct value argument is still evaluated for its side effects;
-    /// its ZIR type (`Struct(sid)`) recovers the struct name whose member list
-    /// is looked up. A type-name argument looks the name up directly. The member
-    /// lists are precomputed in [`StructCtx::dir_members`]. An enum *value* and
-    /// an interface *value* are rejected by sema (neither is recoverable from
-    /// the erased ZIR type — a #1383 follow-up), so neither reaches here.
+    /// graph. A struct or enum value argument is still evaluated for its side
+    /// effects; its ZIR type recovers the type name whose member list is looked
+    /// up — a struct's `Struct(sid)` via `names`, a tier-1 enum's `Enum(id)` or a
+    /// tier-3 enum's `Struct(sid)` via the enum registry (#2190). A type-name
+    /// argument looks the name up directly. The member lists are precomputed in
+    /// [`StructCtx::dir_members`]. An interface *value* is still rejected by sema
+    /// (not recoverable from the erased fat-pointer ZIR type — a #1383 follow-up),
+    /// so it does not reach here.
     fn lower_dir(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
         if args.len() != 1 {
             return Err(err("dir() takes exactly one argument"));
@@ -8533,29 +8535,47 @@ impl<'a> FnLower<'a> {
             other => expr_to_type(other).is_err(),
         };
         let names: Vec<String> = if arg_is_value {
-            // A struct value: evaluate it (side effects) and recover its type
-            // name from the ZIR struct id to look up its member list.
+            // A struct OR enum value: evaluate it (side effects) and recover its
+            // type name from the ZIR type to look up its member list. The member
+            // set is a static property of the type, so this needs only the enum
+            // registry — no runtime type recovery (#2190).
             let (_v, vt) = self.expr(arg)?;
-            match vt {
-                Ty::Struct(sid) => {
-                    let name =
-                        self.ctx.names.get(sid as usize).cloned().ok_or_else(|| {
-                            err(format!("dir(): unknown struct id {sid} (#1383)"))
-                        })?;
-                    self.ctx.dir_members.get(&name).cloned().ok_or_else(|| {
-                        err(format!(
-                            "dir(): no member list for struct {name} (sema should \
-                             have restricted this) (#1383)"
-                        ))
-                    })?
-                }
+            let name = match vt {
+                // A tier-1 enum value is a bare scalar whose ZIR type carries the
+                // stable enum id; map it back to the enum name via the registry.
+                Ty::Enum(eid) => self
+                    .ctx
+                    .enums
+                    .values()
+                    .find(|e| e.enum_id == eid)
+                    .map(|e| e.enum_name.clone())
+                    .ok_or_else(|| err(format!("dir(): unknown enum id {eid} (#2190)")))?,
+                // A user struct, or a tier-3 enum's tagged struct: the tier-3
+                // enum's `sid` maps back to the enum name (so `dir` lists its
+                // variants, not the synthetic tagged-struct fields); otherwise it
+                // is a plain user struct named in `names`.
+                Ty::Struct(sid) => self
+                    .ctx
+                    .enums
+                    .values()
+                    .find(|e| e.sid == Some(sid))
+                    .map(|e| e.enum_name.clone())
+                    .or_else(|| self.ctx.names.get(sid as usize).cloned())
+                    .ok_or_else(|| err(format!("dir(): unknown struct id {sid} (#1383)")))?,
                 other => {
                     return Err(err(format!(
                         "dir() value argument lowered to IR type {other:?}, expected \
-                         a struct (sema should have restricted this) (#1383)"
+                         a struct or enum (sema should have restricted this) \
+                         (#1383/#2190)"
                     )));
                 }
-            }
+            };
+            self.ctx.dir_members.get(&name).cloned().ok_or_else(|| {
+                err(format!(
+                    "dir(): no member list for {name} (sema should have restricted \
+                     this) (#1383/#2190)"
+                ))
+            })?
         } else {
             // A struct / enum / interface type name.
             let at = expr_to_type(arg).map_err(|_| {
