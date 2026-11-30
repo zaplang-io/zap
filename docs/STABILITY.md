@@ -690,7 +690,12 @@ redirects by default** (#987, D-0222): up to a fixed hop cap, resolving each
 `Location` against the current URL (RFC-3986, as `url.join`), with the
 browser/`requests` method rules (303 → GET; 301/302 downgrade only POST → GET;
 307/308 preserve method and body) and a catchable `ValueError` when the cap is
-exceeded; two additive accessors, **`http.final_url(resp) -> str`** and
+exceeded. A redirect that leaves the request's origin (a change of scheme, host
+or port) **drops the sensitive `Authorization` / `Proxy-Authorization` /
+`Cookie` headers for the rest of the chain** (#1976, matching
+requests/urllib3), so caller credentials never reach a host they were not
+addressed to; a same-origin redirect keeps them. Two additive accessors,
+**`http.final_url(resp) -> str`** and
 **`http.redirects(resp) -> list[str]`** (the targets followed, in order), expose
 the outcome. A configurable cap / opt-out is a deferred follow-up. The client
 verbs also take an **optional `timeout` keyword** (#986, D-0229): a per-request
