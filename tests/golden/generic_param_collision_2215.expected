@@ -1,0 +1,9 @@
+== case: enum_v ==
+100
+True
+== case: struct_k ==
+True
+14
+== case: struct_t ==
+True
+42
