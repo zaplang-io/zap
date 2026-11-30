@@ -688,15 +688,6 @@ enum ArgSlot {
     Default(usize),
 }
 
-/// A positional-argument source for an assembled (`*`/`**` or `**kwargs`) call
-/// (#597). Either a call-site expression, or a value already extracted from a
-/// `*tuple` spread (a tuple is statically sized, so its elements are pulled out
-/// with `FieldGet` and bound positionally like ordinary arguments).
-enum PosSrc<'e> {
-    Expr(&'e Expr),
-    Val(Value, Ty),
-}
-
 /// Per-parameter metadata for a struct/enum method's call sites (I#481),
 /// dropping the implicit `self` receiver (always the first declared parameter).
 /// The result lines up one-to-one with a method call's explicit arguments, so
@@ -7726,6 +7717,114 @@ impl<'a> FnLower<'a> {
         self.copy_if_value(v, ty, src)
     }
 
+    /// Lower one call-site argument expression to a value, coerced to and copied
+    /// for its target parameter type (#1922). `target` is the declared
+    /// parameter type, or `None` when the callee's type is unknown (e.g. a
+    /// derived method), in which case the expression's own type is used. The
+    /// value-struct copy-on-pass (D-0051) is taken here, at the point the
+    /// expression is evaluated.
+    fn lower_arg_expr(&mut self, e: &Expr, target: Option<Ty>) -> Result<Value, LowerError> {
+        match target {
+            Some(target) => {
+                let v = self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
+                Ok(self.copy_for_pass(v, target, e))
+            }
+            None => {
+                let (v, vt) = self.expr(e)?;
+                Ok(self.copy_for_pass(v, vt, e))
+            }
+        }
+    }
+
+    /// Evaluate an assembled call's argument expressions **in the left-to-right
+    /// order they were written** (#1922), then return the resulting values in
+    /// parameter (declaration) order, ready to feed the call.
+    ///
+    /// `plan` is [`plan_call_args`]'s output: one [`ArgSlot`] per parameter, in
+    /// declaration order. An `ArgSlot::Given(j)` is the call-site expression
+    /// `args[j]`; evaluating these in ascending `j` reproduces source order, so
+    /// a keyword argument runs at the point it is *written* rather than at the
+    /// position of the parameter it binds to. Omitted defaults
+    /// (`ArgSlot::Default`, D-0038) carry no source position and are evaluated
+    /// **after** every explicit argument, in parameter order (recorded in
+    /// `SPEC.md`). Each value is coerced and value-struct-copied (D-0051) at the
+    /// moment it is evaluated, so a value struct's copy is taken at its written
+    /// position exactly as in the all-positional form. `pty_at(i)` gives the
+    /// target parameter type for plan slot `i` (the method path offsets past the
+    /// implicit `self`); a reordered value is held in an SSA result and so stays
+    /// rooted for the precise GC while later arguments (which may allocate) are
+    /// evaluated.
+    fn lower_plan_argvals(
+        &mut self,
+        plan: &[ArgSlot],
+        pinfo: &[ParamInfo],
+        args: &[ast::Arg],
+        pty_at: impl Fn(usize) -> Option<Ty>,
+    ) -> Result<Vec<Value>, LowerError> {
+        let mut results: Vec<Option<Value>> = (0..plan.len()).map(|_| None).collect();
+        // Explicit arguments, evaluated in written (source) order.
+        let mut given: Vec<(usize, usize)> = plan
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| match s {
+                ArgSlot::Given(j) => Some((*j, i)),
+                ArgSlot::Default(_) => None,
+            })
+            .collect();
+        given.sort_unstable_by_key(|&(j, _)| j);
+        for (j, i) in given {
+            let v = self.lower_arg_expr(&args[j].value, pty_at(i))?;
+            results[i] = Some(v);
+        }
+        // Omitted defaults, evaluated after every explicit argument (D-0038), in
+        // parameter order.
+        for (i, slot) in plan.iter().enumerate() {
+            if let ArgSlot::Default(p) = slot {
+                let def = pinfo[*p].default.as_ref().unwrap();
+                let v = self.lower_arg_expr(def, pty_at(i))?;
+                results[i] = Some(v);
+            }
+        }
+        Ok(results
+            .into_iter()
+            .map(|v| v.expect("plan_call_args fills every parameter slot"))
+            .collect())
+    }
+
+    /// Materialize a seam (built-in module) call's argument expressions into
+    /// temporaries in the left-to-right order they are written (#1922),
+    /// returning arguments whose values are side-effect-free references to those
+    /// temporaries. The seam dispatch then reorders keyword arguments into
+    /// declared positional order and each per-method lowering reads them
+    /// positionally; because the references carry no side effects, that
+    /// reordering no longer changes *when* a side-effecting argument runs.
+    ///
+    /// Used only for seam calls, whose parameters are primitives / strings /
+    /// collections — never user `value struct`s — so no copy-on-pass timing
+    /// (D-0051) is involved; the temporaries are entry-block slots, which the
+    /// precise GC scans as roots, keeping each value live while the later
+    /// arguments (which may allocate) are evaluated.
+    pub(super) fn materialize_seam_args(
+        &mut self,
+        args: &[ast::Arg],
+    ) -> Result<Vec<ast::Arg>, LowerError> {
+        let mut out = Vec::with_capacity(args.len());
+        for a in args {
+            let (v, vt) = self.expr(&a.value)?;
+            let slot = self.entry_alloca(vt);
+            self.store(slot, v);
+            let name = format!("$seamarg{slot}");
+            self.declare(&name, slot, vt);
+            out.push(ast::Arg {
+                name: a.name.clone(),
+                value: ast::Expr::Name(name, a.span),
+                spread: ast::ArgSpread::None,
+                span: a.span,
+            });
+        }
+        Ok(out)
+    }
+
     /// Lower a call that carries `*`/`**` spread arguments (#597), or targets a
     /// callee with a variadic `TYPE... name` (#1218) or a `V **name`
     /// keyword-collector (#601) parameter.
@@ -7766,18 +7865,59 @@ impl<'a> FnLower<'a> {
             .filter(|&i| !pinfo[i].variadic && !pinfo[i].kwargs)
             .collect();
 
-        // Classify the call's arguments. A `*tuple` is expanded into values now
-        // (its arity is static); a `*list`/`*set` is kept as one evaluated value
-        // to feed the variadic. `**dict` and keyword args feed the collector.
-        let mut pos_srcs: Vec<PosSrc> = Vec::new();
+        // Evaluate every call-site argument expression **once, left to right in
+        // the order written** (#1922): positionals (and the statically-sized
+        // elements of a `*tuple`) in place, a `*list`/`*set` kept as one value
+        // for the variadic, and keyword / `**dict` arguments at their written
+        // position. Binding to parameters and building the variadic list /
+        // `**kwargs` dict then run in parameter order over these already-
+        // evaluated values, so a side-effecting argument runs when it is
+        // written, not when its parameter is filled. A fixed parameter's value
+        // is coerced and value-struct-copied (D-0051) here, at its written
+        // position; overflow / collector / spread operands are evaluated raw
+        // here and boxed where they are stored.
+        let n_fixed = fixed.len();
+        // Finished values bound to the fixed parameters, by positional slot: a
+        // positional fill (left) and a keyword fill (right) are kept apart so a
+        // parameter supplied both ways is reported, exactly as before.
+        let mut fixed_pos: Vec<Option<Value>> = (0..n_fixed).map(|_| None).collect();
+        let mut fixed_kw: Vec<Option<Value>> = (0..n_fixed).map(|_| None).collect();
+        let mut overflow: Vec<(Value, Ty)> = Vec::new();
         let mut seq_spread: Option<(Value, Ty)> = None;
-        let mut kw_args: Vec<(&str, &Expr)> = Vec::new();
-        let mut map_spread: Option<&ast::Arg> = None;
+        let mut kw_for_collector: Vec<(&str, Value, Ty)> = Vec::new();
+        let mut map_spread: Option<(Value, Ty)> = None;
+        let mut pos_count = 0usize; // number of positional values seen so far
         for a in args {
             match a.spread {
                 ast::ArgSpread::None => match &a.name {
-                    Some(nm) => kw_args.push((nm.as_str(), &a.value)),
-                    None => pos_srcs.push(PosSrc::Expr(&a.value)),
+                    None => {
+                        // A positional: fills the next fixed parameter, or spills
+                        // to the variadic once the fixed parameters are full.
+                        if pos_count < n_fixed {
+                            let p = pos_count;
+                            let target = ptys[fixed[p] + off];
+                            fixed_pos[p] = Some(self.lower_arg_expr(&a.value, Some(target))?);
+                        } else {
+                            let (v, vt) = self.expr(&a.value)?;
+                            overflow.push((v, vt));
+                        }
+                        pos_count += 1;
+                    }
+                    Some(nm) => {
+                        if let Some(fi) = fixed.iter().position(|&pi| pinfo[pi].name == *nm) {
+                            let target = ptys[fixed[fi] + off];
+                            let v = self.lower_arg_expr(&a.value, Some(target))?;
+                            if fixed_kw[fi].is_some() {
+                                return Err(err(format!(
+                                    "'{fname}' got multiple values for parameter '{nm}'"
+                                )));
+                            }
+                            fixed_kw[fi] = Some(v);
+                        } else {
+                            let (v, vt) = self.expr(&a.value)?;
+                            kw_for_collector.push((nm.as_str(), v, vt));
+                        }
+                    }
                 },
                 ast::ArgSpread::Iterable => {
                     let (sv, sty) = self.expr(&a.value)?;
@@ -7786,6 +7926,8 @@ impl<'a> FnLower<'a> {
                         _ => None,
                     };
                     if let Some((sid, fields)) = tuple_fields {
+                        // A `*tuple` expands into positionals at its written
+                        // position; its elements are read out with `FieldGet`.
                         for (k, fty) in fields.iter().enumerate() {
                             let d = self.new_value(*fty);
                             self.emit(Inst::FieldGet {
@@ -7794,41 +7936,47 @@ impl<'a> FnLower<'a> {
                                 sid,
                                 idx: k as u32,
                             });
-                            pos_srcs.push(PosSrc::Val(d, *fty));
+                            if pos_count < n_fixed {
+                                let p = pos_count;
+                                let target = ptys[fixed[p] + off];
+                                let v = self.coerce(d, *fty, target);
+                                fixed_pos[p] = Some(self.box_if_value(v, target));
+                            } else {
+                                overflow.push((d, *fty));
+                            }
+                            pos_count += 1;
                         }
                     } else {
                         seq_spread = Some((sv, sty));
                     }
                 }
-                ast::ArgSpread::Mapping => map_spread = Some(a),
+                ast::ArgSpread::Mapping => {
+                    let (sv, sty) = self.expr(&a.value)?;
+                    map_spread = Some((sv, sty));
+                }
             }
         }
 
-        // Bind positionals to fixed parameters; keywords fill the rest.
-        let n_fixed_pos = pos_srcs.len().min(fixed.len());
-        let mut fixed_kw: Vec<Option<&Expr>> = vec![None; fixed.len()];
-        let mut kw_for_collector: Vec<(&str, &Expr)> = Vec::new();
-        for (nm, e) in &kw_args {
-            if let Some(fi) = fixed.iter().position(|&pi| pinfo[pi].name == *nm) {
-                if fi < n_fixed_pos || fixed_kw[fi].is_some() {
-                    return Err(err(format!(
-                        "'{fname}' got multiple values for parameter '{nm}'"
-                    )));
-                }
-                fixed_kw[fi] = Some(e);
-            } else {
-                kw_for_collector.push((nm, e));
+        // A fixed parameter supplied both positionally and by keyword is an
+        // error (the keyword names an already-filled slot).
+        let n_fixed_pos = pos_count.min(n_fixed);
+        for fi in 0..n_fixed {
+            if fi < n_fixed_pos && fixed_kw[fi].is_some() {
+                return Err(err(format!(
+                    "'{fname}' got multiple values for parameter '{}'",
+                    pinfo[fixed[fi]].name
+                )));
             }
         }
 
         // Assemble one value per parameter, in declaration order. A method
-        // call's `self` leads the argument vector (#1218).
+        // call's `self` leads the argument vector (#1218). All operands are
+        // already evaluated, so this ordering no longer affects side effects.
         let mut argvals: Vec<Value> = Vec::with_capacity(n + off);
         argvals.extend(recv);
         for pi in 0..n {
             if Some(pi) == var_idx {
-                let overflow = &pos_srcs[n_fixed_pos..];
-                let v = self.build_variadic_list(ptys[pi + off], overflow, seq_spread)?;
+                let v = self.build_variadic_list(ptys[pi + off], &overflow, seq_spread)?;
                 argvals.push(v);
             } else if Some(pi) == kw_idx {
                 let v = self.build_kwargs_dict(ptys[pi + off], &kw_for_collector, map_spread)?;
@@ -7836,12 +7984,12 @@ impl<'a> FnLower<'a> {
             } else {
                 let fi = fixed.iter().position(|&x| x == pi).unwrap();
                 let target = ptys[pi + off];
-                let v = if fi < n_fixed_pos {
-                    self.lower_pos_src(&pos_srcs[fi], target)?
-                } else if let Some(e) = fixed_kw[fi] {
-                    let v = self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
-                    self.copy_for_pass(v, target, e)
+                let v = if let Some(v) = fixed_pos[fi].take().or_else(|| fixed_kw[fi].take()) {
+                    v
                 } else if let Some(def) = pinfo[pi].default.as_ref() {
+                    // An omitted default is evaluated after the explicit
+                    // arguments (D-0038); it is the only argument expression
+                    // lowered in this assembly pass.
                     let v = self.expr_coerced(def, target, zapc_diag::ErrorCode::ZAP4021)?;
                     self.copy_for_pass(v, target, def)
                 } else {
@@ -7864,26 +8012,15 @@ impl<'a> FnLower<'a> {
         Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
     }
 
-    /// Lower one positional source (#597) coerced to the parameter type.
-    fn lower_pos_src(&mut self, src: &PosSrc, target: Ty) -> Result<Value, LowerError> {
-        match src {
-            PosSrc::Expr(e) => {
-                let v = self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
-                Ok(self.copy_for_pass(v, target, e))
-            }
-            PosSrc::Val(v, vt) => {
-                let v = self.coerce(*v, *vt, target);
-                Ok(self.box_if_value(v, target))
-            }
-        }
-    }
-
     /// Build the variadic parameter's `list` (#597): push the overflow
-    /// positional sources, then extend from a runtime-length `*list`/`*set`.
+    /// positional values, then extend from a runtime-length `*list`/`*set`.
+    /// `overflow` and `seq` are already evaluated (#1922): the whole call's
+    /// argument expressions ran in written order before assembly, so this only
+    /// coerces and boxes them into the fresh list.
     fn build_variadic_list(
         &mut self,
         list_ty: Ty,
-        overflow: &[PosSrc],
+        overflow: &[(Value, Ty)],
         seq: Option<(Value, Ty)>,
     ) -> Result<Value, LowerError> {
         let elem = match list_ty {
@@ -7897,14 +8034,8 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         let push = format!("zap_list_push_{}", elem.val_suffix());
-        for src in overflow {
-            let v = match src {
-                PosSrc::Expr(e) => {
-                    let (v, vt) = self.expr(e)?;
-                    self.coerce(v, vt, elem.ty())
-                }
-                PosSrc::Val(v, vt) => self.coerce(*v, *vt, elem.ty()),
-            };
+        for (v, vt) in overflow {
+            let v = self.coerce(*v, *vt, elem.ty());
             let v = self.box_if_value(v, elem.ty());
             self.emit(Inst::Call {
                 dest: None,
@@ -7949,20 +8080,22 @@ impl<'a> FnLower<'a> {
     }
 
     /// Build the keyword-collector's `dict[str, V]` (#601): copy a `**dict`
-    /// spread if present, then set each remaining keyword argument.
+    /// spread if present, then set each remaining keyword argument. `kws` and
+    /// `map_spread` are already-evaluated values (#1922) — the call's argument
+    /// expressions ran in written order before assembly, so this only stores
+    /// them into the fresh dict.
     fn build_kwargs_dict(
         &mut self,
         dict_ty: Ty,
-        kws: &[(&str, &Expr)],
-        map_spread: Option<&ast::Arg>,
+        kws: &[(&str, Value, Ty)],
+        map_spread: Option<(Value, Ty)>,
     ) -> Result<Value, LowerError> {
         let vk = match dict_ty {
             Ty::Dict(_, v) => v,
             _ => Elem::Ptr,
         };
         let dict = self.new_value(Ty::Dict(Elem::Ptr, vk));
-        if let Some(a) = map_spread {
-            let (sv, _) = self.expr(&a.value)?;
+        if let Some((sv, _)) = map_spread {
             self.emit(Inst::Call {
                 dest: Some(dict),
                 func: "zap_dict_copy".to_string(),
@@ -7976,14 +8109,13 @@ impl<'a> FnLower<'a> {
             });
         }
         let setf = format!("zap_dict_set_str_{}", vk.val_suffix());
-        for (nm, e) in kws {
+        for (nm, v, vt) in kws {
             let key = self.new_value(Ty::Ptr);
             self.emit(Inst::StrConst {
                 dest: key,
                 bytes: nm.as_bytes().to_vec(),
             });
-            let (v, vt) = self.expr(e)?;
-            let v = self.coerce(v, vt, vk.ty());
+            let v = self.coerce(*v, *vt, vk.ty());
             let v = self.box_if_value(v, vk.ty());
             self.emit(Inst::Call {
                 dest: None,
@@ -11325,35 +11457,18 @@ impl<'a> FnLower<'a> {
                 };
                 let mut argvals = Vec::new();
                 if let Some((pinfo, plan)) = plan {
-                    for (i, slot) in plan.iter().enumerate() {
-                        // Either an expression written at the call site or the
-                        // omitted parameter's default (lowered fresh here, so it
-                        // is recomputed per call — D-0038).
-                        let e: &Expr = match slot {
-                            ArgSlot::Given(j) => &args[*j].value,
-                            ArgSlot::Default(p) => pinfo[*p].default.as_ref().unwrap(),
-                        };
-                        // A function-typed parameter accepts a `lambda` literal or
-                        // a bare function name as a first-class value (I#163),
-                        // lowered against the declared parameter type.
-                        let v = match ptys.get(i) {
-                            Some(&target) => {
-                                let v =
-                                    self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
-                                // A value struct passed by value is copied
-                                // (D-0051): the callee's mutations do not escape.
-                                // An inline-eligible aggregate gets that copy from
-                                // the register/sret ABI; a non-inline value struct
-                                // is deep-copied. See `copy_for_pass`.
-                                self.copy_for_pass(v, target, e)
-                            }
-                            None => {
-                                let (v, vt) = self.expr(e)?;
-                                self.copy_for_pass(v, vt, e)
-                            }
-                        };
-                        argvals.push(v);
-                    }
+                    // Evaluate the call-site argument expressions left to right in
+                    // the order they were written (#1922); the resulting values
+                    // are returned in parameter order. A function-typed parameter
+                    // accepts a `lambda` literal or a bare function name as a
+                    // first-class value (I#163), coerced against the declared
+                    // parameter type; a value struct passed by value is copied at
+                    // its written position (D-0051). An omitted parameter's
+                    // default is lowered fresh (recomputed per call — D-0038),
+                    // after every explicit argument.
+                    let vals =
+                        self.lower_plan_argvals(&plan, pinfo, args, |i| ptys.get(i).copied())?;
+                    argvals.extend(vals);
                 } else if let Some(vi) = ctx
                     .call_params
                     .get(fname)
@@ -11767,26 +11882,14 @@ impl<'a> FnLower<'a> {
             _ => None,
         };
         if let Some((pinfo, plan)) = plan {
-            for (i, slot) in plan.iter().enumerate() {
-                // Either an expression written at the call site or the
-                // omitted parameter's default (lowered fresh here, so it is
-                // recomputed per call — D-0038).
-                let e: &Expr = match slot {
-                    ArgSlot::Given(j) => &args[*j].value,
-                    ArgSlot::Default(p) => pinfo[*p].default.as_ref().unwrap(),
-                };
-                let v = match ptys.get(i + 1) {
-                    Some(&target) => {
-                        let v = self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
-                        self.copy_for_pass(v, target, e)
-                    }
-                    None => {
-                        let (v, vt) = self.expr(e)?;
-                        self.copy_for_pass(v, vt, e)
-                    }
-                };
-                argvals.push(v);
-            }
+            // Evaluate the explicit arguments left to right in written order
+            // (#1922, parity with free functions); the values come back in
+            // parameter order, after the leading `self`. A slot `i` in the plan
+            // is parameter type `ptys[i + 1]` (the recorded metadata drops the
+            // implicit `self`). Omitted defaults run fresh after every explicit
+            // argument (D-0038).
+            let vals = self.lower_plan_argvals(&plan, pinfo, args, |i| ptys.get(i + 1).copied())?;
+            argvals.extend(vals);
         } else {
             for (i, a) in args.iter().enumerate() {
                 let (v, vt) = self.expr(&a.value)?;

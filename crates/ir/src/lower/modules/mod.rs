@@ -157,8 +157,28 @@ pub(super) fn lower_builtin_module_call(
             // with no registry row keeps legacy positional behavior.
             match zapc_syntax::seam_sigs::seam_method_params(module, method) {
                 Some(params) => {
-                    let reordered = reorder_seam_args(module, method, params, args);
-                    (desc.lower)(lowerer, method, &reordered)
+                    // Keyword arguments trigger a reorder into declared
+                    // positional order, and the per-method lowering reads the
+                    // reordered arguments positionally — which would evaluate a
+                    // side-effecting argument out of written order (#1922). When
+                    // a reorder can happen (a keyword present, no spread),
+                    // evaluate the arguments once in written order into
+                    // temporaries first and reorder those side-effect-free
+                    // references instead. An all-positional (or spread) call is
+                    // already evaluated in written order, so it passes through
+                    // untouched.
+                    let needs_order_fix = args.iter().any(|a| a.name.is_some())
+                        && args
+                            .iter()
+                            .all(|a| matches!(a.spread, ast::ArgSpread::None));
+                    if needs_order_fix {
+                        let materialized = lowerer.materialize_seam_args(args)?;
+                        let reordered = reorder_seam_args(module, method, params, &materialized);
+                        (desc.lower)(lowerer, method, &reordered)
+                    } else {
+                        let reordered = reorder_seam_args(module, method, params, args);
+                        (desc.lower)(lowerer, method, &reordered)
+                    }
                 }
                 None => (desc.lower)(lowerer, method, args),
             }
