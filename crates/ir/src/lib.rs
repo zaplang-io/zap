@@ -3043,6 +3043,41 @@ def main():\n    \
     }
 
     #[test]
+    fn int_pow_negative_constant_promotes_to_float() {
+        // #2177: `int ** <negative constant>` promotes to f64 (CPython parity:
+        // `2 ** -1 == 0.5`), lowered through the dedicated `zap_ipow_neg` helper
+        // — an `invoke`, because `0 ** -n` raises a catchable ZeroDivisionError.
+        let m = lower_ok("def main():\n    print(2 ** -1)\n");
+        let text = format!("{m}");
+        assert!(text.contains("invoke @zap_ipow_neg"), "text:\n{text}");
+        // It must NOT take the integer path for a negative constant exponent.
+        assert!(!text.contains("zap_ipow("), "no integer ipow:\n{text}");
+
+        // A grouped / nested-unary negative constant is still recognized.
+        let m = lower_ok("def main():\n    print((-2) ** (-2))\n");
+        assert!(format!("{m}").contains("invoke @zap_ipow_neg"));
+
+        // A NON-negative constant exponent keeps the integer `zap_ipow` path.
+        let m = lower_ok("def main():\n    print(2 ** 3)\n");
+        let text = format!("{m}");
+        assert!(text.contains("invoke @zap_ipow"), "text:\n{text}");
+        assert!(!text.contains("zap_ipow_neg"), "text:\n{text}");
+
+        // A runtime-valued (non-constant) negative exponent cannot change the
+        // static type, so it stays on the integer path (and raises at runtime).
+        let m = lower_ok("def main():\n    int64 e = -1\n    print(2 ** e)\n");
+        let text = format!("{m}");
+        assert!(text.contains("invoke @zap_ipow"), "text:\n{text}");
+        assert!(!text.contains("zap_ipow_neg"), "text:\n{text}");
+
+        // A float base is unchanged — it already goes through `zap_powf`.
+        let m = lower_ok("def main():\n    print(2.0 ** -1)\n");
+        let text = format!("{m}");
+        assert!(text.contains("call @zap_powf"), "text:\n{text}");
+        assert!(!text.contains("zap_ipow_neg"), "text:\n{text}");
+    }
+
+    #[test]
     fn floordiv_lowers_by_operand_kind() {
         // `//` never lowers to a bare sdiv/fdiv — it always goes through the
         // floor-correcting runtime helper (D-0024).

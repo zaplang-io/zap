@@ -9373,6 +9373,22 @@ impl<'a> FnLower<'a> {
                         });
                         Ok((d, Ty::F64))
                     }
+                    AstBin::Pow if !any_array && Self::is_int_pow_neg_const(lt, rt, rhs) => {
+                        // #2177: `int ** <negative constant>` promotes to f64
+                        // (CPython: `2 ** -1 == 0.5`). Widen the base to double,
+                        // keep the (negative) exponent as an int64, and route
+                        // through `zap_ipow_neg`. `0 ** <negative>` raises a
+                        // catchable ZeroDivisionError (like CPython), so this is
+                        // a `throwing_call` (an `invoke` reaching the `try`
+                        // landing pad), not a plain `call`. A non-constant or
+                        // non-negative exponent never reaches here — it stays on
+                        // the integer `zap_ipow`/`zap_upow` path in `binop`.
+                        let bf = self.as_f64(l, lt);
+                        let ei = self.coerce(r, rt, Ty::I64);
+                        let d = self.new_value(Ty::F64);
+                        self.throwing_call(Some(d), "zap_ipow_neg", vec![bf, ei]);
+                        Ok((d, Ty::F64))
+                    }
                     AstBin::Shl | AstBin::Shr if !any_array && Self::is_safe_shift_literal(rhs) => {
                         // Preserve unsignedness so `>>` on an unsigned value
                         // lowers to a *logical* shift (codegen keys `lshr` vs

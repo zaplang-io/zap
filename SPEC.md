@@ -561,7 +561,12 @@ feature.
 
 - Arithmetic `+ - * / // % **`; **`/` is true division** (float), **`//` is
   floor division** (D-0024). `@` is matrix multiply (PEP 465), defined for
-  arrays (§15); it shares `*`'s precedence.
+  arrays (§15); it shares `*`'s precedence. `**` over integers with a
+  **compile-time-constant negative exponent** promotes to `f64`, matching
+  CPython (`2 ** -1` is `0.5`; `0 ** -1` raises `ZeroDivisionError`); a
+  non-negative exponent keeps the wrapping-int64 result (D-0019), and a
+  *runtime*-valued negative exponent cannot change the static type, so it stays
+  integer and raises `ValueError` (decisions/lang/2177-int-pow-negative-exponent.md).
 - Comparison `== != < <= > >=`; `==` is built-in for scalars and strings —
   collections and user types **define their own equality** (D-0024).
 - Membership `in` / `not in` (D-0024, #593): `x in xs` tests whether `x` is a

@@ -6498,7 +6498,24 @@ impl Checker {
                             } else {
                                 match self.check_struct_aug_assign(*op, &tt, &vt, *span) {
                                     Some(ty) => ty,
-                                    None => self.arith_result(*op, &tt, &vt, *span),
+                                    None => {
+                                        // #2177: `x **= <negative constant>` is a
+                                        // float (CPython rebinds `x` to the float
+                                        // result). An augmented assignment cannot
+                                        // change the target's declared type, so on
+                                        // an integer `x` this `f64` result is not
+                                        // assignable back and the check below
+                                        // reports it — honestly, at compile time,
+                                        // rather than raising at runtime.
+                                        let base = self.arith_result(*op, &tt, &vt, *span);
+                                        if matches!(op, BinOp::Pow)
+                                            && int_pow_promotes_to_float(&tt, &vt, value)
+                                        {
+                                            Ty::Float64
+                                        } else {
+                                            base
+                                        }
+                                    }
                                 }
                             };
                             // #1654 rule 3: `c += <literal>` keeps `c`'s
@@ -7768,13 +7785,22 @@ impl Checker {
                 if let Some(ty) = self.check_struct_binop(*op, &l, &r, *span) {
                     ty
                 } else {
-                    let res = self.arith_result(*op, &l, &r, *span);
+                    let mut res = self.arith_result(*op, &l, &r, *span);
+                    // #2177: `int ** <negative constant>` is a float, matching
+                    // CPython (`2 ** -1` is `0.5`). The arithmetic join above
+                    // produced an `int`; override it to `f64` for this one form
+                    // (the IR lowering promotes the same cases). A non-negative
+                    // or non-constant exponent keeps the integer result.
+                    if matches!(op, BinOp::Pow) && int_pow_promotes_to_float(&l, &r, rhs) {
+                        res = Ty::Float64;
+                    }
                     // #1654 rule 3: in a width-stable arithmetic op an untyped
                     // literal operand adopts the result's fixed-width type
                     // (`uint8_v + 300` is an error, `uint8_v + 3` wraps). A
                     // non-literal operand, or a result that is not a narrow
                     // fixed-width int (e.g. a `bool` comparison result, `int64`,
-                    // a float), makes this a no-op.
+                    // a float such as the promoted `**` above), makes this a
+                    // no-op.
                     self.check_int_literal_range(lhs, &res);
                     self.check_int_literal_range(rhs, &res);
                     res
@@ -16310,6 +16336,20 @@ fn int_ty_range(t: &Ty) -> Option<(i128, i128)> {
         Ty::Uint64 | Ty::Usize => (0, u64::MAX as i128),
         _ => return None,
     })
+}
+
+/// #2177: `int ** <negative constant>` promotes to `f64`, matching CPython
+/// (`2 ** -1` is `0.5`, not an error or an integer floor). True when both
+/// operands are fixed-width integers (not `bigint`) and the exponent is a
+/// compile-time-constant negative integer. The sign must be known at compile
+/// time — a runtime-valued exponent cannot change the static result type, so a
+/// non-constant negative exponent keeps the integer type and raises `ValueError`
+/// at runtime instead (D-0019 keeps `int` a wrapping int64). Mirrors the IR
+/// lowering's `is_int_pow_neg_const` so the inferred type and the emitted code
+/// never disagree.
+fn int_pow_promotes_to_float(l: &Ty, r: &Ty, exp: &Expr) -> bool {
+    let int_base = |t: &Ty| t.is_int() && !matches!(t, Ty::Bigint);
+    int_base(l) && int_base(r) && const_int_lit(exp).is_some_and(|v| v < 0)
 }
 
 /// Evaluate a simple constant integer expression (an int literal, optionally
