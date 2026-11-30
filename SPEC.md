@@ -2077,18 +2077,26 @@ and SigV4 payload-hashing needs.
 `http.get(url)`, `http.post(url, body)` and `http.request(method, url, body)`
 each take an **optional trailing `dict[str, str]` of request headers** —
 `http.get(url, headers)`, `http.post(url, body, headers)`,
-`http.request(method, url, body, headers)` — sent verbatim on the wire. A
+`http.request(method, url, body, headers)` — sent on the wire. A
 caller-supplied `Content-Type` overrides the default `text/plain`; the
 transport-managed `Host`, `Content-Length` and `Connection` headers are always
 computed by the client and any same-named map entry is ignored (so the request
-carries exactly one). The response is an opaque handle read back with
+carries exactly one). The method, URL and every header name/value are validated
+before anything is dialed or sent (#1973): a CR, LF or NUL in a header value, a
+non-token method or header name, or a space/control character in the URL raises
+a catchable `ValueError` — so attacker-influenced input cannot inject an extra
+header line or split the request (and an embedded NUL cannot truncate the
+method/URL/host). The response is an opaque handle read back with
 `http.status(resp) -> int64`, `http.header(resp, name) -> str` (case-insensitive,
 `""` when absent) and `http.body(resp) -> str`. The server-side `http.respond`
 (#104) likewise takes an **optional trailing `dict[str, str]` of response
 headers** — `http.respond(conn, status, body, headers)` (#279) — written on the
 wire; a caller-supplied `Content-Type` overrides the default `text/plain`, while
 the server-managed `Content-Length` and `Connection: close` are always computed
-and any same-named map entry is ignored. `http.read_request(conn)` parses a
+and any same-named map entry is ignored. Response header names/values are
+validated the same way as request headers (#1973): a CR/LF/NUL or non-token name
+raises a catchable `ValueError` before any byte is written, so a response header
+cannot be injected or the response split. `http.read_request(conn)` parses a
 request off a connection into an opaque handle read back with
 `http.method(req) -> str`, `http.path(req) -> str`,
 `http.req_version(req) -> str` (the request-line HTTP version token, e.g.

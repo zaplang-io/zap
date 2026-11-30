@@ -3144,6 +3144,142 @@ static int zap_http_hdr_managed(const ZapStr *name) {
            zap_http_name_eq(name, "Connection");
 }
 
+/* ---- request/response header & line validation (#1973) ------------------- *
+ * CR/LF/NUL and other illegal characters in the method, URL or any header
+ * name/value would otherwise be copied verbatim onto the wire, letting
+ * attacker-influenced input inject extra header lines or a whole second
+ * request/response (CWE-93 / CWE-113). Every client and server write path
+ * validates its inputs BEFORE emitting a byte and raises a catchable
+ * `ValueError` on a violation, mirroring CPython's `http.client` pre-send
+ * checks. Because validation runs on the `ZapStr` (length-carrying) inputs, an
+ * embedded NUL is caught too, rather than silently truncating the C string.
+ * See decisions/stdlib/1973-http-wire-char-validation.md. */
+
+/* RFC 9110 §5.6.2 token character (the field-name and method grammar). */
+static int zap_http_is_tchar(unsigned char c) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+        return 1;
+    }
+    switch (c) {
+    case '!':
+    case '#':
+    case '$':
+    case '%':
+    case '&':
+    case '\'':
+    case '*':
+    case '+':
+    case '-':
+    case '.':
+    case '^':
+    case '_':
+    case '`':
+    case '|':
+    case '~':
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+/* Each returns NULL when the input is clean, else a static error message. */
+static const char *zap_http_bad_method(const char *d, int64_t n) {
+    if (n <= 0) {
+        return "http: method must not be empty";
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (!zap_http_is_tchar((unsigned char)d[i])) {
+            return "http: method contains an invalid character";
+        }
+    }
+    return NULL;
+}
+
+static const char *zap_http_bad_url(const char *d, int64_t n) {
+    if (n <= 0) {
+        return "http: url must not be empty";
+    }
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)d[i];
+        if (c == ' ') {
+            return "http: url must not contain a space";
+        }
+        if (c < 0x20 || c == 0x7f) {
+            return "http: url must not contain a control character";
+        }
+    }
+    return NULL;
+}
+
+static const char *zap_http_bad_header_name(const char *d, int64_t n) {
+    if (n <= 0) {
+        return "http: header name must not be empty";
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (!zap_http_is_tchar((unsigned char)d[i])) {
+            return "http: header name contains an invalid character";
+        }
+    }
+    return NULL;
+}
+
+static const char *zap_http_bad_header_value(const char *d, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)d[i];
+        if (c == '\r' || c == '\n' || c == '\0') {
+            return "http: header value must not contain CR, LF or NUL";
+        }
+    }
+    return NULL;
+}
+
+/* Validate every live entry of a caller header map (names and values). Managed
+ * names are validated too: a bad character is rejected even when the header is
+ * later dropped/recomputed, so nothing attacker-influenced reaches the
+ * sizing/copy loops. Returns NULL or a static error message. */
+static const char *zap_http_bad_headers(const ZapDict *hdrs) {
+    if (!hdrs) {
+        return NULL;
+    }
+    for (int64_t e = 0; e < hdrs->cap; e++) {
+        if (zap_d_tags(hdrs)[e] < 2) { /* skip empty / tombstone slots (#840) */
+            continue;
+        }
+        const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
+        const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
+        const char *err = zap_http_bad_header_name(name->data, name->len);
+        if (err) {
+            return err;
+        }
+        err = zap_http_bad_header_value(val->data, val->len);
+        if (err) {
+            return err;
+        }
+    }
+    return NULL;
+}
+
+/* Raise a catchable ValueError carrying a static message (#1973). */
+static void zap_http_value_error(const char *m) {
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
+/* ---- redirect credential scoping (#1976) --------------------------------- *
+ * On a cross-origin redirect (a change of scheme, host or effective port) the
+ * sensitive request headers Authorization / Proxy-Authorization / Cookie are
+ * dropped for the rest of the chain, matching requests/urllib3, so a caller's
+ * credentials never reach a host they were not addressed to. See
+ * decisions/stdlib/1976-redirect-credential-scoping.md. */
+static int zap_http_sensitive(const ZapStr *name) {
+    return zap_http_name_eq(name, "Authorization") ||
+           zap_http_name_eq(name, "Proxy-Authorization") || zap_http_name_eq(name, "Cookie");
+}
+
+/* Defined after zap_http_url_parse (origin = scheme/host/port). Returns 1 when
+ * the two absolute URLs share an origin; 0 otherwise, or when either URL fails
+ * to parse (fail-closed: an unparseable target is treated as cross-origin). */
+static int zap_http_same_origin(const char *a, const char *b);
+
 /* HTTP/1.1 client core (ticket #104; request headers #280). One request/response
  * round-trip: `zap_http_do` (below) layers redirect-following over this. `url_cstr`
  * is a NUL-terminated absolute URL owned by the caller (never freed here).
@@ -3157,7 +3293,7 @@ static int zap_http_hdr_managed(const ZapStr *name) {
  * only touched while it is still rooted by the caller's frame. */
 static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
                               const ZapStr *body, const ZapDict *hdrs,
-                              int suppress_ctype, int64_t deadline_ns) {
+                              int suppress_ctype, int strip_sensitive, int64_t deadline_ns) {
     char *mz = zap_net_dupz(method);
     if (!mz) {
         zap_net_panic("http: out of memory");
@@ -3245,6 +3381,9 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
             if (zap_http_hdr_managed(name)) {
                 continue;
             }
+            if (strip_sensitive && zap_http_sensitive(name)) {
+                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
+            }
             if (zap_http_name_eq(name, "Content-Type")) {
                 caller_content_type = 1;
             }
@@ -3281,6 +3420,9 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
             const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
             if (zap_http_hdr_managed(name)) {
                 continue;
+            }
+            if (strip_sensitive && zap_http_sensitive(name)) {
+                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
             }
             if (suppress_ctype && zap_http_name_eq(name, "Content-Type")) {
                 /* a redirect downgraded the method and dropped the body — don't
@@ -3453,6 +3595,25 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
                                     (int64_t)sizeof("http: timeout must be non-negative") - 1));
         return NULL;
     }
+    /* Reject injection vectors before any byte is dialed/sent (#1973): the
+     * method, the URL and every caller header (names + values). Validated on
+     * the length-carrying ZapStr inputs, so an embedded NUL is caught too. */
+    {
+        const ZapStr *m0 = (const ZapStr *)method_;
+        const ZapStr *u0 = (const ZapStr *)url_;
+        const char *err = zap_http_bad_method(m0->data, m0->len);
+        if (!err) {
+            err = zap_http_bad_url(u0->data, u0->len);
+        }
+        if (!err) {
+            err = zap_http_bad_headers(hdrs);
+        }
+        if (err) {
+            zap_http_value_error(err);
+            return NULL;
+        }
+    }
+
     /* One absolute monotonic deadline shared by every hop, so the budget spans
      * the whole exchange (connect + reads + redirects), not each hop afresh. */
     int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
@@ -3470,6 +3631,7 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
     size_t nchain = 0;
     int drop_body = 0;     /* this hop sends an empty body */
     int suppress_ctype = 0; /* and no caller Content-Type */
+    int strip_sensitive = 0; /* drop Authorization/Cookie after a cross-origin hop (#1976) */
     ZAP_STACK_STR(empty, "", 0);
     ZapHttpResp *resp = NULL;
 
@@ -3479,7 +3641,8 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
          * consumed into the malloc request buffer before do_once's first park. */
         ZapStr *mZ = (ZapStr *)zap_str_new(curm, (int64_t)strlen(curm));
         const ZapStr *bodyArg = drop_body ? (const ZapStr *)empty : body;
-        resp = (ZapHttpResp *)zap_http_do_once(mZ, cur, bodyArg, hdrs, suppress_ctype, deadline_ns);
+        resp = (ZapHttpResp *)zap_http_do_once(mZ, cur, bodyArg, hdrs, suppress_ctype,
+                                               strip_sensitive, deadline_ns);
         long st = resp->status; /* captured before any later allocation */
 
         if (!zap_http_is_redirect(st)) {
@@ -3522,6 +3685,23 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
             return NULL;
         }
 
+        /* The redirect target comes from an untrusted Location header; reject a
+         * resolved URL carrying a space/control char before it is dialed (#1973). */
+        {
+            const char *uerr = zap_http_bad_url(newurl, (int64_t)strlen(newurl));
+            if (uerr) {
+                free(newurl);
+                for (size_t k = 0; k < nchain; k++) {
+                    free(chain[k]);
+                }
+                free(chain);
+                free(cur);
+                free(curm);
+                zap_http_value_error(uerr);
+                return NULL;
+            }
+        }
+
         /* Record the hop. */
         char **grown = (char **)realloc(chain, (nchain + 1) * sizeof(char *));
         if (!grown) {
@@ -3538,6 +3718,12 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
         chain = grown;
         chain[nchain] = zap_http_cstr_dup(newurl);
         nchain++;
+
+        /* A redirect that leaves the current origin drops the sensitive headers
+         * for the rest of the chain (#1976); once set the flag stays set. */
+        if (!strip_sensitive && !zap_http_same_origin(cur, newurl)) {
+            strip_sensitive = 1;
+        }
 
         /* Method/body across the hop (see the block comment). */
         if (st == 303) {
@@ -3697,6 +3883,46 @@ static int zap_http_url_parse(const char *url_cstr, ZapHttpUrl *u) {
     return 0;
 }
 
+/* Same-origin test for redirect credential scoping (#1976). Scheme (http vs
+ * https), effective port and host (ASCII case-insensitive) must all match.
+ * Fail-closed: a parse failure of either URL returns 0 (cross-origin), so the
+ * sensitive headers are dropped rather than forwarded to an unknown target. */
+static int zap_http_same_origin(const char *a, const char *b) {
+    ZapHttpUrl ua, ub;
+    if (zap_http_url_parse(a, &ua) != 0) {
+        return 0;
+    }
+    if (zap_http_url_parse(b, &ub) != 0) {
+        free(ua.host);
+        return 0;
+    }
+    int same = (ua.tls == ub.tls) && (ua.port == ub.port);
+    if (same) {
+        const char *x = ua.host;
+        const char *y = ub.host;
+        for (;;) {
+            char cx = *x++;
+            char cy = *y++;
+            if (cx >= 'A' && cx <= 'Z') {
+                cx = (char)(cx - 'A' + 'a');
+            }
+            if (cy >= 'A' && cy <= 'Z') {
+                cy = (char)(cy - 'A' + 'a');
+            }
+            if (cx != cy) {
+                same = 0;
+                break;
+            }
+            if (!cx) {
+                break;
+            }
+        }
+    }
+    free(ua.host);
+    free(ub.host);
+    return same;
+}
+
 /* Dial a fresh transport for `u`, bounded by the absolute `deadline_ns`. Raises
  * (net/TLS) on failure, exactly like the one-shot client. */
 static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, ZapHttpConn *hc) {
@@ -3804,7 +4030,8 @@ static int zap_http_hdr_has_token(const char *hbuf, size_t hlen, const char *nam
  * buffer building mirrors `zap_http_do_once` minus the close header. Returns 0,
  * or a negative transport status (caller maps to an exception). */
 static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
-                             const ZapStr *body, const ZapDict *hdrs, int suppress_ctype) {
+                             const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
+                             int strip_sensitive) {
     size_t blen = (size_t)(body->len < 0 ? 0 : body->len);
     size_t hdrbytes = 0;
     int caller_content_type = 0;
@@ -3817,6 +4044,9 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
             const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
             if (zap_http_hdr_managed(name)) {
                 continue;
+            }
+            if (strip_sensitive && zap_http_sensitive(name)) {
+                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
             }
             if (zap_http_name_eq(name, "Content-Type")) {
                 caller_content_type = 1;
@@ -3850,6 +4080,9 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
             const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
             if (zap_http_hdr_managed(name)) {
                 continue;
+            }
+            if (strip_sensitive && zap_http_sensitive(name)) {
+                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
             }
             if (suppress_ctype && zap_http_name_eq(name, "Content-Type")) {
                 continue;
@@ -4291,6 +4524,24 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
         return NULL;
     }
 
+    /* Reject injection vectors before any byte is dialed/sent (#1973): the
+     * method, the URL and every caller header (names + values). */
+    {
+        const ZapStr *m0 = (const ZapStr *)method_;
+        const ZapStr *u0 = (const ZapStr *)url_;
+        const char *err = zap_http_bad_method(m0->data, m0->len);
+        if (!err) {
+            err = zap_http_bad_url(u0->data, u0->len);
+        }
+        if (!err) {
+            err = zap_http_bad_headers(hdrs);
+        }
+        if (err) {
+            zap_http_value_error(err);
+            return NULL;
+        }
+    }
+
     char *cur = zap_net_dupz((const ZapStr *)url_);
     char *curm = zap_net_dupz((const ZapStr *)method_);
     if (!cur || !curm) {
@@ -4304,6 +4555,7 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
     size_t nchain = 0;
     int drop_body = 0;
     int suppress_ctype = 0;
+    int strip_sensitive = 0; /* drop Authorization/Cookie after a cross-origin hop (#1976) */
     ZAP_STACK_STR(empty, "", 0);
 
     long status = 0;
@@ -4335,7 +4587,8 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             } else {
                 zap_http_dial(&u, deadline_ns, &hc); /* raises on failure */
             }
-            int sent = zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype);
+            int sent =
+                zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype, strip_sensitive);
             if (sent < 0) {
                 zap_httpconn_close(&hc);
                 if (from_pool && attempt == 0) {
@@ -4454,6 +4707,26 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             zap_net_panic("http: out of memory");
             return NULL;
         }
+
+        /* The redirect target comes from an untrusted Location header; reject a
+         * resolved URL carrying a space/control char before it is dialed (#1973). */
+        {
+            const char *uerr = zap_http_bad_url(newurl, (int64_t)strlen(newurl));
+            if (uerr) {
+                free(newurl);
+                free(cur);
+                free(curm);
+                for (size_t k = 0; k < nchain; k++) {
+                    free(chain[k]);
+                }
+                free(chain);
+                free(resp_headers);
+                free(resp_body);
+                zap_http_value_error(uerr);
+                return NULL;
+            }
+        }
+
         char **grown = (char **)realloc(chain, (nchain + 1) * sizeof(char *));
         if (!grown) {
             free(newurl);
@@ -4486,6 +4759,13 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             }
         }
         suppress_ctype = drop_body;
+
+        /* A redirect that leaves the current origin drops the sensitive headers
+         * for the rest of the chain (#1976); once set the flag stays set. */
+        if (!strip_sensitive && !zap_http_same_origin(cur, newurl)) {
+            strip_sensitive = 1;
+        }
+
         free(cur);
         cur = newurl;
     }
@@ -5098,6 +5378,17 @@ static void zap_http_respond_do(void *c_, int64_t status, void *body_, void *hea
     const ZapStr *body = (const ZapStr *)body_;
     const ZapDict *hdrs = (const ZapDict *)headers_;
     size_t blen = (size_t)(body->len < 0 ? 0 : body->len);
+
+    /* Reject CR/LF/NUL (and non-token names) in caller response headers before
+     * writing a byte, so a header value cannot inject an extra response header
+     * or split the response (#1973). */
+    {
+        const char *err = zap_http_bad_headers(hdrs);
+        if (err) {
+            zap_http_value_error(err);
+            return;
+        }
+    }
 
     /* Size the buffer: status/Content-Length/Content-Type/Connection lines +
      * body + the caller's header map (name + ": " + value + CRLF per entry). */
