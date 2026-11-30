@@ -30,8 +30,8 @@ mod scoped;
 // the public `zapc_sema::Ty` is unchanged for downstream code.
 use zapc_sema_types::*;
 pub use zapc_sema_types::{
-    AttrArg, AttrInfo, FieldInfo, ReflectError, Ty, TypeInfo, TypeKind, TypeMap, TypeShape,
-    VariantInfo,
+    AttrArg, AttrInfo, CryptoCtxKind, FieldInfo, ReflectError, Ty, TypeInfo, TypeKind, TypeMap,
+    TypeShape, VariantInfo,
 };
 
 /// Built-in stdlib module registry (ticket #121): per-module type-checking lives
@@ -7633,11 +7633,29 @@ impl Checker {
                     // (0..=255); unlike `bytes`, `a[i] = v` is also assignable (#1385).
                     Ty::ByteArray => Ty::Int64,
                     Ty::Range => Ty::Int64,
+                    // An opaque streaming-crypto handle (#1942) has no element
+                    // access: it is not a byte buffer, and indexing it would
+                    // otherwise fall through to a silent `Unknown` and let the
+                    // runtime read a byte (potentially key material) out of the
+                    // context. Reject it explicitly.
+                    Ty::CryptoCtx(_) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "an opaque crypto context handle cannot be indexed".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     _ => Ty::Unknown,
                 }
             }
             Expr::Slice {
-                base, lo, hi, step, ..
+                base,
+                lo,
+                hi,
+                step,
+                span,
+                ..
             } => {
                 let b = self.infer(base);
                 for part in [lo, hi, step].into_iter().flatten() {
@@ -7655,6 +7673,18 @@ impl Checker {
                     Ty::Bytes => Ty::Bytes,
                     // A `bytearray` slice is a fresh `bytearray` (byte-based, #1385).
                     Ty::ByteArray => Ty::ByteArray,
+                    // An opaque streaming-crypto handle (#1942) cannot be sliced:
+                    // it is not a byte buffer, and a slice would otherwise fall
+                    // through to a silent `Unknown` and let the runtime copy a
+                    // range of the context (the inline key material) back out.
+                    Ty::CryptoCtx(_) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "an opaque crypto context handle cannot be sliced".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     _ => Ty::Unknown,
                 }
             }
@@ -8980,6 +9010,9 @@ impl Checker {
             Ty::AtomicArray(_) => true,
             // Coroutine-local context (#1237): both are GC-managed references.
             Ty::ContextVar(_) | Ty::CtxToken => true,
+            // An opaque streaming-crypto handle (#1942) is a GC-managed
+            // reference (identity semantics), so `h is h2` is well-formed.
+            Ty::CryptoCtx(_) => true,
             _ if Self::is_optional_ty(t) => true,
             Ty::Named(n) => self.structs.get(n).is_some_and(|s| !s.is_value),
             _ => false,
@@ -10758,6 +10791,23 @@ impl Checker {
                                     );
                                 }
                             }
+                        } else if matches!(t, Ty::CryptoCtx(_)) {
+                            // An opaque streaming-crypto handle (#1942) carries
+                            // secret key material and has no textual form: it is
+                            // not renderable (`str`/`repr`/f-strings already
+                            // reject it via the Display allow-list), and `print`
+                            // — otherwise permissive over positionals — must not
+                            // be the one sink that dumps the raw context buffer
+                            // (and with it the key) to stdout.
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "cannot print {} — it carries secret key material \
+                                     and has no textual form",
+                                    t.display()
+                                ),
+                                expr_span(&a.value),
+                            );
                         }
                     }
                     return Ty::Unit;
