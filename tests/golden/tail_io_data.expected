@@ -1,0 +1,254 @@
+== case: base64_vectors ==
+
+Zg==
+Zm8=
+Zm9v
+Zm9vYg==
+Zm9vYmE=
+Zm9vYmFy
+Zg
+Zm9vYmE
++/8=
+-_8=
+-_8
+foobar
+f
+f
+fbff
+== case: binary_infer_optional ==
+-3
+5
+12
+3
+1
+8
+3.0
+3.5
+3.5
+2
+16
+True
+False
+True
+ab
+-3
+-3
+9
+== case: csv_derive ==
+"A,B",100,True,1.5
+Paris,42,True,48.8
+== case: glob_fnmatch ==
+True
+False
+True
+True
+True
+2
+a.txt
+b.txt
+4
+a.txt
+b.txt
+sub/d.txt
+sub/deep/f.txt
+1
+sub/e.log
+0
+== case: io_fd ==
+6
+abc
+def
+== case: io_writer ==
+6
+5
+hello
+world
+hello
+world
+10000
+10000
+9010
+head:
+:tail
+one
+two
+unwound
+partial
+I/O operation on closed writer
+double-close ok
+bad fd caught
+== case: open_builtin ==
+10
+hello
+world
+helloworld
+open-missing:filenotfound
+open-missing:exception
+open-badmode:valueerror
+== case: path_split ==
+/a/b
+c.txt
+[]
+c.txt
+/a/b
+[]
+/
+[]
+/a/b
+.txt
+/a/.bashrc
+[]
+a.b
+.c
+a
+.
+== case: request_source_inject ==
+/items/{id} -> abc|7|desc|fallback|db42
+ready
+== case: serde_binary_backend ==
+True
+True
+True
+True
+True
+== case: sys_basic ==
+0
+1
+2
+has_argv
+has_platform
+== case: url_encoding ==
+AZaz09-._~
+a%20b%2Fc%3Fd%3De%26f
+/foo%20bar/baz
+caf%C3%A9%20%E2%82%AC
+roundtrip-ok
+%zz-%2-a+b
+a b c
+q=a%20b%26c
+Param1=value1&Param2=value2
+Action=ListUsers&Delimiter=a%2Fb%20c&Version=2011-06-15
+== case: url_parse ==
+https|True|user:pass|example.com|8080|/path/to|x=1&y=2|frag
+http|True||::1|9000|/||
+mailto|False|||-1|user@example.com||
+|True||cdn.example.com|-1|/lib.js||
+|False|||-1|/a/b/c||
+file|True|||-1|/etc/hosts||
+https|True||Example.COM|-1|/Path||
+https|True||example.com|-1|||
+True
+True
+True
+True
+True
+True
+True
+True
+https://example.com:443/search?q=zap
+http://[::1]/
+ftp://anon@h/f#top
+2
+1
+3
+2
+1
+[]
+[]
+John Doe
+São Paulo
+%zz
+%2
+0
+2
+1
+2
+1
+3
+tag=x&tag=y&tag=z
+q=a%20b%26c
+m=1&m=2
+http://a/b/c/g
+http://a/b/c/g
+http://a/b/c/g/
+http://a/g
+http://g
+http://a/b/c/d;p?y
+http://a/b/c/g?y
+http://a/b/c/d;p?q#s
+http://a/b/c/g#s
+http://a/b/c/d;p?q
+http://a/b/
+http://a/b/g
+http://a/
+http://a/g
+http://a/g
+http://x/y/z
+bad-port-caught
+nonnumeric-port-caught
+== case: url_unquote_errors ==
+replace-ok
+valid-ok
+edge-ok
+mixed-ok
+default-replace-ok
+strict-raised
+strict-valid-ok
+mode-raised
+== case: uuid_basic ==
+00000000-0000-0000-0000-000000000000
+ffffffff-ffff-ffff-ffff-ffffffffffff
+00000000000000000000000000000000
+urn:uuid:00000000-0000-0000-0000-000000000000
+0
+0
+15
+3
+6ba7b810-9dad-11d1-80b4-00c04fd430c8
+6fa459ea-ee8a-3ca4-894e-db77e160355e
+886313e1-3b8a-5372-9b90-0c9aee199e5d
+3
+5
+6ba7b810-9dad-11d1-80b4-00c04fd430c8
+6ba7b810-9dad-11d1-80b4-00c04fd430c8
+6ba7b810-9dad-11d1-80b4-00c04fd430c8
+6ba7b810-9dad-11d1-80b4-00c04fd430c8
+1
+1
+36
+32
+16
+4
+1
+roundtrip-ok
+7
+1
+1
+1
+21
+10
+8
+0
+aaaaa
+== case: zlib_checksums ==
+3421780262
+1095738169
+0
+300286872
+152961502
+1
+== case: zlib_gzip_kwargs ==
+the quick brown fox jumps over the lazy dog
+the quick brown fox jumps over the lazy dog
+the quick brown fox jumps over the lazy dog
+the quick brown fox jumps over the lazy dog
+the quick brown fox jumps over the lazy dog
+== case: zlib_gzip_roundtrip ==
+Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+151
+Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+151
+Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+0
+0

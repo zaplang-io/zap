@@ -1,0 +1,8 @@
+== case: cfg_arch_select ==
+ok
+== case: cfg_has_feature ==
+0
+== case: cfg_os_deadarm ==
+/
+== case: cfg_stmt_level ==
+posix

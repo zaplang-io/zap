@@ -1,0 +1,158 @@
+== case: catchable_1566_array_caught ==
+get
+fin
+set
+ndget
+partial
+mixed
+slice
+continued
+== case: catchable_1566_caught ==
+str.index
+fin
+bytes.index
+chr
+list.slice
+deque.pop
+heap.pop
+randint
+continued
+== case: chained_assignment ==
+called once
+7
+7
+7
+42
+2
+42
+5
+5
+9
+9
+== case: chained_comparison ==
+True
+False
+True
+False
+True
+False
+True
+True
+True
+False
+True
+eval 0
+True
+eval 3
+False
+False
+eval 4
+eval 5
+eval 6
+True
+eval 7
+eval 8
+False
+done
+== case: del_element ==
+3
+10
+30
+40
+2
+30
+2
+1
+-1
+3
+2
+list index 9 out of range (len 2)
+done
+== case: eoferror ==
+by-name
+by-exception
+not-valueerror
+== case: for_line_in_file ==
+alpha
+
+gamma
+3
+alpha
+
+gamma
+first=alpha
+0
+6
+== case: loop_alloca_hoist ==
+3000000
+== case: match_scalar_specialization ==
+2026
+11
+23
+0
+rejected
+rejected
+rejected
+== case: pass_noop ==
+4
+5
+== case: regexerror_catchable ==
+caught regex
+caught value
+caught exception
+caught subst
+== case: regexerror_hierarchy ==
+bad-pattern
+as-valueerror
+as-exception
+plain-valueerror
+not-typeerror
+== case: reraise_binding ==
+inner caught:
+missing
+outer re-caught KeyError:
+missing
+== case: reraise_finally ==
+handling
+finally ran
+recovered:
+fail
+== case: reraise_type_preserved ==
+inner caught, re-raising
+outer caught ValueError:
+boom
+== case: short_circuit ==
+and-not-taken
+or-taken
+and-skipped
+or-short
+chain-and-not-taken
+chain-or-taken
+mixed-taken
+True
+False
+True
+False
+survived
+== case: stop_iter ==
+6
+== case: try_finally_early_exit ==
+r-body
+r-finally
+1
+b-body
+b-finally
+c-body
+c-finally
+c-body
+c-finally
+== case: walrus ==
+eval
+eval
+eval
+eval
+3
+3
+4
+1
+3

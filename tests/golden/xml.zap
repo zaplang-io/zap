@@ -1,0 +1,265 @@
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 4 cases,
+# one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
+# Strategy: bin-packed (no symbol rename).
+
+# === case: xml_aws_shapes ===
+# Golden fixture: the AWS shape features the xml module must EXPRESS (I#351,
+# D-0083). Wrapped vs flattened lists, member-as-attribute (xmlAttribute),
+# element renaming (locationName), and navigating a real AWS-style error document
+# (both the <ErrorResponse> wrapper and the bare <Error> variants).
+def c0_main():
+    # Wrapped list: <Items><Item>..</Item>..</Items> — navigate wrapper then
+    # find_all the members.
+    auto wrapped = "<Bucket><Items><Item>a</Item><Item>b</Item></Items></Bucket>"
+    auto w = xml.parse(wrapped)
+    auto wi = w.find("Items").unwrap().find_all("Item")
+    print(len(wi))  # 2
+    print(wi[0].get_text())  # a
+    print(wi[1].get_text())  # b
+
+    # Flattened list: repeated <Item> siblings with no wrapper — find_all on the
+    # parent returns every one.
+    auto flat = "<Bucket><Item>x</Item><Item>y</Item><Item>z</Item></Bucket>"
+    auto f = xml.parse(flat)
+    auto fi = f.find_all("Item")
+    print(len(fi))  # 3
+    for it in fi:
+        print(it.get_text())  # x, y, z
+
+    # member-as-attribute (xmlAttribute): a value carried as an attribute, read
+    # with get_attr and written with set_attr.
+    auto obj = xml.element("Object")
+    obj.set_attr("key", "photo.jpg")
+    obj.set_text("")
+    auto objs = xml.dumps(obj)
+    print(objs)  # <Object key="photo.jpg"/>
+    print(xml.parse(objs).get_attr("key").unwrap())  # photo.jpg
+
+    # Element renaming (locationName): the caller controls the tag name.
+    auto renamed = xml.element("CreateBucketConfiguration")
+    auto loc = xml.element("LocationConstraint")
+    loc.set_text("us-west-2")
+    renamed.add_child(loc)
+    print(xml.dumps(renamed))  # <CreateBucketConfiguration><LocationConstraint>us-west-2</LocationConstraint></CreateBucketConfiguration>
+
+    # AWS query-protocol error: <ErrorResponse><Error><Code>/<Message>, with the
+    # namespace inherited by the nested <Error>.
+    auto errdoc = "<ErrorResponse xmlns=\"urn:aws\"><Error><Code>AccessDenied</Code><Message>denied</Message></Error><RequestId>abc</RequestId></ErrorResponse>"
+    auto er = xml.parse(errdoc)
+    auto err = er.find("Error").unwrap()
+    print(err.namespace)  # urn:aws (inherited)
+    print(err.find("Code").unwrap().get_text())  # AccessDenied
+    print(err.find("Message").unwrap().get_text())  # denied
+    print(er.find("RequestId").unwrap().get_text())  # abc
+
+    # rest-xml bare <Error> variant (root is already the Error element).
+    auto bare = "<Error><Code>NoSuchKey</Code><Message>missing</Message></Error>"
+    auto be = xml.parse(bare)
+    print(be.find("Code").unwrap().get_text())  # NoSuchKey
+    print(be.find("Message").unwrap().get_text())  # missing
+
+# === case: xml_cursor_gc_survive ===
+# Golden fixture: the xml parser cursor must stay sound under the precise moving
+# Immix collector (#2115). The cursor used to cache raw interior pointers into the
+# source `str` (`lx->data` / `lx->nm` / `lx->vl`) in a pointer-free (untraced) leaf
+# block. The prelude builder (`__xml_parse` / `__xml_build`) allocates on nearly
+# every token while the cursor is live, so a safepoint between two cursor calls can
+# evacuate the movable source — and once it does, the cached pointers dangle and
+# the parser reads relocated / reclaimed memory. The fix makes the cursor a precise
+# object that holds the source as a traced `ZapStr*` and locates slices by offset,
+# so the collector keeps the source reachable (both collectors) and rewrites the
+# reference on a move.
+#
+# Each scenario deliberately leaves the source reachable ONLY through the cursor
+# (the `str` local is dead the moment `xml.parse` has opened its cursor), parses
+# under allocation pressure, and verifies that every byte read back is intact. The
+# totals are allocation-order- and schedule-independent, so the output is
+# deterministic however the collector and scheduler interleave.
+
+# Fragment the small-object heap so later collections have sparse source blocks to
+# evacuate (that is what actually relocates the live source string mid-parse).
+def churn(int64 n):
+    int64 i = 0
+    while i < n:
+        auto g = [i, i + 1, i + 2, i + 3]
+        i = i + 1
+
+# Build a large document as a throwaway joined string (a "temporary str source").
+def big_doc(int64 n) -> str:
+    list[str] parts = ["<r>"]
+    int64 i = 0
+    while i < n:
+        parts.append("<k>value-value-value</k>")
+        i = i + 1
+    parts.append("</r>")
+    return "".join(parts)
+
+# Parse a document whose source is reachable only through the cursor, then confirm
+# every child survived relocation intact. Returns the number of corrupt children.
+def parse_count_corrupt(str src) -> int64:
+    auto r = xml.parse(src)
+    int64 bad = 0
+    for c in r.children:
+        if c.name != "k":
+            bad = bad + 1
+        elif c.text != "value-value-value":
+            bad = bad + 1
+    return bad
+
+# Build an entity-dense document: every text run and attribute value exercises the
+# `has_ent` decode path, which re-derives the source pointer a SECOND time (after
+# allocating its scratch buffer) — a distinct relocation window from the plain copy.
+def esc_doc(int64 n) -> str:
+    list[str] parts = ["<r>"]
+    int64 i = 0
+    while i < n:
+        parts.append("<k a=\"x&lt;y&amp;z&#65;\">1 &lt; 2 &amp; 3 &#66; &#x43;</k>")
+        i = i + 1
+    parts.append("</r>")
+    return "".join(parts)
+
+def parse_esc_corrupt(str src) -> int64:
+    auto r = xml.parse(src)
+    int64 bad = 0
+    for c in r.children:
+        if c.get_attr("a").unwrap_or("") != "x<y&zA":
+            bad = bad + 1
+        elif c.text != "1 < 2 & 3 B C":
+            bad = bad + 1
+    return bad
+
+# One coroutine: build + parse its own throwaway document and report corruption.
+def worker(int64 n, channel[int64] out):
+    out <- parse_count_corrupt(big_doc(n))
+
+def c1_main():
+    # Scenario A — the issue repro: a large document, source held only by the
+    # cursor, parsed straight after fragmenting the heap so the parse's own
+    # allocations evacuate the source.
+    churn(100000)
+    auto a = xml.parse(big_doc(30000))
+    int64 abad = 0
+    for c in a.children:
+        if c.name != "k" or c.text != "value-value-value":
+            abad = abad + 1
+    print("A", len(a.children), abad)
+
+    # Scenario B — heavier heap fragmentation before the parse, then two explicit
+    # full collections, so a cycle is very likely to evacuate the live source while
+    # the cursor still owns the only reference to it.
+    churn(150000)
+    gc.collect()
+    int64 bbad = parse_count_corrupt(big_doc(20000))
+    gc.collect()
+    print("B", bbad)
+
+    # Scenario C — entity-dense: the decode path's post-allocation source re-read.
+    churn(50000)
+    int64 cbad = parse_esc_corrupt(esc_doc(15000))
+    print("C", cbad)
+
+    # Scenario D — many coroutines parsing throwaway sources concurrently; constant
+    # context switches + allocation keep collections frequent and catch a worker
+    # mid-parse. Sum is order-independent.
+    auto done = channel[int64](16)
+    for k in range(8):
+        spawn worker(4000, done)
+    int64 dbad = 0
+    for k in range(8):
+        dbad = dbad + <-done
+    print("D", dbad)
+
+# === case: xml_parse ===
+# Golden fixture: xml.parse + navigation (I#351, D-0083). Covers nested
+# elements, attributes, default-namespace inheritance, prefixed names /
+# local_name, text content, and entity decoding.
+def c2_main():
+    auto doc = "<Root xmlns=\"urn:ex\"><Item id=\"1\"><Name>Alice</Name></Item><Item id=\"2\"><Name>Bob</Name></Item></Root>"
+    auto root = xml.parse(doc)
+    print(root.name)  # Root
+    print(root.namespace)  # urn:ex
+
+    # First Item: attribute read + inherited namespace + nested text.
+    auto first = root.find("Item").unwrap()
+    print(first.get_attr("id").unwrap())  # 1
+    print(first.namespace)  # urn:ex
+    print(first.find("Name").unwrap().get_text())  # Alice
+
+    # find_all returns every matching child (wrapped-list navigation).
+    auto items = root.find_all("Item")
+    print(len(items))  # 2
+    for it in items:
+        print(it.find("Name").unwrap().get_text())  # Alice, then Bob
+
+    # A missing child / attribute is None, not a crash.
+    if root.find("Nope").is_none():
+        print("no-nope")
+
+    # Prefixed names: local_name strips the prefix; the URI resolves from the
+    # prefix binding and is inherited by the child.
+    auto pdoc = "<r:Root xmlns:r=\"urn:r\"><r:Child>hi</r:Child></r:Root>"
+    auto pr = xml.parse(pdoc)
+    print(pr.name)  # r:Root
+    print(pr.local_name())  # Root
+    print(pr.namespace)  # urn:r
+    auto ch = pr.find("r:Child").unwrap()
+    print(ch.local_name())  # Child
+    print(ch.namespace)  # urn:r
+
+    # Entity decoding in text and attribute values.
+    auto edoc = "<E a=\"x&lt;y&amp;z\">1 &lt; 2 &amp; 3 &#65; &#x42;</E>"
+    auto e = xml.parse(edoc)
+    print(e.get_attr("a").unwrap())  # x<y&z
+    print(e.get_text())  # 1 < 2 & 3 A B
+
+# === case: xml_roundtrip ===
+# Golden fixture: xml build + dumps + round-trip determinism (I#351, D-0083).
+# Builds a tree with the builder API, serializes it, reparses, and serializes
+# again — the two serializations must be byte-identical. Also covers self-closing
+# empty elements and text/attribute escaping.
+def c3_main():
+    auto root = xml.element("Config")
+    root.set_attr("xmlns", "urn:s3")
+    auto name = xml.element("Name")
+    name.set_text("my-bucket")
+    root.add_child(name)
+    # An element with no text and no children serializes self-closing.
+    root.add_child(xml.element("Versioning"))
+
+    auto s1 = xml.dumps(root)
+    print(s1)  # <Config xmlns="urn:s3"><Name>my-bucket</Name><Versioning/></Config>
+
+    # Deterministic round-trip: dumps(parse(dumps(tree))) == dumps(tree).
+    auto s2 = xml.dumps(xml.parse(s1))
+    if s2 == s1:
+        print("roundtrip-ok")
+
+    # Text escaping: & < > are escaped; quotes are left as-is in text.
+    auto m = xml.element("Msg")
+    m.set_text("a < b & c > d")
+    auto ms = xml.dumps(m)
+    print(ms)  # <Msg>a &lt; b &amp; c &gt; d</Msg>
+    print(xml.parse(ms).get_text())  # a < b & c > d
+
+    # Attribute escaping: & < " are escaped inside the quoted value.
+    auto e = xml.element("E")
+    e.set_attr("v", "x<y&z\"w")
+    auto es = xml.dumps(e)
+    print(es)  # <E v="x&lt;y&amp;z&quot;w"/>
+    print(xml.parse(es).get_attr("v").unwrap())  # x<y&z"w
+
+    # set_attr replaces an existing attribute (no duplicate).
+    auto d = xml.element("D")
+    d.set_attr("k", "1")
+    d.set_attr("k", "2")
+    print(xml.dumps(d))  # <D k="2"/>
+
+def main():
+    print("== case: xml_aws_shapes ==")
+    c0_main()
+    print("== case: xml_cursor_gc_survive ==")
+    c1_main()
+    print("== case: xml_parse ==")
+    c2_main()
+    print("== case: xml_roundtrip ==")
+    c3_main()

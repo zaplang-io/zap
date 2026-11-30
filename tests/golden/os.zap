@@ -1,0 +1,246 @@
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 6 cases,
+# one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
+# Strategy: bin-packed (no symbol rename).
+
+import os
+import fs
+import io
+
+# === case: os_env ===
+# Golden fixture: os — environment get/set + hasenv (ticket #97). `os.getenv`
+# returns "" for an unset name; `os.hasenv` distinguishes unset from empty.
+# Predicates are exercised via `if` (their idiomatic use).
+def c0_main():
+    os.setenv("ZAP_TEST_97", "hello")
+    print(os.getenv("ZAP_TEST_97"))
+    if os.hasenv("ZAP_TEST_97"):
+        print("has_set")
+    if os.hasenv("ZAP_UNSET_97"):
+        print("has_unset")
+    else:
+        print("no_unset")
+    print("[" + os.getenv("ZAP_UNSET_97") + "]")
+
+# === case: os_fs_error_buckets ===
+# Golden fixture (#1320, decisions/lang/1320-os-fs-typed-errors.md): the typed
+# error buckets the os/fs/io surface now raises are mutually distinct and each
+# catchable by `except Exception`, pinned with user `raise`s so it holds
+# independently of any syscall behaviour. `MemoryError` (allocation failures),
+# `OSError` (OS / I/O failures) and `ValueError` (bad caller input). The
+# FileNotFoundError ⊂ OSError ⊂ Exception edge is pinned by fs_notfound_hierarchy
+# (#1311); here we pin the sibling buckets. `except E as e` binds the message.
+def c1_main():
+    # MemoryError (the bucket for allocation failures) is catchable by name ...
+    try:
+        raise MemoryError("alloc")
+    except MemoryError as e:
+        print(e)  # alloc
+
+    # ... and as Exception.
+    try:
+        raise MemoryError("alloc-as-exception")
+    except Exception as e:
+        print(e)  # alloc-as-exception
+
+    # OSError is NOT caught by a ValueError clause; the OSError clause wins.
+    try:
+        raise OSError("io")
+    except ValueError:
+        print("WRONG:valueerror-caught-oserror")
+    except OSError as e:
+        print(e)  # io
+
+    # ValueError is NOT caught by an OSError clause.
+    try:
+        raise ValueError("bad-input")
+    except OSError:
+        print("WRONG:oserror-caught-valueerror")
+    except ValueError as e:
+        print(e)  # bad-input
+
+    # OSError is catchable by Exception too.
+    try:
+        raise OSError("os-as-exception")
+    except Exception as e:
+        print(e)  # os-as-exception
+
+# === case: os_fs_gaps ===
+# Golden fixture: os/fs filesystem gaps (ticket #968, D-0211). Exercises the
+# mutation + metadata + binary-I/O surface against a fresh mkdtemp sandbox
+# (printing only deterministic results — sizes, contents, bools — never the
+# non-deterministic temp path or mtime value), then the pure path helpers and
+# environ. Cleans up after itself with rmtree.
+
+
+def c2_main():
+    auto d = fs.mkdtemp()
+
+    # makedirs: recursive directory creation.
+    auto sub = os.path_join(d, "a/b/c")
+    fs.makedirs(sub)
+    print(fs.is_dir(sub))  # True
+
+    # binary read/write round-trip + whole-file read.
+    auto f1 = os.path_join(d, "a/hello.txt")
+    fs.write_file(f1, "hello")
+    auto b = fs.read_bytes(f1)
+    print(len(b))  # 5
+    fs.write_bytes(os.path_join(d, "a/copy.bin"), b)
+    print(fs.read_file(os.path_join(d, "a/copy.bin")))  # hello
+
+    # append.
+    fs.append(f1, " world")
+    print(fs.read_file(f1))  # hello world
+
+    # stat metadata (size is deterministic; mtime only checked for positivity).
+    auto st = fs.stat(f1)
+    print(st.size)  # 11
+    print(st.is_file)  # True
+    print(st.is_dir)  # False
+    print(fs.mtime(f1) > 0)  # True
+
+    # rename.
+    auto f2 = os.path_join(d, "a/renamed.txt")
+    fs.rename(f1, f2)
+    print(fs.exists(f1))  # False
+    print(fs.exists(f2))  # True
+
+    # copy.
+    auto f3 = os.path_join(d, "a/copied.txt")
+    fs.copy(f2, f3)
+    print(fs.read_file(f3))  # hello world
+
+    # move.
+    auto f4 = os.path_join(d, "a/moved.txt")
+    fs.move(f3, f4)
+    print(fs.exists(f3))  # False
+    print(fs.exists(f4))  # True
+
+    # rmtree: recursive remove.
+    fs.rmtree(os.path_join(d, "a/b"))
+    print(fs.exists(os.path_join(d, "a/b")))  # False
+    fs.rmtree(d)
+    print(fs.exists(d))  # False
+
+    # path helpers (pure / lexical — fully deterministic).
+    print(os.path_normpath("a/b/../c/./d"))  # a/c/d
+    print(os.path_normpath("/x/../y"))  # /y
+    print(os.path_normpath("a/../.."))  # ..
+    print(os.path_normpath("./a"))  # a
+    print(os.path_isabs("/x"))  # True
+    print(os.path_isabs("x"))  # False
+    print(os.sep())  # /
+    print(os.path_relpath("/a/b/c", "/a/d"))  # ../b/c
+    print(os.path_relpath("/a/b", "/a/b"))  # .
+    print(os.path_relpath("/a/b/c/d", "/a/b"))  # c/d
+    print(os.path_abspath("/a/b/../c"))  # /a/c
+    print(os.path_isabs(os.path_realpath(".")))  # True
+    print(os.path_expanduser("/no/tilde"))  # /no/tilde
+
+    # environ: a variable set in-process is enumerated.
+    os.setenv("ZAP_FS_TEST_968", "yes")
+    auto env = os.environ()
+    print(env["ZAP_FS_TEST_968"])  # yes
+
+# === case: os_fs_typed_errors ===
+# Golden fixture (#1320, decisions/lang/1320-os-fs-typed-errors.md): the os/fs/io
+# surface raises typed errors, generalizing #1311 beyond read_file/read_bytes.
+#
+#   - a missing path raises FileNotFoundError (catchable as FileNotFoundError, as
+#     its parent OSError, and as Exception) — shown via fs.size and os.listdir;
+#   - a directory where a file is expected raises OSError, NOT FileNotFoundError,
+#     and no longer OOM-aborts (the #1320 fstat guard in zap_read_all_fd) — shown
+#     via fs.read_file(dir); still caught by a bare except Exception;
+#   - a bad io.open mode raises ValueError (caller input), caught by Exception too.
+#
+# Deterministic on every platform: ENOENT is universal; a directory read is a
+# non-ENOENT failure on every platform (POSIX open succeeds then read -> EISDIR,
+# Windows open -> EACCES), so the TYPE is OSError everywhere (we assert the type,
+# never the errno or message text). Only fixed labels are printed, never the
+# non-deterministic temp path.
+
+
+def c3_main():
+    auto d = fs.mkdtemp()
+    auto missing = os.path_join(d, "nope")
+
+    # (1) A missing path: fs.size raises FileNotFoundError, catchable at every
+    # level of the hierarchy.
+    try:
+        auto _s1 = fs.size(missing)
+    except FileNotFoundError:
+        print("size-missing:filenotfound")
+    try:
+        auto _s2 = fs.size(missing)
+    except OSError:
+        print("size-missing:oserror")
+    try:
+        auto _s3 = fs.size(missing)
+    except Exception:
+        print("size-missing:exception")
+
+    # (2) os.listdir on a missing directory also raises FileNotFoundError.
+    try:
+        auto _l = os.listdir(missing)
+    except FileNotFoundError:
+        print("listdir-missing:filenotfound")
+
+    # (3) A directory where a file is expected: OSError, NOT FileNotFoundError
+    # (the inner clause must not fire), and it no longer OOM-aborts.
+    try:
+        try:
+            auto _c1 = fs.read_file(d)
+        except FileNotFoundError:
+            print("WRONG:dir-filenotfound")
+    except OSError:
+        print("readfile-dir:oserror")
+    # ... still caught by a bare except Exception.
+    try:
+        auto _c2 = fs.read_file(d)
+    except Exception:
+        print("readfile-dir:exception")
+
+    # (4) A bad io.open mode is a caller-input error -> ValueError, under Exception.
+    try:
+        auto _fd = io.open(os.path_join(d, "x"), "zzz")
+    except ValueError:
+        print("open-badmode:valueerror")
+
+    fs.rmtree(d)
+
+# === case: os_listdir ===
+# Golden fixture: os.listdir over a temp dir (ticket #97). Entry order is
+# unspecified, so the fixture asserts only the count.
+def c4_main():
+    auto d = fs.mkdtemp()
+    fs.write_file(os.path_join(d, "a"), "1")
+    fs.write_file(os.path_join(d, "b"), "2")
+    print(len(os.listdir(d)))
+    os.remove(os.path_join(d, "a"))
+    os.remove(os.path_join(d, "b"))
+    os.rmdir(d)
+
+# === case: os_path ===
+# Golden fixture: os — path join/basename/dirname (flat names; #97).
+def c5_main():
+    print(os.path_join("a", "b"))
+    print(os.path_join("a/", "b"))
+    print(os.path_join("a", "/abs"))
+    print(os.path_basename("/foo/bar/baz.txt"))
+    print(os.path_dirname("/foo/bar/baz.txt"))
+    print(os.path_basename("plain"))
+    print(os.path_dirname("plain"))
+
+def main():
+    print("== case: os_env ==")
+    c0_main()
+    print("== case: os_fs_error_buckets ==")
+    c1_main()
+    print("== case: os_fs_gaps ==")
+    c2_main()
+    print("== case: os_fs_typed_errors ==")
+    c3_main()
+    print("== case: os_listdir ==")
+    c4_main()
+    print("== case: os_path ==")
+    c5_main()

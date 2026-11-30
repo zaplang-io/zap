@@ -1,0 +1,7 @@
+== case: atomic_counter ==
+200000
+== case: atomic_pointer ==
+1
+2
+1
+3

@@ -1,0 +1,18 @@
+== case: exception_family_catch ==
+family caught:
+no such domain
+concrete first:
+nx again
+family caught 2:
+server failure
+exception caught:
+via Exception
+== case: exception_fields ==
+typed caught:
+invalid_client
+401
+request refused
+see docs
+uri defaulted none
+message-only:
+just a message

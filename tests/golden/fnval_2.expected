@@ -1,0 +1,7 @@
+== case: fnval_generic ==
+42
+30
+5
+== case: fnval_store ==
+inc 42
+11 9

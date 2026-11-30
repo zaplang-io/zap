@@ -1,0 +1,17 @@
+== case: except_star_nested ==
+start
+outer value:
+inner-val
+done
+== case: except_star_partial_remainder ==
+start
+handled values:
+bad-value
+outer caught timeout:
+t-out
+done
+== case: except_star_single_bare ==
+start
+caught:
+solo
+done

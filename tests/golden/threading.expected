@@ -1,0 +1,16 @@
+== case: threading_counter ==
+80000
+== case: threading_daemon ==
+main done
+== case: threading_event ==
+7
+== case: threading_primitives ==
+1
+0
+1
+0
+1
+1
+0
+0
+999

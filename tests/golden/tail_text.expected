@@ -1,0 +1,116 @@
+== case: bytesview_basic ==
+2
+True
+True
+True
+True
+False
+3
+2
+2
+True
+7
+== case: bytesview_gc_survive ==
+3
+True
+True
+== case: char_collections ==
+['a', 'b']
+['a', 'b']
+{'a'}
+{'x': 1}
+{'k': 'y'}
+['a', 'b']
+[97, 98]
+== case: char_dict_key_roundtrip ==
+2
+1
+True
+False
+2
+True
+True
+False
+2
+first
+== case: char_scalar ==
+H
+e
+l
+A
+B
+a
+o
+== case: display_unpacking ==
+15
+6
+16
+4
+33
+1
+2
+3
+3
+9
+== case: fstring_nested_quote ==
+v
+y
+v
+None
+len=2
+== case: fstring_percent_encode ==
+%0A%2F%FF%20%7E
+== case: line_input ==
+alpha
+beta
+gamma
+3
+alpha
+11
+0
+0
+3
+alpha
+beta
+gamma
+== case: print_scalar_values ==
+27.5
+6.0
+-4.5
+True
+False
+42
+-7
+hello
+1.5 True 42
+== case: strbuf_growth_1599 ==
+160
+ab  ab
+450
+AAABBBCCC
+300
+0123456789
+ab
+AAABBBCCC
+strbuf_growth_1599: PASS
+== case: strview_basic ==
+5
+True
+True
+True
+True
+False
+True
+True
+world
+True
+2
+True
+hello
+hé
+== case: strview_dict ==
+True
+1
+False
+-1
+1000

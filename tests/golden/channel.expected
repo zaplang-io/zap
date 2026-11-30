@@ -1,0 +1,12 @@
+== case: channel_list ==
+3
+10
+30
+== case: channel_struct ==
+42
+7
+== case: channel_struct_mixed ==
+7
+hi
+1
+2

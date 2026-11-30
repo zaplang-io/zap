@@ -1,0 +1,89 @@
+== case: arch_crc32c ==
+True
+True
+== case: arch_popcount_prefetch ==
+8
+32
+0
+8
+== case: atomicarray_basic ==
+4
+0
+42
+1
+99
+0
+99
+alpha
+1
+beta
+0
+beta
+== case: cache_distinct_args ==
+compute 1 2
+12
+12
+compute 2 1
+21
+12
+== case: cache_memoize_once ==
+computing 3
+9
+9
+9
+computing 4
+16
+16
+== case: cache_stacking ==
+call work
+work 5
+6
+call work
+6
+== case: coroutine_park_migrate_exit ==
+single-park total 40320
+double-park total 41920
+== case: cpu_introspect ==
+has_baseline
+unknown_is_false
+has_source
+sve_vl_nonneg
+== case: depends_cache ==
+build db
+/x -> 2
+ready
+== case: fnvalue_from_list_1348 ==
+42
+42
+42
+42
+42
+42
+[1, 2, 3]
+[1, 2, 3]
+== case: lock_os_thread ==
+42
+== case: memory_error_raise ==
+boom
+boom-as-exception
+runtime-not-memory
+== case: multiversion_basic ==
+0
+0
+30
+285
+328350
+== case: netpoller ==
+2
+== case: signal_notify ==
+10
+== case: signal_selftest ==
+2
+== case: sync_basics ==
+0
+1
+1
+0
+99
+== case: target_feature_dispatch ==
+49

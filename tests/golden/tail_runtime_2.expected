@@ -1,0 +1,11 @@
+== case: atomicarray_gc_survive ==
+10
+30
+1
+99
+30
+== case: depends_inject ==
+/items -> 42
+ready
+== case: sync_mutex_waitgroup ==
+4000

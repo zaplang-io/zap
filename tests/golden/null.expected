@@ -1,0 +1,34 @@
+== case: null_deref_chained ==
+caught chained
+caught in argument
+caught in loop
+42
+== case: null_deref_field_store ==
+caught store
+caught store as Exception
+9
+== case: null_deref_method_caught ==
+caught list method
+caught str method
+2
+HI
+== case: null_deref_user_method_caught ==
+caught inc
+caught get
+6
+== case: null_deref_value_caught ==
+caught len
+caught index
+caught iter
+2
+10
+== case: null_reference_error_hierarchy ==
+null dereference reading field 'name' of 'Node' at foo.zap:7
+null dereference at bar.zap:12
+not-a-valueerror at baz.zap:3
+plain-valueerror
+null dereference indexing at grid.zap:42
+== case: null_reference_error_reraise ==
+inner caught, re-raising
+outer caught NullReferenceError:
+null dereference reading field 'head' of 'List' at list.zap:19

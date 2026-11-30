@@ -1,0 +1,57 @@
+== case: vartuple_basics ==
+(10, 20, 30)
+3
+10
+30
+30
+60
+(0, 1, 2)
+('a', 'b')
+(7,)
+()
+0
+(1, 2)
+6
+== case: vartuple_eq ==
+True
+False
+False
+False
+True
+True
+False
+True
+== case: vartuple_key ==
+a
+2
+True
+False
+2
+True
+False
+7
+== case: vartuple_kinds ==
+(Color.RED, Color.BLUE)
+Color.BLUE
+True
+(b'hi', b'yo')
+True
+[(1, 2), (3, 4)]
+(1, 2)
+4
+2
+== case: vartuple_ops ==
+True
+False
+True
+True
+True
+False
+(1, 2, 3, 1, 2)
+5
+(20, 30, 40)
+(10, 20)
+(40, 50)
+(10, 30, 50)
+(50, 40, 30, 20, 10)
+True

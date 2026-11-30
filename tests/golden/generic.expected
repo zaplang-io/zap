@@ -1,0 +1,25 @@
+== case: generic_collection_ctor ==
+2
+2
+1
+1
+2
+== case: generic_enum_ctor ==
+9
+0
+7
+== case: generic_free_fn_callable_arg_1669 ==
+cmd:Ada
+== case: generic_method_homonym_get_1477 ==
+True
+b'fallback'
+b'bound'
+True
+b'ret'
+b'stored'
+True
+b'alpha'
+True
+b'def'
+7
+-1

@@ -1,0 +1,10 @@
+== case: with_exit_on_unwind ==
+enter
+before raise
+exit
+caught:
+boom
+== case: with_open_as ==
+open
+hello world
+close

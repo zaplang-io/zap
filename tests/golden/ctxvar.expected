@@ -1,0 +1,14 @@
+== case: ctxvar_deep_callee_suspend ==
+42
+== case: ctxvar_default_and_lookup_error ==
+5
+caught
+== case: ctxvar_nested_reset_unwind ==
+1
+1
+caught
+1
+== case: ctxvar_typed_values ==
+7
+99
+hello

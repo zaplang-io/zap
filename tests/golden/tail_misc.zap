@@ -1,0 +1,768 @@
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 16 cases,
+# one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
+# Strategy: bin-packed (no symbol rename).
+
+import fractions
+import random
+
+# === case: assert_catch ===
+# Golden (epic #374, B7): a failed `assert` raises a catchable AssertionError.
+# It is caught by `except AssertionError`, and — being under `Exception` in the
+# hierarchy — also by `except Exception`.
+def c0_main():
+    try:
+        assert 1 == 2
+    except AssertionError as e:
+        print("caught-assertion")
+    try:
+        assert 1 == 2
+    except Exception as e:
+        print("caught-exception")
+
+# === case: assert_none_field ===
+# Golden (#1184): `assert` on a nullable reference struct field compared with
+# `None` compiles and runs — both while the field holds its default `None` and
+# after it is assigned a struct. Previously `assert field == None` failed in
+# lowering (`ZAP6001`, "Phase 1 slice") because the power-assert decomposition
+# (D-0054) evaluated the bare `None` operand, which has no standalone lowering.
+# `== None` / `!= None` now take the same null check as `is None` / `is not
+# None` (a real `IsNull` test) and are no longer decomposed.
+
+
+struct Reader:
+    bytes pending
+
+
+struct Client:
+    Reader reader = None
+
+
+def c1_main():
+    auto client = Client()
+    # Empty field — the default `None`.
+    assert client.reader == None
+    assert client.reader is None
+    print("empty: reader is None")
+
+    # After assigning a struct, the field is no longer `None`.
+    client.reader = Reader(pending=b"hello")
+    assert client.reader != None
+    assert client.reader is not None
+    print("assigned: reader is not None")
+
+    print("done")
+
+# === case: assert_pass ===
+def c2_main():
+    int64 x = 2
+    assert x + 1 == 3
+    assert x < 5, "x should be small"
+    print("all asserts passed")
+
+# === case: bool_list_copy ===
+# Golden fixture: iterating a `list[bool]` yields `bool` loop values that append
+# back into a `list[bool]`, preserving both values including `False` (#1241).
+#
+# A `bool` element is stored and physically read as an `i64` word (the
+# `Elem::Bool` tag keeps its identity only for the Display protocol, #274), but
+# the value a program OBSERVES when it iterates or indexes the list is a `bool`,
+# not an integer. Before the fix the loop variable / indexed read came back
+# typed `i64`, so `list[bool].append(value)` saw a mismatched element kind
+# (`Elem::I64` vs `Elem::Bool`) and raised `error[ZAP6001]: append() value has
+# the wrong element type` — even though the value round-trips byte-for-byte, and
+# even though the identical iterate+append pattern on `list[int64]`,
+# `list[float64]`, and `list[str]` worked. The read-back now narrows to the
+# logical scalar type (`bool`), so it re-appends and re-stores cleanly, matching
+# how string iteration already yields a `char`.
+#
+# Both element values — `True` AND `False` — must survive the copy, and a `bool`
+# read back and printed must render `True`/`False` (not its `-1` all-ones int
+# widening, cf. print_scalar_values.zap).
+
+def copy_all[T](list[T] src) -> list[T]:
+    list[T] out = []
+    for value in src:
+        out.append(value)
+    return out
+
+enum Attr:
+    Flags(list[bool] values)
+    Empty
+
+def snapshot(Attr a) -> list[bool]:
+    list[bool] out = []
+    match a:
+        case Attr.Flags(vs):
+            for value in vs:
+                out.append(value)
+        case Attr.Empty:
+            pass
+    return out
+
+def c3_main():
+    # --- the exact issue repro: statement-`for` iterate + append ---
+    list[bool] source = [True, False]
+    list[bool] copied = []
+    for value in source:
+        copied.append(value)
+    print(len(copied))  # 2
+    print(copied)  # [True, False]
+    print(copied[0])  # True
+    print(copied[1])  # False   (False is preserved, not dropped or flipped)
+    assert len(copied) == 2
+    assert copied[0] == True
+    assert copied[1] == False
+
+    # --- the indexed-read sibling: `append(source[i])` ---
+    list[bool] via_index = []
+    via_index.append(source[1])
+    via_index.append(source[0])
+    print(via_index)  # [False, True]
+    assert via_index[0] == False
+    assert via_index[1] == True
+
+    # --- the generic `[T]` helper over bool and the kinds that already worked:
+    # the loop-variable type must round-trip for every scalar element kind ---
+    list[bool] gb = copy_all([True, False, True])
+    print(gb)  # [True, False, True]
+    assert len(gb) == 3
+    list[int64] gi = copy_all([1, 2, 3])
+    print(gi)  # [1, 2, 3]
+    list[str] gs = copy_all(["a", "b"])
+    print(gs)  # ['a', 'b']
+    list[float64] gf = copy_all([1.5, 2.5])
+    print(gf)  # [1.5, 2.5]
+
+    # --- a list[bool] extracted from an enum variant (the issue's enum case) ---
+    list[bool] from_enum = snapshot(Attr.Flags([True, False, True]))
+    print(from_enum)  # [True, False, True]
+    assert len(from_enum) == 3
+    assert from_enum[1] == False
+    print(snapshot(Attr.Empty))  # []
+
+# === case: bool_widening ===
+# Golden fixture: bool widens to a wider integer by ZERO-extension (#1344). A
+# `bool` is an unsigned 0/1, so `True` widens to +1, not -1. Before the fix, the
+# coerce path sign-extended the i1 `True` to -1, which inverted every `bool`
+# ordering comparison (`False < True` reported False). Equality was unaffected
+# (both operands extend the same way, so distinct values stay distinct), so only
+# the magnitude-dependent ordering is exercised here. (Explicit `bool` -> int /
+# float casts are rejected by sema today — ZAP4024 — a separate gap, so they are
+# not part of this fixture.)
+
+def c4_main():
+    # scalar bool ordering (Python: False < True)
+    print(str(False < True))  # True
+    print(str(True < False))  # False
+    print(str(False <= False))  # True
+    print(str(True <= True))  # True
+    print(str(True > False))  # True
+    print(str(False > True))  # False
+    print(str(False >= True))  # False
+    print(str(True >= False))  # True
+    print(str(False < False))  # False
+    print(str(True > True))  # False
+    print("done")
+
+# === case: fractions_module ===
+# Golden fixture: the `fractions` module (#982, epic #966) — the exact rational
+# `Fraction` type. A rational over the prelude `bigint` (numerator + positive
+# denominator) kept ALWAYS in lowest terms with a normalized sign, so it is pure
+# prelude Zap with no runtime C. The headline guarantee is exactness:
+# `Fraction(1, 3) + Fraction(1, 3) + Fraction(1, 3) == Fraction(1)` (binary
+# float cannot). `+ - * /` are exact; dividing by a zero fraction raises
+# `ValueError`. Construction is from two ints, one int, or a str ("3/4" ratio /
+# "0.25" decimal) — a float argument is a compile error. Every expected value
+# here is cross-checked against CPython's `fractions.Fraction`.
+#
+# Divergences exercised: no implicit int -> Fraction promotion for operators
+# (mix via Fraction(k)); a signed denominator in a ratio literal is rejected
+# (like CPython).
+
+def c5_main():
+    # --- auto-reduction to lowest terms ---
+    print("reduce", str(fractions.Fraction(2, 4)), str(fractions.Fraction(100, 25)))
+
+    # --- the exactness guarantee (the whole reason the type exists) ---
+    auto third = fractions.Fraction(1, 3)
+    auto sum3 = third + third + third
+    print("thirds", str(sum3), str(sum3 == fractions.Fraction(1)))
+
+    # --- sign normalization (denominator always > 0) ---
+    print("sign", str(fractions.Fraction(1, -2)), str(fractions.Fraction(-3, -6)))
+
+    # --- zero is 0/1 ---
+    print(
+        "zero",
+        str(fractions.Fraction(0, 5)),
+        str(fractions.Fraction(0, 5) == fractions.Fraction(0)),
+    )
+
+    # --- construction from int / str (ratio + decimal + scientific) ---
+    print("from_int", str(fractions.Fraction(7)), str(fractions.Fraction(-8)))
+    print("from_str", str(fractions.Fraction("3/4")), str(fractions.Fraction("-5/10")))
+    print(
+        "from_dec",
+        str(fractions.Fraction("0.25")),
+        str(fractions.Fraction("-0.001")),
+    )
+    print(
+        "from_sci",
+        str(fractions.Fraction("1.5e2")),
+        str(fractions.Fraction("2.5E-1")),
+    )
+
+    # --- exact arithmetic ---
+    auto a = fractions.Fraction(2, 3)
+    auto b = fractions.Fraction(3, 4)
+    print("add", str(a + b))
+    print("sub", str(a - b))
+    print("mul", str(a * b))
+    print("div", str(a / b))
+
+    # --- mixing with an int (promoted explicitly: no implicit promotion) ---
+    print("mix_add", str(fractions.Fraction(1, 2) + fractions.Fraction(3)))
+    print("mix_mul", str(fractions.Fraction(2, 5) * fractions.Fraction(10)))
+
+    # --- comparisons: ordering + equality with an int-valued fraction ---
+    print("cmp", str(a < b), str(a <= b), str(b > a), str(b >= a))
+    print("eq", str(fractions.Fraction(6, 3) == fractions.Fraction(2)), str(a != b))
+    print("cmp_neg", str(fractions.Fraction(-1, 2) < fractions.Fraction(0, 1)))
+
+    # --- accessors ---
+    auto f = fractions.Fraction(-5, 10)
+    print("accessors", str(f.numerator()), str(f.denominator()))
+
+    # --- limit_denominator (continued-fraction convergents) ---
+    auto pi = fractions.Fraction(31415926, 10000000)
+    print("limden", str(pi.limit_denominator(100)), str(pi.limit_denominator(1000)))
+    print("limden_kw", str(pi.limit_denominator(max_denominator=10)))
+    print("limden_small", str(fractions.Fraction(3, 4).limit_denominator(100)))
+
+    # --- float conversion (exact for 1/2, shortest round-trip for 1/3) ---
+    print(
+        "to_float",
+        str(fractions.Fraction(1, 2).to_float()),
+        str(fractions.Fraction(1, 3).to_float()),
+    )
+
+    # --- arbitrary precision (bigint numerator / denominator) ---
+    print("big", str(fractions.Fraction("123456789012345678901234567890/987654321")))
+
+    # --- a list of rationals summed exactly ---
+    list[Fraction] xs = [
+        fractions.Fraction(1, 2),
+        fractions.Fraction(1, 3),
+        fractions.Fraction(1, 6),
+    ]
+    Fraction total = fractions.Fraction(0)
+    for x in xs:
+        total = total + x
+    print("list_total", str(total))
+
+    # --- exception paths (flat model: all map to ValueError) ---
+    try:
+        auto z = fractions.Fraction(1, 0)
+        print("unreached")
+    except ValueError:
+        print("caught_zeroden")
+    try:
+        auto dz = fractions.Fraction(1, 2) / fractions.Fraction(0)
+        print("unreached")
+    except ValueError:
+        print("caught_divzero")
+    try:
+        auto bad = fractions.Fraction("1.2.3")
+        print("unreached")
+    except ValueError:
+        print("caught_parse")
+    try:
+        auto bad2 = fractions.Fraction("1/-2")
+        print("unreached")
+    except ValueError:
+        print("caught_signden")
+
+# === case: fstrings ===
+# ticket #285 (D-0026): f-string interpolation and the format mini-language.
+def c6_main():
+    auto n = 42
+    auto x = 3.14159
+    auto name = "zap"
+    print(f"n={n}")
+    print(f"{name} v{n}")
+    print(f"{{braces}} and {n}")
+    print(f"hex {n:x} oct {n:o} bin {n:b}")
+    print(f"{n:02x}")
+    print(f"{255:X}")
+    print(f"{7:04d}")
+    print(f"[{n:5}]")
+    print(f"[{n:<5}]")
+    print(f"[{n:^7}]")
+    print(f"[{name:>6}]")
+    print(f"[{name:<6}]")
+    print(f"{x:.2f}")
+    print(f"{x:10.3f}")
+    print(f"{n:+d} {n:#x} {n:#o}")
+    auto empty = f""
+    print(f"[{empty}]")
+
+# === case: iadd ===
+# Golden fixture: in-place augmented assignment (ticket #61, D-0047/D-0023).
+#
+# `a OP= b` calls the in-place dunder `a.__iOP__(b)` when the LHS type defines
+# it (mutating the operand in place, no fresh allocation), and otherwise falls
+# back to deriving `a = a.__OP__(b)` from the binary operator.
+#
+# The two behaviours are observable through an alias: a plain `struct` is a
+# reference type (D-0023), so `auto alias = a` shares identity. An in-place
+# `+=`/`-=` mutates the shared instance, so the change is visible through the
+# alias; the derive-from-binary fallback rebinds the local to a *new* instance,
+# leaving the alias untouched.
+
+# Defines the in-place dunders: `+=` and `-=` mutate `self` and return it.
+struct Acc:
+    int64 total
+
+    def __iadd__(self, Acc other) -> Acc:
+        self.total = self.total + other.total
+        return self
+
+    def __isub__(self, Acc other) -> Acc:
+        self.total = self.total - other.total
+        return self
+
+# Defines only the binary `__add__`: `+=` falls back to `v = v.__add__(...)`.
+struct Vec:
+    int64 x
+
+    def __add__(self, Vec other) -> Vec:
+        return Vec(x=self.x + other.x)
+
+def c7_main():
+    auto a = Acc(total=10)
+    auto alias = a  # shares identity with `a` (reference struct)
+    auto b = Acc(total=5)
+
+    a += b  # in-place: mutates the shared instance
+    print(a.total)  # 15
+    print(alias.total)  # 15 — the in-place effect is visible via the alias
+
+    a -= Acc(total=3)  # in-place again
+    print(a.total)  # 12
+    print(alias.total)  # 12
+
+    auto v = Vec(x=1)
+    auto valias = v  # shares identity with `v`
+    v += Vec(x=2)  # fallback: rebinds `v` to a fresh Vec, no mutation
+    print(v.x)  # 3
+    print(valias.x)  # 1 — the original instance is left unchanged
+
+# === case: operators ===
+# Golden fixture: operator overloading for user types (ticket #52, D-0047).
+# A struct defines the arithmetic/equality/ordering dunders by hand; `+`, `==`,
+# `!=`, `<`, `<=`, `>` desugar to those methods (the four relational operators
+# derive from a single `__cmp__`, `!=` from `__eq__`). Augmented `+=` derives
+# from `__add__`.
+struct Vec2:
+    int64 x
+    int64 y
+
+    def __add__(self, Vec2 other) -> Vec2:
+        return Vec2(x=self.x + other.x, y=self.y + other.y)
+
+    def __eq__(self, Vec2 other) -> bool:
+        return self.x == other.x and self.y == other.y
+
+    def __cmp__(self, Vec2 other) -> int64:
+        if self.x < other.x:
+            return -1
+        if self.x > other.x:
+            return 1
+        if self.y < other.y:
+            return -1
+        if self.y > other.y:
+            return 1
+        return 0
+
+def c8_main():
+    auto a = Vec2(x=1, y=2)
+    auto b = Vec2(x=3, y=4)
+    auto c = a + b
+    print(c.x)
+    print(c.y)
+    if a == a:
+        print("a == a")
+    if a != b:
+        print("a != b")
+    if a < b:
+        print("a < b")
+    if a <= a:
+        print("a <= a")
+    if b > a:
+        print("b > a")
+    # Augmented assignment derives from `__add__`.
+    c += a
+    print(c.x)
+    print(c.y)
+
+# === case: process_popen ===
+# Golden fixture: streaming process.Popen (#976, D-0237). Incremental stdin
+# write + read-to-EOF, a payload larger than a pipe buffer (no deadlock), a
+# separate stderr stream, poll()/wait()/returncode(), and terminate(). POSIX
+# (streaming is not yet available on Windows); outputs are deterministic.
+def c9_main():
+    # Echo round-trip: write to stdin, signal EOF, read all of stdout.
+    auto p = process.Popen(["/bin/cat"])
+    auto n = p.write("hello")
+    print(n)  # 5
+    p.close_stdin()
+    auto out = p.read_stdout_all()
+    print(out)  # b'hello'
+    print(p.wait())  # 0
+
+    # 100_000 bytes of stdout — far past one pipe buffer. The netpoller-parked
+    # reader drains it without deadlocking the writer.
+    auto big = process.Popen(["/bin/sh", "-c", "yes x | head -c 100000"])
+    auto blob = big.read_stdout_all()
+    print(len(blob))  # 100000
+    print(big.wait())  # 0
+
+    # Separate stderr stream (printf -> no trailing newline).
+    auto es = process.Popen(["/bin/sh", "-c", "printf E 1>&2"])
+    auto errout = es.read_stderr_all()
+    print(errout)  # b'E'
+    print(es.wait())  # 0
+
+    # poll() before exit is the running sentinel; returncode after wait is 0.
+    auto sl = process.Popen(["/bin/sleep", "1"])
+    print(sl.poll())  # -256
+    print(sl.wait())  # 0
+    print(sl.returncode())  # 0
+
+    # terminate() a long sleeper: killed by SIGTERM -> 128 + 15.
+    auto doomed = process.Popen(["/bin/sleep", "30"])
+    doomed.terminate()
+    print(doomed.wait())  # 143
+
+# === case: process_run ===
+# Golden fixture: process.run spawns a subprocess and captures (code, stdout,
+# stderr) as a tuple (ticket #97).
+def c10_main():
+    auto code, out, err = process.run(["/bin/echo", "hello", "world"])
+    print(code)
+    print(out)
+
+# === case: process_run_options ===
+# Golden fixture: process.run options (#976, D-0237) — env override/augment,
+# cwd, input=, capture toggles, and stderr->stdout merge. POSIX paths (CI is
+# Linux); `printf` (no trailing newline) keeps every captured string single-line.
+def c11_main():
+    # input= feeds stdin via a temp file; cat echoes it back on stdout.
+    auto c1, o1, e1 = process.run(["/bin/cat"], input="hello")
+    print(c1)  # 0
+    print(o1)  # hello
+    print(len(e1))  # 0
+
+    # env override/augment: the child sees ZAPX; the shell echoes just that var.
+    auto env = {"ZAPX": "forty-two"}
+    auto c2, o2, e2 = process.run_shell("printf %s $ZAPX", env=env)
+    print(o2)  # forty-two
+    print(c2)  # 0
+
+    # cwd: run the shell's pwd in "/".
+    auto c3, o3, e3 = process.run_shell("printf %s \"$(pwd)\"", cwd="/")
+    print(o3)  # /
+
+    # merge_stderr folds the child's stderr into stdout (err stays empty).
+    auto c4, o4, e4 = process.run_shell(
+        "printf out; printf err 1>&2",
+        merge_stderr=True,
+    )
+    print(o4)  # outerr
+    print(len(e4))  # 0
+
+    # capture_output=False: nothing is captured (both strings empty); /bin/true
+    # produces no output, so nothing leaks to the inherited stdout.
+    auto c5, o5, e5 = process.run(["/bin/true"], capture_output=False)
+    print(c5)  # 0
+    print(len(o5))  # 0
+    print(len(e5))  # 0
+
+# === case: random_generator ===
+# Golden fixture: the NumPy-compatible bit-exact PCG64 `Generator` (#930/#931,
+# D-0189). Every value here is `numpy.random.default_rng(42).<method>(...)`
+# reproduced VALUE-FOR-VALUE (SeedSequence + PCG64 + Lemire integers + ziggurat /
+# rejection distributions + choice/shuffle), so this fixture is the bit-exact
+# contract AND a walled garden around the stream: a change that perturbs any draw
+# breaks it. A fresh `default_rng(42)` per line keeps each independently checkable
+# against NumPy. Integer-valued draws (integers/poisson/binomial/choice/shuffle/
+# permutation) pin the engine exactly; float draws pin the ziggurat/rejection
+# transforms (printed at Zap's shortest round-trip repr, == NumPy/Python repr).
+
+def c12_main():
+    # integers: buffered Lemire (32-bit for ranges <= 2^32, 64-bit above).
+    auto ia = random.integers(random.default_rng(42), 0, 10, size=8)
+    print("int", str(ia[0]), str(ia[1]), str(ia[2]), str(ia[7]))  # 0 7 6 6
+    auto ib = random.integers(random.default_rng(42), 0, 10, size=8, endpoint=True)
+    print("intend", str(ib[0]), str(ib[1]), str(ib[5]))  # 0 8 9
+    auto ic = random.integers(random.default_rng(42), -5, 5, size=6)
+    print("intneg", str(ic[0]), str(ic[1]), str(ic[2]))  # -5 2 1
+    auto idd = random.integers(random.default_rng(42), 0, 1099511627776, size=4)
+    print("intbig", str(idd[0]), str(idd[1]))  # 850973674774 482551947687
+    print("intscalar", str(random.integers(random.default_rng(42), 0, 1000000)))  # 89250
+
+    # uniform floats.
+    print("random", str(random.random(random.default_rng(42))))  # 0.7739560485559633
+    auto ra = random.random(random.default_rng(42), size=5)
+    print("randarr", str(ra[0]), str(ra[1]), str(ra[4]))  # 0.773... 0.438... 0.094...
+    print("uniform", str(random.uniform(random.default_rng(42), -3.0, 7.0)))  # 4.739560485559633
+    auto ua = random.uniform(random.default_rng(42), -3.0, 7.0, size=5)
+    print("uniarr", str(ua[0]), str(ua[4]))  # 4.739... -2.058...
+
+    # normal / exponential / gamma / beta (ziggurat + rejection).
+    print("stdnormal", str(random.standard_normal(random.default_rng(42))))  # 0.30471707975443135
+    auto sn = random.standard_normal(random.default_rng(42), size=4)
+    print("stdnarr", str(sn[0]), str(sn[1]), str(sn[3]))  # 0.304... -1.039... 0.940...
+    auto nm = random.normal(random.default_rng(42), 2.0, 3.0, size=6)
+    print("normal", str(nm[0]), str(nm[5]))  # 2.914... -1.906...
+    print("stdexp", str(random.standard_exponential(random.default_rng(42))))  # 2.4042086039659947
+    auto ex = random.exponential(random.default_rng(42), 2.5, size=4)
+    print("exp", str(ex[0]), str(ex[3]))  # 6.010... 0.699...
+    auto ga = random.standard_gamma(random.default_rng(42), 0.5, size=4)
+    print("gammaA", str(ga[0]), str(ga[3]))  # 0.804... 0.755...
+    auto gb = random.standard_gamma(random.default_rng(42), 2.5, size=4)
+    print("gammaB", str(gb[0]), str(gb[3]))  # 2.646... 2.142...
+    auto gc = random.gamma(random.default_rng(42), 2.5, 2.0, size=4)
+    print("gammaC", str(gc[0]), str(gc[3]))  # 5.293... 4.284...
+    auto ba = random.beta(random.default_rng(42), 0.5, 0.8, size=4)
+    print("betaA", str(ba[0]), str(ba[3]))  # 0.626... 0.556...
+    auto bb = random.beta(random.default_rng(42), 2.0, 5.0, size=4)
+    print("betaB", str(bb[0]), str(bb[3]))  # 0.243... 0.298...
+
+    # discrete: poisson (mult for lam<10, PTRS for lam>=10), binomial
+    # (inversion for n*p<=30, BTPE above).
+    auto p3 = random.poisson(random.default_rng(42), 3.0, size=8)
+    print("pois3", str(p3[0]), str(p3[1]), str(p3[7]))  # 4 4 2
+    auto p20 = random.poisson(random.default_rng(42), 20.0, size=8)
+    print("pois20", str(p20[0]), str(p20[1]), str(p20[7]))  # 24 14 24
+    print("poisscalar", str(random.poisson(random.default_rng(42), 5.0)))  # 8
+    auto bnA = random.binomial(random.default_rng(42), 10, 0.3, size=8)
+    print("binomA", str(bnA[0]), str(bnA[1]), str(bnA[7]))  # 4 3 4
+    auto bnB = random.binomial(random.default_rng(42), 1000, 0.4, size=8)
+    print("binomB", str(bnB[0]), str(bnB[1]), str(bnB[7]))  # 390 411 423
+    auto bnC = random.binomial(random.default_rng(42), 20, 0.8, size=8)
+    print("binomC", str(bnC[0]), str(bnC[7]))  # 15 15
+
+    # choice over an int population: replace / no-replace (Floyd) / p=.
+    auto chA = random.choice(random.default_rng(42), 8, size=6)
+    print("choiceA", str(chA[0]), str(chA[1]), str(chA[5]))  # 0 6 6
+    auto chB = random.choice(random.default_rng(42), 10, size=4, replace=False)
+    print("choiceB", str(chB[0]), str(chB[1]), str(chB[3]))  # 4 0 6
+    auto chC = random.choice(
+        random.default_rng(42),
+        5,
+        size=8,
+        p=array[f64]([0.1, 0.2, 0.3, 0.25, 0.15]),
+    )
+    print("choiceC", str(chC[0]), str(chC[1]), str(chC[7]))  # 3 2 3
+    print("choiceScalar", str(random.choice(random.default_rng(42), 100)))  # 8
+
+    # shuffle (in place) / permutation (int -> shuffled arange). Both are the
+    # same random_interval Fisher-Yates over arange(10), so both give 5 6 ... 8.
+    auto sh = array[i64]([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+    random.shuffle(random.default_rng(42), sh)
+    print("shuffle", str(sh[0]), str(sh[1]), str(sh[9]))  # 5 6 8
+    auto pm = random.permutation(random.default_rng(42), 10)
+    print("perm", str(pm[0]), str(pm[1]), str(pm[9]))  # 5 6 8
+
+    # N-D size: a 2x3 array of standard normals (row-major sequential draws).
+    auto nd = random.normal(random.default_rng(42), 0.0, 1.0, size=(2, 3))
+    print(
+        "ndsize",
+        str(nd.ndim),
+        str(nd.shape[0]),
+        str(nd.shape[1]),
+        str(nd[0, 0]),
+        str(nd[1, 2]),
+    )  # 2 2 3 0.304... -1.302...
+
+# === case: random_module ===
+# Golden fixture: the `random` stdlib module (ticket #98, D-0056). A seedable
+# xoshiro256** generator. Seeding makes every draw deterministic, so this golden
+# is reproducible across platforms and both collectors. The first line locks the
+# exact generator output (a seeded sum of randint draws); the rest assert the
+# structural invariants (ranges, choice membership, shuffle preserves the
+# multiset, same seed -> same draw).
+
+def c13_main():
+    # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
+    random.seed(12345)
+    int64 total = 0
+    for i in range(0, 5):
+        total = total + random.randint(1, 6)
+    print(total)
+
+    # random() is in [0, 1), so its integer part is always 0.
+    print(int64(random.random()))
+
+    # uniform(a, b) stays within [a, b).
+    float64 u = random.uniform(10.0, 20.0)
+    if u >= 10.0 and u < 20.0:
+        print(1)
+    else:
+        print(0)
+
+    # choice returns a member of the sequence.
+    auto xs = [100, 200, 300]
+    int64 c = random.choice(xs)
+    if c == 100 or c == 200 or c == 300:
+        print(1)
+    else:
+        print(0)
+
+    # shuffle permutes in place, preserving the multiset (sum is invariant).
+    auto ys = [1, 2, 3, 4, 5]
+    random.shuffle(ys)
+    int64 s = 0
+    for y in ys:
+        s = s + y
+    print(s)
+
+    # Determinism: the same seed yields the same first draw.
+    random.seed(999)
+    int64 a = random.randint(0, 1000000)
+    random.seed(999)
+    int64 b = random.randint(0, 1000000)
+    if a == b:
+        print(1)
+    else:
+        print(0)
+
+# === case: regex_global ===
+# Golden fixture: global regex match `=~ m/.../g` yields an *iterable* of match
+# objects (#1078, D-0010 — Python `re.finditer` semantics). Exercises ordered,
+# non-overlapping matches, an empty iteration when nothing matches, zero-length
+# matches making forward progress on both ASCII and multibyte UTF-8 input, and
+# numbered + named capture access on each yielded match. The single-match form
+# and `s///g` substitution stay covered by regex.zap (unchanged).
+def c14_main():
+    # Ordered, non-overlapping matches; `group(0)` is each whole match.
+    for mt in "abc def" =~ m/[a-z]+/g:
+        print(mt.group(0))
+
+    print("--")
+
+    # No match: the loop body never runs (empty iteration).
+    auto n = 0
+    for mt in "xyz" =~ m/[0-9]+/g:
+        n = n + 1
+    print(n)
+
+    print("--")
+
+    # Zero-length matches (ASCII): `a*` on "xay" — the empty matches make
+    # forward progress (advance one code point) so the iterator terminates.
+    # re.finditer yields 4 spans: (0,0) (1,2) (2,2) (3,3).
+    auto c = 0
+    for mt in "xay" =~ m/a*/g:
+        c = c + 1
+    print(c)
+
+    print("--")
+
+    # Zero-length matches on multibyte UTF-8: "é" is two bytes, so progress must
+    # advance by a full code point, not one byte. Code-point count matches
+    # CPython's `re.finditer('a*', 'éa')` -> 3 spans.
+    auto u = 0
+    for mt in "éa" =~ m/a*/g:
+        u = u + 1
+    print(u)
+
+    print("--")
+
+    # Numbered capture groups are accessible on each yielded match.
+    for mt in "a1 b2" =~ m/([a-z])([0-9])/g:
+        auto g1 = mt.group(1)
+        auto g2 = mt.group(2)
+        print(g1)
+        print(g2)
+
+    print("--")
+
+    # Named capture groups are accessible on each yielded match.
+    for mt in "x=1;y=2" =~ m/(?<k>[a-z])=(?<v>[0-9])/g:
+        auto k = mt.group("k")
+        auto v = mt.group("v")
+        print(k)
+        print(v)
+
+# === case: scoped_field_drop_glue_unwind ===
+# Golden (#876, D-0159): the `@scoped` drop-glue runs on the EXCEPTION-UNWIND exit
+# path too, not just normal fall-through. An exception raised inside the composite
+# `with` body unwinds out; the owner's `__exit__` runs, then the owned fields'
+# `__exit__` in reverse declaration order, then the exception propagates to the
+# caller's handler ("after" is never printed).
+@scoped
+struct Res:
+    int64 id = 0
+    def __enter__(self) -> Res:
+        return self
+    def __exit__(self):
+        print(self.id)
+
+@scoped
+struct Pair:
+    Res a
+    Res b
+    def __enter__(self) -> Pair:
+        self.a = Res(1)
+        self.b = Res(2)
+        return self
+    def __exit__(self):
+        print("exit pair")
+
+def risky():
+    with Pair() as p:
+        print("before")
+        raise "boom"
+        print("after")
+
+def c15_main():
+    try:
+        risky()
+    except Exception as e:
+        print("caught")
+
+def main():
+    print("== case: assert_catch ==")
+    c0_main()
+    print("== case: assert_none_field ==")
+    c1_main()
+    print("== case: assert_pass ==")
+    c2_main()
+    print("== case: bool_list_copy ==")
+    c3_main()
+    print("== case: bool_widening ==")
+    c4_main()
+    print("== case: fractions_module ==")
+    c5_main()
+    print("== case: fstrings ==")
+    c6_main()
+    print("== case: iadd ==")
+    c7_main()
+    print("== case: operators ==")
+    c8_main()
+    print("== case: process_popen ==")
+    c9_main()
+    print("== case: process_run ==")
+    c10_main()
+    print("== case: process_run_options ==")
+    c11_main()
+    print("== case: random_generator ==")
+    c12_main()
+    print("== case: random_module ==")
+    c13_main()
+    print("== case: regex_global ==")
+    c14_main()
+    print("== case: scoped_field_drop_glue_unwind ==")
+    c15_main()
