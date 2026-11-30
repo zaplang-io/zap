@@ -8525,24 +8525,24 @@ impl<'a> FnLower<'a> {
         Ok((list, Ty::List(Elem::Ptr)))
     }
 
-    /// Lower `issubclass(A, B)` to the compile-time boolean the checker folded
-    /// (#1383). The value is interface conformance, which only sema computes
-    /// (`conforms` / refinement), so it is read back from the type map by the
-    /// callee (`issubclass`) span — the span both layers share for this call —
-    /// and emitted as an `i1` constant. The operands are types, so nothing is
-    /// evaluated. A missing constant means this is the bare host lowering path
-    /// (no analysis facts); the normal compile / `zap ir` / codegen paths always
+    /// Lower a checker-folded boolean builtin (`issubclass` / `callable`, #1383)
+    /// to the compile-time `i1` constant the checker recorded. The value needs
+    /// sema knowledge (interface conformance / function-value classification), so
+    /// it is read back from the type map by the callee span — the span both
+    /// layers share for this call — rather than re-derived. Operands are not
+    /// evaluated. A missing constant means the bare host lowering path (no
+    /// analysis facts); the normal compile / `zap ir` / codegen paths always
     /// thread a populated map, so this errors rather than guessing.
-    fn lower_issubclass(&mut self, callee: &Expr) -> Result<(Value, Ty), LowerError> {
+    fn lower_folded_bool(&mut self, callee: &Expr, fname: &str) -> Result<(Value, Ty), LowerError> {
         let val = self
             .ctx
             .types
             .const_bool_at(expr_span(callee))
             .ok_or_else(|| {
-                err(
-                    "issubclass() is folded by the type-checker and has no constant on \
-                 this lowering path (#1383); compile through the normal front end",
-                )
+                err(format!(
+                    "{fname}() is folded by the type-checker and has no constant on \
+                 this lowering path (#1383); compile through the normal front end"
+                ))
             })?;
         let d = self.iconst(Ty::I1, if val { 1 } else { 0 });
         Ok((d, Ty::I1))
@@ -11098,11 +11098,12 @@ impl<'a> FnLower<'a> {
                 // in declaration order.
                 return self.lower_dir(args);
             }
-            if fname == "issubclass" {
-                // `issubclass(A, B) -> bool` (#1383): a compile-time constant the
-                // checker folded (interface conformance) and carried through the
-                // type map; emit it directly.
-                return self.lower_issubclass(callee);
+            if fname == "issubclass" || fname == "callable" {
+                // `issubclass(A, B)` / `callable(x) -> bool` (#1383): a
+                // compile-time constant the checker folded (interface conformance
+                // / function-value classification) and carried through the type
+                // map; emit it directly. Operands are not evaluated.
+                return self.lower_folded_bool(callee, fname);
             }
             if fname == "Any" {
                 // Box a value into an `Any` (#1724): emit the two-word

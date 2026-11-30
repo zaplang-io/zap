@@ -278,6 +278,23 @@ pub enum Ty {
     /// so `Any` spans "no value" and `Optional[Any]` is redundant — rejected at
     /// the checker (ZAP4092).
     Any,
+    /// A **first-class function value** `fn(P, …) -> R` (I#163, D-0067): the
+    /// resolved type of a `fn(...)->...` annotation, a bare function name used as
+    /// a value, or a `lambda`. Carries the call signature (`FnSig`: parameter
+    /// types + return) so the value is *distinguishable* from other types — which
+    /// is what `callable(f)` and future checking need.
+    ///
+    /// D-0067 deliberately kept sema permissive by resolving `fn(...)->...` to
+    /// `Ty::Unknown`; this variant replaces that modeling with a distinct type.
+    /// For now assignability stays permissive (a `Ty::Func` is assignable to and
+    /// from anything, exactly as the old `Unknown` was), so no first-class-fn
+    /// program regresses — only the *identity* is new. Full signature-compatible
+    /// bidirectional checking remains a follow-up. At the IR level a function
+    /// value is `zapc_ir_core::Ty::Func(idx)` (signature interned in
+    /// `Module::fn_sigs`); this sema type erases to that single-pointer closure
+    /// record, so there is no codegen/GC change. Boxed because `FnSig` contains a
+    /// `Ty` (the return) by value.
+    Func(Box<FnSig>),
     /// Not inferable yet — assignable to and from anything to avoid cascading
     /// errors.
     Unknown,
@@ -399,6 +416,19 @@ impl Ty {
             Ty::UntypedInt => "int".into(),
             Ty::UntypedFloat => "float".into(),
             Ty::Unit => "()".into(),
+            Ty::Func(sig) => {
+                let ps = sig
+                    .params
+                    .iter()
+                    .map(|p| p.ty.display())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if matches!(sig.ret, Ty::Unit) {
+                    format!("fn({ps})")
+                } else {
+                    format!("fn({ps}) -> {}", sig.ret.display())
+                }
+            }
             Ty::Range => "range".into(),
             Ty::List(t) => format!("list[{}]", t.display()),
             Ty::Dict(k, v) => format!("dict[{}, {}]", k.display(), v.display()),
@@ -571,6 +601,11 @@ impl Ty {
             // with `auto` and passed to the HMAC functions — those flows never
             // need an AST form — it simply cannot appear as a generic argument.
             Ty::CryptoCtx(_) => return None,
+            // A function value has no spellable generic-argument AST form here and
+            // must not bridge into monomorphization (fail-closed, exactly as the
+            // old `Ty::Unknown` modeling did). Its IR type is reconstructed from
+            // `zapc_ir_core::Ty::Func` on the lowering side, not through this path.
+            Ty::Func(_) => return None,
             Ty::Unit | Ty::StrView | Ty::BytesView | Ty::Match | Ty::Py | Ty::Unknown => {
                 return None
             }
@@ -658,6 +693,27 @@ impl TypeMap {
 
 /// Is a value of type `from` assignable where `to` is expected? Implements
 /// implicit widening (D-0020); narrowing is rejected.
+/// Payload comparison for the **invariant** container arms (`Optional[_]`,
+/// `Type[_]`): the payloads must be *identical*, not merely assignable (#1452
+/// reject-on-mismatch, #1527 type-value invariance) — with two wildcards.
+///
+/// `Ty::Unknown` is a wildcard (a bare `Optional`/`Optional.None` and a
+/// `Type[T]` parameter carry `Unknown`). A **function value** payload is a
+/// wildcard too: function values stay permissively assignable (I#163/D-0067),
+/// and that permissiveness must survive being nested in a payload, exactly as
+/// it did before `Ty::Func` existed, when a function value was modeled as
+/// `Ty::Unknown` and so already matched the `Unknown` wildcard here. Without
+/// this, `Optional[fn(..)->..]` built from an annotation (whose inner `FnSig`
+/// has empty param names) fails structural equality against one built from a
+/// named function value (whose `FnSig` carries real param names) even though
+/// the two display identically — the #1383 fn-type-slice regression this
+/// restores. The top-level `Ty::Func` early-return in [`assignable`] only
+/// covers a *directly* function-typed `from`/`to`, not a nested payload.
+#[inline]
+fn payload_wildcard_match(a: &Ty, b: &Ty) -> bool {
+    a == b || matches!(a, Ty::Unknown | Ty::Func(_)) || matches!(b, Ty::Unknown | Ty::Func(_))
+}
+
 pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if from == to {
         return true;
@@ -665,6 +721,16 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if matches!(from, Ty::Unknown | Ty::Py) || matches!(to, Ty::Unknown | Ty::Py) {
         // Python handles (D-0012) are dynamic: values marshal across the
         // boundary, so a `py` value fits anywhere and anything fits into `py`.
+        return true;
+    }
+    // Function values stay permissively assignable in both directions (I#163,
+    // D-0067): sema does not yet do signature-compatible checking of first-class
+    // functions, so a `Ty::Func` behaves exactly like the old `Ty::Unknown`
+    // modeling it replaces. This preserves every existing first-class-fn program;
+    // the `Ty::Func` variant adds only *identity* (so `callable` can classify a
+    // value), not stricter checking. Tightening to real signature compatibility
+    // is the deferred follow-up (PR C / D-0067 "full bidirectional checking").
+    if matches!(from, Ty::Func(_)) || matches!(to, Ty::Func(_)) {
         return true;
     }
     match (from, to) {
@@ -730,9 +796,7 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // exists to REJECT a differing concrete payload (which would otherwise fall
         // through to `false` — the intended behaviour — but is spelled out so the
         // `Unknown` wildcard and the intent are explicit).
-        (Ty::Optional(a), Ty::Optional(b)) => {
-            **a == **b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown)
-        }
+        (Ty::Optional(a), Ty::Optional(b)) => payload_wildcard_match(a, b),
         // A type value `Type[U]` is assignable to `Type[T]` iff the represented
         // types are identical — type values are **invariant** (no widening, so
         // `Type[int32]` does NOT fit `Type[int64]`), the distinguishability #1527
@@ -740,9 +804,7 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // `Type[T]` parameter resolves to `Type[Unknown]`, so any concrete type
         // value binds to it (and the non-type reject still holds — a non-`TypeVal`
         // `from` never reaches this arm). (#1527)
-        (Ty::TypeVal(a), Ty::TypeVal(b)) => {
-            **a == **b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown)
-        }
+        (Ty::TypeVal(a), Ty::TypeVal(b)) => payload_wildcard_match(a, b),
         (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => assignable(ak, bk) && assignable(av, bv),
         // A tuple is assignable to a tuple of the same arity when each element is
         // (covariantly) assignable — this covers returning untyped literals into
@@ -1072,7 +1134,7 @@ pub fn join(a: &Ty, b: &Ty) -> Ty {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct ParamInfo {
     pub name: String,
     pub ty: Ty,
@@ -1091,7 +1153,7 @@ pub struct ParamInfo {
     pub positional_only: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FnSig {
     pub params: Vec<ParamInfo>,
     pub ret: Ty,
@@ -1448,6 +1510,142 @@ pub fn primitive_name(ty: &Ty) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fn_ty(params: Vec<Ty>, ret: Ty) -> Ty {
+        Ty::Func(Box::new(FnSig {
+            params: params
+                .into_iter()
+                .map(|t| ParamInfo {
+                    name: String::new(),
+                    ty: t,
+                    has_default: false,
+                    variadic: false,
+                    kwargs: false,
+                    keyword_only: false,
+                    positional_only: false,
+                })
+                .collect(),
+            ret,
+        }))
+    }
+
+    #[test]
+    fn func_type_display() {
+        // #163/#1383: a function value renders as `fn(P, ...) -> R`; a void
+        // return drops the arrow.
+        assert_eq!(
+            fn_ty(vec![Ty::Int64, Ty::Str], Ty::Bool).display(),
+            "fn(int64, str) -> bool"
+        );
+        assert_eq!(fn_ty(vec![], Ty::Int64).display(), "fn() -> int64");
+        assert_eq!(fn_ty(vec![Ty::Int64], Ty::Unit).display(), "fn(int64)");
+    }
+
+    #[test]
+    fn func_type_assignability_is_permissive_both_ways() {
+        // D-0067 interim: `Ty::Func` behaves like the old `Unknown` for
+        // assignability (no signature-compatible checking yet), so no
+        // first-class-fn program regresses. It is assignable to/from anything,
+        // including a differently-signed function.
+        let f = fn_ty(vec![Ty::Int64], Ty::Bool);
+        let g = fn_ty(vec![Ty::Str], Ty::Int64);
+        assert!(assignable(&f, &g) && assignable(&g, &f));
+        assert!(assignable(&f, &Ty::Int64) && assignable(&Ty::Int64, &f));
+        assert!(assignable(&f, &Ty::Str) && assignable(&Ty::Str, &f));
+    }
+
+    #[test]
+    fn func_type_equality_is_structural() {
+        // Identity (what `callable`/matching rely on) is structural over the
+        // signature, unlike the old all-`Unknown` collapse.
+        assert_eq!(
+            fn_ty(vec![Ty::Int64], Ty::Bool),
+            fn_ty(vec![Ty::Int64], Ty::Bool)
+        );
+        assert_ne!(
+            fn_ty(vec![Ty::Int64], Ty::Bool),
+            fn_ty(vec![Ty::Str], Ty::Bool)
+        );
+    }
+
+    #[test]
+    fn func_type_does_not_bridge_to_an_ast_generic_argument() {
+        // Fail-closed, exactly as the old `Unknown` modeling: a function value is
+        // not a spellable generic-argument AST type here (its IR form is rebuilt
+        // from `ir_core::Ty::Func` on the lowering side).
+        assert!(fn_ty(vec![Ty::Int64], Ty::Bool).to_ast_type().is_none());
+    }
+
+    fn named_fn_ty(params: Vec<(&str, Ty)>, ret: Ty) -> Ty {
+        Ty::Func(Box::new(FnSig {
+            params: params
+                .into_iter()
+                .map(|(n, t)| ParamInfo {
+                    name: n.to_string(),
+                    ty: t,
+                    has_default: false,
+                    variadic: false,
+                    kwargs: false,
+                    keyword_only: false,
+                    positional_only: false,
+                })
+                .collect(),
+            ret,
+        }))
+    }
+
+    #[test]
+    fn optional_of_func_payload_is_a_wildcard_regardless_of_param_names() {
+        // Regression (#1383 fn-type slice): `Optional[fn(..)->..]` built from an
+        // annotation (empty inner param names) must stay assignable to/from one
+        // built from a *named* function value — they display identically and were
+        // both `Optional[Unknown]` before `Ty::Func` existed. The `Optional` arm
+        // compares payloads by identity (invariance, #1452), so without the
+        // function-value wildcard the differing `ParamInfo.name`s would reject a
+        // valid first-class-fn call (the exact `datetime_tzresolver_box_1400`
+        // golden failure: `fn(Optional[str], Optional[int64]) -> Optional[...]`).
+        let anon = fn_ty(vec![Ty::Str, Ty::Int64], Ty::Bool);
+        let named = named_fn_ty(vec![("name", Ty::Str), ("offset", Ty::Int64)], Ty::Bool);
+        assert_ne!(anon, named, "param names make the bare FnSigs unequal");
+
+        let opt_anon = Ty::Optional(Box::new(anon.clone()));
+        let opt_named = Ty::Optional(Box::new(named.clone()));
+        assert!(assignable(&opt_anon, &opt_named));
+        assert!(assignable(&opt_named, &opt_anon));
+
+        // A differently-*signed* nested function is admitted too (permissive,
+        // D-0067) — the payload wildcard is signature-agnostic, like top level.
+        let opt_other = Ty::Optional(Box::new(fn_ty(vec![Ty::Float64], Ty::Str)));
+        assert!(assignable(&opt_anon, &opt_other));
+        assert!(assignable(&opt_other, &opt_anon));
+
+        // The wildcard is symmetric with the `None`/bare-`Optional` `Unknown`
+        // wildcard it mirrors.
+        let opt_unknown = Ty::Optional(Box::new(Ty::Unknown));
+        assert!(assignable(&opt_anon, &opt_unknown));
+        assert!(assignable(&opt_unknown, &opt_named));
+
+        // `Type[fn..]` gets the same treatment (the other invariant arm), faithful
+        // to the old `Type[Unknown]` modeling of a function type value.
+        let ty_anon = Ty::TypeVal(Box::new(anon));
+        let ty_named = Ty::TypeVal(Box::new(named));
+        assert!(assignable(&ty_anon, &ty_named) && assignable(&ty_named, &ty_anon));
+    }
+
+    #[test]
+    fn optional_invariance_still_rejects_a_differing_concrete_payload() {
+        // The function-value wildcard must NOT relax `Optional` invariance for
+        // ordinary payloads: `Optional[int32]` still does not fit
+        // `Optional[int64]` (#1452 reject-on-mismatch), and a non-`Optional`
+        // never masquerades as one.
+        let a = Ty::Optional(Box::new(Ty::Int32));
+        let b = Ty::Optional(Box::new(Ty::Int64));
+        assert!(!assignable(&a, &b) && !assignable(&b, &a));
+        assert!(!assignable(
+            &Ty::TypeVal(Box::new(Ty::Int32)),
+            &Ty::TypeVal(Box::new(Ty::Int64))
+        ));
+    }
 
     #[test]
     fn unsigned_classification() {
