@@ -873,14 +873,24 @@ pub struct AnalysisFacts {
     /// Every binding's definition site: `(def_span, ty, is_param)`. Lets
     /// `symbol_at` answer when the cursor sits on the definition itself.
     pub local_defs: Vec<(Span, Ty, bool)>,
+    /// Compile-time boolean constants the checker folded, keyed by the folding
+    /// expression's span (#1383). Today only `issubclass(A, B)` records here: its
+    /// value is interface conformance, which only the checker computes
+    /// (`conforms`), so lowering reads the answer back through the [`TypeMap`]
+    /// rather than re-deriving a second, divergence-prone conformance check.
+    pub const_bools: Vec<(Span, bool)>,
 }
 
 impl AnalysisFacts {
     /// Fold [`AnalysisFacts::expr_types`] into a span-keyed [`TypeMap`] lookup
-    /// (#1165) — the inferred type of each expression, addressable by span. See
-    /// [`TypeMap::from_records`] for the fold's ordering/collision contract.
+    /// (#1165) — the inferred type of each expression, addressable by span, plus
+    /// the folded compile-time booleans (#1383). See [`TypeMap::from_records`]
+    /// for the fold's ordering/collision contract.
     pub fn type_map(&self) -> TypeMap {
-        TypeMap::from_records(self.expr_types.iter().cloned())
+        TypeMap::from_records_with_consts(
+            self.expr_types.iter().cloned(),
+            self.const_bools.iter().cloned(),
+        )
     }
 }
 
@@ -991,6 +1001,19 @@ const BUILTINS: &[&str] = &[
     // descriptor compare yielding `bool`. The `x as T` checked downcast is an
     // expression operator, not a builtin call.
     "isinstance",
+    // `dir(x)` / `dir(T) -> list[str]` (#1383): a compile-time list of an
+    // aggregate's data-field names (struct, declaration order) or variant names
+    // (enum, declaration order) — the static-introspection complement to the
+    // `Any` surface. Folds to a literal `list[str]`; needs no `Any`.
+    "dir",
+    // `issubclass(A, B) -> bool` (#1383): a fully static type/type subtype test.
+    // True iff A and B name the same type, or B is an interface that A (a struct,
+    // enum, or refining interface) conforms to. Both operands are *type names*,
+    // not values. The answer is interface conformance, which only the checker
+    // computes (`conforms`), so it is folded here and carried to lowering via the
+    // `AnalysisFacts` const-bool channel. `callable`, the zero-cost const-name
+    // `getattr`/`hasattr`/`setattr` form, and `id` remain tracked follow-ups.
+    "issubclass",
     // `type(x)` -> a first-class `Type` handle (#1730): a lightweight value
     // backed by the receiver's runtime `ZapTypeDesc` (name + descriptor
     // identity). The second operand of `isinstance` accepts one.
@@ -2841,6 +2864,64 @@ impl Checker {
     /// Is `name` a declared structural interface (D-0016)?
     fn is_interface(&self, name: &str) -> bool {
         self.interfaces.contains_key(name)
+    }
+
+    /// Does interface `a` refine (transitively declare as a supertype) interface
+    /// `b` (D-0139/#806)? A bounded supertype walk over `InterfaceInfo.supertypes`;
+    /// cycles are broken by the `seen` set (refinement is acyclic, but the walk
+    /// stays safe regardless).
+    fn interface_refines(&self, a: &str, b: &str) -> bool {
+        let mut stack = vec![a.to_string()];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(info) = self.interfaces.get(&cur) {
+                for s in &info.supertypes {
+                    if s == b {
+                        return true;
+                    }
+                    stack.push(s.clone());
+                }
+            }
+        }
+        false
+    }
+
+    /// The static subtype relation behind `issubclass(A, B)` (#1383): `A` is a
+    /// subtype of `B` iff they are the same type, or `B` is an interface that `A`
+    /// conforms to — a struct/enum by structural conformance, a refining
+    /// interface by its supertype closure. Zap has no concrete-type inheritance,
+    /// so any non-identity relation goes through an interface `B`.
+    fn issubclass_holds(&self, a: &Ty, b: &Ty) -> bool {
+        if a == b {
+            return true;
+        }
+        let bn = match b {
+            Ty::Named(n) => n.as_str(),
+            Ty::Iface(n, _) => n.as_str(),
+            _ => return false,
+        };
+        if !self.is_interface(bn) {
+            return false;
+        }
+        match a {
+            Ty::Named(an) if self.is_interface(an) => self.interface_refines(an, bn),
+            Ty::Named(an) => self.conforms(an, bn).is_ok(),
+            Ty::Iface(an, _) => self.interface_refines(an, bn),
+            _ => false,
+        }
+    }
+
+    /// Record a checker-folded compile-time boolean at `span` (#1383), in
+    /// analysis mode only, so lowering can read it back through the `TypeMap`
+    /// (the normal compile path always runs analysis; the bare host lowering
+    /// path records nothing and lowering treats the constant as absent).
+    fn record_const_bool(&mut self, span: Span, value: bool) {
+        if let Some(facts) = &mut self.analysis {
+            facts.const_bools.push((span, value));
+        }
     }
 
     /// Does a value of type `from` satisfy where `to` is expected, allowing
@@ -12048,6 +12129,139 @@ impl Checker {
                     self.check_reflect_receiver("vars", &recv, expr_span(&args[0].value));
                     return Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Any));
                 }
+                // `dir(x)` / `dir(T) -> list[str]` (#1383): a compile-time list of
+                // the subject's member names — a struct's data-field names in
+                // declaration order, or an enum's variant names in declaration
+                // order. The argument is a VALUE (its static type is listed) or a
+                // bare TYPE NAME (`dir(Point)`); the dispatch mirrors
+                // `isinstance`. Unlike `vars`/`getattr`, `dir` reads only the
+                // statically-known member *set*, so it needs no `@reflect` opt-in
+                // and no `Any`. Listing methods, interface members, or the members
+                // of non-aggregate types are #1383 follow-ups.
+                "dir" => {
+                    if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4096,
+                            "dir() takes exactly one positional argument: dir(value) \
+                             or dir(Type)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::List(Box::new(Ty::Str));
+                    }
+                    let arg = &args[0].value;
+                    let arg_is_value = match arg {
+                        Expr::Name(n, _) => self.lookup(n).is_some(),
+                        other => expr_type_arg(other).is_none(),
+                    };
+                    let subject = if arg_is_value {
+                        self.infer(arg)
+                    } else if let Some(ast_ty) = expr_type_arg(arg) {
+                        self.resolve_type(&ast_ty)
+                    } else {
+                        self.infer(arg)
+                    };
+                    // v1 scope: any struct/enum *type name* (`dir(Point)` /
+                    // `dir(Color)`), and a *struct value* (`dir(p)`). An enum
+                    // *value* is deferred — mapping it back to its enum from the
+                    // erased tier-1 tag / tier-3 tagged struct in lowering is a
+                    // #1383 follow-up — so it is rejected with a precise nudge to
+                    // the type-name form. `Unknown` is admitted so an upstream
+                    // error does not cascade.
+                    match &subject {
+                        Ty::Unknown => {}
+                        Ty::Named(n) if self.structs.contains_key(n) => {}
+                        Ty::Named(n) if self.enums.contains_key(n) => {
+                            if arg_is_value {
+                                self.error(
+                                    ErrorCode::ZAP4096,
+                                    format!(
+                                        "dir() on an enum value is a #1383 \
+                                         follow-up; list the variants via the enum \
+                                         type name instead, e.g. dir({n})"
+                                    ),
+                                    expr_span(arg),
+                                );
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                ErrorCode::ZAP4096,
+                                format!(
+                                    "dir() expects a struct or enum type name, or a \
+                                     struct value; found {} — listing members of \
+                                     other types is a #1383 follow-up",
+                                    subject.display()
+                                ),
+                                expr_span(arg),
+                            );
+                        }
+                    }
+                    return Ty::List(Box::new(Ty::Str));
+                }
+                // `issubclass(A, B) -> bool` (#1383): a fully static type/type
+                // subtype test. Both operands are *type names* (not values). True
+                // iff A and B are the same type, or B is an interface that A
+                // conforms to — a struct/enum by structural conformance, a refining
+                // interface by its supertype closure (D-0139). The value is folded
+                // here (it is pure interface conformance, which only the checker
+                // computes) and recorded in `AnalysisFacts::const_bools` so lowering
+                // emits the constant without a second conformance check.
+                "issubclass" => {
+                    if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4096,
+                            "issubclass() takes exactly two positional type \
+                             arguments: issubclass(A, B)"
+                                .to_string(),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Bool;
+                    }
+                    let mut resolved: Vec<Option<Ty>> = Vec::with_capacity(2);
+                    for a in args {
+                        let is_value = match &a.value {
+                            Expr::Name(n, _) => self.lookup(n).is_some(),
+                            other => expr_type_arg(other).is_none(),
+                        };
+                        if is_value {
+                            self.infer(&a.value);
+                            self.error(
+                                ErrorCode::ZAP4096,
+                                "issubclass() expects type names, not values — e.g. \
+                                 issubclass(Circle, Shape); test a value with \
+                                 isinstance()"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                            resolved.push(None);
+                        } else if let Some(at) = expr_type_arg(&a.value) {
+                            resolved.push(Some(self.resolve_type(&at)));
+                        } else {
+                            self.error(
+                                ErrorCode::ZAP4096,
+                                "issubclass() argument must name a type".to_string(),
+                                expr_span(&a.value),
+                            );
+                            resolved.push(None);
+                        }
+                    }
+                    if let (Some(a), Some(b)) = (&resolved[0], &resolved[1]) {
+                        if !matches!(a, Ty::Unknown) && !matches!(b, Ty::Unknown) {
+                            let holds = self.issubclass_holds(a, b);
+                            // Key on the callee (`issubclass`) span — the one span
+                            // lowering also has for this call, so the two agree.
+                            self.record_const_bool(expr_span(callee), holds);
+                        }
+                    }
+                    return Ty::Bool;
+                }
                 // `isinstance(x, T)` on an `Any` receiver (#1727): a runtime
                 // descriptor compare yielding `bool`. The second argument is
                 // either a *type* written in expression position (a bare name for
@@ -12073,17 +12287,24 @@ impl Checker {
                         return Ty::Bool;
                     }
                     let recv = self.infer(&args[0].value);
-                    // The receiver must be an `Any` (an already-dynamic/erroneous
-                    // value is admitted so it does not cascade). Checked once for
-                    // both the type-name and the `Type`-handle second-argument
-                    // forms.
-                    if !matches!(recv, Ty::Any | Ty::Unknown) {
+                    // The receiver is either an `Any` (the runtime type test,
+                    // #1727 — its descriptor is read at run time) or a
+                    // statically-typed value (#1383 — the test is decided from the
+                    // known static type via descriptor identity, and warned as
+                    // statically decidable below). Either way the result is
+                    // `bool`. An erroneous `Unknown` is admitted silently so it
+                    // does not cascade; a value whose static type has no canonical
+                    // descriptor (a tuple, a function value, …) cannot be tested.
+                    let recv_dynamic = matches!(recv, Ty::Any | Ty::Unknown);
+                    if !recv_dynamic && !self.any_boxable(&recv) {
                         self.error(
                             ErrorCode::ZAP4093,
                             format!(
-                                "isinstance() currently requires an `Any` first \
-                                 argument, but it has type {} (#1727); the \
-                                 static-receiver form is a follow-up (#1383)",
+                                "isinstance()'s first argument has type {}, whose \
+                                 type cannot be introspected; the supported \
+                                 receivers are `Any` and the concrete types with a \
+                                 canonical descriptor (scalars, `str`, collections, \
+                                 user struct/enum values) (#1383)",
                                 recv.display()
                             ),
                             expr_span(&args[0].value),
@@ -12128,16 +12349,51 @@ impl Checker {
                         return Ty::Bool;
                     };
                     let target = self.resolve_type(&ast_ty);
-                    // `T` must be a type an `Any` can hold.
+                    // `T` must be a type with a canonical descriptor (one an `Any`
+                    // can hold). An interface target needs a conformance decision
+                    // rather than a descriptor-identity compare — a #1383
+                    // follow-up — so it is called out specifically.
                     if !matches!(target, Ty::Unknown) && !self.any_boxable(&target) {
-                        self.error(
-                            ErrorCode::ZAP4093,
+                        let is_iface = match &target {
+                            Ty::Named(n) => self.is_interface(n),
+                            Ty::Iface(..) => true,
+                            _ => false,
+                        };
+                        let msg = if is_iface {
+                            format!(
+                                "isinstance() against the interface {} is not yet \
+                                 supported — testing whether a value's type conforms \
+                                 to an interface is a #1383 follow-up; test against a \
+                                 concrete type instead",
+                                target.display()
+                            )
+                        } else {
                             format!(
                                 "isinstance() cannot test for {} — it is not a type \
-                                 an `Any` can hold (#1727)",
+                                 with a canonical descriptor an `Any` can hold \
+                                 (#1727)",
                                 target.display()
+                            )
+                        };
+                        self.error(ErrorCode::ZAP4093, msg, type_span(&ast_ty));
+                    } else if !recv_dynamic && !matches!(target, Ty::Unknown) {
+                        // Static receiver + a concrete type target: Zap already
+                        // knows the answer from the receiver's static type, so the
+                        // test is decided at compile time (it lowers to a
+                        // descriptor-identity compare that is always the same
+                        // value). Warn that it is statically decidable (#1383) —
+                        // unlike Python, where this would be a genuine runtime test.
+                        self.warn(
+                            ErrorCode::ZAP5142,
+                            format!(
+                                "isinstance() with a statically-typed first argument \
+                                 of type {} is decided at compile time — it is \
+                                 always {}; use `isinstance` on an `Any` value for a \
+                                 runtime test, or remove the redundant check (#1383)",
+                                recv.display(),
+                                if recv == target { "True" } else { "False" }
                             ),
-                            type_span(&ast_ty),
+                            span,
                         );
                     }
                     return Ty::Bool;

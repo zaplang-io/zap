@@ -587,6 +587,10 @@ impl Ty {
 #[derive(Clone, Debug, Default)]
 pub struct TypeMap {
     by_span: HashMap<Span, Ty>,
+    /// Compile-time booleans folded by the checker, keyed by the folding
+    /// expression's span (#1383, e.g. `issubclass`). Separate from `by_span`
+    /// because it carries a *value*, not a type.
+    const_bool: HashMap<Span, bool>,
 }
 
 impl TypeMap {
@@ -601,11 +605,36 @@ impl TypeMap {
     where
         I: IntoIterator<Item = (Span, Ty)>,
     {
+        Self::from_records_with_consts(records, std::iter::empty())
+    }
+
+    /// Like [`from_records`](Self::from_records), plus the checker's folded
+    /// compile-time booleans (#1383), keyed by the folding expression's span and
+    /// following the same last-write-wins contract.
+    pub fn from_records_with_consts<I, C>(records: I, consts: C) -> Self
+    where
+        I: IntoIterator<Item = (Span, Ty)>,
+        C: IntoIterator<Item = (Span, bool)>,
+    {
         let mut by_span = HashMap::new();
         for (span, ty) in records {
             by_span.insert(span, ty);
         }
-        Self { by_span }
+        let mut const_bool = HashMap::new();
+        for (span, b) in consts {
+            const_bool.insert(span, b);
+        }
+        Self {
+            by_span,
+            const_bool,
+        }
+    }
+
+    /// The compile-time boolean folded at `span` (#1383), or `None` if the
+    /// checker folded none there (or this map carries no analysis facts, e.g. the
+    /// bare host lowering path).
+    pub fn const_bool_at(&self, span: Span) -> Option<bool> {
+        self.const_bool.get(&span).copied()
     }
 
     /// The inferred type of the expression at `span`, or `None` if no expression
