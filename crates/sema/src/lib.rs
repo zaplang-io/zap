@@ -805,6 +805,20 @@ struct Checker {
     /// (e.g. a method bound `[V: Iface[K]]` naming the owner's `K`). Empty for
     /// free functions.
     enclosing_type_params: Vec<String>,
+    /// The type-parameter names of the generic struct/enum whose signatures,
+    /// field types and variant payloads are currently being collected (#2215).
+    /// Consulted by [`Self::resolve_type`] so a bare reference to one of these
+    /// parameters resolves as the (erased) type parameter and never binds to a
+    /// module-level user type that happens to share its name. This keeps a
+    /// stdlib generic like `Atomic[T]` or `ConcurrentMap[K, V]` self-consistent
+    /// in a module that also declares a `struct`/`enum` named `T`/`K`/`V`: the
+    /// parameter erases to `Ty::Unknown` exactly as it does when no user type
+    /// collides, so the generic surface stays loose and monomorphization binds
+    /// the real argument, instead of the user type shadowing the parameter and
+    /// rejecting the real argument with a bogus `Atomic.add`/`ConcurrentMap.put`
+    /// error the program never mentions. Set only around definition-time
+    /// signature/field collection in [`Self::collect_types`]; empty elsewhere.
+    def_type_params: Vec<String>,
     ret_ty: Ty,
     /// `true` while checking the body of a generator function (a free `def`
     /// whose body contains `yield`, I#67/D-0026). Gates `yield`/`return`
@@ -1900,6 +1914,7 @@ impl Checker {
             tyvar_bounds: HashMap::new(),
             enclosing_type_bounds: Vec::new(),
             enclosing_type_params: Vec::new(),
+            def_type_params: Vec::new(),
             ret_ty: Ty::Unit,
             in_generator: false,
             in_internal_fn: false,
@@ -2342,6 +2357,10 @@ impl Checker {
         for item in &module.items {
             match item {
                 Item::Enum(e) => {
+                    // #2215: resolve this enum's own payload/method types with its
+                    // type parameters in scope, so `T`/`K`/`V` never bind to a
+                    // colliding module-level user type.
+                    self.def_type_params = e.generics.iter().map(|g| g.name.clone()).collect();
                     for v in &e.variants {
                         for f in &v.fields {
                             self.check_numeric_container_type(&f.ty);
@@ -2396,8 +2415,12 @@ impl Checker {
                             methods,
                         },
                     );
+                    self.def_type_params.clear();
                 }
                 Item::Struct(s) => {
+                    // #2215: resolve this struct's own field/method types with its
+                    // type parameters in scope (see the enum arm above).
+                    self.def_type_params = s.generics.iter().map(|g| g.name.clone()).collect();
                     for f in &s.fields {
                         self.check_numeric_container_type(&f.ty);
                     }
@@ -2431,6 +2454,7 @@ impl Checker {
                                 .insert(s.name.clone(), (parent.clone(), d.span));
                         }
                     }
+                    self.def_type_params.clear();
                 }
                 Item::Interface(i) => {
                     for m in &i.methods {
@@ -4607,6 +4631,31 @@ impl Checker {
                     Ty::TypeVal(Box::new(inner))
                 }
                 other => {
+                    // #2215: a bare reference to a type parameter that is in scope
+                    // — either the generic type whose signatures/fields are being
+                    // collected (`def_type_params`), or the enclosing generic
+                    // type whose method body is being checked
+                    // (`enclosing_type_params`) — resolves as the (erased) type
+                    // parameter, never against a module-level user type of the
+                    // same name. Matched before the alias/`user_types`
+                    // fall-through so a user `struct T`/`K`/`V` cannot shadow the
+                    // `T` in `Atomic[T]` or the `K`/`V` in `ConcurrentMap[K, V]`
+                    // (both prelude generics injected into the user's module). The
+                    // parameter erases to `Ty::Unknown` exactly as it does when no
+                    // user type collides, so the generic surface and its method
+                    // bodies stay loose and monomorphization binds the real
+                    // argument. A *bounded* parameter is instead kept as its
+                    // `Ty::Named` type variable by the param-binding special case
+                    // in `check_function`; `struct_info` then recognizes it as a
+                    // type variable (not the user struct) via `tyvar_bounds`.
+                    // `args.is_empty()` because a type parameter is never itself
+                    // applied to type arguments.
+                    if args.is_empty()
+                        && (self.def_type_params.iter().any(|g| g == other)
+                            || self.enclosing_type_params.iter().any(|g| g == other))
+                    {
+                        return Ty::Unknown;
+                    }
                     // A transparent type alias (#606) resolves to its target
                     // with the generic parameters substituted, recursively, so
                     // the alias and its target share one identity. A cyclic alias
@@ -8935,6 +8984,20 @@ impl Checker {
     /// is also `Ty::Named`).
     fn struct_info(&self, t: &Ty) -> Option<&StructInfo> {
         if let Ty::Named(n) = t {
+            // #2215: a `Ty::Named(n)` whose `n` is an in-scope (bounded) type
+            // variable is that type parameter, not a module-level user struct of
+            // the same name. A bounded type parameter and a user struct share the
+            // `Ty::Named` representation, so without this guard a generic body
+            // (e.g. `ConcurrentMap[K: Hashable, V]` comparing keys with `==`)
+            // whose parameter `K`/`V`/`T` collides with a user `struct K` would
+            // dispatch the operator / conformance against the user struct and
+            // reject the real operand. Treating the name as the type variable
+            // routes it to the bound (`bound_dunder_sig` / the interface path),
+            // exactly as when no user struct collides. The name resolves to the
+            // user struct again once the generic scope is left.
+            if self.tyvar_bounds.contains_key(n) {
+                return None;
+            }
             if !self.enums.contains_key(n) {
                 return self.structs.get(n);
             }
@@ -22430,6 +22493,112 @@ def main():
              dict[str, str] d = {\"a\": \"v\"}\n    \
              Optional[int64] x = d.get(\"a\")\n    \
              print(x.is_some())\n",
+        );
+    }
+
+    // --- #2215: a module-level type named like a stdlib generic's parameter ----
+    //
+    // A user type whose name is a single letter that matches the type-parameter
+    // name of a stdlib generic (`Atomic[T]`, `ConcurrentMap[K, V]`, …) must NOT
+    // shadow or collide with that generic's own parameter. Using `Optional`
+    // injects the whole prelude (including `Atomic[T]` and `ConcurrentMap[K, V]`),
+    // so before the fix a module-level `struct T`/`K`/`V` corrupted the injected
+    // generic's resolution and produced a bogus `Atomic.add`/`ConcurrentMap.put`
+    // error the program never mentions. These tests pin the correct behavior and
+    // the controls wall off a regression that would silently reintroduce the
+    // shadowing.
+
+    #[test]
+    fn user_type_named_t_does_not_collide_with_atomic_param() {
+        // `struct T` + `Optional[int64]`: the injected `Atomic[T]` (which
+        // `Optional` lowers through) kept its own `T` parameter — previously it
+        // resolved to the user struct and rejected the real `int64` argument with
+        // `argument 1 to 'Atomic.add' has type int64, expected T` (ZAP4021) plus a
+        // return-type ZAP4003.
+        ok("struct T:\n    int64 v\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+    }
+
+    #[test]
+    fn user_enum_named_t_does_not_collide_with_atomic_param() {
+        // Same collision through an `enum T` rather than a `struct T`.
+        ok("enum T:\n    A\n    B\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+    }
+
+    #[test]
+    fn user_type_named_k_does_not_collide_with_concurrent_map_param() {
+        // `struct K` + `Optional[int64]`: `K` is the (bounded, `Hashable`)
+        // key parameter of the injected `ConcurrentMap[K: Hashable, V]`; the
+        // collision previously surfaced as a bogus ZAP4071 operator error
+        // (`… operator '==' with operand type 'K'`) from a key comparison deep in
+        // the prelude, not from anything the program wrote.
+        ok("struct K:\n    int64 v\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+    }
+
+    #[test]
+    fn user_type_named_v_does_not_collide_with_concurrent_map_param() {
+        // `struct V` + `Optional[int64]`: `V` is the (unbounded) value parameter
+        // of the injected `ConcurrentMap[K, V]`; the collision previously surfaced
+        // as `argument 2 to 'ConcurrentMap.put' has type bool, expected V`.
+        ok("struct V:\n    int64 v\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+    }
+
+    #[test]
+    fn user_enum_named_k_and_v_do_not_collide_with_concurrent_map_params() {
+        // The `enum` form of the `K`/`V` collisions, for completeness.
+        ok("enum K:\n    A\n    B\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+        ok("enum V:\n    A\n    B\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+    }
+
+    #[test]
+    fn generic_param_named_type_collision_controls_still_pass() {
+        // Negative controls — each of these already compiled and must keep
+        // compiling, so a future change cannot "fix" the collision by over-erasing
+        // ordinary user types.
+        //
+        // A non-colliding multi-letter name next to `Optional`.
+        ok("struct Tx:\n    int64 v\n\n\
+            def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+            def main():\n    print(g().is_some())\n");
+        // Single-letter names that are NOT any injected generic's parameter.
+        for name in ["P", "N", "E"] {
+            ok(&format!(
+                "struct {name}:\n    int64 v\n\n\
+                 def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+                 def main():\n    print(g().is_some())\n"
+            ));
+        }
+        // `struct T` on its own (no prelude generic pulled in) is an ordinary
+        // nominal type: it can be constructed and its field read.
+        ok("struct T:\n    int64 v\n\n\
+            def main():\n    T t = T(v=5)\n    print(t.v)\n");
+        // `struct T` alongside only `dict`/`list` (which do not inject `Atomic`).
+        ok("struct T:\n    int64 v\n\n\
+            def main():\n    dict[str, int64] d = {\"a\": 1}\n    print(len(d))\n");
+    }
+
+    #[test]
+    fn user_type_named_like_param_is_still_a_real_type() {
+        // The user type keeps its own identity even while an injected generic with
+        // the same parameter letter is in play: a genuine field-type mismatch on
+        // the user `struct T` is still rejected (the fix erases the *parameter*,
+        // never the user type), and the type is usable as an ordinary nominal
+        // type elsewhere in the same module.
+        rejects_4064(
+            "struct T:\n    int64 v\n\n\
+             def g() -> Optional[int64]:\n    return Optional.Some(1)\n\n\
+             def main():\n    T t = T(v=\"not an int\")\n    print(g().is_some())\n",
         );
     }
 
