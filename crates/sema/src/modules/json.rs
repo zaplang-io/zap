@@ -37,6 +37,18 @@ fn expect_strbytes(checker: &mut Checker, func: &str, arg: &Arg) {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed primitives (`_lex_*`, `_escape`, `_i64_str`,
+    // `_f64_str`, `_obj_keys`, `_join`) are the internal tokenizer/serializer
+    // seam the prelude DOM builders and `JsonScanner` drive. They take raw,
+    // unchecked cursor/handle/list values and sidestep the public API's
+    // invariants (a hand-made "cursor" would make the C tokenizer read memory it
+    // does not own — #1799), so user code must not reach them. Outside a
+    // compiler-internal (prelude-origin) body, fall through to `None` so the
+    // registry raises the uniform "module 'json' has no function '…'" error,
+    // exactly as if the primitive did not exist (it does not, for user code).
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // json.loads(s: str|bytes) -> JsonValue (the dynamic DOM).
         "loads" => {

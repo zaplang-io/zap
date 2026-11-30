@@ -45,6 +45,43 @@ mod modules;
 /// to the existing built-in handling.
 pub use modules::is_builtin_module;
 
+/// The names of every compiler-internal (prelude-origin) function and type, as
+/// `(function names, type names)`. A function whose name is in the first set, or
+/// a method whose receiver type is in the second, is trusted to call the
+/// underscore-prefixed internal module seam primitives (`json._lex_*`, etc.);
+/// user code is not (#1799). Computed once from the parsed prelude — the user
+/// cannot inject items into [`zapc_syntax::parser::PRELUDE_SRC`], so membership
+/// is a sound, forgery-resistant proxy for "this body ships inside the compiler".
+///
+/// A library/bundled module that legitimately needs the seam would drive it
+/// through this same prelude code (the public `json.loads`/`json.dumps`/
+/// `json.scan` surface, which is exactly what the library `@derive(Json)` codec
+/// and the bundled `serde` module use), so no bundled code names the seam
+/// directly today.
+fn prelude_internal_names() -> &'static (HashSet<String>, HashSet<String>) {
+    static NAMES: std::sync::OnceLock<(HashSet<String>, HashSet<String>)> =
+        std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        let mut fns = HashSet::new();
+        let mut types = HashSet::new();
+        for item in zapc_syntax::parser::prelude_items() {
+            match item {
+                Item::Function(f) => {
+                    fns.insert(f.name);
+                }
+                Item::Struct(s) => {
+                    types.insert(s.name);
+                }
+                Item::Enum(e) => {
+                    types.insert(e.name);
+                }
+                _ => {}
+            }
+        }
+        (fns, types)
+    })
+}
+
 /// A type-checking diagnostic with its stable [`ErrorCode`] and the offending
 /// source span.
 ///
@@ -764,6 +801,14 @@ struct Checker {
     /// whose body contains `yield`, I#67/D-0026). Gates `yield`/`return`
     /// validation.
     in_generator: bool,
+    /// `true` while checking the body of a compiler-internal (prelude-origin)
+    /// function or method. Gates the underscore-prefixed internal module seam
+    /// primitives (`json._lex_*`, `json._escape`, …) so user code cannot reach
+    /// them — they take raw cursor/handle values and bypass the public API's
+    /// invariants (#1799). The prelude DOM builders / `JsonScanner` that drive
+    /// the seam are prelude-origin, so they stay allowed. Set in
+    /// [`Self::check_function`] from [`prelude_internal_names`].
+    in_internal_fn: bool,
     errors: Vec<TypeError>,
     /// Non-fatal diagnostics (e.g. `Eq`-without-`Hash` used as a dict/set key,
     /// D-0047). Reported by the driver but do not fail compilation.
@@ -1811,6 +1856,7 @@ impl Checker {
             enclosing_type_params: Vec::new(),
             ret_ty: Ty::Unit,
             in_generator: false,
+            in_internal_fn: false,
             errors: Vec::new(),
             warnings: Vec::new(),
             analysis: None,
@@ -5873,6 +5919,14 @@ impl Checker {
         // method-lowering gap rather than anything generator-specific (EnumDef).
         let is_gen = genanalysis::is_generator(f);
         let saved_in_gen = std::mem::replace(&mut self.in_generator, is_gen);
+        // A compiler-internal (prelude-origin) body may drive the internal module
+        // seam primitives (#1799): either a prelude free function, or a method of
+        // a prelude struct/enum (e.g. `JsonScanner.__next__`). User code is not
+        // trusted — a `json._lex_*` call there is rejected as an unknown function.
+        let (internal_fns, internal_types) = prelude_internal_names();
+        let is_internal =
+            internal_fns.contains(&f.name) || self_ty.is_some_and(|t| internal_types.contains(t));
+        let saved_internal = std::mem::replace(&mut self.in_internal_fn, is_internal);
         if is_gen {
             // Only a *free* `main` is the entry point; a method named `main` is
             // not and may be a generator.
@@ -5951,6 +6005,7 @@ impl Checker {
         self.ret_ty = saved;
         self.tyvar_bounds = saved_bounds;
         self.in_generator = saved_in_gen;
+        self.in_internal_fn = saved_internal;
         self.pop_scope();
     }
 
