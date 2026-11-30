@@ -287,6 +287,14 @@ static int64_t zap_gc_cycles = 0;           /* collections completed (ticket #77
  * reserved arena memory as free (#2080). Mutated only under zap_heap_mu, alongside
  * the matching ZapArena->reserved update, and read under the same lock. */
 static size_t zap_arena_reserved = 0;
+/* gc.disable()/enable() (#2082): when set, the allocator does NOT arm the
+ * safepoint collection trigger, so AUTOMATIC collection is suppressed
+ * process-wide. An explicit zap_gc_collect() still collects (it drives
+ * zap_collect_now directly), and the hard ZAP_GC_HEAP_LIMIT cap still aborts, so
+ * exhaustion while disabled ends in the documented OOM. A plain flag (Python's
+ * model): not a nesting counter, last-writer-wins across coroutines. Mutated and
+ * read only under zap_heap_mu, the same lock the trigger sites hold. */
+static int zap_gc_user_disabled = 0;
 
 /* Read the optional hard heap cap (ZAP_GC_HEAP_LIMIT, in bytes) once at startup;
  * 0 (the default) disables it. Used by the GC reclamation tests. */
@@ -1608,6 +1616,45 @@ void zap_gc_mem_stats(int64_t *heap_bytes, int64_t *live_bytes, int64_t *free_by
     }
 }
 
+/* ---- automatic-collection control (ticket #2082) -------------------------- *
+ * Backend-agnostic surface behind `gc.disable/enable/isenabled/get_count`. The
+ * Immix implementations toggle zap_gc_user_disabled (which the allocator trigger
+ * sites consult) and read the since-collection counter; the Boehm ones wrap
+ * bdwgc in zaprt.c. */
+void zap_gc_disable(void) {
+    pthread_mutex_lock(&zap_heap_mu);
+    zap_gc_user_disabled = 1;
+    pthread_mutex_unlock(&zap_heap_mu);
+}
+
+void zap_gc_enable(void) {
+    pthread_mutex_lock(&zap_heap_mu);
+    zap_gc_user_disabled = 0;
+    /* A collection may have come due while disabled: arm the trigger so the next
+     * safepoint collects, matching "collect soon after re-enable". */
+    int due = zap_bytes_since_gc >= zap_gc_threshold;
+    pthread_mutex_unlock(&zap_heap_mu);
+    if (due) {
+        zap_sp_set(ZAP_SP_GC_WANTED);
+    }
+}
+
+int64_t zap_gc_is_enabled(void) {
+    pthread_mutex_lock(&zap_heap_mu);
+    int64_t on = zap_gc_user_disabled ? 0 : 1;
+    pthread_mutex_unlock(&zap_heap_mu);
+    return on;
+}
+
+/* Bytes allocated since the last collection (block-granular, the same figure the
+ * trigger uses). The Zap analogue of Python's gc.get_count(). */
+int64_t zap_gc_bytes_since(void) {
+    pthread_mutex_lock(&zap_heap_mu);
+    int64_t n = (int64_t)zap_bytes_since_gc;
+    pthread_mutex_unlock(&zap_heap_mu);
+    return n;
+}
+
 /* ---- block / object allocation -------------------------------------------- */
 static ZapBlock *zap_map_block(void) {
     void *mem = NULL;
@@ -1642,8 +1689,8 @@ static ZapBlock *zap_map_block(void) {
  * ZAP_GC_HEAP_LIMIT cap. Caller holds zap_heap_mu. */
 static void zap_account_refill(ZapBlock *b) {
     zap_bytes_since_gc += b->avail;
-    if (zap_bytes_since_gc >= zap_gc_threshold) {
-        zap_sp_set(ZAP_SP_GC_WANTED); /* collect at the next safepoint */
+    if (zap_bytes_since_gc >= zap_gc_threshold && !zap_gc_user_disabled) {
+        zap_sp_set(ZAP_SP_GC_WANTED); /* collect at the next safepoint (#2082: not while disabled) */
     }
     /* Enforce the optional hard cap (ZAP_GC_HEAP_LIMIT) on mapped memory. Freed
      * blocks are reused rather than unmapped, so with a working collector the
@@ -1778,8 +1825,8 @@ static void *zap_alloc_los(size_t osize) {
     zap_reg_insert((uintptr_t)b);
     zap_total_mapped += total;
     zap_bytes_since_gc += osize;
-    if (zap_bytes_since_gc >= zap_gc_threshold) {
-        zap_sp_set(ZAP_SP_GC_WANTED); /* collect at the next safepoint */
+    if (zap_bytes_since_gc >= zap_gc_threshold && !zap_gc_user_disabled) {
+        zap_sp_set(ZAP_SP_GC_WANTED); /* collect at the next safepoint (#2082: not while disabled) */
     }
     if (zap_heap_limit && zap_total_mapped > zap_heap_limit) {
         pthread_mutex_unlock(&zap_heap_mu);

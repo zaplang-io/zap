@@ -709,3 +709,125 @@ fn immix_stats_single_snapshot_under_concurrent_allocation() {
          stdout={stdout:?} stderr={stderr:?}"
     );
 }
+
+// --- automatic-collection control (#2082): disable/enable/isenabled/get_count ---
+// The behaviour shared by both collectors (idempotency, isenabled round trip,
+// get_count, explicit collect while disabled) is covered by the ordinary golden
+// `gc_collection_control` (CI collector matrix). These Immix-only tests pin the
+// precise-collector-specific guarantee the golden cannot see: `gc.disable()`
+// actually SUPPRESSES automatic (safepoint-driven) collection, and `gc.enable()`
+// resumes it.
+
+/// With automatic collection disabled, churning far more garbage than the 4 MiB
+/// trigger must NOT run a single collection (the allocator never arms the
+/// safepoint). Re-enabling, then churning more, lets a collection fire again.
+/// The live set stays tiny throughout, so the disabled phase's mapped heap is
+/// bounded (tens of MiB) and the test does not depend on a cap.
+#[test]
+fn immix_disable_suppresses_automatic_collection_enable_resumes() {
+    let src = "import gc\n\
+               def main():\n    \
+                   gc.disable()\n    \
+                   auto n = 0\n    \
+                   for i in range(0, 300000):\n        \
+                       auto g = [i, i, i]\n        \
+                       n = n + g[0]\n    \
+                   auto during = gc.stats().gc_count\n    \
+                   gc.enable()\n    \
+                   for j in range(0, 300000):\n        \
+                       auto g2 = [j, j, j]\n        \
+                       n = n + g2[0]\n    \
+                   auto after = gc.stats().gc_count\n    \
+                   print(during)\n    \
+                   print(after >= 1)\n    \
+                   print(n >= 0)\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    // No automatic collection while disabled, then collection resumes once
+    // re-enabled and the trigger is crossed again.
+    assert_eq!(
+        stdout.trim_end(),
+        "0\nTrue\nTrue",
+        "disable must suppress automatic collection and enable must resume it; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// An explicit `gc.collect()` runs even while automatic collection is disabled
+/// (the precise leg of the cross-collector guarantee): the cycle count rises and
+/// the since-collection counter resets, while `isenabled()` stays false.
+#[test]
+fn immix_explicit_collect_runs_while_disabled() {
+    let src = "import gc\n\
+               def main():\n    \
+                   gc.disable()\n    \
+                   list[str] keep = []\n    \
+                   for i in range(0, 50000):\n        \
+                       keep.append(\"g-\" + str(i))\n    \
+                   auto pending = gc.get_count() > 0\n    \
+                   auto before = gc.stats().gc_count\n    \
+                   gc.collect()\n    \
+                   auto after = gc.stats().gc_count\n    \
+                   print(pending)\n    \
+                   print(before)\n    \
+                   print(after >= 1)\n    \
+                   print(gc.get_count() < 1000000)\n    \
+                   print(gc.isenabled())\n    \
+                   print(len(keep))\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    // Something pending before; no auto collection yet (before == 0); the
+    // explicit collect runs (after >= 1) and resets the counter; still disabled.
+    assert_eq!(
+        stdout.trim_end(),
+        "True\n0\nTrue\nTrue\nFalse\n50000",
+        "explicit collect must run while disabled without re-enabling; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// Concurrent disable/enable from several coroutines, interleaved with heavy
+/// allocation, must neither crash, deadlock a stop-the-world, nor corrupt the
+/// flag: the program completes and the collector still works. (Flat flag,
+/// last-writer-wins — no nesting count to unbalance.)
+#[test]
+fn immix_concurrent_disable_enable_is_safe() {
+    let src = "import gc\n\
+               def toggler(channel[int64] done):\n    \
+                   for i in range(0, 2000):\n        \
+                       gc.disable()\n        \
+                       gc.enable()\n    \
+                   done <- 1\n\n\
+               def main():\n    \
+                   auto d1 = channel[int64]()\n    \
+                   auto d2 = channel[int64]()\n    \
+                   spawn toggler(d1)\n    \
+                   spawn toggler(d2)\n    \
+                   auto n = 0\n    \
+                   for i in range(0, 300000):\n        \
+                       auto g = [i, i, i]\n        \
+                       n = n + g[0]\n    \
+                   auto a = <-d1\n    \
+                   auto b = <-d2\n    \
+                   gc.enable()\n    \
+                   print(a + b)\n    \
+                   print(gc.isenabled())\n    \
+                   print(n >= 0)\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "program should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "2\nTrue\nTrue",
+        "concurrent disable/enable must be safe and leave the flag consistent; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}

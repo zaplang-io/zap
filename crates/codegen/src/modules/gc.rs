@@ -22,5 +22,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         None,
     );
     cg.declare_rt("zap_gc_count", &[], Some(i.into()));
+    // Automatic-collection control (#2082): disable/enable are void, is_enabled
+    // and bytes_since return an i64 word.
+    cg.declare_rt("zap_gc_disable", &[], None);
+    cg.declare_rt("zap_gc_enable", &[], None);
+    cg.declare_rt("zap_gc_is_enabled", &[], Some(i.into()));
+    cg.declare_rt("zap_gc_bytes_since", &[], Some(i.into()));
     cg.declare_rt("zap_gc_finalizer_selftest", &[], Some(i.into()));
 }

@@ -16,6 +16,17 @@ fn lower(
     match method {
         "collect" => Ok(Some(call0(lowerer, "zap_gc_collect", Ty::Void))),
         "stats" => Ok(Some(lower_gc_stats(lowerer)?)),
+        // Automatic-collection control (#2082). All zero-argument; the setters
+        // are void, isenabled is a 0/1 word compared to 0 for an i1, get_count
+        // returns the i64 bytes-since-last-collection.
+        "disable" => Ok(Some(call0(lowerer, "zap_gc_disable", Ty::Void))),
+        "enable" => Ok(Some(call0(lowerer, "zap_gc_enable", Ty::Void))),
+        "isenabled" => Ok(Some(super::support::call_bool(
+            lowerer,
+            "zap_gc_is_enabled",
+            vec![],
+        ))),
+        "get_count" => Ok(Some(call0(lowerer, "zap_gc_bytes_since", Ty::I64))),
         _ => Ok(None),
     }
 }
