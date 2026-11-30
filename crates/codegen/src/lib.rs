@@ -2642,6 +2642,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // `ZapTypeDesc` (#1726) and return it as an owned `str`. The argument is
         // the descriptor pointer a `Type` handle wraps.
         self.declare_rt("zap_type_name", &[ptr.into()], Some(ptr.into()));
+        // `id(x) -> int64` (#2192): the stable object identity of a heap/
+        // reference object. Takes the receiver's payload pointer and returns a
+        // relocation-stable identity hash (lazy, side-table backed; never a raw
+        // address under the moving collector). Total (null -> 0); never raises.
+        self.declare_rt("zap_object_id", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_raise", &[ptr.into()], None);
         self.declare_rt(
             "zap_exception_new",
