@@ -1,3 +1,0 @@
-absent: reject
-wrong:  reject
-valid:  ok:ping

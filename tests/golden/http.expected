@@ -1,0 +1,130 @@
+== case: http_bytes_body ==
+200
+bytes-roundtrip-ok
+== case: http_client_chunked ==
+200
+foobar
+done
+== case: http_client_keepalive ==
+200
+foo
+200
+foo
+done
+== case: http_client_redirect ==
+302
+not-followed
+too-many-redirects
+done
+== case: http_client_response_limit_chunked ==
+200
+abcd
+chunked-rejected-as-oserror
+done
+== case: http_client_response_limit_cleanup ==
+rejected-and-evicted
+200
+wxyz
+done
+== case: http_client_response_limit_content_length ==
+200
+abcd
+content-length-rejected
+done
+== case: http_client_response_limit_eof ==
+200
+abcd
+eof-rejected-as-exception
+done
+== case: http_client_response_limit_validate ==
+negative-cap-rejected
+200
+hello world
+done
+== case: http_cookie_max_age ==
+omitted: absent
+malformed: absent
+empty: absent
+neg_one: -1
+zero: 0
+positive: 3600
+precedence: max_age=-1 expires=Wed, 21 Oct 2099 07:28:00 GMT
+done
+== case: http_cookies ==
+200
+ok
+a=1 secure
+b=2 httponly
+2
+done
+== case: http_header_injection ==
+hv-cr rejected
+hv-lf rejected
+hv-crlf rejected
+hv-nul rejected
+hn-cr rejected
+hn-lf rejected
+hn-crlf rejected
+hn-nul rejected
+hn-space rejected
+hn-colon rejected
+m-cr rejected
+m-lf rejected
+m-crlf rejected
+m-nul rejected
+m-space rejected
+u-cr rejected
+u-lf rejected
+u-crlf rejected
+u-nul rejected
+u-space rejected
+== case: http_over_tls ==
+HTTP/1.1 200 OK
+POST /tls HTTP/1.1 ct=text/plain; charset=utf-8 body=name=zap
+== case: http_redirect ==
+200
+arrived
+1
+== case: http_redirect_credential_scope ==
+cross-origin
+first-hop auth=[Bearer SECRET] cookie=[sid=1]
+second-hop auth=[] cookie=[]
+200
+done
+same-origin
+first-hop auth=[Bearer SECRET] cookie=[sid=1]
+second-hop auth=[Bearer SECRET] cookie=[sid=1]
+200
+done2
+== case: http_req_headers ==
+7 [Host=Example.com] [X-Custom-Thing=alpha] [X-Custom-Thing=beta] [Accept=text/plain] [X-Url=http://x:1/p] [X-Tight=tight] [Content-Length=0] byname=alpha host=Example.com
+0 byname= host=
+== case: http_req_version ==
+200
+GET /ping HTTP/1.1
+== case: http_request_headers ==
+200
+GET trace=t-1 auth=Bearer tok ct=application/json body=
+text/plain; charset=utf-8
+POST trace=t-1 auth=Bearer tok ct=application/json body=name=zap
+PUT trace=t-1 auth=Bearer tok ct=application/json body=x=1
+== case: http_respond_injection ==
+200
+clean
+rejected=yes
+good=yes
+setcookie=[]
+== case: http_response_headers ==
+200
+req-8badf00d
+arn:aws:lambda:us-east-1:0:function:zap
+application/json
+2
+close
+ok
+== case: http_roundtrip ==
+200
+method=GET path=/hello
+== case: http_server_parse ==
+201
+POST /submit ct=text/plain; charset=utf-8 body=name=zap

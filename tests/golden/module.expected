@@ -1,0 +1,88 @@
+== case: module_const ==
+100
+6
+30
+== case: module_const_dict_get ==
+1
+-1
+0
+102
+json
+none
+0
+x
+<absent>
+1
+-1
+ten
+?
+twenty
+== case: module_const_global_evac_survives ==
+3
+alpha
+zeta
+6
+30
+== case: module_generic_global ==
+7
+7
+8
+99
+hi
+== case: module_global_aggregate_reassign ==
+True
+True
+42
+0
+7
+== case: module_global_reassign_across_gc ==
+3
+6
+accc
+5
+x
+vvvvv
+15
+== case: module_mutable_dict_get ==
+2
+1
+3
+1
+0
+example.com
+<none>
+9
+-1
+== case: module_mutable_gc_root ==
+50
+1225
+== case: module_mutable_global ==
+0
+2
+100
+2
+== case: module_mutable_init_order ==
+10
+20
+30
+== case: module_mutable_mutation ==
+2
+1
+2
+0
+== case: module_struct_global ==
+5
+5
+10
+10
+42
+7
+== case: module_struct_global_prelude_shadow ==
+5
+5
+== case: module_value_struct_global ==
+1
+2
+3
+3
+7

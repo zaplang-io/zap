@@ -1,0 +1,12 @@
+== case: tls_connect_resolved_deadline ==
+verified resolved TLS dial bounds a stalled handshake
+== case: tls_read_deadline_slowloris ==
+tls-slowloris-fired
+done
+== case: tls_read_timeout ==
+tls-recv-timeout-fired
+done
+== case: tls_read_timeout_ok ==
+secure-timed
+== case: tls_scope_handshake_cancel ==
+cancelled handshake closes partial TLS connection

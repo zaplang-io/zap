@@ -1,0 +1,10 @@
+== case: repr_enum_tier3_nested ==
+Node.Leaf(name='hi', tag='z')
+Node.Flag(on=True, n=3)
+Node.Pair(p=Point(x=1, y=2), t=(7, 'ok'))
+Node.Empty
+Node.Leaf(name='q', tag='a')
+== case: repr_iface_fields ==
+Widget(name='w1', c=Color.Green, s=Shape.Box(w=3, h=4), pair=(7, 'hi'), xs=[1, 2])
+Widget(name='w1', c=Color.Green, s=Shape.Box(w=3, h=4), pair=(7, 'hi'), xs=[1, 2])
+Widget(name='w1', c=Color.Green, s=Shape.Box(w=3, h=4), pair=(7, 'hi'), xs=[1, 2])

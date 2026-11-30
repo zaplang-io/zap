@@ -1,0 +1,12 @@
+== case: repr_default_struct ==
+Point(x=1, y=2)
+Point(x=1, y=2)
+pt=Point(x=1, y=2)
+== case: repr_field_types ==
+Mixed(f=1.5, b=True, s='hi', c=Color.GREEN, pair=(7, 'z'))
+Mixed(f=1.5, b=True, s='hi', c=Color.GREEN, pair=(7, 'z'))
+== case: repr_iface_override ==
+<circle r=2.0>
+<circle r=2.0>
+SQ
+SQ

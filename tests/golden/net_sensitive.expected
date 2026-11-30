@@ -1,0 +1,18 @@
+== case: net_absolute_deadline ==
+absolute read/write deadline validates, persists, and clears
+bounded connect rejects DNS and expired budgets
+== case: net_connect_deadline_stall ==
+stalled numeric connects time out with partial sockets cleaned
+== case: net_read_deadline_slowloris ==
+net-slowloris-fired
+done
+== case: net_read_timeout ==
+read-timeout-fired
+done
+== case: net_read_timeout_ok ==
+ping-pong
+== case: net_scope_io_cancel ==
+cancelled TCP reads cleaned before scope exit
+descriptor reuse: 32
+== case: net_write_deadline ==
+backpressured TCP write deadline

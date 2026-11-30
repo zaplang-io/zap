@@ -1,0 +1,5 @@
+== case: time_after_select_timeout ==
+timeout
+== case: time_sleep_cancel ==
+cancelled sleeps cleaned before scope exit
+iterations: 16
