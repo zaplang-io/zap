@@ -17286,13 +17286,17 @@ impl<'a> FnLower<'a> {
                 let d = self.new_value(vty);
                 let mut cargs = vec![bv, kv];
                 cargs.extend_from_slice(&kfns);
-                // A float key canonicalizes + NaN-rejects in the runtime (#803), so
-                // `d[k]` may raise a catchable ValueError on a NaN key.
-                self.key_rt_call(
+                // `d[k]` raises a catchable `KeyError` on an ABSENT key (#2174),
+                // matching CPython — unlike the `.get(k[, default])` path, which
+                // keeps the non-raising `zap_dict_get_*`. A float key additionally
+                // NaN-rejects with a `ValueError` (#803) and a struct (`fn`) key's
+                // `__hash__`/`__eq__` may raise, so every kind routes through the
+                // unwind edge; emit an `invoke` inside a `try` so the handler
+                // catches it (the #1566 requirement).
+                self.throwing_call(
                     Some(d),
-                    format!("zap_dict_get_{}_{}", kk.key_suffix(), vk.val_suffix()),
+                    &format!("zap_dict_index_{}_{}", kk.key_suffix(), vk.val_suffix()),
                     cargs,
-                    kk,
                 );
                 Ok((d, vty))
             }
@@ -17800,14 +17804,18 @@ impl<'a> FnLower<'a> {
                 let cur = self.new_value(vty);
                 let mut gargs = vec![bv, kv];
                 gargs.extend_from_slice(&kfns);
-                // A float key canonicalizes + NaN-rejects in the runtime (#803), so
-                // this read may raise on a NaN key; the write-back below reuses the
-                // same (now non-NaN) key and cannot.
-                self.key_rt_call(
+                // `d[k] OP= v` reads with the same semantics as a bare `d[k]`
+                // read: an ABSENT key raises a catchable `KeyError` (#2174),
+                // matching CPython (which evaluates `d[k]` before combining), not
+                // the silent insert-from-zero the non-raising `zap_dict_get_*`
+                // path produced. A float key also NaN-rejects (#803) and a struct
+                // (`fn`) key's `__hash__`/`__eq__` may raise, so this routes
+                // through the unwind edge; the write-back below reuses the same
+                // (present, non-NaN) key and cannot raise.
+                self.throwing_call(
                     Some(cur),
-                    format!("zap_dict_get_{}_{}", kk.key_suffix(), vk.val_suffix()),
+                    &format!("zap_dict_index_{}_{}", kk.key_suffix(), vk.val_suffix()),
                     gargs,
-                    kk,
                 );
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, vty, rhs, rt)?;
@@ -18069,8 +18077,9 @@ impl<'a> FnLower<'a> {
     /// code of the corresponding `set`/`get` so behavior matches element access:
     ///   * a list index is normalized (negatives count from the end) and bounds-
     ///     checked, raising the same `IndexError` as a read `xs[i]`;
-    ///   * a missing dict key is a no-op, matching the current non-raising dict
-    ///     read `d[k]` (a real `KeyError` is tracked under #22).
+    ///   * a missing dict key is a no-op. (Python's `del d[k]` raises `KeyError`
+    ///     on a miss; `d[k]` *reads* now do raise (#2174), but aligning `del` is
+    ///     a separate follow-up — the removal stays a silent no-op here.)
     fn lower_index_del(&mut self, base: &Expr, index: &Expr) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
         match bty {

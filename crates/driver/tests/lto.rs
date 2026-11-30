@@ -37,20 +37,30 @@
 
 use std::process::Command;
 
-/// A hot `dict[str, int64]` read/update loop. The `d["k"]` reads lower to the
-/// typed runtime wrapper `zap_dict_get_str_i64` (the inner `zap_dict_get` is
-/// `static`), which is exactly the external symbol LTO should inline here. The
-/// shadow-frame push/pop around the GC-referencing body calls
-/// `zap_shadow_head_addr`, which must survive as a call.
+/// A hot `dict[str, int64]` read/update loop. The hot read is `d.get(key)`,
+/// which lowers to the typed runtime wrapper `zap_dict_get_str_i64` (the inner
+/// `zap_dict_get` is `static`), exactly the external symbol LTO should inline
+/// here. We deliberately probe the `.get()` fast path rather than the `d[k]`
+/// subscript: since #2174 a missing-key subscript raises `KeyError`, so
+/// `d[k]` lowers to the *throwing* `zap_dict_get_str_i64`'s sibling
+/// `zap_dict_index_str_i64`, whose unwind edge the cross-module inliner does
+/// not fold into the hot loop under the precise collector. The non-raising
+/// probe exercised here (shared by `.get()` / `in` / dict equality /
+/// iteration) is the one the #841 / D-0149 fast/slow split was built to inline,
+/// and is unchanged by #2174. The shadow-frame push/pop around the
+/// GC-referencing body calls `zap_shadow_head_addr`, which must survive as a
+/// call.
 const HOT_DICT_SRC: &str = "\
 def hot(int64 n) -> int64:
     dict[str, int64] d = {}
-    d[\"k\"] = 0
+    str key = \"k\"
+    d[key] = 0
+    int64 acc = 0
     int64 i = 0
     while i < n:
-        d[\"k\"] = d[\"k\"] + 1
+        acc = acc + d.get(key).unwrap_or(0)
         i = i + 1
-    return d[\"k\"]
+    return acc
 
 def main():
     print(hot(1000))

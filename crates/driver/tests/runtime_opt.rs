@@ -7,7 +7,7 @@
 //! compiler built the entire runtime at `-O0` while the Zap-generated program
 //! object was already optimized (`default<O2>`, #857/D-0152). Every hot generated
 //! op therefore called into an UNOPTIMIZED runtime: the typed accessors
-//! (`zap_dict_get_i64_i64`, …) stayed stack-spilled with ~5 out-of-line helper
+//! (`zap_dict_index_i64_i64`, …) stayed stack-spilled with ~5 out-of-line helper
 //! calls per lookup, versus ~1 call fully register-allocated at `-O2`. Measured
 //! end-to-end on `dict_int` (200k int-keyed inserts+lookups), pinned best-of-25
 //! median: `-O0` runtime = 26.9ms; `-O2` runtime = 19.0ms (which then beats Go's
@@ -21,7 +21,7 @@
 //! This is the DETERMINISTIC guard for that lever (the wall-clock trend is
 //! `perf.rs`): it builds a hot `dict[int64, int64]` read/update loop in the
 //! DEFAULT mode and under `--debug`, disassembles the runtime's
-//! `zap_dict_get_i64_i64` accessor in each binary, and asserts that
+//! `zap_dict_index_i64_i64` accessor in each binary, and asserts that
 //!   1. the DEFAULT build inlines the `static inline` table accessors
 //!      (`zap_d_keys`/`zap_d_vals`/`zap_d_tags`/`zap_tag`) into the accessor — NO
 //!      out-of-line call to any of them survives (the `-O2` shape), while
@@ -44,7 +44,7 @@
 use std::process::Command;
 
 /// A hot `dict[int64, int64]` read/update loop. The `d[0]` reads lower to the
-/// typed runtime accessor `zap_dict_get_i64_i64` (the inner `zap_dict_get` is
+/// typed runtime accessor `zap_dict_index_i64_i64` (the inner `zap_dict_index` is
 /// `always_inline`, so it folds into that symbol at every level); the
 /// `static inline` table accessors it uses inline only once the runtime itself
 /// is optimized — exactly the difference `--debug` toggles.
@@ -192,8 +192,8 @@ fn default_runtime_is_optimized_and_debug_is_not() {
     let default_dis = disasm(&default_bin);
     let debug_dis = disasm(&debug_bin);
 
-    let default_body = fn_body(&default_dis, "zap_dict_get_i64_i64");
-    let debug_body = fn_body(&debug_dis, "zap_dict_get_i64_i64");
+    let default_body = fn_body(&default_dis, "zap_dict_index_i64_i64");
+    let debug_body = fn_body(&debug_dis, "zap_dict_index_i64_i64");
 
     // Collect diagnostics before any assertion so a CI failure is self-explaining.
     let default_body = default_body.unwrap_or_default();
@@ -213,7 +213,7 @@ fn default_runtime_is_optimized_and_debug_is_not() {
     let debug_total = body_call_count(&debug_body);
 
     eprintln!(
-        "runtime-opt diagnostics (zap_dict_get_i64_i64):\n  \
+        "runtime-opt diagnostics (zap_dict_index_i64_i64):\n  \
          default: {dl} lines, {dt} calls, {dh} inline-helper calls, {dk} zap_key_hash calls\n  \
          debug  : {bl} lines, {bt} calls, {bh} inline-helper calls, {bk} zap_key_hash calls",
         dl = default_body.len(),
@@ -232,7 +232,7 @@ fn default_runtime_is_optimized_and_debug_is_not() {
     // public runtime symbol on the object-link path, referenced by the program.
     assert!(
         !default_body.is_empty() && !debug_body.is_empty(),
-        "expected `zap_dict_get_i64_i64` to be defined in both binaries \
+        "expected `zap_dict_index_i64_i64` to be defined in both binaries \
          (default body = {} lines, debug body = {} lines)",
         default_body.len(),
         debug_body.len(),
@@ -253,7 +253,7 @@ fn default_runtime_is_optimized_and_debug_is_not() {
         default_helper_calls, 0,
         "default `zap build` left {default_helper_calls} out-of-line call(s) to the \
          `static inline` dict-table accessors ({INLINE_HELPERS:?}) in \
-         `zap_dict_get_i64_i64` — the runtime was NOT compiled at `-O2` (D-0157 \
+         `zap_dict_index_i64_i64` — the runtime was NOT compiled at `-O2` (D-0157 \
          regressed: the default runtime must be optimized)"
     );
 
@@ -263,12 +263,12 @@ fn default_runtime_is_optimized_and_debug_is_not() {
     assert!(
         debug_helper_calls >= 1,
         "`zap build --debug` inlined the `static inline` dict-table accessors \
-         ({INLINE_HELPERS:?}) in `zap_dict_get_i64_i64` — the runtime was NOT \
+         ({INLINE_HELPERS:?}) in `zap_dict_index_i64_i64` — the runtime was NOT \
          compiled at `-O0`, so `--debug` is not taking effect"
     );
     assert!(
         debug_total > default_total,
-        "expected the `--debug` (`-O0`) `zap_dict_get_i64_i64` to contain strictly \
+        "expected the `--debug` (`-O0`) `zap_dict_index_i64_i64` to contain strictly \
          more call instructions than the default (`-O2`) one \
          (debug = {debug_total}, default = {default_total}); the two builds look \
          identically optimized, so `--debug` is not lowering the runtime opt level"
