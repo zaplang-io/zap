@@ -8673,6 +8673,22 @@ impl<'a> FnLower<'a> {
         fname: &str,
     ) -> Result<(Value, u32), LowerError> {
         let (recv, rty) = self.expr(&args[0].value)?;
+        let sid = self.reflect_receiver_checked(recv, rty, args, fname)?;
+        Ok((recv, sid))
+    }
+
+    /// The guard half of [`Self::reflect_receiver`], taking an already-evaluated
+    /// receiver. Split out so the `getattr`/`setattr` typed-constant-name fast
+    /// path (#2191) can evaluate the receiver once and then decide between the
+    /// typed field access and this dynamic `@reflect` path without re-evaluating
+    /// (and re-running the side effects of) the receiver expression.
+    fn reflect_receiver_checked(
+        &mut self,
+        recv: Value,
+        rty: Ty,
+        args: &[ast::Arg],
+        fname: &str,
+    ) -> Result<u32, LowerError> {
         let Ty::Struct(sid) = rty else {
             return Err(err(format!(
                 "{fname}() receiver is not a struct (sema should have rejected this)"
@@ -8700,7 +8716,24 @@ impl<'a> FnLower<'a> {
                 expr_span(&args[0].value),
             );
         }
-        Ok((recv, sid))
+        Ok(sid)
+    }
+
+    /// Is the receiver's static type the typed-constant-name fast path's subject
+    /// (#2191) — a plain, non-`@reflect` struct? Mirrors sema's
+    /// `classify_typed_attr_recv`: a non-`@reflect` `Ty::Struct(sid)` takes the
+    /// typed field access, while an `@reflect` struct keeps the dynamic path.
+    fn typed_attr_sid(&self, rty: &Ty) -> Option<u32> {
+        if let Ty::Struct(sid) = rty {
+            if !self
+                .ctx
+                .reflect_types
+                .contains(&self.ctx.names[*sid as usize])
+            {
+                return Some(*sid);
+            }
+        }
+        None
     }
 
     /// Evaluate the runtime attribute-name argument of a runtime-name accessor
@@ -8716,6 +8749,87 @@ impl<'a> FnLower<'a> {
         Ok(fld)
     }
 
+    /// Lower the typed-constant-name `getattr(p, "f")` (#2191): exactly the field
+    /// read `p.f` — the same null guard, `--race` instrumentation, and
+    /// [`Inst::FieldGet`] the literal-name attribute path emits — returning the
+    /// field's real static type (NOT boxed into `Any`). `recv` is the
+    /// already-evaluated receiver; sema has verified `field` is a data field.
+    fn lower_typed_getattr(
+        &mut self,
+        recv: Value,
+        sid: u32,
+        field: &str,
+        recv_span: Span,
+    ) -> Result<(Value, Ty), LowerError> {
+        let (idx, fty) = self.ctx.field(sid, field).ok_or_else(|| {
+            err(format!(
+                "no field '{field}' on struct (sema should have rejected this)"
+            ))
+        })?;
+        if !self.ctx.is_value_struct(sid) {
+            let owner = self.ctx.names[sid as usize].clone();
+            self.null_deref_guard(
+                recv,
+                NullDerefSite::FieldRead,
+                Some(field),
+                Some(&owner),
+                recv_span,
+            );
+        }
+        self.emit_race_field(recv, sid, idx, field, false, recv_span);
+        let d = self.new_value(fty);
+        self.emit(Inst::FieldGet {
+            dest: d,
+            base: recv,
+            sid,
+            idx,
+        });
+        Ok((d, fty))
+    }
+
+    /// Lower the typed-constant-name `setattr(p, "f", v)` (#2191): exactly the
+    /// field store `p.f = v` — the same `expr_coerced` store rule,
+    /// value-struct-field copy, null guard, `--race` instrumentation, and
+    /// [`Inst::FieldSet`] the literal-name assignment path emits. `recv` is the
+    /// already-evaluated receiver; a `value struct` receiver was rejected in
+    /// sema. Returns a discarded scalar (`setattr` is a statement with no value,
+    /// the same unit shape the dynamic path returns).
+    fn lower_typed_setattr(
+        &mut self,
+        recv: Value,
+        sid: u32,
+        field: &str,
+        value_expr: &Expr,
+        span: Span,
+    ) -> Result<(Value, Ty), LowerError> {
+        let (idx, fty) = self.ctx.field(sid, field).ok_or_else(|| {
+            err(format!(
+                "no field '{field}' on struct (sema should have rejected this)"
+            ))
+        })?;
+        let v = self.expr_coerced(value_expr, fty, zapc_diag::ErrorCode::ZAP4001)?;
+        let v = self.copy_field_value(v, fty, value_expr);
+        if !self.ctx.is_value_struct(sid) {
+            let owner = self.ctx.names[sid as usize].clone();
+            self.null_deref_guard(
+                recv,
+                NullDerefSite::FieldStore,
+                Some(field),
+                Some(&owner),
+                span,
+            );
+        }
+        self.emit_race_field(recv, sid, idx, field, true, span);
+        self.emit(Inst::FieldSet {
+            base: recv,
+            sid,
+            idx,
+            val: v,
+        });
+        let unit = self.iconst(Ty::I64, 0);
+        Ok((unit, Ty::I64))
+    }
+
     /// Lower `getattr(obj, name) -> Any` over an `@reflect` type (#1731, ADR
     /// `decisions/lang/1724-any-type.md` point 10). The runtime `name` is matched
     /// against the type's statically-known field set: on a hit the field is read
@@ -8727,8 +8841,18 @@ impl<'a> FnLower<'a> {
         if args.len() != 2 {
             return Err(err("getattr() takes exactly two arguments"));
         }
+        // Evaluate the receiver ONCE, then dispatch (#2191). A compile-time
+        // constant name on a plain (non-`@reflect`) struct takes the typed field
+        // read `p.f` below; otherwise the already-evaluated receiver flows into
+        // the dynamic `@reflect` path (#1731) with no re-evaluation.
+        let (recv, rty) = self.expr(&args[0].value)?;
+        if let Some(field) = const_attr_name(&args[1].value) {
+            if let Some(sid) = self.typed_attr_sid(&rty) {
+                return self.lower_typed_getattr(recv, sid, &field, expr_span(&args[0].value));
+            }
+        }
         let any_ty = Ty::Struct(self.ctx.any_sid);
-        let (recv, sid) = self.reflect_receiver(args, "getattr")?;
+        let sid = self.reflect_receiver_checked(recv, rty, args, "getattr")?;
         let fld = self.attr_name_value(args, "getattr")?;
         let fields = self.ctx.fields[sid as usize].clone();
         // Result slot, hoisted to the entry block so it dominates the merge.
@@ -8802,8 +8926,26 @@ impl<'a> FnLower<'a> {
         if args.len() != 3 {
             return Err(err("setattr() takes exactly three arguments"));
         }
+        // Evaluate the receiver ONCE, then dispatch (#2191). A compile-time
+        // constant name on a plain (non-`@reflect`) struct takes the typed field
+        // store `p.f = v` below; otherwise the receiver flows into the dynamic
+        // `@reflect` path (#1731). Sema has already rejected a constant-name
+        // `setattr` on a `value struct`, so the typed path here is a reference
+        // struct.
+        let (recv, rty) = self.expr(&args[0].value)?;
+        if let Some(field) = const_attr_name(&args[1].value) {
+            if let Some(sid) = self.typed_attr_sid(&rty) {
+                return self.lower_typed_setattr(
+                    recv,
+                    sid,
+                    &field,
+                    &args[2].value,
+                    expr_span(&args[1].value),
+                );
+            }
+        }
         let any_ty = Ty::Struct(self.ctx.any_sid);
-        let (recv, sid) = self.reflect_receiver(args, "setattr")?;
+        let sid = self.reflect_receiver_checked(recv, rty, args, "setattr")?;
         let fld = self.attr_name_value(args, "setattr")?;
         let fields = self.ctx.fields[sid as usize].clone();
         let (av, avt) = self.expr(&args[2].value)?;
@@ -11241,8 +11383,16 @@ impl<'a> FnLower<'a> {
                 return self.lower_getattr(args);
             }
             if fname == "hasattr" {
-                // Runtime-name field presence test (#1731): an OR-fold of the field
-                // name compares, yielding `bool`. Never raises.
+                // A typed-constant-name `hasattr(p, "f")` on a plain struct is a
+                // compile-time `bool` the checker folded (#2191), carried through
+                // the type map on the callee span exactly like `issubclass` /
+                // `callable`; emit it directly (the receiver is not evaluated).
+                if self.ctx.types.const_bool_at(expr_span(callee)).is_some() {
+                    return self.lower_folded_bool(callee, "hasattr");
+                }
+                // Otherwise the runtime-name field presence test over an
+                // `@reflect` type (#1731): an OR-fold of the field name compares,
+                // yielding `bool`. Never raises.
                 return self.lower_hasattr(args);
             }
             if fname == "setattr" {
@@ -19812,6 +19962,23 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "AttributeError" => 24,
         _ => return None,
     })
+}
+
+/// The compile-time-constant attribute name of a runtime-name accessor's second
+/// argument (#2191), if it is a plain string literal — a raw string qualifies, a
+/// byte string / f-string does not. Mirrors sema's `const_attr_name`, so the two
+/// layers agree on which `getattr`/`setattr` calls take the typed field-access
+/// fast path vs the dynamic `@reflect` path (#1731).
+fn const_attr_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Str {
+            value,
+            bytes: false,
+            fstring: false,
+            ..
+        } => Some(value.clone()),
+        _ => None,
+    }
 }
 
 /// The source span of an expression — the per-variant accessor `ast::Expr` lacks

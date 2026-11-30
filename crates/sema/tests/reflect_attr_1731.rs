@@ -60,8 +60,10 @@ fn getattr_runtime_name_is_any() {
 
 #[test]
 fn getattr_literal_name_also_any() {
-    // A literal name routes through the same `Any` path (the compile-time-typed
-    // literal form is a #1383 follow-up): the result is `Any`, not the field type.
+    // On an `@reflect` receiver a literal name still routes through the dynamic
+    // `Any` path: the result is `Any`, not the field type. (The typed literal
+    // form, #2191, fires only on a NON-`@reflect` struct — see
+    // `typed_attr_2191.rs`.)
     ok(&format!(
         "{POINT}def main():\n    Point p = Point(1.0, 2.0, \"o\")\n    \
          print(getattr(p, \"label\") as str)\n"
@@ -110,18 +112,22 @@ fn getattr_on_non_reflect_struct_rejected() {
 
 #[test]
 fn hasattr_on_non_reflect_struct_rejected() {
+    // A RUNTIME name on a plain struct is the dynamic path, which needs
+    // `@reflect` (a literal name is the #2191 typed fold, covered separately).
     rejects(
         "struct Point:\n    float64 x\n\ndef main():\n    Point p = Point(1.0)\n    \
-         print(hasattr(p, \"x\"))\n",
+         str f = \"x\"\n    print(hasattr(p, f))\n",
         "ZAP4095",
     );
 }
 
 #[test]
 fn setattr_on_non_reflect_struct_rejected() {
+    // A RUNTIME name on a plain struct is the dynamic path, which needs
+    // `@reflect` (a literal name is the #2191 typed store, covered separately).
     rejects(
         "struct Point:\n    float64 x\n\ndef main():\n    Point p = Point(1.0)\n    \
-         setattr(p, \"x\", Any(2.0))\n",
+         str f = \"x\"\n    setattr(p, f, Any(2.0))\n",
         "ZAP4095",
     );
 }

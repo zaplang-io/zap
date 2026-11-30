@@ -591,6 +591,23 @@ define_codes! {
          one argument — a value or a type name. `isinstance(x, T)`'s second \
          argument must name a type an `Any` can hold, or be a `Type` handle. \
          Pass a type where a type is required, e.g. `issubclass(Circle, Shape)`.";
+    ZAP4097 = 4097 : "invalid typed attribute access by constant name",
+        "When the attribute name is a compile-time-constant string literal, \
+         `getattr`/`setattr`/`hasattr` take a zero-cost TYPED field-access path \
+         on a plain (non-`@reflect`) struct (#2191, \
+         decisions/lang/2191-getattr-const-name.md): `getattr(p, \"f\")` is \
+         exactly `p.f` typed as the field's real static type, `setattr(p, \"f\", \
+         v)` is exactly `p.f = v`, and `hasattr(p, \"f\")` folds to a \
+         compile-time `bool`. The constant name must resolve to a declared DATA \
+         FIELD: an unknown field is a typo caught at compile time (not a runtime \
+         `AttributeError`), and a METHOD name is rejected because v1 has no \
+         first-class bound-method values to return. `setattr` is further \
+         rejected on a `value struct` — its copy-on-receipt semantics make a \
+         reflective store misleading; assign the field directly (`p.f = v`) \
+         instead. A constant name on an enum, a scalar, a collection, an \
+         `Optional`, an interface or function value, or a `Type` handle is an \
+         error: those carry no named data fields. (A RUNTIME `str` name still \
+         needs an `@reflect` receiver and takes the dynamic `Any` path, #1731.)";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",
