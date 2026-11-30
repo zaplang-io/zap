@@ -3006,6 +3006,21 @@ impl Checker {
     }
 
     fn coercible(&self, from: &Ty, to: &Ty) -> bool {
+        // Function values: when BOTH sides are a concrete `Ty::Func`, require
+        // exact signature compatibility (`fn_sigs_compatible`) rather than the
+        // universally-permissive `assignable` rule. Two concrete function types
+        // that disagree on arity, a parameter type, or the return type are the
+        // exact miscompile the ZIR backstop (`check_fn_coercion`) rejects — the
+        // monomorphic `$fnval` thunk has a fixed ABI — so surfacing it here
+        // reports it at check time (B / D-0067 "full checking"). This NEVER
+        // over-rejects relative to the backstop: it fires only when both sides
+        // are known concrete functions, so a `lambda` (infers to `Unknown`), a
+        // signature-erased value read back from a collection (`Unknown`/`ptr`),
+        // a `py` handle, or any one-sided `Ty::Func` pairing all fall through to
+        // the permissive `assignable` path below, exactly as before.
+        if let (Ty::Func(a), Ty::Func(b)) = (from, to) {
+            return fn_sigs_compatible(a, b);
+        }
         if assignable(from, to) {
             return true;
         }
@@ -3120,6 +3135,40 @@ impl Checker {
             // conformance position, so they are not descended.
             (Ty::List(a), Ty::List(b)) => self.conformance_detail(a, b),
             (Ty::Dict(_, a), Ty::Dict(_, b)) => self.conformance_detail(a, b),
+            // Two concrete function values with incompatible signatures: name
+            // the first disagreement (arity, then the first differing parameter
+            // by position, then the return type), mirroring the ZIR backstop's
+            // `check_fn_coercion` detail so the check-time and build-time
+            // messages read the same. `from`/`to` display in the base message;
+            // this tail says *why* they are incompatible.
+            (Ty::Func(a), Ty::Func(b)) if !fn_sigs_compatible(a, b) => {
+                if a.params.len() != b.params.len() {
+                    format!(
+                        " (it takes {} argument(s), but {} argument(s) are expected)",
+                        a.params.len(),
+                        b.params.len()
+                    )
+                } else if let Some((i, (g, e))) = a
+                    .params
+                    .iter()
+                    .zip(b.params.iter())
+                    .enumerate()
+                    .find(|(_, (g, e))| g.ty != e.ty)
+                {
+                    format!(
+                        " (parameter {} is {}, but {} is expected)",
+                        i + 1,
+                        g.ty.display(),
+                        e.ty.display()
+                    )
+                } else {
+                    format!(
+                        " (its return type {} is not {})",
+                        a.ret.display(),
+                        b.ret.display()
+                    )
+                }
+            }
             // `Any` has no implicit widening (#1724, ADR locked #4): point the
             // user at the explicit box so the type-mismatch diagnostic is
             // actionable rather than a bare "cannot assign".
@@ -6330,10 +6379,11 @@ impl Checker {
                                 self.error(
                                     ErrorCode::ZAP4001,
                                     format!(
-                                        "cannot assign value of type {} to {} of type {}",
+                                        "cannot assign value of type {} to {} of type {}{}",
                                         vt.display(),
                                         n,
-                                        dt.display()
+                                        dt.display(),
+                                        self.conformance_detail(&vt, &dt),
                                     ),
                                     expr_span(value),
                                 );

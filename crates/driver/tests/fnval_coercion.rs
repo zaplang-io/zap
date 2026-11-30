@@ -5,11 +5,20 @@
 //! First-class function values are monomorphic: the `<fn>$fnval` thunk is
 //! emitted to the source function's own signature, while the indirect call site
 //! uses the *expected* `fn`-type. If the two disagree on arity, a parameter
-//! type, or the return type, they miscompile under codegen. Sema is permissive
-//! about function types (a `fn(...)` annotation resolves to the universally
-//! assignable `Unknown`), so the check lives in AST→ZIR lowering, where the real
-//! interned signatures are known — the same stage that already rejects a lambda
-//! of the wrong arity or `None` bound to a value struct.
+//! type, or the return type, they miscompile under codegen. AST→ZIR lowering is
+//! the **soundness backstop** for this (`check_fn_coercion`), where the real
+//! interned signatures are known — the same stage that rejects a lambda of the
+//! wrong arity or `None` bound to a value struct. These tests pin that backstop.
+//!
+//! As of the #1383 fn-type slice sema carries the structural `Ty::Func`
+//! signature, so a mismatch between two *concrete* function types is now ALSO
+//! rejected at `zap check` time (`fn_sigs_compatible` / `coercible`), earlier
+//! and with a source span (see `crates/sema/tests/fn_type_callable_1383.rs`).
+//! The lowering backstop is retained as defense in depth: it still guards a
+//! value whose signature sema could not see (one erased to `ptr` through a
+//! collection, read back and re-typed), which no check-time pass can catch.
+//! So these tests no longer assert sema is silent — they assert the backstop
+//! still fires with its precise message even when sema has already spoken.
 //!
 //! These assert the stable `ZAPnnnn` code *and* the message, exercised through
 //! the real front-end + lowering pipeline. They run on the host (no LLVM); the
@@ -34,19 +43,18 @@ fn program(handler: &str) -> String {
 }
 
 /// Run the front-end (parse + sema) then AST→ZIR lowering, returning the
-/// lowering errors. Asserts the program lexes, parses, **and type-checks
-/// cleanly** — the whole point of #465 is that sema accepts the mismatch, so the
-/// soundness backstop must be the lowering stage.
+/// lowering errors. Asserts the program lexes and parses cleanly; sema is NOT
+/// asserted silent (a concrete-signature mismatch is now a check-time error
+/// too — that is covered by the sema-crate tests), because the point here is
+/// that the AST→ZIR backstop still produces its error independently, even when
+/// sema has already flagged the same coercion.
 fn lower_errors(src: &str) -> Vec<LowerError> {
     let (module, perrs, lerrs) = zapc_syntax::parser::parse_str(src);
     assert!(lerrs.is_empty(), "unexpected lex errors: {lerrs:?}");
     assert!(perrs.is_empty(), "unexpected parse errors: {perrs:?}");
-    let serrs = zapc_sema::check(&module);
-    assert!(
-        serrs.is_empty(),
-        "sema is expected to accept the fn-value coercion (it has no fn-type \
-         model); got {serrs:?}"
-    );
+    // Lowering runs independently of sema's verdict, so the backstop error is
+    // produced whether or not sema also rejected the program.
+    let _ = zapc_sema::check(&module);
     zapc_ir::lower_module(&module).1
 }
 
