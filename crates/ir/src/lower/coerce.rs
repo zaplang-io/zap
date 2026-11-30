@@ -341,6 +341,16 @@ impl<'a> FnLower<'a> {
             });
             return d;
         }
+        // A fixed tuple's truth value is `len(t) > 0` (#2172) — Python's rule for
+        // a sequence — and its arity is statically known, so this is a compile-
+        // time constant (`()` is falsy, every non-empty tuple truthy). Recognized
+        // before the generic struct `__bool__` path, which a tuple does not
+        // define and whose `ctx.names[sid]` lookup would panic on a tuple sid.
+        if let Ty::Struct(sid) = t {
+            if let Some(fields) = self.plain_tuple_fields(sid) {
+                return self.iconst(Ty::I1, i64::from(!fields.is_empty()));
+            }
+        }
         // Truthiness overloading on user structs (D-0047): `if a:` / `not a` /
         // `a and b` call `a.__bool__()` when defined. A struct with no `__bool__`
         // is a non-null object, so it is truthy.

@@ -10171,7 +10171,13 @@ impl<'a> FnLower<'a> {
                         })?;
                         (list, Elem::I64)
                     }
-                    _ => return Err(err("sorted() expects a list or bytes value")),
+                    // `sorted((a, b, c))` (#2172): a homogeneous fixed tuple sorts
+                    // into a fresh `list[T]`. `tuple_to_iter_list` already yields a
+                    // new owned list, so no `zap_list_copy` is needed.
+                    Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
+                        self.tuple_to_iter_list(lst, sid)?
+                    }
+                    _ => return Err(err("sorted() expects a list, tuple, or bytes value")),
                 };
                 let (keys, kind, reverse) = self.prepare_sort(copy, elem, "sorted", &rest)?;
                 // A scratch-allocation failure inside `zap_list_sort_by` raises a
@@ -10595,6 +10601,16 @@ impl<'a> FnLower<'a> {
                         // `len(bytesview)` = byte count = the length field (I#337).
                         let (_base, _off, len) = self.view_fields(v, sid);
                         return Ok((len, Ty::I64));
+                    }
+                }
+                // `len((a, b, c))` is the tuple's static arity (#2172): a fixed
+                // tuple is a statically-sized aggregate, so its length is a
+                // compile-time constant. Recognized before the generic struct
+                // `__len__` dispatch below — a tuple has no `__len__` and no
+                // `ctx.names` entry, so that path would panic.
+                if let Ty::Struct(sid) = vt {
+                    if let Some(fields) = self.plain_tuple_fields(sid) {
+                        return Ok((self.iconst(Ty::I64, fields.len() as i64), Ty::I64));
                     }
                 }
                 // Size overloading (D-0047): `len(a)` -> `a.__len__()`.

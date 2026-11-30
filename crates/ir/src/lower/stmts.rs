@@ -2425,10 +2425,15 @@ impl<'a> FnLower<'a> {
         // A value that is already a protocol iterator (a generator / genexpr /
         // user `__iter__`/`__next__` struct) keeps phase-2's idempotent behavior:
         // `setup_iter` returns the same iterator (or calls `__iter__`), preserving
-        // its identity as a live view.
+        // its identity as a live view. A fixed tuple is NOT a protocol iterator
+        // (it has no `__iter__`/`ctx.names` entry), so it falls through to the
+        // reified-container path below — `iter((1, 2, 3))` is `(x for x in t)`,
+        // #2172 — exactly like any other built-in container.
         if let Ty::Struct(sid) = vt {
-            let (it, iter_sid) = self.setup_iter(v, sid)?;
-            return Ok((it, Ty::Struct(iter_sid)));
+            if self.plain_tuple_fields(sid).is_none() {
+                let (it, iter_sid) = self.setup_iter(v, sid)?;
+                return Ok((it, Ty::Struct(iter_sid)));
+            }
         }
         // A built-in container value (#1382 phase 3): the reified iterator is a
         // typed synthesized generator carrying the precise element type. `for x in
@@ -2628,6 +2633,17 @@ impl<'a> FnLower<'a> {
         vt: Ty,
         start: Option<(Value, Ty)>,
     ) -> Result<(Value, Ty), LowerError> {
+        // `sum((a, b, c))` (#2172): a fixed tuple reduces its fields. Materialize
+        // the homogeneous tuple into a `list[T]` and reduce that, reusing the
+        // list element-type classification and reduction loop below — rather than
+        // the struct iterator protocol (a tuple has no `__next__`).
+        let (v, vt) = match vt {
+            Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
+                let (list, elem) = self.tuple_to_iter_list(v, sid)?;
+                (list, Ty::List(elem))
+            }
+            _ => (v, vt),
+        };
         let elem_ty = match vt {
             Ty::Struct(sid) => match self.next_form(sid)? {
                 NextForm::CommaOk { elem, .. } => elem,
@@ -2820,6 +2836,86 @@ impl<'a> FnLower<'a> {
         self.iterate_value(val, ty, body)
     }
 
+    /// The element types of `sid` **iff it is a genuine fixed tuple** — a value
+    /// the programmer can write as `(a, b, c)` — and not one of the synthetic
+    /// aggregates that also live in the tuple interner: a borrowed
+    /// `strview`/`bytesview` (#1082), or a generator-expression iterator state
+    /// struct (#596, whose `__next__` drives iteration through the side table).
+    /// Interface fat pointers, `Any`, user structs and tier-3 enums are already
+    /// excluded — their ids sit below the tuple base, so `fields` returns `None`.
+    /// Used by the tuple builtin-protocol paths (membership, truthiness, `len`,
+    /// iteration, #2172) to recognize a real tuple before any `ctx.names[sid]`
+    /// lookup (tuples have no `names` entry, so such a lookup panics, #2172).
+    pub(super) fn plain_tuple_fields(&self, sid: u32) -> Option<Vec<Ty>> {
+        if self.is_strview_sid(sid) || self.is_bytesview_sid(sid) {
+            return None;
+        }
+        if self.ctx.genexpr_iters.borrow().contains_key(&sid) {
+            return None;
+        }
+        self.ctx.tuples.borrow().fields(sid)
+    }
+
+    /// Materialize a fixed tuple's fields into a fresh `list[T]` so tuple
+    /// iteration (#2172) reuses the proven list-iteration machinery
+    /// (`break`/`continue`/`else`, tuple-unpacking targets, generator-safe
+    /// hoisting) — exactly as `set`/`heap`/`deque` iteration snapshots into a
+    /// list first. A tuple iterates with CPython semantics **only when it is
+    /// homogeneous** (every field shares one type `T`), so the loop variable has
+    /// a single static type; a mixed-type tuple is a clean error here (sema
+    /// rejects it earlier with ZAP4070, so this is the host-lowering guard).
+    /// Returns the list value and its element kind. The empty tuple yields an
+    /// empty `list[i64]` (zero iterations; the element kind is never observed).
+    pub(super) fn tuple_to_iter_list(
+        &mut self,
+        base: Value,
+        sid: u32,
+    ) -> Result<(Value, Elem), LowerError> {
+        let fields = self
+            .ctx
+            .tuples
+            .borrow()
+            .fields(sid)
+            .ok_or_else(|| err("internal: tuple_to_iter_list on a non-tuple layout"))?;
+        let elem_ty = match fields.first() {
+            None => Ty::I64,
+            Some(&first) => {
+                if !fields.iter().all(|&t| t == first) {
+                    return Err(err(
+                        "a tuple is iterable only when all its elements share one \
+                         type; index its fields (t[0], t[1], …) or build a list to \
+                         iterate a mixed-type tuple",
+                    ));
+                }
+                first
+            }
+        };
+        let elem = list_elem_kind(elem_ty, &self.ctx.nested)?;
+        let list = self.new_value(Ty::List(elem));
+        self.emit(Inst::Call {
+            dest: Some(list),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        for (idx, &fty) in fields.iter().enumerate() {
+            let fv = self.new_value(fty);
+            self.emit(Inst::FieldGet {
+                dest: fv,
+                base,
+                sid,
+                idx: idx as u32,
+            });
+            let ev = self.coerce(fv, fty, elem_ty);
+            let ev = self.box_elem_for_store(ev, elem_ty);
+            self.emit(Inst::Call {
+                dest: None,
+                func: format!("zap_list_push_{}", elem.val_suffix()),
+                args: vec![list, ev],
+            });
+        }
+        Ok((list, elem))
+    }
+
     /// Drive `body` over an already-evaluated iterable `val` of type `ty` — the
     /// value-level core of [`Self::iterate`]. Separated out so a caller that must
     /// inspect the operand's type before iterating (the `dict(...)` constructor
@@ -2908,6 +3004,16 @@ impl<'a> FnLower<'a> {
             // `bytearray` iterates its bytes as unsigned `int64`s (#1385), byte-
             // wise like `bytes`.
             Ty::ByteArray => self.iterate_bytearray(val, body),
+            // A fixed tuple `(a, b, c)` iterates its fields in order with CPython
+            // semantics (#2172), when homogeneous: materialize the fields into a
+            // `list[T]` and walk it with the list iterator (break/continue/else,
+            // comprehension/`sum`/`set(...)` consumers). Recognized before the
+            // generic D-0048 struct protocol, which a tuple does not satisfy (it
+            // has no `__iter__`, and its sid has no `ctx.names` entry).
+            Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
+                let (list, elem) = self.tuple_to_iter_list(val, sid)?;
+                self.iterate_list_logical(list, elem, body)
+            }
             Ty::Struct(sid) => self.drive_iteration(val, sid, body),
             other => Err(err(format!(
                 "value of type {other:?} is not iterable (D-0048)"
@@ -3708,6 +3814,17 @@ impl<'a> FnLower<'a> {
                 // byte as an unsigned `int64` in 0..=255 (#1385).
                 if lty == Ty::ByteArray {
                     return self.lower_for_bytearray(target, lst, body);
+                }
+                // `for x in (a, b, c)` — a fixed tuple iterates its fields in
+                // order (#2172), when homogeneous. Materialize into a `list[T]`
+                // and reuse the list statement-`for` (so `break`/`continue` and a
+                // tuple-unpacking target work). Recognized before the generic
+                // D-0048 struct protocol, which a tuple does not satisfy.
+                if let Ty::Struct(sid) = lty {
+                    if self.plain_tuple_fields(sid).is_some() {
+                        let (list, elem) = self.tuple_to_iter_list(lst, sid)?;
+                        return self.lower_for_list(target, list, elem, body);
+                    }
                 }
                 // `for x in <user iterable>` — the general D-0048 protocol.
                 if let Ty::Struct(sid) = lty {
