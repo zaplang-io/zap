@@ -12263,15 +12263,20 @@ impl Checker {
                     self.check_reflect_receiver("vars", &recv, expr_span(&args[0].value));
                     return Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Any));
                 }
-                // `dir(x)` / `dir(T) -> list[str]` (#1383): a compile-time list of
-                // the subject's member names — a struct's data-field names in
-                // declaration order, or an enum's variant names in declaration
-                // order. The argument is a VALUE (its static type is listed) or a
-                // bare TYPE NAME (`dir(Point)`); the dispatch mirrors
-                // `isinstance`. Unlike `vars`/`getattr`, `dir` reads only the
-                // statically-known member *set*, so it needs no `@reflect` opt-in
-                // and no `Any`. Listing methods, interface members, or the members
-                // of non-aggregate types are #1383 follow-ups.
+                // `dir(x)` / `dir(T) -> list[str]` (#1383/#2188): a compile-time
+                // list of the subject's member names — a struct's data-field
+                // names then its method names, an enum's variant names then its
+                // method names, or an interface's required-method names (its own
+                // plus its refining-supertype closure, de-duplicated), each group
+                // in declaration order. The argument is a VALUE (its static type
+                // is listed) or a bare TYPE NAME (`dir(Point)`); the dispatch
+                // mirrors `isinstance`. Unlike `vars`/`getattr`, `dir` reads only
+                // the statically-known member *set*, so it needs no `@reflect`
+                // opt-in and no `Any`. The member names themselves are
+                // materialized in lowering ([`zapc_ir`]'s `dir_members`); sema
+                // only validates the subject kind here. An enum / interface
+                // *value* (as opposed to a type name) and non-aggregate receivers
+                // are #1383 follow-ups.
                 "dir" => {
                     if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
                         self.error(
@@ -12321,13 +12326,44 @@ impl Checker {
                                 );
                             }
                         }
+                        // An interface *type name* (#2188): `dir(Shape)` lists the
+                        // interface's required-method names (its own plus the
+                        // supertype closure's, de-duplicated). An interface *value*
+                        // is not recoverable from the erased fat-pointer ZIR type,
+                        // so it is a #1383 follow-up, nudged to the type-name form.
+                        Ty::Named(n) if self.is_interface(n) => {
+                            if arg_is_value {
+                                self.error(
+                                    ErrorCode::ZAP4096,
+                                    format!(
+                                        "dir() on an interface value is a #1383 \
+                                         follow-up; list the required methods via the \
+                                         interface type name instead, e.g. dir({n})"
+                                    ),
+                                    expr_span(arg),
+                                );
+                            }
+                        }
+                        Ty::Iface(n, _) => {
+                            if arg_is_value {
+                                self.error(
+                                    ErrorCode::ZAP4096,
+                                    format!(
+                                        "dir() on an interface value is a #1383 \
+                                         follow-up; list the required methods via the \
+                                         interface type name instead, e.g. dir({n})"
+                                    ),
+                                    expr_span(arg),
+                                );
+                            }
+                        }
                         _ => {
                             self.error(
                                 ErrorCode::ZAP4096,
                                 format!(
-                                    "dir() expects a struct or enum type name, or a \
-                                     struct value; found {} — listing members of \
-                                     other types is a #1383 follow-up",
+                                    "dir() expects a struct, enum, or interface type \
+                                     name, or a struct value; found {} — listing \
+                                     members of other types is a #1383 follow-up",
                                     subject.display()
                                 ),
                                 expr_span(arg),
@@ -12503,22 +12539,62 @@ impl Checker {
                         return Ty::Bool;
                     };
                     let target = self.resolve_type(&ast_ty);
-                    // `T` must be a type with a canonical descriptor (one an `Any`
-                    // can hold). An interface target needs a conformance decision
-                    // rather than a descriptor-identity compare — a #1383
-                    // follow-up — so it is called out specifically.
-                    if !matches!(target, Ty::Unknown) && !self.any_boxable(&target) {
-                        let is_iface = match &target {
-                            Ty::Named(n) => self.is_interface(n),
-                            Ty::Iface(..) => true,
-                            _ => false,
-                        };
-                        let msg = if is_iface {
+                    let target_is_iface = match &target {
+                        Ty::Named(n) => self.is_interface(n),
+                        Ty::Iface(..) => true,
+                        _ => false,
+                    };
+                    // Static receiver + INTERFACE target (#2189): whether the
+                    // receiver's static type conforms to the interface is known at
+                    // compile time (structural conformance / refining-supertype
+                    // closure, D-0016/D-0139). An interface has no canonical
+                    // descriptor to compare, so — exactly like `issubclass` — fold
+                    // the conformance outcome to a constant `bool` via the same
+                    // oracle and `const_bools` channel, and warn that it is
+                    // statically decidable. The `Any`-receiver interface test (a
+                    // genuine runtime conformance query) needs runtime itable
+                    // support and stays a tracked #1383 follow-up (below). The
+                    // receiver must itself be a boxable concrete value (a struct /
+                    // tier-3 enum); a non-boxable receiver was already reported
+                    // above, so it is not folded on top.
+                    if target_is_iface
+                        && !recv_dynamic
+                        && !matches!(recv, Ty::Unknown)
+                        && self.any_boxable(&recv)
+                    {
+                        let holds = self.issubclass_holds(&recv, &target);
+                        // Key on the callee span — the one span lowering also has
+                        // for this call, so the two layers agree (as issubclass).
+                        self.record_const_bool(expr_span(callee), holds);
+                        self.warn(
+                            ErrorCode::ZAP5142,
                             format!(
-                                "isinstance() against the interface {} is not yet \
-                                 supported — testing whether a value's type conforms \
-                                 to an interface is a #1383 follow-up; test against a \
-                                 concrete type instead",
+                                "isinstance() with a statically-typed first argument \
+                                 of type {} against interface {} is decided at \
+                                 compile time — it is always {}; use `isinstance` on \
+                                 an `Any` value for a runtime conformance test, or \
+                                 remove the redundant check (#1383)",
+                                recv.display(),
+                                target.display(),
+                                if holds { "True" } else { "False" }
+                            ),
+                            span,
+                        );
+                        return Ty::Bool;
+                    }
+                    // `T` must be a type with a canonical descriptor (one an `Any`
+                    // can hold). An interface target that was not folded above (an
+                    // `Any` receiver, or a receiver with no descriptor) needs a
+                    // runtime conformance decision — a #1383 follow-up — so it is
+                    // called out specifically.
+                    if !matches!(target, Ty::Unknown) && !self.any_boxable(&target) {
+                        let msg = if target_is_iface {
+                            format!(
+                                "isinstance() against the interface {} needs a \
+                                 runtime conformance test, which is only available \
+                                 for an `Any` receiver and is a #1383 follow-up (it \
+                                 needs runtime itable support); a statically-typed \
+                                 receiver is folded at compile time",
                                 target.display()
                             )
                         } else {
