@@ -5715,6 +5715,146 @@ impl Checker {
         }
     }
 
+    /// Classify a receiver for the typed-constant-name fast path (#2191). Only
+    /// called once the name argument is known to be a compile-time-constant
+    /// string literal. A non-`@reflect` struct takes the typed path; `Any` / an
+    /// `@reflect` struct / `Unknown` keep the dynamic path (#1731); every other
+    /// concrete type has no named data fields and is a compile-time error.
+    fn classify_typed_attr_recv(&self, recv: &Ty) -> TypedAttrRecv {
+        match recv {
+            // An already-erroneous receiver, or a dynamic `Any`, keeps the
+            // dynamic path unchanged (an `Any` receiver is rejected there, as
+            // before — #1731 needs a concrete `@reflect` struct).
+            Ty::Unknown | Ty::Any => TypedAttrRecv::Dynamic,
+            Ty::Named(n) if self.reflect_types.contains(n) => TypedAttrRecv::Dynamic,
+            // A plain (non-`@reflect`) struct — the typed fast path. An enum is
+            // also `Ty::Named` but is not in `self.structs`, so it falls through
+            // to `NoNamedFields` below.
+            Ty::Named(n) if self.structs.contains_key(n) => TypedAttrRecv::PlainStruct {
+                name: n.clone(),
+                is_value: self.is_value_struct(n),
+            },
+            _ => TypedAttrRecv::NoNamedFields,
+        }
+    }
+
+    /// Typed `getattr(p, "f")` (#2191): the field's real static type, or a
+    /// compile-time error naming the typo (ZAP4097) when `field` is not a data
+    /// field — distinguishing a method (deferred in v1, no bound-method values)
+    /// from an unknown name. `sname` is guaranteed to be a plain struct.
+    fn typed_attr_get(&mut self, sname: &str, field: &str, name_span: Span) -> Ty {
+        if let Some(ft) = self.struct_field_ty(sname, field) {
+            return ft;
+        }
+        self.error(
+            ErrorCode::ZAP4097,
+            self.missing_typed_attr_msg("getattr", sname, field),
+            name_span,
+        );
+        Ty::Unknown
+    }
+
+    /// Typed `hasattr(p, "f")` (#2191): a compile-time `bool` fold recorded on
+    /// the callee span (the `const_bools` → `const_bool_at` channel, like
+    /// `issubclass`/`callable`). `True` iff `field` is a declared DATA FIELD; a
+    /// method name or an unknown name folds to `False` (v1 exposes data fields
+    /// only — method reflection is deferred, #2191 point 7). Never an error.
+    fn typed_attr_has(&mut self, callee_span: Span, sname: &str, field: &str) -> Ty {
+        let has_field = self.struct_field_ty(sname, field).is_some();
+        self.record_const_bool(callee_span, has_field);
+        Ty::Bool
+    }
+
+    /// Typed `setattr(p, "f", v)` (#2191): exactly a `p.f = v` field store. A
+    /// `value struct` is rejected (ZAP4097 — copy-on-receipt semantics make a
+    /// reflective store misleading); an unknown field / a method name is a
+    /// compile-time error (ZAP4097); a value whose type is not coercible to the
+    /// field's type is the ordinary assignment mismatch (ZAP4001). `sname` is
+    /// guaranteed to be a plain struct.
+    fn typed_attr_set(
+        &mut self,
+        sname: &str,
+        is_value: bool,
+        field: &str,
+        name_span: Span,
+        val_ty: &Ty,
+        val_span: Span,
+    ) -> Ty {
+        if is_value {
+            self.error(
+                ErrorCode::ZAP4097,
+                format!(
+                    "setattr() is not supported on a `value struct` ('{sname}'): a \
+                     value struct is copied when passed, so a reflective store would \
+                     mutate a throwaway copy. Assign the field directly instead — \
+                     `p.{field} = v` (#2191)."
+                ),
+                name_span,
+            );
+            return Ty::Unit;
+        }
+        let Some(ft) = self.struct_field_ty(sname, field) else {
+            self.error(
+                ErrorCode::ZAP4097,
+                self.missing_typed_attr_msg("setattr", sname, field),
+                name_span,
+            );
+            return Ty::Unit;
+        };
+        // The same store rule as `p.f = v`: the value must be coercible to the
+        // field's declared type.
+        if !self.coercible(val_ty, &ft) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!(
+                    "cannot assign value of type {} to field '{}' of type {}{}",
+                    val_ty.display(),
+                    field,
+                    ft.display(),
+                    self.conformance_detail(val_ty, &ft),
+                ),
+                val_span,
+            );
+        }
+        Ty::Unit
+    }
+
+    /// The resolved static type of a plain struct's declared data field, or
+    /// `None` when there is no such field (#2191).
+    fn struct_field_ty(&self, sname: &str, field: &str) -> Option<Ty> {
+        self.structs
+            .get(sname)
+            .and_then(|i| i.fields.iter().find(|f| f.name == field))
+            .map(|f| f.ty.clone())
+    }
+
+    /// The ZAP4097 message for a constant attribute name that does not resolve
+    /// to a data field on a plain struct (#2191): a method name is called out
+    /// specifically (method reflection is a deferred follow-up), an unknown name
+    /// is reported as a typo.
+    fn missing_typed_attr_msg(&self, fname: &str, sname: &str, field: &str) -> String {
+        let is_method = self
+            .structs
+            .get(sname)
+            .is_some_and(|i| i.methods.contains_key(field));
+        if is_method {
+            format!(
+                "{fname}() cannot access method '{field}' of struct '{sname}': methods \
+                 are not accessible through getattr/setattr/hasattr in this version \
+                 (returning a bound method needs first-class bound-method values, a \
+                 deferred follow-up). Call the method directly — `p.{field}(...)` \
+                 (#2191)."
+            )
+        } else {
+            format!(
+                "{fname}() names field '{field}', but struct '{sname}' has no field \
+                 '{field}'. The attribute name is a compile-time constant, so an \
+                 unknown field is a typo caught here rather than a runtime \
+                 AttributeError (#2191)."
+            )
+        }
+    }
+
     fn check_exceptions(&mut self) {
         // Collect diagnostics first (immutable reads of the family maps), then
         // emit — `self.error` needs `&mut self`, so it cannot run inside a borrow
@@ -12423,6 +12563,38 @@ impl Checker {
                         return Ty::Any;
                     }
                     let recv = self.infer(&args[0].value);
+                    // #2191 typed fast path: a compile-time-constant name on a
+                    // plain (non-`@reflect`) struct lowers to a zero-cost TYPED
+                    // field read `p.f` with the field's real static type — no
+                    // `@reflect`, no `Any`. A constant name on any other concrete
+                    // type (enum/scalar/collection/…) has no field and is a
+                    // compile-time error; an `@reflect`/`Any`/erroneous receiver
+                    // falls through to the dynamic path (#1731) below.
+                    if let Some(field) = const_attr_name(&args[1].value) {
+                        match self.classify_typed_attr_recv(&recv) {
+                            TypedAttrRecv::PlainStruct { name: sname, .. } => {
+                                return self.typed_attr_get(
+                                    &sname,
+                                    &field,
+                                    expr_span(&args[1].value),
+                                );
+                            }
+                            TypedAttrRecv::NoNamedFields => {
+                                self.error(
+                                    ErrorCode::ZAP4097,
+                                    format!(
+                                        "getattr() with the constant name '{field}' is only \
+                                         valid on a struct, but its receiver has type {} — a \
+                                         value of that type has no named data fields (#2191)",
+                                        recv.display()
+                                    ),
+                                    expr_span(&args[0].value),
+                                );
+                                return Ty::Unknown;
+                            }
+                            TypedAttrRecv::Dynamic => {}
+                        }
+                    }
                     let name_ty = self.infer(&args[1].value);
                     self.check_reflect_receiver("getattr", &recv, expr_span(&args[0].value));
                     self.check_attr_name_arg("getattr", &name_ty, expr_span(&args[1].value));
@@ -12443,6 +12615,34 @@ impl Checker {
                         return Ty::Bool;
                     }
                     let recv = self.infer(&args[0].value);
+                    // #2191 typed fast path: a compile-time-constant name on a
+                    // plain (non-`@reflect`) struct folds to a compile-time
+                    // `bool` (via `const_bools`, like `issubclass`/`callable`) —
+                    // `True` iff the struct has that data field. A constant name
+                    // on any other concrete type is a compile-time error; an
+                    // `@reflect`/`Any`/erroneous receiver falls through to the
+                    // dynamic path (#1731).
+                    if let Some(field) = const_attr_name(&args[1].value) {
+                        match self.classify_typed_attr_recv(&recv) {
+                            TypedAttrRecv::PlainStruct { name: sname, .. } => {
+                                return self.typed_attr_has(expr_span(callee), &sname, &field);
+                            }
+                            TypedAttrRecv::NoNamedFields => {
+                                self.error(
+                                    ErrorCode::ZAP4097,
+                                    format!(
+                                        "hasattr() with the constant name '{field}' is only \
+                                         valid on a struct, but its receiver has type {} — a \
+                                         value of that type has no named data fields (#2191)",
+                                        recv.display()
+                                    ),
+                                    expr_span(&args[0].value),
+                                );
+                                return Ty::Bool;
+                            }
+                            TypedAttrRecv::Dynamic => {}
+                        }
+                    }
                     let name_ty = self.infer(&args[1].value);
                     self.check_reflect_receiver("hasattr", &recv, expr_span(&args[0].value));
                     self.check_attr_name_arg("hasattr", &name_ty, expr_span(&args[1].value));
@@ -12463,6 +12663,51 @@ impl Checker {
                         return Ty::Unit;
                     }
                     let recv = self.infer(&args[0].value);
+                    // #2191 typed fast path: a compile-time-constant name on a
+                    // plain (non-`@reflect`) struct lowers to a zero-cost TYPED
+                    // field store `p.f = v`, subject to the same field-store
+                    // rule. A `value struct` is rejected (copy-on-receipt makes a
+                    // reflective store misleading); a constant name on any other
+                    // concrete type is a compile-time error; an `@reflect`/`Any`/
+                    // erroneous receiver falls through to the dynamic path
+                    // (#1731). The value is inferred for its static type either
+                    // way.
+                    if let Some(field) = const_attr_name(&args[1].value) {
+                        let recv_kind = self.classify_typed_attr_recv(&recv);
+                        if !matches!(recv_kind, TypedAttrRecv::Dynamic) {
+                            let val_ty = self.infer(&args[2].value);
+                            match recv_kind {
+                                TypedAttrRecv::PlainStruct {
+                                    name: sname,
+                                    is_value,
+                                } => {
+                                    return self.typed_attr_set(
+                                        &sname,
+                                        is_value,
+                                        &field,
+                                        expr_span(&args[1].value),
+                                        &val_ty,
+                                        expr_span(&args[2].value),
+                                    );
+                                }
+                                TypedAttrRecv::NoNamedFields => {
+                                    self.error(
+                                        ErrorCode::ZAP4097,
+                                        format!(
+                                            "setattr() with the constant name '{field}' is \
+                                             only valid on a struct, but its receiver has type \
+                                             {} — a value of that type has no named data \
+                                             fields (#2191)",
+                                            recv.display()
+                                        ),
+                                        expr_span(&args[0].value),
+                                    );
+                                    return Ty::Unit;
+                                }
+                                TypedAttrRecv::Dynamic => unreachable!(),
+                            }
+                        }
+                    }
                     let name_ty = self.infer(&args[1].value);
                     let val_ty = self.infer(&args[2].value);
                     self.check_reflect_receiver("setattr", &recv, expr_span(&args[0].value));
@@ -16706,6 +16951,42 @@ fn ty_has_no_attributes(ty: &Ty) -> bool {
             | Ty::Tuple(_)
             | Ty::VarTuple(_)
     )
+}
+
+/// The compile-time-constant attribute name of a runtime-name accessor's second
+/// argument, if it is one (#2191). The typed field-access fast path fires only
+/// when the name is a plain string literal (`getattr(p, "f")`): a raw string
+/// (`r"f"`) still qualifies (it is a constant `str`), but a byte string
+/// (`b"f"`, not a `str`) and an f-string (a runtime interpolation) do not. A
+/// non-literal name argument returns `None`, so the call keeps the dynamic
+/// `@reflect` path (#1731).
+fn const_attr_name(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Str {
+            value,
+            bytes: false,
+            fstring: false,
+            ..
+        } => Some(value.clone()),
+        _ => None,
+    }
+}
+
+/// How a receiver's static type dispatches a runtime-name accessor whose name is
+/// a compile-time-constant string literal (#2191, the locked decision on #2191):
+/// the typed fast path, a compile-time error, or the unchanged dynamic path.
+enum TypedAttrRecv {
+    /// A non-`@reflect` struct — the typed field-access fast path. Carries the
+    /// struct's name and whether it is a `value struct` (which gates `setattr`).
+    PlainStruct { name: String, is_value: bool },
+    /// A concrete type with no named data fields (an enum, a scalar, a
+    /// collection, an `Optional`, an interface or function value, a `Type`
+    /// handle): a constant attribute name is a compile-time error.
+    NoNamedFields,
+    /// `@reflect` struct / `Any` / an already-erroneous `Unknown`: the typed
+    /// path does not apply, so the call keeps the dynamic `@reflect` path
+    /// (#1731) exactly as before.
+    Dynamic,
 }
 
 /// Parse an integer literal string (decimal/hex/octal/binary with `_`

@@ -823,6 +823,20 @@ atom          ::= literal
                      compile-time `bool`: true for a free function, a function
                      value (`fn(...)->...`), a `lambda`, a constructible
                      struct/enum type, or a built-in. *)
+                  (* `getattr(p, "f")` / `setattr(p, "f", v)` / `hasattr(p, "f")`
+                     with a compile-time-CONSTANT string-literal name on a plain
+                     (non-`@reflect`) struct (plain calls, no new grammar —
+                     #2191, decisions/lang/2191-getattr-const-name.md): the typed
+                     fast path. `getattr` is exactly the typed field read `p.f`
+                     (the field's real static type, not `Any`), `setattr` is
+                     exactly the field store `p.f = v` (a bare value, not an
+                     `Any` box), and `hasattr` folds to a compile-time `bool`. A
+                     missing field / a method name is a compile-time error for
+                     get/set (folds `False` for `hasattr`); a `value struct`
+                     allows get/has but rejects `setattr`. A RUNTIME `str` name,
+                     or an `@reflect`/`Any` receiver, instead takes the dynamic
+                     runtime-name path (#1731, decisions/lang/1724-any-type.md
+                     point 10), which returns/accepts `Any`. *)
                 | "<-" postfix                    (* channel receive, D-0031 *)
                 | "(" named_expression ")"        (* walrus assignment-expr, #600 *)
                 | "(" gen_exp ")"                 (* generator expression, #596 *)
