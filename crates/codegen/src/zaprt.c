@@ -6647,10 +6647,25 @@ typedef struct G {
     void *coctx;
 } G;
 
+/* P-handoff state machine (FFI-0, #540). A P is RUNNING (an M is actively
+ * running it), SYSCALL (its owning M is inside a blocking C call and the P is
+ * eligible for monitor retake), or IDLE (owned by no M, on the `g_pidle` list).
+ * Accessed with `__atomic_*` because the monitor thread CASes it concurrently
+ * with the owning M (D-0121 relaxed-atomics discipline). */
+enum { P_RUNNING = 0, P_SYSCALL = 1, P_IDLE = 2 };
 typedef struct P {
     pthread_mutex_t mu; /* guards this P's local deque                         */
     G *head;            /* LIFO: push/pop at head (locality), steal at tail    */
     G *tail;
+    /* FFI-0 (#540). `status` is the single ownership arbiter: a P moves between
+     * an M, the syscall-owned state and the idle list only by atomic CAS on this
+     * field, so a P is never run by two Ms. `syscall_since` is the CLOCK_MONOTONIC
+     * timestamp (ns) stamped by `zap_entersyscall`; the monitor retakes a P that
+     * has sat in P_SYSCALL longer than the retake threshold. `pidle_next` links
+     * this P on the idle-P list `g_pidle` (guarded by `g_sched_mu`). */
+    int status;
+    int64_t syscall_since;
+    struct P *pidle_next;
 } P;
 
 typedef struct M {
@@ -6701,6 +6716,29 @@ typedef struct M {
     void *win_thread;
     volatile LONG in_hijack;
 #endif
+    /* ---- P-handoff (FFI-0, #540) ------------------------------------------
+     * Worker Ms are now dynamic (Go-style): the fixed `g_ms[0..g_nm)` array is
+     * the storage for the initial workers only; every worker M (initial +
+     * `newm`-created rescue) is linked through `allm_next` into the registry
+     * `g_allm` that the preemption monitor and shutdown iterate. `idle_next`
+     * links an M with no P on the idle-M list `g_midle`; it parks on `run_cv`
+     * (waited on the shared `g_sched_mu`) until `startm`/`wakep` hands it a P in
+     * `nextp`. `oldp` is the P this M owned before `zap_entersyscall`, kept for
+     * the fast-reacquire CAS in `zap_exitsyscall`. `in_syscall` is set across a
+     * handed-off-eligible blocking call so the monitor's fairness-preemption scan
+     * skips this M (its coroutine is not on-CPU). `mon_last` is the monitor's
+     * per-M last-seen `schedtick` (replaces the old index-keyed `last[g_nm]`
+     * array, which a growing M set has no stable index for). `heap_m` marks an M
+     * `newm` allocated on the heap, to be freed when it exits (initial Ms live in
+     * `g_ms[]`). All are plain scheduler-infrastructure memory, never GC heap. */
+    struct M *allm_next;
+    struct M *idle_next;
+    P *oldp;
+    P *nextp;
+    int in_syscall;
+    uint64_t mon_last;
+    pthread_cond_t run_cv;
+    int heap_m;
 } M;
 
 /* Per-waiter node on a channel's sender/receiver queue. A coroutine waiter
@@ -6760,22 +6798,52 @@ static __attribute__((noinline)) M **zap_cur_m_slot(void) {
 
 static M *g_ms = NULL;
 static P *g_ps = NULL;
-static int g_nm = 0;             /* number of Ms / Ps                          */
+static int g_nm = 0;             /* number of Ps (fixed GOMAXPROCS); also the
+                                  * count of INITIAL worker Ms in g_ms[]        */
+
+/* ---- P-handoff: dynamic M registry + idle pools (FFI-0, #540) --------------
+ * Ps stay a fixed set of `g_nm` processors (g_ps[0..g_nm)); Ms become dynamic.
+ * `g_allm` is the registry of every worker M (initial g_ms[] entries + every
+ * newm-created rescue M), linked via `M.allm_next` under `g_allm_mu`; the
+ * preemption monitor and `zap_rt_join_all` walk it instead of the fixed g_ms[].
+ * `g_sched_mu` is ONE mutex guarding BOTH idle lists and every M's `run_cv`:
+ * `g_pidle` (idle Ps, owned by no M, linked via `P.pidle_next`) and `g_midle`
+ * (Ms with no P, parked waiting for one, linked via `M.idle_next`). Collapsing
+ * both lists under one lock makes a worker's "release P + park self" atomic, so
+ * `wakep` sees an idle (P,M) pair all-or-nothing and no wakeup is lost.
+ * Lock order: g_allm_mu > g_sched_mu > {g_global_mu, p->mu}; NEVER hold
+ * g_allm_mu/g_sched_mu across zap_stw_mu/zap_heap_mu (enter/leave_blocking and
+ * allocation run with no scheduler lock held). */
+static pthread_mutex_t g_allm_mu = PTHREAD_MUTEX_INITIALIZER;
+static M *g_allm = NULL;
+static pthread_mutex_t g_sched_mu = PTHREAD_MUTEX_INITIALIZER;
+static P *g_pidle = NULL;
+static int g_npidle = 0;
+static M *g_midle = NULL;
+static int g_nmidle = 0;
+/* ZAP_FFI_HANDOFF=0 disables the monitor retake path (entersyscall still takes
+ * the GC-safe bracket) so a stress test can prove handoff is what carries the
+ * acute case: >g_nm simultaneous blocking calls HANG with it off, complete with
+ * it on. `-1` = not yet read from the environment. */
+static int g_ffi_handoff = -1;
+/* Retake threshold in ns (ZAP_FFI_RETAKE_US, default 20us); `0` = uninitialized. */
+static int64_t g_ffi_retake_ns = 0;
 
 static pthread_mutex_t g_global_mu = PTHREAD_MUTEX_INITIALIZER; /* global runq */
 static G *g_global_head = NULL;
 static G *g_global_tail = NULL;
 
-static pthread_mutex_t g_idle_mu = PTHREAD_MUTEX_INITIALIZER; /* idle-M parking */
+/* Legacy exit-latch mutex/cv (#213, D-0121). Since FFI-0 (#540) moved the idle
+ * worker park to g_midle/run_cv (release-to-pidle), no worker waits on g_idle_cv
+ * any more; the shutdown broadcast here is retained only as a harmless memory
+ * fence around the one-shot g_shutdown store, and the real idle wake at shutdown
+ * is the per-M run_cv signal in zap_rt_join_all. */
+static pthread_mutex_t g_idle_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_idle_cv = PTHREAD_COND_INITIALIZER;
-/* One-shot exit latch (#213, D-0121). The scheduler reads it under `g_idle_mu`
- * (paired with the broadcast at shutdown, so parked worker Ms are fully ordered);
- * the preemption monitor also polls it WITHOUT any lock. `volatile` gives that
- * unlocked poll no well-defined cross-thread load, so the flag is accessed via
- * `__atomic_*` with RELAXED ordering. Relaxed suffices: it carries no payload
+/* One-shot exit latch (#213, D-0121). The preemption monitor and every idle
+ * worker poll it via `__atomic_*` with RELAXED ordering: it carries no payload
  * (a pure "time to exit" trigger), and real liveness/ordering come from the
- * `g_idle_cv` broadcast + 1 ms timed re-poll on the scheduler side and the
- * monitor thread join on the shutdown side. */
+ * per-M run_cv wake (FFI-0) and the monitor-thread join on the shutdown side. */
 static int g_shutdown = 0;
 
 static pthread_mutex_t g_live_mu = PTHREAD_MUTEX_INITIALIZER; /* live-G count   */
@@ -6964,10 +7032,100 @@ static G *p_steal(P *p) { /* FIFO from tail (thief) */
     return g;
 }
 
+/* ---- P-handoff leaf helpers (FFI-0, #540) --------------------------------- */
+
+/* Monotonic nanoseconds for the syscall-retake clock. Windows mingw has
+ * CLOCK_MONOTONIC via clock_gettime (already used by the netpoller). */
+static int64_t zap_mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/* ZAP_FFI_HANDOFF=0 turns the handoff path off (entersyscall still GC-safe). */
+static int zap_ffi_handoff_on(void) {
+    int v = __atomic_load_n(&g_ffi_handoff, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char *e = getenv("ZAP_FFI_HANDOFF");
+        v = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+        __atomic_store_n(&g_ffi_handoff, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* Retake threshold in ns; ZAP_FFI_RETAKE_US overrides (1us..1s), default 20us. */
+static int64_t zap_ffi_retake_ns(void) {
+    int64_t v = __atomic_load_n(&g_ffi_retake_ns, __ATOMIC_RELAXED);
+    if (v == 0) {
+        v = 20000; /* 20 us */
+        const char *e = getenv("ZAP_FFI_RETAKE_US");
+        if (e && *e) {
+            long us = strtol(e, NULL, 10);
+            if (us >= 1 && us < 1000000L) {
+                v = (int64_t)us * 1000L;
+            }
+        }
+        __atomic_store_n(&g_ffi_retake_ns, v, __ATOMIC_RELAXED);
+    }
+    return v;
+}
+
+/* Idle-P list (g_pidle). A P is pushed here with status P_IDLE when its owning M
+ * goes idle (always with an EMPTY deque — release happens only when
+ * sched_find_runnable found nothing). Callers hold g_sched_mu. */
+static void pidle_put_locked(P *p) {
+    __atomic_store_n(&p->status, P_IDLE, __ATOMIC_RELEASE);
+    p->pidle_next = g_pidle;
+    g_pidle = p;
+    g_npidle++;
+}
+static P *pidle_get_locked(void) {
+    P *p = g_pidle;
+    if (p) {
+        g_pidle = p->pidle_next;
+        p->pidle_next = NULL;
+        g_npidle--;
+    }
+    return p;
+}
+/* Idle-M list (g_midle): Ms with no P parked on their run_cv. Hold g_sched_mu. */
+static void mput_locked(M *m) {
+    m->idle_next = g_midle;
+    g_midle = m;
+    g_nmidle++;
+}
+static M *mget_locked(void) {
+    M *m = g_midle;
+    if (m) {
+        g_midle = m->idle_next;
+        m->idle_next = NULL;
+        g_nmidle--;
+    }
+    return m;
+}
+
+/* A G just became runnable (via sched_enqueue). If BOTH an idle P and an idle M
+ * exist, pair them: the M wakes, adopts the P and runs the scheduler. Because an
+ * idle M and its released P were pushed together under g_sched_mu, and an idle
+ * P's deque is always empty, this pairing is all-or-nothing — no lost wakeup, so
+ * no timed re-poll is needed. When only one side is idle, a running M will drain
+ * the work (via steal/global) or the P simply has nothing to run. */
+static void wakep(void) {
+    zap_np_lock(&g_sched_mu);
+    if (g_npidle > 0 && g_nmidle > 0) {
+        P *p = pidle_get_locked();
+        M *m = mget_locked();
+        __atomic_store_n(&p->status, P_RUNNING, __ATOMIC_RELEASE);
+        m->nextp = p;
+        pthread_cond_signal(&m->run_cv);
+    }
+    zap_np_unlock(&g_sched_mu);
+}
+
 /* Make `g` runnable: route a LockOSThread-pinned coroutine to its dedicated M;
  * a coroutine yielded by preemption to the GLOBAL queue (behind its peers, for
  * fairness); otherwise push to the current M's P (locality) or the global queue,
- * then wake one idle M. */
+ * then wake an idle (P,M) pair if one is available. */
 static void sched_enqueue(G *g) {
     g->state = G_RUNNABLE;
     /* LockOSThread (#172): a pinned coroutine only ever runs on its dedicated M.
@@ -6991,46 +7149,63 @@ static void sched_enqueue(G *g) {
     } else {
         global_push(g);
     }
-    zap_np_lock(&g_idle_mu);
-    pthread_cond_signal(&g_idle_cv);
-    zap_np_unlock(&g_idle_mu);
+    /* FFI-0 (#540): a G is now runnable — pair an idle P with an idle M if both
+     * are waiting (replaces the old broadcast on g_idle_cv; the idle park moved
+     * from sched_find_runnable to worker_main's release-to-pidle). */
+    wakep();
 }
 
+/* One scan for a runnable G on this M's P: local deque (LIFO), then the global
+ * runq, then a steal (FIFO) from every other P. Returns the G, or NULL when this
+ * scan found nothing. Parking is NOT done here (FFI-0, #540): the caller
+ * (`worker_main`) releases its P to the idle-P list and parks on `g_midle`, so an
+ * idle P is reacquirable by a returning blocking call and the P-handoff accounting
+ * stays honest. The steal loop over `g_ps[0..g_nm)` is unchanged — Ps are still a
+ * fixed set. */
+static int sched_any_work_locked(const M *self); /* fwd */
 static G *sched_find_runnable(M *m) {
-    for (;;) {
-        G *g = p_pop(m->p);
-        if (g) {
-            return g;
-        }
-        g = global_pop();
-        if (g) {
-            return g;
-        }
-        for (int i = 0; i < g_nm; i++) {
-            if (&g_ps[i] != m->p) {
-                g = p_steal(&g_ps[i]);
-                if (g) {
-                    return g;
-                }
+    G *g = p_pop(m->p);
+    if (g) {
+        return g;
+    }
+    g = global_pop();
+    if (g) {
+        return g;
+    }
+    for (int i = 0; i < g_nm; i++) {
+        if (&g_ps[i] != m->p) {
+            g = p_steal(&g_ps[i]);
+            if (g) {
+                return g;
             }
         }
-        /* Nothing to run: park this M until work arrives or we shut down. A
-         * short timed wait re-polls, closing any enqueue/signal lost-wakeup. */
-        zap_np_lock(&g_idle_mu);
-        if (__atomic_load_n(&g_shutdown, __ATOMIC_RELAXED)) {
-            zap_np_unlock(&g_idle_mu);
-            return NULL;
-        }
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_nsec += 1000000; /* 1 ms */
-        if (ts.tv_nsec >= 1000000000) {
-            ts.tv_sec++;
-            ts.tv_nsec -= 1000000000;
-        }
-        pthread_cond_timedwait(&g_idle_cv, &g_idle_mu, &ts);
-        zap_np_unlock(&g_idle_mu);
     }
+    return NULL;
+}
+
+/* Is there any runnable G anywhere (global runq or any P's deque)? Used by
+ * worker_main to re-check for work after it has decided to park but before it
+ * commits, closing the sched_find_runnable->park race. Takes g_global_mu then
+ * each p->mu — nested UNDER g_sched_mu (held by the caller), consistent with the
+ * lock order g_sched_mu > {g_global_mu, p->mu}. A P parked on g_pidle has an
+ * empty deque, so this never keeps a worker spinning on a genuinely-idle P. */
+static int sched_any_work_locked(const M *self) {
+    (void)self;
+    zap_np_lock(&g_global_mu);
+    int any = (g_global_head != NULL);
+    zap_np_unlock(&g_global_mu);
+    if (any) {
+        return 1;
+    }
+    for (int i = 0; i < g_nm; i++) {
+        zap_np_lock(&g_ps[i].mu);
+        any = (g_ps[i].head != NULL);
+        zap_np_unlock(&g_ps[i].mu);
+        if (any) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* Scheduler-side switch into `g`. (The collector's view of this M's stack is not
@@ -7158,6 +7333,32 @@ static void *g_entry_fn(G *g) {
 }
 
 /* ---- worker thread -------------------------------------------------------- */
+
+/* Park this M on the idle-M list until startm/wakep hands it a P (returned) or
+ * shutdown (returns NULL). The caller must be ACTIVE; this brackets the wait
+ * with enter/leave_blocking so an idle worker is GC-safe (BLOCKED) and a
+ * collection never waits on it. `release`, if non-NULL, is the M's own
+ * empty-deque P, pushed to the idle-P list ATOMICALLY with the mput under one
+ * g_sched_mu hold — so wakep observes the idle (P, M) pair all-or-nothing and no
+ * wakeup is lost. g_sched_mu is never held across zap_stw_mu (enter/leave run
+ * outside it), honoring the lock order. */
+static P *m_park_for_p(M *m, P *release) {
+    zap_enter_blocking();
+    zap_np_lock(&g_sched_mu);
+    if (release) {
+        pidle_put_locked(release);
+    }
+    mput_locked(m);
+    while (!m->nextp && !__atomic_load_n(&g_shutdown, __ATOMIC_RELAXED)) {
+        pthread_cond_wait(&m->run_cv, &g_sched_mu);
+    }
+    P *np = m->nextp;
+    m->nextp = NULL;
+    zap_np_unlock(&g_sched_mu);
+    zap_leave_blocking();
+    return np; /* NULL => shutdown */
+}
+
 static void *worker_main(void *arg) {
     M *m = (M *)arg;
     cur_m = m;
@@ -7199,14 +7400,152 @@ static void *worker_main(void *arg) {
      * while a G runs on it (the G polls safepoints); zap_safepoint parks it when
      * a collection is due. */
     zap_mutator_register();
+    /* FFI-0 (#540): an M arrives owning a P — the initial g_nm workers are bound
+     * in zap_sched_init_once, a newm rescue M is handed one at creation. When it
+     * finds no runnable G it RELEASES that P to the idle-P list and parks on
+     * g_midle (its run_cv) until startm/wakep hands it a P again; a blocked
+     * syscall M that could not reacquire its P parks here too. The park is held
+     * GC-safe (BLOCKED) so a collection never waits on an idle worker. */
     for (;;) {
+        /* FFI-0 (#540): arrived without a P — a blocking coroutine took the
+         * exitsyscall slow path (rung c), which handed the coroutine to the
+         * global runq (via switch_to_g's tail) and left this M Pless. Become
+         * discoverable on g_midle and wait for startm/wakep to hand us a P. No
+         * work is stranded: the coroutine is in the global runq, drained by the
+         * rescue M now running our old P. */
+        if (!m->p) {
+            P *np = m_park_for_p(m, NULL);
+            if (!np) {
+                break; /* shutdown */
+            }
+            m->p = np;
+        }
         zap_enter_blocking(); /* scheduler loop: GC-safe, no un-flushed roots */
         G *g = sched_find_runnable(m);
-        if (!g) {
-            return NULL; /* shutdown */
+        if (g) {
+            zap_leave_blocking(); /* about to run Zap; wait out any in-flight GC */
+            switch_to_g(m, g);
+            continue;
         }
-        zap_leave_blocking(); /* about to run Zap; wait out any in-flight GC */
-        switch_to_g(m, g);
+        /* No work this scan. Decide whether to park (release P) — all under
+         * g_sched_mu, re-checking for work that raced in after the scan. We are
+         * BLOCKED here; g_sched_mu is never held across zap_stw_mu (enter/leave
+         * run outside it), honoring the lock order. */
+        zap_np_lock(&g_sched_mu);
+        if (__atomic_load_n(&g_shutdown, __ATOMIC_RELAXED)) {
+            zap_np_unlock(&g_sched_mu);
+            zap_leave_blocking();
+            break;
+        }
+        if (sched_any_work_locked(m)) {
+            zap_np_unlock(&g_sched_mu);
+            zap_leave_blocking();
+            continue; /* work raced in after the scan; go get it */
+        }
+        /* Commit to parking: release our (empty-deque) P and ourselves to the
+         * idle lists atomically, then wait for a P. */
+        P *rel = m->p;
+        m->p = NULL;
+        pidle_put_locked(rel);
+        mput_locked(m);
+        while (!m->nextp && !__atomic_load_n(&g_shutdown, __ATOMIC_RELAXED)) {
+            pthread_cond_wait(&m->run_cv, &g_sched_mu);
+        }
+        P *np = m->nextp;
+        m->nextp = NULL;
+        zap_np_unlock(&g_sched_mu);
+        zap_leave_blocking();
+        if (np) {
+            m->p = np; /* status already P_RUNNING (set by startm/wakep) */
+            continue;
+        }
+        break; /* woken by shutdown with no P */
+    }
+    /* Mark GC-safe and drop our mutator node before exiting. The M struct itself
+     * (and its run_cv) is torn down by zap_rt_join_all AFTER it joins this
+     * thread via the g_allm walk — never self-freed here, so the join never
+     * walks freed memory. */
+    zap_enter_blocking();
+    zap_mutator_unregister();
+    return NULL;
+}
+
+/* ---- P-handoff: startm / newm (FFI-0, #540) ------------------------------- */
+/* Ensure some M runs `p` (which the caller has set to P_RUNNING). Wake an idle M
+ * from g_midle, else create a fresh worker bound to `p`. `startm` must not hold
+ * g_sched_mu across newm/pthread_create (lock order: g_allm_mu > g_sched_mu), so
+ * it releases g_sched_mu before falling back to newm. */
+static void newm(P *p);
+static void startm(P *p) {
+    zap_np_lock(&g_sched_mu);
+    M *m = mget_locked();
+    if (m) {
+        m->nextp = p;
+        pthread_cond_signal(&m->run_cv);
+        zap_np_unlock(&g_sched_mu);
+        return;
+    }
+    zap_np_unlock(&g_sched_mu);
+    newm(p);
+}
+
+/* Create a new worker M bound to `p` and start its scheduler loop. Linked into
+ * the registry g_allm only AFTER pthread_create succeeds (so the monitor /
+ * shutdown never observe a half-constructed M), and never while holding
+ * g_sched_mu. On failure the P is returned to the idle list so a later startm
+ * retries rather than stranding it. */
+static void newm(P *p) {
+    M *m = (M *)calloc(1, sizeof(M));
+    if (!m) {
+        zap_np_lock(&g_sched_mu);
+        pidle_put_locked(p);
+        zap_np_unlock(&g_sched_mu);
+        return;
+    }
+    m->p = p;
+    m->heap_m = 1;
+    pthread_cond_init(&m->run_cv, NULL);
+    if (zap_gc_pthread_create(&m->thread, NULL, worker_main, m) != 0) {
+        pthread_cond_destroy(&m->run_cv);
+        free(m);
+        zap_np_lock(&g_sched_mu);
+        pidle_put_locked(p);
+        zap_np_unlock(&g_sched_mu);
+        return;
+    }
+    /* Joinable (not detached): zap_rt_join_all joins + frees it via the g_allm
+     * walk at shutdown. Link AFTER the create succeeds, with a RELEASE store so
+     * the lock-free monitor walk (acquire-loads the head) sees a fully-written
+     * node and its `allm_next`. The lock serializes writers only. */
+    zap_np_lock(&g_allm_mu);
+    m->allm_next = g_allm;
+    __atomic_store_n(&g_allm, m, __ATOMIC_RELEASE);
+    zap_np_unlock(&g_allm_mu);
+}
+
+/* Retake: a P the monitor found stuck in P_SYSCALL past the threshold has been
+ * CAS'd P_SYSCALL -> P_IDLE (so this M owns the handoff). If the P has runnable
+ * work (its own deque or the global runq), hand it to an idle/new M via startm
+ * so the scheduler keeps draining it; otherwise leave it idle on g_pidle, where
+ * a returning blocking call (exitsyscall rung b) or wakep reclaims it — its
+ * deque, if any, is still drained by stealing. */
+static void handoffp(P *p) {
+    zap_np_lock(&p->mu);
+    int has_local = (p->head != NULL);
+    zap_np_unlock(&p->mu);
+    int has_global = 0;
+    if (!has_local) {
+        zap_np_lock(&g_global_mu);
+        has_global = (g_global_head != NULL);
+        zap_np_unlock(&g_global_mu);
+    }
+    if (has_local || has_global) {
+        __atomic_store_n(&p->status, P_RUNNING, __ATOMIC_RELEASE);
+        startm(p);
+    } else {
+        zap_np_lock(&g_sched_mu);
+        pidle_put_locked(p);
+        zap_np_unlock(&g_sched_mu);
     }
 }
 
@@ -7767,10 +8106,6 @@ static void *zap_monitor_main(void *arg) {
     sigaddset(&block, SIGURG);
     pthread_sigmask(SIG_BLOCK, &block, NULL);
 #endif
-    uint64_t *last = (uint64_t *)calloc((size_t)g_nm, sizeof(uint64_t));
-    if (!last) {
-        return NULL;
-    }
 #if !defined(ZAP_PLATFORM_WINDOWS)
     /* `ZAP_PREEMPT_SLICE_US` shortens the preemption slice (default ~10 ms) so a
      * test can make the async-preemption signal land thousands of times more
@@ -7799,13 +8134,52 @@ static void *zap_monitor_main(void *arg) {
         if (__atomic_load_n(&g_shutdown, __ATOMIC_RELAXED)) {
             break;
         }
+        /* FFI-0 (#540) retake pass: reclaim any P stuck in P_SYSCALL past the
+         * threshold (its owning M is inside a blocking C call) and hand it to an
+         * idle/new M so the scheduler keeps running. Ps are a fixed set, so this
+         * scans g_ps[0..g_nm). The CAS P_SYSCALL -> P_IDLE is the sole arbiter: if
+         * it fails, zap_exitsyscall already reclaimed the P (fast rung a). Skipped
+         * entirely when handoff is disabled (ZAP_FFI_HANDOFF=0). */
+        if (zap_ffi_handoff_on()) {
+            int64_t now = zap_mono_ns();
+            int64_t thresh = zap_ffi_retake_ns();
+            for (int i = 0; i < g_nm; i++) {
+                P *p = &g_ps[i];
+                if (__atomic_load_n(&p->status, __ATOMIC_ACQUIRE) != P_SYSCALL) {
+                    continue;
+                }
+                int64_t since = __atomic_load_n(&p->syscall_since, __ATOMIC_RELAXED);
+                if (now - since < thresh) {
+                    continue;
+                }
+                int expected = P_SYSCALL;
+                if (__atomic_compare_exchange_n(&p->status, &expected, P_IDLE,
+                                                0, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_RELAXED)) {
+                    handoffp(p);
+                }
+            }
+        }
         /* OR of every M's preempt latch this tick, published to the PREEMPT lane of
          * `zap_safepoint_flags` after the scan so compiled code's inline poll sees a
          * pending preemption and clears it once all are consumed (#568, D-0144;
-         * coalesced lane, #860, D-0155). */
+         * coalesced lane, #860, D-0155).
+         *
+         * FFI-0 (#540): worker Ms are now dynamic, so walk the registry g_allm
+         * instead of the fixed g_ms[0..g_nm). The walk is lock-free: g_allm is
+         * append-only during normal running (newm prepends with a RELEASE store;
+         * nodes are freed only by zap_rt_join_all, which runs AFTER it joins this
+         * monitor thread), so an ACQUIRE load of the head reaches a stable chain
+         * and never walks freed memory. A syscalling M (in_syscall) is skipped:
+         * its coroutine is not on-CPU, so fairness preemption does not apply (and
+         * a spurious SIGURG could EINTR the blocking call). */
         int preempt_any = 0;
-        for (int i = 0; i < g_nm; i++) {
-            M *m = &g_ms[i];
+        for (M *m = __atomic_load_n(&g_allm, __ATOMIC_ACQUIRE); m;
+             m = m->allm_next) {
+            if (__atomic_load_n(&m->in_syscall, __ATOMIC_RELAXED)) {
+                m->mon_last = __atomic_load_n(&m->schedtick, __ATOMIC_RELAXED);
+                continue;
+            }
             /* Read without a lock: `current` is only tested for non-NULL (the
              * handler re-checks on the worker thread), and `schedtick` is read
              * via a RELAXED atomic — a well-defined cross-thread load with no
@@ -7813,7 +8187,7 @@ static void *zap_monitor_main(void *arg) {
              * D-0121), not the prior plain `volatile` that relied on the access
              * happening to be atomic on the supported arch. */
             uint64_t tick = __atomic_load_n(&m->schedtick, __ATOMIC_RELAXED);
-            if (m->current && tick == last[i]) {
+            if (m->current && tick == m->mon_last) {
                 __atomic_store_n(&m->preempt, 1, __ATOMIC_RELAXED);
 #if defined(ZAP_PLATFORM_WINDOWS)
                 /* No SIGURG: hijack the worker directly. Snapshot the green-stack
@@ -7855,7 +8229,7 @@ static void *zap_monitor_main(void *arg) {
                 }
 #endif
             }
-            last[i] = tick;
+            m->mon_last = tick;
             preempt_any |= __atomic_load_n(&m->preempt, __ATOMIC_RELAXED);
         }
         /* Publish the PREEMPT lane (#568, #860). The monitor is the sole writer of
@@ -7871,7 +8245,6 @@ static void *zap_monitor_main(void *arg) {
             zap_sp_clear(ZAP_SP_PREEMPT);
         }
     }
-    free(last);
     return NULL;
 }
 
@@ -8045,6 +8418,159 @@ void zap_runtime_unlock_os_thread(void) {
     (void)d;
 }
 
+/* ===========================================================================
+ * FFI-0 P-handoff primitive (#540) — zap_entersyscall / zap_exitsyscall
+ * ===========================================================================
+ * Bracket a synchronous blocking C call made on a coroutine's green stack. They
+ * layer on the GC-safe zap_enter_blocking / zap_leave_blocking bracket (so the
+ * blocked OS thread is a safe point for the collector) and additionally mark the
+ * M's P eligible for monitor retake, so the scheduler keeps running other
+ * coroutines on another M while this one blocks in the kernel.
+ *
+ * These run ON the coroutine's green stack, ON the M executing it; the M's
+ * scheduler context stays frozen inside switch_to_g for the whole call. A
+ * LockOSThread-pinned coroutine (g->locked_m) and a run with handoff disabled
+ * (ZAP_FFI_HANDOFF=0) take ONLY the GC-safe bracket — no P is handed off (the
+ * pinned coroutine must resume on its own M).
+ *
+ * Scope note (FFI-0): this is the scheduler primitive and is reached in this PR
+ * only via the runtime._syscall_sleep_ns test hook; the existing
+ * zap_enter_blocking callers (os_fs/net_http/time) are NOT upgraded here, and
+ * wiring it to real extern C calls is FFI-3. It guarantees only that the
+ * scheduler stays live and the blocked thread is GC-safe — it does NOT make a
+ * Zap pointer handed to C safe across a moving collection (FFI-3/FFI-4 pinning).
+ */
+void zap_entersyscall(void) {
+    /* Read the COROUTINE identity first: `g` is migration-invariant (it is this
+     * coroutine whichever M runs it), whereas `cur_m`/`m->p` are M-specific. On
+     * gc-boehm an async preemption (copreempt) could migrate us between reads, so
+     * we pin with no_preempt BEFORE touching anything M-specific, then re-read the
+     * M fresh. immix never copreempts. */
+    M *m0 = cur_m;
+    if (!m0 || !m0->current) {
+        zap_enter_blocking(); /* not on a coroutine (e.g. main): GC-safe only */
+        return;
+    }
+    G *g = m0->current;
+    /* No async preemption across this reattach-critical section: a boehm
+     * copreempt would otherwise migrate the coroutine off this M (its PC is in
+     * program text and SP in the green stack), stranding the cached `m`/`m->p`
+     * writes below on the wrong M (the I#869 stale-TLS class). Cleared before the
+     * C call runs; the call itself is safe (its PC is in libc, and in_syscall
+     * makes the monitor skip this M). */
+    g->no_preempt = 1;
+    M *m = cur_m; /* fresh now that no_preempt pins us to this M */
+    P *p = m->p;
+    if (g->locked_m || !p || !zap_ffi_handoff_on()) {
+        /* Pinned (resume-on-own-M), no P, or handoff off: GC-safe bracket only.
+         * exitsyscall detects this path by m->oldp staying NULL. */
+        g->no_preempt = 0;
+        zap_enter_blocking();
+        return;
+    }
+    m->oldp = p;
+    __atomic_store_n(&m->in_syscall, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&p->syscall_since, zap_mono_ns(), __ATOMIC_RELAXED);
+    /* Become GC-safe BEFORE publishing the P as retakeable: once the monitor can
+     * hand our P to a rescue M, that M may trigger a collection, and
+     * zap_collect_now waits for every ACTIVE mutator — so this M must already be
+     * BLOCKED or the collector would wait forever on a thread about to block in
+     * the kernel. zap_enter_blocking also flushes our shadow head into g (g is in
+     * g_all), so the coroutine's roots stay visible while it is blocked. */
+    zap_enter_blocking();
+    /* Only this M reads its own m->p (audited for NULL-tolerance elsewhere), so
+     * clearing it here races nobody; the status RELEASE store is the publish that
+     * the monitor's ACQUIRE load of p->status synchronizes with. */
+    m->p = NULL;
+    __atomic_store_n(&p->status, P_SYSCALL, __ATOMIC_RELEASE);
+    g->no_preempt = 0;
+}
+
+void zap_exitsyscall(void) {
+    M *m = cur_m;
+    if (!m || !m->current) {
+        zap_leave_blocking();
+        return;
+    }
+    G *g = m->current;
+    P *p = m->oldp;
+    if (g->locked_m || !p || !zap_ffi_handoff_on()) {
+        /* Mirror of entersyscall's GC-safe-only path (p == NULL when handoff was
+         * skipped). */
+        zap_leave_blocking();
+        return;
+    }
+    /* No async preemption across the reacquire (same stale-TLS reason as
+     * entersyscall): a boehm copreempt here would migrate the coroutine off this
+     * M mid-reattach and corrupt the `m->p` writes below. Held through rung (c)'s
+     * g_enter_switch_out (which re-asserts it) and cleared by switch_to_g after
+     * the swap; rungs (a)/(b) clear it before returning to Zap. in_syscall is
+     * cleared only after no_preempt is set, so a monitor tick in between cannot
+     * copreempt. */
+    g->no_preempt = 1;
+    __atomic_store_n(&m->in_syscall, 0, __ATOMIC_RELAXED);
+    /* (a) Fast reacquire: the monitor has not retaken our P. The CAS is the sole
+     * ownership arbiter — if it fails, handoffp already claimed the P. */
+    int expected = P_SYSCALL;
+    if (__atomic_compare_exchange_n(&p->status, &expected, P_RUNNING, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        m->p = p;
+        m->oldp = NULL;
+        g->no_preempt = 0;
+        zap_leave_blocking(); /* wait out any in-flight GC before resuming Zap */
+        return;               /* continue the coroutine on this same M */
+    }
+    /* Our P was retaken. (b) Reacquire any idle P from g_pidle. */
+    m->oldp = NULL;
+    zap_np_lock(&g_sched_mu);
+    P *idle = pidle_get_locked();
+    if (idle) {
+        __atomic_store_n(&idle->status, P_RUNNING, __ATOMIC_RELEASE);
+    }
+    zap_np_unlock(&g_sched_mu);
+    if (idle) {
+        m->p = idle;
+        g->no_preempt = 0;
+        zap_leave_blocking();
+        return;
+    }
+    /* (c) No P available: hand the coroutine to the scheduler and park this M.
+     * Go ACTIVE, then swap back to this M's frozen scheduler context exactly like
+     * a cooperative yield (cosched). switch_to_g's tail sees G_RUNNABLE and
+     * enqueues g — to the GLOBAL runq, since m->p == NULL — then wakep, and
+     * returns to worker_main, which (m->p == NULL) parks the M for a new P. The
+     * coroutine resumes later on whatever M next runs it; the stale-TLS contract
+     * (I#869/I#891) applies, so NOTHING below the swap may read the cached `m`.
+     * The enqueue happens only AFTER the swap completes (the coroutine is off its
+     * green stack), so no other M can run it concurrently. no_preempt stays 1
+     * (set above) across the swap and is cleared by switch_to_g on resume. */
+    zap_leave_blocking();
+    g_enter_switch_out(g); /* I#889: non-preemptible across the state store->swap */
+    g->state = G_RUNNABLE;
+    zap_ctx_swap(&g->ctx, &m->sched_ctx);
+    /* Resumed on a (possibly different) M; switch_to_g restored everything. */
+}
+
+/* FFI-0 (#540) test hook: a simulated synchronous blocking C call, used by the
+ * stress goldens to exercise P-handoff without a real extern C call (that is
+ * FFI-3). Brackets a nanosleep in the handoff primitive. Underscore-internal,
+ * exposed as runtime._syscall_sleep_ns(ns); the sole caller of the primitive in
+ * this PR. */
+void zap_runtime_syscall_sleep_ns(int64_t ns) {
+    zap_entersyscall();
+    if (ns > 0) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+        Sleep((DWORD)(ns / 1000000LL));
+#else
+        struct timespec ts;
+        ts.tv_sec = (time_t)(ns / 1000000000LL);
+        ts.tv_nsec = (long)(ns % 1000000000LL);
+        nanosleep(&ts, NULL);
+#endif
+    }
+    zap_exitsyscall();
+}
+
 /* The effective MAXPROCS (worker-M count). Exposed as `runtime.maxprocs()`. */
 int64_t zap_runtime_maxprocs(void) {
     zap_sched_init(0); /* materialize the default if nothing spawned yet */
@@ -8062,8 +8588,19 @@ static void zap_sched_init_once(void) {
     for (int i = 0; i < g_nm; i++) {
         pthread_mutex_init(&g_ps[i].mu, NULL);
         g_ps[i].head = g_ps[i].tail = NULL;
+        /* FFI-0 (#540): each P starts RUNNING, bound to initial worker i. */
+        g_ps[i].status = P_RUNNING;
+        g_ps[i].syscall_since = 0;
+        g_ps[i].pidle_next = NULL;
         memset(&g_ms[i], 0, sizeof(M));
         g_ms[i].p = &g_ps[i];
+        /* FFI-0 (#540): per-M idle-park condvar (waited on the shared g_sched_mu),
+         * and link every initial M into the registry g_allm the monitor and
+         * shutdown walk. mon_last/in_syscall/nextp/oldp are zeroed by memset;
+         * heap_m stays 0 (these Ms live in g_ms[], never freed individually). */
+        pthread_cond_init(&g_ms[i].run_cv, NULL);
+        g_ms[i].allm_next = g_allm;
+        g_allm = &g_ms[i];
     }
     /* Install the async-preemption handler BEFORE the workers start, so they
      * inherit it; SIGURG stays unblocked on workers (default), the monitor and
@@ -8174,13 +8711,39 @@ void zap_rt_join_all(void) {
     __atomic_store_n(&g_shutdown, 1, __ATOMIC_RELAXED);
     pthread_cond_broadcast(&g_idle_cv);
     zap_np_unlock(&g_idle_mu);
-    /* Stop the preemption monitor (it polls g_shutdown every slice). */
+    /* FFI-0 (#540): wake every M parked idle-no-P on g_midle so it observes the
+     * shutdown flag and exits. The store above is published before we take
+     * g_sched_mu, and a parked M rechecks g_shutdown in its wait predicate under
+     * g_sched_mu, so there is no lost wakeup (a worker mid-decision either sees
+     * the flag and skips the park, or is already in pthread_cond_wait and gets
+     * this signal). No coroutine remains (g_live == 0), so no M is mid-syscall. */
+    zap_np_lock(&g_sched_mu);
+    for (M *m = g_midle; m; m = m->idle_next) {
+        pthread_cond_signal(&m->run_cv);
+    }
+    zap_np_unlock(&g_sched_mu);
+    /* Stop the preemption monitor (it polls g_shutdown every slice) BEFORE we
+     * free any g_allm node — the monitor walks g_allm lock-free. */
     if (g_monitor_started) {
         zap_gc_pthread_join(g_monitor_thread, NULL);
         g_monitor_started = 0;
     }
-    for (int i = 0; i < g_nm; i++) {
-        zap_gc_pthread_join(g_ms[i].thread, NULL);
+    /* FFI-0 (#540): join EVERY worker M via the registry (initial g_ms[] entries
+     * + newm rescue Ms), not just g_ms[0..g_nm). The monitor is already joined
+     * and no newm can run now, so g_allm is stable. Free heap-allocated rescue
+     * Ms (and destroy their run_cv) after joining; initial Ms live in g_ms[]. */
+    {
+        M *m = g_allm;
+        while (m) {
+            M *next = m->allm_next;
+            zap_gc_pthread_join(m->thread, NULL);
+            if (m->heap_m) {
+                pthread_cond_destroy(&m->run_cv);
+                free(m);
+            }
+            m = next;
+        }
+        g_allm = NULL;
     }
     /* All worker Ms are joined, so no SIGPROF handler can still be running: free
      * the per-M profiler ring buffers (ticket #78). */

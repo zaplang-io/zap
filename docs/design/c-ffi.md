@@ -270,26 +270,45 @@ is a fat record. So:
 
 ## 7. Blocking calls & the scheduler
 
-A synchronous C call blocks the OS thread (M) it runs on. Per I#119, Zap is
-currently **M:P 1:1 with no P-handoff** ("deferred"). So today a blocking C call
-pins its M and **stalls that P's coroutines** with no escape.
+A synchronous C call blocks the OS thread (M) it runs on. Historically Zap was
+**M:P 1:1 with no P-handoff** (I#119, "deferred"), so a blocking C call pinned
+its M and **stalled that P's coroutines** with no escape — and `≥ MAXPROCS`
+concurrent blocking calls could starve or deadlock the whole scheduler.
 
-Design:
+**P-handoff lands in FFI-0 (I#540, the prerequisite of this epic).** The
+scheduler can now hand a `P` off an `M` that is stuck in a blocking call:
 
-- **Entering C** flips the coroutine/thread to an *in-C* state so the collector
-  treats its Zap stack as frozen at the boundary (§2.3) and STW waits correctly.
+- **Entering C** (`zap_entersyscall`) flips the coroutine/thread to an *in-C*
+  state so the collector treats its Zap stack as frozen at the boundary (§2.3)
+  and STW waits correctly — this reuses the existing GC-safe
+  `zap_enter_blocking` bracket — and marks the M's P `_Psyscall` so it is
+  eligible for handoff. It does **not** hand off synchronously (cheap fast path).
 - **Potentially-blocking** `extern` calls (annotated, or all of them by default
-  in v1) must either:
-  - **(a)** hand off the P so the scheduler keeps running other coroutines on a
-    fresh M — **depends on P-handoff landing** (a prerequisite ticket), or
+  in v1) are then covered by one of:
+  - **(a)** the FFI-0 P-handoff: the preemption monitor retakes a P left in
+    `_Psyscall` past a threshold and hands it to an idle/new M (worker Ms are
+    dynamic, Go-style), so the scheduler keeps running other coroutines on a
+    fresh M; the returning call reacquires a P via a fast-CAS → idle-P →
+    re-enqueue ladder (`zap_exitsyscall`). This is the path for **synchronous**
+    C libraries (libpq sync, SQLite, compression/crypto leaf calls).
   - **(b)** for libraries exposing a non-blocking fd (libpq async, hiredis),
     wire the fd into the existing **netpoller** (I#80) and never block an M at
-    all — the preferred path for the DB/network packages.
-- **Exiting C** rendezvouses at a safepoint (may briefly block if a GC is in
-  progress) before resuming Zap execution.
+    all — the preferred path for the DB/network packages, independent of FFI-0.
+- **Exiting C** (`zap_exitsyscall`) rendezvouses at a safepoint (may briefly
+  block if a GC is in progress — `zap_leave_blocking`) before resuming Zap
+  execution.
 
-**This is the single biggest runtime dependency and is called out as a blocker
-ticket in §15.**
+FFI-0 ships the scheduler **primitive and a stress harness only**: the existing
+`zap_enter_blocking` callers (`os_fs`/`net_http`/`time`/`threading`) keep their
+GC-safe-but-no-handoff behavior and are upgraded to the handoff path in a later
+PR, and wiring the primitive to real `extern` C calls is FFI-3. The mechanism and
+its locked design forks (full dynamic Ms, monitor-retake, scope) are recorded in
+`decisions/runtime/540-ffi0-p-handoff.md`. FFI-0 is runtime-only — it adds no
+user-visible FFI surface, so the STABILITY.md Experimental flip waits for the
+first user-facing FFI PR.
+
+**This was the single biggest runtime dependency and is tracked as the FFI-0
+blocker ticket in §15.**
 
 ---
 
