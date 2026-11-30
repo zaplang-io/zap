@@ -134,8 +134,11 @@ fn float_key_ops_in_try_lower_to_invoke() {
             "dict[float64, int64] d = {}",
         ),
         (
+            // `d[k]` subscript now reads through the raising `zap_dict_index_*`
+            // (#2174): a missing key raises `KeyError`, and a NaN key still
+            // raises `ValueError` — both via the same unwind edge.
             "int64 x = d[1.5]",
-            "zap_dict_get_f64_i64",
+            "zap_dict_index_f64_i64",
             "dict[float64, int64] d = {1.5: 1}",
         ),
         (

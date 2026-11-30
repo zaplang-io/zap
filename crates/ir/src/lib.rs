@@ -917,9 +917,11 @@ mod tests {
         // Reading an inner `int64` element goes through the typed list entry point.
         assert!(text.contains("call @zap_list_get_i64"), "text:\n{text}");
         // A `dict[str, list]` value reads back as a list (pointer value entry).
-        assert!(text.contains("call @zap_dict_get_str_ptr"), "text:\n{text}");
+        // `d[k]` subscripts lower to the raising `zap_dict_index_*` (#2174), as a
+        // `call` or — under an active landing pad — an `invoke`.
+        assert!(text.contains("@zap_dict_index_str_ptr"), "text:\n{text}");
         // A `list[dict[str, int64]]` element reads back as a dict with int values.
-        assert!(text.contains("call @zap_dict_get_str_i64"), "text:\n{text}");
+        assert!(text.contains("@zap_dict_index_str_i64"), "text:\n{text}");
     }
 
     #[test]
@@ -1071,9 +1073,10 @@ mod tests {
             idx_calls, 1,
             "idx() must be evaluated exactly once:\n{text}"
         );
-        // The dict value is read and written back through the typed entry points.
+        // The dict value is read (raising `zap_dict_index_*`, like a bare `d[k]`,
+        // #2174) and written back through the typed entry points.
         assert!(
-            text.contains("@zap_dict_get_str_i64"),
+            text.contains("@zap_dict_index_str_i64"),
             "no dict read:\n{text}"
         );
         assert!(
@@ -4150,7 +4153,8 @@ def main():\n    \
         let m = lower_ok("def main():\n    auto d = {(1, 2): 7}\n    print(d[(1, 2)])\n");
         let text = format!("{m}");
         assert!(text.contains("@zap_dict_set_fn_i64"), "text:\n{text}");
-        assert!(text.contains("@zap_dict_get_fn_i64"), "text:\n{text}");
+        // `d[(1, 2)]` subscript reads through the raising `zap_dict_index_*` (#2174).
+        assert!(text.contains("@zap_dict_index_fn_i64"), "text:\n{text}");
         assert!(text.contains("funcaddr @$tuple$"), "text:\n{text}");
         assert_eq!(tuple_hash_fn_count(&m), 1, "one synthesized tuple hash fn");
         // The synthesized hash folds integer-word element hashes.
@@ -4384,7 +4388,8 @@ def main():\n    \
         );
         let text = format!("{m}");
         assert!(text.contains("@zap_dict_set_fn_ptr"), "text:\n{text}");
-        assert!(text.contains("@zap_dict_get_fn_ptr"), "text:\n{text}");
+        // `d[k]` / `d[None]` subscripts read through the raising `zap_dict_index_*` (#2174).
+        assert!(text.contains("@zap_dict_index_fn_ptr"), "text:\n{text}");
         assert!(text.contains("@zap_dict_contains_fn"), "text:\n{text}");
         assert!(text.contains("funcaddr @$opt$"), "text:\n{text}");
         assert_eq!(opt_hash_fn_count(&m), 1, "one synthesized Optional hash fn");
@@ -5269,8 +5274,9 @@ def main():
     #[test]
     fn escape_promotes_transient_fstring_dict_lookup_key() {
         // The evidenced #839 win: a transient `f"k{i}"` used only to probe a dict
-        // (a non-retaining `zap_dict_get`) never escapes, so its `StrBuild` is
-        // stack-allocated.
+        // (a non-retaining `zap_dict_index` subscript read — present on the
+        // `NON_RETAINING` allowlist like `zap_dict_get`) never escapes, so its
+        // `StrBuild` is stack-allocated.
         let m = lower_ok(
             "def main():\n    dict[str, int64] d = {}\n    d[\"k0\"] = 7\n    int64 i = 0\n    \
              int64 s = 0\n    while i < 10:\n        s = s + d[f\"k{i}\"]\n        i = i + 1\n    print(s)\n",

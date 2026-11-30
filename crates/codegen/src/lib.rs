@@ -2956,10 +2956,77 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), f64t.into()],
             Some(f64t.into()),
         );
+        // `d[k]` subscript read (#2174): raises a catchable `KeyError` on a miss
+        // (unlike `zap_dict_get_*`, which returns the ambiguous zero/null word and
+        // backs the non-raising `.get(k[, default])`). Same (key, value) suffix
+        // matrix as `zap_dict_get_*`; the `_fn` forms carry the struct key's
+        // `__hash__`/`__eq__` pointers. The lowering `invoke`s these so a
+        // `try`/`except KeyError` catches the raise.
+        self.declare_rt(
+            "zap_dict_index_i64_i64",
+            &[p.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_i64_ptr",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_i64_f64",
+            &[p.into(), i.into()],
+            Some(f64t.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_str_i64",
+            &[p.into(), p.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_str_ptr",
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_str_f64",
+            &[p.into(), p.into()],
+            Some(f64t.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_fn_i64",
+            &[p.into(), p.into(), p.into(), p.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_fn_ptr",
+            &[p.into(), p.into(), p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_fn_f64",
+            &[p.into(), p.into(), p.into(), p.into()],
+            Some(f64t.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_f64_i64",
+            &[p.into(), f64t.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_f64_ptr",
+            &[p.into(), f64t.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_dict_index_f64_f64",
+            &[p.into(), f64t.into()],
+            Some(f64t.into()),
+        );
         // dict key removal `del d[k]` (#595): probe for the key and tombstone the
         // slot (reusing the open-addressing probe of set/get). A missing key is a
-        // no-op, matching the current non-raising dict read (`KeyError` is #22).
-        // The `_fn` form carries the struct key's `__hash__`/`__eq__` pointers.
+        // no-op (aligning `del` with CPython's miss-raises-KeyError is a follow-up;
+        // the `d[k]` read now raises, #2174). The `_fn` form carries the struct
+        // key's `__hash__`/`__eq__` pointers.
         self.declare_rt("zap_dict_del_i64", &[p.into(), i.into()], None);
         self.declare_rt("zap_dict_del_str", &[p.into(), p.into()], None);
         self.declare_rt(

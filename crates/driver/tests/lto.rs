@@ -2,7 +2,7 @@
 //!
 //! WHY THIS EXISTS. The C runtime is normally compiled as its OWN object and
 //! linked against the program object, so at the program's optimize step the hot
-//! runtime fast paths (`zap_dict_get_str_i64`, …) are opaque external symbols the
+//! runtime fast paths (`zap_dict_index_str_i64`, …) are opaque external symbols the
 //! inliner never sees — every `d[k]` pays an out-of-line call (#837, #568). The
 //! `ZAP_LTO` build flag (D-0149) instead emits the program as LLVM bitcode,
 //! merges it with the runtime bitcode (`llvm-link`), optimizes the whole with
@@ -10,14 +10,14 @@
 //! into the generated hot loops. The dict get is split into a small
 //! `always_inline` fast path (first-probe identity hit) and a `noinline` slow
 //! path precisely so the fast path is small enough to cross that boundary while
-//! the bulky probe/resize logic stays out of line (see `zap_dict_get` in
-//! `zaprt.c`); `zap_dict_get_str_i64` is the thin typed wrapper the fast path
+//! the bulky probe/resize logic stays out of line (see `zap_dict_index` in
+//! `zaprt.c`); `zap_dict_index_str_i64` is the thin typed wrapper the fast path
 //! folds into.
 //!
 //! This test is the DETERMINISTIC guard for that lever (the wall-clock trend is
 //! `perf.rs`): it builds a hot `dict[str,int64]` read/update loop with and
 //! without `ZAP_LTO`, disassembles the final binaries, and asserts that
-//!   1. the baseline binary really CALLS `zap_dict_get_str_i64` out of line
+//!   1. the baseline binary really CALLS `zap_dict_index_str_i64` out of line
 //!      (otherwise the probe proves nothing), and
 //!   2. the LTO binary has NO out-of-line call to it (the fast path inlined into
 //!      the hot loop; the `noinline` slow path may still be called), while
@@ -38,7 +38,7 @@
 use std::process::Command;
 
 /// A hot `dict[str, int64]` read/update loop. The `d["k"]` reads lower to the
-/// typed runtime wrapper `zap_dict_get_str_i64` (the inner `zap_dict_get` is
+/// typed runtime wrapper `zap_dict_index_str_i64` (the inner `zap_dict_index` is
 /// `static`), which is exactly the external symbol LTO should inline here. The
 /// shadow-frame push/pop around the GC-referencing body calls
 /// `zap_shadow_head_addr`, which must survive as a call.
@@ -112,7 +112,8 @@ fn dump_ir_attrs(bc: &std::path::Path) -> String {
     };
     ll.lines()
         .filter(|l| {
-            (l.starts_with("define") && (l.contains("@hot") || l.contains("zap_dict_get_str_i64")))
+            (l.starts_with("define")
+                && (l.contains("@hot") || l.contains("zap_dict_index_str_i64")))
                 || l.starts_with("attributes #")
         })
         .collect::<Vec<_>>()
@@ -200,8 +201,8 @@ fn disasm(bin: &std::path::Path) -> String {
 /// `+`, and skip the definition label line. Arch-agnostic across the x86-64
 /// (`callq`) and aarch64 (`bl`) legs.
 fn call_refs(disasm: &str, sym: &str) -> usize {
-    let exact = format!("<{sym}>"); // e.g. `call … <zap_dict_get_str_i64>`
-    let plt = format!("<{sym}@"); // e.g. `… <zap_dict_get_str_i64@plt>`
+    let exact = format!("<{sym}>"); // e.g. `call … <zap_dict_index_str_i64>`
+    let plt = format!("<{sym}@"); // e.g. `… <zap_dict_index_str_i64@plt>`
     disasm
         .lines()
         .filter(|l| !l.trim_end().ends_with(':') && (l.contains(&exact) || l.contains(&plt)))
@@ -251,12 +252,12 @@ fn lto_inlines_dict_fast_path_but_not_shadow_head() {
     let lto_bin = build_binary(&lto_dir, Some((&clang, &llvm_link, &opt)));
     let lto_dis = disasm(&lto_bin);
 
-    let base_dict_calls = call_refs(&base_dis, "zap_dict_get_str_i64");
-    let lto_dict_calls = call_refs(&lto_dis, "zap_dict_get_str_i64");
+    let base_dict_calls = call_refs(&base_dis, "zap_dict_index_str_i64");
+    let lto_dict_calls = call_refs(&lto_dis, "zap_dict_index_str_i64");
     let lto_shadow_calls = call_refs(&lto_dis, "zap_shadow_head_addr");
 
     // Diagnostics (always printed, so a CI failure is self-explaining): whether
-    // `zap_dict_get_str_i64` is defined (`T`/`t`) or merely referenced (`U`) in
+    // `zap_dict_index_str_i64` is defined (`T`/`t`) or merely referenced (`U`) in
     // the LTO binary, and the disassembly lines that mention it. If it shows as
     // `U` / `@plt`, the runtime definition never made it into the optimized
     // module (a merge problem); if it is defined but still called, the inliner
@@ -268,18 +269,18 @@ fn lto_inlines_dict_fast_path_but_not_shadow_head() {
         .unwrap_or_default();
     let nm_lines: Vec<&str> = nm
         .lines()
-        .filter(|l| l.contains("zap_dict_get_str_i64") || l.contains("zap_shadow_head_addr"))
+        .filter(|l| l.contains("zap_dict_index_str_i64") || l.contains("zap_shadow_head_addr"))
         .collect();
     let lto_ref_lines: Vec<&str> = lto_dis
         .lines()
-        .filter(|l| l.contains("zap_dict_get_str_i64"))
+        .filter(|l| l.contains("zap_dict_index_str_i64"))
         .collect();
     let ir_attrs = dump_ir_attrs(&lto_dir.join("merged.opt.bc"));
     eprintln!(
-        "lto diagnostics:\n  base zap_dict_get_str_i64 call refs = {base_dict_calls}\n  \
-         lto  zap_dict_get_str_i64 call refs = {lto_dict_calls}\n  \
+        "lto diagnostics:\n  base zap_dict_index_str_i64 call refs = {base_dict_calls}\n  \
+         lto  zap_dict_index_str_i64 call refs = {lto_dict_calls}\n  \
          lto  zap_shadow_head_addr call refs = {lto_shadow_calls}\n  \
-         nm (relevant):\n    {}\n  objdump lines mentioning zap_dict_get_str_i64:\n    {}\n  \
+         nm (relevant):\n    {}\n  objdump lines mentioning zap_dict_index_str_i64:\n    {}\n  \
          merged.opt.bc IR (defines + attribute groups):\n    {}",
         nm_lines.join("\n    "),
         lto_ref_lines.join("\n    "),
@@ -292,7 +293,7 @@ fn lto_inlines_dict_fast_path_but_not_shadow_head() {
     //    of line (so there is something for LTO to inline).
     assert!(
         base_dict_calls >= 1,
-        "baseline (non-LTO) binary should call `zap_dict_get_str_i64` out of line, \
+        "baseline (non-LTO) binary should call `zap_dict_index_str_i64` out of line, \
          but found no call reference — the inlining probe is not exercising the \
          expected lowering"
     );
@@ -302,7 +303,7 @@ fn lto_inlines_dict_fast_path_but_not_shadow_head() {
     assert_eq!(
         lto_dict_calls, 0,
         "LTO binary still has {lto_dict_calls} out-of-line call(s) to \
-         `zap_dict_get_str_i64` — the runtime fast path was NOT inlined across \
+         `zap_dict_index_str_i64` — the runtime fast path was NOT inlined across \
          the program↔runtime boundary (baseline had {base_dict_calls})"
     );
 

@@ -1142,6 +1142,12 @@ typedef struct {
 void zap_panic(void *exc);
 void zap_raise(void *exc);
 void zap_panic_typed(int64_t type_id, void *message);
+/* Defined in the runtime fragments (json.inc.c / array.inc.c), included AFTER
+ * the dict code below — forward-declared here for the `d[k]` KeyError message
+ * (#2174), which renders the missing key the way CPython's `KeyError: <repr>`
+ * does: `zap_str_repr` for a `str` key, `zap_f64_to_str` for a `float` key. */
+void *zap_str_repr(void *sp);
+void *zap_f64_to_str(double v);
 
 static ZapComplex *zap_complex_alloc(double re, double im) {
     ZapComplex *z = (ZapComplex *)zap_buf((int64_t)sizeof(ZapComplex));
@@ -3284,8 +3290,9 @@ static void zap_dict_set(void *dp, int64_t key, int keykind, int64_t val) {
     d->len++;
 }
 
-/* Missing-key get returns 0 (null word) for this increment; membership and a
- * real KeyError wait for the exception runtime (ticket #22). */
+/* Missing-key get returns 0 (null word): this is the non-raising `.get(k[,
+ * default])` backing. The raising `d[k]` subscript (KeyError on a miss, #2174)
+ * is `zap_dict_index` below; membership is `zap_dict_has`. */
 /* Dict get is split into a small inlinable FAST path and an out-of-line SLOW
  * path (#841, D-0149). The fast path handles the common case — the key is found
  * at the FIRST probe by word/pointer IDENTITY — in a few instructions, and
@@ -3517,13 +3524,155 @@ double zap_dict_get_f64_f64(void *d, double k) {
     return zap_f64_from_bits(zap_dict_get(d, ZAP_DICT_F64_KEY(k), KEY_I64));
 }
 
+/* ---- `d[k]` subscript: raise KeyError on a miss (#2174) ------------------- */
+/* The subscript form `d[k]` must raise a catchable `KeyError` on an absent key
+ * (D-0007 / #1566), matching CPython, instead of the silent zero/null word that
+ * `zap_dict_get_*` returns. The non-raising `zap_dict_get_*` family stays the
+ * backing for `.get(k[, default])`, whose documented contract IS to return a
+ * default on a miss — so the two paths are deliberately distinct runtime entry
+ * points. On a HIT the value word is returned verbatim and reinterpreted by the
+ * typed wrappers below exactly like `zap_dict_get_*`, so every value kind
+ * (int / ptr / float) round-trips with no bit change. The ZIR lowering emits
+ * these through an `invoke` (`throwing_call`) so `try`/`except KeyError` in the
+ * calling frame catches the raise (the #1566 unwind-edge requirement). */
+
+/* repr-kind selector for the `KeyError: <repr(key)>` message. The integer path
+ * also covers `bool`/`char`/`enum` keys (their physical word prints decimal — a
+ * documented v1 simplification vs. CPython's `True`/`'c'`/`Name.X`); a
+ * struct/tuple (`fn`) key uses a generic placeholder rather than running its
+ * `__repr__` from the runtime. */
+enum { ZAP_KREPR_INT = 0, ZAP_KREPR_STR = 1, ZAP_KREPR_F64 = 2, ZAP_KREPR_GENERIC = 3 };
+
+/* Render the absent key as CPython's `KeyError` message does — `repr(key)`:
+ * decimal for an integer word, the quoted `str` repr for a string key, the
+ * float repr for a float key. */
+static void *zap_dict_key_repr(int64_t key, int keyrepr) {
+    switch (keyrepr) {
+    case ZAP_KREPR_STR:
+        return zap_str_repr((void *)(intptr_t)key);
+    case ZAP_KREPR_F64:
+        return zap_f64_to_str(zap_f64_from_bits(key));
+    case ZAP_KREPR_GENERIC:
+        return zap_str_new("<key>", 5);
+    default: {
+        char buf[24];
+        int n = snprintf(buf, sizeof(buf), "%lld", (long long)key);
+        return zap_str_new(buf, n < 0 ? 0 : (int64_t)n);
+    }
+    }
+}
+
+/* `d[k]` mirrors `zap_dict_get`'s FAST/SLOW split (#841, D-0149) so the hot
+ * subscript read stays as cheap as `.get()`: the `always_inline` fast path below
+ * settles a first-probe identity hit inline (and folds into the typed wrappers
+ * and, under LTO, the caller's hot loop), tail-calling this `noinline` slow path
+ * for everything else — a value compare, a later probe, a tombstone, a struct
+ * (`fn`) key, or a MISS. On a hit the slot's value word is returned; on a miss a
+ * catchable `KeyError` whose message is `repr(key)` is raised. `keyrepr` drives
+ * only that message (`zap_panic_typed` does not return). */
+__attribute__((noinline)) static int64_t zap_dict_index_slow(void *dp, int64_t key,
+                                                             int keykind, int keyrepr,
+                                                             uint64_t h) {
+    ZapDict *d = (ZapDict *)dp;
+    if (d->cap != 0) {
+        uint8_t t = zap_tag(h);
+        int64_t j = (int64_t)(h & (uint64_t)(d->cap - 1));
+        uint8_t *tags = zap_d_tags(d);
+        while (tags[j] != ZAP_TAG_EMPTY) {
+            if (tags[j] == t) {
+                if (keykind == KEY_I64) {
+                    if (zap_d_keys(d)[j] == key) {
+                        return zap_d_vals(d)[j];
+                    }
+                } else if (zap_d_hashes(d)[j] == h &&
+                           zap_key_eq(zap_d_keys(d)[j], key, keykind, d->eqfn)) {
+                    return zap_d_vals(d)[j];
+                }
+                tags = zap_d_tags(d); /* a KEY_FN __eq__ may have moved the buffer */
+            }
+            j = (j + 1) & (d->cap - 1);
+        }
+    }
+    zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_dict_key_repr(key, keyrepr));
+    return 0; /* unreachable: zap_panic_typed never returns */
+}
+
+__attribute__((always_inline)) static inline int64_t zap_dict_index(void *dp, int64_t key,
+                                                                    int keykind, int keyrepr) {
+    ZapDict *d = (ZapDict *)dp;
+    if (d->cap != 0) {
+        uint64_t h = zap_key_hash(key, keykind, d->hashfn);
+        /* Same first-probe identity fast path as `zap_dict_get` (int key word IS
+         * the value, interned/same-object str pointers are value-equal); a
+         * struct (`fn`) key always takes the slow path so a custom `__eq__` is
+         * consulted. Everything the fast path does not settle — including a miss
+         * — falls to the slow path, which raises `KeyError` when the key is
+         * absent. */
+        uint8_t t = zap_tag(h);
+        int64_t j = (int64_t)(h & (uint64_t)(d->cap - 1));
+        if (keykind != KEY_FN && zap_d_tags(d)[j] == t && zap_d_keys(d)[j] == key) {
+            return zap_d_vals(d)[j];
+        }
+        return zap_dict_index_slow(dp, key, keykind, keyrepr, h);
+    }
+    /* An empty table always misses. */
+    zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_dict_key_repr(key, keyrepr));
+    return 0; /* unreachable */
+}
+
+int64_t zap_dict_index_i64_i64(void *d, int64_t k) {
+    return zap_dict_index(d, k, KEY_I64, ZAP_KREPR_INT);
+}
+void *zap_dict_index_i64_ptr(void *d, int64_t k) {
+    return (void *)(intptr_t)zap_dict_index(d, k, KEY_I64, ZAP_KREPR_INT);
+}
+double zap_dict_index_i64_f64(void *d, int64_t k) {
+    return zap_f64_from_bits(zap_dict_index(d, k, KEY_I64, ZAP_KREPR_INT));
+}
+int64_t zap_dict_index_str_i64(void *d, void *k) {
+    return zap_dict_index(d, (int64_t)(intptr_t)k, KEY_STR, ZAP_KREPR_STR);
+}
+void *zap_dict_index_str_ptr(void *d, void *k) {
+    return (void *)(intptr_t)zap_dict_index(d, (int64_t)(intptr_t)k, KEY_STR, ZAP_KREPR_STR);
+}
+double zap_dict_index_str_f64(void *d, void *k) {
+    return zap_f64_from_bits(zap_dict_index(d, (int64_t)(intptr_t)k, KEY_STR, ZAP_KREPR_STR));
+}
+int64_t zap_dict_index_fn_i64(void *dp, void *k, void *hashfn, void *eqfn) {
+    ZapDict *d = (ZapDict *)dp;
+    d->hashfn = hashfn;
+    d->eqfn = eqfn;
+    return zap_dict_index(dp, (int64_t)(intptr_t)k, KEY_FN, ZAP_KREPR_GENERIC);
+}
+void *zap_dict_index_fn_ptr(void *dp, void *k, void *hashfn, void *eqfn) {
+    ZapDict *d = (ZapDict *)dp;
+    d->hashfn = hashfn;
+    d->eqfn = eqfn;
+    return (void *)(intptr_t)zap_dict_index(dp, (int64_t)(intptr_t)k, KEY_FN, ZAP_KREPR_GENERIC);
+}
+double zap_dict_index_fn_f64(void *dp, void *k, void *hashfn, void *eqfn) {
+    ZapDict *d = (ZapDict *)dp;
+    d->hashfn = hashfn;
+    d->eqfn = eqfn;
+    return zap_f64_from_bits(zap_dict_index(dp, (int64_t)(intptr_t)k, KEY_FN, ZAP_KREPR_GENERIC));
+}
+int64_t zap_dict_index_f64_i64(void *d, double k) {
+    return zap_dict_index(d, ZAP_DICT_F64_KEY(k), KEY_I64, ZAP_KREPR_F64);
+}
+void *zap_dict_index_f64_ptr(void *d, double k) {
+    return (void *)(intptr_t)zap_dict_index(d, ZAP_DICT_F64_KEY(k), KEY_I64, ZAP_KREPR_F64);
+}
+double zap_dict_index_f64_f64(void *d, double k) {
+    return zap_f64_from_bits(zap_dict_index(d, ZAP_DICT_F64_KEY(k), KEY_I64, ZAP_KREPR_F64));
+}
+
 /* `del d[k]` (#595): remove the entry for `key` by tombstoning its slot, reusing
  * the same open-addressing probe as `zap_dict_set`/`zap_dict_get`. A ZAP_TAG_TOMB
  * tag keeps later keys on the same probe chain reachable; the slot is reclaimed on
- * the next resize. A missing key is a silent no-op, matching the current non-
- * raising dict read `d[k]` (a real `KeyError` is tracked under #22). The vacated
- * key/value words are cleared so the collector does not pin the removed
- * referents. */
+ * the next resize. A missing key is a silent no-op. (CPython's `del d[k]` raises
+ * `KeyError` on a miss; the `d[k]` *read* now does (#2174, `zap_dict_index`), but
+ * aligning `del` is a separate follow-up.) The vacated key/value words are
+ * cleared so the collector does not pin the removed referents. */
 static void zap_dict_del(void *dp, int64_t key, int keykind) {
     ZapDict *d = (ZapDict *)dp;
     if (d->cap == 0) {

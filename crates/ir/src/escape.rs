@@ -113,6 +113,7 @@ fn ty_size(t: Ty) -> u64 {
 fn call_is_non_retaining(func: &str) -> bool {
     const NON_RETAINING: &[&str] = &[
         "zap_dict_get",      // probe: returns the value, never the key
+        "zap_dict_index",    // `d[k]` probe: returns the value or raises KeyError
         "zap_dict_contains", // membership probe
         "zap_set_contains",  // membership probe
         "zap_list_get",      // index-based read
