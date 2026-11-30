@@ -3569,10 +3569,17 @@ static void *zap_dict_key_repr(int64_t key, int keyrepr) {
  * for everything else — a value compare, a later probe, a tombstone, a struct
  * (`fn`) key, or a MISS. On a hit the slot's value word is returned; on a miss a
  * catchable `KeyError` whose message is `repr(key)` is raised. `keyrepr` drives
- * only that message (`zap_panic_typed` does not return). */
-__attribute__((noinline)) static int64_t zap_dict_index_slow(void *dp, int64_t key,
-                                                             int keykind, int keyrepr,
-                                                             uint64_t h) {
+ * only that message (`zap_panic_typed` does not return).
+ *
+ * `cold` (on top of `noinline`): the slow path — a value compare, a later probe,
+ * or a raise — is the rare case, so the optimizer discounts it when costing the
+ * `always_inline` fast path's caller. Without this the throwing call made the
+ * typed wrapper look expensive and the `-O2`/LTO inliner declined to fold the
+ * hot read into the caller (the `lto`/`runtime_opt` regression); with it, the
+ * raising `d[k]` read inlines exactly like the non-raising `zap_dict_get`. */
+__attribute__((noinline, cold)) static int64_t zap_dict_index_slow(void *dp, int64_t key,
+                                                                   int keykind, int keyrepr,
+                                                                   uint64_t h) {
     ZapDict *d = (ZapDict *)dp;
     if (d->cap != 0) {
         uint8_t t = zap_tag(h);
