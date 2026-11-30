@@ -436,6 +436,43 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// True when an integer `base ** exp` has a statically-constant **negative**
+    /// exponent (#2177). CPython promotes this to a float (`2 ** -1 == 0.5`), so
+    /// the result is typed `f64` and lowered through `zap_ipow_neg` rather than
+    /// the integer `zap_ipow`. Only a *fixed-width* integer base/exponent takes
+    /// this path (not `bigint`, whose `**` keeps its own lowering), and the sign
+    /// must be visible at compile time — a runtime-valued exponent cannot change
+    /// the static result type, so a non-constant negative exponent stays on the
+    /// integer path and raises `ValueError` as before (sema mirrors this exact
+    /// predicate so the inferred type and the lowering always agree).
+    pub(super) fn is_int_pow_neg_const(lt: Ty, rt: Ty, exp: &Expr) -> bool {
+        fn is_fixed_int(t: Ty) -> bool {
+            matches!(
+                t,
+                Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+            )
+        }
+        /// Fold a leading-`-`/`+` integer literal to its value; `None` for any
+        /// non-constant form (mirrors sema's `const_int_lit`).
+        fn const_int(e: &Expr) -> Option<i128> {
+            match e {
+                Expr::Int(s, _) => s.replace('_', "").parse::<i128>().ok(),
+                Expr::Unary {
+                    op: ast::UnOp::Neg,
+                    expr,
+                    ..
+                } => const_int(expr).map(|v| -v),
+                Expr::Unary {
+                    op: ast::UnOp::Pos,
+                    expr,
+                    ..
+                } => const_int(expr),
+                _ => None,
+            }
+        }
+        is_fixed_int(lt) && is_fixed_int(rt) && const_int(exp).is_some_and(|v| v < 0)
+    }
+
     pub(super) fn binop(
         &mut self,
         op: AstBin,

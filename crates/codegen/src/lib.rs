@@ -3615,6 +3615,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // to these, so codegen only declares their fixed C signatures.
         self.declare_rt("zap_ipow", &[i.into(), i.into()], Some(i.into()));
         self.declare_rt("zap_powf", &[f.into(), f.into()], Some(f.into()));
+        // `int ** <negative constant>` promotes to f64 (#2177): the base is
+        // widened to double, the (negative) exponent stays an int64, and the
+        // result is a float. `0 ** <negative>` raises ZeroDivisionError, so the
+        // lowering invokes this (an `invoke`, like the other faulting helpers).
+        self.declare_rt("zap_ipow_neg", &[f.into(), i.into()], Some(f.into()));
         // Python built-in `round()` / 3-arg `pow()` helpers (#1381): modular
         // exponentiation, and banker's (ties-to-even) rounding to an int64 / a
         // float64 / an int64-with-power-of-ten.

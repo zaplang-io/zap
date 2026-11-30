@@ -1849,6 +1849,24 @@ int64_t zap_ipow(int64_t base, int64_t exp) {
 /* Floating-point power via libm. */
 double zap_powf(double base, double exp) { return pow(base, exp); }
 
+/* Integer `**` with a statically-constant NEGATIVE exponent (#2177). CPython
+ * promotes `int ** <negative>` to a float (`2 ** -1 == 0.5`), so the lowering
+ * types this form as `f64` and routes it here with the base widened to double
+ * and the (negative) exponent as an int64. `0 ** <negative>` has no value — the
+ * true result is 1/0 — so, like CPython, it raises a catchable
+ * `ZeroDivisionError` ("0.0 cannot be raised to a negative power") rather than
+ * returning an infinity; the lowering therefore emits an `invoke` so a
+ * surrounding `try`/`except` catches it. A non-zero (possibly negative) base
+ * goes through libm `pow`, which is exact for these integer exponents:
+ * `(-2) ** -1 == -0.5`, `10 ** -2 == 0.01`. */
+double zap_ipow_neg(double base, int64_t exp) {
+    if (base == 0.0) {
+        zap_panic_typed(ZAP_EXC_ZERO_DIVISION_ERROR,
+            zap_str_new("0.0 cannot be raised to a negative power", 40));
+    }
+    return pow(base, (double)exp);
+}
+
 /* Forward declaration: `zap_panic` (the `raise`/unwind entry point) is defined
  * further down with the exception glue, but the built-in fault paths above it —
  * integer divide/modulo by zero (EXC-3) and the collection out-of-range faults
