@@ -1,0 +1,74 @@
+== case: fs_error ==
+caught
+== case: fs_file ==
+hello world
+11
+exists
+is_file
+file_not_dir
+dir_is_dir
+gone
+== case: fs_notfound_error ==
+hello-1311
+missing:filenotfound
+missing:oserror
+missing:exception
+missing:not-valueerror
+missing-bytes:filenotfound
+== case: fs_notfound_hierarchy ==
+missing
+as-oserror
+as-exception
+plain-oserror
+oserror-as-exception
+not-valueerror
+== case: fs_temp_file ==
+True
+True
+5
+False
+second close ok
+True
+False
+True
+keep-me
+True
+True
+True
+buffered-content
+temp_file caught
+== case: fs_tempfile ==
+True
+True
+True
+True
+5
+hello
+True
+True
+True
+v1
+second-write-longer
+1
+True
+mkstemp caught
+write_atomic caught
+== case: fs_traversal ==
+scandir:
+a.txt file
+b.txt file
+empty dir
+sub dir
+walk:
+dirs=2 files=2
+  d:empty
+  d:sub
+  f:a.txt
+  f:b.txt
+dirs=0 files=0
+dirs=0 files=1
+  f:c.txt
+copytree-new:
+c.txt
+copytree-existing:
+1

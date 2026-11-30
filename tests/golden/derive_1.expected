@@ -1,0 +1,50 @@
+== case: derive_csv_codec_shadow ==
+True
+True
+True
+True
+True
+True
+== case: derive_eq_shadow ==
+True
+True
+False
+False
+False
+False
+== case: derive_forwarding_stub ==
+10
+20
+== case: derive_json_decode_enum ==
+True
+True
+True
+True
+True
+== case: derive_json_decode_nested_collection ==
+True
+True
+True
+True
+True
+True
+True
+True
+True
+== case: derive_json_encode_aws_hooks ==
+True
+True
+True
+True
+True
+== case: derive_yaml_list_dict_field ==
+3
+1
+3
+2
+b
+9
+1
+0
+0
+0

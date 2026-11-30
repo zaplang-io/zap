@@ -1,0 +1,17 @@
+== case: derive_json_nested_collection_field ==
+2
+2
+3
+5
+2
+7
+1
+9
+0
+0
+0
+0
+== case: derive_repr_shadow ==
+True
+True
+False
