@@ -8,7 +8,7 @@
 //! `Ty`, so `zapc_sema::Ty` is unchanged; the records and helpers are `pub` here
 //! because the `Checker` (now in a separate crate) builds and reads them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use zapc_syntax::ast::{BinOp, Type};
 use zapc_syntax::span::Span;
@@ -665,6 +665,19 @@ pub struct TypeMap {
     /// expression's span (#1383, e.g. `issubclass`). Separate from `by_span`
     /// because it carries a *value*, not a type.
     const_bool: HashMap<Span, bool>,
+    /// Spans of `Name` uses the checker flow-narrowed from `Optional[T]` to its
+    /// payload `T` (#2175, D-0014). Recorded explicitly instead of re-derived in
+    /// lowering from "by_span shows a concrete non-Optional type here while the
+    /// binding is physically Optional": by_span is span-keyed and the built-in
+    /// prelude shares the user source's byte-offset space, so a prelude
+    /// occurrence's recorded type can be overwritten by a colliding user
+    /// expression (last-write-wins). That collision made a prelude Optional
+    /// method's own `self` look narrowed and crashed codegen (#2234); keying the
+    /// narrowing on the checker's actual decision takes the inference out of the
+    /// collision-prone type lookup. Still span-keyed, so a residual collision is
+    /// possible, but only against a genuine user narrowing site (far rarer) and
+    /// is superseded by the span-uniqueness hardening tracked in the epic.
+    narrowed: HashSet<Span>,
 }
 
 impl TypeMap {
@@ -701,7 +714,22 @@ impl TypeMap {
         Self {
             by_span,
             const_bool,
+            narrowed: HashSet::new(),
         }
+    }
+
+    /// Replace the set of flow-narrowed `Name`-use spans (#2175, #2234). Called by
+    /// the checker when folding its facts into the map; see the `narrowed` field.
+    pub fn set_narrowed<I: IntoIterator<Item = Span>>(&mut self, spans: I) {
+        self.narrowed = spans.into_iter().collect();
+    }
+
+    /// Whether the checker flow-narrowed the `Name` use at `span` from
+    /// `Optional[T]` to its payload `T` (#2175, D-0014). Lowering unwraps the
+    /// physical `Optional` at exactly these uses; see the `narrowed` field for why
+    /// this is an explicit set rather than a `type_at`-derived inference (#2234).
+    pub fn is_narrowed(&self, span: Span) -> bool {
+        self.narrowed.contains(&span)
     }
 
     /// The compile-time boolean folded at `span` (#1383), or `None` if the
@@ -1720,6 +1748,31 @@ pub fn primitive_name(ty: &Ty) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_narrowed_is_explicit_not_type_derived_2234() {
+        // #2234 invariant: `is_narrowed` reflects ONLY the spans the checker
+        // explicitly recorded as flow-narrowed (#2175), never "a concrete
+        // non-`Optional` type happens to sit at this span". Lowering used to infer
+        // the latter, but `by_span` is keyed by a raw byte offset and the built-in
+        // prelude shares that offset space with user source (last-write-wins), so a
+        // colliding user type could make a prelude `Optional` method's own `self`
+        // look narrowed and crash codegen (inkwell "expected PointerValue"). The two
+        // notions must stay strictly separate.
+        let sp = Span::new(10, 14);
+        let other = Span::new(20, 24);
+        let mut m = TypeMap::from_records(vec![(sp, Ty::Bool), (other, Ty::Int64)]);
+        // A concrete non-`Optional` type at a span is NOT on its own a narrowing.
+        assert!(!m.is_narrowed(sp));
+        assert!(!m.is_narrowed(other));
+        // Only the explicit set marks a span narrowed.
+        m.set_narrowed(vec![sp]);
+        assert!(m.is_narrowed(sp));
+        assert!(!m.is_narrowed(other));
+        // The narrowed set does not perturb the type table.
+        assert_eq!(m.type_at(sp), Some(&Ty::Bool));
+        assert_eq!(m.type_at(other), Some(&Ty::Int64));
+    }
 
     fn fn_ty(params: Vec<Ty>, ret: Ty) -> Ty {
         Ty::Func(Box::new(FnSig {
