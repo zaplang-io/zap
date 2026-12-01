@@ -83,6 +83,32 @@ fn leaf_with_head_allocs_and_pins() {
 }
 
 #[test]
+fn pin_bytearray_pins_the_data_buffer() {
+    // `with pin(bytearray)` pins the SEPARATE data buffer and reads its length via
+    // the bytearray-specific accessors (not the `{len;data}` buf_ptr/buf_len path).
+    let insts = lower_main_insts(
+        "extern \"c\":\n    def c_sum(cptr[cvoid] p, int64 n) -> int64\n\
+         def main():\n    auto ba = bytearray(b\"abc\")\n    with pin(ba) as p:\n        c_sum(p.ptr, p.len)\n",
+    );
+    assert_eq!(
+        calls_to(&insts, "zap_ffi_pin_bytearray"),
+        1,
+        "pins the data buffer"
+    );
+    assert_eq!(
+        calls_to(&insts, "zap_ffi_bytearray_len"),
+        1,
+        "reads the live length"
+    );
+    assert!(
+        calls_to(&insts, "zap_ffi_unpin") >= 1,
+        "unpins the data buffer at block exit"
+    );
+    // The inline-buffer accessors are NOT used for a bytearray.
+    assert_eq!(calls_to(&insts, "zap_ffi_buf_ptr"), 0);
+}
+
+#[test]
 fn ffi_to_cstr_and_from_cstr_are_throwing_calls() {
     // `ffi.to_cstr` can raise ValueError (embedded NUL), `ffi.from_cstr` on NULL,
     // so both lower to an `Invoke` inside the `try` (catchable).

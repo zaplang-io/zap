@@ -109,6 +109,27 @@ fn leaf_rejects_wrong_arity() {
     );
 }
 
+// ---- with pin(bytearray) (FFI-4 extends the FFI-3 str/bytes borrow) ---------
+
+#[test]
+fn pin_accepts_bytearray() {
+    // `bytearray`'s separate atomic data buffer is a pinnable (ptr, len) borrow.
+    assert_ok(
+        "extern \"c\":\n    def c_sum(cptr[cvoid] p, int64 n) -> int64\n\
+         def main():\n    auto ba = bytearray(b\"abc\")\n    with pin(ba) as p:\n        c_sum(p.ptr, p.len)\n",
+    );
+}
+
+#[test]
+fn pin_rejects_a_list() {
+    // A non-byte-buffer (a list) is still rejected; numeric `array` stays a
+    // tracked follow-up, not silently accepted.
+    assert_code(
+        "def main():\n    auto xs = [1, 2, 3]\n    with pin(xs) as p:\n        print(p.len)\n",
+        "ZAP5146",
+    );
+}
+
 // ---- ffi.to_cstr / ffi.from_cstr -------------------------------------------
 
 #[test]

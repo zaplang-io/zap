@@ -58,7 +58,7 @@ dropped handle leaks nothing; after an explicit `release()` the later auto-unroo
 of the old id is a no-op (the generation moved on). `ffi.unroot(id)` is the
 low-level escape hatch.
 
-### C. Finalizer-backed C-resource release — runtime now, spelling held
+### C. Finalizer-backed C-resource release
 
 The runtime reuses the shipped #92 `zap_gc_register_finalizer` **exactly** (no new
 mechanism): `zap_ffi_on_finalize(obj, free_fn, raw)` registers a monomorphized
@@ -67,12 +67,13 @@ free function applied to the wrapped `cptr` — **exactly once**, post-sweep in
 ordinary mutator context (where a plain C free is safe, as `Py_DECREF` is for the
 ZapPy wrapper), backend-uniform (Boehm forwards to `GC_register_finalizer`).
 
-The **user-facing spelling** — a `@c_free(fn)` decorator vs the `ffi.on_finalize(
-obj, fn, raw)` builtin — is new permanent language surface and is **held for the
-maintainer's sign-off**. The wiring is a thin front over the runtime register (a
-sema + lowering intercept that takes the free fn's address via `Inst::FuncAddr`),
-so the spelling can be swapped without touching the runtime. This PR ships the
-builtin spelling provisionally; a decorator is a front-only change if chosen.
+The **accepted v1 user-facing spelling** is the `ffi.on_finalize(obj, fn, raw)`
+builtin (merged in #2236, Experimental). A `@c_free(fn)` decorator was considered
+as an alternative but is **not in v1** — it is a possible future ergonomic sugar
+over the same runtime register, not a replacement. The builtin is a thin front
+over the runtime register (a sema + lowering intercept that takes the free fn's
+address via `Inst::FuncAddr`), so such sugar, if ever added, is a front-only change
+that does not touch the runtime contract.
 
 ### D. cstr / slice marshalling
 
@@ -86,8 +87,10 @@ Zap `str`/`bytes` are GC objects, not NUL-terminated, and may be non-ASCII:
 - **`ffi.from_cstr(p) -> str`** COPIES a C `const char*` (`strlen` + fresh GC
   `str`); a NULL pointer raises `ValueError` (distinct from `""`). Zap takes an
   independent copy; the C buffer's lifetime is C's concern.
-- **`str`/`bytes` → `(ptr, len)`** for an existing buffer is the shipped
-  `with pin(buf)` (FFI-3) — a BORROW, no copy.
+- **`str`/`bytes`/`bytearray` → `(ptr, len)`** for an existing buffer is
+  `with pin(buf)` — a BORROW, no copy. FFI-3 shipped `str`/`bytes`; FFI-4 extends
+  it to `bytearray`, pinning its SEPARATE contiguous atomic `data` buffer (`p.ptr`/
+  `p.len` are `data`/`len`). Numeric `array` is deferred (#2237, see below).
 - **All raw C pointer types interconvert** at the boundary (`cptr[T]` ↔ `cstr` ↔
   `cptr[cvoid]`): C does no pointer-type checking, and this is what makes a pinned
   `to_cstr` result (`p.ptr : cptr[cvoid]`) usable with a `cstr` parameter. A Zap
@@ -122,13 +125,15 @@ FFI-3).
 
 ## Scope / what this does NOT do
 
-- The **finalizer spelling** (`@c_free` vs `ffi.on_finalize`) awaits the
-  maintainer's sign-off; only the runtime + a provisional builtin front ship here.
-- `bytearray` and numeric-`array` → `(ptr, len)` borrow of an EXISTING container is
-  a tracked follow-up under #539: numeric `array` is strided/multi-dimensional
-  (`ZapArray` ndim/dims/strides/data), so handing it to C as `(ptr, len)` needs its
-  own contiguity + element-layout design decision, and `with leaf(n)` already
-  covers the fresh-buffer case. str/bytes `(ptr, len)` ships via `with pin`.
+- A `@c_free` decorator as finalizer sugar is **not in v1** — `ffi.on_finalize` is
+  the accepted v1 surface (see §C); the decorator is a possible future follow-up.
+- `bytearray` → `(ptr, len)` borrow **ships** here (`with pin(bytearray)` pins its
+  separate contiguous atomic `data` buffer — the same proven shape as the bytes
+  borrow). Numeric-`array` → `(ptr, len)` borrow is a tracked follow-up **#2237**
+  under epic #539: `ZapArray` is strided/multi-dimensional (ndim/dims/strides/data),
+  so handing it to C as `(ptr, len)` needs its own contiguity + element-layout /
+  dtype→C design decision, and `with leaf(n)` already covers the fresh-buffer case.
+  str/bytes `(ptr, len)` ships via `with pin`.
 - No `cfn` callbacks (FFI-6 #546); no library link driver (FFI-7 #549).
 
 ## Validation

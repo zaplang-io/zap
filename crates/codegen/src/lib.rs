@@ -2369,6 +2369,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_ffi_unpin", &[ptr.into()], None);
         self.declare_rt("zap_ffi_buf_ptr", &[ptr.into()], Some(ptr.into()));
         self.declare_rt("zap_ffi_buf_len", &[ptr.into()], Some(i64t.into()));
+        // FFI-4 (#544): `with pin(bytearray)` — pin the SEPARATE atomic `data`
+        // buffer (not the `{len,cap,data}` header) and read its length. `p.ptr` is
+        // the data buffer directly, `p.len` is the live length.
+        self.declare_rt("zap_ffi_pin_bytearray", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_bytearray_len", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_root", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_unroot", &[i64t.into()], None);
         // FFI-4 (#544) memory/lifetime surface (`ffi.*`, docs/design/c-ffi.md §5):

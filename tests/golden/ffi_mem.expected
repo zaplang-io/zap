@@ -1,3 +1,5 @@
+== case: bytearray_sum ==
+294
 == case: cstr_selftest ==
 1
 == case: cstr_strlen ==
