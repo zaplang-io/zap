@@ -350,8 +350,15 @@ struct StructCtx {
     names: Vec<String>,
     fields: Vec<Vec<(String, Ty)>>,
     /// Struct ids that are `value struct`s (value types, D-0051). A value struct
-    /// has value semantics: copied on assign/pass/return (no shared identity).
+    /// has value semantics: copied on assign/pass/return (no shared identity). A
+    /// `@repr(c)` struct (#542) is always one too (it is a C-ABI value aggregate),
+    /// so it is inserted here as well as in [`Self::repr_c_ids`].
     value_ids: HashSet<u32>,
+    /// Struct ids that are `@repr(c)` C-ABI aggregates (C FFI, FFI-2 / #542).
+    /// Carried onto [`zapc_ir_core::StructLayout::repr_c`] so codegen pins the C
+    /// layout; a superset relationship with [`Self::value_ids`] (every `@repr(c)`
+    /// struct is a value aggregate, but not vice versa).
+    repr_c_ids: HashSet<u32>,
     /// Struct ids that are `@scoped` (#876, D-0159), explicit or closed under
     /// contagion (a struct owning a `@scoped` field is itself `@scoped`). Drives
     /// the `with`-lowering auto-teardown drop-glue: an owner's owned `@scoped`
@@ -1205,6 +1212,7 @@ pub fn lower_module_opts_with_types_located(
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
     let mut value_ids: HashSet<u32> = HashSet::new();
+    let mut repr_c_ids: HashSet<u32> = HashSet::new();
     for item in &module.items {
         match item {
             ast::Item::Struct(s) => {
@@ -1212,9 +1220,15 @@ pub fn lower_module_opts_with_types_located(
                 ids.insert(s.name.clone(), sid);
                 names.push(s.name.clone());
                 // Record the value-vs-reference kind (D-0051); a `value struct`
-                // gets value semantics at lowering.
-                if s.is_value {
+                // gets value semantics at lowering. A `@repr(c)` struct (#542) is
+                // a C-ABI value aggregate, so it is a value struct too even when
+                // not written `value struct` (sema validates its field types).
+                let repr_c = ast::is_repr_c(&s.decorators);
+                if s.is_value || repr_c {
                     value_ids.insert(sid);
+                }
+                if repr_c {
+                    repr_c_ids.insert(sid);
                 }
                 // A struct method generator (I#429): same synthetic state struct
                 // as a free generator, keyed on the mangled `Struct__method` so
@@ -1875,6 +1889,7 @@ pub fn lower_module_opts_with_types_located(
         names,
         fields,
         value_ids,
+        repr_c_ids,
         scoped_structs,
         exception_parents,
         enums,
@@ -2223,6 +2238,7 @@ pub fn lower_module_opts_with_types_located(
             is_value: ctx.is_value_struct(sid as u32),
             inline: false, // set in the post-pass below, once all layouts exist
             packed: ctx.packed_layouts.get(&(sid as u32)).cloned(),
+            repr_c: ctx.repr_c_ids.contains(&(sid as u32)),
         });
     }
     // Module-level `const` state (D-0112, #658 Phase 1): lower the const
@@ -2439,6 +2455,8 @@ pub fn lower_module_opts_with_types_located(
             is_value: false,
             inline: false, // set in the post-pass below
             packed: None,
+            // A tuple is an anonymous Zap value aggregate, never a C-ABI struct.
+            repr_c: false,
         });
     }
 
@@ -2627,6 +2645,25 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // no new IR type, no GC root. The represented type is a compile-time-
             // only distinction (sema `Ty::TypeVal`); every `Type[..]` is one
             // scalar id.
+            // C FFI type vocabulary (FFI-2 / #542, `docs/design/c-ffi.md` §4).
+            // The `c_*` platform-width aliases erase to the same fixed-width ZIR
+            // scalar their canonical spelling does — C `int` is 32-bit, `long`
+            // 64-bit, `size_t` pointer-width (`u64` here, like `usize`), `char`
+            // one byte — on the supported LP64 targets (sema keeps them distinct
+            // `Ty` only for diagnostics). `cstr` (`const char*`), `cvoid` inside a
+            // `cptr` (`void*`), and every `cptr[T]` (`T*`) lower to the single raw
+            // [`Ty::CPtr`] — physically an opaque `ptr`, but GC-transparent
+            // (excluded from `is_ptr`), so a `@repr(c)` struct whose only pointers
+            // are C pointers is a collector leaf. A bare `cvoid` (a no-value extern
+            // return) is `Void`; it is never a valid field/value type (sema
+            // rejects it as a `@repr(c)` field).
+            "c_int" => Ok(Ty::I32),
+            "c_long" => Ok(Ty::I64),
+            "c_size" => Ok(Ty::U64),
+            "c_char" => Ok(Ty::I8),
+            "cstr" => Ok(Ty::CPtr),
+            "cvoid" => Ok(Ty::Void),
+            "cptr" => Ok(Ty::CPtr),
             "Type" => Ok(Ty::I64),
             "list" => {
                 let e = match args.first() {
@@ -3126,6 +3163,16 @@ fn elem_kind(t: Ty, nested: &RefCell<NestedInterner>) -> Result<Elem, LowerError
             "collections of unsigned-integer elements are not supported yet (use array[uint8] for dense byte data)",
         )),
         Ty::Void => Err(err("a collection element cannot be void")),
+        // A raw C pointer (#542) is deliberately **not** storable in a Zap GC
+        // collection: the collection would hold it in a traced `Elem::Ptr` slot,
+        // and the precise collector would then scan foreign (non-Zap) memory. C
+        // pointers live in `cptr` locals, `@repr(c)` struct fields, and (in FFI-3)
+        // across the call boundary — not in `list`/`dict`/`set`/`channel`.
+        Ty::CPtr => Err(err(
+            "a raw C pointer (`cptr`/`cstr`) cannot be stored in a Zap collection \
+             (it would be traced as a GC reference); keep it in a `cptr` binding \
+             or a `@repr(c)` struct field",
+        )),
     }
 }
 

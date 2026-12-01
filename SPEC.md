@@ -1578,6 +1578,58 @@ link:
 **contextual keywords**: they are recognized only in these block slots and stay
 ordinary identifiers everywhere else.
 
+### 13.2 C FFI — type & ABI mapping and `@repr(c)` (experimental, FFI-2 / #542)
+
+FFI-2 gives the FFI **type vocabulary** meaning in the type system and adds the
+`@repr(c)` C-ABI struct layout (`docs/design/c-ffi.md` §4). The FFI type names
+resolve as ordinary type expressions **anywhere** — a plain declaration, a `def`
+signature, or inside an `extern "c":` block. An `extern` block stays
+**non-callable**: FFI-2 resolves and checks the signature types but binds no
+callable function (the call boundary + GC pinning are FFI-3 / #543).
+
+| Zap | C | Notes |
+|---|---|---|
+| `int8`/`int16`/`int32`/`int64`, `uint8`…`uint64` | `int8_t`…`uint64_t` | fixed-width |
+| `c_int`, `c_long`, `c_size`, `c_char` | `int`, `long`, `size_t`, `char` | platform aliases → `int32`/`int64`/`usize`/`int8` (LP64: x86-64 / aarch64) |
+| `float32` / `float64` | `float` / `double` | |
+| `bool` | `_Bool` | 1 byte |
+| `cptr[T]` | `T*` | raw, **non-GC** pointer |
+| `cvoid` / `cptr[cvoid]` | `void` / `void*` | opaque |
+| `cstr` | `const char*` | NUL-terminated |
+
+- The `c_*` names are **aliases** — spellings of the matching fixed-width scalar,
+  with no new type identity. They are the platform-width mapping targets (C `long`
+  is 64-bit, `size_t` pointer-width unsigned) on the supported targets; other ABIs
+  (e.g. Windows LLP64) are out of scope.
+- `cptr[T]`, `cstr`, and `cvoid` are **raw C pointers / the C `void`**, distinct
+  from every Zap reference type. A C pointer is **non-GC** (the collector never
+  traces it) and takes part in **no implicit conversion** with a Zap type, so a Zap
+  `str`/`bytes`/reference never silently crosses the boundary; marshalling helpers
+  are FFI-3. `cptr[T]` needs exactly one pointee type (a bare `cptr` is an error);
+  a C pointer cannot be stored in a Zap `list`/`dict`/`set`/`channel`.
+- A **C-compatible aggregate** uses the `@repr(c)` decorator on a `struct`:
+
+  ```python
+  @repr(c)
+  struct Timespec:
+      int64 tv_sec
+      int64 tv_nsec
+  ```
+
+  `@repr(c)` makes the struct a **C-ABI value aggregate**: fields laid out in
+  declared order with the target's natural C padding/alignment, passed and returned
+  by value. It confers this value-aggregate representation whether or not the struct
+  is also written `value struct` (a plain reference struct, D-0023, has a heap
+  header and an unspecified layout, unsuitable for C). Every field must be a C-ABI
+  type — a fixed-width integer, a `c_*` alias, `float32`/`float64`, `bool`, `char`,
+  a raw pointer (`cptr[T]`/`cstr`), or an I#173 C bitfield. A GC reference (`str`,
+  `bytes`, a collection, `Optional[...]`, a class instance) is rejected, so the
+  aggregate holds no GC pointers and stays a collector leaf. `@repr(...)` accepts
+  only the `c` keyword. A **nested** `@repr(c)`-struct-in-struct field is a tracked
+  follow-up (its correct inline layout is not yet emitted) and is rejected for now.
+
+The C-FFI surface ships **Experimental** (STABILITY.md §1.5/§4).
+
 ## 14. Regular expressions (D-0010)
 
 Perl-style literals with PCRE2; `m`/`s` prefixes required. Full details in

@@ -230,6 +230,35 @@ pub enum Ty {
     /// handle families distinct (an HMAC context is not a hash context), so the
     /// one mechanism also covers the streaming-hash handle (#1934).
     CryptoCtx(CryptoCtxKind),
+    /// A **raw, non-GC C pointer** `cptr[T]` (C FFI, FFI-2 / #542,
+    /// `docs/design/c-ffi.md` §4): the Zap spelling of a C `T*`. Unlike every Zap
+    /// reference type (`str`, collections, structs, …) it is **not** a GC-managed
+    /// pointer — it addresses memory outside the Zap heap (C's `malloc` arena, a
+    /// borrowed payload, a C-owned handle), so the precise collector never traces
+    /// it (its IR type [`zapc_ir_core::Ty::CPtr`] is excluded from `is_ptr`). It
+    /// carries its pointee type `T` purely for source fidelity and diagnostics;
+    /// C pointers are untyped at the ABI, so every `cptr[T]` lowers to the one
+    /// untyped machine-word IR pointer. It takes part in **no implicit
+    /// conversion** (the `from == to` fast path in [`assignable`] admits only an
+    /// identical `cptr[T]`; every cross-type pair falls to `_ => false`), so a
+    /// Zap reference can never silently flow into a C pointer or vice versa.
+    /// `cptr[cvoid]` is the opaque `void*`. Pinning / marshalling across an actual
+    /// `extern "c"` call is the FFI-3 (#543) boundary, not modeled here.
+    CPtr(Box<Ty>),
+    /// A **C string** `cstr` → `const char*` (C FFI, FFI-2 / #542; §4): a raw,
+    /// non-GC, NUL-terminated byte pointer. It is **not** a Zap `str` (a GC object
+    /// with a length header, D-0025); the two never implicitly convert — crossing
+    /// the boundary copies or borrows a pinned payload through the FFI runtime
+    /// (FFI-3). Modeled as its own type (rather than `cptr[c_char]`) so a
+    /// diagnostic can name it and a later marshalling layer can special-case it;
+    /// it lowers to the same untyped IR pointer as [`Ty::CPtr`].
+    CStr,
+    /// The C **`void`** type `cvoid` (C FFI, FFI-2 / #542; §4): the opaque,
+    /// valueless C type. Meaningful only as `cptr[cvoid]` (the `void*` opaque
+    /// pointer) and as a bodyless-extern no-value return; it has no Zap values of
+    /// its own. Lowers to the IR unit/void (a bare `cvoid`) or, inside a `cptr`,
+    /// to the untyped pointer.
+    CVoid,
     /// A user-defined type (struct/enum), treated opaquely for now.
     Named(String),
     /// A **generic interface instantiated at value positions** (#1428):
@@ -463,6 +492,10 @@ impl Ty {
             // a rejection diagnostic reads "found HMAC context handle" rather
             // than an internal spelling.
             Ty::CryptoCtx(CryptoCtxKind::Hmac) => "HMAC context handle".into(),
+            // C FFI types (#542) print as their Zap source spellings.
+            Ty::CPtr(t) => format!("cptr[{}]", t.display()),
+            Ty::CStr => "cstr".into(),
+            Ty::CVoid => "cvoid".into(),
             Ty::Named(n) => n.clone(),
             // A generic interface instantiation prints `Iface[A, B]` (#1428),
             // the spelling a diagnostic names so a conformance failure points at
@@ -601,6 +634,12 @@ impl Ty {
             // with `auto` and passed to the HMAC functions — those flows never
             // need an AST form — it simply cannot appear as a generic argument.
             Ty::CryptoCtx(_) => return None,
+            // C FFI types (#542) bridge back to their source annotations for
+            // fidelity. A `cptr[T]` whose pointee cannot bridge fails closed like
+            // any other composite element.
+            Ty::CPtr(t) => named("cptr", vec![t.to_ast_type()?]),
+            Ty::CStr => named("cstr", vec![]),
+            Ty::CVoid => named("cvoid", vec![]),
             // A function value has no spellable generic-argument AST form here and
             // must not bridge into monomorphization (fail-closed, exactly as the
             // old `Ty::Unknown` modeling did). Its IR type is reconstructed from

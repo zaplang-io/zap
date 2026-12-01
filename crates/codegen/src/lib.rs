@@ -5344,7 +5344,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             Ty::Enum(_) => self.ctx.i64_type().into(),
             Ty::F32 => self.ctx.f32_type().into(),
             Ty::F64 => self.ctx.f64_type().into(),
-            Ty::Ptr
+            // A raw C pointer (#542) is physically the same opaque `ptr` as every
+            // GC reference — the GC-transparency is a ZIR-level distinction
+            // (`is_ptr`), not a different machine type.
+            Ty::CPtr
+            | Ty::Ptr
             | Ty::Void
             | Ty::Struct(_)
             | Ty::List(_)
