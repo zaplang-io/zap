@@ -41,6 +41,14 @@ fn lower(
             });
             Ok(Some((lowerer.iconst(Ty::I32, 0), Ty::I32)))
         }
+        // FFI-3 (#543) GC-contract self-tests (handle survives GC; finalizer-based
+        // C-resource release). Plain runtime calls — they drive a collection and
+        // so must NOT be wrapped in the extern syscall bracket. Each returns an
+        // int64 result code the golden asserts.
+        "_ffi_root_selftest" => Ok(Some(call0(lowerer, "zap_ffi_root_selftest", Ty::I64))),
+        "_ffi_finalizer_selftest" => {
+            Ok(Some(call0(lowerer, "zap_ffi_finalizer_selftest", Ty::I64)))
+        }
         _ => Ok(None),
     }
 }

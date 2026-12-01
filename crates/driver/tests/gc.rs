@@ -258,6 +258,56 @@ fn immix_runs_finalizers_once_each() {
     );
 }
 
+/// C FFI handle rooting (FFI-3 / #543, docs/design/c-ffi.md §2.2 Rules 1+2): a
+/// Zap pointer C retains across a safepoint is registered with `zap_ffi_root`,
+/// which keeps it live AND pinned. `runtime._ffi_root_selftest()` roots a fresh
+/// GC string, drops the only Zap reference, forces a collection, and confirms the
+/// rooted object survived and stayed readable at the SAME address (the precise
+/// moving collector marked it in place via the FFI pin pass, so C's raw pointer
+/// never dangled); then it unroots and collects again. Returns 1 on success.
+/// Immix-only: the precise collector would reclaim an un-rooted object here (under
+/// Boehm the C-local reference is conservatively scanned, so the test proves
+/// nothing), making this the meaningful parity gate for the handle contract.
+#[test]
+fn immix_ffi_root_handle_survives_gc() {
+    let src = "def main():\n    print(runtime._ffi_root_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI root self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "rooted handle must survive a collection, pinned in place and intact; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// C FFI finalizer-based resource release (FFI-3 / #543, §5 — the `Conn`→`PQfinish`
+/// pattern): a Zap wrapper for a C resource registers a finalizer (the shipped
+/// ticket-#92 mechanism) that frees the C resource when the wrapper becomes
+/// unreachable, exactly once. `runtime._ffi_finalizer_selftest()` registers a
+/// counting finalizer on a fresh wrapper, drops it, forces two collections, and
+/// returns the run count — 1 iff the resource is released once and never
+/// double-freed. Immix-only (deterministic prompt collection of the unreachable
+/// wrapper); under Boehm's conservative scan collection is not guaranteed prompt.
+#[test]
+fn immix_ffi_finalizer_frees_resource_once() {
+    let src = "def main():\n    print(runtime._ffi_finalizer_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI finalizer self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "an FFI resource finalizer must run exactly once; stdout={stdout:?} \
+         stderr={stderr:?}"
+    );
+}
+
 /// #586 (residual after #583/#584): the heap-pointer (`str`) fields of a by-value
 /// `value struct` held across a collection must stay rooted. Such an aggregate
 /// lives in a stack *spill* slot (the D-0051 param/ret spill); its interior `str`

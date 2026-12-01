@@ -1629,6 +1629,52 @@ callable function (the call boundary + GC pinning are FFI-3 / #543).
   follow-up (#2224 — its correct inline layout is not yet emitted) and is rejected
   for now.
 
+### 13.3 C FFI — call boundary + `pin` (experimental, FFI-3 / #543)
+
+FFI-3 makes an `extern "c"` function **callable**. A call uses the function's bare
+C name (never module-mangled) and type-checks its arguments against the declared C
+signature, exactly like a free function:
+
+```python
+extern "c":
+    def PQconnectdb(cstr dsn) -> cptr[PGconn]
+    def PQstatus(cptr[PGconn] conn) -> int32
+    def PQfinish(cptr[PGconn] conn) -> cvoid
+
+auto conn = PQconnectdb(dsn)       # a direct C call at a GC-safe boundary
+```
+
+- Every `extern "c"` call is a **direct** C call wrapped in a GC-safe boundary
+  (the FFI-0 / #540 syscall bracket): the calling thread becomes a safepoint for
+  the duration — its last Zap frame is the collector's root set, the C frames
+  opaque — and hands off its scheduler processor, so a blocking C call does not
+  stall other coroutines. A C function cannot raise a Zap exception.
+- A signature may use only **C-boundary types**: the fixed-width integers, `usize`,
+  `float32`/`float64`, `bool`, `char`, the `c_*` aliases, and the raw pointers
+  `cptr[T]`/`cstr`/`cvoid`. A Zap GC value (`str`, `bytes`, a collection,
+  `Optional[...]`, a tuple, a class instance) may **not** cross directly — pass a
+  `cptr`/`cstr`, or pin it (below). A `@repr(c)` struct crosses **by pointer only**
+  in this version (`cptr[T]`); by-value aggregate passing is a tracked follow-up
+  (#2225). A non-boundary type is rejected (`ZAP5145`).
+
+To hand a Zap heap buffer's address to C, **pin** it for the duration with a
+`with` region, so the moving collector neither relocates nor frees it:
+
+```python
+bytes buf = read_some_bytes()
+with pin(buf) as p:
+    c_write(fd, p.ptr, p.len)      # p.ptr : cptr[cvoid], p.len : int64
+```
+
+`pin(x)` accepts a `bytes` or `str` (buffer marshalling for `bytearray`/`array` is
+a later ticket); a non-pinnable operand is rejected (`ZAP5146`). The buffer is
+unpinned automatically at block exit on **every** path, including an exception
+unwinding out of the region, so a pin is never leaked. A pointer C retains past the
+call is held through a rooted handle (FFI-4); a C resource is freed by a finalizer
+on its Zap wrapper (`PQfinish`-style, reusing ticket #92). Dereferencing a `cptr`
+and the raw `extern` layer are **unsafe** — the safe wrapper upholds the pin/root
+rules and exposes only safe Zap types.
+
 The C-FFI surface ships **Experimental** (STABILITY.md §1.5/§4).
 
 ## 14. Regular expressions (D-0010)

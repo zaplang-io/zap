@@ -1627,6 +1627,23 @@ pub struct Module {
     /// are ordinary [`Func`]s in [`Self::funcs`]. Empty when no function is
     /// multiversioned.
     pub multiversion_groups: Vec<MvGroup>,
+    /// `extern "c":` foreign functions declared in the program (C FFI, FFI-3 /
+    /// #543). Each is a bodyless C symbol a call targets directly (wrapped in the
+    /// FFI-0 boundary bracket); codegen declares an external LLVM function per
+    /// entry so the direct `call` resolves and the linker binds it to the C
+    /// library. Empty when the program uses no `extern "c"` block.
+    pub extern_fns: Vec<ExternSig>,
+}
+
+/// The signature of one `extern "c"` foreign function (C FFI, FFI-3 / #543): a
+/// bare C symbol `name` with C-boundary parameter/return [`Ty`]s. Codegen
+/// declares an external LLVM function from this; there is no body.
+#[derive(Clone, Debug)]
+pub struct ExternSig {
+    /// The bare C symbol name (never module-mangled).
+    pub name: String,
+    pub params: Vec<Ty>,
+    pub ret: Ty,
 }
 
 // --- textual form (for `zapc ir` and tests) ---

@@ -2073,6 +2073,27 @@ struct arena:
         pass
 
 
+# pin — exclude a Zap heap buffer from the moving collector for a block so its
+# address can be handed to C (C FFI, FFI-3 / #543; docs/design/c-ffi.md §2.2
+# Rule 1, §5). `with pin(buf) as p:` exposes `p.ptr` (the raw payload base, as a
+# `cptr[cvoid]`) and `p.len` (its byte length). The with-head `pin(...)` and the
+# block teardown are COMPILER INTRINSICS: lowering recognizes a `pin` with-head
+# and emits the runtime pin calls (zap_ffi_pin / zap_ffi_unpin —
+# crates/ir/src/lower/stmts.rs), never this Zap body. The struct exists only so
+# `p` has a type, `p.ptr` / `p.len` type-check, and `Pin` satisfies the
+# `__enter__`/`__exit__` context-manager protocol (I#185). The field values are
+# produced by `zap_ffi_pin`, not by this body.
+struct Pin:
+    cptr[cvoid] ptr
+    int64 len
+
+    def __enter__(self) -> Pin:
+        return self
+
+    def __exit__(self):
+        pass
+
+
 # The parsed form of one `Set-Cookie` header value (#989, D-0231), returned by
 # `http.parse_set_cookie(value)`. Field order is load-bearing: the lowering sets
 # fields by index (name 0 … same_site 8). Absent string attributes are empty and
@@ -4119,6 +4140,13 @@ fn references_prelude(module: &Module) -> bool {
         // `arena` struct ships in the prelude, injected for any program that names
         // it (`with arena(...) as a:`).
         "\"arena\"",
+        // The FFI `pin` region (C FFI, FFI-3 / #543): the `Pin` handle struct
+        // ships in the prelude, injected for any program that names `pin`
+        // (`with pin(buf) as p:`) or the `Pin` type directly. Over-injection for
+        // an unrelated local named `pin` is harmless: the unused struct emits no
+        // code.
+        "\"pin\"",
+        "\"Pin\"",
         // The keep-alive `http.Client` (#990, D-0230): the `HttpClient` struct +
         // `__http_client` factory ship in the prelude, injected for any program
         // that names the `http` module (so `http.Client(...)` — which parses to

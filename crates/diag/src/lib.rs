@@ -1046,6 +1046,27 @@ define_codes! {
          any non-`@repr(c)` struct (its Zap layout is unspecified, D-0051, so it \
          must not be embedded into a C aggregate). Marshal a Zap `str`/`bytes` \
          across the boundary with a `cstr`/`cptr` instead of storing it inline.";
+    ZAP5145 = 5145 : "non-C type in an `extern \"c\"` signature",
+        "Every parameter and return type of an `extern \"c\"` function (C FFI, \
+         FFI-3 / #543) must be a C-boundary type so the call is a direct C call \
+         with no marshalling interpreter. Allowed: the fixed-width integers \
+         (`int8/16/32/64`, `uint8/16/32/64`), `usize`, `float32`/`float64`, \
+         `bool`, `char`, the `c_*` aliases, and the raw pointers \
+         `cptr[T]`/`cstr`/`cvoid` (`cvoid`/`void` in return position only). A \
+         `@repr(c)` struct crosses the boundary BY POINTER only in this version \
+         (`cptr[T]`); by-value aggregate passing (SysV/AAPCS register \
+         classification) is tracked in #2225. A Zap GC value (`str`, `bytes`, a \
+         `list`/`dict`/`set`, `Optional[...]`, a tuple, a class instance, a \
+         function value) cannot be handed to C directly: pass a `cptr`/`cstr`, or \
+         pin it for the call with `with pin(...)`; automatic value marshalling is \
+         FFI-4 (#544).";
+    ZAP5146 = 5146 : "`with pin(...)` operand is not pinnable",
+        "`with pin(x) as p:` (C FFI, FFI-3 / #543) excludes a Zap heap buffer \
+         from the moving collector for the block so its address can be handed to \
+         C (`p.ptr`, `p.len`). Its operand must be a GC-managed byte/element \
+         buffer — a `bytes`, `bytearray`, `str`, or a numeric `array[...]`. A \
+         scalar, a `cptr`/`cstr` (already a raw C pointer, nothing to pin), or a \
+         class instance is not a pinnable buffer.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

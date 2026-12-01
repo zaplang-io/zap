@@ -725,6 +725,13 @@ struct Checker {
     /// unless it is inside an `unsafe:` block ([`Checker::unsafe_depth`] > 0).
     /// Populated in [`Checker::collect_sigs`].
     target_feature_fns: HashSet<String>,
+    /// Bare C symbol names declared in an `extern "c":` block (C FFI, FFI-3 /
+    /// #543). Each is registered in [`Self::sigs`] so a call resolves and
+    /// type-checks against the C signature; this set records which of those names
+    /// are foreign, so [`Checker::check_extern_block`] can validate the signature
+    /// vocabulary (boundary types only; `@repr(c)` by pointer only — ZAP5145).
+    /// Populated in [`Checker::collect_sigs`].
+    extern_c_fns: HashSet<String>,
     /// Functions and methods carrying `@deprecated` (I#472, D-0109), mapping the
     /// call key to the optional user message. A free function is keyed by its
     /// bare name; a method by `"Type.method"`. Each call site resolving to one of
@@ -1560,6 +1567,78 @@ fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<Strin
     }
 }
 
+/// Classify a resolved `extern "c"` parameter or return type for the FFI-3 (#543)
+/// C-boundary signature policy. Returns `None` for an allowed boundary type, or
+/// `Some(reason)` — the human-readable reason it may not cross the boundary
+/// directly — for the `ZAP5145` diagnostic. `repr_c_names` is the set of
+/// `@repr(c)` struct names so a `@repr(c)` aggregate used BY VALUE gets the
+/// precise "by pointer only / tracked in #2225" message (v1 passes `@repr(c)`
+/// only as `cptr[T]`; by-value aggregate C-ABI passing is the deferred follow-up).
+/// `is_ret` allows the valueless `void`/`cvoid` in return position.
+fn non_c_abi_extern_reason(ty: &Ty, repr_c_names: &HashSet<&str>, is_ret: bool) -> Option<String> {
+    match ty {
+        // The scalar C-ABI vocabulary (the `c_*` aliases resolve to these):
+        // fixed-width ints, `size_t`-shaped `usize`, floats, `bool`, `char`, and
+        // the raw C pointers. These pass by value in registers per the platform C
+        // ABI with no GC involvement.
+        Ty::Int8
+        | Ty::Int16
+        | Ty::Int32
+        | Ty::Int64
+        | Ty::Uint8
+        | Ty::Uint16
+        | Ty::Uint32
+        | Ty::Uint64
+        | Ty::Usize
+        | Ty::Float32
+        | Ty::Float64
+        | Ty::Bool
+        | Ty::Char
+        | Ty::CPtr(_)
+        | Ty::CStr => None,
+        // An unresolved type (`resolve_type` returned `Unknown` — an opaque /
+        // forward-declared C handle, or a name it already diagnosed) is accepted
+        // permissively, mirroring the `cptr[Unknown]` stance (#542): the authority
+        // on an unknown type is `resolve_type`'s own diagnostic, so this gate does
+        // not pile a second error on, nor guess that an opaque type is a GC value.
+        Ty::Unknown => None,
+        // `void` / `cvoid`: valid only as a return (a no-value function). As a
+        // parameter it has no storage — use `cptr[cvoid]` for an opaque `void*`.
+        Ty::Unit | Ty::CVoid if is_ret => None,
+        Ty::CVoid => Some(
+            "`cvoid` has no storage and cannot be a parameter; use `cptr[cvoid]` \
+             for an opaque `void*`"
+                .to_string(),
+        ),
+        // A `@repr(c)` aggregate crosses the boundary BY POINTER only in this
+        // version: by-value aggregate passing needs C-ABI register classification
+        // (SysV/AAPCS), tracked as the FFI-3 follow-up #2225.
+        Ty::Named(n) if repr_c_names.contains(n.as_str()) => Some(format!(
+            "a `@repr(c)` struct crosses the C boundary by pointer only in this \
+             version — use `cptr[{n}]`; by-value aggregate passing (SysV/AAPCS \
+             register classification) is tracked in #2225"
+        )),
+        // Any other named type — a non-`@repr(c)` struct, an enum, an interface —
+        // has an unspecified Zap layout (D-0051) and cannot cross the boundary.
+        Ty::Named(n) => Some(format!(
+            "`{n}` is not a C-ABI type; cross the boundary with a `cptr[T]`/`cstr` \
+             (only fixed-width ints, `float32`/`float64`, `bool`, `char`, the \
+             `c_*` aliases, `cptr[T]`/`cstr`/`cvoid`, and `@repr(c)` by pointer \
+             are allowed)"
+        )),
+        // A GC-managed value — `str`/`bytes`, a collection, `Optional`, a tuple, a
+        // function value, `Any`, … — cannot be handed to C directly: pass a
+        // `cptr`/`cstr`, or pin it for the call's duration (`with pin`). Automatic
+        // value marshalling (`str`→`cstr`, slice→`(ptr,len)`) is FFI-4 (#544).
+        _ => Some(
+            "a Zap GC value cannot cross the C boundary directly — pass a \
+             `cptr`/`cstr`, or pin it for the call with `with pin(...)`; automatic \
+             value marshalling is FFI-4 (#544)"
+                .to_string(),
+        ),
+    }
+}
+
 impl Checker {
     /// Representation-readiness gate for the element/key/value *positions* of the
     /// built-in collections (capability model, D-0139/#807). Each position
@@ -1993,6 +2072,7 @@ impl Checker {
             module_aliases: HashMap::new(),
             unsafe_depth: 0,
             target_feature_fns: HashSet::new(),
+            extern_c_fns: HashSet::new(),
             deprecated: HashMap::new(),
             shareable_types: HashSet::new(),
             scoped_types: HashSet::new(),
@@ -4086,6 +4166,61 @@ impl Checker {
         }
     }
 
+    /// Validate an `extern "c":` block's signatures (C FFI, FFI-3 / #543). Every
+    /// parameter and return type is resolved (so a malformed FFI type — a bare
+    /// `cptr` ZAP4098, a reserved width name — is diagnosed exactly as in an
+    /// ordinary declaration) and then checked against the C-boundary vocabulary
+    /// ([`non_c_abi_extern_reason`], ZAP5145): only scalars, `cptr`/`cstr`/`cvoid`,
+    /// and `@repr(c)` **by pointer** may cross. A GC value (str/bytes/collection/
+    /// Optional/tuple/class) or a `@repr(c)` struct **by value** is rejected with a
+    /// message pointing at `with pin` / FFI-4 (#544) or the by-value follow-up
+    /// (#2225). The functions are bound callable in [`Checker::collect_sigs`]; this
+    /// is the signature-shape gate.
+    fn check_extern_block(&mut self, eb: &zapc_syntax::ast::ExternBlock, module: &Module) {
+        // Names of every `@repr(c)` struct in scope, so a by-value aggregate use
+        // gets the precise "#2225" message rather than the generic reject.
+        let repr_c_names: HashSet<&str> = module
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Struct(s) if zapc_syntax::ast::is_repr_c(&s.decorators) => {
+                    Some(s.name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for func in &eb.funcs {
+            for p in &func.params {
+                if let Some(ty) = &p.ty {
+                    let resolved = self.resolve_type(ty);
+                    if let Some(reason) = non_c_abi_extern_reason(&resolved, &repr_c_names, false) {
+                        self.error(
+                            ErrorCode::ZAP5145,
+                            format!(
+                                "parameter '{}' of extern \"c\" function '{}': {reason}",
+                                p.name, func.name
+                            ),
+                            p.ty.as_ref().map(type_span).unwrap_or(func.span),
+                        );
+                    }
+                }
+            }
+            if let Some(ret) = &func.ret {
+                let resolved = self.resolve_type(ret);
+                if let Some(reason) = non_c_abi_extern_reason(&resolved, &repr_c_names, true) {
+                    self.error(
+                        ErrorCode::ZAP5145,
+                        format!(
+                            "return type of extern \"c\" function '{}': {reason}",
+                            func.name
+                        ),
+                        type_span(ret),
+                    );
+                }
+            }
+        }
+    }
+
     /// Validate one `value struct` that uses bitfields (every field, the widths,
     /// and the one-word total). See [`Checker::check_bitfields`].
     fn check_bitfield_struct(&mut self, s: &StructDef, enum_defs: &HashMap<&str, &EnumDef>) {
@@ -4399,6 +4534,41 @@ impl Checker {
                 Item::Enum(e) => {
                     for m in &e.methods {
                         self.record_generic_method(&e.name, m);
+                    }
+                }
+                // `extern "c":` foreign functions (FFI-3 / #543): bind each under
+                // its BARE C name so a Zap-level call resolves and type-checks its
+                // arguments against the C signature (FFI-1/#541 established extern
+                // names are global — never module-mangled). The call site lowers
+                // to a direct C call wrapped in the FFI-0 GC-safe boundary. Field
+                // type-eligibility and the by-value `@repr(c)` rejection are
+                // checked in `check_extern_block` during the item walk.
+                Item::Extern(eb) => {
+                    for ef in &eb.funcs {
+                        let params = ef
+                            .params
+                            .iter()
+                            .map(|p| ParamInfo {
+                                name: p.name.clone(),
+                                ty: p
+                                    .ty
+                                    .as_ref()
+                                    .map(|t| self.resolve_type(t))
+                                    .unwrap_or(Ty::Unknown),
+                                has_default: p.default.is_some(),
+                                variadic: p.variadic,
+                                kwargs: p.kwargs,
+                                keyword_only: p.keyword_only,
+                                positional_only: p.positional_only,
+                            })
+                            .collect();
+                        let ret = ef
+                            .ret
+                            .as_ref()
+                            .map(|t| self.resolve_type(t))
+                            .unwrap_or(Ty::Unit);
+                        self.sigs.insert(ef.name.clone(), FnSig { params, ret });
+                        self.extern_c_fns.insert(ef.name.clone());
                     }
                 }
                 _ => {}
@@ -4798,7 +4968,12 @@ impl Checker {
                 // `cstr` → `const char*`; `cvoid` → C `void` (opaque, valueless;
                 // meaningful as `cptr[cvoid]` and a no-value return). Both nullary.
                 "cstr" => Ty::CStr,
-                "cvoid" => Ty::CVoid,
+                // `cvoid` and the bare keyword `void` both denote the C `void`
+                // (opaque, valueless): meaningful as a `cptr[cvoid]` and as a
+                // no-value `extern` return (`-> void` / `-> cvoid`). FFI-1 parses
+                // `void` in a signature as an ordinary type expression; it is the
+                // same type as `cvoid`.
+                "cvoid" | "void" => Ty::CVoid,
                 // `cptr[T]` → raw non-GC `T*`. Exactly one type argument is
                 // required; a bare `cptr` (or a multi-argument one) is a precise
                 // diagnostic (ZAP4098), recorded here and drained once in
@@ -6461,29 +6636,16 @@ impl Checker {
                 // the binding is not re-declared.
                 Item::Stmt(Stmt::Let { .. }) => {}
                 Item::Stmt(st) => self.check_stmt(st),
-                // An `extern "c":` block (C FFI, FFI-1 / #541). FFI-2 (#542) gives
-                // the FFI type vocabulary in its signatures real meaning: every
-                // parameter and return type is **resolved** here so a malformed
-                // FFI type — a bare `cptr` (ZAP4098), a reserved width name
-                // (ZAP4091) — is diagnosed exactly as in an ordinary declaration.
-                // The block stays non-callable: the functions are NOT bound in the
-                // value namespace (an `extern`-call site + boundary transition is
-                // FFI-3 / #543), so resolving is purely for type meaning and
-                // diagnostics. An unknown pointee (`cptr[PGconn]` for an opaque,
-                // undeclared C type) resolves permissively to `cptr[Unknown]`, the
-                // common C forward-declared-handle case.
-                Item::Extern(eb) => {
-                    for func in &eb.funcs {
-                        for p in &func.params {
-                            if let Some(ty) = &p.ty {
-                                let _ = self.resolve_type(ty);
-                            }
-                        }
-                        if let Some(ret) = &func.ret {
-                            let _ = self.resolve_type(ret);
-                        }
-                    }
-                }
+                // An `extern "c":` block (C FFI). FFI-2 (#542) gives the FFI type
+                // vocabulary in its signatures real meaning; FFI-3 (#543) makes the
+                // functions **callable** (bound in `collect_sigs`) and validates
+                // that every signature uses only the C-boundary type vocabulary.
+                // A malformed FFI type — a bare `cptr` (ZAP4098), a reserved width
+                // name (ZAP4091) — is still diagnosed via `resolve_type`. An
+                // unknown pointee (`cptr[PGconn]` for an opaque, undeclared C type)
+                // resolves permissively to `cptr[Unknown]`, the common C
+                // forward-declared-handle case.
+                Item::Extern(eb) => self.check_extern_block(eb, module),
                 _ => {}
             }
         }
@@ -10378,6 +10540,49 @@ impl Checker {
         if let Expr::Attr { base, name, .. } = callee {
             if matches!(&**base, Expr::Name(m, _) if m == "comptime") && name == "error" {
                 return Ty::Unknown;
+            }
+        }
+        // `pin(buf)` — the C FFI pin region head (FFI-3 / #543): the sole blessed
+        // constructor of the built-in `Pin` handle, used as a `with` head
+        // (`with pin(buf) as p:`). Its operand is any pinnable Zap heap buffer
+        // (`bytes`/`bytearray`/`str`/numeric `array`), which it excludes from the
+        // moving collector for the block so its address (`p.ptr`, `p.len`) can be
+        // handed to C. Type-checked here (so the `with` head binds `p : Pin`) and
+        // lowered to the runtime pin calls by `lower_pin_with`; not intercepted
+        // when `pin` is shadowed by a local of the same name.
+        if let Expr::Name(n, _) = callee {
+            if n == "pin" && self.lookup(n).is_none() {
+                if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                    self.error(
+                        ErrorCode::ZAP5146,
+                        "pin() takes exactly one positional argument — the buffer to \
+                         pin (`with pin(buf) as p:`)"
+                            .to_string(),
+                        span,
+                    );
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                    return Ty::Named("Pin".to_string());
+                }
+                let at = self.infer(&args[0].value);
+                // v1 pins the two inline byte-buffer layouts (`{len; data[]}`),
+                // for which `p.ptr`/`p.len` are well-defined; `bytearray` and
+                // numeric `array` marshalling (`(ptr, len)`) is FFI-4 (#544).
+                let pinnable = matches!(at, Ty::Bytes | Ty::Str | Ty::Unknown);
+                if !pinnable {
+                    self.error(
+                        ErrorCode::ZAP5146,
+                        format!(
+                            "pin() needs a pinnable Zap byte buffer (`bytes` or \
+                             `str`), found {}; `bytearray`/`array` marshalling is \
+                             FFI-4 (#544)",
+                            at.display()
+                        ),
+                        expr_span(&args[0].value),
+                    );
+                }
+                return Ty::Named("Pin".to_string());
             }
         }
         // Spread call arguments (`*expr` / `**expr`, #597) are supported in this

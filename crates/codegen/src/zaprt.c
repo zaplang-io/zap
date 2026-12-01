@@ -8571,6 +8571,224 @@ void zap_runtime_syscall_sleep_ns(int64_t ns) {
     zap_exitsyscall();
 }
 
+/* ===========================================================================
+ * C FFI pin / root tables + buffer accessors (FFI-3, #543)
+ * ===========================================================================
+ * The GC side of the C-call contract (docs/design/c-ffi.md §2.2). A Zap heap
+ * buffer whose address escapes into C must not MOVE under the precise moving
+ * collector (Rule 1 — PIN), and a Zap pointer C retains across a safepoint must
+ * not be COLLECTED (Rule 2 — ROOT). Both are satisfied by the same primitive:
+ * marking the object IN PLACE (`zap_gc_mark`) before any evacuation keeps it
+ * live AND fixed (an already-marked object is never relocated, gc.inc.c §#120).
+ *
+ * `zap_ffi_pin`/`zap_ffi_root` record payloads in two fixed-capacity tables that
+ * `zap_ffi_mark_all` — registered as a GC root-fn, so it runs in the pin-pass
+ * FIRST phase of `zap_mark_roots`, before evacuation — marks in place every
+ * cycle. Backend split: under precise Immix the root-fn does the pinning; under
+ * Boehm (non-moving, conservative) the tables are static data the collector
+ * already scans, so nothing moves and nothing is prematurely freed — `zap_gc_mark`
+ * is a no-op there and `zap_ffi_mark_all` is never called. The tables are small,
+ * fixed arrays (overflow raises MemoryError): the handle ergonomics and a
+ * dynamic table are FFI-4 (#544); this is the sound primitive the epic needs.
+ *
+ * Thread-safety: pin/unpin/root/unroot run on an ACTIVE mutator and take
+ * `zap_ffi_mu`; none contains a safepoint, so no mutator is ever stopped holding
+ * it, and the collector (STW) reads the tables with every mutator already
+ * stopped. The lock is a leaf — a mutator takes only it; the root-fn takes it
+ * while the collector already holds `zap_heap_mu`/`zap_groots_mu`, and nothing
+ * takes those after `zap_ffi_mu`, so there is no cycle. */
+#define ZAP_FFI_MAX 1024
+static pthread_mutex_t zap_ffi_mu = PTHREAD_MUTEX_INITIALIZER;
+static void *zap_ffi_pin_obj[ZAP_FFI_MAX];
+static int64_t zap_ffi_pin_ref[ZAP_FFI_MAX]; /* refcount: nested pins of one buffer */
+static int64_t zap_ffi_pin_n = 0;            /* count of occupied pin slots         */
+static void *zap_ffi_root_obj[ZAP_FFI_MAX];  /* index+1 is the handle id; NULL=free  */
+static int64_t zap_ffi_root_hi = 0;          /* 1 + highest ever-occupied root index */
+
+/* Pin `payload` for the duration of a `with pin` region (Rule 1). Idempotent and
+ * refcounted so nested/overlapping pins of one buffer stack. Returns `payload`
+ * as the unpin handle. A NULL payload is a no-op. */
+void *zap_ffi_pin(void *payload) {
+    if (!payload) {
+        return payload;
+    }
+    pthread_mutex_lock(&zap_ffi_mu);
+    for (int64_t i = 0; i < zap_ffi_pin_n; i++) {
+        if (zap_ffi_pin_obj[i] == payload) {
+            zap_ffi_pin_ref[i]++;
+            pthread_mutex_unlock(&zap_ffi_mu);
+            return payload;
+        }
+    }
+    if (zap_ffi_pin_n >= ZAP_FFI_MAX) {
+        pthread_mutex_unlock(&zap_ffi_mu);
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                        zap_str_new("FFI pin table overflow (>1024 concurrent pins)", 47));
+        return payload;
+    }
+    zap_ffi_pin_obj[zap_ffi_pin_n] = payload;
+    zap_ffi_pin_ref[zap_ffi_pin_n] = 1;
+    zap_ffi_pin_n++;
+    pthread_mutex_unlock(&zap_ffi_mu);
+    return payload;
+}
+
+/* Release one pin of `payload` (Rule 1 end-of-region). Drops it from the table
+ * when the refcount reaches zero, so the moving collector may evacuate it again. */
+void zap_ffi_unpin(void *payload) {
+    if (!payload) {
+        return;
+    }
+    pthread_mutex_lock(&zap_ffi_mu);
+    for (int64_t i = 0; i < zap_ffi_pin_n; i++) {
+        if (zap_ffi_pin_obj[i] == payload) {
+            if (--zap_ffi_pin_ref[i] <= 0) {
+                zap_ffi_pin_n--;
+                zap_ffi_pin_obj[i] = zap_ffi_pin_obj[zap_ffi_pin_n];
+                zap_ffi_pin_ref[i] = zap_ffi_pin_ref[zap_ffi_pin_n];
+                zap_ffi_pin_obj[zap_ffi_pin_n] = NULL;
+            }
+            break;
+        }
+    }
+    pthread_mutex_unlock(&zap_ffi_mu);
+}
+
+/* Root `payload` so it stays live AND pinned while C retains it across a
+ * safepoint (Rules 1+2 — the handle pattern). Returns a nonzero handle id for
+ * `zap_ffi_unroot`; a NULL payload returns 0. */
+int64_t zap_ffi_root(void *payload) {
+    if (!payload) {
+        return 0;
+    }
+    pthread_mutex_lock(&zap_ffi_mu);
+    for (int64_t i = 0; i < ZAP_FFI_MAX; i++) {
+        if (zap_ffi_root_obj[i] == NULL) {
+            zap_ffi_root_obj[i] = payload;
+            if (i + 1 > zap_ffi_root_hi) {
+                zap_ffi_root_hi = i + 1;
+            }
+            pthread_mutex_unlock(&zap_ffi_mu);
+            return i + 1;
+        }
+    }
+    pthread_mutex_unlock(&zap_ffi_mu);
+    zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                    zap_str_new("FFI root table overflow (>1024 live handles)", 45));
+    return 0;
+}
+
+/* Release a rooted handle; the object becomes collectable again (if otherwise
+ * unreachable). Out-of-range or already-released ids are no-ops. */
+void zap_ffi_unroot(int64_t id) {
+    if (id < 1 || id > ZAP_FFI_MAX) {
+        return;
+    }
+    pthread_mutex_lock(&zap_ffi_mu);
+    zap_ffi_root_obj[id - 1] = NULL;
+    pthread_mutex_unlock(&zap_ffi_mu);
+}
+
+/* GC pin-pass root callback (ticket #120): mark every pinned and rooted payload
+ * IN PLACE before any evacuation, so each is kept live (Rule 2) and never
+ * relocated (Rule 1) while C holds its raw address. Registered via
+ * `zap_gc_add_root_fn`, so it runs in the pin-pass-first phase of
+ * `zap_mark_roots`. Under Boehm `zap_gc_mark` is a no-op and this is never
+ * invoked (the static tables are conservatively scanned instead). */
+void zap_ffi_mark_all(void) {
+    pthread_mutex_lock(&zap_ffi_mu);
+    for (int64_t i = 0; i < zap_ffi_pin_n; i++) {
+        if (zap_ffi_pin_obj[i]) {
+            zap_gc_mark(zap_ffi_pin_obj[i]);
+        }
+    }
+    for (int64_t i = 0; i < zap_ffi_root_hi; i++) {
+        if (zap_ffi_root_obj[i]) {
+            zap_gc_mark(zap_ffi_root_obj[i]);
+        }
+    }
+    pthread_mutex_unlock(&zap_ffi_mu);
+}
+
+/* `p.ptr` / `p.len` of a `with pin(buf) as p:` handle: the inline data base and
+ * byte length of a `{ int64_t len; char data[]; }` buffer (the `bytes`/`str`
+ * layout, ZapStr). The object is pinned, so this raw address is stable for the
+ * region; passing a non-`{len;data[]}` object is prevented by sema (ZAP5146). */
+void *zap_ffi_buf_ptr(void *obj) {
+    return obj ? (void *)((char *)obj + sizeof(int64_t)) : NULL;
+}
+int64_t zap_ffi_buf_len(void *obj) {
+    return obj ? *(int64_t *)obj : 0;
+}
+
+/* ---- FFI-3 (#543) test shims + self-tests --------------------------------- *
+ * Deterministic C symbols the e2e goldens call via `extern "c"` (call/return and
+ * the move-stress sum of a pinned buffer) and two runtime self-tests the goldens
+ * call as plain `runtime.*` builtins (NOT through the extern bracket, since they
+ * drive a collection and so must run ACTIVE). They prove the GC contract without
+ * the FFI-7 link driver. Test-only, underscore-namespaced. */
+int64_t zap_ffitest_add(int64_t a, int64_t b) {
+    return a + b;
+}
+/* Sum `n` bytes at `p` — reads a caller-pinned buffer; the move-stress golden
+ * forces GC around the call and asserts the bytes are intact (not moved/freed). */
+int64_t zap_ffitest_sum_bytes(const void *p, int64_t n) {
+    const unsigned char *b = (const unsigned char *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)b[i];
+    }
+    return s;
+}
+
+/* Handle self-test (Rules 1+2): root a fresh GC string, drop the only Zap ref,
+ * force a collection, and confirm the rooted object survived and stayed readable
+ * (pinned in place, so its raw address is still valid); then unroot and collect
+ * again. Returns 1 on success, else 0. Deterministic under both collectors. */
+int64_t zap_ffi_root_selftest(void) {
+    void *obj = zap_str_new("ZROK", 4);
+    int64_t id = zap_ffi_root(obj);
+    obj = NULL; /* drop the C-local ref so only the root keeps it alive (immix) */
+    zap_gc_collect();
+    void *held = NULL;
+    pthread_mutex_lock(&zap_ffi_mu);
+    if (id >= 1 && id <= ZAP_FFI_MAX) {
+        held = zap_ffi_root_obj[id - 1];
+    }
+    pthread_mutex_unlock(&zap_ffi_mu);
+    int ok = 0;
+    if (held) {
+        ZapStr *s = (ZapStr *)held;
+        ok = (s->len == 4 && s->data[0] == 'Z' && s->data[1] == 'R' && s->data[2] == 'O' &&
+              s->data[3] == 'K');
+    }
+    zap_ffi_unroot(id);
+    zap_gc_collect();
+    return ok ? 1 : 0;
+}
+
+/* Finalizer-based C-resource release self-test (§5 Conn→PQfinish): register a
+ * finalizer (the shipped ticket-#92 mechanism) on a fresh GC wrapper, drop it,
+ * and force collections — the finalizer must run exactly once. Returns the run
+ * count (expected 1). Deterministic under precise Immix (prompt collection of the
+ * unreachable wrapper); under Boehm's conservative scan collection is not
+ * guaranteed prompt, so the golden runs this under gc-immix. */
+static int64_t zap_ffi_fin_count = 0;
+static void zap_ffi_fin_cb(void *obj, void *cd) {
+    (void)obj;
+    (void)cd;
+    zap_ffi_fin_count++;
+}
+int64_t zap_ffi_finalizer_selftest(void) {
+    zap_ffi_fin_count = 0;
+    void *obj = zap_str_new("ZFIN", 4);
+    zap_gc_register_finalizer(obj, zap_ffi_fin_cb, NULL);
+    obj = NULL; /* unreachable: the finalizer fires on the next collection */
+    zap_gc_collect(); /* queues + runs the finalizer once */
+    zap_gc_collect(); /* one-shot: must not run again */
+    return zap_ffi_fin_count;
+}
+
 /* The effective MAXPROCS (worker-M count). Exposed as `runtime.maxprocs()`. */
 int64_t zap_runtime_maxprocs(void) {
     zap_sched_init(0); /* materialize the default if nothing spawned yet */
@@ -12758,6 +12976,7 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
     zap_gc_add_root_fn(zap_scope_wait_mark_roots);
     zap_gc_add_root_fn(zap_netpoll_mark_roots);
     zap_gc_add_root_fn(zap_sig_mark_roots); /* ticket #77: notify subscribers    */
+    zap_gc_add_root_fn(zap_ffi_mark_all);   /* FFI-3 #543: pin/root C-held payloads */
 }
 
 /* The precise Immix collector implementation. Included last so it sees every
