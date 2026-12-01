@@ -278,6 +278,78 @@ def c6_main():
         print("n-zones-none")  # n-zones-none
     print(n.to_json())  # {"name":"r3"}
 
+# === case: json_derive_optional_payloads_nonscalar ===
+# @derive(Json) DECODE of an `Optional[T]` field whose payload is a NON-scalar
+# the shared element codec reaches (#2228, follow-up to #1696 which only
+# reached scalars / list / nested struct / open enum): `bytes` (base64, now
+# carried by the element codec so it rides lists / dicts / Optional like a
+# scalar), a `dict[str, scalar]`, a `dict[str, <nested derived struct>]`, and a
+# `list[<nested derived struct>]`. This is the residual that red-gated ~110 of
+# the generated AWS clients (e.g. `acm_pca` `Optional[bytes]`). Present / absent
+# / explicit-null are all exercised so a later change can't silently drop one.
+# Dict order is unspecified (#1066), so payloads are inspected by key, never by
+# dumping a dict-bearing object; the `bytes` payload is round-tripped end to end.
+
+@derive(Json)
+struct c6b_Pair:
+    str k
+    str v
+
+@derive(Json)
+struct c6b_Doc:
+    str name
+    Optional[bytes] blob
+    Optional[dict[str, str]] meta
+    Optional[dict[str, c6b_Pair]] tagged
+    Optional[list[c6b_Pair]] items
+
+def c6b_main():
+    # Present: each non-scalar Optional payload decodes and wraps in Some.
+    auto d = c6b_Doc.from_json(
+        "{\"name\":\"d1\",\"blob\":\"Zm9vYmFy\"," + "\"meta\":{\"a\":\"1\"}," + "\"tagged\":{\"p\":{\"k\":\"kk\",\"v\":\"vv\"}}," + "\"items\":[{\"k\":\"k0\",\"v\":\"v0\"},{\"k\":\"k1\",\"v\":\"v1\"}]}",
+    )
+    print(d.name)  # d1
+    print(base64.encode(d.blob.unwrap()))  # Zm9vYmFy
+    print(str(d.blob.unwrap(), "utf-8"))  # foobar
+    print(d.meta.unwrap()["a"])  # 1
+    print(len(d.meta.unwrap()))  # 1
+    print(d.tagged.unwrap()["p"].k)  # kk
+    print(d.tagged.unwrap()["p"].v)  # vv
+    auto it = d.items.unwrap()
+    print(len(it))  # 2
+    print(it[0].k)  # k0
+    print(it[1].v)  # v1
+    # Round-trip the bytes payload end to end (dict order is unspecified, so the
+    # intermediate dump is only re-decoded, never printed).
+    auto d2 = c6b_Doc.from_json(d.to_json())
+    print(base64.encode(d2.blob.unwrap()))  # Zm9vYmFy
+
+    # Absent: every non-scalar Optional decodes to None; dumps omits them.
+    auto e = c6b_Doc.from_json("{\"name\":\"d2\"}")
+    if e.blob.is_none():
+        print("blob-none")  # blob-none
+    if e.meta.is_none():
+        print("meta-none")  # meta-none
+    if e.tagged.is_none():
+        print("tagged-none")  # tagged-none
+    if e.items.is_none():
+        print("items-none")  # items-none
+    print(e.to_json())  # {"name":"d2"}
+
+    # Explicit JSON null decodes to None for every non-scalar payload too.
+    auto n = c6b_Doc.from_json(
+        "{\"name\":\"d3\",\"blob\":null,\"meta\":null,\"tagged\":null,\"items\":null}",
+    )
+    if n.blob.is_none():
+        print("n-blob-none")  # n-blob-none
+    if n.meta.is_none():
+        print("n-meta-none")  # n-meta-none
+    if n.tagged.is_none():
+        print("n-tagged-none")  # n-tagged-none
+    if n.items.is_none():
+        print("n-items-none")  # n-items-none
+    print(n.to_json())  # {"name":"d3"}
+
 # === case: json_derive_to ===
 # Golden fixture: @derive(Json) encode direction (D-0059, I#100). The derive
 # generates a compile-time `to_json(self) -> str` producing the struct's compact
@@ -734,6 +806,8 @@ def main():
     c5_main()
     print("== case: json_derive_optional_payloads ==")
     c6_main()
+    print("== case: json_derive_optional_payloads_nonscalar ==")
+    c6b_main()
     print("== case: json_derive_to ==")
     c7_main()
     print("== case: json_dumps ==")

@@ -63,6 +63,28 @@ n-size-none
 n-tag-none
 n-zones-none
 {"name":"r3"}
+== case: json_derive_optional_payloads_nonscalar ==
+d1
+Zm9vYmFy
+foobar
+1
+1
+kk
+vv
+2
+k0
+v1
+Zm9vYmFy
+blob-none
+meta-none
+tagged-none
+items-none
+{"name":"d2"}
+n-blob-none
+n-meta-none
+n-tagged-none
+n-items-none
+{"name":"d3"}
 == case: json_derive_to ==
 {"x":3,"y":-4}
 {"name":"A\"da","level":7,"score":1.5,"active":true,"pos":{"x":1,"y":2}}

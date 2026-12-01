@@ -61,6 +61,12 @@ def __json_enc_elem[E](E x) -> str:
         return json.dumps(JsonValue.Bool(x))
     elif reflect.type_info(E).name == "float64":
         return json.dumps(JsonValue.Float(x))
+    elif reflect.type_info(E).name == "bytes":
+        # `bytes` encodes as a base64 JSON string, exactly as a top-level `bytes`
+        # field does (ticket #346 / D-0086). Carrying it in the element codec
+        # lets `bytes` appear under a `list` / `dict` / `Optional` the same way
+        # scalars do (#2228), so the Optional-payload decode below is symmetric.
+        return json.dumps(JsonValue.Str(base64.encode(x)))
     elif reflect.type_info(E).kind.name == "list":
         list[str] parts = []
         for y in x:
@@ -83,6 +89,11 @@ def __json_dec_elem[E](JsonValue v) -> E:
         return __json_rd_bool(v)
     elif reflect.type_info(E).name == "float64":
         return __json_rd_float(v)
+    elif reflect.type_info(E).name == "bytes":
+        # Symmetric with `__json_enc_elem`: a base64 JSON string decodes back to
+        # the exact bytes (#2228). A non-string JSON value base64-decodes the
+        # empty string (`__json_rd_str` returns ""), yielding empty `bytes`.
+        return base64.decode(__json_rd_str(v))
     elif reflect.type_info(E).kind.name == "list":
         auto acc = reflect.construct(E)
         match v:
@@ -183,15 +194,15 @@ def __derive_json_from[T](str s) -> T:
                 # #1696 was stuck on (274/435 generated AWS clients had an
                 # Optional field of some other payload type).
                 #
-                # `bytes` and `DateTime` carry bespoke top-level codecs (base64 /
-                # epoch-or-iso8601) that the shared element codec does NOT reach,
-                # and a nested `Optional` payload has no element form — so an
-                # Optional *of* one of those stays a clean "unsupported Optional
-                # payload" reject rather than falling into the element codec and
-                # emitting a dangling symbol (full support is a follow-up).
-                if f.ty.inner.name == "bytes":
-                    comptime.error(f.span, "@derive(Json): unsupported Optional payload")
-                elif f.ty.inner.name == "DateTime":
+                # `bytes` now rides the shared element codec (base64, #2228), so
+                # an `Optional[bytes]` decodes like any other Optional payload.
+                # `DateTime` still carries a bespoke top-level codec whose format
+                # (epoch / iso8601) is driven by a per-field `@json` attribute the
+                # element codec cannot see, and a nested `Optional` payload has no
+                # element form — so an Optional *of* one of those stays a clean
+                # "unsupported Optional payload" reject rather than falling into
+                # the element codec and emitting a dangling symbol.
+                if f.ty.inner.name == "DateTime":
                     comptime.error(f.span, "@derive(Json): unsupported Optional payload")
                 elif f.ty.inner.kind.name == "optional":
                     comptime.error(f.span, "@derive(Json): unsupported Optional payload")

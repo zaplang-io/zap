@@ -4138,16 +4138,19 @@ def main():
 }
 
 #[test]
-fn derive_json_rejects_optional_bytes_and_datetime_payloads_cleanly() {
-    // #1696 scope boundary: `bytes` and `DateTime` carry bespoke top-level codecs
-    // (base64 / epoch-or-iso8601) that the shared element codec does not reach, so
-    // an Optional *of* one stays a clean `unsupported Optional payload` reject
-    // (full support is a separate follow-up) rather than falling into the element
-    // codec and emitting a dangling symbol or a confusing internal error. This is
-    // symmetric with encode, which never supported those Optional payloads either.
+fn derive_json_rejects_optional_datetime_and_nested_optional_payloads_cleanly() {
+    // #2228 scope boundary (narrowed from #1696, which also rejected `bytes`):
+    // `DateTime` carries a bespoke top-level codec whose format (epoch / iso8601)
+    // is driven by a per-field `@json` attribute the element codec cannot see, and
+    // a nested `Optional` payload has no element form — so an Optional *of* one of
+    // those stays a clean `unsupported Optional payload` reject (full support is a
+    // separate follow-up) rather than falling into the element codec and emitting
+    // a dangling symbol or a confusing internal error. `bytes` is NO LONGER here:
+    // it now rides the shared element codec (base64), see the sibling positive
+    // test. This stays symmetric with encode, which never supported these either.
     for (tag, field) in [
-        ("opt-bytes", "Optional[bytes] blob"),
         ("opt-datetime", "Optional[DateTime] when"),
+        ("opt-nested-optional", "Optional[Optional[int64]] n"),
     ] {
         let src = format!("@derive(Json)\nstruct F:\n    {field}\n\ndef main():\n    print(0)\n");
         let f = write_zap(tag, &src);
@@ -4166,6 +4169,53 @@ fn derive_json_rejects_optional_bytes_and_datetime_payloads_cleanly() {
             "it is the clean diagnostic, not a panic or an internal construct error for {field}: {stderr}"
         );
     }
+}
+
+#[test]
+fn derive_json_decodes_optional_nonscalar_payloads() {
+    // #2228 (follow-up to #1696, which left `bytes` rejected): a `@derive(Json)`
+    // DECODE of an `Optional[T]` field whose payload is a NON-scalar the shared
+    // element codec now reaches must lower — `bytes` (base64, the confirmed
+    // single-variable repro `acm_pca`), a `dict[str, scalar]`, a `dict` of a
+    // nested derived struct, and a `list` of a nested derived struct. These are
+    // the residual that red-gated ~110 generated AWS clients past #1696. Round-trip
+    // output is pinned by the `json_derive_optional_payloads_nonscalar` golden case
+    // on the CI LLVM matrix.
+    let src = "\
+@derive(Json)
+struct Pair:
+    str k
+    str v
+
+@derive(Json)
+struct Doc:
+    str name
+    Optional[bytes] blob
+    Optional[dict[str, str]] meta
+    Optional[dict[str, Pair]] tagged
+    Optional[list[Pair]] items
+
+def main():
+    auto d = Doc.from_json(\"{\\\"name\\\":\\\"d\\\"}\")
+    print(d.name)
+";
+    let f = write_zap("derive-json-optional-nonscalar", src);
+    let out = zap().arg("ir").arg(&f).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "a @derive(Json) struct with Optional fields of bytes / dict / dict-of-struct / \
+         list-of-struct payloads must lower (#2228); stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unsupported Optional payload"),
+        "the Optional[bytes]/dict/list reject must be gone (#2228): {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("__derive_json_from"),
+        "decode routes to the prelude library Json generator: {stdout}"
+    );
 }
 
 #[test]
