@@ -1622,12 +1622,16 @@ callable function (the call boundary + GC pinning are FFI-3 / #543).
   is also written `value struct` (a plain reference struct, D-0023, has a heap
   header and an unspecified layout, unsuitable for C). Every field must be a C-ABI
   type — a fixed-width integer, a `c_*` alias, `float32`/`float64`, `bool`, `char`,
-  a raw pointer (`cptr[T]`/`cstr`), or an I#173 C bitfield. A GC reference (`str`,
-  `bytes`, a collection, `Optional[...]`, a class instance) is rejected, so the
-  aggregate holds no GC pointers and stays a collector leaf. `@repr(...)` accepts
-  only the `c` keyword. A **nested** `@repr(c)`-struct-in-struct field is a tracked
-  follow-up (#2224 — its correct inline layout is not yet emitted) and is rejected
-  for now.
+  a raw pointer (`cptr[T]`/`cstr`), an I#173 C bitfield, or a **nested `@repr(c)`
+  struct** (embedded inline at the field's offset, #2224). A GC reference (`str`,
+  `bytes`, a collection, `Optional[...]`, a class instance) or a non-`@repr(c)`
+  struct is rejected, so the aggregate holds no GC pointers and stays a collector
+  leaf; an inline nested `@repr(c)` member is itself a leaf, so nesting preserves
+  the invariant. A `@repr(c)` struct that contains itself by value is rejected
+  (infinite size) — use a `cptr[...]` back-edge for a recursive C type.
+  `@repr(...)` accepts only the `c` keyword. (Passing a `@repr(c)` aggregate across
+  the C boundary **by value** is still a tracked follow-up, #2225; within Zap the
+  nested layout is emitted and its fields are read/written in place.)
 
 ### 13.3 C FFI — call boundary + `pin` (experimental, FFI-3 / #543)
 

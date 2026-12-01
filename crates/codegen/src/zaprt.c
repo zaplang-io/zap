@@ -8741,6 +8741,38 @@ int64_t zap_ffitest_sum_bytes(const void *p, int64_t n) {
     return s;
 }
 
+/* #2224: nested `@repr(c)` inline-layout probe. These mirror, in C, the Zap
+ * structs the `repr_c_nested` golden declares — an `Inner { int64 x; int32 y }`
+ * embedded by value in an `Outer { Inner inner; int64 z }`. The shims report the
+ * C compiler's `sizeof` / `offsetof` for that aggregate on the build target, so
+ * the golden pins the C-ABI layout the Zap inline-embedding codegen must match
+ * (LLVM's default non-packed layout == the C ABI on x86-64 SysV / aarch64 AAPCS).
+ * There is no v1 way to hand a Zap-constructed `@repr(c)` value's address to C
+ * (`pin` is buffer-only, ZAP5146; a `cptr[T]` only arrives FROM C), so true
+ * byte-identical cross-ABI arg/return equality is asserted with by-value passing
+ * in #2225; here the Zap side proves inline field access end-to-end and C pins
+ * the expected offsets. Test-only, underscore-namespaced. */
+typedef struct {
+    int64_t x;
+    int32_t y;
+} ZapFfitestInner;
+typedef struct {
+    ZapFfitestInner inner;
+    int64_t z;
+} ZapFfitestOuter;
+int64_t zap_ffitest_nested_sizeof(void) {
+    return (int64_t)sizeof(ZapFfitestOuter);
+}
+int64_t zap_ffitest_nested_offset_inner(void) {
+    return (int64_t)offsetof(ZapFfitestOuter, inner);
+}
+int64_t zap_ffitest_nested_offset_inner_y(void) {
+    return (int64_t)(offsetof(ZapFfitestOuter, inner) + offsetof(ZapFfitestInner, y));
+}
+int64_t zap_ffitest_nested_offset_z(void) {
+    return (int64_t)offsetof(ZapFfitestOuter, z);
+}
+
 /* Handle self-test (Rules 1+2): root a fresh GC string, drop the only Zap ref,
  * force a collection, and confirm the rooted object survived and stayed readable
  * (pinned in place, so its raw address is still valid); then unroot and collect

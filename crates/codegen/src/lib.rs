@@ -1969,6 +1969,15 @@ struct Cg<'a, 'ctx> {
     /// an inline aggregate is passed/returned **by value** (register/sret) rather
     /// than as a heap pointer. Indexed by struct id, parallel to `structs`.
     struct_inline: Vec<bool>,
+    /// Per-struct, per-field "this field is an INLINE-embedded nested `@repr(c)`
+    /// struct" marker (C FFI, #2224). `struct_inline_field[sid][idx]` is
+    /// `Some(fsid)` when field `idx` of a `@repr(c)` struct is itself a `@repr(c)`
+    /// struct `fsid`: codegen laid its bytes out inline (a by-value LLVM member at
+    /// the field's offset, NOT a pointer), so `FieldGet` yields the interior
+    /// sub-struct address (no load) and `FieldSet` copies the nested bytes
+    /// (memcpy) rather than storing an 8-byte pointer. `None` for every ordinary
+    /// (scalar / pointer / non-inline) field. Indexed parallel to `structs`.
+    struct_inline_field: Vec<Vec<Option<u32>>>,
     /// Per-struct "has at least one GC-pointer field" flag, indexed by struct id.
     /// A stack-promoted ([`zir::Inst::StackStruct`]) *reference* struct with
     /// pointer fields needs an aggregate-root `(base, desc)` pair so the collector
@@ -2117,6 +2126,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             fns: std::collections::HashMap::new(),
             structs: Vec::new(),
             struct_inline: Vec::new(),
+            struct_inline_field: Vec::new(),
             struct_has_ptr: Vec::new(),
             struct_packed: Vec::new(),
             struct_descs: Vec::new(),
@@ -4048,30 +4058,38 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             g.set_linkage(inkwell::module::Linkage::External);
         }
 
-        // Build LLVM struct types (fields are scalars or pointers, so no
-        // recursive-by-value ordering concerns).
-        for sl in &m.structs {
-            let st = if let Some(pl) = &sl.packed {
-                // C-style bitfield struct (I#173): the whole aggregate is a single
-                // backing integer; fields are shift/mask slices of it, not LLVM
-                // struct members. Wrapping the integer in a one-element struct
-                // keeps it pointer-addressed like every other struct (StructNew,
-                // copies, arrays, generics) while `size_of` reports the unit size.
-                self.ctx.struct_type(&[self.basic(pl.backing)], false)
-            } else {
-                let field_tys: Vec<BasicTypeEnum> =
-                    sl.fields.iter().map(|t| self.basic(*t)).collect();
-                self.ctx.struct_type(&field_tys, false)
-            };
-            self.structs.push(st);
+        // Build LLVM struct types. Fields are normally scalars or pointers, so
+        // most structs have no inter-struct ordering concern — but a `@repr(c)`
+        // struct with a nested `@repr(c)` field embeds that field's TYPE inline
+        // (#2224), so the nested type must be built first. `build_struct_type`
+        // memoizes and recurses in dependency order; sema's `ZAP5001` cycle check
+        // guarantees the `@repr(c)` inline-nesting graph is acyclic, so the
+        // recursion terminates. Types are then pushed in sid order (the memo keeps
+        // the index == sid invariant the rest of codegen relies on).
+        let n_structs = m.structs.len();
+        let mut struct_memo: Vec<Option<inkwell::types::StructType<'ctx>>> = vec![None; n_structs];
+        let mut inline_field_memo: Vec<Vec<Option<u32>>> = vec![Vec::new(); n_structs];
+        for sid in 0..n_structs {
+            self.build_struct_type(&m.structs, sid, &mut struct_memo, &mut inline_field_memo);
+        }
+        for (sid, sl) in m.structs.iter().enumerate() {
+            self.structs
+                .push(struct_memo[sid].expect("struct type built"));
             self.struct_inline.push(sl.inline);
-            // A packed value struct (I#173) is a single backing integer with no
-            // pointer fields; any other struct is pointer-bearing iff a logical
-            // field is a GC pointer (#1081).
+            // A `@repr(c)` aggregate is sema-guaranteed to hold no GC references —
+            // a collector leaf — including an inline nested `@repr(c)` member
+            // (itself a leaf). `Ty::Struct(_).is_ptr()` is `true` for the generic
+            // pointer-backed case, so a nested `@repr(c)` field would be miscounted
+            // as a traced pointer; the `!sl.repr_c` short-circuit keeps the
+            // aggregate a leaf. A packed value struct (I#173) is a single backing
+            // integer with no pointer fields; any other struct is pointer-bearing
+            // iff a logical field is a GC pointer (#1081).
             self.struct_has_ptr
-                .push(sl.packed.is_none() && sl.fields.iter().any(|t| t.is_ptr()));
+                .push(!sl.repr_c && sl.packed.is_none() && sl.fields.iter().any(|t| t.is_ptr()));
             self.struct_packed.push(sl.packed.clone());
             self.struct_names.push(sl.name.clone());
+            self.struct_inline_field
+                .push(std::mem::take(&mut inline_field_memo[sid]));
         }
         // Interface metadata (D-0016) for fat-pointer construction and dynamic
         // dispatch (`Inst::IfaceMake` / `IfaceCall` / `IfaceInvoke`).
@@ -4644,6 +4662,66 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         g.as_pointer_value()
     }
 
+    /// Build the LLVM type for struct `sid` into `memo[sid]` (memoized, so a
+    /// shared nested type is built once), recording per-field inline-embedding in
+    /// `inline_fields[sid]` (C FFI, #2224).
+    ///
+    /// For a `@repr(c)` struct, a field whose type is `Ty::Struct(fsid)` with
+    /// `structs[fsid].repr_c` is a nested C aggregate: C embeds its bytes INLINE at
+    /// the field's offset, so the LLVM member is the nested struct TYPE (built
+    /// first, recursively), NOT the opaque `ptr` that `self.basic` would give. The
+    /// field is marked `Some(fsid)` so `FieldGet`/`FieldSet` GEP into the same
+    /// allocation (interior address, no load) / copy the nested bytes (memcpy)
+    /// instead of loading/storing a pointer. Every other field (scalar, raw
+    /// `cptr`, GC reference, or a nested struct in a NON-`@repr(c)` parent — which
+    /// stays pointer-backed, D-0051) maps through `self.basic` and is `None`.
+    ///
+    /// The `@repr(c)` inline-nesting graph is a DAG (sema `ZAP5001` rejects a
+    /// by-value cycle), so the recursion terminates; a declaration-order-
+    /// independent source is handled because the recursion follows the type edge,
+    /// not the sid order.
+    fn build_struct_type(
+        &self,
+        structs: &[zir::ir::StructLayout],
+        sid: usize,
+        memo: &mut [Option<inkwell::types::StructType<'ctx>>],
+        inline_fields: &mut [Vec<Option<u32>>],
+    ) {
+        if memo[sid].is_some() {
+            return;
+        }
+        let sl = &structs[sid];
+        if let Some(pl) = &sl.packed {
+            // C-style bitfield struct (I#173): the whole aggregate is a single
+            // backing integer; fields are shift/mask slices of it, not LLVM struct
+            // members. Wrapping the integer in a one-element struct keeps it
+            // pointer-addressed like every other struct (StructNew, copies, arrays,
+            // generics) while `size_of` reports the unit size.
+            memo[sid] = Some(self.ctx.struct_type(&[self.basic(pl.backing)], false));
+            inline_fields[sid] = vec![None; sl.fields.len()];
+            return;
+        }
+        let mut field_tys: Vec<BasicTypeEnum> = Vec::with_capacity(sl.fields.len());
+        let mut inl: Vec<Option<u32>> = Vec::with_capacity(sl.fields.len());
+        for t in &sl.fields {
+            if sl.repr_c {
+                if let Ty::Struct(fsid) = t {
+                    if structs[*fsid as usize].repr_c {
+                        // Build the nested type first, then embed it by value.
+                        self.build_struct_type(structs, *fsid as usize, memo, inline_fields);
+                        field_tys.push(memo[*fsid as usize].expect("nested built").into());
+                        inl.push(Some(*fsid));
+                        continue;
+                    }
+                }
+            }
+            field_tys.push(self.basic(*t));
+            inl.push(None);
+        }
+        memo[sid] = Some(self.ctx.struct_type(&field_tys, false));
+        inline_fields[sid] = inl;
+    }
+
     /// Emit the descriptor for struct id `sid`.
     #[cfg(feature = "gc-immix")]
     fn emit_struct_desc(&self, sid: u32, sl: &zir::ir::StructLayout) -> PointerValue<'ctx> {
@@ -4658,7 +4736,15 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         if sl.name == "$any" {
             return self.runtime_desc_global("zap_desc_any");
         }
-        let flags: Vec<bool> = sl.fields.iter().map(|t| t.is_ptr()).collect();
+        // A `@repr(c)` struct is a collector leaf (no GC references — sema's
+        // field-type policy, #542; an inline nested `@repr(c)` member is itself a
+        // leaf, #2224), so its descriptor carries NO traced offsets even though
+        // `Ty::Struct(_).is_ptr()` / `Ty::CPtr` would otherwise suggest pointers.
+        let flags: Vec<bool> = if sl.repr_c {
+            vec![false; sl.fields.len()]
+        } else {
+            sl.fields.iter().map(|t| t.is_ptr()).collect()
+        };
         self.emit_precise_desc(
             self.structs[sid as usize],
             &flags,
@@ -6178,6 +6264,17 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 let v = if let Some(pl) = &self.struct_packed[*sid as usize] {
                     // C-style bitfield read (I#173): shift/mask the backing int.
                     self.packed_field_get(b, p, st, pl.backing, pl.fields[*idx as usize], ty)?
+                } else if self.struct_inline_field[*sid as usize][*idx as usize].is_some() {
+                    // Inline-embedded nested `@repr(c)` member (#2224): the field's
+                    // value is the sub-struct ITSELF, stored inline at the field's
+                    // offset — so the SSA value is the GEP interior address, NOT a
+                    // loaded pointer. This mirrors how any by-value aggregate SSA
+                    // value is a pointer to its storage; a subsequent lvalue read
+                    // (`auto i = outer.inner`) copies it, so the interior address is
+                    // never held across a safepoint as a bare pointer.
+                    b.build_struct_gep(st, p, *idx, "fieldptr")
+                        .map_err(|_| "invalid field index".to_string())?
+                        .into()
                 } else {
                     let fp = b
                         .build_struct_gep(st, p, *idx, "fieldptr")
@@ -6204,6 +6301,23 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                         pl.fields[*idx as usize],
                         get(vals, *val),
                     )?;
+                } else if let Some(fsid) = self.struct_inline_field[*sid as usize][*idx as usize] {
+                    // Inline-embedded nested `@repr(c)` member (#2224): `val` is a
+                    // pointer to the source sub-struct; its BYTES must be copied
+                    // into the field's inline storage (not an 8-byte pointer
+                    // stored). Load the whole nested aggregate and store it — LLVM
+                    // lowers the aggregate load/store at the type's natural
+                    // alignment (equivalently a sized memcpy), which is exactly the
+                    // nested `@repr(c)` layout.
+                    let inner_ty = self.structs[fsid as usize];
+                    let src = get(vals, *val).into_pointer_value();
+                    let agg = b
+                        .build_load(inner_ty, src, "nested.load")
+                        .map_err(|e| e.to_string())?;
+                    let fp = b
+                        .build_struct_gep(st, p, *idx, "fieldptr")
+                        .map_err(|_| "invalid field index".to_string())?;
+                    b.build_store(fp, agg).map_err(|e| e.to_string())?;
                 } else {
                     let fp = b
                         .build_struct_gep(st, p, *idx, "fieldptr")

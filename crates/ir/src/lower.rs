@@ -8453,7 +8453,23 @@ impl<'a> FnLower<'a> {
                 idx,
             });
             let fv = match *fty {
-                Ty::Struct(fsid) if self.ctx.is_value_struct(fsid) => {
+                // An inline-embedded nested `@repr(c)` field (#2224): BOTH the
+                // container and the field are `@repr(c)`, so the field's bytes live
+                // inline and the nested aggregate is a GC leaf (no pointers to fix
+                // up). A whole-aggregate `FieldSet` (memcpy) emitted immediately
+                // after this `FieldGet` is a correct deep copy — and, crucially,
+                // avoids the recursive `copy_value_struct` whose `StructNew` (an
+                // allocation / GC safepoint) would sit between obtaining the
+                // interior source pointer and reading from it, which under moving
+                // Immix could relocate the container and leave the interior pointer
+                // stale. `fv` here is the interior address derived from `src`; it
+                // is consumed by the very next `FieldSet` with no allocation
+                // between, so it stays valid.
+                Ty::Struct(fsid)
+                    if self.ctx.is_value_struct(fsid)
+                        && !(self.ctx.repr_c_ids.contains(&sid)
+                            && self.ctx.repr_c_ids.contains(&fsid)) =>
+                {
                     self.copy_value_struct(fv, fsid)
                 }
                 _ => fv,

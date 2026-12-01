@@ -272,13 +272,70 @@ fn repr_c_rejects_non_repr_c_struct_field() {
 }
 
 #[test]
-fn repr_c_rejects_nested_repr_c_struct_field_as_followup() {
-    // A nested @repr(c) struct is a valid C concept but inline-layout codegen is a
-    // tracked follow-up, so it is rejected now (never silently miscompiled).
+fn repr_c_accepts_nested_repr_c_struct_field() {
+    // A nested @repr(c) struct field is now embedded INLINE (#2224): a @repr(c)
+    // member of a @repr(c) struct is a C-ABI field and is accepted.
+    assert_ok(
+        "@repr(c)\nstruct Inner:\n    int64 x\n    int32 y\n\
+         @repr(c)\nstruct Outer:\n    Inner i\n    int64 z\n\
+         def main():\n    print(0)\n",
+    );
+}
+
+#[test]
+fn repr_c_accepts_multi_level_nested_repr_c_fields() {
+    // Multiple levels of @repr(c) nesting are all inline-embeddable (#2224).
+    assert_ok(
+        "@repr(c)\nstruct A:\n    int32 x\n\
+         @repr(c)\nstruct B:\n    A a\n    int32 y\n\
+         @repr(c)\nstruct C:\n    B b\n    int64 z\n\
+         def main():\n    print(0)\n",
+    );
+}
+
+#[test]
+fn repr_c_nested_field_order_independent_of_declaration() {
+    // The nested type may be declared AFTER its user in source: sema's field
+    // policy does not require a particular declaration order (codegen builds the
+    // LLVM struct types topologically). The layout contract — the nested type is
+    // complete before use — is a codegen concern, not a sema rejection.
+    assert_ok(
+        "@repr(c)\nstruct Outer:\n    Inner i\n    int64 z\n\
+         @repr(c)\nstruct Inner:\n    int64 x\n\
+         def main():\n    print(0)\n",
+    );
+}
+
+#[test]
+fn repr_c_direct_self_containment_is_rejected() {
+    // A @repr(c) struct embedding itself by value is an infinitely large
+    // aggregate — rejected with ZAP5001 (mirrors the value-struct cycle check),
+    // even though a plain `@repr(c) struct` is not written `value struct`.
     assert_code(
-        "@repr(c)\nstruct Inner:\n    int64 x\n\
-         @repr(c)\nstruct Outer:\n    Inner i\ndef main():\n    print(0)\n",
-        "ZAP5144",
+        "@repr(c)\nstruct Node:\n    int64 v\n    Node next\ndef main():\n    print(0)\n",
+        "ZAP5001",
+    );
+}
+
+#[test]
+fn repr_c_indirect_self_containment_is_rejected() {
+    // A by-value cycle THROUGH another @repr(c) struct is also an infinite
+    // aggregate: A embeds B embeds A. Rejected with ZAP5001.
+    assert_code(
+        "@repr(c)\nstruct A:\n    B b\n\
+         @repr(c)\nstruct B:\n    A a\ndef main():\n    print(0)\n",
+        "ZAP5001",
+    );
+}
+
+#[test]
+fn repr_c_recursive_via_cptr_is_fine() {
+    // A recursive @repr(c) type is valid when the back-edge is a POINTER
+    // (`cptr[Node]`) rather than an inline value field — the usual C linked-list
+    // shape. No cycle, no rejection.
+    assert_ok(
+        "@repr(c)\nstruct Node:\n    int64 v\n    cptr[Node] next\n\
+         def main():\n    print(0)\n",
     );
 }
 
