@@ -61,6 +61,7 @@ mod concurrent;
 mod crypto;
 mod datetime;
 mod decimal;
+mod ffi;
 mod fft;
 mod fractions;
 mod fs;
@@ -111,6 +112,7 @@ pub(crate) const MODULES: &[ModuleCheck] = &[
     signal::MODULE,
     gc::MODULE,
     runtime::MODULE,
+    ffi::MODULE,
     os::MODULE,
     sys::MODULE,
     io::MODULE,

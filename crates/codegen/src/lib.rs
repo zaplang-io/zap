@@ -2371,6 +2371,22 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_ffi_buf_len", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_root", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_unroot", &[i64t.into()], None);
+        // FFI-4 (#544) memory/lifetime surface (`ffi.*`, docs/design/c-ffi.md §5):
+        // `zap_ffi_leaf_alloc` makes a zeroed, pointer-free atomic leaf buffer
+        // (`with ffi.leaf(n)`); `zap_ffi_to_cstr`/`_from_cstr` marshal `str`/`bytes`
+        // to a NUL-terminated C string (copy; embedded NUL raises) and back;
+        // `zap_ffi_on_finalize` registers the I#92 finalizer so a C free fn runs
+        // when a wrapper is collected; `zap_ffi_handle_arm` arms a `Handle`'s
+        // auto-unroot finalizer so a dropped handle leaks nothing.
+        self.declare_rt("zap_ffi_leaf_alloc", &[i64t.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_to_cstr", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_from_cstr", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt(
+            "zap_ffi_on_finalize",
+            &[ptr.into(), ptr.into(), ptr.into()],
+            None,
+        );
+        self.declare_rt("zap_ffi_handle_arm", &[ptr.into(), i64t.into()], None);
 
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method

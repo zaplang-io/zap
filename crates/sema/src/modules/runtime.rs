@@ -96,6 +96,32 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "runtime", "_ffi_finalizer_selftest", args, 0, span);
             Some(Ty::Int64)
         }
+        // FFI-4 (#544) GC-contract self-tests: ABA safety (stale/double `unroot`
+        // never frees a reused slot's later occupant), atomic-leaf non-scan, cstr
+        // round-trip, and `ffi.on_finalize`. Each takes no argument, int64 result.
+        "_ffi_aba_selftest" => {
+            expect_argc(checker, "runtime", "_ffi_aba_selftest", args, 0, span);
+            Some(Ty::Int64)
+        }
+        "_ffi_leaf_selftest" => {
+            expect_argc(checker, "runtime", "_ffi_leaf_selftest", args, 0, span);
+            Some(Ty::Int64)
+        }
+        "_ffi_cstr_selftest" => {
+            expect_argc(checker, "runtime", "_ffi_cstr_selftest", args, 0, span);
+            Some(Ty::Int64)
+        }
+        "_ffi_onfinalize_selftest" => {
+            expect_argc(
+                checker,
+                "runtime",
+                "_ffi_onfinalize_selftest",
+                args,
+                0,
+                span,
+            );
+            Some(Ty::Int64)
+        }
         _ => None,
     }
 }

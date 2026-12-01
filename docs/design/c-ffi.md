@@ -251,6 +251,56 @@ Two heaps coexist: the Zap GC heap and C's `malloc` heap. The boundary rules:
   allocated as `zap_desc_atomic` (leaf) so the marker never scans it for
   pointers — cheaper and avoids false retention.
 
+### 5.1 The FFI-4 surface (#544)
+
+The rules above are realized by the user-facing `ffi.*` module and two blessed
+with-head intrinsics (shipped in FFI-4; the GC-safety core is FFI-3):
+
+```zap
+# Zap -> C (retained): a releasable rooted+pinned handle
+auto h = ffi.root(obj)        # Handle: obj stays live AND fixed while C holds it
+...                            # C may retain obj across safepoints
+h.release()                    # explicit + idempotent; also auto-releases if the
+                               # Handle is itself collected (leaks nothing)
+
+# Zap -> C (fresh buffer): a pointer-free atomic leaf, pinned for the block
+with leaf(1024) as b:
+    c_read(fd, b.ptr, b.len)   # b is never scanned; a pointer C writes in it is
+                               # not falsely retained
+
+# Zap -> C (string): copy to a NUL-terminated C string (embedded NUL -> ValueError)
+auto cs = ffi.to_cstr(name)
+with pin(cs) as p:
+    PQconnectdb(p.ptr)         # p.ptr : cptr[cvoid], accepted by a cstr parameter
+
+# C -> Zap (string): copy a C const char* into a GC str (NULL -> ValueError)
+str msg = ffi.from_cstr(PQerrorMessage(conn))
+
+# C -> Zap (C owns): a C free fn runs once, with the wrapped cptr, on collection
+struct Conn:
+    cptr[PGconn] raw
+# ffi.on_finalize(c, PQfinish, c.raw)  registered at construction (RAII-via-GC)
+```
+
+The releasable root table is **dynamically grown** and its handle ids are
+**generation-tagged**, so a stale or double release is a safe no-op that never
+frees a reused slot's later occupant. `ffi.on_finalize` reuses the I#92 finalizer
+exactly (one-shot, post-sweep, backend-uniform); its final user-facing spelling (a
+possible `@c_free(fn)` decorator) is pending a maintainer surface decision.
+
+### 5.2 C-buffer lifetime
+
+A `cptr`/`cstr` returned **from** C points into C's heap; Zap never GC-frees it.
+Treat it as **borrowed**: copy out what you need (`ffi.from_cstr`) and do not retain
+the raw pointer past the C object's lifetime. If C **transfers ownership** of a
+resource, wrap it in a Zap struct and register the C free function with
+`ffi.on_finalize` so it is released exactly once when the wrapper is collected —
+never free it twice, and never hand a still-referenced C pointer to the wrapper.
+Conversely, a Zap buffer handed to C is valid only where it is **pinned**: `pin`/
+`leaf` keep it fixed and live only for their block, and a rooted `Handle` only
+until `release()` (or the handle's own collection). C must not keep a raw Zap
+address past that window.
+
 ---
 
 ## 6. Callbacks (C calling into Zap)

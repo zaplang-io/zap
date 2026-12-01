@@ -308,6 +308,78 @@ fn immix_ffi_finalizer_frees_resource_once() {
     );
 }
 
+/// C FFI handle generation-tag / ABA safety (FFI-4 / #544, docs/design/c-ffi.md
+/// §5): the releasable root table is dynamically grown and its ids are
+/// generation-tagged, so a STALE id (whose slot was released and reused by a later
+/// `ffi.root`) or a DOUBLE release never frees the slot's current occupant.
+/// `runtime._ffi_aba_selftest()` roots A, releases it (slot freed, generation
+/// bumped), double-releases the same id, roots B into the reused slot, then
+/// unroots A's stale id and a never-issued id — B must still be rooted after a
+/// collection. Returns 1 on success. This is the UAF-closing invariant the
+/// dynamic+tagged table exists for.
+#[test]
+fn immix_ffi_handle_generation_tag_is_aba_safe() {
+    let src = "def main():\n    print(runtime._ffi_aba_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI ABA self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "a stale/double unroot must never free a reused slot's occupant; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// C FFI atomic-leaf non-scan (FFI-4 / #544, §5 "Atomic buffers"): a leaf buffer
+/// handed to C holds no Zap pointers and is allocated so the precise marker never
+/// scans it — so a pointer-shaped word C writes into it is not falsely retained.
+/// `runtime._ffi_leaf_selftest()` plants the address of a finalizer-registered
+/// object in a pinned leaf, drops the only real reference, and collects: the
+/// object must be reclaimed (finalizer fires), proving the leaf was not followed.
+/// Returns 1 on success. Immix-only (the precise collector is what must skip the
+/// leaf; Boehm scans conservatively and collection is not prompt).
+#[test]
+fn immix_ffi_atomic_leaf_is_not_scanned() {
+    let src = "def main():\n    print(runtime._ffi_leaf_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI leaf self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "a pointer-shaped word in an atomic leaf must not retain its pointee; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
+/// C FFI `ffi.on_finalize` (FFI-4 / #544, §5 "C -> Zap (C owns)"): a C free
+/// function registered as a wrapper's finalizer runs exactly once, with the
+/// correct `raw` resource pointer, when the wrapper is collected.
+/// `runtime._ffi_onfinalize_selftest()` registers a counting C free shim via the
+/// shipped `zap_ffi_on_finalize` path, drops the wrapper, forces two collections,
+/// and returns 1 iff the shim ran once with the expected raw value. Immix-only
+/// (deterministic prompt collection of the unreachable wrapper).
+#[test]
+fn immix_ffi_on_finalize_runs_c_free_once() {
+    let src = "def main():\n    print(runtime._ffi_onfinalize_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI on_finalize self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "ffi.on_finalize must run the C free fn exactly once with the right raw; \
+         stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
 /// #586 (residual after #583/#584): the heap-pointer (`str`) fields of a by-value
 /// `value struct` held across a collection must stay rooted. Such an aggregate
 /// lives in a stack *spill* slot (the D-0051 param/ret spill); its interior `str`

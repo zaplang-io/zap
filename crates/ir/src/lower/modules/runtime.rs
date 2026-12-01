@@ -49,6 +49,14 @@ fn lower(
         "_ffi_finalizer_selftest" => {
             Ok(Some(call0(lowerer, "zap_ffi_finalizer_selftest", Ty::I64)))
         }
+        // FFI-4 (#544) GC-contract self-tests: ABA safety, atomic-leaf non-scan,
+        // cstr round-trip, and `ffi.on_finalize`.
+        "_ffi_aba_selftest" => Ok(Some(call0(lowerer, "zap_ffi_aba_selftest", Ty::I64))),
+        "_ffi_leaf_selftest" => Ok(Some(call0(lowerer, "zap_ffi_leaf_selftest", Ty::I64))),
+        "_ffi_cstr_selftest" => Ok(Some(call0(lowerer, "zap_ffi_cstr_selftest", Ty::I64))),
+        "_ffi_onfinalize_selftest" => {
+            Ok(Some(call0(lowerer, "zap_ffi_onfinalize_selftest", Ty::I64)))
+        }
         _ => Ok(None),
     }
 }

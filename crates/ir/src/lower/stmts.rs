@@ -1476,6 +1476,16 @@ impl<'a> FnLower<'a> {
                 return self.lower_pin_with(items, body, idx, pin_sid);
             }
         }
+        // Leaf (C FFI, FFI-4 / #544): `with leaf(n) as b:` allocates a zeroed,
+        // pointer-free atomic buffer of `n` bytes, pins it for the block (so its
+        // address is stable across a C call), and unpins + lets it be reclaimed at
+        // block exit — the same cleanup + landing-pad machinery as `pin`. Its
+        // `b.ptr`/`b.len` hand to C. Recognized by the `leaf` call-head.
+        if is_leaf_call(&item.expr) {
+            if let Some(&leaf_sid) = self.ctx.ids.get("Leaf") {
+                return self.lower_leaf_with(items, body, idx, leaf_sid);
+            }
+        }
         let (mgr, mty) = self.expr(&item.expr)?;
         let Ty::Struct(sid) = mty else {
             return Err(err(
@@ -1759,6 +1769,126 @@ impl<'a> FnLower<'a> {
 
         // Unwind path: unpin, then re-raise (chaining to the enclosing
         // manager/`try`, `lp` already popped).
+        self.position(lp);
+        let exc = self.new_value(Ty::Ptr);
+        self.emit(Inst::LandingPad { dest: exc });
+        self.emit_end_catch();
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_unpin".to_string(),
+            args: vec![handle],
+        });
+        if !self.terminated() {
+            self.throwing_call(None, "zap_raise", vec![exc]);
+            if !self.terminated() {
+                self.set_term(Term::Unreachable);
+            }
+        }
+        self.position(after);
+        Ok(())
+    }
+
+    /// Lower a `with leaf(n) as b:` region (C FFI, FFI-4 / #544, docs/design/
+    /// c-ffi.md §5). `leaf(n)` allocates a zeroed, pointer-free (atomic) buffer of
+    /// `n` bytes via `zap_ffi_leaf_alloc` — the collector's marker never scans it,
+    /// so a pointer-shaped word C writes into it is not falsely retained — then
+    /// pins it (`zap_ffi_pin`) so its address is stable across a C call. The handle
+    /// `b` (a built-in `Leaf` struct) exposes `b.ptr` (the raw data base,
+    /// `cptr[cvoid]`) and `b.len` (its byte length). The deterministic unpin
+    /// (`zap_ffi_unpin`) rides a [`Cleanup::PinRelease`], so it runs on every exit
+    /// path (normal, unwind, early-exit) — identical discipline to `lower_pin_with`
+    /// — and the buffer becomes reclaimable once the block ends.
+    fn lower_leaf_with(
+        &mut self,
+        items: &[ast::WithItem],
+        body: &ast::Block,
+        idx: usize,
+        leaf_sid: u32,
+    ) -> Result<(), LowerError> {
+        let Expr::Call { args, .. } = &items[idx].expr else {
+            return Err(err("`with leaf` head must be a `leaf(n)` call"));
+        };
+        if args.len() != 1 {
+            return Err(err("leaf() takes exactly one argument (the byte count)"));
+        }
+        let (n, _) = self.expr(&args[0].value)?;
+        // Allocate the pointer-free atomic buffer, then pin it BEFORE any further
+        // allocation (the `StructNew` below) so a collection during that
+        // allocation already sees it pinned. The buffer is a rooted SSA value
+        // between the alloc and the pin, so it cannot be freed in between.
+        let buf = self.new_value(Ty::Bytes);
+        self.emit(Inst::Call {
+            dest: Some(buf),
+            func: "zap_ffi_leaf_alloc".to_string(),
+            args: vec![n],
+        });
+        let handle = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(handle),
+            func: "zap_ffi_pin".to_string(),
+            args: vec![buf],
+        });
+        let lty = Ty::Struct(leaf_sid);
+        let leaf_obj = self.new_value(lty);
+        self.emit(Inst::StructNew {
+            dest: leaf_obj,
+            sid: leaf_sid,
+        });
+        let dptr = self.new_value(Ty::CPtr);
+        self.emit(Inst::Call {
+            dest: Some(dptr),
+            func: "zap_ffi_buf_ptr".to_string(),
+            args: vec![handle],
+        });
+        let dlen = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(dlen),
+            func: "zap_ffi_buf_len".to_string(),
+            args: vec![handle],
+        });
+        self.emit(Inst::FieldSet {
+            base: leaf_obj,
+            sid: leaf_sid,
+            idx: 0,
+            val: dptr,
+        });
+        self.emit(Inst::FieldSet {
+            base: leaf_obj,
+            sid: leaf_sid,
+            idx: 1,
+            val: dlen,
+        });
+        if let Some(alias) = &items[idx].alias {
+            let alias = alias.clone();
+            let slot = self.alloca(lty);
+            self.store(slot, leaf_obj);
+            self.declare(&alias, slot, lty);
+        }
+
+        let lp = self.new_block();
+        let after = self.new_block();
+        self.landing_pads.push(lp);
+        self.cleanups.push(Cleanup::PinRelease(handle));
+        self.push_scope();
+        self.lower_with_items(items, body, idx + 1)?;
+        self.pop_scope();
+        self.cleanups.pop();
+        self.landing_pads.pop();
+
+        // Normal fall-through: unpin, then continue past the `with`.
+        if !self.terminated() {
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_ffi_unpin".to_string(),
+                args: vec![handle],
+            });
+            self.ensure_br(after);
+        }
+        if !self.used_lps.contains(&lp) {
+            self.position(after);
+            return Ok(());
+        }
+        // Unwind path: unpin, then re-raise.
         self.position(lp);
         let exc = self.new_value(Ty::Ptr);
         self.emit(Inst::LandingPad { dest: exc });

@@ -5048,6 +5048,15 @@ fn is_pin_call(e: &Expr) -> bool {
     matches!(e, Expr::Call { callee, .. } if is_name(callee, "pin"))
 }
 
+/// Is `e` a fresh `leaf(n)` construction — the head of a `with leaf(n) as b:`
+/// (C FFI, FFI-4 / #544)? Recognized by the callee name; sema guarantees `leaf`
+/// appears only as this intrinsic with one int64 size argument. The region is
+/// lowered by [`FnLower::lower_leaf_with`] (allocate a pointer-free atomic buffer,
+/// pin it for the block), never the generic context-manager protocol.
+fn is_leaf_call(e: &Expr) -> bool {
+    matches!(e, Expr::Call { callee, .. } if is_name(callee, "leaf"))
+}
+
 /// Whether a sema type is the prelude `Optional[T]` (#2175, D-0014): the
 /// payload-aware `Optional(_)` the checker produces, or a legacy / mangled
 /// `Named("Optional"|"Optional$…")`. Mirrors `zapc_sema`'s own `is_optional_ty`,

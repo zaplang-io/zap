@@ -2094,6 +2094,48 @@ struct Pin:
         pass
 
 
+# leaf — allocate a zeroed, pointer-free (atomic) buffer of `n` bytes and pin it
+# for a block so its address can be handed to C (C FFI, FFI-4 / #544; docs/design/
+# c-ffi.md §5). `with leaf(n) as b:` exposes `b.ptr` (the raw data base, a
+# `cptr[cvoid]`) and `b.len` (its byte length). The with-head `leaf(...)` and the
+# block teardown are COMPILER INTRINSICS: lowering recognizes a `leaf` with-head
+# and emits the runtime alloc + pin / unpin calls (zap_ffi_leaf_alloc / zap_ffi_pin
+# / zap_ffi_unpin — crates/ir/src/lower/stmts.rs), never this Zap body. The struct
+# exists only so `b` has a type, `b.ptr` / `b.len` type-check, and `Leaf` satisfies
+# the `__enter__`/`__exit__` context-manager protocol. The field values are
+# produced by the runtime, not by this body. Unlike `pin` (which borrows an
+# existing buffer), `leaf` creates a FRESH buffer the marker never scans, so a
+# pointer-shaped value C writes into it is never falsely retained.
+struct Leaf:
+    cptr[cvoid] ptr
+    int64 len
+
+    def __enter__(self) -> Leaf:
+        return self
+
+    def __exit__(self):
+        pass
+
+
+# ffi.root(obj) -> Handle — a rooted + pinned handle to a Zap pointer C retains
+# across a safepoint (C FFI, FFI-4 / #544; docs/design/c-ffi.md §2.2 Rule 2, §5).
+# `ffi.root` registers `obj` in the releasable FFI root table (kept live AND
+# pinned in place) and wraps the returned generation-tagged id in this handle.
+# Call `.release()` to drop the root explicitly; if the Handle is itself
+# collected first, an auto-unroot finalizer (armed by the `ffi.root` lowering)
+# releases the id, so a dropped handle leaks nothing. A second `.release()` — or
+# the finalizer firing after an explicit release — is a safe no-op: `release`
+# zeroes `_id` and the slot's generation has moved on. `_id` is set by the
+# `ffi.root` lowering (the struct exists so the handle has a type and a
+# `release` method).
+struct Handle:
+    int64 _id
+
+    def release(self):
+        ffi.unroot(self._id)
+        self._id = 0
+
+
 # The parsed form of one `Set-Cookie` header value (#989, D-0231), returned by
 # `http.parse_set_cookie(value)`. Field order is load-bearing: the lowering sets
 # fields by index (name 0 … same_site 8). Absent string attributes are empty and
@@ -4147,6 +4189,18 @@ fn references_prelude(module: &Module) -> bool {
         // code.
         "\"pin\"",
         "\"Pin\"",
+        // The FFI atomic-leaf region (C FFI, FFI-4 / #544): the `Leaf` handle
+        // struct ships in the prelude, injected for any program that names `leaf`
+        // (`with leaf(n) as b:`) or the `Leaf` type directly.
+        "\"leaf\"",
+        "\"Leaf\"",
+        // The FFI memory/lifetime surface (C FFI, FFI-4 / #544): the `Handle`
+        // struct (returned by `ffi.root`) ships in the prelude, injected for any
+        // program that names the `ffi` module or the `Handle` type directly.
+        // Over-injection for an unrelated local named `ffi`/`Handle` is harmless:
+        // the unused struct emits no code.
+        "\"ffi\"",
+        "\"Handle\"",
         // The keep-alive `http.Client` (#990, D-0230): the `HttpClient` struct +
         // `__http_client` factory ship in the prelude, injected for any program
         // that names the `http` module (so `http.Client(...)` — which parses to

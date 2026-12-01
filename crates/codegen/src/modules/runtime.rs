@@ -27,6 +27,15 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // deterministic under precise Immix. Both return an int64 result code.
     cg.declare_rt("zap_ffi_root_selftest", &[], Some(i.into()));
     cg.declare_rt("zap_ffi_finalizer_selftest", &[], Some(i.into()));
+    // FFI-4 (#544) GC-contract self-tests: generation-tag / ABA safety (a stale
+    // or double `unroot` never frees a reused slot's later occupant); atomic-leaf
+    // non-scan (a pointer-shaped word in a leaf is not followed); cstr round-trip;
+    // and `ffi.on_finalize` (a C free fn runs once on collection). Each returns an
+    // int64 result code.
+    cg.declare_rt("zap_ffi_aba_selftest", &[], Some(i.into()));
+    cg.declare_rt("zap_ffi_leaf_selftest", &[], Some(i.into()));
+    cg.declare_rt("zap_ffi_cstr_selftest", &[], Some(i.into()));
+    cg.declare_rt("zap_ffi_onfinalize_selftest", &[], Some(i.into()));
     // CPU profiler controls (ticket #78, D-0058): start/stop sampling; folded
     // output is written at stop. The SIGUSR2 signal toggles the same machinery.
     cg.declare_rt("zap_profile_start", &[], None);
