@@ -579,6 +579,13 @@ struct StructCtx {
     /// dispatches here; registered alongside `sigs`/`call_params`, whose entries
     /// for these names carry the full parameter list (no implicit `self` dropped).
     associated_fns: HashSet<String>,
+    /// Bare C symbol names declared in an `extern "c":` block (C FFI, FFI-3 /
+    /// #543). A call whose callee name is in this set lowers to a direct C `call`
+    /// wrapped in the FFI-0 GC-safe boundary bracket
+    /// (`zap_entersyscall`/`zap_exitsyscall`), never module-mangled. Their
+    /// `(params, ret)` live in `sigs` alongside every free function so argument
+    /// assembly is uniform.
+    extern_c: HashSet<String>,
     /// `dir(...)` member-name lists (#2188), by type name. For a struct: its
     /// data-field names followed by its source-declared method names; for an
     /// enum: its variant names followed by its method names; for an interface:
@@ -1934,6 +1941,7 @@ pub fn lower_module_opts_with_types_located(
             index: zapc_diag::render::LineIndex::new(l.src),
         }),
         associated_fns: HashSet::new(),
+        extern_c: HashSet::new(),
         dir_members,
         types: types.clone(),
     };
@@ -1947,8 +1955,50 @@ pub fn lower_module_opts_with_types_located(
     // Mangled names of receiverless associated functions (#1260), so the call
     // site can dispatch `Type.func(args)` as a no-receiver free call.
     let mut associated_fns: HashSet<String> = HashSet::new();
+    // Bare C symbol names declared in an `extern "c":` block (FFI-3 / #543).
+    let mut extern_c: HashSet<String> = HashSet::new();
     for item in &module.items {
         match item {
+            // `extern "c":` foreign-function declarations (FFI-3 / #543). Each
+            // becomes a callable free-function signature under its BARE C name
+            // (never module-mangled — FFI-1 established extern names are global),
+            // so argument assembly and the plain-name call path are uniform; the
+            // name is recorded in `extern_c` so the call site brackets the direct
+            // C call with the FFI-0 GC-safe boundary. Signature types are the
+            // FFI-2 boundary vocabulary (fixed-width ints, `c_*`, float, bool,
+            // `cptr`/`cstr`/`cvoid`, `@repr(c)` by pointer); sema validated them.
+            ast::Item::Extern(eb) => {
+                for ef in &eb.funcs {
+                    let params: Vec<Ty> = ef
+                        .params
+                        .iter()
+                        .map(|p| {
+                            p.ty.as_ref()
+                                .and_then(|t| resolve_ty(t, &ctx.tyenv()).ok())
+                                .unwrap_or(Ty::Void)
+                        })
+                        .collect();
+                    let ret = ef
+                        .ret
+                        .as_ref()
+                        .map(|t| resolve_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
+                        .unwrap_or(Ty::Void);
+                    call_params.insert(
+                        ef.name.clone(),
+                        ef.params
+                            .iter()
+                            .map(|p| ParamInfo {
+                                name: p.name.clone(),
+                                default: p.default.clone(),
+                                variadic: p.variadic,
+                                kwargs: p.kwargs,
+                            })
+                            .collect(),
+                    );
+                    sigs.insert(ef.name.clone(), (params, ret));
+                    extern_c.insert(ef.name.clone());
+                }
+            }
             ast::Item::Function(f) => {
                 let params = f.params.iter().map(|p| param_ty(p, None, &ctx)).collect();
                 call_params.insert(
@@ -2229,8 +2279,38 @@ pub fn lower_module_opts_with_types_located(
     ctx.generators = gen_map;
     ctx.call_params = call_params;
     ctx.associated_fns = associated_fns;
+    ctx.extern_c = extern_c;
 
     let mut out = Module::default();
+    // `extern "c":` foreign signatures (FFI-3 / #543): carried to codegen so each
+    // bodyless C symbol is declared as an external LLVM function that a bracketed
+    // direct call (lowered in `lower_extern_call`) resolves to and the linker
+    // binds. Types are the FFI-2 boundary vocabulary; sema validated them.
+    for item in &module.items {
+        if let ast::Item::Extern(eb) = item {
+            for ef in &eb.funcs {
+                let params = ef
+                    .params
+                    .iter()
+                    .map(|p| {
+                        p.ty.as_ref()
+                            .and_then(|t| resolve_ty(t, &ctx.tyenv()).ok())
+                            .unwrap_or(Ty::Void)
+                    })
+                    .collect();
+                let ret = ef
+                    .ret
+                    .as_ref()
+                    .map(|t| resolve_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
+                    .unwrap_or(Ty::Void);
+                out.extern_fns.push(zapc_ir_core::ExternSig {
+                    name: ef.name.clone(),
+                    params,
+                    ret,
+                });
+            }
+        }
+    }
     for sid in 0..ctx.names.len() {
         out.structs.push(StructLayout {
             name: ctx.names[sid].clone(),
@@ -4959,6 +5039,15 @@ fn is_arena_call(e: &Expr) -> bool {
     matches!(e, Expr::Call { callee, .. } if is_name(callee, "arena"))
 }
 
+/// Is `e` a fresh `pin(buf)` construction — the head of a `with pin(buf) as p:`
+/// (C FFI, FFI-3 / #543)? Recognized by the callee name; sema (`check_call`)
+/// guarantees `pin` appears only as this intrinsic with one pinnable-buffer
+/// argument. The region is lowered by [`FnLower::lower_pin_with`] to the runtime
+/// pin bracket, never the generic context-manager protocol.
+fn is_pin_call(e: &Expr) -> bool {
+    matches!(e, Expr::Call { callee, .. } if is_name(callee, "pin"))
+}
+
 /// Whether a sema type is the prelude `Optional[T]` (#2175, D-0014): the
 /// payload-aware `Optional(_)` the checker produces, or a legacy / mangled
 /// `Named("Optional"|"Optional$…")`. Mirrors `zapc_sema`'s own `is_optional_ty`,
@@ -7030,6 +7119,12 @@ enum Cleanup {
     /// (#553, D-0158): emit `zap_arena_close(handle)`. Runs on every exit path —
     /// normal, exception unwind, and structured early-exit — like any `with`.
     ArenaClose(Value),
+    /// Leaving a `with pin(buf) as p:` block unpins the buffer (C FFI, FFI-3 /
+    /// #543): emit `zap_ffi_unpin(handle)`, so the object re-enters the moving
+    /// collector's evacuation set. Like `ArenaClose`, runs on every exit path —
+    /// normal fall-through, exception unwind, and structured early-exit — so an
+    /// exception thrown by any Zap call inside the region unpins correctly (§2.2).
+    PinRelease(Value),
 }
 
 /// State threaded through the lowering of a generator's `__next__` (I#67). The
@@ -7355,6 +7450,13 @@ impl<'a> FnLower<'a> {
                     self.emit(Inst::Call {
                         dest: None,
                         func: "zap_arena_close".to_string(),
+                        args: vec![*handle],
+                    });
+                }
+                Cleanup::PinRelease(handle) => {
+                    self.emit(Inst::Call {
+                        dest: None,
+                        func: "zap_ffi_unpin".to_string(),
                         args: vec![*handle],
                     });
                 }
@@ -10348,6 +10450,15 @@ impl<'a> FnLower<'a> {
             }
         }
         if let Expr::Name(fname, fspan) = callee {
+            // `extern "c":` foreign call (FFI-3 / #543): lower to a direct C
+            // `call` wrapped in the FFI-0 GC-safe boundary bracket. Intercepted
+            // before every built-in special case so an `extern` declaration is
+            // the callable; sema rejected an extern name that collides with a
+            // user function, and the `-sys` layer is explicitly unsafe (§11), so
+            // an extern name shadowing a built-in is the programmer's choice.
+            if self.ctx.extern_c.contains(fname) {
+                return self.lower_extern_call(fname, args, *fspan);
+            }
             if fname == "sum" {
                 if args.is_empty() || args.len() > 2 || args.iter().any(|a| a.name.is_some()) {
                     return Err(err(
@@ -12883,6 +12994,79 @@ impl<'a> FnLower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Lower an `extern "c":` foreign call (FFI-3 / #543, `docs/design/c-ffi.md`
+    /// §2/§7): a direct C `call` wrapped in the FFI-0 GC-safe boundary bracket
+    /// `zap_entersyscall` … `zap_exitsyscall`. The bracket flushes the shadow
+    /// stack and marks the thread BLOCKED so the collector's root set is the last
+    /// Zap frame and C frames are opaque (Rule 3), and marks the M's P eligible
+    /// for handoff so a blocking C call does not stall the scheduler (§7). Boehm
+    /// no-ops the bracket (its signal-STW suspends the blocked thread directly),
+    /// so the lowering is correct under both collectors.
+    ///
+    /// Arguments are evaluated and coerced to the declared C parameter types
+    /// BEFORE entering the bracket: once the thread is BLOCKED a concurrent
+    /// collection may run, so no Zap evaluation may occur between the enter and
+    /// the C call. A Zap heap pointer whose address is passed into C must be
+    /// pinned by the caller for the call's duration (`with pin`, §2.2 Rule 1); in
+    /// v1 that is a programmer contract (the escape lint is deferred, §11).
+    ///
+    /// The raw C call is a plain [`Inst::Call`], never a `throwing_call`: a C
+    /// function cannot raise a Zap exception, so there is no unwind edge to
+    /// install and `zap_exitsyscall` is reached on the single straight-line path.
+    /// (A `with pin` / `try` lexically enclosing the call still turns any *other*
+    /// raising Zap call in that region into an [`Inst::Invoke`] that unwinds
+    /// through the pin/`__exit__` cleanup — the existing machinery. A future
+    /// raising marshalling helper at the boundary — errno→exception, FFI-5 —
+    /// MUST be a `throwing_call` so the bracket/pin still unwind.)
+    fn lower_extern_call(
+        &mut self,
+        fname: &str,
+        args: &[ast::Arg],
+        _span: Span,
+    ) -> Result<(Value, Ty), LowerError> {
+        let (params, ret) = self
+            .sigs
+            .get(fname)
+            .cloned()
+            .ok_or_else(|| err(format!("extern \"c\" function '{fname}' has no signature")))?;
+        // C has no defaults, keyword arguments or `**kwargs`: the call is strictly
+        // positional and arity-exact. Sema type-checked the arguments; this guard
+        // keeps lowering total if a malformed call reaches it.
+        if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
+            return Err(err(format!(
+                "extern \"c\" function '{fname}' takes {} positional argument(s), got {}",
+                params.len(),
+                args.len()
+            )));
+        }
+        let mut argvals = Vec::with_capacity(args.len());
+        for (a, pty) in args.iter().zip(params.iter()) {
+            argvals.push(self.expr_coerced(&a.value, *pty, zapc_diag::ErrorCode::ZAP4001)?);
+        }
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_entersyscall".to_string(),
+            args: vec![],
+        });
+        let dest = if ret == Ty::Void {
+            None
+        } else {
+            Some(self.new_value(ret))
+        };
+        self.emit(Inst::Call {
+            dest,
+            func: fname.to_string(),
+            args: argvals,
+        });
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_exitsyscall".to_string(),
+            args: vec![],
+        });
+        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
+        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
     }
 
     fn expr_coerced(

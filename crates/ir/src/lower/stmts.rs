@@ -1464,6 +1464,18 @@ impl<'a> FnLower<'a> {
                 return self.lower_arena_with(items, body, idx, arena_sid);
             }
         }
+        // Pin (C FFI, FFI-3 / #543): `with pin(buf) as p:` excludes `buf` from the
+        // moving collector for the block so its address can be handed to C, and
+        // unpins deterministically at block exit — the same cleanup + landing-pad
+        // machinery as any `with` (normal / unwind / early-exit), so an exception
+        // thrown inside the region unpins correctly. Recognized by the `pin`
+        // call-head (sema `check_call` bound `p : Pin`), not the generic
+        // `__enter__`/`__exit__` protocol.
+        if is_pin_call(&item.expr) {
+            if let Some(&pin_sid) = self.ctx.ids.get("Pin") {
+                return self.lower_pin_with(items, body, idx, pin_sid);
+            }
+        }
         let (mgr, mty) = self.expr(&item.expr)?;
         let Ty::Struct(sid) = mty else {
             return Err(err(
@@ -1629,6 +1641,131 @@ impl<'a> FnLower<'a> {
         self.emit(Inst::Call {
             dest: None,
             func: "zap_arena_close".to_string(),
+            args: vec![handle],
+        });
+        if !self.terminated() {
+            self.throwing_call(None, "zap_raise", vec![exc]);
+            if !self.terminated() {
+                self.set_term(Term::Unreachable);
+            }
+        }
+        self.position(after);
+        Ok(())
+    }
+
+    /// Lower a `with pin(buf) as p:` item (C FFI, FFI-3 / #543; `docs/design/
+    /// c-ffi.md` §2.2 Rule 1, §5). Mirrors [`Self::lower_arena_with`]' exit-path
+    /// structure. `buf` is pinned for the block — recorded in the FFI pin table so
+    /// the collector's pin pass marks it in place and the moving evacuator never
+    /// relocates it — and the handle `p` (a built-in `Pin` struct) exposes
+    /// `p.ptr` (the raw inline data base, `cptr[cvoid]`) and `p.len` (its byte
+    /// length), the values a C call needs. The deterministic unpin
+    /// (`zap_ffi_unpin`) rides a [`Cleanup::PinRelease`], so it runs on every exit
+    /// path — normal fall-through, exception unwind, and structured early-exit —
+    /// which is why an exception thrown by any Zap call inside the region unpins
+    /// correctly without a bespoke landing pad here.
+    fn lower_pin_with(
+        &mut self,
+        items: &[ast::WithItem],
+        body: &ast::Block,
+        idx: usize,
+        pin_sid: u32,
+    ) -> Result<(), LowerError> {
+        // The pin operand is `pin(buf)`'s single argument (sema validated it is a
+        // pinnable `bytes`/`str`).
+        let Expr::Call { args, .. } = &items[idx].expr else {
+            return Err(err("`with pin` head must be a `pin(buf)` call"));
+        };
+        if args.len() != 1 {
+            return Err(err("pin() takes exactly one argument (the buffer to pin)"));
+        }
+        let (buf, _) = self.expr(&args[0].value)?;
+        // Record the buffer in the FFI pin table BEFORE anything that could
+        // allocate (and thus trigger a collection): once pinned, the pin pass
+        // marks it in place and the evacuator never moves it. `zap_ffi_pin`
+        // returns the object as the unpin handle.
+        let handle = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(handle),
+            func: "zap_ffi_pin".to_string(),
+            args: vec![buf],
+        });
+        // Build the `Pin` handle `{ cptr ptr; int64 len }` from the pinned buffer's
+        // inline data base and byte length (the `{int64 len; char data[]}` layout
+        // of `bytes`/`str`). Allocated AFTER the pin so a collection during this
+        // allocation already sees the buffer pinned.
+        let pty = Ty::Struct(pin_sid);
+        let pin_obj = self.new_value(pty);
+        self.emit(Inst::StructNew {
+            dest: pin_obj,
+            sid: pin_sid,
+        });
+        let dptr = self.new_value(Ty::CPtr);
+        self.emit(Inst::Call {
+            dest: Some(dptr),
+            func: "zap_ffi_buf_ptr".to_string(),
+            args: vec![handle],
+        });
+        let dlen = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(dlen),
+            func: "zap_ffi_buf_len".to_string(),
+            args: vec![handle],
+        });
+        self.emit(Inst::FieldSet {
+            base: pin_obj,
+            sid: pin_sid,
+            idx: 0,
+            val: dptr,
+        });
+        self.emit(Inst::FieldSet {
+            base: pin_obj,
+            sid: pin_sid,
+            idx: 1,
+            val: dlen,
+        });
+        if let Some(alias) = &items[idx].alias {
+            let alias = alias.clone();
+            let slot = self.alloca(pty);
+            self.store(slot, pin_obj);
+            self.declare(&alias, slot, pty);
+        }
+
+        let lp = self.new_block();
+        let after = self.new_block();
+        self.landing_pads.push(lp);
+        self.cleanups.push(Cleanup::PinRelease(handle));
+        self.push_scope();
+        self.lower_with_items(items, body, idx + 1)?;
+        self.pop_scope();
+        self.cleanups.pop();
+        self.landing_pads.pop();
+
+        // Normal fall-through: unpin, then continue past the `with`.
+        if !self.terminated() {
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_ffi_unpin".to_string(),
+                args: vec![handle],
+            });
+            self.ensure_br(after);
+        }
+
+        // Body could not raise → no landing pad needed.
+        if !self.used_lps.contains(&lp) {
+            self.position(after);
+            return Ok(());
+        }
+
+        // Unwind path: unpin, then re-raise (chaining to the enclosing
+        // manager/`try`, `lp` already popped).
+        self.position(lp);
+        let exc = self.new_value(Ty::Ptr);
+        self.emit(Inst::LandingPad { dest: exc });
+        self.emit_end_catch();
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_unpin".to_string(),
             args: vec![handle],
         });
         if !self.terminated() {

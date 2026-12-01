@@ -20,6 +20,13 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // P-handoff from the stress goldens. Underscore-internal; the primitive's
     // only caller until the FFI-3 extern-call boundary wires it for real.
     cg.declare_rt("zap_runtime_syscall_sleep_ns", &[i.into()], None);
+    // FFI-3 (#543) GC-contract self-tests, run as plain (non-bracketed) runtime
+    // builtins because they drive a collection and so must run ACTIVE. The root
+    // self-test (handle survives GC, pinned in place) is deterministic under both
+    // collectors; the finalizer self-test (one-shot C-resource release) is
+    // deterministic under precise Immix. Both return an int64 result code.
+    cg.declare_rt("zap_ffi_root_selftest", &[], Some(i.into()));
+    cg.declare_rt("zap_ffi_finalizer_selftest", &[], Some(i.into()));
     // CPU profiler controls (ticket #78, D-0058): start/stop sampling; folded
     // output is written at stop. The SIGUSR2 signal toggles the same machinery.
     cg.declare_rt("zap_profile_start", &[], None);

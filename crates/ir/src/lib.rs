@@ -21,7 +21,7 @@ pub use lower::{
 };
 pub use zapc_ir_core::{
     AnyDesc, ArrayMathOp, AtomicOrd, AtomicRmwOp, BinOp, Block, BlockId, CastKind, CmpPred, Dtype,
-    Elem, FpPolicy, Func, Inst, Module, MvGroup, MvTier, Owner, Term, Ty, UnOp, Value,
+    Elem, ExternSig, FpPolicy, Func, Inst, Module, MvGroup, MvTier, Owner, Term, Ty, UnOp, Value,
 };
 // `LowerError` moved to `zapc_mono` with monomorphization (#129); re-export it
 // here (and at `zapc_ir::lower::LowerError`, via `lower.rs`) unchanged.

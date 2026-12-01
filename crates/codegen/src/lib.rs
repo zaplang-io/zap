@@ -2278,6 +2278,24 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_arena_close", &[ptr.into()], None);
         self.declare_rt("zap_arena_oom", &[], None);
 
+        // C FFI boundary + pin/root primitives (FFI-3 / #543, docs/design/c-ffi.md
+        // §2/§7). The boundary bracket (FFI-0 #540) makes the blocked thread
+        // GC-safe and hands off its P around every extern C call. `zap_ffi_pin`
+        // records a Zap heap buffer in the FFI pin table (the collector's pin pass
+        // marks it in place, so the moving evacuator never relocates it for the
+        // block) and returns it as the unpin handle; `zap_ffi_buf_ptr`/`_len` read
+        // its inline `{int64 len; char data[]}` payload base and byte length for a
+        // C call. `zap_ffi_root`/`zap_ffi_unroot` register/release a Zap pointer C
+        // retains across a safepoint (kept alive AND pinned; §2.2 Rule 2).
+        self.declare_rt("zap_entersyscall", &[], None);
+        self.declare_rt("zap_exitsyscall", &[], None);
+        self.declare_rt("zap_ffi_pin", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_unpin", &[ptr.into()], None);
+        self.declare_rt("zap_ffi_buf_ptr", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_buf_len", &[ptr.into()], Some(i64t.into()));
+        self.declare_rt("zap_ffi_root", &[ptr.into()], Some(i64t.into()));
+        self.declare_rt("zap_ffi_unroot", &[i64t.into()], None);
+
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method
         // set. `char` is an `i32` Unicode scalar; `str`/`list` are `ptr`.
@@ -4251,6 +4269,27 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 self.apply_tier_features(fv, tier);
             }
             self.fns.insert(f.name.clone(), fv);
+        }
+
+        // `extern "c":` foreign functions (FFI-3 / #543): declare one external
+        // LLVM function per signature so a bracketed direct call
+        // (`lower_extern_call`) resolves and the linker binds it to the C library.
+        // The parameter/return types use the plain C ABI (`abi_ty`): scalars in
+        // registers, `cptr`/`cstr`/`cvoid` as opaque `ptr`. A name already present
+        // (e.g. a C symbol the runtime also declares, or a duplicate across
+        // modules in the REPL) is left as declared — redeclaring would collide.
+        for e in &m.extern_fns {
+            if self.fns.contains_key(&e.name) || self.module.get_function(&e.name).is_some() {
+                continue;
+            }
+            let params: Vec<BasicMetadataTypeEnum> =
+                e.params.iter().map(|t| self.abi_ty(*t).into()).collect();
+            let fnty = match e.ret {
+                Ty::Void => self.ctx.void_type().fn_type(&params, false),
+                rt => self.abi_ty(rt).fn_type(&params, false),
+            };
+            let fv = self.module.add_function(&e.name, fnty, None);
+            self.fns.insert(e.name.clone(), fv);
         }
 
         // Declare the dispatcher symbol for every `@multiversion` group BEFORE

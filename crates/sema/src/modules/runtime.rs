@@ -84,6 +84,18 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Unit)
         }
+        // FFI-3 (#543) GC-contract self-tests — handle survives GC
+        // (`_ffi_root_selftest`) and finalizer-based C-resource release
+        // (`_ffi_finalizer_selftest`). Each takes no argument and returns an
+        // int64 result code. Underscore-internal, like `_syscall_sleep_ns`.
+        "_ffi_root_selftest" => {
+            expect_argc(checker, "runtime", "_ffi_root_selftest", args, 0, span);
+            Some(Ty::Int64)
+        }
+        "_ffi_finalizer_selftest" => {
+            expect_argc(checker, "runtime", "_ffi_finalizer_selftest", args, 0, span);
+            Some(Ty::Int64)
+        }
         _ => None,
     }
 }

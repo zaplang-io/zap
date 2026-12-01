@@ -1,0 +1,10 @@
+== case: call_return ==
+42
+== case: move_stress ==
+1015
+1015
+== case: pin_sum ==
+532
+== case: unwind_unpin ==
+caught
+241
