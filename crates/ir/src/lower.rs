@@ -3391,15 +3391,34 @@ fn err(m: impl Into<String>) -> LowerError {
 /// The failure convention of an opt-in checked `extern "c"` call (FFI-5 / #545,
 /// `docs/design/c-ffi.md` §8), built by the `ffi.checked` / `ffi.checked_code`
 /// lowering facet and consumed by [`FnLower::lower_extern_call_checked`].
-#[derive(Clone, Copy, Debug)]
+///
+/// FFI-5 follow-ups (#2241) extend the two conventions with, respectively, an
+/// `errcheck=` predicate and a `strerror=` message hook. Both run AFTER
+/// `exitsyscall` (the predicate replaces the sentinel compare; the strerror hook
+/// only reformats the message on the already-failed path), so the errno
+/// gap-capture is untouched by either.
+#[derive(Clone, Debug)]
 pub(crate) enum FfiCheck {
     /// `ffi.checked(...)`: an errno convention. On failure, capture errno in the
-    /// boundary gap and raise the OSError family. `None` = the default sentinel
-    /// resolved from the return type ([`ffi_default_fail`]).
-    Errno(Option<FfiFail>),
-    /// `ffi.checked_code(..., ok=N)`: a returned-error-code convention. Raise the
-    /// OSError returned-code message when the return value is not `ok`. No errno.
-    Code { ok: i64 },
+    /// boundary gap and raise the OSError family.
+    Errno(FfiErrnoFail),
+    /// `ffi.checked_code(..., ok=N [, strerror=fn])`: a returned-error-code
+    /// convention. Raise the OSError returned-code message when the return value
+    /// is not `ok`. No errno. `strerror` names an `extern "c"` `(int) -> cstr`
+    /// mapper whose text replaces the bare `error code <rc>`.
+    Code { ok: i64, strerror: Option<String> },
+}
+
+/// How an errno-convention checked call decides failure (`ffi.checked`).
+#[derive(Clone, Debug)]
+pub(crate) enum FfiErrnoFail {
+    /// A built-in sentinel: `None` = the default resolved from the return type
+    /// ([`ffi_default_fail`]); `Some` = an explicit `fails=`/`fails_negative=`.
+    Sentinel(Option<FfiFail>),
+    /// `errcheck=pred`: a user predicate (a top-level `def` named here) called on
+    /// the raw return value AFTER `exitsyscall`, returning `true` on failure
+    /// (#2241). Replaces the sentinel compare; the gap errno capture is unchanged.
+    Pred(String),
 }
 
 /// Which return value counts as failure for an errno-convention checked call.
@@ -13216,6 +13235,9 @@ impl<'a> FnLower<'a> {
             args: argvals,
         });
         // Capture errno in the gap, BEFORE exitsyscall (errno conventions only).
+        // Both the sentinel and the `errcheck=` predicate forms are errno
+        // conventions, so both capture here — the predicate (#2241) only replaces
+        // the post-boundary failure TEST, never this gap read.
         let saved_errno = match check {
             FfiCheck::Errno(_) => {
                 let s = self.new_value(Ty::I32);
@@ -13233,11 +13255,25 @@ impl<'a> FnLower<'a> {
             func: "zap_exitsyscall".to_string(),
             args: vec![],
         });
-        // Failure test (pure integer / pointer compare — calls no libc, so it is
-        // safe after exitsyscall).
-        let is_fail = self.new_value(Ty::I1);
-        match &check {
-            FfiCheck::Errno(fail) => {
+        // Failure test — emitted AFTER exitsyscall. A built-in sentinel is a pure
+        // integer / pointer compare (calls no libc). An `errcheck=` predicate
+        // (#2241) is a direct call to a top-level Zap `def`, run here on the
+        // ACTIVE mutator (a P is held again), on the raw return value `dest`; the
+        // gap-captured errno above is untouched by it.
+        let is_fail = match &check {
+            FfiCheck::Errno(FfiErrnoFail::Pred(pred)) => {
+                let param = self
+                    .sigs
+                    .get(pred)
+                    .and_then(|(p, _)| p.first().copied())
+                    .unwrap_or(ret);
+                let arg = self.coerce(dest, ret, param);
+                let b = self.new_value(Ty::I1);
+                self.throwing_call(Some(b), pred, vec![arg]);
+                b
+            }
+            FfiCheck::Errno(FfiErrnoFail::Sentinel(fail)) => {
+                let is_fail = self.new_value(Ty::I1);
                 let fail = fail.unwrap_or_else(|| ffi_default_fail(&ret));
                 match fail {
                     FfiFail::Null => self.emit(Inst::IsNull {
@@ -13263,8 +13299,10 @@ impl<'a> FnLower<'a> {
                         });
                     }
                 }
+                is_fail
             }
-            FfiCheck::Code { ok } => {
+            FfiCheck::Code { ok, .. } => {
+                let is_fail = self.new_value(Ty::I1);
                 let okv = self.iconst(ret, *ok);
                 self.emit(Inst::ICmp {
                     dest: is_fail,
@@ -13272,8 +13310,9 @@ impl<'a> FnLower<'a> {
                     lhs: dest,
                     rhs: okv,
                 });
+                is_fail
             }
-        }
+        };
         let throw_bb = self.new_block();
         let cont_bb = self.new_block();
         self.set_term(Term::BrIf {
@@ -13287,12 +13326,49 @@ impl<'a> FnLower<'a> {
             dest: op,
             bytes: fname.as_bytes().to_vec(),
         });
-        match check {
+        match &check {
             FfiCheck::Errno(_) => {
                 let e = saved_errno.expect("errno captured on the errno convention path");
                 self.throwing_call(None, "zap_ffi_raise_errno", vec![op, e]);
             }
-            FfiCheck::Code { .. } => {
+            FfiCheck::Code {
+                strerror: Some(sname),
+                ..
+            } => {
+                // Decode the failing code through the library's own `strerror`
+                // (#2241) — on the cold failure path, after exitsyscall. The
+                // mapper is USER-SUPPLIED, so we cannot assume it is a
+                // non-blocking leaf; call it through the FULL FFI-0 boundary
+                // bracket (entersyscall; call; exitsyscall) exactly like any other
+                // extern call. The bracket cost is irrelevant here (we are already
+                // raising), and `checked_code` holds no errno to preserve, so the
+                // extra exitsyscall is harmless.
+                let code = self.widen_int_to_i64(dest, &ret);
+                let sparam = self
+                    .sigs
+                    .get(sname)
+                    .and_then(|(p, _)| p.first().copied())
+                    .unwrap_or(ret);
+                let carg = self.coerce(dest, ret, sparam);
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_entersyscall".to_string(),
+                    args: vec![],
+                });
+                let msg = self.new_value(Ty::CPtr);
+                self.emit(Inst::Call {
+                    dest: Some(msg),
+                    func: sname.clone(),
+                    args: vec![carg],
+                });
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_exitsyscall".to_string(),
+                    args: vec![],
+                });
+                self.throwing_call(None, "zap_ffi_raise_code_str", vec![op, code, msg]);
+            }
+            FfiCheck::Code { strerror: None, .. } => {
                 let code = self.widen_int_to_i64(dest, &ret);
                 self.throwing_call(None, "zap_ffi_raise_code", vec![op, code]);
             }

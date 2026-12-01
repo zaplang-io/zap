@@ -1744,6 +1744,8 @@ h  = ffi.checked(fopen(cpath, cmode))            # NULL + errno -> OSError famil
 n  = ffi.checked(some_call(x), fails=0)           # custom int sentinel + errno
 m  = ffi.checked(other(x), fails_negative=true)   # fails when return < 0
 rc = ffi.checked_code(sqlite3_open(cpath, out), ok=0)  # returned code (no errno)
+n2 = ffi.checked(some_call(x), errcheck=failed)   # user predicate decides failure
+db = ffi.checked_code(sqlite3_open(cpath, out), ok=0, strerror=sqlite3_errstr)
 ```
 
 `ffi.checked(call [, fails=N | fails_negative=true])` raises on the failure
@@ -1754,8 +1756,18 @@ otherwise returns the raw value. `errno` maps as the os/fs surface does —
 an error code and raises `OSError` (`"<fn>: error code <rc>"`) when it is not `ok`
 (default `0`), reading no errno. `errno` is captured at the boundary **before**
 `exitsyscall` can clobber it; the raise unwinds an enclosing `with pin` / `try`.
-Malformed calls are `ZAP5149`–`ZAP5152`. Out-param errno, an `errcheck`-style
-predicate, and a dedicated `FFIError ⊂ OSError` subtype are tracked follow-ups.
+Malformed calls are `ZAP5149`–`ZAP5152`.
+
+Two opt-in extensions (FFI-5 follow-up, #2241) act only AFTER the boundary, so the
+errno gap-capture is unaffected. `ffi.checked(call, errcheck=pred)` replaces the
+built-in sentinel with a user predicate — a bare top-level `def` (non-capturing)
+taking the return value and returning `bool`; it is mutually exclusive with
+`fails=`/`fails_negative=` and still raises the errno family. `ffi.checked_code(
+call, ok=N, strerror=fn)` renders the `OSError` message with a library's own
+domain text; `fn` is a bare `extern "c"` `(int) -> cstr` mapper (`gai_strerror`,
+`sqlite3_errstr`, …) called on the failure path through the normal FFI-0 boundary
+bracket. Malformed uses are `ZAP5153`–`ZAP5155`. Out-param errno (#2244) and a
+dedicated `FFIError ⊂ OSError` subtype are tracked follow-ups.
 
 ## 14. Regular expressions (D-0010)
 

@@ -394,8 +394,34 @@ rc   = ffi.checked_code(sqlite3_open(path, out), ok=0)
   `zap_errno_read` in the instruction gap BETWEEN the raw C `call` and
   `exitsyscall`, capturing it into an SSA value the exit can no longer touch. The
   raise is a throwing call, so it unwinds an enclosing `with pin` / `try`.
-- Out-param errno, an arbitrary `errcheck`-style predicate, and auto-`strerror`
-  for non-errno domains are deferred. The surface is **Experimental**.
+- **FFI-5 follow-ups (#2241), opt-in, additive over the above:**
+  - `ffi.checked(call, errcheck=pred)` replaces the built-in sentinel with a
+    user predicate for conditions outside `fails=`/`fails_negative=`. `pred` is a
+    bare reference to a top-level `def` (so it captures nothing) taking the
+    wrapped call's return value and returning `bool`. It runs AFTER the boundary
+    on the raw return value; the errno is still gap-captured, so the raised
+    message carries it. Mutually exclusive with `fails=`/`fails_negative=`.
+    ```zap
+    def failed(int32 rc) -> bool:
+        return rc < 0 or rc == 42
+    n = ffi.checked(some_call(x), errcheck=failed)
+    ```
+  - `ffi.checked_code(call, ok=0, strerror=fn)` renders the raised `OSError`
+    message with the library's own domain text. `fn` is a bare `extern "c"`
+    `(int) -> cstr` mapper (`gai_strerror`, `sqlite3_errstr`,
+    `curl_easy_strerror`, `zError`), called on the cold failure path through the
+    normal FFI-0 boundary bracket — it is user-supplied, so it is not assumed to
+    be a leaf. Still reuses `OSError` (no new type).
+    ```zap
+    db = ffi.checked_code(sqlite3_open(path, out), ok=0, strerror=sqlite3_errstr)
+    ```
+- **Out-param** errno / error code (a status reported through an `int*` argument
+  rather than the return value) is deferred to a narrow follow-up: genuinely
+  out-param-only APIs are rare (the common ones, e.g. `getaddrinfo`, also return
+  the code, so `ffi.checked_code` covers them), and an out-param lives in
+  caller-owned memory that `exitsyscall` never clobbers, so it is already
+  inspectable in plain Zap. A dedicated `FFIError ⊂ OSError` stays deferred too
+  (reuse `OSError`). The surface is **Experimental**.
 
 ---
 
