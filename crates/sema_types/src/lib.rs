@@ -753,6 +753,88 @@ fn payload_wildcard_match(a: &Ty, b: &Ty) -> bool {
     a == b || matches!(a, Ty::Unknown | Ty::Func(_)) || matches!(b, Ty::Unknown | Ty::Func(_))
 }
 
+/// Directional payload compatibility for a **source** `Optional[A]` assigned to a
+/// **target** `Optional[B]` (#2238).
+///
+/// `Optional` stays INVARIANT on concrete payloads (#1452, Locked, with the
+/// #1379/#1407 ADRs; enforced on monomorphized payloads by the IR
+/// `check_optional_payload`): a genuinely concrete `A` must equal `B`, so
+/// `Optional[list[int32]]` does NOT match `Optional[list[int64]]` and a bare
+/// `Optional[int32]` does NOT match `Optional[int64]`. That reject is the whole
+/// point of #1452 and must survive — and so must its operational invariant that
+/// **sema and lowering accept/reject the identical set**.
+///
+/// The one widening admitted here is an **untyped numeric literal** leaf of the
+/// source payload concretizing to its target counterpart — exactly what lowering
+/// already does. A collection literal carries untyped leaves (`[2.0, 1.0]` is
+/// `list[float]`, i.e. `list[UntypedFloat]`) because `default_type` does not
+/// recurse into `list`/`dict`/`set`, and lowering threads the declared element
+/// context into the `Optional.Some(...)` argument's literal (the niche payload is
+/// lowered via `expr_coerced` against its type, `enums.rs`), coercing
+/// `[2.0, 1.0]`→`list[float64]` and `[1, 2, 3]`→`list[int32]` so
+/// `check_optional_payload` sees matching monomorphized payloads. Sema was the
+/// sole over-rejecter: it compared the un-concretized `list[float]` payload for
+/// EXACT equality. Routing an untyped leaf through [`assignable`] here realigns
+/// sema with lowering — `assignable` owns the legal untyped→concrete widenings
+/// (`float`→`float32`/`float64`, `int`→any fixed width / unsigned / bigint) and
+/// REJECTS the illegal ones (`float`→`int64`), the same set lowering's
+/// `expr_coerced` admits one level down. Verified against `zap ir`:
+/// `Optional[list[int32]] = Some([1, 2, 3])` and the `float64` forms all lower
+/// with no backstop error; `float`-list→`int`-list still rejects.
+///
+/// The direction matters: the untyped-leaf relaxation is granted only on the
+/// SOURCE (`a`) side — a target annotation is always resolved to a concrete type,
+/// never untyped — and a concrete `a` leaf still requires exact equality with `b`
+/// (so `Optional[list[int32]]` built from a typed local does NOT widen to
+/// `Optional[list[int64]]`).
+///
+/// `Unknown` / `Func` on either side stays a wildcard (as in
+/// [`payload_wildcard_match`]): a bare `Optional`/`Optional.None` payload, an
+/// empty `[]` literal element (`list[Unknown]`), and a function-value payload all
+/// keep matching. Any other structural shape falls through to `a == b` so a
+/// non-collection, non-untyped payload behaves exactly as the old exact rule.
+fn optional_payload_assignable(a: &Ty, b: &Ty) -> bool {
+    // Exact match and the `Unknown`/`Func` wildcard: the prior behaviour.
+    if payload_wildcard_match(a, b) {
+        return true;
+    }
+    // An untyped numeric literal leaf adopts its concrete target, through the same
+    // `assignable` untyped→concrete widenings lowering's `expr_coerced` admits one
+    // level down — so sema accepts exactly the set lowering does (verified via
+    // `zap ir`), never the illegal `float`→`int` crossing.
+    if matches!(a, Ty::UntypedInt | Ty::UntypedFloat) {
+        return assignable(a, b);
+    }
+    // Structural recursion: descend matching constructors so an untyped leaf
+    // nested inside a collection / tuple / nested `Optional` payload still
+    // concretizes, while a concrete-vs-concrete leaf mismatch still rejects.
+    // Covariant single-element containers mirror the covariant arms of
+    // `assignable`; `Optional` recurses (nested `Some(Some(..))`). Everything
+    // the recursion does not match has already failed the `a == b` fast path,
+    // so it stays rejected — invariance for concrete scalar payloads.
+    match (a, b) {
+        (Ty::List(x), Ty::List(y))
+        | (Ty::Set(x), Ty::Set(y))
+        | (Ty::Heap(x), Ty::Heap(y))
+        | (Ty::Deque(x), Ty::Deque(y))
+        | (Ty::OSet(x), Ty::OSet(y))
+        | (Ty::VarTuple(x), Ty::VarTuple(y))
+        | (Ty::AtomicArray(x), Ty::AtomicArray(y))
+        | (Ty::Optional(x), Ty::Optional(y)) => optional_payload_assignable(x, y),
+        (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => {
+            optional_payload_assignable(ak, bk) && optional_payload_assignable(av, bv)
+        }
+        (Ty::Tuple(xs), Ty::Tuple(ys)) => {
+            xs.len() == ys.len()
+                && xs
+                    .iter()
+                    .zip(ys)
+                    .all(|(x, y)| optional_payload_assignable(x, y))
+        }
+        _ => false,
+    }
+}
+
 pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if from == to {
         return true;
@@ -835,7 +917,17 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // exists to REJECT a differing concrete payload (which would otherwise fall
         // through to `false` — the intended behaviour — but is spelled out so the
         // `Unknown` wildcard and the intent are explicit).
-        (Ty::Optional(a), Ty::Optional(b)) => payload_wildcard_match(a, b),
+        //
+        // One widening is admitted (#2238): an UNTYPED numeric-literal leaf of the
+        // source payload concretizing to its target counterpart, so a collection
+        // literal under `Optional.Some(...)` adopts the declared element width
+        // (`Optional[list[float]]` from `Some([2.0])` → `Optional[list[float64]]`)
+        // exactly as the unwrapped `list[float64] xs = [2.0]` already does.
+        // `optional_payload_assignable` keeps concrete-payload invariance intact —
+        // a genuine `Optional[list[int32]]` still does NOT match
+        // `Optional[list[int64]]`. The relaxation is SOURCE-directional, so it
+        // stays out of the symmetric `TypeVal` invariance below.
+        (Ty::Optional(a), Ty::Optional(b)) => optional_payload_assignable(a, b),
         // A type value `Type[U]` is assignable to `Type[T]` iff the represented
         // types are identical — type values are **invariant** (no widening, so
         // `Type[int32]` does NOT fit `Type[int64]`), the distinguishability #1527
