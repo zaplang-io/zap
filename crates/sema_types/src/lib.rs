@@ -851,6 +851,17 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| assignable(x, y))
         }
+        // C FFI raw pointers (FFI-4, #544): every raw C pointer type interconverts
+        // at the boundary — `cstr` is a `const char*`, `cptr[T]` a `T*`, and C does
+        // no pointer-type checking across the FFI. This makes marshalling usable:
+        // `ffi.to_cstr(s)` + `with pin(cs) as p:` yields `p.ptr : cptr[cvoid]`, which
+        // must pass to a `cstr` parameter, and a C-returned pointer flows between
+        // raw-pointer parameters (and into `ffi.from_cstr`). These types arise ONLY
+        // in `extern "c"` signatures and `pin.ptr`, so no non-FFI value is widened.
+        // A Zap `str`/`bytes` is deliberately NOT assignable to `cstr` here —
+        // str->cstr marshalling stays explicit via `ffi.to_cstr` (it copies and adds
+        // the NUL, and rejects an embedded NUL).
+        (Ty::CPtr(_) | Ty::CStr, Ty::CPtr(_) | Ty::CStr) => true,
         _ => false,
     }
 }

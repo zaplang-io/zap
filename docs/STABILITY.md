@@ -118,7 +118,9 @@ compiler versions are not expected to produce link-compatible artifacts. The
 public *as it ships* — landing as **Experimental** (§4), governed by this policy
 from then on. Its first user-facing slice, the `extern`/`link` **surface syntax**
 (FFI-1 / #541, epic #539), has landed as Experimental (SPEC §13.1); the type/ABI
-mapping (FFI-2 / #542) and the codegen boundary + GC contract (FFI-3 / #543)
+mapping (FFI-2 / #542), the codegen boundary + GC contract (FFI-3 / #543), and the
+memory/lifetime surface — the `ffi.*` module (`ffi.root`/`ffi.to_cstr`/
+`ffi.from_cstr`/`ffi.on_finalize`) and the `with leaf(n)` region (FFI-4 / #544) —
 follow, each Experimental as it ships. Everything else under "Runtime / ABI"
 remains **Internal** (§4) and may change in any release.
 

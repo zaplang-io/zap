@@ -572,7 +572,14 @@ with_item     ::= expr [ "as" IDENT ] ;
                      items nest left-to-right. `with expect_raises(E):` (D-0054)
                      is a test-framework special case. v1 __exit__(self) takes no
                      exception triple and cannot suppress (deferred, gated on
-                     typed exceptions I#12). *)
+                     typed exceptions I#12).
+                     A few with-heads are COMPILER INTRINSICS recognized by their
+                     call-head name (no new grammar — each is just an `expr`): the
+                     region allocator `arena(...)` (#553, D-0158), and the C FFI
+                     `pin(buf)` (FFI-3 / #543) and `leaf(n)` (FFI-4 / #544), which
+                     bind the prelude handle structs `arena`/`Pin`/`Leaf` and lower
+                     to the runtime region/pin bracket rather than the generic
+                     __enter__/__exit__ protocol. *)
 
 (* ---------- Structured concurrency (D-0044) ---------- *)
 

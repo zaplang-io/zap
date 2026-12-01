@@ -10603,6 +10603,39 @@ impl Checker {
                 return Ty::Named("Pin".to_string());
             }
         }
+        // `leaf(n)` — the C FFI atomic-leaf region head (FFI-4 / #544): the sole
+        // blessed constructor of the built-in `Leaf` handle, used as a `with` head
+        // (`with leaf(n) as b:`). It allocates a zeroed, pointer-free buffer of `n`
+        // bytes to hand to C (`b.ptr`, `b.len`), excluded from the moving collector
+        // for the block. Type-checked here (so the `with` head binds `b : Leaf`)
+        // and lowered to the runtime alloc+pin by `lower_leaf_with`; not intercepted
+        // when `leaf` is shadowed by a local of the same name.
+        if let Expr::Name(n, _) = callee {
+            if n == "leaf" && self.lookup(n).is_none() {
+                if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                    self.error(
+                        ErrorCode::ZAP5148,
+                        "leaf() takes exactly one positional argument — the byte \
+                         count (`with leaf(n) as b:`)"
+                            .to_string(),
+                        span,
+                    );
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                    return Ty::Named("Leaf".to_string());
+                }
+                let nt = self.infer(&args[0].value);
+                if !assignable(&nt, &Ty::Int64) {
+                    self.error(
+                        ErrorCode::ZAP5148,
+                        format!("leaf() needs an int64 byte count, found {}", nt.display()),
+                        expr_span(&args[0].value),
+                    );
+                }
+                return Ty::Named("Leaf".to_string());
+            }
+        }
         // Spread call arguments (`*expr` / `**expr`, #597) are supported in this
         // version only for a call to a named free function (the variadic /
         // `**kwargs` forwarding path). Any other callee — construction, a

@@ -1,0 +1,10 @@
+== case: cstr_selftest ==
+1
+== case: cstr_strlen ==
+5
+== case: embedded_nul ==
+caught
+== case: handle ==
+ok
+== case: leaf_sum ==
+0

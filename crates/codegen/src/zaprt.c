@@ -8581,29 +8581,57 @@ void zap_runtime_syscall_sleep_ns(int64_t ns) {
  * marking the object IN PLACE (`zap_gc_mark`) before any evacuation keeps it
  * live AND fixed (an already-marked object is never relocated, gc.inc.c §#120).
  *
- * `zap_ffi_pin`/`zap_ffi_root` record payloads in two fixed-capacity tables that
+ * `zap_ffi_pin`/`zap_ffi_root` record payloads in two tables that
  * `zap_ffi_mark_all` — registered as a GC root-fn, so it runs in the pin-pass
  * FIRST phase of `zap_mark_roots`, before evacuation — marks in place every
  * cycle. Backend split: under precise Immix the root-fn does the pinning; under
  * Boehm (non-moving, conservative) the tables are static data the collector
  * already scans, so nothing moves and nothing is prematurely freed — `zap_gc_mark`
- * is a no-op there and `zap_ffi_mark_all` is never called. The tables are small,
- * fixed arrays (overflow raises MemoryError): the handle ergonomics and a
- * dynamic table are FFI-4 (#544); this is the sound primitive the epic needs.
+ * is a no-op there and `zap_ffi_mark_all` is never called. The pin table is a
+ * small fixed array (nested pins of one short-lived buffer; overflow raises
+ * MemoryError). The ROOT table is dynamically grown and generation-tagged
+ * (FFI-4, #544): retained handles may be numerous and long-lived, and a stale or
+ * double `unroot` must be a safe no-op (see `zap_ffi_root`).
  *
  * Thread-safety: pin/unpin/root/unroot run on an ACTIVE mutator and take
  * `zap_ffi_mu`; none contains a safepoint, so no mutator is ever stopped holding
  * it, and the collector (STW) reads the tables with every mutator already
  * stopped. The lock is a leaf — a mutator takes only it; the root-fn takes it
  * while the collector already holds `zap_heap_mu`/`zap_groots_mu`, and nothing
- * takes those after `zap_ffi_mu`, so there is no cycle. */
+ * takes those after `zap_ffi_mu`, so there is no cycle. The root table grows via
+ * `realloc` under `zap_ffi_mu`; because the STW root-fn takes the same lock, a
+ * grow can never race a scan. There is no truly concurrent collection today
+ * (Immix is stop-the-world), so "release under concurrent collect" reduces to
+ * this lock-ordering + STW argument plus the generation tag. */
 #define ZAP_FFI_MAX 1024
 static pthread_mutex_t zap_ffi_mu = PTHREAD_MUTEX_INITIALIZER;
 static void *zap_ffi_pin_obj[ZAP_FFI_MAX];
 static int64_t zap_ffi_pin_ref[ZAP_FFI_MAX]; /* refcount: nested pins of one buffer */
 static int64_t zap_ffi_pin_n = 0;            /* count of occupied pin slots         */
-static void *zap_ffi_root_obj[ZAP_FFI_MAX];  /* index+1 is the handle id; NULL=free  */
-static int64_t zap_ffi_root_hi = 0;          /* 1 + highest ever-occupied root index */
+
+/* Rooted-handle table (Rule 2), FFI-4 (#544): releasable, dynamically grown, and
+ * generation-tagged. A handle id packs (slot index + 1) in the high 32 bits and
+ * the slot's generation in the low 32 bits, so id >= 1 always. `zap_ffi_unroot`
+ * clears a slot only when the id's generation still matches the slot's, then
+ * bumps the generation — so that exact id can never match again. This closes the
+ * reused-slot UAF: after a slot is released and handed to a new `root`, the old
+ * id's generation no longer matches, so a stale/double unroot is a no-op and the
+ * new occupant is never freed by mistake. (The generation is a uint32_t; it would
+ * take 2^32 releases of ONE slot to wrap, after which a stale id could in theory
+ * alias — astronomically unlikely and noted here rather than guarded.) */
+typedef struct {
+    void *obj;    /* the rooted payload; NULL = free slot                        */
+    uint32_t gen; /* bumped on each release; low 32 bits of every id for this slot */
+} ZapFfiRoot;
+static ZapFfiRoot *zap_ffi_roots = NULL;
+static int64_t zap_ffi_roots_cap = 0;     /* allocated slots                      */
+static int64_t zap_ffi_roots_hi = 0;      /* 1 + highest index ever allocated     */
+static int64_t *zap_ffi_root_free = NULL; /* freelist of released slot indices    */
+static int64_t zap_ffi_root_free_n = 0;
+static int64_t zap_ffi_root_free_cap = 0;
+#define ZAP_FFI_ID(idx, gen) ((((int64_t)(idx) + 1) << 32) | (int64_t)(uint32_t)(gen))
+#define ZAP_FFI_ID_IDX(id) (((id) >> 32) - 1)
+#define ZAP_FFI_ID_GEN(id) ((uint32_t)((id) & 0xFFFFFFFFLL))
 
 /* Pin `payload` for the duration of a `with pin` region (Rule 1). Idempotent and
  * refcounted so nested/overlapping pins of one buffer stack. Returns `payload`
@@ -8662,30 +8690,65 @@ int64_t zap_ffi_root(void *payload) {
         return 0;
     }
     pthread_mutex_lock(&zap_ffi_mu);
-    for (int64_t i = 0; i < ZAP_FFI_MAX; i++) {
-        if (zap_ffi_root_obj[i] == NULL) {
-            zap_ffi_root_obj[i] = payload;
-            if (i + 1 > zap_ffi_root_hi) {
-                zap_ffi_root_hi = i + 1;
+    int64_t idx;
+    if (zap_ffi_root_free_n > 0) {
+        /* reuse a released slot (its generation was bumped on release) */
+        idx = zap_ffi_root_free[--zap_ffi_root_free_n];
+    } else {
+        if (zap_ffi_roots_hi == zap_ffi_roots_cap) {
+            int64_t ncap = zap_ffi_roots_cap ? zap_ffi_roots_cap * 2 : 64;
+            ZapFfiRoot *n =
+                (ZapFfiRoot *)realloc(zap_ffi_roots, (size_t)ncap * sizeof(ZapFfiRoot));
+            if (!n) {
+                pthread_mutex_unlock(&zap_ffi_mu);
+                zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                                zap_str_new("FFI root table growth failed", 28));
+                return 0;
             }
-            pthread_mutex_unlock(&zap_ffi_mu);
-            return i + 1;
+            for (int64_t i = zap_ffi_roots_cap; i < ncap; i++) {
+                n[i].obj = NULL;
+                n[i].gen = 0;
+            }
+            zap_ffi_roots = n;
+            zap_ffi_roots_cap = ncap;
         }
+        idx = zap_ffi_roots_hi++;
     }
+    zap_ffi_roots[idx].obj = payload;
+    int64_t id = ZAP_FFI_ID(idx, zap_ffi_roots[idx].gen);
     pthread_mutex_unlock(&zap_ffi_mu);
-    zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
-                    zap_str_new("FFI root table overflow (>1024 live handles)", 45));
-    return 0;
+    return id;
 }
 
 /* Release a rooted handle; the object becomes collectable again (if otherwise
- * unreachable). Out-of-range or already-released ids are no-ops. */
+ * unreachable). A generation mismatch (a stale id whose slot was reused, or a
+ * second release of the same id) is a safe no-op — the live occupant is never
+ * cleared. Out-of-range ids are no-ops. */
 void zap_ffi_unroot(int64_t id) {
-    if (id < 1 || id > ZAP_FFI_MAX) {
+    if (id < 1) {
         return;
     }
+    int64_t idx = ZAP_FFI_ID_IDX(id);
+    uint32_t gen = ZAP_FFI_ID_GEN(id);
     pthread_mutex_lock(&zap_ffi_mu);
-    zap_ffi_root_obj[id - 1] = NULL;
+    if (idx >= 0 && idx < zap_ffi_roots_hi && zap_ffi_roots[idx].obj != NULL &&
+        zap_ffi_roots[idx].gen == gen) {
+        zap_ffi_roots[idx].obj = NULL;
+        zap_ffi_roots[idx].gen++; /* invalidate this id forever */
+        if (zap_ffi_root_free_n == zap_ffi_root_free_cap) {
+            int64_t ncap = zap_ffi_root_free_cap ? zap_ffi_root_free_cap * 2 : 64;
+            int64_t *n = (int64_t *)realloc(zap_ffi_root_free, (size_t)ncap * sizeof(int64_t));
+            if (n) {
+                zap_ffi_root_free = n;
+                zap_ffi_root_free_cap = ncap;
+            }
+        }
+        if (zap_ffi_root_free_n < zap_ffi_root_free_cap) {
+            zap_ffi_root_free[zap_ffi_root_free_n++] = idx;
+        }
+        /* If the freelist realloc failed the slot is simply not re-listed for
+         * reuse — a bounded leak of one index, never a correctness problem. */
+    }
     pthread_mutex_unlock(&zap_ffi_mu);
 }
 
@@ -8702,9 +8765,9 @@ void zap_ffi_mark_all(void) {
             zap_gc_mark(zap_ffi_pin_obj[i]);
         }
     }
-    for (int64_t i = 0; i < zap_ffi_root_hi; i++) {
-        if (zap_ffi_root_obj[i]) {
-            zap_gc_mark(zap_ffi_root_obj[i]);
+    for (int64_t i = 0; i < zap_ffi_roots_hi; i++) {
+        if (zap_ffi_roots[i].obj) {
+            zap_gc_mark(zap_ffi_roots[i].obj);
         }
     }
     pthread_mutex_unlock(&zap_ffi_mu);
@@ -8719,6 +8782,121 @@ void *zap_ffi_buf_ptr(void *obj) {
 }
 int64_t zap_ffi_buf_len(void *obj) {
     return obj ? *(int64_t *)obj : 0;
+}
+
+/* ---- FFI-4 (#544): atomic leaf, cstr marshalling, finalizer wrapper -------- *
+ * These build the user-facing memory/lifetime surface (`ffi.*`, §5) on the
+ * FFI-3 primitives above. All allocate the `{int64 len; char data[]}` ZapStr
+ * layout via `zap_str_alloc` so `zap_ffi_buf_ptr`/`_len` apply uniformly and the
+ * object is a pointer-free (atomic) leaf the marker never scans for pointers. */
+
+/* `with leaf(n) as b:` — a zeroed, pointer-free leaf buffer of `n` bytes handed
+ * to C (e.g. a read target). Atomic, so the marker never follows a pointer-shaped
+ * word written into it (no false retention); the `with leaf` head pins it for the
+ * region (`zap_ffi_pin`) so its address is stable across the C call. */
+void *zap_ffi_leaf_alloc(int64_t n) {
+    if (n < 0) {
+        n = 0;
+    }
+    ZapStr *b = zap_str_alloc(n);
+    memset(b->data, 0, (size_t)n);
+    return b;
+}
+
+/* `ffi.to_cstr(s)` — marshal a Zap `str`/`bytes` to a NUL-terminated C string.
+ * Zap strings are NOT NUL-terminated and may be non-ASCII, so this COPIES the
+ * payload into a fresh atomic leaf with a trailing NUL (a borrow would let C read
+ * past `len`). An embedded NUL would make C see a truncated string, so it is
+ * rejected with `ValueError` (the os-path NUL-truncation bug class). The buffer's
+ * reported length is the string length, excluding the NUL; the backing allocation
+ * reserves `len + 1` bytes so `ptr[len] == '\0'` is in bounds. The result is
+ * pinned for the C call by the caller (`with pin(...)`). */
+void *zap_ffi_to_cstr(void *strobj) {
+    if (!strobj) {
+        const char *m = "ffi.to_cstr(): cannot marshal a null buffer";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        return NULL;
+    }
+    int64_t len = *(int64_t *)strobj;
+    const char *src = (const char *)strobj + sizeof(int64_t);
+    for (int64_t i = 0; i < len; i++) {
+        if (src[i] == '\0') {
+            const char *m = "ffi.to_cstr(): embedded NUL byte \xe2\x80\x94 not a valid C string";
+            zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+            return NULL;
+        }
+    }
+    ZapStr *b = zap_str_alloc(len + 1);
+    memcpy(b->data, src, (size_t)len);
+    b->data[len] = '\0';
+    b->len = len; /* report the string length; the NUL lives at data[len] */
+    return b;
+}
+
+/* `ffi.from_cstr(p)` — copy a C `const char*` (NUL-terminated, C-owned) into a
+ * fresh GC `str`. Zap takes an independent copy; the C buffer's lifetime is C's
+ * concern. A NULL pointer raises `ValueError` (distinct from an empty string, so
+ * a NULL sentinel is never silently read as ""). */
+void *zap_ffi_from_cstr(void *p) {
+    if (!p) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("ffi.from_cstr(): NULL C pointer", 31));
+        return NULL;
+    }
+    size_t n = strlen((const char *)p);
+    return zap_str_new((const char *)p, (int64_t)n);
+}
+
+/* Trampoline + state for `ffi.on_finalize(obj, free_fn, raw)`: register the
+ * shipped I#92 finalizer so `free_fn(raw)` runs exactly once when `obj` becomes
+ * unreachable (§5 "C → Zap (C owns)": RAII-via-GC). `free_fn` is the address of a
+ * zero-GC-allocation `extern "c"` function taking the wrapped `cptr[T]`
+ * (`PQfinish`/`fclose`); it runs post-sweep in ordinary mutator context, where a
+ * plain C free is safe (exactly as `Py_DECREF` runs for the ZapPy wrapper). */
+typedef struct {
+    void (*fn)(void *);
+    void *raw;
+} ZapFfiFinState;
+static void zap_ffi_user_finalize_cb(void *obj, void *cd) {
+    (void)obj;
+    ZapFfiFinState *st = (ZapFfiFinState *)cd;
+    if (st) {
+        if (st->fn) {
+            st->fn(st->raw);
+        }
+        free(st);
+    }
+}
+void zap_ffi_on_finalize(void *obj, void *free_fn, void *raw) {
+    if (!obj || !free_fn) {
+        return;
+    }
+    ZapFfiFinState *st = (ZapFfiFinState *)malloc(sizeof(ZapFfiFinState));
+    if (!st) {
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                        zap_str_new("ffi.on_finalize(): out of memory", 32));
+        return;
+    }
+    st->fn = (void (*)(void *))free_fn;
+    st->raw = raw;
+    zap_gc_register_finalizer(obj, zap_ffi_user_finalize_cb, st);
+}
+
+/* Auto-unroot safety net for `ffi.root(obj) -> Handle` (FFI-4): the `Handle`
+ * object carries the handle id and, if it is itself collected without an explicit
+ * `.release()`, this finalizer unroots the id so a dropped handle leaks nothing.
+ * `.release()` bumps the slot generation, so a later auto-unroot of the old id is
+ * a harmless no-op (see `zap_ffi_unroot`). The id travels as the finalizer's
+ * client_data (an integer), so nothing reads the Zap struct's fields from C. */
+static void zap_ffi_handle_unroot_cb(void *obj, void *cd) {
+    (void)obj;
+    zap_ffi_unroot((int64_t)(intptr_t)cd);
+}
+void zap_ffi_handle_arm(void *handle_obj, int64_t id) {
+    if (!handle_obj || id < 1) {
+        return;
+    }
+    zap_gc_register_finalizer(handle_obj, zap_ffi_handle_unroot_cb, (void *)(intptr_t)id);
 }
 
 /* ---- FFI-3 (#543) test shims + self-tests --------------------------------- *
@@ -8739,6 +8917,11 @@ int64_t zap_ffitest_sum_bytes(const void *p, int64_t n) {
         s += (int64_t)b[i];
     }
     return s;
+}
+/* #544: `strlen` of a NUL-terminated C string — the `ffi_mem` golden marshals a
+ * Zap str to a cstr (`ffi.to_cstr` + `with pin`) and asserts C sees the byte length. */
+int64_t zap_ffitest_strlen(const char *s) {
+    return s ? (int64_t)strlen(s) : -1;
 }
 
 /* #2224: nested `@repr(c)` inline-layout probe. These mirror, in C, the Zap
@@ -8830,8 +9013,9 @@ int64_t zap_ffi_root_selftest(void) {
     zap_gc_collect();
     void *held = NULL;
     pthread_mutex_lock(&zap_ffi_mu);
-    if (id >= 1 && id <= ZAP_FFI_MAX) {
-        held = zap_ffi_root_obj[id - 1];
+    int64_t sidx = ZAP_FFI_ID_IDX(id);
+    if (sidx >= 0 && sidx < zap_ffi_roots_hi && zap_ffi_roots[sidx].gen == ZAP_FFI_ID_GEN(id)) {
+        held = zap_ffi_roots[sidx].obj;
     }
     pthread_mutex_unlock(&zap_ffi_mu);
     int ok = 0;
@@ -8865,6 +9049,121 @@ int64_t zap_ffi_finalizer_selftest(void) {
     zap_gc_collect(); /* queues + runs the finalizer once */
     zap_gc_collect(); /* one-shot: must not run again */
     return zap_ffi_fin_count;
+}
+
+/* Generation-tag / ABA self-test (FFI-4 #544): a released handle id must never
+ * free a later occupant of the reused slot, and a double-release must be a no-op.
+ * Sequence: root A, release it (slot freed, generation bumped); root B into the
+ * same reused slot; then UNROOT THE STALE id of A again — B must stay rooted.
+ * Also unroot a never-issued id. Returns 1 iff B survived a collection after all
+ * the stale/double unroots. Deterministic under both collectors. */
+int64_t zap_ffi_aba_selftest(void) {
+    void *a = zap_str_new("AAAA", 4);
+    int64_t ida = zap_ffi_root(a);
+    a = NULL;
+    zap_ffi_unroot(ida); /* release A: slot freed, gen bumped */
+    zap_ffi_unroot(ida); /* double release: no-op (obj NULL + gen mismatch)    */
+    void *b = zap_str_new("BBBB", 4);
+    int64_t idb = zap_ffi_root(b); /* reuses A's slot, new generation          */
+    b = NULL;
+    zap_ffi_unroot(ida);            /* stale id of A: must NOT release B         */
+    zap_ffi_unroot(((int64_t)1 << 40) | 7); /* never-issued id: no-op           */
+    zap_gc_collect();               /* B must survive — still rooted via idb     */
+    void *held = NULL;
+    pthread_mutex_lock(&zap_ffi_mu);
+    int64_t bidx = ZAP_FFI_ID_IDX(idb);
+    if (bidx >= 0 && bidx < zap_ffi_roots_hi &&
+        zap_ffi_roots[bidx].gen == ZAP_FFI_ID_GEN(idb)) {
+        held = zap_ffi_roots[bidx].obj;
+    }
+    pthread_mutex_unlock(&zap_ffi_mu);
+    int ok = 0;
+    if (held) {
+        ZapStr *s = (ZapStr *)held;
+        ok = (s->len == 4 && s->data[0] == 'B' && s->data[3] == 'B');
+    }
+    zap_ffi_unroot(idb); /* clean up: release B */
+    zap_gc_collect();
+    return ok ? 1 : 0;
+}
+
+/* Atomic-leaf non-scan self-test (FFI-4 #544, §5 "Atomic buffers"): a leaf buffer
+ * handed to C holds NO Zap pointers and must be allocated so the marker never
+ * scans it — otherwise a pointer-shaped word C writes into it would falsely
+ * retain the pointee. Plant the address of a finalizer-registered VICTIM in a
+ * leaf, pin the leaf, drop the only real reference to the victim, and collect:
+ * the victim must be reclaimed (its finalizer fires) because the atomic leaf is
+ * never followed. If the leaf were scanned, the planted word would mark the
+ * victim and the finalizer would NOT fire. Returns 1 iff the victim was collected
+ * (finalizer ran exactly once). Immix-only (deterministic prompt collection). */
+static int64_t zap_ffi_leaf_fin_count = 0;
+static void zap_ffi_leaf_fin_cb(void *obj, void *cd) {
+    (void)obj;
+    (void)cd;
+    zap_ffi_leaf_fin_count++;
+}
+int64_t zap_ffi_leaf_selftest(void) {
+    zap_ffi_leaf_fin_count = 0;
+    void *leaf = zap_ffi_leaf_alloc(64);
+    void *pinh = zap_ffi_pin(leaf); /* keep the leaf itself live + pinned       */
+    void *victim = zap_str_new("LEAF", 4);
+    zap_gc_register_finalizer(victim, zap_ffi_leaf_fin_cb, NULL);
+    char *data = (char *)zap_ffi_buf_ptr(leaf);
+    memcpy(data, &victim, sizeof(void *)); /* a pointer-shaped word in the leaf  */
+    victim = NULL;                         /* drop the only real reference       */
+    zap_gc_collect(); /* victim must be collected: the atomic leaf is not scanned */
+    int ok = (zap_ffi_leaf_fin_count == 1) ? 1 : 0;
+    zap_ffi_unpin(pinh);
+    zap_gc_collect();
+    return ok;
+}
+
+/* cstr marshalling round-trip self-test (FFI-4 #544, §4/§5): a non-ASCII Zap str
+ * marshals to a NUL-terminated C string (`zap_ffi_to_cstr`), C `strlen` sees the
+ * byte length, and `zap_ffi_from_cstr` copies it back byte-identically; an empty
+ * string marshals to a valid zero-length C string. (The embedded-NUL ValueError
+ * is exercised by the `ffi_cstr` golden, which can catch the raise.) Returns 1 on
+ * success. Deterministic under both collectors. */
+int64_t zap_ffi_cstr_selftest(void) {
+    /* "h\xc3\xa9llo" — 'é' is the two UTF-8 bytes C3 A9, so the byte length is 6. */
+    void *s = zap_str_new("h\xc3\xa9llo", 6);
+    void *cs = zap_ffi_to_cstr(s);
+    const char *p = (const char *)zap_ffi_buf_ptr(cs);
+    if (zap_ffi_buf_len(cs) != 6 || strlen(p) != 6) {
+        return 0;
+    }
+    ZapStr *back = (ZapStr *)zap_ffi_from_cstr((void *)p);
+    int ok = (back->len == 6 && memcmp(back->data, "h\xc3\xa9llo", 6) == 0) ? 1 : 0;
+    void *e = zap_ffi_to_cstr(zap_str_new("", 0));
+    const char *ep = (const char *)zap_ffi_buf_ptr(e);
+    if (zap_ffi_buf_len(e) != 0 || strlen(ep) != 0) {
+        ok = 0;
+    }
+    return ok;
+}
+
+/* `ffi.on_finalize` self-test (FFI-4 #544, §5 "C → Zap (C owns)"): register a C
+ * free function as a wrapper's finalizer via the shipped `zap_ffi_on_finalize`
+ * path and confirm it runs exactly once, with the correct `raw` argument, when
+ * the wrapper is collected. The "C free" is a counting shim that records the raw
+ * pointer it was handed. Returns 1 iff it ran once with the expected raw value.
+ * Immix-only (deterministic prompt collection). */
+static int64_t zap_ffi_onfin_count = 0;
+static void *zap_ffi_onfin_seen_raw = NULL;
+static void zap_ffi_onfin_free_shim(void *raw) {
+    zap_ffi_onfin_count++;
+    zap_ffi_onfin_seen_raw = raw;
+}
+int64_t zap_ffi_onfinalize_selftest(void) {
+    zap_ffi_onfin_count = 0;
+    zap_ffi_onfin_seen_raw = NULL;
+    void *wrapper = zap_str_new("WRAP", 4);
+    void *raw = (void *)(intptr_t)0xBEEF; /* a stand-in C resource handle        */
+    zap_ffi_on_finalize(wrapper, (void *)zap_ffi_onfin_free_shim, raw);
+    wrapper = NULL;
+    zap_gc_collect(); /* queues + runs the finalizer once                        */
+    zap_gc_collect(); /* one-shot: must not run again                            */
+    return (zap_ffi_onfin_count == 1 && zap_ffi_onfin_seen_raw == raw) ? 1 : 0;
 }
 
 /* The effective MAXPROCS (worker-M count). Exposed as `runtime.maxprocs()`. */

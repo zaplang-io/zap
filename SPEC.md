@@ -1683,6 +1683,52 @@ rules and exposes only safe Zap types.
 
 The C-FFI surface ships **Experimental** (STABILITY.md §1.5/§4).
 
+### 13.4 C FFI — memory & lifetimes (experimental, FFI-4 / #544)
+
+FFI-4 adds the user-facing memory/lifetime surface over the FFI-3 runtime: the
+`ffi` module and one further with-head intrinsic, `with leaf(n)`.
+
+**Retained handle.** A Zap pointer C keeps across a safepoint is rooted and pinned
+through a handle:
+
+```python
+auto h = ffi.root(obj)     # obj stays live AND fixed while C holds it
+# ... C retains obj across calls ...
+h.release()                # explicit; idempotent (a second release is a no-op)
+```
+
+`ffi.root(obj)` returns a `Handle`; `h.release()` drops the root, and if the handle
+is itself collected first its finalizer releases it (a dropped handle leaks
+nothing). The root table is dynamically grown and its ids are **generation-tagged**,
+so a stale or double `release` never frees a reused slot's later occupant.
+`ffi.unroot(id)` is the low-level form.
+
+**Atomic-leaf buffer.** A fresh buffer handed to C that holds no Zap pointers:
+
+```python
+with leaf(1024) as b:      # b : Leaf; b.ptr : cptr[cvoid], b.len : int64
+    c_read(fd, b.ptr, b.len)
+```
+
+`leaf(n)` allocates a zeroed, pointer-free buffer of `n` bytes, pinned for the
+block (and freed on every exit path like `pin`). The collector never scans it, so a
+pointer-shaped value C writes into it is not falsely retained. A non-int size is
+rejected (`ZAP5148`).
+
+**String marshalling.** `ffi.to_cstr(s)` copies a `str`/`bytes` into a fresh
+NUL-terminated buffer (an embedded NUL raises `ValueError`; empty → `"\0"`), pinned
+for the call; `ffi.from_cstr(p)` copies a C `const char*` into a GC `str` (a NULL
+pointer raises `ValueError`). Raw C pointer types interconvert at the boundary, so a
+pinned `to_cstr` result passes to a `cstr` parameter; a bare `str`/`bytes` still may
+not cross implicitly. A `cptr`/`cstr` from C is C-owned — Zap never frees it.
+
+**Finalizer-backed C resources.** `ffi.on_finalize(obj, free_fn, raw)` registers a
+declared `extern "c"` free function to run exactly once, with the wrapped `cptr`,
+when `obj` is collected (RAII-via-GC, reusing ticket #92). A malformed `ffi.*` call
+is `ZAP5147`. The final user-facing spelling for attaching a finalizer (a possible
+`@c_free` decorator) is pending a maintainer surface decision; `bytearray`/`array`
+→ `(ptr, len)` marshalling is a tracked follow-up.
+
 ## 14. Regular expressions (D-0010)
 
 Perl-style literals with PCRE2; `m`/`s` prefixes required. Full details in

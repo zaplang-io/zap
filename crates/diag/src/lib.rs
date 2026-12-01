@@ -1067,6 +1067,23 @@ define_codes! {
          buffer — a `bytes`, `bytearray`, `str`, or a numeric `array[...]`. A \
          scalar, a `cptr`/`cstr` (already a raw C pointer, nothing to pin), or a \
          class instance is not a pinnable buffer.";
+    ZAP5147 = 5147 : "invalid `ffi` memory-surface call",
+        "The `ffi` module (C FFI, FFI-4 / #544, docs/design/c-ffi.md §5) is the \
+         user-facing memory/lifetime surface over the pin/root/finalizer runtime: \
+         `ffi.root(obj) -> Handle` (keep a Zap pointer live + pinned while C holds \
+         it; `h.release()` to drop it), `ffi.to_cstr(s) -> bytes` / \
+         `ffi.from_cstr(p)` (NUL-terminated C-string marshalling), \
+         `ffi.unroot(id)`, and \
+         `ffi.on_finalize(obj, free_fn, raw)` (run a C free function when `obj` is \
+         collected). The free function must be a declared `extern \"c\"` function \
+         naming the resource it frees; the other calls take the argument types \
+         shown above.";
+    ZAP5148 = 5148 : "malformed `leaf(...)` region head",
+        "`with leaf(n) as b:` (C FFI, FFI-4 / #544, docs/design/c-ffi.md §5) \
+         allocates a zeroed, pointer-free buffer of `n` bytes, excluded from the \
+         moving collector for the block, whose `b.ptr` / `b.len` are handed to C \
+         (e.g. a read target). `leaf()` takes exactly one argument: an `int64` byte \
+         count.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",
