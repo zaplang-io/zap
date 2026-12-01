@@ -111,6 +111,7 @@ static void *GC_get_my_stackbottom(struct GC_stack_base *sb) {
     return NULL;
 }
 #endif
+#include <complex.h> /* #2247: double _Complex / creal / cimag — the array[complex128] FFI probe */
 #include <math.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -8994,9 +8995,13 @@ int64_t zap_ffitest_strlen(const char *s) {
  * `p.ptr` (the typed element base) + `p.len` (the element count). `sum_*` READ
  * the buffer (proving C sees the right element-typed values); `scal_f64` WRITES
  * through it in place (proving the borrow is the array's own buffer, not a copy —
- * the mutation is visible on the Zap array after the region). (A `complex128`
- * array is deferred — ZAP5156 — so no complex shim here.) Test-only,
- * underscore-namespaced; declared by the golden's own `extern "c"` block. */
+ * the mutation is visible on the Zap array after the region). `complex_checksum`
+ * (#2247) reads the buffer as a real C99 `double _Complex *` and weights each
+ * element's real and imaginary lanes DIFFERENTLY, so the returned value matches
+ * the Zap-side expectation only if the in-array `(re, im)` f64-pair layout is
+ * byte-identical to `double _Complex` — a byte-identity proof of the complex128
+ * ABI match on the supported targets. Test-only, underscore-namespaced; declared
+ * by the golden's own `extern "c"` block. */
 double zap_ffitest_sum_f64(const void *p, int64_t n) {
     const double *d = (const double *)p;
     double s = 0.0;
@@ -9086,6 +9091,22 @@ int64_t zap_ffitest_scal_f64(void *p, int64_t n, double k) {
         d[i] *= k;
     }
     return n;
+}
+/* #2247: read a borrowed `array[complex128]` buffer as a real C99 `double
+ * _Complex *` and fold a checksum that weights each element's REAL lane by
+ * `(i + 1)` and its IMAGINARY lane by `100 * (i + 1)`. The distinct per-lane,
+ * per-index weights make the result a byte-identity probe: it equals the Zap-side
+ * expectation only if Zap's in-array `(re, im)` f64-pair element is laid out
+ * exactly like `double _Complex` (contiguous real-then-imag, 16 bytes, C99
+ * §6.2.5p13). A swapped/padded/mis-strided layout would skew the sum. */
+double zap_ffitest_complex_checksum(const void *p, int64_t n) {
+    const double _Complex *z = (const double _Complex *)p;
+    double acc = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        acc += creal(z[i]) * (double)(i + 1);
+        acc += cimag(z[i]) * (double)(100 * (i + 1));
+    }
+    return acc;
 }
 
 /* #2224: nested `@repr(c)` inline-layout probe. These mirror, in C, the Zap

@@ -1141,15 +1141,11 @@ define_codes! {
          `zError`. It is called on the cold failure path through the normal FFI-0 \
          boundary bracket (it is user-supplied, so it is not assumed leaf). A Zap \
          function, a lambda, or a wrong signature is not accepted.";
-    // ZAP5153-5155 above are the FFI-5 follow-up (#2241 / PR #2245); #2237 starts here.
-    ZAP5156 = 5156 : "`with pin` numeric-array element type not supported for C marshalling",
-        "`with pin(array[T]) as p:` (C FFI, #2237, epic #539) borrows a numeric \
-         array's element buffer as `(ptr, len)` for the real fixed-width dtypes \
-         (`int8/16/32/64`, `uint8/16/32/64`, `float32/64`, `bool`). A `complex128` \
-         array is NOT yet supported: its in-array element layout has not been \
-         verified against the C `double _Complex` / `fftw_complex` ABI, so it is \
-         deferred to a follow-up rather than handing C a possibly-mislaid-out \
-         buffer. Marshal the real/imag parts as a `float64` array for now.";
+    // ZAP5153-5155 above are the FFI-5 follow-up (#2241 / PR #2245).
+    // ZAP5156 (the #2237 `with pin` complex128 deferral guard) was RETIRED by
+    // #2247: a `complex128` array's `(re, im)` f64-pair element is byte-identical
+    // to C99 `double _Complex` (verified by the `borrow_complex` golden), so it
+    // now pins like the real dtypes with no diagnostic. The number is not reused.
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

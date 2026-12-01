@@ -219,11 +219,14 @@ struct Timespec:
   buffer is a pointer-free atomic leaf, pinned for the call's duration via
   `with pin` (#2237). `p.ptr` is the first element's base — an opaque `cptr[cvoid]`
   carrier whose C element type is set by the `extern` decl (`cptr[float64]`,
-  `cptr[int32]`, …; `bool` → `cptr[uint8]`) for the real fixed-width dtypes
-  (`int8/16/32/64`, `uint8/16/32/64`, `float32/64`, `bool`) — and `p.len` is the
-  **element count** (all dims, row-major flattened), not a byte length. A
-  `complex128` array is deferred (rejected with `ZAP5156`) until its in-array
-  element layout is verified against the C `double _Complex` ABI. The borrow is the
+  `cptr[int32]`, …; `bool` → `cptr[uint8]`, `complex128` → `cptr[cvoid]` carrying a
+  C99 `double _Complex` / `fftw_complex`) for the supported dtypes
+  (`int8/16/32/64`, `uint8/16/32/64`, `float32/64`, `bool`, `complex128`) — and
+  `p.len` is the **element count** (all dims, row-major flattened), not a byte
+  length. A `complex128` element is two contiguous `f64` lanes `(re, im)`, 16
+  bytes, **byte-identical** to C99 `double _Complex` (C99 §6.2.5p13), so it
+  marshals like the real dtypes (#2247, verified by the `borrow_complex` golden on
+  x86-64 and aarch64; this lifted the earlier #2237 deferral). The borrow is the
   array's own
   buffer (no copy), so C may read AND write it in place; it is sound only for a
   C-contiguous array, so a non-contiguous/strided view (`xs[::2]`, a transpose) is

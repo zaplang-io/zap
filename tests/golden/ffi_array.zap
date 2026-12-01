@@ -18,7 +18,11 @@
 # into the runtime (zaprt.c), declared here via `extern "c"`:
 #   - borrow_<dtype> : a contiguous array[<dtype>] of each supported dtype borrows
 #                      correctly and C reads back the right element-typed values.
-#                      (complex128 is deferred — ZAP5156 — and not exercised here.)
+#   - borrow_complex : a contiguous array[complex128] borrows as `(ptr, len)` and a
+#                      C `double _Complex *` reads back a per-lane-weighted checksum
+#                      equal to the Zap-side value — a byte-identity proof that the
+#                      in-array `(re, im)` f64-pair layout matches C99 `double
+#                      _Complex` (#2247, lifting the former #2237/ZAP5156 deferral).
 #   - contiguous_window : a unit-step slice window (off != 0, still contiguous)
 #                      borrows its sub-range.
 #   - empty          : a zero-length (contiguous) view pins nothing — NULL ptr, 0.
@@ -40,12 +44,21 @@ extern "c":
     def zap_ffitest_sum_u16(cptr[cvoid] p, int64 n) -> int64
     def zap_ffitest_sum_u8(cptr[cvoid] p, int64 n) -> int64
     def zap_ffitest_scal_f64(cptr[cvoid] p, int64 n, float64 k) -> int64
+    def zap_ffitest_complex_checksum(cptr[cvoid] p, int64 n) -> float64
 
 def main():
     print("== case: borrow_bool ==")
     auto c0_a = array[bool]([1, 0, 1, 1, 0, 1])  # stored as 0/1 bytes; 4 set
     with pin(c0_a) as c0_p:
         print(zap_ffitest_sum_u8(c0_p.ptr, c0_p.len), c0_p.len)  # 4 6
+
+    print("== case: borrow_complex ==")
+    # complex128 element = two contiguous f64 lanes (re, im), byte-identical to C99
+    # `double _Complex`. checksum = sum(re[i]*(i+1) + im[i]*100*(i+1)):
+    #   1*1 + 2*100 + 3*2 + 4*200 = 1007.0
+    auto c18_a = array[complex]([complex(1.0, 2.0), complex(3.0, 4.0)])
+    with pin(c18_a) as c18_p:
+        print(zap_ffitest_complex_checksum(c18_p.ptr, c18_p.len), c18_p.len)  # 1007.0 2
 
     print("== case: borrow_f32 ==")
     auto c1_a = array[f32]([1.5, 2.5, 4.0])
