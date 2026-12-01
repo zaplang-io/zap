@@ -10617,17 +10617,21 @@ impl Checker {
                 let at = self.infer(&args[0].value);
                 // Pin the inline byte-buffer layouts `bytes`/`str` (`{len; data[]}`)
                 // and `bytearray` (FFI-4 #544: its separate atomic `data` buffer is
-                // pinned, `p.ptr`/`p.len` are `data`/`len`). Numeric `array`
-                // marshalling (`(ptr, len)`, contiguity + dtype→C) is a tracked
-                // FFI follow-up under epic #539.
+                // pinned, `p.ptr`/`p.len` are `data`/`len`). A numeric `array[T]`
+                // (#2237) is also pinnable — its contiguous element buffer borrows
+                // as `(ptr, len)` (element count); it reaches here as `Ty::Unknown`
+                // (numeric arrays are typed loosely in sema, #24), so it is accepted
+                // through the `Unknown` arm and dispatched precisely by lowering on
+                // its `Ty::Array` dtype/rank (contiguity is a runtime check, since a
+                // strided view is not statically known). `Ty::Unknown` also keeps
+                // `pin` permissive for other not-yet-precisely-typed operands.
                 let pinnable = matches!(at, Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Unknown);
                 if !pinnable {
                     self.error(
                         ErrorCode::ZAP5146,
                         format!(
-                            "pin() needs a pinnable Zap byte buffer (`bytes`, \
-                             `str`, or `bytearray`), found {}; numeric `array` \
-                             marshalling is a tracked FFI follow-up",
+                            "pin() needs a pinnable Zap buffer (`bytes`, `str`, \
+                             `bytearray`, or a numeric `array[T]`), found {}",
                             at.display()
                         ),
                         expr_span(&args[0].value),

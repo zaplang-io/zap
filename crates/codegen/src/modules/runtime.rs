@@ -36,6 +36,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_ffi_leaf_selftest", &[], Some(i.into()));
     cg.declare_rt("zap_ffi_cstr_selftest", &[], Some(i.into()));
     cg.declare_rt("zap_ffi_onfinalize_selftest", &[], Some(i.into()));
+    // #2237: a pinned numeric-`array` element buffer stays at a stable address and
+    // intact (with a C write-through visible) across a forced Immix evacuation.
+    cg.declare_rt("zap_ffi_array_pin_selftest", &[], Some(i.into()));
     // FFI-5 (#545): a captured errno survives the clobber `zap_exitsyscall` can
     // inflict after the capture point (the no-clobber invariant, §8).
     cg.declare_rt("zap_ffi_errno_capture_selftest", &[], Some(i.into()));

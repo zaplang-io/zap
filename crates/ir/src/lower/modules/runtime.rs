@@ -57,6 +57,11 @@ fn lower(
         "_ffi_onfinalize_selftest" => {
             Ok(Some(call0(lowerer, "zap_ffi_onfinalize_selftest", Ty::I64)))
         }
+        // #2237: a pinned numeric-`array` buffer is address-stable + intact across
+        // a forced evacuation (with a C write-through visible afterwards).
+        "_ffi_array_pin_selftest" => {
+            Ok(Some(call0(lowerer, "zap_ffi_array_pin_selftest", Ty::I64)))
+        }
         // FFI-5 (#545) no-clobber self-test: a captured errno survives the clobber
         // `zap_exitsyscall` can inflict after the capture point (§8).
         "_ffi_errno_capture_selftest" => Ok(Some(call0(

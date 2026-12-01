@@ -2374,6 +2374,14 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // the data buffer directly, `p.len` is the live length.
         self.declare_rt("zap_ffi_pin_bytearray", &[ptr.into()], Some(ptr.into()));
         self.declare_rt("zap_ffi_bytearray_len", &[ptr.into()], Some(i64t.into()));
+        // #2237: `with pin(array[T])` — numeric-`array` (ptr, len) marshalling.
+        // `zap_ffi_pin_array` pins the element buffer (`data`) in place, rejecting
+        // a non-contiguous/strided array with a catchable `ValueError` (so it is
+        // lowered as an invoke); `zap_ffi_array_ptr` is the first element's typed
+        // base (`data + off`) and `zap_ffi_array_count` the total element count.
+        self.declare_rt("zap_ffi_pin_array", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_array_ptr", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_ffi_array_count", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_root", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_unroot", &[i64t.into()], None);
         // FFI-4 (#544) memory/lifetime surface (`ffi.*`, docs/design/c-ffi.md §5):
