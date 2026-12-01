@@ -929,6 +929,12 @@ pub struct AnalysisFacts {
     /// (`conforms`), so lowering reads the answer back through the [`TypeMap`]
     /// rather than re-deriving a second, divergence-prone conformance check.
     pub const_bools: Vec<(Span, bool)>,
+    /// Spans of `Name` uses that resolved to an `Optional[T]` -> `T` flow-narrowing
+    /// shadow (#2175, #2234). Folded into [`TypeMap::set_narrowed`] so lowering
+    /// unwraps the physical `Optional` at exactly these uses, rather than inferring
+    /// the narrowing from the span-keyed type table (which the prelude/user span
+    /// collision corrupts). See the `TypeMap::narrowed` field.
+    pub narrowed_spans: Vec<Span>,
 }
 
 impl AnalysisFacts {
@@ -937,10 +943,12 @@ impl AnalysisFacts {
     /// the folded compile-time booleans (#1383). See [`TypeMap::from_records`]
     /// for the fold's ordering/collision contract.
     pub fn type_map(&self) -> TypeMap {
-        TypeMap::from_records_with_consts(
+        let mut map = TypeMap::from_records_with_consts(
             self.expr_types.iter().cloned(),
             self.const_bools.iter().cloned(),
-        )
+        );
+        map.set_narrowed(self.narrowed_spans.iter().copied());
+        map
     }
 }
 
@@ -8130,10 +8138,33 @@ impl Checker {
     fn infer(&mut self, e: &Expr) -> Ty {
         let ty = self.infer_inner(e);
         self.check_float_container_value(&ty, expr_span(e));
+        // #2175/#2234: a `Name` use that resolves to a flow-narrowing shadow is
+        // recorded as a narrowed span, so lowering unwraps the physical `Optional`
+        // at this exact use without re-deriving the narrowing from the span-keyed
+        // type table (whose prelude/user collisions are unsound for this query).
+        let narrowed_name = matches!(e, Expr::Name(n, _) if self.name_use_is_narrowed(n));
         if let Some(facts) = &mut self.analysis {
             facts.expr_types.push((expr_span(e), ty.clone()));
+            if narrowed_name {
+                facts.narrowed_spans.push(expr_span(e));
+            }
         }
         ty
+    }
+
+    /// Whether a use of `name` resolves to a flow-narrowing shadow (#2175, #2234):
+    /// the innermost scope frame that binds `name` is the one the checker marked
+    /// `narrowed` (a guard refinement, not a real declaration). Mirrors the
+    /// innermost-first resolution of [`Checker::narrow_binding`] / the scope
+    /// lookup so an inner real declaration shadowing an outer narrowing is not
+    /// mistaken for a narrowed use.
+    fn name_use_is_narrowed(&self, name: &str) -> bool {
+        for (vars, narrowed) in self.scopes.iter().rev().zip(self.narrowed.iter().rev()) {
+            if vars.contains_key(name) {
+                return narrowed.contains(name);
+            }
+        }
+        false
     }
 
     /// Type-check an f-string literal (D-0026). Each `{expr[!conv][:spec]}`
@@ -26072,6 +26103,35 @@ def main():
     if None != a:
         print(a + 1)
 "#);
+    }
+
+    #[test]
+    fn narrowing_span_is_recorded_for_guarded_use_2234() {
+        // #2234: the checker records the SPAN of every `Name` use it flow-narrows
+        // (#2175), and lowering unwraps the physical `Optional` ONLY at those
+        // spans — instead of re-deriving "narrowed" from the span-keyed type
+        // table. That table is keyed by raw byte offset and the built-in prelude
+        // shares that space with user source, so a colliding user type at a
+        // prelude `Optional` method's own `self` span made `self` look narrowed and
+        // crashed codegen. Pin that the guarded use IS recorded (so narrowing still
+        // works); the companion `sema_types` test pins that a non-`Optional` type
+        // alone is NOT a narrowing.
+        let src =
+            "def main():\n    Optional[int64] a = 5\n    if a is not None:\n        print(a + 1)\n";
+        let (module, perrs, lerrs) = zapc_syntax::parser::parse_str(src);
+        assert!(
+            perrs.is_empty() && lerrs.is_empty(),
+            "parse: {perrs:?} {lerrs:?}"
+        );
+        let (errs, _warns, types) = analyze_types(&module);
+        assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+        // The guarded use is the `a` in `print(a + 1)` — its byte offset in `src`.
+        let off = src.rfind("a + 1").expect("guarded use site") as u32;
+        let span = zapc_syntax::span::Span::new(off, off + 1);
+        assert!(
+            types.is_narrowed(span),
+            "the guarded Optional use must be recorded as flow-narrowed"
+        );
     }
 
     #[test]

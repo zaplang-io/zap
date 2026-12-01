@@ -1,0 +1,26 @@
+== case: opt_bool ==
+True
+False
+False
+True
+True
+True
+False
+== case: opt_float ==
+True
+True
+2.5
+1.5
+== case: opt_int ==
+True
+False
+7
+-1
+== case: opt_narrow ==
+6
+-1
+== case: opt_str ==
+True
+True
+hi
+none

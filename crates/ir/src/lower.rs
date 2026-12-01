@@ -5095,16 +5095,6 @@ fn is_leaf_call(e: &Expr) -> bool {
     matches!(e, Expr::Call { callee, .. } if is_name(callee, "leaf"))
 }
 
-/// Whether a sema type is the prelude `Optional[T]` (#2175, D-0014): the
-/// payload-aware `Optional(_)` the checker produces, or a legacy / mangled
-/// `Named("Optional"|"Optional$…")`. Mirrors `zapc_sema`'s own `is_optional_ty`,
-/// and is the sema-type counterpart of [`optional_layout`]'s ZIR-side recognizer.
-fn sema_ty_is_optional(t: &crate::mono::SemaTy) -> bool {
-    use crate::mono::SemaTy;
-    matches!(t, SemaTy::Optional(_))
-        || matches!(t, SemaTy::Named(n) if n == "Optional" || n.starts_with("Optional$"))
-}
-
 /// Recognize a field type that is a monomorphized `Optional[T]` instance (by its
 /// mangled name `Optional` / `Optional$…`) and return its layout, else `None`.
 fn optional_layout(ctx: &StructCtx, fty: Ty) -> Option<OptionalLayout> {
@@ -14196,10 +14186,17 @@ impl<'a> FnLower<'a> {
     /// payload. Returns `false` when no sema type map is present (the host
     /// `lower_module` path) or the recorded type is itself `Optional`/`Unknown`.
     fn sema_narrows_optional(&self, span: Span) -> bool {
-        match self.ctx.types.type_at(span) {
-            Some(t) => !sema_ty_is_optional(t) && !matches!(t, crate::mono::SemaTy::Unknown),
-            None => false,
-        }
+        // #2234: consult the checker's explicit narrowing decision, recorded per
+        // narrowed `Name`-use span, rather than inferring it from "a concrete
+        // non-`Optional` type is recorded at this span while the binding is
+        // physically `Optional`". That inference read the span-keyed type table,
+        // which the built-in prelude shares with user source by raw byte offset
+        // (last-write-wins): a colliding user expression's type could make a
+        // prelude `Optional` method's own `self` look narrowed, unwrapping it to a
+        // scalar payload that the method body then GEPed into (inkwell "expected
+        // PointerValue"). The explicit set is set only where the checker actually
+        // narrowed, so a prelude `self` with no guard is never treated as narrowed.
+        self.ctx.types.is_narrowed(span)
     }
 
     /// Bridge a sema element type to a lowering [`Elem`], but only when it is a
