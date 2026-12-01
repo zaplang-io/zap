@@ -1766,8 +1766,31 @@ taking the return value and returning `bool`; it is mutually exclusive with
 call, ok=N, strerror=fn)` renders the `OSError` message with a library's own
 domain text; `fn` is a bare `extern "c"` `(int) -> cstr` mapper (`gai_strerror`,
 `sqlite3_errstr`, …) called on the failure path through the normal FFI-0 boundary
-bracket. Malformed uses are `ZAP5153`–`ZAP5155`. Out-param errno (#2244) and a
-dedicated `FFIError ⊂ OSError` subtype are tracked follow-ups.
+bracket. Malformed uses are `ZAP5153`–`ZAP5155`.
+
+A third opt-in form (FFI-5 follow-up, #2244) covers a C API that reports failure
+through an **out-parameter** — an `int*` argument the caller passes by address —
+rather than through the return value:
+
+```python
+status: int32 = 0
+data = ffi.checked_out(parse(src, ffi.out(status)), code=status, ok=0)
+# status != 0  ->  OSError "parse: error code <status>"
+```
+
+`ffi.out(var)` marks which argument is the out-param; `var` must be a bare local
+of a fixed-width integer type, and `code=` names that same variable. The status
+lives in caller-owned memory that `exitsyscall` never clobbers, so — unlike the
+errno convention — it is simply read back AFTER the boundary and compared to `ok`
+(an integer literal, default `0`); no errno gap-capture is involved. On mismatch
+`ffi.checked_out` raises `OSError` (`"<fn>: error code <status>"`); `errno=True`
+instead maps the out-param code through the errno hierarchy (`ENOENT` →
+`FileNotFoundError`, else `OSError`), and `strerror=fn` renders a library-domain
+message exactly as on `ffi.checked_code` (the two are mutually exclusive). The raw
+return value flows out unchanged on success. Malformed uses are `ZAP5157`
+(the `ffi.out` marker), `ZAP5158` (the `checked_out` surface), and `ZAP5159`
+(`errno=`/`strerror=` conflict). A dedicated `FFIError ⊂ OSError` subtype and a
+programmatic `OSError.errno`/`.code` attribute remain tracked follow-ups.
 
 ## 14. Regular expressions (D-0010)
 

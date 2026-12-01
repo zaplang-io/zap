@@ -732,6 +732,14 @@ struct Checker {
     /// vocabulary (boundary types only; `@repr(c)` by pointer only — ZAP5145).
     /// Populated in [`Checker::collect_sigs`].
     extern_c_fns: HashSet<String>,
+    /// Spans of the `ffi.out(var)` out-param markers blessed by an enclosing
+    /// `ffi.checked_out(...)` (C FFI, FFI-5 follow-up / #2244). The `checked_out`
+    /// handler inserts each marker's span BEFORE inferring the wrapped call, so
+    /// the `ffi` facet's `out` arm types the marker as `cptr[T]` (valid) only
+    /// there; an `ffi.out(...)` anywhere else is not blessed and is rejected
+    /// (ZAP5157). Cleared is unnecessary — a stale span never aliases a later
+    /// `ffi.out` (spans are unique byte ranges within one check).
+    ffi_out_spans: HashSet<Span>,
     /// Functions and methods carrying `@deprecated` (I#472, D-0109), mapping the
     /// call key to the optional user message. A free function is keyed by its
     /// bare name; a method by `"Type.method"`. Each call site resolving to one of
@@ -2078,6 +2086,7 @@ impl Checker {
             unsafe_depth: 0,
             target_feature_fns: HashSet::new(),
             extern_c_fns: HashSet::new(),
+            ffi_out_spans: HashSet::new(),
             deprecated: HashMap::new(),
             shareable_types: HashSet::new(),
             scoped_types: HashSet::new(),
