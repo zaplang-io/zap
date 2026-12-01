@@ -8773,6 +8773,52 @@ int64_t zap_ffitest_nested_offset_z(void) {
     return (int64_t)offsetof(ZapFfitestOuter, z);
 }
 
+/* #2225: by-value `@repr(c)` C-ABI passing. These take an aggregate BY VALUE and
+ * (some) return one BY VALUE, so the golden exercises the platform classifier
+ * end-to-end against a real C reference: an all-integer pair (two INTEGER
+ * eightbytes / a GPR pair), a two-double vector (two SSE eightbytes / an HFA), a
+ * mixed int+float 8-byte struct (one mixed eightbyte → INTEGER / a GPR), and a
+ * 24-byte aggregate (SysV MEMORY `byval` + `sret`; AAPCS by hidden reference).
+ * Arithmetic is integer so the expected output is exact under both collectors and
+ * both arches. Test-only, underscore-namespaced. */
+typedef struct {
+    int64_t a;
+    int64_t b;
+} ZapAbiPair;
+int64_t zap_ffitest_pair_sum(ZapAbiPair p) {
+    return p.a + p.b;
+}
+ZapAbiPair zap_ffitest_pair_make(int64_t a, int64_t b) {
+    ZapAbiPair p = {a, b};
+    return p;
+}
+typedef struct {
+    double x;
+    double y;
+} ZapAbiDvec;
+int64_t zap_ffitest_dvec_code(ZapAbiDvec v) {
+    return (int64_t)v.x * 1000 + (int64_t)v.y;
+}
+typedef struct {
+    int32_t i;
+    float f;
+} ZapAbiMix;
+int64_t zap_ffitest_mix_tag(ZapAbiMix m) {
+    return (int64_t)m.i * 100 + (int64_t)m.f;
+}
+typedef struct {
+    int64_t a;
+    int64_t b;
+    int64_t c;
+} ZapAbiBig;
+int64_t zap_ffitest_big_sum(ZapAbiBig b) {
+    return b.a + b.b + b.c;
+}
+ZapAbiBig zap_ffitest_big_make(int64_t a, int64_t b, int64_t c) {
+    ZapAbiBig s = {a, b, c};
+    return s;
+}
+
 /* Handle self-test (Rules 1+2): root a fresh GC string, drop the only Zap ref,
  * force a collection, and confirm the rooted object survived and stayed readable
  * (pinned in place, so its raw address is still valid); then unroot and collect

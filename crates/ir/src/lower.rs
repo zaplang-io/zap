@@ -8442,6 +8442,30 @@ impl<'a> FnLower<'a> {
     fn copy_value_struct(&mut self, src: Value, sid: u32) -> Value {
         let dest = self.new_value(Ty::Struct(sid));
         self.emit(Inst::StructNew { dest, sid });
+        self.copy_struct_fields_into(src, dest, sid);
+        dest
+    }
+
+    /// Spill a by-value `@repr(c)` aggregate into a **stack** copy (C FFI, #2225)
+    /// and return the stack slot. Used by [`Self::lower_extern_call`] to capture
+    /// the aggregate's bytes in the GC-ACTIVE region, BEFORE the FFI-0
+    /// `zap_entersyscall` boundary: once the thread is BLOCKED a concurrent moving
+    /// collection may relocate the source heap object (the bracket permits
+    /// movement — §2.2 Rule 1), so codegen's ABI coercion must read a non-moving
+    /// location. A stack slot ([`Inst::StackStruct`]) is never relocated and a
+    /// `@repr(c)` aggregate is a GC leaf, so the copy is stable and needs no root.
+    /// The field-wise copy reuses the inline-nested-safe path (#2224).
+    fn spill_repr_c_to_stack(&mut self, src: Value, sid: u32) -> Value {
+        let slot = self.new_value(Ty::Struct(sid));
+        self.emit(Inst::StackStruct { dest: slot, sid });
+        self.copy_struct_fields_into(src, slot, sid);
+        slot
+    }
+
+    /// Copy every field of struct `sid` from `src` into the already-allocated
+    /// `dest` (a `StructNew` heap object or a `StackStruct` stack slot). Shared by
+    /// [`Self::copy_value_struct`] and [`Self::spill_repr_c_to_stack`].
+    fn copy_struct_fields_into(&mut self, src: Value, dest: Value, sid: u32) {
         let fields = self.ctx.fields[sid as usize].clone();
         for (i, (_, fty)) in fields.iter().enumerate() {
             let idx = i as u32;
@@ -8481,7 +8505,6 @@ impl<'a> FnLower<'a> {
                 val: fv,
             });
         }
-        dest
     }
     fn iconst(&mut self, ty: Ty, val: i64) -> Value {
         let d = self.new_value(ty);
@@ -13059,7 +13082,22 @@ impl<'a> FnLower<'a> {
         }
         let mut argvals = Vec::with_capacity(args.len());
         for (a, pty) in args.iter().zip(params.iter()) {
-            argvals.push(self.expr_coerced(&a.value, *pty, zapc_diag::ErrorCode::ZAP4001)?);
+            let v = self.expr_coerced(&a.value, *pty, zapc_diag::ErrorCode::ZAP4001)?;
+            // A by-value `@repr(c)` aggregate argument (#2225) is spilled to a
+            // STACK copy here — in the GC-ACTIVE region, before the boundary
+            // bracket below. Codegen reads the aggregate's bytes (the C-ABI
+            // register/`byval` coercion) at the bracketed call, i.e. while the
+            // thread is BLOCKED, where a concurrent moving collection may relocate
+            // a heap object; a stack copy is never relocated, so the coercion
+            // reads a stable, already-captured copy. (A scalar / `cptr` argument is
+            // already a register value and needs no spill.)
+            let v = match *pty {
+                Ty::Struct(sid) if self.ctx.repr_c_ids.contains(&sid) => {
+                    self.spill_repr_c_to_stack(v, sid)
+                }
+                _ => v,
+            };
+            argvals.push(v);
         }
         self.emit(Inst::Call {
             dest: None,

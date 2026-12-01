@@ -20,7 +20,7 @@ use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetData, TargetMachine,
 };
 use inkwell::types::{
-    BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType, VectorType,
+    AnyType, BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType, VectorType,
 };
 use inkwell::values::{
     BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, PointerValue, VectorValue,
@@ -1959,6 +1959,47 @@ struct BcastKernel<'ctx> {
     done: BasicBlock<'ctx>,
 }
 
+/// How a single `extern "c"` parameter is passed by value (C FFI, #2225). A
+/// scalar / `cptr` parameter is [`AbiPass::Scalar`]; a by-value `@repr(c)`
+/// aggregate is classified by [`zir::ir::cabi`] into register pieces, a SysV
+/// MEMORY `byval` pointer, or an AAPCS by-reference pointer.
+#[derive(Clone, Debug)]
+enum AbiPass {
+    /// Not an aggregate — pass through the ordinary `abi_arg` coercion.
+    Scalar,
+    /// Passed in registers: load each `CPiece` from the struct's storage at its
+    /// offset and pass them as consecutive LLVM arguments.
+    Regs(Vec<zir::ir::cabi::CPiece>),
+    /// SysV MEMORY class: pass the struct's address as one `byval(sid)` pointer
+    /// (the backend copies the pointee to the stack per the ABI).
+    Byval(u32),
+    /// AAPCS "larger than 16 bytes": pass a pointer to a caller-made copy.
+    ByRef(u32),
+}
+
+/// How an `extern "c"` return is produced by value (C FFI, #2225).
+#[derive(Clone, Debug)]
+enum AbiRet {
+    /// Not an aggregate — the ordinary scalar/void/pointer return.
+    Scalar,
+    /// Returned in registers: the LLVM function returns one word (1 piece) or an
+    /// anonymous struct of words (2+); the call stores each piece at its offset
+    /// into a fresh result slot of struct `sid`.
+    Regs(Vec<zir::ir::cabi::CPiece>, u32),
+    /// Returned via a hidden `sret(sid)` first pointer parameter; the LLVM
+    /// function returns `void`.
+    Sret(u32),
+}
+
+/// The by-value ABI of one `extern "c"` function (C FFI, #2225): how each ZIR
+/// parameter is passed and how the result is returned. Only functions with at
+/// least one by-value `@repr(c)` aggregate get an entry (see [`Cg::extern_abi`]).
+#[derive(Clone, Debug)]
+struct ExternAbi {
+    params: Vec<AbiPass>,
+    ret: AbiRet,
+}
+
 struct Cg<'a, 'ctx> {
     ctx: &'ctx Context,
     module: &'a LlvmModule<'ctx>,
@@ -2054,6 +2095,18 @@ struct Cg<'a, 'ctx> {
     /// (the MinGW-w64 SEH model, which keeps the `landingpad` IR and libstdc++
     /// `__cxa_*` glue). Chosen once in [`Cg::new`] from the target triple.
     personality: &'static str,
+    /// The platform C ABI for by-value `@repr(c)` aggregate passing across an
+    /// `extern "c"` boundary (C FFI, #2225). Chosen once in [`Cg::new`] from the
+    /// target triple (aarch64 → AAPCS, else SysV); used by the extern declaration
+    /// and call-site coercion to classify each by-value aggregate.
+    cabi: zir::ir::cabi::CAbi,
+    /// How each `extern "c"` function passes its by-value `@repr(c)` aggregate
+    /// parameters and return (C FFI, #2225), keyed by the bare C name. Populated
+    /// when the extern functions are declared; consulted at the call site
+    /// (`Inst::Call`) so the aggregate args are coerced to the same register /
+    /// `byval` / `sret` form the declaration used. A function with no aggregate
+    /// in its signature has no entry (the ordinary scalar call path handles it).
+    extern_abi: std::collections::HashMap<String, ExternAbi>,
     /// REPL JIT mode (I#159): when true, the shadow-stack head is reached via the
     /// `zap_shadow_head_addr()` runtime helper instead of a direct `__thread`
     /// global reference, because MCJIT cannot emit a correct dynamic-TLS access
@@ -2154,6 +2207,19 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             } else {
                 "__gxx_personality_v0"
             },
+            // The by-value `@repr(c)` C ABI (#2225) for the host triple: aarch64
+            // uses AAPCS (HFA/HVA + GPR pairs + indirect), everything else the
+            // x86-64 System V eightbyte model. Both supported targets are LP64.
+            cabi: if TargetMachine::get_default_triple()
+                .as_str()
+                .to_string_lossy()
+                .contains("aarch64")
+            {
+                zir::ir::cabi::CAbi::Aapcs
+            } else {
+                zir::ir::cabi::CAbi::SysV
+            },
+            extern_abi: std::collections::HashMap::new(),
         }
     }
 
@@ -4290,24 +4356,18 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         }
 
         // `extern "c":` foreign functions (FFI-3 / #543): declare one external
-        // LLVM function per signature so a bracketed direct call
-        // (`lower_extern_call`) resolves and the linker binds it to the C library.
-        // The parameter/return types use the plain C ABI (`abi_ty`): scalars in
-        // registers, `cptr`/`cstr`/`cvoid` as opaque `ptr`. A name already present
-        // (e.g. a C symbol the runtime also declares, or a duplicate across
-        // modules in the REPL) is left as declared — redeclaring would collide.
+        // LLVM function per signature so a bracketed direct call resolves and the
+        // linker binds it to the C library. Scalars / `cptr`/`cstr`/`cvoid` use the
+        // plain C ABI (`abi_ty`); a by-value `@repr(c)` aggregate (#2225) is
+        // classified per the platform C ABI and declared in its coerced
+        // register / `byval` / `sret` form (`declare_extern_fn`). A name already
+        // present (a C symbol the runtime also declares, or a REPL duplicate) is
+        // left as declared — redeclaring would collide.
         for e in &m.extern_fns {
             if self.fns.contains_key(&e.name) || self.module.get_function(&e.name).is_some() {
                 continue;
             }
-            let params: Vec<BasicMetadataTypeEnum> =
-                e.params.iter().map(|t| self.abi_ty(*t).into()).collect();
-            let fnty = match e.ret {
-                Ty::Void => self.ctx.void_type().fn_type(&params, false),
-                rt => self.abi_ty(rt).fn_type(&params, false),
-            };
-            let fv = self.module.add_function(&e.name, fnty, None);
-            self.fns.insert(e.name.clone(), fv);
+            self.declare_extern_fn(e, &m.structs);
         }
 
         // Declare the dispatcher symbol for every `@multiversion` group BEFORE
@@ -5599,6 +5659,286 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         Ok(())
     }
 
+    /// The LLVM register type for a C-ABI coerce word (C FFI, #2225): an `Int(n)`
+    /// maps to the `n`-byte integer (a general register), `Float(n)` to the
+    /// `n`-byte floating type (an SSE/SIMD register).
+    fn cabi_word_ty(&self, w: zir::ir::cabi::CWord) -> BasicTypeEnum<'ctx> {
+        use zir::ir::cabi::CWord;
+        match w {
+            CWord::Int(1) => self.ctx.i8_type().into(),
+            CWord::Int(2) => self.ctx.i16_type().into(),
+            CWord::Int(4) => self.ctx.i32_type().into(),
+            CWord::Int(_) => self.ctx.i64_type().into(),
+            CWord::Float(4) => self.ctx.f32_type().into(),
+            CWord::Float(_) => self.ctx.f64_type().into(),
+        }
+    }
+
+    /// Declare one `extern "c"` function, classifying every by-value `@repr(c)`
+    /// aggregate parameter and the return per the platform C ABI (#2225) and
+    /// emitting the coerced register / `byval` / `sret` form, with the matching
+    /// LLVM `byval(T)` / `sret(T)` + `align` attributes. A signature with no
+    /// aggregate declares exactly as before (plain `abi_ty`) and records no
+    /// [`ExternAbi`], so the ordinary call path handles it; a signature with an
+    /// aggregate records how each argument/return is coerced for the call site.
+    fn declare_extern_fn(&mut self, e: &zir::ExternSig, structs: &[zir::ir::StructLayout]) {
+        use zir::ir::cabi::{classify, CAbiArg};
+        let ptr_ty = self.ctx.ptr_type(AddressSpace::default());
+        let mut llparams: Vec<BasicMetadataTypeEnum> = Vec::new();
+        // (llvm_param_index, is_sret, struct_sid) for the type attributes applied
+        // once the function value exists.
+        let mut type_attrs: Vec<(u32, bool, u32)> = Vec::new();
+
+        // Return first: an `Indirect` return prepends the hidden `sret` pointer as
+        // llvm parameter 0, so it must be decided before the real parameters.
+        let (ret_llvm, ret_abi): (Option<BasicTypeEnum>, AbiRet) = match e.ret {
+            Ty::Struct(sid) => match classify(structs, sid, self.cabi) {
+                CAbiArg::Direct(pieces) if pieces.is_empty() => (None, AbiRet::Regs(pieces, sid)),
+                CAbiArg::Direct(pieces) => {
+                    let ret = if pieces.len() == 1 {
+                        self.cabi_word_ty(pieces[0].word)
+                    } else {
+                        let tys: Vec<BasicTypeEnum> =
+                            pieces.iter().map(|p| self.cabi_word_ty(p.word)).collect();
+                        self.ctx.struct_type(&tys, false).into()
+                    };
+                    (Some(ret), AbiRet::Regs(pieces, sid))
+                }
+                CAbiArg::Indirect { .. } => {
+                    llparams.push(ptr_ty.into());
+                    type_attrs.push((0, true, sid));
+                    (None, AbiRet::Sret(sid))
+                }
+            },
+            Ty::Void => (None, AbiRet::Scalar),
+            rt => (Some(self.abi_ty(rt)), AbiRet::Scalar),
+        };
+
+        let mut param_abis: Vec<AbiPass> = Vec::with_capacity(e.params.len());
+        for p in &e.params {
+            match p {
+                Ty::Struct(sid) => match classify(structs, *sid, self.cabi) {
+                    CAbiArg::Direct(pieces) => {
+                        for pc in &pieces {
+                            llparams.push(self.cabi_word_ty(pc.word).into());
+                        }
+                        param_abis.push(AbiPass::Regs(pieces));
+                    }
+                    CAbiArg::Indirect { on_stack } => {
+                        let idx = llparams.len() as u32;
+                        llparams.push(ptr_ty.into());
+                        if on_stack {
+                            type_attrs.push((idx, false, *sid));
+                            param_abis.push(AbiPass::Byval(*sid));
+                        } else {
+                            param_abis.push(AbiPass::ByRef(*sid));
+                        }
+                    }
+                },
+                _ => {
+                    llparams.push(self.abi_ty(*p).into());
+                    param_abis.push(AbiPass::Scalar);
+                }
+            }
+        }
+
+        let fnty = match ret_llvm {
+            Some(t) => t.fn_type(&llparams, false),
+            None => self.ctx.void_type().fn_type(&llparams, false),
+        };
+        let fv = self.module.add_function(&e.name, fnty, None);
+
+        // `byval(T)` / `sret(T)` are TYPE attributes; add the matching `align`.
+        for (idx, is_sret, sid) in type_attrs {
+            let st = self.structs[sid as usize];
+            let kind = if is_sret { "sret" } else { "byval" };
+            let kid = Attribute::get_named_enum_kind_id(kind);
+            let attr = self.ctx.create_type_attribute(kid, st.as_any_type_enum());
+            fv.add_attribute(AttributeLoc::Param(idx), attr);
+            if let Some(td) = self.target_data.as_ref() {
+                let align = td.get_abi_alignment(&st) as u64;
+                let akid = Attribute::get_named_enum_kind_id("align");
+                fv.add_attribute(
+                    AttributeLoc::Param(idx),
+                    self.ctx.create_enum_attribute(akid, align),
+                );
+            }
+        }
+
+        self.fns.insert(e.name.clone(), fv);
+        let has_aggr = !matches!(ret_abi, AbiRet::Scalar)
+            || param_abis.iter().any(|a| !matches!(a, AbiPass::Scalar));
+        if has_aggr {
+            self.extern_abi.insert(
+                e.name.clone(),
+                ExternAbi {
+                    params: param_abis,
+                    ret: ret_abi,
+                },
+            );
+        }
+    }
+
+    /// Emit a call to an `extern "c"` function that passes or returns a by-value
+    /// `@repr(c)` aggregate (#2225): coerce each aggregate argument into the
+    /// classified register / `byval` / `sret` form the declaration used, call,
+    /// and reconstruct an aggregate result into a fresh slot the body addresses by
+    /// pointer. Scalar arguments pass straight through. `abi` is the function's
+    /// recorded [`ExternAbi`]; `args` are the ZIR argument values (a `@repr(c)`
+    /// value is a pointer to its storage). Arguments are evaluated before the
+    /// FFI-0 boundary bracket (lowering), and a `@repr(c)` aggregate is a GC leaf,
+    /// so the straight-line coercion needs no pin.
+    fn emit_extern_abi_call(
+        &self,
+        fv: FunctionValue<'ctx>,
+        b: &Builder<'ctx>,
+        vals: &mut [Option<BasicValueEnum<'ctx>>],
+        dest: Option<u32>,
+        args: &[u32],
+        abi: &ExternAbi,
+    ) -> Result<(), String> {
+        let i8t = self.ctx.i8_type();
+        let i64t = self.ctx.i64_type();
+        let mut argvals: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+        // (llvm_arg_index, is_sret, sid) call-site attrs, mirroring the decl.
+        let mut call_attrs: Vec<(u32, bool, u32)> = Vec::new();
+
+        // sret: allocate the result slot and pass its address as llvm arg 0.
+        let sret_slot = if let AbiRet::Sret(sid) = abi.ret {
+            let st = self.structs[sid as usize];
+            let slot = self.entry_alloca(st.into(), "cabi.sret")?;
+            argvals.push(slot.into());
+            call_attrs.push((0, true, sid));
+            Some(slot)
+        } else {
+            None
+        };
+
+        for (i, pa) in abi.params.iter().enumerate() {
+            let raw = vals[args[i] as usize].expect("ZIR value used before definition");
+            let v = self.gc_reload_operand(args[i], raw);
+            match pa {
+                AbiPass::Scalar => argvals.push(v.into()),
+                AbiPass::Regs(pieces) => {
+                    let sp = v.into_pointer_value();
+                    for pc in pieces {
+                        let wty = self.cabi_word_ty(pc.word);
+                        let gep = unsafe {
+                            b.build_in_bounds_gep(
+                                i8t,
+                                sp,
+                                &[i64t.const_int(pc.offset as u64, false)],
+                                "cabi.off",
+                            )
+                            .map_err(|e| e.to_string())?
+                        };
+                        let w = b
+                            .build_load(wty, gep, "cabi.word")
+                            .map_err(|e| e.to_string())?;
+                        argvals.push(w.into());
+                    }
+                }
+                AbiPass::Byval(sid) => {
+                    let idx = argvals.len() as u32;
+                    argvals.push(v.into());
+                    call_attrs.push((idx, false, *sid));
+                }
+                AbiPass::ByRef(sid) => {
+                    // AAPCS indirect: pass a pointer to a caller-made copy.
+                    let st = self.structs[*sid as usize];
+                    let tmp = self.entry_alloca(st.into(), "cabi.byref")?;
+                    let sp = v.into_pointer_value();
+                    let agg = b
+                        .build_load(st, sp, "cabi.copy")
+                        .map_err(|e| e.to_string())?;
+                    b.build_store(tmp, agg).map_err(|e| e.to_string())?;
+                    argvals.push(tmp.into());
+                }
+            }
+        }
+
+        let cs = b
+            .build_call(fv, &argvals, "call")
+            .map_err(|e| e.to_string())?;
+        // `byval`/`sret` must also sit on the call site so the backend emits the
+        // caller-side copy / result-slot wiring.
+        for (idx, is_sret, sid) in call_attrs {
+            let st = self.structs[sid as usize];
+            let kind = if is_sret { "sret" } else { "byval" };
+            let kid = Attribute::get_named_enum_kind_id(kind);
+            cs.add_attribute(
+                AttributeLoc::Param(idx),
+                self.ctx.create_type_attribute(kid, st.as_any_type_enum()),
+            );
+            if let Some(td) = self.target_data.as_ref() {
+                let align = td.get_abi_alignment(&st) as u64;
+                let akid = Attribute::get_named_enum_kind_id("align");
+                cs.add_attribute(
+                    AttributeLoc::Param(idx),
+                    self.ctx.create_enum_attribute(akid, align),
+                );
+            }
+        }
+
+        match &abi.ret {
+            AbiRet::Scalar => {
+                if let Some(d) = dest {
+                    if let Some(rv) = cs.try_as_basic_value().left() {
+                        vals[d as usize] = Some(self.abi_result(rv)?);
+                    }
+                }
+            }
+            AbiRet::Sret(_) => {
+                if let Some(d) = dest {
+                    vals[d as usize] = Some(sret_slot.expect("sret slot").into());
+                }
+            }
+            AbiRet::Regs(pieces, sid) => {
+                // Reconstruct the aggregate: store each returned word at its offset
+                // into a fresh result slot the body then addresses by pointer.
+                let st = self.structs[*sid as usize];
+                let slot = self.entry_alloca(st.into(), "cabi.ret")?;
+                if !pieces.is_empty() {
+                    let rv = cs
+                        .try_as_basic_value()
+                        .left()
+                        .ok_or_else(|| "extern aggregate return produced no value".to_string())?;
+                    let store_word = |b: &Builder<'ctx>,
+                                      off: u32,
+                                      w: BasicValueEnum<'ctx>|
+                     -> Result<(), String> {
+                        let gep = unsafe {
+                            b.build_in_bounds_gep(
+                                i8t,
+                                slot,
+                                &[i64t.const_int(off as u64, false)],
+                                "cabi.retoff",
+                            )
+                            .map_err(|e| e.to_string())?
+                        };
+                        b.build_store(gep, w).map_err(|e| e.to_string())?;
+                        Ok(())
+                    };
+                    if pieces.len() == 1 {
+                        store_word(b, pieces[0].offset, rv)?;
+                    } else {
+                        let agg = rv.into_struct_value();
+                        for (j, pc) in pieces.iter().enumerate() {
+                            let w = b
+                                .build_extract_value(agg, j as u32, "cabi.rw")
+                                .map_err(|e| e.to_string())?;
+                            store_word(b, pc.offset, w)?;
+                        }
+                    }
+                }
+                if let Some(d) = dest {
+                    vals[d as usize] = Some(slot.into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The **ABI** (calling-convention) type for `t`. Identical to [`basic`]
     /// except that an inline value struct / tuple (D-0051) is its LLVM aggregate
     /// type *by value* — so the backend passes small ones in registers and
@@ -6037,6 +6377,15 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                     .fns
                     .get(func)
                     .ok_or_else(|| format!("call to unknown function '{func}'"))?;
+                // An `extern "c"` function that passes/returns a by-value `@repr(c)`
+                // aggregate (#2225) has a recorded `ExternAbi`: coerce the args per
+                // the platform C ABI and reconstruct an aggregate result. (This is
+                // the bracketed extern call; lowering wrapped it in the FFI-0
+                // entersyscall/exitsyscall pair.)
+                if let Some(abi) = self.extern_abi.get(func) {
+                    self.emit_extern_abi_call(fv, b, vals, *dest, args, abi)?;
+                    return Ok(());
+                }
                 // By-value aggregate arguments (inline value structs / tuples,
                 // D-0051) are loaded from their pointer per the callee signature;
                 // a struct result is spilled back to a pointer for the body.

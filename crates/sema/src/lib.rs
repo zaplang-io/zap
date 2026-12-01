@@ -1570,10 +1570,10 @@ fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<Strin
 /// C-boundary signature policy. Returns `None` for an allowed boundary type, or
 /// `Some(reason)` — the human-readable reason it may not cross the boundary
 /// directly — for the `ZAP5145` diagnostic. `repr_c_names` is the set of
-/// `@repr(c)` struct names so a `@repr(c)` aggregate used BY VALUE gets the
-/// precise "by pointer only / tracked in #2225" message (v1 passes `@repr(c)`
-/// only as `cptr[T]`; by-value aggregate C-ABI passing is the deferred follow-up).
-/// `is_ret` allows the valueless `void`/`cvoid` in return position.
+/// `@repr(c)` struct names; a `@repr(c)` aggregate may cross BY VALUE (#2225,
+/// codegen classifies it per the platform C ABI) or by pointer (`cptr[T]`). A
+/// non-`@repr(c)` named type or a GC value is rejected. `is_ret` allows the
+/// valueless `void`/`cvoid` in return position.
 fn non_c_abi_extern_reason(ty: &Ty, repr_c_names: &HashSet<&str>, is_ret: bool) -> Option<String> {
     match ty {
         // The scalar C-ABI vocabulary (the `c_*` aliases resolve to these):
@@ -1609,14 +1609,12 @@ fn non_c_abi_extern_reason(ty: &Ty, repr_c_names: &HashSet<&str>, is_ret: bool) 
              for an opaque `void*`"
                 .to_string(),
         ),
-        // A `@repr(c)` aggregate crosses the boundary BY POINTER only in this
-        // version: by-value aggregate passing needs C-ABI register classification
-        // (SysV/AAPCS), tracked as the FFI-3 follow-up #2225.
-        Ty::Named(n) if repr_c_names.contains(n.as_str()) => Some(format!(
-            "a `@repr(c)` struct crosses the C boundary by pointer only in this \
-             version — use `cptr[{n}]`; by-value aggregate passing (SysV/AAPCS \
-             register classification) is tracked in #2225"
-        )),
+        // A `@repr(c)` aggregate may cross the C boundary BY VALUE (#2225):
+        // codegen classifies it per the platform C ABI (SysV eightbyte
+        // INTEGER/SSE, AAPCS HFA/GPR/indirect) and emits the coerced register /
+        // `byval` / `sret` form. Passing it by pointer (`cptr[T]`) is of course
+        // still fine. Allowed.
+        Ty::Named(n) if repr_c_names.contains(n.as_str()) => None,
         // Any other named type — a non-`@repr(c)` struct, an enum, an interface —
         // has an unspecified Zap layout (D-0051) and cannot cross the boundary.
         Ty::Named(n) => Some(format!(
