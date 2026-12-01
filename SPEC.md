@@ -1657,9 +1657,11 @@ auto conn = PQconnectdb(dsn)       # a direct C call at a GC-safe boundary
   `float32`/`float64`, `bool`, `char`, the `c_*` aliases, and the raw pointers
   `cptr[T]`/`cstr`/`cvoid`. A Zap GC value (`str`, `bytes`, a collection,
   `Optional[...]`, a tuple, a class instance) may **not** cross directly — pass a
-  `cptr`/`cstr`, or pin it (below). A `@repr(c)` struct crosses **by pointer only**
-  in this version (`cptr[T]`); by-value aggregate passing is a tracked follow-up
-  (#2225). A non-boundary type is rejected (`ZAP5145`).
+  `cptr`/`cstr`, or pin it (below). A `@repr(c)` struct may cross **by value**
+  (#2225) — codegen classifies it per the platform C ABI (x86-64 SysV eightbyte
+  INTEGER/SSE + MEMORY; aarch64 AAPCS HFA / GPR pairs / indirect) and emits the
+  coerced register / `byval` / `sret` form — or by pointer (`cptr[T]`). A
+  non-boundary type is rejected (`ZAP5145`).
 
 To hand a Zap heap buffer's address to C, **pin** it for the duration with a
 `with` region, so the moving collector neither relocates nor frees it:

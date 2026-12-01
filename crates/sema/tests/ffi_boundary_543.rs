@@ -108,12 +108,29 @@ fn extern_c_rejects_list_return() {
 }
 
 #[test]
-fn extern_c_rejects_repr_c_struct_by_value() {
-    // A `@repr(c)` aggregate crosses the boundary BY POINTER only in v1; by-value
-    // aggregate passing is the tracked follow-up (#2225).
-    assert_code(
+fn extern_c_allows_repr_c_struct_by_value() {
+    // A `@repr(c)` aggregate may cross the boundary BY VALUE (#2225): codegen
+    // classifies it per the platform C ABI. Both as a parameter and as a return.
+    assert_ok(
         "@repr(c)\nstruct Point:\n    int64 x\n    int64 y\n\
-         extern \"c\":\n    def dist(Point p) -> float64\n\
+         extern \"c\":\n    def dist(Point p) -> float64\n    \
+         def origin() -> Point\n\
+         def main():\n    print(0)\n",
+    );
+}
+
+#[test]
+fn extern_c_still_rejects_non_repr_c_struct_and_gc_value() {
+    // By-value is only for `@repr(c)`: a plain struct (unspecified layout) and a
+    // GC value (`str`) are still rejected (ZAP5145).
+    assert_code(
+        "struct Plain:\n    int64 x\n\
+         extern \"c\":\n    def f(Plain p) -> void\n\
+         def main():\n    print(0)\n",
+        "ZAP5145",
+    );
+    assert_code(
+        "extern \"c\":\n    def g(str s) -> void\n\
          def main():\n    print(0)\n",
         "ZAP5145",
     );

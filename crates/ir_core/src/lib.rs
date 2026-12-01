@@ -7,6 +7,9 @@
 
 use std::fmt;
 
+/// C-ABI classification for by-value `@repr(c)` aggregate passing (C FFI, #2225).
+pub mod cabi;
+
 /// The machine representation of a collection element, key, or value. Elements
 /// are stored as uniform 8-byte words by the runtime (see `design/RUNTIME-ABI.md`
 /// §"Collection layout"): integers/bools fit directly, reference types are a

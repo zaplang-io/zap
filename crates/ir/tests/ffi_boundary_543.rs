@@ -128,3 +128,62 @@ fn pin_region_unpins_on_both_normal_and_unwind_paths() {
          {unpins} in {seq:?}"
     );
 }
+
+// ---- #2225: by-value @repr(c) aggregate argument spilled to stack ----------
+
+#[test]
+fn byval_repr_c_arg_spills_to_stack_before_the_bracket() {
+    // A by-value `@repr(c)` aggregate argument is copied into a `StackStruct`
+    // (stack) in the GC-ACTIVE region, BEFORE `zap_entersyscall` — so codegen's
+    // C-ABI coercion reads a non-moving copy while the thread is BLOCKED (a
+    // concurrent moving collection may relocate the source heap object).
+    let m = lower_ok(
+        "@repr(c)\nstruct Point:\n    int64 x\n    int64 y\n\
+         extern \"c\":\n    def dist(Point p) -> int64\n\
+         def main():\n    auto q = Point(x=3, y=4)\n    int64 d = dist(q)\n    print(d)\n",
+    );
+    let f = m.funcs.iter().find(|f| f.name == "main").expect("main");
+    // Positions (block-flattened) of the first StackStruct and of entersyscall.
+    let mut pos = 0usize;
+    let mut stack_at: Option<usize> = None;
+    let mut enter_at: Option<usize> = None;
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match inst {
+                Inst::StackStruct { .. } if stack_at.is_none() => stack_at = Some(pos),
+                Inst::Call { func, .. } if func == "zap_entersyscall" => {
+                    enter_at = Some(pos);
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+    }
+    let stack_at = stack_at.expect("a StackStruct spill of the by-value aggregate arg");
+    let enter_at = enter_at.expect("a zap_entersyscall bracket");
+    assert!(
+        stack_at < enter_at,
+        "the by-value aggregate must be spilled to stack BEFORE entersyscall \
+         (stack at {stack_at}, entersyscall at {enter_at})"
+    );
+    // The extern signature still carries the struct param by value.
+    assert!(m.extern_fns.iter().any(|e| e.name == "dist"));
+}
+
+#[test]
+fn scalar_extern_args_are_not_spilled() {
+    // A scalar/pointer extern argument needs no stack spill (it is already a
+    // register value): no StackStruct is emitted for a purely scalar signature.
+    let m = lower_ok(
+        "extern \"c\":\n    def c_add(int64 a, int64 b) -> int64\n\
+         def main():\n    int64 r = c_add(2, 40)\n    print(r)\n",
+    );
+    let f = m.funcs.iter().find(|f| f.name == "main").expect("main");
+    assert!(
+        !f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::StackStruct { .. })),
+        "a scalar extern call must not spill a StackStruct"
+    );
+}
