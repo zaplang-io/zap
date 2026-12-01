@@ -1085,6 +1085,35 @@ define_codes! {
          moving collector for the block, whose `b.ptr` / `b.len` are handed to C \
          (e.g. a read target). `leaf()` takes exactly one argument: an `int64` byte \
          count.";
+    ZAP5149 = 5149 : "`ffi.checked(...)` argument is not a direct `extern \"c\"` call",
+        "`ffi.checked(call)` / `ffi.checked_code(call)` (C FFI, FFI-5 / #545, \
+         docs/design/c-ffi.md §8) wrap a SINGLE foreign call so the compiler can \
+         capture its failure signal (errno / return code) at the boundary and \
+         raise a typed exception. The first argument must therefore be a direct \
+         call to a function declared in an `extern \"c\":` block — e.g. \
+         `ffi.checked(open(path, flags))` — not a variable, a nested expression, \
+         or a call to an ordinary Zap function.";
+    ZAP5150 = 5150 : "invalid `ffi.checked(...)` failure sentinel",
+        "`ffi.checked(call [, fails=N | fails_negative=true])` (C FFI, FFI-5 / \
+         #545) raises when the wrapped call returns its failure sentinel, reading \
+         errno at the boundary. The default sentinel is `-1` for a signed-integer \
+         return and NULL for a pointer (`cptr`/`cstr`) return; `fails=N` (an \
+         integer literal) or `fails_negative=true` overrides it for an integer \
+         return. `fails=`/`fails_negative=` do not apply to a pointer return \
+         (use the NULL default), may not both be given, and a `void` / float \
+         return has no failure sentinel at all.";
+    ZAP5151 = 5151 : "invalid `ffi.checked_code(...)` call",
+        "`ffi.checked_code(call, ok=N)` (C FFI, FFI-5 / #545) treats the wrapped \
+         call's RETURN VALUE as the error code and raises an `OSError` when it is \
+         not `ok` (no errno is read). The wrapped `extern \"c\"` call must return \
+         a fixed-width integer, and `ok=` must be an integer literal (default \
+         `0`). A pointer / `void` / float return is not an error-code convention — \
+         use `ffi.checked(...)` for an errno-and-sentinel API.";
+    ZAP5152 = 5152 : "conflicting `ffi.checked(...)` sentinel options",
+        "`ffi.checked(...)` (C FFI, FFI-5 / #545) accepts at most one of `fails=N` \
+         and `fails_negative=true`: they describe two different failure sentinels \
+         for the same return and cannot both apply. Keep the one that matches the \
+         C function's documented convention.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

@@ -23,7 +23,7 @@
 //! (FFI-3); `bytearray`/numeric-`array` slice marshalling is a tracked follow-up.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::{Arg, Expr};
+use zapc_syntax::ast::{Arg, Expr, UnOp};
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
@@ -35,6 +35,92 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "ffi", check };
 /// values that may cross as a `raw` resource pointer or be read by `from_cstr`.
 fn is_c_pointer(t: &Ty) -> bool {
     matches!(t, Ty::CPtr(_) | Ty::CStr | Ty::CVoid | Ty::Unknown)
+}
+
+/// Whether `t` is a fixed-width integer (signed or unsigned, incl. `usize` and
+/// the `c_*` aliases that resolve to these) — the return shape of an integer
+/// failure sentinel (`-1`, `fails=N`, a returned error code).
+fn is_ffi_integer(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Int8
+            | Ty::Int16
+            | Ty::Int32
+            | Ty::Int64
+            | Ty::Uint8
+            | Ty::Uint16
+            | Ty::Uint32
+            | Ty::Uint64
+            | Ty::Usize
+    )
+}
+
+/// Whether `t` is a return type whose failure sentinel is NULL (a pointer).
+fn is_ffi_pointer(t: &Ty) -> bool {
+    matches!(t, Ty::CPtr(_) | Ty::CStr | Ty::Str)
+}
+
+/// A signed integer literal (`5`, `-1`, `0`) usable as a `fails=`/`ok=` value.
+fn is_int_literal(e: &Expr) -> bool {
+    match e {
+        Expr::Int(..) => true,
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => matches!(&**expr, Expr::Int(..)),
+        _ => false,
+    }
+}
+
+/// The bare `extern "c"` function a `ffi.checked`/`checked_code` argument calls,
+/// if it is a direct call `fn(...)` to a declared extern. `None` otherwise.
+fn extern_call_name<'a>(checker: &Checker, e: &'a Expr) -> Option<&'a str> {
+    match e {
+        Expr::Call { callee, .. } => match &**callee {
+            Expr::Name(n, _) if checker.extern_c_fns.contains(n) => Some(n.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Shared validation for `ffi.checked` / `ffi.checked_code`: the first argument
+/// must be a direct `extern "c"` call (ZAP5149); its arguments are type-checked;
+/// returns the extern's declared return type (or `Unknown` on error), which is
+/// also the checked call's result type (success returns the raw value).
+fn check_wrapped_extern_call(checker: &mut Checker, call: &str, args: &[Arg], span: Span) -> Ty {
+    if args.is_empty() {
+        checker.error(
+            ErrorCode::ZAP5149,
+            format!(
+                "ffi.{call}(call, ...) takes a wrapped `extern \"c\"` call as its first argument"
+            ),
+            span,
+        );
+        return Ty::Unknown;
+    }
+    let name = extern_call_name(checker, &args[0].value);
+    // Type-check the inner call's own arguments regardless.
+    checker.infer(&args[0].value);
+    match name {
+        Some(n) => checker
+            .sigs
+            .get(n)
+            .map(|s| s.ret.clone())
+            .unwrap_or(Ty::Unknown),
+        None => {
+            checker.error(
+                ErrorCode::ZAP5149,
+                format!(
+                    "ffi.{call}(): the first argument must be a direct call to a function \
+                     declared in an `extern \"c\":` block, e.g. `ffi.{call}(open(path, flags))`"
+                ),
+                expr_span(&args[0].value),
+            );
+            Ty::Unknown
+        }
+    }
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
@@ -210,6 +296,119 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
             }
             Some(Ty::Unit)
+        }
+        // ffi.checked(<extern-call> [, fails=N | fails_negative=true]) -> the raw
+        // return value. FFI-5 (#545, §8): the errno-convention safe wrapper. On
+        // success returns the wrapped call's value; on the failure sentinel it
+        // reads errno at the boundary and raises the OSError family.
+        "checked" => {
+            let ret = check_wrapped_extern_call(checker, "checked", args, span);
+            let ret_known = !matches!(ret, Ty::Unknown);
+            // The return must carry a failure sentinel: an integer (default -1) or
+            // a pointer (default NULL). `void`/float/bool/etc. have none.
+            if ret_known && !is_ffi_integer(&ret) && !is_ffi_pointer(&ret) {
+                checker.error(
+                    ErrorCode::ZAP5150,
+                    format!(
+                        "ffi.checked(): the wrapped call returns {}, which has no failure \
+                         sentinel; ffi.checked applies to an integer (fails on -1) or a \
+                         pointer (fails on NULL) return",
+                        ret.display()
+                    ),
+                    span,
+                );
+            }
+            let mut saw_fails = false;
+            let mut saw_negative = false;
+            for a in &args[1..] {
+                match a.name.as_deref() {
+                    Some("fails") => {
+                        saw_fails = true;
+                        if !is_int_literal(&a.value) {
+                            checker.error(
+                                ErrorCode::ZAP5150,
+                                "ffi.checked(): `fails=` must be an integer literal sentinel \
+                                 (e.g. `fails=0`)"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                        }
+                    }
+                    Some("fails_negative") => saw_negative = true,
+                    _ => {
+                        checker.infer(&a.value);
+                        checker.error(
+                            ErrorCode::ZAP5150,
+                            "ffi.checked() accepts only `fails=N` or `fails_negative=true` \
+                             besides the wrapped call"
+                                .to_string(),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            if saw_fails && saw_negative {
+                checker.error(
+                    ErrorCode::ZAP5152,
+                    "ffi.checked() accepts at most one of `fails=` and `fails_negative=`"
+                        .to_string(),
+                    span,
+                );
+            }
+            // A pointer return fails on NULL; an explicit integer sentinel does not
+            // apply to it.
+            if ret_known && is_ffi_pointer(&ret) && (saw_fails || saw_negative) {
+                checker.error(
+                    ErrorCode::ZAP5150,
+                    "ffi.checked(): a pointer return fails on NULL; `fails=`/`fails_negative=` \
+                     apply only to an integer return"
+                        .to_string(),
+                    span,
+                );
+            }
+            Some(ret)
+        }
+        // ffi.checked_code(<extern-call>, ok=N) -> the raw return value. FFI-5
+        // (#545, §8): the returned-error-code safe wrapper. Raises an OSError when
+        // the integer return is not `ok` (default 0); reads no errno.
+        "checked_code" => {
+            let ret = check_wrapped_extern_call(checker, "checked_code", args, span);
+            if !matches!(ret, Ty::Unknown) && !is_ffi_integer(&ret) {
+                checker.error(
+                    ErrorCode::ZAP5151,
+                    format!(
+                        "ffi.checked_code(): the wrapped call must return a fixed-width \
+                         integer error code, found {}",
+                        ret.display()
+                    ),
+                    span,
+                );
+            }
+            for a in &args[1..] {
+                match a.name.as_deref() {
+                    Some("ok") => {
+                        if !is_int_literal(&a.value) {
+                            checker.error(
+                                ErrorCode::ZAP5151,
+                                "ffi.checked_code(): `ok=` must be an integer literal \
+                                 (the success code, default 0)"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                        }
+                    }
+                    _ => {
+                        checker.infer(&a.value);
+                        checker.error(
+                            ErrorCode::ZAP5151,
+                            "ffi.checked_code() accepts only `ok=N` besides the wrapped call"
+                                .to_string(),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            Some(ret)
         }
         _ => None,
     }

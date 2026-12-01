@@ -9169,6 +9169,117 @@ int64_t zap_ffi_onfinalize_selftest(void) {
     return (zap_ffi_onfin_count == 1 && zap_ffi_onfin_seen_raw == raw) ? 1 : 0;
 }
 
+/* ===========================================================================
+ * C FFI errno / return-code -> typed exception (FFI-5, #545)
+ * ===========================================================================
+ * docs/design/c-ffi.md §8. The safe-wrapper layer (`ffi.checked` /
+ * `ffi.checked_code`, opt-in) translates a C failure signal into a Zap typed
+ * exception. THE CRUX (§8): `errno` is thread-local libc state the C call sets,
+ * and `zap_exitsyscall` (the FFI-0 boundary exit) CLOBBERS it — it waits out an
+ * in-flight GC (`zap_leave_blocking` runs collector libc) and may context-swap
+ * into the scheduler. So the generated CHECKED lowering reads errno with
+ * `zap_errno_read()` in the instruction gap BETWEEN the raw C call and
+ * `exitsyscall`, capturing it into an SSA value `exitsyscall` can no longer
+ * touch. These helpers RAISE from the already-captured value, AFTER exitsyscall,
+ * on an ACTIVE mutator (allocating the message needs a live P). The raw/unchecked
+ * `extern` call (FFI-3) is untouched — it never reads errno and never raises.
+ *
+ * The errno->exception mapping mirrors os_fs's `zap_sys_fail_errno` EXACTLY
+ * (ENOENT -> FileNotFoundError, every other errno -> OSError; message
+ * "<op>: <strerror>"), reusing the shipped exception hierarchy — #545 adds NO new
+ * exception type (a dedicated `FFIError` subtype is maintainer-gated, tracked as a
+ * follow-up). os_fs's helper is `static` and its include comes LATER in this TU,
+ * so the mapping is replicated here over the public `zap_panic_typed`. */
+#include <errno.h>
+#include <string.h>
+
+/* Read thread-local errno. An opaque external call in the checked lowering: its
+ * body calls no libc that sets errno, and LLVM may not sink it past the adjacent
+ * opaque `zap_exitsyscall`, so the capture point is stable. */
+int32_t zap_errno_read(void) { return (int32_t)errno; }
+
+/* Raise the errno-family exception for a failed checked C call. `op_str` is the C
+ * function name (a `ZapStr*`); `err` is the errno the lowering captured in the
+ * gap before exitsyscall. Never returns (unwinds via the LLVM personality,
+ * exactly like os_fs). */
+void zap_ffi_raise_errno(void *op_str, int32_t err) {
+    ZapStr *s = (ZapStr *)op_str;
+    int64_t type_id = (err == ENOENT) ? ZAP_EXC_FILE_NOT_FOUND_ERROR : ZAP_EXC_OS_ERROR;
+    char buf[512];
+    int n = snprintf(buf, sizeof buf, "%.*s: %s", s ? (int)s->len : 3,
+                     s ? s->data : "ffi", strerror((int)err));
+    if (n < 0) {
+        n = 0;
+    }
+    if (n >= (int)sizeof buf) {
+        n = (int)sizeof buf - 1;
+    }
+    zap_panic_typed(type_id, zap_str_new(buf, (int64_t)n));
+}
+
+/* Raise the returned-error-code exception for a failed `ffi.checked_code` call.
+ * v1 reuses OSError (no new `FFIError` type — maintainer-gated follow-up). `rc` is
+ * the failing code the C function returned. Never returns. */
+void zap_ffi_raise_code(void *op_str, int64_t rc) {
+    ZapStr *s = (ZapStr *)op_str;
+    char buf[512];
+    int n = snprintf(buf, sizeof buf, "%.*s: error code %lld", s ? (int)s->len : 3,
+                     s ? s->data : "ffi", (long long)rc);
+    if (n < 0) {
+        n = 0;
+    }
+    if (n >= (int)sizeof buf) {
+        n = (int)sizeof buf - 1;
+    }
+    zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(buf, (int64_t)n));
+}
+
+/* FFI-5 (#545) self-test: a CAPTURED errno value must survive the clobber that
+ * `zap_exitsyscall` can inflict AFTER the capture point. Reproduces the exact
+ * checked-lowering sequence on the mutator thread — entersyscall; <C sets errno>;
+ * `zap_errno_read`; exitsyscall — then deterministically clobbers thread-local
+ * errno to a garbage sentinel (modelling exitsyscall's worst case), and confirms
+ * the captured value is unaffected. Pairs with the host ZIR golden (which proves
+ * the generated code positions the read BEFORE exitsyscall) for the full
+ * no-clobber guarantee. Deterministic under both collectors. Returns 1 iff the
+ * captured value equals the errno the "C call" set. */
+int64_t zap_ffi_errno_capture_selftest(void) {
+    errno = 0;
+    zap_entersyscall();
+    errno = ENOENT; /* model the C call setting errno */
+    int32_t saved = zap_errno_read(); /* capture in the gap, before exitsyscall */
+    zap_exitsyscall();                /* heavy: in the real world clobbers errno */
+    errno = 0x5BAD;                   /* worst-case post-capture clobber */
+    return (saved == ENOENT) ? 1 : 0; /* the captured value, immune to the clobber */
+}
+
+/* FFI-5 (#545) test shims: one C function per documented failure convention, for
+ * the `ffi.checked` / `ffi.checked_code` goldens (declared to Zap via an
+ * `extern "c":` block in the golden). */
+/* return == -1 + errno (the POSIX convention). `e` is the errno to set on
+ * failure; `e == 0` SUCCEEDS, returning a valid value while still setting errno —
+ * so the golden proves errno is NOT consulted on the success path. */
+int32_t zap_ffitest_errno_call(int32_t e) {
+    if (e == 0) {
+        errno = EINVAL; /* set but must be ignored (success) */
+        return 7;
+    }
+    errno = e;
+    return -1;
+}
+/* return == NULL + errno. Success returns a stable non-NULL pointer (a string
+ * literal address — never freed, no GC entanglement). */
+void *zap_ffitest_null_call(int32_t e) {
+    if (e == 0) {
+        errno = EINVAL;
+        return (void *)"ok";
+    }
+    errno = e;
+    return NULL;
+}
+/* a RETURNED error code (no errno): `rc` is returned verbatim, for checked_code. */
+int32_t zap_ffitest_code_call(int32_t rc) { return rc; }
+
 /* The effective MAXPROCS (worker-M count). Exposed as `runtime.maxprocs()`. */
 int64_t zap_runtime_maxprocs(void) {
     zap_sched_init(0); /* materialize the default if nothing spawned yet */

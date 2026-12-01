@@ -3388,6 +3388,44 @@ fn err(m: impl Into<String>) -> LowerError {
     }
 }
 
+/// The failure convention of an opt-in checked `extern "c"` call (FFI-5 / #545,
+/// `docs/design/c-ffi.md` §8), built by the `ffi.checked` / `ffi.checked_code`
+/// lowering facet and consumed by [`FnLower::lower_extern_call_checked`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FfiCheck {
+    /// `ffi.checked(...)`: an errno convention. On failure, capture errno in the
+    /// boundary gap and raise the OSError family. `None` = the default sentinel
+    /// resolved from the return type ([`ffi_default_fail`]).
+    Errno(Option<FfiFail>),
+    /// `ffi.checked_code(..., ok=N)`: a returned-error-code convention. Raise the
+    /// OSError returned-code message when the return value is not `ok`. No errno.
+    Code { ok: i64 },
+}
+
+/// Which return value counts as failure for an errno-convention checked call.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FfiFail {
+    /// A NULL pointer return (`fopen`-style).
+    Null,
+    /// Equal to a specific integer sentinel (`-1` POSIX default, or `fails=N`).
+    Eq(i64),
+    /// Any negative return (`fails_negative=true`).
+    Negative,
+}
+
+/// The default failure sentinel for an errno-convention checked call with no
+/// explicit `fails=`/`fails_negative=`: a pointer return fails on NULL, a signed
+/// integer return on `-1` (the POSIX convention).
+pub(crate) fn ffi_default_fail(ret: &Ty) -> FfiFail {
+    // A `cptr[T]`/`cstr`/`cptr[cvoid]` return lowers to `Ty::CPtr`, a Zap `str` to
+    // `Ty::Ptr`; either fails on NULL. A fixed-width int fails on `-1`.
+    if matches!(ret, Ty::CPtr | Ty::Ptr) {
+        FfiFail::Null
+    } else {
+        FfiFail::Eq(-1)
+    }
+}
+
 /// A lowering error carrying a specific diagnostic code (most lowering errors
 /// use the generic [`err`] / ZAP6001 umbrella; a few, like the bare-`raise`
 /// re-raise-outside-handler case, ZAP6002, have a dedicated code).
@@ -13074,40 +13112,7 @@ impl<'a> FnLower<'a> {
         args: &[ast::Arg],
         _span: Span,
     ) -> Result<(Value, Ty), LowerError> {
-        let (params, ret) = self
-            .sigs
-            .get(fname)
-            .cloned()
-            .ok_or_else(|| err(format!("extern \"c\" function '{fname}' has no signature")))?;
-        // C has no defaults, keyword arguments or `**kwargs`: the call is strictly
-        // positional and arity-exact. Sema type-checked the arguments; this guard
-        // keeps lowering total if a malformed call reaches it.
-        if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
-            return Err(err(format!(
-                "extern \"c\" function '{fname}' takes {} positional argument(s), got {}",
-                params.len(),
-                args.len()
-            )));
-        }
-        let mut argvals = Vec::with_capacity(args.len());
-        for (a, pty) in args.iter().zip(params.iter()) {
-            let v = self.expr_coerced(&a.value, *pty, zapc_diag::ErrorCode::ZAP4001)?;
-            // A by-value `@repr(c)` aggregate argument (#2225) is spilled to a
-            // STACK copy here — in the GC-ACTIVE region, before the boundary
-            // bracket below. Codegen reads the aggregate's bytes (the C-ABI
-            // register/`byval` coercion) at the bracketed call, i.e. while the
-            // thread is BLOCKED, where a concurrent moving collection may relocate
-            // a heap object; a stack copy is never relocated, so the coercion
-            // reads a stable, already-captured copy. (A scalar / `cptr` argument is
-            // already a register value and needs no spill.)
-            let v = match *pty {
-                Ty::Struct(sid) if self.ctx.repr_c_ids.contains(&sid) => {
-                    self.spill_repr_c_to_stack(v, sid)
-                }
-                _ => v,
-            };
-            argvals.push(v);
-        }
+        let (argvals, ret) = self.eval_extern_args(fname, args)?;
         self.emit(Inst::Call {
             dest: None,
             func: "zap_entersyscall".to_string(),
@@ -13130,6 +13135,188 @@ impl<'a> FnLower<'a> {
         });
         let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
         Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+    }
+
+    /// Evaluate an `extern "c"` call's arguments to boundary-ready values, in the
+    /// GC-ACTIVE region BEFORE any `zap_entersyscall`. Shared by the raw
+    /// [`Self::lower_extern_call`] and the FFI-5 checked
+    /// [`Self::lower_extern_call_checked`]; the emitted sequence for the raw path
+    /// is unchanged by this factoring. Returns `(argvals, ret)`.
+    fn eval_extern_args(
+        &mut self,
+        fname: &str,
+        args: &[ast::Arg],
+    ) -> Result<(Vec<Value>, Ty), LowerError> {
+        let (params, ret) = self
+            .sigs
+            .get(fname)
+            .cloned()
+            .ok_or_else(|| err(format!("extern \"c\" function '{fname}' has no signature")))?;
+        // C has no defaults, keyword arguments or `**kwargs`: the call is strictly
+        // positional and arity-exact. Sema type-checked the arguments; this guard
+        // keeps lowering total if a malformed call reaches it.
+        if args.len() != params.len() || args.iter().any(|a| a.name.is_some()) {
+            return Err(err(format!(
+                "extern \"c\" function '{fname}' takes {} positional argument(s), got {}",
+                params.len(),
+                args.len()
+            )));
+        }
+        let mut argvals = Vec::with_capacity(args.len());
+        for (a, pty) in args.iter().zip(params.iter()) {
+            let v = self.expr_coerced(&a.value, *pty, zapc_diag::ErrorCode::ZAP4001)?;
+            // A by-value `@repr(c)` aggregate argument (#2225) is spilled to a
+            // STACK copy here — in the GC-ACTIVE region, before the boundary
+            // bracket. Codegen reads the aggregate's bytes (the C-ABI
+            // register/`byval` coercion) at the bracketed call, i.e. while the
+            // thread is BLOCKED, where a concurrent moving collection may relocate
+            // a heap object; a stack copy is never relocated, so the coercion
+            // reads a stable, already-captured copy. (A scalar / `cptr` argument is
+            // already a register value and needs no spill.)
+            let v = match *pty {
+                Ty::Struct(sid) if self.ctx.repr_c_ids.contains(&sid) => {
+                    self.spill_repr_c_to_stack(v, sid)
+                }
+                _ => v,
+            };
+            argvals.push(v);
+        }
+        Ok((argvals, ret))
+    }
+
+    /// Lower an opt-in CHECKED `extern "c"` call (FFI-5 / #545,
+    /// `docs/design/c-ffi.md` §8): the FFI-0 boundary bracket exactly as
+    /// [`Self::lower_extern_call`], PLUS a translation of the C failure signal
+    /// into a Zap typed exception. For the errno conventions this is the crux —
+    /// `zap_errno_read` is emitted in the instruction gap **between** the raw C
+    /// `call` and `zap_exitsyscall`, because `exitsyscall` clobbers thread-local
+    /// `errno` (it waits out a GC via `zap_leave_blocking`, whose collector runs
+    /// libc, and may hand off the P / context-swap into the scheduler). The
+    /// captured errno is an SSA value `exitsyscall` can no longer touch; the raise
+    /// then runs AFTER `exitsyscall`, on an ACTIVE mutator (allocating the message
+    /// needs a P). The raise is a [`Self::throwing_call`] so the boundary and any
+    /// enclosing `with pin` / `try` unwind correctly. The raw unchecked path is
+    /// untouched (no errno read, no raise, byte-identical ZIR).
+    fn lower_extern_call_checked(
+        &mut self,
+        fname: &str,
+        args: &[ast::Arg],
+        check: FfiCheck,
+    ) -> Result<(Value, Ty), LowerError> {
+        let (argvals, ret) = self.eval_extern_args(fname, args)?;
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_entersyscall".to_string(),
+            args: vec![],
+        });
+        let dest = self.new_value(ret);
+        self.emit(Inst::Call {
+            dest: Some(dest),
+            func: fname.to_string(),
+            args: argvals,
+        });
+        // Capture errno in the gap, BEFORE exitsyscall (errno conventions only).
+        let saved_errno = match check {
+            FfiCheck::Errno(_) => {
+                let s = self.new_value(Ty::I32);
+                self.emit(Inst::Call {
+                    dest: Some(s),
+                    func: "zap_errno_read".to_string(),
+                    args: vec![],
+                });
+                Some(s)
+            }
+            FfiCheck::Code { .. } => None,
+        };
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_exitsyscall".to_string(),
+            args: vec![],
+        });
+        // Failure test (pure integer / pointer compare — calls no libc, so it is
+        // safe after exitsyscall).
+        let is_fail = self.new_value(Ty::I1);
+        match &check {
+            FfiCheck::Errno(fail) => {
+                let fail = fail.unwrap_or_else(|| ffi_default_fail(&ret));
+                match fail {
+                    FfiFail::Null => self.emit(Inst::IsNull {
+                        dest: is_fail,
+                        val: dest,
+                    }),
+                    FfiFail::Eq(n) => {
+                        let rhs = self.iconst(ret, n);
+                        self.emit(Inst::ICmp {
+                            dest: is_fail,
+                            pred: CmpPred::Eq,
+                            lhs: dest,
+                            rhs,
+                        });
+                    }
+                    FfiFail::Negative => {
+                        let z = self.iconst(ret, 0);
+                        self.emit(Inst::ICmp {
+                            dest: is_fail,
+                            pred: CmpPred::Lt,
+                            lhs: dest,
+                            rhs: z,
+                        });
+                    }
+                }
+            }
+            FfiCheck::Code { ok } => {
+                let okv = self.iconst(ret, *ok);
+                self.emit(Inst::ICmp {
+                    dest: is_fail,
+                    pred: CmpPred::Ne,
+                    lhs: dest,
+                    rhs: okv,
+                });
+            }
+        }
+        let throw_bb = self.new_block();
+        let cont_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: is_fail,
+            then_bb: throw_bb,
+            else_bb: cont_bb,
+        });
+        self.position(throw_bb);
+        let op = self.new_value(Ty::Ptr);
+        self.emit(Inst::StrConst {
+            dest: op,
+            bytes: fname.as_bytes().to_vec(),
+        });
+        match check {
+            FfiCheck::Errno(_) => {
+                let e = saved_errno.expect("errno captured on the errno convention path");
+                self.throwing_call(None, "zap_ffi_raise_errno", vec![op, e]);
+            }
+            FfiCheck::Code { .. } => {
+                let code = self.widen_int_to_i64(dest, &ret);
+                self.throwing_call(None, "zap_ffi_raise_code", vec![op, code]);
+            }
+        }
+        if !self.terminated() {
+            self.set_term(Term::Unreachable);
+        }
+        self.position(cont_bb);
+        Ok((dest, ret))
+    }
+
+    /// Sign-extend an integer `v` of type `ty` to `i64` (for the returned-code
+    /// exception message); a value already `i64` is returned unchanged.
+    fn widen_int_to_i64(&mut self, v: Value, ty: &Ty) -> Value {
+        if matches!(ty, Ty::I64) {
+            return v;
+        }
+        let d = self.new_value(Ty::I64);
+        self.emit(Inst::Cast {
+            dest: d,
+            kind: CastKind::SExt,
+            val: v,
+        });
+        d
     }
 
     fn expr_coerced(

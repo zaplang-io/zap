@@ -2392,6 +2392,17 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             None,
         );
         self.declare_rt("zap_ffi_handle_arm", &[ptr.into(), i64t.into()], None);
+        // FFI-5 (#545) errno/return-code -> typed exception (docs/design/c-ffi.md
+        // §8). `zap_errno_read` reads thread-local errno — emitted by the CHECKED
+        // lowering in the gap BETWEEN the raw C call and `zap_exitsyscall`, which
+        // would otherwise clobber it. `zap_ffi_raise_errno`/`_raise_code` raise the
+        // typed exception from the captured value (errno-family: ENOENT ->
+        // FileNotFoundError, else OSError; returned-code -> OSError); both never
+        // return (they unwind), so the checked lowering emits them as a
+        // `throwing_call`. The raw unchecked `extern` call declares none of these.
+        self.declare_rt("zap_errno_read", &[], Some(i32t.into()));
+        self.declare_rt("zap_ffi_raise_errno", &[ptr.into(), i32t.into()], None);
+        self.declare_rt("zap_ffi_raise_code", &[ptr.into(), i64t.into()], None);
 
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method

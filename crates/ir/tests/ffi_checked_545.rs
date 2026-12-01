@@ -1,0 +1,181 @@
+//! C FFI checked-call error translation — lowering (ZIR) shape (FFI-5 / #545,
+//! `docs/design/c-ffi.md` §8).
+//!
+//! The crux this file PINS (host, no LLVM): `ffi.checked(<extern call>)` reads
+//! errno with `zap_errno_read` in the instruction gap **between** the raw C
+//! `call` and `zap_exitsyscall` — because `exitsyscall` clobbers thread-local
+//! errno (it waits out a GC and may hand off the P). Capturing errno into an SSA
+//! value before `exitsyscall` is the whole no-clobber guarantee; its runtime half
+//! (the captured value survives an actual clobber) is the immix `gc.rs`
+//! `_ffi_errno_capture_selftest`, and the end-to-end raise is the `ffi_errno`
+//! golden on CI. This test also confirms the raw unchecked `extern` call lowering
+//! is UNCHANGED (byte-identical to FFI-3), and that `ffi.checked_code` reads NO
+//! errno.
+
+use zapc_ir::{lower_module, Inst, Module};
+use zapc_syntax::parser::parse_str;
+
+fn lower_ok(src: &str) -> Module {
+    let (ast, perrs, lerrs) = parse_str(src);
+    assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
+    assert!(perrs.is_empty(), "parse errors: {perrs:?}");
+    let (module, errs) = lower_module(&ast);
+    assert!(errs.is_empty(), "lower errors: {errs:?}");
+    module
+}
+
+/// Every `Call` AND `Invoke` target symbol in `main`, in block-then-instruction
+/// order (the checked lowering splits across the entry / throw / cont blocks, and
+/// the raise is a `throwing_call` → an `Invoke` inside a `try`, a `Call` outside).
+fn main_call_seq(m: &Module) -> Vec<String> {
+    let f = m
+        .funcs
+        .iter()
+        .find(|f| f.name == "main")
+        .expect("main function");
+    let mut out = Vec::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            match inst {
+                Inst::Call { func, .. } | Inst::Invoke { func, .. } => out.push(func.clone()),
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn contains_window(hay: &[String], needle: &[&str]) -> bool {
+    hay.windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(a, b)| a == b))
+}
+
+fn has_invoke(m: &Module, target: &str) -> bool {
+    let f = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::Invoke { func, .. } if func == target))
+}
+
+fn has_isnull(m: &Module) -> bool {
+    let f = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    f.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::IsNull { .. }))
+}
+
+const EXTERN: &str = "extern \"c\":\n    \
+     def c_open(int32 flags) -> int32\n    \
+     def c_fopen(int32 x) -> cptr[cvoid]\n    \
+     def c_rc(int32 x) -> int32\n";
+
+// ---- the errno-capture gap (THE invariant) ---------------------------------
+
+#[test]
+fn checked_reads_errno_between_the_c_call_and_exitsyscall() {
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    int32 fd = ffi.checked(c_open(0))\n    print(int64(fd))\n"
+    ));
+    let seq = main_call_seq(&m);
+    // The decisive window: errno is read AFTER the raw C call and BEFORE
+    // exitsyscall. If a future edit moved the read after exitsyscall, this fails.
+    assert!(
+        contains_window(
+            &seq,
+            &[
+                "zap_entersyscall",
+                "c_open",
+                "zap_errno_read",
+                "zap_exitsyscall"
+            ],
+        ),
+        "errno read must sit between the C call and exitsyscall; got {seq:?}"
+    );
+    // And the failure path raises the errno-family exception.
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_errno"),
+        "expected a zap_ffi_raise_errno on the failure path; got {seq:?}"
+    );
+}
+
+#[test]
+fn checked_pointer_return_tests_null() {
+    // A pointer-returning extern defaults to the NULL sentinel (an IsNull test),
+    // and still captures errno in the gap.
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    cptr[cvoid] p = ffi.checked(c_fopen(0))\n    print(0)\n"
+    ));
+    let seq = main_call_seq(&m);
+    assert!(
+        contains_window(
+            &seq,
+            &[
+                "zap_entersyscall",
+                "c_fopen",
+                "zap_errno_read",
+                "zap_exitsyscall"
+            ],
+        ),
+        "pointer checked call must still capture errno in the gap; got {seq:?}"
+    );
+    assert!(
+        has_isnull(&m),
+        "a NULL-sentinel pointer check must emit IsNull"
+    );
+}
+
+// ---- checked_code reads NO errno -------------------------------------------
+
+#[test]
+fn checked_code_does_not_read_errno() {
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    int32 rc = ffi.checked_code(c_rc(1), ok=0)\n    print(int64(rc))\n"
+    ));
+    let seq = main_call_seq(&m);
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_rc", "zap_exitsyscall"]),
+        "checked_code keeps the bare bracket (no errno read); got {seq:?}"
+    );
+    assert!(
+        !seq.iter().any(|s| s == "zap_errno_read"),
+        "checked_code must NOT read errno; got {seq:?}"
+    );
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "checked_code raises zap_ffi_raise_code on a bad code; got {seq:?}"
+    );
+}
+
+// ---- the raw unchecked path is UNCHANGED (additive guarantee) --------------
+
+#[test]
+fn raw_extern_call_is_unchanged_no_errno_no_raise() {
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    int32 fd = c_open(0)\n    print(int64(fd))\n"
+    ));
+    let seq = main_call_seq(&m);
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_open", "zap_exitsyscall"]),
+        "the raw call keeps the plain FFI-3 bracket; got {seq:?}"
+    );
+    assert!(
+        !seq.iter()
+            .any(|s| s == "zap_errno_read" || s == "zap_ffi_raise_errno"),
+        "an unchecked extern call reads no errno and raises nothing; got {seq:?}"
+    );
+}
+
+// ---- the raise unwinds through a `try` (throwing_call → Invoke) ------------
+
+#[test]
+fn checked_raise_is_an_invoke_inside_a_try() {
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    try:\n        int32 fd = ffi.checked(c_open(0))\n        print(int64(fd))\n    except OSError:\n        print(-1)\n"
+    ));
+    assert!(
+        has_invoke(&m, "zap_ffi_raise_errno"),
+        "inside a try the raise must be an Invoke so the handler catches it"
+    );
+}

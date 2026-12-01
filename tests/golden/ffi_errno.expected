@@ -1,0 +1,14 @@
+== case: capture_selftest ==
+1
+== case: code_fail ==
+OSError
+== case: code_ok ==
+0
+== case: errno_eacces ==
+OSError
+== case: errno_enoent ==
+FileNotFoundError
+== case: errno_success ==
+7
+== case: null_fail ==
+FileNotFoundError
