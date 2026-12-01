@@ -215,8 +215,21 @@ struct Timespec:
   **not** C strings. Crossing the boundary either (a) borrows a pinned pointer to
   the payload for the duration of a call (atomic buffer, safe to pin), or (b)
   copies into a C buffer. `cstr` marshalling helpers live in the FFI runtime.
-- **Arrays/slices.** Pass `(ptr, len)`; the payload buffer is an atomic leaf
-  object — pin for the call's duration.
+- **Arrays/slices.** A numeric `array[T]` crosses as `(ptr, len)`: its element
+  buffer is a pointer-free atomic leaf, pinned for the call's duration via
+  `with pin` (#2237). `p.ptr` is the first element's base — an opaque `cptr[cvoid]`
+  carrier whose C element type is set by the `extern` decl (`cptr[float64]`,
+  `cptr[int32]`, …; `bool` → `cptr[uint8]`) for the real fixed-width dtypes
+  (`int8/16/32/64`, `uint8/16/32/64`, `float32/64`, `bool`) — and `p.len` is the
+  **element count** (all dims, row-major flattened), not a byte length. A
+  `complex128` array is deferred (rejected with `ZAP5156`) until its in-array
+  element layout is verified against the C `double _Complex` ABI. The borrow is the
+  array's own
+  buffer (no copy), so C may read AND write it in place; it is sound only for a
+  C-contiguous array, so a non-contiguous/strided view (`xs[::2]`, a transpose) is
+  rejected at runtime with a catchable `ValueError` (copy it with `array(a)` first
+  if needed). A contiguous array of any rank is handed over flattened; exposing
+  shape/strides to C is deferred. See §5.1.
 
 ---
 
@@ -272,6 +285,13 @@ with leaf(1024) as b:
 auto cs = ffi.to_cstr(name)
 with pin(cs) as p:
     PQconnectdb(p.ptr)         # p.ptr : cptr[cvoid], accepted by a cstr parameter
+
+# Zap -> C (numeric array): borrow the contiguous element buffer in place (#2237)
+array[float64] xs = ...
+with pin(xs) as p:
+    cblas_dscal(p.len, 2.0, p.ptr, 1)  # p.len = element count; p.ptr the element
+                                       # base. C writes land in xs (borrow, no copy);
+                                       # a strided xs raises a catchable ValueError.
 
 # C -> Zap (string): copy a C const char* into a GC str (NULL -> ValueError)
 str msg = ffi.from_cstr(PQerrorMessage(conn))

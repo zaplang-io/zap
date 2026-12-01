@@ -1690,28 +1690,60 @@ impl<'a> FnLower<'a> {
             return Err(err("pin() takes exactly one argument (the buffer to pin)"));
         }
         let (buf, bt) = self.expr(&args[0].value)?;
-        // `bytes`/`str` are an inline `{int64 len; char data[]}` (pin the object,
-        // read data base + len off it). A `bytearray` is `{len, cap, data}` whose
-        // `data` is a SEPARATE atomic buffer: pin the DATA buffer and take `p.ptr`/
-        // `p.len` as `data`/`len` directly (#544). The data buffer may move under
-        // the collector, so `zap_ffi_pin_bytearray` reads and pins it in one call.
+        // Three pinnable buffer shapes (sema's ZAP5146 accepts their source types;
+        // numeric `array` arrives here as `Ty::Unknown` in sema, #24, but carries
+        // its dtype/rank in the lowered `Ty::Array` so it is dispatched precisely):
+        //  - `bytes`/`str`: an inline `{int64 len; char data[]}` — pin the object,
+        //    read the data base + byte len off it.
+        //  - `bytearray`: a `{len, cap, data}` header whose `data` is a SEPARATE
+        //    atomic buffer — pin the DATA buffer (it may move), and take `p.ptr`/
+        //    `p.len` as `data`/`len` directly (#544).
+        //  - numeric `array[T]` (#2237): a `{dtype, ndim, dims, strides, data, off}`
+        //    header whose element buffer `data` is a SEPARATE atomic leaf — pin
+        //    `data` in place (borrow, no copy, so C writes mutate the array), with
+        //    `p.ptr` = the first element's typed base (`data + off`) and `p.len` =
+        //    the total ELEMENT count. A non-contiguous/strided array raises a
+        //    catchable `ValueError` from the pin call, which is therefore emitted
+        //    as a throwing call so the raise unwinds an enclosing `with pin`/`try`.
         let is_bytearray = matches!(bt, Ty::ByteArray);
+        let is_array = matches!(bt, Ty::Array(..));
+        // #2237 v1 marshals the real fixed-width dtypes only. A `complex128` array
+        // is deferred (ZAP5156): its in-array element layout is not yet verified
+        // against the C `double _Complex` / `fftw_complex` ABI, so rather than hand
+        // C a possibly-mislaid-out buffer, reject it at the pin site. The dtype is
+        // known here (sema sees the array as `Ty::Unknown`, #24), so this guard
+        // lives in lowering.
+        if matches!(bt, Ty::Array(Dtype::Complex, _)) {
+            return Err(err_code(
+                zapc_diag::ErrorCode::ZAP5156,
+                "`with pin` does not yet support a `complex128` array — its element \
+                 layout is not yet verified against the C `double _Complex` ABI \
+                 (#2237 follow-up); marshal the real/imag parts as a `float64` array",
+            ));
+        }
         // Record the buffer in the FFI pin table BEFORE anything that could
         // allocate (and thus trigger a collection): once pinned, the pin pass
         // marks it in place and the evacuator never moves it. The pin call returns
-        // the pinned payload (the object, or the bytearray's data buffer) as both
-        // the unpin handle and — for a bytearray — `p.ptr` directly.
+        // the pinned payload (the object, or the bytearray/array `data` buffer) as
+        // both the unpin handle and — for a bytearray — `p.ptr` directly.
         let handle = self.new_value(Ty::Ptr);
-        self.emit(Inst::Call {
-            dest: Some(handle),
-            func: if is_bytearray {
-                "zap_ffi_pin_bytearray"
-            } else {
-                "zap_ffi_pin"
-            }
-            .to_string(),
-            args: vec![buf],
-        });
+        if is_array {
+            // May raise `ValueError` (strided) — nothing is pinned yet, so the
+            // throwing call routes straight to the enclosing landing pad (the
+            // pin's own cleanup is pushed only below, for the body).
+            self.throwing_call(Some(handle), "zap_ffi_pin_array", vec![buf]);
+        } else {
+            self.emit(Inst::Call {
+                dest: Some(handle),
+                func: if is_bytearray {
+                    "zap_ffi_pin_bytearray"
+                } else {
+                    "zap_ffi_pin"
+                }
+                .to_string(),
+                args: vec![buf],
+            });
+        }
         // Build the `Pin` handle `{ cptr ptr; int64 len }`. Allocated AFTER the pin
         // so a collection during this allocation already sees the buffer pinned.
         let pty = Ty::Struct(pin_sid);
@@ -1722,7 +1754,20 @@ impl<'a> FnLower<'a> {
         });
         let dptr = self.new_value(Ty::CPtr);
         let dlen = self.new_value(Ty::I64);
-        if is_bytearray {
+        if is_array {
+            // `p.ptr` is the first element's base (`data + off`, the pinned buffer
+            // is fixed); `p.len` is the total element count (row-major flattened).
+            self.emit(Inst::Call {
+                dest: Some(dptr),
+                func: "zap_ffi_array_ptr".to_string(),
+                args: vec![buf],
+            });
+            self.emit(Inst::Call {
+                dest: Some(dlen),
+                func: "zap_ffi_array_count".to_string(),
+                args: vec![buf],
+            });
+        } else if is_bytearray {
             // `p.ptr` is the pinned data buffer itself (a plain pointer stored into
             // the `cptr` field); `p.len` is the bytearray's live length.
             self.emit(Inst::Call {
@@ -1746,6 +1791,8 @@ impl<'a> FnLower<'a> {
             base: pin_obj,
             sid: pin_sid,
             idx: 0,
+            // bytearray stores the pinned data pointer (== handle) directly; array
+            // and bytes/str store the computed element/data base.
             val: if is_bytearray { handle } else { dptr },
         });
         self.emit(Inst::FieldSet {

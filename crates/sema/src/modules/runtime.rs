@@ -122,6 +122,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Some(Ty::Int64)
         }
+        // #2237: a pinned numeric-`array` buffer is address-stable + intact across
+        // a forced evacuation (with a C write-through visible afterwards). No
+        // argument, int64 result.
+        "_ffi_array_pin_selftest" => {
+            expect_argc(checker, "runtime", "_ffi_array_pin_selftest", args, 0, span);
+            Some(Ty::Int64)
+        }
         "_ffi_errno_capture_selftest" => {
             expect_argc(
                 checker,

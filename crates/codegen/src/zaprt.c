@@ -8783,6 +8783,68 @@ void *zap_ffi_buf_ptr(void *obj) {
 int64_t zap_ffi_buf_len(void *obj) {
     return obj ? *(int64_t *)obj : 0;
 }
+
+/* `with pin(array[T]) as p:` — numeric-`array` (ptr, len) marshalling (#2237,
+ * epic #539; docs/design/c-ffi.md §4 Arrays/slices, §5). Unlike `bytes`/`str`
+ * (inline `{len; data[]}`) and `bytearray` (a `{len,cap,data}` header), a
+ * `ZapArray` is `{dtype, ndim, dims[], strides[], data, off}` whose element
+ * buffer `data` is a SEPARATE pointer-free atomic leaf. The borrow pins `data`
+ * IN PLACE (never copies), so a C library may read AND write the element buffer
+ * and the mutation is visible on the Zap array after the region (the BLAS
+ * scal/axpy contract, design decision D). `p.ptr` is the element base typed by
+ * the user's `extern` decl (`cptr[float64]`, …; v1 carries it opaquely as
+ * `cptr[cvoid]`, the element C type being authoritative from the decl, #542) and
+ * `p.len` is the ELEMENT COUNT (product of all dims, row-major flattened), not a
+ * byte length — matching how numeric C APIs take counts.
+ *
+ * CONTIGUITY (design decision A): the borrow is only sound for a C-contiguous
+ * buffer. `strides == NULL` is exactly "C-contiguous row-major" (every
+ * constructed array, and a plain slice *window* `xs[2:8]` which keeps unit stride
+ * with a non-zero `off`); a non-NULL `strides` marks a stepped/reversed/transposed
+ * view whose elements are not densely laid out. Handing such a view to C would
+ * either need a silent compacting copy (which would break write-back and hide
+ * cost) or exposing strides (deferred), so a strided array is REJECTED with a
+ * catchable `ValueError`. The check is at runtime because contiguity is a runtime
+ * property (a view arises dynamically) and the array element type is not known to
+ * sema (#24). The strides read and the pin happen in ONE call with no safepoint
+ * between, so the captured buffer cannot go stale; the lowering emits this as a
+ * throwing call (invoke) so the raise unwinds an enclosing `with pin` / `try`
+ * (nothing is pinned yet when it raises). An empty / NULL-data array pins nothing
+ * and yields a NULL `p.ptr` with length 0. */
+void *zap_ffi_pin_array(void *ap) {
+    if (!ap) {
+        return NULL;
+    }
+    const ZapArray *a = (const ZapArray *)ap;
+    if (a->strides) {
+        static const char msg[] =
+            "array is not C-contiguous; copy it with `array(a)` or pin a "
+            "contiguous slice before handing it to C";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)(sizeof(msg) - 1)));
+        return NULL; /* unreached: zap_panic_typed does not return */
+    }
+    return zap_ffi_pin(a->data); /* NULL data -> no-op, returns NULL */
+}
+/* `p.ptr` for a pinned numeric array: the first element's address = the pinned
+ * buffer base `data` advanced by `off` elements (a contiguous slice window shares
+ * its parent's buffer BASE and carries its start as `off`). `data` is pinned, so
+ * this raw address is stable for the region. */
+void *zap_ffi_array_ptr(void *ap) {
+    if (!ap) {
+        return NULL;
+    }
+    const ZapArray *a = (const ZapArray *)ap;
+    if (!a->data) {
+        return NULL;
+    }
+    return (char *)a->data + (size_t)a->off * zap_array_elem_size(a->dtype);
+}
+/* `p.len` for a pinned numeric array: the total ELEMENT count (product of every
+ * dim, row-major), so a contiguous N-D array flattens to `p.len` elements. */
+int64_t zap_ffi_array_count(void *ap) {
+    return ap ? zap_array_count_of((const ZapArray *)ap) : 0;
+}
+
 /* `zap_ffi_pin_bytearray` / `zap_ffi_bytearray_len` (the `with pin(bytearray)`
  * accessors) are defined after `#include "runtime/bytearray.inc.c"` below, where
  * the `ZapByteArray` struct is in scope. */
@@ -8925,6 +8987,105 @@ int64_t zap_ffitest_sum_bytes(const void *p, int64_t n) {
  * Zap str to a cstr (`ffi.to_cstr` + `with pin`) and asserts C sees the byte length. */
 int64_t zap_ffitest_strlen(const char *s) {
     return s ? (int64_t)strlen(s) : -1;
+}
+
+/* #2237: numeric-`array` (ptr, len) marshalling shims. The `ffi_array` golden
+ * borrows a contiguous `array[T]` via `with pin(xs) as p:` and calls these with
+ * `p.ptr` (the typed element base) + `p.len` (the element count). `sum_*` READ
+ * the buffer (proving C sees the right element-typed values); `scal_f64` WRITES
+ * through it in place (proving the borrow is the array's own buffer, not a copy —
+ * the mutation is visible on the Zap array after the region). (A `complex128`
+ * array is deferred — ZAP5156 — so no complex shim here.) Test-only,
+ * underscore-namespaced; declared by the golden's own `extern "c"` block. */
+double zap_ffitest_sum_f64(const void *p, int64_t n) {
+    const double *d = (const double *)p;
+    double s = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        s += d[i];
+    }
+    return s;
+}
+float zap_ffitest_sum_f32(const void *p, int64_t n) {
+    const float *d = (const float *)p;
+    float s = 0.0f;
+    for (int64_t i = 0; i < n; i++) {
+        s += d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_i64(const void *p, int64_t n) {
+    const int64_t *d = (const int64_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_i32(const void *p, int64_t n) {
+    const int32_t *d = (const int32_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_i16(const void *p, int64_t n) {
+    const int16_t *d = (const int16_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_i8(const void *p, int64_t n) {
+    const int8_t *d = (const int8_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_u64(const void *p, int64_t n) {
+    const uint64_t *d = (const uint64_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_u32(const void *p, int64_t n) {
+    const uint32_t *d = (const uint32_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_u16(const void *p, int64_t n) {
+    const uint16_t *d = (const uint16_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+int64_t zap_ffitest_sum_u8(const void *p, int64_t n) {
+    const uint8_t *d = (const uint8_t *)p;
+    int64_t s = 0;
+    for (int64_t i = 0; i < n; i++) {
+        s += (int64_t)d[i];
+    }
+    return s;
+}
+/* In-place `x[i] *= k` over `n` doubles — proves write-back through a borrowed
+ * (not copied) buffer (BLAS `dscal`). Returns `n` (a valued function, so the
+ * golden need not declare a void-returning extern). */
+int64_t zap_ffitest_scal_f64(void *p, int64_t n, double k) {
+    double *d = (double *)p;
+    for (int64_t i = 0; i < n; i++) {
+        d[i] *= k;
+    }
+    return n;
 }
 
 /* #2224: nested `@repr(c)` inline-layout probe. These mirror, in C, the Zap
@@ -9143,6 +9304,43 @@ int64_t zap_ffi_cstr_selftest(void) {
         ok = 0;
     }
     return ok;
+}
+
+/* Numeric-`array` pin self-test (#2237, §4/§5): borrow a contiguous `array[f64]`
+ * element buffer (`zap_ffi_pin_array`), mutate it through the borrowed pointer as
+ * a C library would, and force a collection — the precise Immix evacuator would
+ * relocate an unpinned buffer, so its data base staying at the SAME address and
+ * holding the written values proves the borrow is pinned in place (not copied)
+ * AND that a C write is visible on the Zap array afterwards. The array HEADER is
+ * rooted so this C-local `a` stays valid across the collection (the `with` region
+ * keeps the binding live the same way); `zap_ffi_array_count` is the element
+ * count. Returns 1 on success. Immix-only: Boehm is non-moving, so address
+ * stability is trivially true there and the move invariant is vacuous. */
+int64_t zap_ffi_array_pin_selftest(void) {
+    void *ap = zap_array_new(DTYPE_F64, 4);
+    ZapArray *a = (ZapArray *)ap;
+    double *init = (double *)a->data;
+    for (int i = 0; i < 4; i++) {
+        init[i] = (double)(i + 1); /* [1, 2, 3, 4] */
+    }
+    int64_t hroot = zap_ffi_root(ap);  /* keep the header live + fixed across GC  */
+    void *pin = zap_ffi_pin_array(ap); /* pin the element buffer in place         */
+    void *before = a->data;
+    int64_t count = zap_ffi_array_count(ap);
+    double *dptr = (double *)zap_ffi_array_ptr(ap);
+    for (int64_t i = 0; i < count; i++) {
+        dptr[i] *= 10.0; /* write through the borrowed pointer: [10, 20, 30, 40] */
+    }
+    zap_gc_collect(); /* precise Immix would relocate an unpinned buffer here     */
+    int ok = (a->data == before) && (count == 4);
+    if (ok) {
+        const double *chk = (const double *)zap_ffi_array_ptr(ap);
+        ok = (chk[0] == 10.0 && chk[1] == 20.0 && chk[2] == 30.0 && chk[3] == 40.0) ? 1 : 0;
+    }
+    zap_ffi_unpin(pin);
+    zap_ffi_unroot(hroot);
+    zap_gc_collect();
+    return ok ? 1 : 0;
 }
 
 /* `ffi.on_finalize` self-test (FFI-4 #544, §5 "C → Zap (C owns)"): register a C

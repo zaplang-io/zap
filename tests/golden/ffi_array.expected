@@ -1,0 +1,34 @@
+== case: borrow_bool ==
+4 6
+== case: borrow_f32 ==
+8.0 3
+== case: borrow_f64 ==
+15.0 5
+== case: borrow_i16 ==
+600 3
+== case: borrow_i32 ==
+100 4
+== case: borrow_i64 ==
+21 6
+== case: borrow_i8 ==
+2 4
+== case: borrow_u16 ==
+6000 3
+== case: borrow_u32 ==
+300000 2
+== case: borrow_u64 ==
+6 3
+== case: borrow_u8 ==
+100 4
+== case: contiguous_window ==
+120 3
+== case: empty ==
+0 0
+== case: len_count ==
+6
+== case: multidim_flat ==
+10 4
+== case: strided_rejected ==
+caught
+== case: writeback ==
+2.0 20.0

@@ -380,6 +380,33 @@ fn immix_ffi_on_finalize_runs_c_free_once() {
     );
 }
 
+/// C FFI numeric-`array` pin stability (#2237, docs/design/c-ffi.md §4/§5): a
+/// `with pin(array[T])` borrows the array's OWN contiguous element buffer (no
+/// copy) and pins it in place, so a C library may read AND write it and its
+/// address is stable across a collection. `runtime._ffi_array_pin_selftest()`
+/// borrows a contiguous `array[f64]`, writes through the borrowed pointer, forces
+/// a collection (which the precise Immix evacuator would use to relocate an
+/// unpinned buffer), and returns 1 iff the data base is unchanged and still holds
+/// the written values. Immix-only: Boehm is non-moving, so the move invariant is
+/// vacuous there (the user-facing borrow is covered for both collectors by the
+/// deterministic `ffi_array` golden).
+#[test]
+fn immix_ffi_array_pin_is_stable_across_gc() {
+    let src = "def main():\n    print(runtime._ffi_array_pin_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI array pin self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "a pinned numeric-array buffer must stay at a stable address and intact \
+         (C write-through visible) across a collection; stdout={stdout:?} \
+         stderr={stderr:?}"
+    );
+}
+
 /// C FFI errno capture no-clobber (FFI-5 / #545, docs/design/c-ffi.md §8): the
 /// checked wrapper reads errno in the instruction gap BEFORE `zap_exitsyscall`,
 /// which clobbers thread-local errno (it waits out a GC and may hand off the P).
