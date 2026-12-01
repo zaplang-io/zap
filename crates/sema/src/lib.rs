@@ -1507,8 +1507,9 @@ fn has_dynamic(decorators: &[zapc_syntax::ast::Decorator]) -> bool {
 /// Classify a resolved field type for the `@repr(c)` C-ABI field-type policy
 /// (#542). Returns `None` if the type is an allowed C-ABI field, or `Some(reason)`
 /// — the human-readable reason it is not — for the `ZAP5144` diagnostic.
-/// `repr_c_names` is the set of `@repr(c)` struct names, so a nested-struct field
-/// gets the precise "inline layout is a follow-up" message. See
+/// `repr_c_names` is the set of `@repr(c)` struct names: a field whose named type
+/// is itself a `@repr(c)` struct is **allowed** (embedded inline, #2224), while a
+/// non-`@repr(c)` struct/enum/interface field is rejected. See
 /// [`Checker::check_repr_c`].
 fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<String> {
     match ty {
@@ -1537,15 +1538,13 @@ fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<Strin
              an opaque `void*`"
                 .to_string(),
         ),
-        // A nested `@repr(c)` struct is a valid C concept, but inline embedding
-        // needs aggregate-field codegen (a value-struct field is a pointer,
-        // D-0051, not inline) — split to a follow-up so it is never silently
-        // miscompiled.
-        Ty::Named(n) if repr_c_names.contains(n.as_str()) => Some(format!(
-            "a nested `@repr(c)` struct field (`{n}`) is not laid out inline yet \
-             (tracked follow-up #2224); for now flatten its fields in, or hold \
-             it behind `cptr[{n}]`"
-        )),
+        // A nested `@repr(c)` struct is embedded INLINE at the field's offset
+        // (#2224): codegen maps it to a by-value LLVM struct member (not a
+        // pointer) and GEPs into the same allocation for field access, so the
+        // C layout — the nested struct's bytes sit at the member's offset — is
+        // correct. It stays a collector leaf (a `@repr(c)` aggregate holds no GC
+        // references, so an inline `@repr(c)` member adds none). Allowed.
+        Ty::Named(n) if repr_c_names.contains(n.as_str()) => None,
         // Any other named type (a non-`@repr(c)` struct, an enum, an interface) is
         // not a C-ABI field: a non-`@repr(c)` struct has an unspecified Zap layout
         // (D-0051) that must not be embedded in a C aggregate.
@@ -3969,18 +3968,35 @@ impl Checker {
     /// so recursive *reference* types remain fine, D-0023.) Report a clear error
     /// on each value struct that lies on such a cycle.
     fn check_value_struct_recursion(&mut self, module: &Module) {
-        // Direct value-struct → value-struct field edges (by type name), with the
-        // field span for diagnostics.
+        // A `@repr(c)` struct is also an inline aggregate (#2224: a nested
+        // `@repr(c)` field is embedded by value, not pointer-backed), so it
+        // participates in the same "cannot contain itself by value" analysis —
+        // even a plain `@repr(c) struct` whose `is_value` is false. Collect the
+        // `@repr(c)` names so a struct field pointing at one counts as an inline
+        // (cycle-forming) edge.
+        let repr_c_names: HashSet<&str> = module
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Struct(s) if zapc_syntax::ast::is_repr_c(&s.decorators) => {
+                    Some(s.name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        let is_inline_aggr = |name: &str| self.is_value_struct(name) || repr_c_names.contains(name);
+        // Direct inline-aggregate → inline-aggregate field edges (by type name),
+        // with the field span for diagnostics.
         let mut edges: HashMap<String, Vec<(String, Span)>> = HashMap::new();
         for item in &module.items {
             if let Item::Struct(s) = item {
-                if !s.is_value {
+                if !(s.is_value || repr_c_names.contains(s.name.as_str())) {
                     continue;
                 }
                 let mut es = Vec::new();
                 for f in &s.fields {
                     if let Type::Named { name, .. } = &f.ty {
-                        if self.is_value_struct(name) {
+                        if is_inline_aggr(name) {
                             es.push((name.clone(), f.span));
                         }
                     }
@@ -4020,9 +4036,11 @@ impl Checker {
                 self.error(
                     ErrorCode::ZAP5001,
                     format!(
-                        "value struct '{node}' cannot contain itself by value \
-                         (an inline value type would be infinitely large); use a \
-                         plain (reference) struct for a recursive type (D-0051)"
+                        "value aggregate '{node}' cannot contain itself by value \
+                         (an inline value type would be infinitely large); hold the \
+                         recursive field behind a pointer — a plain (reference) \
+                         struct for a `value struct` (D-0051), or `cptr[{node}]` for \
+                         a `@repr(c)` struct"
                     ),
                     span,
                 );
@@ -4117,14 +4135,16 @@ impl Checker {
     /// alias, `float32`/`float64`, `bool`, `char`, or a raw pointer
     /// (`cptr[T]`/`cstr`). A GC reference (`str`, `bytes`, collection,
     /// `Optional[...]`, a class instance) is rejected (`ZAP5144`), as is a
-    /// `cvoid` field (no storage — use `cptr[cvoid]`) and a struct-typed field.
+    /// `cvoid` field (no storage — use `cptr[cvoid]`) and a non-`@repr(c)`
+    /// struct-typed field.
     ///
-    /// Nested `@repr(c)`-struct-in-struct is a recognized C concept but needs
-    /// **inline-aggregate field codegen** (a value-struct field is physically a
-    /// pointer, D-0051, which is wrong for a C struct that embeds the nested bytes
-    /// inline); that is split to a follow-up, so a struct-typed field is rejected
-    /// here for now with a pointer-at-the-follow-up message rather than silently
-    /// miscompiling. Bitfield fields (`bits.is_some()`) have int/bool/enum base
+    /// A nested `@repr(c)`-struct-in-`@repr(c)`-struct field IS allowed (#2224):
+    /// codegen embeds it INLINE (a by-value LLVM struct member at the field's
+    /// offset, not a pointer) and GEPs into the same allocation for field access,
+    /// matching the C ABI. It stays a collector leaf. A `@repr(c)` struct that
+    /// contains itself by value (directly or through a chain) is rejected by
+    /// [`Self::check_value_struct_recursion`] (`ZAP5001`, infinite size).
+    /// Bitfield fields (`bits.is_some()`) have int/bool/enum base
     /// types already checked by [`Self::check_bitfields`] and are C-ABI, so they
     /// are skipped here.
     fn check_repr_c(&mut self, module: &Module) {

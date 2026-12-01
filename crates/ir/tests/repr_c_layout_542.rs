@@ -98,6 +98,99 @@ fn a_plain_struct_is_not_repr_c() {
     assert!(!struct_by_name(&m, "Plain").repr_c);
 }
 
+fn struct_index(m: &Module, name: &str) -> u32 {
+    m.structs
+        .iter()
+        .position(|s| s.name == name)
+        .unwrap_or_else(|| panic!("no struct named {name}")) as u32
+}
+
+#[test]
+fn repr_c_nested_field_lowers_as_inline_struct_not_ptr() {
+    // #2224: a nested `@repr(c)` struct field is carried in the parent's layout
+    // as `Ty::Struct(inner_sid)` (the INLINE aggregate), NOT a bare `Ty::Ptr`.
+    // This is the lowering half of the inline-embedding contract; codegen maps
+    // the `Ty::Struct` member to the inline LLVM struct type (not a pointer) and
+    // GEPs into the same allocation (CI golden).
+    let m = lower_ok(
+        "@repr(c)\nstruct Inner:\n    int64 x\n    int32 y\n\
+         @repr(c)\nstruct Outer:\n    Inner i\n    int64 z\n\
+         def main():\n    print(0)\n",
+    );
+    let inner_sid = struct_index(&m, "Inner");
+    let outer = struct_by_name(&m, "Outer");
+    assert!(
+        outer.repr_c && outer.is_value,
+        "Outer is a @repr(c) aggregate"
+    );
+    assert_eq!(
+        outer.fields,
+        vec![Ty::Struct(inner_sid), Ty::I64],
+        "the nested @repr(c) field must lower as an inline Ty::Struct, not Ty::Ptr"
+    );
+    // The nested type is itself @repr(c) (so codegen embeds it inline), and a
+    // @repr(c) aggregate holds no GC pointers, so neither struct is traced into:
+    // `Ty::Struct` is physically a pointer in the generic case, but a @repr(c)
+    // parent is a collector leaf — that invariant is asserted by the layout
+    // golden; here we pin the field TYPE carried to codegen.
+    assert!(struct_by_name(&m, "Inner").repr_c);
+}
+
+#[test]
+fn repr_c_multi_level_nesting_lowers_each_field_as_struct() {
+    // Three levels: C embeds B embeds A, each as an inline aggregate member.
+    let m = lower_ok(
+        "@repr(c)\nstruct A:\n    int32 x\n\
+         @repr(c)\nstruct B:\n    A a\n    int32 y\n\
+         @repr(c)\nstruct C:\n    B b\n    int64 z\n\
+         def main():\n    print(0)\n",
+    );
+    let a_sid = struct_index(&m, "A");
+    let b_sid = struct_index(&m, "B");
+    assert_eq!(
+        struct_by_name(&m, "B").fields,
+        vec![Ty::Struct(a_sid), Ty::I32]
+    );
+    assert_eq!(
+        struct_by_name(&m, "C").fields,
+        vec![Ty::Struct(b_sid), Ty::I64]
+    );
+}
+
+#[test]
+fn repr_c_nested_construct_pass_and_mutate_lowers() {
+    // #2224 end-to-end lowering: construct a nested `@repr(c)` value, read inner
+    // fields (inline GEP), mutate an inner scalar, replace the whole nested
+    // member, and pass the outer BY VALUE. The by-value pass copies the aggregate
+    // (copy_value_struct), which for the inline nested field must NOT recurse
+    // through a `StructNew` (that allocation/safepoint between obtaining the
+    // interior source pointer and reading it could relocate the container under
+    // moving Immix). This pins that the whole program lowers without error.
+    lower_ok(
+        "@repr(c)\nstruct Inner:\n    int64 x\n    int32 y\n\
+         @repr(c)\nstruct Outer:\n    Inner i\n    int64 z\n\
+         def sum_outer(Outer m) -> int64:\n    return m.i.x + int64(m.i.y) + m.z\n\
+         def main():\n\
+         \x20   auto o = Outer(i=Inner(x=1, y=int32(2)), z=3)\n\
+         \x20   print(o.i.x)\n\
+         \x20   o.i.x = 9\n\
+         \x20   o.i = Inner(x=5, y=int32(6))\n\
+         \x20   print(sum_outer(o))\n",
+    );
+}
+
+#[test]
+fn repr_c_cptr_back_edge_is_a_pointer_not_inline() {
+    // The recursive-via-pointer shape: a `cptr[Node]` back-edge is the raw
+    // `Ty::CPtr` (a pointer), NOT an inline `Ty::Struct` — so no infinite-size
+    // aggregate and the node stays a GC leaf.
+    let m = lower_ok(
+        "@repr(c)\nstruct Node:\n    int64 v\n    cptr[Node] next\n\
+         def main():\n    print(0)\n",
+    );
+    assert_eq!(struct_by_name(&m, "Node").fields, vec![Ty::I64, Ty::CPtr]);
+}
+
 #[test]
 fn repr_c_value_struct_bitfields_pack_into_one_backing_int() {
     // A `@repr(c) value struct` of bitfields reuses the I#173 packed layout: one
