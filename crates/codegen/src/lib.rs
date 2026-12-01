@@ -2403,6 +2403,16 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_errno_read", &[], Some(i32t.into()));
         self.declare_rt("zap_ffi_raise_errno", &[ptr.into(), i32t.into()], None);
         self.declare_rt("zap_ffi_raise_code", &[ptr.into(), i64t.into()], None);
+        // FFI-5 follow-up (#2241): `ffi.checked_code(..., strerror=fn)` raises with
+        // the library's own domain text — the `const char*` the user's mapper
+        // returned (a raw `ptr`), decoded on the cold failure path. Reuses OSError,
+        // never returns. (`ffi.checked(..., errcheck=pred)` emits no new runtime
+        // symbol: the predicate is a direct call to the user's Zap `def`.)
+        self.declare_rt(
+            "zap_ffi_raise_code_str",
+            &[ptr.into(), i64t.into(), ptr.into()],
+            None,
+        );
 
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method

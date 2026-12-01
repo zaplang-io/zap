@@ -19,7 +19,7 @@ use zapc_syntax::ast::{self, Expr, UnOp};
 
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{err, FfiCheck, FfiFail, FnLower, LowerError};
+use crate::lower::{err, FfiCheck, FfiErrnoFail, FfiFail, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "ffi", lower };
 
@@ -169,6 +169,11 @@ fn lower(
                 err("ffi.checked: the argument must be a direct `extern \"c\"` call")
             })?;
             let mut fail: Option<FfiFail> = None;
+            // `errcheck=<top-level def>` (#2241): a user predicate that replaces
+            // the built-in sentinel. Sema (ZAP5153/5154) has validated that it is
+            // a bare top-level `def` reference and that it is not combined with
+            // `fails=`/`fails_negative=`, so a bare name here is total.
+            let mut errcheck: Option<String> = None;
             for a in &args[1..] {
                 match a.name.as_deref() {
                     Some("fails") => {
@@ -178,11 +183,23 @@ fn lower(
                         fail = Some(FfiFail::Eq(n));
                     }
                     Some("fails_negative") => fail = Some(FfiFail::Negative),
+                    Some("errcheck") => match &a.value {
+                        Expr::Name(n, _) => errcheck = Some(n.clone()),
+                        _ => {
+                            return Err(err(
+                                "ffi.checked: `errcheck` must be a bare top-level `def` name",
+                            ))
+                        }
+                    },
                     _ => return Err(err("ffi.checked: unexpected argument")),
                 }
             }
+            let errno = match errcheck {
+                Some(pred) => FfiErrnoFail::Pred(pred),
+                None => FfiErrnoFail::Sentinel(fail),
+            };
             let (v, t) =
-                lowerer.lower_extern_call_checked(&fname, &call_args, FfiCheck::Errno(fail))?;
+                lowerer.lower_extern_call_checked(&fname, &call_args, FfiCheck::Errno(errno))?;
             Ok(Some((v, t)))
         }
         // ffi.checked_code(<extern-call>, ok=N) -> the raw return value. FFI-5
@@ -193,6 +210,10 @@ fn lower(
                 err("ffi.checked_code: the argument must be a direct `extern \"c\"` call")
             })?;
             let mut ok = 0i64;
+            // `strerror=<extern "c" (int)->cstr>` (#2241): a domain message hook.
+            // Sema (ZAP5155) has validated it is a bare `extern "c"` reference
+            // with the right shape, so a bare name here is total.
+            let mut strerror: Option<String> = None;
             for a in &args[1..] {
                 match a.name.as_deref() {
                     Some("ok") => {
@@ -200,11 +221,22 @@ fn lower(
                             err("ffi.checked_code: `ok` must be an integer literal")
                         })?;
                     }
+                    Some("strerror") => {
+                        match &a.value {
+                            Expr::Name(n, _) => strerror = Some(n.clone()),
+                            _ => return Err(err(
+                                "ffi.checked_code: `strerror` must be a bare `extern \"c\"` name",
+                            )),
+                        }
+                    }
                     _ => return Err(err("ffi.checked_code: unexpected argument")),
                 }
             }
-            let (v, t) =
-                lowerer.lower_extern_call_checked(&fname, &call_args, FfiCheck::Code { ok })?;
+            let (v, t) = lowerer.lower_extern_call_checked(
+                &fname,
+                &call_args,
+                FfiCheck::Code { ok, strerror },
+            )?;
             Ok(Some((v, t)))
         }
         _ => Ok(None),

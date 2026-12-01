@@ -179,3 +179,130 @@ fn checked_raise_is_an_invoke_inside_a_try() {
         "inside a try the raise must be an Invoke so the handler catches it"
     );
 }
+
+// ---- FFI-5 follow-ups (#2241): errcheck predicate + strerror hook ----------
+//
+// Both extensions act ONLY in the post-`exitsyscall` region, so the errno
+// gap-capture invariant above is untouched: the `errcheck=` predicate replaces
+// the sentinel compare (and still raises from the gap-captured errno), and the
+// `strerror=` hook only reshapes the returned-code message. These tests PIN that
+// the predicate / strerror calls land AFTER `exitsyscall`, never in the gap.
+
+/// Extern block plus a top-level Zap predicate `failed` for the errcheck tests
+/// (the `def` is a top-level Zap function, OUTSIDE the `extern "c":` block).
+const EXTERN_PRED: &str = "extern \"c\":\n    \
+     def c_open(int32 flags) -> int32\n\
+     \ndef failed(int32 rc) -> bool:\n    return rc == 7\n";
+
+#[test]
+fn errcheck_predicate_runs_after_exitsyscall_errno_still_in_gap() {
+    let m = lower_ok(&format!(
+        "{EXTERN_PRED}def main():\n    int32 fd = ffi.checked(c_open(0), errcheck=failed)\n    print(int64(fd))\n"
+    ));
+    let seq = main_call_seq(&m);
+    // The gap capture is unchanged: errno read is still between the C call and
+    // exitsyscall.
+    assert!(
+        contains_window(
+            &seq,
+            &[
+                "zap_entersyscall",
+                "c_open",
+                "zap_errno_read",
+                "zap_exitsyscall"
+            ],
+        ),
+        "errcheck must not disturb the gap errno capture; got {seq:?}"
+    );
+    // The predicate is a direct call to the user `def`, emitted AFTER exitsyscall.
+    assert!(
+        contains_window(&seq, &["zap_exitsyscall", "failed"]),
+        "the errcheck predicate must run after exitsyscall, not in the gap; got {seq:?}"
+    );
+    // On failure it still raises the errno family (from the gap-captured errno).
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_errno"),
+        "errcheck failure raises the errno family; got {seq:?}"
+    );
+    // The predicate replaced the built-in sentinel: an integer return would use
+    // an ICmp against -1, but here the test IS the `failed` call, so no IsNull
+    // (which is the pointer sentinel) appears.
+    assert!(
+        !has_isnull(&m),
+        "errcheck must not emit a built-in NULL sentinel test; got {seq:?}"
+    );
+}
+
+#[test]
+fn errcheck_predicate_is_invoke_inside_a_try() {
+    let m = lower_ok(&format!(
+        "{EXTERN_PRED}def main():\n    try:\n        int32 fd = ffi.checked(c_open(0), errcheck=failed)\n        print(int64(fd))\n    except OSError:\n        print(-1)\n"
+    ));
+    // Inside a `try`, both the predicate and the raise unwind as Invokes.
+    assert!(
+        has_invoke(&m, "zap_ffi_raise_errno"),
+        "the errcheck raise must be an Invoke so the handler catches it"
+    );
+}
+
+const EXTERN_STRERR: &str = "extern \"c\":\n    \
+     def c_rc(int32 x) -> int32\n    \
+     def c_strerr(int32 code) -> cstr\n";
+
+#[test]
+fn strerror_hook_bracketed_call_after_exitsyscall_no_errno() {
+    let m = lower_ok(&format!(
+        "{EXTERN_STRERR}def main():\n    int32 rc = ffi.checked_code(c_rc(1), ok=0, strerror=c_strerr)\n    print(int64(rc))\n"
+    ));
+    let seq = main_call_seq(&m);
+    // checked_code reads no errno (unchanged by the hook).
+    assert!(
+        !seq.iter().any(|s| s == "zap_errno_read"),
+        "checked_code with strerror still reads no errno; got {seq:?}"
+    );
+    // The main call's boundary bracket is complete FIRST (c_rc between its
+    // enter/exit), then on the failure path the strerror mapper is called —
+    // USER-SUPPLIED, so through its OWN full FFI-0 boundary bracket
+    // (entersyscall; c_strerr; exitsyscall), not as an unbracketed leaf.
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_rc", "zap_exitsyscall"]),
+        "the wrapped call keeps its boundary bracket; got {seq:?}"
+    );
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_strerr", "zap_exitsyscall"],),
+        "the user strerror mapper must be called through its own boundary bracket; got {seq:?}"
+    );
+    // The strerror bracket is ordered AFTER the main call's exitsyscall (it is on
+    // the cold failure path).
+    let first_exit = seq.iter().position(|s| s == "zap_exitsyscall");
+    let strerr_at = seq.iter().position(|s| s == "c_strerr");
+    assert!(
+        matches!((first_exit, strerr_at), (Some(e), Some(s)) if s > e),
+        "the strerror call must run after the wrapped call's exitsyscall; got {seq:?}"
+    );
+    // The hook routes the raise through the domain-text helper, not the bare one.
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_code_str"),
+        "strerror raises via zap_ffi_raise_code_str; got {seq:?}"
+    );
+    assert!(
+        !seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "the bare code helper must not be used when strerror is given; got {seq:?}"
+    );
+}
+
+#[test]
+fn checked_code_without_strerror_uses_bare_helper() {
+    let m = lower_ok(&format!(
+        "{EXTERN_STRERR}def main():\n    int32 rc = ffi.checked_code(c_rc(1), ok=0)\n    print(int64(rc))\n"
+    ));
+    let seq = main_call_seq(&m);
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "no strerror -> the bare zap_ffi_raise_code; got {seq:?}"
+    );
+    assert!(
+        !seq.iter().any(|s| s == "zap_ffi_raise_code_str"),
+        "no strerror -> no domain-text helper; got {seq:?}"
+    );
+}

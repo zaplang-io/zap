@@ -73,6 +73,147 @@ fn is_int_literal(e: &Expr) -> bool {
     }
 }
 
+/// Whether `t` is a C string return (`cstr` / a raw `cptr`), the shape of a
+/// domain `strerror`-style mapper's result (#2241).
+fn is_cstr_ret(t: &Ty) -> bool {
+    matches!(t, Ty::CStr | Ty::CPtr(_) | Ty::Unknown)
+}
+
+/// Validate an `errcheck=` predicate reference (FFI-5 follow-up / #2241): a bare
+/// reference to a TOP-LEVEL `def` taking a single parameter that accepts the
+/// wrapped call's return type `ret` and returning `bool`. A bare top-level name
+/// captures nothing, so the predicate is non-capturing by construction. Emits
+/// ZAP5153 on any violation; otherwise a no-op.
+fn check_errcheck_pred(checker: &mut Checker, e: &Expr, ret: &Ty) {
+    let name = match e {
+        Expr::Name(n, _) => n.clone(),
+        _ => {
+            checker.error(
+                ErrorCode::ZAP5153,
+                "ffi.checked(): `errcheck=` must be a bare top-level `def` name, not a lambda \
+                 or an expression"
+                    .to_string(),
+                expr_span(e),
+            );
+            return;
+        }
+    };
+    // An `extern "c"` function is a C function, not a Zap `(…) -> bool` predicate.
+    if checker.extern_c_fns.contains(&name) {
+        checker.error(
+            ErrorCode::ZAP5153,
+            format!(
+                "ffi.checked(): `errcheck={name}` names an `extern \"c\"` function; the \
+                 predicate must be a Zap `def` returning `bool`"
+            ),
+            expr_span(e),
+        );
+        return;
+    }
+    let (params, pret) = match checker.sigs.get(&name) {
+        Some(s) => (s.params.clone(), s.ret.clone()),
+        None => {
+            checker.error(
+                ErrorCode::ZAP5153,
+                format!(
+                    "ffi.checked(): `errcheck={name}` is not a top-level `def`; `errcheck=` takes \
+                     a bare predicate function name"
+                ),
+                expr_span(e),
+            );
+            return;
+        }
+    };
+    if params.len() != 1 {
+        checker.error(
+            ErrorCode::ZAP5153,
+            format!(
+                "ffi.checked(): the `errcheck=` predicate `{name}` must take exactly one \
+                 parameter (the wrapped call's return value), found {}",
+                params.len()
+            ),
+            expr_span(e),
+        );
+        return;
+    }
+    if !matches!(ret, Ty::Unknown) && !assignable(ret, &params[0].ty) {
+        checker.error(
+            ErrorCode::ZAP5153,
+            format!(
+                "ffi.checked(): the `errcheck=` predicate `{name}` takes {}, which does not \
+                 accept the wrapped call's return type {}",
+                params[0].ty.display(),
+                ret.display()
+            ),
+            expr_span(e),
+        );
+    }
+    if !matches!(pret, Ty::Bool) {
+        checker.error(
+            ErrorCode::ZAP5153,
+            format!(
+                "ffi.checked(): the `errcheck=` predicate `{name}` must return `bool`, found {}",
+                pret.display()
+            ),
+            expr_span(e),
+        );
+    }
+}
+
+/// Validate a `strerror=` message hook reference (FFI-5 follow-up / #2241): a
+/// bare reference to a declared `extern "c"` function taking a single integer
+/// (the error code) and returning a C string (`cstr`). Emits ZAP5155.
+fn check_strerror_hook(checker: &mut Checker, e: &Expr) {
+    let name = match e {
+        Expr::Name(n, _) => n.clone(),
+        _ => {
+            checker.error(
+                ErrorCode::ZAP5155,
+                "ffi.checked_code(): `strerror=` must be a bare `extern \"c\"` function name"
+                    .to_string(),
+                expr_span(e),
+            );
+            return;
+        }
+    };
+    if !checker.extern_c_fns.contains(&name) {
+        checker.error(
+            ErrorCode::ZAP5155,
+            format!(
+                "ffi.checked_code(): `strerror={name}` is not a declared `extern \"c\"` function; \
+                 the hook must be a C `(int) -> cstr` mapper (e.g. `gai_strerror`)"
+            ),
+            expr_span(e),
+        );
+        return;
+    }
+    let (params, pret) = match checker.sigs.get(&name) {
+        Some(s) => (s.params.clone(), s.ret.clone()),
+        None => return,
+    };
+    if params.len() != 1 || !is_ffi_integer(&params[0].ty) {
+        checker.error(
+            ErrorCode::ZAP5155,
+            format!(
+                "ffi.checked_code(): the `strerror=` hook `{name}` must take exactly one \
+                 integer argument (the error code)"
+            ),
+            expr_span(e),
+        );
+    }
+    if !is_cstr_ret(&pret) {
+        checker.error(
+            ErrorCode::ZAP5155,
+            format!(
+                "ffi.checked_code(): the `strerror=` hook `{name}` must return a C string \
+                 (`cstr`), found {}",
+                pret.display()
+            ),
+            expr_span(e),
+        );
+    }
+}
+
 /// The bare `extern "c"` function a `ffi.checked`/`checked_code` argument calls,
 /// if it is a direct call `fn(...)` to a declared extern. `None` otherwise.
 fn extern_call_name<'a>(checker: &Checker, e: &'a Expr) -> Option<&'a str> {
@@ -320,6 +461,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             let mut saw_fails = false;
             let mut saw_negative = false;
+            let mut saw_errcheck = false;
             for a in &args[1..] {
                 match a.name.as_deref() {
                     Some("fails") => {
@@ -335,12 +477,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         }
                     }
                     Some("fails_negative") => saw_negative = true,
+                    // `errcheck=<top-level def>` (#2241): a user failure predicate
+                    // that replaces the built-in sentinel. Runs AFTER the boundary
+                    // on the raw return value; the errno is still gap-captured.
+                    Some("errcheck") => {
+                        saw_errcheck = true;
+                        check_errcheck_pred(checker, &a.value, &ret);
+                    }
                     _ => {
                         checker.infer(&a.value);
                         checker.error(
                             ErrorCode::ZAP5150,
-                            "ffi.checked() accepts only `fails=N` or `fails_negative=true` \
-                             besides the wrapped call"
+                            "ffi.checked() accepts only `fails=N`, `fails_negative=true`, or \
+                             `errcheck=<def>` besides the wrapped call"
                                 .to_string(),
                             expr_span(&a.value),
                         );
@@ -351,6 +500,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 checker.error(
                     ErrorCode::ZAP5152,
                     "ffi.checked() accepts at most one of `fails=` and `fails_negative=`"
+                        .to_string(),
+                    span,
+                );
+            }
+            // `errcheck=` supplies a complete failure test, so it cannot be
+            // combined with a built-in sentinel (#2241).
+            if saw_errcheck && (saw_fails || saw_negative) {
+                checker.error(
+                    ErrorCode::ZAP5154,
+                    "ffi.checked(): `errcheck=` is a complete failure predicate and may not be \
+                     combined with `fails=`/`fails_negative=`"
                         .to_string(),
                     span,
                 );
@@ -397,11 +557,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                             );
                         }
                     }
+                    // `strerror=<extern "c" (int)->cstr>` (#2241): render the
+                    // raised OSError message with the library's own domain text.
+                    Some("strerror") => check_strerror_hook(checker, &a.value),
                     _ => {
                         checker.infer(&a.value);
                         checker.error(
                             ErrorCode::ZAP5151,
-                            "ffi.checked_code() accepts only `ok=N` besides the wrapped call"
+                            "ffi.checked_code() accepts only `ok=N` and `strerror=<extern fn>` \
+                             besides the wrapped call"
                                 .to_string(),
                             expr_span(&a.value),
                         );

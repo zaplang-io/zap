@@ -4,6 +4,10 @@
 OSError
 == case: code_ok ==
 0
+== case: errcheck_fail ==
+OSError
+== case: errcheck_success ==
+-1
 == case: errno_eacces ==
 OSError
 == case: errno_enoent ==
@@ -12,3 +16,5 @@ FileNotFoundError
 7
 == case: null_fail ==
 FileNotFoundError
+== case: strerror_fail ==
+zap_ffitest_code_call: simulated domain failure

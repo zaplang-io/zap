@@ -45,7 +45,9 @@ const EXTERN: &str = "extern \"c\":\n    \
      def c_open(int32 flags) -> int32\n    \
      def c_fopen(int32 x) -> cptr[cvoid]\n    \
      def c_rc(int32 x) -> int32\n    \
-     def c_void_fn(int32 x) -> cvoid\n";
+     def c_void_fn(int32 x) -> cvoid\n    \
+     def c_strerr(int32 code) -> cstr\n    \
+     def c_strerr_bad_ret(int32 code) -> int32\n";
 
 fn prog(body: &str) -> String {
     format!("{EXTERN}{body}")
@@ -206,4 +208,160 @@ fn checked_rejects_fails_and_fails_negative_together() {
         ),
         "ZAP5152",
     );
+}
+
+// ===========================================================================
+// FFI-5 follow-ups (#2241): errcheck predicate + strerror hook
+// ===========================================================================
+
+// ---- ffi.checked(..., errcheck=<def>) happy paths --------------------------
+
+#[test]
+fn errcheck_predicate_ok() {
+    // A top-level `def` taking the return type and returning bool.
+    assert_ok(&prog(
+        "def failed(int32 rc) -> bool:\n    return rc < 0 or rc == 42\n\
+         def f() -> int32:\n    return ffi.checked(c_open(0), errcheck=failed)\n",
+    ));
+}
+
+#[test]
+fn errcheck_on_pointer_return_ok() {
+    // errcheck supplies the whole test, so it is valid on a pointer return too
+    // (the predicate takes the pointer and decides).
+    assert_ok(&prog(
+        "def bad(cptr[cvoid] p) -> bool:\n    return False\n\
+         def g() -> cptr[cvoid]:\n    return ffi.checked(c_fopen(0), errcheck=bad)\n",
+    ));
+}
+
+// ---- ZAP5153: invalid errcheck predicate -----------------------------------
+
+#[test]
+fn errcheck_rejects_extern_function() {
+    // An `extern "c"` function is not a Zap `(…) -> bool` predicate.
+    assert_code(
+        &prog("def f() -> int32:\n    return ffi.checked(c_open(0), errcheck=c_rc)\n"),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn errcheck_rejects_non_bool_return() {
+    assert_code(
+        &prog(
+            "def notbool(int32 rc) -> int32:\n    return rc\n\
+             def f() -> int32:\n    return ffi.checked(c_open(0), errcheck=notbool)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn errcheck_rejects_wrong_arity() {
+    assert_code(
+        &prog(
+            "def two(int32 a, int32 b) -> bool:\n    return a == b\n\
+             def f() -> int32:\n    return ffi.checked(c_open(0), errcheck=two)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn errcheck_rejects_incompatible_param_type() {
+    // The predicate's parameter must accept the wrapped call's return type; a
+    // `str` parameter does not accept an `int32` return.
+    assert_code(
+        &prog(
+            "def wants_str(str s) -> bool:\n    return True\n\
+             def f() -> int32:\n    return ffi.checked(c_open(0), errcheck=wants_str)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn errcheck_rejects_non_name() {
+    // A lambda / expression is not a bare top-level `def` reference.
+    assert_code(
+        &prog("def f() -> int32:\n    return ffi.checked(c_open(0), errcheck=lambda rc: rc < 0)\n"),
+        "ZAP5153",
+    );
+}
+
+// ---- ZAP5154: errcheck conflicts with a built-in sentinel ------------------
+
+#[test]
+fn errcheck_rejects_combined_with_fails() {
+    assert_code(
+        &prog(
+            "def failed(int32 rc) -> bool:\n    return rc < 0\n\
+             def f() -> int32:\n    return ffi.checked(c_open(0), fails=0, errcheck=failed)\n",
+        ),
+        "ZAP5154",
+    );
+}
+
+#[test]
+fn errcheck_rejects_combined_with_fails_negative() {
+    assert_code(
+        &prog(
+            "def failed(int32 rc) -> bool:\n    return rc < 0\n\
+             def f() -> int32:\n    return ffi.checked(c_open(0), fails_negative=true, errcheck=failed)\n",
+        ),
+        "ZAP5154",
+    );
+}
+
+// ---- ffi.checked_code(..., strerror=<extern>) happy path -------------------
+
+#[test]
+fn strerror_hook_ok() {
+    assert_ok(&prog(
+        "def f() -> int32:\n    return ffi.checked_code(c_rc(1), ok=0, strerror=c_strerr)\n",
+    ));
+}
+
+// ---- ZAP5155: invalid strerror hook ----------------------------------------
+
+#[test]
+fn strerror_rejects_non_extern_function() {
+    // A Zap function is not an `extern "c"` strerror mapper.
+    assert_code(
+        &prog(
+            "def my_str(int32 c) -> cstr:\n    return c_strerr(c)\n\
+             def f() -> int32:\n    return ffi.checked_code(c_rc(1), strerror=my_str)\n",
+        ),
+        "ZAP5155",
+    );
+}
+
+#[test]
+fn strerror_rejects_non_cstr_return() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    return ffi.checked_code(c_rc(1), strerror=c_strerr_bad_ret)\n",
+        ),
+        "ZAP5155",
+    );
+}
+
+#[test]
+fn strerror_rejects_non_name() {
+    assert_code(
+        &prog("def f() -> int32:\n    return ffi.checked_code(c_rc(1), strerror=lambda c: c)\n"),
+        "ZAP5155",
+    );
+}
+
+// ---- the raw -sys path remains unwrapped (opt-in) --------------------------
+
+#[test]
+fn errcheck_and_strerror_do_not_leak_onto_raw_calls() {
+    // A bare extern call takes no checked kwargs; `errcheck=`/`strerror=` are only
+    // meaningful on the wrappers. (Compiles with no checked wrapper at all.)
+    assert_ok(&prog(
+        "def f():\n    int32 fd = c_open(0)\n    print(int64(fd))\n",
+    ));
 }

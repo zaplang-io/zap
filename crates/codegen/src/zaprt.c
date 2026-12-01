@@ -9234,6 +9234,33 @@ void zap_ffi_raise_code(void *op_str, int64_t rc) {
     zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(buf, (int64_t)n));
 }
 
+/* Raise the returned-error-code exception for a failed `ffi.checked_code(...,
+ * strerror=fn)` call (FFI-5 follow-up / #2241). Like `zap_ffi_raise_code`, but
+ * the message carries the LIBRARY'S OWN domain text — `dom` is the `const char*`
+ * the user's `strerror=` mapper (e.g. `gai_strerror`, `sqlite3_errstr`) returned
+ * for `rc`, decoded here on the cold failure path AFTER exitsyscall. Still
+ * reuses OSError (no new `FFIError` type — maintainer-gated). A NULL `dom` falls
+ * back to the bare `error code <rc>` form. Never returns. */
+void zap_ffi_raise_code_str(void *op_str, int64_t rc, const char *dom) {
+    ZapStr *s = (ZapStr *)op_str;
+    char buf[512];
+    int n;
+    if (dom != NULL) {
+        n = snprintf(buf, sizeof buf, "%.*s: %s", s ? (int)s->len : 3,
+                     s ? s->data : "ffi", dom);
+    } else {
+        n = snprintf(buf, sizeof buf, "%.*s: error code %lld", s ? (int)s->len : 3,
+                     s ? s->data : "ffi", (long long)rc);
+    }
+    if (n < 0) {
+        n = 0;
+    }
+    if (n >= (int)sizeof buf) {
+        n = (int)sizeof buf - 1;
+    }
+    zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(buf, (int64_t)n));
+}
+
 /* FFI-5 (#545) self-test: a CAPTURED errno value must survive the clobber that
  * `zap_exitsyscall` can inflict AFTER the capture point. Reproduces the exact
  * checked-lowering sequence on the mutator thread — entersyscall; <C sets errno>;
@@ -9279,6 +9306,28 @@ void *zap_ffitest_null_call(int32_t e) {
 }
 /* a RETURNED error code (no errno): `rc` is returned verbatim, for checked_code. */
 int32_t zap_ffitest_code_call(int32_t rc) { return rc; }
+/* a domain `strerror`-style mapper (FFI-5 follow-up / #2241): maps a returned
+ * error code to a STATIC domain string (never freed, no GC entanglement), for
+ * the `ffi.checked_code(..., strerror=...)` golden. Deterministic and
+ * collector-independent. Models `gai_strerror`/`sqlite3_errstr`. */
+const char *zap_ffitest_strerror(int32_t code) {
+    switch (code) {
+    case 5:
+        return "simulated domain failure";
+    case 7:
+        return "another domain failure";
+    default:
+        return "unknown domain error";
+    }
+}
+/* an `errcheck`-shaped shim (FFI-5 follow-up / #2241): returns `v` verbatim and
+ * sets errno to `e` (so the `ffi.checked(..., errcheck=...)` golden can prove the
+ * gap-captured errno is used for the message even when a custom predicate — not
+ * the -1 sentinel — decides failure). */
+int32_t zap_ffitest_pred_call(int32_t v, int32_t e) {
+    errno = e;
+    return v;
+}
 
 /* The effective MAXPROCS (worker-M count). Exposed as `runtime.maxprocs()`. */
 int64_t zap_runtime_maxprocs(void) {

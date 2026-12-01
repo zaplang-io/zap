@@ -1114,6 +1114,33 @@ define_codes! {
          and `fails_negative=true`: they describe two different failure sentinels \
          for the same return and cannot both apply. Keep the one that matches the \
          C function's documented convention.";
+    ZAP5153 = 5153 : "invalid `ffi.checked(..., errcheck=...)` predicate",
+        "`ffi.checked(call, errcheck=pred)` (C FFI, FFI-5 follow-up / #2241, \
+         docs/design/c-ffi.md §8) replaces the built-in failure sentinel with a \
+         user predicate for conditions outside the `fails=`/`fails_negative=` \
+         vocabulary. `pred` must be a bare reference to a TOP-LEVEL `def` (so it \
+         captures nothing) taking a single parameter whose type accepts the \
+         wrapped call's return value and returning `bool` — e.g. \
+         `def failed(int32 rc) -> bool: return rc < 0 or rc == 42`, then \
+         `ffi.checked(f(x), errcheck=failed)`. A lambda, a local variable, a \
+         method, or an `extern \"c\"` function is not accepted. The predicate \
+         runs AFTER the boundary on the already-captured errno, never in the \
+         capture gap.";
+    ZAP5154 = 5154 : "conflicting `ffi.checked(...)` failure options",
+        "`ffi.checked(...)` (C FFI, FFI-5 follow-up / #2241) accepts at most one \
+         failure specification: `errcheck=` supplies a complete predicate, so it \
+         may not be combined with `fails=N` or `fails_negative=true`. Keep either \
+         the predicate OR a sentinel.";
+    ZAP5155 = 5155 : "invalid `ffi.checked_code(..., strerror=...)` hook",
+        "`ffi.checked_code(call, strerror=fn)` (C FFI, FFI-5 follow-up / #2241, \
+         docs/design/c-ffi.md §8) renders the raised `OSError` message with a \
+         library's own domain text instead of the bare `error code <rc>`. `fn` \
+         must be a bare reference to a declared `extern \"c\"` function taking a \
+         single integer argument (the code) and returning a C string \
+         (`cstr`) — e.g. `gai_strerror`, `sqlite3_errstr`, `curl_easy_strerror`, \
+         `zError`. It is called on the cold failure path through the normal FFI-0 \
+         boundary bracket (it is user-supplied, so it is not assumed leaf). A Zap \
+         function, a lambda, or a wrong signature is not accepted.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",
