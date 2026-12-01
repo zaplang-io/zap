@@ -13370,6 +13370,131 @@ impl<'a> FnLower<'a> {
         Ok((dest, ret))
     }
 
+    /// Lower an opt-in CHECKED **out-param** `extern "c"` call (FFI-5 follow-up /
+    /// #2244, `docs/design/c-ffi.md` §8): a C API that reports failure through an
+    /// `int*` OUT-PARAMETER rather than the return value. Unlike the errno
+    /// conventions there is NO gap subtlety — the status is written into
+    /// caller-owned memory (the `ffi.out(var)` variable's stack slot), which
+    /// `zap_exitsyscall` never clobbers — so the whole translation happens AFTER
+    /// `exitsyscall`: reload the slot, compare it to `ok`, and on mismatch raise.
+    ///
+    /// The `ffi.out(var)` marker in the wrapped call lowered (via the `ffi` facet)
+    /// to that same slot address, handed to C as the `int*`; `out_var` names the
+    /// variable so we reload the identical slot here. On failure, `errno=true`
+    /// maps the code through the errno hierarchy (`zap_ffi_raise_errno`), a
+    /// `strerror=` mapper renders a library-domain message
+    /// (`zap_ffi_raise_code_str`, through its own FFI-0 boundary bracket since it
+    /// is user-supplied and not assumed leaf — exactly as #2241's hook), else the
+    /// bare returned-code message (`zap_ffi_raise_code`). The raise is a
+    /// [`Self::throwing_call`] so an enclosing `with pin` / `try` unwinds. The raw
+    /// return value flows out unchanged on success (a `void` extern yields unit).
+    fn lower_extern_call_checked_out(
+        &mut self,
+        fname: &str,
+        args: &[ast::Arg],
+        out_var: &str,
+        ok: i64,
+        errno: bool,
+        strerror: Option<String>,
+    ) -> Result<(Value, Ty), LowerError> {
+        // The out-param slot (the `ffi.out(var)` variable's stack `alloca`),
+        // captured before the boundary so the SAME stable address is both handed
+        // to C by `eval_extern_args` (via the `ffi.out` facet) and reloaded below.
+        let (slot, vty) = self.lookup(out_var).ok_or_else(|| {
+            err(format!(
+                "ffi.checked_out: out-param variable '{out_var}' is not in scope"
+            ))
+        })?;
+        let (argvals, ret) = self.eval_extern_args(fname, args)?;
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_entersyscall".to_string(),
+            args: vec![],
+        });
+        let dest = if ret == Ty::Void {
+            None
+        } else {
+            Some(self.new_value(ret))
+        };
+        self.emit(Inst::Call {
+            dest,
+            func: fname.to_string(),
+            args: argvals,
+        });
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_exitsyscall".to_string(),
+            args: vec![],
+        });
+        // Read the status the C call wrote into the out-param slot — caller memory
+        // `exitsyscall` never clobbers — and compare it to the success code.
+        let code = self.load(slot, vty);
+        let okv = self.iconst(vty, ok);
+        let is_fail = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: is_fail,
+            pred: CmpPred::Ne,
+            lhs: code,
+            rhs: okv,
+        });
+        let throw_bb = self.new_block();
+        let cont_bb = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: is_fail,
+            then_bb: throw_bb,
+            else_bb: cont_bb,
+        });
+        self.position(throw_bb);
+        let op = self.new_value(Ty::Ptr);
+        self.emit(Inst::StrConst {
+            dest: op,
+            bytes: fname.as_bytes().to_vec(),
+        });
+        if errno {
+            // The out-param code IS an errno value; map it through the errno
+            // hierarchy exactly as the `ffi.checked` errno convention does.
+            let e = self.coerce(code, vty, Ty::I32);
+            self.throwing_call(None, "zap_ffi_raise_errno", vec![op, e]);
+        } else if let Some(sname) = strerror {
+            // Decode the code through the library's own `strerror` mapper on the
+            // cold failure path, through its OWN full FFI-0 boundary bracket
+            // (user-supplied → not assumed a leaf), mirroring #2241's hook.
+            let code64 = self.widen_int_to_i64(code, &vty);
+            let sparam = self
+                .sigs
+                .get(&sname)
+                .and_then(|(p, _)| p.first().copied())
+                .unwrap_or(vty);
+            let carg = self.coerce(code, vty, sparam);
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_entersyscall".to_string(),
+                args: vec![],
+            });
+            let msg = self.new_value(Ty::CPtr);
+            self.emit(Inst::Call {
+                dest: Some(msg),
+                func: sname.clone(),
+                args: vec![carg],
+            });
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_exitsyscall".to_string(),
+                args: vec![],
+            });
+            self.throwing_call(None, "zap_ffi_raise_code_str", vec![op, code64, msg]);
+        } else {
+            let code64 = self.widen_int_to_i64(code, &vty);
+            self.throwing_call(None, "zap_ffi_raise_code", vec![op, code64]);
+        }
+        if !self.terminated() {
+            self.set_term(Term::Unreachable);
+        }
+        self.position(cont_bb);
+        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
+        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+    }
+
     /// Sign-extend an integer `v` of type `ty` to `i64` (for the returned-code
     /// exception message); a value already `i64` is returned unchanged.
     fn widen_int_to_i64(&mut self, v: Value, ty: &Ty) -> Value {

@@ -9547,6 +9547,18 @@ int32_t zap_ffitest_pred_call(int32_t v, int32_t e) {
     errno = e;
     return v;
 }
+/* an OUT-PARAM shim (FFI-5 follow-up / #2244): writes `status` into the caller's
+ * `*out` (an `int*` out-parameter) and returns a fixed DATA value (100) as its
+ * return — so the `ffi.checked_out(..., code=out, ok=0)` golden proves the raw
+ * return flows on success while the status/error code is read back from caller
+ * memory (which `zap_exitsyscall` never clobbers). Deterministic and
+ * collector-independent. Models e.g. `posix_spawn`-style `int*` status APIs. */
+int32_t zap_ffitest_outparam_call(int32_t status, int32_t *out) {
+    if (out != NULL) {
+        *out = status;
+    }
+    return 100;
+}
 
 /* The effective MAXPROCS (worker-M count). Exposed as `runtime.maxprocs()`. */
 int64_t zap_runtime_maxprocs(void) {

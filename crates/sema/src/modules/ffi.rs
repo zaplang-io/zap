@@ -214,6 +214,25 @@ fn check_strerror_hook(checker: &mut Checker, e: &Expr) {
     }
 }
 
+/// If `e` is an `ffi.out(var)` out-param marker call (#2244), return the inner
+/// argument expression and the marker call's span. Recognized structurally as a
+/// call of the `ffi` module's `out` method; validity (bare integer local,
+/// exactly one, only inside `ffi.checked_out`) is enforced by the caller.
+fn ffi_out_marker(e: &Expr) -> Option<(&Expr, Span)> {
+    if let Expr::Call { callee, args, span } = e {
+        if let Expr::Attr { base, name, .. } = &**callee {
+            if name == "out" && args.len() == 1 && args[0].name.is_none() {
+                if let Expr::Name(m, _) = &**base {
+                    if m == "ffi" {
+                        return Some((&args[0].value, *span));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The bare `extern "c"` function a `ffi.checked`/`checked_code` argument calls,
 /// if it is a direct call `fn(...)` to a declared extern. `None` otherwise.
 fn extern_call_name<'a>(checker: &Checker, e: &'a Expr) -> Option<&'a str> {
@@ -571,6 +590,243 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         );
                     }
                 }
+            }
+            Some(ret)
+        }
+        // ffi.out(var) (#2244): an out-param marker, valid ONLY as an argument of
+        // the wrapped `extern "c"` call inside `ffi.checked_out(...)`. It names
+        // the integer status slot whose ADDRESS the C function writes into. It is
+        // recognized there by its span being blessed (inserted into
+        // `ffi_out_spans` by the `checked_out` handler before the wrapped call is
+        // inferred); reached with an UNBLESSED span it is a stray use (ZAP5157).
+        // It types as `cptr[T]` so the extern call's `cptr` out-param type-checks;
+        // the "bare integer local" / "exactly one" / "code= names it" rules are
+        // enforced by `checked_out`.
+        "out" => {
+            let blessed = checker.ffi_out_spans.contains(&span);
+            let inner_ty = if args.len() == 1 && args[0].name.is_none() {
+                checker.infer(&args[0].value)
+            } else {
+                for a in args {
+                    checker.infer(&a.value);
+                }
+                Ty::Unknown
+            };
+            if !blessed {
+                checker.error(
+                    ErrorCode::ZAP5157,
+                    "ffi.out(var) is only valid as the out-param argument of an \
+                     `ffi.checked_out(...)` call"
+                        .to_string(),
+                    span,
+                );
+            }
+            Some(Ty::CPtr(Box::new(inner_ty)))
+        }
+        // ffi.checked_out(<extern-call with an ffi.out(var) marker>, code=var,
+        // ok=N [, errno=true] [, strerror=fn]) -> the raw return value (#2244,
+        // §8). The out-param convention: a C API that reports failure through an
+        // `int*` argument rather than the return value. The status lives in
+        // caller-owned memory (a stack slot) that `exitsyscall` never clobbers, so
+        // it is read back AFTER the boundary and compared to `ok`; no errno gap
+        // capture is involved. `errno=true` maps the out-param code through the
+        // errno hierarchy; `strerror=fn` renders a domain message; the two are
+        // mutually exclusive (ZAP5159).
+        "checked_out" => {
+            if args.is_empty() {
+                checker.error(
+                    ErrorCode::ZAP5158,
+                    "ffi.checked_out(call, code=var, ...) takes a wrapped `extern \"c\"` call \
+                     (carrying an `ffi.out(var)` marker) as its first argument"
+                        .to_string(),
+                    span,
+                );
+                return Some(Ty::Unknown);
+            }
+            // The first argument must be a direct `extern "c"` call.
+            let inner = &args[0].value;
+            let cname = extern_call_name(checker, inner);
+            let cargs: &[Arg] = match inner {
+                Expr::Call { args: ca, .. } => ca,
+                _ => &[],
+            };
+            // Bless every `ffi.out(...)` marker span up front so the wrapped-call
+            // inference below accepts them (and a stray `ffi.out` elsewhere stays
+            // unblessed -> ZAP5157). Collect them for the arity / naming checks.
+            let mut markers: Vec<(&Expr, Span)> = Vec::new();
+            for a in cargs {
+                if let Some(m) = ffi_out_marker(&a.value) {
+                    checker.ffi_out_spans.insert(m.1);
+                    markers.push(m);
+                }
+            }
+            // Type-check the wrapped call's own arguments (the `ffi.out` markers
+            // now type as `cptr[T]`); yields the extern's declared return type,
+            // which is also `checked_out`'s result type (success returns raw).
+            checker.infer(inner);
+            let ret = match cname {
+                Some(n) => checker
+                    .sigs
+                    .get(n)
+                    .map(|s| s.ret.clone())
+                    .unwrap_or(Ty::Unknown),
+                None => {
+                    checker.error(
+                        ErrorCode::ZAP5158,
+                        "ffi.checked_out(): the first argument must be a direct call to a \
+                         function declared in an `extern \"c\":` block, e.g. \
+                         `ffi.checked_out(api(x, ffi.out(status)), code=status, ok=0)`"
+                            .to_string(),
+                        expr_span(inner),
+                    );
+                    Ty::Unknown
+                }
+            };
+            // Exactly one out-param marker.
+            if markers.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP5158,
+                    format!(
+                        "ffi.checked_out(): the wrapped call must carry exactly one \
+                         `ffi.out(var)` out-param marker, found {}",
+                        markers.len()
+                    ),
+                    span,
+                );
+            }
+            // The out-param marker's argument must be a bare local name of a
+            // fixed-width integer type (the status slot read back).
+            let out_name: Option<String> = match markers.first() {
+                Some((Expr::Name(n, _), msp)) => {
+                    match checker.lookup(n) {
+                        Some(t) if !matches!(t, Ty::Unknown) && !is_ffi_integer(&t) => {
+                            checker.error(
+                                ErrorCode::ZAP5157,
+                                format!(
+                                    "ffi.out(): the out-param variable `{n}` must be a \
+                                     fixed-width integer status slot, found {}",
+                                    t.display()
+                                ),
+                                *msp,
+                            );
+                        }
+                        _ => {}
+                    }
+                    Some(n.clone())
+                }
+                Some((other, msp)) => {
+                    checker.infer(other);
+                    checker.error(
+                        ErrorCode::ZAP5157,
+                        "ffi.out(): the argument must be a bare local variable name (its \
+                         address is the C out-param the status is written into)"
+                            .to_string(),
+                        *msp,
+                    );
+                    None
+                }
+                None => None,
+            };
+            // Keyword arguments: code= (required; names the out var), ok= (int
+            // literal), errno= (bool literal), strerror= (extern "c" mapper).
+            let mut saw_code = false;
+            let mut saw_errno_true = false;
+            let mut saw_strerror = false;
+            for a in &args[1..] {
+                match a.name.as_deref() {
+                    Some("code") => {
+                        saw_code = true;
+                        match &a.value {
+                            Expr::Name(n, _) => {
+                                if let Some(outn) = &out_name {
+                                    if n != outn {
+                                        checker.error(
+                                            ErrorCode::ZAP5158,
+                                            format!(
+                                                "ffi.checked_out(): `code={n}` must name the \
+                                                 same variable as the `ffi.out(...)` out-param \
+                                                 marker (`{outn}`)"
+                                            ),
+                                            expr_span(&a.value),
+                                        );
+                                    }
+                                }
+                                checker.infer(&a.value);
+                            }
+                            _ => {
+                                checker.infer(&a.value);
+                                checker.error(
+                                    ErrorCode::ZAP5158,
+                                    "ffi.checked_out(): `code=` must name the out-param variable \
+                                     (the same one marked `ffi.out(...)`)"
+                                        .to_string(),
+                                    expr_span(&a.value),
+                                );
+                            }
+                        }
+                    }
+                    Some("ok") => {
+                        if !is_int_literal(&a.value) {
+                            checker.error(
+                                ErrorCode::ZAP5158,
+                                "ffi.checked_out(): `ok=` must be an integer literal (the success \
+                                 code, default 0)"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                        }
+                    }
+                    Some("errno") => match &a.value {
+                        Expr::Bool(b, _) => {
+                            if *b {
+                                saw_errno_true = true;
+                            }
+                        }
+                        _ => {
+                            checker.infer(&a.value);
+                            checker.error(
+                                ErrorCode::ZAP5158,
+                                "ffi.checked_out(): `errno=` must be a bool literal \
+                                 (`errno=true`)"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                        }
+                    },
+                    Some("strerror") => {
+                        saw_strerror = true;
+                        check_strerror_hook(checker, &a.value);
+                    }
+                    _ => {
+                        checker.infer(&a.value);
+                        checker.error(
+                            ErrorCode::ZAP5158,
+                            "ffi.checked_out() accepts only `code=var`, `ok=N`, `errno=true`, \
+                             and `strerror=<extern fn>` besides the wrapped call"
+                                .to_string(),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            if !saw_code {
+                checker.error(
+                    ErrorCode::ZAP5158,
+                    "ffi.checked_out(): `code=<out-param var>` is required — it names the status \
+                     variable read back after the call"
+                        .to_string(),
+                    span,
+                );
+            }
+            // `errno=true` and `strerror=` are two incompatible message conventions.
+            if saw_errno_true && saw_strerror {
+                checker.error(
+                    ErrorCode::ZAP5159,
+                    "ffi.checked_out(): `errno=true` and `strerror=` are mutually exclusive \
+                     failure-message conventions"
+                        .to_string(),
+                    span,
+                );
             }
             Some(ret)
         }

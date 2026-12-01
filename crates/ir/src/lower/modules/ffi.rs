@@ -37,6 +37,26 @@ fn extern_call_target(e: &Expr) -> Option<(String, Vec<ast::Arg>)> {
     }
 }
 
+/// The variable named by an `ffi.out(var)` out-param marker (#2244), if `e` is
+/// one. Sema (ZAP5157/ZAP5158) has validated the marker shape and that `var` is a
+/// bare local, so a non-match here just means "not the marker".
+fn ffi_out_var(e: &Expr) -> Option<String> {
+    if let Expr::Call { callee, args, .. } = e {
+        if let Expr::Attr { base, name, .. } = &**callee {
+            if name == "out" && args.len() == 1 {
+                if let Expr::Name(m, _) = &**base {
+                    if m == "ffi" {
+                        if let Expr::Name(v, _) = &args[0].value {
+                            return Some(v.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Parse a signed integer literal (`5`, `-1`, `0`) from a `fails=`/`ok=` keyword
 /// argument. Sema ZAP5150/ZAP5151 reject a non-literal, so this is total.
 fn int_literal(e: &Expr) -> Option<i64> {
@@ -237,6 +257,81 @@ fn lower(
                 &call_args,
                 FfiCheck::Code { ok, strerror },
             )?;
+            Ok(Some((v, t)))
+        }
+        // ffi.out(var) (#2244): the out-param marker, lowered (only ever inside a
+        // `ffi.checked_out` wrapped call — sema ZAP5157 rejects it elsewhere) to
+        // the ADDRESS of the variable's stack slot, handed to C as the `int*`
+        // out-parameter. No load: `eval_extern_args` passes this pointer as the
+        // argument, and `lower_extern_call_checked_out` reloads the slot after the
+        // boundary to read the status C wrote.
+        "out" => {
+            if args.len() != 1 {
+                return Err(err("ffi.out takes exactly one argument"));
+            }
+            match &args[0].value {
+                Expr::Name(n, _) => {
+                    let (slot, _ty) = lowerer
+                        .lookup(n)
+                        .ok_or_else(|| err("ffi.out: out-param variable is not in scope"))?;
+                    // The slot is a stack `alloca` (a `Ty::Ptr`); a raw C pointer
+                    // at the boundary. `eval_extern_args` coerces it to the
+                    // extern's `cptr[T]` out-param (pointers interconvert).
+                    Ok(Some((slot, Ty::Ptr)))
+                }
+                _ => Err(err(
+                    "ffi.out: the argument must be a bare local variable name",
+                )),
+            }
+        }
+        // ffi.checked_out(<extern-call with ffi.out(var)>, code=var, ok=N
+        // [, errno=true] [, strerror=fn]) -> the raw return value (#2244, §8). The
+        // out-param convention: the status lives in caller memory the boundary
+        // never clobbers, so it is read back AFTER `exitsyscall` and compared to
+        // `ok`. Sema has validated the surface (exactly one `ffi.out` marker,
+        // `code=` names it, mutually-exclusive `errno=`/`strerror=`).
+        "checked_out" => {
+            let (fname, call_args) = extern_call_target(&args[0].value).ok_or_else(|| {
+                err("ffi.checked_out: the argument must be a direct `extern \"c\"` call")
+            })?;
+            // The out-param variable (from the single `ffi.out(var)` marker).
+            let out_var = call_args
+                .iter()
+                .find_map(|a| ffi_out_var(&a.value))
+                .ok_or_else(|| {
+                    err("ffi.checked_out: the wrapped call is missing its `ffi.out(var)` marker")
+                })?;
+            let mut ok = 0i64;
+            let mut errno = false;
+            let mut strerror: Option<String> = None;
+            for a in &args[1..] {
+                match a.name.as_deref() {
+                    // `code=` names the out-param variable; sema has checked it
+                    // matches the `ffi.out(...)` marker, which is where lowering
+                    // reads the variable from, so nothing to do here.
+                    Some("code") => {}
+                    Some("ok") => {
+                        ok = int_literal(&a.value).ok_or_else(|| {
+                            err("ffi.checked_out: `ok` must be an integer literal")
+                        })?;
+                    }
+                    Some("errno") => match &a.value {
+                        Expr::Bool(b, _) => errno = *b,
+                        _ => return Err(err("ffi.checked_out: `errno` must be a bool literal")),
+                    },
+                    Some("strerror") => {
+                        match &a.value {
+                            Expr::Name(n, _) => strerror = Some(n.clone()),
+                            _ => return Err(err(
+                                "ffi.checked_out: `strerror` must be a bare `extern \"c\"` name",
+                            )),
+                        }
+                    }
+                    _ => return Err(err("ffi.checked_out: unexpected argument")),
+                }
+            }
+            let (v, t) = lowerer
+                .lower_extern_call_checked_out(&fname, &call_args, &out_var, ok, errno, strerror)?;
             Ok(Some((v, t)))
         }
         _ => Ok(None),

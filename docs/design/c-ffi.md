@@ -438,13 +438,29 @@ rc   = ffi.checked_code(sqlite3_open(path, out), ok=0)
     ```zap
     db = ffi.checked_code(sqlite3_open(path, out), ok=0, strerror=sqlite3_errstr)
     ```
-- **Out-param** errno / error code (a status reported through an `int*` argument
-  rather than the return value) is deferred to a narrow follow-up: genuinely
-  out-param-only APIs are rare (the common ones, e.g. `getaddrinfo`, also return
-  the code, so `ffi.checked_code` covers them), and an out-param lives in
-  caller-owned memory that `exitsyscall` never clobbers, so it is already
-  inspectable in plain Zap. A dedicated `FFIError ⊂ OSError` stays deferred too
-  (reuse `OSError`). The surface is **Experimental**.
+  - `ffi.checked_out(call, code=var, ok=N [, errno=true] [, strerror=fn])`
+    (#2244) covers a C API that reports failure through an **out-parameter** (an
+    `int*` argument the caller passes by address) rather than the return value.
+    An `ffi.out(var)` marker in the wrapped call names which argument is the
+    out-param; `var` is a bare local of a fixed-width integer type, and `code=`
+    names that same variable. The status lives in caller-owned memory that
+    `exitsyscall` never clobbers, so — unlike the errno convention — there is no
+    gap subtlety: the out-param is read back AFTER the boundary and compared to
+    `ok` (default `0`). On mismatch it raises `OSError "<fn>: error code <code>"`;
+    `errno=true` maps the out-param code through the errno hierarchy
+    (`ENOENT` → `FileNotFoundError`, else `OSError`) and `strerror=fn` renders a
+    library-domain message like `ffi.checked_code`'s hook (the two are mutually
+    exclusive). The raw return value flows out on success. Malformed uses are
+    `ZAP5157` (the `ffi.out` marker), `ZAP5158` (the surface), `ZAP5159`
+    (`errno=`/`strerror=` conflict).
+    ```zap
+    status: int32 = 0
+    data = ffi.checked_out(parse(src, ffi.out(status)), code=status, ok=0)
+    #   status != 0  ->  OSError "parse: error code <status>"
+    ```
+- A dedicated `FFIError ⊂ OSError` subtype and a programmatic
+  `OSError.errno`/`.code` attribute remain tracked follow-ups (reuse `OSError`
+  for now). The surface is **Experimental**.
 
 ---
 
