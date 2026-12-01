@@ -55,10 +55,18 @@ contiguous) and pins that.
 (`cblas_dscal(..., cptr[float64] x, ...)`), which is authoritative at the boundary
 (#542); the runtime pointer handed over is the correct typed element base
 regardless. A **typed** `cptr[T]` for `p.ptr` is NOT done in v1: it would require
-promoting numeric `array[T]` from `Ty::Unknown` to a parameterised sema type (#24,
-deliberately deferred so array arithmetic is not wrongly rejected) AND
-parameterising the handle to `Pin[T]` — inconsistent with the uniform opaque
-handle and well beyond this ticket. Typed `Pin[T]` is a #24-gated follow-up.
+promoting numeric `array[T]` from `Ty::Unknown` to a parameterised sema type — the
+loose typing is a deliberate array-design choice so array arithmetic is not
+wrongly rejected, established by #24 (which BUILT numeric arrays and is CLOSED),
+not an open prerequisite — AND parameterising the handle to `Pin[T]`, inconsistent
+with the uniform opaque handle and well beyond this ticket. Typed `Pin[T]` is
+tracked as #2246, **DEFERRED as a priority call (not blocked)**: the core
+array-sema-type change it needs (parameterise `array[T]`'s sema `Ty`, or recover
+the dtype at the pin site via a side-channel) carries blast radius — the
+array-arithmetic false-rejections the loose typing avoids, or a sema side-channel
+that degrades for `auto`/inferred/returned/reassigned arrays — not justified by a
+low-value compile-time mismatch check the `extern` decl already provides. Revisit
+only if a concrete need arises.
 
 `p.len` is the **element count** (product of all dims, row-major flattened), not a
 byte length — matching how numeric C APIs take counts (BLAS `n`); the byte size is
@@ -148,8 +156,11 @@ sub-issue. A user marshals the real/imag parts as a `float64` array meanwhile.
 - **Silent compacting copy of a strided array** — rejected: breaks write-back and
   hides cost; `array(a)` makes the copy explicit.
 - **Exposing `(ptr, shape, strides)` to C** — deferred: too much surface for v1.
-- **Typed `cptr[T]` for `p.ptr`** — deferred (#24-gated): needs a parameterised
-  numeric-array sema type and a `Pin[T]` handle.
+- **Typed `cptr[T]` for `p.ptr`** (#2246) — DEFERRED as a priority call, **not
+  blocked** (#24 is closed): needs a core array-sema-type change (a parameterised
+  `array[T]` sema type, or a pin-site side-channel) plus a `Pin[T]` handle, whose
+  blast radius isn't justified by the low-value compile-time mismatch check.
+  Revisit only on a concrete need.
 
 ## Stability
 
