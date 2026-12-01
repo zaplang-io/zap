@@ -62,14 +62,28 @@ ENV LLVM_SYS_181_PREFIX=/usr/lib/llvm-18
 # Link Rust's own binary with mold, matching CI's `full` job.
 ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clink-arg=-fuse-ld=mold"
 
+# The source revision this image is built from. CI passes the commit sha
+# (`--build-arg ZAP_BUILD_REV=${{ github.sha }}` in .github/workflows/docker.yml);
+# `make docker-build` and bare `docker build` default it to `dev`. It is declared
+# AFTER the apt/rustup/LLVM layers above so those stay cache-hit, and is consumed
+# by the `cargo build` layer below so that layer — and therefore the published
+# `zap` binary — is rebuilt for every distinct commit. Without this, a buildx
+# `type=gha` cache could serve a stale `cargo build` layer under a fresh commit
+# label, publishing a `:latest` whose compiler predates the labelled source
+# (zaplang-io/zap#2233: six aws-codegen clients failed the gate on a `:latest`
+# whose binary lagged the derive fixes).
+ARG ZAP_BUILD_REV=dev
+
 WORKDIR /src
 COPY . .
 
 # Build the user-facing `zap` CLI in release mode with the default collector —
 # the precise Immix GC (`--features llvm` ⇒ zapc/gc-immix, ticket #116/D-0009).
 # Only the `zap` binary is needed in the image; `--bin zap` skips the internal
-# `zapc` binary's extra link.
-RUN cargo build --release -p zapc --features llvm --bin zap \
+# `zapc` binary's extra link. Echoing ZAP_BUILD_REV ties this layer to the commit
+# sha so it cannot be served stale from the layer cache across commits.
+RUN echo "building zap from rev ${ZAP_BUILD_REV}" \
+    && cargo build --release -p zapc --features llvm --bin zap \
     && strip target/release/zap
 
 # ---------------------------------------------------------------------------
