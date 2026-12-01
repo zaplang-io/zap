@@ -199,6 +199,10 @@ fn index_items(items: &[Item], file: &str, src: &str, out: &mut Vec<Symbol>) {
             }),
             // Bare top-level statements and imports are not symbols.
             Item::Import(_) | Item::Stmt(_) => {}
+            // C FFI `extern`/`link` blocks (FFI-1 / #541): no code-graph symbols
+            // yet — the declarations carry no resolvable implementation until
+            // FFI-2/FFI-3.
+            Item::Extern(_) | Item::Link(_) => {}
             // `when target.*` (I#139): index symbols from every arm so the code
             // graph covers all targets, not just the one being built.
             Item::Cfg(c) => {

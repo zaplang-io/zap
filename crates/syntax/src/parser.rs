@@ -4747,6 +4747,23 @@ impl Parser {
                 }
                 items.push(Item::Cfg(self.parse_cfg_items()))
             }
+            // `extern "c":` / `link:` FFI blocks (FFI-1 / #541, epic #539).
+            // `extern` and `link` are contextual (soft) keywords: block
+            // introducers only in this item-leading slot (confirmed by the
+            // `:`/ABI-string + block marker), ordinary identifiers everywhere
+            // else. Neither block takes decorators (like `when`).
+            TokenKind::Ident(n) if n == "extern" && self.at_extern_block() => {
+                if !decos.is_empty() {
+                    self.error_here(ErrorCode::ZAP2003, "decorators must precede a declaration");
+                }
+                items.push(Item::Extern(self.parse_extern_block()))
+            }
+            TokenKind::Ident(n) if n == "link" && self.at_link_block() => {
+                if !decos.is_empty() {
+                    self.error_here(ErrorCode::ZAP2003, "decorators must precede a declaration");
+                }
+                items.push(Item::Link(self.parse_link_block()))
+            }
             _ => {
                 if !decos.is_empty() {
                     self.error_here(ErrorCode::ZAP2003, "decorators must precede a declaration");
@@ -5057,6 +5074,213 @@ impl Parser {
             target,
             span: self.span_from(start),
         }
+    }
+
+    // --- C FFI: `extern`/`link` blocks (FFI-1 / #541, epic #539) ---
+
+    /// `extern` opens a foreign-function block iff it is item-leading and
+    /// followed by either an ABI string literal then `:` (`extern "c":`), or a
+    /// bare `:` (`extern:`, a missing-ABI form we still recognize so it gets a
+    /// precise diagnostic). Pure lookahead: `extern "<str>"` and `extern :` are
+    /// never a valid identifier use of `extern`, so recognizing them steals no
+    /// existing meaning — `extern = v`, `extern(x)`, `extern.attr`, a bare
+    /// `extern`, a named arg `f(extern=1)` and a field `str extern` all stay
+    /// identifier uses.
+    fn at_extern_block(&self) -> bool {
+        if !self.is_soft_kw("extern") {
+            return false;
+        }
+        match self.peek_nth(1) {
+            TokenKind::Colon => true,
+            TokenKind::Str { .. } => matches!(self.peek_nth(2), TokenKind::Colon),
+            _ => false,
+        }
+    }
+
+    /// `link` opens a linkage block iff it is item-leading and immediately
+    /// followed by `:`. Pure lookahead, mirroring `select`/`do`: no identifier
+    /// use of `link` is statement-leading and `:`-terminated, so `link = v`,
+    /// `link(x)`, `link.attr` and a bare `link` keep their identifier meaning.
+    fn at_link_block(&self) -> bool {
+        self.is_soft_kw("link") && matches!(self.peek_nth(1), TokenKind::Colon)
+    }
+
+    /// Parse an `extern "<abi>":` block (FFI-1 / #541). The leading `extern`
+    /// soft keyword has been confirmed (but not consumed) by [`at_extern_block`].
+    /// Only the `"c"` ABI is accepted; any other string, or a missing/non-string
+    /// ABI, is diagnosed (`ZAP2022`) while still recording what was written so
+    /// the source round-trips. Members are bodyless `def` declarations; a `def`
+    /// with a body is rejected (`ZAP2023`); an empty block is rejected
+    /// (`ZAP2025`).
+    fn parse_extern_block(&mut self) -> ExternBlock {
+        let start = self.peek_span().start;
+        self.expect_soft_kw("extern");
+        let (abi, abi_span) = if let TokenKind::Str { value, .. } = self.peek() {
+            let span = self.peek_span();
+            let value = value.clone();
+            self.bump();
+            (value, span)
+        } else {
+            // Missing (or non-string) ABI: anchor the diagnostic at the `:`/
+            // offending token and carry an empty ABI.
+            let span = self.peek_span();
+            self.error_at(
+                span,
+                ErrorCode::ZAP2022,
+                "an `extern` block requires an ABI string literal (only \"c\" is supported)",
+            );
+            (String::new(), span)
+        };
+        if !abi.is_empty() && abi != "c" {
+            self.error_at(
+                abi_span,
+                ErrorCode::ZAP2022,
+                format!("unsupported extern ABI {abi:?}; only \"c\" is supported"),
+            );
+        }
+        self.expect(&TokenKind::Colon, "':'");
+        self.expect(&TokenKind::Newline, "newline");
+        let mut funcs = Vec::new();
+        if self.eat(&TokenKind::Indent) {
+            self.skip_newlines();
+            while !self.is(&TokenKind::Dedent) && !self.at_eof() {
+                let before = self.pos;
+                if self.is_kw(Keyword::Def) {
+                    funcs.push(self.parse_extern_fn());
+                } else {
+                    self.error_here(
+                        ErrorCode::ZAP2008,
+                        "an `extern` block may only contain bodyless `def` declarations",
+                    );
+                    self.bump();
+                }
+                self.skip_newlines();
+                if self.pos == before {
+                    self.bump();
+                }
+            }
+            self.expect(&TokenKind::Dedent, "end of block");
+        }
+        let span = self.span_from(start);
+        if funcs.is_empty() {
+            self.error_at(
+                span,
+                ErrorCode::ZAP2025,
+                "an `extern` block must declare at least one `def`",
+            );
+        }
+        ExternBlock {
+            abi,
+            abi_span,
+            funcs,
+            span,
+        }
+    }
+
+    /// Parse one bodyless foreign-function declaration inside an `extern` block
+    /// (FFI-1 / #541): `def NAME(params) [ -> ret ]` with no body. Reuses the
+    /// ordinary type-first [`Self::parse_params`] grammar. A trailing `:` (a
+    /// body block) is rejected with `ZAP2023` and skipped for recovery.
+    fn parse_extern_fn(&mut self) -> ExternFn {
+        let start = self.peek_span().start;
+        self.expect_kw(Keyword::Def, "'def'");
+        let name = self.ident("function name");
+        self.expect(&TokenKind::LParen, "'('");
+        let params = self.parse_params();
+        self.expect(&TokenKind::RParen, "')'");
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type())
+        } else {
+            None
+        };
+        if self.is(&TokenKind::Colon) {
+            self.error_here(
+                ErrorCode::ZAP2023,
+                "an `extern` function declaration must not have a body",
+            );
+            // Recover: consume and discard the stray block.
+            let _ = self.parse_block();
+        } else if !self.at_eof() && !self.is(&TokenKind::Dedent) {
+            self.expect(&TokenKind::Newline, "newline after extern declaration");
+        }
+        ExternFn {
+            name,
+            params,
+            ret,
+            span: self.span_from(start),
+        }
+    }
+
+    /// Parse a `link:` block of linkage directives (FFI-1 / #541). The leading
+    /// `link` soft keyword has been confirmed by [`at_link_block`]. Each member
+    /// is `system`/`static`/`source` (contextual keywords, local to this block)
+    /// followed by a string argument; an unknown directive keyword or a
+    /// non-string argument is diagnosed (`ZAP2024`), and an empty block is
+    /// rejected (`ZAP2025`).
+    fn parse_link_block(&mut self) -> LinkBlock {
+        let start = self.peek_span().start;
+        self.expect_soft_kw("link");
+        self.expect(&TokenKind::Colon, "':'");
+        self.expect(&TokenKind::Newline, "newline");
+        let mut items = Vec::new();
+        if self.eat(&TokenKind::Indent) {
+            self.skip_newlines();
+            while !self.is(&TokenKind::Dedent) && !self.at_eof() {
+                let before = self.pos;
+                let item_start = self.peek_span().start;
+                let kind = match self.peek() {
+                    TokenKind::Ident(n) if n == "system" => Some(LinkKind::System),
+                    TokenKind::Ident(n) if n == "static" => Some(LinkKind::Static),
+                    TokenKind::Ident(n) if n == "source" => Some(LinkKind::Source),
+                    _ => None,
+                };
+                match kind {
+                    Some(kind) => {
+                        self.bump(); // the directive keyword
+                        let value = if let TokenKind::Str { value, .. } = self.peek() {
+                            let v = value.clone();
+                            self.bump();
+                            v
+                        } else {
+                            self.error_here(
+                                ErrorCode::ZAP2024,
+                                format!("`{}` requires a string argument", kind.as_str()),
+                            );
+                            String::new()
+                        };
+                        if !self.at_eof() && !self.is(&TokenKind::Dedent) {
+                            self.expect(&TokenKind::Newline, "newline after link directive");
+                        }
+                        items.push(LinkItem {
+                            kind,
+                            value,
+                            span: self.span_from(item_start),
+                        });
+                    }
+                    None => {
+                        self.error_here(
+                            ErrorCode::ZAP2024,
+                            "a `link` directive must be `system`, `static`, or `source`",
+                        );
+                        self.bump();
+                    }
+                }
+                self.skip_newlines();
+                if self.pos == before {
+                    self.bump();
+                }
+            }
+            self.expect(&TokenKind::Dedent, "end of block");
+        }
+        let span = self.span_from(start);
+        if items.is_empty() {
+            self.error_at(
+                span,
+                ErrorCode::ZAP2025,
+                "a `link` block must declare at least one directive",
+            );
+        }
+        LinkBlock { items, span }
     }
 
     fn parse_struct(&mut self, decorators: Vec<Decorator>, is_value: bool) -> StructDef {
@@ -10918,5 +11142,255 @@ def main():
         assert!(matches!(&st[4], Stmt::Unsafe { .. }));
         assert!(matches!(&st[5], Stmt::Spawn { .. }));
         assert!(matches!(&st[6], Stmt::Cfg(_)));
+    }
+
+    // ----------------------------------------------------------------------
+    // C FFI: `extern`/`link` surface syntax (FFI-1 / #541, epic #539).
+    //
+    // Walled-garden intent documentation: the positive block proves the full
+    // §3 surface parses into the expected AST; each negative asserts its own
+    // diagnostic code; and the soft-keyword block proves `extern`/`link`/
+    // `system`/`static`/`source` stay ordinary identifiers everywhere else
+    // (the strictly-widening contextual-keyword contract, epic #1413).
+    // ----------------------------------------------------------------------
+
+    fn only_extern(m: &Module) -> &ExternBlock {
+        m.items
+            .iter()
+            .find_map(|i| match i {
+                Item::Extern(e) => Some(e),
+                _ => None,
+            })
+            .expect("an extern block")
+    }
+
+    fn only_link(m: &Module) -> &LinkBlock {
+        m.items
+            .iter()
+            .find_map(|i| match i {
+                Item::Link(l) => Some(l),
+                _ => None,
+            })
+            .expect("a link block")
+    }
+
+    fn codes(src: &str) -> Vec<ErrorCode> {
+        let (_m, perrs, lerrs) = parse_str(src);
+        assert!(lerrs.is_empty(), "unexpected lex errors: {lerrs:?}");
+        perrs.iter().map(|e| e.code).collect()
+    }
+
+    #[test]
+    fn extern_and_link_blocks_parse_together() {
+        // Both blocks in one module; multiple extern defs; a void and a
+        // non-void return; a zero-arg and a multi-arg signature; a generic type
+        // argument `cptr[T]`; and all three link forms.
+        let src = "\
+extern \"c\":
+    def sum_of_squares(int64 n) -> int64
+    def PQconnectdb(cstr dsn) -> cptr[PGconn]
+    def PQstatus(cptr[PGconn] conn) -> int32
+    def PQfinish(cptr[PGconn] conn) -> void
+    def now() -> int64
+    def init()
+
+link:
+    system \"pq\"
+    static \"pq\"
+    source \"csrc/shim.c\"
+";
+        let m = parse_ok(src);
+
+        let e = only_extern(&m);
+        assert_eq!(e.abi, "c");
+        assert_eq!(e.funcs.len(), 6);
+
+        // zero-arg, non-void
+        assert_eq!(e.funcs[0].name, "sum_of_squares");
+        assert_eq!(e.funcs[0].params.len(), 1);
+        assert!(matches!(&e.funcs[0].ret, Some(Type::Named { name, .. }) if name == "int64"));
+
+        // generic type-arg return `cptr[PGconn]`
+        let Some(Type::Named { name, args, .. }) = &e.funcs[1].ret else {
+            panic!("expected a named return type");
+        };
+        assert_eq!(name, "cptr");
+        assert_eq!(args.len(), 1);
+        assert!(matches!(&args[0], Type::Named { name, .. } if name == "PGconn"));
+
+        // generic type-arg param `cptr[PGconn]`, void return
+        assert_eq!(e.funcs[3].name, "PQfinish");
+        let Some(Type::Named { name, args, .. }) = &e.funcs[3].params[0].ty else {
+            panic!("param type");
+        };
+        assert_eq!((name.as_str(), args.len()), ("cptr", 1));
+        assert!(matches!(&e.funcs[3].ret, Some(Type::Named { name, .. }) if name == "void"));
+
+        // zero-arg, non-void (`now`) and zero-arg, no-return (`init`)
+        assert!(e.funcs[4].params.is_empty());
+        assert!(e.funcs[5].ret.is_none());
+
+        let l = only_link(&m);
+        assert_eq!(l.items.len(), 3);
+        assert_eq!(l.items[0].kind, LinkKind::System);
+        assert_eq!(l.items[0].value, "pq");
+        assert_eq!(l.items[1].kind, LinkKind::Static);
+        assert_eq!(l.items[2].kind, LinkKind::Source);
+        assert_eq!(l.items[2].value, "csrc/shim.c");
+    }
+
+    #[test]
+    fn extern_block_with_single_multi_arg_signature() {
+        let src = "\
+extern \"c\":
+    def write(int32 fd, cptr[cvoid] buf, c_size len) -> c_size
+";
+        let m = parse_ok(src);
+        let e = only_extern(&m);
+        assert_eq!(e.funcs.len(), 1);
+        assert_eq!(e.funcs[0].params.len(), 3);
+        let names: Vec<&str> = e.funcs[0].params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["fd", "buf", "len"]);
+    }
+
+    #[test]
+    fn link_forms_parse_separately() {
+        for (src, kind, value) in [
+            ("link:\n    system \"ssl\"\n", LinkKind::System, "ssl"),
+            ("link:\n    static \"z\"\n", LinkKind::Static, "z"),
+            (
+                "link:\n    source \"vendor/a.c\"\n",
+                LinkKind::Source,
+                "vendor/a.c",
+            ),
+        ] {
+            let m = parse_ok(src);
+            let l = only_link(&m);
+            assert_eq!(l.items.len(), 1);
+            assert_eq!(l.items[0].kind, kind);
+            assert_eq!(l.items[0].value, value);
+        }
+    }
+
+    #[test]
+    fn repr_c_struct_parses_via_decorator_machinery() {
+        // `@repr(c)` must PARSE on a struct through the existing decorator
+        // machinery (FFI-2 / #542 attaches its C-layout meaning; FFI-1 only
+        // proves it parses, with no validation).
+        let src = "\
+@repr(c)
+struct Timespec:
+    int64 tv_sec
+    int64 tv_nsec
+";
+        let m = parse_ok(src);
+        let Item::Struct(s) = &m.items[0] else {
+            panic!("expected a struct");
+        };
+        assert_eq!(s.decorators.len(), 1);
+        assert_eq!(s.decorators[0].name, "repr");
+        assert_eq!(s.decorators[0].args.len(), 1);
+        assert_eq!(s.fields.len(), 2);
+    }
+
+    #[test]
+    fn extern_unknown_abi_is_rejected() {
+        // Only "c" is accepted in FFI-1; every other ABI string is reserved.
+        assert!(codes("extern \"rust\":\n    def f() -> void\n").contains(&ErrorCode::ZAP2022));
+    }
+
+    #[test]
+    fn extern_missing_abi_is_rejected() {
+        // A bare `extern:` (no ABI string) is still recognized as the block so
+        // it gets the precise missing-ABI diagnostic rather than a generic one.
+        assert!(codes("extern:\n    def f() -> void\n").contains(&ErrorCode::ZAP2022));
+    }
+
+    #[test]
+    fn extern_non_string_abi_is_rejected() {
+        // A non-string ABI is not a valid extern block; it must not be accepted.
+        let (m, perrs, _l) = parse_str("extern 5:\n    def f() -> void\n");
+        assert!(!perrs.is_empty(), "a non-string ABI must be a parse error");
+        assert!(
+            !m.items.iter().any(|i| matches!(i, Item::Extern(_))),
+            "`extern 5:` must not parse as an extern block"
+        );
+    }
+
+    #[test]
+    fn extern_fn_with_body_is_rejected() {
+        let src = "\
+extern \"c\":
+    def f() -> void:
+        pass
+";
+        assert!(codes(src).contains(&ErrorCode::ZAP2023));
+    }
+
+    #[test]
+    fn link_unknown_directive_is_rejected() {
+        assert!(codes("link:\n    dynamic \"pq\"\n").contains(&ErrorCode::ZAP2024));
+    }
+
+    #[test]
+    fn link_non_string_argument_is_rejected() {
+        assert!(codes("link:\n    system pq\n").contains(&ErrorCode::ZAP2024));
+    }
+
+    #[test]
+    fn empty_extern_block_is_rejected() {
+        assert!(codes("extern \"c\":\n    pass\n").contains(&ErrorCode::ZAP2025));
+    }
+
+    #[test]
+    fn empty_link_block_is_rejected() {
+        assert!(codes("link:\n    pass\n").contains(&ErrorCode::ZAP2025));
+    }
+
+    #[test]
+    fn extern_and_link_are_usable_as_plain_identifiers() {
+        // Strictly-widening contract: `extern`/`link`/`system`/`static`/
+        // `source` stay ordinary identifiers everywhere outside the block slot
+        // — struct fields, params, named-arg labels, member reads, assignment
+        // targets and general expressions.
+        let src = "\
+struct S:
+    int64 extern
+    int64 link
+    int64 system
+    int64 static
+    int64 source
+
+def main():
+    auto extern = 1
+    auto link = extern + 1
+    auto system = f(static=link, source=2)
+    print(extern.bit_length())
+";
+        let m = parse_ok(src);
+        // No FFI blocks were produced — every word stayed an identifier.
+        assert!(!m
+            .items
+            .iter()
+            .any(|i| matches!(i, Item::Extern(_) | Item::Link(_))));
+        let Item::Struct(s) = &m.items[0] else {
+            panic!("expected a struct");
+        };
+        let names: Vec<&str> = s.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["extern", "link", "system", "static", "source"]);
+        // `extern`/`link` as declared locals and in expressions.
+        let st = fn_stmts(&m, "main");
+        assert!(matches!(&st[0], Stmt::Let { name, .. } if name == "extern"));
+        assert!(matches!(&st[1], Stmt::Let { name, .. } if name == "link"));
+    }
+
+    #[test]
+    fn link_directive_words_are_identifiers_outside_a_link_block() {
+        // `system`/`static`/`source` are contextual only *inside* a `link`
+        // block; as a leading statement word they are ordinary identifiers.
+        let m = parse_ok("def main():\n    auto system = 1\n    static(system)\n");
+        let st = fn_stmts(&m, "main");
+        assert!(matches!(&st[0], Stmt::Let { name, .. } if name == "system"));
+        assert!(matches!(&st[1], Stmt::Expr(_)));
     }
 }

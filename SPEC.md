@@ -1530,6 +1530,54 @@ the (gated) hosted write path. These verbs are **experimental** (the 1.0 CLI
 surface is frozen, D-0076, so they are additive). Full design in
 `design/0027-registry.md`.
 
+### 13.1 C foreign-function interface — surface syntax (experimental, FFI-1 / #541)
+
+Zap calls existing C libraries through a plain, link-time **C FFI** (the Rust
+`extern "C"` / Go cgo / Zig model — not a plugin ABI), so a C-backed package
+binds the library once instead of reimplementing the wire protocol. The full
+design, including the GC/scheduler boundary contract, is in
+`docs/design/c-ffi.md`; it ships **Experimental** (STABILITY.md §1.5/§4). This
+section specifies only the **surface syntax** (FFI-1); the type/ABI mapping and
+`@repr(c)` (FFI-2 / #542) and the codegen boundary (FFI-3 / #543) land later, so
+in FFI-1 the blocks **parse and are carried but have no semantic effect** — the
+front end accepts and otherwise ignores them.
+
+Raw foreign declarations live in an `extern "<abi>":` block of **bodyless**
+`def` declarations (type-first, D-0003); linkage lives in a `link:` block:
+
+```python
+extern "c":
+    def sum_of_squares(int64 n) -> int64
+    def PQconnectdb(cstr dsn) -> cptr[PGconn]
+    def PQstatus(cptr[PGconn] conn) -> int32
+    def PQfinish(cptr[PGconn] conn) -> void
+
+link:
+    system "pq"               # link a system library  (-lpq)
+    # static "pq"             # link a static archive   (libpq.a)
+    # source "csrc/shim.c"    # compile + link vendored C source
+```
+
+- The ABI string names the calling convention. FFI-1 accepts only `"c"`; any
+  other ABI string is a diagnostic (`ZAP2022`), reserving future ABIs. A
+  missing or non-string ABI is likewise rejected.
+- An `extern` `def` is a **declaration only** — its implementation lives in the
+  linked C library — so it carries no body; a trailing `:` body is a diagnostic
+  (`ZAP2023`).
+- A `link` directive is one of `system "name"`, `static "name"`, or
+  `source "path"`; an unknown directive keyword or a non-string argument is a
+  diagnostic (`ZAP2024`). An empty `extern`/`link` block is rejected (`ZAP2025`).
+- The FFI type vocabulary `cstr`, `cptr[T]`, `cvoid`, `void`, and the `c_*`
+  platform aliases (`c_int`, `c_long`, `c_size`, `c_char`) appears in a
+  signature as an **ordinary type expression** with no special meaning in
+  FFI-1; the type/ABI mapping is FFI-2 (§4 of `docs/design/c-ffi.md`).
+- C-compatible aggregates use a `@repr(c)` decorator (parsed through the
+  ordinary decorator machinery; its C-layout meaning is FFI-2).
+
+`extern`, `link`, and the directive words `system`/`static`/`source` are
+**contextual keywords**: they are recognized only in these block slots and stay
+ordinary identifiers everywhere else.
+
 ## 14. Regular expressions (D-0010)
 
 Perl-style literals with PCRE2; `m`/`s` prefixes required. Full details in
@@ -2323,7 +2371,9 @@ programmatically; `zap inspect <pid>` triggers them against a running process.
 `select`, `case`, `close`, `struct`, `interface`, `enum`, `annotation`,
 `decorator`, `import`, `python`, `m`, `s`
 (contextual, before a delimiter; `detached` is likewise contextual, only after
-`spawn`; `pass` and `del` are also contextual statement-position words, not
+`spawn`; `extern`/`link` and the C-FFI linkage words `system`/`static`/`source`
+are contextual too, recognized only in an `extern`/`link` block slot — §13.1,
+FFI-1 / #541; `pass` and `del` are also contextual statement-position words, not
 reserved — see §6), and the type keywords (`int32`, `int64`,
 `float32`, `float64`, `i32`, `i64`, `f32`, `f64`, `bool`, `char`, `str`,
 `bytes`, `bigint`, `complex`, `list`, `dict`, `set`, `heap`, `array`).
@@ -2356,6 +2406,7 @@ change), **I** Internal (no contract). Sections marked **S** are **frozen for
 | `set` type (literals, comprehensions, `set[T]()`/`set(iterable)` ctors) | Locked (#608/#609, D16/D17) | **S** |
 | C-style bitfields on `value struct` | Locked (D-0068) | **E** |
 | `when target.*` conditional compilation | Shipped Phase 1 (D-0079) | **E** |
+| C FFI `extern`/`link` surface syntax | Surface only (FFI-1 / #541) | **E** |
 | `**kwargs` arbitrary named args | Deferred (D-0038) | n/a |
 
 ### Absolute socket deadlines and cancellation (#558, #559; D-0099)

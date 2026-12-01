@@ -50,6 +50,18 @@ fn syntax_codes() {
         "def main():\n    match 1:\n        case 1 as _:\n            pass\n",
         "ZAP2021",
     );
+    // C FFI `extern`/`link` surface diagnostics (FFI-1 / #541).
+    // An unsupported extern ABI (only "c" is accepted).
+    assert_code("extern \"rust\":\n    def f() -> void\n", "ZAP2022");
+    // A body on an extern function declaration.
+    assert_code(
+        "extern \"c\":\n    def f() -> void:\n        pass\n",
+        "ZAP2023",
+    );
+    // An unknown link directive keyword.
+    assert_code("link:\n    dynamic \"pq\"\n", "ZAP2024");
+    // An empty extern block.
+    assert_code("extern \"c\":\n    pass\n", "ZAP2025");
 }
 
 #[test]

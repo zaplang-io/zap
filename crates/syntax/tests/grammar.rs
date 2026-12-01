@@ -414,6 +414,20 @@ const CORPUS: &[Case] = &[
     case("type_alias", Accept, "type Pair[T] = (T, T)\n"),                       // generic alias, #606
     case("type_alias", Accept, "type Ids = list[int64]\n"),                      // collection target, #606
     case("type_alias", Reject, "type Row =\n"),                                  // missing target type
+    // ---- C FFI: extern/link blocks (FFI-1 / #541) ----
+    case("extern_block", Accept, "extern \"c\":\n    def f(int64 n) -> int64\n"),           // FFI-1
+    case("extern_block", Accept, "extern \"c\":\n    def g()\n    def h() -> void\n"),       // multi, void/no-ret
+    case("extern_block", Reject, "extern \"rust\":\n    def f() -> void\n"),                 // unknown ABI (ZAP2022)
+    case("extern_block", Reject, "extern:\n    def f() -> void\n"),                          // missing ABI (ZAP2022)
+    case("extern_block", Reject, "extern \"c\":\n    pass\n"),                               // empty block (ZAP2025)
+    case("extern_fn", Accept, "extern \"c\":\n    def PQfinish(cptr[PGconn] conn) -> void\n"), // generic type-arg
+    case("extern_fn", Reject, "extern \"c\":\n    def f() -> void:\n        pass\n"),         // body (ZAP2023)
+    case("link_block", Accept, "link:\n    system \"pq\"\n"),                                // FFI-1
+    case("link_block", Accept, "link:\n    static \"z\"\n    source \"a.c\"\n"),             // static + source
+    case("link_block", Reject, "link:\n    pass\n"),                                         // empty block (ZAP2025)
+    case("link_item", Accept, "link:\n    source \"csrc/shim.c\"\n"),                        // source path
+    case("link_item", Reject, "link:\n    dynamic \"pq\"\n"),                                // unknown directive (ZAP2024)
+    case("link_item", Reject, "link:\n    system pq\n"),                                     // non-string arg (ZAP2024)
     case("annotation_def", Accept, "annotation Meta:\n    int64 x\n"),
     case("struct_def", Reject, "struct P\n    int64 x\n"),                      // missing ':'
 

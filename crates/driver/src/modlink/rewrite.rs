@@ -101,6 +101,11 @@ impl Rewriter<'_> {
                 self.stmt(st, &HashSet::new(), &HashSet::new());
             }
             Item::Import(_) => {}
+            // C FFI `extern`/`link` blocks (FFI-1 / #541): inert at link time.
+            // An extern function name is the *C* symbol as written and must not
+            // be module-mangled; the signature types and link directives gain
+            // meaning only in FFI-2/FFI-3, so nothing is rewritten here yet.
+            Item::Extern(_) | Item::Link(_) => {}
             Item::Cfg(_) => unreachable!("cfg resolved before linking"),
         }
     }

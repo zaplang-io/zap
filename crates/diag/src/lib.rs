@@ -308,6 +308,26 @@ define_codes! {
          matched value to `name`, in scope in the arm body and its guard. The \
          name cannot be `_` (use the pattern without `as` to discard), a \
          dotted/qualified name, or any non-identifier token.";
+    ZAP2022 = 2022 : "invalid extern ABI",
+        "An `extern \"<abi>\":` block declares foreign functions for a named \
+         ABI (C FFI, FFI-1 / #541). The ABI must be a string literal, and in \
+         this toolchain version only \"c\" is supported — other ABI names are \
+         reserved for future work. Write `extern \"c\":`.";
+    ZAP2023 = 2023 : "extern function must not have a body",
+        "A `def` inside an `extern` block is a bodyless foreign-function \
+         *declaration* — its implementation lives in the linked C library \
+         (FFI-1 / #541). Write the signature only, e.g. \
+         `def PQfinish(cptr[PGconn] conn) -> void`, with no trailing `:` block.";
+    ZAP2024 = 2024 : "invalid link directive",
+        "A `link:` block contains linkage directives, each one of `system \
+         \"name\"`, `static \"name\"`, or `source \"path\"` (C FFI, FFI-1 / \
+         #541). The directive keyword must be one of those three and its \
+         argument must be a string literal.";
+    ZAP2025 = 2025 : "empty FFI block",
+        "An `extern`/`link` block must declare at least one member (C FFI, \
+         FFI-1 / #541): an `extern` block needs at least one `def` \
+         declaration, and a `link` block at least one `system`/`static`/\
+         `source` directive. Remove the empty block or add a member.";
 
     // ---- ZAP3xxx — name resolution / imports -------------------------------
     ZAP3001 = 3001 : "unknown name",
