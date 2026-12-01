@@ -84,6 +84,10 @@ jobs:
           context: .
           load: true
           tags: zap-local:smoke
+          # Ties the `cargo build` layer to this commit so the cache can never
+          # serve a stale `zap` binary under a fresh label (zaplang-io/zap#2233).
+          build-args: |
+            ZAP_BUILD_REV=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -101,5 +105,10 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Same commit sha as the smoke build above, so this step cache-hits
+          # that fresh `cargo build` layer and publishes the exact binary that
+          # was smoke-tested — never a stale one (zaplang-io/zap#2233).
+          build-args: |
+            ZAP_BUILD_REV=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
