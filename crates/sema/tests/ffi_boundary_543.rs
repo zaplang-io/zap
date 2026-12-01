@@ -62,6 +62,19 @@ fn extern_c_pointer_and_cstr_params_resolve() {
 }
 
 #[test]
+fn extern_c_void_and_cvoid_returns_are_allowed() {
+    // A no-value C function may be written `-> void` or `-> cvoid` (both the C
+    // `void`); neither is a GC value, so the boundary accepts them. This pins the
+    // grammar-coverage `extern_fn` example (`-> void`) against the FFI-3 gate.
+    assert_ok(
+        "@repr(c)\nstruct PGconn:\n    int64 tag\n\
+         extern \"c\":\n    def PQfinish(cptr[PGconn] conn) -> void\n    \
+         def c_free(cptr[cvoid] p) -> cvoid\n\
+         def main():\n    print(0)\n",
+    );
+}
+
+#[test]
 fn extern_c_call_arity_is_checked() {
     // Too few / too many arguments to an extern function are a call error, just
     // like any free function (the sig is in the ordinary name-dispatch table).

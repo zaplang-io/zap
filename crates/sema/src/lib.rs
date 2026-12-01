@@ -1596,6 +1596,12 @@ fn non_c_abi_extern_reason(ty: &Ty, repr_c_names: &HashSet<&str>, is_ret: bool) 
         | Ty::Char
         | Ty::CPtr(_)
         | Ty::CStr => None,
+        // An unresolved type (`resolve_type` returned `Unknown` — an opaque /
+        // forward-declared C handle, or a name it already diagnosed) is accepted
+        // permissively, mirroring the `cptr[Unknown]` stance (#542): the authority
+        // on an unknown type is `resolve_type`'s own diagnostic, so this gate does
+        // not pile a second error on, nor guess that an opaque type is a GC value.
+        Ty::Unknown => None,
         // `void` / `cvoid`: valid only as a return (a no-value function). As a
         // parameter it has no storage — use `cptr[cvoid]` for an opaque `void*`.
         Ty::Unit | Ty::CVoid if is_ret => None,
@@ -4962,7 +4968,12 @@ impl Checker {
                 // `cstr` → `const char*`; `cvoid` → C `void` (opaque, valueless;
                 // meaningful as `cptr[cvoid]` and a no-value return). Both nullary.
                 "cstr" => Ty::CStr,
-                "cvoid" => Ty::CVoid,
+                // `cvoid` and the bare keyword `void` both denote the C `void`
+                // (opaque, valueless): meaningful as a `cptr[cvoid]` and as a
+                // no-value `extern` return (`-> void` / `-> cvoid`). FFI-1 parses
+                // `void` in a signature as an ordinary type expression; it is the
+                // same type as `cvoid`.
+                "cvoid" | "void" => Ty::CVoid,
                 // `cptr[T]` → raw non-GC `T*`. Exactly one type argument is
                 // required; a bare `cptr` (or a multi-argument one) is a precise
                 // diagnostic (ZAP4098), recorded here and drained once in
