@@ -30,7 +30,8 @@ fn lower_main_insts(src: &str) -> Vec<Inst> {
         .collect()
 }
 
-/// The diagnostic codes a lowering produces (for the ZAP5156 complex guard).
+/// The diagnostic codes a lowering produces (used to assert a complex-array pin
+/// now lowers with NO diagnostic — #2247 lifted the former ZAP5156 guard).
 #[track_caller]
 fn lower_codes(src: &str) -> Vec<String> {
     let (ast, perrs, lerrs) = parse_str(src);
@@ -111,18 +112,35 @@ fn pin_array_pin_is_a_throwing_call_under_try() {
 }
 
 #[test]
-fn pin_complex_array_is_rejected_zap5156() {
-    // `complex128` is deferred (its in-array layout is not yet verified against the
-    // C `double _Complex` ABI), so pinning an `array[complex]` is a lowering-stage
-    // ZAP5156 rejection (sema can't catch it — the array is `Ty::Unknown` there).
+fn pin_complex_array_borrows_like_the_real_dtypes() {
+    // #2247 lifts the former #2237/ZAP5156 deferral: a `complex128` element is two
+    // contiguous f64 lanes `(re, im)` — 16 bytes, byte-identical to C99 `double
+    // _Complex` (verified by the `borrow_complex` golden) — so `with pin` on an
+    // `array[complex]` now lowers through the SAME dtype-agnostic array path as any
+    // real dtype, with no diagnostic. (`lower_codes` asserts no lowering error via
+    // `lower_main_insts`, which already requires `errs.is_empty()`.)
+    let insts = lower_main_insts(
+        "extern \"c\":\n    def c_sum(cptr[cvoid] p, int64 n) -> float64\n\
+         def main():\n    auto z = array[complex]([complex(1.0, 2.0)])\n    with pin(z) as p:\n        \
+         c_sum(p.ptr, p.len)\n",
+    );
+    // Same accessors as every other numeric array — no complex special-casing.
+    assert_eq!(
+        calls_to(&insts, "zap_ffi_pin_array"),
+        1,
+        "a complex array pins its element buffer like any dtype"
+    );
+    assert_eq!(calls_to(&insts, "zap_ffi_array_ptr"), 1);
+    assert_eq!(calls_to(&insts, "zap_ffi_array_count"), 1);
+    // And no ZAP5156 (or any other) lowering diagnostic is produced.
     let codes = lower_codes(
         "extern \"c\":\n    def c_sum(cptr[cvoid] p, int64 n) -> float64\n\
          def main():\n    auto z = array[complex]([complex(1.0, 2.0)])\n    with pin(z) as p:\n        \
          c_sum(p.ptr, p.len)\n",
     );
     assert!(
-        codes.iter().any(|c| c == "ZAP5156"),
-        "pinning a complex array must be rejected with ZAP5156, got: {codes:?}"
+        codes.is_empty(),
+        "pinning a complex array now lowers with no diagnostic, got: {codes:?}"
     );
 }
 

@@ -1705,22 +1705,14 @@ impl<'a> FnLower<'a> {
         //    the total ELEMENT count. A non-contiguous/strided array raises a
         //    catchable `ValueError` from the pin call, which is therefore emitted
         //    as a throwing call so the raise unwinds an enclosing `with pin`/`try`.
+        //    This includes `complex128` (#2247): its element is two contiguous f64
+        //    lanes `(re, im)` — 16 bytes, byte-identical to C99 `double _Complex`
+        //    (C99 §6.2.5p13), verified by the `borrow_complex` golden — so it pins
+        //    like the real dtypes with no compiler involvement (the runtime
+        //    `(ptr, len)` path is dtype-agnostic: `zap_ffi_array_ptr` advances by
+        //    `zap_array_elem_size(dtype)`, which is 16 for complex).
         let is_bytearray = matches!(bt, Ty::ByteArray);
         let is_array = matches!(bt, Ty::Array(..));
-        // #2237 v1 marshals the real fixed-width dtypes only. A `complex128` array
-        // is deferred (ZAP5156): its in-array element layout is not yet verified
-        // against the C `double _Complex` / `fftw_complex` ABI, so rather than hand
-        // C a possibly-mislaid-out buffer, reject it at the pin site. The dtype is
-        // known here (sema sees the array as `Ty::Unknown`, #24), so this guard
-        // lives in lowering.
-        if matches!(bt, Ty::Array(Dtype::Complex, _)) {
-            return Err(err_code(
-                zapc_diag::ErrorCode::ZAP5156,
-                "`with pin` does not yet support a `complex128` array — its element \
-                 layout is not yet verified against the C `double _Complex` ABI \
-                 (#2237 follow-up); marshal the real/imag parts as a `float64` array",
-            ));
-        }
         // Record the buffer in the FFI pin table BEFORE anything that could
         // allocate (and thus trigger a collection): once pinned, the pin pass
         // marks it in place and the evacuator never moves it. The pin call returns

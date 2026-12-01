@@ -1729,8 +1729,12 @@ when `obj` is collected (RAII-via-GC, reusing ticket #92). A malformed `ffi.*` c
 is `ZAP5147`. `with pin(...)` additionally accepts a `bytearray` (its separate
 contiguous data buffer pinned as a `(ptr, len)` borrow). `ffi.on_finalize` is the
 accepted v1 finalizer surface; a `@c_free` decorator is a possible future
-ergonomic sugar, not in v1. Numeric-`array` → `(ptr, len)` marshalling is a
-tracked follow-up (#2237).
+ergonomic sugar, not in v1. `with pin(...)` also borrows a **contiguous numeric
+`array[T]`** as a `(ptr, len)` pair — `p.ptr` the first element's typed base,
+`p.len` the element count — for every supported dtype including `complex128`
+(whose `(re, im)` f64-pair element is byte-identical to C99 `double _Complex`,
+#2237/#2247); a non-contiguous/strided view raises a catchable `ValueError`
+(§4 of `docs/design/c-ffi.md`).
 
 ### 13.5 C FFI — errors to typed exceptions (experimental, FFI-5 / #545)
 

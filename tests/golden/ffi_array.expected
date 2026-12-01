@@ -1,5 +1,7 @@
 == case: borrow_bool ==
 4 6
+== case: borrow_complex ==
+1007.0 2
 == case: borrow_f32 ==
 8.0 3
 == case: borrow_f64 ==

@@ -99,27 +99,30 @@ BLAS `scal`/`axpy` contract). This interlocks with (A): borrow-not-copy ⟹ must
 contiguous ⟹ strided rejected. For a contiguous slice *view* (`off != 0`), a write
 aliases the parent buffer too — correct view semantics.
 
-### E. complex128 — deferred (ZAP5156)
+### E. complex128 — deferred (ZAP5156), then LIFTED (#2247)
 
-v1 supports the real fixed-width dtypes (`int8/16/32/64`, `uint8/16/32/64`,
-`float32/64`, `bool`) and **defers `complex128`**. Zap's complex128 element is two
-contiguous `f64` lanes `(re, im)`, 16 bytes, which SHOULD match the C99 `double
-_Complex` / `fftw_complex` representation (C99 §6.2.5p13) — but that in-array ABI
-match is unverified from here against a real fftw / BLAS-z shim, and complex is not
-in the normative `docs/design/c-ffi.md` §4 mapping, so rather than hand C a
-possibly-mislaid-out buffer, `with pin(array[complex128])` is **rejected at the
-lowering stage with ZAP5156** ("element type not yet supported for C marshalling").
-Shipping the unambiguous dtypes now and adding complex deliberately later is
-backward-compatible and lower-risk. The complex follow-up (verify the layout
-against an fftw / BLAS-z shim, then drop the ZAP5156 guard) is tracked as a #539
-sub-issue. A user marshals the real/imag parts as a `float64` array meanwhile.
+v1 shipped the real fixed-width dtypes (`int8/16/32/64`, `uint8/16/32/64`,
+`float32/64`, `bool`) and initially **deferred `complex128`**: Zap's complex128
+element is two contiguous `f64` lanes `(re, im)`, 16 bytes, which SHOULD match the
+C99 `double _Complex` / `fftw_complex` representation (C99 §6.2.5p13) — but that
+in-array ABI match was unverified against a real shim, so rather than hand C a
+possibly-mislaid-out buffer, `with pin(array[complex128])` was rejected at the
+lowering stage with ZAP5156.
+
+**Lifted by #2247** (`decisions/runtime/2247-complex128-marshalling.md`): a native
+`zap_ffitest_complex_checksum` shim reads the borrowed buffer as a real
+`double _Complex *` with distinct per-lane weights and the `borrow_complex` golden
+confirms the Zap-side value is reproduced byte-for-byte on x86-64 and aarch64. The
+ZAP5156 guard is dropped, `complex128 → cptr[cvoid]` (16-byte `(re, im)`) is added
+to the §4 mapping, and a complex array now pins through the same dtype-agnostic
+runtime path as every real dtype.
 
 ## Diagnostics
 
-- **ZAP5156** (new) — a lowering-stage rejection of `with pin(array[complex128])`
-  (§E). It lives in lowering because the dtype is known only there (sema sees the
-  array as `Ty::Unknown`, #24). ZAP5153–5155 are reserved by the FFI-5 follow-up
-  (#2241 / PR #2245), so #2237 starts at 5156.
+- **ZAP5156** — originally a lowering-stage rejection of
+  `with pin(array[complex128])` (§E); **retired by #2247** once the layout was
+  verified (the complex array now pins with no diagnostic). The number is not
+  reused. ZAP5153–5155 are the FFI-5 follow-up (#2241 / PR #2245).
 - No new **sema** diagnostic: a numeric array is `Ty::Unknown` in sema, so it is
   accepted through the existing ZAP5146 `Unknown` arm (the ZAP5146 message is
   refreshed to name numeric `array[T]` as pinnable); a scalar or a `list` still
