@@ -378,6 +378,7 @@ pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
     c.collect_types(module);
     c.check_value_struct_recursion(module);
     c.check_bitfields(module);
+    c.check_repr_c(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
     c.check_any_overuse(module);
@@ -409,6 +410,7 @@ pub fn analyze_queryable(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, An
     c.collect_types(module);
     c.check_value_struct_recursion(module);
     c.check_bitfields(module);
+    c.check_repr_c(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
     c.check_any_overuse(module);
@@ -501,6 +503,7 @@ pub fn analyze_reflect(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, Refl
     c.collect_types(module);
     c.check_value_struct_recursion(module);
     c.check_bitfields(module);
+    c.check_repr_c(module);
     c.collect_sigs(module);
     c.validate_decorators(module);
     c.check_any_overuse(module);
@@ -883,6 +886,14 @@ struct Checker {
     /// ([`Self::resolve_type`] is `&self`), and drained once into a single
     /// `ZAP4092` per distinct use site by [`Self::finalize_reserved_type_names`].
     optional_any_hits: RefCell<Vec<Span>>,
+    /// Spans of malformed `cptr[...]` annotations (C FFI, FFI-2 / #542): a bare
+    /// `cptr` with no type argument, or one given more than one. `cptr[T]` is
+    /// `T*` and must carry exactly one pointee type (`docs/design/c-ffi.md` §4).
+    /// Recorded here through interior mutability for the same reason as
+    /// [`Self::reserved_type_hits`] ([`Self::resolve_type`] is `&self`) — the
+    /// first tuple element is the offending argument count — and drained once
+    /// into a single `ZAP4098` per use site by [`Self::finalize_reserved_type_names`].
+    cptr_arity_hits: RefCell<Vec<(usize, Span)>>,
 }
 
 /// The resolver state retained in analysis mode (I#228), handed to
@@ -1242,6 +1253,15 @@ fn is_leaf_scalar_ty(t: &Ty) -> bool {
 /// this set, not a declared `annotation`, and not a declared `decorator` is a
 /// compile-time error (consistent with compile-time typo-catching, D-0016).
 const BUILTIN_DECORATORS: &[&str] = &[
+    // C-ABI memory representation (C FFI, FFI-2 / #542, `docs/design/c-ffi.md`
+    // §4): `@repr(c)` on a `struct` makes it a C-ABI value aggregate with
+    // guaranteed field order / padding / alignment (vs the unspecified Zap value
+    // struct layout, D-0051). The only supported representation is `c`. The
+    // target/arg-shape check is in `check_builtin_decorator` (ZAP5143); the
+    // field-type policy is in `check_repr_c` (ZAP5144). Distinct from the `repr()`
+    // builtin *function* (#1384) — decorators and functions are separate
+    // namespaces.
+    "repr",
     "derive",
     // Derivable-trait registration (E3, #1290): `@derivable(Trait)` on a generic
     // free function registers it as the generator for `@derive(Trait)`. The
@@ -1475,6 +1495,69 @@ const ANY_OVERUSE_MSG: &str =
 /// is validated separately in [`Checker::check_builtin_decorator`].
 fn has_dynamic(decorators: &[zapc_syntax::ast::Decorator]) -> bool {
     decorators.iter().any(|d| d.name == DYNAMIC_MARKER)
+}
+
+/// Classify a resolved field type for the `@repr(c)` C-ABI field-type policy
+/// (#542). Returns `None` if the type is an allowed C-ABI field, or `Some(reason)`
+/// — the human-readable reason it is not — for the `ZAP5144` diagnostic.
+/// `repr_c_names` is the set of `@repr(c)` struct names, so a nested-struct field
+/// gets the precise "inline layout is a follow-up" message. See
+/// [`Checker::check_repr_c`].
+fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<String> {
+    match ty {
+        // Fixed-width integers (incl. the `c_*` aliases, which resolve to these),
+        // the floats, `bool`, `char`, and the raw C pointers are all C-ABI.
+        // `usize` (and `c_size`) is pointer-width — a valid `size_t`-shaped field.
+        Ty::Int8
+        | Ty::Int16
+        | Ty::Int32
+        | Ty::Int64
+        | Ty::Uint8
+        | Ty::Uint16
+        | Ty::Uint32
+        | Ty::Uint64
+        | Ty::Usize
+        | Ty::Float32
+        | Ty::Float64
+        | Ty::Bool
+        | Ty::Char
+        | Ty::CPtr(_)
+        | Ty::CStr => None,
+        // `cvoid` is the valueless C `void`: it has no storage, so it cannot be a
+        // field. An opaque pointer field is `cptr[cvoid]` (`void*`).
+        Ty::CVoid => Some(
+            "`cvoid` has no storage and cannot be a field; use `cptr[cvoid]` for \
+             an opaque `void*`"
+                .to_string(),
+        ),
+        // A nested `@repr(c)` struct is a valid C concept, but inline embedding
+        // needs aggregate-field codegen (a value-struct field is a pointer,
+        // D-0051, not inline) — split to a follow-up so it is never silently
+        // miscompiled.
+        Ty::Named(n) if repr_c_names.contains(n.as_str()) => Some(format!(
+            "a nested `@repr(c)` struct field (`{n}`) is not laid out inline yet \
+             (tracked follow-up #2224); for now flatten its fields in, or hold \
+             it behind `cptr[{n}]`"
+        )),
+        // Any other named type (a non-`@repr(c)` struct, an enum, an interface) is
+        // not a C-ABI field: a non-`@repr(c)` struct has an unspecified Zap layout
+        // (D-0051) that must not be embedded in a C aggregate.
+        Ty::Named(n) => Some(format!(
+            "`{n}` is not a C-ABI type (only fixed-width ints, `float32`/`float64`, \
+             `bool`, `char`, the `c_*` aliases, `cptr[T]`/`cstr`, and a nested \
+             `@repr(c)` struct are allowed)"
+        )),
+        // Everything else is a GC reference or a non-C value (str/bytes/
+        // collections/Optional/tuple/function/…): rejected so the aggregate holds
+        // no GC pointers and stays a collector leaf.
+        _ => Some(
+            "not a C-ABI type — a `@repr(c)` struct cannot hold a GC reference \
+             (`str`, `bytes`, `list`/`dict`/`set`, `Optional[...]`, a tuple, or a \
+             class instance); marshal it across the boundary as a `cstr`/`cptr` \
+             instead"
+                .to_string(),
+        ),
+    }
 }
 
 impl Checker {
@@ -1935,6 +2018,7 @@ impl Checker {
             comp_scopes: Vec::new(),
             reserved_type_hits: RefCell::new(Vec::new()),
             optional_any_hits: RefCell::new(Vec::new()),
+            cptr_arity_hits: RefCell::new(Vec::new()),
         }
     }
 
@@ -1996,6 +2080,27 @@ impl Checker {
                     .to_string(),
                 span,
             );
+        }
+        // A malformed `cptr[...]` (C FFI, #542): `cptr[T]` is a raw `T*` and must
+        // carry exactly one pointee type. Drained here alongside the other
+        // `&self`-recorded resolution diagnostics; one ZAP4098 per use site.
+        let cptr_hits = std::mem::take(&mut *self.cptr_arity_hits.borrow_mut());
+        let mut seen_cptr: HashSet<(u32, u32)> = HashSet::new();
+        for (argc, span) in cptr_hits {
+            if !seen_cptr.insert((span.start, span.end)) {
+                continue;
+            }
+            let detail = if argc == 0 {
+                "`cptr` is a raw C pointer and needs its pointee type: write \
+                 `cptr[T]` (e.g. `cptr[int64]`, or `cptr[cvoid]` for `void*`)"
+                    .to_string()
+            } else {
+                format!(
+                    "`cptr[T]` takes exactly one pointee type, but {argc} were \
+                     given; write a single type (e.g. `cptr[int64]`)"
+                )
+            };
+            self.error(ErrorCode::ZAP4098, detail, span);
         }
     }
 
@@ -3925,6 +4030,62 @@ impl Checker {
         }
     }
 
+    /// Validate every `@repr(c)` struct's fields are C-ABI types (C FFI, FFI-2 /
+    /// #542, `docs/design/c-ffi.md` §4, orchestrator decision #2). A `@repr(c)`
+    /// aggregate has a guaranteed C layout and holds no GC references (so it stays
+    /// a collector leaf), so each field must be a fixed-width integer, a `c_*`
+    /// alias, `float32`/`float64`, `bool`, `char`, or a raw pointer
+    /// (`cptr[T]`/`cstr`). A GC reference (`str`, `bytes`, collection,
+    /// `Optional[...]`, a class instance) is rejected (`ZAP5144`), as is a
+    /// `cvoid` field (no storage — use `cptr[cvoid]`) and a struct-typed field.
+    ///
+    /// Nested `@repr(c)`-struct-in-struct is a recognized C concept but needs
+    /// **inline-aggregate field codegen** (a value-struct field is physically a
+    /// pointer, D-0051, which is wrong for a C struct that embeds the nested bytes
+    /// inline); that is split to a follow-up, so a struct-typed field is rejected
+    /// here for now with a pointer-at-the-follow-up message rather than silently
+    /// miscompiling. Bitfield fields (`bits.is_some()`) have int/bool/enum base
+    /// types already checked by [`Self::check_bitfields`] and are C-ABI, so they
+    /// are skipped here.
+    fn check_repr_c(&mut self, module: &Module) {
+        // Names of every `@repr(c)` struct in the module, so a nested struct field
+        // gets the precise "inline layout is a follow-up" message.
+        let repr_c_names: HashSet<&str> = module
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Struct(s) if zapc_syntax::ast::is_repr_c(&s.decorators) => {
+                    Some(s.name.as_str())
+                }
+                _ => None,
+            })
+            .collect();
+        for item in &module.items {
+            let Item::Struct(s) = item else { continue };
+            if !zapc_syntax::ast::is_repr_c(&s.decorators) {
+                continue;
+            }
+            for f in &s.fields {
+                // A bitfield field is an int/bool/enum packed into the backing
+                // integer — already validated by `check_bitfields`, and C-ABI.
+                if f.bits.is_some() {
+                    continue;
+                }
+                let ty = self.resolve_type(&f.ty);
+                if let Some(reason) = non_c_abi_field_reason(&ty, &repr_c_names) {
+                    self.error(
+                        ErrorCode::ZAP5144,
+                        format!(
+                            "field '{}' of `@repr(c)` struct '{}': {reason}",
+                            f.name, s.name
+                        ),
+                        f.span,
+                    );
+                }
+            }
+        }
+    }
+
     /// Validate one `value struct` that uses bitfields (every field, the widths,
     /// and the one-word total). See [`Checker::check_bitfields`].
     fn check_bitfield_struct(&mut self, s: &StructDef, enum_defs: &HashMap<&str, &EnumDef>) {
@@ -4622,6 +4783,38 @@ impl Checker {
                     }
                     Ty::Optional(Box::new(payload))
                 }
+                // C FFI type vocabulary (FFI-2 / #542, `docs/design/c-ffi.md` §4).
+                // The `c_*` names are platform-width aliases that resolve directly
+                // to the matching fixed-width scalar on the supported LP64 targets
+                // (x86-64 / aarch64, Linux + macOS): C `int` is 32-bit, `long`
+                // 64-bit, `size_t` pointer-width unsigned, `char` one byte. They
+                // introduce no new type identity — they are spellings of the
+                // existing scalars — so any argument given to one is ignored,
+                // matching a bare scalar name.
+                "c_int" => Ty::Int32,
+                "c_long" => Ty::Int64,
+                "c_size" => Ty::Usize,
+                "c_char" => Ty::Int8,
+                // `cstr` → `const char*`; `cvoid` → C `void` (opaque, valueless;
+                // meaningful as `cptr[cvoid]` and a no-value return). Both nullary.
+                "cstr" => Ty::CStr,
+                "cvoid" => Ty::CVoid,
+                // `cptr[T]` → raw non-GC `T*`. Exactly one type argument is
+                // required; a bare `cptr` (or a multi-argument one) is a precise
+                // diagnostic (ZAP4098), recorded here and drained once in
+                // `finalize_cptr_arity` (`resolve_type` is `&self`). It still
+                // resolves to `cptr[Unknown]` so dependent checking does not
+                // cascade.
+                "cptr" => {
+                    if args.len() != 1 {
+                        self.cptr_arity_hits.borrow_mut().push((args.len(), *span));
+                    }
+                    let pointee = args
+                        .first()
+                        .map(|a| self.resolve_type(a))
+                        .unwrap_or(Ty::Unknown);
+                    Ty::CPtr(Box::new(pointee))
+                }
                 // `Type` names one of two distinct things by arity (#1730):
                 //   * a BARE `Type` (no arguments) is the runtime type **handle**
                 //     `type(x)` yields — descriptor-backed, with `.name`, identity
@@ -4995,6 +5188,27 @@ impl Checker {
         let keywords = d.args.iter().filter(|a| a.name.is_some()).count();
         let positionals = d.args.len() - keywords;
         match d.name.as_str() {
+            // `@repr(c)` — a C-ABI struct (C FFI, FFI-2 / #542). Applies to a
+            // `struct` and takes exactly one positional representation keyword,
+            // which must be the bare identifier `c`. A missing / extra / keyword /
+            // non-`c` argument is ZAP5143 (`@repr(packed)` and other reprs are
+            // reserved). The per-field C-ABI type policy is checked separately in
+            // `check_repr_c` (ZAP5144), once all types are collected.
+            "repr" => {
+                self.require_target(d, target, DecoTarget::Struct);
+                let well_formed = matches!(
+                    d.args.as_slice(),
+                    [a] if a.name.is_none() && matches!(&a.value, Expr::Name(r, _) if r == "c")
+                );
+                if !well_formed {
+                    self.error(
+                        ErrorCode::ZAP5143,
+                        "@repr(...) takes exactly one representation keyword; the \
+                         only one supported is `c` — write `@repr(c)`",
+                        d.span,
+                    );
+                }
+            }
             "derive" => {
                 // `@derive(...)` applies to a struct, and additionally to an enum
                 // when every derived trait is `Json` — an open string-enum codec
@@ -6247,12 +6461,36 @@ impl Checker {
                 // the binding is not re-declared.
                 Item::Stmt(Stmt::Let { .. }) => {}
                 Item::Stmt(st) => self.check_stmt(st),
+                // An `extern "c":` block (C FFI, FFI-1 / #541). FFI-2 (#542) gives
+                // the FFI type vocabulary in its signatures real meaning: every
+                // parameter and return type is **resolved** here so a malformed
+                // FFI type — a bare `cptr` (ZAP4098), a reserved width name
+                // (ZAP4091) — is diagnosed exactly as in an ordinary declaration.
+                // The block stays non-callable: the functions are NOT bound in the
+                // value namespace (an `extern`-call site + boundary transition is
+                // FFI-3 / #543), so resolving is purely for type meaning and
+                // diagnostics. An unknown pointee (`cptr[PGconn]` for an opaque,
+                // undeclared C type) resolves permissively to `cptr[Unknown]`, the
+                // common C forward-declared-handle case.
+                Item::Extern(eb) => {
+                    for func in &eb.funcs {
+                        for p in &func.params {
+                            if let Some(ty) = &p.ty {
+                                let _ = self.resolve_type(ty);
+                            }
+                        }
+                        if let Some(ret) = &func.ret {
+                            let _ = self.resolve_type(ret);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
         self.pop_scope();
         // Every annotation-resolving pass has now run, so flush the reserved
-        // numeric-width type-name uses recorded along the way (#1654 rule 8).
+        // numeric-width type-name uses recorded along the way (#1654 rule 8) and
+        // any malformed `cptr[...]` FFI types (#542, ZAP4098).
         self.finalize_reserved_type_names();
     }
 

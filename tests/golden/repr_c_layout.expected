@@ -1,0 +1,17 @@
+== case: repr_c_bitfields ==
+5
+20
+7
+31
+== case: repr_c_mixed_width ==
+1
+1000
+-5
+True
+996
+7
+== case: repr_c_scalars ==
+10
+500
+0.5
+20

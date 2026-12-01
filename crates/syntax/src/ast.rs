@@ -211,6 +211,23 @@ pub struct Decorator {
     pub span: Span,
 }
 
+/// Does this decorator list carry a well-formed `@repr(c)` (C FFI, FFI-2 / #542,
+/// `docs/design/c-ffi.md` §4)? True iff some decorator is `@repr` with exactly
+/// one positional argument that is the bare identifier `c`. This is the single
+/// predicate both sema (field-type policy, value semantics) and IR lowering
+/// (the `StructLayout::repr_c` flag, value-aggregate layout) use, so they agree
+/// on exactly which structs are C-ABI aggregates. A malformed `@repr(...)` is a
+/// sema diagnostic (`ZAP5143`); this predicate just returns `false` for it.
+pub fn is_repr_c(decorators: &[Decorator]) -> bool {
+    decorators.iter().any(|d| {
+        d.name == "repr"
+            && matches!(
+                d.args.as_slice(),
+                [a] if a.name.is_none() && matches!(&a.value, Expr::Name(r, _) if r == "c")
+            )
+    })
+}
+
 /// A function or method definition.
 #[derive(Clone, Debug)]
 pub struct Function {

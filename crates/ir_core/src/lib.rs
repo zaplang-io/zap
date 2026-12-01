@@ -482,6 +482,20 @@ pub enum Ty {
     F32,
     F64,
     Ptr,
+    /// A **raw, non-GC C pointer** (C FFI, FFI-2 / #542, `docs/design/c-ffi.md`
+    /// §4): the single untyped machine-word pointer every `cptr[T]` / `cstr` /
+    /// `cptr[cvoid]` (`void*`) lowers to. Physically identical to [`Ty::Ptr`] —
+    /// codegen maps both to the LLVM opaque `ptr` — but kept a **distinct** IR
+    /// type for one reason: it is **excluded from [`Ty::is_ptr`]**, so the precise
+    /// moving collector never treats it as a GC root/child and a `@repr(c)` struct
+    /// whose only pointer fields are C pointers is correctly a GC *leaf*
+    /// (`struct_has_ptr == false`), never scanned. A C pointer addresses memory
+    /// outside the Zap heap (C's `malloc` arena, a borrowed/pinned payload, a
+    /// C-owned handle), so tracing it would misread foreign memory as Zap objects.
+    /// The pointee type is erased here (C pointers are untyped at the ABI); sema's
+    /// `Ty::CPtr(T)` carries `T` only for diagnostics. Pinning / marshalling across
+    /// an actual `extern "c"` call is the FFI-3 (#543) boundary, not modeled here.
+    CPtr,
     /// A pointer to a struct instance; the `u32` indexes [`Module::structs`].
     Struct(u32),
     /// A pointer to a `list` object with the given element representation.
@@ -635,6 +649,13 @@ impl Ty {
                 | Ty::Enum(_)
                 | Ty::F32
                 | Ty::F64
+                // A raw C pointer (#542) is physically a `ptr` but is NOT a
+                // GC-managed reference: it addresses non-Zap memory, so the
+                // precise collector must never trace it (a `@repr(c)` struct whose
+                // only pointers are C pointers stays a GC leaf). Excluded here so
+                // `is_ptr` — the collector's "is this a root/traceable child?"
+                // predicate — answers `false`, exactly as it does for the scalars.
+                | Ty::CPtr
                 | Ty::Void
         )
     }
@@ -1435,6 +1456,17 @@ pub struct StructLayout {
     /// type), while [`PackedLayout`] says how each one maps to a bit slice of the
     /// backing integer.
     pub packed: Option<PackedLayout>,
+    /// `true` for a `@repr(c)` struct (C FFI, FFI-2 / #542, `docs/design/c-ffi.md`
+    /// §4): a **C-ABI value aggregate** whose fields are emitted in DECLARED order
+    /// as a normal non-packed LLVM struct, so the target datalayout supplies the
+    /// natural C alignment/padding (LLVM's default aggregate layout IS the
+    /// platform C ABI on the supported x86-64 SysV / aarch64 AAPCS targets). The
+    /// flag's job is to guarantee that C layout contract — it never reorders or
+    /// packs — and, with the per-field C-ABI type policy sema enforces (no GC
+    /// references), it keeps the aggregate a collector leaf. A `@repr(c)` struct is
+    /// always a value aggregate (`is_value`), whether or not it was *also* written
+    /// `value struct`. `false` for an ordinary struct/tuple.
+    pub repr_c: bool,
 }
 
 /// How a packed `value struct`'s fields pack into one backing integer (I#173).
@@ -1616,6 +1648,9 @@ impl fmt::Display for Ty {
             Ty::F32 => "f32",
             Ty::F64 => "f64",
             Ty::Ptr => "ptr",
+            // A raw C pointer (#542) prints distinctly from a GC `ptr` in the
+            // textual ZIR so `zapc ir` dumps and goldens show the GC-transparency.
+            Ty::CPtr => "cptr",
             Ty::Bytes => "bytes",
             Ty::ByteArray => "bytearray",
             Ty::Match => "match",

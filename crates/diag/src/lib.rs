@@ -628,6 +628,12 @@ define_codes! {
          `Optional`, an interface or function value, or a `Type` handle is an \
          error: those carry no named data fields. (A RUNTIME `str` name still \
          needs an `@reflect` receiver and takes the dynamic `Any` path, #1731.)";
+    ZAP4098 = 4098 : "malformed C pointer type",
+        "`cptr[T]` is a raw C pointer (C FFI, #542, docs/design/c-ffi.md §4) and \
+         must carry exactly one pointee type. Write `cptr[int64]`, a nested \
+         `cptr[cptr[int64]]`, or `cptr[cvoid]` for an opaque `void*`. A bare \
+         `cptr` with no pointee, or one given more than one type argument, is \
+         rejected.";
 
     // ---- ZAP5xxx — declaration / semantic-rule validation ------------------
     ZAP5001 = 5001 : "recursive value struct",
@@ -1022,6 +1028,24 @@ define_codes! {
          stays legal. Use `isinstance` on an `Any` value for a genuine runtime \
          type test, or drop the redundant check. Suppress the site with a \
          `# noqa` (optionally `# noqa: ZAP5142`) pragma.";
+    ZAP5143 = 5143 : "malformed `@repr`",
+        "`@repr(...)` (C FFI, #542, docs/design/c-ffi.md §4) selects a type's \
+         memory representation and takes exactly one representation keyword. The \
+         only representation supported today is `@repr(c)` — a C-ABI struct with \
+         guaranteed field order, padding and alignment. Write `@repr(c)` on a \
+         `struct`; a missing, extra, keyword, or non-`c` argument is rejected \
+         (`@repr(packed)` and other reprs are reserved for later).";
+    ZAP5144 = 5144 : "non-C field in a `@repr(c)` struct",
+        "Every field of a `@repr(c)` struct (C FFI, #542) must be a C-ABI type, \
+         so the aggregate has a well-defined C layout and holds no GC references \
+         (it stays a collector leaf). Allowed: the fixed-width integers \
+         (`int8/16/32/64`, `uint8/16/32/64`), `float32`/`float64`, `bool`, \
+         `char`, the `c_*` aliases, the raw pointers `cptr[T]`/`cstr`/`cvoid`, \
+         and a NESTED `@repr(c)` struct. Rejected: GC references (`str`, \
+         `bytes`, `list`/`dict`/`set`, `Optional[...]`, a class instance) and \
+         any non-`@repr(c)` struct (its Zap layout is unspecified, D-0051, so it \
+         must not be embedded into a C aggregate). Marshal a Zap `str`/`bytes` \
+         across the boundary with a `cstr`/`cptr` instead of storing it inline.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",
