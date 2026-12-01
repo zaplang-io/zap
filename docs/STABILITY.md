@@ -121,8 +121,10 @@ from then on. Its first user-facing slice, the `extern`/`link` **surface syntax*
 mapping (FFI-2 / #542), the codegen boundary + GC contract (FFI-3 / #543), and the
 memory/lifetime surface — the `ffi.*` module (`ffi.root`/`ffi.to_cstr`/
 `ffi.from_cstr`/`ffi.on_finalize`) and the `with leaf(n)` region (FFI-4 / #544) —
-follow, each Experimental as it ships. Everything else under "Runtime / ABI"
-remains **Internal** (§4) and may change in any release.
+follow, each Experimental as it ships, as does the error-translation surface —
+`ffi.checked`/`ffi.checked_code` turning a C failure signal (errno / NULL /
+returned code) into a typed exception (FFI-5 / #545). Everything else under
+"Runtime / ABI" remains **Internal** (§4) and may change in any release.
 
 ---
 

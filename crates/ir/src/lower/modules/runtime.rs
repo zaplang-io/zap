@@ -57,6 +57,13 @@ fn lower(
         "_ffi_onfinalize_selftest" => {
             Ok(Some(call0(lowerer, "zap_ffi_onfinalize_selftest", Ty::I64)))
         }
+        // FFI-5 (#545) no-clobber self-test: a captured errno survives the clobber
+        // `zap_exitsyscall` can inflict after the capture point (§8).
+        "_ffi_errno_capture_selftest" => Ok(Some(call0(
+            lowerer,
+            "zap_ffi_errno_capture_selftest",
+            Ty::I64,
+        ))),
         _ => Ok(None),
     }
 }

@@ -380,6 +380,32 @@ fn immix_ffi_on_finalize_runs_c_free_once() {
     );
 }
 
+/// C FFI errno capture no-clobber (FFI-5 / #545, docs/design/c-ffi.md §8): the
+/// checked wrapper reads errno in the instruction gap BEFORE `zap_exitsyscall`,
+/// which clobbers thread-local errno (it waits out a GC and may hand off the P).
+/// `runtime._ffi_errno_capture_selftest()` reproduces the exact lowering sequence
+/// — entersyscall; <C sets errno=ENOENT>; zap_errno_read; exitsyscall — then
+/// deterministically stamps errno with a garbage sentinel (modelling exitsyscall's
+/// worst case) and returns 1 iff the CAPTURED value is still ENOENT. This is the
+/// runtime half of the guarantee; the ZIR golden (`ffi_checked_545`) proves the
+/// generated code positions the read before exitsyscall. Collector-agnostic, but
+/// gated here with the other FFI self-tests.
+#[test]
+fn immix_ffi_errno_capture_survives_clobber() {
+    let src = "def main():\n    print(runtime._ffi_errno_capture_selftest())\n";
+    let (ok, stdout, stderr) = run(src);
+    assert!(
+        ok,
+        "FFI errno-capture self-test should run; stdout={stdout:?} stderr={stderr:?}"
+    );
+    assert_eq!(
+        stdout.trim_end(),
+        "1",
+        "a captured errno must survive the clobber exitsyscall can inflict after \
+         the capture point; stdout={stdout:?} stderr={stderr:?}"
+    );
+}
+
 /// #586 (residual after #583/#584): the heap-pointer (`str`) fields of a by-value
 /// `value struct` held across a collection must stay rooted. Such an aggregate
 /// lives in a stack *spill* slot (the D-0051 param/ret spill); its interior `str`

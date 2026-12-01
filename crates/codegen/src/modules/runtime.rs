@@ -36,6 +36,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_ffi_leaf_selftest", &[], Some(i.into()));
     cg.declare_rt("zap_ffi_cstr_selftest", &[], Some(i.into()));
     cg.declare_rt("zap_ffi_onfinalize_selftest", &[], Some(i.into()));
+    // FFI-5 (#545): a captured errno survives the clobber `zap_exitsyscall` can
+    // inflict after the capture point (the no-clobber invariant, §8).
+    cg.declare_rt("zap_ffi_errno_capture_selftest", &[], Some(i.into()));
     // CPU profiler controls (ticket #78, D-0058): start/stop sampling; folded
     // output is written at stop. The SIGUSR2 signal toggles the same machinery.
     cg.declare_rt("zap_profile_start", &[], None);

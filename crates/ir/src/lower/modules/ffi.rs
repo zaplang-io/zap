@@ -15,13 +15,44 @@
 //! pointer), so they route through `throwing_call` to unwind a `try`/`with pin`.
 //! Sema has type-checked these calls (see `zapc_sema::modules::ffi`).
 
-use zapc_syntax::ast::{self, Expr};
+use zapc_syntax::ast::{self, Expr, UnOp};
 
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{err, FnLower, LowerError};
+use crate::lower::{err, FfiCheck, FfiFail, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "ffi", lower };
+
+/// Destructure `ffi.checked`'s first argument when it is a direct `extern "c"`
+/// call `fn(a, b, …)`, returning the bare C function name and its argument list.
+/// (Sema ZAP5149 has already rejected a non-direct-call argument; this keeps
+/// lowering total.)
+fn extern_call_target(e: &Expr) -> Option<(String, Vec<ast::Arg>)> {
+    match e {
+        Expr::Call { callee, args, .. } => match &**callee {
+            Expr::Name(n, _) => Some((n.clone(), args.clone())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Parse a signed integer literal (`5`, `-1`, `0`) from a `fails=`/`ok=` keyword
+/// argument. Sema ZAP5150/ZAP5151 reject a non-literal, so this is total.
+fn int_literal(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(s, _) => s.parse::<i64>().ok(),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => match &**expr {
+            Expr::Int(s, _) => s.parse::<i64>().ok().map(|v| -v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 
 fn lower(
     lowerer: &mut FnLower,
@@ -127,6 +158,54 @@ fn lower(
                 args: vec![obj, fnaddr, raw],
             });
             Ok(Some((lowerer.iconst(Ty::I32, 0), Ty::I32)))
+        }
+        // ffi.checked(<extern-call> [, fails=N | fails_negative=true]) -> the raw
+        // return value. FFI-5 (#545, §8): the errno-convention safe wrapper. The
+        // wrapped `extern "c"` call is lowered with its boundary bracket PLUS an
+        // errno capture in the gap before `exitsyscall` and a typed-exception raise
+        // on the failure sentinel (default: `-1` for an int, NULL for a pointer).
+        "checked" => {
+            let (fname, call_args) = extern_call_target(&args[0].value).ok_or_else(|| {
+                err("ffi.checked: the argument must be a direct `extern \"c\"` call")
+            })?;
+            let mut fail: Option<FfiFail> = None;
+            for a in &args[1..] {
+                match a.name.as_deref() {
+                    Some("fails") => {
+                        let n = int_literal(&a.value).ok_or_else(|| {
+                            err("ffi.checked: `fails` must be an integer literal")
+                        })?;
+                        fail = Some(FfiFail::Eq(n));
+                    }
+                    Some("fails_negative") => fail = Some(FfiFail::Negative),
+                    _ => return Err(err("ffi.checked: unexpected argument")),
+                }
+            }
+            let (v, t) =
+                lowerer.lower_extern_call_checked(&fname, &call_args, FfiCheck::Errno(fail))?;
+            Ok(Some((v, t)))
+        }
+        // ffi.checked_code(<extern-call>, ok=N) -> the raw return value. FFI-5
+        // (#545, §8): the returned-error-code safe wrapper — raises when the
+        // return value is not `ok` (no errno read). v1 maps to OSError.
+        "checked_code" => {
+            let (fname, call_args) = extern_call_target(&args[0].value).ok_or_else(|| {
+                err("ffi.checked_code: the argument must be a direct `extern \"c\"` call")
+            })?;
+            let mut ok = 0i64;
+            for a in &args[1..] {
+                match a.name.as_deref() {
+                    Some("ok") => {
+                        ok = int_literal(&a.value).ok_or_else(|| {
+                            err("ffi.checked_code: `ok` must be an integer literal")
+                        })?;
+                    }
+                    _ => return Err(err("ffi.checked_code: unexpected argument")),
+                }
+            }
+            let (v, t) =
+                lowerer.lower_extern_call_checked(&fname, &call_args, FfiCheck::Code { ok })?;
+            Ok(Some((v, t)))
         }
         _ => Ok(None),
     }

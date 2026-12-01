@@ -122,6 +122,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Some(Ty::Int64)
         }
+        "_ffi_errno_capture_selftest" => {
+            expect_argc(
+                checker,
+                "runtime",
+                "_ffi_errno_capture_selftest",
+                args,
+                0,
+                span,
+            );
+            Some(Ty::Int64)
+        }
         _ => None,
     }
 }

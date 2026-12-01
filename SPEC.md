@@ -1732,6 +1732,31 @@ accepted v1 finalizer surface; a `@c_free` decorator is a possible future
 ergonomic sugar, not in v1. Numeric-`array` → `(ptr, len)` marshalling is a
 tracked follow-up (#2237).
 
+### 13.5 C FFI — errors to typed exceptions (experimental, FFI-5 / #545)
+
+The raw `extern "c"` call returns its raw code unwrapped (the `-sys` layer is
+unsafe by design); an **opt-in safe wrapper** translates a C failure signal into a
+Zap typed exception, per call site:
+
+```python
+fd = ffi.checked(open(cpath, flags))             # -1 + errno  -> OSError family
+h  = ffi.checked(fopen(cpath, cmode))            # NULL + errno -> OSError family
+n  = ffi.checked(some_call(x), fails=0)           # custom int sentinel + errno
+m  = ffi.checked(other(x), fails_negative=true)   # fails when return < 0
+rc = ffi.checked_code(sqlite3_open(cpath, out), ok=0)  # returned code (no errno)
+```
+
+`ffi.checked(call [, fails=N | fails_negative=true])` raises on the failure
+sentinel (default: `-1` for a signed-int return, NULL for a pointer return) and
+otherwise returns the raw value. `errno` maps as the os/fs surface does —
+`ENOENT` → `FileNotFoundError`, every other errno → `OSError`, message
+`"<fn>: <strerror>"`. `ffi.checked_code(call, ok=N)` treats the integer return as
+an error code and raises `OSError` (`"<fn>: error code <rc>"`) when it is not `ok`
+(default `0`), reading no errno. `errno` is captured at the boundary **before**
+`exitsyscall` can clobber it; the raise unwinds an enclosing `with pin` / `try`.
+Malformed calls are `ZAP5149`–`ZAP5152`. Out-param errno, an `errcheck`-style
+predicate, and a dedicated `FFIError ⊂ OSError` subtype are tracked follow-ups.
+
 ## 14. Regular expressions (D-0010)
 
 Perl-style literals with PCRE2; `m`/`s` prefixes required. Full details in

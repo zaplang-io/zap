@@ -370,6 +370,33 @@ layer (not the raw `-sys` layer) translates these into Zap's typed exceptions
 boundary returns (before any Zap code that could clobber it). No C error code
 crosses into user-facing Zap APIs unwrapped.
 
+**FFI-5 (#545) ships this as an opt-in surface, additive over the FFI-3 boundary.**
+The raw `extern "c"` call is unchanged (returns the raw code unwrapped); a caller
+opts into translation per call site:
+
+```zap
+# errno convention: fails on -1 (int) / NULL (pointer) by default
+fd   = ffi.checked(open(path, flags))            # -> OSError family on failure
+h    = ffi.checked(fopen(path, mode))            # NULL + errno -> OSError family
+n    = ffi.checked(some_call(x), fails=0)         # non-standard int sentinel
+m    = ffi.checked(other(x), fails_negative=true) # fails when return < 0
+# returned error code (the code IS the error; no errno)
+rc   = ffi.checked_code(sqlite3_open(path, out), ok=0)
+```
+
+- `errno` maps to the existing hierarchy: `ENOENT` → `FileNotFoundError`, every
+  other errno → `OSError`; message `"<fn>: <strerror>"`. A returned error code
+  (no errno) maps to `OSError` with `"<fn>: error code <rc>"`. (A dedicated
+  `FFIError ⊂ OSError` is a tracked follow-up, not minted in v1.)
+- **The capture rule is mechanized:** `errno` is thread-local libc state and the
+  FFI-0 boundary exit `zap_exitsyscall` clobbers it (it waits out a GC and may
+  hand off the P / run the scheduler), so the checked lowering reads `errno` with
+  `zap_errno_read` in the instruction gap BETWEEN the raw C `call` and
+  `exitsyscall`, capturing it into an SSA value the exit can no longer touch. The
+  raise is a throwing call, so it unwinds an enclosing `with pin` / `try`.
+- Out-param errno, an arbitrary `errcheck`-style predicate, and auto-`strerror`
+  for non-errno domains are deferred. The surface is **Experimental**.
+
 ---
 
 ## 9. Allocator strategy
