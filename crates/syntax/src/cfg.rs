@@ -183,7 +183,14 @@ fn resolve_in_item(item: &mut Item, target: &Target) {
         Item::Stmt(s) => resolve_in_stmt(s, target),
         // No bodies to descend into.
         // A type alias carries only a type expression, which has no cfg nodes.
-        Item::Interface(_) | Item::Annotation(_) | Item::Import(_) | Item::TypeAlias(_) => {}
+        // `extern`/`link` blocks (FFI-1 / #541) carry only bodyless signatures
+        // and string directives — no nested `when`.
+        Item::Interface(_)
+        | Item::Annotation(_)
+        | Item::Import(_)
+        | Item::TypeAlias(_)
+        | Item::Extern(_)
+        | Item::Link(_) => {}
         // Already expanded by `resolve_items`.
         Item::Cfg(_) => {}
     }

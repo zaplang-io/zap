@@ -332,7 +332,45 @@ impl<'a> Printer<'a> {
             }
             Item::Stmt(s) => self.render_stmt(s),
             Item::Cfg(c) => self.emit_cfg_item(c),
+            Item::Extern(e) => self.emit_extern(e),
+            Item::Link(l) => self.emit_link(l),
         }
+    }
+
+    /// Emit an `extern "<abi>":` FFI block (FFI-1 / #541). Structurally a header
+    /// line plus a block of bodyless `def` signatures — the item counterpart of
+    /// an interface's method signatures, so it reuses [`Self::emit_signature`]
+    /// with `colon = false` (no body).
+    fn emit_extern(&mut self, e: &ExternBlock) {
+        self.push_line(&format!("extern \"{}\":", e.abi));
+        self.indent += 1;
+        self.block_fresh = true;
+        for f in &e.funcs {
+            self.advance_to(f.span.start, 1);
+            self.emit_signature("def ", &f.name, &[], &f.params, &f.ret, false);
+            self.last_end = f.span.end;
+            self.take_trailing(f.span.end);
+        }
+        self.flush_dangling(e.span.end);
+        self.indent -= 1;
+        self.block_fresh = false;
+    }
+
+    /// Emit a `link:` block of `system`/`static`/`source` directives
+    /// (FFI-1 / #541).
+    fn emit_link(&mut self, l: &LinkBlock) {
+        self.push_line("link:");
+        self.indent += 1;
+        self.block_fresh = true;
+        for it in &l.items {
+            self.advance_to(it.span.start, 1);
+            self.push_line(&format!("{} \"{}\"", it.kind.as_str(), it.value));
+            self.last_end = it.span.end;
+            self.take_trailing(it.span.end);
+        }
+        self.flush_dangling(l.span.end);
+        self.indent -= 1;
+        self.block_fresh = false;
     }
 
     /// Emit decorator lines. The caller has already `advance_to`'d the first
@@ -1239,6 +1277,8 @@ fn item_start(item: &Item) -> u32 {
         Item::Import(imp) => import_span(imp).start,
         Item::Stmt(s) => stmt_span(s).start,
         Item::Cfg(c) => c.span.start,
+        Item::Extern(e) => e.span.start,
+        Item::Link(l) => l.span.start,
     }
 }
 
@@ -1348,6 +1388,34 @@ mod tests {
             "def main():\n    auto p = run[(fn(int64) -> int64, fn(int64) -> int64)](x)\n";
         assert_eq!(format_source(two_parened).unwrap(), two_canon);
         assert_eq!(format_source(two_canon).unwrap(), two_canon);
+    }
+
+    #[test]
+    fn ffi_extern_and_link_blocks_round_trip() {
+        // C FFI surface syntax (FFI-1 / #541) re-emits byte-for-byte: the
+        // `extern "<abi>":` header, bodyless `def` signatures (no trailing `:`),
+        // void/no-return forms, a generic FFI type argument, and the three
+        // `link` directives with their string arguments.
+        let src = "extern \"c\":\n    \
+                   def sum_of_squares(int64 n) -> int64\n    \
+                   def PQfinish(cptr[PGconn] conn) -> void\n    \
+                   def init()\n\n\
+                   link:\n    \
+                   system \"pq\"\n    \
+                   static \"pq\"\n    \
+                   source \"csrc/shim.c\"\n";
+        assert_eq!(format_source(src).unwrap(), src);
+    }
+
+    #[test]
+    fn ffi_blocks_canonicalize_spacing() {
+        // A blank line immediately after a block header collapses (the block
+        // body opens flush), for both `extern` and `link`. The canonical form
+        // is idempotent.
+        let ragged = "extern \"c\":\n\n    def f(int64 a) -> int64\n\nlink:\n\n    system \"m\"\n";
+        let canon = "extern \"c\":\n    def f(int64 a) -> int64\n\nlink:\n    system \"m\"\n";
+        assert_eq!(format_source(ragged).unwrap(), canon);
+        assert_eq!(format_source(canon).unwrap(), canon);
     }
 
     #[test]

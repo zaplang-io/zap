@@ -867,6 +867,10 @@ mod engine {
                                 .to_string(),
                         )
                     }
+                    // C FFI `extern`/`link` blocks (FFI-1 / #541) declare no
+                    // REPL-visible binding yet (no semantics until FFI-2/FFI-3),
+                    // so they contribute nothing to the entry plan.
+                    Item::Extern(_) | Item::Link(_) => {}
                 }
             }
             Ok(EntryPlan {

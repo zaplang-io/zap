@@ -270,6 +270,22 @@ def f():
 "#),
     cov("type_alias",        Compiles , r#"type Row = (int64, str)
 "#),
+    // C FFI `extern`/`link` blocks (FFI-1 / #541). Surface syntax only: the
+    // front end parses and otherwise ignores them (no sema/lowering effect until
+    // FFI-2/#542 and FFI-3/#543), so each program is sema-/lowering-clean and a
+    // `Compiles` entry — the block is inert, no `main` is required.
+    cov("extern_block",      Compiles , r#"extern "c":
+    def sum_of_squares(int64 n) -> int64
+"#),
+    cov("extern_fn",         Compiles , r#"extern "c":
+    def PQfinish(cptr[PGconn] conn) -> void
+"#),
+    cov("link_block",        Compiles , r#"link:
+    system "pq"
+"#),
+    cov("link_item",         Compiles , r#"link:
+    source "csrc/shim.c"
+"#),
     cov("enum_member",       Compiles , r#"enum Opt:
     Some(int64 v)
     None

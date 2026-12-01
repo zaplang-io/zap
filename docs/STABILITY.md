@@ -114,10 +114,13 @@ every MAJOR, Zap makes **no promise** about:
 
 A binary produced by the compiler is **self-contained** for its target; two
 compiler versions are not expected to produce link-compatible artifacts. The
-**C FFI** surface (D-0012, deferred) is the one runtime-adjacent surface that
-will become public *when it ships* — and it will land as **Experimental** (§4)
-and be governed by this policy from then on. Until then, everything under
-"Runtime / ABI" is **Internal** (§4) and may change in any release.
+**C FFI** surface (D-0012) is the one runtime-adjacent surface that becomes
+public *as it ships* — landing as **Experimental** (§4), governed by this policy
+from then on. Its first user-facing slice, the `extern`/`link` **surface syntax**
+(FFI-1 / #541, epic #539), has landed as Experimental (SPEC §13.1); the type/ABI
+mapping (FFI-2 / #542) and the codegen boundary + GC contract (FFI-3 / #543)
+follow, each Experimental as it ships. Everything else under "Runtime / ABI"
+remains **Internal** (§4) and may change in any release.
 
 ---
 
@@ -198,6 +201,17 @@ not supported — it may change in **any** release, including a PATCH:
   (they were previously ordinary identifiers; pre-1.0 this needs no deprecation
   window, §2). Expected to graduate to Stable with the numeric tower; the exact
   conversion/overflow surface may still change pre-1.0.
+- **C FFI `extern`/`link` surface syntax** (#541, decisions/lang/541-extern-link-syntax.md,
+  epic #539) — **Experimental**. The `extern "c":` foreign-function block and the
+  `link:` linkage block (SPEC §13.1). FFI-1 is surface syntax only: the blocks
+  parse and are carried in the AST but have no semantic effect yet — the type/ABI
+  mapping and `@repr(c)` (FFI-2 / #542) and the codegen boundary + GC contract
+  (FFI-3 / #543) land on top. Only the `"c"` ABI is accepted. Recognizing the
+  block introducers **reserves `extern`/`link` and the directive words
+  `system`/`static`/`source` contextually** — they stay ordinary identifiers
+  outside a block slot, so this is strictly widening and needs no deprecation
+  window (§2). Expected to graduate with the rest of the FFI surface; the exact
+  spelling may still change pre-1.0.
 - **Borrowed-bytes `strview` / `bytesview`** (#1082,
   `decisions/lang/1082-borrowed-bytes-strview.md`) — **Experimental**. A non-owning
   view over an existing `str`'s or `bytes`'s storage for read-only consumers

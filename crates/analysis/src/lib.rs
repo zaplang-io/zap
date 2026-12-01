@@ -1127,6 +1127,11 @@ impl Walk {
                     }
                 }
             }
+            // C FFI `extern`/`link` blocks (FFI-1 / #541) contribute no editor
+            // symbols yet — they carry no implementation and no resolvable
+            // types until FFI-2/FFI-3 wire the semantics. Skipped so analysis
+            // (symbols/hover/go-to-def) ignores them for now.
+            Item::Extern(_) | Item::Link(_) => {}
         }
     }
 

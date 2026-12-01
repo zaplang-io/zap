@@ -41,6 +41,18 @@ pub enum Item {
     /// parsed (so they must be syntactically valid) but never name-resolved,
     /// type-checked, or lowered against the wrong target ("dead-arm skip").
     Cfg(CfgItemBlock),
+    /// An `extern "c":` block of bodyless foreign-function declarations
+    /// (C FFI, FFI-1 / #541, epic #539; design `docs/design/c-ffi.md` §3).
+    /// FFI-1 is **surface syntax only**: the block parses and is carried in the
+    /// AST, but it has no type/ABI meaning (FFI-2 / #542) and no codegen (FFI-3
+    /// / #543) yet. `extern` is a contextual (soft) keyword — an ordinary
+    /// identifier everywhere except this item-leading block slot.
+    Extern(ExternBlock),
+    /// A `link:` block of linkage directives — `system`/`static`/`source`
+    /// (C FFI, FFI-1 / #541; design `docs/design/c-ffi.md` §3). Surface syntax
+    /// only in FFI-1: the directives parse and are carried, but emit no linker
+    /// flags yet (FFI-7 / #549). `link` is a contextual (soft) keyword.
+    Link(LinkBlock),
 }
 
 // ----------------------------------------------------------------------------
@@ -252,6 +264,104 @@ pub struct TypeAliasDef {
     /// The aliased (target) type the name expands to.
     pub target: Type,
     pub span: Span,
+}
+
+// ----------------------------------------------------------------------------
+// C FFI — `extern`/`link` surface syntax (FFI-1 / #541, epic #539)
+// ----------------------------------------------------------------------------
+
+/// An `extern "<abi>":` block (C FFI, FFI-1 / #541; `docs/design/c-ffi.md` §3):
+///
+/// ```zap
+/// extern "c":
+///     def PQstatus(cptr[PGconn] conn) -> int32
+///     def PQfinish(cptr[PGconn] conn) -> void
+/// ```
+///
+/// A purely **syntactic** node: FFI-1 parses and carries the block but attaches
+/// no type/ABI semantics (FFI-2 / #542) and no codegen (FFI-3 / #543). Only the
+/// `"c"` ABI is accepted; any other ABI string is a parse diagnostic (future
+/// ABIs are reserved). `cstr`/`cptr[T]`/`cvoid`/`void`/`c_*` appearing in a
+/// signature parse as ordinary type expressions with no special meaning here.
+#[derive(Clone, Debug)]
+pub struct ExternBlock {
+    /// The ABI string as written (e.g. `"c"`). In FFI-1 only `"c"` is accepted;
+    /// the parser diagnoses anything else but still records what was written so
+    /// the formatter and tooling round-trip the source faithfully.
+    pub abi: String,
+    /// Span of the ABI string literal (points at the opening quote .. close), or
+    /// the `:` position when the ABI was omitted — used to anchor the diagnostic.
+    pub abi_span: Span,
+    /// The bodyless foreign-function declarations in the block, in source order.
+    pub funcs: Vec<ExternFn>,
+    pub span: Span,
+}
+
+/// A single bodyless foreign-function declaration inside an [`ExternBlock`]
+/// (FFI-1 / #541): `def NAME(type-first params) [ -> ret ]` with **no** body.
+/// Reuses the ordinary [`Param`]/[`Type`] grammar (type-first, D-0003). A `def`
+/// *with* a body inside an `extern` block is a parse diagnostic.
+#[derive(Clone, Debug)]
+pub struct ExternFn {
+    pub name: String,
+    pub params: Vec<Param>,
+    /// The declared return type (`-> T`); `None` is an implicit no-return, the
+    /// same convention as an ordinary `def` with no `-> T`.
+    pub ret: Option<Type>,
+    pub span: Span,
+}
+
+/// A `link:` block of linkage directives (C FFI, FFI-1 / #541;
+/// `docs/design/c-ffi.md` §3):
+///
+/// ```zap
+/// link:
+///     system "pq"            # -lpq from the system
+///     static "pq"            # link libpq.a
+///     source "csrc/shim.c"   # compile + link vendored C
+/// ```
+///
+/// Surface syntax only in FFI-1: the directives parse and are carried, but emit
+/// no linker flags yet (FFI-7 / #549). `link` and the directive keywords
+/// `system`/`static`/`source` are contextual (soft) keywords, local to this
+/// block.
+#[derive(Clone, Debug)]
+pub struct LinkBlock {
+    pub items: Vec<LinkItem>,
+    pub span: Span,
+}
+
+/// One directive inside a [`LinkBlock`] (FFI-1 / #541): a [`LinkKind`] and its
+/// string argument (a system library name, a static archive name, or a vendored
+/// C source path). The argument's meaning is not interpreted in FFI-1.
+#[derive(Clone, Debug)]
+pub struct LinkItem {
+    pub kind: LinkKind,
+    /// The string argument as written (library name or source path).
+    pub value: String,
+    pub span: Span,
+}
+
+/// The kind of a [`LinkItem`] directive (FFI-1 / #541).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    /// `system "name"` — link a system-provided library (`-lname`).
+    System,
+    /// `static "name"` — statically link an archive (`libname.a`).
+    Static,
+    /// `source "path"` — compile and link a vendored C source file.
+    Source,
+}
+
+impl LinkKind {
+    /// The canonical directive keyword (`system`/`static`/`source`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkKind::System => "system",
+            LinkKind::Static => "static",
+            LinkKind::Source => "source",
+        }
+    }
 }
 
 /// A struct definition (D-0015).
