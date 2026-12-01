@@ -1672,8 +1672,9 @@ with pin(buf) as p:
     c_write(fd, p.ptr, p.len)      # p.ptr : cptr[cvoid], p.len : int64
 ```
 
-`pin(x)` accepts a `bytes` or `str` (buffer marshalling for `bytearray`/`array` is
-a later ticket); a non-pinnable operand is rejected (`ZAP5146`). The buffer is
+`pin(x)` accepts a `bytes`, `str`, or `bytearray` (for a `bytearray` its separate
+contiguous data buffer is pinned; numeric-`array` marshalling is a later ticket);
+a non-pinnable operand is rejected (`ZAP5146`). The buffer is
 unpinned automatically at block exit on **every** path, including an exception
 unwinding out of the region, so a pin is never leaked. A pointer C retains past the
 call is held through a rooted handle (FFI-4); a C resource is freed by a finalizer
@@ -1725,9 +1726,11 @@ not cross implicitly. A `cptr`/`cstr` from C is C-owned — Zap never frees it.
 **Finalizer-backed C resources.** `ffi.on_finalize(obj, free_fn, raw)` registers a
 declared `extern "c"` free function to run exactly once, with the wrapped `cptr`,
 when `obj` is collected (RAII-via-GC, reusing ticket #92). A malformed `ffi.*` call
-is `ZAP5147`. The final user-facing spelling for attaching a finalizer (a possible
-`@c_free` decorator) is pending a maintainer surface decision; `bytearray`/`array`
-→ `(ptr, len)` marshalling is a tracked follow-up.
+is `ZAP5147`. `with pin(...)` additionally accepts a `bytearray` (its separate
+contiguous data buffer pinned as a `(ptr, len)` borrow). `ffi.on_finalize` is the
+accepted v1 finalizer surface; a `@c_free` decorator is a possible future
+ergonomic sugar, not in v1. Numeric-`array` → `(ptr, len)` marshalling is a
+tracked follow-up (#2237).
 
 ## 14. Regular expressions (D-0010)
 

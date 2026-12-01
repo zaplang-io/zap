@@ -11,8 +11,10 @@
 # `zap_ffitest_strlen` / `zap_ffitest_sum_bytes` are test-only C shims compiled
 # into the runtime (zaprt.c), called here via `extern "c"`.
 #
+# - bytearray_sum : `with pin(bytearray)` borrows the mutable buffer's separate
+#                   atomic data as (ptr, len); C reads it back (sum of its bytes).
 # - cstr_selftest : str <-> cstr marshalling round-trips (non-ASCII + empty), in
-#                   the runtime self-test (`ffi.cstr`/`ffi.from_cstr` semantics).
+#                   the runtime self-test (`ffi.to_cstr`/`ffi.from_cstr` semantics).
 # - cstr_strlen   : `ffi.to_cstr(s)` copies into a NUL-terminated buffer; pinned,
 #                   its `p.ptr` is a valid C string whose `strlen` is the length.
 # - embedded_nul  : `ffi.to_cstr` of a buffer with an embedded NUL raises ValueError
@@ -27,6 +29,11 @@ extern "c":
     def zap_ffitest_sum_bytes(cptr[cvoid] p, int64 n) -> int64
 
 def main():
+    print("== case: bytearray_sum ==")
+    auto c0_ba = bytearray(b"abc")
+    with pin(c0_ba) as c0_p:
+        print(zap_ffitest_sum_bytes(c0_p.ptr, c0_p.len))
+
     print("== case: cstr_selftest ==")
     print(runtime._ffi_cstr_selftest())
 

@@ -1063,10 +1063,11 @@ define_codes! {
     ZAP5146 = 5146 : "`with pin(...)` operand is not pinnable",
         "`with pin(x) as p:` (C FFI, FFI-3 / #543) excludes a Zap heap buffer \
          from the moving collector for the block so its address can be handed to \
-         C (`p.ptr`, `p.len`). Its operand must be a GC-managed byte/element \
-         buffer — a `bytes`, `bytearray`, `str`, or a numeric `array[...]`. A \
-         scalar, a `cptr`/`cstr` (already a raw C pointer, nothing to pin), or a \
-         class instance is not a pinnable buffer.";
+         C (`p.ptr`, `p.len`). Its operand must be a GC-managed byte buffer — a \
+         `bytes`, `str`, or `bytearray` (FFI-4 / #544); numeric `array` \
+         marshalling is a tracked FFI follow-up. A scalar, a `cptr`/`cstr` \
+         (already a raw C pointer, nothing to pin), or a class instance is not a \
+         pinnable buffer.";
     ZAP5147 = 5147 : "invalid `ffi` memory-surface call",
         "The `ffi` module (C FFI, FFI-4 / #544, docs/design/c-ffi.md §5) is the \
          user-facing memory/lifetime surface over the pin/root/finalizer runtime: \

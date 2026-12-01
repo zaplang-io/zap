@@ -1682,28 +1682,38 @@ impl<'a> FnLower<'a> {
         pin_sid: u32,
     ) -> Result<(), LowerError> {
         // The pin operand is `pin(buf)`'s single argument (sema validated it is a
-        // pinnable `bytes`/`str`).
+        // pinnable `bytes`/`str`/`bytearray`).
         let Expr::Call { args, .. } = &items[idx].expr else {
             return Err(err("`with pin` head must be a `pin(buf)` call"));
         };
         if args.len() != 1 {
             return Err(err("pin() takes exactly one argument (the buffer to pin)"));
         }
-        let (buf, _) = self.expr(&args[0].value)?;
+        let (buf, bt) = self.expr(&args[0].value)?;
+        // `bytes`/`str` are an inline `{int64 len; char data[]}` (pin the object,
+        // read data base + len off it). A `bytearray` is `{len, cap, data}` whose
+        // `data` is a SEPARATE atomic buffer: pin the DATA buffer and take `p.ptr`/
+        // `p.len` as `data`/`len` directly (#544). The data buffer may move under
+        // the collector, so `zap_ffi_pin_bytearray` reads and pins it in one call.
+        let is_bytearray = matches!(bt, Ty::ByteArray);
         // Record the buffer in the FFI pin table BEFORE anything that could
         // allocate (and thus trigger a collection): once pinned, the pin pass
-        // marks it in place and the evacuator never moves it. `zap_ffi_pin`
-        // returns the object as the unpin handle.
+        // marks it in place and the evacuator never moves it. The pin call returns
+        // the pinned payload (the object, or the bytearray's data buffer) as both
+        // the unpin handle and — for a bytearray — `p.ptr` directly.
         let handle = self.new_value(Ty::Ptr);
         self.emit(Inst::Call {
             dest: Some(handle),
-            func: "zap_ffi_pin".to_string(),
+            func: if is_bytearray {
+                "zap_ffi_pin_bytearray"
+            } else {
+                "zap_ffi_pin"
+            }
+            .to_string(),
             args: vec![buf],
         });
-        // Build the `Pin` handle `{ cptr ptr; int64 len }` from the pinned buffer's
-        // inline data base and byte length (the `{int64 len; char data[]}` layout
-        // of `bytes`/`str`). Allocated AFTER the pin so a collection during this
-        // allocation already sees the buffer pinned.
+        // Build the `Pin` handle `{ cptr ptr; int64 len }`. Allocated AFTER the pin
+        // so a collection during this allocation already sees the buffer pinned.
         let pty = Ty::Struct(pin_sid);
         let pin_obj = self.new_value(pty);
         self.emit(Inst::StructNew {
@@ -1711,22 +1721,32 @@ impl<'a> FnLower<'a> {
             sid: pin_sid,
         });
         let dptr = self.new_value(Ty::CPtr);
-        self.emit(Inst::Call {
-            dest: Some(dptr),
-            func: "zap_ffi_buf_ptr".to_string(),
-            args: vec![handle],
-        });
         let dlen = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(dlen),
-            func: "zap_ffi_buf_len".to_string(),
-            args: vec![handle],
-        });
+        if is_bytearray {
+            // `p.ptr` is the pinned data buffer itself (a plain pointer stored into
+            // the `cptr` field); `p.len` is the bytearray's live length.
+            self.emit(Inst::Call {
+                dest: Some(dlen),
+                func: "zap_ffi_bytearray_len".to_string(),
+                args: vec![buf],
+            });
+        } else {
+            self.emit(Inst::Call {
+                dest: Some(dptr),
+                func: "zap_ffi_buf_ptr".to_string(),
+                args: vec![handle],
+            });
+            self.emit(Inst::Call {
+                dest: Some(dlen),
+                func: "zap_ffi_buf_len".to_string(),
+                args: vec![handle],
+            });
+        }
         self.emit(Inst::FieldSet {
             base: pin_obj,
             sid: pin_sid,
             idx: 0,
-            val: dptr,
+            val: if is_bytearray { handle } else { dptr },
         });
         self.emit(Inst::FieldSet {
             base: pin_obj,

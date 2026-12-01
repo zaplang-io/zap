@@ -285,8 +285,8 @@ struct Conn:
 The releasable root table is **dynamically grown** and its handle ids are
 **generation-tagged**, so a stale or double release is a safe no-op that never
 frees a reused slot's later occupant. `ffi.on_finalize` reuses the I#92 finalizer
-exactly (one-shot, post-sweep, backend-uniform); its final user-facing spelling (a
-possible `@c_free(fn)` decorator) is pending a maintainer surface decision.
+exactly (one-shot, post-sweep, backend-uniform) and is the accepted v1 surface; a
+`@c_free(fn)` decorator over the same register is a possible future sugar, not v1.
 
 ### 5.2 C-buffer lifetime
 

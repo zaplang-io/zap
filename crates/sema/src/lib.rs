@@ -10584,17 +10584,19 @@ impl Checker {
                     return Ty::Named("Pin".to_string());
                 }
                 let at = self.infer(&args[0].value);
-                // v1 pins the two inline byte-buffer layouts (`{len; data[]}`),
-                // for which `p.ptr`/`p.len` are well-defined; `bytearray` and
-                // numeric `array` marshalling (`(ptr, len)`) is FFI-4 (#544).
-                let pinnable = matches!(at, Ty::Bytes | Ty::Str | Ty::Unknown);
+                // Pin the inline byte-buffer layouts `bytes`/`str` (`{len; data[]}`)
+                // and `bytearray` (FFI-4 #544: its separate atomic `data` buffer is
+                // pinned, `p.ptr`/`p.len` are `data`/`len`). Numeric `array`
+                // marshalling (`(ptr, len)`, contiguity + dtype→C) is a tracked
+                // FFI follow-up under epic #539.
+                let pinnable = matches!(at, Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Unknown);
                 if !pinnable {
                     self.error(
                         ErrorCode::ZAP5146,
                         format!(
-                            "pin() needs a pinnable Zap byte buffer (`bytes` or \
-                             `str`), found {}; `bytearray`/`array` marshalling is \
-                             FFI-4 (#544)",
+                            "pin() needs a pinnable Zap byte buffer (`bytes`, \
+                             `str`, or `bytearray`), found {}; numeric `array` \
+                             marshalling is a tracked FFI follow-up",
                             at.display()
                         ),
                         expr_span(&args[0].value),

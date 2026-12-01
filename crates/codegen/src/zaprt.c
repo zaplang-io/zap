@@ -8783,6 +8783,9 @@ void *zap_ffi_buf_ptr(void *obj) {
 int64_t zap_ffi_buf_len(void *obj) {
     return obj ? *(int64_t *)obj : 0;
 }
+/* `zap_ffi_pin_bytearray` / `zap_ffi_bytearray_len` (the `with pin(bytearray)`
+ * accessors) are defined after `#include "runtime/bytearray.inc.c"` below, where
+ * the `ZapByteArray` struct is in scope. */
 
 /* ---- FFI-4 (#544): atomic leaf, cstr marshalling, finalizer wrapper -------- *
  * These build the user-facing memory/lifetime surface (`ffi.*`, §5) on the
@@ -13150,6 +13153,30 @@ int64_t zap_signal_selftest(void) {
  * reuses the `ZapStr` layout, the slice helpers, and the `zap_desc_bytearray`
  * descriptor defined below. */
 #include "runtime/bytearray.inc.c"
+
+/* `with pin(ba) as p:` for a `bytearray` (FFI-4 #544). Defined here, after the
+ * `ZapByteArray` struct is in scope. Unlike `bytes`/`str` (an inline
+ * `{len;data[]}`), a `ZapByteArray` is `{int64 len; int64 cap; char *data}` whose
+ * `data` is a SEPARATE atomic leaf buffer, so the DATA buffer is what must be
+ * pinned (the moving collector must not relocate it while C holds its address) and
+ * `p.ptr`/`p.len` are `data`/`len` directly (no `{len;data}` header offset).
+ * `zap_ffi_pin_bytearray` reads `data` and pins it in ONE call — no safepoint in
+ * between, so the captured pointer cannot go stale — and returns it as both `p.ptr`
+ * and the unpin handle; an empty bytearray (NULL data) pins nothing and yields a
+ * NULL pointer with length 0. Growing the bytearray inside the region (which
+ * reallocates `data`) is unsupported: the pin captures the buffer at region entry.
+ * `zap_ffi_pin` is defined earlier in this file, so it is in scope here. */
+void *zap_ffi_pin_bytearray(void *ba) {
+    if (!ba) {
+        return NULL;
+    }
+    void *data = ((ZapByteArray *)ba)->data;
+    return zap_ffi_pin(data); /* NULL data -> no-op, returns NULL */
+}
+int64_t zap_ffi_bytearray_len(void *ba) {
+    return ba ? ((ZapByteArray *)ba)->len : 0;
+}
+
 /* Bundled IANA timezone tables (#1045, D-0225) — must precede time_datetime,
  * which binary-searches ZAP_TZ_ZONES. */
 #include "runtime/tzdata_generated.inc.c"
