@@ -1536,7 +1536,7 @@ fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<Strin
         // miscompiled.
         Ty::Named(n) if repr_c_names.contains(n.as_str()) => Some(format!(
             "a nested `@repr(c)` struct field (`{n}`) is not laid out inline yet \
-             (tracked follow-up on #542); for now flatten its fields in, or hold \
+             (tracked follow-up #2224); for now flatten its fields in, or hold \
              it behind `cptr[{n}]`"
         )),
         // Any other named type (a non-`@repr(c)` struct, an enum, an interface) is

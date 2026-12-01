@@ -1626,7 +1626,8 @@ callable function (the call boundary + GC pinning are FFI-3 / #543).
   `bytes`, a collection, `Optional[...]`, a class instance) is rejected, so the
   aggregate holds no GC pointers and stays a collector leaf. `@repr(...)` accepts
   only the `c` keyword. A **nested** `@repr(c)`-struct-in-struct field is a tracked
-  follow-up (its correct inline layout is not yet emitted) and is rejected for now.
+  follow-up (#2224 — its correct inline layout is not yet emitted) and is rejected
+  for now.
 
 The C-FFI surface ships **Experimental** (STABILITY.md §1.5/§4).
 

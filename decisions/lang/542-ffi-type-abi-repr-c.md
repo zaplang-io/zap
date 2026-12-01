@@ -84,7 +84,7 @@ layout needs inline-aggregate field codegen (embed the nested struct TYPE as a
 by-value member + GEP-based access), which is beyond the pointer-based value-struct
 field machinery. To avoid a silent miscompile, FFI-2 **rejects a struct-typed field**
 in a `@repr(c)` struct now (`ZAP5144`, with a message pointing at the follow-up).
-The inline-nested layout is a tracked follow-up on #542.
+The inline-nested layout is tracked as follow-up **#2224** under epic #539.
 
 ## Rationale
 
