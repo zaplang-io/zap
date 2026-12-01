@@ -78,7 +78,7 @@ def __json_enc_elem[E](E x) -> str:
             entries.append(json.dumps(JsonValue.Str(k)) + ":" + __json_enc_elem[reflect.type_info(E).value](v))
         return "{" + ",".join(entries) + "}"
     else:
-        return x.to_json()
+        return __derive_json_to[E](x)
 
 def __json_dec_elem[E](JsonValue v) -> E:
     if reflect.type_info(E).name == "int64":
