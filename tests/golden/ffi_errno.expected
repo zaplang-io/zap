@@ -16,5 +16,15 @@ FileNotFoundError
 7
 == case: null_fail ==
 FileNotFoundError
+== case: out_code_fail ==
+zap_ffitest_outparam_call: error code 5
+== case: out_code_ok ==
+100
+== case: out_errno_eacces ==
+OSError
+== case: out_errno_enoent ==
+FileNotFoundError
+== case: out_strerror ==
+zap_ffitest_outparam_call: simulated domain failure
 == case: strerror_fail ==
 zap_ffitest_code_call: simulated domain failure

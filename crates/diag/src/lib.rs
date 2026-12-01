@@ -1150,6 +1150,39 @@ define_codes! {
          verified against the C `double _Complex` / `fftw_complex` ABI, so it is \
          deferred to a follow-up rather than handing C a possibly-mislaid-out \
          buffer. Marshal the real/imag parts as a `float64` array for now.";
+    // ZAP5157-5159 are the FFI-5 out-param follow-up (#2244).
+    ZAP5157 = 5157 : "invalid `ffi.out(...)` out-param marker",
+        "`ffi.out(var)` (C FFI, FFI-5 follow-up / #2244, docs/design/c-ffi.md §8) \
+         names the out-parameter of an `ffi.checked_out(...)` call — the argument \
+         whose ADDRESS the C function writes a status code into. It is valid ONLY \
+         as an argument of the wrapped `extern \"c\"` call inside \
+         `ffi.checked_out(...)`, and its own argument must be a bare local \
+         variable of a fixed-width integer type (the status slot read back after \
+         the boundary), e.g. \
+         `status: int32 = 0` then \
+         `ffi.checked_out(api(x, ffi.out(status)), code=status, ok=0)`. A nested \
+         expression, a non-integer variable, or an `ffi.out(...)` used anywhere \
+         other than a `checked_out` out-param is rejected here.";
+    ZAP5158 = 5158 : "invalid `ffi.checked_out(...)` call",
+        "`ffi.checked_out(call, code=var, ok=N [, errno=true] [, strerror=fn])` \
+         (C FFI, FFI-5 follow-up / #2244, docs/design/c-ffi.md §8) wraps a C API \
+         that reports failure through an out-parameter (an `int*` the caller \
+         passes by address) rather than through the return value. The first \
+         argument must be a direct `extern \"c\"` call carrying EXACTLY ONE \
+         `ffi.out(var)` marker; `code=` must name that same out-param variable \
+         (which holds the status read back AFTER the boundary — caller memory \
+         `exitsyscall` never clobbers); `ok=` is the success code (an integer \
+         literal, default `0`); the optional `errno=` is a bool literal. A missing \
+         or duplicated `ffi.out(...)` marker, a `code=` that names a different \
+         variable, a non-literal `ok=`, a non-bool `errno=`, or an unknown keyword \
+         is rejected here.";
+    ZAP5159 = 5159 : "conflicting `ffi.checked_out(...)` options",
+        "`ffi.checked_out(...)` (C FFI, FFI-5 follow-up / #2244) accepts at most \
+         one failure-message convention: `errno=true` maps the out-param code \
+         through the errno hierarchy (`strerror(errno)`), while `strerror=fn` \
+         decodes it with a library's own domain mapper. They describe the same \
+         code two incompatible ways and may not both be given. Keep `errno=true` \
+         for a POSIX errno-shaped out-param, or `strerror=fn` for a domain code.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

@@ -47,7 +47,9 @@ const EXTERN: &str = "extern \"c\":\n    \
      def c_rc(int32 x) -> int32\n    \
      def c_void_fn(int32 x) -> cvoid\n    \
      def c_strerr(int32 code) -> cstr\n    \
-     def c_strerr_bad_ret(int32 code) -> int32\n";
+     def c_strerr_bad_ret(int32 code) -> int32\n    \
+     def c_outp(int32 status, cptr[int32] out) -> int32\n    \
+     def c_outp_void(cptr[int32] out) -> cvoid\n";
 
 fn prog(body: &str) -> String {
     format!("{EXTERN}{body}")
@@ -364,4 +366,240 @@ fn errcheck_and_strerror_do_not_leak_onto_raw_calls() {
     assert_ok(&prog(
         "def f():\n    int32 fd = c_open(0)\n    print(int64(fd))\n",
     ));
+}
+
+// ===========================================================================
+// FFI-5 follow-up (#2244): out-param errno/error-code convention
+// (`ffi.checked_out` + the `ffi.out(var)` marker). The status is written into
+// caller memory (`exitsyscall` never clobbers it), read back and compared to
+// `ok`; `errno=True` maps it through the errno hierarchy, `strerror=` renders a
+// domain message. Negatives: ZAP5157 (`ffi.out` marker), ZAP5158 (`checked_out`
+// surface), ZAP5159 (`errno=`/`strerror=` conflict), ZAP5155 (bad strerror hook).
+// ===========================================================================
+
+// ---- ffi.checked_out happy paths -------------------------------------------
+
+#[test]
+fn checked_out_default_ok() {
+    assert_ok(&prog(
+        "def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_outp(5, ffi.out(st)), code=st)\n",
+    ));
+}
+
+#[test]
+fn checked_out_explicit_ok_value() {
+    assert_ok(&prog(
+        "def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0)\n",
+    ));
+}
+
+#[test]
+fn checked_out_errno_true_ok() {
+    assert_ok(&prog(
+        "def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_outp(2, ffi.out(st)), code=st, ok=0, errno=True)\n",
+    ));
+}
+
+#[test]
+fn checked_out_strerror_ok() {
+    assert_ok(&prog(
+        "def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0, strerror=c_strerr)\n",
+    ));
+}
+
+#[test]
+fn checked_out_void_return_ok() {
+    // A `void`-returning out-param API: the status is the only signal.
+    assert_ok(&prog(
+        "def f():\n    int32 st = 0\n    ffi.checked_out(c_outp_void(ffi.out(st)), code=st, ok=0)\n",
+    ));
+}
+
+#[test]
+fn checked_out_result_is_the_raw_return_type() {
+    // `checked_out` yields the extern's own return type — here int32, bound to an
+    // int32 `let` — exactly like the other checked wrappers.
+    assert_ok(&prog(
+        "def f():\n    int32 st = 0\n    int32 data = ffi.checked_out(c_outp(0, ffi.out(st)), code=st)\n    print(int64(data))\n",
+    ));
+}
+
+#[test]
+fn checked_out_errno_false_is_the_code_convention() {
+    // `errno=False` is the default plain-code convention (no conflict).
+    assert_ok(&prog(
+        "def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0, errno=False)\n",
+    ));
+}
+
+// ---- ZAP5157: invalid ffi.out marker ---------------------------------------
+
+#[test]
+fn ffi_out_rejected_outside_checked_out() {
+    // A bare `ffi.out(x)` anywhere but a `checked_out` out-param is invalid.
+    assert_code(
+        &prog("def f():\n    int32 st = 0\n    auto p = ffi.out(st)\n    print(0)\n"),
+        "ZAP5157",
+    );
+}
+
+#[test]
+fn ffi_out_rejected_in_plain_extern_call() {
+    // Used as an argument of a RAW (unchecked) extern call — still not blessed.
+    assert_code(
+        &prog("def f():\n    int32 st = 0\n    int32 r = c_outp(5, ffi.out(st))\n    print(int64(r))\n"),
+        "ZAP5157",
+    );
+}
+
+#[test]
+fn ffi_out_rejected_in_checked_errno_wrapper() {
+    // `ffi.checked` (errno convention) does not bless `ffi.out`.
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    return ffi.checked(c_outp(5, ffi.out(st)))\n",
+        ),
+        "ZAP5157",
+    );
+}
+
+#[test]
+fn checked_out_rejects_non_name_out_marker() {
+    // `ffi.out(expr)` must name a bare local variable.
+    assert_code(
+        &prog("def f() -> int32:\n    return ffi.checked_out(c_outp(5, ffi.out(1 + 1)), code=1)\n"),
+        "ZAP5157",
+    );
+}
+
+#[test]
+fn checked_out_rejects_non_integer_out_var() {
+    // The out-param variable must be a fixed-width integer status slot.
+    assert_code(
+        &prog("def f() -> int32:\n    str st = \"x\"\n    return ffi.checked_out(c_outp(5, ffi.out(st)), code=st)\n"),
+        "ZAP5157",
+    );
+}
+
+// ---- ZAP5158: invalid checked_out surface ----------------------------------
+
+#[test]
+fn checked_out_rejects_non_extern_first_arg() {
+    assert_code(
+        &prog("def f(int32 fd) -> int32:\n    int32 st = 0\n    return ffi.checked_out(fd, code=st)\n"),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_missing_out_marker() {
+    // The wrapped call carries no `ffi.out(...)` marker at all.
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_rc(1), code=st)\n",
+        ),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_duplicate_out_marker() {
+    // Two markers — v1 supports exactly one out-param.
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    int32 st2 = 0\n    \
+             return ffi.checked_out(c_outp(ffi.out(st2), ffi.out(st)), code=st)\n",
+        ),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_code_naming_a_different_var() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    int32 other = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=other)\n",
+        ),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_missing_code() {
+    assert_code(
+        &prog("def f() -> int32:\n    int32 st = 0\n    return ffi.checked_out(c_outp(5, ffi.out(st)))\n"),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_non_literal_ok() {
+    assert_code(
+        &prog(
+            "def f(int32 s) -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=s)\n",
+        ),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_non_bool_errno() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errno=1)\n",
+        ),
+        "ZAP5158",
+    );
+}
+
+#[test]
+fn checked_out_rejects_unknown_kwarg() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, when=0)\n",
+        ),
+        "ZAP5158",
+    );
+}
+
+// ---- ZAP5159: errno=True conflicts with strerror= --------------------------
+
+#[test]
+fn checked_out_rejects_errno_and_strerror_together() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errno=True, strerror=c_strerr)\n",
+        ),
+        "ZAP5159",
+    );
+}
+
+// ---- ZAP5155 (reused): invalid strerror hook on checked_out ----------------
+
+#[test]
+fn checked_out_rejects_bad_strerror_hook() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, strerror=c_strerr_bad_ret)\n",
+        ),
+        "ZAP5155",
+    );
+}
+
+#[test]
+fn checked_out_rejects_zap_fn_strerror_hook() {
+    assert_code(
+        &prog(
+            "def my_str(int32 c) -> cstr:\n    return c_strerr(c)\n\
+             def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, strerror=my_str)\n",
+        ),
+        "ZAP5155",
+    );
 }

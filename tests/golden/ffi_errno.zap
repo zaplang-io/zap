@@ -1,6 +1,6 @@
 # Golden fixture: FFI-5 C errors -> typed exceptions (#545, epic #539) plus the
 # FFI-5 follow-ups (#2241): the `errcheck=` failure predicate and the `strerror=`
-# domain-message hook.
+# domain-message hook; and (#2244) the out-param convention `ffi.checked_out`.
 #
 # A merged positive fixture (#2206): one program, one compile/link/run, each case
 # prints a `== case: <stem> ==` banner (stems sorted). Every case is deterministic
@@ -32,6 +32,17 @@
 # - errno_success    : return != sentinel does not raise, even though the shim set
 #                      errno on the success path (errno is not consulted on success).
 # - null_fail        : return NULL + errno=ENOENT -> FileNotFoundError.
+# - out_code_fail    : `ffi.checked_out(call, code=st, ok=0)` raises OSError on a
+#                      nonzero out-param status (read from caller memory, which
+#                      `exitsyscall` never clobbers; no errno is read).
+# - out_code_ok      : an out-param status equal to `ok` does not raise; the raw
+#                      RETURN value (the data, 100) flows out.
+# - out_errno_eacces : `errno=True` maps the out-param code 13 (EACCES) through
+#                      the errno hierarchy -> OSError (NOT FileNotFoundError).
+# - out_errno_enoent : `errno=True` maps the out-param code 2 (ENOENT) ->
+#                      FileNotFoundError.
+# - out_strerror     : `ffi.checked_out(call, strerror=fn)` renders the raised
+#                      OSError message with the library's own domain text.
 # - strerror_fail    : `ffi.checked_code(call, ok=0, strerror=fn)` raises OSError
 #                      whose message carries the library's own domain text (the
 #                      `strerror`-style mapper's return), not the bare code.
@@ -42,6 +53,7 @@ extern "c":
     def zap_ffitest_code_call(int32 rc) -> int32
     def zap_ffitest_pred_call(int32 v, int32 e) -> int32
     def zap_ffitest_strerror(int32 code) -> cstr
+    def zap_ffitest_outparam_call(int32 status, cptr[int32] out) -> int32
 
 # The user failure predicate for `errcheck=` (a non-capturing top-level def).
 def is_seven(int32 r) -> bool:
@@ -108,6 +120,70 @@ def main():
         print("FileNotFoundError")
     except OSError:
         print("OSError")
+
+    print("== case: out_code_fail ==")
+    try:
+        int32 ost1 = 0
+        int32 d1 = ffi.checked_out(
+            zap_ffitest_outparam_call(5, ffi.out(ost1)),
+            code=ost1,
+            ok=0,
+        )
+        print("no raise")
+    except OSError as e:
+        print(e)
+
+    print("== case: out_code_ok ==")
+    int32 ost2 = 0
+    int32 d2 = ffi.checked_out(
+        zap_ffitest_outparam_call(0, ffi.out(ost2)),
+        code=ost2,
+        ok=0,
+    )
+    print(int64(d2))
+
+    print("== case: out_errno_eacces ==")
+    try:
+        int32 ost3 = 0
+        int32 d3 = ffi.checked_out(
+            zap_ffitest_outparam_call(13, ffi.out(ost3)),
+            code=ost3,
+            ok=0,
+            errno=True,
+        )
+        print("no raise")
+    except FileNotFoundError:
+        print("FileNotFoundError")
+    except OSError:
+        print("OSError")
+
+    print("== case: out_errno_enoent ==")
+    try:
+        int32 ost4 = 0
+        int32 d4 = ffi.checked_out(
+            zap_ffitest_outparam_call(2, ffi.out(ost4)),
+            code=ost4,
+            ok=0,
+            errno=True,
+        )
+        print("no raise")
+    except FileNotFoundError:
+        print("FileNotFoundError")
+    except OSError:
+        print("OSError")
+
+    print("== case: out_strerror ==")
+    try:
+        int32 ost5 = 0
+        int32 d5 = ffi.checked_out(
+            zap_ffitest_outparam_call(5, ffi.out(ost5)),
+            code=ost5,
+            ok=0,
+            strerror=zap_ffitest_strerror,
+        )
+        print("no raise")
+    except OSError as e:
+        print(e)
 
     print("== case: strerror_fail ==")
     try:

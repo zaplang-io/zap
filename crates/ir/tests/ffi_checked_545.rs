@@ -306,3 +306,123 @@ fn checked_code_without_strerror_uses_bare_helper() {
         "no strerror -> no domain-text helper; got {seq:?}"
     );
 }
+
+// ---- FFI-5 follow-up (#2244): out-param convention (`ffi.checked_out`) ------
+//
+// The out-param status lives in CALLER memory (the `ffi.out(var)` stack slot),
+// which `exitsyscall` never clobbers, so — unlike the errno conventions — there
+// is NO gap read: the whole failure test runs AFTER `exitsyscall` (reload the
+// slot, compare to `ok`, raise). These tests PIN that no `zap_errno_read` is
+// emitted, that the right raise helper is chosen per convention, and that a
+// `strerror=` mapper is bracketed on the cold path.
+
+const EXTERN_OUT: &str = "extern \"c\":\n    \
+     def c_outp(int32 status, cptr[int32] out) -> int32\n    \
+     def c_strerr(int32 code) -> cstr\n";
+
+#[test]
+fn checked_out_reads_no_errno_and_raises_bare_code() {
+    let m = lower_ok(&format!(
+        "{EXTERN_OUT}def main():\n    int32 st = 0\n    int32 data = ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0)\n    print(int64(data))\n"
+    ));
+    let seq = main_call_seq(&m);
+    // The wrapped call keeps the plain FFI-3 bracket — and NO errno read sits in
+    // the gap (the status is in caller memory, read back after exitsyscall).
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_outp", "zap_exitsyscall"]),
+        "checked_out keeps the bare boundary bracket; got {seq:?}"
+    );
+    assert!(
+        !seq.iter().any(|s| s == "zap_errno_read"),
+        "checked_out reads NO errno (out-param is caller memory); got {seq:?}"
+    );
+    // Default (no errno=, no strerror=) raises the bare returned-code helper.
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "checked_out default raises zap_ffi_raise_code; got {seq:?}"
+    );
+    assert!(
+        !seq.iter()
+            .any(|s| s == "zap_ffi_raise_errno" || s == "zap_ffi_raise_code_str"),
+        "default convention uses neither the errno nor the domain-text helper; got {seq:?}"
+    );
+    // The out-param slot is reloaded after the boundary (a Load feeding the
+    // failure compare) — the mechanism the whole convention rests on.
+    let f = m.funcs.iter().find(|f| f.name == "main").unwrap();
+    assert!(
+        f.blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, Inst::Load { .. })),
+        "checked_out must reload the out-param slot after exitsyscall"
+    );
+}
+
+#[test]
+fn checked_out_errno_true_maps_via_raise_errno() {
+    let m = lower_ok(&format!(
+        "{EXTERN_OUT}def main():\n    int32 st = 0\n    int32 data = ffi.checked_out(c_outp(2, ffi.out(st)), code=st, ok=0, errno=True)\n    print(int64(data))\n"
+    ));
+    let seq = main_call_seq(&m);
+    // `errno=True` maps the out-param CODE through the errno hierarchy, but still
+    // reads no thread-local errno — the code comes from the slot, not libc errno.
+    assert!(
+        !seq.iter().any(|s| s == "zap_errno_read"),
+        "errno=True still reads no thread-local errno; got {seq:?}"
+    );
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_errno"),
+        "errno=True raises the errno family via zap_ffi_raise_errno; got {seq:?}"
+    );
+    assert!(
+        !seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "errno=True does not use the bare code helper; got {seq:?}"
+    );
+}
+
+#[test]
+fn checked_out_strerror_bracketed_after_exit() {
+    let m = lower_ok(&format!(
+        "{EXTERN_OUT}def main():\n    int32 st = 0\n    int32 data = ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0, strerror=c_strerr)\n    print(int64(data))\n"
+    ));
+    let seq = main_call_seq(&m);
+    assert!(
+        !seq.iter().any(|s| s == "zap_errno_read"),
+        "checked_out with strerror reads no errno; got {seq:?}"
+    );
+    // The main call's bracket completes first; then on the cold failure path the
+    // user strerror mapper runs through its OWN full FFI-0 boundary bracket.
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_outp", "zap_exitsyscall"]),
+        "the wrapped call keeps its boundary bracket; got {seq:?}"
+    );
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_strerr", "zap_exitsyscall"]),
+        "the strerror mapper must be bracketed; got {seq:?}"
+    );
+    let first_exit = seq.iter().position(|s| s == "zap_exitsyscall");
+    let strerr_at = seq.iter().position(|s| s == "c_strerr");
+    assert!(
+        matches!((first_exit, strerr_at), (Some(e), Some(s)) if s > e),
+        "the strerror call runs after the wrapped call's exitsyscall; got {seq:?}"
+    );
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_code_str"),
+        "strerror raises via zap_ffi_raise_code_str; got {seq:?}"
+    );
+    assert!(
+        !seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "the bare code helper must not be used when strerror is given; got {seq:?}"
+    );
+}
+
+#[test]
+fn checked_out_raise_is_an_invoke_inside_a_try() {
+    let m = lower_ok(&format!(
+        "{EXTERN_OUT}def main():\n    try:\n        int32 st = 0\n        int32 data = ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0)\n        print(int64(data))\n    except OSError:\n        print(-1)\n"
+    ));
+    assert!(
+        has_invoke(&m, "zap_ffi_raise_code"),
+        "inside a try the checked_out raise must be an Invoke so the handler catches it"
+    );
+}
