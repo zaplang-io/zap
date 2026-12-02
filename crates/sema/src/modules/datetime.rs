@@ -229,6 +229,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "a DateTime", is_datetime);
             Some(Ty::Int64)
         }
+        // DateTime -> fractional Unix timestamp (seconds + sub-second as a
+        // float), CPython `datetime.timestamp()` (#1745).
+        "to_timestamp_float" => {
+            expect1(checker, method, args, span, "a DateTime", is_datetime);
+            Some(Ty::Float64)
+        }
         // DateTime -> string. One arg: ISO-8601. Two args: strftime-style
         // custom format (`format(dt, fmt)`), the overload of `strftime` (#286).
         "format" => {

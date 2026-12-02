@@ -21,6 +21,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <errno.h>
+#include <math.h>
 #include <setjmp.h>
 
 /* --- ZapStr: exact layout from zaprt.c (flexible array member) --- */
@@ -195,9 +196,9 @@ static void test_1741_formatter_safety(void) {
     const int64_t MAX = INT64_MAX;
     void *fmt = zap_str_new("%Y|%y|%m|%d|%H|%M|%S|%z|%Z|%A|%B|%j|%%", 36);
 
-    CHECK_LEN_BOUND(zap_time_isoformat(BIG, 0, 0), 79);
-    CHECK_LEN_BOUND(zap_time_isoformat(MIN, MIN, MIN), 79);
-    CHECK_LEN_BOUND(zap_time_isoformat(MAX, MAX, MAX), 79);
+    CHECK_LEN_BOUND(zap_time_isoformat(BIG, 0, 0, 0), 95);
+    CHECK_LEN_BOUND(zap_time_isoformat(MIN, MIN, MIN, 999999999), 95);
+    CHECK_LEN_BOUND(zap_time_isoformat(MAX, MAX, MAX, 123456789), 95);
     CHECK_LEN_BOUND(zap_date_isoformat(MIN, MIN, MIN), 79);
     CHECK_LEN_BOUND(zap_date_isoformat(MAX, MAX, MAX), 79);
     CHECK_LEN_BOUND(zap_datetime_format_iso(MIN, MIN, MIN, MIN, MIN, MIN), 159);
@@ -208,7 +209,7 @@ static void test_1741_formatter_safety(void) {
     CHECK_LEN_BOUND(zap_datetime_strftime(MAX, 13, 40, 25, 61, 61, fmt, MAX, 1), (int64_t)36 * 64 + 64);
 
     /* Valid-range values still format exactly (the common path). */
-    CHECK_STR(zap_time_isoformat(14, 7, 9), "14:07:09");
+    CHECK_STR(zap_time_isoformat(14, 7, 9, 0), "14:07:09");
     CHECK_STR(zap_date_isoformat(2024, 3, 5), "2024-03-05");
     CHECK_STR(zap_datetime_format_iso(2024, 3, 5, 14, 7, 9), "2024-03-05T14:07:09");
     CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 0, 0, 0),
@@ -260,9 +261,43 @@ static void test_1746_validation(void) {
     CHECK_OK(zap_tz_zone_require(zap_str_new("America/New_York", 16)));
 }
 
+static void test_1745_subsecond(void) {
+    /* Time.isoformat renders the fraction (6 digits for whole µs, 9 for finer,
+     * omitted for zero), matching CPython `time.isoformat()`. */
+    CHECK_STR(zap_time_isoformat(14, 7, 9, 0), "14:07:09");
+    CHECK_STR(zap_time_isoformat(14, 7, 9, 250000000), "14:07:09.250000");
+    CHECK_STR(zap_time_isoformat(0, 0, 0, 123456789), "00:00:00.123456789");
+    CHECK_STR(zap_time_isoformat(0, 0, 1, 1000), "00:00:01.000001");
+
+    /* float fromtimestamp: FLOORED second + round-half-to-even microseconds. */
+    CHECK_I64(zap_datetime_float_ts_sec(1.75), 1);
+    CHECK_I64(zap_datetime_float_ts_nanos(1.75), 750000000);
+    CHECK_I64(zap_datetime_float_ts_sec(-1.5), -2);      /* 23:59:58.5 */
+    CHECK_I64(zap_datetime_float_ts_nanos(-1.5), 500000000);
+    CHECK_I64(zap_datetime_float_ts_sec(2.0), 2);
+    CHECK_I64(zap_datetime_float_ts_nanos(2.0), 0);
+    /* rounding to whole microseconds (unambiguous, non-tie values) */
+    CHECK_I64(zap_datetime_float_ts_nanos(1.0000004), 0);       /* below .5 µs */
+    CHECK_I64(zap_datetime_float_ts_nanos(1.0000006), 1000);    /* above .5 µs */
+    /* rounding carries into the next second */
+    CHECK_I64(zap_datetime_float_ts_sec(1.9999996), 2);
+    CHECK_I64(zap_datetime_float_ts_nanos(1.9999996), 0);
+    /* non-finite raises */
+    CHECK_RAISES(zap_datetime_float_ts_sec(1.0 / 0.0 - 1.0 / 0.0), ZAP_EXC_VALUE_ERROR, "timestamp");
+
+    /* to_timestamp_float round-trips the fraction. */
+    double tf = zap_datetime_to_timestamp_float(1700000000, 250000000);
+    g_tests++;
+    if (!(tf > 1700000000.2499 && tf < 1700000000.2501)) {
+        g_fails++;
+        printf("FAIL to_timestamp_float got=%.9f\n", tf);
+    }
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
+    test_1745_subsecond();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);

@@ -97,6 +97,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "from_timestamp", &["timestamp"]),
     ("datetime", "from_timestamp_local", &["timestamp"]),
     ("datetime", "to_timestamp", &["dt"]),
+    ("datetime", "to_timestamp_float", &["dt"]),
     // `format(dt)` is ISO-8601; `format(dt, fmt)` is the strftime overload — so
     // `fmt` is the trailing optional.
     ("datetime", "format", &["dt", "fmt"]),

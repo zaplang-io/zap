@@ -287,8 +287,9 @@ fn isoformat(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), Lower
                 .collect(),
         ),
         Ty::Struct(s) if s == time_sid => (
+            // hour, minute, second, nanosecond (sub-second fraction, #1745).
             "zap_time_isoformat",
-            (0..3)
+            (0..4)
                 .map(|i| lowerer.field_get(base, time_sid, i, Ty::I64))
                 .collect(),
         ),
@@ -323,6 +324,30 @@ fn build_triple(
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
     for (idx, v) in vals.into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val: v,
+        });
+    }
+    Ok((dest, Ty::Struct(sid)))
+}
+
+/// Build the 4-field `Time` value struct (hour, minute, second, nanosecond),
+/// #1745. The `nanosecond` field is the sub-second fraction (0 for a whole
+/// second). Field order matches the prelude struct.
+fn build_time(
+    lowerer: &mut FnLower,
+    sid: u32,
+    h: Value,
+    mi: Value,
+    s: Value,
+    nanos: Value,
+) -> Result<(Value, Ty), LowerError> {
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, v) in [h, mi, s, nanos].into_iter().enumerate() {
         lowerer.emit(Inst::FieldSet {
             base: dest,
             sid,
@@ -372,17 +397,25 @@ fn lower(
     let r = match method {
         "from_timestamp" | "from_timestamp_local" => {
             let (v, vt) = lowerer.expr(&args[0].value)?;
-            // A float timestamp (AWS fractional `unixTimestamp`) is truncated to
-            // whole seconds via `convert` (FPToSI); `coerce` only widens (#338).
-            let ts = if vt.is_float() {
-                lowerer.convert(v, vt, Ty::I64)
+            // A float timestamp (AWS fractional `unixTimestamp`, CPython
+            // `fromtimestamp(float)`) keeps its sub-second fraction (#1745): the
+            // second is FLOORED (negatives borrow correctly) and the fraction is
+            // rounded to whole microseconds, half-to-even, both raising on a
+            // non-finite value. An int timestamp is whole seconds (fraction 0).
+            let (ts, nanos) = if vt.is_float() {
+                let f = lowerer.coerce(v, vt, Ty::F64);
+                let sec = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(sec), "zap_datetime_float_ts_sec", vec![f]);
+                let ns = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(ns), "zap_datetime_float_ts_nanos", vec![f]);
+                (sec, ns)
             } else {
-                lowerer.coerce(v, vt, Ty::I64)
+                (lowerer.coerce(v, vt, Ty::I64), lowerer.iconst(Ty::I64, 0))
             };
             if method == "from_timestamp" {
                 let off = lowerer.iconst(Ty::I64, 0);
                 let aware = lowerer.bconst(false);
-                build_datetime_naive(lowerer, ts, 0, off, aware)?
+                build_datetime_naive_frac(lowerer, ts, 0, off, aware, nanos)?
             } else {
                 let off = lowerer.new_value(Ty::I64);
                 lowerer.emit(Inst::Call {
@@ -391,20 +424,37 @@ fn lower(
                     args: vec![ts],
                 });
                 let aware = lowerer.bconst(true);
-                build_datetime_naive(lowerer, ts, 1, off, aware)?
+                build_datetime_naive_frac(lowerer, ts, 1, off, aware, nanos)?
             }
         }
         "now" | "now_local" => {
+            // Sub-second `now` (#1745): one wall-clock reading in nanoseconds,
+            // split into the whole second (the civil getters decompose it) and
+            // the nanoseconds-of-second carried as the fraction.
+            let wall = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(wall),
+                func: "zap_datetime_now_wall_ns".to_string(),
+                args: vec![],
+            });
+            let zero = lowerer.iconst(Ty::I64, 0);
             let ts = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {
                 dest: Some(ts),
-                func: "zap_datetime_now_unix".to_string(),
-                args: vec![],
+                func: "zap_datetime_nanos_carry".to_string(),
+                args: vec![zero, wall],
+            });
+            let zero2 = lowerer.iconst(Ty::I64, 0);
+            let nanos = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(nanos),
+                func: "zap_datetime_nanos_of_second".to_string(),
+                args: vec![zero2, wall],
             });
             if method == "now" {
                 let off = lowerer.iconst(Ty::I64, 0);
                 let aware = lowerer.bconst(false);
-                build_datetime_naive(lowerer, ts, 0, off, aware)?
+                build_datetime_naive_frac(lowerer, ts, 0, off, aware, nanos)?
             } else {
                 let off = lowerer.new_value(Ty::I64);
                 lowerer.emit(Inst::Call {
@@ -413,7 +463,7 @@ fn lower(
                     args: vec![ts],
                 });
                 let aware = lowerer.bconst(true);
-                build_datetime_naive(lowerer, ts, 1, off, aware)?
+                build_datetime_naive_frac(lowerer, ts, 1, off, aware, nanos)?
             }
         }
         "parse" => {
@@ -452,6 +502,19 @@ fn lower(
         "to_timestamp" => {
             let (inst, _off, _aware, _zid, _ns) = instant_of(lowerer, &args[0])?;
             (inst, Ty::I64)
+        }
+        // to_timestamp_float(dt) -> float64 (#1745): the UTC instant plus the
+        // sub-second fraction, so a fractional timestamp round-trips (CPython
+        // `datetime.timestamp()`).
+        "to_timestamp_float" => {
+            let (inst, _off, _aware, _zid, ns) = instant_of(lowerer, &args[0])?;
+            let d = lowerer.new_value(Ty::F64);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_datetime_to_timestamp_float".to_string(),
+                args: vec![inst, ns],
+            });
+            (d, Ty::F64)
         }
         // One arg: ISO-8601. Two args: strftime-style custom format (#286).
         "format" if args.len() == 2 => strftime(lowerer, args)?,
@@ -978,22 +1041,29 @@ fn lower(
             }
             build_triple(lowerer, sid, [vals[0], vals[1], vals[2]])?
         }
-        // to_date(dt) -> Date (fields 0..=2) / to_time(dt) -> Time (fields 3..=5).
-        "to_date" | "to_time" => {
+        // to_date(dt) -> Date (fields 0..=2).
+        "to_date" => {
             let dtsid = datetime_sid(lowerer)?;
             let (base, _) = lowerer.expr(&args[0].value)?;
-            let (dst_name, start) = if method == "to_date" {
-                ("Date", 0u32)
-            } else {
-                ("Time", 3u32)
-            };
-            let sid = struct_sid(lowerer, dst_name)?;
+            let sid = struct_sid(lowerer, "Date")?;
             let vals = [
-                lowerer.field_get(base, dtsid, start, Ty::I64),
-                lowerer.field_get(base, dtsid, start + 1, Ty::I64),
-                lowerer.field_get(base, dtsid, start + 2, Ty::I64),
+                lowerer.field_get(base, dtsid, 0, Ty::I64),
+                lowerer.field_get(base, dtsid, 1, Ty::I64),
+                lowerer.field_get(base, dtsid, 2, Ty::I64),
             ];
             build_triple(lowerer, sid, vals)?
+        }
+        // to_time(dt) -> Time (civil hour/minute/second at 3..=5, plus the
+        // sub-second fraction carried from the DateTime, #1745).
+        "to_time" => {
+            let dtsid = datetime_sid(lowerer)?;
+            let (base, _) = lowerer.expr(&args[0].value)?;
+            let sid = struct_sid(lowerer, "Time")?;
+            let h = lowerer.field_get(base, dtsid, 3, Ty::I64);
+            let mi = lowerer.field_get(base, dtsid, 4, Ty::I64);
+            let s = lowerer.field_get(base, dtsid, 5, Ty::I64);
+            let ns = lowerer.field_get(base, dtsid, F_NANOSECOND, Ty::I64);
+            build_time(lowerer, sid, h, mi, s, ns)?
         }
         // combine(date, time) -> naive DateTime (#1046).
         "combine" => {
@@ -1041,13 +1111,13 @@ fn lower(
                 idx: F_ZONE_ID,
                 val: zid,
             });
-            // Date + Time carry no fraction (#1148).
-            let zero_ns = lowerer.iconst(Ty::I64, 0);
+            // Carry the Time's sub-second fraction into the DateTime (#1745).
+            let t_ns = lowerer.field_get(tbase, time_sid, 3, Ty::I64);
             lowerer.emit(Inst::FieldSet {
                 base: dest,
                 sid: dtsid,
                 idx: F_NANOSECOND,
-                val: zero_ns,
+                val: t_ns,
             });
             (dest, Ty::Struct(dtsid))
         }

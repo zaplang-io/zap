@@ -1725,6 +1725,18 @@ fn datetime_arith_keyword_and_positional() {
 }
 
 #[test]
+fn datetime_to_timestamp_float_keyword() {
+    // Fractional timestamp accessor (#1745): single positional `dt`, also
+    // bindable by keyword like `to_timestamp`.
+    assert_ok(&prog(
+        "    auto t = datetime.from_timestamp(0)\n    auto f = datetime.to_timestamp_float(dt=t)\n",
+    ));
+    assert_ok(&prog(
+        "    auto t = datetime.from_timestamp(0)\n    auto f = datetime.to_timestamp_float(t)\n",
+    ));
+}
+
+#[test]
 fn datetime_timezone_keyword_and_positional() {
     // Timezone surface (#1045, D-0225): keyword binding + reordering.
     assert_ok(&prog("    auto z = datetime.zone(name=\"UTC\")\n"));

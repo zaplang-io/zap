@@ -257,6 +257,11 @@ value struct Time:
     int64 hour
     int64 minute
     int64 second
+    # Sub-second fraction, nanoseconds-of-second 0..=999_999_999 (#1745). Last
+    # field so the derived Ord compares (hour, minute, second, nanosecond)
+    # lexicographically; StructNew zero-inits it, so a whole-second `time(h,mi,s)`
+    # defaults to 0.
+    int64 nanosecond
 
 value struct KeyInfo:
     str kind

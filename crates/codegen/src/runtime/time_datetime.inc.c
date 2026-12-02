@@ -261,6 +261,57 @@ int64_t zap_datetime_second(int64_t ts, int64_t is_local) {
 
 int64_t zap_datetime_now_unix(void) { return (int64_t)time(NULL); }
 
+/* Forward declaration: the civil-field validators (defined in the range-check
+ * section below) are used by the float-timestamp split just under here (#1745). */
+static void zap_dt_raise_value(const char *msg);
+
+/* Current wall-clock instant in nanoseconds since the epoch, for the sub-second
+ * `now()` / `now_local()` (#1745). One CLOCK_REALTIME reading, so the whole
+ * second (`zap_datetime_nanos_carry(0, w)`) and the nanoseconds-of-second
+ * (`zap_datetime_nanos_of_second(0, w)`) the lowering derives are consistent.
+ * Reuses `zap_time_wall_ns` above. */
+int64_t zap_datetime_now_wall_ns(void) { return zap_time_wall_ns(); }
+
+/* Split a float Unix timestamp into a FLOORED whole second (toward negative
+ * infinity, so a negative fractional timestamp borrows correctly) and a
+ * nanoseconds-of-second in [0, 1e9) (#1745). The fraction is rounded to whole
+ * microseconds with round-half-to-even, exactly as CPython's `fromtimestamp`
+ * does, carrying into the second when rounding reaches 1e6 µs. A non-finite or
+ * out-of-int64-range timestamp raises a catchable `ValueError` (CPython raises
+ * `OverflowError`/`OSError`). */
+static void zap_float_ts_split(double ts, int64_t *sec, int64_t *nanos) {
+    if (!isfinite(ts) || ts >= 9.2e18 || ts <= -9.2e18) {
+        zap_dt_raise_value("timestamp out of range");
+    }
+    double fl = floor(ts);
+    double us_d = nearbyint((ts - fl) * 1e6); /* to-nearest-even (default mode) */
+    int64_t s = (int64_t)fl;
+    int64_t us = (int64_t)us_d;
+    if (us >= 1000000) {
+        us -= 1000000;
+        s += 1;
+    }
+    *sec = s;
+    *nanos = us * 1000;
+}
+int64_t zap_datetime_float_ts_sec(double ts) {
+    int64_t s, ns;
+    zap_float_ts_split(ts, &s, &ns);
+    return s;
+}
+int64_t zap_datetime_float_ts_nanos(double ts) {
+    int64_t s, ns;
+    zap_float_ts_split(ts, &s, &ns);
+    return ns;
+}
+
+/* `to_timestamp_float(dt)` backing (#1745): the UTC instant (whole seconds) plus
+ * the sub-second fraction as a float second count, so a fractional timestamp
+ * round-trips (CPython `datetime.timestamp() -> float`). */
+double zap_datetime_to_timestamp_float(int64_t inst_seconds, int64_t nanos) {
+    return (double)inst_seconds + (double)nanos / 1e9;
+}
+
 /* Civil components (UTC) -> Unix timestamp. Uses timegm (glibc extension; the
  * CI toolchain provides it) so the components are interpreted as UTC. */
 int64_t zap_datetime_to_unix(int64_t y, int64_t mo, int64_t d, int64_t h,
@@ -1524,15 +1575,34 @@ void *zap_date_isoformat(int64_t y, int64_t mo, int64_t d) {
     return zap_str_new(buf, (int64_t)n);
 }
 
-void *zap_time_isoformat(int64_t h, int64_t mi, int64_t s) {
-    /* Worst case: three int64 fields (20 chars each) + two colons (#1741). */
-    char buf[80];
+void *zap_time_isoformat(int64_t h, int64_t mi, int64_t s, int64_t nanos) {
+    /* Worst case: three int64 fields (20 chars each) + two colons + an optional
+     * fractional second (#1745); size generously and clamp (#1741). */
+    char buf[96];
     int n = snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", (long long)h,
                      (long long)mi, (long long)s);
     if (n < 0) {
         n = 0;
     } else if (n > (int)sizeof buf - 1) {
         n = (int)sizeof buf - 1;
+    }
+    /* Fractional second, Python `time.isoformat()` policy: omitted when zero, 6
+     * digits for a whole number of microseconds, 9 for finer precision (#1745). */
+    if (nanos > 0 && nanos < 1000000000LL) {
+        int m;
+        if (nanos % 1000 == 0) {
+            m = snprintf(buf + n, sizeof buf - (size_t)n, ".%06lld",
+                         (long long)(nanos / 1000));
+        } else {
+            m = snprintf(buf + n, sizeof buf - (size_t)n, ".%09lld",
+                         (long long)nanos);
+        }
+        if (m > 0) {
+            n += m;
+            if (n > (int)sizeof buf - 1) {
+                n = (int)sizeof buf - 1;
+            }
+        }
     }
     return zap_str_new(buf, (int64_t)n);
 }
