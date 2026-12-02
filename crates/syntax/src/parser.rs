@@ -169,7 +169,13 @@ value struct DateTime:
     int64 second
     int64 offset
     bool is_aware
-    int64 zone_id
+    # `zone_id` is an index into the bundled IANA zone table; the sentinel for a
+    # naive or fixed-offset value is -1 (index 0 is a real zone, Africa/Abidjan).
+    # A directly constructed `DateTime(year=..., month=..., day=...)` omits the
+    # internal fields, so `zone_id` MUST default to the -1 naive sentinel rather
+    # than to 0, or a hand-built naive value silently carries a named zone
+    # (zaplang-io/zap#1742). The module constructors set `zone_id` explicitly.
+    int64 zone_id = -1
     int64 nanosecond
 
 value struct TimeZone:

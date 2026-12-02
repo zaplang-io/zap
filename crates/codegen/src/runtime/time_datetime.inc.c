@@ -330,15 +330,32 @@ int64_t zap_datetime_day_of_year(int64_t y, int64_t mo, int64_t d, int64_t h,
     return (int64_t)(tm.tm_yday + 1);
 }
 
+/* Split a signed UTC offset (seconds east of UTC) into a sign and whole
+ * hour/minute/second magnitude. INT64_MIN-safe (negating it directly is UB, as
+ * in `zap_duration_format`): the magnitude is taken in uint64 first. Shared by
+ * every offset-rendering path (#1741). */
+static void zap_off_split(int64_t offset, char *sign, int *hh, int *mm, int *ss) {
+    uint64_t a = offset < 0 ? ((uint64_t)(-(offset + 1)) + 1u) : (uint64_t)offset;
+    *sign = offset < 0 ? '-' : '+';
+    *hh = (int)(a / 3600);
+    *mm = (int)((a % 3600) / 60);
+    *ss = (int)(a % 60);
+}
+
 /* Civil components -> ISO-8601 "YYYY-MM-DDTHH:MM:SS" (returns a fresh ZapStr*). */
 void *zap_datetime_format_iso(int64_t y, int64_t mo, int64_t d, int64_t h,
                               int64_t mi, int64_t s) {
-    char buf[32];
+    /* Six int64 civil fields, each up to 20 chars (INT64_MIN), plus separators:
+     * size for the worst case and clamp `n` to what was actually written so a
+     * truncating snprintf can never make `zap_str_new` over-read (#1741). */
+    char buf[160];
     int n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld",
                      (long long)y, (long long)mo, (long long)d, (long long)h,
                      (long long)mi, (long long)s);
     if (n < 0) {
         n = 0;
+    } else if (n > (int)sizeof buf - 1) {
+        n = (int)sizeof buf - 1;
     }
     return zap_str_new(buf, (int64_t)n);
 }
@@ -381,24 +398,38 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
     int64_t flen = f->len < 0 ? 0 : f->len;
 
     /* Derive weekday (0=Sunday) and 1-based day-of-year by recomposing the
-     * civil components into a UTC instant and splitting them back out. */
-    struct tm tm;
-    memset(&tm, 0, sizeof tm);
-    tm.tm_year = (int)(y - 1900);
-    tm.tm_mon = (int)(mo - 1);
-    tm.tm_mday = (int)d;
-    tm.tm_hour = (int)h;
-    tm.tm_min = (int)mi;
-    tm.tm_sec = (int)s;
-    time_t t = timegm(&tm);
-    struct tm norm;
-    gmtime_r(&t, &norm);
-    int wday = norm.tm_wday; /* 0=Sunday .. 6=Saturday */
-    int yday = norm.tm_yday + 1;
+     * civil components into a UTC instant and splitting them back out. The
+     * `- 1900` / `int` narrowing is only meaningful for an in-range year
+     * (validation, #1746, guarantees one here); guard it so an out-of-range
+     * int64 field cannot invoke signed-overflow UB in this formatter (#1741).
+     * An out-of-range year simply yields weekday/day-of-year 0. */
+    int wday = 0; /* 0=Sunday .. 6=Saturday */
+    int yday = 0; /* 1-based day-of-year (0 when the date is out of range) */
+    if (y >= -10000 && y <= 10000 && mo >= -100 && mo <= 100 && d >= -1000 &&
+        d <= 1000 && h >= -1000 && h <= 1000 && mi >= -100000 && mi <= 100000 &&
+        s >= -10000000 && s <= 10000000) {
+        struct tm tm;
+        memset(&tm, 0, sizeof tm);
+        tm.tm_year = (int)(y - 1900);
+        tm.tm_mon = (int)(mo - 1);
+        tm.tm_mday = (int)d;
+        tm.tm_hour = (int)h;
+        tm.tm_min = (int)mi;
+        tm.tm_sec = (int)s;
+        time_t t = timegm(&tm);
+        struct tm norm;
+        gmtime_r(&t, &norm);
+        wday = norm.tm_wday;
+        yday = norm.tm_yday + 1;
+    }
 
-    /* Upper bound: the widest single directive ("Wednesday"/"September") is 9
-     * bytes for 2 input bytes; literal bytes map 1:1. `flen*9 + 1` is safe. */
-    size_t cap = (size_t)flen * 9 + 1;
+    /* Upper bound (#1741): a single directive emits at most ~40 bytes even with
+     * an out-of-range int64 field (a 20-digit `%Y`, or `%c`'s civil string, or a
+     * wide numeric-offset `%Z`); a literal byte maps 1:1. Budget 64 bytes per
+     * input byte so no directive can ever overrun `out`, and a matching `tmp[64]`
+     * so each directive's own `snprintf` stays in bounds regardless of the field
+     * value. Range validation (#1746) keeps real fields far smaller. */
+    size_t cap = (size_t)flen * 64 + 64;
     char *out = (char *)malloc(cap);
     if (!out) {
         return zap_str_new("", 0);
@@ -411,7 +442,7 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
             continue;
         }
         char dir = f->data[++i];
-        char tmp[16];
+        char tmp[64];
         int w;
         switch (dir) {
         case 'Y':
@@ -503,10 +534,9 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
              * trailing `SS` when the offset is not a whole minute — a historical
              * LMT like +05:53:28 -> `+055328` (#1055, D-0228). Naive: empty. */
             if (is_aware) {
-                long long a = offset < 0 ? -offset : offset;
-                int hh = (int)(a / 3600), mm = (int)((a % 3600) / 60),
-                    ss = (int)(a % 60);
-                char sign = offset < 0 ? '-' : '+';
+                char sign;
+                int hh, mm, ss;
+                zap_off_split(offset, &sign, &hh, &mm, &ss);
                 if (ss != 0) {
                     w = snprintf(tmp, sizeof tmp, "%c%02d%02d%02d", sign, hh, mm,
                                  ss);
@@ -521,10 +551,9 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
             /* Aware: `UTC±HH:MM` (no zone abbreviation is carried on the value),
              * with `:SS` for a sub-minute offset (#1055). Naive: empty. */
             if (is_aware) {
-                long long a = offset < 0 ? -offset : offset;
-                int hh = (int)(a / 3600), mm = (int)((a % 3600) / 60),
-                    ss = (int)(a % 60);
-                char sign = offset < 0 ? '-' : '+';
+                char sign;
+                int hh, mm, ss;
+                zap_off_split(offset, &sign, &hh, &mm, &ss);
                 if (ss != 0) {
                     w = snprintf(tmp, sizeof tmp, "UTC%c%02d:%02d:%02d", sign, hh,
                                  mm, ss);
@@ -881,13 +910,20 @@ int64_t zap_datetime_local_offset(int64_t ts) {
 void *zap_datetime_isoformat(int64_t y, int64_t mo, int64_t d, int64_t h,
                              int64_t mi, int64_t s, int64_t offset,
                              int64_t is_aware, int64_t nanos) {
-    char buf[64];
+    /* Worst case: six int64 civil fields (20 chars each) + separators + an
+     * optional fraction + an offset suffix. Size for it and clamp `n` after
+     * every write so a large field can never make a later `sizeof buf - n`
+     * underflow (the out-of-bounds write of #1741) or over-read in the final
+     * `zap_str_new`. Range validation (#1746) keeps real values far smaller. */
+    char buf[256];
     int n = snprintf(buf, sizeof buf,
                      "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld", (long long)y,
                      (long long)mo, (long long)d, (long long)h, (long long)mi,
                      (long long)s);
     if (n < 0) {
         n = 0;
+    } else if (n > (int)sizeof buf - 1) {
+        n = (int)sizeof buf - 1;
     }
     /* Fractional second (#1148), before the offset suffix. Policy: emitted iff
      * non-zero; a whole number of microseconds renders as 6 digits (exactly
@@ -905,12 +941,15 @@ void *zap_datetime_isoformat(int64_t y, int64_t mo, int64_t d, int64_t h,
         }
         if (m > 0) {
             n += m;
+            if (n > (int)sizeof buf - 1) {
+                n = (int)sizeof buf - 1;
+            }
         }
     }
     if (is_aware) {
-        long long a = offset < 0 ? -offset : offset;
-        int hh = (int)(a / 3600), mm = (int)((a % 3600) / 60), ss = (int)(a % 60);
-        char sign = offset < 0 ? '-' : '+';
+        char sign;
+        int hh, mm, ss;
+        zap_off_split(offset, &sign, &hh, &mm, &ss);
         int m;
         if (ss != 0) {
             /* Sub-minute offset (a historical LMT): RFC-3339 `±HH:MM:SS` (#1055). */
@@ -922,6 +961,9 @@ void *zap_datetime_isoformat(int64_t y, int64_t mo, int64_t d, int64_t h,
         }
         if (m > 0) {
             n += m;
+            if (n > (int)sizeof buf - 1) {
+                n = (int)sizeof buf - 1;
+            }
         }
     }
     return zap_str_new(buf, (int64_t)n);
@@ -1373,21 +1415,27 @@ int64_t zap_tz_imaginary_instant(int64_t zone_id, int64_t y, int64_t mo,
 /* Separate date / time-of-day renderers (#1046, D-0226). `Date` -> "YYYY-MM-DD",
  * `Time` -> "HH:MM:SS" (zero-padded, no zone — these types carry none). */
 void *zap_date_isoformat(int64_t y, int64_t mo, int64_t d) {
-    char buf[24];
+    /* Worst case: three int64 fields (20 chars each) + two hyphens (#1741). */
+    char buf[80];
     int n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lld", (long long)y,
                      (long long)mo, (long long)d);
     if (n < 0) {
         n = 0;
+    } else if (n > (int)sizeof buf - 1) {
+        n = (int)sizeof buf - 1;
     }
     return zap_str_new(buf, (int64_t)n);
 }
 
 void *zap_time_isoformat(int64_t h, int64_t mi, int64_t s) {
-    char buf[16];
+    /* Worst case: three int64 fields (20 chars each) + two colons (#1741). */
+    char buf[80];
     int n = snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", (long long)h,
                      (long long)mi, (long long)s);
     if (n < 0) {
         n = 0;
+    } else if (n > (int)sizeof buf - 1) {
+        n = (int)sizeof buf - 1;
     }
     return zap_str_new(buf, (int64_t)n);
 }

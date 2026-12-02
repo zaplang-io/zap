@@ -1,0 +1,190 @@
+/* Standalone C unit test for the `datetime` runtime fragment
+ * (`crates/codegen/src/runtime/time_datetime.inc.c`), compiled host-side without
+ * the LLVM backend (the datetime-parity epic's verification method, #1740). It
+ * provides the handful of declarations the fragment relies on from `zaprt.c`
+ * (ZapStr, the allocator, the panic/raise hooks, the scheduler/poller stubs for
+ * the sleep+timer paths, the bundled tz tables), then #includes the fragment
+ * verbatim and exercises every runtime value the module produces.
+ *
+ * The harness holds the assertions; the `zapdatetime_c` Rust test builds it,
+ * runs it (under AddressSanitizer + UBSan when the toolchain supports it, so the
+ * formatter buffer-safety fixes of #1741 are checked), and fails if it exits
+ * non-zero. Range validation (#1746) keeps real public-API fields small, so the
+ * extreme-field formatter cases here are the only place INT64_MIN reaches the
+ * formatters — exactly what #1741 must stay safe against. */
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+#include <time.h>
+#include <unistd.h>
+#include <errno.h>
+#include <setjmp.h>
+
+/* --- ZapStr: exact layout from zaprt.c (flexible array member) --- */
+typedef struct {
+    int64_t len;
+    char data[];
+} ZapStr;
+
+static void *zap_str_new(const char *data, int64_t len) {
+    if (len < 0) len = 0;
+    ZapStr *s = (ZapStr *)malloc(sizeof(ZapStr) + (size_t)len + 1);
+    s->len = len;
+    if (len > 0) memcpy(s->data, data, (size_t)len);
+    s->data[len] = '\0'; /* harness convenience; real runtime does not NUL-term */
+    return s;
+}
+
+/* --- panic / typed raise: capture + longjmp so raising paths are testable --- */
+static jmp_buf g_panic_jmp;
+static char g_panic_msg[512];
+static int g_panicked;
+static int64_t g_panic_exc_id;
+static void zap_panic(void *exc) {
+    ZapStr *z = (ZapStr *)exc;
+    int64_t n = z->len < 0 ? 0 : z->len;
+    if (n > 511) n = 511;
+    memcpy(g_panic_msg, z->data, (size_t)n);
+    g_panic_msg[n] = '\0';
+    g_panicked = 1;
+    longjmp(g_panic_jmp, 1);
+}
+static void zap_raise_typed(int64_t exc_id, void *message) {
+    g_panic_exc_id = exc_id;
+    zap_panic(message);
+}
+
+/* --- ZapTypeDesc + allocator (only needed so the TU compiles) --- */
+typedef struct ZapTypeDesc {
+    int64_t size;
+    int32_t kind;
+    int32_t n_ptrs;
+    const int32_t *ptr_offsets;
+    uint64_t type_id;
+    const char *name;
+} ZapTypeDesc;
+enum { ZAP_TD_PRECISE = 0, ZAP_TD_ATOMIC = 1, ZAP_TD_LIST = 2 };
+static inline void *zap_obj(const ZapTypeDesc *d) { return calloc(1, (size_t)d->size); }
+
+/* --- scheduler / poller stubs (sleep + timer paths; not exercised here) --- */
+typedef struct G { int dummy; } G;
+typedef struct M { G *current; } M;
+static M *cur_m = NULL;
+enum { ZAP_POLL_OK = 0, ZAP_POLL_TIMEOUT = 1, ZAP_POLL_CLOSED = 2, ZAP_POLL_CANCELLED = 3 };
+static void zap_enter_blocking(void) {}
+static void zap_leave_blocking(void) {}
+static void zap_checkpoint(void) {}
+static void zap_check_cancel(void) {}
+static int64_t np_now_ns(void) { return 0; }
+static int64_t zap_time_timer_wait(int64_t deadline) { (void)deadline; return ZAP_POLL_TIMEOUT; }
+static void *cancelled_exc(void) { return NULL; }
+static void zap_raise(void *e) { (void)e; }
+static void *zap_chan_new(int64_t cap) { (void)cap; return NULL; }
+static void zap_chan_send_i64(void *ch, int64_t v) { (void)ch; (void)v; }
+static void zap_spawn_detached(void *(*fn)(void *), void *arg) { (void)fn; (void)arg; }
+
+/* --- the bundled tz types + tables (defines ZAP_TZ_ZONES/NZONES/ABBRS) --- */
+#include "tzdata_generated.inc.c"
+
+/* --- the fragment under test, verbatim --- */
+#include "time_datetime.inc.c"
+
+/* --- assertion helpers --- */
+static int g_tests, g_fails;
+static const char *zs(void *p) { return p ? ((ZapStr *)p)->data : "(null)"; }
+static int64_t zlen(void *p) { return p ? ((ZapStr *)p)->len : -1; }
+
+#define CHECK_STR(expr, want)                                                  \
+    do {                                                                       \
+        g_tests++;                                                             \
+        g_panicked = 0;                                                        \
+        if (setjmp(g_panic_jmp) == 0) {                                        \
+            const char *got = zs(expr);                                        \
+            if (strcmp(got, (want)) != 0) {                                    \
+                g_fails++;                                                     \
+                printf("FAIL %s:%d  got=\"%s\"  want=\"%s\"\n", __FILE__,      \
+                       __LINE__, got, (want));                                 \
+            }                                                                  \
+        } else {                                                               \
+            g_fails++;                                                         \
+            printf("FAIL %s:%d  raised=\"%s\"  want-str=\"%s\"\n", __FILE__,   \
+                   __LINE__, g_panic_msg, (want));                             \
+        }                                                                      \
+    } while (0)
+
+#define CHECK_I64(expr, want)                                                  \
+    do {                                                                       \
+        g_tests++;                                                             \
+        g_panicked = 0;                                                        \
+        if (setjmp(g_panic_jmp) == 0) {                                        \
+            int64_t got = (expr);                                              \
+            if (got != (want)) {                                               \
+                g_fails++;                                                     \
+                printf("FAIL %s:%d  got=%lld  want=%lld\n", __FILE__,          \
+                       __LINE__, (long long)got, (long long)(want));           \
+            }                                                                  \
+        } else {                                                               \
+            g_fails++;                                                         \
+            printf("FAIL %s:%d  raised=\"%s\"  want-i64=%lld\n", __FILE__,     \
+                   __LINE__, g_panic_msg, (long long)(want));                  \
+        }                                                                      \
+    } while (0)
+
+/* The length of a formatted string must stay strictly inside its buffer; a
+ * negative/huge length would mean a truncating snprintf leaked (#1741). */
+#define CHECK_LEN_BOUND(expr, max_len)                                         \
+    do {                                                                       \
+        g_tests++;                                                             \
+        int64_t l = zlen(expr);                                                \
+        if (l < 0 || l > (max_len)) {                                          \
+            g_fails++;                                                         \
+            printf("FAIL %s:%d  len=%lld out of [0,%d]\n", __FILE__, __LINE__, \
+                   (long long)l, (int)(max_len));                             \
+        }                                                                      \
+    } while (0)
+
+static void test_1741_formatter_safety(void) {
+    /* #1741: no int64 field value may make a formatter read or write out of
+     * bounds. Exercised with huge positive, INT64_MIN and INT64_MAX fields; the
+     * assertion is that each returns a bounded-length string (ASan/UBSan, when
+     * the Rust runner enables them, catch any actual overflow). */
+    const int64_t BIG = 1000000000000000000LL;
+    const int64_t MIN = INT64_MIN;
+    const int64_t MAX = INT64_MAX;
+    void *fmt = zap_str_new("%Y|%y|%m|%d|%H|%M|%S|%z|%Z|%A|%B|%j|%%", 36);
+
+    CHECK_LEN_BOUND(zap_time_isoformat(BIG, 0, 0), 79);
+    CHECK_LEN_BOUND(zap_time_isoformat(MIN, MIN, MIN), 79);
+    CHECK_LEN_BOUND(zap_time_isoformat(MAX, MAX, MAX), 79);
+    CHECK_LEN_BOUND(zap_date_isoformat(MIN, MIN, MIN), 79);
+    CHECK_LEN_BOUND(zap_date_isoformat(MAX, MAX, MAX), 79);
+    CHECK_LEN_BOUND(zap_datetime_format_iso(MIN, MIN, MIN, MIN, MIN, MIN), 159);
+    CHECK_LEN_BOUND(zap_datetime_format_iso(MAX, MAX, MAX, MAX, MAX, MAX), 159);
+    CHECK_LEN_BOUND(zap_datetime_isoformat(BIG, BIG, BIG, BIG, BIG, 1, MIN, 1, 999999999), 255);
+    CHECK_LEN_BOUND(zap_datetime_isoformat(MIN, MIN, MIN, MIN, MIN, MIN, MAX, 1, 123456789), 255);
+    CHECK_LEN_BOUND(zap_datetime_strftime(MIN, 1, 1, 0, 0, 0, fmt, MIN, 1), (int64_t)36 * 64 + 64);
+    CHECK_LEN_BOUND(zap_datetime_strftime(MAX, 13, 40, 25, 61, 61, fmt, MAX, 1), (int64_t)36 * 64 + 64);
+
+    /* Valid-range values still format exactly (the common path). */
+    CHECK_STR(zap_time_isoformat(14, 7, 9), "14:07:09");
+    CHECK_STR(zap_date_isoformat(2024, 3, 5), "2024-03-05");
+    CHECK_STR(zap_datetime_format_iso(2024, 3, 5, 14, 7, 9), "2024-03-05T14:07:09");
+    CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 0, 0, 0),
+              "2024-03-05T14:07:09");
+    CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 19800, 1, 250000000),
+              "2024-03-05T14:07:09.250000+05:30");
+}
+
+int main(void) {
+    test_1741_formatter_safety();
+
+    if (g_fails == 0) {
+        printf("zapdatetime_test: all %d checks passed\n", g_tests);
+        return 0;
+    }
+    printf("zapdatetime_test: %d/%d checks FAILED\n", g_fails, g_tests);
+    return 1;
+}
