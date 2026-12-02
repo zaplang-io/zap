@@ -402,6 +402,113 @@ static void zap_dt_raise_value(const char *msg) {
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
 }
 
+static void zap_dt_raise_overflow(const char *msg) {
+    zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
+/* Floored integer division / modulo (toward negative infinity; C truncates
+ * toward zero), for the Python-normalized `Duration` accessors (#1750). */
+static int64_t zap_ifloordiv(int64_t a, int64_t b) {
+    int64_t q = a / b, r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        q--;
+    }
+    return q;
+}
+static int64_t zap_ifloormod(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r != 0 && ((r < 0) != (b < 0))) {
+        r += b;
+    }
+    return r;
+}
+
+#define ZAP_NS_PER_DAY 86400000000000LL
+
+/* Python-normalized `timedelta` components of a nanosecond `Duration` (#1750):
+ * `days` (signed), `seconds` in 0..86399, `microseconds` in 0..999999. */
+int64_t zap_duration_days(int64_t nanos) {
+    return zap_ifloordiv(nanos, ZAP_NS_PER_DAY);
+}
+int64_t zap_duration_seconds(int64_t nanos) {
+    return zap_ifloormod(nanos, ZAP_NS_PER_DAY) / 1000000000LL;
+}
+int64_t zap_duration_micros(int64_t nanos) {
+    return zap_ifloormod(nanos, 1000000000LL) / 1000LL;
+}
+
+/* `str(Duration)` — CPython `str(timedelta)`: `[D day[s], ]H:MM:SS[.ffffff]`,
+ * using the normalized (days, seconds, microseconds) so a negative duration
+ * reads like `-1 day, 23:59:59` (#1750). The microsecond fraction is shown only
+ * when non-zero (CPython), 6 digits. */
+void *zap_duration_pystr(int64_t nanos) {
+    int64_t days = zap_ifloordiv(nanos, ZAP_NS_PER_DAY);
+    int64_t rem = zap_ifloormod(nanos, ZAP_NS_PER_DAY); /* 0..86400e9-1 */
+    int64_t secs = rem / 1000000000LL;                  /* 0..86399 */
+    int64_t us = (rem % 1000000000LL) / 1000LL;         /* 0..999999 */
+    long long hh = (long long)(secs / 3600);
+    long long mm = (long long)((secs % 3600) / 60);
+    long long ss = (long long)(secs % 60);
+    char buf[96];
+    int n = 0;
+    if (days != 0) {
+        n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld day%s, ",
+                      (long long)days, (days == 1 || days == -1) ? "" : "s");
+    }
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "%lld:%02lld:%02lld", hh, mm, ss);
+    if (us != 0) {
+        n += snprintf(buf + n, sizeof buf - (size_t)n, ".%06lld", (long long)us);
+    }
+    if (n < 0) {
+        n = 0;
+    } else if (n > (int)sizeof buf - 1) {
+        n = (int)sizeof buf - 1;
+    }
+    return zap_str_new(buf, (int64_t)n);
+}
+
+/* `whole_seconds * 1e9 + frac_ns` with overflow raising an `OverflowError`
+ * (#1750): `datetime.diff` of two far-apart instants exceeds the ±292-year
+ * int64-nanosecond `Duration` range (D-0227) and used to wrap silently. */
+int64_t zap_duration_checked_span(int64_t secs, int64_t frac_ns) {
+    int64_t p;
+    if (__builtin_mul_overflow(secs, 1000000000LL, &p) ||
+        __builtin_add_overflow(p, frac_ns, &p)) {
+        zap_dt_raise_overflow("Duration out of range (exceeds ~292 years)");
+    }
+    return p;
+}
+
+/* `time.duration(...)` backing (#1750): combine the keyword components into a
+ * nanosecond `Duration`, raising `OverflowError` past the int64-ns range. */
+int64_t zap_duration_from_components(int64_t weeks, int64_t days, int64_t hours,
+                                     int64_t minutes, int64_t seconds,
+                                     int64_t millis, int64_t micros,
+                                     int64_t nanos) {
+    int64_t total_days, acc, ns = 0, tmp;
+    int ov = 0;
+    ov |= __builtin_mul_overflow(weeks, 7LL, &total_days);
+    ov |= __builtin_add_overflow(total_days, days, &total_days);
+    /* days -> hours -> minutes -> seconds */
+    ov |= __builtin_mul_overflow(total_days, 24LL, &acc);
+    ov |= __builtin_add_overflow(acc, hours, &acc);
+    ov |= __builtin_mul_overflow(acc, 60LL, &acc);
+    ov |= __builtin_add_overflow(acc, minutes, &acc);
+    ov |= __builtin_mul_overflow(acc, 60LL, &acc);
+    ov |= __builtin_add_overflow(acc, seconds, &acc);
+    /* seconds -> ns, plus the sub-second units */
+    ov |= __builtin_mul_overflow(acc, 1000000000LL, &ns);
+    ov |= __builtin_mul_overflow(millis, 1000000LL, &tmp);
+    ov |= __builtin_add_overflow(ns, tmp, &ns);
+    ov |= __builtin_mul_overflow(micros, 1000LL, &tmp);
+    ov |= __builtin_add_overflow(ns, tmp, &ns);
+    ov |= __builtin_add_overflow(ns, nanos, &ns);
+    if (ov) {
+        zap_dt_raise_overflow("Duration out of range (exceeds ~292 years)");
+    }
+    return ns;
+}
+
 /* Days in civil month `mo` (1..12) of year `y`, Gregorian leap rules. */
 static int zap_days_in_month(int64_t y, int64_t mo) {
     static const int DIM[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};

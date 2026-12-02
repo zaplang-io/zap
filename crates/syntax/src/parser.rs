@@ -202,6 +202,42 @@ value struct Duration:
     def __mul__(self, int64 k) -> Duration:
         return Duration(nanos=self.nanos * k)
 
+    # Reflected scalar multiply so `2 * d` works, not just `d * 2` (#1750).
+    def __rmul__(self, int64 k) -> Duration:
+        return Duration(nanos=self.nanos * k)
+
+    # Unary negation: `-d` (#1750).
+    def __neg__(self) -> Duration:
+        return Duration(nanos=0 - self.nanos)
+
+    # `d % d2` -> the Python floor-modulo remainder as a Duration (#1750).
+    def __mod__(self, Duration other) -> Duration:
+        int64 r = self.nanos % other.nanos
+        if r != 0 and (r < 0) != (other.nanos < 0):
+            r = r + other.nanos
+        return Duration(nanos=r)
+
+    # `str(d)` / `print(d)` -> CPython `str(timedelta)` form `1 day, 1:01:01`
+    # (#1750). `repr` stays the derived `Duration(nanos=...)`.
+    def __str__(self) -> str:
+        return time._dur_str(self)
+
+    # Python-normalized `timedelta` components (#1750): `days` is signed,
+    # `seconds` is 0..86399, `microseconds` is 0..999999 (methods, since the
+    # module-level `time.seconds`/`micros` are the unit constructors).
+    def days(self) -> int64:
+        return time._td_days(self)
+
+    def seconds(self) -> int64:
+        return time._td_seconds(self)
+
+    def microseconds(self) -> int64:
+        return time._td_micros(self)
+
+    # Total span in seconds as a float (CPython `timedelta.total_seconds()`).
+    def total_seconds(self) -> float64:
+        return time.to_seconds(self)
+
 # A periodic timer (#1409): `time.ticker(d)` returns this handle. Receive the
 # monotonic-ns instant of each tick from `chan`; call `stop()` to end the firing
 # loop. A reference struct, so copies share the same channels.

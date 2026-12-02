@@ -839,18 +839,10 @@ fn lower(
                 rhs: b,
             });
             // -> Duration (ns). The whole-second difference × 1e9 plus the
-            // sub-second difference (#1148), so a microsecond-scale delta is
-            // observed. (Within ±292 years the product fits int64, the Duration
-            // range, D-0227.)
+            // sub-second difference (#1148). Beyond ±292 years the int64-ns
+            // product overflows the Duration range (D-0227); `checked_span`
+            // raises OverflowError instead of wrapping silently (#1750).
             let dur_sid = struct_sid(lowerer, "Duration")?;
-            let billion = lowerer.iconst(Ty::I64, 1_000_000_000);
-            let sec_ns = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin {
-                dest: sec_ns,
-                op: BinOp::Mul,
-                lhs: secs,
-                rhs: billion,
-            });
             let frac = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Bin {
                 dest: frac,
@@ -859,12 +851,7 @@ fn lower(
                 rhs: b_ns,
             });
             let nanos = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin {
-                dest: nanos,
-                op: BinOp::Add,
-                lhs: sec_ns,
-                rhs: frac,
-            });
+            lowerer.throwing_call(Some(nanos), "zap_duration_checked_span", vec![secs, frac]);
             let dest = lowerer.new_value(Ty::Struct(dur_sid));
             lowerer.emit(Inst::StructNew { dest, sid: dur_sid });
             lowerer.emit(Inst::FieldSet {

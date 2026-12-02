@@ -262,6 +262,64 @@ fn lower(
             });
             (d, Ty::F64)
         }
+        // time.duration(weeks=, days=, hours=, minutes=, seconds=,
+        // milliseconds=, microseconds=, nanoseconds=) -> Duration (#1750): read
+        // each keyword component (default 0), combine with overflow checking,
+        // then wrap. The runtime raises OverflowError past the int64-ns range.
+        "duration" => {
+            let order = [
+                "weeks",
+                "days",
+                "hours",
+                "minutes",
+                "seconds",
+                "milliseconds",
+                "microseconds",
+                "nanoseconds",
+            ];
+            let mut comps: Vec<Value> = Vec::with_capacity(8);
+            for field in order {
+                let val = match args.iter().find(|a| a.name.as_deref() == Some(field)) {
+                    Some(a) => {
+                        let (v, vt) = lowerer.expr(&a.value)?;
+                        lowerer.coerce(v, vt, Ty::I64)
+                    }
+                    None => lowerer.iconst(Ty::I64, 0),
+                };
+                comps.push(val);
+            }
+            let ns = lowerer.new_value(Ty::I64);
+            lowerer.throwing_call(Some(ns), "zap_duration_from_components", comps);
+            return wrap_duration(lowerer, ns).map(Some);
+        }
+        // Internal Python-normalized Duration accessors backing the prelude
+        // `Duration.days()`/`.seconds()`/`.microseconds()` methods (#1750).
+        "_td_days" | "_td_seconds" | "_td_micros" => {
+            let nanos = unwrap_duration(lowerer, &args[0])?;
+            let func = match method {
+                "_td_days" => "zap_duration_days",
+                "_td_seconds" => "zap_duration_seconds",
+                _ => "zap_duration_micros",
+            };
+            let d = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: func.to_string(),
+                args: vec![nanos],
+            });
+            (d, Ty::I64)
+        }
+        // Internal: `str(Duration)` backing for `Duration.__str__` (#1750).
+        "_dur_str" => {
+            let nanos = unwrap_duration(lowerer, &args[0])?;
+            let d = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_duration_pystr".to_string(),
+                args: vec![nanos],
+            });
+            (d, Ty::Ptr)
+        }
         _ => return Ok(None),
     };
     Ok(Some(r))

@@ -481,6 +481,37 @@ static void test_1749_strftime(void) {
     CHECK_RAISES(zap_datetime_timespec_code(ZSTR("bogus")), ZAP_EXC_VALUE_ERROR, "timespec");
 }
 
+static void test_1750_duration(void) {
+    const int64_t DAY = 86400000000000LL;
+    /* Python-normalized components: 1 day 1:01:01 = 90061 s. */
+    int64_t d = 90061LL * 1000000000LL;
+    CHECK_I64(zap_duration_days(d), 1);
+    CHECK_I64(zap_duration_seconds(d), 3661);   /* 1*3600 + 1*60 + 1 */
+    CHECK_I64(zap_duration_micros(d), 0);
+    CHECK_STR(zap_duration_pystr(d), "1 day, 1:01:01");
+    CHECK_STR(zap_duration_pystr(2 * DAY), "2 days, 0:00:00");
+    CHECK_STR(zap_duration_pystr(3661LL * 1000000000LL + 250000000LL), "1:01:01.250000");
+    CHECK_STR(zap_duration_pystr(0), "0:00:00");
+    /* Negative normalizes like CPython: -1s -> "-1 day, 23:59:59". */
+    CHECK_I64(zap_duration_days(-1000000000LL), -1);
+    CHECK_I64(zap_duration_seconds(-1000000000LL), 86399);
+    CHECK_STR(zap_duration_pystr(-1000000000LL), "-1 day, 23:59:59");
+
+    /* Combined constructor. */
+    CHECK_I64(zap_duration_from_components(0, 1, 2, 3, 0, 0, 0, 0),
+              (DAY + 2LL * 3600000000000LL + 3LL * 60000000000LL));
+    CHECK_I64(zap_duration_from_components(1, 0, 0, 0, 0, 0, 0, 0), 7 * DAY); /* weeks */
+    CHECK_I64(zap_duration_from_components(0, 0, 0, 0, 0, 1, 1, 1),
+              1000000LL + 1000LL + 1LL);
+    /* Overflow -> OverflowError (past ~292 years). */
+    CHECK_RAISES(zap_duration_from_components(0, 1000000000000LL, 0, 0, 0, 0, 0, 0),
+                 ZAP_EXC_OVERFLOW_ERROR, "out of range");
+    /* checked_span: diff overflow. */
+    CHECK_I64(zap_duration_checked_span(90061, 250000000), d + 250000000LL);
+    CHECK_RAISES(zap_duration_checked_span(500LL * 365 * 86400, 0),
+                 ZAP_EXC_OVERFLOW_ERROR, "out of range");
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
@@ -488,6 +519,7 @@ int main(void) {
     test_1744_strict_parse();
     test_1743_strptime();
     test_1749_strftime();
+    test_1750_duration();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);
