@@ -38,6 +38,21 @@ r-nick-none
 7
 s-nick-none
 {"name":"dot","age":7}
+== case: json_derive_optional_datetime ==
+{"name":"boot","created":1700000000,"seen":"2023-11-14T22:13:20","at":1700000000}
+boot
+1700000000
+1700000000
+1700000000
+{"name":"boot","created":1700000000,"seen":"2023-11-14T22:13:20","at":1700000000}
+1700000000
+1700000000
+created-none
+seen-none
+{"name":"e","at":1700000000}
+n-created-none
+n-seen-none
+{"name":"n","at":1700000000}
 == case: json_derive_optional_payloads ==
 r1
 10

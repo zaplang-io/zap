@@ -188,6 +188,77 @@ def c5_main():
         print("s-nick-none")  # s-nick-none
     print(s.to_json())  # {"name":"dot","age":7}
 
+# === case: json_derive_optional_datetime ===
+# @derive(Json) (de)serialize of an `Optional[DateTime]` field (#2228, follow-up
+# to #1696). `DateTime` cannot ride the shared element codec the other Optional
+# payloads use: its wire form — epoch seconds (a JSON number, the default) or
+# ISO-8601 (a JSON string) — is chosen per field by a `@json(timestamp=...)`
+# attribute the element codec (which sees only the element TYPE) cannot read. So
+# an `Optional[DateTime]` is handled in the field loop, mirroring the top-level
+# non-Optional `DateTime` arm (json_aws_timestamp) with the value wrapped in
+# `Some`. This is the dominant residual AWS-SDK blocker: 323/410 generated
+# clients carry an `Optional[DateTime]` field (e.g. every timestamp AWS marks
+# optional), and before this each red-gated with `ZAP7003 unsupported Optional
+# payload`. Driven from a FIXED Unix timestamp so output is deterministic/UTC:
+# 1700000000 = 2023-11-14T22:13:20Z. Present / absent / explicit-null are all
+# exercised, for both the epoch and the iso8601 field, so a later change can't
+# silently drop one.
+@derive(Json)
+struct c5b_Rec:
+    str name
+    Optional[DateTime] created
+    @json(timestamp="iso8601")
+    Optional[DateTime] seen
+    DateTime at
+
+def c5b_main():
+    auto dt = datetime.from_timestamp(1700000000)
+
+    # Present: the epoch (default) and the iso8601 (@json) optional both encode
+    # in Some; the required non-Optional `at` is unaffected (regression guard).
+    auto r = c5b_Rec(
+        name="boot",
+        created=Optional.Some(dt),
+        seen=Optional.Some(dt),
+        at=dt,
+    )
+    print(r.to_json())
+    # {"name":"boot","created":1700000000,"seen":"2023-11-14T22:13:20","at":1700000000}
+
+    # Round-trip: decode both wire forms, re-encode byte-identically.
+    auto back = c5b_Rec.from_json(r.to_json())
+    print(back.name)  # boot
+    print(datetime.to_timestamp(back.created.unwrap()))  # 1700000000
+    print(datetime.to_timestamp(back.seen.unwrap()))  # 1700000000
+    print(datetime.to_timestamp(back.at))  # 1700000000
+    print(back.to_json())
+    # {"name":"boot","created":1700000000,"seen":"2023-11-14T22:13:20","at":1700000000}
+
+    # Decode both wire forms directly from a literal document (not just round-trip).
+    auto d = c5b_Rec.from_json(
+        "{\"name\":\"d\",\"created\":1700000000,\"seen\":\"2023-11-14T22:13:20\",\"at\":1700000000}",
+    )
+    print(datetime.to_timestamp(d.created.unwrap()))  # 1700000000
+    print(datetime.to_timestamp(d.seen.unwrap()))  # 1700000000
+
+    # Absent keys: both optional DateTimes decode to None; dumps omits them.
+    auto e = c5b_Rec.from_json("{\"name\":\"e\",\"at\":1700000000}")
+    if e.created.is_none():
+        print("created-none")  # created-none
+    if e.seen.is_none():
+        print("seen-none")  # seen-none
+    print(e.to_json())  # {"name":"e","at":1700000000}
+
+    # Explicit JSON null also decodes to None, for both the epoch and iso8601 payload.
+    auto n = c5b_Rec.from_json(
+        "{\"name\":\"n\",\"created\":null,\"seen\":null,\"at\":1700000000}",
+    )
+    if n.created.is_none():
+        print("n-created-none")  # n-created-none
+    if n.seen.is_none():
+        print("n-seen-none")  # n-seen-none
+    print(n.to_json())  # {"name":"n","at":1700000000}
+
 # === case: json_derive_optional_payloads ===
 # @derive(Json) DECODE of an `Optional[T]` field whose payload is any type the
 # shared element codec handles — not just the `int64` / `str` fast paths the
@@ -804,6 +875,8 @@ def main():
     c4_main()
     print("== case: json_derive_optional ==")
     c5_main()
+    print("== case: json_derive_optional_datetime ==")
+    c5b_main()
     print("== case: json_derive_optional_payloads ==")
     c6_main()
     print("== case: json_derive_optional_payloads_nonscalar ==")
