@@ -1247,6 +1247,20 @@ define_codes! {
          to compile or link (a supply-chain guardrail; see §13). Vendor the C \
          source or archive under the package's own source tree and reference it \
          by a package-relative path.";
+    ZAP5167 = 5167 : "`ffi.allocator` misuse",
+        "An `ffi.allocator()` call (C FFI, FFI-8 / #548, docs/design/c-ffi.md §9) \
+         was given an argument, or an internal allocator-accounting accessor \
+         (`ffi._alloc_live`/`_alloc_bytes`/`_alloc_count`, behind the `Allocator` \
+         methods) was called with the wrong shape. `ffi.allocator()` takes no \
+         arguments and returns an `Allocator`; hand its `.opaque()` token to a C \
+         library's own allocator-registration API and read accounting back with \
+         `.live_bytes()` / `.bytes()` / `.allocations()`.";
+    ZAP5168 = 5168 : "`Allocator.set_limit` misuse",
+        "`Allocator.set_limit(n)` (C FFI, FFI-8 / #548, docs/design/c-ffi.md §9) \
+         takes a single `int64` byte cap on the allocator's outstanding live \
+         bytes (0 = unlimited); once the cap is reached a registered allocation \
+         hook returns NULL, the C library's own out-of-memory path. The limit \
+         was not a valid `int64`.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

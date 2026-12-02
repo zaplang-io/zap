@@ -2136,6 +2136,35 @@ struct Handle:
         self._id = 0
 
 
+# ffi.allocator() -> Allocator — an accounted per-library allocator context (C FFI,
+# FFI-8 / #548; docs/design/c-ffi.md §9 option 1). Hand `.opaque()` to a C library's
+# own allocator-registration API (through its `opaque`/`pAppData` channel); that
+# library's malloc/free/realloc then route to an accounted, system-`malloc`-backed
+# passthrough (NOT the moving GC — see §9), giving a single accounting + soft-limit
+# choke point. `.live_bytes()` is the outstanding byte total, `.total_bytes()` the
+# cumulative requested total, `.allocations()` the cumulative successful-alloc count,
+# and `.set_limit(n)` caps `live_bytes` (a hook over the cap returns NULL, the C
+# library's OOM path). The context is process-lifetime (a library may call its hooks
+# until shutdown); `_ctx` is the opaque token set by the `ffi.allocator` lowering.
+struct Allocator:
+    cptr[cvoid] _ctx
+
+    def opaque(self) -> cptr[cvoid]:
+        return self._ctx
+
+    def live_bytes(self) -> int64:
+        return ffi._alloc_live(self._ctx)
+
+    def total_bytes(self) -> int64:
+        return ffi._alloc_bytes(self._ctx)
+
+    def allocations(self) -> int64:
+        return ffi._alloc_count(self._ctx)
+
+    def set_limit(self, int64 n):
+        ffi._alloc_set_limit(self._ctx, n)
+
+
 # The parsed form of one `Set-Cookie` header value (#989, D-0231), returned by
 # `http.parse_set_cookie(value)`. Field order is load-bearing: the lowering sets
 # fields by index (name 0 … same_site 8). Absent string attributes are empty and
@@ -4201,6 +4230,10 @@ fn references_prelude(module: &Module) -> bool {
         // the unused struct emits no code.
         "\"ffi\"",
         "\"Handle\"",
+        // The FFI allocator-hook surface (C FFI, FFI-8 / #548): the `Allocator`
+        // struct (returned by `ffi.allocator()`) ships in the prelude; `ffi`
+        // already triggers it, this also covers a direct `Allocator` reference.
+        "\"Allocator\"",
         // The keep-alive `http.Client` (#990, D-0230): the `HttpClient` struct +
         // `__http_client` factory ship in the prelude, injected for any program
         // that names the `http` module (so `http.Client(...)` — which parses to

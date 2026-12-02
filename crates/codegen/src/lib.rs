@@ -2604,6 +2604,19 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_ffi_cb_leave", &[], None);
         self.declare_rt("zap_ffi_cb_abort", &[], None);
         self.declare_rt("zap_ffi_deref", &[i64t.into()], Some(ptr.into()));
+        // FFI-8 (#548) per-library allocator hooks (docs/design/c-ffi.md §9 option
+        // 1): `zap_ffi_allocator_new` creates an accounted allocator context (the
+        // `Allocator`'s opaque token); the accounting readers `zap_ffi_alloc_live`/
+        // `_bytes`/`_count` and the soft-limit setter `zap_ffi_alloc_set_limit` back
+        // the `Allocator` methods. The target allocator / canonical shims
+        // (`zap_ffi_alloc`/`_free`/`_realloc`/`_calloc`/`_usable`, `zap_ffi_c_*`) are
+        // called from C — a `-sys` adapter or a tier-1 `extern "c"` declaration — so
+        // they are declared at their use site (the extern boundary), not here.
+        self.declare_rt("zap_ffi_allocator_new", &[], Some(ptr.into()));
+        self.declare_rt("zap_ffi_alloc_live", &[ptr.into()], Some(i64t.into()));
+        self.declare_rt("zap_ffi_alloc_bytes", &[ptr.into()], Some(i64t.into()));
+        self.declare_rt("zap_ffi_alloc_count", &[ptr.into()], Some(i64t.into()));
+        self.declare_rt("zap_ffi_alloc_set_limit", &[ptr.into(), i64t.into()], None);
 
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method
