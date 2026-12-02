@@ -545,20 +545,44 @@ Three options, in order of preference:
 
 ## 10. Build & linking
 
-- **Linkage.** `link` directives (§3) emit linker flags / archive members. The
-  toolchain already links C (`zaprt`), so this extends an existing path.
-- **Package-manager native build step (NEW).** The registry/package manager
-  (I#69, tooling I#157) grows a `build.zap`-style hook — the analogue of Cargo's
-  `build.rs` + `cc` crate, or cgo's compiler invocation: "this package has C
-  sources or a system-lib dependency; compile/locate them, produce a `.a`, feed
-  it to the linker." This is the main new infrastructure.
+- **Linkage (shipped, FFI-7 / #547).** The `link:` directives (§3) emit real link
+  inputs — `system "x"` → `-lx`, `static "x"` → a vendored `libx.a`, `source
+  "x.c"` → a compiled vendored object — fed onto the **existing** `zaprt` link
+  line (`build_executable`), the same mechanism the stdlib's own optional C
+  backends (PCRE2/zlib/OpenSSL/BLAS/FFT) use. Vendored C is compiled with the
+  **same toolchain as `zaprt`** (`ZAP_CC` / `ZAP_LTO_CC`), content-cached, as a
+  standalone native object. Directives are a **build concern** — they emit no IR;
+  they are resolved and validated in the module linker (which knows each
+  directive's declaring file), and a `source`/`static` path is rewritten to an
+  absolute, in-package path before the back end sees it.
+- **Native build step (declarative v1; executable script deferred).** The v1
+  "package has C sources / a system-lib dependency; compile/locate, feed the
+  linker" step **is the in-source `link:` block itself** — no new `zap.toml`
+  section, and no change to the package manager (a dependency's vendored C
+  materializes with its source, so `import <lib>_sys` + its `link:` block is all
+  the compiler needs). An **executable `build.zap`** package build script — the
+  Cargo `build.rs` + `cc`-crate / cgo analogue — is strictly more powerful but is
+  **arbitrary code run on the builder's machine for every dependency**; it is
+  deferred to **FFI-7a**, gated on the §13 build-time sandbox.
+- **Security (§13).** A `source`/`static` path may not be absolute and may not
+  escape the declaring package's own source directory (`..`), and a
+  `system`/`static` library name must be a bare library token — so a dependency's
+  `link:` block can neither reach an arbitrary file on the builder nor splice an
+  extra linker argument. Diagnostics ZAP5163–ZAP5166.
 - **Static vs dynamic.** Static link (vendored source or `.a`) preserves Zap's
   self-contained binary (D-0021). Fully-static + some system libs (glibc) is
-  hostile; the documented escape hatches are **musl** static builds or vendoring
-  the C source. System `.so` linking is supported but trades away full staticness.
+  hostile; the documented escape hatches are **musl** static builds (the #287
+  musl/fully-static link mode — a separate track that reuses FFI-7's vendored-C
+  compile and archive-link path) or vendoring the C source. System `.so` linking
+  is supported but trades away full staticness. v1 `static` links a vendored
+  archive; system forced-static (`-Wl,-Bstatic`) is a tracked follow-up.
 - **`-sys` + safe convention.** Each C-backed package in `#333` is two layers:
-  `<lib>-sys` (raw `extern` + native build) and `<lib>` (idiomatic, safe). Maps
-  directly onto the created repos (`postgres`, `redis`, `grpc`, …).
+  `<lib>-sys` (raw `extern` + `link:` + vendored C, explicitly **unsafe**, §11)
+  and `<lib>` (idiomatic, safe wrapper depending on `<lib>-sys`). Maps directly
+  onto the created repos (`postgres`, `redis`, `grpc`, …).
+- **Reach.** Honored by the AOT path (`zap build` / `zap run`). The REPL
+  (`zap repl`) does not yet honor `link:` (its runtime dylib is built once per
+  session with no module context) — a tracked follow-up.
 
 ---
 

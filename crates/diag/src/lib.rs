@@ -1210,6 +1210,43 @@ define_codes! {
          must be fixed by the binding or an annotation so the recovered object is \
          typed. A stale, released, or invalid id raises a catchable error at \
          runtime; a wrong arity or a non-pointer argument is rejected here.";
+    // ZAP5163-5166 are the FFI-7 `link:`-block build directives (#547,
+    // docs/design/c-ffi.md §10). They fire at build time (link is a build
+    // concern, not runtime/codegen), when the merged module's `link:` directives
+    // are resolved against the declaring package before the native compile/link.
+    ZAP5163 = 5163 : "`link source` file not found",
+        "A `link: source \"<path>\"` directive (C FFI, FFI-7 / #547, \
+         docs/design/c-ffi.md §10) names a vendored C source file to compile and \
+         link into the program, but no readable file exists at that path. The \
+         path is resolved relative to the directory of the `.zap` file that \
+         declares the `link:` block (so a `-sys` package vendors its C under its \
+         own source tree, e.g. `source \"csrc/shim.c\"`). Check the spelling and \
+         that the file ships with the package.";
+    ZAP5164 = 5164 : "`link static` archive not found",
+        "A `link: static \"<name>\"` directive (C FFI, FFI-7 / #547, \
+         docs/design/c-ffi.md §10) statically links a vendored archive, resolved \
+         relative to the declaring `.zap` file's directory as `lib<name>.a` (or, \
+         when the value ends in `.a`, as that literal relative path). No such \
+         archive was found. Vendor the `.a` under the package source tree, or use \
+         `system \"<name>\"` to link a system-provided library instead. (Linking a \
+         system-installed static library is a tracked follow-up.)";
+    ZAP5165 = 5165 : "invalid `link` library name",
+        "A `link: system \"<name>\"` or `link: static \"<name>\"` directive (C \
+         FFI, FFI-7 / #547, docs/design/c-ffi.md §10) takes a library name that \
+         becomes a linker argument (`-l<name>` or `lib<name>.a`). The name is \
+         empty or contains characters that are not a bare library token \
+         (whitespace, a path separator, or a shell metacharacter), which is \
+         rejected so a directive can never inject extra linker/shell arguments. \
+         Use a plain library name such as `pq` or `z`.";
+    ZAP5166 = 5166 : "`link` path escapes its package",
+        "A `link: source`/`static` path (C FFI, FFI-7 / #547, \
+         docs/design/c-ffi.md §10) must be a relative path that stays within the \
+         directory of the `.zap` file that declares it: it may not be absolute \
+         and may not use `..` to escape that directory. This keeps a dependency's \
+         `link:` block from reaching an arbitrary file on the builder's machine \
+         to compile or link (a supply-chain guardrail; see §13). Vendor the C \
+         source or archive under the package's own source tree and reference it \
+         by a package-relative path.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

@@ -832,6 +832,127 @@ pub(crate) fn program_uses_cpython(module: &AstModule) -> bool {
         .any(|it| matches!(it, Item::Import(Import::Python { .. })))
 }
 
+/// The C FFI `link:` directives the merged program carries (FFI-7 / #547,
+/// docs/design/c-ffi.md §10), collected the same way as [`program_uses_cpython`]
+/// — a scan of the already-merged `AstModule`'s items, since modlink carries
+/// every imported `-sys` package's `link:` block into this one module.
+///
+/// By the time `build_executable` holds the module, modlink has already resolved
+/// and validated every directive (FFI-7 path resolution in
+/// `modlink::rewrite::link_block`): a `source`/`static` value is an absolute,
+/// existing, in-package path, and a `system` value is a validated bare library
+/// name. So this scanner only buckets; it performs no I/O and emits no
+/// diagnostics. Link directives emit NO IR — they are purely a build concern —
+/// so lowering drops the block and this is the only consumer.
+#[derive(Clone, Default)]
+pub(crate) struct LinkInputs {
+    /// `system "x"` → `-lx` system libraries, in declaration order.
+    pub system: Vec<String>,
+    /// `static "x"` → absolute paths to vendored archives (`lib x .a`).
+    pub archives: Vec<std::path::PathBuf>,
+    /// `source "x.c"` → absolute paths to vendored C to compile and link.
+    pub sources: Vec<std::path::PathBuf>,
+}
+
+pub(crate) fn program_link_directives(module: &AstModule) -> LinkInputs {
+    use zapc_syntax::ast::{Item, LinkKind};
+    let mut out = LinkInputs::default();
+    for it in &module.items {
+        if let Item::Link(lb) = it {
+            for li in &lb.items {
+                match li.kind {
+                    LinkKind::System => out.system.push(li.value.clone()),
+                    LinkKind::Static => out.archives.push(std::path::PathBuf::from(&li.value)),
+                    LinkKind::Source => out.sources.push(std::path::PathBuf::from(&li.value)),
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Compile a vendored C source (`link: source "…"`, FFI-7 / #547) to a native
+/// object with the SAME toolchain that compiles the zaprt runtime
+/// ([`native_runtime_object`]): the `cc`/`clang` driver from `ZAP_CC`/`ZAP_LTO_CC`,
+/// at the build's opt level, cached by content so a golden / `zap test` run
+/// compiles each shim once. No second C toolchain, no `cc` crate. The object is
+/// a standalone native object linked below (never merged into the program's LTO
+/// bitcode — same as the FFT / SIMD-sort backend objects).
+fn compile_vendored_c(
+    cc: &str,
+    src: &Path,
+    triple: &str,
+    opt_flag: &str,
+) -> Result<std::path::PathBuf, String> {
+    use std::hash::{Hash, Hasher};
+
+    let src_bytes = std::fs::read(src)
+        .map_err(|e| format!("failed to read vendored C source `{}`: {e}", src.display()))?;
+    let extra = std::env::var("ZAP_CC_EXTRA").unwrap_or_default();
+
+    // Cache key: the source bytes + everything that changes the object.
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src_bytes.hash(&mut h);
+    cc.hash(&mut h);
+    triple.hash(&mut h);
+    opt_flag.hash(&mut h);
+    extra.hash(&mut h);
+    "ffi7-vendored-c-v1".hash(&mut h);
+    if let Ok(out) = Command::new(cc).arg("--version").output() {
+        out.stdout.hash(&mut h);
+    }
+    let key = format!("{:016x}", h.finish());
+
+    let cache_dir = std::env::var_os("ZAP_RT_CACHE")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("zap-rt-cache"));
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let cached = cache_dir.join(format!("ffi7-{key}.o"));
+    if cached.exists() {
+        return Ok(cached);
+    }
+
+    let tmp = cache_dir.join(format!(
+        "ffi7-{key}.{}.{}.tmp.o",
+        std::process::id(),
+        cache_tmp_seq()
+    ));
+    let mut rc = Command::new(cc);
+    rc.arg(opt_flag).arg("-c").arg(src).arg("-o").arg(&tmp);
+    // Let the shim `#include` sibling headers vendored under its own directory.
+    if let Some(dir) = src.parent() {
+        rc.arg(format!("-I{}", dir.display()));
+    }
+    for a in extra.split_whitespace() {
+        rc.arg(a);
+    }
+    let status = rc.status().map_err(|e| {
+        format!(
+            "failed to run vendored C compile (cc -c) for `{}`: {e}",
+            src.display()
+        )
+    })?;
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to compile vendored C source `{}` (see cc output above)",
+            src.display()
+        ));
+    }
+    // Publish atomically; a concurrent winner's copy is equivalent.
+    if let Err(e) = std::fs::rename(&tmp, &cached) {
+        let _ = std::fs::remove_file(&tmp);
+        if cached.exists() {
+            return Ok(cached);
+        }
+        return Err(format!(
+            "failed to publish compiled vendored object to cache {}: {e}",
+            cached.display()
+        ));
+    }
+    Ok(cached)
+}
+
 /// The optional C backends a program's import graph reaches (#853), detected
 /// the same way as [`program_uses_cpython`] (#852) but over the *lowered*
 /// program: a backend's heavy system library (`libpcre2-8` for regex, `libz`
@@ -1201,6 +1322,11 @@ pub fn build_executable(
     // needed, unlike CPython: a program that reaches no OpenSSL seam references
     // none of those symbols, so the compiled-out functions are simply absent.
     let backends = program_backend_use(module, types, race);
+    // C FFI `link:` directives (FFI-7 / #547, docs/design/c-ffi.md §10). modlink
+    // has already resolved+validated them (absolute in-package `source`/`static`
+    // paths, validated `system` names); here they only become link inputs, the
+    // same way the backend gates above do. Empty for a program with no `link:`.
+    let link_inputs = program_link_directives(module);
     let no_regex = !backends.regex;
     let no_zlib = !backends.zlib;
     let no_openssl = !backends.openssl;
@@ -1412,6 +1538,25 @@ pub fn build_executable(
     } else {
         std::env::var("ZAP_CC").unwrap_or_else(|_| "cc".to_string())
     };
+
+    // C FFI `link: source "…"` (FFI-7 / #547): compile each vendored C shim to a
+    // native object with the SAME toolchain as the runtime, at the build's opt
+    // level, cached by content. Standalone objects (never merged into the LTO
+    // bitcode — like the FFT / SIMD-sort objects), linked positionally below so
+    // they can resolve against the `system`/`static` libraries that follow. Done
+    // before the program/runtime work so a compile error fails fast and cleans up.
+    let ffi_opt = runtime_opt_flag(debug);
+    let mut ffi_objs: Vec<std::path::PathBuf> = Vec::new();
+    for src in &link_inputs.sources {
+        match compile_vendored_c(&cc, src, triple_str.as_str(), ffi_opt) {
+            Ok(obj) => ffi_objs.push(obj),
+            Err(e) => {
+                let _ = std::fs::remove_file(&prog_path);
+                let _ = std::fs::remove_dir_all(&build_dir);
+                return Err(e);
+            }
+        }
+    }
 
     // Under LTO, build a single merged bitcode module (program + runtime) and
     // hand THAT to the driver, so the cross-module inliner has already seen both
@@ -1636,6 +1781,13 @@ pub fn build_executable(
     for o in &simdsort_objs {
         cmd.arg(o);
     }
+    // C FFI `link: source "…"` objects (FFI-7 / #547): the compiled vendored C
+    // shims, positioned before the libraries so they resolve against the
+    // `system`/`static` link inputs that follow. Empty for a program with no
+    // `link: source`.
+    for o in &ffi_objs {
+        cmd.arg(o);
+    }
     cmd.arg("-lstdc++")
         // `-lm` provides libm `pow`/`floor`, used by the scalar `**` and `//`
         // runtime helpers (ticket #19).
@@ -1671,6 +1823,21 @@ pub fn build_executable(
     // program on a host with no provider — links nothing extra.
     for a in &blas_libs {
         cmd.arg(a);
+    }
+    // C FFI `link: static "…"` / `link: system "…"` (FFI-7 / #547,
+    // docs/design/c-ffi.md §10). Vendored archives (absolute, in-package paths
+    // already validated by modlink) are passed as direct path args — portable
+    // across GNU ld and the macOS linker, which both accept a bare `.a` path —
+    // then the `system` libraries as `-l<name>`. Both come after the stdlib
+    // libraries so a user library may depend on them, and after the FFI source
+    // objects above so those objects resolve against them. Declaration order is
+    // preserved (the linker resolves left-to-right). Empty for a program with no
+    // `link: static`/`system`.
+    for a in &link_inputs.archives {
+        cmd.arg(a);
+    }
+    for name in &link_inputs.system {
+        cmd.arg(format!("-l{name}"));
     }
     cmd
         // `-lpthread` backs the coroutine runtime (ticket #25): each `spawn`
@@ -9125,6 +9292,53 @@ fn float_pred(p: CmpPred) -> FloatPredicate {
 mod tests_codegen_ir;
 #[cfg(test)]
 mod tests_runtime_contract;
+
+#[cfg(test)]
+mod link_directive_tests {
+    //! The FFI-7 (#547) `program_link_directives` scanner: it buckets a merged
+    //! module's `link:` directives by kind, trusting modlink to have already
+    //! resolved/validated the values. (Path resolution + rejection codes are
+    //! tested in the driver's modlink tests; end-to-end compile+link is in the
+    //! `tests/golden_projects/ffi_link_*` fixtures.)
+    use super::program_link_directives;
+    use zapc_syntax::parser::parse_str;
+
+    #[test]
+    fn buckets_each_directive_kind_and_accumulates_blocks() {
+        // Two `link:` blocks in one (merged-shaped) module: every kind is bucketed
+        // and declaration order is preserved across blocks.
+        let (ast, perrs, lerrs) = parse_str(
+            "link:\n    system \"pq\"\n    static \"shim\"\n    source \"a.c\"\n\n\
+             link:\n    system \"z\"\n    source \"b.c\"\n\n\
+             def main():\n    print(1)\n",
+        );
+        assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
+        assert!(perrs.is_empty(), "parse errors: {perrs:?}");
+        let got = program_link_directives(&ast);
+        assert_eq!(got.system, vec!["pq".to_string(), "z".to_string()]);
+        assert_eq!(
+            got.archives
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["shim".to_string()]
+        );
+        assert_eq!(
+            got.sources
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec!["a.c".to_string(), "b.c".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_link_block_is_empty() {
+        let (ast, _, _) = parse_str("def main():\n    print(1)\n");
+        let got = program_link_directives(&ast);
+        assert!(got.system.is_empty() && got.archives.is_empty() && got.sources.is_empty());
+    }
+}
 
 #[cfg(test)]
 mod cache_tmp_name_tests {
