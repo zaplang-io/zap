@@ -234,16 +234,49 @@ fn instant_of(
 /// everything to `zap_datetime_strftime` (#286; `%z`/`%Z` are meaningful once a
 /// value is aware, #1045). The result is a fresh `str` (`Ty::Ptr`).
 fn strftime(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
-    let sid = datetime_sid(lowerer)?;
-    let (base, _) = lowerer.expr(&args[0].value)?;
-    let mut call_args = civil_fields(lowerer, base, sid);
+    let date_sid = struct_sid(lowerer, "Date")?;
+    let time_sid = struct_sid(lowerer, "Time")?;
+    let (base, ty) = lowerer.expr(&args[0].value)?;
     let (fmt, _) = lowerer.expr(&args[1].value)?;
-    let off = lowerer.field_get(base, sid, F_OFFSET, Ty::I64);
-    let aware_i1 = lowerer.field_get(base, sid, F_AWARE, Ty::I1);
-    let aware_i64 = lowerer.coerce(aware_i1, Ty::I1, Ty::I64);
-    call_args.push(fmt);
-    call_args.push(off);
-    call_args.push(aware_i64);
+    // Assemble the 11-arg runtime call [y,mo,d,h,mi,s, fmt, offset, aware,
+    // nanos, zone_id] for a DateTime / Date / Time (#1749). A Date fills the
+    // time fields with 0; a Time uses 1900-01-01 for the date (CPython
+    // `time.strftime`). Date / Time carry no zone, so offset/aware/zone_id are
+    // the naive defaults.
+    let zero = lowerer.iconst(Ty::I64, 0);
+    let neg1 = lowerer.iconst(Ty::I64, -1);
+    let call_args: Vec<Value> = match ty {
+        Ty::Struct(s) if s == date_sid => {
+            let y = lowerer.field_get(base, date_sid, 0, Ty::I64);
+            let mo = lowerer.field_get(base, date_sid, 1, Ty::I64);
+            let d = lowerer.field_get(base, date_sid, 2, Ty::I64);
+            vec![y, mo, d, zero, zero, zero, fmt, zero, zero, zero, neg1]
+        }
+        Ty::Struct(s) if s == time_sid => {
+            let y = lowerer.iconst(Ty::I64, 1900);
+            let one = lowerer.iconst(Ty::I64, 1);
+            let h = lowerer.field_get(base, time_sid, 0, Ty::I64);
+            let mi = lowerer.field_get(base, time_sid, 1, Ty::I64);
+            let s2 = lowerer.field_get(base, time_sid, 2, Ty::I64);
+            let ns = lowerer.field_get(base, time_sid, 3, Ty::I64);
+            vec![y, one, one, h, mi, s2, fmt, zero, zero, ns, neg1]
+        }
+        _ => {
+            let sid = datetime_sid(lowerer)?;
+            let mut v = civil_fields(lowerer, base, sid);
+            let off = lowerer.field_get(base, sid, F_OFFSET, Ty::I64);
+            let aware_i1 = lowerer.field_get(base, sid, F_AWARE, Ty::I1);
+            let aware_i64 = lowerer.coerce(aware_i1, Ty::I1, Ty::I64);
+            let nanos = lowerer.field_get(base, sid, F_NANOSECOND, Ty::I64);
+            let zone_id = lowerer.field_get(base, sid, F_ZONE_ID, Ty::I64);
+            v.push(fmt);
+            v.push(off);
+            v.push(aware_i64);
+            v.push(nanos);
+            v.push(zone_id);
+            v
+        }
+    };
     let d = lowerer.new_value(Ty::Ptr);
     lowerer.emit(Inst::Call {
         dest: Some(d),
@@ -258,43 +291,72 @@ fn strftime(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), Low
 /// the offset suffix when aware); a `Date` renders `YYYY-MM-DD`
 /// (`zap_date_isoformat`); a `Time` renders `HH:MM:SS` (`zap_time_isoformat`).
 /// Dispatch is by the lowered struct id (sema guarantees one of the three).
-fn isoformat(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), LowerError> {
-    let (base, ty) = lowerer.expr(&arg.value)?;
+fn isoformat(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let (base, ty) = lowerer.expr(&args[0].value)?;
     let date_sid = struct_sid(lowerer, "Date")?;
     let time_sid = struct_sid(lowerer, "Time")?;
+    // Optional `sep=` / `timespec=` keywords (#1749). Defaults: 'T' and `auto`
+    // (0). A string sep/timespec decodes at runtime (timespec raises on an
+    // unknown name).
+    let mut sep = lowerer.iconst(Ty::I64, 'T' as i64);
+    let mut timespec = lowerer.iconst(Ty::I64, 0);
+    for a in &args[1..] {
+        let (v, _) = lowerer.expr(&a.value)?;
+        match a.name.as_deref() {
+            Some("sep") => {
+                let sc = lowerer.new_value(Ty::I64);
+                lowerer.emit(Inst::Call {
+                    dest: Some(sc),
+                    func: "zap_datetime_sep_char".to_string(),
+                    args: vec![v],
+                });
+                sep = sc;
+            }
+            Some("timespec") => {
+                let tc = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(tc), "zap_datetime_timespec_code", vec![v]);
+                timespec = tc;
+            }
+            _ => return Err(err("datetime.isoformat() unexpected argument")),
+        }
+    }
     let d = lowerer.new_value(Ty::Ptr);
-    let (func, args): (&str, Vec<Value>) = match ty {
+    let (func, call_args): (&str, Vec<Value>) = match ty {
         Ty::Struct(s) if s == date_sid => (
             "zap_date_isoformat",
             (0..3)
                 .map(|i| lowerer.field_get(base, date_sid, i, Ty::I64))
                 .collect(),
         ),
-        Ty::Struct(s) if s == time_sid => (
-            // hour, minute, second, nanosecond (sub-second fraction, #1745).
-            "zap_time_isoformat",
-            (0..4)
+        Ty::Struct(s) if s == time_sid => {
+            // hour, minute, second, nanosecond + timespec (#1745/#1749).
+            let mut v: Vec<Value> = (0..4)
                 .map(|i| lowerer.field_get(base, time_sid, i, Ty::I64))
-                .collect(),
-        ),
+                .collect();
+            v.push(timespec);
+            ("zap_time_isoformat", v)
+        }
         _ => {
-            // DateTime: six civil fields + offset + is_aware + nanosecond (#1148).
+            // DateTime: six civil fields + offset + is_aware + nanosecond + sep
+            // + timespec (#1148/#1749).
             let sid = datetime_sid(lowerer)?;
-            let mut call_args = civil_fields(lowerer, base, sid);
+            let mut v = civil_fields(lowerer, base, sid);
             let off = lowerer.field_get(base, sid, F_OFFSET, Ty::I64);
             let aware_i1 = lowerer.field_get(base, sid, F_AWARE, Ty::I1);
             let aware_i64 = lowerer.coerce(aware_i1, Ty::I1, Ty::I64);
             let nanos = lowerer.field_get(base, sid, F_NANOSECOND, Ty::I64);
-            call_args.push(off);
-            call_args.push(aware_i64);
-            call_args.push(nanos);
-            ("zap_datetime_isoformat", call_args)
+            v.push(off);
+            v.push(aware_i64);
+            v.push(nanos);
+            v.push(sep);
+            v.push(timespec);
+            ("zap_datetime_isoformat", v)
         }
     };
     lowerer.emit(Inst::Call {
         dest: Some(d),
         func: func.to_string(),
-        args,
+        args: call_args,
     });
     Ok((d, Ty::Ptr))
 }
@@ -566,7 +628,10 @@ fn lower(
             (d, Ty::Ptr)
         }
         "strftime" => strftime(lowerer, args)?,
-        "isoformat" | "rfc3339" => isoformat(lowerer, &args[0])?,
+        // isoformat accepts optional sep=/timespec= (#1749); rfc3339 is the
+        // DateTime-only RFC-3339 renderer (default 'T' / auto).
+        "isoformat" => isoformat(lowerer, args)?,
+        "rfc3339" => isoformat(lowerer, &args[0..1])?,
         "rfc3339_parse" => {
             let (s, _) = lowerer.expr(&args[0].value)?;
             // Strict RFC-3339 (#1744): require a `Z`/`±HH:MM[:SS]` offset and

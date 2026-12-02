@@ -178,6 +178,12 @@ value struct DateTime:
     int64 zone_id = -1
     int64 nanosecond
 
+    # `str(dt)` / `print(dt)` / f-strings render like CPython `str(datetime)` —
+    # the ISO form with a SPACE separator, offset suffix when aware (#1749).
+    # `repr` stays the default structural form.
+    def __str__(self) -> str:
+        return datetime.isoformat(self, sep=\" \")
+
 value struct TimeZone:
     str name
     int64 offset
@@ -252,6 +258,10 @@ value struct Date:
     int64 month
     int64 day
 
+    # `str(d)` / `print(d)` render `YYYY-MM-DD` like CPython `str(date)` (#1749).
+    def __str__(self) -> str:
+        return datetime.isoformat(self)
+
 @derive(Eq, Ord)
 value struct Time:
     int64 hour
@@ -262,6 +272,10 @@ value struct Time:
     # lexicographically; StructNew zero-inits it, so a whole-second `time(h,mi,s)`
     # defaults to 0.
     int64 nanosecond
+
+    # `str(t)` / `print(t)` render `HH:MM:SS[.ffffff]` like CPython `str(time)`.
+    def __str__(self) -> str:
+        return datetime.isoformat(self)
 
 value struct KeyInfo:
     str kind

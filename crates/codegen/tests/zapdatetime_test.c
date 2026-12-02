@@ -197,25 +197,25 @@ static void test_1741_formatter_safety(void) {
     const int64_t MAX = INT64_MAX;
     void *fmt = zap_str_new("%Y|%y|%m|%d|%H|%M|%S|%z|%Z|%A|%B|%j|%%", 36);
 
-    CHECK_LEN_BOUND(zap_time_isoformat(BIG, 0, 0, 0), 95);
-    CHECK_LEN_BOUND(zap_time_isoformat(MIN, MIN, MIN, 999999999), 95);
-    CHECK_LEN_BOUND(zap_time_isoformat(MAX, MAX, MAX, 123456789), 95);
+    CHECK_LEN_BOUND(zap_time_isoformat(BIG, 0, 0, 0, 0), 95);
+    CHECK_LEN_BOUND(zap_time_isoformat(MIN, MIN, MIN, 999999999, 0), 95);
+    CHECK_LEN_BOUND(zap_time_isoformat(MAX, MAX, MAX, 123456789, 0), 95);
     CHECK_LEN_BOUND(zap_date_isoformat(MIN, MIN, MIN), 79);
     CHECK_LEN_BOUND(zap_date_isoformat(MAX, MAX, MAX), 79);
     CHECK_LEN_BOUND(zap_datetime_format_iso(MIN, MIN, MIN, MIN, MIN, MIN), 159);
     CHECK_LEN_BOUND(zap_datetime_format_iso(MAX, MAX, MAX, MAX, MAX, MAX), 159);
-    CHECK_LEN_BOUND(zap_datetime_isoformat(BIG, BIG, BIG, BIG, BIG, 1, MIN, 1, 999999999), 255);
-    CHECK_LEN_BOUND(zap_datetime_isoformat(MIN, MIN, MIN, MIN, MIN, MIN, MAX, 1, 123456789), 255);
-    CHECK_LEN_BOUND(zap_datetime_strftime(MIN, 1, 1, 0, 0, 0, fmt, MIN, 1), (int64_t)36 * 64 + 64);
-    CHECK_LEN_BOUND(zap_datetime_strftime(MAX, 13, 40, 25, 61, 61, fmt, MAX, 1), (int64_t)36 * 64 + 64);
+    CHECK_LEN_BOUND(zap_datetime_isoformat(BIG, BIG, BIG, BIG, BIG, 1, MIN, 1, 999999999, 'T', 0), 255);
+    CHECK_LEN_BOUND(zap_datetime_isoformat(MIN, MIN, MIN, MIN, MIN, MIN, MAX, 1, 123456789, 'T', 0), 255);
+    CHECK_LEN_BOUND(zap_datetime_strftime(MIN, 1, 1, 0, 0, 0, fmt, MIN, 1, 999999999, -1), (int64_t)36 * 64 + 64);
+    CHECK_LEN_BOUND(zap_datetime_strftime(MAX, 13, 40, 25, 61, 61, fmt, MAX, 1, 123456789, -1), (int64_t)36 * 64 + 64);
 
     /* Valid-range values still format exactly (the common path). */
-    CHECK_STR(zap_time_isoformat(14, 7, 9, 0), "14:07:09");
+    CHECK_STR(zap_time_isoformat(14, 7, 9, 0, 0), "14:07:09");
     CHECK_STR(zap_date_isoformat(2024, 3, 5), "2024-03-05");
     CHECK_STR(zap_datetime_format_iso(2024, 3, 5, 14, 7, 9), "2024-03-05T14:07:09");
-    CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 0, 0, 0),
+    CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 0, 0, 0, 'T', 0),
               "2024-03-05T14:07:09");
-    CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 19800, 1, 250000000),
+    CHECK_STR(zap_datetime_isoformat(2024, 3, 5, 14, 7, 9, 19800, 1, 250000000, 'T', 0),
               "2024-03-05T14:07:09.250000+05:30");
 }
 
@@ -265,10 +265,10 @@ static void test_1746_validation(void) {
 static void test_1745_subsecond(void) {
     /* Time.isoformat renders the fraction (6 digits for whole µs, 9 for finer,
      * omitted for zero), matching CPython `time.isoformat()`. */
-    CHECK_STR(zap_time_isoformat(14, 7, 9, 0), "14:07:09");
-    CHECK_STR(zap_time_isoformat(14, 7, 9, 250000000), "14:07:09.250000");
-    CHECK_STR(zap_time_isoformat(0, 0, 0, 123456789), "00:00:00.123456789");
-    CHECK_STR(zap_time_isoformat(0, 0, 1, 1000), "00:00:01.000001");
+    CHECK_STR(zap_time_isoformat(14, 7, 9, 0, 0), "14:07:09");
+    CHECK_STR(zap_time_isoformat(14, 7, 9, 250000000, 0), "14:07:09.250000");
+    CHECK_STR(zap_time_isoformat(0, 0, 0, 123456789, 0), "00:00:00.123456789");
+    CHECK_STR(zap_time_isoformat(0, 0, 1, 1000, 0), "00:00:01.000001");
 
     /* float fromtimestamp: FLOORED second + round-half-to-even microseconds. */
     CHECK_I64(zap_datetime_float_ts_sec(1.75), 1);
@@ -414,12 +414,80 @@ static void test_1743_strptime(void) {
               zap_datetime_to_unix(2024, 1, 15, 14, 30, 0));
 }
 
+static void test_1749_strftime(void) {
+    /* 2024-03-05 14:07:09, Tuesday, aware +05:30, nanos .000000, no named zone. */
+    void *dt = ZSTR("2024-03-05 14:07:09"); (void)dt;
+    #define SF(fmtstr, Y,MO,D,H,MI,S,OFF,AW,NS,ZID) \
+        zap_datetime_strftime((Y),(MO),(D),(H),(MI),(S), ZSTR(fmtstr), (OFF),(AW),(NS),(ZID))
+    /* Previously-literal directives now expand (naive 2024-03-05 14:07:09). */
+    CHECK_STR(SF("%f", 2024,3,5,14,7,9, 0,0,0,-1), "000000");
+    CHECK_STR(SF("%f", 2024,3,5,14,7,9, 0,0,250000000,-1), "250000");
+    CHECK_STR(SF("%w", 2024,3,5,14,7,9, 0,0,0,-1), "2");       /* Tue, Sun=0 */
+    CHECK_STR(SF("%u", 2024,3,5,14,7,9, 0,0,0,-1), "2");       /* Tue, Mon=1 */
+    CHECK_STR(SF("%U", 2024,3,5,14,7,9, 0,0,0,-1), "09");
+    CHECK_STR(SF("%W", 2024,3,5,14,7,9, 0,0,0,-1), "10");
+    CHECK_STR(SF("%V", 2024,3,5,14,7,9, 0,0,0,-1), "10");
+    CHECK_STR(SF("%G", 2024,3,5,14,7,9, 0,0,0,-1), "2024");
+    CHECK_STR(SF("%c", 2024,3,5,14,7,9, 0,0,0,-1), "Tue Mar  5 14:07:09 2024");
+    CHECK_STR(SF("%x", 2024,3,5,14,7,9, 0,0,0,-1), "03/05/24");
+    CHECK_STR(SF("%X", 2024,3,5,14,7,9, 0,0,0,-1), "14:07:09");
+    CHECK_STR(SF("%F", 2024,3,5,14,7,9, 0,0,0,-1), "2024-03-05");
+    CHECK_STR(SF("%T", 2024,3,5,14,7,9, 0,0,0,-1), "14:07:09");
+    CHECK_STR(SF("%D", 2024,3,5,14,7,9, 0,0,0,-1), "03/05/24");
+    CHECK_STR(SF("%R", 2024,3,5,14,7,9, 0,0,0,-1), "14:07");
+    CHECK_STR(SF("%e", 2024,3,5,14,7,9, 0,0,0,-1), " 5");
+    CHECK_STR(SF("%h", 2024,3,5,14,7,9, 0,0,0,-1), "Mar");
+    /* %z / %:z need an aware value (+05:30 = 19800s). */
+    CHECK_STR(SF("%z", 2024,3,5,14,7,9, 19800,1,0,-1), "+0530");
+    CHECK_STR(SF("%:z", 2024,3,5,14,7,9, 19800,1,0,-1), "+05:30");
+    CHECK_STR(SF("%z", 2024,3,5,14,7,9, 0,0,0,-1), ""); /* naive: empty */
+    /* %Z: fixed-offset aware -> UTC / UTC±HH:MM; named zone -> abbreviation. */
+    CHECK_STR(SF("%Z", 2024,3,5,14,7,9, 0,1,0,-1), "UTC");
+    CHECK_STR(SF("%Z", 2024,3,5,14,7,9, 19800,1,0,-1), "UTC+05:30");
+    /* %Z for a named zone: America/New_York on 2024-07-01 12:00 UTC-4 -> EDT.
+     * zone id looked up from the sorted table. */
+    {
+        int64_t ny = zap_tz_zone_id(ZSTR("America/New_York"), 0);
+        g_tests++;
+        if (ny < 0) { g_fails++; printf("FAIL: America/New_York not found\n"); }
+        /* 2024-07-01 12:00 local -04:00 => offset -14400 */
+        else CHECK_STR(SF("%Z", 2024,7,1,12,0,0, -14400,1,0, ny), "EDT");
+    }
+    /* %s epoch of a naive value = timegm(civil). */
+    CHECK_STR(SF("%s", 1970,1,1,0,0,1, 0,0,0,-1), "1");
+    /* %Y/%m/%d combined still work; unknown directive verbatim. */
+    CHECK_STR(SF("%Y-%m-%dT%H:%M:%S|%Q", 2024,3,5,14,7,9, 0,0,0,-1),
+              "2024-03-05T14:07:09|%Q");
+    #undef SF
+
+    /* isoformat(sep=, timespec=) (#1749). sep ' ' = 32; timespec 0 auto, 1
+     * hours, 2 minutes, 3 seconds, 4 ms, 5 us. */
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 0,0,0, 'T', 0), "2024-03-05T14:07:09");
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 0,0,0, ' ', 0), "2024-03-05 14:07:09");
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 0,0,0, 'T', 1), "2024-03-05T14");
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 0,0,0, 'T', 2), "2024-03-05T14:07");
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 0,0,250000000, 'T', 4), "2024-03-05T14:07:09.250");
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 0,0,250000000, 'T', 5), "2024-03-05T14:07:09.250000");
+    CHECK_STR(zap_datetime_isoformat(2024,3,5,14,7,9, 19800,1,0, ' ', 3), "2024-03-05 14:07:09+05:30");
+    /* Time.isoformat timespec. */
+    CHECK_STR(zap_time_isoformat(14,7,9,250000000, 0), "14:07:09.250000");
+    CHECK_STR(zap_time_isoformat(14,7,9,250000000, 2), "14:07");
+    CHECK_STR(zap_time_isoformat(14,7,9,250000000, 4), "14:07:09.250");
+    /* sep / timespec decoders. */
+    CHECK_I64(zap_datetime_sep_char(ZSTR(" ")), 32);
+    CHECK_I64(zap_datetime_sep_char(ZSTR("")), (int64_t)'T');
+    CHECK_I64(zap_datetime_timespec_code(ZSTR("microseconds")), 5);
+    CHECK_I64(zap_datetime_timespec_code(ZSTR("auto")), 0);
+    CHECK_RAISES(zap_datetime_timespec_code(ZSTR("bogus")), ZAP_EXC_VALUE_ERROR, "timespec");
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
     test_1745_subsecond();
     test_1744_strict_parse();
     test_1743_strptime();
+    test_1749_strftime();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);

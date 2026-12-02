@@ -264,6 +264,9 @@ int64_t zap_datetime_now_unix(void) { return (int64_t)time(NULL); }
 /* Forward declaration: the civil-field validators (defined in the range-check
  * section below) are used by the float-timestamp split just under here (#1745). */
 static void zap_dt_raise_value(const char *msg);
+/* Forward declaration: `strftime`'s `%Z` uses the zone-abbreviation lookup
+ * defined in the timezone section below (#1749). */
+void *zap_tz_abbr_at_id(int64_t zone_id, int64_t inst);
 
 /* Current wall-clock instant in nanoseconds since the epoch, for the sub-second
  * `now()` / `now_local()` (#1745). One CLOCK_REALTIME reading, so the whole
@@ -508,29 +511,39 @@ void *zap_datetime_format_iso(int64_t y, int64_t mo, int64_t d, int64_t h,
     return zap_str_new(buf, (int64_t)n);
 }
 
-/* Civil components -> a `strftime`-style custom-formatted string (#286).
+/* Number of ISO-8601 weeks (52 or 53) in Gregorian year `y`: 53 iff Jan 1 is a
+ * Thursday, or `y` is a leap year and Jan 1 is a Wednesday. */
+static int zap_iso_weeks_in_year(int64_t y) {
+    time_t j1 = (time_t)zap_datetime_to_unix(y, 1, 1, 0, 0, 0);
+    struct tm t;
+    gmtime_r(&j1, &t);
+    int wd = (t.tm_wday + 6) % 7; /* Mon=0 */
+    int leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+    return (wd == 3 || (leap && wd == 2)) ? 53 : 52;
+}
+
+/* Civil components (+ offset/aware/zone/fraction) -> a `strftime`-formatted
+ * string. A CPython-faithful, deterministic, locale-free directive set
+ * (English name tables; the C-locale forms for %c/%x/%X) built directly from
+ * the integer fields (#286, extended for parity in #1749):
  *
- * A Python-faithful subset of `strftime` directives, built **directly from the
- * integer fields** (so it does not depend on run-time string slicing, #284):
+ *   %Y %y %m %d %H %I %M %S %p %j %A %a %B %b %%   (as before)
+ *   %f microseconds   %w weekday 0-6(Sun)  %u ISO weekday 1-7(Mon)
+ *   %U week(Sun-first) %W week(Mon-first)   %V ISO week   %G ISO year
+ *   %z ±HHMM[SS]  %:z ±HH:MM[:SS]  %Z zone abbreviation / "UTC[±HH:MM]"
+ *   %c "%a %b %e %H:%M:%S %Y"  %x "%m/%d/%y"  %X "%H:%M:%S"
+ *   %F %Y-%m-%d  %T %H:%M:%S  %D %m/%d/%y  %R %H:%M  %e space-padded day
+ *   %h = %b  %s epoch seconds
  *
- *   %Y  year, >=4 digits, zero-padded   %y  year mod 100, 2 digits
- *   %m  month 01-12                     %d  day of month 01-31
- *   %H  hour 00-23                      %I  hour 01-12 (12-hour clock)
- *   %M  minute 00-59                    %S  second 00-59
- *   %p  AM / PM                         %j  day of year 001-366
- *   %A  weekday name (Sunday)           %a  weekday abbr (Sun)
- *   %B  month name (January)            %b  month abbr (Jan)
- *   %Z  time-zone name                  %z  UTC offset (+HHMM)
- *   %%  a literal percent
- *
- * `DateTime` is naive (it carries no zone), so — like Python's `strftime` on a
- * naive datetime — `%Z` and `%z` expand to the empty string. An unknown `%X`
- * is emitted verbatim (`%` then `X`), matching CPython. Returns a fresh
- * `ZapStr*`. Weekday / day-of-year are derived by recomposing the instant in
- * UTC (`timegm` then `gmtime_r`), reusing the civil-time path above. */
+ * `%z`/`%:z`/`%Z` expand empty on a naive value (like CPython); `%Z` renders a
+ * retained named zone's abbreviation at the instant (`EDT`/`CET`, #1749,
+ * revisiting the numeric `%Z` of D-0225/#1345), else `UTC` / `UTC±HH:MM` for a
+ * fixed offset. An unknown directive is emitted verbatim. Returns a fresh
+ * `ZapStr*`. `nanos` is the sub-second fraction; `zone_id` the retained zone
+ * (−1 = none). */
 void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
                             int64_t mi, int64_t s, void *fmt, int64_t offset,
-                            int64_t is_aware) {
+                            int64_t is_aware, int64_t nanos, int64_t zone_id) {
     static const char *const MON_FULL[12] = {
         "January", "February", "March",     "April",   "May",      "June",
         "July",    "August",   "September", "October", "November", "December"};
@@ -545,44 +558,63 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
     ZapStr *f = (ZapStr *)fmt;
     int64_t flen = f->len < 0 ? 0 : f->len;
 
-    /* Derive weekday (0=Sunday) and 1-based day-of-year by recomposing the
-     * civil components into a UTC instant and splitting them back out. The
-     * `- 1900` / `int` narrowing is only meaningful for an in-range year
-     * (validation, #1746, guarantees one here); guard it so an out-of-range
-     * int64 field cannot invoke signed-overflow UB in this formatter (#1741).
-     * An out-of-range year simply yields weekday/day-of-year 0. */
-    int wday = 0; /* 0=Sunday .. 6=Saturday */
-    int yday = 0; /* 1-based day-of-year (0 when the date is out of range) */
+    /* Derive weekday / day-of-year / ISO week fields by recomposing the civil
+     * components in UTC. Guarded against out-of-range int64 fields (#1741); an
+     * out-of-range date simply yields zeros. */
+    int wday = 0;        /* 0=Sunday..6 */
+    int yday0 = 0;       /* 0-based day-of-year */
+    int week_U = 0, week_W = 0;
+    int iso_week = 0;
+    int64_t iso_year = y;
+    int64_t instant = 0;
     if (y >= -10000 && y <= 10000 && mo >= -100 && mo <= 100 && d >= -1000 &&
         d <= 1000 && h >= -1000 && h <= 1000 && mi >= -100000 && mi <= 100000 &&
         s >= -10000000 && s <= 10000000) {
-        struct tm tm;
-        memset(&tm, 0, sizeof tm);
-        tm.tm_year = (int)(y - 1900);
-        tm.tm_mon = (int)(mo - 1);
-        tm.tm_mday = (int)d;
-        tm.tm_hour = (int)h;
-        tm.tm_min = (int)mi;
-        tm.tm_sec = (int)s;
-        time_t t = timegm(&tm);
+        time_t t = timegm(&(struct tm){.tm_year = (int)(y - 1900),
+                                       .tm_mon = (int)(mo - 1),
+                                       .tm_mday = (int)d,
+                                       .tm_hour = (int)h,
+                                       .tm_min = (int)mi,
+                                       .tm_sec = (int)s});
         struct tm norm;
         gmtime_r(&t, &norm);
         wday = norm.tm_wday;
-        yday = norm.tm_yday + 1;
+        yday0 = norm.tm_yday;
+        int wday_mon0 = (norm.tm_wday + 6) % 7;
+        week_U = (yday0 + 7 - norm.tm_wday) / 7;
+        week_W = (yday0 + 7 - wday_mon0) / 7;
+        iso_week = (yday0 - wday_mon0 + 10) / 7;
+        if (iso_week < 1) {
+            iso_year = y - 1;
+            iso_week = zap_iso_weeks_in_year(iso_year);
+        } else if (iso_week > zap_iso_weeks_in_year(y)) {
+            iso_year = y + 1;
+            iso_week = 1;
+        }
+        instant = (int64_t)t - offset;
     }
 
-    /* Upper bound (#1741): a single directive emits at most ~40 bytes even with
-     * an out-of-range int64 field (a 20-digit `%Y`, or `%c`'s civil string, or a
-     * wide numeric-offset `%Z`); a literal byte maps 1:1. Budget 64 bytes per
-     * input byte so no directive can ever overrun `out`, and a matching `tmp[64]`
-     * so each directive's own `snprintf` stays in bounds regardless of the field
-     * value. Range validation (#1746) keeps real fields far smaller. */
     size_t cap = (size_t)flen * 64 + 64;
     char *out = (char *)malloc(cap);
     if (!out) {
         return zap_str_new("", 0);
     }
     size_t n = 0;
+    char tmp[64];
+#define APP_STR(src, L)                                                        \
+    do {                                                                       \
+        size_t _l = (size_t)(L);                                               \
+        memcpy(out + n, (src), _l);                                            \
+        n += _l;                                                               \
+    } while (0)
+#define APP_FMT(...)                                                           \
+    do {                                                                       \
+        int _w = snprintf(tmp, sizeof tmp, __VA_ARGS__);                       \
+        if (_w < 0) _w = 0;                                                    \
+        if (_w > (int)sizeof tmp - 1) _w = (int)sizeof tmp - 1;                \
+        memcpy(out + n, tmp, (size_t)_w);                                      \
+        n += (size_t)_w;                                                       \
+    } while (0)
     for (int64_t i = 0; i < flen; i++) {
         char c = f->data[i];
         if (c != '%' || i + 1 >= flen) {
@@ -590,138 +622,165 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
             continue;
         }
         char dir = f->data[++i];
-        char tmp[64];
-        int w;
+        /* Colon-modified directive `%:z`. */
+        if (dir == ':' && i + 1 < flen && f->data[i + 1] == 'z') {
+            i++;
+            if (is_aware) {
+                char sign;
+                int hh, mm, ss;
+                zap_off_split(offset, &sign, &hh, &mm, &ss);
+                if (ss != 0) {
+                    APP_FMT("%c%02d:%02d:%02d", sign, hh, mm, ss);
+                } else {
+                    APP_FMT("%c%02d:%02d", sign, hh, mm);
+                }
+            }
+            continue;
+        }
         switch (dir) {
         case 'Y':
-            w = snprintf(tmp, sizeof tmp, "%04lld", (long long)y);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%04lld", (long long)y);
             break;
         case 'y':
-            w = snprintf(tmp, sizeof tmp, "%02lld", (long long)(((y % 100) + 100) % 100));
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%02lld", (long long)(((y % 100) + 100) % 100));
+            break;
+        case 'G':
+            APP_FMT("%04lld", (long long)iso_year);
             break;
         case 'm':
-            w = snprintf(tmp, sizeof tmp, "%02lld", (long long)mo);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%02lld", (long long)mo);
             break;
         case 'd':
-            w = snprintf(tmp, sizeof tmp, "%02lld", (long long)d);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%02lld", (long long)d);
+            break;
+        case 'e':
+            APP_FMT("%2lld", (long long)d);
             break;
         case 'H':
-            w = snprintf(tmp, sizeof tmp, "%02lld", (long long)h);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%02lld", (long long)h);
             break;
         case 'I': {
-            long long h12 = (long long)(h % 12);
-            if (h12 == 0) {
-                h12 = 12;
-            }
-            w = snprintf(tmp, sizeof tmp, "%02lld", h12);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            long long h12 = (long long)(((h % 12) + 12) % 12);
+            if (h12 == 0) h12 = 12;
+            APP_FMT("%02lld", h12);
             break;
         }
         case 'M':
-            w = snprintf(tmp, sizeof tmp, "%02lld", (long long)mi);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%02lld", (long long)mi);
             break;
         case 'S':
-            w = snprintf(tmp, sizeof tmp, "%02lld", (long long)s);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%02lld", (long long)s);
+            break;
+        case 'f':
+            APP_FMT("%06lld", (long long)((nanos / 1000) % 1000000));
             break;
         case 'j':
-            w = snprintf(tmp, sizeof tmp, "%03d", yday);
-            memcpy(out + n, tmp, (size_t)w);
-            n += (size_t)w;
+            APP_FMT("%03d", yday0 + 1);
             break;
-        case 'p': {
-            const char *ampm = (h < 12) ? "AM" : "PM";
-            memcpy(out + n, ampm, 2);
-            n += 2;
+        case 'w':
+            APP_FMT("%d", wday);
             break;
-        }
-        case 'A': {
-            const char *nm = DAY_FULL[(wday % 7 + 7) % 7];
-            size_t l = strlen(nm);
-            memcpy(out + n, nm, l);
-            n += l;
+        case 'u':
+            APP_FMT("%d", (wday + 6) % 7 + 1);
             break;
-        }
-        case 'a': {
-            const char *nm = DAY_ABBR[(wday % 7 + 7) % 7];
-            size_t l = strlen(nm);
-            memcpy(out + n, nm, l);
-            n += l;
+        case 'U':
+            APP_FMT("%02d", week_U);
             break;
-        }
-        case 'B': {
-            const char *nm = MON_FULL[((mo - 1) % 12 + 12) % 12];
-            size_t l = strlen(nm);
-            memcpy(out + n, nm, l);
-            n += l;
+        case 'W':
+            APP_FMT("%02d", week_W);
             break;
-        }
-        case 'b': {
-            const char *nm = MON_ABBR[((mo - 1) % 12 + 12) % 12];
-            size_t l = strlen(nm);
-            memcpy(out + n, nm, l);
-            n += l;
+        case 'V':
+            APP_FMT("%02d", iso_week);
             break;
-        }
+        case 'p':
+            APP_STR((((h % 24) + 24) % 24) < 12 ? "AM" : "PM", 2);
+            break;
+        case 'A':
+            APP_STR(DAY_FULL[(wday % 7 + 7) % 7], strlen(DAY_FULL[(wday % 7 + 7) % 7]));
+            break;
+        case 'a':
+            APP_STR(DAY_ABBR[(wday % 7 + 7) % 7], strlen(DAY_ABBR[(wday % 7 + 7) % 7]));
+            break;
+        case 'B':
+            APP_STR(MON_FULL[((mo - 1) % 12 + 12) % 12], strlen(MON_FULL[((mo - 1) % 12 + 12) % 12]));
+            break;
+        case 'b':
+        case 'h':
+            APP_STR(MON_ABBR[((mo - 1) % 12 + 12) % 12], strlen(MON_ABBR[((mo - 1) % 12 + 12) % 12]));
+            break;
+        case 'c': /* C locale: "%a %b %e %H:%M:%S %Y" */
+            APP_FMT("%s %s %2lld %02lld:%02lld:%02lld %04lld",
+                    DAY_ABBR[(wday % 7 + 7) % 7], MON_ABBR[((mo - 1) % 12 + 12) % 12],
+                    (long long)d, (long long)h, (long long)mi, (long long)s,
+                    (long long)y);
+            break;
+        case 'x': /* C locale: "%m/%d/%y" */
+            APP_FMT("%02lld/%02lld/%02lld", (long long)mo, (long long)d,
+                    (long long)(((y % 100) + 100) % 100));
+            break;
+        case 'X': /* C locale: "%H:%M:%S" */
+        case 'T':
+            APP_FMT("%02lld:%02lld:%02lld", (long long)h, (long long)mi, (long long)s);
+            break;
+        case 'F':
+            APP_FMT("%04lld-%02lld-%02lld", (long long)y, (long long)mo, (long long)d);
+            break;
+        case 'D':
+            APP_FMT("%02lld/%02lld/%02lld", (long long)mo, (long long)d,
+                    (long long)(((y % 100) + 100) % 100));
+            break;
+        case 'R':
+            APP_FMT("%02lld:%02lld", (long long)h, (long long)mi);
+            break;
+        case 's':
+            APP_FMT("%lld", (long long)instant);
+            break;
         case 'z':
-            /* Aware: numeric UTC offset `±HHMM` (Python's `%z`, no colon), with
-             * trailing `SS` when the offset is not a whole minute — a historical
-             * LMT like +05:53:28 -> `+055328` (#1055, D-0228). Naive: empty. */
             if (is_aware) {
                 char sign;
                 int hh, mm, ss;
                 zap_off_split(offset, &sign, &hh, &mm, &ss);
                 if (ss != 0) {
-                    w = snprintf(tmp, sizeof tmp, "%c%02d%02d%02d", sign, hh, mm,
-                                 ss);
+                    APP_FMT("%c%02d%02d%02d", sign, hh, mm, ss);
                 } else {
-                    w = snprintf(tmp, sizeof tmp, "%c%02d%02d", sign, hh, mm);
+                    APP_FMT("%c%02d%02d", sign, hh, mm);
                 }
-                memcpy(out + n, tmp, (size_t)w);
-                n += (size_t)w;
             }
             break;
         case 'Z':
-            /* Aware: `UTC±HH:MM` (no zone abbreviation is carried on the value),
-             * with `:SS` for a sub-minute offset (#1055). Naive: empty. */
-            if (is_aware) {
+            /* A retained named zone renders its abbreviation at the instant
+             * (#1749); a fixed-offset aware value renders `UTC` / `UTC±HH:MM`
+             * (CPython `timezone(...).tzname()`); naive is empty. */
+            if (zone_id >= 0) {
+                void *ab = zap_tz_abbr_at_id(zone_id, instant);
+                if (ab) {
+                    ZapStr *a = (ZapStr *)ab;
+                    APP_STR(a->data, a->len < 0 ? 0 : a->len);
+                }
+            } else if (is_aware) {
                 char sign;
                 int hh, mm, ss;
                 zap_off_split(offset, &sign, &hh, &mm, &ss);
-                if (ss != 0) {
-                    w = snprintf(tmp, sizeof tmp, "UTC%c%02d:%02d:%02d", sign, hh,
-                                 mm, ss);
+                if (offset == 0) {
+                    APP_STR("UTC", 3);
+                } else if (ss != 0) {
+                    APP_FMT("UTC%c%02d:%02d:%02d", sign, hh, mm, ss);
                 } else {
-                    w = snprintf(tmp, sizeof tmp, "UTC%c%02d:%02d", sign, hh, mm);
+                    APP_FMT("UTC%c%02d:%02d", sign, hh, mm);
                 }
-                memcpy(out + n, tmp, (size_t)w);
-                n += (size_t)w;
             }
             break;
         case '%':
             out[n++] = '%';
             break;
         default:
-            /* Unknown directive: emit verbatim, like CPython. */
             out[n++] = '%';
             out[n++] = dir;
             break;
         }
     }
+#undef APP_STR
+#undef APP_FMT
     void *z = zap_str_new(out, (int64_t)n);
     free(out);
     return z;
@@ -1479,42 +1538,56 @@ int64_t zap_datetime_local_offset(int64_t ts) {
     return (int64_t)(timegm(&lt) - t);
 }
 
-/* Civil components + offset/aware -> RFC-3339 string. Aware values carry a
- * `±HH:MM` suffix (`+00:00` for a zero offset); a naive value is the bare civil
- * ISO form, byte-identical to `zap_datetime_format_iso`. Sub-minute offsets
- * (a historical LMT) render to whole minutes. */
+/* Civil components + offset/aware -> RFC-3339 / ISO-8601 string. Aware values
+ * carry a `±HH:MM` suffix (`+00:00` for a zero offset); a naive value is the
+ * bare civil ISO form. `sep` is the date/time separator character code (`'T'`
+ * default, `' '` for `__str__`); `timespec` selects the time precision (#1749):
+ * 0 auto (seconds, plus the fraction when non-zero — the #1148 policy), 1 hours,
+ * 2 minutes, 3 seconds, 4 milliseconds (3 digits), 5 microseconds (6 digits),
+ * 6 nanoseconds (9 digits). Sub-minute offsets render to the second. Buffers
+ * sized for the worst case and `n` clamped after every write (#1741). */
 void *zap_datetime_isoformat(int64_t y, int64_t mo, int64_t d, int64_t h,
                              int64_t mi, int64_t s, int64_t offset,
-                             int64_t is_aware, int64_t nanos) {
-    /* Worst case: six int64 civil fields (20 chars each) + separators + an
-     * optional fraction + an offset suffix. Size for it and clamp `n` after
-     * every write so a large field can never make a later `sizeof buf - n`
-     * underflow (the out-of-bounds write of #1741) or over-read in the final
-     * `zap_str_new`. Range validation (#1746) keeps real values far smaller. */
+                             int64_t is_aware, int64_t nanos, int64_t sep,
+                             int64_t timespec) {
     char buf[256];
-    int n = snprintf(buf, sizeof buf,
-                     "%04lld-%02lld-%02lldT%02lld:%02lld:%02lld", (long long)y,
-                     (long long)mo, (long long)d, (long long)h, (long long)mi,
-                     (long long)s);
+    char sc = (sep >= 32 && sep < 127) ? (char)sep : 'T';
+    int n;
+    if (timespec == 1) { /* hours */
+        n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lld%c%02lld",
+                     (long long)y, (long long)mo, (long long)d, sc, (long long)h);
+    } else if (timespec == 2) { /* minutes */
+        n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lld%c%02lld:%02lld",
+                     (long long)y, (long long)mo, (long long)d, sc, (long long)h,
+                     (long long)mi);
+    } else {
+        n = snprintf(buf, sizeof buf, "%04lld-%02lld-%02lld%c%02lld:%02lld:%02lld",
+                     (long long)y, (long long)mo, (long long)d, sc, (long long)h,
+                     (long long)mi, (long long)s);
+    }
     if (n < 0) {
         n = 0;
     } else if (n > (int)sizeof buf - 1) {
         n = (int)sizeof buf - 1;
     }
-    /* Fractional second (#1148), before the offset suffix. Policy: emitted iff
-     * non-zero; a whole number of microseconds renders as 6 digits (exactly
-     * Python `isoformat`, trailing zeros included — `.250000`, `.000001`), finer
-     * nanosecond precision renders as 9 digits (`.123456789`). A zero fraction is
-     * omitted (Python). RFC-3339 accepts this variable-length fraction. */
-    if (nanos > 0 && nanos < 1000000000LL) {
-        int m;
-        if (nanos % 1000 == 0) {
-            m = snprintf(buf + n, sizeof buf - (size_t)n, ".%06lld",
-                         (long long)(nanos / 1000));
-        } else {
-            m = snprintf(buf + n, sizeof buf - (size_t)n, ".%09lld",
-                         (long long)nanos);
-        }
+    /* Fractional second (before the offset). `auto` (0) emits iff non-zero: 6
+     * digits for whole microseconds, 9 for finer (the #1148 policy); an explicit
+     * `timespec` emits a fixed width (3/6/9), always, like CPython. */
+    int frac_digits = 0;
+    if (timespec == 4) {
+        frac_digits = 3;
+    } else if (timespec == 5) {
+        frac_digits = 6;
+    } else if (timespec == 6) {
+        frac_digits = 9;
+    } else if (timespec == 0 && nanos > 0 && nanos < 1000000000LL) {
+        frac_digits = (nanos % 1000 == 0) ? 6 : 9;
+    }
+    if (frac_digits > 0) {
+        long long fv = (frac_digits == 3)   ? (long long)(nanos / 1000000)
+                       : (frac_digits == 6) ? (long long)(nanos / 1000)
+                                            : (long long)nanos;
+        int m = snprintf(buf + n, sizeof buf - (size_t)n, ".%0*lld", frac_digits, fv);
         if (m > 0) {
             n += m;
             if (n > (int)sizeof buf - 1) {
@@ -1543,6 +1616,41 @@ void *zap_datetime_isoformat(int64_t y, int64_t mo, int64_t d, int64_t h,
         }
     }
     return zap_str_new(buf, (int64_t)n);
+}
+
+/* `isoformat(sep=)` separator character (#1749): the first byte of the sep
+ * string, or `'T'` for an empty string. */
+int64_t zap_datetime_sep_char(void *s) {
+    ZapStr *z = (ZapStr *)s;
+    if (!z || z->len <= 0) {
+        return (int64_t)'T';
+    }
+    return (int64_t)(unsigned char)z->data[0];
+}
+
+/* `isoformat(timespec=)` precision code (#1749): maps the CPython timespec name
+ * to 0 auto / 1 hours / 2 minutes / 3 seconds / 4 milliseconds / 5 microseconds
+ * / 6 nanoseconds (a Zap extension for the sub-microsecond fraction). An unknown
+ * name raises a catchable `ValueError`, matching CPython. */
+int64_t zap_datetime_timespec_code(void *s) {
+    ZapStr *z = (ZapStr *)s;
+    int64_t len = z ? (z->len < 0 ? 0 : z->len) : 0;
+    const char *p = z ? z->data : "";
+    struct {
+        const char *name;
+        int64_t code;
+    } T[] = {{"auto", 0},         {"hours", 1},        {"minutes", 2},
+             {"seconds", 3},      {"milliseconds", 4}, {"microseconds", 5},
+             {"nanoseconds", 6}};
+    for (size_t k = 0; k < sizeof T / sizeof T[0]; k++) {
+        if ((int64_t)strlen(T[k].name) == len &&
+            memcmp(p, T[k].name, (size_t)len) == 0) {
+            return T[k].code;
+        }
+    }
+    zap_dt_raise_value("invalid timespec (expected auto/hours/minutes/seconds/"
+                       "milliseconds/microseconds/nanoseconds)");
+    return 0; /* unreachable */
 }
 
 /* The RFC-3339 offset of `s` in seconds east of UTC (`Z` / no offset -> 0),
@@ -1967,28 +2075,42 @@ void *zap_date_isoformat(int64_t y, int64_t mo, int64_t d) {
     return zap_str_new(buf, (int64_t)n);
 }
 
-void *zap_time_isoformat(int64_t h, int64_t mi, int64_t s, int64_t nanos) {
+void *zap_time_isoformat(int64_t h, int64_t mi, int64_t s, int64_t nanos,
+                         int64_t timespec) {
     /* Worst case: three int64 fields (20 chars each) + two colons + an optional
-     * fractional second (#1745); size generously and clamp (#1741). */
+     * fractional second (#1745); size generously and clamp (#1741). `timespec`
+     * selects the precision (#1749): 0 auto, 1 hours, 2 minutes, 3 seconds,
+     * 4 ms, 5 µs, 6 ns. */
     char buf[96];
-    int n = snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", (long long)h,
+    int n;
+    if (timespec == 1) {
+        n = snprintf(buf, sizeof buf, "%02lld", (long long)h);
+    } else if (timespec == 2) {
+        n = snprintf(buf, sizeof buf, "%02lld:%02lld", (long long)h, (long long)mi);
+    } else {
+        n = snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", (long long)h,
                      (long long)mi, (long long)s);
+    }
     if (n < 0) {
         n = 0;
     } else if (n > (int)sizeof buf - 1) {
         n = (int)sizeof buf - 1;
     }
-    /* Fractional second, Python `time.isoformat()` policy: omitted when zero, 6
-     * digits for a whole number of microseconds, 9 for finer precision (#1745). */
-    if (nanos > 0 && nanos < 1000000000LL) {
-        int m;
-        if (nanos % 1000 == 0) {
-            m = snprintf(buf + n, sizeof buf - (size_t)n, ".%06lld",
-                         (long long)(nanos / 1000));
-        } else {
-            m = snprintf(buf + n, sizeof buf - (size_t)n, ".%09lld",
-                         (long long)nanos);
-        }
+    int frac_digits = 0;
+    if (timespec == 4) {
+        frac_digits = 3;
+    } else if (timespec == 5) {
+        frac_digits = 6;
+    } else if (timespec == 6) {
+        frac_digits = 9;
+    } else if (timespec == 0 && nanos > 0 && nanos < 1000000000LL) {
+        frac_digits = (nanos % 1000 == 0) ? 6 : 9;
+    }
+    if (frac_digits > 0) {
+        long long fv = (frac_digits == 3)   ? (long long)(nanos / 1000000)
+                       : (frac_digits == 6) ? (long long)(nanos / 1000)
+                                            : (long long)nanos;
+        int m = snprintf(buf + n, sizeof buf - (size_t)n, ".%0*lld", frac_digits, fv);
         if (m > 0) {
             n += m;
             if (n > (int)sizeof buf - 1) {

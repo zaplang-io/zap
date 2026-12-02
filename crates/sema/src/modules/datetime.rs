@@ -150,11 +150,14 @@ fn check_strftime(checker: &mut Checker, method: &str, args: &[Arg], span: Span)
         return;
     }
     let dt = checker.infer(&args[0].value);
-    if !is_datetime(&dt) && !matches!(dt, Ty::Unknown) {
+    // strftime / 2-arg format accept a DateTime, Date or Time (#1749): the
+    // runtime fills the missing civil fields (a Date's time is 00:00:00, a
+    // Time's date is 1900-01-01, CPython parity).
+    if !is_datetime(&dt) && !is_date(&dt) && !is_time(&dt) && !matches!(dt, Ty::Unknown) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
-                "datetime.{method}() expects a DateTime, found {}",
+                "datetime.{method}() expects a DateTime, Date or Time, found {}",
                 dt.display()
             ),
             expr_span(&args[0].value),
@@ -410,15 +413,94 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // isoformat(x) -> str. Overloaded on the argument type (#1046): a
         // DateTime renders RFC-3339 (offset suffix when aware), a Date renders
         // `YYYY-MM-DD`, a Time renders `HH:MM:SS`.
+        // isoformat(x, sep=, timespec=) (#1046/#1749): x positional (DateTime /
+        // Date / Time); `sep=` (str, DateTime only) and `timespec=` (str,
+        // DateTime / Time) are optional keyword selectors. Bespoke binding (like
+        // `replace`), so it is omitted from the seam signatures.
         "isoformat" => {
-            expect1(
-                checker,
-                method,
-                args,
-                span,
-                "a DateTime, Date or Time",
-                |t| is_datetime(t) || is_date(t) || is_time(t),
-            );
+            if args.is_empty() {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "datetime.isoformat() takes a DateTime, Date or Time".to_string(),
+                    span,
+                );
+            } else {
+                // The value is the first argument, positional or bound by its
+                // seam name `dt=` (back-compat with the old seam binding).
+                if !matches!(args[0].name.as_deref(), None | Some("dt")) {
+                    checker.error(
+                        ErrorCode::ZAP4023,
+                        "datetime.isoformat() takes the value as the first argument (dt=)"
+                            .to_string(),
+                        args[0].span,
+                    );
+                }
+                let x = checker.infer(&args[0].value);
+                let (x_dt, x_time, x_date) = (is_datetime(&x), is_time(&x), is_date(&x));
+                if !x_dt && !x_time && !x_date && !matches!(x, Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "datetime.isoformat() expects a DateTime, Date or Time, found {}",
+                            x.display()
+                        ),
+                        expr_span(&args[0].value),
+                    );
+                }
+                let mut seen: Vec<&str> = Vec::new();
+                for a in &args[1..] {
+                    let v = checker.infer(&a.value);
+                    match a.name.as_deref() {
+                        Some(name @ ("sep" | "timespec")) => {
+                            if x_date {
+                                checker.error(
+                                    ErrorCode::ZAP4023,
+                                    "datetime.isoformat() on a Date takes no sep=/timespec="
+                                        .to_string(),
+                                    a.span,
+                                );
+                            } else if name == "sep" && x_time {
+                                checker.error(
+                                    ErrorCode::ZAP4023,
+                                    "datetime.isoformat() on a Time takes no sep= (timespec= only)"
+                                        .to_string(),
+                                    a.span,
+                                );
+                            }
+                            if seen.contains(&name) {
+                                checker.error(
+                                    ErrorCode::ZAP4023,
+                                    format!("datetime.isoformat() got multiple values for '{name}'"),
+                                    a.span,
+                                );
+                            } else {
+                                seen.push(name);
+                            }
+                            if !matches!(v, Ty::Str | Ty::Unknown) {
+                                checker.error(
+                                    ErrorCode::ZAP4024,
+                                    format!(
+                                        "datetime.isoformat() '{name}' must be a str, found {}",
+                                        v.display()
+                                    ),
+                                    expr_span(&a.value),
+                                );
+                            }
+                        }
+                        Some(other) => checker.error(
+                            ErrorCode::ZAP4023,
+                            format!("datetime.isoformat() has no keyword argument '{other}'"),
+                            a.span,
+                        ),
+                        None => checker.error(
+                            ErrorCode::ZAP4023,
+                            "datetime.isoformat() sep=/timespec= must be keyword arguments"
+                                .to_string(),
+                            a.span,
+                        ),
+                    }
+                }
+            }
             Some(Ty::Str)
         }
         // rfc3339(dt) -> str: the offset-aware DateTime renderer (DateTime only).

@@ -155,9 +155,11 @@ fn arity_errors() {
         ),
         "ZAP4025",
     );
+    // isoformat takes the value plus optional sep=/timespec= keywords (#1749):
+    // a second positional is rejected (must be a keyword).
     assert_code(
         &prog("    auto t = datetime.from_timestamp(0)\n    auto s = datetime.isoformat(t, t)\n"),
-        "ZAP4025",
+        "ZAP4023",
     );
 }
 
@@ -356,6 +358,44 @@ fn isoformat_overloads_date_time_datetime() {
         &prog("    auto d = datetime.date(2020, 1, 1)\n    auto s = datetime.rfc3339(d)\n"),
         "ZAP4024",
     );
+    // isoformat(sep=, timespec=) keyword selectors (#1749).
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    str s = datetime.isoformat(dt, sep=\" \", timespec=\"seconds\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto t = datetime.time(1, 2, 3)\n    str s = datetime.isoformat(t, timespec=\"minutes\")\n",
+    ));
+    // sep= is meaningful only for a DateTime (a Date / Time rejects it).
+    assert_code(
+        &prog("    auto d = datetime.date(2020, 1, 1)\n    auto s = datetime.isoformat(d, sep=\" \")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto dt = datetime.from_timestamp(0)\n    auto s = datetime.isoformat(dt, bogus=\"x\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn strftime_accepts_date_and_time() {
+    // #1749: strftime / 2-arg format work on Date and Time, not just DateTime.
+    assert_ok(&prog(
+        "    auto d = datetime.date(2024, 3, 5)\n    str s = datetime.strftime(d, \"%Y-%m-%d\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto t = datetime.time(14, 7, 9)\n    str s = datetime.strftime(t, \"%H:%M:%S\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = datetime.date(2024, 3, 5)\n    str s = datetime.format(d, \"%A\")\n",
+    ));
+    // parse_date / parse_time return Date / Time.
+    assert_ok(&prog(
+        "    Date d = datetime.parse_date(\"2024-03-05\")\n    Time t = datetime.parse_time(\"14:07:09\")\n",
+    ));
+    // to_timestamp_float returns a float.
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    float64 f = datetime.to_timestamp_float(dt)\n",
+    ));
 }
 
 #[test]
