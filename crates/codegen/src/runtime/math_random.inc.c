@@ -801,6 +801,31 @@ double zap_math_sumprod_f64(void *pp, void *qq) {
     }
     return hi + lo;
 }
+/* sumprod over two lists with mixed int / float elements (#1774): each list's
+ * words are read as doubles directly (is_float != 0) or converted from signed
+ * int64 (is_float == 0). Same double-length accumulation as the all-float form,
+ * so e.g. sumprod([1,2,3], [0.5,0.5,0.5]) is exact. */
+double zap_math_sumprod_f64x(void *pp, int64_t p_is_float, void *qq, int64_t q_is_float) {
+    ZapList *p = (ZapList *)pp;
+    ZapList *q = (ZapList *)qq;
+    if (p->len != q->len) {
+        const char *m = "math.sumprod(): the sequences must have the same length";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    double hi = 0.0, lo = 0.0;
+    for (int64_t i = 0; i < p->len; i++) {
+        double x = p_is_float ? zap_f64_from_bits(p->data[i]) : (double)p->data[i];
+        double y = q_is_float ? zap_f64_from_bits(q->data[i]) : (double)q->data[i];
+        double prod = x * y;
+        double perr = fma(x, y, -prod);
+        double s = hi + prod;
+        double bb = s - hi;
+        double serr = (hi - (s - bb)) + (prod - bb);
+        hi = s;
+        lo += serr + perr;
+    }
+    return hi + lo;
+}
 
 /* --- random: xoshiro256** -------------------------------------------------- */
 static uint64_t zap_rng_s[4];

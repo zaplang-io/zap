@@ -285,6 +285,19 @@ static void test_sumprod(void) {
         EQ_I(zap_math_sumprod_i64(&lp, &lq), 32); /* 4+10+18 */
     }
     {
+        /* mixed int/float form: p int, q float. 1*0.5 + 2*0.5 + 3*0.5 == 3.0 */
+        int64_t pi[] = {1, 2, 3};
+        double qf[] = {0.5, 0.5, 0.5};
+        ZapList lp = LI(b1, pi, 3), lq = LF(b2, qf, 3);
+        EQ_BITS(zap_math_sumprod_f64x(&lp, 0, &lq, 1), 3.0);
+    }
+    {
+        /* both-float via the x-form matches the plain f64 form. */
+        double p[] = {1e100, 1.0, -1e100}, q[] = {1.0, 1.0, 1.0};
+        ZapList lp = LF(b1, p, 3), lq = LF(b2, q, 3);
+        EQ_BITS(zap_math_sumprod_f64x(&lp, 1, &lq, 1), 1.0);
+    }
+    {
         double p[] = {1.0}, q[] = {1.0, 2.0};
         ZapList lp = LF(b1, p, 1), lq = LF(b2, q, 2);
         RAISES(ZAP_EXC_VALUE_ERROR, zap_math_sumprod_f64(&lp, &lq));

@@ -775,12 +775,63 @@ fn math_new_scalar_keywords() {
 
 #[test]
 fn math_integer_math_keywords() {
-    assert_ok(&prog("    auto a = math.gcd(a=12, b=8)\n"));
-    assert_ok(&prog("    auto b = math.gcd(b=8, a=12)\n"));
+    // comb / perm / factorial / isqrt bind keywords (perm's `k` is optional).
     assert_ok(&prog("    auto c = math.comb(n=5, k=2)\n"));
     assert_ok(&prog("    auto d = math.perm(k=2, n=5)\n"));
     assert_ok(&prog("    auto e = math.factorial(n=6)\n"));
     assert_ok(&prog("    auto f = math.isqrt(n=17)\n"));
+}
+
+// gcd / lcm / hypot are variadic and positional-only (CPython, #1775): any
+// number of positional arguments, no keywords.
+#[test]
+fn math_variadic_positional_forms() {
+    assert_ok(&prog("    auto a = math.gcd()\n"));
+    assert_ok(&prog("    auto b = math.gcd(12)\n"));
+    assert_ok(&prog("    auto c = math.gcd(12, 8, 4)\n"));
+    assert_ok(&prog("    auto d = math.lcm()\n"));
+    assert_ok(&prog("    auto e = math.lcm(4, 6, 8)\n"));
+    assert_ok(&prog("    auto f = math.hypot()\n"));
+    assert_ok(&prog("    auto g = math.hypot(3.0)\n"));
+    assert_ok(&prog("    auto h = math.hypot(1.0, 2.0, 2.0)\n"));
+}
+
+#[test]
+fn math_variadic_rejects_keyword() {
+    // Positional-only: a keyword argument is rejected (ZAP4023).
+    assert_code(&prog("    auto a = math.gcd(a=12, b=8)\n"), "ZAP4023");
+    assert_code(&prog("    auto b = math.lcm(a=4, b=6)\n"), "ZAP4023");
+    assert_code(&prog("    auto c = math.hypot(x=1.0, y=2.0)\n"), "ZAP4023");
+}
+
+// #1775: optional trailing params (log base, perm k, nextafter steps,
+// prod start) and the new unary / classify / sign functions.
+#[test]
+fn math_1775_optional_and_new_surface() {
+    // log(x) and log(x, base); base binds as a keyword too.
+    assert_ok(&prog("    auto a = math.log(8.0)\n"));
+    assert_ok(&prog("    auto b = math.log(8.0, 2.0)\n"));
+    assert_ok(&prog("    auto c = math.log(x=8.0, base=2.0)\n"));
+    // perm(n) and perm(n, k).
+    assert_ok(&prog("    auto d = math.perm(5)\n"));
+    assert_ok(&prog("    auto e = math.perm(5, 2)\n"));
+    // nextafter(x, y) and nextafter(x, y, steps).
+    assert_ok(&prog("    auto f = math.nextafter(1.0, 2.0)\n"));
+    assert_ok(&prog("    auto g = math.nextafter(1.0, 2.0, steps=3)\n"));
+    // prod(iterable, start=).
+    assert_ok(&prog(
+        "    auto xs = [1, 2, 3]\n    auto p = math.prod(xs)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ys = [1, 2, 3]\n    auto q = math.prod(ys, start=10)\n",
+    ));
+    // New unary / classify / sign functions.
+    assert_ok(&prog("    auto u = math.ulp(1.0)\n"));
+    assert_ok(&prog("    auto mx = math.fmax(x=1.0, y=2.0)\n"));
+    assert_ok(&prog("    auto mn = math.fmin(1.0, 2.0)\n"));
+    assert_ok(&prog("    bool n = math.isnormal(1.0)\n"));
+    assert_ok(&prog("    bool s = math.issubnormal(1.0)\n"));
+    assert_ok(&prog("    bool sb = math.signbit(x=-1.0)\n"));
 }
 
 // isclose: the two tolerances are optional keyword args with defaults. All four

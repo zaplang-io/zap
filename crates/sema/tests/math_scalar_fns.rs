@@ -72,10 +72,38 @@ fn integer_math_rejects_float_argument() {
 
 #[test]
 fn integer_math_arity() {
-    assert_code(&prog("    auto g = math.gcd(12)\n"), "ZAP4025");
-    assert_code(&prog("    auto l = math.lcm(1, 2, 3)\n"), "ZAP4025");
+    // gcd / lcm are variadic (0+ args, #1775): single- and multi-argument forms
+    // are valid now (gcd(12) == 12, lcm(1,2,3) == 6).
+    assert_ok(&prog("    int g = math.gcd(12)\n"));
+    assert_ok(&prog("    int l = math.lcm(1, 2, 3)\n"));
+    assert_ok(&prog("    int g0 = math.gcd()\n"));
+    // factorial takes exactly 1, comb exactly 2.
     assert_code(&prog("    auto fa = math.factorial(1, 2)\n"), "ZAP4025");
     assert_code(&prog("    auto c = math.comb(5)\n"), "ZAP4025");
+}
+
+// #1771: a bigint argument to the integer-math group is rejected (no
+// arbitrary-precision path; the 64-bit domain only).
+#[test]
+fn integer_math_rejects_bigint() {
+    assert_code(
+        &prog("    bigint a = bigint(12)\n    auto g = math.gcd(a, a)\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    bigint a = bigint(5)\n    auto f = math.factorial(a)\n"),
+        "ZAP4024",
+    );
+}
+
+// #1770: non-numeric arguments to real-valued functions are rejected.
+#[test]
+fn real_functions_reject_non_numeric() {
+    assert_code(&prog("    auto v = math.sqrt(\"abc\")\n"), "ZAP4024");
+    assert_code(&prog("    auto v = math.hypot(\"a\", 1.0)\n"), "ZAP4024");
+    assert_code(&prog("    auto v = math.fabs((1.0, 2.0))\n"), "ZAP4024");
+    assert_code(&prog("    auto v = math.ldexp(1.0, 2.7)\n"), "ZAP4024");
+    assert_code(&prog("    bool b = math.isnan([1.0])\n"), "ZAP4024");
 }
 
 // ---------------------------------------------------------------------------
@@ -192,35 +220,76 @@ fn fsum_and_dist_return_float() {
     ));
 }
 
-/// The golden fixture must at least parse + sema-check cleanly on the host (the
+/// The golden fixtures must at least parse + sema-check cleanly on the host (the
 /// runtime values are verified by the golden runner on CI).
 #[test]
 fn golden_fixture_sema_checks() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_scalar_fns.zap"
-    );
-    let src = std::fs::read_to_string(path).expect("golden fixture should exist");
-    let errs = sema_errors(&src);
-    assert!(errs.is_empty(), "golden fixture has sema errors: {errs:?}");
+    for name in [
+        "math_scalar_fns",
+        "math_domain_range",
+        "math_reductions",
+        "math_new_surface",
+        "math_integer_unsigned",
+    ] {
+        let path = format!(
+            "{}/../../tests/golden/{name}.zap",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("golden fixture {name} should exist"));
+        let errs = sema_errors(&src);
+        assert!(errs.is_empty(), "golden {name} has sema errors: {errs:?}");
+    }
 }
 
 #[test]
 fn reductions_reject_bad_arguments() {
-    // prod needs a list.
+    // A non-iterable argument is rejected.
     assert_code(&prog("    auto p = math.prod(5)\n"), "ZAP4024");
-    // fsum needs a float list, not an int list (use prod for int products).
+    assert_code(&prog("    auto s = math.fsum(5)\n"), "ZAP4024");
+    // An iterable of a non-numeric element is rejected.
     assert_code(
-        &prog("    auto xs = [1, 2, 3]\n    auto s = math.fsum(xs)\n"),
+        &prog("    auto xs = [\"a\", \"b\"]\n    auto s = math.fsum(xs)\n"),
         "ZAP4024",
     );
-    // Arity.
+    // prod's `start` must be a real number, not a list.
+    assert_code(
+        &prog("    auto xs = [1.0]\n    auto s = math.prod(xs, xs)\n"),
+        "ZAP4024",
+    );
+    // Arity: dist takes two iterables.
     assert_code(
         &prog("    auto xs = [1.0]\n    auto d = math.dist(xs)\n"),
         "ZAP4025",
     );
-    assert_code(
-        &prog("    auto xs = [1.0]\n    auto s = math.prod(xs, xs)\n"),
-        "ZAP4025",
-    );
+}
+
+// #1774: the reductions accept integer lists, other iterables, and empty
+// literals; `fsum`/`dist` return float64, `prod` is element-typed,
+// `sumprod` accepts mixed int/float.
+#[test]
+fn reductions_accept_int_lists_and_iterables() {
+    // fsum / dist over an INT list -> float64.
+    assert_ok(&prog(
+        "    auto xs = [1, 2, 3]\n    float s = math.fsum(xs)\n",
+    ));
+    assert_ok(&prog("    float d = math.dist([0, 0], [3, 4])\n"));
+    // Tuples, sets, ranges, generator expressions.
+    assert_ok(&prog("    float s = math.fsum((1.0, 2.0, 3.0))\n"));
+    assert_ok(&prog("    int p = math.prod({1, 2, 3})\n"));
+    assert_ok(&prog("    int p = math.prod(range(1, 5))\n"));
+    assert_ok(&prog(
+        "    float s = math.fsum(x * 0.1 for x in range(10))\n",
+    ));
+    // Empty literals.
+    assert_ok(&prog("    float s = math.fsum([])\n"));
+    assert_ok(&prog("    int p = math.prod([])\n"));
+    // prod with keyword-only start.
+    assert_ok(&prog(
+        "    auto xs = [1, 2]\n    int p = math.prod(xs, start=10)\n",
+    ));
+    // sumprod with mixed int / float inputs -> float64.
+    assert_ok(&prog(
+        "    auto a = [1, 2, 3]\n    auto b = [0.5, 0.5, 0.5]\n    float s = math.sumprod(a, b)\n",
+    ));
 }

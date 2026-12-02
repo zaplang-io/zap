@@ -115,17 +115,79 @@ fn all_new_math_functions_lower() {
     }
 }
 
-/// The golden fixture lowers to ZIR cleanly on the host (its `try`/`except`
-/// raising paths exercise the `throwing_call` wiring of the integer-math and
-/// reduction functions). Runtime values are checked by the golden runner on CI.
+/// Every math golden fixture lowers to ZIR cleanly on the host (the `try`/
+/// `except` raising paths exercise the `throwing_call` wiring, and the #1769
+/// fixtures exercise iterable materialisation for set / range / genexpr sources,
+/// the variadic gcd/lcm/hypot folds, and the optional-trailing args). Runtime
+/// values are checked by the golden runner on CI.
 #[test]
 fn golden_fixture_lowers() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/golden/math_scalar_fns.zap"
+    for name in [
+        "math_scalar_fns",
+        "math_domain_range",
+        "math_reductions",
+        "math_new_surface",
+        "math_integer_unsigned",
+    ] {
+        let path = format!(
+            "{}/../../tests/golden/{name}.zap",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|_| panic!("golden fixture {name} should exist"));
+        lower_ok(&src);
+    }
+}
+
+/// The #1775 variadic / optional surface lowers (hypot/gcd/lcm fold, log(x,base),
+/// perm(n), nextafter steps, the new classify/sign helpers).
+#[test]
+fn new_surface_lowers() {
+    let m = lower_ok(
+        "def main():\n\
+        \x20   auto a = math.hypot()\n\
+        \x20   auto b = math.hypot(3.0)\n\
+        \x20   auto c = math.hypot(1.0, 2.0, 2.0)\n\
+        \x20   auto d = math.gcd()\n\
+        \x20   auto e = math.gcd(12, 8, 4)\n\
+        \x20   auto f = math.lcm(4, 6, 8)\n\
+        \x20   auto g = math.log(8.0, 2.0)\n\
+        \x20   auto h = math.perm(5)\n\
+        \x20   auto i = math.nextafter(1.0, 2.0, steps=3)\n\
+        \x20   auto u = math.ulp(1.0)\n\
+        \x20   auto mx = math.fmax(1.0, 2.0)\n\
+        \x20   auto mn = math.fmin(1.0, 2.0)\n\
+        \x20   auto n1 = math.isnormal(1.0)\n\
+        \x20   auto n2 = math.issubnormal(1.0)\n\
+        \x20   auto sb = math.signbit(-1.0)\n\
+        \x20   auto pw = math.pow(2.0, 10.0)\n",
     );
-    let src = std::fs::read_to_string(path).expect("golden fixture should exist");
-    lower_ok(&src);
+    let syms = called_symbols(&m);
+    for want in [
+        "zap_math_hypot", // folded pairwise
+        "zap_math_gcd",
+        "zap_math_lcm",
+        "zap_math_log_base", // log(x, base)
+        "zap_math_perm",
+        "zap_math_nextafter_steps", // nextafter(x, y, steps)
+        "zap_math_ulp",
+        "zap_math_fmax",
+        "zap_math_fmin",
+        "zap_math_isnormal",
+        "zap_math_issubnormal",
+        "zap_math_signbit",
+        "zap_math_pow", // math.pow's own raising wrapper, not zap_powf
+    ] {
+        assert!(
+            syms.iter().any(|s| s == want),
+            "expected a call to {want}, got: {syms:?}"
+        );
+    }
+    // math.pow must NOT reuse the IEEE `**` operator wrapper.
+    assert!(
+        !syms.iter().any(|s| s == "zap_powf"),
+        "math.pow should use its own raising wrapper, not zap_powf"
+    );
 }
 
 #[test]
