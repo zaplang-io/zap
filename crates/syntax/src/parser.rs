@@ -4473,12 +4473,38 @@ pub fn with_prelude(module: &Module) -> Module {
     // bound its `._cell` field access to the user's unrelated `Counter`, failing
     // at lowering with `no field '_cell' on struct`. Collect the shadowed names
     // so those dependent helpers are dropped alongside the type.
-    let shadowed: std::collections::HashSet<String> = prelude
+    // The TRANSITIVE closure of prelude type names to drop (#689/#2258). The seed
+    // is each prelude type the user redefined (shadowed). A prelude type that
+    // references an already-dropped name in its definition is itself dropped, and
+    // this repeats to a fixpoint — so dropping argparse's `Namespace` (shadowed by
+    // a user `Namespace`) also drops `ArgumentParser` (which builds a `Namespace`
+    // and reads its internal fields), and then every prelude helper that calls
+    // `ArgumentParser`, rather than leaving a kept item that lowers against the
+    // user's unrelated type (`no field '_vals'`) or calls a now-dropped function
+    // (`call to unknown function 'ArgumentParser'`). An empty seed (no collision)
+    // closes immediately, so every other program is byte-for-byte unchanged.
+    let mut shadowed: std::collections::HashSet<String> = prelude
         .iter()
         .filter_map(item_type_name)
         .filter(|n| user_names.contains(n))
         .map(|n| n.to_string())
         .collect();
+    if !shadowed.is_empty() {
+        loop {
+            let mut grew = false;
+            for it in &prelude {
+                if let Some(n) = item_type_name(it) {
+                    if !shadowed.contains(n) && item_mentions_any(it, &shadowed) {
+                        shadowed.insert(n.to_string());
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
     // Append the needle-gated prelude after the always-on operator interfaces.
     items.extend(prelude.into_iter().filter(|it| {
         // In the `Optional`-only path, inject nothing but the `Optional[T]`
@@ -4487,7 +4513,18 @@ pub fn with_prelude(module: &Module) -> Module {
             return item_type_name(it) == Some("Optional") && !user_names.contains("Optional");
         }
         match item_type_name(it) {
-            Some(n) => !user_names.contains(n),
+            // A prelude type the user redefined is dropped (#689). So is a prelude
+            // type that is NOT itself shadowed but references a shadowed prelude
+            // type in its fields/methods (#2258): argparse's `ArgumentParser` builds
+            // a `Namespace` and reads its internal `_vals`/`_present`/`_help`/`_lists`
+            // fields, so when a user declares its own `Namespace` (common in a
+            // generated AWS client) the kept parser's method bodies bound those
+            // accesses to the user's unrelated type and failed at lowering with
+            // `no field '_vals'`. Dropping such dependents alongside the shadowed
+            // type keeps a program that collides with a prelude name compiling; an
+            // empty `shadowed` set (no collision) leaves every other program
+            // byte-for-byte unchanged.
+            Some(n) => !user_names.contains(n) && !item_mentions_any(it, &shadowed),
             // A prelude helper with no type name of its own (a free
             // function) is kept unless it mentions a user-shadowed prelude
             // type (#689); `shadowed` empty → every program without such a

@@ -2726,7 +2726,20 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // reference struct, the descriptor-carrying counterpart of the `$any`
             // value. `type(x)` produces one; `.name` / `==` / `isinstance` consume
             // it.
-            "Type" if args.is_empty() => Ok(Ty::Struct(env.type_sid)),
+            // A user-declared `Type` struct/enum wins over the built-in handle
+            // (#2258): generated AWS clients commonly declare a `@json(open) enum
+            // Type`, and resolving the annotation to the `$type` handle struct made
+            // a `Type`-typed value's method dispatch mangle to `$type__m`, missing
+            // the real `Type__m` (spanless `ZAP6001`). When the user declared its
+            // own `Type`, fall through to the generic `other` arm, which resolves a
+            // tier-1 enum / tier-3 enum / struct uniformly.
+            "Type"
+                if args.is_empty()
+                    && !env.enums.contains_key("Type")
+                    && !env.ids.contains_key("Type") =>
+            {
+                Ok(Ty::Struct(env.type_sid))
+            }
             // A parameterized type value `Type[T]` (#1527) erases to a plain
             // `int64` type-id token at the IR level — no runtime reflection graph,
             // no new IR type, no GC root. The represented type is a compile-time-
@@ -2760,7 +2773,10 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // synthesized C-ABI trampoline (for a Zap `def`) or the raw symbol
             // (for an `extern "c"` fn), never by building a closure record.
             "cfn" => Ok(Ty::CPtr),
-            "Type" => Ok(Ty::I64),
+            // Parameterized `Type[T]` (#1527) erases to the `int64` type-id token.
+            // Require arguments so a BARE user-declared `Type` (guarded out of the
+            // handle arm above) falls through to `other` and resolves nominally.
+            "Type" if !args.is_empty() => Ok(Ty::I64),
             "list" => {
                 let e = match args.first() {
                     Some(a) => list_elem_of(a, env)?,
