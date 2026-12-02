@@ -478,7 +478,17 @@ fn runtime_thread_locals_are_reached_only_through_fresh_accessors() {
     ];
     // REPL-only catch state: set/read on one thread inside a single JIT call
     // (setjmp/longjmp), never across a coroutine switch.
-    let allowed_other = ["zap_repl_catch", "zap_repl_exc"];
+    //
+    // `zap_cb_we_registered` (FFI-6 / #546): "did the callback path register THIS
+    // thread as a GC mutator?" It is read/written only at the top of
+    // `zap_ffi_cb_enter` (before the Zap callback runs) and in the pthread-TSD
+    // thread-exit destructor — never after a park within one function, so the
+    // stale-TLS-address hazard (I#891) does not apply. A foreign callback thread
+    // runs no coroutine (it is a bare `cur_m == NULL` mutator, like main) and so
+    // never migrates; on a synchronous callback the M reads it straight-line
+    // before running the callback. Deliberately a plain `__thread`, like the REPL
+    // catch state.
+    let allowed_other = ["zap_repl_catch", "zap_repl_exc", "zap_cb_we_registered"];
     let both = format!(
         "{}\n{}",
         strip_c_comments(RUNTIME_C),

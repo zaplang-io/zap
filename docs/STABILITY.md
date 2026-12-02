@@ -123,10 +123,13 @@ memory/lifetime surface — the `ffi.*` module (`ffi.root`/`ffi.to_cstr`/
 `ffi.from_cstr`/`ffi.on_finalize`) and the `with leaf(n)` region (FFI-4 / #544) —
 follow, each Experimental as it ships, as does the error-translation surface —
 `ffi.checked`/`ffi.checked_code` turning a C failure signal (errno / NULL /
-returned code) into a typed exception (FFI-5 / #545) — and the numeric-`array`
+returned code) into a typed exception (FFI-5 / #545) — the numeric-`array`
 `(ptr, len)` borrow that lets `with pin(...)` hand a contiguous `array[T]`'s
-element buffer to C (#2237, epic #539). Everything else under "Runtime / ABI"
-remains **Internal** (§4) and may change in any release.
+element buffer to C (#2237, epic #539), and the **callbacks C→Zap** surface — the
+`cfn[(A,B)->R]` C function-pointer type, its non-capturing bare-`def`/`extern`-name
+coercion, and `ffi.from_handle` userdata recovery (FFI-6 / #546; SPEC §13.6).
+Everything else under "Runtime / ABI" remains **Internal** (§4) and may change in
+any release.
 
 ---
 

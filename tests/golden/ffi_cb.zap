@@ -1,0 +1,99 @@
+# Golden fixture: FFI-6 callbacks C->Zap (#546, epic #539; docs/design/c-ffi.md §6).
+#
+# A merged positive fixture (#2206): one program, one compile/link/run, each case
+# prints a `== case: <stem> ==` banner (stems sorted). Every case is deterministic
+# under BOTH collectors (gc-immix + gc-boehm) and ASan-clean, so the output is
+# identical whichever the CI matrix builds.
+#
+# A bare top-level `def` passed to a `cfn[(int64) -> int64]` parameter is coerced
+# to a bare C-ABI code address — a synthesized `<f>$cfn` reverse-boundary
+# trampoline (crates/ir/src/lower/fnvalues.rs) — NOT a closure record. The C test
+# shims (zaprt.c) invoke it like a real C library would.
+#
+# - call_sync : a C shim calls a Zap callback on the CURRENT thread (an M that is
+#               BLOCKED in the extern bracket). `zap_ffi_cb_enter` flips it back
+#               ACTIVE, runs the callback, `zap_ffi_cb_leave` marks it GC-safe.
+# - recover   : the userdata round-trip — a rooted Zap object is handed to C as its
+#               int64 handle-id token and recovered inside the callback via
+#               `ffi.from_handle` (generation-validated).
+# - spawn     : THE reverse-boundary crux — the callback fires on a thread C spawned
+#               itself (raw pthread_create, never GC_pthread_create). `cb_enter`
+#               must register that never-seen thread as a GC mutator before it
+#               touches the heap, and the thread-exit destructor must unregister it.
+# - spawn_gc  : the C-spawned callback ALLOCATES and churns, forcing collections on
+#               the foreign thread while it holds fresh roots — they survive
+#               (correct result), proving the foreign thread's roots are scanned.
+#               Afterwards main churns too: a collection here would hang on a
+#               leaked dead-thread registration, so a clean finish proves the
+#               thread-exit destructor unregistered it.
+# - stale     : a released handle id is a safe, catchable error — never a
+#               type-confused read of the slot's new occupant (the generation tag).
+
+extern "c":
+    def zap_cbtest_call1(cfn[(int64) -> int64] cb, int64 x) -> int64
+    def zap_cbtest_spawn_call1(cfn[(int64) -> int64] cb, int64 x) -> int64
+
+struct Box:
+    int64 v
+
+# --- callbacks (all bare top-level, non-capturing defs) ---
+
+def dbl(int64 n) -> int64:
+    return n * 2
+
+def inc(int64 n) -> int64:
+    return n + 1
+
+# Recover the rooted Box the token names, read its field.
+def recover_box(int64 tok) -> int64:
+    Box b = ffi.from_handle(tok)
+    return b.v
+
+# Allocate + churn so a collection (and, under immix, an evacuation) fires while
+# this callback's fresh objects are live. The returned sum is deterministic
+# regardless of how many GCs run.
+def churn_cb(int64 n) -> int64:
+    int64 acc = 0
+    for i in range(0, n):
+        auto g = [i, i + 1, i + 2]
+        acc = acc + g[0]
+    return acc
+
+def main():
+    print("== case: call_sync ==")
+    print(zap_cbtest_call1(dbl, 21))
+
+    print("== case: recover ==")
+    Box bx = Box(7)
+    auto h = ffi.root(bx)
+    print(zap_cbtest_call1(recover_box, h._id))
+    h.release()
+
+    print("== case: spawn ==")
+    print(zap_cbtest_spawn_call1(inc, 41))
+
+    print("== case: spawn_gc ==")
+    # churn_cb runs on a C-spawned thread; sum_{i=0}^{49999} i = 1249975000.
+    print(zap_cbtest_spawn_call1(churn_cb, 50000))
+    # Force a post-join collection on the main thread: it completes only if the
+    # foreign thread's mutator registration was cleanly torn down at thread exit.
+    int64 acc = 0
+    for i in range(0, 50000):
+        auto garbage = [i, i + 1]
+        acc = acc + garbage[0]
+    print("clean")
+
+    print("== case: stale ==")
+    Box a = Box(1)
+    auto ha = ffi.root(a)
+    int64 old = ha._id
+    ha.release()
+    # Re-root another object; it reuses the freed slot with a bumped generation.
+    Box b2 = Box(2)
+    auto hb = ffi.root(b2)
+    try:
+        Box bad = ffi.from_handle(old)
+        print(bad.v)
+    except ValueError:
+        print("stale caught")
+    hb.release()

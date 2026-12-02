@@ -1391,6 +1391,28 @@ mod tests {
     }
 
     #[test]
+    fn cfn_type_canonicalizes_to_the_bare_arrow_form() {
+        // A `cfn[(A, B) -> R]` C function pointer (FFI-6 / #546) renders its inner
+        // callback signature WITHOUT the `fn` prefix — the documented surface
+        // spelling — while a standalone `fn(...)` function-VALUE annotation keeps
+        // its `fn`. Both the bare and the `fn`-prefixed inputs canonicalize to the
+        // bare form, and the canonical form is idempotent.
+        let canon = "extern \"c\":\n    def reg(cfn[(c_int) -> c_int] cb) -> cvoid\n";
+        let prefixed = "extern \"c\":\n    def reg(cfn[fn(c_int) -> c_int] cb) -> cvoid\n";
+        assert_eq!(format_source(canon).unwrap(), canon);
+        assert_eq!(format_source(prefixed).unwrap(), canon);
+        // A void-returning callback renders with no `->` clause.
+        let void = "extern \"c\":\n    def reg(cfn[(c_int) -> void] cb) -> cvoid\n";
+        assert_eq!(format_source(void).unwrap(), void);
+        // A multi-parameter callback.
+        let two = "extern \"c\":\n    def reg(cfn[(c_int, cptr[cvoid]) -> c_int] cb) -> cvoid\n";
+        assert_eq!(format_source(two).unwrap(), two);
+        // A `cfn` return type.
+        let ret = "extern \"c\":\n    def get() -> cfn[(c_int) -> c_int]\n";
+        assert_eq!(format_source(ret).unwrap(), ret);
+    }
+
+    #[test]
     fn ffi_extern_and_link_blocks_round_trip() {
         // C FFI surface syntax (FFI-1 / #541) re-emits byte-for-byte: the
         // `extern "<abi>":` header, bodyless `def` signatures (no trailing `:`),

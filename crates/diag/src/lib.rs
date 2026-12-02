@@ -1179,6 +1179,37 @@ define_codes! {
          decodes it with a library's own domain mapper. They describe the same \
          code two incompatible ways and may not both be given. Keep `errno=true` \
          for a POSIX errno-shaped out-param, or `strerror=fn` for a domain code.";
+    // ZAP5160-5162 are the FFI-6 callbacks surface (#546, docs/design/c-ffi.md §6).
+    ZAP5160 = 5160 : "invalid `cfn` coercion",
+        "A `cfn[(A, B) -> R]` C function pointer (C FFI, FFI-6 / #546, \
+         docs/design/c-ffi.md §6) is a bare C-ABI code address a C library stores \
+         and later calls. Only a value that has NO captured environment may become \
+         one: a bare reference to a top-level `def` (non-capturing by \
+         construction, lowered to a synthesized C-ABI reverse-boundary trampoline), \
+         or an `extern \"c\"` function's own address. A `lambda`, a local closure \
+         variable, a bound method, or any other expression is rejected — it would \
+         need a captured environment C cannot carry. A `cfn` is strictly disjoint \
+         from a Zap `fn(...)->...` value (I#163): the two never convert in either \
+         direction.";
+    ZAP5161 = 5161 : "malformed `cfn` type or signature mismatch",
+        "A `cfn[(A, B) -> R]` C function pointer (C FFI, FFI-6 / #546) takes \
+         exactly one argument, a callback signature written in the `fn`-less arrow \
+         form `(A, B) -> R`, and every parameter and the return must be a C-ABI \
+         type (a C callback is invoked with the C ABI, so a GC value in its \
+         signature is as unsound as one in a direct `extern` signature). This also \
+         fires when the coerced top-level `def`'s signature does not match the \
+         `cfn` target — a different arity, parameter type, or return type — since \
+         the trampoline is emitted to a fixed ABI. Write e.g. \
+         `cfn[(c_int, cptr[cvoid]) -> c_int]` and a `def` of exactly that shape.";
+    ZAP5162 = 5162 : "invalid `ffi.from_handle(...)` use",
+        "`ffi.from_handle(userdata) -> T` (C FFI, FFI-6 / #546, \
+         docs/design/c-ffi.md §6) recovers the rooted Zap object carried through a \
+         C callback's `void*` userdata — the generation-tagged handle id an \
+         `ffi.root(obj)` produced. It takes exactly one raw-pointer argument (the \
+         `cptr[cvoid]`/`cstr` userdata, or a `Handle`), and its result type `T` \
+         must be fixed by the binding or an annotation so the recovered object is \
+         typed. A stale, released, or invalid id raises a catchable error at \
+         runtime; a wrong arity or a non-pointer argument is rejected here.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",

@@ -65,6 +65,127 @@ impl<'a> FnLower<'a> {
         Ok((dest, Ty::Func(sig_idx)))
     }
 
+    /// Lower an argument coerced to a `cfn[(A,B)->R]` C function pointer (C FFI,
+    /// FFI-6 / #546) to a bare C-ABI code ADDRESS (`Ty::CPtr`), never a closure
+    /// record. Sema (ZAP5160/5161) has already guaranteed `arg` is a bare
+    /// top-level `def` name or an `extern "c"` function name of a matching
+    /// signature. For an `extern` name the address is the raw C symbol (no
+    /// trampoline — it is already a C function). For a Zap `def` the address is a
+    /// synthesized `<f>$cfn` reverse-boundary trampoline. Returns the address
+    /// value, or `None` if `arg` is not a recognizable bare function name (in
+    /// which case the caller falls back to the ordinary coercion path, which will
+    /// surface the problem).
+    pub(super) fn lower_cfn_arg(&mut self, arg: &Expr) -> Option<Value> {
+        let name = match arg {
+            Expr::Name(n, _) => n.clone(),
+            _ => return None,
+        };
+        // A local binding of the same name is a value, not a top-level function.
+        if self.lookup(&name).is_some() {
+            return None;
+        }
+        if !self.sigs.contains_key(&name) {
+            return None;
+        }
+        // An `extern "c"` function's own address is already a C-ABI code pointer:
+        // take the raw symbol, no trampoline.
+        let symbol = if self.ctx.extern_c.contains(&name) {
+            name.clone()
+        } else {
+            let (params, ret) = self.sigs.get(&name).cloned().unwrap();
+            self.make_cfn_trampoline(&name, &params, ret)
+        };
+        let dest = self.new_value(Ty::CPtr);
+        self.emit(Inst::FuncAddr { dest, func: symbol });
+        Some(dest)
+    }
+
+    /// Generate (once per source function) the C-ABI reverse-boundary trampoline
+    /// `<f>$cfn(args…)` a C library calls as a callback (C FFI, FFI-6 / #546; §6).
+    /// It is the FFI-3 Zap→C boundary run in reverse:
+    ///
+    /// ```text
+    ///   zap_ffi_cb_enter()          ; register this (possibly C-spawned) thread as
+    ///                               ; a GC mutator + leave the GC-safe state, BEFORE
+    ///                               ; any Zap heap access (§7 reverse boundary)
+    ///   r = invoke f(args…) unwind lp   ; run the user callback
+    ///   zap_ffi_cb_leave()          ; back to C: mark GC-safe (flush roots, BLOCKED)
+    ///   ret r
+    /// lp:
+    ///   landingpad                  ; an uncaught Zap exception cannot unwind into a
+    ///   zap_ffi_cb_abort()          ; C frame → abort with a diagnostic (v1; a
+    ///   unreachable                 ; C-error-sentinel path is the FFI-6b follow-up)
+    /// ```
+    ///
+    /// The trampoline's address is handed to C (via `Inst::FuncAddr`), so it is a
+    /// bare C code pointer, never a closure record — the I#163 fn-value model is
+    /// untouched. Memoized once per source `def`.
+    fn make_cfn_trampoline(&self, fname: &str, params: &[Ty], ret: Ty) -> String {
+        if let Some(w) = self.ctx.cfn_trampolines.borrow().get(fname) {
+            return w.clone();
+        }
+        let wname = format!("{fname}$cfn");
+        let mut lf = FnLower::new(
+            wname.clone(),
+            params.to_vec(),
+            ret,
+            false,
+            false,
+            self.sigs,
+            self.ctx,
+        );
+        // Values 0..n are the incoming callback arguments (C-ABI params; no env).
+        let argvals: Vec<Value> = (0..params.len() as u32).collect();
+        // Reverse boundary IN: register the thread + become an ACTIVE mutator
+        // BEFORE touching any Zap object.
+        lf.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_cb_enter".to_string(),
+            args: vec![],
+        });
+        // Call the user callback on the exception edge: an uncaught raise lands in
+        // `lp` (abort), never unwinding into the C caller's frame.
+        let lp = lf.new_block();
+        let dest = if ret == Ty::Void {
+            None
+        } else {
+            Some(lf.new_value(ret))
+        };
+        lf.used_lps.insert(lp);
+        lf.emit(Inst::Invoke {
+            dest,
+            func: fname.to_string(),
+            args: argvals,
+            unwind: lp,
+        });
+        // Normal return: reverse boundary OUT (mark GC-safe), then return the
+        // callback's result to C.
+        lf.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_cb_leave".to_string(),
+            args: vec![],
+        });
+        lf.set_term(Term::Ret(dest));
+        // Landing pad: an uncaught exception aborts (v1). Mid-unwind on a possibly
+        // foreign thread we do NOT allocate or re-enter Zap — `zap_ffi_cb_abort`
+        // prints a fixed diagnostic and terminates.
+        lf.position(lp);
+        let exc = lf.new_value(Ty::Ptr);
+        lf.emit(Inst::LandingPad { dest: exc });
+        lf.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_cb_abort".to_string(),
+            args: vec![],
+        });
+        lf.set_term(Term::Unreachable);
+        self.ctx.generated.borrow_mut().push(lf.func);
+        self.ctx
+            .cfn_trampolines
+            .borrow_mut()
+            .insert(fname.to_string(), wname.clone());
+        wname
+    }
+
     /// Generate (once per source function) the wrapper `<f>$fnval(env, args…)`
     /// that ignores the env and calls `f(args…)` — the code pointer for a bare
     /// top-level function used as a value. Returns `(wrapper_name, env_sid)`.

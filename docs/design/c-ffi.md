@@ -329,15 +329,69 @@ address past that window.
 ## 6. Callbacks (C calling into Zap)
 
 A C function pointer is a bare code address; a Zap function value/closure (I#163)
-is a fat record. So:
+is a fat record. So only **non-capturing** functions may be passed as `cfn`, with
+state carried through C's conventional `void* userdata` (a rooted handle when it
+references Zap memory). A callback is the §2 Zap→C boundary **run in reverse**: the
+callback body must re-enter the Zap world — registering its thread with the GC if
+C spawned it (§7) — before touching any Zap object.
 
-- **v1:** only **non-capturing** functions may be passed as `cfn`, with state
-  carried through C's conventional `void* userdata` (itself a rooted handle if it
-  references Zap memory). The callback body is a boundary in reverse: it must
-  re-enter the Zap world (register its thread with the GC if C spawned it, §7)
-  before touching any Zap object.
-- **Later:** a trampoline generator that synthesizes a C-ABI thunk per closure
-  (tracked, not v1).
+**FFI-6 (#546) ships this surface.** It is **Experimental**.
+
+```zap
+extern "c":
+    # A C library that stores a callback + an opaque userdata token.
+    def install(cfn[(c_int, int64) -> c_int] cb, int64 userdata) -> cvoid
+
+struct EventCtx:
+    int64 events
+
+# (1) a NON-CAPTURING top-level `def` coerces to a `cfn` BY BARE NAME only.
+def on_event(c_int code, int64 userdata) -> c_int:
+    # (2) recover the rooted Zap object the token names (generation-validated).
+    EventCtx ctx = ffi.from_handle(userdata)
+    ctx.events = ctx.events + 1
+    return 0
+
+def main():
+    ctx = EventCtx(0)
+    auto h = ffi.root(ctx)           # Handle; its id is the token
+    install(on_event, h._id)         # C may now invoke on_event, on any thread
+    ...
+    h.release()                      # ends the hold; from_handle then raises
+```
+
+- **`cfn[(A, B) -> R]`** is a C function-pointer type — a bare C-ABI code address,
+  **strictly disjoint** from a Zap `fn(...) -> ...` value (I#163): the two never
+  convert in either direction. The callback signature's parameter and return types
+  must themselves be C-ABI. `cfn` appears only in an `extern "c"` signature.
+- **Coercion** is restricted to a **bare top-level `def`** (non-capturing by
+  construction) or an **`extern "c"` function's own address**. A `lambda`, a local
+  closure value, a bound method, or a signature mismatch is rejected
+  (`ZAP5160`/`ZAP5161`). A `def` is handed to C through a synthesized C-ABI
+  reverse-boundary trampoline `<f>$cfn`; an `extern` fn through its raw symbol (it
+  is already a C function — no trampoline).
+- **Userdata** is a Zap object rooted with `ffi.root(obj)` (§5): its
+  generation-tagged handle **id** (`h._id`, an `int64`) is the token handed to C
+  (ABI-compatible with a C `void*` on LP64). Inside the callback,
+  **`ffi.from_handle(token) -> T`** recovers it; a stale, released, or
+  reused-slot id raises a catchable `ValueError` rather than reading a different
+  object (the generation tag). The recovered type `T` is fixed by the binding; the
+  FFI layer is unsafe (§11), so it is the programmer's assertion.
+- **The reverse boundary** is mechanized in `<f>$cfn`: `zap_ffi_cb_enter`
+  registers the (possibly C-spawned) thread as a GC mutator and makes it ACTIVE
+  **before any Zap heap access** — under Immix it reuses `zap_mutator_register`
+  (idempotent) + `zap_leave_blocking`, exactly as the main thread is a
+  `cur_m == NULL` registered mutator; under Boehm it `GC_register_my_thread`s a
+  thread not created via `GC_pthread_create`. `zap_ffi_cb_leave` marks the thread
+  GC-safe on the way back to C, and a pthread-TSD destructor unregisters a foreign
+  thread at thread exit. So a callback fired on a thread the runtime has never
+  seen is sound under both collectors.
+- **v1 limitations** (both tracked follow-ups): a callback runs as a bare
+  registered mutator with **no scheduler P** (allocate/compute/raise are fine; it
+  does not schedule heavy work), and an **uncaught Zap exception aborts**
+  (`zap_ffi_cb_abort`) rather than unwinding across the C frame. A **capturing**
+  closure (a per-closure C-ABI trampoline) and a **C-error-return sentinel** for an
+  uncaught exception are deferred.
 
 ---
 

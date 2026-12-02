@@ -1796,6 +1796,54 @@ return value flows out unchanged on success. Malformed uses are `ZAP5157`
 (`errno=`/`strerror=` conflict). A dedicated `FFIError ⊂ OSError` subtype and a
 programmatic `OSError.errno`/`.code` attribute remain tracked follow-ups.
 
+### 13.6 C FFI — callbacks C→Zap (experimental, FFI-6 / #546)
+
+A non-capturing Zap function is handed to a C library as a callback through the
+`cfn` C function-pointer type; state crosses C's `void*` userdata as a rooted
+handle, recovered inside the callback:
+
+```python
+extern "c":
+    def install(cfn[(c_int, int64) -> c_int] cb, int64 userdata) -> cvoid
+
+def on_event(c_int code, int64 userdata) -> c_int:
+    EventCtx ctx = ffi.from_handle(userdata)   # recover the rooted object
+    ctx.events = ctx.events + 1
+    return 0
+
+ctx = EventCtx(0)
+auto h = ffi.root(ctx)
+install(on_event, h._id)                       # C may invoke on_event, on any thread
+```
+
+`cfn[(A, B) -> R]` is a bare C-ABI code address, **strictly disjoint** from a Zap
+`fn(...) -> ...` value (the two never convert in either direction); its callback
+signature's parameter and return types must be C-ABI, and it appears only in an
+`extern "c"` signature. The signature inside the brackets is the `fn`-less arrow
+form (`zap fmt` renders it that way; the `fn`-prefixed spelling also parses). Only
+a **bare top-level `def`** (non-capturing by construction) or an **`extern "c"`
+function's own address** coerces to a `cfn` — a `lambda`, a local closure value, a
+bound method, or a signature mismatch is rejected (`ZAP5160`/`ZAP5161`). A `def` is
+handed to C through a synthesized C-ABI reverse-boundary trampoline; an `extern`
+fn through its raw symbol.
+
+Userdata is a Zap object rooted with `ffi.root(obj)` (§13.4); its generation-tagged
+handle **id** (`h._id`, an `int64` — ABI-compatible with a C `void*` on LP64) is
+the token handed to C. Inside the callback, `ffi.from_handle(token) -> T` recovers
+the object (`ZAP5162` for misuse); a stale, released, or reused-slot id raises a
+catchable `ValueError` rather than reading a different object (the generation tag).
+The recovered type `T` is fixed by the binding; the FFI layer is unsafe (§11), so
+it is the programmer's assertion.
+
+The callback body is the §13.3 boundary **run in reverse**: the trampoline
+registers the (possibly C-spawned) thread as a GC mutator and makes it active
+before any Zap heap access, and marks it GC-safe on the way back to C — so a
+callback fired on a thread the runtime has never seen is sound under both
+collectors (precise Immix and Boehm). In v1 a callback runs with **no scheduler P**
+(it may allocate, compute and raise, but not schedule heavy work) and an **uncaught
+Zap exception aborts** rather than unwinding across the C frame; a capturing-closure
+trampoline and a C-error-return sentinel are tracked follow-ups.
+
 ## 14. Regular expressions (D-0010)
 
 Perl-style literals with PCRE2; `m`/`s` prefixes required. Full details in

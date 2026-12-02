@@ -510,6 +510,8 @@ static void zap_enter_blocking(void); /* fwd (defined in zapgc.inc.c)           
 static void zap_leave_blocking(void);
 static void zap_mutator_register(void);
 static void zap_mutator_unregister(void); /* dedicated-M exit (#172)            */
+static int zap_mutator_registered(void);  /* FFI-6 (#546): is THIS thread a registered
+                                           * GC mutator? (fwd; defined in zapgc.inc.c) */
 
 static inline void *zap_alloc_desc(const ZapTypeDesc *d) { return zap_gc_alloc(d); }
 static inline void *zap_obj(const ZapTypeDesc *d) { return zap_gc_alloc(d); }
@@ -679,6 +681,22 @@ static inline int zap_gc_pthread_join(pthread_t t, void **rv) {
     int *np = zap_np_slot();
     zap_np_begin(np);
     int rc = GC_pthread_join(t, rv);
+    zap_np_end(np);
+    return rc;
+}
+/* Create a RAW OS thread — deliberately NOT via `GC_pthread_create`, so the
+ * collector has never seen it (FFI-6 / #546): this is exactly how a C library
+ * that spawns its own thread and then invokes a Zap `cfn` callback appears, which
+ * the callback's `zap_ffi_cb_enter` must register on the fly. It still belongs in
+ * the guarded layer with a no-preempt window (I#888): `pthread_create` takes the
+ * allocator lock, and a coroutine preempted inside it would self-deadlock the next
+ * allocation on its M. Used by the FFI-6 callback test shim; a real C library's
+ * own `pthread_create` is of course outside our runtime entirely. */
+static inline int zap_raw_pthread_create(pthread_t *t, const pthread_attr_t *a,
+                                         void *(*fn)(void *), void *arg) {
+    int *np = zap_np_slot();
+    zap_np_begin(np);
+    int rc = pthread_create(t, a, fn, arg);
     zap_np_end(np);
     return rc;
 }
@@ -8965,6 +8983,148 @@ void zap_ffi_handle_arm(void *handle_obj, int64_t id) {
     zap_gc_register_finalizer(handle_obj, zap_ffi_handle_unroot_cb, (void *)(intptr_t)id);
 }
 
+/* ===========================================================================
+ * FFI-6 (#546) — callbacks C->Zap (docs/design/c-ffi.md §6).
+ *
+ * A C library invokes a Zap `def` through the bare code address of a synthesized
+ * `<f>$cfn` trampoline (crates/ir/src/lower/fnvalues.rs). That trampoline is the
+ * FFI-3 Zap->C boundary run IN REVERSE: before the callback body touches any Zap
+ * object it must re-enter the GC world (`zap_ffi_cb_enter`), and on the way back
+ * to C it must mark itself GC-safe (`zap_ffi_cb_leave`). The hard case is a
+ * thread C spawned ITSELF (not via GC_pthread_create): the collector has never
+ * seen it, so it must be registered as a mutator up front and unregistered when
+ * the C thread exits — otherwise a collection would either miss its roots (Immix)
+ * / not scan its stack (Boehm), or later walk a dead thread's node.
+ *
+ * v1 simplifications (documented in the ADR + SPEC as explicit limitations):
+ *  (i)  NO forced P reacquire — a callback runs as a bare registered mutator
+ *       (allocation uses the per-thread bump buffer, not a scheduler P), exactly
+ *       like the main thread; a callback that needs to schedule heavy work is a
+ *       follow-up.
+ *  (ii) an uncaught Zap exception in a callback ABORTS (`zap_ffi_cb_abort`) — it
+ *       cannot unwind across the C frame (the FFI-6b error-sentinel path is later).
+ * =========================================================================== */
+
+/* Did WE (the callback path) register the CALLING thread as a GC mutator? Set
+ * only for a brand-new C-spawned thread, so the thread-exit destructor
+ * unregisters exactly the threads we created and never a real M / the main
+ * thread. Thread-local, so it is per callback thread. */
+static __thread int zap_cb_we_registered = 0;
+static pthread_key_t zap_cb_key;
+static pthread_once_t zap_cb_key_once = PTHREAD_ONCE_INIT;
+
+/* pthread TSD destructor: runs when a C-spawned callback thread exits. Flush and
+ * unregister the mutator node (Immix) / unregister from Boehm, so a later
+ * collection never scans a dead or unregistered thread. Only ever armed for a
+ * thread we registered ourselves. */
+static void zap_cb_thread_exit(void *v) {
+    (void)v;
+    if (!zap_cb_we_registered) {
+        return;
+    }
+    zap_cb_we_registered = 0;
+#ifdef ZAP_GC_IMMIX
+    /* Mark GC-safe (flush roots, BLOCKED) then unlink our node. The unregister
+     * waits out any in-flight collection, so it never races a mark pass. */
+    zap_enter_blocking();
+    zap_mutator_unregister();
+#else
+    GC_unregister_my_thread();
+#endif
+}
+
+static void zap_cb_key_make(void) {
+    pthread_key_create(&zap_cb_key, zap_cb_thread_exit);
+}
+
+/* Reverse boundary IN: make the calling thread a live GC mutator that the
+ * collector knows about, BEFORE the callback body touches any Zap object. */
+void zap_ffi_cb_enter(void) {
+#ifdef ZAP_GC_IMMIX
+    if (!zap_mutator_registered()) {
+        /* A thread the collector has never seen (C spawned it). Register it as a
+         * mutator and arm the thread-exit destructor. */
+        zap_mutator_register();
+        if (!zap_cb_we_registered) {
+            zap_cb_we_registered = 1;
+            pthread_once(&zap_cb_key_once, zap_cb_key_make);
+            pthread_setspecific(zap_cb_key, (void *)(intptr_t)1);
+        }
+    }
+    /* Become ACTIVE before running Zap (waits out any in-flight collection). On a
+     * synchronous same-thread callback the thread was left BLOCKED by
+     * `zap_entersyscall`; this flips it back ACTIVE. Idempotent across nested
+     * callbacks on one thread. */
+    zap_leave_blocking();
+#else
+    /* Boehm: a thread not created via GC_pthread_create is unknown to the
+     * conservative collector, so GC_malloc from it is unsafe and its stack is
+     * unscanned. Register it (once) so the signal-based stop-the-world includes
+     * it and scans its stack. A GC_DUPLICATE (a real M / GC_pthread_create
+     * thread) leaves `zap_cb_we_registered` 0, so we never unregister it. */
+    if (!zap_cb_we_registered) {
+        struct GC_stack_base sb;
+        if (GC_get_stack_base(&sb) == GC_SUCCESS &&
+            GC_register_my_thread(&sb) == GC_SUCCESS) {
+            zap_cb_we_registered = 1;
+            pthread_once(&zap_cb_key_once, zap_cb_key_make);
+            pthread_setspecific(zap_cb_key, (void *)(intptr_t)1);
+        }
+    }
+#endif
+}
+
+/* Reverse boundary OUT: the callback body is done and control returns to C
+ * (where no safepoint is polled), so flush this thread's roots and mark it
+ * GC-safe. The thread stays REGISTERED — a repeat callback reuses it; a foreign
+ * thread is torn down only at thread exit (`zap_cb_thread_exit`). */
+void zap_ffi_cb_leave(void) {
+#ifdef ZAP_GC_IMMIX
+    zap_enter_blocking();
+#else
+    (void)0; /* Boehm: nothing to do on the way out; the thread stays registered. */
+#endif
+}
+
+/* An uncaught Zap exception reached a C callback boundary (v1): it cannot unwind
+ * into the C caller's frame, so terminate with a diagnostic. Never returns —
+ * emitted at the trampoline's landing pad, which then marks the block
+ * unreachable. (Mapping this to a C error-return sentinel is the FFI-6b
+ * follow-up.) */
+void zap_ffi_cb_abort(void) {
+    fprintf(stderr,
+            "fatal: an uncaught Zap exception propagated out of a C callback (FFI-6); "
+            "a `cfn` callback must not raise in v1 — catch it inside the callback\n");
+    fflush(stderr);
+    abort();
+}
+
+/* Recover the rooted Zap object a C callback received through its userdata
+ * (`ffi.from_handle`): the token is the generation-tagged handle id `ffi.root`
+ * produced (an `int64` — ABI-compatible with a C `void*` userdata on LP64, which
+ * is how it crosses the boundary). Validate the generation tag against the root
+ * table and return the (pinned-in-place, so stable) object pointer; a stale,
+ * released, reused-slot, or otherwise invalid id raises a catchable `ValueError`
+ * rather than returning a different object (the slot-reuse "type-confused read"
+ * the generation tag exists to prevent). Read-only w.r.t. the root table. */
+void *zap_ffi_deref(int64_t id) {
+    if (id >= 1) {
+        int64_t idx = ZAP_FFI_ID_IDX(id);
+        uint32_t gen = ZAP_FFI_ID_GEN(id);
+        pthread_mutex_lock(&zap_ffi_mu);
+        if (idx >= 0 && idx < zap_ffi_roots_hi && zap_ffi_roots[idx].obj != NULL &&
+            zap_ffi_roots[idx].gen == gen) {
+            void *obj = zap_ffi_roots[idx].obj;
+            pthread_mutex_unlock(&zap_ffi_mu);
+            return obj;
+        }
+        pthread_mutex_unlock(&zap_ffi_mu);
+    }
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                    zap_str_new("ffi.from_handle: stale or released FFI handle", 45));
+    return NULL; /* unreachable (zap_panic_typed unwinds) */
+}
+
 /* ---- FFI-3 (#543) test shims + self-tests --------------------------------- *
  * Deterministic C symbols the e2e goldens call via `extern "c"` (call/return and
  * the move-stress sum of a pinned buffer) and two runtime self-tests the goldens
@@ -8988,6 +9148,44 @@ int64_t zap_ffitest_sum_bytes(const void *p, int64_t n) {
  * Zap str to a cstr (`ffi.to_cstr` + `with pin`) and asserts C sees the byte length. */
 int64_t zap_ffitest_strlen(const char *s) {
     return s ? (int64_t)strlen(s) : -1;
+}
+
+/* #546 (FFI-6): C-callback test shims. The golden hands a Zap `def` to these as a
+ * `cfn[(int64) -> int64]` (a bare C-ABI code address = the `<f>$cfn` trampoline),
+ * and they invoke it like a real C library would. `zap_cbtest_call1` calls it on
+ * the CURRENT thread (the synchronous same-M case). `zap_cbtest_spawn_call1`
+ * creates a thread with RAW `pthread_create` — NOT `GC_pthread_create` — so the
+ * callback fires on a thread the collector has NEVER seen: the reverse-boundary
+ * crux. The callback's `zap_ffi_cb_enter` must register that thread as a GC
+ * mutator before it touches the heap, and the thread-exit destructor must
+ * unregister it on join, or a later collection would hang/corrupt. Test-only,
+ * underscore-namespaced; declared by the golden's own `extern "c"` block. */
+int64_t zap_cbtest_call1(int64_t (*cb)(int64_t), int64_t x) {
+    return cb(x);
+}
+typedef struct {
+    int64_t (*cb)(int64_t);
+    int64_t x;
+    int64_t out;
+} zap_cbtest_ctx;
+static void *zap_cbtest_thread_main(void *p) {
+    zap_cbtest_ctx *c = (zap_cbtest_ctx *)p;
+    c->out = c->cb(c->x);
+    return NULL;
+}
+int64_t zap_cbtest_spawn_call1(int64_t (*cb)(int64_t), int64_t x) {
+    zap_cbtest_ctx c;
+    c.cb = cb;
+    c.x = x;
+    c.out = 0;
+    pthread_t t;
+    /* RAW create (foreign thread) via the guarded wrapper — see
+     * `zap_raw_pthread_create`. */
+    if (zap_raw_pthread_create(&t, NULL, zap_cbtest_thread_main, &c) != 0) {
+        return -1;
+    }
+    pthread_join(t, NULL);
+    return c.out;
 }
 
 /* #2237: numeric-`array` (ptr, len) marshalling shims. The `ffi_array` golden

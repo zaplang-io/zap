@@ -909,6 +909,14 @@ struct Checker {
     /// first tuple element is the offending argument count — and drained once
     /// into a single `ZAP4098` per use site by [`Self::finalize_reserved_type_names`].
     cptr_arity_hits: RefCell<Vec<(usize, Span)>>,
+    /// Spans of malformed `cfn[...]` annotations (C FFI, FFI-6 / #546): a `cfn`
+    /// whose single bracket argument is not a function type `(A, B) -> R`, or one
+    /// given zero / multiple arguments. `cfn[(A,B)->R]` is a C function pointer and
+    /// must carry exactly one callback-signature argument (`docs/design/c-ffi.md`
+    /// §6). Recorded through interior mutability for the same reason as
+    /// [`Self::cptr_arity_hits`] ([`Self::resolve_type`] is `&self`) and drained
+    /// once into a single `ZAP5161` per use site by [`Self::finalize_cptr_arity`].
+    cfn_malformed_hits: RefCell<Vec<Span>>,
 }
 
 /// The resolver state retained in analysis mode (I#228), handed to
@@ -1611,6 +1619,13 @@ fn non_c_abi_extern_reason(ty: &Ty, repr_c_names: &HashSet<&str>, is_ret: bool) 
         | Ty::Char
         | Ty::CPtr(_)
         | Ty::CStr => None,
+        // A C function pointer `cfn[(A,B)->R]` (FFI-6 / #546) crosses the boundary
+        // as a bare C-ABI code address (physically a `void (*)(…)`), so it is a
+        // first-class member of the C-ABI vocabulary in an `extern "c"` signature —
+        // both as a parameter (the usual "register this callback" shape) and as a
+        // return (a C API handing a function pointer back). Its inner callback
+        // signature's C-ABI validity is checked separately in `check_extern_block`.
+        Ty::CFn(_) => None,
         // An unresolved type (`resolve_type` returned `Unknown` — an opaque /
         // forward-declared C handle, or a name it already diagnosed) is accepted
         // permissively, mirroring the `cptr[Unknown]` stance (#542): the authority
@@ -2113,6 +2128,7 @@ impl Checker {
             reserved_type_hits: RefCell::new(Vec::new()),
             optional_any_hits: RefCell::new(Vec::new()),
             cptr_arity_hits: RefCell::new(Vec::new()),
+            cfn_malformed_hits: RefCell::new(Vec::new()),
         }
     }
 
@@ -2195,6 +2211,25 @@ impl Checker {
                 )
             };
             self.error(ErrorCode::ZAP4098, detail, span);
+        }
+        // Malformed `cfn[...]` (C FFI, FFI-6 / #546): a `cfn` whose argument is not
+        // a function type, or the wrong number of arguments. One ZAP5161 per use
+        // site. (`resolve_type` is `&self`, so these are recorded and drained here,
+        // exactly like the `cptr` arity hits above.)
+        let cfn_hits = std::mem::take(&mut *self.cfn_malformed_hits.borrow_mut());
+        let mut seen_cfn: HashSet<(u32, u32)> = HashSet::new();
+        for span in cfn_hits {
+            if !seen_cfn.insert((span.start, span.end)) {
+                continue;
+            }
+            self.error(
+                ErrorCode::ZAP5161,
+                "`cfn` is a C function pointer and takes exactly one callback-signature \
+                 argument: write `cfn[(A, B) -> R]` (e.g. `cfn[(c_int, cptr[cvoid]) -> c_int]`, \
+                 or `cfn[() -> void]` for a no-arg void callback)"
+                    .to_string(),
+                span,
+            );
         }
     }
 
@@ -4238,6 +4273,15 @@ impl Checker {
                             p.ty.as_ref().map(type_span).unwrap_or(func.span),
                         );
                     }
+                    self.check_cfn_inner_abi(
+                        &resolved,
+                        &repr_c_names,
+                        &format!(
+                            "parameter '{}' of extern \"c\" function '{}'",
+                            p.name, func.name
+                        ),
+                        p.ty.as_ref().map(type_span).unwrap_or(func.span),
+                    );
                 }
             }
             if let Some(ret) = &func.ret {
@@ -4252,7 +4296,144 @@ impl Checker {
                         type_span(ret),
                     );
                 }
+                self.check_cfn_inner_abi(
+                    &resolved,
+                    &repr_c_names,
+                    &format!("return type of extern \"c\" function '{}'", func.name),
+                    type_span(ret),
+                );
             }
+        }
+    }
+
+    /// Validate that a `cfn[(A, B) -> R]` callback signature (FFI-6 / #546) is
+    /// itself C-ABI: every parameter type and the return type must cross the C
+    /// boundary (a callback is invoked by C with the C ABI, so a GC value in its
+    /// signature is as unsound as one in a direct `extern` signature). A `cfn`
+    /// return `void`/`cvoid` is fine (a no-value callback). Emits `ZAP5161`
+    /// anchored at `span`; a non-`cfn` type is a no-op.
+    fn check_cfn_inner_abi(
+        &mut self,
+        resolved: &Ty,
+        repr_c_names: &HashSet<&str>,
+        ctx: &str,
+        span: Span,
+    ) {
+        let Ty::CFn(sig) = resolved else { return };
+        for (i, p) in sig.params.iter().enumerate() {
+            if let Some(reason) = non_c_abi_extern_reason(&p.ty, repr_c_names, false) {
+                self.error(
+                    ErrorCode::ZAP5161,
+                    format!(
+                        "{ctx}: the `cfn` callback's parameter {} type `{}` is not a C-ABI type \
+                         — a C callback is invoked with the C ABI, so {reason}",
+                        i + 1,
+                        p.ty.display()
+                    ),
+                    span,
+                );
+            }
+        }
+        if let Some(reason) = non_c_abi_extern_reason(&sig.ret, repr_c_names, true) {
+            self.error(
+                ErrorCode::ZAP5161,
+                format!(
+                    "{ctx}: the `cfn` callback's return type `{}` is not a C-ABI type — {reason}",
+                    sig.ret.display()
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Check a value supplied where a `cfn[(A, B) -> R]` C function pointer is
+    /// expected (C FFI, FFI-6 / #546). Only a value with NO captured environment
+    /// may become a `cfn`: a bare reference to a top-level `def` (non-capturing by
+    /// construction — the same discipline `check_errcheck_pred` enforces for
+    /// FFI-5 `errcheck=`), lowered to a synthesized C-ABI reverse-boundary
+    /// trampoline, or an `extern "c"` function's own C-ABI address (no trampoline,
+    /// just the symbol). Anything else — a `lambda`, a local closure variable, a
+    /// bound method, any non-`Name` expression — is `ZAP5160`. A bare def/extern
+    /// whose signature does not match the `cfn` target (arity / param type /
+    /// return, the trampoline's fixed ABI) is `ZAP5161`. `void`/`cvoid` and `()`
+    /// are the same no-value return.
+    fn check_cfn_arg(&mut self, arg: &Expr, target: &FnSig, fname: &str, argno: usize) {
+        let span = expr_span(arg);
+        let name = match arg {
+            Expr::Name(n, _) => n.clone(),
+            _ => {
+                self.error(
+                    ErrorCode::ZAP5160,
+                    format!(
+                        "argument {argno} to '{fname}' must be a bare top-level `def` name (or an \
+                         `extern \"c\"` function) to become a `cfn` C function pointer — a \
+                         `lambda` or any expression with a captured environment cannot be passed \
+                         to C"
+                    ),
+                    span,
+                );
+                return;
+            }
+        };
+        // A bare name that resolves to a LOCAL binding is a runtime value (possibly
+        // a closure / fn value), never a bare top-level def — reject it. (A
+        // top-level def / extern is not a local, so `lookup` is `None` for it.)
+        if self.lookup(&name).is_some() {
+            self.error(
+                ErrorCode::ZAP5160,
+                format!(
+                    "argument {argno} to '{fname}': `{name}` is a local value, not a bare \
+                     top-level `def` — only a non-capturing top-level function (or an `extern \
+                     \"c\"` function) can become a `cfn` C function pointer"
+                ),
+                span,
+            );
+            return;
+        }
+        let Some(cand) = self.sigs.get(&name).cloned() else {
+            self.error(
+                ErrorCode::ZAP5160,
+                format!(
+                    "argument {argno} to '{fname}': `{name}` is not a top-level `def` or `extern \
+                     \"c\"` function; a `cfn` C function pointer takes a bare non-capturing \
+                     function name"
+                ),
+                span,
+            );
+            return;
+        };
+        // Signature compatibility against the `cfn` target (the trampoline / symbol
+        // is emitted to a fixed C ABI, so this is exact over types, not
+        // assignability — `fn(int32)` is not a `cfn[(int64)->…]`). `void`/`cvoid`
+        // and `()` are normalized to one no-value return first.
+        let norm = |t: &Ty| -> Ty {
+            if matches!(t, Ty::CVoid) {
+                Ty::Unit
+            } else {
+                t.clone()
+            }
+        };
+        let cand_norm = FnSig {
+            params: cand.params.clone(),
+            ret: norm(&cand.ret),
+        };
+        let target_norm = FnSig {
+            params: target.params.clone(),
+            ret: norm(&target.ret),
+        };
+        if !fn_sigs_compatible(&cand_norm, &target_norm) {
+            self.error(
+                ErrorCode::ZAP5161,
+                format!(
+                    "argument {argno} to '{fname}': `{name}` has signature `{}`, which does not \
+                     match the expected `cfn` callback `{}` — a `cfn` coercion is exact (the \
+                     trampoline has a fixed C ABI), so the arity, each parameter type, and the \
+                     return must match",
+                    Ty::Func(Box::new(cand)).display(),
+                    Ty::CFn(Box::new(target.clone())).display(),
+                ),
+                span,
+            );
         }
     }
 
@@ -5025,6 +5206,43 @@ impl Checker {
                         .unwrap_or(Ty::Unknown);
                     Ty::CPtr(Box::new(pointee))
                 }
+                // `cfn[(A, B) -> R]` → a raw, non-GC C function pointer (C FFI,
+                // FFI-6 / #546; §6): a bare C-ABI code address a C library stores
+                // and later calls (a callback / comparator). Exactly one argument,
+                // which must be a function type `(A, B) -> R` (the `fn`-less arrow
+                // form the parser recognizes in a bracketed type position). The
+                // carried `FnSig` is used only for coercion checking (a bare
+                // top-level `def` / `extern` name is coercible, ZAP5160/5161) and
+                // diagnostics — a `cfn` is strictly DISJOINT from a `Ty::Func` fn
+                // value and never participates in the closure-record model. A
+                // malformed `cfn` (non-function or wrong arity) is recorded for a
+                // single `ZAP5161` in `finalize_cptr_arity` and resolves to
+                // `Unknown` so dependent checking does not cascade.
+                "cfn" => match args.as_slice() {
+                    [Type::Func { params, ret, .. }] => {
+                        let params = params
+                            .iter()
+                            .map(|p| ParamInfo {
+                                name: String::new(),
+                                ty: self.resolve_type(p),
+                                has_default: false,
+                                variadic: false,
+                                kwargs: false,
+                                keyword_only: false,
+                                positional_only: false,
+                            })
+                            .collect();
+                        let ret = ret
+                            .as_ref()
+                            .map(|r| self.resolve_type(r))
+                            .unwrap_or(Ty::Unit);
+                        Ty::CFn(Box::new(FnSig { params, ret }))
+                    }
+                    _ => {
+                        self.cfn_malformed_hits.borrow_mut().push(*span);
+                        Ty::Unknown
+                    }
+                },
                 // `Type` names one of two distinct things by arity (#1730):
                 //   * a BARE `Type` (no arguments) is the runtime type **handle**
                 //     `type(x)` yields — descriptor-backed, with `.name`, identity
@@ -16555,7 +16773,16 @@ impl Checker {
                 None => None,
             };
             if let Some(pt) = expected {
-                if !self.coercible(&at, &pt) {
+                // A `cfn[(A,B)->R]` parameter (C FFI, FFI-6 / #546) takes a C
+                // function pointer, NOT a Zap fn value: only a bare top-level `def`
+                // reference (non-capturing by construction) or an `extern "c"`
+                // function's own address may fill it. The special coercion rule
+                // (ZAP5160/5161) replaces ordinary `coercible` here — `assignable`
+                // deliberately rejects every `Func`↔`cfn` pairing, so without this
+                // branch even the legal bare-def argument would be a type error.
+                if let Ty::CFn(target) = &pt {
+                    self.check_cfn_arg(&a.value, target, fname, i + 1);
+                } else if !self.coercible(&at, &pt) {
                     self.error(
                         ErrorCode::ZAP4021,
                         format!(

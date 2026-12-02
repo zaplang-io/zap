@@ -358,6 +358,25 @@ pub fn regex_subst_lit(pattern: &str, replacement: &str, flags: &str) -> String 
 
 pub fn type_str(t: &Type) -> String {
     match t {
+        // `cfn[(A, B) -> R]` (C FFI, FFI-6 / #546): a C function pointer whose one
+        // argument is a callback signature written in the `fn`-less arrow form.
+        // Render the inner signature WITHOUT the `fn` prefix so the canonical
+        // spelling matches the documented `cfn[(A, B) -> R]` surface (a standalone
+        // `fn(...) -> ...` function-VALUE annotation still keeps its `fn`).
+        Type::Named { name, args, .. }
+            if name == "cfn" && matches!(args.as_slice(), [Type::Func { .. }]) =>
+        {
+            if let [Type::Func { params, ret, .. }] = args.as_slice() {
+                let ps = params.iter().map(type_str).collect::<Vec<_>>().join(", ");
+                let sig = match ret {
+                    Some(r) => format!("({ps}) -> {}", type_str(r)),
+                    None => format!("({ps})"),
+                };
+                format!("cfn[{sig}]")
+            } else {
+                unreachable!()
+            }
+        }
         Type::Named { name, args, .. } => {
             if args.is_empty() {
                 name.clone()

@@ -2421,6 +2421,22 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[ptr.into(), i64t.into(), ptr.into()],
             None,
         );
+        // FFI-6 (#546) callbacks C->Zap (docs/design/c-ffi.md §6). The reverse
+        // boundary a synthesized `<f>$cfn` trampoline brackets its body with:
+        // `zap_ffi_cb_enter` registers the (possibly C-spawned) thread as a GC
+        // mutator and leaves the GC-safe state BEFORE any Zap heap access;
+        // `zap_ffi_cb_leave` flushes roots and marks the thread GC-safe again on
+        // the way back to C. `zap_ffi_cb_abort` reports an uncaught Zap exception
+        // that reached a callback boundary and terminates (v1 — a callback may not
+        // unwind into its C caller; never returns). `zap_ffi_deref` recovers the
+        // rooted Zap object a callback's `void*` userdata token names
+        // (`ffi.from_handle`), validating the generation tag and raising a
+        // catchable error on a stale/released id (so it is emitted as a
+        // `throwing_call`).
+        self.declare_rt("zap_ffi_cb_enter", &[], None);
+        self.declare_rt("zap_ffi_cb_leave", &[], None);
+        self.declare_rt("zap_ffi_cb_abort", &[], None);
+        self.declare_rt("zap_ffi_deref", &[i64t.into()], Some(ptr.into()));
 
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method

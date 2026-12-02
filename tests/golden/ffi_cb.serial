@@ -1,0 +1,3 @@
+# ffi_cb spawns a raw (non-GC) pthread and forces collections across the callback
+# boundary, so it is GC/scheduler-sensitive — pin it to the conservative golden
+# lane (the `.serial` escape hatch; see crates/driver/tests/common/mod.rs).
