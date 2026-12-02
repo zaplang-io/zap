@@ -355,6 +355,60 @@ int64_t zap_datetime_nanos_of_second(int64_t base_nanos, int64_t delta_nanos) {
     return r;
 }
 
+/* Days since 1970-01-01 for a proleptic-Gregorian civil date (Howard Hinnant's
+ * algorithm), and the proleptic-Gregorian ordinal (0001-01-01 == 1), matching
+ * CPython `date.toordinal()` / `fromordinal()` (#1751). */
+static int64_t zap_days_from_civil(int64_t y, int64_t m, int64_t d) {
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    int64_t yoe = y - era * 400;
+    int64_t doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + doe - 719468;
+}
+int64_t zap_datetime_to_ordinal(int64_t y, int64_t mo, int64_t d) {
+    return zap_days_from_civil(y, mo, d) + 719163;
+}
+
+/* ISO-8601 calendar (iso_year, iso_week 1..53, iso_weekday 1..7) of a civil
+ * date, CPython `date.isocalendar()` (#1751). Forward-declares the ISO-weeks
+ * helper defined with the strftime section. */
+static int zap_iso_weeks_in_year(int64_t y);
+static void zap_iso_calendar(int64_t y, int64_t mo, int64_t d, int64_t *iy,
+                             int64_t *iw, int64_t *iwd) {
+    time_t t = (time_t)zap_datetime_to_unix(y, mo, d, 0, 0, 0);
+    struct tm norm;
+    gmtime_r(&t, &norm);
+    int wday_mon0 = (norm.tm_wday + 6) % 7;
+    int64_t iso_week = (norm.tm_yday - wday_mon0 + 10) / 7;
+    int64_t iso_year = y;
+    if (iso_week < 1) {
+        iso_year = y - 1;
+        iso_week = zap_iso_weeks_in_year(iso_year);
+    } else if (iso_week > zap_iso_weeks_in_year(y)) {
+        iso_year = y + 1;
+        iso_week = 1;
+    }
+    *iy = iso_year;
+    *iw = iso_week;
+    *iwd = wday_mon0 + 1;
+}
+int64_t zap_datetime_iso_year(int64_t y, int64_t mo, int64_t d) {
+    int64_t iy, iw, iwd;
+    zap_iso_calendar(y, mo, d, &iy, &iw, &iwd);
+    return iy;
+}
+int64_t zap_datetime_iso_week(int64_t y, int64_t mo, int64_t d) {
+    int64_t iy, iw, iwd;
+    zap_iso_calendar(y, mo, d, &iy, &iw, &iwd);
+    return iw;
+}
+int64_t zap_datetime_iso_weekday(int64_t y, int64_t mo, int64_t d) {
+    int64_t iy, iw, iwd;
+    zap_iso_calendar(y, mo, d, &iy, &iw, &iwd);
+    return iwd;
+}
+
 /* Day-of-week for a civil date (#974, D-0221): Python's `weekday()`, Monday=0 …
  * Sunday=6. The date is recomposed in UTC (`timegm` then `gmtime_r`, the same
  * path `strftime` uses for `%A`/`%j`); C's `tm_wday` is Sunday=0, shifted to
@@ -949,6 +1003,16 @@ static void zap_iso_week_to_ymd(int64_t iso_year, int64_t week, int64_t wday,
     *y = (int64_t)r.tm_year + 1900;
     *mo = (int64_t)r.tm_mon + 1;
     *d = (int64_t)r.tm_mday;
+}
+
+/* `datetime.from_isocalendar(iso_year, week, weekday)` backing (#1751): the
+ * midnight Unix timestamp of that ISO week date, so the lowering recomposes the
+ * `Date` via the civil getters. */
+int64_t zap_datetime_from_isocalendar(int64_t iso_year, int64_t week,
+                                      int64_t weekday) {
+    int64_t y, mo, d;
+    zap_iso_week_to_ymd(iso_year, week, weekday, &y, &mo, &d);
+    return zap_datetime_to_unix(y, mo, d, 0, 0, 0);
 }
 
 /* The shared strict scanner. Fills `*r` and sets `r->ok`. Structure only — the

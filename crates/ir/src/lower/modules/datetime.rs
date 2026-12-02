@@ -190,10 +190,24 @@ fn read_components(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<Vec<Value
     Ok(civil_fields(lowerer, base, sid))
 }
 
-/// Read the six `DateTime` fields of a single argument (#974).
+/// Read six civil fields `[y,mo,d,h,mi,s]` of a DateTime OR a Date argument
+/// (#974, Date accepted in #1751). A Date supplies `h=mi=s=0`, so the weekday /
+/// day-of-year runtime helpers work for both.
 fn components_of(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<Vec<Value>, LowerError> {
+    let date_sid = struct_sid(lowerer, "Date")?;
+    let (base, ty) = lowerer.expr(&arg.value)?;
+    if matches!(ty, Ty::Struct(s) if s == date_sid) {
+        let zero = lowerer.iconst(Ty::I64, 0);
+        return Ok(vec![
+            lowerer.field_get(base, date_sid, 0, Ty::I64),
+            lowerer.field_get(base, date_sid, 1, Ty::I64),
+            lowerer.field_get(base, date_sid, 2, Ty::I64),
+            zero,
+            zero,
+            zero,
+        ]);
+    }
     let sid = datetime_sid(lowerer)?;
-    let (base, _) = lowerer.expr(&arg.value)?;
     Ok(civil_fields(lowerer, base, sid))
 }
 
@@ -404,6 +418,113 @@ fn build_time(
     Ok((dest, Ty::Struct(sid)))
 }
 
+/// Bind a `time(...)` / `datetime(...)` constructor's civil fields — the ordered
+/// `names` by position (in order) or keyword (reordered) — plus the keyword
+/// sub-second (`microsecond=` ×1000 / `nanosecond=`), #1751. Unfilled fields
+/// default to 0; the fraction defaults to 0. Evaluates each argument once, in
+/// source order (sema has already validated shape).
+fn bind_civil(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+    names: &[&str],
+) -> Result<(Vec<Value>, Value), LowerError> {
+    let mut slots: Vec<Option<Value>> = vec![None; names.len()];
+    let mut frac: Option<Value> = None;
+    let mut n_pos = 0usize;
+    for a in args {
+        let (v, vt) = lowerer.expr(&a.value)?;
+        let iv = lowerer.coerce(v, vt, Ty::I64);
+        match a.name.as_deref() {
+            None => {
+                if n_pos < slots.len() {
+                    slots[n_pos] = Some(iv);
+                }
+                n_pos += 1;
+            }
+            Some("nanosecond") => frac = Some(iv),
+            Some("microsecond") => {
+                let k = lowerer.iconst(Ty::I64, 1000);
+                let ns = lowerer.new_value(Ty::I64);
+                lowerer.emit(Inst::Bin { dest: ns, op: BinOp::Mul, lhs: iv, rhs: k });
+                frac = Some(ns);
+            }
+            Some(name) => {
+                if let Some(idx) = names.iter().position(|n| *n == name) {
+                    slots[idx] = Some(iv);
+                }
+            }
+        }
+    }
+    let vals: Vec<Value> = slots
+        .into_iter()
+        .map(|s| s.unwrap_or_else(|| lowerer.iconst(Ty::I64, 0)))
+        .collect();
+    let frac = frac.unwrap_or_else(|| lowerer.iconst(Ty::I64, 0));
+    Ok((vals, frac))
+}
+
+/// Collect the leading positional civil int arguments (name-less), padded with
+/// 0 up to `n`, for the `time(...)` / `datetime(...)` constructors (#1751).
+fn positional_civil(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+    n: usize,
+) -> Result<Vec<Value>, LowerError> {
+    let mut out: Vec<Value> = Vec::with_capacity(n);
+    for a in args.iter().filter(|a| a.name.is_none()) {
+        let (v, vt) = lowerer.expr(&a.value)?;
+        out.push(lowerer.coerce(v, vt, Ty::I64));
+    }
+    while out.len() < n {
+        out.push(lowerer.iconst(Ty::I64, 0));
+    }
+    out.truncate(n);
+    Ok(out)
+}
+
+/// Build a `Date` value struct from a UTC Unix timestamp, via the civil getters
+/// (used by `from_ordinal` / `from_isocalendar` / `date_from_timestamp`, #1751).
+fn date_from_ts(lowerer: &mut FnLower, ts: Value) -> Result<(Value, Ty), LowerError> {
+    let sid = struct_sid(lowerer, "Date")?;
+    let utc = lowerer.iconst(Ty::I64, 0);
+    let mut vals: Vec<Value> = Vec::with_capacity(3);
+    for g in ["zap_datetime_year", "zap_datetime_month", "zap_datetime_day"] {
+        let v = lowerer.new_value(Ty::I64);
+        lowerer.emit(Inst::Call {
+            dest: Some(v),
+            func: g.to_string(),
+            args: vec![ts, utc],
+        });
+        vals.push(v);
+    }
+    build_triple(lowerer, sid, [vals[0], vals[1], vals[2]])
+}
+
+/// Build a naive `DateTime` from constant civil fields + a nanosecond fraction
+/// (the `min`/`max` constants, #1751): offset 0, naive, no retained zone.
+fn build_civil_datetime(
+    lowerer: &mut FnLower,
+    sid: u32,
+    civil: [i64; 6],
+    ns: i64,
+) -> Result<(Value, Ty), LowerError> {
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, cv) in civil.iter().enumerate() {
+        let v = lowerer.iconst(Ty::I64, *cv);
+        lowerer.emit(Inst::FieldSet { base: dest, sid, idx: idx as u32, val: v });
+    }
+    let zero = lowerer.iconst(Ty::I64, 0);
+    let aware = lowerer.bconst(false);
+    let zid = zone_none(lowerer);
+    let nanos = lowerer.iconst(Ty::I64, ns);
+    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_OFFSET, val: zero });
+    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_AWARE, val: aware });
+    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_ZONE_ID, val: zid });
+    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_NANOSECOND, val: nanos });
+    Ok((dest, Ty::Struct(sid)))
+}
+
 /// Lower `fixed_offset(minutes)` / `zone(name)` into a `TimeZone` value struct.
 fn build_timezone(
     lowerer: &mut FnLower,
@@ -441,7 +562,8 @@ fn lower(
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     let r = match method {
-        "from_timestamp" | "from_timestamp_local" => {
+        "from_timestamp" | "from_timestamp_local" | "utcfromtimestamp" => {
+            let local = method == "from_timestamp_local";
             let (v, vt) = lowerer.expr(&args[0].value)?;
             // A float timestamp (AWS fractional `unixTimestamp`, CPython
             // `fromtimestamp(float)`) keeps its sub-second fraction (#1745): the
@@ -458,7 +580,7 @@ fn lower(
             } else {
                 (lowerer.coerce(v, vt, Ty::I64), lowerer.iconst(Ty::I64, 0))
             };
-            if method == "from_timestamp" {
+            if !local {
                 let off = lowerer.iconst(Ty::I64, 0);
                 let aware = lowerer.bconst(false);
                 build_datetime_naive_frac(lowerer, ts, 0, off, aware, nanos)?
@@ -473,7 +595,9 @@ fn lower(
                 build_datetime_naive_frac(lowerer, ts, 1, off, aware, nanos)?
             }
         }
-        "now" | "now_local" => {
+        // today() / utcnow() are UTC-naive aliases of now() (D-0056).
+        "now" | "now_local" | "today" | "utcnow" => {
+            let local = method == "now_local";
             // Sub-second `now` (#1745): one wall-clock reading in nanoseconds,
             // split into the whole second (the civil getters decompose it) and
             // the nanoseconds-of-second carried as the fraction.
@@ -497,7 +621,7 @@ fn lower(
                 func: "zap_datetime_nanos_of_second".to_string(),
                 args: vec![zero2, wall],
             });
-            if method == "now" {
+            if !local {
                 let off = lowerer.iconst(Ty::I64, 0);
                 let aware = lowerer.bconst(false);
                 build_datetime_naive_frac(lowerer, ts, 0, off, aware, nanos)?
@@ -1051,8 +1175,59 @@ fn lower(
         // naive / fixed value (zone_id == -1) keeps its stored offset, matching
         // the pre-#1149 pure-civil-substitution behaviour.
         "replace" => {
+            let date_sid = struct_sid(lowerer, "Date")?;
+            let time_sid = struct_sid(lowerer, "Time")?;
+            let (base, vty) = lowerer.expr(&args[0].value)?;
+            // Date.replace(year=, month=, day=) -> Date (#1751).
+            if matches!(vty, Ty::Struct(s) if s == date_sid) {
+                let mut c = [
+                    lowerer.field_get(base, date_sid, 0, Ty::I64),
+                    lowerer.field_get(base, date_sid, 1, Ty::I64),
+                    lowerer.field_get(base, date_sid, 2, Ty::I64),
+                ];
+                for a in &args[1..] {
+                    let name = a.name.as_deref().unwrap_or("");
+                    let (v, vt) = lowerer.expr(&a.value)?;
+                    let iv = lowerer.coerce(v, vt, Ty::I64);
+                    match name {
+                        "year" => c[0] = iv,
+                        "month" => c[1] = iv,
+                        _ => c[2] = iv,
+                    }
+                }
+                lowerer.throwing_call(None, "zap_datetime_check_date", vec![c[0], c[1], c[2]]);
+                return build_triple(lowerer, date_sid, c).map(Some);
+            }
+            // Time.replace(hour=, minute=, second=, microsecond=/nanosecond=) -> Time.
+            if matches!(vty, Ty::Struct(s) if s == time_sid) {
+                let mut t = [
+                    lowerer.field_get(base, time_sid, 0, Ty::I64),
+                    lowerer.field_get(base, time_sid, 1, Ty::I64),
+                    lowerer.field_get(base, time_sid, 2, Ty::I64),
+                ];
+                let mut nanos = lowerer.field_get(base, time_sid, 3, Ty::I64);
+                for a in &args[1..] {
+                    let name = a.name.as_deref().unwrap_or("");
+                    let (v, vt) = lowerer.expr(&a.value)?;
+                    let iv = lowerer.coerce(v, vt, Ty::I64);
+                    match name {
+                        "hour" => t[0] = iv,
+                        "minute" => t[1] = iv,
+                        "second" => t[2] = iv,
+                        "microsecond" => {
+                            let k = lowerer.iconst(Ty::I64, 1000);
+                            let n = lowerer.new_value(Ty::I64);
+                            lowerer.emit(Inst::Bin { dest: n, op: BinOp::Mul, lhs: iv, rhs: k });
+                            nanos = n;
+                        }
+                        _ => nanos = iv,
+                    }
+                }
+                lowerer.throwing_call(None, "zap_datetime_check_time", vec![t[0], t[1], t[2], nanos]);
+                return build_time(lowerer, time_sid, t[0], t[1], t[2], nanos).map(Some);
+            }
+            // DateTime.replace (#1046, zone-aware since #1149) — reuse `base`.
             let sid = datetime_sid(lowerer)?;
-            let (base, _) = lowerer.expr(&args[0].value)?;
             let mut civil = civil_fields(lowerer, base, sid);
             let old_off = lowerer.field_get(base, sid, F_OFFSET, Ty::I64);
             let aware = lowerer.field_get(base, sid, F_AWARE, Ty::I1);
@@ -1156,28 +1331,57 @@ fn lower(
         // constructors. Fields are range-validated (#1746): an out-of-range
         // value raises a catchable `ValueError` (CPython parity, supersedes
         // D-0226), routed through `throwing_call` so a `try/except` catches it.
-        "date" | "time" => {
-            let sid = struct_sid(lowerer, if method == "date" { "Date" } else { "Time" })?;
-            let mut vals: Vec<Value> = Vec::with_capacity(3);
-            for a in args.iter().take(3) {
-                let (v, vt) = lowerer.expr(&a.value)?;
-                vals.push(lowerer.coerce(v, vt, Ty::I64));
+        "date" => {
+            let sid = struct_sid(lowerer, "Date")?;
+            let v = positional_civil(lowerer, args, 3)?;
+            lowerer.throwing_call(None, "zap_datetime_check_date", vec![v[0], v[1], v[2]]);
+            build_triple(lowerer, sid, [v[0], v[1], v[2]])?
+        }
+        // time(hour=0, minute=0, second=0, microsecond=0, nanosecond=0) -> Time
+        // (#1751): 0..3 positional + keyword sub-second, range-validated.
+        "time" => {
+            let sid = struct_sid(lowerer, "Time")?;
+            let (v, nanos) = bind_civil(lowerer, args, &["hour", "minute", "second"])?;
+            lowerer.throwing_call(
+                None,
+                "zap_datetime_check_time",
+                vec![v[0], v[1], v[2], nanos],
+            );
+            build_time(lowerer, sid, v[0], v[1], v[2], nanos)?
+        }
+        // datetime(y, mo, d, hour=0, minute=0, second=0, microsecond=0,
+        // nanosecond=0) -> naive DateTime (#1751): 3..6 positional + keyword
+        // sub-second, range-validated.
+        "datetime" => {
+            let sid = datetime_sid(lowerer)?;
+            let (v, nanos) = bind_civil(
+                lowerer,
+                args,
+                &["year", "month", "day", "hour", "minute", "second"],
+            )?;
+            lowerer.throwing_call(
+                None,
+                "zap_datetime_check_datetime",
+                vec![v[0], v[1], v[2], v[3], v[4], v[5], nanos],
+            );
+            let zero = lowerer.iconst(Ty::I64, 0);
+            let aware = lowerer.bconst(false);
+            let zid = zone_none(lowerer);
+            let dest = lowerer.new_value(Ty::Struct(sid));
+            lowerer.emit(Inst::StructNew { dest, sid });
+            for (idx, cv) in v.iter().enumerate() {
+                lowerer.emit(Inst::FieldSet {
+                    base: dest,
+                    sid,
+                    idx: idx as u32,
+                    val: *cv,
+                });
             }
-            if method == "date" {
-                lowerer.throwing_call(
-                    None,
-                    "zap_datetime_check_date",
-                    vec![vals[0], vals[1], vals[2]],
-                );
-            } else {
-                let zero_ns = lowerer.iconst(Ty::I64, 0);
-                lowerer.throwing_call(
-                    None,
-                    "zap_datetime_check_time",
-                    vec![vals[0], vals[1], vals[2], zero_ns],
-                );
-            }
-            build_triple(lowerer, sid, [vals[0], vals[1], vals[2]])?
+            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_OFFSET, val: zero });
+            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_AWARE, val: aware });
+            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_ZONE_ID, val: zid });
+            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_NANOSECOND, val: nanos });
+            (dest, Ty::Struct(sid))
         }
         // to_date(dt) -> Date (fields 0..=2).
         "to_date" => {
@@ -1496,6 +1700,119 @@ fn lower(
                 rhs: off,
             });
             build_datetime(lowerer, local_ts, 0, off, aware, zone_id, src_ns)?
+        }
+        // --- #1751: calendar methods + constants ---
+        // date_from_timestamp(ts) -> Date (CPython `date.fromtimestamp`): the
+        // UTC civil date of the (floored) timestamp.
+        "date_from_timestamp" => {
+            let (v, vt) = lowerer.expr(&args[0].value)?;
+            let ts = if vt.is_float() {
+                let f = lowerer.coerce(v, vt, Ty::F64);
+                let sec = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(sec), "zap_datetime_float_ts_sec", vec![f]);
+                sec
+            } else {
+                lowerer.coerce(v, vt, Ty::I64)
+            };
+            date_from_ts(lowerer, ts)?
+        }
+        // to_ordinal(x) -> int (proleptic Gregorian ordinal; Date or DateTime).
+        "to_ordinal" => {
+            let comps = components_of(lowerer, &args[0])?;
+            let d = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_datetime_to_ordinal".to_string(),
+                args: vec![comps[0], comps[1], comps[2]],
+            });
+            (d, Ty::I64)
+        }
+        // from_ordinal(n) -> Date: n days since 0001-01-01 (== 1) -> civil date.
+        "from_ordinal" => {
+            let (v, vt) = lowerer.expr(&args[0].value)?;
+            let n = lowerer.coerce(v, vt, Ty::I64);
+            let base = lowerer.iconst(Ty::I64, 719163);
+            let days = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: days, op: BinOp::Sub, lhs: n, rhs: base });
+            let secpd = lowerer.iconst(Ty::I64, 86400);
+            let ts = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: ts, op: BinOp::Mul, lhs: days, rhs: secpd });
+            date_from_ts(lowerer, ts)?
+        }
+        // isocalendar(x) -> (iso_year, iso_week, iso_weekday); Date or DateTime.
+        "isocalendar" => {
+            let comps = components_of(lowerer, &args[0])?;
+            let (y, mo, d) = (comps[0], comps[1], comps[2]);
+            let mut vals: Vec<Value> = Vec::with_capacity(3);
+            for func in ["zap_datetime_iso_year", "zap_datetime_iso_week", "zap_datetime_iso_weekday"] {
+                let v = lowerer.new_value(Ty::I64);
+                lowerer.emit(Inst::Call { dest: Some(v), func: func.to_string(), args: vec![y, mo, d] });
+                vals.push(v);
+            }
+            let sid = lowerer.ctx.tuples.borrow_mut().intern(vec![Ty::I64, Ty::I64, Ty::I64]);
+            let dest = lowerer.new_value(Ty::Struct(sid));
+            lowerer.emit(Inst::StructNew { dest, sid });
+            for (idx, v) in vals.into_iter().enumerate() {
+                lowerer.emit(Inst::FieldSet { base: dest, sid, idx: idx as u32, val: v });
+            }
+            (dest, Ty::Struct(sid))
+        }
+        // from_isocalendar(iso_year, week, weekday) -> Date.
+        "from_isocalendar" => {
+            let v = positional_civil(lowerer, args, 3)?;
+            let ts = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(ts),
+                func: "zap_datetime_from_isocalendar".to_string(),
+                args: vec![v[0], v[1], v[2]],
+            });
+            date_from_ts(lowerer, ts)?
+        }
+        // MINYEAR / MAXYEAR constants.
+        "minyear" => (lowerer.iconst(Ty::I64, 1), Ty::I64),
+        "maxyear" => (lowerer.iconst(Ty::I64, 9999), Ty::I64),
+        // DateTime.min / .max (naive). resolution = 1 nanosecond.
+        "min" | "max" => {
+            let sid = datetime_sid(lowerer)?;
+            let (y, mo, d, h, mi, s, ns) = if method == "min" {
+                (1, 1, 1, 0, 0, 0, 0)
+            } else {
+                (9999, 12, 31, 23, 59, 59, 999_999_999)
+            };
+            build_civil_datetime(lowerer, sid, [y, mo, d, h, mi, s], ns)?
+        }
+        "date_min" | "date_max" => {
+            let sid = struct_sid(lowerer, "Date")?;
+            let v = if method == "date_min" {
+                [1i64, 1, 1]
+            } else {
+                [9999, 12, 31]
+            };
+            let a = lowerer.iconst(Ty::I64, v[0]);
+            let b = lowerer.iconst(Ty::I64, v[1]);
+            let c = lowerer.iconst(Ty::I64, v[2]);
+            build_triple(lowerer, sid, [a, b, c])?
+        }
+        "time_min" | "time_max" => {
+            let sid = struct_sid(lowerer, "Time")?;
+            let v = if method == "time_min" {
+                [0i64, 0, 0, 0]
+            } else {
+                [23, 59, 59, 999_999_999]
+            };
+            let h = lowerer.iconst(Ty::I64, v[0]);
+            let mi = lowerer.iconst(Ty::I64, v[1]);
+            let s = lowerer.iconst(Ty::I64, v[2]);
+            let ns = lowerer.iconst(Ty::I64, v[3]);
+            build_time(lowerer, sid, h, mi, s, ns)?
+        }
+        "resolution" => {
+            let dur_sid = struct_sid(lowerer, "Duration")?;
+            let one = lowerer.iconst(Ty::I64, 1);
+            let dest = lowerer.new_value(Ty::Struct(dur_sid));
+            lowerer.emit(Inst::StructNew { dest, sid: dur_sid });
+            lowerer.emit(Inst::FieldSet { base: dest, sid: dur_sid, idx: 0, val: one });
+            (dest, Ty::Struct(dur_sid))
         }
         // zone_abbreviation(dt) -> Optional[str] (#1345): the IANA abbreviation
         // of dt's retained named zone at its UTC instant. Monomorphization has

@@ -377,6 +377,35 @@ fn isoformat_overloads_date_time_datetime() {
 }
 
 #[test]
+fn constructors_calendar_and_constants_1751() {
+    // Naive datetime() constructor: y/mo/d required, h/mi/s optional, keyword
+    // sub-second.
+    assert_ok(&prog("    DateTime a = datetime.datetime(2024, 1, 15)\n"));
+    assert_ok(&prog("    DateTime a = datetime.datetime(2024, 1, 15, 12, 30, 45, microsecond=250000)\n"));
+    assert_code(&prog("    auto a = datetime.datetime(2024, 1)\n"), "ZAP4025");
+    // time() all-optional + keyword sub-second.
+    assert_ok(&prog("    Time t = datetime.time()\n"));
+    assert_ok(&prog("    Time t = datetime.time(12, 30)\n"));
+    assert_ok(&prog("    Time t = datetime.time(12, 30, 0, nanosecond=1)\n"));
+    // replace on Date / Time.
+    assert_ok(&prog("    auto d = datetime.date(2024, 1, 15)\n    Date e = datetime.replace(d, day=1)\n"));
+    assert_ok(&prog("    auto t = datetime.time(12, 30, 0)\n    Time e = datetime.replace(t, hour=6, microsecond=5)\n"));
+    assert_code(&prog("    auto d = datetime.date(2024, 1, 15)\n    auto e = datetime.replace(d, hour=1)\n"), "ZAP4023");
+    // weekday / isoweekday / day_of_year accept a Date too.
+    assert_ok(&prog("    auto d = datetime.date(2024, 1, 15)\n    int64 w = datetime.weekday(d)\n    int64 j = datetime.day_of_year(d)\n"));
+    // calendar methods.
+    assert_ok(&prog("    auto d = datetime.date(2024, 3, 5)\n    int64 o = datetime.to_ordinal(d)\n    Date e = datetime.from_ordinal(o)\n"));
+    assert_ok(&prog("    auto d = datetime.date(2024, 3, 5)\n    auto c = datetime.isocalendar(d)\n    Date e = datetime.from_isocalendar(2024, 10, 2)\n"));
+    assert_ok(&prog("    Date d = datetime.date_from_timestamp(0)\n    DateTime a = datetime.utcfromtimestamp(0)\n"));
+    // constants.
+    assert_ok(&prog("    int64 lo = datetime.minyear()\n    int64 hi = datetime.maxyear()\n"));
+    assert_ok(&prog("    DateTime a = datetime.min()\n    DateTime b = datetime.max()\n"));
+    assert_ok(&prog("    Date dl = datetime.date_min()\n    Time tl = datetime.time_min()\n    Duration r = datetime.resolution()\n"));
+    // aliases.
+    assert_ok(&prog("    DateTime a = datetime.today()\n    DateTime b = datetime.utcnow()\n"));
+}
+
+#[test]
 fn strftime_accepts_date_and_time() {
     // #1749: strftime / 2-arg format work on Date and Time, not just DateTime.
     assert_ok(&prog(

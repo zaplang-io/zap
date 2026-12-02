@@ -123,6 +123,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "rfc3339_parse", &["s"]),
     ("datetime", "parse_date", &["s"]),
     ("datetime", "parse_time", &["s"]),
+    // #1751 name-parity constructors / calendar methods (fixed arity).
+    ("datetime", "utcfromtimestamp", &["timestamp"]),
+    ("datetime", "date_from_timestamp", &["timestamp"]),
+    ("datetime", "to_ordinal", &["x"]),
+    ("datetime", "from_ordinal", &["n"]),
+    ("datetime", "isocalendar", &["x"]),
+    ("datetime", "from_isocalendar", &["year", "week", "weekday"]),
     // ---- datetime named-zone retention + civil resolution (#1149, #1361) ----
     // NOTE: `resolve` is intentionally NOT listed — its trailing `fold` and
     // keyword-only `nanosecond=` (#1361) are optional selectors, which the
@@ -136,7 +143,9 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // any-subset keywords (interior holes), which the trailing-only seam binder
     // (D-0204) rejects, so `replace` binds its keywords itself.
     ("datetime", "date", &["year", "month", "day"]),
-    ("datetime", "time", &["hour", "minute", "second"]),
+    // `time` / `datetime` are NOT listed: they take optional civil fields plus a
+    // keyword sub-second (microsecond=/nanosecond=, #1751) and bind bespoke in
+    // the sema facet (like `replace`).
     ("datetime", "to_date", &["dt"]),
     ("datetime", "to_time", &["dt"]),
     ("datetime", "combine", &["date", "time"]),

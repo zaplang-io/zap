@@ -512,6 +512,26 @@ static void test_1750_duration(void) {
                  ZAP_EXC_OVERFLOW_ERROR, "out of range");
 }
 
+static void test_1751_calendar(void) {
+    /* Proleptic Gregorian ordinal (CPython .toordinal()). */
+    CHECK_I64(zap_datetime_to_ordinal(1, 1, 1), 1);
+    CHECK_I64(zap_datetime_to_ordinal(1970, 1, 1), 719163);
+    CHECK_I64(zap_datetime_to_ordinal(2024, 3, 5), 738950);
+    /* ISO calendar (CPython .isocalendar()). */
+    CHECK_I64(zap_datetime_iso_year(2024, 3, 5), 2024);
+    CHECK_I64(zap_datetime_iso_week(2024, 3, 5), 10);
+    CHECK_I64(zap_datetime_iso_weekday(2024, 3, 5), 2); /* Tuesday */
+    /* 2021-01-01 (Friday) belongs to ISO week 53 of 2020. */
+    CHECK_I64(zap_datetime_iso_year(2021, 1, 1), 2020);
+    CHECK_I64(zap_datetime_iso_week(2021, 1, 1), 53);
+    CHECK_I64(zap_datetime_iso_weekday(2021, 1, 1), 5);
+    /* from_isocalendar round-trips to the civil date. */
+    CHECK_I64(zap_datetime_from_isocalendar(2024, 10, 2),
+              zap_datetime_to_unix(2024, 3, 5, 0, 0, 0));
+    CHECK_I64(zap_datetime_from_isocalendar(2020, 53, 5),
+              zap_datetime_to_unix(2021, 1, 1, 0, 0, 0));
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
@@ -520,6 +540,7 @@ int main(void) {
     test_1743_strptime();
     test_1749_strftime();
     test_1750_duration();
+    test_1751_calendar();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);

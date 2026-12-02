@@ -206,6 +206,103 @@ fn check_strptime(checker: &mut Checker, args: &[Arg], span: Span) {
     }
 }
 
+/// Check a civil-field constructor `time(...)` / `datetime(...)` (#1751): the
+/// ordered civil fields `names` may be given positionally (in order) or by
+/// keyword (reordered), the first `min_required` are mandatory, and an optional
+/// keyword sub-second `microsecond=` / `nanosecond=` (at most one) follows. Each
+/// field is inferred so it is type-checked.
+fn check_civil_ctor(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+    names: &[&str],
+    min_required: usize,
+) {
+    let mut filled = vec![false; names.len()];
+    let mut n_pos = 0usize;
+    let mut seen_kw = false;
+    let mut seen_frac = false;
+    for a in args {
+        let v = checker.infer(&a.value);
+        let is_int = v.is_int() || matches!(v, Ty::Unknown);
+        match &a.name {
+            None => {
+                if seen_kw {
+                    checker.error(
+                        ErrorCode::ZAP4023,
+                        format!("datetime.{method}() positional fields must precede keywords"),
+                        a.span,
+                    );
+                } else if n_pos >= names.len() {
+                    checker.error(
+                        ErrorCode::ZAP4025,
+                        format!("datetime.{method}() takes at most {} civil fields", names.len()),
+                        a.span,
+                    );
+                } else {
+                    filled[n_pos] = true;
+                    n_pos += 1;
+                }
+                if !is_int {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!("datetime.{method}() fields must be ints, found {}", v.display()),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            Some(name) => {
+                seen_kw = true;
+                if let Some(idx) = names.iter().position(|n| n == name) {
+                    if filled[idx] {
+                        checker.error(
+                            ErrorCode::ZAP4023,
+                            format!("datetime.{method}() got multiple values for '{name}'"),
+                            a.span,
+                        );
+                    }
+                    filled[idx] = true;
+                } else if name == "microsecond" || name == "nanosecond" {
+                    if seen_frac {
+                        checker.error(
+                            ErrorCode::ZAP4023,
+                            format!(
+                                "datetime.{method}() got multiple values for the fractional \
+                                 second (pass only one of microsecond= / nanosecond=)"
+                            ),
+                            a.span,
+                        );
+                    }
+                    seen_frac = true;
+                } else {
+                    checker.error(
+                        ErrorCode::ZAP4023,
+                        format!("datetime.{method}() has no keyword argument '{name}'"),
+                        a.span,
+                    );
+                }
+                if !is_int {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!("datetime.{method}() '{name}' must be an int, found {}", v.display()),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+        }
+    }
+    for i in 0..min_required {
+        if !filled[i] {
+            checker.error(
+                ErrorCode::ZAP4025,
+                format!("datetime.{method}() requires the '{}' field", names[i]),
+                span,
+            );
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         // DateTime from a Unix timestamp (seconds since the epoch). Accepts a
@@ -341,10 +438,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 Ty::Bool
             })
         }
-        // (DateTime) -> int64 field helpers: weekday (Mon=0), isoweekday (Mon=1),
-        // day_of_year (1..=366).
+        // (DateTime | Date) -> int64 field helpers: weekday (Mon=0), isoweekday
+        // (Mon=1), day_of_year (1..=366). Accepts a Date too (#1751), so the one
+        // name works for both (the separate `date_weekday`/… stay as aliases).
         "weekday" | "isoweekday" | "day_of_year" => {
-            expect1(checker, method, args, span, "a DateTime", is_datetime);
+            expect1(checker, method, args, span, "a DateTime or Date", |t| {
+                is_datetime(t) || is_date(t)
+            });
             Some(Ty::Int64)
         }
         // Timezone database (#1045, D-0225).
@@ -515,32 +615,47 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // not the trailing-only seam binder (D-0204), which rejects the interior
         // holes an all-optional surface needs.
         "replace" => {
+            let mut ret = Ty::Named(DATETIME.to_string());
             if args.is_empty() {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    "datetime.replace() takes the DateTime as its first argument".to_string(),
+                    "datetime.replace() takes the value as its first argument".to_string(),
                     span,
                 );
             } else {
                 if args[0].name.is_some() {
                     checker.error(
                         ErrorCode::ZAP4023,
-                        "datetime.replace() takes the DateTime as a positional first argument"
+                        "datetime.replace() takes the value as a positional first argument"
                             .to_string(),
                         args[0].span,
                     );
                 }
                 let dt = checker.infer(&args[0].value);
-                if !is_datetime(&dt) && !matches!(dt, Ty::Unknown) {
+                // replace works on a DateTime, Date or Time (#1751); the allowed
+                // fields and the result type follow the value's type.
+                let (is_dt, is_d, is_t) = (is_datetime(&dt), is_date(&dt), is_time(&dt));
+                if !is_dt && !is_d && !is_t && !matches!(dt, Ty::Unknown) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!(
-                            "datetime.replace() expects a DateTime, found {}",
+                            "datetime.replace() expects a DateTime, Date or Time, found {}",
                             dt.display()
                         ),
                         expr_span(&args[0].value),
                     );
                 }
+                ret = if is_d {
+                    Ty::Named(DATE.to_string())
+                } else if is_t {
+                    Ty::Named(TIME.to_string())
+                } else {
+                    Ty::Named(DATETIME.to_string())
+                };
+                // Date has no time fields / fraction; Time has no date fields.
+                let allow_date = is_dt || is_d || matches!(dt, Ty::Unknown);
+                let allow_time = is_dt || is_t || matches!(dt, Ty::Unknown);
+                let allow_frac = allow_time;
                 let mut seen: Vec<&str> = Vec::new();
                 for a in &args[1..] {
                     let v = checker.infer(&a.value);
@@ -554,8 +669,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                             a.span,
                         ),
                         Some(name) => {
-                            let is_civil = REPLACE_FIELDS.contains(&name.as_str());
-                            let is_fraction = REPLACE_FRACTION_FIELDS.contains(&name.as_str());
+                            let is_date_field =
+                                matches!(name.as_str(), "year" | "month" | "day");
+                            let is_time_field =
+                                matches!(name.as_str(), "hour" | "minute" | "second");
+                            let is_civil = (allow_date && is_date_field)
+                                || (allow_time && is_time_field);
+                            let is_fraction =
+                                allow_frac && REPLACE_FRACTION_FIELDS.contains(&name.as_str());
                             if !is_civil && !is_fraction {
                                 checker.error(
                                     ErrorCode::ZAP4023,
@@ -599,19 +720,35 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
-            Some(Ty::Named(DATETIME.to_string()))
+            Some(ret)
         }
-        // date(year, month, day) -> Date / time(hour, minute, second) -> Time
-        // (#1046): civil-field constructors. Fields are range-validated at
-        // runtime (#1746, supersedes D-0226): an out-of-range value raises a
-        // catchable `ValueError`.
+        // date(year, month, day) -> Date (#1046): civil-field constructor.
+        // Fields are range-validated at runtime (#1746, supersedes D-0226).
         "date" => {
             expect_ints(checker, method, args, span, 3);
             Some(Ty::Named(DATE.to_string()))
         }
+        // time(hour=0, minute=0, second=0, microsecond=0, nanosecond=0) -> Time
+        // (#1046/#1751): CPython `time()` — all civil fields optional (default 0),
+        // plus a keyword sub-second (`microsecond=` / `nanosecond=`, at most one).
         "time" => {
-            expect_ints(checker, method, args, span, 3);
+            check_civil_ctor(checker, "time", args, span, &["hour", "minute", "second"], 0);
             Some(Ty::Named(TIME.to_string()))
+        }
+        // datetime(year, month, day, hour=0, minute=0, second=0, microsecond=0,
+        // nanosecond=0) -> DateTime (#1751): CPython `datetime(...)` — a NAIVE
+        // value (tzinfo=/fold= are #1752). y/mo/d required, h/mi/s optional
+        // positional, plus the keyword sub-second. Range-validated (#1746).
+        "datetime" => {
+            check_civil_ctor(
+                checker,
+                "datetime",
+                args,
+                span,
+                &["year", "month", "day", "hour", "minute", "second"],
+                3,
+            );
+            Some(Ty::Named(DATETIME.to_string()))
         }
         // to_date(dt) -> Date / to_time(dt) -> Time: the civil date / time-of-day
         // of a DateTime (Python `dt.date()` / `dt.time()`).
@@ -684,6 +821,76 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "parse_time" => {
             expect1(checker, method, args, span, "a str", |t| matches!(t, Ty::Str));
             Some(Ty::Named(TIME.to_string()))
+        }
+        // --- #1751: name-parity constructors, calendar methods, constants ---
+        // today() / utcnow() -> DateTime: the current civil time (UTC naive, per
+        // D-0056 — `now_local()` is the aware-local variant). Name parity.
+        "today" | "utcnow" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Named(DATETIME.to_string()))
+        }
+        // utcfromtimestamp(ts) -> DateTime: name parity with `from_timestamp`.
+        "utcfromtimestamp" => {
+            expect1(checker, method, args, span, "an int or float timestamp", |t| {
+                t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
+            });
+            Some(Ty::Named(DATETIME.to_string()))
+        }
+        // date_from_timestamp(ts) -> Date (CPython `date.fromtimestamp`).
+        "date_from_timestamp" => {
+            expect1(checker, method, args, span, "an int or float timestamp", |t| {
+                t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
+            });
+            Some(Ty::Named(DATE.to_string()))
+        }
+        // to_ordinal(x) -> int (proleptic Gregorian ordinal, 0001-01-01 == 1),
+        // CPython `.toordinal()`. Accepts a Date or DateTime.
+        "to_ordinal" => {
+            expect1(checker, method, args, span, "a DateTime or Date", |t| {
+                is_datetime(t) || is_date(t)
+            });
+            Some(Ty::Int64)
+        }
+        // from_ordinal(n) -> Date (CPython `date.fromordinal`).
+        "from_ordinal" => {
+            expect1(checker, method, args, span, "an int ordinal", |t| t.is_int());
+            Some(Ty::Named(DATE.to_string()))
+        }
+        // isocalendar(x) -> (iso_year, iso_week, iso_weekday), CPython
+        // `.isocalendar()`. Accepts a Date or DateTime.
+        "isocalendar" => {
+            expect1(checker, method, args, span, "a DateTime or Date", |t| {
+                is_datetime(t) || is_date(t)
+            });
+            Some(Ty::Tuple(vec![Ty::Int64, Ty::Int64, Ty::Int64]))
+        }
+        // from_isocalendar(iso_year, week, weekday) -> Date (CPython
+        // `date.fromisocalendar`).
+        "from_isocalendar" => {
+            expect_ints(checker, method, args, span, 3);
+            Some(Ty::Named(DATE.to_string()))
+        }
+        // Constants (CPython `MINYEAR`/`MAXYEAR`/`min`/`max`/`resolution`),
+        // exposed as zero-arg module functions.
+        "minyear" | "maxyear" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Int64)
+        }
+        "min" | "max" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Named(DATETIME.to_string()))
+        }
+        "date_min" | "date_max" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Named(DATE.to_string()))
+        }
+        "time_min" | "time_max" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Named(TIME.to_string()))
+        }
+        "resolution" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Named(DURATION.to_string()))
         }
         // resolve(tz, year, month, day, hour, minute, second, fold=0,
         // nanosecond=0) -> DateTime (#1149, #1361): localize a wall clock into
