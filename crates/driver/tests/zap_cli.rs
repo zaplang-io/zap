@@ -4138,37 +4138,33 @@ def main():
 }
 
 #[test]
-fn derive_json_rejects_optional_datetime_and_nested_optional_payloads_cleanly() {
-    // #2228 scope boundary (narrowed from #1696, which also rejected `bytes`):
-    // `DateTime` carries a bespoke top-level codec whose format (epoch / iso8601)
-    // is driven by a per-field `@json` attribute the element codec cannot see, and
-    // a nested `Optional` payload has no element form — so an Optional *of* one of
-    // those stays a clean `unsupported Optional payload` reject (full support is a
-    // separate follow-up) rather than falling into the element codec and emitting
-    // a dangling symbol or a confusing internal error. `bytes` is NO LONGER here:
-    // it now rides the shared element codec (base64), see the sibling positive
-    // test. This stays symmetric with encode, which never supported these either.
-    for (tag, field) in [
-        ("opt-datetime", "Optional[DateTime] when"),
-        ("opt-nested-optional", "Optional[Optional[int64]] n"),
-    ] {
-        let src = format!("@derive(Json)\nstruct F:\n    {field}\n\ndef main():\n    print(0)\n");
-        let f = write_zap(tag, &src);
-        let out = zap().arg("ir").arg(&f).output().unwrap();
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            !out.status.success(),
-            "an Optional {field} payload must fail to derive the decoder; stderr: {stderr}"
-        );
-        assert!(
-            stderr.contains("@derive(Json): unsupported Optional payload"),
-            "the reject is the clean `unsupported Optional payload` diagnostic for {field}: {stderr}"
-        );
-        assert!(
-            !stderr.contains("panicked") && !stderr.contains("is not a non-generic struct"),
-            "it is the clean diagnostic, not a panic or an internal construct error for {field}: {stderr}"
-        );
-    }
+fn derive_json_rejects_nested_optional_payload_cleanly() {
+    // #2228 scope boundary (narrowed again: `bytes` cleared by #2230,
+    // `Optional[DateTime]` cleared by the #2228 follow-up — see the positive tests
+    // `derive_json_decodes_optional_nonscalar_payloads` and the
+    // `derive_json_optional_datetime_2228` suite). A nested `Optional` payload
+    // (`Optional[Optional[T]]`) is the one shape that STAYS a deliberate reject: it
+    // has no element form and no unambiguous JSON encoding (absent / null /
+    // `Some(None)` collapse), and occurs in no generated AWS client. The reject
+    // must be the clean `unsupported Optional payload` diagnostic naming the shape,
+    // not a dangling symbol or a panic, and stays symmetric with encode.
+    let field = "Optional[Optional[int64]] n";
+    let src = format!("@derive(Json)\nstruct F:\n    {field}\n\ndef main():\n    print(0)\n");
+    let f = write_zap("opt-nested-optional", &src);
+    let out = zap().arg("ir").arg(&f).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an Optional {field} payload must fail to derive the decoder; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("@derive(Json): unsupported Optional payload (nested Optional[Optional[T]])"),
+        "the reject is the clean `unsupported Optional payload` diagnostic naming the nested shape: {stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("is not a non-generic struct"),
+        "it is the clean diagnostic, not a panic or an internal construct error: {stderr}"
+    );
 }
 
 #[test]
