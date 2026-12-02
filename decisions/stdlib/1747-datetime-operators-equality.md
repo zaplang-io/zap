@@ -1,5 +1,5 @@
 ---
-title: DateTime instant-based equality/ordering + Date/DateTime operators
+title: DateTime instant-based equality/ordering (Date/DateTime +/- withheld)
 status: Accepted
 issue: 1747
 pr:
@@ -9,14 +9,13 @@ supersedes: D-0221 / D-0225 (field-by-field DateTime equality)
 superseded-by:
 ---
 
-# DateTime instant-based equality/ordering + Date/DateTime operators
+# DateTime instant-based equality/ordering (Date/DateTime +/- withheld)
 
 **Status:** Accepted
 
 ## Decision
 
-`DateTime` equality, hashing and ordering become **instant-based**, and `Date`
-/ `DateTime` gain arithmetic/comparison operators (#1747):
+`DateTime` equality, hashing and ordering become **instant-based** (#1747):
 
 - **`==` / hash on `DateTime`.** The prelude `DateTime` now declares a custom
   `__eq__` + `__hash__` (opting out of the structural auto-derive, D-0139):
@@ -28,22 +27,30 @@ superseded-by:
 - **Ordering.** `DateTime.__cmp__` gives `<` / `<=` / `>` / `>=` by instant
   (sub-second tie-break), raising `TypeError` on a naive/aware mismatch (#1748).
   `Date` already orders civilly via its `@derive(Ord)`.
-- **Arithmetic.** `dt + Duration -> DateTime` (wall-clock add), `dt - dt2 ->
-  Duration` (instant difference); `date + Duration -> Date` (day-resolution,
-  CPython `date + timedelta`) and `date - date2 -> Duration`.
+
+The arithmetic **operators** (`dt + Duration`, `dt - dt2`, `date + Duration`,
+`date - date2`) are **withheld** pending a core fix (see below); the arithmetic
+surface is the named functions `datetime.add` / `datetime.diff` meanwhile.
 
 ## Blocked on core gaps (zaplang-io/zap#2270)
 
-- **`dt - Duration` / `date - Duration`** (subtracting a duration to get a
-  `DateTime`/`Date`) need operator-overloading by operand type — `__sub__` is
-  already taken by the `… - DateTime -> Duration` form, and a struct can define
-  a dunder only once. Spell it `dt + (-duration)` for now (unary `-` on
-  `Duration` ships in #1750). Reported as #2270.
+- **Forward `__add__` / `__sub__` on `Date` / `DateTime`.** A forward `__add__`
+  (or `__sub__`) whose parameter is a struct that itself carries a *reflected*
+  operator handler collides with the reflected-operator fall-through: the
+  #1200 dispatch is param-aware in sema but operand-erased in lowering, so a
+  `Date`/`DateTime` operator shadows the reflected path and breaks unrelated
+  reflected-operator programs (observed: it broke the `tail_meta_1`
+  reflected-`struct Shift` golden). Until #2270 resolves the sema-vs-lowering
+  mismatch, the prelude keeps `datetime.add(dt, d)` / `datetime.diff(a, b)` as
+  the arithmetic surface and declares no `+`/`-` on `Date`/`DateTime`.
+- **`dt - Duration` / `date - Duration`** additionally need
+  operator-overloading by operand type (`__sub__` cannot carry both the
+  `… - DateTime -> Duration` and `… - Duration -> DateTime` forms). Also #2270.
 - **`sorted` / `min` / `max` over `Date` / `Time` / `DateTime`** — the builtins
-  accept only scalar element types, not a struct's `__cmp__`. Reported on #2270.
+  accept only scalar element types, not a struct's `__cmp__`. Also #2270.
 
-Per the report-a-core-defect rule these are reported and NOT worked around; the
-operators that don't depend on them are shipped here.
+Per the report-a-core-defect rule these are reported and NOT worked around; only
+the instant `==` / hash / ordering, which depend on no core gap, ship here.
 
 ## Rationale
 
@@ -53,18 +60,25 @@ Instant-based `==` is the headline parity fix: two spellings of the same instant
 `datetime.equal`/`before`. Keeping `__eq__` non-raising on mixed awareness (and
 `__cmp__` raising) mirrors CPython's rich-comparison split.
 
+Shipping `==`/hash/ordering while withholding `+`/`-` is deliberate: the
+equality/ordering dunders are self-contained, whereas a forward arithmetic
+dunder on these structs perturbs global operator dispatch through the #1200 gap.
+Holding the operators costs only the `dt + d` spelling (`datetime.add` covers
+it); shipping them would regress unrelated reflected-operator code.
+
 ## Consequences
 
 - `==` / `hash` on a `DateTime` (and on any struct embedding one under
   `@derive(Eq, Hash)`) is now instant-based, not structural. No existing golden
   compares `DateTime` values with `==` or keys a dict/set on one, so none change.
-- New prelude methods on `DateTime` (`__eq__`/`__hash__`/`__cmp__`/`__add__`/
-  `__sub__`) and `Date` (`__add__`/`__sub__`); internal backings
-  `datetime._dt_cmp`/`_dt_hash`/`_date_add`/`_date_diff` and runtime
-  `zap_datetime_cmp`. Host-verified by `zapdatetime_c`; sema surface pinned by
-  `datetime_tz`.
+- New prelude methods on `DateTime` (`__eq__` / `__hash__` / `__cmp__`); internal
+  backings `datetime._dt_cmp` / `_dt_hash` and runtime `zap_datetime_cmp`.
+  Host-verified by `zapdatetime_c`; sema surface pinned by `datetime_tz`
+  (`datetime_date_instant_equality_and_ordering_1747`). The `+`/`-` operators,
+  and their backings `datetime._date_add` / `_date_diff`, are NOT wired into the
+  prelude pending #2270.
 
 Supersedes the field-by-field equality of D-0221 / D-0225; builds on
 [[1748-datetime-naive-aware]] (the awareness rules) and
-[[1750-duration-timedelta-parity]] (unary `-`). Blocked operators depend on
+[[1750-duration-timedelta-parity]] (unary `-`). Withheld operators depend on
 zaplang-io/zap#2270.
