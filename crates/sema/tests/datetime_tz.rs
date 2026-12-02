@@ -377,6 +377,27 @@ fn isoformat_overloads_date_time_datetime() {
 }
 
 #[test]
+fn timezone_surface_1752() {
+    // UTC constant; named + second-resolution fixed offsets.
+    assert_ok(&prog("    TimeZone z = datetime.utc()\n"));
+    assert_ok(&prog("    TimeZone z = datetime.fixed_offset(330)\n"));
+    assert_ok(&prog("    TimeZone z = datetime.fixed_offset(330, name=\"IST\")\n"));
+    assert_code(&prog("    auto z = datetime.fixed_offset(0, bogus=\"x\")\n"), "ZAP4023");
+    // tzname(dt) -> Optional[str].
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    Optional[str] n = datetime.tzname(dt)\n",
+    ));
+    // to_local / now_in / from_timestamp_in -> DateTime.
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    DateTime a = datetime.to_local(dt)\n",
+    ));
+    assert_ok(&prog(
+        "    auto z = datetime.utc()\n    DateTime a = datetime.now_in(z)\n    DateTime b = datetime.from_timestamp_in(0, z)\n",
+    ));
+    assert_code(&prog("    auto a = datetime.now_in(5)\n"), "ZAP4024");
+}
+
+#[test]
 fn constructors_calendar_and_constants_1751() {
     // Naive datetime() constructor: y/mo/d required, h/mi/s optional, keyword
     // sub-second.

@@ -525,6 +525,37 @@ fn build_civil_datetime(
     Ok((dest, Ty::Struct(sid)))
 }
 
+/// Convert a UTC `inst` (+ sub-second `src_ns`) into an aware `DateTime` in the
+/// zone described by `(zname, zoff, zfixed)` — resolve the offset at the
+/// instant, retain the named-zone id, and rebuild the wall clock. Shared by
+/// `astimezone` / `to_local` / `now_in` / `from_timestamp_in` (#1045/#1752).
+fn build_in_zone(
+    lowerer: &mut FnLower,
+    inst: Value,
+    src_ns: Value,
+    zname: Value,
+    zoff: Value,
+    zfixed: Value,
+) -> Result<(Value, Ty), LowerError> {
+    let off = lowerer.new_value(Ty::I64);
+    lowerer.throwing_call(Some(off), "zap_tz_resolve", vec![zname, zoff, zfixed, inst]);
+    let zid = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(zid),
+        func: "zap_tz_zone_id".to_string(),
+        args: vec![zname, zfixed],
+    });
+    let local_ts = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Bin {
+        dest: local_ts,
+        op: BinOp::Add,
+        lhs: inst,
+        rhs: off,
+    });
+    let aware = lowerer.bconst(true);
+    build_datetime(lowerer, local_ts, 0, off, aware, zid, src_ns)
+}
+
 /// Lower `fixed_offset(minutes)` / `zone(name)` into a `TimeZone` value struct.
 fn build_timezone(
     lowerer: &mut FnLower,
@@ -1112,7 +1143,12 @@ fn lower(
             build_timezone(lowerer, name, off, fixed)?
         }
         "fixed_offset" => {
-            let (mv, mt) = lowerer.expr(&args[0].value)?;
+            // offset as positional OR minutes=; optional name= (#1752).
+            let mv_arg = args
+                .iter()
+                .find(|a| a.name.is_none() || a.name.as_deref() == Some("minutes"))
+                .expect("sema requires the minutes offset");
+            let (mv, mt) = lowerer.expr(&mv_arg.value)?;
             let mins = lowerer.coerce(mv, mt, Ty::I64);
             // Range-validate the offset (#1746): CPython requires a fixed offset
             // strictly within ±24h; |minutes| >= 1440 raises a `ValueError`.
@@ -1125,13 +1161,24 @@ fn lower(
                 lhs: mins,
                 rhs: sixty,
             });
-            let empty = lowerer.new_value(Ty::Ptr);
-            lowerer.emit(Inst::StrConst {
-                dest: empty,
-                bytes: Vec::new(),
-            });
+            let name = match args.iter().find(|a| a.name.as_deref() == Some("name")) {
+                Some(a) => lowerer.expr(&a.value)?.0,
+                None => {
+                    let empty = lowerer.new_value(Ty::Ptr);
+                    lowerer.emit(Inst::StrConst { dest: empty, bytes: Vec::new() });
+                    empty
+                }
+            };
             let fixed = lowerer.bconst(true);
-            build_timezone(lowerer, empty, off, fixed)?
+            build_timezone(lowerer, name, off, fixed)?
+        }
+        // utc() -> TimeZone: the UTC constant (fixed offset 0, name "UTC"), #1752.
+        "utc" => {
+            let off = lowerer.iconst(Ty::I64, 0);
+            let name = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::StrConst { dest: name, bytes: b"UTC".to_vec() });
+            let fixed = lowerer.bconst(true);
+            build_timezone(lowerer, name, off, fixed)?
         }
         "astimezone" => {
             let (inst, _off, _aware, _zid, src_ns) = instant_of(lowerer, &args[0])?;
@@ -1141,31 +1188,70 @@ fn lower(
             let zoff = lowerer.field_get(tzbase, tzsid, TZ_OFFSET, Ty::I64);
             let zfixed_i1 = lowerer.field_get(tzbase, tzsid, TZ_FIXED, Ty::I1);
             let zfixed = lowerer.coerce(zfixed_i1, Ty::I1, Ty::I64);
-            // Resolve the offset at the instant (fixed zone → its constant;
-            // named zone → binary search the bundled IANA table, raising a
-            // catchable error for an unknown name).
-            let off = lowerer.new_value(Ty::I64);
-            lowerer.throwing_call(Some(off), "zap_tz_resolve", vec![zname, zoff, zfixed, inst]);
-            // Retain the zone identity on the value (#1149): a named zone stores
-            // its bundled-table index so later wall-clock ops re-apply its rules;
-            // a fixed zone stores -1 (its constant offset is already in `off`).
-            // Non-throwing — the name was validated by `zone()`.
-            let zid = lowerer.new_value(Ty::I64);
+            build_in_zone(lowerer, inst, src_ns, zname, zoff, zfixed)?
+        }
+        // to_local(dt) -> DateTime (#1752): convert to the host local named zone
+        // (CPython `dt.astimezone()`), resolved across DST like `local_zone()`.
+        "to_local" => {
+            let (inst, _off, _aware, _zid, src_ns) = instant_of(lowerer, &args[0])?;
+            let name = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(name), "zap_datetime_local_zone_name", vec![]);
+            let zoff = lowerer.iconst(Ty::I64, 0);
+            let not_fixed = lowerer.iconst(Ty::I64, 0);
+            build_in_zone(lowerer, inst, src_ns, name, zoff, not_fixed)?
+        }
+        // now_in(tz) -> DateTime (#1752): the current instant as an aware value
+        // in `tz` (CPython `datetime.now(tz)`).
+        "now_in" => {
+            let wall = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {
-                dest: Some(zid),
-                func: "zap_tz_zone_id".to_string(),
-                args: vec![zname, zfixed],
+                dest: Some(wall),
+                func: "zap_datetime_now_wall_ns".to_string(),
+                args: vec![],
             });
-            let local_ts = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin {
-                dest: local_ts,
-                op: BinOp::Add,
-                lhs: inst,
-                rhs: off,
+            let zero = lowerer.iconst(Ty::I64, 0);
+            let inst = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(inst),
+                func: "zap_datetime_nanos_carry".to_string(),
+                args: vec![zero, wall],
             });
-            let aware = lowerer.bconst(true);
-            // The sub-second fraction is independent of the zone — carry it (#1148).
-            build_datetime(lowerer, local_ts, 0, off, aware, zid, src_ns)?
+            let zero2 = lowerer.iconst(Ty::I64, 0);
+            let src_ns = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(src_ns),
+                func: "zap_datetime_nanos_of_second".to_string(),
+                args: vec![zero2, wall],
+            });
+            let tzsid = timezone_sid(lowerer)?;
+            let (tzbase, _) = lowerer.expr(&args[0].value)?;
+            let zname = lowerer.field_get(tzbase, tzsid, TZ_NAME, Ty::Ptr);
+            let zoff = lowerer.field_get(tzbase, tzsid, TZ_OFFSET, Ty::I64);
+            let zfixed_i1 = lowerer.field_get(tzbase, tzsid, TZ_FIXED, Ty::I1);
+            let zfixed = lowerer.coerce(zfixed_i1, Ty::I1, Ty::I64);
+            build_in_zone(lowerer, inst, src_ns, zname, zoff, zfixed)?
+        }
+        // from_timestamp_in(ts, tz) -> DateTime (#1752): an aware value in `tz`
+        // from a Unix timestamp (CPython `datetime.fromtimestamp(ts, tz)`).
+        "from_timestamp_in" => {
+            let (v, vt) = lowerer.expr(&args[0].value)?;
+            let (inst, src_ns) = if vt.is_float() {
+                let f = lowerer.coerce(v, vt, Ty::F64);
+                let sec = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(sec), "zap_datetime_float_ts_sec", vec![f]);
+                let ns = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(ns), "zap_datetime_float_ts_nanos", vec![f]);
+                (sec, ns)
+            } else {
+                (lowerer.coerce(v, vt, Ty::I64), lowerer.iconst(Ty::I64, 0))
+            };
+            let tzsid = timezone_sid(lowerer)?;
+            let (tzbase, _) = lowerer.expr(&args[1].value)?;
+            let zname = lowerer.field_get(tzbase, tzsid, TZ_NAME, Ty::Ptr);
+            let zoff = lowerer.field_get(tzbase, tzsid, TZ_OFFSET, Ty::I64);
+            let zfixed_i1 = lowerer.field_get(tzbase, tzsid, TZ_FIXED, Ty::I1);
+            let zfixed = lowerer.coerce(zfixed_i1, Ty::I1, Ty::I64);
+            build_in_zone(lowerer, inst, src_ns, zname, zoff, zfixed)?
         }
         // replace(dt, field=val, ...) -> DateTime (#1046, D-0226; zone-aware
         // since #1149): copy the civil fields, override the supplied ones, carry
@@ -1823,63 +1909,63 @@ fn lower(
             let opt_name = m
                 .strip_prefix("zone_abbreviation$")
                 .expect("prefix checked");
-            lower_zone_abbreviation(lowerer, args, opt_name)?
+            let (inst, _off, _aware, zone_id, _nanos) = instant_of(lowerer, &args[0])?;
+            let ptr = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::Call {
+                dest: Some(ptr),
+                func: "zap_tz_abbr_at_id".to_string(),
+                args: vec![zone_id, inst],
+            });
+            wrap_opt_str(lowerer, ptr, opt_name)?
+        }
+        // tzname(dt) -> Optional[str] (#1752): a named zone's abbreviation, a
+        // fixed offset's `UTC`/`UTC±HH:MM`, or None for naive.
+        m if m.starts_with("tzname$") => {
+            let opt_name = m.strip_prefix("tzname$").expect("prefix checked");
+            let (inst, off, aware_i1, zone_id, _nanos) = instant_of(lowerer, &args[0])?;
+            let aware = lowerer.coerce(aware_i1, Ty::I1, Ty::I64);
+            let ptr = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::Call {
+                dest: Some(ptr),
+                func: "zap_datetime_tzname".to_string(),
+                args: vec![zone_id, inst, off, aware],
+            });
+            wrap_opt_str(lowerer, ptr, opt_name)?
         }
         _ => return Ok(None),
     };
     Ok(Some(r))
 }
 
-/// `datetime.zone_abbreviation(dt) -> Optional[str]` (#1345). The runtime
-/// returns the abbreviation at dt's UTC instant as a fresh `ZapStr*`, or a null
-/// pointer when the value carries no named zone (`zone_id < 0`: naive,
-/// fixed-offset, or unknown). `Optional[str]` has the niche layout — `Some(p)`
-/// IS the payload pointer, `None` IS the null pointer — so the nullable result
-/// is already the physical Optional value; it only needs to be reinterpreted to
-/// the enum's ZIR type (via a slot) so `match` / assignment dispatch resolves.
-fn lower_zone_abbreviation(
+/// Reinterpret a nullable `ZapStr*` (`ptr`) as the niche-laid-out `Optional[str]`
+/// enum instance `opt_name` (null == None, non-null == Some), without a branch —
+/// the shared tail of `zone_abbreviation` / `tzname` (#1345/#1752).
+fn wrap_opt_str(
     lowerer: &mut FnLower,
-    args: &[ast::Arg],
+    ptr: Value,
     opt_name: &str,
 ) -> Result<(Value, Ty), LowerError> {
-    // The UTC instant and the retained zone id; the abbreviation is a pure
-    // function of the two, so it is identical whether dt came from
-    // `resolve(..., fold=)` or from a UTC conversion.
-    let (inst, _off, _aware, zone_id, _nanos) = instant_of(lowerer, &args[0])?;
-    let ptr = lowerer.new_value(Ty::Ptr);
-    lowerer.emit(Inst::Call {
-        dest: Some(ptr),
-        func: "zap_tz_abbr_at_id".to_string(),
-        args: vec![zone_id, inst],
-    });
-
     let sid = lowerer.ctx.ids.get(opt_name).copied().ok_or_else(|| {
         err(format!(
-            "datetime.zone_abbreviation()'s result type '{opt_name}' was not \
-             instantiated (internal; #1345)"
+            "datetime Optional[str] result type '{opt_name}' was not instantiated (internal)"
         ))
     })?;
     let opt = optional_layout(lowerer.ctx, Ty::Struct(sid)).ok_or_else(|| {
         err(format!(
-            "datetime.zone_abbreviation()'s result type '{opt_name}' is not an \
-             Optional instance (internal; #1345)"
+            "datetime Optional[str] result type '{opt_name}' is not an Optional instance (internal)"
         ))
     })?;
     if !opt.niche {
-        // `str` is a pointer payload, so its Optional is always the niche
-        // layout; a tagged layout here would be an internal invariant breach.
         return Err(err(
-            "datetime.zone_abbreviation()'s Optional[str] is not niche-laid-out \
-             (internal; #1345)",
+            "datetime Optional[str] is not niche-laid-out (internal)",
         ));
     }
-    // Reinterpret the nullable pointer as the Optional enum type (null == None,
-    // non-null == Some) without a branch, mirroring `gen_opt_some`'s niche path.
     let slot = lowerer.alloca(Ty::Struct(opt.sid));
     lowerer.store(slot, ptr);
     let val = lowerer.load(slot, Ty::Struct(opt.sid));
     Ok((val, Ty::Struct(opt.sid)))
 }
+
 
 /// Extract the optional `fold` selector for `resolve` (#1149): a trailing
 /// `fold=` keyword wins; otherwise a positional 8th argument; otherwise `0`

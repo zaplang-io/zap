@@ -462,12 +462,114 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "datetime", method, args, 0, span);
             Some(Ty::Named(TIMEZONE.to_string()))
         }
-        // fixed_offset(minutes) -> TimeZone: a constant-offset zone.
+        // fixed_offset(minutes, name="") -> TimeZone: a constant-offset zone,
+        // with an optional name (#1752, CPython `timezone(td, name)`). `minutes`
+        // is positional; `name=` is an optional keyword str. Bespoke binding.
         "fixed_offset" => {
-            expect1(checker, method, args, span, "an int minutes offset", |t| {
-                t.is_int()
-            });
+            // offset as positional OR `minutes=`; optional `name=` str.
+            let mut seen_minutes = false;
+            for a in args {
+                let v = checker.infer(&a.value);
+                match a.name.as_deref() {
+                    None | Some("minutes") => {
+                        if seen_minutes {
+                            checker.error(
+                                ErrorCode::ZAP4023,
+                                "datetime.fixed_offset() got multiple values for the minutes offset"
+                                    .to_string(),
+                                a.span,
+                            );
+                        }
+                        seen_minutes = true;
+                        if !v.is_int() && !matches!(v, Ty::Unknown) {
+                            checker.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "datetime.fixed_offset() expects an int minutes offset, found {}",
+                                    v.display()
+                                ),
+                                expr_span(&a.value),
+                            );
+                        }
+                    }
+                    Some("name") => {
+                        if !matches!(v, Ty::Str | Ty::Unknown) {
+                            checker.error(
+                                ErrorCode::ZAP4024,
+                                format!("datetime.fixed_offset() name= must be a str, found {}", v.display()),
+                                expr_span(&a.value),
+                            );
+                        }
+                    }
+                    Some(other) => checker.error(
+                        ErrorCode::ZAP4023,
+                        format!("datetime.fixed_offset() has no keyword argument '{other}'"),
+                        a.span,
+                    ),
+                }
+            }
+            if !seen_minutes {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    "datetime.fixed_offset() requires an int minutes offset".to_string(),
+                    span,
+                );
+            }
             Some(Ty::Named(TIMEZONE.to_string()))
+        }
+        // utc() -> TimeZone: the UTC constant (CPython timezone.utc / UTC) (#1752).
+        "utc" => {
+            expect_argc(checker, "datetime", method, args, 0, span);
+            Some(Ty::Named(TIMEZONE.to_string()))
+        }
+        // to_local(dt) -> DateTime: convert to the host local zone (CPython
+        // `dt.astimezone()` with no argument) (#1752).
+        "to_local" => {
+            expect1(checker, method, args, span, "a DateTime", is_datetime);
+            Some(Ty::Named(DATETIME.to_string()))
+        }
+        // now_in(tz) -> DateTime: the current instant as an aware value in `tz`
+        // (CPython `datetime.now(tz)`) (#1752).
+        "now_in" => {
+            expect1(checker, method, args, span, "a TimeZone", is_timezone);
+            Some(Ty::Named(DATETIME.to_string()))
+        }
+        // from_timestamp_in(ts, tz) -> DateTime: an aware value in `tz` from a
+        // Unix timestamp (CPython `datetime.fromtimestamp(ts, tz)`) (#1752).
+        "from_timestamp_in" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!("datetime.from_timestamp_in() takes 2 arguments, found {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                let ts = checker.infer(&args[0].value);
+                if !ts.is_int()
+                    && !matches!(ts, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat | Ty::Unknown)
+                {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "datetime.from_timestamp_in() expects an int or float timestamp, found {}",
+                            ts.display()
+                        ),
+                        expr_span(&args[0].value),
+                    );
+                }
+                let tz = checker.infer(&args[1].value);
+                if !is_timezone(&tz) && !matches!(tz, Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!("datetime.from_timestamp_in() expects a TimeZone, found {}", tz.display()),
+                        expr_span(&args[1].value),
+                    );
+                }
+            }
+            Some(Ty::Named(DATETIME.to_string()))
         }
         // astimezone(dt, tz) -> DateTime: convert an instant into `tz`'s wall
         // clock, attaching its offset (an aware DateTime).
@@ -1028,6 +1130,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             // `Optional[str]`, un-erased (#1452) so it is payload-compatible with
             // an `Optional[str]` annotation (the old opaque `Named("Optional")` no
             // longer matches the payload-aware `Ty::Optional`).
+            Some(Ty::Optional(Box::new(Ty::Str)))
+        }
+        // tzname(dt) -> Optional[str] (#1752, CPython `dt.tzname()`): a named
+        // zone's abbreviation, `UTC`/`UTC±HH:MM` for a fixed offset, `None` naive.
+        "tzname" => {
+            expect1(checker, method, args, span, "a DateTime", is_datetime);
             Some(Ty::Optional(Box::new(Ty::Str)))
         }
         _ => None,

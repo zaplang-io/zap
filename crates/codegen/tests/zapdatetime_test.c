@@ -532,6 +532,25 @@ static void test_1751_calendar(void) {
               zap_datetime_to_unix(2021, 1, 1, 0, 0, 0));
 }
 
+static void test_1752_tzname(void) {
+    int64_t ny = zap_tz_zone_id(ZSTR("America/New_York"), 0);
+    g_tests++;
+    if (ny < 0) { g_fails++; printf("FAIL: America/New_York not found\n"); }
+    /* Named zone -> abbreviation at the instant (summer 2024 -> EDT). */
+    int64_t summer = zap_datetime_to_unix(2024, 7, 1, 12, 0, 0);
+    CHECK_STR(zap_datetime_tzname(ny, summer, -14400, 1), "EDT");
+    /* Fixed-offset aware -> UTC / UTC±HH:MM. */
+    CHECK_STR(zap_datetime_tzname(-1, 0, 0, 1), "UTC");
+    CHECK_STR(zap_datetime_tzname(-1, 0, 19800, 1), "UTC+05:30");
+    CHECK_STR(zap_datetime_tzname(-1, 0, -18000, 1), "UTC-05:00");
+    /* Naive -> NULL (None). */
+    g_tests++;
+    if (zap_datetime_tzname(-1, 0, 0, 0) != NULL) {
+        g_fails++;
+        printf("FAIL: tzname(naive) should be NULL\n");
+    }
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
@@ -541,6 +560,7 @@ int main(void) {
     test_1749_strftime();
     test_1750_duration();
     test_1751_calendar();
+    test_1752_tzname();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);

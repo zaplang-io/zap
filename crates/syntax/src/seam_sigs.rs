@@ -115,7 +115,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "day_of_year", &["dt"]),
     // ---- datetime timezones (#1045, D-0225) ----
     ("datetime", "zone", &["name"]),
-    ("datetime", "fixed_offset", &["minutes"]),
+    // `fixed_offset` is NOT listed: it takes an optional `name=` (#1752) and
+    // binds bespoke in the sema facet.
     ("datetime", "astimezone", &["dt", "tz"]),
     // `isoformat` is NOT listed: it takes an optional `sep=` / `timespec=`
     // (#1749) and binds bespoke in the sema facet (like `replace`/`resolve`).

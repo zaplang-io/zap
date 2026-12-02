@@ -2104,6 +2104,36 @@ void *zap_tz_abbr_at_id(int64_t zone_id, int64_t inst) {
     return zap_str_new(abbr, (int64_t)strlen(abbr));
 }
 
+/* `dt.tzname()` (#1752): a retained named zone renders its abbreviation at the
+ * instant (`EDT`/`CET`); a fixed-offset aware value renders `UTC` / `UTC±HH:MM`
+ * (CPython `timezone(...).tzname()`); a naive value yields NULL (→ `None`). The
+ * caller maps NULL/non-NULL to a niche `Optional[str]`, like `zone_abbreviation`. */
+void *zap_datetime_tzname(int64_t zone_id, int64_t inst, int64_t offset,
+                          int64_t is_aware) {
+    if (zone_id >= 0) {
+        return zap_tz_abbr_at_id(zone_id, inst);
+    }
+    if (!is_aware) {
+        return NULL;
+    }
+    char sign;
+    int hh, mm, ss;
+    zap_off_split(offset, &sign, &hh, &mm, &ss);
+    char buf[32];
+    int n;
+    if (offset == 0) {
+        n = snprintf(buf, sizeof buf, "UTC");
+    } else if (ss != 0) {
+        n = snprintf(buf, sizeof buf, "UTC%c%02d:%02d:%02d", sign, hh, mm, ss);
+    } else {
+        n = snprintf(buf, sizeof buf, "UTC%c%02d:%02d", sign, hh, mm);
+    }
+    if (n < 0) {
+        n = 0;
+    }
+    return zap_str_new(buf, (int64_t)n);
+}
+
 /* Count the intervals that realise wall time `w`, recording the first match's
  * offset in `*off0` (the earlier instant / larger offset) and a second, if any,
  * in `*off1` (the later instant / smaller offset). Returns 0, 1 or 2. */
