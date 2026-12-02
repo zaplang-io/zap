@@ -4671,7 +4671,21 @@ impl Checker {
                     // A bare `Type` is the runtime type handle (#1730); a
                     // parameterized `Type[T]` is the #1527 type value — resolve
                     // its represented type in the same generic scope.
-                    "Type" if args.is_empty() => Ty::TypeHandle,
+                    // A user-declared `Type` struct/enum wins over the built-in
+                    // handle alias (#2258): the bare-`Type` → `TypeHandle` alias is a
+                    // convenience spelling of what `type(x)` yields, but a program
+                    // that declares its own `Type` (common in generated AWS clients:
+                    // a `@json(open)` `enum Type`) means that type. Without this a
+                    // `Type`-typed value's method call mangled to `$type__m`, missing
+                    // the user type's real `Type__m` (spanless `ZAP6001`).
+                    "Type"
+                        if args.is_empty()
+                            && !self.structs.contains_key("Type")
+                            && !self.enums.contains_key("Type") =>
+                    {
+                        Ty::TypeHandle
+                    }
+                    "Type" if args.is_empty() => self.resolve_type(t),
                     "Type" => Ty::TypeVal(Box::new(elem(0))),
                     _ => self.resolve_type(t),
                 }
@@ -5253,7 +5267,21 @@ impl Checker {
                 //     `Unknown`, a wildcard admitting any concrete type value). A
                 //     non-type argument in such a position is rejected by
                 //     `assignable`/`coercible`, a precise error.
-                "Type" if args.is_empty() => Ty::TypeHandle,
+                // A user-declared `Type` struct/enum wins over the built-in handle
+                // alias (#2258): generated AWS clients commonly declare a
+                // `@json(open) enum Type`, and the bare-`Type` → `TypeHandle` alias
+                // (a convenience spelling of `type(x)`'s result) shadowed it, so a
+                // `Type`-typed value's method call mangled to `$type__m` and missed
+                // the real `Type__m` (spanless `ZAP6001`). A declared `Type` is a
+                // nominal type like any other.
+                "Type"
+                    if args.is_empty()
+                        && !self.structs.contains_key("Type")
+                        && !self.enums.contains_key("Type") =>
+                {
+                    Ty::TypeHandle
+                }
+                "Type" if args.is_empty() => Ty::Named("Type".to_string()),
                 "Type" => {
                     let inner = args
                         .first()
