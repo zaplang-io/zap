@@ -571,6 +571,16 @@ static void test_1748_naive_aware(void) {
     CHECK_I64(zap_tz_resolve_preserve(-1, 2024, 11, 3, 1, 30, 1, 3600, 3600), 3600);
 }
 
+static void test_1747_cmp(void) {
+    /* Instant-based three-way compare (DateTime.__cmp__ backing). */
+    CHECK_I64(zap_datetime_cmp(100, 0, 200, 0), -1);
+    CHECK_I64(zap_datetime_cmp(200, 0, 100, 0), 1);
+    CHECK_I64(zap_datetime_cmp(100, 0, 100, 0), 0);
+    CHECK_I64(zap_datetime_cmp(100, 5, 100, 9), -1);   /* tie broken by nanos */
+    CHECK_I64(zap_datetime_cmp(100, 9, 100, 5), 1);
+    CHECK_I64(zap_datetime_cmp(100, 7, 100, 7), 0);
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
@@ -582,6 +592,7 @@ int main(void) {
     test_1751_calendar();
     test_1752_tzname();
     test_1748_naive_aware();
+    test_1747_cmp();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);

@@ -460,6 +460,20 @@ static void zap_dt_raise_overflow(const char *msg) {
     zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
 }
 
+/* Instant-based three-way compare of two `DateTime`s by (instant, nanos),
+ * lexicographic, for `DateTime.__cmp__` (#1747): -1 / 0 / +1. The caller has
+ * already rejected a naive/aware mismatch (#1748). */
+int64_t zap_datetime_cmp(int64_t a_inst, int64_t a_ns, int64_t b_inst,
+                         int64_t b_ns) {
+    if (a_inst != b_inst) {
+        return a_inst < b_inst ? -1 : 1;
+    }
+    if (a_ns != b_ns) {
+        return a_ns < b_ns ? -1 : 1;
+    }
+    return 0;
+}
+
 /* Reject mixing a naive and an aware `DateTime` in ordering / subtraction
  * (#1748): CPython raises `TypeError` for `aware < naive`, `aware - naive`, etc.
  * (`==` is handled separately — it returns False, not an error). */

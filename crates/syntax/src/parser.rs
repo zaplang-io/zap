@@ -184,6 +184,31 @@ value struct DateTime:
     def __str__(self) -> str:
         return datetime.isoformat(self, sep=\" \")
 
+    # Instant-based equality + hashing (#1747): two aware values for the SAME
+    # instant are equal (and hash alike), unlike the field-by-field auto-derive.
+    # Declaring BOTH __eq__ and __hash__ opts out of the structural auto-derive
+    # (D-0139). A naive/aware mismatch is unequal (False), never an error.
+    def __eq__(self, DateTime other) -> bool:
+        return datetime.equal(self, other)
+
+    def __hash__(self) -> int64:
+        return datetime._dt_hash(self)
+
+    # Ordering (#1747): instant-based three-way compare; a naive/aware mismatch
+    # raises TypeError (#1748), matching CPython `<`/`<=`/`>`/`>=`.
+    def __cmp__(self, DateTime other) -> int64:
+        return datetime._dt_cmp(self, other)
+
+    # Arithmetic (#1747): `dt + duration -> DateTime` (wall-clock add) and
+    # `dt - dt2 -> Duration` (the instant difference). `dt - duration` is spelled
+    # `dt + (-duration)` (subtraction with a Duration operand needs the operator-
+    # overloading-by-operand-type core gap, zaplang-io/zap#2270).
+    def __add__(self, Duration d) -> DateTime:
+        return datetime.add(self, d)
+
+    def __sub__(self, DateTime other) -> Duration:
+        return datetime.diff(self, other)
+
 value struct TimeZone:
     str name
     int64 offset
@@ -297,6 +322,16 @@ value struct Date:
     # `str(d)` / `print(d)` render `YYYY-MM-DD` like CPython `str(date)` (#1749).
     def __str__(self) -> str:
         return datetime.isoformat(self)
+
+    # Arithmetic (#1747): `date + duration -> Date` (day-resolution, CPython's
+    # `date + timedelta`) and `date - date2 -> Duration`. `date - duration` is
+    # `date + (-duration)` (operand-type overloading is zaplang-io/zap#2270).
+    # Ordering / equality come from the @derive(Eq, Ord) above (civil compare).
+    def __add__(self, Duration d) -> Date:
+        return datetime._date_add(self, d)
+
+    def __sub__(self, Date other) -> Duration:
+        return datetime._date_diff(self, other)
 
 @derive(Eq, Ord)
 value struct Time:

@@ -377,6 +377,22 @@ fn isoformat_overloads_date_time_datetime() {
 }
 
 #[test]
+fn datetime_date_operators_1747() {
+    // DateTime: ==, ordering, + Duration -> DateTime, - DateTime -> Duration.
+    // (resolution() supplies a Duration without importing `time`.)
+    assert_ok(&prog(
+        "    auto a = datetime.from_timestamp(0)\n    auto b = datetime.from_timestamp(1)\n    \
+         bool e = a == b\n    bool lt = a < b\n    bool le = a <= b\n    bool gt = a > b\n    bool ge = a >= b\n    \
+         DateTime c = a + datetime.resolution()\n    Duration d = b - a\n",
+    ));
+    // Date: ==/ordering (derived) + Duration -> Date, - Date -> Duration.
+    assert_ok(&prog(
+        "    auto d1 = datetime.date(2020, 1, 1)\n    auto d2 = datetime.date(2020, 6, 15)\n    \
+         bool e = d1 == d2\n    bool lt = d1 < d2\n    Date d3 = d1 + datetime.resolution()\n    Duration gap = d2 - d1\n",
+    ));
+}
+
+#[test]
 fn timezone_surface_1752() {
     // UTC constant; named + second-resolution fixed offsets.
     assert_ok(&prog("    TimeZone z = datetime.utc()\n"));

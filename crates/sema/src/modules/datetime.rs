@@ -1138,6 +1138,94 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect1(checker, method, args, span, "a DateTime", is_datetime);
             Some(Ty::Optional(Box::new(Ty::Str)))
         }
+        // --- #1747: internal backings for the DateTime/Date operator methods ---
+        // _dt_cmp(a, b) -> int64: instant-based three-way compare (raises
+        // TypeError on a naive/aware mismatch). _dt_hash(a) -> int64: an
+        // instant-consistent hash.
+        "_dt_cmp" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!("datetime._dt_cmp() takes 2 arguments, found {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                for a in args {
+                    let t = checker.infer(&a.value);
+                    if !is_datetime(&t) && !matches!(t, Ty::Unknown) {
+                        checker.error(
+                            ErrorCode::ZAP4024,
+                            format!("datetime._dt_cmp() expects a DateTime, found {}", t.display()),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            Some(Ty::Int64)
+        }
+        "_dt_hash" => {
+            expect1(checker, method, args, span, "a DateTime", is_datetime);
+            Some(Ty::Int64)
+        }
+        // _date_add(d, dur) -> Date / _date_diff(a, b) -> Duration: the Date
+        // arithmetic backings (day-resolution, CPython `date + timedelta`).
+        "_date_add" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!("datetime._date_add() takes 2 arguments, found {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                let d = checker.infer(&args[0].value);
+                if !is_date(&d) && !matches!(d, Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!("datetime._date_add() expects a Date, found {}", d.display()),
+                        expr_span(&args[0].value),
+                    );
+                }
+                let dur = checker.infer(&args[1].value);
+                if !is_duration(&dur) && !matches!(dur, Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!("datetime._date_add() expects a Duration, found {}", dur.display()),
+                        expr_span(&args[1].value),
+                    );
+                }
+            }
+            Some(Ty::Named(DATE.to_string()))
+        }
+        "_date_diff" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!("datetime._date_diff() takes 2 arguments, found {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                for a in args {
+                    let t = checker.infer(&a.value);
+                    if !is_date(&t) && !matches!(t, Ty::Unknown) {
+                        checker.error(
+                            ErrorCode::ZAP4024,
+                            format!("datetime._date_diff() expects a Date, found {}", t.display()),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            Some(Ty::Named(DURATION.to_string()))
+        }
         _ => None,
     }
 }

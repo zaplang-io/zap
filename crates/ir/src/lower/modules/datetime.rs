@@ -1928,6 +1928,100 @@ fn lower(
             lowerer.emit(Inst::FieldSet { base: dest, sid: dur_sid, idx: 0, val: one });
             (dest, Ty::Struct(dur_sid))
         }
+        // --- #1747: operator-method backings ---
+        // _dt_cmp(a, b) -> int64: instant-based three-way compare; raises
+        // TypeError on a naive/aware mismatch (#1748).
+        "_dt_cmp" => {
+            let (a, _, a_aware, _, a_ns) = instant_of(lowerer, &args[0])?;
+            let (b, _, b_aware, _, b_ns) = instant_of(lowerer, &args[1])?;
+            let aa = lowerer.coerce(a_aware, Ty::I1, Ty::I64);
+            let ba = lowerer.coerce(b_aware, Ty::I1, Ty::I64);
+            lowerer.throwing_call(None, "zap_datetime_require_comparable", vec![aa, ba]);
+            let d = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_datetime_cmp".to_string(),
+                args: vec![a, a_ns, b, b_ns],
+            });
+            (d, Ty::I64)
+        }
+        // _dt_hash(a) -> int64: instant-consistent hash (instant * prime + nanos).
+        "_dt_hash" => {
+            let (inst, _off, _aware, _zid, ns) = instant_of(lowerer, &args[0])?;
+            let prime = lowerer.iconst(Ty::I64, 1_000_003);
+            let scaled = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: scaled, op: BinOp::Mul, lhs: inst, rhs: prime });
+            let h = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: h, op: BinOp::Add, lhs: scaled, rhs: ns });
+            (h, Ty::I64)
+        }
+        // _date_add(d, dur) -> Date: d + the floored-days of dur (CPython `date +
+        // timedelta`, day-resolution via the ordinal).
+        "_date_add" => {
+            let date_sid = struct_sid(lowerer, "Date")?;
+            let (dbase, _) = lowerer.expr(&args[0].value)?;
+            let y = lowerer.field_get(dbase, date_sid, 0, Ty::I64);
+            let mo = lowerer.field_get(dbase, date_sid, 1, Ty::I64);
+            let dd = lowerer.field_get(dbase, date_sid, 2, Ty::I64);
+            let ord = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(ord),
+                func: "zap_datetime_to_ordinal".to_string(),
+                args: vec![y, mo, dd],
+            });
+            let dur_sid = struct_sid(lowerer, "Duration")?;
+            let (durbase, _) = lowerer.expr(&args[1].value)?;
+            let nanos = lowerer.field_get(durbase, dur_sid, 0, Ty::I64);
+            let days = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(days),
+                func: "zap_duration_days".to_string(),
+                args: vec![nanos],
+            });
+            let ord2 = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: ord2, op: BinOp::Add, lhs: ord, rhs: days });
+            let base_ord = lowerer.iconst(Ty::I64, 719163);
+            let dnum = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: dnum, op: BinOp::Sub, lhs: ord2, rhs: base_ord });
+            let secpd = lowerer.iconst(Ty::I64, 86400);
+            let ts = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: ts, op: BinOp::Mul, lhs: dnum, rhs: secpd });
+            let _ = date_sid;
+            date_from_ts(lowerer, ts)?
+        }
+        // _date_diff(a, b) -> Duration: (ordinal(a) - ordinal(b)) days, raising
+        // OverflowError past the Duration range.
+        "_date_diff" => {
+            let date_sid = struct_sid(lowerer, "Date")?;
+            let read_ord = |lowerer: &mut FnLower, arg: &ast::Arg| -> Result<Value, LowerError> {
+                let (b, _) = lowerer.expr(&arg.value)?;
+                let y = lowerer.field_get(b, date_sid, 0, Ty::I64);
+                let mo = lowerer.field_get(b, date_sid, 1, Ty::I64);
+                let d = lowerer.field_get(b, date_sid, 2, Ty::I64);
+                let ord = lowerer.new_value(Ty::I64);
+                lowerer.emit(Inst::Call {
+                    dest: Some(ord),
+                    func: "zap_datetime_to_ordinal".to_string(),
+                    args: vec![y, mo, d],
+                });
+                Ok(ord)
+            };
+            let oa = read_ord(lowerer, &args[0])?;
+            let ob = read_ord(lowerer, &args[1])?;
+            let days = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: days, op: BinOp::Sub, lhs: oa, rhs: ob });
+            let secpd = lowerer.iconst(Ty::I64, 86400);
+            let secs = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Bin { dest: secs, op: BinOp::Mul, lhs: days, rhs: secpd });
+            let zero = lowerer.iconst(Ty::I64, 0);
+            let nanos = lowerer.new_value(Ty::I64);
+            lowerer.throwing_call(Some(nanos), "zap_duration_checked_span", vec![secs, zero]);
+            let dur_sid = struct_sid(lowerer, "Duration")?;
+            let dest = lowerer.new_value(Ty::Struct(dur_sid));
+            lowerer.emit(Inst::StructNew { dest, sid: dur_sid });
+            lowerer.emit(Inst::FieldSet { base: dest, sid: dur_sid, idx: 0, val: nanos });
+            (dest, Ty::Struct(dur_sid))
+        }
         // zone_abbreviation(dt) -> Optional[str] (#1345): the IANA abbreviation
         // of dt's retained named zone at its UTC instant. Monomorphization has
         // encoded the concrete `Optional$str` instance into the symbol
