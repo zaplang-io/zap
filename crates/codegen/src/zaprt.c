@@ -1810,6 +1810,15 @@ void *zap_bigint_from_i64(int64_t x) {
     uint32_t limbs[2] = {(uint32_t)mag, (uint32_t)(mag >> 32)};
     return zap_big_make(x < 0 ? -1 : 1, limbs, limbs[1] ? 2 : limbs[0] ? 1 : 0);
 }
+/* Zero-extend an UNSIGNED fixed-width source (uint8/16/32/64, usize) to its
+ * true unsigned magnitude (#2283). The signed `zap_bigint_from_i64` reinterprets
+ * the bit pattern, so a `uint64` above INT64_MAX arrived as a negative int64 and
+ * built the wrong value (`bigint(uint64 max)` was -1); lowering routes an
+ * unsigned source here instead. `x == 0` trims to the canonical zero (sign 0). */
+void *zap_bigint_from_u64(uint64_t x) {
+    uint32_t limbs[2] = {(uint32_t)x, (uint32_t)(x >> 32)};
+    return zap_big_make(1, limbs, limbs[1] ? 2 : limbs[0] ? 1 : 0);
+}
 void *zap_bigint_from_f64(double x) {
     if (!isfinite(x)) zap_panic(zap_str_new("cannot convert non-finite float to bigint", 41));
     char buf[384];
@@ -1834,6 +1843,27 @@ int64_t zap_bigint_to_i64(void *p) {
     if (a->n > 1) mag |= (uint64_t)a->limb[1] << 32;
     if (a->sign < 0) return mag == (1ULL << 63) ? INT64_MIN : -(int64_t)mag;
     return (int64_t)mag;
+}
+/* bigint -> uint64 (#2283): the exact value for a bigint in [0, 2^64). Unlike
+ * the fixed-width `int64(uint64)` reinterpret, bigint -> fixed-width is
+ * RANGE-CHECKED in both sign directions (matching the signed `to_i64` above),
+ * so a negative bigint or one >= 2^64 raises a catchable OverflowError (a
+ * subclass of ArithmeticError, CPython parity) rather than wrapping. `n <= 2`
+ * is always representable: the two limbs hold the full low 64 bits, and uint64
+ * max is exactly the all-ones two-limb value. */
+uint64_t zap_bigint_to_u64(void *p) {
+    const ZapBigInt *a = (const ZapBigInt *)p;
+    if (a->sign < 0) {
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+            zap_str_new("cannot convert negative bigint to uint64", 40));
+    }
+    if (a->n > 2) {
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+            zap_str_new("bigint does not fit in uint64", 29));
+    }
+    uint64_t mag = a->n ? a->limb[0] : 0;
+    if (a->n > 1) mag |= (uint64_t)a->limb[1] << 32;
+    return mag;
 }
 int32_t zap_bigint_to_i32(void *p) {
     const ZapBigInt *a = (const ZapBigInt *)p;

@@ -231,7 +231,11 @@ not supported — it may change in **any** release, including a PATCH:
   at the FFI boundary (`@repr(c)`, #542), so **adding unsigned type keywords
   reserves `uint8`/`uint16`/`uint32`/`uint64`/`u8`/`u16`/`u32`/`u64`/`usize`**
   (they were previously ordinary identifiers; pre-1.0 this needs no deprecation
-  window, §2). Expected to graduate to Stable with the numeric tower; the exact
+  window, §2). Conversion to/from the arbitrary-precision `bigint` preserves the
+  value across the full unsigned range (#2283): `bigint(u)` zero-extends, and
+  `uintN(bigint)` is range-checked — a negative bigint or one `>= 2^64` raises a
+  catchable `OverflowError`, while a value already in `[0, 2^64)` narrows modulo
+  `2^width`. Expected to graduate to Stable with the numeric tower; the exact
   conversion/overflow surface may still change pre-1.0.
 - **C FFI `extern`/`link` surface syntax** (#541, decisions/lang/541-extern-link-syntax.md,
   epic #539) — **Experimental**. The `extern "c":` foreign-function block and the

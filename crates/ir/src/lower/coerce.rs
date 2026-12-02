@@ -14,12 +14,28 @@ impl<'a> FnLower<'a> {
         if to == Ty::Bigint {
             let d = self.new_value(Ty::Bigint);
             if from.int_width().is_some() {
-                let arg = self.coerce(v, from, Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(d),
-                    func: "zap_bigint_from_i64".to_string(),
-                    args: vec![arg],
-                });
+                if from.is_unsigned() {
+                    // Zero-extend an unsigned source to `u64` and build from the
+                    // unsigned magnitude (#2283): routing a `uint64`/`usize` (or
+                    // any `uintN`) above INT64_MAX through the signed
+                    // `from_i64`/`I64` coerce reinterpreted its bits as a
+                    // negative `int64`, so `bigint(uint64 max)` became `-1`. The
+                    // `U64` coerce zero-extends (narrower unsigned widths too),
+                    // and `from_u64` keeps the true value.
+                    let arg = self.coerce(v, from, Ty::U64);
+                    self.emit(Inst::Call {
+                        dest: Some(d),
+                        func: "zap_bigint_from_u64".to_string(),
+                        args: vec![arg],
+                    });
+                } else {
+                    let arg = self.coerce(v, from, Ty::I64);
+                    self.emit(Inst::Call {
+                        dest: Some(d),
+                        func: "zap_bigint_from_i64".to_string(),
+                        args: vec![arg],
+                    });
+                }
             } else if from.is_float() {
                 let arg = self.as_f64(v, from);
                 self.throwing_call(Some(d), "zap_bigint_from_f64", vec![arg]);
@@ -245,6 +261,17 @@ impl<'a> FnLower<'a> {
             return v;
         }
         if from == Ty::Bigint && to.int_width().is_some() {
+            // bigint -> an UNSIGNED target (#2283): take the low-64-bit value for
+            // a bigint in [0, 2^64) (raising OverflowError for a negative bigint
+            // or one >= 2^64), then modular-truncate down to a narrower unsigned
+            // width. `uint64(bigint)` is now reachable above INT64_MAX, and
+            // `uintN(bigint)` matches the fixed-width `uintN(uint64)` reinterpret
+            // (#552). The signed path below (`int64(bigint)`) is unchanged.
+            if to.is_unsigned() {
+                let u64v = self.new_value(Ty::U64);
+                self.throwing_call(Some(u64v), "zap_bigint_to_u64", vec![v]);
+                return self.coerce(u64v, Ty::U64, to);
+            }
             if to == Ty::I32 {
                 let i32v = self.new_value(Ty::I32);
                 self.throwing_call(Some(i32v), "zap_bigint_to_i32", vec![v]);
