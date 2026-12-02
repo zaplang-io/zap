@@ -259,6 +259,23 @@ pub enum Ty {
     /// its own. Lowers to the IR unit/void (a bare `cvoid`) or, inside a `cptr`,
     /// to the untyped pointer.
     CVoid,
+    /// A **C function pointer** `cfn[(A, B) -> R]` (C FFI, FFI-6 / #546; §6): a bare
+    /// C-ABI code address a C library stores and later calls (a callback /
+    /// comparator). It carries the callback's call signature (`FnSig`) purely for
+    /// coercion checking and diagnostics.
+    ///
+    /// **Strictly disjoint from [`Ty::Func`]** (the I#163 first-class fn VALUE,
+    /// which is a GC-managed fat closure record `{code_ptr, captures…}`): a `cfn`
+    /// is NOT a closure record and never participates in the closure-record model.
+    /// There is **no implicit conversion in either direction** — `assignable`
+    /// rejects every `cfn`↔`Func` pair (and every cross-type pair) via the
+    /// `_ => false` default; the only thing coercible to a `cfn` is a bare
+    /// top-level `def` reference (non-capturing by construction) or an `extern "c"`
+    /// function's own C-ABI address, lowered to a bare code pointer
+    /// ([`zapc_ir_core::Ty::CPtr`], excluded from `is_ptr`) — a synthesized C-ABI
+    /// reverse-boundary trampoline for a Zap `def`, or the raw symbol for an
+    /// `extern` fn. A Zap fn value / lambda / closure can NEVER flow into a `cfn`.
+    CFn(Box<FnSig>),
     /// A user-defined type (struct/enum), treated opaquely for now.
     Named(String),
     /// A **generic interface instantiated at value positions** (#1428):
@@ -496,6 +513,21 @@ impl Ty {
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),
             Ty::CVoid => "cvoid".into(),
+            // A C function pointer prints `cfn[(A, B) -> R]` (#546), the Zap source
+            // spelling a diagnostic names.
+            Ty::CFn(sig) => {
+                let ps = sig
+                    .params
+                    .iter()
+                    .map(|p| p.ty.display())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if matches!(sig.ret, Ty::Unit | Ty::CVoid) {
+                    format!("cfn[({ps})]")
+                } else {
+                    format!("cfn[({ps}) -> {}]", sig.ret.display())
+                }
+            }
             Ty::Named(n) => n.clone(),
             // A generic interface instantiation prints `Iface[A, B]` (#1428),
             // the spelling a diagnostic names so a conformance failure points at
@@ -640,6 +672,11 @@ impl Ty {
             Ty::CPtr(t) => named("cptr", vec![t.to_ast_type()?]),
             Ty::CStr => named("cstr", vec![]),
             Ty::CVoid => named("cvoid", vec![]),
+            // A C function pointer (#546) never bridges into generic
+            // monomorphization (fail-closed, exactly like `Ty::Func`): it is a
+            // C-ABI type confined to `extern "c"` signatures, never a generic
+            // argument. Its IR form is reconstructed on the lowering side.
+            Ty::CFn(_) => return None,
             // A function value has no spellable generic-argument AST form here and
             // must not bridge into monomorphization (fail-closed, exactly as the
             // old `Ty::Unknown` modeling did). Its IR type is reconstructed from
@@ -871,6 +908,20 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         // Python handles (D-0012) are dynamic: values marshal across the
         // boundary, so a `py` value fits anywhere and anything fits into `py`.
         return true;
+    }
+    // A C function pointer `cfn` (#546, FFI-6) is STRICTLY DISJOINT from a Zap fn
+    // VALUE (`Ty::Func`, I#163). This guard runs BEFORE the permissive `Ty::Func`
+    // wildcard below — which otherwise admits anything to/from a fn value and would
+    // silently widen `cfn`↔`Func` in both directions, exactly the hole the FFI-6
+    // sign-off forbids. A `cfn` is assignable only to a *structurally identical*
+    // `cfn` (already returned `true` by the `from == to` fast path above); every
+    // other pairing — most importantly every `cfn`↔`Func` — rejects here. The only
+    // way a callable BECOMES a `cfn` is the bare-top-level-def / `extern`-name
+    // coercion at the extern-call argument site (ZAP5160/5161), never type
+    // assignability. (An `Unknown`/`Py` target stays permissive above, mirroring
+    // the `cptr` stance, so an unresolved FFI type does not cascade.)
+    if matches!(from, Ty::CFn(_)) || matches!(to, Ty::CFn(_)) {
+        return false;
     }
     // Function values stay permissively assignable in both directions (I#163,
     // D-0067): sema does not yet do signature-compatible checking of first-class
@@ -1925,6 +1976,62 @@ mod tests {
              int32 is *assignable* to int64"
         );
         assert!(!fn_sigs_compatible(&a, &rtype), "return type differs");
+    }
+
+    #[test]
+    fn cfn_is_strictly_disjoint_from_a_fn_value() {
+        // FFI-6 (#546) hard requirement: a C function pointer `cfn` and a Zap fn
+        // VALUE `Ty::Func` never convert in EITHER direction, and the permissive
+        // `Ty::Func` wildcard in `assignable` must NOT leak a `cfn` through. A
+        // `cfn` is assignable only to a structurally identical `cfn`.
+        let sig = |ps: Vec<Ty>, r: Ty| FnSig {
+            params: ps
+                .into_iter()
+                .map(|t| ParamInfo {
+                    name: String::new(),
+                    ty: t,
+                    has_default: false,
+                    variadic: false,
+                    kwargs: false,
+                    keyword_only: false,
+                    positional_only: false,
+                })
+                .collect(),
+            ret: r,
+        };
+        let cfn = Ty::CFn(Box::new(sig(
+            vec![Ty::Int32, Ty::CPtr(Box::new(Ty::CVoid))],
+            Ty::Int32,
+        )));
+        let func = Ty::Func(Box::new(sig(
+            vec![Ty::Int32, Ty::CPtr(Box::new(Ty::CVoid))],
+            Ty::Int32,
+        )));
+        // Neither direction: this is the lock the FFI-6 sign-off demands. Without
+        // the explicit guard the `Ty::Func` wildcard would make BOTH `true`.
+        assert!(!assignable(&cfn, &func), "cfn must NOT widen to a fn value");
+        assert!(
+            !assignable(&func, &cfn),
+            "a fn value must NOT widen to a cfn"
+        );
+        // A `cfn` is assignable to a structurally identical `cfn` (the `from == to`
+        // fast path), and not to a differently-shaped one.
+        let cfn2 = Ty::CFn(Box::new(sig(
+            vec![Ty::Int32, Ty::CPtr(Box::new(Ty::CVoid))],
+            Ty::Int32,
+        )));
+        let cfn_other = Ty::CFn(Box::new(sig(vec![Ty::Int64], Ty::Int32)));
+        assert!(
+            assignable(&cfn, &cfn2),
+            "identical cfn signatures are assignable"
+        );
+        assert!(
+            !assignable(&cfn, &cfn_other),
+            "a differing cfn signature is not"
+        );
+        // A `cfn` is also not assignable to/from an unrelated scalar / pointer.
+        assert!(!assignable(&cfn, &Ty::CPtr(Box::new(Ty::CVoid))));
+        assert!(!assignable(&Ty::Int32, &cfn));
     }
 
     #[test]

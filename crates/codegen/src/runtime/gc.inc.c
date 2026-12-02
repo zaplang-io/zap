@@ -771,6 +771,16 @@ static void zap_mutator_register(void) {
     pthread_mutex_unlock(&zap_stw_mu);
 }
 
+/* Is the CALLING OS thread already a registered GC mutator? (C FFI, FFI-6 /
+ * #546.) A C callback trampoline uses this to tell a thread the collector has
+ * already seen (a worker M, the main thread, or one an earlier callback
+ * registered) from a brand-new C-spawned thread that must be registered before
+ * it touches the Zap heap — and, crucially, so the callback path unregisters
+ * ONLY the threads it registered itself, never a real M. */
+static int zap_mutator_registered(void) {
+    return zap_self != NULL;
+}
+
 /* Remove this thread's mutator node from the registry — called when a dedicated
  * LockOSThread M exits (ticket #172). Without this, a collection would wait
  * forever on a dead thread's ACTIVE node. Its Immix blocks (if any) are left on

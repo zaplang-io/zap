@@ -7165,6 +7165,21 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RParen, "')'");
+            // A `->` immediately after a parenthesized type list makes it a
+            // FUNCTION type `(A, B) -> R`, not a tuple — the `fn`-less spelling the
+            // C FFI `cfn[(A, B) -> R]` surface uses (FFI-6 / #546, grammar
+            // `func_type`). A tuple type is never followed by `->` anywhere else in
+            // the grammar, so this is unambiguous and backward-compatible: without a
+            // trailing `->` the `(...)` stays a `Type::Tuple` exactly as before.
+            if self.is(&TokenKind::Arrow) {
+                self.bump(); // `->`
+                let ret = Some(Box::new(self.parse_type()));
+                return Type::Func {
+                    params: elems,
+                    ret,
+                    span: self.span_from(start),
+                };
+            }
             return Type::Tuple {
                 elems,
                 span: self.span_from(start),

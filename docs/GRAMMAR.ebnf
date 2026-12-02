@@ -270,9 +270,10 @@ extern_fn     ::= "def" IDENT "(" [ param_list ] ")" [ "->" type ] NEWLINE ;
                      NO body block (a trailing ":" body is a diagnostic — ZAP2023).
                      The implementation lives in the linked C library. In FFI-1
                      any FFI type vocabulary in the signature (`cstr`, `cptr[T]`,
-                     `cvoid`, `void`, the `c_*` aliases) parses as an ordinary
-                     `type` with no special meaning — the type/ABI mapping is
-                     FFI-2 / #542. *)
+                     `cvoid`, `void`, `cfn[(A,B)->R]`, the `c_*` aliases) parses as
+                     an ordinary `type` with no special meaning — the type/ABI
+                     mapping is FFI-2 / #542, and the `cfn` C function pointer
+                     (FFI-6 / #546) only in an `extern "c"` signature. *)
 link_block    ::= "link" ":" NEWLINE INDENT { link_item } DEDENT ;
                   (* Linkage block (C FFI, FFI-1 / #541). `link` is a SOFT keyword
                      (block introducer only at item start, immediately followed by
@@ -375,13 +376,18 @@ type_name     ::= IDENT { "." IDENT }         (* `Point`, or module-qualified
                                                  (I#996/D-0202) *)
                 | TYPE_KEYWORD ;              (* int64, list, dict, array, ... *)
 tuple_type    ::= "(" [ type { "," type } ] ")" ;
-func_type     ::= "fn" "(" [ type { "," type } ] ")" [ "->" type ] ;
+func_type     ::= [ "fn" ] "(" [ type { "," type } ] ")" "->" type
+                | "fn" "(" [ type { "," type } ] ")" ;
                   (* first-class function value, I#163/D-0067; "fn" is a soft
                      keyword recognized only in type position (followed by "(").
                      Coercing one function value to a func_type is signature-
                      checked at compile time — exact arity, parameter types and
                      return type (no new syntax — #1383,
-                     decisions/lang/1383-fn-sig-check.md) *)
+                     decisions/lang/1383-fn-sig-check.md). The "fn"-less arrow form
+                     `(A, B) -> R` is the signature written inside a C FFI
+                     `cfn[(A, B) -> R]` (FFI-6 / #546); it is unambiguous because a
+                     tuple_type is never followed by "->". A bare "fn(...)" with no
+                     "->" is a void-returning function value. *)
 
 (* ---------- Statements ---------- *)
 

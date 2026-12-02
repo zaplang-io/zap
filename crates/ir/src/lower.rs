@@ -443,6 +443,12 @@ struct StructCtx {
     /// source name -> generated wrapper name, so `f` taken as a value reuses one
     /// wrapper `f$fnval`.
     fnval_wrappers: RefCell<HashMap<String, String>>,
+    /// Bare top-level functions already given a C-ABI callback trampoline (C FFI,
+    /// FFI-6 / #546): source name -> generated `<f>$cfn` name, so a `def` coerced
+    /// to a `cfn` more than once reuses the one trampoline. Distinct from
+    /// `fnval_wrappers` — a `$cfn` trampoline is a C-ABI reverse-boundary thunk
+    /// (register the thread with the GC, call `f`, leave), NOT a closure record.
+    cfn_trampolines: RefCell<HashMap<String, String>>,
     /// First-class-function-value `spawn` thunks (I#475), keyed by the interned
     /// call signature: a generated `$spawnthunk$<sig>(closure, args…)` whose body
     /// is a single indirect [`Inst::CallClosure`], reused across every
@@ -1919,6 +1925,7 @@ pub fn lower_module_opts_with_types_located(
         closure_counter: RefCell::new(0),
         captureless_env: RefCell::new(None),
         fnval_wrappers: RefCell::new(HashMap::new()),
+        cfn_trampolines: RefCell::new(HashMap::new()),
         spawn_thunks: RefCell::new(HashMap::new()),
         synth_keyfns: RefCell::new(HashMap::new()),
         synth_reprfns: RefCell::new(HashMap::new()),
@@ -2744,6 +2751,15 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             "cstr" => Ok(Ty::CPtr),
             "cvoid" => Ok(Ty::Void),
             "cptr" => Ok(Ty::CPtr),
+            // A `cfn[(A,B)->R]` C function pointer (FFI-6 / #546) is a bare C-ABI
+            // code address — physically the same raw [`Ty::CPtr`] as every other C
+            // pointer (GC-transparent, excluded from `is_ptr`), NOT a Zap fn value
+            // (`Ty::Func`, a GC closure record). The callback signature in the
+            // brackets is only a sema-level coercion/diagnostic aid; at the IR
+            // level a `cfn` value is produced by taking the address of a
+            // synthesized C-ABI trampoline (for a Zap `def`) or the raw symbol
+            // (for an `extern "c"` fn), never by building a closure record.
+            "cfn" => Ok(Ty::CPtr),
             "Type" => Ok(Ty::I64),
             "list" => {
                 let e = match args.first() {
@@ -13173,6 +13189,21 @@ impl<'a> FnLower<'a> {
         }
         let mut argvals = Vec::with_capacity(args.len());
         for (a, pty) in args.iter().zip(params.iter()) {
+            // A `cfn[(A,B)->R]` parameter lowers to `Ty::CPtr` (like every C
+            // pointer). When the argument is a bare top-level `def` / `extern`
+            // name, it is a `cfn` coercion (FFI-6 / #546): hand C a bare C-ABI code
+            // address — a synthesized `<f>$cfn` reverse-boundary trampoline for a
+            // Zap `def`, or the raw symbol for an `extern` fn — NOT a closure
+            // record (`expr_coerced` would otherwise build one for a fn value and
+            // then fail to coerce it to `CPtr`). A non-function-name `CPtr`
+            // argument (an actual pointer value) is unaffected: `lower_cfn_arg`
+            // returns `None` and the ordinary coercion runs.
+            if *pty == Ty::CPtr {
+                if let Some(v) = self.lower_cfn_arg(&a.value) {
+                    argvals.push(v);
+                    continue;
+                }
+            }
             let v = self.expr_coerced(&a.value, *pty, zapc_diag::ErrorCode::ZAP4001)?;
             // A by-value `@repr(c)` aggregate argument (#2225) is spilled to a
             // STACK copy here — in the GC-ACTIVE region, before the boundary

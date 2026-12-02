@@ -151,6 +151,24 @@ fn lower(
             lowerer.throwing_call(Some(d), "zap_ffi_from_cstr", vec![p]);
             Ok(Some((d, Ty::Ptr)))
         }
+        // ffi.from_handle(token) -> T (C FFI, FFI-6 / #546): recover the rooted
+        // Zap object a C callback received through its userdata — the
+        // generation-tagged handle id `ffi.root(obj)` produced (an `int64` token,
+        // `Ty::I64`). `zap_ffi_deref` validates the generation tag and either
+        // returns the (pinned-in-place, so stable) object pointer or raises a
+        // catchable error on a stale / released / reused-slot id — so a stale
+        // token never reads a different object. Raising, so a `throwing_call`
+        // (unwinds an enclosing `try`). The recovered object is a GC reference
+        // (`Ty::Ptr`), typed by the binding in sema.
+        "from_handle" => {
+            if args.len() != 1 {
+                return Err(err("ffi.from_handle takes exactly one argument"));
+            }
+            let (tok, _) = lowerer.expr(&args[0].value)?;
+            let d = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(d), "zap_ffi_deref", vec![tok]);
+            Ok(Some((d, Ty::Ptr)))
+        }
         // ffi.on_finalize(obj, free_fn, raw) -> void : register the C free fn as
         // obj's finalizer. `free_fn` is a bare extern "c" name (sema-validated);
         // its address is taken here and handed to the runtime registrar.

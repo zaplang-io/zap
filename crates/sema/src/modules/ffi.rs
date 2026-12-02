@@ -385,6 +385,50 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Str)
         }
+        // ffi.from_handle(token) -> T (C FFI, FFI-6 / #546): recover the rooted
+        // Zap object a C callback received through its userdata — the
+        // generation-tagged handle id `ffi.root(obj)` produced (a `Handle`'s `_id`).
+        // The token is an `int64` throughout: it crosses the C boundary as the
+        // userdata (ABI-compatible with a C `void*` on LP64, so a C API's `void*`
+        // userdata parameter is declared `int64` in the `extern`/`cfn` signature
+        // and `h._id` is handed to it). The result type `T` is fixed by the
+        // binding/annotation (`Box b = ffi.from_handle(tok)`), so sema returns
+        // `Unknown` (a wildcard the annotation then pins — the same loose-typing
+        // stance as `pin.ptr` / numeric arrays). Lowering routes it through the
+        // read-only `zap_ffi_deref`, which validates the generation tag and raises
+        // a catchable error on a stale / released / reused-slot id — so a stale
+        // token can never read a different object (the slot-reuse "type-confused
+        // read"). The FFI layer is unsafe (§11): the static `T` is the programmer's
+        // assertion of the rooted object's type.
+        "from_handle" => {
+            if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                checker.error(
+                    ErrorCode::ZAP5162,
+                    format!(
+                        "ffi.from_handle(token) takes exactly one positional argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+            for a in args {
+                let t = checker.infer(&a.value);
+                // The token is the int64 handle id a C callback received as its
+                // userdata (or a `Handle`'s `_id`). Anything else is not a token.
+                if !matches!(&t, Ty::Int64 | Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP5162,
+                        format!(
+                            "ffi.from_handle(token) expects the int64 handle id a callback \
+                             received as its userdata (e.g. `h._id`), found {}",
+                            t.display()
+                        ),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            Some(Ty::Unknown)
+        }
         // ffi.on_finalize(obj, free_fn, raw) -> void. `free_fn` must be a bare
         // name of a declared `extern "c"` function (its address is taken in
         // lowering); `obj` is the GC wrapper; `raw` the C pointer it frees.
