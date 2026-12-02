@@ -143,6 +143,83 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_duration1(checker, method, args, span);
             Some(Ty::Float64)
         }
+        // --- timedelta parity (#1750) ---
+        // time.duration(weeks=, days=, hours=, minutes=, seconds=,
+        // milliseconds=, microseconds=, nanoseconds=) -> Duration: the combined
+        // keyword constructor (CPython `timedelta(...)`). All optional ints,
+        // default 0; raises OverflowError past the ~292-year int64-ns range.
+        // Bespoke all-optional-keyword binding (the trailing-only seam binder
+        // rejects the interior holes), so it is omitted from the seam signatures.
+        "duration" => {
+            const FIELDS: [&str; 8] = [
+                "weeks",
+                "days",
+                "hours",
+                "minutes",
+                "seconds",
+                "milliseconds",
+                "microseconds",
+                "nanoseconds",
+            ];
+            let mut seen: Vec<&str> = Vec::new();
+            for a in args {
+                let v = checker.infer(&a.value);
+                match &a.name {
+                    None => checker.error(
+                        ErrorCode::ZAP4023,
+                        "time.duration() components must be keyword arguments \
+                         (weeks=, days=, hours=, minutes=, seconds=, \
+                         milliseconds=, microseconds=, nanoseconds=)"
+                            .to_string(),
+                        a.span,
+                    ),
+                    Some(name) => {
+                        if !FIELDS.contains(&name.as_str()) {
+                            checker.error(
+                                ErrorCode::ZAP4023,
+                                format!("time.duration() has no component '{name}'"),
+                                a.span,
+                            );
+                        } else if seen.contains(&name.as_str()) {
+                            checker.error(
+                                ErrorCode::ZAP4023,
+                                format!("time.duration() got multiple values for '{name}'"),
+                                a.span,
+                            );
+                        } else {
+                            seen.push(name.as_str());
+                        }
+                        if !v.is_int() && !matches!(v, Ty::Unknown) {
+                            checker.error(
+                                ErrorCode::ZAP4024,
+                                format!(
+                                    "time.duration() component '{name}' must be an int, found {}",
+                                    v.display()
+                                ),
+                                expr_span(&a.value),
+                            );
+                        }
+                    }
+                }
+            }
+            Some(Ty::Named(DURATION.to_string()))
+        }
+        // Internal: Python-normalized `timedelta` accessors backing the prelude
+        // `Duration.days()` / `.seconds()` / `.microseconds()` methods (#1750) —
+        // days (signed), seconds (0..86399), microseconds (0..999999). Underscore
+        // names, since the public `time.seconds`/`micros` are the unit
+        // constructors; the accessors are Duration methods (`d.seconds()`). Not
+        // public surface.
+        "_td_days" | "_td_seconds" | "_td_micros" => {
+            expect_duration1(checker, method, args, span);
+            Some(Ty::Int64)
+        }
+        // Internal: `str(Duration)` backing for the prelude `Duration.__str__`
+        // (#1750). Not public surface.
+        "_dur_str" => {
+            expect_duration1(checker, method, args, span);
+            Some(Ty::Str)
+        }
         _ => None,
     }
 }

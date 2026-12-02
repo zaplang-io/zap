@@ -1115,6 +1115,7 @@ const BUILTINS: &[&str] = &[
     "KeyError",
     "ArithmeticError",
     "ZeroDivisionError",
+    "OverflowError",
     "RuntimeError",
     "StopIteration",
     "Cancelled",
@@ -1190,6 +1191,7 @@ fn is_exception_type(name: &str) -> bool {
             | "KeyError"
             | "ArithmeticError"
             | "ZeroDivisionError"
+            | "OverflowError"
             | "RuntimeError"
             | "StopIteration"
             | "Cancelled"

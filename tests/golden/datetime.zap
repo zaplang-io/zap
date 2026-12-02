@@ -181,7 +181,7 @@ def c4_main():
     auto old = datetime.astimezone(datetime.from_timestamp(-2208988800), kol)
     print(datetime.isoformat(old))  # 1900-01-01T05:21:10+05:21:10
     print(datetime.strftime(old, "%z"))  # +052110
-    print(datetime.strftime(old, "%Z"))  # UTC+05:21:10
+    print(datetime.strftime(old, "%Z"))  # MMT  (named zone abbreviation, #1749)
     auto ist = datetime.astimezone(
         datetime.from_timestamp(1609459200),
         datetime.fixed_offset(330),
@@ -296,12 +296,14 @@ def c5_main():
     print(datetime.isoformat(whole))  # 2024-07-15T12:00:00-04:00
     print(whole.nanosecond)  # 0
 
-    # === Lenient storage: an out-of-range fraction is kept verbatim, like
-    # replace() and the lenient civil fields (no range validation). A value
-    # >= 1e9 is stored in the field; isoformat omits an out-of-range fraction. ===
-    auto oor = datetime.resolve(ny, 2024, 7, 15, 12, 0, 0, nanosecond=1000000000)
-    print(oor.nanosecond)  # 1000000000
-    print(datetime.isoformat(oor))  # 2024-07-15T12:00:00-04:00
+    # === Range validation (zaplang-io/zap#1746, supersedes D-0226): an
+    # out-of-range fraction now raises a catchable ValueError instead of being
+    # stored verbatim. ===
+    try:
+        auto oor = datetime.resolve(ny, 2024, 7, 15, 12, 0, 0, nanosecond=1000000000)
+        print(oor.nanosecond)
+    except ValueError as e:
+        print("rejected nanosecond")  # rejected nanosecond
 
     # === Gap (imaginary) wall clock with a fraction: resolve_imaginary shifts
     # the whole-second wall clock forward and the fraction rides through. ===
@@ -758,7 +760,8 @@ def c10_main():
 #     (Asia/Yangon's +0630), faithful to tzdata / CPython zoneinfo.tzname();
 #   - a naive value and a fixed-offset value both yield None (an offset alone
 #     does not establish an abbreviation);
-#   - strftime's %Z is unchanged: still the numeric offset, never the name.
+#   - strftime's %Z now renders a named zone's abbreviation (#1749, revisiting
+#     the numeric form of D-0225/#1345).
 # Identical under both collectors.
 
 
@@ -833,9 +836,9 @@ def c11_main():
     )
     print(c11_show(datetime.zone_abbreviation(fixed)))  # <none>
 
-    # %Z is unchanged: still the numeric offset, not the abbreviation.
-    print(datetime.strftime(summer, "%Z"))  # UTC-04:00
-    print(datetime.strftime(winter, "%Z"))  # UTC-05:00
+    # %Z now renders a named zone's abbreviation (#1749, revisiting D-0225/#1345).
+    print(datetime.strftime(summer, "%Z"))  # EDT
+    print(datetime.strftime(winter, "%Z"))  # EST
 
 # === case: datetime_zone_nul ===
 # Golden fixture: named-zone lookup validates the WHOLE Zap string (#1172, bug).
@@ -975,6 +978,26 @@ def c13_main():
     print(datetime.is_imaginary(fx))  # False
     print(datetime.is_ambiguous(fx))  # False
 
+# === case: datetime_parity ===
+# Golden fixture: the zaplang-io/zap#1740 datetime-parity surface — the naive
+# datetime()/time() constructors + __str__, strict parse raising a ValueError,
+# the combined Duration + its Python-style str, to_ordinal, and instant-based
+# DateTime == (two aware values for the same instant are equal). Deterministic.
+def c14_main():
+    print(datetime.isoformat(datetime.datetime(2024, 1, 15, 12, 30, 45)))  # 2024-01-15T12:30:45
+    print(datetime.datetime(2024, 1, 15, 12, 30, 45))  # 2024-01-15 12:30:45
+    print(datetime.time(12, 30))  # 12:30:00
+    print(time.duration(days=1, hours=1, minutes=1, seconds=1))  # 1 day, 1:01:01
+    try:
+        auto bad = datetime.parse("2024-13-45")
+        print(datetime.isoformat(bad))
+    except ValueError as e:
+        print("rejected")  # rejected
+    print(datetime.to_ordinal(datetime.date(2024, 3, 5)))  # 738950
+    auto u = datetime.rfc3339_parse("2024-01-15T12:00:00Z")
+    auto v = datetime.astimezone(u, datetime.fixed_offset(330))
+    print(u == v)  # True (same instant, instant-based equality)
+
 def main():
     print("== case: datetime_arith ==")
     c0_main()
@@ -982,6 +1005,8 @@ def main():
     c1_main()
     print("== case: datetime_dates ==")
     c2_main()
+    print("== case: datetime_parity ==")
+    c14_main()
     print("== case: datetime_parse ==")
     c3_main()
     print("== case: datetime_refine ==")

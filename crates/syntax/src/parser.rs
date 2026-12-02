@@ -169,8 +169,41 @@ value struct DateTime:
     int64 second
     int64 offset
     bool is_aware
-    int64 zone_id
+    # `zone_id` is an index into the bundled IANA zone table; the sentinel for a
+    # naive or fixed-offset value is -1 (index 0 is a real zone, Africa/Abidjan).
+    # A directly constructed `DateTime(year=..., month=..., day=...)` omits the
+    # internal fields, so `zone_id` MUST default to the -1 naive sentinel rather
+    # than to 0, or a hand-built naive value silently carries a named zone
+    # (zaplang-io/zap#1742). The module constructors set `zone_id` explicitly.
+    int64 zone_id = -1
     int64 nanosecond
+
+    # `str(dt)` / `print(dt)` / f-strings render like CPython `str(datetime)` —
+    # the ISO form with a SPACE separator, offset suffix when aware (#1749).
+    # `repr` stays the default structural form.
+    def __str__(self) -> str:
+        return datetime.isoformat(self, sep=\" \")
+
+    # Instant-based equality + hashing (#1747): two aware values for the SAME
+    # instant are equal (and hash alike), unlike the field-by-field auto-derive.
+    # Declaring BOTH __eq__ and __hash__ opts out of the structural auto-derive
+    # (D-0139). A naive/aware mismatch is unequal (False), never an error.
+    def __eq__(self, DateTime other) -> bool:
+        return datetime.equal(self, other)
+
+    def __hash__(self) -> int64:
+        return datetime._dt_hash(self)
+
+    # Ordering (#1747): instant-based three-way compare; a naive/aware mismatch
+    # raises TypeError (#1748), matching CPython `<`/`<=`/`>`/`>=`.
+    def __cmp__(self, DateTime other) -> int64:
+        return datetime._dt_cmp(self, other)
+
+    # Arithmetic operators (`dt + duration`, `dt - dt2`) are spelled
+    # `datetime.add` / `datetime.diff` for now: a forward `__add__`/`__sub__` on
+    # DateTime collides with the reflected-operator fall-through when the operand
+    # is a type with its own reflected handler (the #1200 lowering gap,
+    # zaplang-io/zap#2270), so they are withheld pending that core fix.
 
 value struct TimeZone:
     str name
@@ -189,6 +222,42 @@ value struct Duration:
 
     def __mul__(self, int64 k) -> Duration:
         return Duration(nanos=self.nanos * k)
+
+    # Reflected scalar multiply so `2 * d` works, not just `d * 2` (#1750).
+    def __rmul__(self, int64 k) -> Duration:
+        return Duration(nanos=self.nanos * k)
+
+    # Unary negation: `-d` (#1750).
+    def __neg__(self) -> Duration:
+        return Duration(nanos=0 - self.nanos)
+
+    # `d % d2` -> the Python floor-modulo remainder as a Duration (#1750).
+    def __mod__(self, Duration other) -> Duration:
+        int64 r = self.nanos % other.nanos
+        if r != 0 and (r < 0) != (other.nanos < 0):
+            r = r + other.nanos
+        return Duration(nanos=r)
+
+    # `str(d)` / `print(d)` -> CPython `str(timedelta)` form `1 day, 1:01:01`
+    # (#1750). `repr` stays the derived `Duration(nanos=...)`.
+    def __str__(self) -> str:
+        return time._dur_str(self)
+
+    # Python-normalized `timedelta` components (#1750): `days` is signed,
+    # `seconds` is 0..86399, `microseconds` is 0..999999 (methods, since the
+    # module-level `time.seconds`/`micros` are the unit constructors).
+    def days(self) -> int64:
+        return time._td_days(self)
+
+    def seconds(self) -> int64:
+        return time._td_seconds(self)
+
+    def microseconds(self) -> int64:
+        return time._td_micros(self)
+
+    # Total span in seconds as a float (CPython `timedelta.total_seconds()`).
+    def total_seconds(self) -> float64:
+        return time.to_seconds(self)
 
 # A periodic timer (#1409): `time.ticker(d)` returns this handle. Receive the
 # monotonic-ns instant of each tick from `chan`; call `stop()` to end the firing
@@ -246,11 +315,29 @@ value struct Date:
     int64 month
     int64 day
 
+    # `str(d)` / `print(d)` render `YYYY-MM-DD` like CPython `str(date)` (#1749).
+    def __str__(self) -> str:
+        return datetime.isoformat(self)
+
+    # Ordering / equality come from @derive(Eq, Ord) above (civil compare).
+    # Arithmetic operators (`date + duration`, `date - date2`) are withheld like
+    # DateTime's (the #1200 reflected-operator fall-through gap, zaplang-io/zap
+    # #2270); use `datetime.add` / `datetime.diff` meanwhile.
+
 @derive(Eq, Ord)
 value struct Time:
     int64 hour
     int64 minute
     int64 second
+    # Sub-second fraction, nanoseconds-of-second 0..=999_999_999 (#1745). Last
+    # field so the derived Ord compares (hour, minute, second, nanosecond)
+    # lexicographically; StructNew zero-inits it, so a whole-second `time(h,mi,s)`
+    # defaults to 0.
+    int64 nanosecond
+
+    # `str(t)` / `print(t)` render `HH:MM:SS[.ffffff]` like CPython `str(time)`.
+    def __str__(self) -> str:
+        return datetime.isoformat(self)
 
 value struct KeyInfo:
     str kind

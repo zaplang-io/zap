@@ -97,6 +97,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "from_timestamp", &["timestamp"]),
     ("datetime", "from_timestamp_local", &["timestamp"]),
     ("datetime", "to_timestamp", &["dt"]),
+    ("datetime", "to_timestamp_float", &["dt"]),
     // `format(dt)` is ISO-8601; `format(dt, fmt)` is the strftime overload — so
     // `fmt` is the trailing optional.
     ("datetime", "format", &["dt", "fmt"]),
@@ -114,11 +115,22 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "day_of_year", &["dt"]),
     // ---- datetime timezones (#1045, D-0225) ----
     ("datetime", "zone", &["name"]),
-    ("datetime", "fixed_offset", &["minutes"]),
+    // `fixed_offset` is NOT listed: it takes an optional `name=` (#1752) and
+    // binds bespoke in the sema facet.
     ("datetime", "astimezone", &["dt", "tz"]),
-    ("datetime", "isoformat", &["dt"]),
+    // `isoformat` is NOT listed: it takes an optional `sep=` / `timespec=`
+    // (#1749) and binds bespoke in the sema facet (like `replace`/`resolve`).
     ("datetime", "rfc3339", &["dt"]),
     ("datetime", "rfc3339_parse", &["s"]),
+    ("datetime", "parse_date", &["s"]),
+    ("datetime", "parse_time", &["s"]),
+    // #1751 name-parity constructors / calendar methods (fixed arity).
+    ("datetime", "utcfromtimestamp", &["timestamp"]),
+    ("datetime", "date_from_timestamp", &["timestamp"]),
+    ("datetime", "to_ordinal", &["x"]),
+    ("datetime", "from_ordinal", &["n"]),
+    ("datetime", "isocalendar", &["x"]),
+    ("datetime", "from_isocalendar", &["year", "week", "weekday"]),
     // ---- datetime named-zone retention + civil resolution (#1149, #1361) ----
     // NOTE: `resolve` is intentionally NOT listed — its trailing `fold` and
     // keyword-only `nanosecond=` (#1361) are optional selectors, which the
@@ -132,7 +144,9 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // any-subset keywords (interior holes), which the trailing-only seam binder
     // (D-0204) rejects, so `replace` binds its keywords itself.
     ("datetime", "date", &["year", "month", "day"]),
-    ("datetime", "time", &["hour", "minute", "second"]),
+    // `time` / `datetime` are NOT listed: they take optional civil fields plus a
+    // keyword sub-second (microsecond=/nanosecond=, #1751) and bind bespoke in
+    // the sema facet (like `replace`).
     ("datetime", "to_date", &["dt"]),
     ("datetime", "to_time", &["dt"]),
     ("datetime", "combine", &["date", "time"]),

@@ -155,9 +155,11 @@ fn arity_errors() {
         ),
         "ZAP4025",
     );
+    // isoformat takes the value plus optional sep=/timespec= keywords (#1749):
+    // a second positional is rejected (must be a keyword).
     assert_code(
         &prog("    auto t = datetime.from_timestamp(0)\n    auto s = datetime.isoformat(t, t)\n"),
-        "ZAP4025",
+        "ZAP4023",
     );
 }
 
@@ -356,6 +358,135 @@ fn isoformat_overloads_date_time_datetime() {
         &prog("    auto d = datetime.date(2020, 1, 1)\n    auto s = datetime.rfc3339(d)\n"),
         "ZAP4024",
     );
+    // isoformat(sep=, timespec=) keyword selectors (#1749).
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    str s = datetime.isoformat(dt, sep=\" \", timespec=\"seconds\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto t = datetime.time(1, 2, 3)\n    str s = datetime.isoformat(t, timespec=\"minutes\")\n",
+    ));
+    // sep= is meaningful only for a DateTime (a Date / Time rejects it).
+    assert_code(
+        &prog("    auto d = datetime.date(2020, 1, 1)\n    auto s = datetime.isoformat(d, sep=\" \")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto dt = datetime.from_timestamp(0)\n    auto s = datetime.isoformat(dt, bogus=\"x\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn datetime_date_instant_equality_and_ordering_1747() {
+    // DateTime: instant-based == and ordering (< <= > >=). The +/- arithmetic
+    // operators are withheld (the #1200 reflected-operator fall-through gap,
+    // #2270); `datetime.add`/`diff` remain the arithmetic surface.
+    assert_ok(&prog(
+        "    auto a = datetime.from_timestamp(0)\n    auto b = datetime.from_timestamp(1)\n    \
+         bool e = a == b\n    bool lt = a < b\n    bool le = a <= b\n    bool gt = a > b\n    bool ge = a >= b\n",
+    ));
+    // Date: ==/ordering come from @derive(Eq, Ord).
+    assert_ok(&prog(
+        "    auto d1 = datetime.date(2020, 1, 1)\n    auto d2 = datetime.date(2020, 6, 15)\n    \
+         bool e = d1 == d2\n    bool lt = d1 < d2\n",
+    ));
+}
+
+#[test]
+fn timezone_surface_1752() {
+    // UTC constant; named + second-resolution fixed offsets.
+    assert_ok(&prog("    TimeZone z = datetime.utc()\n"));
+    assert_ok(&prog("    TimeZone z = datetime.fixed_offset(330)\n"));
+    assert_ok(&prog(
+        "    TimeZone z = datetime.fixed_offset(330, name=\"IST\")\n",
+    ));
+    assert_code(
+        &prog("    auto z = datetime.fixed_offset(0, bogus=\"x\")\n"),
+        "ZAP4023",
+    );
+    // tzname(dt) -> Optional[str].
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    Optional[str] n = datetime.tzname(dt)\n",
+    ));
+    // to_local / now_in / from_timestamp_in -> DateTime.
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    DateTime a = datetime.to_local(dt)\n",
+    ));
+    assert_ok(&prog(
+        "    auto z = datetime.utc()\n    DateTime a = datetime.now_in(z)\n    DateTime b = datetime.from_timestamp_in(0, z)\n",
+    ));
+    assert_code(&prog("    auto a = datetime.now_in(5)\n"), "ZAP4024");
+}
+
+#[test]
+fn constructors_calendar_and_constants_1751() {
+    // Naive datetime() constructor: y/mo/d required, h/mi/s optional, keyword
+    // sub-second.
+    assert_ok(&prog("    DateTime a = datetime.datetime(2024, 1, 15)\n"));
+    assert_ok(&prog(
+        "    DateTime a = datetime.datetime(2024, 1, 15, 12, 30, 45, microsecond=250000)\n",
+    ));
+    assert_code(
+        &prog("    auto a = datetime.datetime(2024, 1)\n"),
+        "ZAP4025",
+    );
+    // time() all-optional + keyword sub-second.
+    assert_ok(&prog("    Time t = datetime.time()\n"));
+    assert_ok(&prog("    Time t = datetime.time(12, 30)\n"));
+    assert_ok(&prog(
+        "    Time t = datetime.time(12, 30, 0, nanosecond=1)\n",
+    ));
+    // replace on Date / Time.
+    assert_ok(&prog(
+        "    auto d = datetime.date(2024, 1, 15)\n    Date e = datetime.replace(d, day=1)\n",
+    ));
+    assert_ok(&prog("    auto t = datetime.time(12, 30, 0)\n    Time e = datetime.replace(t, hour=6, microsecond=5)\n"));
+    assert_code(
+        &prog(
+            "    auto d = datetime.date(2024, 1, 15)\n    auto e = datetime.replace(d, hour=1)\n",
+        ),
+        "ZAP4023",
+    );
+    // weekday / isoweekday / day_of_year accept a Date too.
+    assert_ok(&prog("    auto d = datetime.date(2024, 1, 15)\n    int64 w = datetime.weekday(d)\n    int64 j = datetime.day_of_year(d)\n"));
+    // calendar methods.
+    assert_ok(&prog("    auto d = datetime.date(2024, 3, 5)\n    int64 o = datetime.to_ordinal(d)\n    Date e = datetime.from_ordinal(o)\n"));
+    assert_ok(&prog("    auto d = datetime.date(2024, 3, 5)\n    auto c = datetime.isocalendar(d)\n    Date e = datetime.from_isocalendar(2024, 10, 2)\n"));
+    assert_ok(&prog("    Date d = datetime.date_from_timestamp(0)\n    DateTime a = datetime.utcfromtimestamp(0)\n"));
+    // constants.
+    assert_ok(&prog(
+        "    int64 lo = datetime.minyear()\n    int64 hi = datetime.maxyear()\n",
+    ));
+    assert_ok(&prog(
+        "    DateTime a = datetime.min()\n    DateTime b = datetime.max()\n",
+    ));
+    assert_ok(&prog("    Date dl = datetime.date_min()\n    Time tl = datetime.time_min()\n    Duration r = datetime.resolution()\n"));
+    // aliases.
+    assert_ok(&prog(
+        "    DateTime a = datetime.today()\n    DateTime b = datetime.utcnow()\n",
+    ));
+}
+
+#[test]
+fn strftime_accepts_date_and_time() {
+    // #1749: strftime / 2-arg format work on Date and Time, not just DateTime.
+    assert_ok(&prog(
+        "    auto d = datetime.date(2024, 3, 5)\n    str s = datetime.strftime(d, \"%Y-%m-%d\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto t = datetime.time(14, 7, 9)\n    str s = datetime.strftime(t, \"%H:%M:%S\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = datetime.date(2024, 3, 5)\n    str s = datetime.format(d, \"%A\")\n",
+    ));
+    // parse_date / parse_time return Date / Time.
+    assert_ok(&prog(
+        "    Date d = datetime.parse_date(\"2024-03-05\")\n    Time t = datetime.parse_time(\"14:07:09\")\n",
+    ));
+    // to_timestamp_float returns a float.
+    assert_ok(&prog(
+        "    auto dt = datetime.from_timestamp(0)\n    float64 f = datetime.to_timestamp_float(dt)\n",
+    ));
 }
 
 #[test]
