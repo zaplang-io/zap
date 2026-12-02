@@ -742,7 +742,20 @@ Proposed epic: **"C FFI (D-0012)"**. Sub-issues, ordered by dependency:
    accounted system-`malloc` passthrough + the two-tier registration convention;
    the GC-tracked / arena-backed allocator target waits on FFI-11.*
 10. **FFI-9 · Testing matrix** (§14) — both-collector goldens, ASan, move-stress.
-11. **FFI-10 · (stretch) header→binding generator** — `bindgen`-style tooling.
+11. **FFI-10 · header→binding generator** (`bindgen`-style tooling). *Shipped
+    (#550): `zap bindgen <header>` emits a raw, unsafe `-sys` module — an
+    `extern "c":` block + `@repr(c)` structs + `const` enum/`#define` values + a
+    `link:` block — from a C header, canonicalized through `zap fmt`. A
+    **text-to-text** generator over the already-shipped FFI surface (so it needs
+    no reflection: the D-0036 remainder is an authoring accelerant, not a
+    dependency). The header is parsed by driving `clang` as a **subprocess**
+    (`-ast-dump=json` + `-dM -E`), read with the in-house `zapc_json` — zero new
+    dependency, no libclang; `clang` is a generate-time requirement only. v1 is a
+    curated subset (functions, simple structs, typedefs, int enums/`#define`s)
+    under the LP64 model; an unsupported construct degrades to a skip-with-`#
+    NOTE:` comment, never an unsound binding. Function pointers → `cfn`, unions/
+    anonymous aggregates/bitfields, function-like/non-int macros, varargs, and
+    real system-header robustness are tracked follow-ups (FFI-10a..e).*
 12. **FFI-11 · (experimental) segregated C arena / global malloc redirect** (§A).
 
 **First C-backed package to validate the stack end-to-end:** a thin `redis` over

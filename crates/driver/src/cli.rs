@@ -99,6 +99,27 @@ pub enum Command {
         out: Option<String>,
         private: bool,
     },
+    /// `zap bindgen <header.h> [--link KIND:VALUE]... [--only GLOB,...]
+    /// [--module NAME] [--clang PATH] [--out FILE] [-- <clang args>...]` —
+    /// generate a raw, UNSAFE `-sys` binding module from a C header (C FFI,
+    /// FFI-10 / #550). Drives `clang` as a subprocess to parse the header; emits
+    /// an `extern "c":` block + `@repr(c)` structs + `const` enum/`#define`
+    /// values + a `link:` block, canonicalized through `zap fmt`. With no
+    /// `--out`, writes to stdout.
+    Bindgen {
+        header: String,
+        out: Option<String>,
+        /// `KIND:VALUE` linkage directives (`system:z`, `static:pq`, `source:p.c`).
+        links: Vec<String>,
+        /// Comma-separated name globs; empty keeps every main-file declaration.
+        only: Option<String>,
+        /// Override the emitted module label (default `<stem>_sys`).
+        module: Option<String>,
+        /// The `clang` executable (default `clang`).
+        clang: Option<String>,
+        /// Extra args forwarded to clang verbatim (`-I<dir>`, `-D<name>`, …).
+        clang_args: Vec<String>,
+    },
     /// `zap new <name>` — scaffold a new project directory.
     New { name: String },
     /// `zap init` — scaffold `zap.toml` in the current directory.
@@ -301,6 +322,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             check: rest.iter().any(|a| a == "--check"),
         }),
         "doc" => parse_doc(rest),
+        "bindgen" => parse_bindgen(rest),
         "new" => match first_positional(rest) {
             Some(name) => Ok(Command::New { name }),
             None => Err("`zap new` needs a project name: `zap new <name>`".to_string()),
@@ -652,6 +674,76 @@ fn parse_doc(args: &[String]) -> Result<Command, String> {
     })
 }
 
+/// Parse `zap bindgen <header> [--link KIND:VALUE]... [--only GLOB,...]
+/// [--module NAME] [--clang PATH] [--out FILE] [-- <clang args>...]`.
+/// Everything after a bare `--` is forwarded to clang verbatim.
+fn parse_bindgen(args: &[String]) -> Result<Command, String> {
+    let mut header: Option<String> = None;
+    let mut out: Option<String> = None;
+    let mut links: Vec<String> = Vec::new();
+    let mut only: Option<String> = None;
+    let mut module: Option<String> = None;
+    let mut clang: Option<String> = None;
+    let mut clang_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => {
+                clang_args.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            "--out" | "-o" => {
+                out = Some(need_value(args, i, "--out")?.clone());
+                i += 1;
+            }
+            "--link" => {
+                links.push(need_value(args, i, "--link")?.clone());
+                i += 1;
+            }
+            "--only" => {
+                only = Some(need_value(args, i, "--only")?.clone());
+                i += 1;
+            }
+            "--module" => {
+                module = Some(need_value(args, i, "--module")?.clone());
+                i += 1;
+            }
+            "--clang" => {
+                clang = Some(need_value(args, i, "--clang")?.clone());
+                i += 1;
+            }
+            flag if flag.starts_with('-') && flag != "-" => {
+                return Err(format!(
+                    "unknown flag `{flag}` (clang args go after a bare `--`)"
+                ));
+            }
+            f => {
+                if header.is_some() {
+                    return Err(format!("unexpected extra argument `{f}`"));
+                }
+                header = Some(f.to_string());
+            }
+        }
+        i += 1;
+    }
+    let header = header.ok_or_else(|| "needs a C header: `zap bindgen <header.h>`".to_string())?;
+    Ok(Command::Bindgen {
+        header,
+        out,
+        links,
+        only,
+        module,
+        clang,
+        clang_args,
+    })
+}
+
+/// The value after flag `args[i]`, or an error naming the flag.
+fn need_value<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a String, String> {
+    args.get(i + 1)
+        .ok_or_else(|| format!("`{flag}` needs a value"))
+}
+
 /// Parse `zap inspect <pid> [--gc | --profile [--seconds N]]` (ticket #77/#78,
 /// D-0058). Exactly one positional (the pid); `--gc`/`-g` selects the SIGUSR1
 /// (GC-stats) action, `--profile` the SIGUSR2 (CPU-profile toggle) action, over
@@ -720,6 +812,63 @@ fn positionals(args: &[String]) -> Vec<String> {
 /// `zap fmt` (D-0037). With no paths, formats stdin to stdout. With paths,
 /// rewrites `.zap` files in place (directories are walked recursively). `--check`
 /// writes nothing and exits non-zero if any input is not already formatted.
+/// `zap bindgen` — generate a raw `-sys` binding module from a C header
+/// (C FFI, FFI-10 / #550). Drives clang as a subprocess; emits through `zap fmt`.
+#[allow(clippy::too_many_arguments)]
+fn cmd_bindgen(
+    header: String,
+    out: Option<String>,
+    links: Vec<String>,
+    only: Option<String>,
+    module: Option<String>,
+    clang: Option<String>,
+    clang_args: Vec<String>,
+) -> ExitCode {
+    let mut opts = zapc_bindgen::GenOptions::new(&header);
+    if let Some(c) = clang {
+        opts.clang = c;
+    }
+    opts.clang_args = clang_args;
+    opts.module = module;
+    if let Some(spec) = only {
+        opts.only = zapc_bindgen::GlobSet::parse(&spec);
+    }
+    for l in &links {
+        match zapc_bindgen::parse_link_arg(l) {
+            Some(d) => opts.links.push(d),
+            None => {
+                eprintln!(
+                    "zap bindgen: bad --link `{l}` (expected system:NAME | static:NAME | source:PATH)"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
+    match zapc_bindgen::generate(&opts) {
+        Ok(src) => match out {
+            Some(path) => match fs::write(&path, &src) {
+                Ok(()) => {
+                    eprintln!("zap bindgen: wrote {path}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("zap bindgen: {path}: {e}");
+                    ExitCode::from(2)
+                }
+            },
+            None => {
+                print!("{src}");
+                ExitCode::SUCCESS
+            }
+        },
+        Err(e) => {
+            // `e` renders as `error[ZAPnnnn]: message`.
+            eprintln!("zap bindgen: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 fn cmd_fmt(paths: Vec<String>, check: bool) -> ExitCode {
     use std::io::Read;
 
@@ -1220,6 +1369,15 @@ pub fn execute(cmd: Command) -> ExitCode {
             Err(code) => code,
         },
         Command::Fmt { paths, check } => cmd_fmt(paths, check),
+        Command::Bindgen {
+            header,
+            out,
+            links,
+            only,
+            module,
+            clang,
+            clang_args,
+        } => cmd_bindgen(header, out, links, only, module, clang, clang_args),
         Command::Doc {
             file,
             format,
@@ -1929,6 +2087,19 @@ documentation:
       --out <dir>       output directory for html/md (default: doc)
       --json            alias for --format json (emit the model to stdout)
       --private         include _-prefixed (private, D-0028) declarations
+
+C FFI (experimental):
+  bindgen <header.h>    generate a raw -sys binding module from a C header
+                        (FFI-10 / #550): an extern \"c\": block + @repr(c) structs
+                        + const enum/#define values, canonicalized through fmt.
+                        Needs `clang` on PATH (used only to parse the header)
+      --link KIND:VALUE populate the link: block (system:z | static:pq |
+                        source:csrc/shim.c); repeatable
+      --only GLOB,...   keep only declarations whose name matches a glob
+      --module NAME     module label for the header comment (default <stem>_sys)
+      --clang PATH      clang executable to use (default: clang)
+      --out FILE        write to FILE (default: stdout)
+      -- <args>...      forward the rest to clang (e.g. -I<dir> -D<name>)
 ";
 
 #[cfg(test)]

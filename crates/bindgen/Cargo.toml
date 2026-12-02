@@ -1,0 +1,31 @@
+# The C header → Zap binding generator (`zap bindgen`, C FFI, FFI-10 / #550;
+# docs/design/c-ffi.md §15 item 11). It emits a raw, UNSAFE `-sys` module —
+# an `extern "c":` block + `@repr(c)` structs + `const` enum/`#define` values +
+# a `link:` block — from a C header, using only the FFI surface that FFI-1..FFI-7
+# already shipped. The output is a text emitter, canonicalized through the shipped
+# `zap fmt`, so it is formatter-stable by construction.
+#
+# NO external dependencies (the toolchain ships none beyond LLVM): the C header is
+# parsed by driving the already-required `clang` as a subprocess (`-ast-dump=json`
+# + `-dM -E`), and that JSON is read with the in-house `zapc_json` codec — NOT
+# `serde_json` (the maintainer's "in-tree serde_json" ruling means the in-tree
+# codec; `zapc_json` is it, and it keeps the zero-new-dependency promise).
+[package]
+name = "zapc_bindgen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "zapc_bindgen"
+path = "src/lib.rs"
+
+[dependencies]
+# Stable ZAPnnnn diagnostic codes (ZAP5170-5172 for the tool's hard errors).
+zapc_diag = { path = "../diag" }
+# The in-house JSON codec — reads clang's `-ast-dump=json`. No `serde`.
+zapc_json = { path = "../json" }
+# The canonical formatter — the generated text is run through it so the output
+# is `zap fmt`-canonical by construction (and passes the `zap fmt --check` gate).
+zapc_fmt = { path = "../fmt" }

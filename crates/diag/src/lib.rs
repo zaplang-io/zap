@@ -1277,6 +1277,29 @@ define_codes! {
          A mismatched, non-literal, or missing/surplus sentinel, or any other \
          misuse of `ffi.callback`, is rejected here.";
 
+    // ZAP5170-5172 are the FFI-10 `zap bindgen` header→binding generator
+    // (#550, docs/design/c-ffi.md §15 item 11). They are *tool* conditions
+    // reported by the `zap bindgen` subcommand (not source-compile diagnostics):
+    // the header is read, clang is driven as a subprocess to parse it, and the
+    // emitted `-sys` module is produced. An *unsupported C construct* is never
+    // one of these — it becomes a skip-with-`# NOTE:` comment in the output.
+    ZAP5170 = 5170 : "bindgen: C header not found",
+        "`zap bindgen <header>` (C FFI, FFI-10 / #550, docs/design/c-ffi.md §15) \
+         could not read the C header at the given path. Check the spelling and \
+         that the file exists; pass include directories the header needs with \
+         `-I<dir>` (forwarded to clang).";
+    ZAP5171 = 5171 : "bindgen: `clang` could not be run",
+        "`zap bindgen` (C FFI, FFI-10 / #550) parses the C header by running \
+         `clang` as a subprocess (the chosen engine — no libclang dependency). \
+         The `clang` program could not be launched. Install clang (the C-FFI \
+         build/link toolchain already requires a C compiler) and ensure it is on \
+         `PATH`, or pass `--clang <path>`.";
+    ZAP5172 = 5172 : "bindgen: clang failed to parse the header",
+        "`zap bindgen` (C FFI, FFI-10 / #550) ran `clang` but it reported errors \
+         parsing the header, so no bindings were generated. The clang diagnostics \
+         are shown; the header likely needs extra include paths (`-I<dir>`) or \
+         macro definitions (`-D<name>`), which `zap bindgen` forwards to clang.";
+
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",
         "The front-end accepted the program but it could not be lowered to IR. \

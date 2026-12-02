@@ -136,8 +136,16 @@ vendored C file, with the `<lib>-sys` (unsafe) + `<lib>` (safe) two-layer packag
 convention (FFI-7 / #547; SPEC §13.7), and the **per-library allocator-hook**
 surface — `ffi.allocator()` and the `Allocator` accounting handle that routes a C
 library's own malloc/free/realloc hooks to an accounted, system-`malloc`-backed
-passthrough with a soft byte limit (FFI-8 / #548; SPEC §13.8). Everything else under
-"Runtime / ABI" remains **Internal** (§4) and may change in any release.
+passthrough with a soft byte limit (FFI-8 / #548; SPEC §13.8), and the
+**header→binding generator** — the `zap bindgen <header>` tooling subcommand that
+emits a raw, unsafe `-sys` module (`extern "c":` + `@repr(c)` + `const` enum/
+`#define` values + a `link:` block) from a C header over a curated subset,
+canonicalized through `zap fmt` (FFI-10 / #550; SPEC §13.10). `zap bindgen` drives
+`clang` as a subprocess to parse the header, so `clang` is a **generate-time**
+requirement — it is not needed to build the compiler or to use a generated
+binding, and the generated `-sys` layer is itself unsafe (wrap it per §11).
+Everything else under "Runtime / ABI" remains **Internal** (§4) and may change in
+any release.
 
 ---
 

@@ -1,0 +1,807 @@
+{
+  "id": "0x7f9b2a836008",
+  "kind": "TranslationUnitDecl",
+  "loc": {},
+  "range": {
+    "begin": {},
+    "end": {}
+  },
+  "inner": [
+    {
+      "id": "0x7f9b2a836be0",
+      "kind": "TypedefDecl",
+      "loc": {},
+      "range": {
+        "begin": {},
+        "end": {}
+      },
+      "isImplicit": true,
+      "name": "__int128_t",
+      "type": {
+        "qualType": "__int128"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a8365d0",
+          "kind": "BuiltinType",
+          "type": {
+            "qualType": "__int128"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a836c50",
+      "kind": "TypedefDecl",
+      "loc": {},
+      "range": {
+        "begin": {},
+        "end": {}
+      },
+      "isImplicit": true,
+      "name": "__uint128_t",
+      "type": {
+        "qualType": "unsigned __int128"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a8365f0",
+          "kind": "BuiltinType",
+          "type": {
+            "qualType": "unsigned __int128"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a836f60",
+      "kind": "TypedefDecl",
+      "loc": {},
+      "range": {
+        "begin": {},
+        "end": {}
+      },
+      "isImplicit": true,
+      "name": "__NSConstantString",
+      "type": {
+        "qualType": "struct __NSConstantString_tag"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a836d30",
+          "kind": "RecordType",
+          "type": {
+            "qualType": "struct __NSConstantString_tag"
+          },
+          "decl": {
+            "id": "0x7f9b2a836ca8",
+            "kind": "RecordDecl",
+            "name": "__NSConstantString_tag"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a836888",
+      "kind": "TypedefDecl",
+      "loc": {},
+      "range": {
+        "begin": {},
+        "end": {}
+      },
+      "isImplicit": true,
+      "name": "__builtin_ms_va_list",
+      "type": {
+        "qualType": "char *"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a836840",
+          "kind": "PointerType",
+          "type": {
+            "qualType": "char *"
+          },
+          "inner": [
+            {
+              "id": "0x7f9b2a8360b0",
+              "kind": "BuiltinType",
+              "type": {
+                "qualType": "char"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a836b70",
+      "kind": "TypedefDecl",
+      "loc": {},
+      "range": {
+        "begin": {},
+        "end": {}
+      },
+      "isImplicit": true,
+      "name": "__builtin_va_list",
+      "type": {
+        "qualType": "struct __va_list_tag[1]"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a836b20",
+          "kind": "ConstantArrayType",
+          "type": {
+            "qualType": "struct __va_list_tag[1]"
+          },
+          "size": 1,
+          "inner": [
+            {
+              "id": "0x7f9b2a836960",
+              "kind": "RecordType",
+              "type": {
+                "qualType": "struct __va_list_tag"
+              },
+              "decl": {
+                "id": "0x7f9b2a8368e0",
+                "kind": "RecordDecl",
+                "name": "__va_list_tag"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a896e00",
+      "kind": "EnumDecl",
+      "loc": {
+        "offset": 437,
+        "file": "demo.h",
+        "line": 9,
+        "col": 6,
+        "tokLen": 11
+      },
+      "range": {
+        "begin": {
+          "offset": 432,
+          "col": 1,
+          "tokLen": 4
+        },
+        "end": {
+          "offset": 484,
+          "col": 53,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_status",
+      "inner": [
+        {
+          "id": "0x7f9b2a896ec0",
+          "kind": "EnumConstantDecl",
+          "loc": {
+            "offset": 451,
+            "col": 20,
+            "tokLen": 7
+          },
+          "range": {
+            "begin": {
+              "offset": 451,
+              "col": 20,
+              "tokLen": 7
+            },
+            "end": {
+              "offset": 451,
+              "col": 20,
+              "tokLen": 7
+            }
+          },
+          "name": "DEMO_OK",
+          "type": {
+            "qualType": "int"
+          }
+        },
+        {
+          "id": "0x7f9b2a896f58",
+          "kind": "EnumConstantDecl",
+          "loc": {
+            "offset": 460,
+            "col": 29,
+            "tokLen": 8
+          },
+          "range": {
+            "begin": {
+              "offset": 460,
+              "col": 29,
+              "tokLen": 8
+            },
+            "end": {
+              "offset": 471,
+              "col": 40,
+              "tokLen": 1
+            }
+          },
+          "name": "DEMO_ERR",
+          "type": {
+            "qualType": "int"
+          },
+          "inner": [
+            {
+              "id": "0x7f9b2a896f38",
+              "kind": "ConstantExpr",
+              "range": {
+                "begin": {
+                  "offset": 471,
+                  "col": 40,
+                  "tokLen": 1
+                },
+                "end": {
+                  "offset": 471,
+                  "col": 40,
+                  "tokLen": 1
+                }
+              },
+              "type": {
+                "qualType": "int"
+              },
+              "valueCategory": "prvalue",
+              "value": "5",
+              "inner": [
+                {
+                  "id": "0x7f9b2a896f18",
+                  "kind": "IntegerLiteral",
+                  "range": {
+                    "begin": {
+                      "offset": 471,
+                      "col": 40,
+                      "tokLen": 1
+                    },
+                    "end": {
+                      "offset": 471,
+                      "col": 40,
+                      "tokLen": 1
+                    }
+                  },
+                  "type": {
+                    "qualType": "int"
+                  },
+                  "valueCategory": "prvalue",
+                  "value": "5"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "0x7f9b2a896fb0",
+          "kind": "EnumConstantDecl",
+          "loc": {
+            "offset": 474,
+            "col": 43,
+            "tokLen": 9
+          },
+          "range": {
+            "begin": {
+              "offset": 474,
+              "col": 43,
+              "tokLen": 9
+            },
+            "end": {
+              "offset": 474,
+              "col": 43,
+              "tokLen": 9
+            }
+          },
+          "name": "DEMO_BUSY",
+          "type": {
+            "qualType": "int"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a897008",
+      "kind": "RecordDecl",
+      "loc": {
+        "offset": 495,
+        "line": 11,
+        "col": 8,
+        "tokLen": 10
+      },
+      "range": {
+        "begin": {
+          "offset": 488,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 554,
+          "line": 15,
+          "col": 1,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_point",
+      "tagUsed": "struct",
+      "completeDefinition": true,
+      "inner": [
+        {
+          "id": "0x7f9b2a8970c8",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 516,
+            "line": 12,
+            "col": 9,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 512,
+              "col": 5,
+              "tokLen": 3
+            },
+            "end": {
+              "offset": 516,
+              "col": 9,
+              "tokLen": 1
+            }
+          },
+          "name": "x",
+          "type": {
+            "qualType": "int"
+          }
+        },
+        {
+          "id": "0x7f9b2a897130",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 528,
+            "line": 13,
+            "col": 10,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 523,
+              "col": 5,
+              "tokLen": 4
+            },
+            "end": {
+              "offset": 528,
+              "col": 10,
+              "tokLen": 1
+            }
+          },
+          "name": "y",
+          "type": {
+            "qualType": "long"
+          }
+        },
+        {
+          "id": "0x7f9b2a897198",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 547,
+            "line": 14,
+            "col": 17,
+            "tokLen": 5
+          },
+          "range": {
+            "begin": {
+              "offset": 535,
+              "col": 5,
+              "tokLen": 5
+            },
+            "end": {
+              "offset": 547,
+              "col": 17,
+              "tokLen": 5
+            }
+          },
+          "name": "label",
+          "type": {
+            "qualType": "const char *"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a8971e8",
+      "kind": "RecordDecl",
+      "loc": {
+        "offset": 565,
+        "line": 17,
+        "col": 8,
+        "tokLen": 8
+      },
+      "range": {
+        "begin": {
+          "offset": 558,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 565,
+          "col": 8,
+          "tokLen": 8
+        }
+      },
+      "name": "demo_ctx",
+      "tagUsed": "struct"
+    },
+    {
+      "id": "0x7f9b2a897408",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 626,
+        "line": 19,
+        "col": 5,
+        "tokLen": 8
+      },
+      "range": {
+        "begin": {
+          "offset": 622,
+          "col": 1,
+          "tokLen": 3
+        },
+        "end": {
+          "offset": 647,
+          "col": 26,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_add",
+      "mangledName": "_demo_add",
+      "type": {
+        "qualType": "int (int, int)"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a8972a8",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 639,
+            "col": 18,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 635,
+              "col": 14,
+              "tokLen": 3
+            },
+            "end": {
+              "offset": 639,
+              "col": 18,
+              "tokLen": 1
+            }
+          },
+          "name": "a",
+          "type": {
+            "qualType": "int"
+          }
+        },
+        {
+          "id": "0x7f9b2a897328",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 646,
+            "col": 25,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 642,
+              "col": 21,
+              "tokLen": 3
+            },
+            "end": {
+              "offset": 646,
+              "col": 25,
+              "tokLen": 1
+            }
+          },
+          "name": "b",
+          "type": {
+            "qualType": "int"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a897768",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 657,
+        "line": 20,
+        "col": 8,
+        "tokLen": 10
+      },
+      "range": {
+        "begin": {
+          "offset": 650,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 703,
+          "col": 54,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_scale",
+      "mangledName": "_demo_scale",
+      "type": {
+        "qualType": "double (struct demo_point *, double)"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a8975c8",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 687,
+            "col": 38,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 668,
+              "col": 19,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 687,
+              "col": 38,
+              "tokLen": 1
+            }
+          },
+          "name": "p",
+          "type": {
+            "qualType": "struct demo_point *"
+          }
+        },
+        {
+          "id": "0x7f9b2a897648",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 697,
+            "col": 48,
+            "tokLen": 6
+          },
+          "range": {
+            "begin": {
+              "offset": 690,
+              "col": 41,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 697,
+              "col": 48,
+              "tokLen": 6
+            }
+          },
+          "name": "factor",
+          "type": {
+            "qualType": "double"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a8979e8",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 723,
+        "line": 21,
+        "col": 18,
+        "tokLen": 9
+      },
+      "range": {
+        "begin": {
+          "offset": 706,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 749,
+          "col": 44,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_open",
+      "mangledName": "_demo_open",
+      "type": {
+        "qualType": "struct demo_ctx *(const char *)"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a897838",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 745,
+            "col": 40,
+            "tokLen": 4
+          },
+          "range": {
+            "begin": {
+              "offset": 733,
+              "col": 28,
+              "tokLen": 5
+            },
+            "end": {
+              "offset": 745,
+              "col": 40,
+              "tokLen": 4
+            }
+          },
+          "name": "path",
+          "type": {
+            "qualType": "const char *"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a897bd0",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 757,
+        "line": 22,
+        "col": 6,
+        "tokLen": 10
+      },
+      "range": {
+        "begin": {
+          "offset": 752,
+          "col": 1,
+          "tokLen": 4
+        },
+        "end": {
+          "offset": 786,
+          "col": 35,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_close",
+      "mangledName": "_demo_close",
+      "type": {
+        "qualType": "void (struct demo_ctx *)"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a897ac0",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 785,
+            "col": 34,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 768,
+              "col": 17,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 785,
+              "col": 34,
+              "tokLen": 1
+            }
+          },
+          "name": "c",
+          "type": {
+            "qualType": "struct demo_ctx *"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a897e00",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 798,
+        "line": 23,
+        "col": 10,
+        "tokLen": 10
+      },
+      "range": {
+        "begin": {
+          "offset": 789,
+          "col": 1,
+          "tokLen": 8
+        },
+        "end": {
+          "offset": 828,
+          "col": 40,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_count",
+      "mangledName": "_demo_count",
+      "type": {
+        "qualType": "unsigned int (struct demo_point)"
+      },
+      "inner": [
+        {
+          "id": "0x7f9b2a897ca0",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 827,
+            "col": 39,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 809,
+              "col": 21,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 827,
+              "col": 39,
+              "tokLen": 1
+            }
+          },
+          "name": "p",
+          "type": {
+            "qualType": "struct demo_point"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f9b2a897fa0",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 835,
+        "line": 24,
+        "col": 5,
+        "tokLen": 11
+      },
+      "range": {
+        "begin": {
+          "offset": 831,
+          "col": 1,
+          "tokLen": 3
+        },
+        "end": {
+          "offset": 867,
+          "col": 37,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_printf",
+      "mangledName": "_demo_printf",
+      "type": {
+        "qualType": "int (const char *, ...)"
+      },
+      "variadic": true,
+      "inner": [
+        {
+          "id": "0x7f9b2a897ec8",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 859,
+            "col": 29,
+            "tokLen": 3
+          },
+          "range": {
+            "begin": {
+              "offset": 847,
+              "col": 17,
+              "tokLen": 5
+            },
+            "end": {
+              "offset": 859,
+              "col": 29,
+              "tokLen": 3
+            }
+          },
+          "name": "fmt",
+          "type": {
+            "qualType": "const char *"
+          }
+        }
+      ]
+    }
+  ]
+}
