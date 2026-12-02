@@ -310,6 +310,34 @@ Beyond the language itself, a few standard-library functions deviate from their
 closest CPython equivalent. This section is new and deliberately partial — a
 fuller stdlib-parity triage is planned, which may move or prune smaller entries.
 
+### `math` (epic #1769; D-0234, decisions/stdlib/1773-math-domain-range.md, 1775-math-variadic-surface.md)
+
+Zap's `math` tracks CPython's `math` closely after the #1769 parity pass, with a
+few deliberate departures:
+
+- **`floor` / `ceil` / `trunc` return `float64`, not `int`** (D-0234). The scalar
+  and the element-wise array-mapped forms (#505) keep a single return type; use
+  `int(math.floor(x))` for the integer.
+- **Range (overflow) errors raise `ArithmeticError`, not a dedicated
+  `OverflowError`** (decisions/stdlib/1773). A domain violation raises
+  `ValueError` exactly as in CPython (`sqrt(-1.0)`, `log(0.0)`, `acos(2.0)`, …); a
+  range overflow (`exp(1000.0)`, `pow(10.0, 400.0)`, `gamma(172.0)`, …) raises
+  `ArithmeticError` — Zap has no distinct `OverflowError` (which in CPython is an
+  `ArithmeticError` subclass), and the integer-math group already uses
+  `ArithmeticError`. A quiet `NaN` argument propagates (`sqrt(nan)` is `nan`), as
+  in CPython.
+- **The element-wise array forms stay IEEE** — `math.sqrt(arr)` over an `array`
+  does not raise per element; only the scalar forms raise.
+- **The integer-math group operates on the signed 64-bit domain.** A `bigint`
+  argument is rejected (no arbitrary-precision path); a result that overflows
+  `int64` raises `ArithmeticError` (`factorial(21)`, a `lcm`/`comb`/`perm`
+  overflow, `gcd(INT64_MIN, 0)`).
+- **`hypot` / `gcd` / `lcm` are positional-only** (as in CPython): keyword
+  arguments are rejected. All other functions accept their CPython-conventional
+  parameter names as keywords (a Zap convenience).
+- `math.round` (half away from zero) and the element-wise array mapping of some
+  functions (#505) are Zap-only extras.
+
 ### `str.translate` key form (#1034, D-0214; #1637)
 
 Zap's `str.translate(table)` takes a `dict[str, str]` keyed by **1-character

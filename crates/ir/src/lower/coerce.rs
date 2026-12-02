@@ -199,7 +199,10 @@ impl<'a> FnLower<'a> {
             // `uitofp` for an unsigned source so a `uint64` above `INT64_MAX`
             // converts to the right magnitude (reached by `/` on unsigned
             // operands, which promotes to `f64`); `sitofp` otherwise (#552).
-            let kind = if from.is_unsigned() {
+            // `bool` (`i1`) is an unsigned 0/1: it must widen to `0.0`/`1.0`, so
+            // it uses `uitofp` too — a signed i1 `True` would `sitofp` to `-1.0`
+            // (the `math.copysign(2.0, True)` bug, #1770).
+            let kind = if from.is_unsigned() || from == Ty::I1 {
                 CastKind::UIToFP
             } else {
                 CastKind::SIToFP

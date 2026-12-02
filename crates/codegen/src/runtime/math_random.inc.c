@@ -15,18 +15,87 @@
  * ========================================================================== */
 
 /* --- math: libm wrappers --------------------------------------------------- */
-/* `math.pow` reuses `zap_powf` (declared with the scalar numeric helpers). */
-double zap_math_sqrt(double x) { return sqrt(x); }
-double zap_math_exp(double x) { return exp(x); }
-double zap_math_log(double x) { return log(x); }
-double zap_math_log2(double x) { return log2(x); }
-double zap_math_log10(double x) { return log10(x); }
-double zap_math_sin(double x) { return sin(x); }
-double zap_math_cos(double x) { return cos(x); }
-double zap_math_tan(double x) { return tan(x); }
-double zap_math_asin(double x) { return asin(x); }
-double zap_math_acos(double x) { return acos(x); }
-double zap_math_atan(double x) { return atan(x); }
+/* Domain / range errors (#1773, amends D-0234). Since catchable errors shipped
+ * (#1566), the scalar `math.*` functions raise like CPython instead of yielding
+ * NaN/inf: a domain violation raises a catchable `ValueError` ("math domain
+ * error"); a result that overflows the IEEE double range raises a catchable
+ * `ArithmeticError` ("math range error"). CPython's `OverflowError` is a
+ * subclass of `ArithmeticError`; Zap has no distinct `OverflowError`, so the
+ * range error reuses `ArithmeticError`, the type the integer-math group already
+ * raises. A *quiet NaN argument propagates* (never raises), matching CPython
+ * (`sqrt(nan)` is `nan`). The guards are explicit and errno-free: libm's errno
+ * convention for poles vs. overflow is not portable, and the standalone
+ * ASan/UBSan harness (`crates/codegen/tests/zapmath_test.c`) must be
+ * deterministic. The #505 element-wise *array* forms keep IEEE results — they
+ * lower through `ArrayUnaryOp`, a separate kernel path, where per-element
+ * raising is neither practical nor consistent with array math. */
+__attribute__((noreturn)) static void zap_math_domain(void) {
+    static const char m[] = "math domain error";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, sizeof(m) - 1));
+    abort(); /* unreachable: zap_panic_typed unwinds */
+}
+__attribute__((noreturn)) static void zap_math_range(void) {
+    static const char m[] = "math range error";
+    zap_panic_typed(ZAP_EXC_ARITHMETIC_ERROR, zap_str_new(m, sizeof(m) - 1));
+    abort(); /* unreachable */
+}
+
+double zap_math_sqrt(double x) {
+    if (x != x) return x; /* NaN propagates */
+    if (x < 0.0) zap_math_domain();
+    return sqrt(x);
+}
+double zap_math_exp(double x) {
+    double r = exp(x);
+    if (isinf(r) && isfinite(x)) zap_math_range();
+    return r;
+}
+/* log / log2 / log10 share the domain rule: x > 0 (x <= 0 is a domain error —
+ * log(0) is a pole, which CPython reports as a ValueError, not an overflow). */
+static double zap_math_log_dom(double x, double r) {
+    if (x != x) return x;
+    if (x <= 0.0) zap_math_domain();
+    return r;
+}
+double zap_math_log(double x) { return zap_math_log_dom(x, log(x)); }
+double zap_math_log2(double x) { return zap_math_log_dom(x, log2(x)); }
+double zap_math_log10(double x) { return zap_math_log_dom(x, log10(x)); }
+/* math.log(x, base) = log(x) / log(base) (#1775). CPython: x > 0 and base > 0
+ * (else ValueError); base == 1 divides by zero -> ZeroDivisionError. */
+double zap_math_log_base(double x, double base) {
+    if (x != x) return x;
+    if (base != base) return base;
+    if (x <= 0.0 || base <= 0.0) zap_math_domain();
+    double lb = log(base);
+    if (lb == 0.0) { /* base == 1.0 */
+        static const char m[] = "float division by zero";
+        zap_panic_typed(ZAP_EXC_ZERO_DIVISION_ERROR, zap_str_new(m, sizeof(m) - 1));
+    }
+    return log(x) / lb;
+}
+double zap_math_sin(double x) {
+    if (isinf(x)) zap_math_domain(); /* sin(nan)=nan propagates; sin(+/-inf) is a domain error */
+    return sin(x);
+}
+double zap_math_cos(double x) {
+    if (isinf(x)) zap_math_domain();
+    return cos(x);
+}
+double zap_math_tan(double x) {
+    if (isinf(x)) zap_math_domain();
+    return tan(x);
+}
+double zap_math_asin(double x) {
+    if (x != x) return x;
+    if (x < -1.0 || x > 1.0) zap_math_domain();
+    return asin(x);
+}
+double zap_math_acos(double x) {
+    if (x != x) return x;
+    if (x < -1.0 || x > 1.0) zap_math_domain();
+    return acos(x);
+}
+double zap_math_atan(double x) { return atan(x); } /* total on the reals */
 double zap_math_floor(double x) { return floor(x); }
 double zap_math_ceil(double x) { return ceil(x); }
 double zap_math_round(double x) { return round(x); } /* half away from zero */
@@ -101,13 +170,39 @@ int64_t zap_iround_nd(int64_t x, int64_t n) {
     return q * p;
 }
 double zap_math_atan2(double y, double x) { return atan2(y, x); }
-double zap_math_hypot(double a, double b) { return hypot(a, b); }
-double zap_math_fmod(double a, double b) { return fmod(a, b); }
+double zap_math_hypot(double a, double b) { return hypot(a, b); } /* libm hypot is scaled: no spurious overflow */
+/* fmod(x, y): x finite and y != 0 (CPython raises ValueError for fmod(inf, y)
+ * and fmod(x, 0); a NaN operand propagates). */
+double zap_math_fmod(double x, double y) {
+    if (x != x || y != y) return fmod(x, y); /* NaN propagates */
+    if (isinf(x) || y == 0.0) zap_math_domain();
+    return fmod(x, y);
+}
+/* math.pow(x, y): CPython `math.pow` — unlike the `**` operator (`zap_powf`,
+ * IEEE), it raises. A NaN result from non-NaN inputs (a negative base to a
+ * non-integral exponent) is a domain error; a pole (`pow(0, negative)` = inf)
+ * is also a domain error; a finite-input overflow to inf is a range error. */
+double zap_math_pow(double x, double y) {
+    double r = pow(x, y);
+    if (r != r && x == x && y == y) zap_math_domain();
+    if (isinf(r) && isfinite(x) && isfinite(y)) {
+        if (x == 0.0) zap_math_domain(); /* pow(0, negative): pole */
+        zap_math_range();                /* genuine overflow, e.g. pow(10, 400) */
+    }
+    return r;
+}
 /* math.fma(x, y, z): the explicit fused multiply-add (#946, D-0196) — one
  * rounding of x*y + z. C99 `fma` is correctly rounded and uses the hardware FMA
  * where the target has it, so the result is bit-identical across platforms and
- * independent of the implicit-contraction `--fp` policy. */
-double zap_math_fma(double x, double y, double z) { return fma(x, y, z); }
+ * independent of the implicit-contraction `--fp` policy. An invalid operation
+ * (e.g. `fma(inf, 0, 1)` -> NaN from non-NaN inputs) is a domain error; a
+ * finite-input overflow is a range error (CPython `math.fma`, 3.13+). */
+double zap_math_fma(double x, double y, double z) {
+    double r = fma(x, y, z);
+    if (r != r && x == x && y == y && z == z) zap_math_domain();
+    if (isinf(r) && isfinite(x) && isfinite(y) && isfinite(z)) zap_math_range();
+    return r;
+}
 int64_t zap_math_isnan(double x) { return isnan(x) ? 1 : 0; }
 int64_t zap_math_isinf(double x) { return isinf(x) ? 1 : 0; }
 
@@ -124,25 +219,81 @@ int64_t zap_math_isinf(double x) { return isinf(x) ? 1 : 0; }
 double zap_math_degrees(double x) { return x * (180.0 / 3.14159265358979323846); }
 double zap_math_radians(double x) { return x * (3.14159265358979323846 / 180.0); }
 
-/* Hyperbolic. */
-double zap_math_sinh(double x) { return sinh(x); }
-double zap_math_cosh(double x) { return cosh(x); }
+/* Hyperbolic. sinh/cosh overflow to inf on a large finite argument (range
+ * error); tanh/asinh are total. acosh domain is x >= 1; atanh domain is
+ * -1 < x < 1 (the endpoints are poles -> domain error). */
+double zap_math_sinh(double x) {
+    double r = sinh(x);
+    if (isinf(r) && isfinite(x)) zap_math_range();
+    return r;
+}
+double zap_math_cosh(double x) {
+    double r = cosh(x);
+    if (isinf(r) && isfinite(x)) zap_math_range();
+    return r;
+}
 double zap_math_tanh(double x) { return tanh(x); }
 double zap_math_asinh(double x) { return asinh(x); }
-double zap_math_acosh(double x) { return acosh(x); }
-double zap_math_atanh(double x) { return atanh(x); }
+double zap_math_acosh(double x) {
+    if (x != x) return x;
+    if (x < 1.0) zap_math_domain();
+    return acosh(x);
+}
+double zap_math_atanh(double x) {
+    if (x != x) return x;
+    if (x <= -1.0 || x >= 1.0) zap_math_domain(); /* |x| == 1 is a pole */
+    return atanh(x);
+}
 
-/* Accurate variants (small-argument-stable exp/log, base-2 exp, cube root). */
-double zap_math_expm1(double x) { return expm1(x); }
-double zap_math_log1p(double x) { return log1p(x); }
-double zap_math_exp2(double x) { return exp2(x); }
+/* Accurate variants (small-argument-stable exp/log, base-2 exp, cube root).
+ * expm1/exp2 overflow to inf (range error); log1p domain is x > -1 (x <= -1 is
+ * a domain error; x == -1 is a pole). cbrt is total. */
+double zap_math_expm1(double x) {
+    double r = expm1(x);
+    if (isinf(r) && isfinite(x)) zap_math_range();
+    return r;
+}
+double zap_math_log1p(double x) {
+    if (x != x) return x;
+    if (x <= -1.0) zap_math_domain();
+    return log1p(x);
+}
+double zap_math_exp2(double x) {
+    double r = exp2(x);
+    if (isinf(r) && isfinite(x)) zap_math_range();
+    return r;
+}
 double zap_math_cbrt(double x) { return cbrt(x); }
 
 /* Special functions (#973): true gamma, ln|gamma|, error function + complement.
  * libm's `lgamma` returns ln of the absolute value of gamma (the `signgam`
- * global holds the sign, which `math.lgamma` does not expose, matching CPython). */
-double zap_math_gamma(double x) { return tgamma(x); }
-double zap_math_lgamma(double x) { return lgamma(x); }
+ * global holds the sign, which `math.lgamma` does not expose, matching CPython).
+ * gamma has poles at 0 and the negative integers (NaN -> domain error) and
+ * overflows for a large positive argument (range error). lgamma's poles are the
+ * same (it returns +inf there -> domain error); a huge finite argument overflows
+ * (range error). */
+double zap_math_gamma(double x) {
+    if (x != x) return x;
+    double r = tgamma(x);
+    if (r != r) zap_math_domain(); /* negative integer / gamma(-inf): NaN */
+    if (isinf(r)) {
+        /* tgamma returns +/-inf both at a pole (0, where it is a domain error)
+         * and on genuine overflow (gamma(172), a range error). */
+        if (x <= 0.0 && x == floor(x)) zap_math_domain(); /* pole at 0 */
+        if (isfinite(x)) zap_math_range();                /* gamma(172) overflow */
+        /* else x == +inf: gamma(inf) == inf, no raise */
+    }
+    return r;
+}
+double zap_math_lgamma(double x) {
+    if (x != x) return x;
+    double r = lgamma(x);
+    if (isinf(r)) {
+        if (x <= 0.0 && x == floor(x)) zap_math_domain(); /* pole at 0 / negative integer */
+        if (isfinite(x)) zap_math_range();                /* lgamma(1e308) overflow */
+    }
+    return r;
+}
 double zap_math_erf(double x) { return erf(x); }
 double zap_math_erfc(double x) { return erfc(x); }
 
@@ -150,19 +301,78 @@ double zap_math_erfc(double x) { return erfc(x); }
 int64_t zap_math_isfinite(double x) { return isfinite(x) ? 1 : 0; }
 double zap_math_copysign(double x, double y) { return copysign(x, y); }
 double zap_math_nextafter(double x, double y) { return nextafter(x, y); }
-double zap_math_remainder(double x, double y) { return remainder(x, y); }
+/* nextafter(x, y, steps) (#1775): the value `steps` steps after x towards y.
+ * steps must be a non-negative integer (negative -> ValueError); steps == 0
+ * returns x. Applies nextafter iteratively, stopping once the value is stable
+ * (reached y or +/-inf), so a large `steps` past y terminates. */
+double zap_math_nextafter_steps(double x, double y, int64_t steps) {
+    if (steps < 0) {
+        static const char m[] = "math.nextafter(): steps must be a non-negative integer";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, sizeof(m) - 1));
+    }
+    if (steps == 0) return x;
+    double r = x;
+    for (int64_t i = 0; i < steps; i++) {
+        double nx = nextafter(r, y);
+        r = nx;
+        if (nx == y || isinf(nx) || nx != nx) break; /* stable: reached y / inf / nan */
+    }
+    return r;
+}
+double zap_math_remainder(double x, double y) {
+    if (x != x || y != y) return remainder(x, y); /* NaN propagates */
+    if (isinf(x) || y == 0.0) zap_math_domain();
+    return remainder(x, y);
+}
 
 /* ldexp(x, e) = x * 2**e. The exponent is a Zap `int`; clamp to the C `int`
- * range so an out-of-range magnitude saturates to 0/inf (as libm already would
- * for any representable but extreme exponent) instead of invoking UB on the
- * narrowing conversion. */
+ * range so an out-of-range magnitude saturates to 0/inf on the narrowing
+ * conversion instead of invoking UB. An overflow to inf from a finite non-zero
+ * argument is a range error (CPython: OverflowError). */
 double zap_math_ldexp(double x, int64_t e) {
     if (e > 2147483647LL) {
         e = 2147483647LL;
     } else if (e < -2147483648LL) {
         e = -2147483648LL;
     }
-    return ldexp(x, (int)e);
+    double r = ldexp(x, (int)e);
+    if (isinf(r) && isfinite(x) && x != 0.0) zap_math_range();
+    return r;
+}
+
+/* --- math: #1775 classification / sign / adjacency additions --------------- */
+/* ulp(x): the value of the least significant bit of x (CPython `math.ulp`).
+ * ulp(nan)=nan, ulp(inf)=inf, ulp(0)=smallest subnormal. */
+double zap_math_ulp(double x) {
+    if (x != x) return x;
+    x = fabs(x);
+    if (isinf(x)) return x;
+    if (x == 0.0) return nextafter(0.0, 1.0); /* smallest positive subnormal */
+    double up = nextafter(x, INFINITY);
+    if (isinf(up)) return x - nextafter(x, -INFINITY); /* x == DBL_MAX */
+    return up - x;
+}
+/* fmax/fmin(x, y) (3.15): the larger/smaller value, ignoring a single NaN
+ * (C `fmax`/`fmin` already do this; two NaNs yield NaN). */
+double zap_math_fmax(double x, double y) { return fmax(x, y); }
+double zap_math_fmin(double x, double y) { return fmin(x, y); }
+/* isnormal/issubnormal/signbit (3.15). signbit(-0.0) is True. */
+int64_t zap_math_isnormal(double x) { return isnormal(x) ? 1 : 0; }
+int64_t zap_math_issubnormal(double x) { return fpclassify(x) == FP_SUBNORMAL ? 1 : 0; }
+int64_t zap_math_signbit(double x) { return signbit(x) ? 1 : 0; }
+
+/* Checked unsigned-to-signed narrowing for the integer-math group (#1771): a
+ * `uint64`/`usize` argument whose value exceeds INT64_MAX cannot be represented
+ * in the signed 64-bit domain these functions operate on. Reinterpreting its
+ * bit pattern would read it as a negative number (the "argument must be
+ * non-negative" bug); instead raise a clear ArithmeticError. */
+int64_t zap_math_checked_u64_as_i64(uint64_t w) {
+    if (w > (uint64_t)INT64_MAX) {
+        static const char m[] =
+            "math: argument too large for the signed 64-bit integer domain";
+        zap_panic_typed(ZAP_EXC_ARITHMETIC_ERROR, zap_str_new(m, sizeof(m) - 1));
+    }
+    return (int64_t)w;
 }
 
 /* modf(x) -> (frac, int_part); frexp(x) -> (mantissa, exponent). Each component
@@ -187,10 +397,14 @@ int64_t zap_math_frexp_exp(double x) {
     return (int64_t)e;
 }
 
-/* isclose(a, b, rel_tol, abs_tol) — CPython `math.isclose` semantics:
- * |a-b| <= max(rel_tol * max(|a|, |b|), abs_tol). Identical values (incl. two
- * equal infinities) are always close; a lone infinity never is; a NaN operand
- * is never close (the `<=` is false). A negative tolerance raises ValueError. */
+/* isclose(a, b, rel_tol, abs_tol) — CPython `math.isclose` semantics, as the
+ * disjunction of three independent conditions (NOT a single folded maximum):
+ *   |a-b| <= |rel_tol*b|  ||  |a-b| <= |rel_tol*a|  ||  |a-b| <= abs_tol
+ * Folding the two tolerances into one `max(rel_tol*..., abs_tol)` is wrong when
+ * `rel_tol` is NaN: the NaN would poison the maximum and hide a satisfiable
+ * `abs_tol` (#1772). Identical values (incl. two equal infinities) are always
+ * close; a lone infinity never is; a NaN operand is never close. A negative
+ * tolerance raises ValueError. */
 int64_t zap_math_isclose(double a, double b, double rel_tol, double abs_tol) {
     if (rel_tol < 0.0 || abs_tol < 0.0) {
         const char *m = "math.isclose(): tolerances must be non-negative";
@@ -203,11 +417,7 @@ int64_t zap_math_isclose(double a, double b, double rel_tol, double abs_tol) {
         return 0; /* a != b with an infinity involved is never close */
     }
     double diff = fabs(b - a);
-    double tol = rel_tol * fmax(fabs(a), fabs(b));
-    if (tol < abs_tol) {
-        tol = abs_tol;
-    }
-    return (diff <= tol) ? 1 : 0; /* a NaN operand makes diff NaN -> false -> 0 */
+    return (diff <= fabs(rel_tol * b) || diff <= fabs(rel_tol * a) || diff <= abs_tol) ? 1 : 0;
 }
 
 /* Integer-math helpers. gcd over unsigned words (INT64_MIN-safe magnitudes). */
@@ -235,10 +445,16 @@ __attribute__((noreturn)) static void zap_math_int_overflow(const char *who) {
 }
 
 /* gcd(a, b): greatest common divisor of the magnitudes, always >= 0 (Python
- * `math.gcd`). gcd(0, 0) == 0. Total — never raises. (The sole unrepresentable
- * result, gcd(INT64_MIN, 0) == 2**63, wraps to INT64_MIN; documented.) */
+ * `math.gcd`). gcd(0, 0) == 0. The only unrepresentable result,
+ * gcd(INT64_MIN, 0) == 2**63, no longer wraps to a negative INT64_MIN (#1771):
+ * it raises ArithmeticError, as `lcm` already does for its overflow. gcd never
+ * returns a negative number. */
 int64_t zap_math_gcd(int64_t a, int64_t b) {
-    return (int64_t)zap_math_gcd_u64(zap_math_abs_u64(a), zap_math_abs_u64(b));
+    uint64_t g = zap_math_gcd_u64(zap_math_abs_u64(a), zap_math_abs_u64(b));
+    if (g > (uint64_t)INT64_MAX) {
+        zap_math_int_overflow("math.gcd()");
+    }
+    return (int64_t)g;
 }
 
 /* lcm(a, b): least common multiple of the magnitudes, always >= 0. lcm with a
@@ -374,8 +590,18 @@ double zap_math_prod_f64(void *l) {
 
 /* fsum(xs): Shewchuk's exact floating-point summation (CPython `math.fsum`).
  * Maintains a set of non-overlapping partial sums whose exact total equals the
- * running sum; the final add of the partials rounds once. Defeats the rounding
- * error a naive left-to-right sum accumulates (e.g. [0.1]*10 -> exactly 1.0). */
+ * running sum; the final reduction rounds once, with a half-even correction
+ * across the top two partials so a value such as [1e16, 1, 1e-16] rounds the way
+ * IEEE round-half-even requires (#1772). Special/overflow handling matches
+ * CPython:
+ *   - a non-finite summand (inf / -inf / nan) is tracked separately; the finite
+ *     partials are reset, and the result is that special total (so [1, inf] is
+ *     inf) unless +inf and -inf both occur, which is `-inf + inf` -> ValueError;
+ *   - an *intermediate* overflow of the finite partials (a finite summand
+ *     producing a non-finite running value, e.g. [1e308, 1e308]) -> range error
+ *     (ArithmeticError).
+ * Defeats the rounding error a naive left-to-right sum accumulates
+ * (e.g. [0.1]*10 -> exactly 1.0). */
 double zap_math_fsum(void *l) {
     ZapList *list = (ZapList *)l;
     double stackbuf[64];
@@ -383,8 +609,11 @@ double zap_math_fsum(void *l) {
     int cap = 64;
     int np = 0;
     int on_heap = 0;
+    double special_sum = 0.0; /* accumulates inf/-inf/nan summands */
+    double inf_sum = 0.0;     /* accumulates the infinite summands only */
     for (int64_t idx = 0; idx < list->len; idx++) {
         double x = zap_f64_from_bits(list->data[idx]);
+        double xsave = x;
         int i = 0;
         for (int j = 0; j < np; j++) {
             double y = partials[j];
@@ -401,38 +630,95 @@ double zap_math_fsum(void *l) {
             x = hi;
         }
         np = i;
-        if (np + 1 > cap) {
-            int ncap = cap * 2;
-            double *nb = (double *)malloc((size_t)ncap * sizeof(double));
-            if (nb == NULL) {
+        if (x != 0.0) {
+            if (!isfinite(x)) {
+                /* A non-finite running value arose either from intermediate
+                 * overflow of finite summands (xsave finite) or from a
+                 * non-finite summand (inf/nan). */
+                if (isfinite(xsave)) {
+                    if (on_heap) {
+                        free(partials);
+                    }
+                    zap_math_range(); /* intermediate overflow in fsum */
+                }
+                if (isinf(xsave)) {
+                    inf_sum += xsave;
+                }
+                special_sum += xsave;
+                np = 0; /* reset the finite partials */
+                continue;
+            }
+            if (np + 1 > cap) {
+                int ncap = cap * 2;
+                double *nb = (double *)malloc((size_t)ncap * sizeof(double));
+                if (nb == NULL) {
+                    if (on_heap) {
+                        free(partials);
+                    }
+                    const char *m = "math.fsum(): out of memory";
+                    zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+                }
+                memcpy(nb, partials, (size_t)np * sizeof(double));
                 if (on_heap) {
                     free(partials);
                 }
-                const char *m = "math.fsum(): out of memory";
-                zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+                partials = nb;
+                cap = ncap;
+                on_heap = 1;
             }
-            memcpy(nb, partials, (size_t)np * sizeof(double));
-            if (on_heap) {
-                free(partials);
-            }
-            partials = nb;
-            cap = ncap;
-            on_heap = 1;
+            partials[np++] = x;
         }
-        partials[np++] = x;
     }
-    double total = 0.0;
-    for (int j = 0; j < np; j++) {
-        total += partials[j];
+    if (special_sum != 0.0) {
+        if (on_heap) {
+            free(partials);
+        }
+        if (isnan(inf_sum)) {
+            const char *m = "-inf + inf in fsum"; /* CPython ValueError */
+            zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+        return special_sum; /* an inf (or nan) total, as in CPython */
+    }
+    /* Correctly-rounded reduction of the non-overlapping partials. Sum from the
+     * top (largest magnitude first), stopping as soon as the addition becomes
+     * inexact, then apply the half-even correction CPython uses. */
+    double hi = 0.0, lo = 0.0;
+    if (np > 0) {
+        hi = partials[--np];
+        while (np > 0) {
+            double x = hi;
+            double y = partials[--np];
+            hi = x + y;
+            double yr = hi - x;
+            lo = y - yr;
+            if (lo != 0.0) {
+                break;
+            }
+        }
+        if (np > 0 && ((lo < 0.0 && partials[np - 1] < 0.0) ||
+                       (lo > 0.0 && partials[np - 1] > 0.0))) {
+            double y = lo * 2.0;
+            double x = hi + y;
+            double yr = x - hi;
+            if (y == yr) {
+                hi = x;
+            }
+        }
     }
     if (on_heap) {
         free(partials);
     }
-    return total;
+    return hi;
 }
 
 /* dist(p, q): Euclidean distance sqrt(sum((p_i - q_i)**2)) over two equal-length
- * float lists. A length mismatch raises ValueError (Python). */
+ * float lists. Computed with scaling so it does not spuriously overflow or
+ * underflow (#1772): the squared terms are divided by the largest |difference|
+ * before summation, the sum uses Neumaier compensation, and the scale is
+ * restored at the end. dist([1e200],[0]) is 1e200 (not inf) and dist([1e-200],
+ * [0]) is 1e-200 (not 0). A non-finite difference follows IEEE: a +/-inf
+ * difference makes the distance inf (even alongside a NaN, as in CPython); a NaN
+ * difference with no inf makes it nan. A length mismatch raises ValueError. */
 double zap_math_dist(void *pp, void *qq) {
     ZapList *p = (ZapList *)pp;
     ZapList *q = (ZapList *)qq;
@@ -440,12 +726,35 @@ double zap_math_dist(void *pp, void *qq) {
         const char *m = "math.dist(): both points must have the same number of dimensions";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
-    double s = 0.0;
+    double max = 0.0;
+    int found_nan = 0, found_inf = 0;
     for (int64_t i = 0; i < p->len; i++) {
-        double d = zap_f64_from_bits(p->data[i]) - zap_f64_from_bits(q->data[i]);
-        s += d * d;
+        double d = fabs(zap_f64_from_bits(p->data[i]) - zap_f64_from_bits(q->data[i]));
+        if (d != d) {
+            found_nan = 1;
+        } else if (isinf(d)) {
+            found_inf = 1;
+        } else if (d > max) {
+            max = d;
+        }
     }
-    return sqrt(s);
+    if (found_inf) return INFINITY; /* an infinite coordinate dominates, even with a NaN */
+    if (found_nan) return NAN;
+    if (max == 0.0) return 0.0; /* all coordinates equal (or no coordinates) */
+    /* Neumaier-compensated sum of the scaled squares (csum + comp is exact). */
+    double csum = 0.0, comp = 0.0;
+    for (int64_t i = 0; i < p->len; i++) {
+        double d = fabs(zap_f64_from_bits(p->data[i]) - zap_f64_from_bits(q->data[i])) / max;
+        double term = d * d;
+        double t = csum + term;
+        if (fabs(csum) >= fabs(term)) {
+            comp += (csum - t) + term;
+        } else {
+            comp += (term - t) + csum;
+        }
+        csum = t;
+    }
+    return max * sqrt(csum + comp);
 }
 
 /* sumprod(p, q): sum of the element-wise products of two equal-length lists.
@@ -463,6 +772,12 @@ int64_t zap_math_sumprod_i64(void *pp, void *qq) {
     }
     return s;
 }
+/* sumprod over two float lists uses extended ("double-length") precision, like
+ * CPython (#1772): each product is computed exactly as a (hi, lo) pair via an
+ * FMA (hi = x*y rounded, lo = fma(x, y, -hi) is the exact rounding error), and
+ * the running total is a compensated TwoSum. So sumprod([0.1]*10, [1]*10) is
+ * exactly 1.0 and sumprod([1e100, 1, -1e100], [1,1,1]) is exactly 1.0 (the naive
+ * double accumulation loses the 1.0 entirely). */
 double zap_math_sumprod_f64(void *pp, void *qq) {
     ZapList *p = (ZapList *)pp;
     ZapList *q = (ZapList *)qq;
@@ -470,11 +785,46 @@ double zap_math_sumprod_f64(void *pp, void *qq) {
         const char *m = "math.sumprod(): the sequences must have the same length";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
-    double s = 0.0;
+    double hi = 0.0; /* running compensated total */
+    double lo = 0.0; /* accumulated low-order bits */
     for (int64_t i = 0; i < p->len; i++) {
-        s += zap_f64_from_bits(p->data[i]) * zap_f64_from_bits(q->data[i]);
+        double x = zap_f64_from_bits(p->data[i]);
+        double y = zap_f64_from_bits(q->data[i]);
+        double prod = x * y;
+        double perr = fma(x, y, -prod); /* exact product error: x*y == prod + perr */
+        /* Knuth TwoSum of hi + prod (robust for unordered magnitudes). */
+        double s = hi + prod;
+        double bb = s - hi;
+        double serr = (hi - (s - bb)) + (prod - bb);
+        hi = s;
+        lo += serr + perr;
     }
-    return s;
+    return hi + lo;
+}
+/* sumprod over two lists with mixed int / float elements (#1774): each list's
+ * words are read as doubles directly (is_float != 0) or converted from signed
+ * int64 (is_float == 0). Same double-length accumulation as the all-float form,
+ * so e.g. sumprod([1,2,3], [0.5,0.5,0.5]) is exact. */
+double zap_math_sumprod_f64x(void *pp, int64_t p_is_float, void *qq, int64_t q_is_float) {
+    ZapList *p = (ZapList *)pp;
+    ZapList *q = (ZapList *)qq;
+    if (p->len != q->len) {
+        const char *m = "math.sumprod(): the sequences must have the same length";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    double hi = 0.0, lo = 0.0;
+    for (int64_t i = 0; i < p->len; i++) {
+        double x = p_is_float ? zap_f64_from_bits(p->data[i]) : (double)p->data[i];
+        double y = q_is_float ? zap_f64_from_bits(q->data[i]) : (double)q->data[i];
+        double prod = x * y;
+        double perr = fma(x, y, -prod);
+        double s = hi + prod;
+        double bb = s - hi;
+        double serr = (hi - (s - bb)) + (prod - bb);
+        hi = s;
+        lo += serr + perr;
+    }
+    return hi + lo;
 }
 
 /* --- random: xoshiro256** -------------------------------------------------- */

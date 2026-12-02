@@ -437,7 +437,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // same arity/param, so one row covers both). gc/runtime take no args.
     ("math", "sqrt", &["x"]),
     ("math", "exp", &["x"]),
-    ("math", "log", &["x"]),
+    // log(x) or log(x, base) (#1775): `base` is an optional trailing argument
+    // (Python's is positional-only; the keyword is a Zap convenience, as for the
+    // other rows).
+    ("math", "log", &["x", "base"]),
     ("math", "log2", &["x"]),
     ("math", "log10", &["x"]),
     ("math", "sin", &["x"]),
@@ -455,9 +458,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("math", "isinf", &["x"]),
     ("math", "pow", &["x", "y"]),
     ("math", "atan2", &["y", "x"]), // Python order: atan2(y, x)
-    ("math", "hypot", &["x", "y"]),
     ("math", "fmod", &["x", "y"]),
     ("math", "fma", &["x", "y", "z"]),
+    // `hypot(*coordinates)`, `gcd(*integers)`, `lcm(*integers)` are variadic and
+    // positional-only (CPython), so they have NO seam row — a row would mis-
+    // describe the signature and admit keyword calls the sema facet rejects.
     // ---- math (#973, D-0234): everyday scalar additions ----
     // Unary f64 -> f64 (angles, hyperbolics, accurate variants, special funcs).
     ("math", "degrees", &["x"]),
@@ -479,23 +484,31 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("math", "isfinite", &["x"]),
     ("math", "modf", &["x"]),
     ("math", "frexp", &["x"]),
+    // ---- math (#1775): new unary / classify / sign surface ----
+    ("math", "ulp", &["x"]),
+    ("math", "isnormal", &["x"]),
+    ("math", "issubnormal", &["x"]),
+    ("math", "signbit", &["x"]),
     // Binary / compose forms.
     ("math", "copysign", &["x", "y"]),
-    ("math", "nextafter", &["x", "y"]),
+    // nextafter(x, y) or nextafter(x, y, steps) (#1775): `steps` optional trailing.
+    ("math", "nextafter", &["x", "y", "steps"]),
     ("math", "remainder", &["x", "y"]),
+    ("math", "fmax", &["x", "y"]),
+    ("math", "fmin", &["x", "y"]),
     ("math", "ldexp", &["x", "i"]),
     // isclose(a, b, rel_tol=1e-9, abs_tol=0.0): the tolerances are optional
     // keyword args with defaults (see `SEAM_METHOD_DEFAULTS`).
     ("math", "isclose", &["a", "b", "rel_tol", "abs_tol"]),
-    // Integer math (int -> int).
-    ("math", "gcd", &["a", "b"]),
-    ("math", "lcm", &["a", "b"]),
+    // Integer math (int -> int). `gcd`/`lcm` are variadic + positional-only
+    // (no row, see the note above). `perm`'s `k` is an optional trailing arg.
     ("math", "factorial", &["n"]),
     ("math", "comb", &["n", "k"]),
     ("math", "perm", &["n", "k"]),
     ("math", "isqrt", &["n"]),
-    // List reductions.
-    ("math", "prod", &["xs"]),
+    // List reductions. prod(iterable, start=1): `start` is a keyword-only
+    // trailing argument (filled in lowering).
+    ("math", "prod", &["xs", "start"]),
     ("math", "fsum", &["xs"]),
     ("math", "dist", &["p", "q"]),
     ("math", "sumprod", &["p", "q"]),

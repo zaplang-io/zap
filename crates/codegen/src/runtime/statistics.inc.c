@@ -60,13 +60,20 @@ static double zap_stats_neumaier(const double *a, int64_t n) {
 
 /* Shewchuk exact summation over a double buffer (same algorithm as
  * `zap_math_fsum`): the result is the correctly-rounded sum. Used by `fmean`
- * so it is exact where the plain `mean` (Neumaier) may differ by a ULP. */
+ * so it is exact where the plain `mean` (Neumaier) may differ by a ULP. The
+ * final reduction sums the non-overlapping partials from the top with the
+ * half-even correction, so (like `math.fsum`, #1772) the result is correctly
+ * rounded, not merely a smallest-first re-sum. A non-finite summand yields the
+ * corresponding special total (inf / nan); unlike `math.fsum`, `fmean` does not
+ * raise, so the special total is returned as-is. */
 static double zap_stats_fsum(const double *a, int64_t n) {
     double stackbuf[64];
     double *partials = stackbuf;
     int cap = 64;
     int np = 0;
     int on_heap = 0;
+    double special_sum = 0.0;
+    int have_special = 0;
     for (int64_t idx = 0; idx < n; idx++) {
         double x = a[idx];
         int i = 0;
@@ -85,34 +92,67 @@ static double zap_stats_fsum(const double *a, int64_t n) {
             x = hi;
         }
         np = i;
-        if (np + 1 > cap) {
-            int ncap = cap * 2;
-            double *nb = (double *)malloc((size_t)ncap * sizeof(double));
-            if (nb == NULL) {
+        if (x != 0.0) {
+            if (!isfinite(x)) {
+                special_sum += x; /* inf / -inf / nan (incl. intermediate overflow) */
+                have_special = 1;
+                np = 0;
+                continue;
+            }
+            if (np + 1 > cap) {
+                int ncap = cap * 2;
+                double *nb = (double *)malloc((size_t)ncap * sizeof(double));
+                if (nb == NULL) {
+                    if (on_heap) {
+                        free(partials);
+                    }
+                    zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
+                                    zap_str_new("statistics: out of memory", 26));
+                }
+                memcpy(nb, partials, (size_t)np * sizeof(double));
                 if (on_heap) {
                     free(partials);
                 }
-                zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
-                                zap_str_new("statistics: out of memory", 26));
+                partials = nb;
+                cap = ncap;
+                on_heap = 1;
             }
-            memcpy(nb, partials, (size_t)np * sizeof(double));
-            if (on_heap) {
-                free(partials);
-            }
-            partials = nb;
-            cap = ncap;
-            on_heap = 1;
+            partials[np++] = x;
         }
-        partials[np++] = x;
     }
-    double total = 0.0;
-    for (int j = 0; j < np; j++) {
-        total += partials[j];
+    if (have_special) {
+        if (on_heap) {
+            free(partials);
+        }
+        return special_sum;
+    }
+    double hi = 0.0, lo = 0.0;
+    if (np > 0) {
+        hi = partials[--np];
+        while (np > 0) {
+            double x = hi;
+            double y = partials[--np];
+            hi = x + y;
+            double yr = hi - x;
+            lo = y - yr;
+            if (lo != 0.0) {
+                break;
+            }
+        }
+        if (np > 0 && ((lo < 0.0 && partials[np - 1] < 0.0) ||
+                       (lo > 0.0 && partials[np - 1] > 0.0))) {
+            double y = lo * 2.0;
+            double x = hi + y;
+            double yr = x - hi;
+            if (y == yr) {
+                hi = x;
+            }
+        }
     }
     if (on_heap) {
         free(partials);
     }
-    return total;
+    return hi;
 }
 
 /* qsort comparator over doubles (ascending). NaN is ordered as equal to

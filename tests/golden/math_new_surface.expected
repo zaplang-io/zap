@@ -1,0 +1,17 @@
+log_base2
+log_base10
+hypot0
+hypot1
+hypot3
+gcd 0 12 4
+lcm 1 24
+perm 120 20
+nextafter0
+nextafter_steps
+nextafter_neg
+ulp_ok
+fmax_ok
+fmin_ok
+isnormal_ok
+issubnormal_ok
+signbit_ok
