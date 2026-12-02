@@ -1,18 +1,23 @@
-# Merged golden fixtures (zaplang-io/zap#2206 convention): C FFI `extern`/`link`
-# surface syntax (FFI-1 / #541, epic #539), one compile+link+run cycle. Banner
+# Merged golden fixtures (zaplang-io/zap#2206 convention): C FFI `extern` surface
+# syntax (FFI-1 / #541, epic #539), one compile+link+run cycle. Banner
 # `== case: <stem> ==` localizes a diff.
 #
-# FFI-1 is SURFACE SYNTAX ONLY: an `extern`/`link` block parses and is carried in
-# the AST but has no type/ABI meaning (FFI-2 / #542) and no codegen (FFI-3 /
-# #543) yet — the front end accepts and otherwise ignores it. These cases prove a
-# program CONTAINING the blocks still compiles, links and runs end to end (the
-# blocks lower to nothing); the observable output comes only from `main`.
+# An `extern "c":` block of bodyless `def` declarations parses and is carried in
+# the AST; a declaration that is never CALLED lowers to nothing and links
+# cleanly, so a program merely CONTAINING the block compiles, links and runs end
+# to end (the observable output comes only from `main`).
+#
+# The `link:` block was inert in FFI-1 but is ACTIVE from FFI-7 (#547): it now
+# emits real linker inputs (`system "x"` → `-lx`, `static`/`source` → an
+# archive / a compiled vendored object). End-to-end link coverage therefore
+# needs real vendored files, so it lives in the project fixtures under
+# `tests/golden_projects/ffi_link_*` rather than in this single-file golden.
 
 # === case: ffi_extern_block ===
 # An `extern "c":` block of bodyless `def` declarations: a zero-arg and a
 # multi-arg signature, a non-void and a `void` return, and a generic FFI type
-# argument `cptr[PGconn]` (an ordinary type expression in FFI-1). The block is
-# inert, so the program runs its `main` unchanged.
+# argument `cptr[PGconn]` (an ordinary type expression). None is called, so the
+# block is inert and the program runs its `main` unchanged.
 extern "c":
     def sum_of_squares(int64 n) -> int64
     def PQconnectdb(cstr dsn) -> cptr[PGconn]
@@ -23,19 +28,6 @@ extern "c":
 def c0_main():
     print("extern block is inert")
 
-# === case: ffi_link_block ===
-# A `link:` block with all three linkage directives — `system`/`static`/
-# `source`. Inert in FFI-1 (no linker flags emitted until FFI-7 / #549).
-link:
-    system "pq"
-    static "pq"
-    source "csrc/shim.c"
-
-def c1_main():
-    print("link block is inert")
-
 def main():
     print("== case: ffi_extern_block ==")
     c0_main()
-    print("== case: ffi_link_block ==")
-    c1_main()

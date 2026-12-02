@@ -1567,6 +1567,8 @@ link:
 - A `link` directive is one of `system "name"`, `static "name"`, or
   `source "path"`; an unknown directive keyword or a non-string argument is a
   diagnostic (`ZAP2024`). An empty `extern`/`link` block is rejected (`ZAP2025`).
+  The directives are **inert in FFI-1 but active from FFI-7** (§13.7): they emit
+  real link inputs at build time.
 - The FFI type vocabulary `cstr`, `cptr[T]`, `cvoid`, `void`, and the `c_*`
   platform aliases (`c_int`, `c_long`, `c_size`, `c_char`) appears in a
   signature as an **ordinary type expression** with no special meaning in
@@ -1843,6 +1845,35 @@ collectors (precise Immix and Boehm). In v1 a callback runs with **no scheduler 
 (it may allocate, compute and raise, but not schedule heavy work) and an **uncaught
 Zap exception aborts** rather than unwinding across the C frame; a capturing-closure
 trampoline and a C-error-return sentinel are tracked follow-ups.
+
+### 13.7 C FFI — build & linking (experimental, FFI-7 / #547)
+
+The `link:` block (§13.1), inert in FFI-1, is **active** from FFI-7: its
+directives emit real link inputs onto the toolchain's existing C link line (the
+one that already links the `zaprt` runtime).
+
+- `system "x"` links a system library (`-lx`).
+- `static "x"` statically links a **vendored** archive, resolved under the
+  declaring package's own source directory as `libx.a` (or, when the value ends
+  in `.a`, as that literal relative path).
+- `source "x.c"` compiles the vendored C file with the same C toolchain that
+  builds `zaprt` and links the resulting object.
+
+Link directives are a **build concern and emit no IR**. They are resolved and
+validated where the declaring module's path is known (the module linker): a
+`source`/`static` path is rewritten to an absolute, in-package path, and a
+program — or an imported `<lib>-sys` package — links against them.
+
+For safety (a `link:` block can invoke the builder's C compiler and linker), a
+`source`/`static` path **must be relative and stay within the declaring
+package's own source directory** — no absolute path, no `..` escape (`ZAP5166`,
+file/archive not found is `ZAP5163`/`ZAP5164`) — and a `system`/`static` library
+**name must be a bare library token** (`ZAP5165`). An executable `build.zap`
+package build script is a tracked follow-up gated on a build-time sandbox; v1 is
+the declarative `link:` block only. The C-backed-package convention is two
+layers: `<lib>-sys` (raw `extern` + `link:` + vendored C, explicitly **unsafe**)
+and `<lib>` (the safe wrapper). Honored by `zap build`/`zap run`; see
+`docs/design/c-ffi.md` §10.
 
 ## 14. Regular expressions (D-0010)
 

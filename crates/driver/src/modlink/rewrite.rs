@@ -15,11 +15,12 @@
 //! name in one function, which is already shadowing-confusing code.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path};
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{
-    BindTarget, Block, CompClause, DictItem, EnumDef, Expr, Function, InterfaceDef, Item, Pattern,
-    SelectOp, Stmt, StructDef, Type, TypeAliasDef, TypeParam,
+    BindTarget, Block, CompClause, DictItem, EnumDef, Expr, Function, InterfaceDef, Item,
+    LinkBlock, LinkKind, Pattern, SelectOp, Stmt, StructDef, Type, TypeAliasDef, TypeParam,
 };
 use zapc_syntax::span::Span;
 
@@ -101,11 +102,18 @@ impl Rewriter<'_> {
                 self.stmt(st, &HashSet::new(), &HashSet::new());
             }
             Item::Import(_) => {}
-            // C FFI `extern`/`link` blocks (FFI-1 / #541): inert at link time.
-            // An extern function name is the *C* symbol as written and must not
-            // be module-mangled; the signature types and link directives gain
-            // meaning only in FFI-2/FFI-3, so nothing is rewritten here yet.
-            Item::Extern(_) | Item::Link(_) => {}
+            // C FFI `extern` blocks (FFI-1 / #541): an extern function name is
+            // the *C* symbol as written and must not be module-mangled, so
+            // nothing is rewritten here.
+            Item::Extern(_) => {}
+            // C FFI `link:` block (FFI-7 / #547): activate the inert #541 syntax.
+            // modlink is the one place with the declaring module's file path, so
+            // it resolves and validates `source`/`static` paths here (relative to
+            // the `.zap` file's directory), rewriting them to absolute so the
+            // later link step (`build_executable`) is provenance-free. `system`
+            // names pass through unchanged. Link directives emit NO IR — they are
+            // a build concern — so lowering still drops the block.
+            Item::Link(lb) => self.link_block(lb),
             Item::Cfg(_) => unreachable!("cfg resolved before linking"),
         }
     }
@@ -114,6 +122,117 @@ impl Rewriter<'_> {
         if let Some(m) = self.mangle_own(name) {
             *name = m;
         }
+    }
+
+    /// Activate a `link:` block (FFI-7 / #547): validate each directive and
+    /// rewrite `source`/`static` paths to absolute, anchored at the directory of
+    /// the declaring `.zap` file (`self.file`). The later link step consumes the
+    /// rewritten, validated directives with no module-file context of its own.
+    ///
+    /// Rules:
+    /// * `system "<name>"` — a system library (`-l<name>`); the name is validated
+    ///   as a bare library token (ZAP5165) and otherwise passed through.
+    /// * `static "<name>"` — a vendored archive `lib<name>.a` (or, when the value
+    ///   ends in `.a`, that literal relative path) under the declaring directory;
+    ///   resolved to absolute, must exist (ZAP5164) and stay within the directory
+    ///   (ZAP5166).
+    /// * `source "<path>"` — a vendored C source under the declaring directory;
+    ///   resolved to absolute, must exist (ZAP5163) and stay within the directory
+    ///   (ZAP5166).
+    fn link_block(&mut self, lb: &mut LinkBlock) {
+        // The directory the `.zap` declaring this block lives in, canonicalized
+        // when it exists so the rewritten paths are absolute and symlink-stable;
+        // the link step then needs no provenance. A non-existent/odd base (e.g. a
+        // synthetic file label in a unit test) falls back to the lexical dir.
+        let base_raw = Path::new(self.file).parent().unwrap_or(Path::new("."));
+        let base = std::fs::canonicalize(base_raw).unwrap_or_else(|_| base_raw.to_path_buf());
+        for li in &mut lb.items {
+            match li.kind {
+                LinkKind::System => {
+                    if !is_valid_lib_name(&li.value) {
+                        self.diag(
+                            ErrorCode::ZAP5165,
+                            format!(
+                                "`link: system {:?}` is not a valid library name (a bare \
+                                 library token like `pq` or `z`)",
+                                li.value
+                            ),
+                            li.span,
+                        );
+                    }
+                }
+                LinkKind::Static => {
+                    // A value ending in `.a` is a literal archive path; otherwise
+                    // `<name>` denotes the archive `lib<name>.a`.
+                    let rel: String = if li.value.ends_with(".a") {
+                        li.value.clone()
+                    } else {
+                        if !is_valid_lib_name(&li.value) {
+                            self.diag(
+                                ErrorCode::ZAP5165,
+                                format!(
+                                    "`link: static {:?}` is not a valid library name (a bare \
+                                     library token like `pq`) or a vendored `.a` path",
+                                    li.value
+                                ),
+                                li.span,
+                            );
+                            continue;
+                        }
+                        format!("lib{}.a", li.value)
+                    };
+                    if let Some(abs) =
+                        self.resolve_link_path(&rel, &base, li.span, ErrorCode::ZAP5164)
+                    {
+                        li.value = abs;
+                    }
+                }
+                LinkKind::Source => {
+                    let rel = li.value.clone();
+                    if let Some(abs) =
+                        self.resolve_link_path(&rel, &base, li.span, ErrorCode::ZAP5163)
+                    {
+                        li.value = abs;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve a `source`/`static` relative path under `base`, validating
+    /// containment (ZAP5166) and existence (`not_found`). Returns the absolute
+    /// path string on success, or `None` after pushing a diagnostic.
+    fn resolve_link_path(
+        &mut self,
+        rel: &str,
+        base: &Path,
+        span: Span,
+        not_found: ErrorCode,
+    ) -> Option<String> {
+        if !is_contained_relative(rel) {
+            self.diag(
+                ErrorCode::ZAP5166,
+                format!(
+                    "`link` path {rel:?} must be a relative path that stays within the \
+                     package's own source directory (no absolute path, no `..` escape)"
+                ),
+                span,
+            );
+            return None;
+        }
+        let abs = base.join(rel);
+        if !abs.is_file() {
+            self.diag(
+                not_found,
+                format!(
+                    "`link` file {rel:?} was not found (looked for `{}`)",
+                    abs.display()
+                ),
+                span,
+            );
+            return None;
+        }
+        Some(abs.to_string_lossy().into_owned())
     }
 
     /// Rewrite the interface name inside each type parameter's bound (#1222).
@@ -1066,5 +1185,109 @@ fn collect_expr_bindings(e: &Expr, s: &mut HashSet<String>) {
             collect_expr_bindings(els, s);
         }
         _ => {}
+    }
+}
+
+/// Is `name` a bare library token safe to splice into `-l<name>` / `lib<name>.a`?
+///
+/// A `link: system`/`static` name becomes a linker argument, so it must not be
+/// empty and must contain only characters a library name legitimately uses —
+/// never whitespace, a path separator, or a shell metacharacter — so a `link:`
+/// directive can never smuggle extra linker/shell arguments (FFI-7 / #547 §13).
+fn is_valid_lib_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+'))
+}
+
+/// Is `rel` a relative path that never escapes its base directory?
+///
+/// Purely lexical (no filesystem access): rejects an absolute path and any `..`
+/// sequence that would climb above the base. This is the FFI-7 containment
+/// guardrail (ZAP5166) — a dependency's `link:` block may only reach files under
+/// its own source directory.
+fn is_contained_relative(rel: &str) -> bool {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return false;
+    }
+    let mut depth: i32 = 0;
+    for comp in p.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            // A root or drive prefix means the path was absolute-ish; reject.
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{is_contained_relative, is_valid_lib_name};
+
+    #[test]
+    fn valid_lib_names() {
+        // Bare library tokens the linker accepts in `-l<name>`/`lib<name>.a`.
+        for ok in [
+            "pq", "z", "ssl", "pcre2-8", "stdc++", "my_lib", "a.b", "c99",
+        ] {
+            assert!(is_valid_lib_name(ok), "{ok:?} should be a valid lib name");
+        }
+    }
+
+    #[test]
+    fn invalid_lib_names() {
+        // Empty, or anything that could splice an extra linker/shell argument.
+        // Each value becomes a single argv entry (no shell), so the hazard is a
+        // character that splits an argument (whitespace) or a path separator /
+        // metacharacter that is not part of a bare library token. A leading `-`
+        // is NOT rejected: it is concatenated into one `-l<name>` arg, never a
+        // separate flag, and `-` is legitimately part of names like `pcre2-8`.
+        for bad in [
+            "",
+            "foo bar",   // space
+            "a/b",       // path separator
+            "../x",      // path separator + escape
+            "a;rm -rf",  // shell metacharacters + space
+            "a\tb",      // tab
+            "$(whoami)", // command-substitution metacharacters
+        ] {
+            assert!(!is_valid_lib_name(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn contained_relative_paths() {
+        for ok in [
+            "csrc/shim.c",
+            "shim.c",
+            "./csrc/shim.c",
+            "a/b/../c.c", // dips into `a/b` then back to `a` — never above base
+            "libshim.a",
+        ] {
+            assert!(is_contained_relative(ok), "{ok:?} should be contained");
+        }
+    }
+
+    #[test]
+    fn escaping_or_absolute_paths_rejected() {
+        for bad in [
+            "../shim.c", // climbs above the package directory
+            "../../etc/passwd",
+            "a/../../b.c",     // net-escapes after dipping in
+            "/etc/passwd",     // absolute
+            "/usr/lib/libc.a", // absolute
+        ] {
+            assert!(!is_contained_relative(bad), "{bad:?} should be rejected");
+        }
     }
 }

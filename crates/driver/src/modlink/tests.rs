@@ -1219,3 +1219,165 @@ fn local_module_alias_does_not_leak_as_stdlib_alias() {
         "a user-module alias must not survive as a stdlib alias"
     );
 }
+
+// --- C FFI `link:` block activation (FFI-7 / #547) --------------------------
+//
+// modlink resolves+validates each `link:` directive against the declaring
+// module's directory and rewrites `source`/`static` paths to absolute, so the
+// later link step is provenance-free. These host tests cover that resolution
+// and every rejection code (the end-to-end compile+link+run is in the
+// `tests/golden_projects/ffi_link_*` fixtures, which need LLVM).
+
+/// The `(kind, value)` of every `LinkItem` in a merged module, in order.
+fn link_items(m: &Module) -> Vec<(zapc_syntax::ast::LinkKind, String)> {
+    m.items
+        .iter()
+        .filter_map(|it| match it {
+            Item::Link(lb) => Some(lb),
+            _ => None,
+        })
+        .flat_map(|lb| lb.items.iter().map(|li| (li.kind, li.value.clone())))
+        .collect()
+}
+
+#[test]
+fn link_source_path_resolves_to_absolute_and_present() {
+    use zapc_syntax::ast::LinkKind;
+    let p = Project::new("link_source_ok");
+    p.write(
+        "src/csrc/shim.c",
+        "int shim_add(int a, int b){return a+b;}\n",
+    );
+    p.write(
+        "src/main.zap",
+        "extern \"c\":\n    def shim_add(c_int a, c_int b) -> c_int\n\n\
+         link:\n    source \"csrc/shim.c\"\n\n\
+         def main():\n    print(shim_add(1, 2))\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let items = link_items(&m);
+    assert_eq!(items.len(), 1);
+    let (kind, value) = &items[0];
+    assert_eq!(*kind, LinkKind::Source);
+    assert!(
+        Path::new(value).is_absolute(),
+        "source path rewritten to absolute, got {value:?}"
+    );
+    assert!(
+        Path::new(value).is_file(),
+        "resolved source path points at the vendored file, got {value:?}"
+    );
+    assert!(value.ends_with("shim.c"), "got {value:?}");
+}
+
+#[test]
+fn link_static_archive_resolves_from_lib_name() {
+    use zapc_syntax::ast::LinkKind;
+    let p = Project::new("link_static_ok");
+    // modlink validates existence only; a placeholder file is enough here (the
+    // archive's contents are the linker's concern, exercised by the goldens).
+    p.write("src/libshim.a", "");
+    p.write(
+        "src/main.zap",
+        "link:\n    static \"shim\"\n\ndef main():\n    print(1)\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let items = link_items(&m);
+    assert_eq!(items.len(), 1);
+    let (kind, value) = &items[0];
+    assert_eq!(*kind, LinkKind::Static);
+    assert!(Path::new(value).is_absolute(), "got {value:?}");
+    assert!(value.ends_with("libshim.a"), "got {value:?}");
+}
+
+#[test]
+fn link_system_name_passes_through() {
+    use zapc_syntax::ast::LinkKind;
+    let p = Project::new("link_system_ok");
+    p.write(
+        "src/main.zap",
+        "link:\n    system \"pq\"\n\ndef main():\n    print(1)\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let items = link_items(&m);
+    assert_eq!(items, vec![(LinkKind::System, "pq".to_string())]);
+}
+
+#[test]
+fn link_missing_source_reports() {
+    let p = Project::new("link_source_missing");
+    p.write(
+        "src/main.zap",
+        "link:\n    source \"csrc/nope.c\"\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == ErrorCode::ZAP5163),
+        "expected ZAP5163, got {:?}",
+        err.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn link_missing_static_archive_reports() {
+    let p = Project::new("link_static_missing");
+    p.write(
+        "src/main.zap",
+        "link:\n    static \"shim\"\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == ErrorCode::ZAP5164),
+        "expected ZAP5164, got {:?}",
+        err.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn link_source_path_escape_rejected() {
+    // A `..` that climbs out of the package's own source directory is rejected
+    // before any file is touched — the supply-chain guardrail (§13).
+    let p = Project::new("link_escape");
+    p.write(
+        "src/main.zap",
+        "link:\n    source \"../shim.c\"\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == ErrorCode::ZAP5166),
+        "expected ZAP5166, got {:?}",
+        err.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn link_absolute_source_rejected() {
+    // An absolute `source` path is rejected the same way (absolute-outside-
+    // package is the hazard the guardrail guards).
+    let p = Project::new("link_abs");
+    p.write(
+        "src/main.zap",
+        "link:\n    source \"/etc/passwd\"\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == ErrorCode::ZAP5166),
+        "expected ZAP5166, got {:?}",
+        err.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn link_invalid_system_name_rejected() {
+    let p = Project::new("link_badname");
+    p.write(
+        "src/main.zap",
+        "link:\n    system \"foo bar\"\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == ErrorCode::ZAP5165),
+        "expected ZAP5165, got {:?}",
+        err.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+}

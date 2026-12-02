@@ -127,9 +127,12 @@ returned code) into a typed exception (FFI-5 / #545) — the numeric-`array`
 `(ptr, len)` borrow that lets `with pin(...)` hand a contiguous `array[T]`'s
 element buffer to C (#2237, epic #539), and the **callbacks C→Zap** surface — the
 `cfn[(A,B)->R]` C function-pointer type, its non-capturing bare-`def`/`extern`-name
-coercion, and `ffi.from_handle` userdata recovery (FFI-6 / #546; SPEC §13.6).
-Everything else under "Runtime / ABI" remains **Internal** (§4) and may change in
-any release.
+coercion, and `ffi.from_handle` userdata recovery (FFI-6 / #546; SPEC §13.6), and
+the **build & linking** surface — the now-active `link:` directives (`system`/
+`static`/`source`) that link a system library, a vendored archive, or a compiled
+vendored C file, with the `<lib>-sys` (unsafe) + `<lib>` (safe) two-layer package
+convention (FFI-7 / #547; SPEC §13.7). Everything else under "Runtime / ABI"
+remains **Internal** (§4) and may change in any release.
 
 ---
 

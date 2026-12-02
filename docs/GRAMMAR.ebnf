@@ -277,9 +277,10 @@ extern_fn     ::= "def" IDENT "(" [ param_list ] ")" [ "->" type ] NEWLINE ;
 link_block    ::= "link" ":" NEWLINE INDENT { link_item } DEDENT ;
                   (* Linkage block (C FFI, FFI-1 / #541). `link` is a SOFT keyword
                      (block introducer only at item start, immediately followed by
-                     ":"). SURFACE SYNTAX ONLY in FFI-1: directives parse and are
-                     carried but emit no linker flags yet (FFI-7 / #549). At least
-                     one `link_item` is required (ZAP2025). *)
+                     ":"). The grammar is unchanged since FFI-1; the directives are
+                     now ACTIVE at build time (FFI-7 / #547): they emit real link
+                     inputs, resolved+validated in the module linker (ZAP5163-5166).
+                     At least one `link_item` is required (ZAP2025). *)
 link_item     ::= ( "system" | "static" | "source" ) STRING NEWLINE ;
                   (* One linkage directive: `system "name"` links a system library
                      (-lname), `static "name"` a static archive (libname.a), and

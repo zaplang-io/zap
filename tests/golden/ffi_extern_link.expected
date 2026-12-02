@@ -1,4 +1,2 @@
 == case: ffi_extern_block ==
 extern block is inert
-== case: ffi_link_block ==
-link block is inert
