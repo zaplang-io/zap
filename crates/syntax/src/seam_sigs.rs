@@ -120,6 +120,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "isoformat", &["dt"]),
     ("datetime", "rfc3339", &["dt"]),
     ("datetime", "rfc3339_parse", &["s"]),
+    ("datetime", "parse_date", &["s"]),
+    ("datetime", "parse_time", &["s"]),
     // ---- datetime named-zone retention + civil resolution (#1149, #1361) ----
     // NOTE: `resolve` is intentionally NOT listed — its trailing `fold` and
     // keyword-only `nanosecond=` (#1361) are optional selectors, which the

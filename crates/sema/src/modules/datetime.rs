@@ -592,6 +592,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             });
             Some(Ty::Named(DATETIME.to_string()))
         }
+        // parse_date(s) -> Date / parse_time(s) -> Time (#1744): strict ISO-8601
+        // `fromisoformat` equivalents for the standalone civil types; raise a
+        // catchable `ValueError` on malformed input.
+        "parse_date" => {
+            expect1(checker, method, args, span, "a str", |t| matches!(t, Ty::Str));
+            Some(Ty::Named(DATE.to_string()))
+        }
+        "parse_time" => {
+            expect1(checker, method, args, span, "a str", |t| matches!(t, Ty::Str));
+            Some(Ty::Named(TIME.to_string()))
+        }
         // resolve(tz, year, month, day, hour, minute, second, fold=0,
         // nanosecond=0) -> DateTime (#1149, #1361): localize a wall clock into
         // `tz`, classifying gap / overlap and selecting the instant with `fold`,

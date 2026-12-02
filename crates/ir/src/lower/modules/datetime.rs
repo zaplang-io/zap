@@ -162,22 +162,6 @@ fn zone_none(lowerer: &mut FnLower) -> Value {
     lowerer.iconst(Ty::I64, ZONE_NONE)
 }
 
-/// `build_datetime` for a value with no retained IANA zone (`zone_id == -1`):
-/// every naive constructor, the host-`*_local` ones, `combine`, and the
-/// fixed-offset / offset-parsed paths. Only `astimezone` (a named zone) and
-/// `add` (zone preserved) pass an explicit `zone_id` to `build_datetime`.
-fn build_datetime_naive(
-    lowerer: &mut FnLower,
-    getter_ts: Value,
-    is_local: i64,
-    offset: Value,
-    aware: Value,
-) -> Result<(Value, Ty), LowerError> {
-    let zid = zone_none(lowerer);
-    let nanos = lowerer.iconst(Ty::I64, 0);
-    build_datetime(lowerer, getter_ts, is_local, offset, aware, zid, nanos)
-}
-
 /// `build_datetime` for a value with no retained IANA zone but a fractional
 /// second (#1148): the ISO / RFC-3339 parsers, which read a `.fff…` component.
 fn build_datetime_naive_frac(
@@ -466,8 +450,14 @@ fn lower(
                 build_datetime_naive_frac(lowerer, ts, 1, off, aware, nanos)?
             }
         }
+        // Strict `fromisoformat` equivalent (#1744, supersedes the lenient v1
+        // contract): naive when the input carries no offset, aware when it does
+        // (`Z` / `±HH:MM[:SS]`). Structural errors, out-of-range fields and
+        // trailing data raise a catchable `ValueError` (validated first).
         "parse" => {
             let (s, _) = lowerer.expr(&args[0].value)?;
+            let no_req = lowerer.iconst(Ty::I64, 0);
+            lowerer.throwing_call(None, "zap_datetime_parse_validate", vec![s, no_req]);
             let ts = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {
                 dest: Some(ts),
@@ -481,23 +471,70 @@ fn lower(
                 func: "zap_datetime_parse_nanos".to_string(),
                 args: vec![s],
             });
-            let off = lowerer.iconst(Ty::I64, 0);
-            let aware = lowerer.bconst(false);
+            // Offset (0 when none) + whether one was present -> naive vs aware.
+            let off = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(off),
+                func: "zap_datetime_rfc3339_offset".to_string(),
+                args: vec![s],
+            });
+            let has_off = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(has_off),
+                func: "zap_datetime_parse_has_offset".to_string(),
+                args: vec![s],
+            });
+            let zero = lowerer.iconst(Ty::I64, 0);
+            let aware = lowerer.new_value(Ty::I1);
+            lowerer.emit(Inst::ICmp {
+                dest: aware,
+                pred: CmpPred::Ne,
+                lhs: has_off,
+                rhs: zero,
+            });
             build_datetime_naive_frac(lowerer, ts, 0, off, aware, nanos)?
         }
-        // (str, strftime format) -> UTC Unix timestamp -> naive DateTime (#338).
+        // (str, strftime format) -> DateTime (#338, strict since #1743): a
+        // mismatch / trailing data / unknown directive / out-of-range field
+        // raises a catchable `ValueError` (validated first). A `%z` makes the
+        // value aware; `%f` carries the sub-second fraction.
         "strptime" => {
             let (s, _) = lowerer.expr(&args[0].value)?;
             let (fmt, _) = lowerer.expr(&args[1].value)?;
+            lowerer.throwing_call(None, "zap_datetime_strptime_validate", vec![s, fmt]);
             let ts = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {
                 dest: Some(ts),
                 func: "zap_datetime_strptime".to_string(),
                 args: vec![s, fmt],
             });
-            let off = lowerer.iconst(Ty::I64, 0);
-            let aware = lowerer.bconst(false);
-            build_datetime_naive(lowerer, ts, 0, off, aware)?
+            let nanos = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(nanos),
+                func: "zap_datetime_strptime_nanos".to_string(),
+                args: vec![s, fmt],
+            });
+            let off = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(off),
+                func: "zap_datetime_strptime_offset".to_string(),
+                args: vec![s, fmt],
+            });
+            let has_off = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(has_off),
+                func: "zap_datetime_strptime_has_offset".to_string(),
+                args: vec![s, fmt],
+            });
+            let zero = lowerer.iconst(Ty::I64, 0);
+            let aware = lowerer.new_value(Ty::I1);
+            lowerer.emit(Inst::ICmp {
+                dest: aware,
+                pred: CmpPred::Ne,
+                lhs: has_off,
+                rhs: zero,
+            });
+            build_datetime_naive_frac(lowerer, ts, 0, off, aware, nanos)?
         }
         "to_timestamp" => {
             let (inst, _off, _aware, _zid, _ns) = instant_of(lowerer, &args[0])?;
@@ -532,6 +569,11 @@ fn lower(
         "isoformat" | "rfc3339" => isoformat(lowerer, &args[0])?,
         "rfc3339_parse" => {
             let (s, _) = lowerer.expr(&args[0].value)?;
+            // Strict RFC-3339 (#1744): require a `Z`/`±HH:MM[:SS]` offset and
+            // reject structural errors / out-of-range fields / trailing data
+            // with a catchable `ValueError` (validated first).
+            let require = lowerer.iconst(Ty::I64, 1);
+            lowerer.throwing_call(None, "zap_datetime_parse_validate", vec![s, require]);
             // Civil wall clock as written (ISO parse ignores the zone suffix).
             let local_ts = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {
@@ -556,6 +598,50 @@ fn lower(
             let aware = lowerer.bconst(true);
             // An offset-parsed value carries a fixed numeric offset, no IANA zone.
             build_datetime_naive_frac(lowerer, local_ts, 0, off, aware, nanos)?
+        }
+        // parse_date(s) -> Date (#1744, `Date.fromisoformat`): a calendar/week
+        // date only, raising `ValueError` on a time/offset/trailing/out-of-range.
+        "parse_date" => {
+            let (s, _) = lowerer.expr(&args[0].value)?;
+            lowerer.throwing_call(None, "zap_datetime_parse_date_validate", vec![s]);
+            let ts = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(ts),
+                func: "zap_datetime_parse_iso".to_string(),
+                args: vec![s],
+            });
+            let sid = struct_sid(lowerer, "Date")?;
+            let utc = lowerer.iconst(Ty::I64, 0);
+            let mut vals: Vec<Value> = Vec::with_capacity(3);
+            for g in ["zap_datetime_year", "zap_datetime_month", "zap_datetime_day"] {
+                let v = lowerer.new_value(Ty::I64);
+                lowerer.emit(Inst::Call {
+                    dest: Some(v),
+                    func: g.to_string(),
+                    args: vec![ts, utc],
+                });
+                vals.push(v);
+            }
+            build_triple(lowerer, sid, [vals[0], vals[1], vals[2]])?
+        }
+        // parse_time(s) -> Time (#1744, `Time.fromisoformat`): a wall-clock time
+        // only (with optional fraction), raising `ValueError` otherwise.
+        "parse_time" => {
+            let (s, _) = lowerer.expr(&args[0].value)?;
+            lowerer.throwing_call(None, "zap_datetime_parse_time_validate", vec![s]);
+            let sid = struct_sid(lowerer, "Time")?;
+            let mut f: Vec<Value> = Vec::with_capacity(4);
+            for which in 0..4i64 {
+                let w = lowerer.iconst(Ty::I64, which);
+                let v = lowerer.new_value(Ty::I64);
+                lowerer.emit(Inst::Call {
+                    dest: Some(v),
+                    func: "zap_datetime_parse_time_field".to_string(),
+                    args: vec![s, w],
+                });
+                f.push(v);
+            }
+            build_time(lowerer, sid, f[0], f[1], f[2], f[3])?
         }
         // add(dt, delta) -> DateTime: pure-Python WALL-CLOCK arithmetic (#974,
         // D-0221; zone-aware since #1149, §4). The Duration advances the NAIVE

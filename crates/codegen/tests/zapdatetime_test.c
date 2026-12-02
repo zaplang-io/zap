@@ -103,6 +103,7 @@ static void zap_spawn_detached(void *(*fn)(void *), void *arg) { (void)fn; (void
 static int g_tests, g_fails;
 static const char *zs(void *p) { return p ? ((ZapStr *)p)->data : "(null)"; }
 static int64_t zlen(void *p) { return p ? ((ZapStr *)p)->len : -1; }
+static void *ZSTR(const char *s) { return zap_str_new(s, (int64_t)strlen(s)); }
 
 #define CHECK_STR(expr, want)                                                  \
     do {                                                                       \
@@ -294,10 +295,131 @@ static void test_1745_subsecond(void) {
     }
 }
 
+static void test_1744_strict_parse(void) {
+    /* Valid forms read correctly (incl. basic + ISO week date). */
+    CHECK_I64(zap_datetime_parse_iso(ZSTR("2024-01-15")),
+              zap_datetime_to_unix(2024, 1, 15, 0, 0, 0));
+    CHECK_I64(zap_datetime_parse_iso(ZSTR("20240115T103000")),
+              zap_datetime_to_unix(2024, 1, 15, 10, 30, 0));
+    CHECK_I64(zap_datetime_parse_iso(ZSTR("2024-W03-1")),
+              zap_datetime_to_unix(2024, 1, 15, 0, 0, 0)); /* week 3 Monday */
+    CHECK_I64(zap_datetime_parse_iso(ZSTR("2024W031")),
+              zap_datetime_to_unix(2024, 1, 15, 0, 0, 0)); /* basic week date */
+    CHECK_I64(zap_datetime_parse_iso(ZSTR("2024-01-15 10:30:00")),
+              zap_datetime_to_unix(2024, 1, 15, 10, 30, 0)); /* space sep */
+
+    /* Offsets (incl. sub-minute seconds), and naive vs aware. */
+    CHECK_I64(zap_datetime_rfc3339_offset(ZSTR("2024-01-15T10:30:00+05:30")), 19800);
+    CHECK_I64(zap_datetime_parse_has_offset(ZSTR("2024-01-15T10:30:00+05:30")), 1);
+    CHECK_I64(zap_datetime_parse_has_offset(ZSTR("2024-01-15T10:30:00")), 0);
+    CHECK_I64(zap_datetime_rfc3339_offset(ZSTR("1900-01-01T00:00:00+05:21:10")),
+              5 * 3600 + 21 * 60 + 10);
+    CHECK_I64(zap_datetime_rfc3339_offset(ZSTR("2024-01-15T10:30:00Z")), 0);
+    CHECK_I64(zap_datetime_parse_has_offset(ZSTR("2024-01-15T10:30:00Z")), 1);
+
+    /* Fraction, nanos-padded + 10th digit truncated. */
+    CHECK_I64(zap_datetime_parse_nanos(ZSTR("2024-01-01T00:00:00.1")), 100000000);
+    CHECK_I64(zap_datetime_parse_nanos(ZSTR("2024-01-01T00:00:00.123456789")), 123456789);
+    CHECK_I64(zap_datetime_parse_nanos(ZSTR("2024-01-01T00:00:00.1234567899")), 123456789);
+
+    /* validate: structural errors / out-of-range / trailing all raise. */
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR("garbage"), 0), ZAP_EXC_VALUE_ERROR, "invalid");
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR(""), 0), ZAP_EXC_VALUE_ERROR, "invalid");
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR("2024-13-45"), 0), ZAP_EXC_VALUE_ERROR, "month");
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR("2024-02-30"), 0), ZAP_EXC_VALUE_ERROR, "day");
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR("2024-01-15xyz"), 0), ZAP_EXC_VALUE_ERROR, "invalid");
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR("2024-01-15T10:30:00trailing"), 0), ZAP_EXC_VALUE_ERROR, "invalid");
+    CHECK_OK(zap_datetime_parse_validate(ZSTR("2024-01-15"), 0));            /* naive date-only ok */
+    CHECK_OK(zap_datetime_parse_validate(ZSTR("2024-01-15T10:30:00"), 0));   /* naive ok */
+    CHECK_OK(zap_datetime_parse_validate(ZSTR("2024-01-15T10:30:00+05:30"), 0));
+
+    /* rfc3339 requires an offset. */
+    CHECK_RAISES(zap_datetime_parse_validate(ZSTR("2024-01-15T10:30:00"), 1), ZAP_EXC_VALUE_ERROR, "offset");
+    CHECK_OK(zap_datetime_parse_validate(ZSTR("2024-01-15T10:30:00Z"), 1));
+    CHECK_OK(zap_datetime_parse_validate(ZSTR("2024-01-15T10:30:00+05:30"), 1));
+
+    /* Date.fromisoformat / Time.fromisoformat equivalents. */
+    CHECK_OK(zap_datetime_parse_date_validate(ZSTR("2024-01-15")));
+    CHECK_RAISES(zap_datetime_parse_date_validate(ZSTR("2024-01-15T10:00:00")), ZAP_EXC_VALUE_ERROR, "date");
+    CHECK_RAISES(zap_datetime_parse_date_validate(ZSTR("2024-13-01")), ZAP_EXC_VALUE_ERROR, "month");
+    CHECK_OK(zap_datetime_parse_time_validate(ZSTR("10:30:00.5")));
+    CHECK_I64(zap_datetime_parse_time_field(ZSTR("10:30:00.5"), 0), 10);
+    CHECK_I64(zap_datetime_parse_time_field(ZSTR("10:30:00.5"), 1), 30);
+    CHECK_I64(zap_datetime_parse_time_field(ZSTR("10:30:00.5"), 2), 0);
+    CHECK_I64(zap_datetime_parse_time_field(ZSTR("10:30:00.5"), 3), 500000000);
+    CHECK_I64(zap_datetime_parse_time_field(ZSTR("103000"), 0), 10);  /* basic */
+    CHECK_RAISES(zap_datetime_parse_time_validate(ZSTR("25:00:00")), ZAP_EXC_VALUE_ERROR, "hour");
+    CHECK_RAISES(zap_datetime_parse_time_validate(ZSTR("10:30:00xyz")), ZAP_EXC_VALUE_ERROR, "invalid");
+}
+
+static void test_1743_strptime(void) {
+    /* Existing valid full-field forms unchanged (SigV4 / iso8601 / rfc822). */
+    CHECK_I64(zap_datetime_strptime(ZSTR("20231114T221320Z"), ZSTR("%Y%m%dT%H%M%SZ")),
+              zap_datetime_to_unix(2023, 11, 14, 22, 13, 20));
+    CHECK_I64(zap_datetime_strptime(ZSTR("20231114"), ZSTR("%Y%m%d")),
+              zap_datetime_to_unix(2023, 11, 14, 0, 0, 0));
+    CHECK_I64(zap_datetime_strptime(ZSTR("Mon, 14 Nov 1994 08:49:37 GMT"),
+                                    ZSTR("%a, %d %b %Y %H:%M:%S GMT")),
+              zap_datetime_to_unix(1994, 11, 14, 8, 49, 37));
+
+    /* Strict: mismatch / trailing / out-of-range / unknown directive raise. */
+    CHECK_RAISES(zap_datetime_strptime_validate(ZSTR("2024/01/15"), ZSTR("%Y-%m-%d")),
+                 ZAP_EXC_VALUE_ERROR, "match");
+    CHECK_RAISES(zap_datetime_strptime_validate(ZSTR("2024-13-45"), ZSTR("%Y-%m-%d")),
+                 ZAP_EXC_VALUE_ERROR, "month");
+    CHECK_RAISES(zap_datetime_strptime_validate(ZSTR("2024-02-30"), ZSTR("%Y-%m-%d")),
+                 ZAP_EXC_VALUE_ERROR, "day");
+    CHECK_RAISES(zap_datetime_strptime_validate(ZSTR("2024-01-15xyz"), ZSTR("%Y-%m-%d")),
+                 ZAP_EXC_VALUE_ERROR, "match");
+    CHECK_RAISES(zap_datetime_strptime_validate(ZSTR("25:99"), ZSTR("%H:%M")),
+                 ZAP_EXC_VALUE_ERROR, "hour");
+
+    /* Defaults 1900-01-01 (CPython), not 1970. */
+    CHECK_I64(zap_datetime_strptime(ZSTR("12:30"), ZSTR("%H:%M")),
+              zap_datetime_to_unix(1900, 1, 1, 12, 30, 0));
+
+    /* %y pivot: 69..99 -> 19xx, 00..68 -> 20xx. */
+    CHECK_I64(zap_datetime_strptime(ZSTR("99"), ZSTR("%y")),
+              zap_datetime_to_unix(1999, 1, 1, 0, 0, 0));
+    CHECK_I64(zap_datetime_strptime(ZSTR("68"), ZSTR("%y")),
+              zap_datetime_to_unix(2068, 1, 1, 0, 0, 0));
+
+    /* %j day-of-year -> Feb 29 (2024 leap). */
+    CHECK_I64(zap_datetime_strptime(ZSTR("2024 060"), ZSTR("%Y %j")),
+              zap_datetime_to_unix(2024, 2, 29, 0, 0, 0));
+
+    /* %f -> nanos. */
+    CHECK_I64(zap_datetime_strptime_nanos(ZSTR("2024-01-15 10:00:00.250000"),
+                                          ZSTR("%Y-%m-%d %H:%M:%S.%f")),
+              250000000);
+    CHECK_I64(zap_datetime_strptime_nanos(ZSTR("00.5"), ZSTR("%S.%f")), 500000000);
+
+    /* %z -> aware offset. */
+    CHECK_I64(zap_datetime_strptime_offset(ZSTR("2024-01-15 10:00:00+05:30"),
+                                           ZSTR("%Y-%m-%d %H:%M:%S%z")),
+              19800);
+    CHECK_I64(zap_datetime_strptime_has_offset(ZSTR("2024-01-15 10:00:00+05:30"),
+                                               ZSTR("%Y-%m-%d %H:%M:%S%z")),
+              1);
+
+    /* %U/%W/%w and %G/%V/%u week dates. */
+    CHECK_I64(zap_datetime_strptime(ZSTR("2024 10 2"), ZSTR("%Y %U %w")),
+              zap_datetime_to_unix(2024, 3, 12, 0, 0, 0));
+    CHECK_I64(zap_datetime_strptime(ZSTR("2024-W10-2"), ZSTR("%G-W%V-%u")),
+              zap_datetime_to_unix(2024, 3, 5, 0, 0, 0));
+
+    /* %I + %p 12-hour clock. */
+    CHECK_I64(zap_datetime_strptime(ZSTR("2024-01-15 02:30 PM"),
+                                    ZSTR("%Y-%m-%d %I:%M %p")),
+              zap_datetime_to_unix(2024, 1, 15, 14, 30, 0));
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
     test_1745_subsecond();
+    test_1744_strict_parse();
+    test_1743_strptime();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);
