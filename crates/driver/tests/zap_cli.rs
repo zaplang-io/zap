@@ -3076,12 +3076,12 @@ def _derive_jsonencode[T](T value) -> str:
             JsonValue jv = JsonValue.Null
             match ov:
                 case Optional.Some(x):
-                    jv = JsonValue.Int(x)
+                    jv = JsonValue.Int(bigint(x))
                 case Optional.None:
                     jv = JsonValue.Null
             m[f.name] = jv
         elif f.ty.name == \"int64\":
-            m[f.name] = JsonValue.Int(reflect.field(value, comptime f.index))
+            m[f.name] = JsonValue.Int(bigint(reflect.field(value, comptime f.index)))
         elif f.ty.name == \"str\":
             m[f.name] = JsonValue.Str(reflect.field(value, comptime f.index))
         elif f.ty.name == \"bool\":
@@ -3098,7 +3098,7 @@ interface JsonEncode:
 def _jc_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 
@@ -3126,7 +3126,7 @@ def _derive_jsondecode[T](str s) -> T:
             if f.name in m:
                 match m[f.name]:
                     case JsonValue.Int(i):
-                        dv = Optional.Some(i)
+                        dv = Optional.Some(int64(i))
                     case _:
                         dv = None
             reflect.set_field(out, comptime f.index, dv)
@@ -3506,12 +3506,12 @@ def _derive_yamlencode[T](T value) -> str:
             JsonValue jv = JsonValue.Null
             match ov:
                 case Optional.Some(x):
-                    jv = JsonValue.Int(x)
+                    jv = JsonValue.Int(bigint(x))
                 case Optional.None:
                     jv = JsonValue.Null
             m[f.name] = jv
         elif f.ty.name == \"int64\":
-            m[f.name] = JsonValue.Int(reflect.field(value, comptime f.index))
+            m[f.name] = JsonValue.Int(bigint(reflect.field(value, comptime f.index)))
         elif f.ty.name == \"str\":
             m[f.name] = JsonValue.Str(reflect.field(value, comptime f.index))
         elif f.ty.name == \"bool\":
@@ -3528,7 +3528,7 @@ interface YamlEncode:
 def _yc_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 
@@ -3556,7 +3556,7 @@ def _derive_yamldecode[T](str s) -> T:
             if f.name in m:
                 match m[f.name]:
                     case JsonValue.Int(i):
-                        dv = Optional.Some(i)
+                        dv = Optional.Some(int64(i))
                     case _:
                         dv = None
             reflect.set_field(out, comptime f.index, dv)

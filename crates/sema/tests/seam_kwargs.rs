@@ -460,6 +460,26 @@ fn json_yaml_keyword_and_unknown() {
 }
 
 #[test]
+fn json_loads_parse_float_keyword() {
+    // json.loads gained an optional trailing `parse_float` (#1806): the exact
+    // fraction carrier ("float" default, or "decimal"). Both the keyword and
+    // positional forms bind, omitting it stays a one-argument call, and an
+    // unknown keyword is the uniform ZAP4023.
+    assert_ok(&prog(
+        "    auto a = json.loads(\"1.5\", parse_float=\"decimal\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = json.loads(s=\"1.5\", parse_float=\"float\")\n",
+    ));
+    assert_ok(&prog("    auto c = json.loads(\"1.5\", \"decimal\")\n"));
+    assert_ok(&prog("    auto d = json.loads(\"1.5\")\n"));
+    assert_code(
+        &prog("    auto e = json.loads(\"1.5\", parse_int=\"big\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
 fn encoders_positional_unchanged() {
     assert_ok(&prog("    auto a = base64.encode(\"hi\")\n"));
     assert_ok(&prog(

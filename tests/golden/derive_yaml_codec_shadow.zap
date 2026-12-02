@@ -79,7 +79,7 @@ interface YamlEncode:
 def _yc_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 
@@ -133,7 +133,7 @@ def _derive_yamldecode[T](str s) -> T:
             if f.name in m:
                 match m[f.name]:
                     case JsonValue.Int(i):
-                        dv = Optional.Some(i)
+                        dv = Optional.Some(int64(i))
                     case _:
                         dv = None
             reflect.set_field(out, comptime f.index, dv)

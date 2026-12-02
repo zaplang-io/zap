@@ -447,6 +447,39 @@ places:
 - **No `Fraction` literal.** There is no rational literal syntax; construct via
   `fractions.Fraction(...)`.
 
+### `json` numbers (#1806)
+
+Zap's `json` DOM carries exact numbers, matching CPython's *observable* results
+while adapting the hook shape to Zap's typed, fixed-variant DOM
+(decisions/lang/1806-json-exact-numbers.md):
+
+- **Integers are arbitrary-precision, always** — `JsonValue.Int` carries a
+  `bigint`, so an integer literal of any magnitude round-trips exactly (like
+  CPython's `int`). There is **one** integer variant, not an `Int`/`BigInt`
+  magnitude split, so a consumer can never silently miss a large value. A `match`
+  on `JsonValue.Int(i)` binds `i` as a `bigint` (narrow with `int64(i)` where an
+  `int64` is wanted).
+- **`parse_float` is a string tag, not a callable.** CPython passes a callable
+  (`json.loads(s, parse_float=Decimal)`); Zap's DOM is a fixed enum, so the hook
+  selects the carrier *variant* by tag: `json.loads(s, parse_float="decimal")`
+  reads each fraction into an exact `JsonValue.Decimal(Decimal)`, and the default
+  `"float"` keeps a `float64` (`JsonValue.Float`). An unknown tag raises a
+  catchable `ValueError`.
+- **No `parse_int`.** Integers are already exact under every call, so the hook
+  has no job; it is intentionally absent.
+- **No `parse_constant`; `NaN` / `Infinity` are rejected.** CPython accepts these
+  non-RFC-8259 tokens by default (and lets `parse_constant` intercept them); Zap
+  is strict and raises a catchable error on any of them.
+- **A `Decimal` can be serialized by `dumps`.** CPython's `json.dumps` raises
+  `TypeError` on a `Decimal`; a Zap `JsonValue.Decimal` serializes as its
+  canonical decimal text (a valid JSON number, trailing zeros preserved).
+- **Typed `@derive(Json)` decode into a fixed-width field** narrows the `bigint`:
+  an `int64` field raises a catchable `ValueError` on a value beyond `int64` range
+  (CPython would keep the arbitrary-precision `int`). A `uint64` field whose value
+  exceeds `int64` range does not yet round-trip on decode (a `bigint`↔unsigned
+  limitation tracked separately as #2283); the DOM `loads`→`dumps` round-trip of such a
+  value is exact.
+
 ### `collections` (#972)
 
 Zap's `collections` conveniences — `Counter`, `defaultdict`, `OrderedDict` — are

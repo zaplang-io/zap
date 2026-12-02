@@ -36,10 +36,16 @@ interface __JsonDeriveDecode:
     def from_json(str s) -> Self
 
 # --- DOM readers (plain helpers; no comptime, so they specialize normally).
+# The DOM now carries every integer as an arbitrary-precision `bigint` (#1806).
+# A fixed-width field narrows it here: within range this is exact, and a value
+# that does not fit the field's width raises a catchable `ValueError` (from
+# `int64(bigint)`) rather than silently returning a wrong number. (A uint64 field
+# whose value exceeds int64 range is the one case this cannot represent — see the
+# bigint↔unsigned note in the ADR; it raises rather than corrupt.)
 def __json_rd_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 
@@ -81,21 +87,27 @@ def __json_get(dict[str, JsonValue] m, str k) -> JsonValue:
 # are synthesized ONLY when `T` is actually an `Optional`.
 def __json_enc[T](T x, str tsfmt) -> str:
     if reflect.type_info(T).name == "int64":
-        return json.dumps(JsonValue.Int(x))
+        # Every integer width serializes as its exact decimal text (#1806). Going
+        # through `str(x)` renders each width with its own signedness directly —
+        # in particular a `uint64` above int64 range stays its true unsigned value
+        # (the old `int64(x)` cast silently wrapped it to a negative). The result
+        # is byte-identical to the retired `json.dumps(JsonValue.Int(x))` for
+        # every value that path rendered correctly.
+        return str(x)
     elif reflect.type_info(T).name == "int32":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "int16":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "int8":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "uint64":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "uint32":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "uint16":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "uint8":
-        return json.dumps(JsonValue.Int(int64(x)))
+        return str(x)
     elif reflect.type_info(T).name == "str":
         return json.dumps(JsonValue.Str(x))
     elif reflect.type_info(T).name == "bool":
@@ -119,7 +131,7 @@ def __json_enc[T](T x, str tsfmt) -> str:
         if tsfmt == "iso8601":
             return json.dumps(JsonValue.Str(datetime.format(x)))
         else:
-            return json.dumps(JsonValue.Int(datetime.to_timestamp(x)))
+            return str(datetime.to_timestamp(x))
     elif reflect.type_info(T).kind.name == "optional":
         # `Optional` is transparent: unwrap and recurse on the payload. A nested
         # `Optional[Optional[T]]` has no unambiguous JSON encoding (absent / null /

@@ -1337,13 +1337,20 @@ def __fraction_parse(str raw) -> Fraction:
 enum JsonValue:
     Null
     Bool(bool b)
-    Int(int64 i)
+    Int(bigint i)
     Float(float64 f)
     Str(str s)
     Array(list[JsonValue] items)
     Object(dict[str, JsonValue] fields)
+    Decimal(Decimal d)
 
-def __json_value(bytes c, int64 k) -> JsonValue:
+# `exact` selects how a fraction/exponent literal is carried (#1806): False keeps
+# a lossy `Float(float64)` (the default), True reads it into an exact
+# `Decimal(Decimal)`. An INTEGER literal is ALWAYS an arbitrary-precision
+# `Int(bigint)` — reconstructed from the raw token text, so a value of any
+# magnitude keeps every digit and re-serializes byte-exactly — regardless of
+# `exact`.
+def __json_value(bytes c, int64 k, bool exact) -> JsonValue:
     if k == 1:
         return JsonValue.Null
     if k == 2:
@@ -1351,15 +1358,17 @@ def __json_value(bytes c, int64 k) -> JsonValue:
     if k == 3:
         return JsonValue.Bool(False)
     if k == 4:
-        return JsonValue.Int(json._lex_int(c))
+        return JsonValue.Int(bigint(json._lex_num(c)))
     if k == 5:
+        if exact:
+            return JsonValue.Decimal(__decimal_parse(json._lex_num(c)))
         return JsonValue.Float(json._lex_float(c))
     if k == 6:
         return JsonValue.Str(json._lex_str(c))
     if k == 9:
-        return __json_array(c)
+        return __json_array(c, exact)
     if k == 7:
-        return __json_object(c)
+        return __json_object(c, exact)
     return JsonValue.Null
 
 # The DOM builders assume `_lex_new` already validated a complete document
@@ -1367,26 +1376,26 @@ def __json_value(bytes c, int64 k) -> JsonValue:
 # and a well-formed object with EndObject. The explicit End (token 0) guard below
 # is defence-in-depth: without it a truncated array (e.g. `[1,`) would spin
 # forever re-reading End at EOF. It raises a catchable error instead.
-def __json_array(bytes c) -> JsonValue:
+def __json_array(bytes c, bool exact) -> JsonValue:
     list[JsonValue] xs = []
     auto k = json._lex_next(c)
     while k != 10:
         if k == 0:
             raise \"truncated JSON array: unexpected end of input\"
-        xs.append(__json_value(c, k))
+        xs.append(__json_value(c, k, exact))
         k = json._lex_next(c)
         if k == 12:
             k = json._lex_next(c)
     return JsonValue.Array(xs)
 
-def __json_object(bytes c) -> JsonValue:
+def __json_object(bytes c, bool exact) -> JsonValue:
     dict[str, JsonValue] m = {}
     auto k = json._lex_next(c)
     while k == 6:
         auto key = json._lex_str(c)
         json._lex_next(c)
         auto vk = json._lex_next(c)
-        m[key] = __json_value(c, vk)
+        m[key] = __json_value(c, vk, exact)
         k = json._lex_next(c)
         if k == 12:
             k = json._lex_next(c)
@@ -1395,7 +1404,18 @@ def __json_object(bytes c) -> JsonValue:
 def __json_loads(str s) -> JsonValue:
     auto c = json._lex_new(s)
     auto k = json._lex_next(c)
-    return __json_value(c, k)
+    return __json_value(c, k, False)
+
+# `json.loads(s, parse_float=...)` (#1806). `parse_float` picks the fraction
+# carrier: \"float\" (default, lossy float64) or \"decimal\" (exact Decimal). An
+# unknown tag raises `ValueError` up front (Python-eager, matching the decimal
+# module's rounding-mode tags). Integers are exact under both.
+def __json_loads_pf(str s, str parse_float) -> JsonValue:
+    if parse_float != \"float\" and parse_float != \"decimal\":
+        raise ValueError(\"json.loads: parse_float must be \\\"float\\\" or \\\"decimal\\\"\")
+    auto c = json._lex_new(s)
+    auto k = json._lex_next(c)
+    return __json_value(c, k, parse_float == \"decimal\")
 
 def __json_dump(JsonValue v, list[str] out):
     match v:
@@ -1407,9 +1427,11 @@ def __json_dump(JsonValue v, list[str] out):
             else:
                 out.append(\"false\")
         case JsonValue.Int(i):
-            out.append(json._i64_str(i))
+            out.append(str(i))
         case JsonValue.Float(f):
             out.append(json._f64_str(f))
+        case JsonValue.Decimal(d):
+            out.append(__dec_to_str(d))
         case JsonValue.Str(s):
             out.append(json._escape(s))
         case JsonValue.Array(items):
@@ -1444,7 +1466,7 @@ def __json_dumps(JsonValue v) -> str:
 def __json_as_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 
@@ -1520,9 +1542,11 @@ def __yaml_inline(JsonValue v) -> str:
                 return \"true\"
             return \"false\"
         case JsonValue.Int(i):
-            return json._i64_str(i)
+            return str(i)
         case JsonValue.Float(f):
             return json._f64_str(f)
+        case JsonValue.Decimal(d):
+            return __dec_to_str(d)
         case JsonValue.Str(s):
             return json._escape(s)
         case JsonValue.Object(m):
@@ -1575,7 +1599,7 @@ enum JsonToken:
     End
     Null
     Bool(bool b)
-    Int(int64 i)
+    Int(bigint i)
     Float(float64 f)
     Str(str s)
     BeginObject
@@ -1598,7 +1622,7 @@ struct JsonScanner:
         if k == 3:
             return (JsonToken.Bool(False), True)
         if k == 4:
-            return (JsonToken.Int(json._lex_int(self.cur)), True)
+            return (JsonToken.Int(bigint(json._lex_num(self.cur))), True)
         if k == 5:
             return (JsonToken.Float(json._lex_float(self.cur)), True)
         if k == 6:

@@ -260,7 +260,7 @@ def c3_main():
 def _jc_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 

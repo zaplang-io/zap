@@ -1,0 +1,35 @@
+== case: num_decimal_exact ==
+3.14
+0.1
+100.00
+-2.5
+[0.1,0.2]
+1.5
+9223372036854775808
+== case: num_int_roundtrip ==
+9223372036854775807
+9223372036854775808
+-9223372036854775808
+-9223372036854775809
+18446744073709551615
+123456789012345678901
+-123456789012345678901
+0
+0
+[1,2,9223372036854775808]
+{"id":18446744073709551615}
+== case: num_parse_float_reject ==
+bad parse_float rejected
+rejected NaN
+rejected Infinity
+rejected -Infinity
+== case: num_scan_bigint ==
+9223372036854775808
+42
+== case: num_typed_decode ==
+{"id":9223372036854775807}
+-5
+overflow rejected
+== case: num_yaml_bigint ==
+{"x":123456789012345678901}
+{"n":9223372036854775808}

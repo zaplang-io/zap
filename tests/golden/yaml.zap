@@ -144,6 +144,8 @@ def describe(JsonValue v) -> str:
             return "int"
         case JsonValue.Float(f):
             return "float"
+        case JsonValue.Decimal(d):
+            return "decimal"
         case JsonValue.Str(s):
             return "str"
         case JsonValue.Array(items):
