@@ -41,8 +41,12 @@ use std::path::{Path, PathBuf};
 pub struct GenOptions {
     /// The C header to bind.
     pub header: PathBuf,
-    /// The `clang` executable (default `clang`; overridable with `--clang`).
-    pub clang: String,
+    /// The `clang` executable. `None` (the default) auto-resolves it (see
+    /// [`clang::resolve`]): `$ZAP_BINDGEN_CLANG`, `$ZAP_LTO_CC`, then `clang`,
+    /// `clang-18`, … — matching how the toolchain already finds clang (CI sets
+    /// `ZAP_LTO_CC=clang-18` and ships no bare `clang`). `--clang` sets it
+    /// explicitly, skipping resolution.
+    pub clang: Option<String>,
     /// Extra args passed through to clang (e.g. `-I<dir>`, `-D<macro>`).
     pub clang_args: Vec<String>,
     /// Linkage directives for the emitted `link:` block.
@@ -58,7 +62,7 @@ impl GenOptions {
     pub fn new(header: impl Into<PathBuf>) -> GenOptions {
         GenOptions {
             header: header.into(),
-            clang: "clang".to_string(),
+            clang: None,
             clang_args: Vec::new(),
             links: Vec::new(),
             only: GlobSet::empty(),
@@ -100,8 +104,9 @@ pub fn generate(opts: &GenOptions) -> Result<String, BindgenError> {
         ));
     }
     let abs = std::fs::canonicalize(&opts.header).unwrap_or_else(|_| opts.header.clone());
-    let ast = clang::ast_dump(&opts.clang, &abs, &opts.clang_args)?;
-    let defines = clang::int_defines(&opts.clang, &abs, &opts.clang_args)?;
+    let clang = clang::resolve(opts.clang.as_deref());
+    let ast = clang::ast_dump(&clang, &abs, &opts.clang_args)?;
+    let defines = clang::int_defines(&clang, &abs, &opts.clang_args)?;
     emit_from_parts(&ast, defines, &abs, opts)
 }
 

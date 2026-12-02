@@ -825,9 +825,7 @@ fn cmd_bindgen(
     clang_args: Vec<String>,
 ) -> ExitCode {
     let mut opts = zapc_bindgen::GenOptions::new(&header);
-    if let Some(c) = clang {
-        opts.clang = c;
-    }
+    opts.clang = clang; // None → auto-resolve (clang / clang-18 / $ZAP_LTO_CC …)
     opts.clang_args = clang_args;
     opts.module = module;
     if let Some(spec) = only {

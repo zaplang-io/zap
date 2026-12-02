@@ -17,6 +17,49 @@ use crate::error::{BindgenError, Fail};
 use std::path::Path;
 use std::process::Command;
 
+/// Resolve the `clang` executable to use.
+///
+/// An explicit `--clang` is honored as-is. Otherwise we try, in order,
+/// `$ZAP_BINDGEN_CLANG`, `$ZAP_LTO_CC` (the toolchain's own LTO clang — CI sets
+/// it to `clang-18`), then `clang` and common versioned names, returning the
+/// first that actually runs (`<name> --version` spawns). This matches how the
+/// rest of the toolchain finds clang and makes `zap bindgen` work out of the box
+/// on images that ship `clang-18` but no bare `clang`. If none run, we fall back
+/// to `clang` so the usual ZAP5171 "clang could not be run" error still fires
+/// with a helpful message.
+pub fn resolve(explicit: Option<&str>) -> String {
+    if let Some(c) = explicit {
+        return c.to_string();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for var in ["ZAP_BINDGEN_CLANG", "ZAP_LTO_CC"] {
+        if let Ok(v) = std::env::var(var) {
+            if !v.trim().is_empty() {
+                candidates.push(v);
+            }
+        }
+    }
+    for name in ["clang", "clang-18", "clang-19", "clang-17", "clang-16"] {
+        candidates.push(name.to_string());
+    }
+    for cand in &candidates {
+        if runs(cand) {
+            return cand.clone();
+        }
+    }
+    "clang".to_string()
+}
+
+/// True if `<cand> --version` spawns and exits (i.e. the program exists).
+fn runs(cand: &str) -> bool {
+    Command::new(cand)
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok()
+}
+
 /// Run clang to dump the translation unit's AST as JSON.
 pub fn ast_dump(clang: &str, header: &Path, extra: &[String]) -> Result<String, BindgenError> {
     let mut cmd = Command::new(clang);
@@ -187,6 +230,15 @@ mod tests {
             ],
             "string/function-like/expression/baseline macros all dropped"
         );
+    }
+
+    #[test]
+    fn resolve_honors_explicit_and_falls_back() {
+        // An explicit choice is used verbatim, no probing.
+        assert_eq!(resolve(Some("my-clang")), "my-clang");
+        // Auto-resolution returns some candidate string (the local `clang`, a
+        // versioned name, or the `clang` fallback) — never empty.
+        assert!(!resolve(None).is_empty());
     }
 
     #[test]
