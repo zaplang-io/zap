@@ -2617,6 +2617,28 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_ffi_alloc_bytes", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_alloc_count", &[ptr.into()], Some(i64t.into()));
         self.declare_rt("zap_ffi_alloc_set_limit", &[ptr.into(), i64t.into()], None);
+        // FFI-11 (#551) experimental arena-backed C allocator (docs/design/c-ffi.md
+        // §9 option 3 + Appendix A): `zap_ffi_arena_allocator_new(arena)` wraps an
+        // arena handle in an allocator context (the `CArena`'s opaque token), and
+        // the accounting readers `zap_ffi_arena_alloc_reserved`/`_count` back the
+        // `CArena` methods. The target primitives (`zap_ffi_arena_alloc`/`_free`/
+        // `_realloc`/`_calloc`/`_usable`) are called from C — a `-sys` adapter — so
+        // they are declared at their use site (the extern boundary), not here.
+        self.declare_rt(
+            "zap_ffi_arena_allocator_new",
+            &[ptr.into()],
+            Some(ptr.into()),
+        );
+        self.declare_rt(
+            "zap_ffi_arena_alloc_reserved",
+            &[ptr.into()],
+            Some(i64t.into()),
+        );
+        self.declare_rt(
+            "zap_ffi_arena_alloc_count",
+            &[ptr.into()],
+            Some(i64t.into()),
+        );
 
         // String surface (ticket #284, design/0007-strings.md): codepoint
         // indexing/slicing/len/iteration, char conversions, and the core method
