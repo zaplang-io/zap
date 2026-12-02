@@ -1,0 +1,9 @@
+== case: continue ==
+-1
+ok
+== case: raise_int ==
+-1
+== case: raise_spawn ==
+-1
+== case: succeed ==
+42

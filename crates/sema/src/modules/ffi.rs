@@ -429,6 +429,34 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Unknown)
         }
+        // ffi.callback(f, on_uncaught=<lit>) (C FFI, FFI-6b / #2260): a `cfn`
+        // callback with an error-return sentinel — on an uncaught Zap exception
+        // the trampoline returns `<lit>` to C instead of aborting (the FFI-6
+        // default). It is meaningful ONLY as the argument where a `cfn` is
+        // expected: `check_cfn_arg` (called from the call-argument checker, which
+        // knows the target `cfn` return type) validates the inner callback and
+        // the sentinel's type there (ZAP5169). Here it only needs to type-check
+        // its own sub-expressions and not be an unknown-method error. The value is
+        // consumed by the `cfn` coercion, never used as a Zap value, so it is
+        // `Unknown` — a misuse outside a `cfn` site surfaces when that `Unknown`
+        // local is rejected at the coercion site.
+        "callback" => {
+            for a in args {
+                // Skip the bare callback name (a top-level `def`/`extern` used as
+                // the callback — inferring it as a value is a no-op / handled at
+                // the coercion site); type-check everything else (the sentinel
+                // literal, or any stray expression).
+                let is_cb_name = matches!(
+                    &a.value,
+                    Expr::Name(n, _)
+                        if checker.sigs.contains_key(n) || checker.extern_c_fns.contains(n)
+                );
+                if !is_cb_name {
+                    checker.infer(&a.value);
+                }
+            }
+            Some(Ty::Unknown)
+        }
         // ffi.on_finalize(obj, free_fn, raw) -> void. `free_fn` must be a bare
         // name of a declared `extern "c"` function (its address is taken in
         // lowering); `obj` is the GC wrapper; `raw` the C pointer it frees.

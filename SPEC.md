@@ -1842,9 +1842,18 @@ registers the (possibly C-spawned) thread as a GC mutator and makes it active
 before any Zap heap access, and marks it GC-safe on the way back to C — so a
 callback fired on a thread the runtime has never seen is sound under both
 collectors (precise Immix and Boehm). In v1 a callback runs with **no scheduler P**
-(it may allocate, compute and raise, but not schedule heavy work) and an **uncaught
-Zap exception aborts** rather than unwinding across the C frame; a capturing-closure
-trampoline and a C-error-return sentinel are tracked follow-ups.
+(it may allocate, compute and raise, but not schedule heavy work); a
+capturing-closure `cfn` trampoline (#2259) is a tracked follow-up.
+
+An **uncaught Zap exception** reaching the callback boundary cannot unwind across
+the C frame. By default the trampoline **aborts** (`zap_ffi_cb_abort`). Wrapping the
+coercion `ffi.callback(f, on_uncaught=<sentinel>)` (FFI-6b / #2260) instead catches
+the exception at the landing pad, marks the thread GC-safe, and returns `<sentinel>`
+to C, so the C library's error path runs and the program continues. The sentinel is
+type-checked against the `cfn` return at the coercion site — an integer literal for
+an integer return, `0`/NULL for a pointer return, omitted for a `void` callback — and
+must be a compile-time literal (`ZAP5169` otherwise); a bare callback name keeps the
+abort default. The caught exception is dropped silently in v1.
 
 ### 13.7 C FFI — build & linking (experimental, FFI-7 / #547)
 

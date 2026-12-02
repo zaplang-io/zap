@@ -386,12 +386,28 @@ def main():
   GC-safe on the way back to C, and a pthread-TSD destructor unregisters a foreign
   thread at thread exit. So a callback fired on a thread the runtime has never
   seen is sound under both collectors.
-- **v1 limitations** (both tracked follow-ups): a callback runs as a bare
-  registered mutator with **no scheduler P** (allocate/compute/raise are fine; it
-  does not schedule heavy work), and an **uncaught Zap exception aborts**
-  (`zap_ffi_cb_abort`) rather than unwinding across the C frame. A **capturing**
-  closure (a per-closure C-ABI trampoline) and a **C-error-return sentinel** for an
-  uncaught exception are deferred.
+- **An uncaught Zap exception** reaching the callback boundary cannot unwind across
+  the C frame. By default the trampoline **aborts** (`zap_ffi_cb_abort`). An author
+  who wants the C library to see the failure instead wraps the coercion
+  **`ffi.callback(f, on_uncaught=<sentinel>)`** (FFI-6b / #2260): the landing pad
+  then catches the exception, marks the thread GC-safe, and returns `<sentinel>` to
+  C, and the program continues. The sentinel is type-checked against the `cfn`
+  return at the coercion site — an integer literal for an integer return, `0`/NULL
+  for a pointer return, omitted for a `void` callback (swallow and return) — and
+  must be a compile-time literal (`ZAP5169` otherwise); a bare callback name keeps
+  the abort default. The caught exception is dropped silently in v1 (surfacing it is
+  a possible future extension). Only the landing-pad tail differs — the
+  reverse-boundary GC re-entry above is unchanged.
+
+  ```zap
+  extern "c":
+      def set_cmp(cfn[(c_int) -> c_int] cb) -> cvoid
+  set_cmp(ffi.callback(compare, on_uncaught=-1))   # compare raises → C sees -1, no abort
+  ```
+- **v1 limitation** (tracked follow-up): a callback runs as a bare registered
+  mutator with **no scheduler P** (allocate/compute/raise are fine; it does not
+  schedule heavy work). A **capturing** closure as a `cfn` (a per-closure C-ABI
+  trampoline, #2259) is deferred.
 
 ---
 

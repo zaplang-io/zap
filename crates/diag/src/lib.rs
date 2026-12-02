@@ -1261,6 +1261,21 @@ define_codes! {
          bytes (0 = unlimited); once the cap is reached a registered allocation \
          hook returns NULL, the C library's own out-of-memory path. The limit \
          was not a valid `int64`.";
+    // ZAP5169 is the FFI-6b callback error-return sentinel (#2260,
+    // docs/design/c-ffi.md §6), the `ffi.callback(f, on_uncaught=...)` wrapper.
+    ZAP5169 = 5169 : "invalid callback error sentinel",
+        "`ffi.callback(f, on_uncaught=<sentinel>)` (C FFI, FFI-6b / #2260, \
+         docs/design/c-ffi.md §6) makes a `cfn` callback return a chosen value to \
+         C when its body raises an uncaught Zap exception, instead of aborting the \
+         process (the default). The wrapper takes the bare top-level `def` (or \
+         `extern \"c\"` function) that fills a `cfn` as its one positional \
+         argument, plus the keyword `on_uncaught`. The sentinel must be a \
+         compile-time literal whose type matches the `cfn` target's return: an \
+         integer literal for an integer return, `0`/NULL for a pointer return, and \
+         for a `void`/`cvoid` callback `on_uncaught` must be omitted (there is \
+         nothing to return — the exception is swallowed and control returns to C). \
+         A mismatched, non-literal, or missing/surplus sentinel, or any other \
+         misuse of `ffi.callback`, is rejected here.";
 
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",
