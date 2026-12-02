@@ -445,7 +445,12 @@ fn bind_civil(
             Some("microsecond") => {
                 let k = lowerer.iconst(Ty::I64, 1000);
                 let ns = lowerer.new_value(Ty::I64);
-                lowerer.emit(Inst::Bin { dest: ns, op: BinOp::Mul, lhs: iv, rhs: k });
+                lowerer.emit(Inst::Bin {
+                    dest: ns,
+                    op: BinOp::Mul,
+                    lhs: iv,
+                    rhs: k,
+                });
                 frac = Some(ns);
             }
             Some(name) => {
@@ -488,7 +493,11 @@ fn date_from_ts(lowerer: &mut FnLower, ts: Value) -> Result<(Value, Ty), LowerEr
     let sid = struct_sid(lowerer, "Date")?;
     let utc = lowerer.iconst(Ty::I64, 0);
     let mut vals: Vec<Value> = Vec::with_capacity(3);
-    for g in ["zap_datetime_year", "zap_datetime_month", "zap_datetime_day"] {
+    for g in [
+        "zap_datetime_year",
+        "zap_datetime_month",
+        "zap_datetime_day",
+    ] {
         let v = lowerer.new_value(Ty::I64);
         lowerer.emit(Inst::Call {
             dest: Some(v),
@@ -512,16 +521,41 @@ fn build_civil_datetime(
     lowerer.emit(Inst::StructNew { dest, sid });
     for (idx, cv) in civil.iter().enumerate() {
         let v = lowerer.iconst(Ty::I64, *cv);
-        lowerer.emit(Inst::FieldSet { base: dest, sid, idx: idx as u32, val: v });
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val: v,
+        });
     }
     let zero = lowerer.iconst(Ty::I64, 0);
     let aware = lowerer.bconst(false);
     let zid = zone_none(lowerer);
     let nanos = lowerer.iconst(Ty::I64, ns);
-    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_OFFSET, val: zero });
-    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_AWARE, val: aware });
-    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_ZONE_ID, val: zid });
-    lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_NANOSECOND, val: nanos });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: F_OFFSET,
+        val: zero,
+    });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: F_AWARE,
+        val: aware,
+    });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: F_ZONE_ID,
+        val: zid,
+    });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: F_NANOSECOND,
+        val: nanos,
+    });
     Ok((dest, Ty::Struct(sid)))
 }
 
@@ -833,7 +867,11 @@ fn lower(
             let sid = struct_sid(lowerer, "Date")?;
             let utc = lowerer.iconst(Ty::I64, 0);
             let mut vals: Vec<Value> = Vec::with_capacity(3);
-            for g in ["zap_datetime_year", "zap_datetime_month", "zap_datetime_day"] {
+            for g in [
+                "zap_datetime_year",
+                "zap_datetime_month",
+                "zap_datetime_day",
+            ] {
                 let v = lowerer.new_value(Ty::I64);
                 lowerer.emit(Inst::Call {
                     dest: Some(v),
@@ -1038,13 +1076,33 @@ fn lower(
                     rhs: ba,
                 });
                 let inst_eq = lowerer.new_value(Ty::I1);
-                lowerer.emit(Inst::ICmp { dest: inst_eq, pred: CmpPred::Eq, lhs: a, rhs: b });
+                lowerer.emit(Inst::ICmp {
+                    dest: inst_eq,
+                    pred: CmpPred::Eq,
+                    lhs: a,
+                    rhs: b,
+                });
                 let ns_eq = lowerer.new_value(Ty::I1);
-                lowerer.emit(Inst::ICmp { dest: ns_eq, pred: CmpPred::Eq, lhs: a_ns, rhs: b_ns });
+                lowerer.emit(Inst::ICmp {
+                    dest: ns_eq,
+                    pred: CmpPred::Eq,
+                    lhs: a_ns,
+                    rhs: b_ns,
+                });
                 let t = lowerer.new_value(Ty::I1);
-                lowerer.emit(Inst::Bin { dest: t, op: BinOp::And, lhs: inst_eq, rhs: ns_eq });
+                lowerer.emit(Inst::Bin {
+                    dest: t,
+                    op: BinOp::And,
+                    lhs: inst_eq,
+                    rhs: ns_eq,
+                });
                 let d = lowerer.new_value(Ty::I1);
-                lowerer.emit(Inst::Bin { dest: d, op: BinOp::And, lhs: t, rhs: same_aware });
+                lowerer.emit(Inst::Bin {
+                    dest: d,
+                    op: BinOp::And,
+                    lhs: t,
+                    rhs: same_aware,
+                });
                 return Ok(Some((d, Ty::I1)));
             }
             lowerer.throwing_call(None, "zap_datetime_require_comparable", vec![aa, ba]);
@@ -1193,7 +1251,10 @@ fn lower(
                 Some(a) => lowerer.expr(&a.value)?.0,
                 None => {
                     let empty = lowerer.new_value(Ty::Ptr);
-                    lowerer.emit(Inst::StrConst { dest: empty, bytes: Vec::new() });
+                    lowerer.emit(Inst::StrConst {
+                        dest: empty,
+                        bytes: Vec::new(),
+                    });
                     empty
                 }
             };
@@ -1204,7 +1265,10 @@ fn lower(
         "utc" => {
             let off = lowerer.iconst(Ty::I64, 0);
             let name = lowerer.new_value(Ty::Ptr);
-            lowerer.emit(Inst::StrConst { dest: name, bytes: b"UTC".to_vec() });
+            lowerer.emit(Inst::StrConst {
+                dest: name,
+                bytes: b"UTC".to_vec(),
+            });
             let fixed = lowerer.bconst(true);
             build_timezone(lowerer, name, off, fixed)?
         }
@@ -1331,13 +1395,22 @@ fn lower(
                         "microsecond" => {
                             let k = lowerer.iconst(Ty::I64, 1000);
                             let n = lowerer.new_value(Ty::I64);
-                            lowerer.emit(Inst::Bin { dest: n, op: BinOp::Mul, lhs: iv, rhs: k });
+                            lowerer.emit(Inst::Bin {
+                                dest: n,
+                                op: BinOp::Mul,
+                                lhs: iv,
+                                rhs: k,
+                            });
                             nanos = n;
                         }
                         _ => nanos = iv,
                     }
                 }
-                lowerer.throwing_call(None, "zap_datetime_check_time", vec![t[0], t[1], t[2], nanos]);
+                lowerer.throwing_call(
+                    None,
+                    "zap_datetime_check_time",
+                    vec![t[0], t[1], t[2], nanos],
+                );
                 return build_time(lowerer, time_sid, t[0], t[1], t[2], nanos).map(Some);
             }
             // DateTime.replace (#1046, zone-aware since #1149) — reuse `base`.
@@ -1491,10 +1564,30 @@ fn lower(
                     val: *cv,
                 });
             }
-            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_OFFSET, val: zero });
-            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_AWARE, val: aware });
-            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_ZONE_ID, val: zid });
-            lowerer.emit(Inst::FieldSet { base: dest, sid, idx: F_NANOSECOND, val: nanos });
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid,
+                idx: F_OFFSET,
+                val: zero,
+            });
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid,
+                idx: F_AWARE,
+                val: aware,
+            });
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid,
+                idx: F_ZONE_ID,
+                val: zid,
+            });
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid,
+                idx: F_NANOSECOND,
+                val: nanos,
+            });
             (dest, Ty::Struct(sid))
         }
         // to_date(dt) -> Date (fields 0..=2).
@@ -1847,10 +1940,20 @@ fn lower(
             let n = lowerer.coerce(v, vt, Ty::I64);
             let base = lowerer.iconst(Ty::I64, 719163);
             let days = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: days, op: BinOp::Sub, lhs: n, rhs: base });
+            lowerer.emit(Inst::Bin {
+                dest: days,
+                op: BinOp::Sub,
+                lhs: n,
+                rhs: base,
+            });
             let secpd = lowerer.iconst(Ty::I64, 86400);
             let ts = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: ts, op: BinOp::Mul, lhs: days, rhs: secpd });
+            lowerer.emit(Inst::Bin {
+                dest: ts,
+                op: BinOp::Mul,
+                lhs: days,
+                rhs: secpd,
+            });
             date_from_ts(lowerer, ts)?
         }
         // isocalendar(x) -> (iso_year, iso_week, iso_weekday); Date or DateTime.
@@ -1858,16 +1961,33 @@ fn lower(
             let comps = components_of(lowerer, &args[0])?;
             let (y, mo, d) = (comps[0], comps[1], comps[2]);
             let mut vals: Vec<Value> = Vec::with_capacity(3);
-            for func in ["zap_datetime_iso_year", "zap_datetime_iso_week", "zap_datetime_iso_weekday"] {
+            for func in [
+                "zap_datetime_iso_year",
+                "zap_datetime_iso_week",
+                "zap_datetime_iso_weekday",
+            ] {
                 let v = lowerer.new_value(Ty::I64);
-                lowerer.emit(Inst::Call { dest: Some(v), func: func.to_string(), args: vec![y, mo, d] });
+                lowerer.emit(Inst::Call {
+                    dest: Some(v),
+                    func: func.to_string(),
+                    args: vec![y, mo, d],
+                });
                 vals.push(v);
             }
-            let sid = lowerer.ctx.tuples.borrow_mut().intern(vec![Ty::I64, Ty::I64, Ty::I64]);
+            let sid = lowerer
+                .ctx
+                .tuples
+                .borrow_mut()
+                .intern(vec![Ty::I64, Ty::I64, Ty::I64]);
             let dest = lowerer.new_value(Ty::Struct(sid));
             lowerer.emit(Inst::StructNew { dest, sid });
             for (idx, v) in vals.into_iter().enumerate() {
-                lowerer.emit(Inst::FieldSet { base: dest, sid, idx: idx as u32, val: v });
+                lowerer.emit(Inst::FieldSet {
+                    base: dest,
+                    sid,
+                    idx: idx as u32,
+                    val: v,
+                });
             }
             (dest, Ty::Struct(sid))
         }
@@ -1925,7 +2045,12 @@ fn lower(
             let one = lowerer.iconst(Ty::I64, 1);
             let dest = lowerer.new_value(Ty::Struct(dur_sid));
             lowerer.emit(Inst::StructNew { dest, sid: dur_sid });
-            lowerer.emit(Inst::FieldSet { base: dest, sid: dur_sid, idx: 0, val: one });
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid: dur_sid,
+                idx: 0,
+                val: one,
+            });
             (dest, Ty::Struct(dur_sid))
         }
         // --- #1747: operator-method backings ---
@@ -1950,9 +2075,19 @@ fn lower(
             let (inst, _off, _aware, _zid, ns) = instant_of(lowerer, &args[0])?;
             let prime = lowerer.iconst(Ty::I64, 1_000_003);
             let scaled = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: scaled, op: BinOp::Mul, lhs: inst, rhs: prime });
+            lowerer.emit(Inst::Bin {
+                dest: scaled,
+                op: BinOp::Mul,
+                lhs: inst,
+                rhs: prime,
+            });
             let h = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: h, op: BinOp::Add, lhs: scaled, rhs: ns });
+            lowerer.emit(Inst::Bin {
+                dest: h,
+                op: BinOp::Add,
+                lhs: scaled,
+                rhs: ns,
+            });
             (h, Ty::I64)
         }
         // _date_add(d, dur) -> Date: d + the floored-days of dur (CPython `date +
@@ -1979,13 +2114,28 @@ fn lower(
                 args: vec![nanos],
             });
             let ord2 = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: ord2, op: BinOp::Add, lhs: ord, rhs: days });
+            lowerer.emit(Inst::Bin {
+                dest: ord2,
+                op: BinOp::Add,
+                lhs: ord,
+                rhs: days,
+            });
             let base_ord = lowerer.iconst(Ty::I64, 719163);
             let dnum = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: dnum, op: BinOp::Sub, lhs: ord2, rhs: base_ord });
+            lowerer.emit(Inst::Bin {
+                dest: dnum,
+                op: BinOp::Sub,
+                lhs: ord2,
+                rhs: base_ord,
+            });
             let secpd = lowerer.iconst(Ty::I64, 86400);
             let ts = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: ts, op: BinOp::Mul, lhs: dnum, rhs: secpd });
+            lowerer.emit(Inst::Bin {
+                dest: ts,
+                op: BinOp::Mul,
+                lhs: dnum,
+                rhs: secpd,
+            });
             let _ = date_sid;
             date_from_ts(lowerer, ts)?
         }
@@ -2009,17 +2159,32 @@ fn lower(
             let oa = read_ord(lowerer, &args[0])?;
             let ob = read_ord(lowerer, &args[1])?;
             let days = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: days, op: BinOp::Sub, lhs: oa, rhs: ob });
+            lowerer.emit(Inst::Bin {
+                dest: days,
+                op: BinOp::Sub,
+                lhs: oa,
+                rhs: ob,
+            });
             let secpd = lowerer.iconst(Ty::I64, 86400);
             let secs = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Bin { dest: secs, op: BinOp::Mul, lhs: days, rhs: secpd });
+            lowerer.emit(Inst::Bin {
+                dest: secs,
+                op: BinOp::Mul,
+                lhs: days,
+                rhs: secpd,
+            });
             let zero = lowerer.iconst(Ty::I64, 0);
             let nanos = lowerer.new_value(Ty::I64);
             lowerer.throwing_call(Some(nanos), "zap_duration_checked_span", vec![secs, zero]);
             let dur_sid = struct_sid(lowerer, "Duration")?;
             let dest = lowerer.new_value(Ty::Struct(dur_sid));
             lowerer.emit(Inst::StructNew { dest, sid: dur_sid });
-            lowerer.emit(Inst::FieldSet { base: dest, sid: dur_sid, idx: 0, val: nanos });
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid: dur_sid,
+                idx: 0,
+                val: nanos,
+            });
             (dest, Ty::Struct(dur_sid))
         }
         // zone_abbreviation(dt) -> Optional[str] (#1345): the IANA abbreviation
@@ -2087,7 +2252,6 @@ fn wrap_opt_str(
     let val = lowerer.load(slot, Ty::Struct(opt.sid));
     Ok((val, Ty::Struct(opt.sid)))
 }
-
 
 /// Extract the optional `fold` selector for `resolve` (#1149): a trailing
 /// `fold=` keyword wins; otherwise a positional 8th argument; otherwise `0`

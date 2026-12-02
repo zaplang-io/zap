@@ -39,8 +39,6 @@ const TIME: &str = "Time";
 /// with `time`, consumed by `add` and returned by `diff`.
 const DURATION: &str = "Duration";
 
-/// The `DateTime` civil fields that `replace` may override, in field order.
-const REPLACE_FIELDS: [&str; 6] = ["year", "month", "day", "hour", "minute", "second"];
 
 /// The fractional-second fields `replace` may override (#1148, D-0226):
 /// `microsecond=` (Python-faithful, scaled ×1000 to the stored nanoseconds) and
@@ -237,7 +235,10 @@ fn check_civil_ctor(
                 } else if n_pos >= names.len() {
                     checker.error(
                         ErrorCode::ZAP4025,
-                        format!("datetime.{method}() takes at most {} civil fields", names.len()),
+                        format!(
+                            "datetime.{method}() takes at most {} civil fields",
+                            names.len()
+                        ),
                         a.span,
                     );
                 } else {
@@ -247,7 +248,10 @@ fn check_civil_ctor(
                 if !is_int {
                     checker.error(
                         ErrorCode::ZAP4024,
-                        format!("datetime.{method}() fields must be ints, found {}", v.display()),
+                        format!(
+                            "datetime.{method}() fields must be ints, found {}",
+                            v.display()
+                        ),
                         expr_span(&a.value),
                     );
                 }
@@ -285,7 +289,10 @@ fn check_civil_ctor(
                 if !is_int {
                     checker.error(
                         ErrorCode::ZAP4024,
-                        format!("datetime.{method}() '{name}' must be an int, found {}", v.display()),
+                        format!(
+                            "datetime.{method}() '{name}' must be an int, found {}",
+                            v.display()
+                        ),
                         expr_span(&a.value),
                     );
                 }
@@ -496,7 +503,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         if !matches!(v, Ty::Str | Ty::Unknown) {
                             checker.error(
                                 ErrorCode::ZAP4024,
-                                format!("datetime.fixed_offset() name= must be a str, found {}", v.display()),
+                                format!(
+                                    "datetime.fixed_offset() name= must be a str, found {}",
+                                    v.display()
+                                ),
                                 expr_span(&a.value),
                             );
                         }
@@ -540,7 +550,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             if args.len() != 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("datetime.from_timestamp_in() takes 2 arguments, found {}", args.len()),
+                    format!(
+                        "datetime.from_timestamp_in() takes 2 arguments, found {}",
+                        args.len()
+                    ),
                     span,
                 );
                 for a in args {
@@ -549,7 +562,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             } else {
                 let ts = checker.infer(&args[0].value);
                 if !ts.is_int()
-                    && !matches!(ts, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat | Ty::Unknown)
+                    && !matches!(
+                        ts,
+                        Ty::Float64 | Ty::Float32 | Ty::UntypedFloat | Ty::Unknown
+                    )
                 {
                     checker.error(
                         ErrorCode::ZAP4024,
@@ -564,7 +580,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 if !is_timezone(&tz) && !matches!(tz, Ty::Unknown) {
                     checker.error(
                         ErrorCode::ZAP4024,
-                        format!("datetime.from_timestamp_in() expects a TimeZone, found {}", tz.display()),
+                        format!(
+                            "datetime.from_timestamp_in() expects a TimeZone, found {}",
+                            tz.display()
+                        ),
                         expr_span(&args[1].value),
                     );
                 }
@@ -672,7 +691,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                             if seen.contains(&name) {
                                 checker.error(
                                     ErrorCode::ZAP4023,
-                                    format!("datetime.isoformat() got multiple values for '{name}'"),
+                                    format!(
+                                        "datetime.isoformat() got multiple values for '{name}'"
+                                    ),
                                     a.span,
                                 );
                             } else {
@@ -771,12 +792,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                             a.span,
                         ),
                         Some(name) => {
-                            let is_date_field =
-                                matches!(name.as_str(), "year" | "month" | "day");
+                            let is_date_field = matches!(name.as_str(), "year" | "month" | "day");
                             let is_time_field =
                                 matches!(name.as_str(), "hour" | "minute" | "second");
-                            let is_civil = (allow_date && is_date_field)
-                                || (allow_time && is_time_field);
+                            let is_civil =
+                                (allow_date && is_date_field) || (allow_time && is_time_field);
                             let is_fraction =
                                 allow_frac && REPLACE_FRACTION_FIELDS.contains(&name.as_str());
                             if !is_civil && !is_fraction {
@@ -834,7 +854,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // (#1046/#1751): CPython `time()` — all civil fields optional (default 0),
         // plus a keyword sub-second (`microsecond=` / `nanosecond=`, at most one).
         "time" => {
-            check_civil_ctor(checker, "time", args, span, &["hour", "minute", "second"], 0);
+            check_civil_ctor(
+                checker,
+                "time",
+                args,
+                span,
+                &["hour", "minute", "second"],
+                0,
+            );
             Some(Ty::Named(TIME.to_string()))
         }
         // datetime(year, month, day, hour=0, minute=0, second=0, microsecond=0,
@@ -917,11 +944,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `fromisoformat` equivalents for the standalone civil types; raise a
         // catchable `ValueError` on malformed input.
         "parse_date" => {
-            expect1(checker, method, args, span, "a str", |t| matches!(t, Ty::Str));
+            expect1(checker, method, args, span, "a str", |t| {
+                matches!(t, Ty::Str)
+            });
             Some(Ty::Named(DATE.to_string()))
         }
         "parse_time" => {
-            expect1(checker, method, args, span, "a str", |t| matches!(t, Ty::Str));
+            expect1(checker, method, args, span, "a str", |t| {
+                matches!(t, Ty::Str)
+            });
             Some(Ty::Named(TIME.to_string()))
         }
         // --- #1751: name-parity constructors, calendar methods, constants ---
@@ -933,16 +964,26 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // utcfromtimestamp(ts) -> DateTime: name parity with `from_timestamp`.
         "utcfromtimestamp" => {
-            expect1(checker, method, args, span, "an int or float timestamp", |t| {
-                t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
-            });
+            expect1(
+                checker,
+                method,
+                args,
+                span,
+                "an int or float timestamp",
+                |t| t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat),
+            );
             Some(Ty::Named(DATETIME.to_string()))
         }
         // date_from_timestamp(ts) -> Date (CPython `date.fromtimestamp`).
         "date_from_timestamp" => {
-            expect1(checker, method, args, span, "an int or float timestamp", |t| {
-                t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
-            });
+            expect1(
+                checker,
+                method,
+                args,
+                span,
+                "an int or float timestamp",
+                |t| t.is_int() || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat),
+            );
             Some(Ty::Named(DATE.to_string()))
         }
         // to_ordinal(x) -> int (proleptic Gregorian ordinal, 0001-01-01 == 1),
@@ -955,7 +996,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // from_ordinal(n) -> Date (CPython `date.fromordinal`).
         "from_ordinal" => {
-            expect1(checker, method, args, span, "an int ordinal", |t| t.is_int());
+            expect1(checker, method, args, span, "an int ordinal", |t| {
+                t.is_int()
+            });
             Some(Ty::Named(DATE.to_string()))
         }
         // isocalendar(x) -> (iso_year, iso_week, iso_weekday), CPython
@@ -1158,7 +1201,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     if !is_datetime(&t) && !matches!(t, Ty::Unknown) {
                         checker.error(
                             ErrorCode::ZAP4024,
-                            format!("datetime._dt_cmp() expects a DateTime, found {}", t.display()),
+                            format!(
+                                "datetime._dt_cmp() expects a DateTime, found {}",
+                                t.display()
+                            ),
                             expr_span(&a.value),
                         );
                     }
@@ -1176,7 +1222,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             if args.len() != 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("datetime._date_add() takes 2 arguments, found {}", args.len()),
+                    format!(
+                        "datetime._date_add() takes 2 arguments, found {}",
+                        args.len()
+                    ),
                     span,
                 );
                 for a in args {
@@ -1195,7 +1244,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 if !is_duration(&dur) && !matches!(dur, Ty::Unknown) {
                     checker.error(
                         ErrorCode::ZAP4024,
-                        format!("datetime._date_add() expects a Duration, found {}", dur.display()),
+                        format!(
+                            "datetime._date_add() expects a Duration, found {}",
+                            dur.display()
+                        ),
                         expr_span(&args[1].value),
                     );
                 }
@@ -1206,7 +1258,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             if args.len() != 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("datetime._date_diff() takes 2 arguments, found {}", args.len()),
+                    format!(
+                        "datetime._date_diff() takes 2 arguments, found {}",
+                        args.len()
+                    ),
                     span,
                 );
                 for a in args {
@@ -1218,7 +1273,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     if !is_date(&t) && !matches!(t, Ty::Unknown) {
                         checker.error(
                             ErrorCode::ZAP4024,
-                            format!("datetime._date_diff() expects a Date, found {}", t.display()),
+                            format!(
+                                "datetime._date_diff() expects a Date, found {}",
+                                t.display()
+                            ),
                             expr_span(&a.value),
                         );
                     }

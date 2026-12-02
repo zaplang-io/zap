@@ -38,16 +38,24 @@ fn prog(body: &str) -> String {
 
 #[test]
 fn duration_constructor_keyword_components() {
-    assert_ok(&prog("    auto d = time.duration(days=1, hours=2, minutes=3)\n"));
+    assert_ok(&prog(
+        "    auto d = time.duration(days=1, hours=2, minutes=3)\n",
+    ));
     assert_ok(&prog(
         "    auto d = time.duration(weeks=1, days=1, hours=1, minutes=1, seconds=1, milliseconds=1, microseconds=1, nanoseconds=1)\n",
     ));
     assert_ok(&prog("    auto d = time.duration()\n")); // all default 0
                                                         // unknown component / positional / non-int rejected
-    assert_code(&prog("    auto d = time.duration(fortnights=1)\n"), "ZAP4023");
+    assert_code(
+        &prog("    auto d = time.duration(fortnights=1)\n"),
+        "ZAP4023",
+    );
     assert_code(&prog("    auto d = time.duration(1)\n"), "ZAP4023");
     assert_code(&prog("    auto d = time.duration(days=\"x\")\n"), "ZAP4024");
-    assert_code(&prog("    auto d = time.duration(days=1, days=2)\n"), "ZAP4023");
+    assert_code(
+        &prog("    auto d = time.duration(days=1, days=2)\n"),
+        "ZAP4023",
+    );
 }
 
 #[test]

@@ -977,6 +977,26 @@ def c13_main():
     print(datetime.is_imaginary(fx))  # False
     print(datetime.is_ambiguous(fx))  # False
 
+# === case: datetime_parity ===
+# Golden fixture: the zaplang-io/zap#1740 datetime-parity surface — the naive
+# datetime()/time() constructors + __str__, strict parse raising a ValueError,
+# the combined Duration + its Python-style str, to_ordinal, and instant-based
+# DateTime == (two aware values for the same instant are equal). Deterministic.
+def c14_main():
+    print(datetime.isoformat(datetime.datetime(2024, 1, 15, 12, 30, 45)))  # 2024-01-15T12:30:45
+    print(datetime.datetime(2024, 1, 15, 12, 30, 45))  # 2024-01-15 12:30:45
+    print(datetime.time(12, 30))  # 12:30:00
+    print(time.duration(days=1, hours=1, minutes=1, seconds=1))  # 1 day, 1:01:01
+    try:
+        auto bad = datetime.parse("2024-13-45")
+        print(datetime.isoformat(bad))
+    except ValueError as e:
+        print("rejected")  # rejected
+    print(datetime.to_ordinal(datetime.date(2024, 3, 5)))  # 738950
+    auto u = datetime.rfc3339_parse("2024-01-15T12:00:00Z")
+    auto v = datetime.astimezone(u, datetime.fixed_offset(330))
+    print(u == v)  # True (same instant, instant-based equality)
+
 def main():
     print("== case: datetime_arith ==")
     c0_main()
@@ -984,6 +1004,8 @@ def main():
     c1_main()
     print("== case: datetime_dates ==")
     c2_main()
+    print("== case: datetime_parity ==")
+    c14_main()
     print("== case: datetime_parse ==")
     c3_main()
     print("== case: datetime_refine ==")

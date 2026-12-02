@@ -1727,7 +1727,9 @@ fn datetime_arith_keyword_and_positional() {
 #[test]
 fn datetime_parse_date_time_keyword() {
     // Strict fromisoformat equivalents for the standalone civil types (#1744).
-    assert_ok(&prog("    auto d = datetime.parse_date(s=\"2024-01-15\")\n"));
+    assert_ok(&prog(
+        "    auto d = datetime.parse_date(s=\"2024-01-15\")\n",
+    ));
     assert_ok(&prog("    auto d = datetime.parse_date(\"2024-01-15\")\n"));
     assert_ok(&prog("    auto t = datetime.parse_time(s=\"10:30:00\")\n"));
     assert_ok(&prog("    auto t = datetime.parse_time(\"10:30:00\")\n"));

@@ -35,7 +35,13 @@ fn c_compiler() -> Option<String> {
     None
 }
 
-fn try_compile(cc: &str, src: &PathBuf, inc: &PathBuf, bin: &PathBuf, san: bool) -> Result<(), String> {
+fn try_compile(
+    cc: &str,
+    src: &PathBuf,
+    inc: &PathBuf,
+    bin: &PathBuf,
+    san: bool,
+) -> Result<(), String> {
     let mut cmd = Command::new(cc);
     cmd.args([
         "-std=c11",
