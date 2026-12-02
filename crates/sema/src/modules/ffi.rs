@@ -874,6 +874,87 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(ret)
         }
+        // ffi.allocator() -> Allocator (C FFI, FFI-8 / #548): a fresh accounted
+        // allocator context. Hand `.opaque()` to a C library's own allocator hook
+        // API; its allocations route to an accounted system-`malloc` passthrough.
+        "allocator" => {
+            if !args.is_empty() {
+                checker.error(
+                    ErrorCode::ZAP5167,
+                    format!("ffi.allocator() takes no arguments, found {}", args.len()),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            }
+            Some(Ty::Named("Allocator".to_string()))
+        }
+        // Internal accounting accessors behind the `Allocator` methods (FFI-8).
+        // Each takes the opaque context pointer (`_ctx`, a `cptr[cvoid]`) and
+        // returns the int64 counter; `_alloc_set_limit` also takes the cap. These
+        // are not a user surface — the prelude `Allocator` methods call them — so
+        // a misuse is an internal error, reported with the FFI-8 code.
+        "_alloc_live" | "_alloc_bytes" | "_alloc_count" => {
+            if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
+                checker.error(
+                    ErrorCode::ZAP5167,
+                    format!("ffi.{method}() takes exactly one positional argument"),
+                    span,
+                );
+            }
+            for a in args {
+                let t = checker.infer(&a.value);
+                if !is_c_pointer(&t) {
+                    checker.error(
+                        ErrorCode::ZAP5167,
+                        format!(
+                            "ffi.{method}() expects an allocator context pointer, found {}",
+                            t.display()
+                        ),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            Some(Ty::Int64)
+        }
+        "_alloc_set_limit" => {
+            if args.len() != 2 || args.iter().any(|a| a.name.is_some()) {
+                checker.error(
+                    ErrorCode::ZAP5168,
+                    "ffi._alloc_set_limit(ctx, n) takes exactly two positional arguments"
+                        .to_string(),
+                    span,
+                );
+            }
+            if let Some(a) = args.first() {
+                let t = checker.infer(&a.value);
+                if !is_c_pointer(&t) {
+                    checker.error(
+                        ErrorCode::ZAP5168,
+                        format!(
+                            "ffi._alloc_set_limit(): the context must be a pointer, found {}",
+                            t.display()
+                        ),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            if let Some(a) = args.get(1) {
+                let t = checker.infer(&a.value);
+                if !assignable(&t, &Ty::Int64) {
+                    checker.error(
+                        ErrorCode::ZAP5168,
+                        format!(
+                            "ffi._alloc_set_limit(): the limit must be an int64, found {}",
+                            t.display()
+                        ),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            Some(Ty::Unit)
+        }
         _ => None,
     }
 }

@@ -131,8 +131,11 @@ coercion, and `ffi.from_handle` userdata recovery (FFI-6 / #546; SPEC §13.6), a
 the **build & linking** surface — the now-active `link:` directives (`system`/
 `static`/`source`) that link a system library, a vendored archive, or a compiled
 vendored C file, with the `<lib>-sys` (unsafe) + `<lib>` (safe) two-layer package
-convention (FFI-7 / #547; SPEC §13.7). Everything else under "Runtime / ABI"
-remains **Internal** (§4) and may change in any release.
+convention (FFI-7 / #547; SPEC §13.7), and the **per-library allocator-hook**
+surface — `ffi.allocator()` and the `Allocator` accounting handle that routes a C
+library's own malloc/free/realloc hooks to an accounted, system-`malloc`-backed
+passthrough with a soft byte limit (FFI-8 / #548; SPEC §13.8). Everything else under
+"Runtime / ABI" remains **Internal** (§4) and may change in any release.
 
 ---
 

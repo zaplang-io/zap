@@ -522,12 +522,49 @@ rc   = ffi.checked_code(sqlite3_open(path, out), ok=0)
 
 Three options, in order of preference:
 
-1. **Per-library allocator hooks (DEFAULT).** Many important C libraries let the
-   caller supply `malloc`/`free`: OpenSSL `CRYPTO_set_mem_functions`, SQLite
-   `SQLITE_CONFIG_MALLOC`, zlib `zalloc`/`zfree`, libpng, Lua, curl, Python. For
-   these, the `-sys` wrapper registers a shim routing that library's allocations
-   to a pinned/atomic Zap allocation or to the C arena (option 3). Opt-in, scoped
-   to one library, no global symbol games, works under static linking.
+1. **Per-library allocator hooks (DEFAULT) — shipped, FFI-8 / #548.** Many
+   important C libraries let the caller supply `malloc`/`free`: OpenSSL
+   `CRYPTO_set_mem_functions`, SQLite `SQLITE_CONFIG_MALLOC`, zlib `zalloc`/`zfree`,
+   libpng, Lua, curl, Python. For these, the `-sys` wrapper registers a shim routing
+   that library's allocations to an **accounted, system-`malloc`-backed passthrough**
+   — NOT the moving GC (see below) — giving a single per-registration accounting and
+   soft-limit choke point. Opt-in, scoped to one library, no global symbol games,
+   works under static linking.
+
+   ```zap
+   auto a = ffi.allocator()        # an accounted allocator context
+   a.set_limit(64 * 1024 * 1024)   # optional soft byte cap; a hook past it returns NULL
+   zap_sqlite_install(a.opaque())  # hand the token to the library's own hook API
+   ...                             # the library allocates/frees through the hooks
+   print(a.live_bytes())           # single accounting choke point, read from Zap
+   ```
+
+   The runtime target allocator — `zap_ffi_alloc` / `_free` / `_realloc` / `_calloc`
+   / `_usable` over an accounting context — gives C the alignment (`max_align_t`),
+   `free`, and content-preserving `realloc` it expects (every allocation carries a
+   16-byte size header), tracks live/total bytes + allocation count, and enforces the
+   soft limit by returning NULL (never raising across the C boundary). Registration
+   is two-tier: **tier 1** declares the runtime canonical shims (`zap_ffi_c_malloc`
+   /`_c_free`/`_c_realloc`/`_c_calloc`) as `extern "c"` and passes them by bare name
+   to a plain-shape hook API (FFI-6 extern-name → `cfn`, no trampoline); **tier 2** is
+   a thin vendored C adapter (FFI-7 `link: source`, including the shipped
+   `zap_ffi_alloc.h`) matching a library's own hook ABI (int sizes, an `opaque` arg,
+   debug args) and forwarding to the runtime primitives, carrying the context through
+   the library's `opaque`/`pAppData` channel. The allocator hooks are always C leaves:
+   a Zap `def` is rejected as a hook body because it would re-enter the GC through the
+   FFI-6 reverse boundary — unsound in an allocator hook, which a C library may call
+   before `zap_gc_init`, while holding its own allocator lock, on an async/signal
+   path, or on a thread the collector has never seen (Appendix A hazards 5/6).
+
+   **Why passthrough, not the GC, in v1.** Routing a hook's allocations into the
+   precise moving collector is the *segregated C arena* below (option 3 / FFI-11,
+   #551, not built): under precise Immix a `zap_gc_alloc_atomic` leaf is moved by the
+   evacuator (and the only non-moving mechanism, the FFI-4 pin table, does not scale
+   to a library's allocation churn), its payload is under-aligned for C, and entering
+   the collector from a hook hits the early/async/reentrancy hazards above. The
+   accounted passthrough touches neither the collector nor the scheduler, so it is as
+   safe as the `malloc` the library would otherwise have called. The GC-tracked /
+   arena-backed allocator target waits on FFI-11.
 
 2. **Split heaps + finalizers (FALLBACK).** For libraries with no allocator hook:
    C uses its own `malloc`; Zap wraps C resources with finalizers (§5). The
@@ -659,7 +696,9 @@ Proposed epic: **"C FFI (D-0012)"**. Sub-issues, ordered by dependency:
 7. **FFI-6 · Callbacks** (§6) — non-capturing `cfn` + userdata.
 8. **FFI-7 · Package-manager native build step** (§10) — compile/link vendored C
    or system libs; `-sys` convention.
-9. **FFI-8 · Allocator hooks** (§9) — per-library hook helpers.
+9. **FFI-8 · Allocator hooks** (§9) — per-library hook helpers. *Shipped (#548):
+   accounted system-`malloc` passthrough + the two-tier registration convention;
+   the GC-tracked / arena-backed allocator target waits on FFI-11.*
 10. **FFI-9 · Testing matrix** (§14) — both-collector goldens, ASan, move-stress.
 11. **FFI-10 · (stretch) header→binding generator** — `bindgen`-style tooling.
 12. **FFI-11 · (experimental) segregated C arena / global malloc redirect** (§A).

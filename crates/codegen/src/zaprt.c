@@ -9125,6 +9125,217 @@ void *zap_ffi_deref(int64_t id) {
     return NULL; /* unreachable (zap_panic_typed unwinds) */
 }
 
+/* ===========================================================================
+ * FFI-8 (#548) — per-library allocator hooks (docs/design/c-ffi.md §9 option 1,
+ * the DEFAULT allocator strategy).
+ *
+ * Many C libraries let the caller supply malloc/free/realloc (OpenSSL
+ * CRYPTO_set_mem_functions, SQLite SQLITE_CONFIG_MALLOC, zlib zalloc/zfree, …).
+ * These functions route that one library's allocations to an ACCOUNTED, system-
+ * `malloc`-backed passthrough: a single per-registration choke point that tracks
+ * live/total bytes + allocation count and enforces an optional soft byte limit.
+ *
+ * WHY PASSTHROUGH, NOT THE GC (the load-bearing soundness call, §9 / Appendix A):
+ * an allocator hook is called BY the C library — at high frequency, possibly
+ * before `zap_gc_init`, possibly while the library holds its own allocator lock,
+ * possibly on an async/signal path, and on arbitrary C threads. Routing such a
+ * hook into the precise moving collector would (a) enter `zap_gc_alloc_atomic`
+ * in exactly those forbidden contexts (Appendix A hazards 5/6: early/async malloc
+ * needs async-signal-safety GC_malloc lacks; a collection fired mid-C-call under
+ * a non-GC lock risks deadlock), (b) hand C an 8-byte-aligned ZapStr payload when
+ * C's contract needs max_align_t, and (c) require pinning every allocation
+ * through the fixed 1024-slot O(n) pin table, which cannot absorb a real library's
+ * churn. A system-`malloc` passthrough touches NEITHER the collector NOR the
+ * scheduler, so it is exactly as early/async/reentrancy-safe as the `malloc` the
+ * library would otherwise have called — zero new hazard — and scales trivially.
+ * The GC-tracked / segregated-arena target is FFI-11 (#551, NOT built); see §9.
+ *
+ * HEADER PREFIX. Every allocation reserves a 16-byte (= alignof(max_align_t) on
+ * the x86-64 + aarch64 targets) header storing the requested size. `malloc`
+ * returns a max_align_t-aligned base, so `base + 16` is still 16-aligned — the C
+ * contract is met — and the stored size lets `free`/`realloc` keep exact live-byte
+ * accounting and lets a library's `xSize` hook report the request (SQLite).
+ *
+ * THREADING. The counters are plain `int64_t` touched only through `__atomic_*`
+ * RELAXED (matching the runtime's convention, e.g. `g_ffi_handoff`): hooks run on
+ * arbitrary C threads and this path never takes the GC/scheduler lock. The soft
+ * limit is best-effort (a check-then-add race may overshoot by a bounded amount);
+ * it is a guard rail, not a transactional reservation.
+ *
+ * LIFETIME. A context is process-lifetime: it is chained into a static list at
+ * creation and never individually freed — a C library may invoke its registered
+ * hooks (which dereference the context for accounting) until shutdown, so freeing
+ * it while the library still holds the `opaque`/`pAppData` token would be a UAF.
+ * The static list keeps every context reachable, so a leak checker (ASan) does
+ * not report it. The default context is a static object (tier-1, `ffi.c_*`).
+ * =========================================================================== */
+
+#define ZAP_FFI_ALLOC_HDR 16 /* == alignof(max_align_t) on x86-64 / aarch64 */
+
+typedef struct ZapFfiAlloc {
+    int64_t live;  /* bytes currently outstanding (request sizes, not incl. header) */
+    int64_t total; /* cumulative bytes ever successfully requested                  */
+    int64_t count; /* cumulative successful allocations                             */
+    int64_t limit; /* soft cap in bytes on `live`; 0 = unlimited                    */
+    struct ZapFfiAlloc *next; /* process-lifetime registry chain (ASan-reachable)   */
+} ZapFfiAlloc;
+
+static pthread_mutex_t zap_ffi_alloc_mu = PTHREAD_MUTEX_INITIALIZER;
+static ZapFfiAlloc *zap_ffi_alloc_list = NULL;
+static ZapFfiAlloc zap_ffi_alloc_default; /* tier-1 default context (zero-initialised) */
+
+static inline ZapFfiAlloc *zap_ffi_alloc_ctx(void *ctx) {
+    return ctx ? (ZapFfiAlloc *)ctx : &zap_ffi_alloc_default;
+}
+
+/* `ffi.allocator()` — create a fresh accounting context. Returns an opaque token
+ * the `-sys` wrapper hands the library through its own `opaque`/`pAppData` channel;
+ * a library with no opaque channel uses the default context (`ctx == NULL`). */
+void *zap_ffi_allocator_new(void) {
+    ZapFfiAlloc *c = (ZapFfiAlloc *)calloc(1, sizeof(*c));
+    if (!c) {
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR,
+                        zap_str_new("ffi.allocator(): out of memory", 30));
+        return NULL; /* unreachable */
+    }
+    pthread_mutex_lock(&zap_ffi_alloc_mu);
+    c->next = zap_ffi_alloc_list;
+    zap_ffi_alloc_list = c;
+    pthread_mutex_unlock(&zap_ffi_alloc_mu);
+    return c;
+}
+
+/* The accounted target allocator the `-sys` adapter / canonical shims forward to.
+ * Returns a 16-aligned pointer or NULL (the library's documented OOM path — never
+ * raises, so nothing unwinds across the C boundary). */
+void *zap_ffi_alloc(void *ctx, size_t n) {
+    ZapFfiAlloc *c = zap_ffi_alloc_ctx(ctx);
+    if (n > (size_t)SIZE_MAX - ZAP_FFI_ALLOC_HDR) {
+        return NULL; /* size + header overflows */
+    }
+    int64_t lim = __atomic_load_n(&c->limit, __ATOMIC_RELAXED);
+    if (lim > 0) {
+        /* `live` never exceeds `lim`, so `lim - live` is in [0, lim] and cannot
+         * overflow; a pathologically huge `n` casts negative and simply fails the
+         * test, then malloc(n + header) returns NULL (OOM) on its own. */
+        int64_t live = __atomic_load_n(&c->live, __ATOMIC_RELAXED);
+        if ((int64_t)n > lim - live) {
+            return NULL; /* best-effort soft cap */
+        }
+    }
+    unsigned char *base = (unsigned char *)malloc(n + ZAP_FFI_ALLOC_HDR);
+    if (!base) {
+        return NULL;
+    }
+    *(size_t *)base = n;
+    __atomic_fetch_add(&c->live, (int64_t)n, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->total, (int64_t)n, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->count, 1, __ATOMIC_RELAXED);
+    return base + ZAP_FFI_ALLOC_HDR;
+}
+
+/* free(NULL) is a no-op (C contract). */
+void zap_ffi_free(void *ctx, void *p) {
+    if (!p) {
+        return;
+    }
+    ZapFfiAlloc *c = zap_ffi_alloc_ctx(ctx);
+    unsigned char *base = (unsigned char *)p - ZAP_FFI_ALLOC_HDR;
+    size_t n = *(size_t *)base;
+    __atomic_fetch_sub(&c->live, (int64_t)n, __ATOMIC_RELAXED);
+    free(base);
+}
+
+/* realloc preserving contents AND 16-alignment via the platform allocator.
+ * realloc(NULL, n) == alloc; realloc(p, 0) frees and returns NULL; on failure the
+ * old block is left valid (C realloc contract) and NULL is returned. */
+void *zap_ffi_realloc(void *ctx, void *p, size_t n) {
+    if (!p) {
+        return zap_ffi_alloc(ctx, n);
+    }
+    if (n == 0) {
+        zap_ffi_free(ctx, p);
+        return NULL;
+    }
+    ZapFfiAlloc *c = zap_ffi_alloc_ctx(ctx);
+    unsigned char *base = (unsigned char *)p - ZAP_FFI_ALLOC_HDR;
+    size_t old = *(size_t *)base;
+    if (n > (size_t)SIZE_MAX - ZAP_FFI_ALLOC_HDR) {
+        return NULL;
+    }
+    int64_t lim = __atomic_load_n(&c->limit, __ATOMIC_RELAXED);
+    if (lim > 0 && n > old) {
+        int64_t live = __atomic_load_n(&c->live, __ATOMIC_RELAXED);
+        if ((int64_t)(n - old) > lim - live) {
+            return NULL; /* soft cap on net growth; old block untouched */
+        }
+    }
+    unsigned char *nb = (unsigned char *)realloc(base, n + ZAP_FFI_ALLOC_HDR);
+    if (!nb) {
+        return NULL; /* old block still valid */
+    }
+    *(size_t *)nb = n;
+    __atomic_fetch_add(&c->live, (int64_t)n - (int64_t)old, __ATOMIC_RELAXED);
+    if (n > old) {
+        __atomic_fetch_add(&c->total, (int64_t)(n - old), __ATOMIC_RELAXED);
+    }
+    return nb + ZAP_FFI_ALLOC_HDR;
+}
+
+/* calloc: overflow-checked count*size, zeroed, accounted (zlib `zalloc` shape). */
+void *zap_ffi_calloc(void *ctx, size_t count, size_t size) {
+    if (count != 0 && size > (size_t)SIZE_MAX / count) {
+        return NULL; /* count*size overflows */
+    }
+    size_t n = count * size;
+    void *p = zap_ffi_alloc(ctx, n);
+    if (p) {
+        memset(p, 0, n);
+    }
+    return p;
+}
+
+/* The requested size of a live allocation (SQLite `xSize`); 0 for NULL. */
+size_t zap_ffi_usable(void *p) {
+    if (!p) {
+        return 0;
+    }
+    return *(size_t *)((unsigned char *)p - ZAP_FFI_ALLOC_HDR);
+}
+
+/* Accounting readers + the soft-limit setter (the `Allocator` methods). */
+int64_t zap_ffi_alloc_live(void *ctx) {
+    return __atomic_load_n(&zap_ffi_alloc_ctx(ctx)->live, __ATOMIC_RELAXED);
+}
+int64_t zap_ffi_alloc_bytes(void *ctx) {
+    return __atomic_load_n(&zap_ffi_alloc_ctx(ctx)->total, __ATOMIC_RELAXED);
+}
+int64_t zap_ffi_alloc_count(void *ctx) {
+    return __atomic_load_n(&zap_ffi_alloc_ctx(ctx)->count, __ATOMIC_RELAXED);
+}
+void zap_ffi_alloc_set_limit(void *ctx, int64_t n) {
+    __atomic_store_n(&zap_ffi_alloc_ctx(ctx)->limit, n < 0 ? 0 : n, __ATOMIC_RELAXED);
+}
+
+/* Tier-1 canonical-shape shims over the DEFAULT context (`ctx == NULL`): their
+ * bare C-ABI signatures let a `-sys` author declare them as `extern "c"` and pass
+ * them by name to a plain-shape hook API (FFI-6 extern-name->cfn coercion). A
+ * library whose hook signature differs (int sizes, an opaque arg, debug file/line)
+ * instead uses a thin vendored C adapter (FFI-7 `link: source`) forwarding to
+ * `zap_ffi_alloc`/`_free`/`_realloc`/`_calloc` above. */
+void *zap_ffi_c_malloc(size_t n) {
+    return zap_ffi_alloc(NULL, n);
+}
+void zap_ffi_c_free(void *p) {
+    zap_ffi_free(NULL, p);
+}
+void *zap_ffi_c_realloc(void *p, size_t n) {
+    return zap_ffi_realloc(NULL, p, n);
+}
+void *zap_ffi_c_calloc(size_t count, size_t size) {
+    return zap_ffi_calloc(NULL, count, size);
+}
+
 /* ---- FFI-3 (#543) test shims + self-tests --------------------------------- *
  * Deterministic C symbols the e2e goldens call via `extern "c"` (call/return and
  * the move-stress sum of a pinned buffer) and two runtime self-tests the goldens

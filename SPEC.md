@@ -1875,6 +1875,48 @@ layers: `<lib>-sys` (raw `extern` + `link:` + vendored C, explicitly **unsafe**)
 and `<lib>` (the safe wrapper). Honored by `zap build`/`zap run`; see
 `docs/design/c-ffi.md` §10.
 
+### 13.8 C FFI — per-library allocator hooks (experimental, FFI-8 / #548)
+
+Many C libraries let the caller supply their allocator (OpenSSL
+`CRYPTO_set_mem_functions`, SQLite `SQLITE_CONFIG_MALLOC`, zlib `zalloc`/`zfree`,
+…). `ffi.allocator()` returns an `Allocator`, an **accounted, system-`malloc`-backed
+passthrough** context whose `.opaque()` token is handed to such a library's own
+registration API so that library's allocations route through a single choke point:
+
+```zap
+auto a = ffi.allocator()
+a.set_limit(64 * 1024 * 1024)   # optional soft byte cap on outstanding allocations
+zap_sqlite_install(a.opaque())  # register with the library (its opaque/pAppData)
+...
+print(a.live_bytes())           # outstanding bytes; also .total_bytes(), .allocations()
+```
+
+- The allocator is a **passthrough**, not the moving GC: it hands C
+  `max_align_t`-aligned memory with the usual `free`/content-preserving `realloc`
+  semantics (every allocation carries a 16-byte size header), while tracking
+  live/total bytes and the allocation count. `.set_limit(n)` caps outstanding bytes;
+  an allocation past the cap returns NULL — the C library's own out-of-memory path —
+  and nothing raises across the boundary. `set_limit(0)` is unlimited.
+- Registration is two-tier, both on the shipped `cfn` (§13.6) + `link:` (§13.7)
+  surfaces. **Tier 1:** declare the runtime canonical shims (`zap_ffi_c_malloc`,
+  `zap_ffi_c_free`, `zap_ffi_c_realloc`, `zap_ffi_c_calloc`) as `extern "c"` and pass
+  them by bare name to a plain-shape hook API (extern-name → `cfn`, no trampoline;
+  they use a process-global default context). **Tier 2:** for a library whose hook
+  ABI differs (int sizes, an `opaque` argument, debug `file`/`line` args), a thin
+  vendored C adapter (`link: source`, including the shipped `zap_ffi_alloc.h`) matches
+  the exact ABI and forwards to the runtime primitives `zap_ffi_alloc`/`_free`/
+  `_realloc`/`_calloc`/`_usable`, carrying the per-`Allocator` context through the
+  library's own `opaque`/`pAppData` channel.
+- An allocator hook body is **always C** (a tier-1 runtime shim or a tier-2 vendored
+  adapter): a Zap `def` is rejected as a hook, because a C library may invoke the hook
+  before the runtime is initialised, while holding its own allocator lock, on an
+  async/signal path, or on a thread the collector has never seen — contexts in which
+  re-entering the GC (which a Zap `cfn` body would do) is unsound. `ffi.allocator()`
+  misuse is `ZAP5167`; `Allocator.set_limit` misuse is `ZAP5168`.
+- The GC-tracked / segregated-arena allocator target (routing C allocations into a
+  non-moving, conservatively-scanned region beside the heap) is the experimental
+  FFI-11 (#551) and is not part of this surface. See `docs/design/c-ffi.md` §9.
+
 ## 14. Regular expressions (D-0010)
 
 Perl-style literals with PCRE2; `m`/`s` prefixes required. Full details in

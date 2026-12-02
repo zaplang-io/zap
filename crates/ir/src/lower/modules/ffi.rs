@@ -352,6 +352,69 @@ fn lower(
                 .lower_extern_call_checked_out(&fname, &call_args, &out_var, ok, errno, strerror)?;
             Ok(Some((v, t)))
         }
+        // ffi.allocator() -> Allocator (C FFI, FFI-8 / #548): create an accounted
+        // allocator context and wrap its opaque pointer in the prelude `Allocator`
+        // struct. The context is process-lifetime (the runtime chains it in a
+        // static registry), so no finalizer is armed — a C library may invoke the
+        // registered hooks, which dereference the context, until shutdown.
+        "allocator" => {
+            if !args.is_empty() {
+                return Err(err("ffi.allocator takes no arguments"));
+            }
+            let ctx = lowerer.new_value(Ty::CPtr);
+            lowerer.emit(Inst::Call {
+                dest: Some(ctx),
+                func: "zap_ffi_allocator_new".to_string(),
+                args: vec![],
+            });
+            let sid =
+                lowerer.ctx.ids.get("Allocator").copied().ok_or_else(|| {
+                    err("Allocator struct unavailable (built-in prelude missing)")
+                })?;
+            let alloc = lowerer.new_value(Ty::Struct(sid));
+            lowerer.emit(Inst::StructNew { dest: alloc, sid });
+            lowerer.emit(Inst::FieldSet {
+                base: alloc,
+                sid,
+                idx: 0,
+                val: ctx,
+            });
+            Ok(Some((alloc, Ty::Struct(sid))))
+        }
+        // Internal accounting accessors behind the `Allocator` methods (FFI-8):
+        // each a thin non-raising runtime read over the context pointer.
+        "_alloc_live" | "_alloc_bytes" | "_alloc_count" => {
+            if args.len() != 1 {
+                return Err(err("ffi allocator accessor takes exactly one argument"));
+            }
+            let (ctx, _) = lowerer.expr(&args[0].value)?;
+            let func = match method {
+                "_alloc_live" => "zap_ffi_alloc_live",
+                "_alloc_bytes" => "zap_ffi_alloc_bytes",
+                _ => "zap_ffi_alloc_count",
+            };
+            let d = lowerer.new_value(Ty::I64);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: func.to_string(),
+                args: vec![ctx],
+            });
+            Ok(Some((d, Ty::I64)))
+        }
+        // ffi._alloc_set_limit(ctx, n) -> void (FFI-8): set the soft byte cap.
+        "_alloc_set_limit" => {
+            if args.len() != 2 {
+                return Err(err("ffi._alloc_set_limit takes exactly two arguments"));
+            }
+            let (ctx, _) = lowerer.expr(&args[0].value)?;
+            let (n, _) = lowerer.expr(&args[1].value)?;
+            lowerer.emit(Inst::Call {
+                dest: None,
+                func: "zap_ffi_alloc_set_limit".to_string(),
+                args: vec![ctx, n],
+            });
+            Ok(Some((lowerer.iconst(Ty::I32, 0), Ty::I32)))
+        }
         _ => Ok(None),
     }
 }
