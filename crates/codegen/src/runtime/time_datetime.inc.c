@@ -330,6 +330,103 @@ int64_t zap_datetime_day_of_year(int64_t y, int64_t mo, int64_t d, int64_t h,
     return (int64_t)(tm.tm_yday + 1);
 }
 
+/* ===========================================================================
+ * Civil-field range validation (#1746, supersedes D-0226's "no range
+ * validation"). The public constructors / mutators that take user civil fields
+ * (`date`, `time`, `datetime`, `replace`, `resolve`, `combine` via its parts,
+ * `fixed_offset`) now reject out-of-range values with a catchable `ValueError`,
+ * and `datetime` arithmetic that leaves year 1..9999 raises `OverflowError` —
+ * matching CPython's `datetime`. The INTERNAL constructors (`from_timestamp`,
+ * `now`, parsing) feed the formatters already-valid civil fields and are not
+ * re-validated. Messages mirror CPython's wording. MINYEAR..MAXYEAR = 1..9999.
+ * ===========================================================================*/
+
+#define ZAP_DT_MINYEAR 1
+#define ZAP_DT_MAXYEAR 9999
+
+static void zap_dt_raise_value(const char *msg) {
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
+/* Days in civil month `mo` (1..12) of year `y`, Gregorian leap rules. */
+static int zap_days_in_month(int64_t y, int64_t mo) {
+    static const int DIM[13] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (mo < 1 || mo > 12) {
+        return 0;
+    }
+    if (mo == 2) {
+        int leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+        return leap ? 29 : 28;
+    }
+    return DIM[mo];
+}
+
+/* Validate a calendar date (year/month/day), CPython `date()` ranges. */
+void zap_datetime_check_date(int64_t y, int64_t mo, int64_t d) {
+    if (y < ZAP_DT_MINYEAR || y > ZAP_DT_MAXYEAR) {
+        zap_dt_raise_value("year is out of range (must be in 1..9999)");
+    }
+    if (mo < 1 || mo > 12) {
+        zap_dt_raise_value("month must be in 1..12");
+    }
+    int dim = zap_days_in_month(y, mo);
+    if (d < 1 || d > dim) {
+        zap_dt_raise_value("day is out of range for month");
+    }
+}
+
+/* Validate a wall-clock time (hour/minute/second + nanosecond-of-second).
+ * CPython `time()` ranges; `nanosecond` is the Zap sub-second extension
+ * (0..=999_999_999, i.e. a microsecond 0..=999_999 scaled by #1148). */
+void zap_datetime_check_time(int64_t h, int64_t mi, int64_t s, int64_t nanos) {
+    if (h < 0 || h > 23) {
+        zap_dt_raise_value("hour must be in 0..23");
+    }
+    if (mi < 0 || mi > 59) {
+        zap_dt_raise_value("minute must be in 0..59");
+    }
+    if (s < 0 || s > 59) {
+        zap_dt_raise_value("second must be in 0..59");
+    }
+    if (nanos < 0 || nanos > 999999999) {
+        zap_dt_raise_value("nanosecond must be in 0..999999999");
+    }
+}
+
+/* Validate a full civil date-time. */
+void zap_datetime_check_datetime(int64_t y, int64_t mo, int64_t d, int64_t h,
+                                 int64_t mi, int64_t s, int64_t nanos) {
+    zap_datetime_check_date(y, mo, d);
+    zap_datetime_check_time(h, mi, s, nanos);
+}
+
+/* Validate a PEP-495 `fold` selector (0 or 1), CPython `resolve`/constructors. */
+void zap_datetime_check_fold(int64_t fold) {
+    if (fold != 0 && fold != 1) {
+        zap_dt_raise_value("fold must be 0 or 1");
+    }
+}
+
+/* Validate a fixed-offset magnitude in minutes: CPython requires the offset be
+ * strictly within ±24h, so |minutes| < 1440 (1439 ok, 1440 == 24h rejected). */
+void zap_datetime_check_offset_minutes(int64_t mins) {
+    if (mins <= -1440 || mins >= 1440) {
+        zap_dt_raise_value(
+            "fixed offset must be strictly within -24:00..+24:00");
+    }
+}
+
+/* Validate that an arithmetic RESULT year is representable (1..9999); else a
+ * catchable `OverflowError` (CPython raises `OverflowError` when `date`/`add`
+ * leaves the range), #1746/#1750. */
+void zap_datetime_check_year_overflow(int64_t y) {
+    if (y < ZAP_DT_MINYEAR || y > ZAP_DT_MAXYEAR) {
+        const char *msg = "date value out of range";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new(msg, (int64_t)strlen(msg)));
+    }
+}
+
 /* Split a signed UTC offset (seconds east of UTC) into a sign and whole
  * hour/minute/second magnitude. INT64_MIN-safe (negating it directly is UB, as
  * in `zap_duration_format`): the magnitude is taken in uint64 first. Shared by
@@ -1094,7 +1191,7 @@ int64_t zap_tz_resolve(void *name, int64_t fixed_off, int64_t is_fixed,
         if (m < 0) {
             m = 0;
         }
-        zap_panic(zap_str_new(msg, (int64_t)m));
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_str_new(msg, (int64_t)m));
         return 0; /* unreachable: zap_panic does not return */
     }
     return zap_tz_offset_for(zn, inst);
@@ -1112,7 +1209,7 @@ void *zap_tz_zone_require(void *name) {
         if (m < 0) {
             m = 0;
         }
-        zap_panic(zap_str_new(msg, (int64_t)m));
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_str_new(msg, (int64_t)m));
     }
     return name;
 }
@@ -1187,7 +1284,7 @@ void *zap_datetime_local_zone_name(void) {
     const char *name = zap_tz_local_name_lookup(buf, sizeof buf);
     if (!name) {
         const char *msg = "cannot determine system local zone";
-        zap_panic(zap_str_new(msg, (int64_t)strlen(msg)));
+        zap_panic_typed(ZAP_EXC_KEY_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
         return NULL; /* unreachable: zap_panic does not return */
     }
     return zap_str_new(name, (int64_t)strlen(name));

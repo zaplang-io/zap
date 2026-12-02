@@ -514,8 +514,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Named(DATETIME.to_string()))
         }
         // date(year, month, day) -> Date / time(hour, minute, second) -> Time
-        // (#1046): plain civil-field constructors (no range validation, matching
-        // the lenient `parse` family).
+        // (#1046): civil-field constructors. Fields are range-validated at
+        // runtime (#1746, supersedes D-0226): an out-of-range value raises a
+        // catchable `ValueError`.
         "date" => {
             expect_ints(checker, method, args, span, 3);
             Some(Ty::Named(DATE.to_string()))

@@ -574,6 +574,9 @@ fn lower(
                 func: "zap_tz_resolve_local".to_string(),
                 args: rl,
             });
+            // Overflow-check the result year (#1746): CPython raises
+            // `OverflowError` when `datetime` arithmetic leaves year 1..9999.
+            lowerer.throwing_call(None, "zap_datetime_check_year_overflow", vec![new_civil[0]]);
             // Build with the advanced civil fields verbatim + the resolved offset.
             let dest = lowerer.new_value(Ty::Struct(sid));
             lowerer.emit(Inst::StructNew { dest, sid });
@@ -786,6 +789,9 @@ fn lower(
         "fixed_offset" => {
             let (mv, mt) = lowerer.expr(&args[0].value)?;
             let mins = lowerer.coerce(mv, mt, Ty::I64);
+            // Range-validate the offset (#1746): CPython requires a fixed offset
+            // strictly within ±24h; |minutes| >= 1440 raises a `ValueError`.
+            lowerer.throwing_call(None, "zap_datetime_check_offset_minutes", vec![mins]);
             let sixty = lowerer.iconst(Ty::I64, 60);
             let off = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Bin {
@@ -884,6 +890,16 @@ fn lower(
                     }
                 }
             }
+            // Range-validate the substituted civil fields + fraction (#1746):
+            // `replace(dt, month=13)` / `microsecond=1000000` etc. raise a
+            // catchable `ValueError`, matching CPython's `replace`.
+            lowerer.throwing_call(
+                None,
+                "zap_datetime_check_datetime",
+                vec![
+                    civil[0], civil[1], civil[2], civil[3], civil[4], civil[5], nanos,
+                ],
+            );
             // Re-resolve the offset at the new wall clock for a named zone;
             // `zap_tz_resolve_local` returns `old_off` unchanged for zone_id < 0.
             // fold = 0 (the earlier instant on an overlap, PEP 495 default).
@@ -936,13 +952,29 @@ fn lower(
             (dest, Ty::Struct(sid))
         }
         // date(y, mo, d) -> Date / time(h, mi, s) -> Time (#1046): civil-field
-        // constructors.
+        // constructors. Fields are range-validated (#1746): an out-of-range
+        // value raises a catchable `ValueError` (CPython parity, supersedes
+        // D-0226), routed through `throwing_call` so a `try/except` catches it.
         "date" | "time" => {
             let sid = struct_sid(lowerer, if method == "date" { "Date" } else { "Time" })?;
             let mut vals: Vec<Value> = Vec::with_capacity(3);
             for a in args.iter().take(3) {
                 let (v, vt) = lowerer.expr(&a.value)?;
                 vals.push(lowerer.coerce(v, vt, Ty::I64));
+            }
+            if method == "date" {
+                lowerer.throwing_call(
+                    None,
+                    "zap_datetime_check_date",
+                    vec![vals[0], vals[1], vals[2]],
+                );
+            } else {
+                let zero_ns = lowerer.iconst(Ty::I64, 0);
+                lowerer.throwing_call(
+                    None,
+                    "zap_datetime_check_time",
+                    vec![vals[0], vals[1], vals[2], zero_ns],
+                );
             }
             build_triple(lowerer, sid, [vals[0], vals[1], vals[2]])?
         }
@@ -1127,6 +1159,18 @@ fn lower(
                 civil.push(lowerer.coerce(v, vt, Ty::I64));
             }
             let fold = resolve_fold(lowerer, args)?;
+            let nanos = resolve_nanosecond(lowerer, args)?;
+            // Range-validate the user civil fields, fold and fraction (#1746):
+            // `resolve(tz, 2024, 2, 30, …)` / `fold=7` raise a catchable
+            // `ValueError`, matching CPython. The zone offset is derived after.
+            lowerer.throwing_call(
+                None,
+                "zap_datetime_check_datetime",
+                vec![
+                    civil[0], civil[1], civil[2], civil[3], civil[4], civil[5], nanos,
+                ],
+            );
+            lowerer.throwing_call(None, "zap_datetime_check_fold", vec![fold]);
             // Offset for the wall clock in the zone; a fixed zone (zone_id == -1)
             // returns its constant `zoff`.
             let mut rl = Vec::with_capacity(9);
@@ -1171,9 +1215,8 @@ fn lower(
             });
             // Optional sub-second fraction (#1361): a `nanosecond=` keyword
             // overrides the default 0 (whole seconds), so a chosen `fold` and a
-            // fractional second can be constructed together. Stored verbatim,
-            // like `replace` and the lenient civil fields (no range validation).
-            let nanos = resolve_nanosecond(lowerer, args)?;
+            // fractional second can be constructed together. `nanos` was computed
+            // and range-validated above (#1746).
             lowerer.emit(Inst::FieldSet {
                 base: dest,
                 sid,

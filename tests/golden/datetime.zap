@@ -296,12 +296,14 @@ def c5_main():
     print(datetime.isoformat(whole))  # 2024-07-15T12:00:00-04:00
     print(whole.nanosecond)  # 0
 
-    # === Lenient storage: an out-of-range fraction is kept verbatim, like
-    # replace() and the lenient civil fields (no range validation). A value
-    # >= 1e9 is stored in the field; isoformat omits an out-of-range fraction. ===
-    auto oor = datetime.resolve(ny, 2024, 7, 15, 12, 0, 0, nanosecond=1000000000)
-    print(oor.nanosecond)  # 1000000000
-    print(datetime.isoformat(oor))  # 2024-07-15T12:00:00-04:00
+    # === Range validation (zaplang-io/zap#1746, supersedes D-0226): an
+    # out-of-range fraction now raises a catchable ValueError instead of being
+    # stored verbatim. ===
+    try:
+        auto oor = datetime.resolve(ny, 2024, 7, 15, 12, 0, 0, nanosecond=1000000000)
+        print(oor.nanosecond)
+    except ValueError as e:
+        print("rejected nanosecond")  # rejected nanosecond
 
     # === Gap (imaginary) wall clock with a fraction: resolve_imaginary shifts
     # the whole-second wall clock forward and the fraction rides through. ===

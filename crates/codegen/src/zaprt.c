@@ -1091,6 +1091,12 @@ enum {
      * attribute is not a type mismatch. The message names the type and attribute,
      * e.g. `'Point' object has no attribute 'z'`. Raised by `zap_attribute_error`. */
     ZAP_EXC_ATTRIBUTE_ERROR = 24,
+    /* Raised when a numeric/calendar result leaves the representable range
+     * (zaplang-io/zap#1746, #1750): a `datetime` arithmetic result outside
+     * year 1..9999, or a `Duration` beyond its ±292-year int64-nanosecond range.
+     * CPython's `OverflowError` is a subclass of `ArithmeticError`, so both
+     * `except OverflowError` and `except ArithmeticError` catch it. */
+    ZAP_EXC_OVERFLOW_ERROR = 25,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1209,7 +1215,8 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
         return ZAP_EXC_OS_ERROR;
     case ZAP_EXC_REGEX_ERROR: return ZAP_EXC_VALUE_ERROR;
-    case ZAP_EXC_ZERO_DIVISION_ERROR: return ZAP_EXC_ARITHMETIC_ERROR;
+    case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
+        return ZAP_EXC_ARITHMETIC_ERROR;
     case ZAP_EXC_CANCELLED: return ZAP_EXC_BASE;
     default:
         /* A user exception id (>= 1024): thread through its declared

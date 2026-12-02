@@ -1183,6 +1183,8 @@ static int64_t zap_py_exception_type_id(const char *name) {
     if (strcmp(name, "KeyError") == 0) return ZAP_EXC_KEY_ERROR;
     if (strcmp(name, "ZeroDivisionError") == 0) return ZAP_EXC_ZERO_DIVISION_ERROR;
     if (strcmp(name, "ArithmeticError") == 0) return ZAP_EXC_ARITHMETIC_ERROR;
+    /* #1746: CPython's `OverflowError` ⊂ `ArithmeticError`. */
+    if (strcmp(name, "OverflowError") == 0) return ZAP_EXC_OVERFLOW_ERROR;
     if (strcmp(name, "LookupError") == 0) return ZAP_EXC_LOOKUP_ERROR;
     if (strcmp(name, "RuntimeError") == 0) return ZAP_EXC_RUNTIME_ERROR;
     if (strcmp(name, "ExceptionGroup") == 0) return ZAP_EXC_EXCEPTION_GROUP;

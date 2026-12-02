@@ -20949,6 +20949,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "KeyError" => 7,
         "ArithmeticError" => 8,
         "ZeroDivisionError" => 9,
+        "OverflowError" => 25,
         "RuntimeError" => 10,
         "StopIteration" => 11,
         "Cancelled" => 12,

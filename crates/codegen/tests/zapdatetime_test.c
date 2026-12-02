@@ -38,24 +38,30 @@ static void *zap_str_new(const char *data, int64_t len) {
     return s;
 }
 
+/* Built-in exception ids the fragment raises (mirror zaprt.c's ZAP_EXC_*). */
+enum {
+    ZAP_EXC_EXCEPTION = 2,
+    ZAP_EXC_VALUE_ERROR = 3,
+    ZAP_EXC_KEY_ERROR = 7,
+    ZAP_EXC_OVERFLOW_ERROR = 25,
+};
+
 /* --- panic / typed raise: capture + longjmp so raising paths are testable --- */
 static jmp_buf g_panic_jmp;
 static char g_panic_msg[512];
 static int g_panicked;
 static int64_t g_panic_exc_id;
-static void zap_panic(void *exc) {
-    ZapStr *z = (ZapStr *)exc;
+static void zap_panic_typed(int64_t exc_id, void *message) {
+    ZapStr *z = (ZapStr *)message;
     int64_t n = z->len < 0 ? 0 : z->len;
     if (n > 511) n = 511;
     memcpy(g_panic_msg, z->data, (size_t)n);
     g_panic_msg[n] = '\0';
+    g_panic_exc_id = exc_id;
     g_panicked = 1;
     longjmp(g_panic_jmp, 1);
 }
-static void zap_raise_typed(int64_t exc_id, void *message) {
-    g_panic_exc_id = exc_id;
-    zap_panic(message);
-}
+static void zap_panic(void *exc) { zap_panic_typed(ZAP_EXC_EXCEPTION, exc); }
 
 /* --- ZapTypeDesc + allocator (only needed so the TU compiles) --- */
 typedef struct ZapTypeDesc {
@@ -133,6 +139,39 @@ static int64_t zlen(void *p) { return p ? ((ZapStr *)p)->len : -1; }
         }                                                                      \
     } while (0)
 
+/* Expect `stmt` to raise exception id `exc` with `substr` in the message. */
+#define CHECK_RAISES(stmt, exc, substr)                                        \
+    do {                                                                       \
+        g_tests++;                                                             \
+        g_panicked = 0;                                                        \
+        g_panic_exc_id = 0;                                                    \
+        if (setjmp(g_panic_jmp) == 0) {                                        \
+            (void)(stmt);                                                      \
+            g_fails++;                                                         \
+            printf("FAIL %s:%d  did not raise  want id=%d substr=\"%s\"\n",    \
+                   __FILE__, __LINE__, (int)(exc), (substr));                  \
+        } else if (g_panic_exc_id != (exc) || !strstr(g_panic_msg, (substr))) {\
+            g_fails++;                                                         \
+            printf("FAIL %s:%d  raised id=%lld \"%s\"  want id=%d substr=\"%s\"\n",\
+                   __FILE__, __LINE__, (long long)g_panic_exc_id, g_panic_msg, \
+                   (int)(exc), (substr));                                      \
+        }                                                                      \
+    } while (0)
+
+/* Expect `stmt` NOT to raise (a valid boundary value). */
+#define CHECK_OK(stmt)                                                         \
+    do {                                                                       \
+        g_tests++;                                                             \
+        g_panicked = 0;                                                        \
+        if (setjmp(g_panic_jmp) == 0) {                                        \
+            (void)(stmt);                                                      \
+        } else {                                                               \
+            g_fails++;                                                         \
+            printf("FAIL %s:%d  unexpectedly raised \"%s\"\n", __FILE__,       \
+                   __LINE__, g_panic_msg);                                     \
+        }                                                                      \
+    } while (0)
+
 /* The length of a formatted string must stay strictly inside its buffer; a
  * negative/huge length would mean a truncating snprintf leaked (#1741). */
 #define CHECK_LEN_BOUND(expr, max_len)                                         \
@@ -178,8 +217,52 @@ static void test_1741_formatter_safety(void) {
               "2024-03-05T14:07:09.250000+05:30");
 }
 
+static void test_1746_validation(void) {
+    /* #1746: out-of-range civil fields raise a catchable ValueError; arithmetic
+     * past the year range raises OverflowError; boundary values are accepted. */
+    /* date */
+    CHECK_RAISES(zap_datetime_check_date(2024, 2, 30), ZAP_EXC_VALUE_ERROR, "day is out of range");
+    CHECK_RAISES(zap_datetime_check_date(2023, 2, 29), ZAP_EXC_VALUE_ERROR, "day is out of range");
+    CHECK_OK(zap_datetime_check_date(2024, 2, 29));   /* leap day */
+    CHECK_RAISES(zap_datetime_check_date(2024, 4, 31), ZAP_EXC_VALUE_ERROR, "day is out of range");
+    CHECK_OK(zap_datetime_check_date(2024, 4, 30));   /* month end */
+    CHECK_RAISES(zap_datetime_check_date(2024, 13, 1), ZAP_EXC_VALUE_ERROR, "month");
+    CHECK_RAISES(zap_datetime_check_date(2024, 0, 1), ZAP_EXC_VALUE_ERROR, "month");
+    CHECK_RAISES(zap_datetime_check_date(0, 1, 1), ZAP_EXC_VALUE_ERROR, "year");
+    CHECK_RAISES(zap_datetime_check_date(10000, 1, 1), ZAP_EXC_VALUE_ERROR, "year");
+    CHECK_OK(zap_datetime_check_date(1, 1, 1));       /* MINYEAR */
+    CHECK_OK(zap_datetime_check_date(9999, 12, 31));  /* MAXYEAR */
+    /* time */
+    CHECK_RAISES(zap_datetime_check_time(24, 0, 0, 0), ZAP_EXC_VALUE_ERROR, "hour");
+    CHECK_OK(zap_datetime_check_time(23, 59, 59, 999999999)); /* hour 23 */
+    CHECK_RAISES(zap_datetime_check_time(0, 60, 0, 0), ZAP_EXC_VALUE_ERROR, "minute");
+    CHECK_RAISES(zap_datetime_check_time(0, 0, 60, 0), ZAP_EXC_VALUE_ERROR, "second");
+    CHECK_RAISES(zap_datetime_check_time(0, 0, 0, -1), ZAP_EXC_VALUE_ERROR, "nanosecond");
+    CHECK_RAISES(zap_datetime_check_time(0, 0, 0, 1000000000), ZAP_EXC_VALUE_ERROR, "nanosecond");
+    /* fold */
+    CHECK_RAISES(zap_datetime_check_fold(7), ZAP_EXC_VALUE_ERROR, "fold");
+    CHECK_OK(zap_datetime_check_fold(0));
+    CHECK_OK(zap_datetime_check_fold(1));
+    /* fixed offset: |minutes| < 1440 */
+    CHECK_RAISES(zap_datetime_check_offset_minutes(100000), ZAP_EXC_VALUE_ERROR, "offset");
+    CHECK_RAISES(zap_datetime_check_offset_minutes(1440), ZAP_EXC_VALUE_ERROR, "offset");
+    CHECK_RAISES(zap_datetime_check_offset_minutes(-1440), ZAP_EXC_VALUE_ERROR, "offset");
+    CHECK_OK(zap_datetime_check_offset_minutes(1439));
+    CHECK_OK(zap_datetime_check_offset_minutes(-1439));
+    CHECK_OK(zap_datetime_check_offset_minutes(0));
+    /* arithmetic overflow -> OverflowError */
+    CHECK_RAISES(zap_datetime_check_year_overflow(10000), ZAP_EXC_OVERFLOW_ERROR, "out of range");
+    CHECK_RAISES(zap_datetime_check_year_overflow(0), ZAP_EXC_OVERFLOW_ERROR, "out of range");
+    CHECK_OK(zap_datetime_check_year_overflow(1));
+    CHECK_OK(zap_datetime_check_year_overflow(9999));
+    /* unknown zone -> KeyError (ZoneInfoNotFoundError ⊂ KeyError) */
+    CHECK_RAISES(zap_tz_zone_require(zap_str_new("Nope/Zone", 9)), ZAP_EXC_KEY_ERROR, "unknown time zone");
+    CHECK_OK(zap_tz_zone_require(zap_str_new("America/New_York", 16)));
+}
+
 int main(void) {
     test_1741_formatter_safety();
+    test_1746_validation();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);
