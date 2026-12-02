@@ -16,6 +16,12 @@
  *   cc crates/codegen/tests/zapmath_test.c -lm -lpthread -o t && ./t
  */
 
+/* The fragment's `random` section calls `getentropy` on Linux, which glibc
+ * declares in <unistd.h> only under _DEFAULT_SOURCE / _GNU_SOURCE. Define it
+ * before any system header (harmless on macOS, which uses `arc4random_buf`). */
+#define _GNU_SOURCE
+#include <unistd.h>
+
 #include <math.h>
 #include <pthread.h>
 #include <setjmp.h>
