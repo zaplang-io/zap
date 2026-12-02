@@ -586,13 +586,52 @@ Three options, in order of preference:
    C uses its own `malloc`; Zap wraps C resources with finalizers (§5). The
    default conservative model.
 
-3. **Segregated C arena (EXPERIMENTAL, appendix §A).** A **non-moving,
-   conservatively-scanned** region beside the precise Immix heap, into which C
-   allocations are routed (optionally via global `malloc` redirect). This is the
-   only sound form of "route C memory through the GC" under a precise collector,
-   because C memory has no layout descriptor and cannot be precisely traced. It
-   is effectively a Boehm-style sub-heap for FFI; see §A for why it is **not** the
-   default and its hazard list.
+3. **Segregated C arena (EXPERIMENTAL — shipped, FFI-11 / #551; appendix §A).** A
+   **non-moving** region beside the precise Immix heap, into which a trusted leaf
+   library's C allocations are routed, so they are GC-region-tracked and bulk-freed
+   with a scope. This is the only sound form of "route C memory through the GC"
+   under a precise collector, because C memory has no layout descriptor and cannot
+   be precisely traced. FFI-11 ships it as a thin **arena-backed C allocator** over
+   the already-shipped scope-bound arena (#553, D-0158, `docs/design/arena.md`),
+   which is itself non-moving (the evacuator skips arena blocks), `max_align_t`-
+   aligned, and bulk-freed at block exit — so **the precise collector model is
+   unchanged** and it works under both collectors.
+
+   ```zap
+   with arena(cap = 64 * 1024 * 1024) as a:   # the #553 scope-bound non-moving region
+       auto ca = a.c_allocator()               # an arena-backed C allocator context
+       zap_zlib_install(ca.opaque())           # hand the token to the library's hook API
+       ...                                     # the library allocates INTO the arena
+       print(ca.reserved_bytes())              # accounting; cap bounds total -> NULL (OOM)
+   # arena close -> every library allocation is bulk-freed here, O(regions)
+   ```
+
+   The runtime target — `zap_ffi_arena_alloc` / `_free` / `_realloc` / `_calloc` /
+   `_usable` over the context (the shipped `zap_ffi_arena.h` header; a tier-2 `-sys`
+   adapter forwards to it exactly as FFI-8's tier-2 does) — gives C the 16-alignment
+   and content-preserving `realloc`-grow (a fresh arena block + copy) it expects;
+   `free` is a no-op (the region is freed as a unit at block exit). The `cap` bounds
+   total reservation, returning NULL past it (the library's OOM path; nothing raises
+   across the boundary).
+
+   **The leaf/opaque contract (the soundness crux):** the arena is never scanned by
+   the collector, so **C must not store the sole surviving reference to a live Zap
+   object in arena memory** — to retain a Zap object across a safepoint, C uses the
+   FFI-4 handle table (`ffi.root`, §5.1), not this allocator. A `CArena` is an
+   `@scoped` value region-bound to its arena and may not escape the block.
+
+   **Eligibility (the gate):** because an arena allocation enters the collector's
+   allocation path, this is sound **only** for a library that allocates
+   synchronously, on the calling coroutine's own thread, inside the `with arena`
+   block. A library that allocates on a background thread, from an async/signal
+   path, or before GC init is **ineligible** and must use option 1's system-`malloc`
+   passthrough (`ffi.allocator()`) — Appendix-A hazards 5/6 are gated **out** by this
+   eligibility rule, not solved. The feature is opt-in and marked Experimental.
+
+   The fully-general **conservatively-scanned** C arena (so a Zap object reachable
+   only through a pointer in C-arena memory stays live — a precise-collector change)
+   and the **global `malloc` redirect** (musl-only, needs #287) remain tracked #539
+   follow-ups; see §A for the hazard list and why they are not the default.
 
 ---
 
@@ -659,7 +698,11 @@ lands and is governed by the stability policy from then on. The `zaprt`/GC/ABI
 internals it rests on remain **Internal** and may change between compiler
 versions; FFI bindings are recompiled with the program (whole-program model), so
 there is no cross-version binary-ABI promise for Zap itself — only the **C** side
-follows the platform C ABI.
+follows the platform C ABI. The experimental arena-backed C allocator (§9 option
+3 / FFI-11) is the most guarded part of the surface: opt-in (`a.c_allocator()`),
+for trusted leaf libraries under the eligibility rule above, with the leaf/opaque
+"no sole Zap reference in arena memory" contract — its shape may change, and the
+conservatively-scanned and global-`malloc`-redirect forms are not yet built.
 
 ---
 
@@ -756,7 +799,13 @@ Proposed epic: **"C FFI (D-0012)"**. Sub-issues, ordered by dependency:
     NOTE:` comment, never an unsound binding. Function pointers → `cfn`, unions/
     anonymous aggregates/bitfields, function-like/non-int macros, varargs, and
     real system-header robustness are tracked follow-ups (FFI-10a..e).*
-12. **FFI-11 · (experimental) segregated C arena / global malloc redirect** (§A).
+12. **FFI-11 · (experimental) segregated C arena** (§9 option 3, §A) — *shipped
+    (#551). `a.c_allocator()` on a `with arena(...)` handle returns a `CArena` whose
+    `.opaque()` token routes a trusted leaf library's allocations into the #553
+    arena's non-moving, bulk-freed region, with zero precise-collector change and on
+    both collectors. The fully-general conservatively-scanned arena and the global
+    `malloc` redirect (musl-only) are tracked #539 follow-ups. With this the epic is
+    complete.*
 
 **First C-backed package to validate the stack end-to-end:** a thin `redis` over
 **hiredis** (async-fd → netpoller path, modest surface), then `postgres` over
@@ -855,13 +904,35 @@ Immix it is unsound/brittle**:
 6. **Reentrancy** — a collection fired mid-C-call (holding a non-GC-aware lock)
    risks deadlock.
 
-**Sound form:** a **segregated, non-moving, conservatively-scanned C arena** —
-effectively a Boehm-style region bolted beside Immix, which the evacuator's
-existing "raw-C-held, mark-in-place" carve-out already resembles. Gated, likely
-musl-only, for trusted leaf libraries. Not the default; the bootstrap recursion
-(GC growing its own heap) is handled exactly as Boehm does — the GC takes OS
-memory via `mmap`/`sbrk`, never the public `malloc`, so redirecting public
-`malloc` does not recurse.
+**Sound form:** a **segregated, non-moving C arena** — effectively a Boehm-style
+region bolted beside Immix, which the evacuator's existing "raw-C-held,
+mark-in-place" carve-out already resembles. Gated, for trusted leaf libraries. Not
+the default; the bootstrap recursion (GC growing its own heap) is handled exactly
+as Boehm does — the GC takes OS memory via `mmap`/`sbrk`, never the public
+`malloc`, so redirecting public `malloc` does not recurse.
+
+**Shipped (FFI-11 / #551).** The non-moving region beside precise Immix that this
+needs is already the scope-bound **arena** (#553, D-0158, `docs/design/arena.md`):
+arena blocks are non-moving (the evacuator skips them), `max_align_t`-aligned, and
+bulk-freed at block exit. FFI-11 layers an **arena-backed C allocator** on it —
+`a.c_allocator()` → a `CArena` whose `.opaque()` token a trusted leaf library's
+allocator-registration API receives (§9 option 3) — so the sound form ships with
+**zero precise-collector change**, on both collectors. Two hazards above are
+handled by *design choices* rather than solved, and the two general forms that
+*would* reopen them stay deferred (#539):
+
+- The arena is **leaf / opaque — never scanned** (hazards 1/2/3 avoided): C must not
+  keep the sole reference to a live Zap object in arena memory (it uses the FFI-4
+  `ffi.root` handle table instead). The fully-general **conservatively-scanned**
+  arena — treating arena blocks as a conservative root region so a Zap object
+  reachable only through C-arena memory survives — IS a precise-collector change
+  (a new STW scan pass, with the hazard-2 false-retention risk) and is a deferred
+  follow-up, not built.
+- The eligibility rule (allocate synchronously, on the calling coroutine's own
+  thread, inside the `with arena` block) gates **out** hazards 5/6 (early/async and
+  reentrancy) rather than solving them. The **global `malloc` redirect** that would
+  reopen them (and hazard 4, static-link interposition) needs the musl/static link
+  mode (#287) and is a deferred follow-up, not built.
 
 ---
 

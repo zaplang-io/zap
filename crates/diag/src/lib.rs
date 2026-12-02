@@ -1300,6 +1300,23 @@ define_codes! {
          are shown; the header likely needs extra include paths (`-I<dir>`) or \
          macro definitions (`-D<name>`), which `zap bindgen` forwards to clang.";
 
+    // ZAP5173 is the FFI-11 experimental arena-backed C allocator (#551,
+    // docs/design/c-ffi.md §9 option 3 + Appendix A), `a.c_allocator()`.
+    ZAP5173 = 5173 : "`arena.c_allocator` misuse",
+        "`a.c_allocator()` (C FFI, FFI-11 / #551, docs/design/c-ffi.md §9 \
+         option 3 + Appendix A) is an EXPERIMENTAL method on a `with arena(...) \
+         as a:` handle: it returns a `CArena`, an arena-backed C allocator \
+         context whose `.opaque()` token a trusted leaf library's own \
+         allocator-registration API receives (through its `opaque`/`pAppData` \
+         channel) so the library's allocations land in the arena's non-moving, \
+         bulk-freed region instead of system `malloc`. It takes no arguments. It \
+         is sound ONLY for a library that allocates synchronously, on the \
+         calling coroutine's own thread, inside the `with arena` block; a \
+         library allocating on a background thread, from an async/signal path, \
+         or before GC init must use the system-`malloc`-backed `ffi.allocator()` \
+         (FFI-8) instead. Like every arena value, the `CArena` may not escape \
+         the block (ZAP5129/ZAP5131).";
+
     // ---- ZAP6xxx — lowering / IR / codegen (Experimental) ------------------
     ZAP6001 = 6001 : "lowering error",
         "The front-end accepted the program but it could not be lowered to IR. \

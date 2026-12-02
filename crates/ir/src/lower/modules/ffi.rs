@@ -383,7 +383,11 @@ fn lower(
         }
         // Internal accounting accessors behind the `Allocator` methods (FFI-8):
         // each a thin non-raising runtime read over the context pointer.
-        "_alloc_live" | "_alloc_bytes" | "_alloc_count" => {
+        "_alloc_live"
+        | "_alloc_bytes"
+        | "_alloc_count"
+        | "_arena_alloc_reserved"
+        | "_arena_alloc_count" => {
             if args.len() != 1 {
                 return Err(err("ffi allocator accessor takes exactly one argument"));
             }
@@ -391,7 +395,10 @@ fn lower(
             let func = match method {
                 "_alloc_live" => "zap_ffi_alloc_live",
                 "_alloc_bytes" => "zap_ffi_alloc_bytes",
-                _ => "zap_ffi_alloc_count",
+                "_alloc_count" => "zap_ffi_alloc_count",
+                // FFI-11 (#551) arena-backed C allocator accounting readers.
+                "_arena_alloc_reserved" => "zap_ffi_arena_alloc_reserved",
+                _ => "zap_ffi_arena_alloc_count",
             };
             let d = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {

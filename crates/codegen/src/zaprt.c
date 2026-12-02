@@ -9343,6 +9343,146 @@ void *zap_ffi_c_calloc(size_t count, size_t size) {
     return zap_ffi_calloc(NULL, count, size);
 }
 
+/* ---- FFI-11 (#551) — EXPERIMENTAL arena-backed C allocator ---------------- *
+ * docs/design/c-ffi.md §9 option 3 + Appendix A. This realizes FFI-8's one
+ * explicitly-deferred target ("route C allocations into a GC-tracked region"):
+ * `a.c_allocator()` on a `with arena(...) as a:` handle returns a `CArena` whose
+ * `.opaque()` token a TRUSTED LEAF library's allocator-registration API receives,
+ * so the library's malloc/free/realloc land in the arena's NON-MOVING, bulk-freed
+ * region (the #553/D-0158 region pool under Immix; GC_MALLOC_ATOMIC under Boehm)
+ * rather than system `malloc` or the moving heap.
+ *
+ * Soundness — the collector model is UNTOUCHED (no precise-Immix change). The
+ * backing `zap_arena_alloc_atomic` region is already non-moving (the evacuator
+ * skips `b->arena`), already 16-aligned (ZAP_HEADER_BYTES == 16 == max_align_t),
+ * and LEAF/OPAQUE: the marker never scans it. The hard C-side contract (documented
+ * loudly in c-ffi.md §9/§A and enforced in spirit by the `CArena` @scoped escape
+ * check) is therefore: **C must NOT store the sole surviving reference to a live
+ * Zap object in arena memory** — to retain a Zap object across a safepoint C uses
+ * the FFI-4 handle table (`ffi.root`), not this allocator. The fully-general
+ * "conservatively scan the C arena for Zap pointers" form (Appendix A) WOULD touch
+ * the precise collector and is a deferred follow-up (#539), NOT built here.
+ *
+ * Eligibility (the gate): sound ONLY for a library allocating synchronously, on
+ * the calling coroutine's own thread, inside the `with arena` block. A library
+ * allocating on a background C thread, from an async/signal path, or before GC
+ * init is ineligible and must use the FFI-8 system-`malloc` passthrough instead
+ * (hazards A.5/A.6 are gated OUT by eligibility, not solved).
+ *
+ * Semantics: `free` is a NO-OP (the whole region is bulk-freed at block exit);
+ * `realloc`-grow copies into a fresh arena block (the old one is abandoned and
+ * reclaimed at close); `calloc` leans on the arena's zero-fill. Every allocation
+ * carries the same 16-byte size header the FFI-8 passthrough uses, so `realloc`
+ * and accounting are identical on both collectors (the Immix arena header is not
+ * relied on). A NULL return is the arena's cap/heap-OOM path — the library's own
+ * OOM path; nothing ever raises across the C boundary here (the arena-OOM raise
+ * is on the Zap-side `a.alloc`/`a.new` path, #553, not on these hooks). */
+typedef struct ZapFfiArena {
+    void *arena;        /* the ZapArena* handle these allocations draw from    */
+    int64_t reserved;   /* cumulative bytes drawn (free is a no-op; grows only) */
+    int64_t count;      /* cumulative successful allocations                   */
+} ZapFfiArena;
+
+/* `a.c_allocator()` — a fresh arena-backed allocator context. The control block
+ * is itself allocated IN the arena (a leaf buffer), so it is bulk-freed with the
+ * region at block exit — no separate lifetime, no finalizer, no leak. Returns the
+ * context as the opaque token, or NULL on arena cap/heap OOM (the lowering's
+ * arena-OOM guard then raises on the Zap side). */
+void *zap_ffi_arena_allocator_new(void *arena) {
+    ZapFfiArena *c = (ZapFfiArena *)zap_arena_alloc_atomic(arena, (int64_t)sizeof(ZapFfiArena));
+    if (!c) {
+        return NULL; /* arena cap / heap OOM -> caller raises MemoryError */
+    }
+    /* zap_arena_alloc_atomic zeroes the payload: arena == NULL temporarily, so set
+     * it; reserved/count start at 0. */
+    c->arena = arena;
+    return c;
+}
+
+/* Allocate `n` bytes from the arena with a 16-byte size header. The arena buffer
+ * is 16-aligned, so `base + ZAP_FFI_ALLOC_HDR` is 16-aligned too. NULL on cap/OOM
+ * (the library's OOM path — never raises). */
+void *zap_ffi_arena_alloc(void *ctx, size_t n) {
+    ZapFfiArena *c = (ZapFfiArena *)ctx;
+    if (!c) {
+        return NULL;
+    }
+    if (n > (size_t)SIZE_MAX - ZAP_FFI_ALLOC_HDR) {
+        return NULL; /* size + header overflows */
+    }
+    unsigned char *base =
+        (unsigned char *)zap_arena_alloc_atomic(c->arena, (int64_t)(n + ZAP_FFI_ALLOC_HDR));
+    if (!base) {
+        return NULL; /* arena cap / heap OOM */
+    }
+    *(size_t *)base = n;
+    __atomic_fetch_add(&c->reserved, (int64_t)n, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&c->count, 1, __ATOMIC_RELAXED);
+    return base + ZAP_FFI_ALLOC_HDR;
+}
+
+/* free is a NO-OP: the whole arena region is bulk-freed at the `with arena` block
+ * exit. We deliberately do not decrement `reserved` (it reflects cumulative
+ * reservation within the scope, which is what the arena `cap` bounds). */
+void zap_ffi_arena_free(void *ctx, void *p) {
+    (void)ctx;
+    (void)p;
+}
+
+/* realloc over the arena. realloc(NULL, n) == alloc; realloc(p, 0) returns NULL
+ * (the block is abandoned, freed at close). A shrink/same-size rewrites the header
+ * in place; a grow allocates a fresh arena block and copies the old contents (the
+ * old block is abandoned, reclaimed at close). On OOM returns NULL leaving `p`
+ * valid (C realloc contract). */
+void *zap_ffi_arena_realloc(void *ctx, void *p, size_t n) {
+    if (!p) {
+        return zap_ffi_arena_alloc(ctx, n);
+    }
+    if (n == 0) {
+        return NULL;
+    }
+    unsigned char *base = (unsigned char *)p - ZAP_FFI_ALLOC_HDR;
+    size_t old = *(size_t *)base;
+    if (n <= old) {
+        *(size_t *)base = n; /* shrink in place */
+        return p;
+    }
+    void *np = zap_ffi_arena_alloc(ctx, n);
+    if (!np) {
+        return NULL; /* old block still valid */
+    }
+    memcpy(np, p, old);
+    return np;
+}
+
+/* calloc: overflow-checked count*size; the arena buffer is already zeroed. */
+void *zap_ffi_arena_calloc(void *ctx, size_t count, size_t size) {
+    if (count != 0 && size > (size_t)SIZE_MAX / count) {
+        return NULL; /* count*size overflows */
+    }
+    return zap_ffi_arena_alloc(ctx, count * size);
+}
+
+/* The requested size of a live allocation (for a library's own `xSize` hook,
+ * e.g. SQLite's `sqlite3_mem_methods.xSize`); 0 for NULL. Reads the 16-byte
+ * header this allocator writes, so it is independent of the collector. */
+size_t zap_ffi_arena_usable(void *p) {
+    if (!p) {
+        return 0;
+    }
+    return *(size_t *)((unsigned char *)p - ZAP_FFI_ALLOC_HDR);
+}
+
+/* Accounting readers (the `CArena` methods). NULL ctx reads 0. */
+int64_t zap_ffi_arena_alloc_reserved(void *ctx) {
+    ZapFfiArena *c = (ZapFfiArena *)ctx;
+    return c ? __atomic_load_n(&c->reserved, __ATOMIC_RELAXED) : 0;
+}
+int64_t zap_ffi_arena_alloc_count(void *ctx) {
+    ZapFfiArena *c = (ZapFfiArena *)ctx;
+    return c ? __atomic_load_n(&c->count, __ATOMIC_RELAXED) : 0;
+}
+
 /* ---- FFI-3 (#543) test shims + self-tests --------------------------------- *
  * Deterministic C symbols the e2e goldens call via `extern "c"` (call/return and
  * the move-stress sum of a pinned buffer) and two runtime self-tests the goldens

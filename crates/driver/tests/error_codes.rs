@@ -349,6 +349,45 @@ fn arena_codes() {
         "def main():\n    with arena(size=1 << 16, cap=1 << 20) as a:\n        pass\n",
         "ZAP5132",
     );
+
+    // --- FFI-11 (#551) arena-backed C allocator `a.c_allocator()` -------------
+    // Misuse: `a.c_allocator()` takes no arguments (ZAP5173).
+    assert_code(
+        "def main():\n    with arena() as a:\n        auto ca = a.c_allocator(1)\n",
+        "ZAP5173",
+    );
+    // A `CArena` is region-bound to its arena: returning it is a use-after-free
+    // (the same @scoped escape rule as an arena-allocated value, ZAP5131).
+    assert_code(
+        "def leak() -> CArena:\n    with arena() as a:\n        auto ca = a.c_allocator()\n        return ca\n\
+         def main():\n    pass\n",
+        "ZAP5131",
+    );
+    // …and it may not be stored into a longer-lived slot (element store).
+    assert_code(
+        "def main():\n    list[CArena] g = []\n    with arena() as a:\n        auto ca = a.c_allocator()\n        g[0] = ca\n",
+        "ZAP5131",
+    );
+    // …nor carried across a `spawn` (coroutine-local, D-0158 dec. 7).
+    assert_code(
+        "def worker(CArena c):\n    pass\n\
+         def main():\n    with arena() as a:\n        auto ca = a.c_allocator()\n        spawn worker(ca)\n",
+        "ZAP5131",
+    );
+
+    // --- accept (the intended FFI-11 use) -------------------------------------
+    // Well-formed: obtain the allocator, borrow its `.opaque()` token into the
+    // library's registration call (a borrow, allowed), read accounting back.
+    assert_no_code(
+        "extern \"c\":\n    def lib_install(cptr[cvoid] ud) -> cvoid\n\n\
+         def main():\n    with arena(cap=1 << 20) as a:\n        auto ca = a.c_allocator()\n        lib_install(ca.opaque())\n        print(ca.reserved_bytes())\n        print(ca.allocations())\n",
+        "ZAP5131",
+    );
+    // `a.c_allocator()` with no arguments does not trip the misuse diagnostic.
+    assert_no_code(
+        "def main():\n    with arena() as a:\n        auto ca = a.c_allocator()\n",
+        "ZAP5173",
+    );
 }
 
 /// Borrowed-bytes `strview` affine soundness (#1082, discussion #1097; ZAP5135).
