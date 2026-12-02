@@ -58,6 +58,11 @@ fn try_compile(
     }
     cmd.arg("-I").arg(inc);
     cmd.arg(src).arg("-o").arg(bin);
+    // The #1745 float-timestamp path calls libm (`nearbyint`, …); link it
+    // explicitly so the standalone TU resolves on glibc, where neither gcc nor
+    // clang links libm implicitly (order-sensitive: after the source). Harmless
+    // on macOS, where libm is part of libSystem.
+    cmd.arg("-lm");
     let out = cmd.output().map_err(|e| format!("spawn {cc}: {e}"))?;
     if out.status.success() {
         Ok(())

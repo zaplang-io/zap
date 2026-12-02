@@ -13,6 +13,19 @@
  * extreme-field formatter cases here are the only place INT64_MIN reaches the
  * formatters — exactly what #1741 must stay safe against. */
 
+/* POSIX feature-test macros, set BEFORE any system header: the fragment's clock
+ * paths use clock_gettime(CLOCK_MONOTONIC/CLOCK_REALTIME), which glibc's
+ * <time.h> hides under a strict `-std=c11` (it defines __STRICT_ANSI__). The
+ * real build's top-level TU (zaprt) sets an equivalent feature level before it
+ * #includes this fragment; this harness plays that role for the standalone
+ * build. _POSIX_C_SOURCE>=199309L is what exposes the monotonic clocks. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
