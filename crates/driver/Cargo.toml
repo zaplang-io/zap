@@ -40,6 +40,9 @@ zapc_comptime = { path = "../comptime" }
 zapc_fmt = { path = "../fmt" }
 # API-doc model extraction (`zap doc`, I#232). Host-safe, no LLVM.
 zapc_doc = { path = "../doc" }
+# C header → `-sys` binding generator (`zap bindgen`, FFI-10 / #550). Host-safe;
+# drives `clang` as a subprocess at generate time, no LLVM link.
+zapc_bindgen = { path = "../bindgen" }
 # Package manager & project environment (issue #69, D-0052). Host-safe.
 zapc_pkg = { path = "../pkg" }
 # Codegen needs LLVM; gated behind the `codegen` feature so the toolchain
@@ -75,6 +78,10 @@ gc-immix = ["llvm"]
 gc-boehm = ["codegen"]
 
 [dev-dependencies]
+# FFI-10 (#550) bindgen integration test: the generated `-sys` module must
+# type-check against the front end, and the tool's errors carry stable codes.
+zapc_bindgen = { path = "../bindgen" }
+zapc_diag = { path = "../diag" }
 # PTY harness for the terminal-I/O tests (io.isatty #1685, sys.getpass #1684):
 # the codegen-gated zap_cli.rs tests spawn the real `zap` under a pseudo-terminal
 # (posix_openpt/grantpt/unlockpt/ptsname) to drive the only paths a pipe cannot —
