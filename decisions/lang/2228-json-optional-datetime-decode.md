@@ -6,7 +6,7 @@ pr:
 date: 2026-12-02
 domain: lang
 supersedes:
-superseded-by:
+superseded-by: 2256-json-unified-codec
 ---
 
 # `@derive(Json)` (de)serialize of `Optional[DateTime]` (#2228)
@@ -65,6 +65,13 @@ produces the same wire bytes as the required form for a present value, and omits
 the key for `None`.
 
 ## Scope boundary
+
+> **Superseded by decisions/lang/2256-json-unified-codec.md (#2256/#2257).** The
+> `Optional[DateTime]` behavior decided here is preserved byte-for-byte, but it is
+> now carried by the one type-driven codec (threaded the `@json(timestamp=…)`
+> format through a `tsfmt` argument) rather than a bespoke field-loop arm, so a
+> `DateTime` under a collection also (de)serializes as epoch (#2256). The
+> nested-`Optional` reject below is unchanged.
 
 A nested `Optional` payload (`Optional[Optional[T]]`) **stays a deliberate
 `ZAP7003` reject**, now with a message that names the shape

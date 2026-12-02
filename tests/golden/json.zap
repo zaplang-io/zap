@@ -88,6 +88,51 @@ def c2_main():
     print(datetime.to_timestamp(back.at))  # 1700000000
     print(datetime.to_timestamp(back.seen))  # 1700000000
 
+# === case: json_derive_datetime_in_collection ===
+# @derive(Json) `DateTime` under a collection (#2256). A `DateTime` directly, and
+# inside `list` / `dict` / `Optional[list]`, in one struct. The single type-driven
+# codec encodes a `DateTime` as epoch seconds wherever it is reached; under a
+# collection there is no per-field `@json(timestamp=...)` attribute to carry, so the
+# epoch default is used — so a `list[DateTime]` emits the SAME `1700000000` form as
+# the bare `at` field (before #2256 it silently emitted the 9-field DateTime struct
+# `{"year":..,...}`). 38 live AWS sites (list[DateTime] / Optional[list[DateTime]]).
+# Driven from the fixed timestamp 1700000000 = 2023-11-14T22:13:20Z.
+@derive(Json)
+struct c2b_Rec:
+    DateTime at
+    list[DateTime] history
+    dict[str, DateTime] marks
+    Optional[list[DateTime]] maybe
+
+def c2b_main():
+    auto dt = datetime.from_timestamp(1700000000)
+    auto r = c2b_Rec(
+        at=dt,
+        history=[dt, dt],
+        marks={"m": dt},
+        maybe=Optional.Some([dt]),
+    )
+    # Every DateTime — direct, list element, dict value, optional-list element —
+    # is the same epoch number.
+    print(r.to_json())
+    # {"at":1700000000,"history":[1700000000,1700000000],"marks":{"m":1700000000},"maybe":[1700000000]}
+
+    # Round-trip: decode and re-encode byte-identically.
+    auto back = c2b_Rec.from_json(r.to_json())
+    print(datetime.to_timestamp(back.at))  # 1700000000
+    print(len(back.history))  # 2
+    print(datetime.to_timestamp(back.history[0]))  # 1700000000
+    print(datetime.to_timestamp(back.marks["m"]))  # 1700000000
+    print(datetime.to_timestamp(back.maybe.unwrap()[0]))  # 1700000000
+    print(back.to_json())
+    # {"at":1700000000,"history":[1700000000,1700000000],"marks":{"m":1700000000},"maybe":[1700000000]}
+
+    # Absent optional list decodes to None; dumps omits it. Empty list / dict survive.
+    auto e = c2b_Rec.from_json("{\"at\":1700000000,\"history\":[],\"marks\":{}}")
+    if e.maybe.is_none():
+        print("maybe-none")  # maybe-none
+    print(e.to_json())  # {"at":1700000000,"history":[],"marks":{}}
+
 # === case: json_derive_from ===
 # Golden fixture: @derive(Json) decode direction (D-0059, I#100). The derive
 # generates a compile-time associated function `Struct.from_json(str) -> Struct`
@@ -138,6 +183,44 @@ def c4_main():
     print(u.name)  # ada
     print(u.id)  # 7
     print(u.to_json())  # {"name":"ada","id":7}
+
+# === case: json_derive_narrow_numbers ===
+# @derive(Json) narrow / unsigned integers and float32 under Optional (#2257).
+# The one type-driven codec has an arm for every integer width (int8/16/32,
+# uint8/16/32/64) and float32, so they (de)serialize as plain JSON numbers wherever
+# reached — in particular under `Optional`, where before #2257 they hit
+# `ZAP6001 reflect.construct ... #1454`. A non-Optional `int32` sibling exercises a
+# direct narrow field. (These shapes have zero live `@derive(Json)` uses today; the
+# case walls the behavior in.) float32 1.5 is exactly representable, so it
+# round-trips byte-identically.
+@derive(Json)
+struct c4b_N:
+    Optional[int32] count
+    Optional[float32] ratio
+    Optional[uint64] big
+    int32 width
+
+def c4b_main():
+    auto n = c4b_N(
+        count=Optional.Some(int32(7)),
+        ratio=Optional.Some(float32(1.5)),
+        big=Optional.Some(uint64(42)),
+        width=int32(-3),
+    )
+    print(n.to_json())  # {"count":7,"ratio":1.5,"big":42,"width":-3}
+
+    # Round-trip: each width decodes back and re-encodes byte-identically.
+    auto back = c4b_N.from_json(n.to_json())
+    print(back.count.unwrap())  # 7
+    print(back.big.unwrap())  # 42
+    print(back.width)  # -3
+    print(back.to_json())  # {"count":7,"ratio":1.5,"big":42,"width":-3}
+
+    # Absent optionals decode to None and are omitted; the required width stays.
+    auto e = c4b_N.from_json("{\"width\":0}")
+    if e.count.is_none():
+        print("count-none")  # count-none
+    print(e.to_json())  # {"width":0}
 
 # === case: json_derive_optional ===
 # @derive(Json) with Optional[T] fields (I#165, D-0065). An Optional field is
@@ -261,11 +344,11 @@ def c5b_main():
 
 # === case: json_derive_optional_payloads ===
 # @derive(Json) DECODE of an `Optional[T]` field whose payload is any type the
-# shared element codec handles — not just the `int64` / `str` fast paths the
+# one recursive codec handles — not just the `int64` / `str` fast paths the
 # decoder used to be stuck on (#1696: 274/435 generated AWS clients had an
 # Optional field of some other payload and failed to derive the decoder with
 # `@derive(Json): unsupported Optional payload`). Decode is now symmetric with
-# encode (`__json_dec_elem[f.ty.inner]` wrapped in `Some`): a present value is
+# encode (`__json_dec[f.ty.inner]` wrapped in `Some`): a present value is
 # `Some(decode payload)`, an absent key OR an explicit JSON null is `None`.
 #
 # Covers an AWS-flavored shape with several Optional fields — a scalar
@@ -869,10 +952,14 @@ def main():
     c1_main()
     print("== case: json_aws_timestamp ==")
     c2_main()
+    print("== case: json_derive_datetime_in_collection ==")
+    c2b_main()
     print("== case: json_derive_from ==")
     c3_main()
     print("== case: json_derive_name_field ==")
     c4_main()
+    print("== case: json_derive_narrow_numbers ==")
+    c4b_main()
     print("== case: json_derive_optional ==")
     c5_main()
     print("== case: json_derive_optional_datetime ==")

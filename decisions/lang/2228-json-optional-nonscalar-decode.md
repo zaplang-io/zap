@@ -6,7 +6,7 @@ pr:
 date: 2026-12-01
 domain: lang
 supersedes:
-superseded-by:
+superseded-by: 2256-json-unified-codec
 ---
 
 # `@derive(Json)` decode of `Optional[<non-scalar>]` payloads (#2228)
@@ -66,6 +66,14 @@ empty) — an edge that cannot arise from a well-formed encode, which always emi
 a base64 string.
 
 ## Scope boundary
+
+> **Superseded by decisions/lang/2256-json-unified-codec.md (#2256/#2257).** The
+> boundary below changed: `DateTime` is no longer handled by a bespoke dispatcher
+> but by the one type-driven codec, so `DateTime` under a collection
+> (`list[DateTime]`, etc.) now (de)serializes as epoch (#2256), and narrow /
+> unsigned ints and `float32` are supported wherever the codec is reached (#2257).
+> The `Optional[DateTime]` and nested-`Optional` *decisions* are preserved; only
+> the dispatcher structure is unified.
 
 `DateTime` stays a clean `unsupported Optional payload` reject: its wire format
 (epoch seconds vs. ISO-8601) is selected by a **per-field `@json(timestamp=…)`

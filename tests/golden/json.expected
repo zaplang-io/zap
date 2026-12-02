@@ -15,6 +15,16 @@ foobar
 boot
 1700000000
 1700000000
+== case: json_derive_datetime_in_collection ==
+{"at":1700000000,"history":[1700000000,1700000000],"marks":{"m":1700000000},"maybe":[1700000000]}
+1700000000
+2
+1700000000
+1700000000
+1700000000
+{"at":1700000000,"history":[1700000000,1700000000],"marks":{"m":1700000000},"maybe":[1700000000]}
+maybe-none
+{"at":1700000000,"history":[],"marks":{}}
 == case: json_derive_from ==
 srv
 8080
@@ -24,6 +34,14 @@ srv
 ada
 7
 {"name":"ada","id":7}
+== case: json_derive_narrow_numbers ==
+{"count":7,"ratio":1.5,"big":42,"width":-3}
+7
+42
+-3
+{"count":7,"ratio":1.5,"big":42,"width":-3}
+count-none
+{"width":0}
 == case: json_derive_optional ==
 ada
 36
