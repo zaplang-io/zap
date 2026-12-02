@@ -16,6 +16,12 @@
 # - recover   : the userdata round-trip — a rooted Zap object is handed to C as its
 #               int64 handle-id token and recovered inside the callback via
 #               `ffi.from_handle` (generation-validated).
+# - root_gc   : §14 boundary/GC crux — the callback ALLOCATES and churns, forcing a
+#               collection (and, under immix, an evacuation) WHILE C holds only the
+#               `ffi.root` handle id to a Zap object; the object is recovered via
+#               `ffi.from_handle` AFTER that in-callback GC and read intact, proving
+#               the FFI root table kept it alive + pinned across the callback's own
+#               collection (no premature reclamation).
 # - spawn     : THE reverse-boundary crux — the callback fires on a thread C spawned
 #               itself (raw pthread_create, never GC_pthread_create). `cb_enter`
 #               must register that never-seen thread as a GC mutator before it
@@ -59,6 +65,21 @@ def churn_cb(int64 n) -> int64:
         acc = acc + g[0]
     return acc
 
+# The §14 boundary/GC callback: C holds only the `ffi.root` handle id `tok` to a
+# live Zap object. This callback first allocates and churns 50000 list objects to
+# force a collection (an evacuation under immix) *inside the callback*, THEN
+# recovers the rooted object via `ffi.from_handle`. A correct FFI root table marks
+# the object in place in the pin pass, so it survives the in-callback GC and is
+# read back intact. Returns the churn sum plus the recovered field so both the
+# collection (sum) and the survival (field) are asserted deterministically.
+def churn_then_recover(int64 tok) -> int64:
+    int64 acc = 0
+    for i in range(0, 50000):
+        auto g = [i, i + 1, i + 2]
+        acc = acc + g[0]
+    Box b = ffi.from_handle(tok)
+    return acc + b.v
+
 def main():
     print("== case: call_sync ==")
     print(zap_cbtest_call1(dbl, 21))
@@ -68,6 +89,14 @@ def main():
     auto h = ffi.root(bx)
     print(zap_cbtest_call1(recover_box, h._id))
     h.release()
+
+    print("== case: root_gc ==")
+    # C holds only the root handle id across the callback; the object has no live
+    # Zap reference inside churn_then_recover other than the FFI root table.
+    Box rg = Box(7)
+    auto hr = ffi.root(rg)
+    print(zap_cbtest_call1(churn_then_recover, hr._id))
+    hr.release()
 
     print("== case: spawn ==")
     print(zap_cbtest_spawn_call1(inc, 41))

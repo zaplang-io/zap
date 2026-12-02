@@ -117,7 +117,8 @@ out of scope — a future optimization.
 ### F. Validation gate — CI only
 
 Per the local-Docker/LLVM constraint, CI is the sole gate for the GC-safety core:
-deterministic goldens under **both** collectors (gc-immix + gc-boehm) + ASan, and
+deterministic goldens under **both** collectors (gc-immix + gc-boehm; the ASan CI
+lane was added later in FFI-9, #549), and
 immix-only `gc.rs` self-tests for the timing-sensitive invariants (handle survives
 GC, generation-tag ABA safety, atomic-leaf non-scan, finalizer-fires-once). No
 golden asserts exact heap-byte counts. No interactive zap-ci box was needed (as in
@@ -143,6 +144,6 @@ ZAP5148 diagnostics (`crates/sema/tests/ffi_mem_544.rs`), and the lowering shape
 `ffi.root`/`with leaf`/`ffi.to_cstr`/`ffi.from_cstr`/`ffi.on_finalize`
 (`crates/ir/tests/ffi_mem_544.rs`). The GC-safety core — dynamic + generation-
 tagged root table, atomic-leaf non-scan, finalizer-fires-once-with-correct-raw,
-cstr round-trip — runs on CI under both collectors and ASan via the
+cstr round-trip — runs on CI under both collectors (and, from FFI-9 #549, ASan) via the
 `tests/golden/ffi_mem` golden and the immix `gc.rs` self-tests (local LLVM down; CI
 is the sole gate for those).

@@ -126,5 +126,6 @@ lowering shape incl. unwind unpin, the ZAP5145/5146 diagnostics). The GC-safety
 core — the boundary bracket, a pinned buffer surviving evacuation, a rooted handle
 surviving GC, finalizer-once, exception-across-pin unpin, blocking-call handoff —
 is LLVM codegen + C runtime and runs on the zap-ci LLVM-18 box under **both**
-collectors and under ASan (local Docker/LLVM down; CI/zap-ci is the sole gate for
+collectors and under ASan (the ASan CI lane was added later in FFI-9, #549; local
+Docker/LLVM down; CI/zap-ci is the sole gate for
 those). No golden asserts exact heap-byte counts.

@@ -137,7 +137,7 @@ CI is the sole gate (local LLVM/Docker down). Host (no LLVM): the sema type +
 coercion + diagnostics (`crates/sema/tests/ffi_callbacks_546.rs`), the `cfn`/`Func`
 disjointness (`zapc_sema_types` unit test), the `$cfn` trampoline + `from_handle`
 lowering shape (`crates/ir/tests/ffi_callbacks_546.rs`), and the fmt canonical form
-(`zapc_fmt`). Runtime (CI, gc-immix + gc-boehm + ASan): the merged golden
+(`zapc_fmt`). Runtime (CI, gc-immix + gc-boehm; ASan lane from FFI-9, #549): the merged golden
 `tests/golden/ffi_cb.zap` exercises a synchronous callback, the userdata
 round-trip, a **C-spawned-thread** callback (raw `pthread_create`), a C-spawned
 callback that allocates and forces collections while holding fresh roots (then a
