@@ -4089,7 +4089,7 @@ fn derive_json_decodes_optional_payloads_beyond_scalar_fast_paths() {
     // `@derive(Json): unsupported Optional payload` — which blocked 274/435
     // generated AWS clients (an Optional field of a float / bool / list / nested
     // struct / open enum). Decode is now symmetric with encode, recursing into
-    // the payload through the shared element codec (`__json_dec_elem[f.ty.inner]`)
+    // the payload through the one recursive codec (`__json_dec[f.ty.inner]`)
     // and wrapping the result in `Some`. This AWS-flavored shape — the kind that
     // failed — must lower through the library decoder. Byte-identical round-trips
     // are pinned by `json_derive_optional_payloads` on the CI LLVM matrix.

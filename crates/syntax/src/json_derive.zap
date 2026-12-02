@@ -8,6 +8,26 @@
 #
 # Injected into a module only when it routes a `@derive(Json)` (#1596), so a
 # program that does not derive Json is unaffected.
+#
+# --- One codec, type-driven (#2256 / #2257). There is a SINGLE recursive
+# (encode, decode) pair — `__json_enc` / `__json_dec` — that is the one source of
+# truth for how every type maps to JSON: all integer widths, both float widths,
+# `bool`, `str`, `bytes` (base64), `DateTime`, `list`, `dict`, `Optional`, and a
+# nested derived struct / enum (through its own generator). The `__derive_json_to`
+# / `__derive_json_from` field loops are THIN wrappers: for each field they call
+# the codec on the field's type. `Optional` carries NO per-type knowledge — the
+# codec just checks `is_some` and recurses into the payload — so every type the
+# codec supports is automatically supported under `Optional` / `list` / `dict`,
+# with no parallel allowlist to keep in sync.
+#
+# The one value a type alone does not fix is a `DateTime`'s wire form (epoch
+# seconds vs ISO-8601), chosen per field by a `@json(timestamp=…)` attribute. The
+# field loop reads that attribute and threads the chosen format into the codec as
+# a plain `str tsfmt` argument (default `"epoch"`); the `DateTime` arm reads it.
+# A `DateTime` reached under a `list` / `dict` has no field to carry the attribute,
+# so the container arms recurse with the `"epoch"` default — a `list[DateTime]`
+# therefore (de)serializes as epoch numbers, identical to a bare `DateTime` field
+# with no attribute (#2256).
 
 interface __JsonDeriveEncode:
     def to_json(self) -> str
@@ -49,74 +69,165 @@ def __json_get(dict[str, JsonValue] m, str k) -> JsonValue:
         return m[k]
     return JsonValue.Null
 
-# --- Recursive element codec (#1604/#1608): a scalar leaf, a nested derived
-# struct / enum (via its own `to_json` / `from_json`), or a `list` / `dict` that
-# recurses into its element / value type named through `reflect.type_info(E)`.
-def __json_enc_elem[E](E x) -> str:
-    if reflect.type_info(E).name == "int64":
+# --- The one recursive codec (#2256 / #2257). `tsfmt` selects a `DateTime`'s wire
+# form (`"epoch"` default, or `"iso8601"`); it is read only by the `DateTime` arm
+# and ignored by every other type, so a caller that cannot carry the per-field
+# `@json(timestamp=…)` attribute (a `list` / `dict` element) passes `"epoch"`.
+#
+# Dispatch is a comptime-constant `if`/`elif` chain on `reflect.type_info(T)`: for
+# each monomorphization exactly one arm is live and the rest are pruned, so a
+# scalar instantiation never synthesizes a container op, and — crucially (#2233) —
+# the `Optional`-only `is_some` / `unwrap` / `Some` / `None` of the `optional` arm
+# are synthesized ONLY when `T` is actually an `Optional`.
+def __json_enc[T](T x, str tsfmt) -> str:
+    if reflect.type_info(T).name == "int64":
         return json.dumps(JsonValue.Int(x))
-    elif reflect.type_info(E).name == "str":
+    elif reflect.type_info(T).name == "int32":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "int16":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "int8":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "uint64":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "uint32":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "uint16":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "uint8":
+        return json.dumps(JsonValue.Int(int64(x)))
+    elif reflect.type_info(T).name == "str":
         return json.dumps(JsonValue.Str(x))
-    elif reflect.type_info(E).name == "bool":
+    elif reflect.type_info(T).name == "bool":
         return json.dumps(JsonValue.Bool(x))
-    elif reflect.type_info(E).name == "float64":
+    elif reflect.type_info(T).name == "float64":
         return json.dumps(JsonValue.Float(x))
-    elif reflect.type_info(E).name == "bytes":
-        # `bytes` encodes as a base64 JSON string, exactly as a top-level `bytes`
-        # field does (ticket #346 / D-0086). Carrying it in the element codec
-        # lets `bytes` appear under a `list` / `dict` / `Optional` the same way
-        # scalars do (#2228), so the Optional-payload decode below is symmetric.
+    elif reflect.type_info(T).name == "float32":
+        return json.dumps(JsonValue.Float(float64(x)))
+    elif reflect.type_info(T).name == "bytes":
+        # `bytes` encodes as a base64 (standard alphabet, padded) JSON string,
+        # the identical representation a top-level `bytes` field uses (#346 /
+        # D-0086); carrying it here makes it composable under a container /
+        # `Optional` the same way a scalar is (#2228 / #2230).
         return json.dumps(JsonValue.Str(base64.encode(x)))
-    elif reflect.type_info(E).kind.name == "list":
+    elif reflect.type_info(T).name == "DateTime":
+        # The one type whose wire form is not a function of the type alone: epoch
+        # seconds (a JSON number, the default) or an ISO-8601 string, selected by
+        # the `tsfmt` the field loop threaded in from `@json(timestamp=…)` (#2228).
+        # Under a `list` / `dict` there is no field attribute, so `tsfmt` is the
+        # `"epoch"` default the container arm passes (#2256).
+        if tsfmt == "iso8601":
+            return json.dumps(JsonValue.Str(datetime.format(x)))
+        else:
+            return json.dumps(JsonValue.Int(datetime.to_timestamp(x)))
+    elif reflect.type_info(T).kind.name == "optional":
+        # `Optional` is transparent: unwrap and recurse on the payload. A nested
+        # `Optional[Optional[T]]` has no unambiguous JSON encoding (absent / null /
+        # `Some(None)` collapse), so it is a clean, self-describing reject; the
+        # field loop rejects a field-level nested Optional with the field's span,
+        # this backs it for a nested Optional reached under a container.
+        if reflect.type_info(T).inner.kind.name == "optional":
+            comptime.error("@derive(Json): unsupported Optional payload (nested Optional[Optional[T]])")
+        if x.is_some():
+            return __json_enc[reflect.type_info(T).inner](x.unwrap(), tsfmt)
+        else:
+            # Element position (`list[Optional[T]]`): `None` is a JSON `null`. The
+            # field-level `None` (which omits the key) is the field loop's job.
+            return "null"
+    elif reflect.type_info(T).kind.name == "list":
         list[str] parts = []
         for y in x:
-            parts.append(__json_enc_elem[reflect.type_info(E).elem](y))
+            parts.append(__json_enc[reflect.type_info(T).elem](y, "epoch"))
         return "[" + ",".join(parts) + "]"
-    elif reflect.type_info(E).kind.name == "dict":
+    elif reflect.type_info(T).kind.name == "dict":
         list[str] entries = []
         for k, v in x.items():
-            entries.append(json.dumps(JsonValue.Str(k)) + ":" + __json_enc_elem[reflect.type_info(E).value](v))
+            entries.append(json.dumps(JsonValue.Str(k)) + ":" + __json_enc[reflect.type_info(T).value](v, "epoch"))
         return "{" + ",".join(entries) + "}"
     else:
-        return __derive_json_to[E](x)
+        # A nested derived struct / enum: through its own generator. Two shapes have
+        # no JSON mapping and are not supported; both are hard compile rejects, never
+        # a silent mis-encode. `set[...]` is not reflectable (`reflect.type_info` has
+        # no `set` shape) so it is refused by the `reflect.type_info(T)` query above
+        # with a clean `ZAP7003`. A `tuple[...]` does not substitute into this generic
+        # codec (a core mono limit on tuple type-args), so a tuple field fails to
+        # compile with a type error rather than a one-line message — a follow-up once
+        # tuple type-args monomorphize; both occur in zero generated clients.
+        return __derive_json_to[T](x)
 
-def __json_dec_elem[E](JsonValue v) -> E:
-    if reflect.type_info(E).name == "int64":
+def __json_dec[T](JsonValue v, str tsfmt) -> T:
+    if reflect.type_info(T).name == "int64":
         return __json_rd_int(v)
-    elif reflect.type_info(E).name == "str":
+    elif reflect.type_info(T).name == "int32":
+        return int32(__json_rd_int(v))
+    elif reflect.type_info(T).name == "int16":
+        return int16(__json_rd_int(v))
+    elif reflect.type_info(T).name == "int8":
+        return int8(__json_rd_int(v))
+    elif reflect.type_info(T).name == "uint64":
+        return uint64(__json_rd_int(v))
+    elif reflect.type_info(T).name == "uint32":
+        return uint32(__json_rd_int(v))
+    elif reflect.type_info(T).name == "uint16":
+        return uint16(__json_rd_int(v))
+    elif reflect.type_info(T).name == "uint8":
+        return uint8(__json_rd_int(v))
+    elif reflect.type_info(T).name == "str":
         return __json_rd_str(v)
-    elif reflect.type_info(E).name == "bool":
+    elif reflect.type_info(T).name == "bool":
         return __json_rd_bool(v)
-    elif reflect.type_info(E).name == "float64":
+    elif reflect.type_info(T).name == "float64":
         return __json_rd_float(v)
-    elif reflect.type_info(E).name == "bytes":
-        # Symmetric with `__json_enc_elem`: a base64 JSON string decodes back to
-        # the exact bytes (#2228). A non-string JSON value base64-decodes the
-        # empty string (`__json_rd_str` returns ""), yielding empty `bytes`.
+    elif reflect.type_info(T).name == "float32":
+        return float32(__json_rd_float(v))
+    elif reflect.type_info(T).name == "bytes":
+        # Symmetric with encode: a base64 JSON string decodes back to the exact
+        # bytes. A non-string JSON value base64-decodes `""` (→ empty bytes).
         return base64.decode(__json_rd_str(v))
-    elif reflect.type_info(E).kind.name == "list":
-        auto acc = reflect.construct(E)
+    elif reflect.type_info(T).name == "DateTime":
+        if tsfmt == "iso8601":
+            return datetime.parse(__json_rd_str(v))
+        else:
+            return datetime.from_timestamp(__json_rd_int(v))
+    elif reflect.type_info(T).kind.name == "optional":
+        if reflect.type_info(T).inner.kind.name == "optional":
+            comptime.error("@derive(Json): unsupported Optional payload (nested Optional[Optional[T]])")
+        # Element position: a JSON `null` is `None`, anything else is `Some(decode)`.
+        # The field loop handles a field-level `Optional` (absent key OR null → None).
+        match v:
+            case JsonValue.Null:
+                return Optional.None
+            case _:
+                return Optional.Some(__json_dec[reflect.type_info(T).inner](v, tsfmt))
+    elif reflect.type_info(T).kind.name == "list":
+        auto acc = reflect.construct(T)
         match v:
             case JsonValue.Array(xs):
                 for jv in xs:
-                    acc.append(__json_dec_elem[reflect.type_info(E).elem](jv))
+                    acc.append(__json_dec[reflect.type_info(T).elem](jv, "epoch"))
             case _:
                 pass
         return acc
-    elif reflect.type_info(E).kind.name == "dict":
-        auto dacc = reflect.construct(E)
+    elif reflect.type_info(T).kind.name == "dict":
+        auto dacc = reflect.construct(T)
         match v:
             case JsonValue.Object(fs):
                 for k in fs.keys():
-                    dacc[k] = __json_dec_elem[reflect.type_info(E).value](fs[k])
+                    dacc[k] = __json_dec[reflect.type_info(T).value](fs[k], "epoch")
             case _:
                 pass
         return dacc
     else:
-        return __derive_json_from[E](json.dumps(v))
+        # Nested derived struct / enum (through its generator). `set[...]` /
+        # `tuple[...]` are hard rejects, as in encode: set is refused by
+        # `reflect.type_info` (clean `ZAP7003`), a tuple field fails to compile
+        # (tuple type-args do not monomorphize into this codec). Zero live uses.
+        return __derive_json_from[T](json.dumps(v))
 
 # --- Encode: a struct to a field-ordered JSON object, or an open string enum to
-# its name / carried value. Byte-identical to the retired built-in.
+# its name / carried value. Byte-identical to the retired built-in. Every field
+# routes through the one codec (`__json_enc`); the only field-level special case
+# is reading the `@json(timestamp=…)` attribute and threading it in as `tsfmt`.
 @derivable(__JsonDeriveEncode)
 def __derive_json_to[T](T value) -> str:
     if reflect.type_info(T).kind.name == "enum":
@@ -131,52 +242,38 @@ def __derive_json_to[T](T value) -> str:
     else:
         list[str] parts = []
         comptime for f in reflect.type_info(T).fields:
+            # The per-field `DateTime` wire form, read once and threaded into the
+            # codec. Default `"epoch"`; `@json(timestamp="iso8601")` selects ISO-8601.
+            # Computed for every field (the codec ignores it unless a `DateTime` is
+            # reached, directly or directly under `Optional`).
+            str tsfmt = "epoch"
+            comptime for a in f.attrs:
+                if a.name == "json":
+                    comptime for arg in a.args:
+                        if arg.is_named:
+                            if arg.name == "timestamp":
+                                tsfmt = arg.value
             if f.ty.kind.name == "optional":
-                auto ov = reflect.field(value, comptime f.index)
-                if ov.is_some():
-                    if f.ty.inner.name == "DateTime":
-                        # `Optional[DateTime]` cannot ride the shared element codec:
-                        # its wire form (epoch seconds vs ISO-8601) is chosen by a
-                        # per-field `@json(timestamp=...)` attribute the element codec
-                        # (which sees only the element TYPE) cannot read. So it is
-                        # handled here in the field loop, exactly like the top-level
-                        # non-Optional `DateTime` arm below, with the payload wrapped
-                        # in `Some` (#2228).
-                        auto dt = ov.unwrap()
-                        str tsfmt = "epoch"
-                        comptime for a in f.attrs:
-                            if a.name == "json":
-                                comptime for arg in a.args:
-                                    if arg.is_named:
-                                        if arg.name == "timestamp":
-                                            tsfmt = arg.value
-                        if tsfmt == "iso8601":
-                            parts.append("\"" + f.name + "\":" + json.dumps(JsonValue.Str(datetime.format(dt))))
-                        else:
-                            parts.append("\"" + f.name + "\":" + json.dumps(JsonValue.Int(datetime.to_timestamp(dt))))
-                    else:
-                        parts.append("\"" + f.name + "\":" + __json_enc_elem[f.ty.inner](ov.unwrap()))
-            elif f.ty.name == "bytes":
-                parts.append("\"" + f.name + "\":" + json.dumps(JsonValue.Str(base64.encode(reflect.field(value, comptime f.index)))))
-            elif f.ty.name == "DateTime":
-                auto dt = reflect.field(value, comptime f.index)
-                str tsfmt = "epoch"
-                comptime for a in f.attrs:
-                    if a.name == "json":
-                        comptime for arg in a.args:
-                            if arg.is_named:
-                                if arg.name == "timestamp":
-                                    tsfmt = arg.value
-                if tsfmt == "iso8601":
-                    parts.append("\"" + f.name + "\":" + json.dumps(JsonValue.Str(datetime.format(dt))))
+                # A field-level `Optional`: omit the key when `None`, otherwise emit
+                # the payload through the one codec. A nested `Optional[Optional[T]]`
+                # payload is a clean reject (no unambiguous JSON form), pointed at the
+                # field's declaration. `is_some` / `unwrap` are synthesized only in the
+                # final `else` of this `optional`-guarded branch, never on a
+                # non-Optional field (#2233).
+                if f.ty.inner.kind.name == "optional":
+                    comptime.error(f.span, "@derive(Json): unsupported Optional payload (nested Optional[Optional[T]])")
                 else:
-                    parts.append("\"" + f.name + "\":" + json.dumps(JsonValue.Int(datetime.to_timestamp(dt))))
+                    auto ov = reflect.field(value, comptime f.index)
+                    if ov.is_some():
+                        parts.append("\"" + f.name + "\":" + __json_enc[f.ty.inner](ov.unwrap(), tsfmt))
             else:
-                parts.append("\"" + f.name + "\":" + __json_enc_elem[f.ty](reflect.field(value, comptime f.index)))
+                parts.append("\"" + f.name + "\":" + __json_enc[f.ty](reflect.field(value, comptime f.index), tsfmt))
         return "{" + ",".join(parts) + "}"
 
 # --- Decode: a JSON document to a struct (zero-construct + per-field set), or an
-# open string enum (match the JSON string to a known variant, else Unknown).
+# open string enum (match the JSON string to a known variant, else Unknown). Every
+# field routes through the one codec (`__json_dec`); a field-level `Optional`
+# decodes an absent key OR an explicit JSON null to `None`, otherwise `Some(decode)`.
 @derivable(__JsonDeriveDecode)
 def __derive_json_from[T](str s) -> T:
     if reflect.type_info(T).kind.name == "enum":
@@ -203,48 +300,20 @@ def __derive_json_from[T](str s) -> T:
             case _:
                 m = {}
         comptime for f in reflect.type_info(T).fields:
+            str tsfmt = "epoch"
+            comptime for a in f.attrs:
+                if a.name == "json":
+                    comptime for arg in a.args:
+                        if arg.is_named:
+                            if arg.name == "timestamp":
+                                tsfmt = arg.value
             if f.ty.kind.name == "optional":
-                # An Optional field is decoded symmetrically to its encode
-                # (`__json_enc_elem[f.ty.inner]`): recurse into the payload type
-                # through the shared element codec and wrap the result in `Some`.
                 # An absent key OR an explicit JSON null leaves the field at the
-                # `None` the zero-construct already gave it; any other value is
-                # `Some(decode payload)`. This handles every payload the element
-                # codec does — scalars, `list` / `dict`, a nested derived struct,
-                # and an open enum — not just the `int64` / `str` fast paths that
-                # #1696 was stuck on (274/435 generated AWS clients had an
-                # Optional field of some other payload type).
-                #
-                # `bytes` now rides the shared element codec (base64, #2228), so
-                # an `Optional[bytes]` decodes like any other Optional payload.
-                # `Optional[DateTime]` is handled below in the field loop (not the
-                # element codec): its wire form (epoch / iso8601) is driven by a
-                # per-field `@json(timestamp=...)` attribute the element codec cannot
-                # see, so it mirrors the top-level non-Optional `DateTime` arm and
-                # wraps the decoded value in `Some` (#2228). A nested `Optional`
-                # payload (`Optional[Optional[T]]`) has no element form and no
-                # unambiguous JSON encoding (absent / null / `Some(None)` collapse),
-                # and does not occur in any generated AWS client, so it stays a clean
-                # reject rather than falling into the element codec and emitting a
-                # dangling symbol.
-                if f.ty.inner.name == "DateTime":
-                    str tsfmt = "epoch"
-                    comptime for a in f.attrs:
-                        if a.name == "json":
-                            comptime for arg in a.args:
-                                if arg.is_named:
-                                    if arg.name == "timestamp":
-                                        tsfmt = arg.value
-                    auto dtf = __json_get(m, f.name)
-                    match dtf:
-                        case JsonValue.Null:
-                            pass
-                        case _:
-                            if tsfmt == "iso8601":
-                                reflect.set_field(out, comptime f.index, Optional.Some(datetime.parse(__json_rd_str(dtf))))
-                            else:
-                                reflect.set_field(out, comptime f.index, Optional.Some(datetime.from_timestamp(__json_rd_int(dtf))))
-                elif f.ty.inner.kind.name == "optional":
+                # `None` the zero-construct gave it; any other value is
+                # `Some(decode payload)` through the one codec. A nested
+                # `Optional[Optional[T]]` payload is the clean reject (symmetric with
+                # encode). `Some` lives only in the final `else` of this guarded branch.
+                if f.ty.inner.kind.name == "optional":
                     comptime.error(f.span, "@derive(Json): unsupported Optional payload (nested Optional[Optional[T]])")
                 else:
                     auto jf = __json_get(m, f.name)
@@ -252,21 +321,7 @@ def __derive_json_from[T](str s) -> T:
                         case JsonValue.Null:
                             pass
                         case _:
-                            reflect.set_field(out, comptime f.index, Optional.Some(__json_dec_elem[f.ty.inner](jf)))
-            elif f.ty.name == "bytes":
-                reflect.set_field(out, comptime f.index, base64.decode(__json_rd_str(__json_get(m, f.name))))
-            elif f.ty.name == "DateTime":
-                str tsfmt = "epoch"
-                comptime for a in f.attrs:
-                    if a.name == "json":
-                        comptime for arg in a.args:
-                            if arg.is_named:
-                                if arg.name == "timestamp":
-                                    tsfmt = arg.value
-                if tsfmt == "iso8601":
-                    reflect.set_field(out, comptime f.index, datetime.parse(__json_rd_str(__json_get(m, f.name))))
-                else:
-                    reflect.set_field(out, comptime f.index, datetime.from_timestamp(__json_rd_int(__json_get(m, f.name))))
+                            reflect.set_field(out, comptime f.index, Optional.Some(__json_dec[f.ty.inner](jf, tsfmt)))
             else:
-                reflect.set_field(out, comptime f.index, __json_dec_elem[f.ty](__json_get(m, f.name)))
+                reflect.set_field(out, comptime f.index, __json_dec[f.ty](__json_get(m, f.name), tsfmt))
         return out

@@ -1,13 +1,13 @@
 //! `@derive(Json)` encode of a nested derived member must not depend on that
 //! member's `to_json` method being anchored (#2233).
 //!
-//! The encode element codec (`crates/syntax/src/json_derive.zap`
-//! `__json_enc_elem[E]`) used to recurse into a nested derived struct/enum via
+//! The encode codec (`crates/syntax/src/json_derive.zap`
+//! `__json_enc[E]`) used to recurse into a nested derived struct/enum via
 //! the instance method `x.to_json()`. That resolves only when `E`'s
 //! `__JsonDeriveEncode` method is already instantiated by some reachable
 //! `.to_json()` call. But a derived struct's OWN generated `to_json` is lowered
 //! whenever the struct is a reachable top-level item — even if nothing calls it —
-//! and lowering that body monomorphizes `__json_enc_elem[<field type>]`. When a
+//! and lowering that body monomorphizes `__json_enc[<field type>]`. When a
 //! field was another derived struct/enum whose method was unanchored, the arm's
 //! `x.to_json()` failed method resolution with a spanless
 //! `error[ZAP6001]: no method 'to_json' on that value`. Decode never had this
