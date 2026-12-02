@@ -199,15 +199,11 @@ value struct DateTime:
     def __cmp__(self, DateTime other) -> int64:
         return datetime._dt_cmp(self, other)
 
-    # Arithmetic (#1747): `dt + duration -> DateTime` (wall-clock add) and
-    # `dt - dt2 -> Duration` (the instant difference). `dt - duration` is spelled
-    # `dt + (-duration)` (subtraction with a Duration operand needs the operator-
-    # overloading-by-operand-type core gap, zaplang-io/zap#2270).
-    def __add__(self, Duration d) -> DateTime:
-        return datetime.add(self, d)
-
-    def __sub__(self, DateTime other) -> Duration:
-        return datetime.diff(self, other)
+    # Arithmetic operators (`dt + duration`, `dt - dt2`) are spelled
+    # `datetime.add` / `datetime.diff` for now: a forward `__add__`/`__sub__` on
+    # DateTime collides with the reflected-operator fall-through when the operand
+    # is a type with its own reflected handler (the #1200 lowering gap,
+    # zaplang-io/zap#2270), so they are withheld pending that core fix.
 
 value struct TimeZone:
     str name
@@ -323,15 +319,10 @@ value struct Date:
     def __str__(self) -> str:
         return datetime.isoformat(self)
 
-    # Arithmetic (#1747): `date + duration -> Date` (day-resolution, CPython's
-    # `date + timedelta`) and `date - date2 -> Duration`. `date - duration` is
-    # `date + (-duration)` (operand-type overloading is zaplang-io/zap#2270).
-    # Ordering / equality come from the @derive(Eq, Ord) above (civil compare).
-    def __add__(self, Duration d) -> Date:
-        return datetime._date_add(self, d)
-
-    def __sub__(self, Date other) -> Duration:
-        return datetime._date_diff(self, other)
+    # Ordering / equality come from @derive(Eq, Ord) above (civil compare).
+    # Arithmetic operators (`date + duration`, `date - date2`) are withheld like
+    # DateTime's (the #1200 reflected-operator fall-through gap, zaplang-io/zap
+    # #2270); use `datetime.add` / `datetime.diff` meanwhile.
 
 @derive(Eq, Ord)
 value struct Time:

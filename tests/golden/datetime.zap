@@ -181,7 +181,7 @@ def c4_main():
     auto old = datetime.astimezone(datetime.from_timestamp(-2208988800), kol)
     print(datetime.isoformat(old))  # 1900-01-01T05:21:10+05:21:10
     print(datetime.strftime(old, "%z"))  # +052110
-    print(datetime.strftime(old, "%Z"))  # UTC+05:21:10
+    print(datetime.strftime(old, "%Z"))  # MMT  (named zone abbreviation, #1749)
     auto ist = datetime.astimezone(
         datetime.from_timestamp(1609459200),
         datetime.fixed_offset(330),
@@ -760,7 +760,8 @@ def c10_main():
 #     (Asia/Yangon's +0630), faithful to tzdata / CPython zoneinfo.tzname();
 #   - a naive value and a fixed-offset value both yield None (an offset alone
 #     does not establish an abbreviation);
-#   - strftime's %Z is unchanged: still the numeric offset, never the name.
+#   - strftime's %Z now renders a named zone's abbreviation (#1749, revisiting
+#     the numeric form of D-0225/#1345).
 # Identical under both collectors.
 
 
@@ -835,9 +836,9 @@ def c11_main():
     )
     print(c11_show(datetime.zone_abbreviation(fixed)))  # <none>
 
-    # %Z is unchanged: still the numeric offset, not the abbreviation.
-    print(datetime.strftime(summer, "%Z"))  # UTC-04:00
-    print(datetime.strftime(winter, "%Z"))  # UTC-05:00
+    # %Z now renders a named zone's abbreviation (#1749, revisiting D-0225/#1345).
+    print(datetime.strftime(summer, "%Z"))  # EDT
+    print(datetime.strftime(winter, "%Z"))  # EST
 
 # === case: datetime_zone_nul ===
 # Golden fixture: named-zone lookup validates the WHOLE Zap string (#1172, bug).

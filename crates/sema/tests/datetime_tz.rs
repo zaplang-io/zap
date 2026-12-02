@@ -377,18 +377,18 @@ fn isoformat_overloads_date_time_datetime() {
 }
 
 #[test]
-fn datetime_date_operators_1747() {
-    // DateTime: ==, ordering, + Duration -> DateTime, - DateTime -> Duration.
-    // (resolution() supplies a Duration without importing `time`.)
+fn datetime_date_instant_equality_and_ordering_1747() {
+    // DateTime: instant-based == and ordering (< <= > >=). The +/- arithmetic
+    // operators are withheld (the #1200 reflected-operator fall-through gap,
+    // #2270); `datetime.add`/`diff` remain the arithmetic surface.
     assert_ok(&prog(
         "    auto a = datetime.from_timestamp(0)\n    auto b = datetime.from_timestamp(1)\n    \
-         bool e = a == b\n    bool lt = a < b\n    bool le = a <= b\n    bool gt = a > b\n    bool ge = a >= b\n    \
-         DateTime c = a + datetime.resolution()\n    Duration d = b - a\n",
+         bool e = a == b\n    bool lt = a < b\n    bool le = a <= b\n    bool gt = a > b\n    bool ge = a >= b\n",
     ));
-    // Date: ==/ordering (derived) + Duration -> Date, - Date -> Duration.
+    // Date: ==/ordering come from @derive(Eq, Ord).
     assert_ok(&prog(
         "    auto d1 = datetime.date(2020, 1, 1)\n    auto d2 = datetime.date(2020, 6, 15)\n    \
-         bool e = d1 == d2\n    bool lt = d1 < d2\n    Date d3 = d1 + datetime.resolution()\n    Duration gap = d2 - d1\n",
+         bool e = d1 == d2\n    bool lt = d1 < d2\n",
     ));
 }
 
