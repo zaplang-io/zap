@@ -460,6 +460,16 @@ static void zap_dt_raise_overflow(const char *msg) {
     zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
 }
 
+/* Reject mixing a naive and an aware `DateTime` in ordering / subtraction
+ * (#1748): CPython raises `TypeError` for `aware < naive`, `aware - naive`, etc.
+ * (`==` is handled separately — it returns False, not an error). */
+void zap_datetime_require_comparable(int64_t a_aware, int64_t b_aware) {
+    if ((a_aware != 0) != (b_aware != 0)) {
+        const char *m = "can't compare or subtract offset-naive and offset-aware datetimes";
+        zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+}
+
 /* Floored integer division / modulo (toward negative infinity; C truncates
  * toward zero), for the Python-normalized `Duration` accessors (#1750). */
 static int64_t zap_ifloordiv(int64_t a, int64_t b) {
@@ -2224,6 +2234,38 @@ int64_t zap_tz_resolve_local(int64_t zone_id, int64_t y, int64_t mo, int64_t d,
     }
     /* No match and not a classic gap (should not occur): fall back to the
      * instant-based lookup so a value is always produced. */
+    return zap_tz_offset_for(z, w);
+}
+
+/* Like `zap_tz_resolve_local`, but on an OVERLAP (ambiguous wall clock) prefer
+ * the candidate offset that equals `old_off` — so `replace(dt, …)` keeps dt's
+ * side of a fall-back overlap (its carried offset identifies the fold), instead
+ * of always snapping to `fold=0` (#1748). A unique/gap wall clock, or an overlap
+ * where neither candidate matches `old_off` (e.g. the edit left the overlap),
+ * is the `fold=0` result. A naive/fixed value (zone_id < 0) returns `fixed_off`. */
+int64_t zap_tz_resolve_preserve(int64_t zone_id, int64_t y, int64_t mo, int64_t d,
+                                int64_t h, int64_t mi, int64_t s, int64_t old_off,
+                                int64_t fixed_off) {
+    const zap_tz_zone *z = zap_tz_zone_at(zone_id);
+    if (!z) {
+        return fixed_off;
+    }
+    int64_t w = zap_datetime_to_unix(y, mo, d, h, mi, s);
+    int64_t off0 = 0, off1 = 0;
+    int c = zap_tz_wall_candidates(z, w, &off0, &off1);
+    if (c >= 2) {
+        if (old_off == off1) {
+            return off1;
+        }
+        return off0;
+    }
+    if (c == 1) {
+        return off0;
+    }
+    int64_t ob = 0, oa = 0;
+    if (zap_tz_gap_offsets(z, w, &ob, &oa)) {
+        return ob;
+    }
     return zap_tz_offset_for(z, w);
 }
 

@@ -984,8 +984,12 @@ fn lower(
             (dest, Ty::Struct(sid))
         }
         "diff" => {
-            let (a, _, _, _, a_ns) = instant_of(lowerer, &args[0])?;
-            let (b, _, _, _, b_ns) = instant_of(lowerer, &args[1])?;
+            let (a, _, a_aware, _, a_ns) = instant_of(lowerer, &args[0])?;
+            let (b, _, b_aware, _, b_ns) = instant_of(lowerer, &args[1])?;
+            // Mixing a naive and an aware value raises TypeError (#1748, CPython).
+            let aa = lowerer.coerce(a_aware, Ty::I1, Ty::I64);
+            let ba = lowerer.coerce(b_aware, Ty::I1, Ty::I64);
+            lowerer.throwing_call(None, "zap_datetime_require_comparable", vec![aa, ba]);
             let secs = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Bin {
                 dest: secs,
@@ -1018,13 +1022,37 @@ fn lower(
             (dest, Ty::Struct(dur_sid))
         }
         "before" | "after" | "equal" => {
-            let (a, _, _, _, a_ns) = instant_of(lowerer, &args[0])?;
-            let (b, _, _, _, b_ns) = instant_of(lowerer, &args[1])?;
+            let (a, _, a_aware, _, a_ns) = instant_of(lowerer, &args[0])?;
+            let (b, _, b_aware, _, b_ns) = instant_of(lowerer, &args[1])?;
+            // Naive/aware mixing (#1748, CPython): `before`/`after` raise
+            // TypeError; `equal` returns False (never raises). Compute
+            // `same_aware` for `equal` and gate `before`/`after` with a check.
+            let aa = lowerer.coerce(a_aware, Ty::I1, Ty::I64);
+            let ba = lowerer.coerce(b_aware, Ty::I1, Ty::I64);
+            if method == "equal" {
+                let same_aware = lowerer.new_value(Ty::I1);
+                lowerer.emit(Inst::ICmp {
+                    dest: same_aware,
+                    pred: CmpPred::Eq,
+                    lhs: aa,
+                    rhs: ba,
+                });
+                let inst_eq = lowerer.new_value(Ty::I1);
+                lowerer.emit(Inst::ICmp { dest: inst_eq, pred: CmpPred::Eq, lhs: a, rhs: b });
+                let ns_eq = lowerer.new_value(Ty::I1);
+                lowerer.emit(Inst::ICmp { dest: ns_eq, pred: CmpPred::Eq, lhs: a_ns, rhs: b_ns });
+                let t = lowerer.new_value(Ty::I1);
+                lowerer.emit(Inst::Bin { dest: t, op: BinOp::And, lhs: inst_eq, rhs: ns_eq });
+                let d = lowerer.new_value(Ty::I1);
+                lowerer.emit(Inst::Bin { dest: d, op: BinOp::And, lhs: t, rhs: same_aware });
+                return Ok(Some((d, Ty::I1)));
+            }
+            lowerer.throwing_call(None, "zap_datetime_require_comparable", vec![aa, ba]);
             // Compare (instant, nanosecond) LEXICOGRAPHICALLY (#1148): the
             // sub-second fraction is observed without narrowing the date range a
             // single `instant·1e9 + nanos` int64 would (overflows outside
-            // ≈1678–2262). `equal` = both equal; `before`/`after` = instant
-            // ordered, or equal instants with the fraction ordered.
+            // ≈1678–2262). `before`/`after` = instant ordered, or equal instants
+            // with the fraction ordered.
             let inst_eq = lowerer.new_value(Ty::I1);
             lowerer.emit(Inst::ICmp {
                 dest: inst_eq,
@@ -1362,19 +1390,19 @@ fn lower(
                     civil[0], civil[1], civil[2], civil[3], civil[4], civil[5], nanos,
                 ],
             );
-            // Re-resolve the offset at the new wall clock for a named zone;
-            // `zap_tz_resolve_local` returns `old_off` unchanged for zone_id < 0.
-            // fold = 0 (the earlier instant on an overlap, PEP 495 default).
-            let fold = lowerer.iconst(Ty::I64, 0);
+            // Re-resolve the offset at the new wall clock for a named zone,
+            // PRESERVING dt's side of a fall-back overlap (its carried offset
+            // identifies the fold, #1748) instead of always snapping to fold=0.
+            // A naive/fixed value (zone_id < 0) keeps `old_off`.
             let mut rl_args = Vec::with_capacity(9);
             rl_args.push(zone_id);
             rl_args.extend_from_slice(&civil);
-            rl_args.push(fold);
+            rl_args.push(old_off);
             rl_args.push(old_off);
             let off = lowerer.new_value(Ty::I64);
             lowerer.emit(Inst::Call {
                 dest: Some(off),
-                func: "zap_tz_resolve_local".to_string(),
+                func: "zap_tz_resolve_preserve".to_string(),
                 args: rl_args,
             });
             let dest = lowerer.new_value(Ty::Struct(sid));

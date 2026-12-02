@@ -43,6 +43,7 @@ static void *zap_str_new(const char *data, int64_t len) {
 enum {
     ZAP_EXC_EXCEPTION = 2,
     ZAP_EXC_VALUE_ERROR = 3,
+    ZAP_EXC_TYPE_ERROR = 4,
     ZAP_EXC_KEY_ERROR = 7,
     ZAP_EXC_OVERFLOW_ERROR = 25,
 };
@@ -551,6 +552,25 @@ static void test_1752_tzname(void) {
     }
 }
 
+static void test_1748_naive_aware(void) {
+    /* Mixing naive (0) and aware (1) in ordering/subtraction -> TypeError. */
+    CHECK_RAISES(zap_datetime_require_comparable(1, 0), ZAP_EXC_TYPE_ERROR, "naive");
+    CHECK_RAISES(zap_datetime_require_comparable(0, 1), ZAP_EXC_TYPE_ERROR, "naive");
+    CHECK_OK(zap_datetime_require_comparable(1, 1));
+    CHECK_OK(zap_datetime_require_comparable(0, 0));
+
+    /* replace preserves the overlap side: America/New_York fall-back 2024-11-03
+     * 01:30 is ambiguous (EDT -04:00 fold=0, EST -05:00 fold=1). Re-resolving
+     * while carrying the -05:00 side keeps -05:00; carrying -04:00 keeps -04:00. */
+    int64_t ny = zap_tz_zone_id(ZSTR("America/New_York"), 0);
+    CHECK_I64(zap_tz_resolve_preserve(ny, 2024, 11, 3, 1, 30, 1, -18000, -18000), -18000);
+    CHECK_I64(zap_tz_resolve_preserve(ny, 2024, 11, 3, 1, 30, 1, -14400, -14400), -14400);
+    /* A unique wall clock ignores the hint (July, EDT -04:00). */
+    CHECK_I64(zap_tz_resolve_preserve(ny, 2024, 7, 15, 12, 0, 0, -18000, -18000), -14400);
+    /* Naive/fixed (zone_id -1) returns the carried fixed offset. */
+    CHECK_I64(zap_tz_resolve_preserve(-1, 2024, 11, 3, 1, 30, 1, 3600, 3600), 3600);
+}
+
 int main(void) {
     test_1741_formatter_safety();
     test_1746_validation();
@@ -561,6 +581,7 @@ int main(void) {
     test_1750_duration();
     test_1751_calendar();
     test_1752_tzname();
+    test_1748_naive_aware();
 
     if (g_fails == 0) {
         printf("zapdatetime_test: all %d checks passed\n", g_tests);
