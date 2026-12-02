@@ -1,0 +1,3 @@
+# ffi_cb_sentinel raises across a C callback boundary (EH + landing pad) and
+# spawns a raw (non-GC) pthread, so it is GC/EH/scheduler-sensitive — pin it to
+# the conservative serial golden lane (see crates/driver/tests/common/mod.rs).

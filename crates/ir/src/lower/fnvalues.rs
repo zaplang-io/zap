@@ -76,7 +76,16 @@ impl<'a> FnLower<'a> {
     /// which case the caller falls back to the ordinary coercion path, which will
     /// surface the problem).
     pub(super) fn lower_cfn_arg(&mut self, arg: &Expr) -> Option<Value> {
-        let name = match arg {
+        // Unwrap an `ffi.callback(f, on_uncaught=<lit>)` error-return sentinel
+        // wrapper (C FFI, FFI-6b / #2260): the callback is the inner bare name and
+        // the sentinel decides the landing-pad behaviour. A bare name (no wrapper)
+        // keeps the FFI-6 abort-on-uncaught default. Sema (ZAP5169) has already
+        // validated the wrapper shape and the sentinel's type vs the return.
+        let (name_expr, wrapped, uncaught_lit) = match unwrap_ffi_callback(arg) {
+            Some((inner, lit)) => (inner, true, lit),
+            None => (arg, false, None),
+        };
+        let name = match name_expr {
             Expr::Name(n, _) => n.clone(),
             _ => return None,
         };
@@ -88,12 +97,15 @@ impl<'a> FnLower<'a> {
             return None;
         }
         // An `extern "c"` function's own address is already a C-ABI code pointer:
-        // take the raw symbol, no trampoline.
+        // take the raw symbol, no trampoline. A sentinel never applies to an
+        // extern (it is raw C, it cannot raise a Zap exception) — sema rejected
+        // `ffi.callback(<extern>)`, so `wrapped` is never true here for an extern.
         let symbol = if self.ctx.extern_c.contains(&name) {
             name.clone()
         } else {
             let (params, ret) = self.sigs.get(&name).cloned().unwrap();
-            self.make_cfn_trampoline(&name, &params, ret)
+            let uncaught = classify_cb_uncaught(&ret, wrapped, uncaught_lit);
+            self.make_cfn_trampoline(&name, &params, ret, uncaught)
         };
         let dest = self.new_value(Ty::CPtr);
         self.emit(Inst::FuncAddr { dest, func: symbol });
@@ -113,18 +125,37 @@ impl<'a> FnLower<'a> {
     ///   ret r
     /// lp:
     ///   landingpad                  ; an uncaught Zap exception cannot unwind into a
-    ///   zap_ffi_cb_abort()          ; C frame → abort with a diagnostic (v1; a
-    ///   unreachable                 ; C-error-sentinel path is the FFI-6b follow-up)
+    ///   ...                         ; C frame. With the default (`CbUncaught::Abort`)
+    ///                               ; `zap_ffi_cb_abort()` + `unreachable` terminates.
+    ///                               ; With a sentinel (FFI-6b / #2260) the pad instead
+    ///                               ; balances the catch (`zap_eh_end_catch`), marks
+    ///                               ; GC-safe (`zap_ffi_cb_leave`), and returns the
+    ///                               ; caller-chosen sentinel to C — the same device
+    ///                               ; the coroutine-uncaught path uses (codegen).
     /// ```
     ///
     /// The trampoline's address is handed to C (via `Inst::FuncAddr`), so it is a
     /// bare C code pointer, never a closure record — the I#163 fn-value model is
-    /// untouched. Memoized once per source `def`.
-    fn make_cfn_trampoline(&self, fname: &str, params: &[Ty], ret: Ty) -> String {
-        if let Some(w) = self.ctx.cfn_trampolines.borrow().get(fname) {
-            return w.clone();
+    /// untouched. Memoized once per `(source def, sentinel)`: the wrapper name
+    /// encodes the sentinel, so a `def` used both with and without a sentinel gets
+    /// distinct trampolines and the no-sentinel one stays byte-identical to FFI-6.
+    fn make_cfn_trampoline(
+        &self,
+        fname: &str,
+        params: &[Ty],
+        ret: Ty,
+        uncaught: CbUncaught,
+    ) -> String {
+        let wname = match uncaught {
+            CbUncaught::Abort => format!("{fname}$cfn"),
+            // `-` is not a C identifier char: a negative sentinel renders as `m`.
+            CbUncaught::SwallowInt(n) => format!("{fname}$cfn_i{n}").replace('-', "m"),
+            CbUncaught::SwallowNull => format!("{fname}$cfn_null"),
+            CbUncaught::SwallowVoid => format!("{fname}$cfn_void"),
+        };
+        if self.ctx.cfn_trampolines.borrow().contains_key(&wname) {
+            return wname;
         }
-        let wname = format!("{fname}$cfn");
         let mut lf = FnLower::new(
             wname.clone(),
             params.to_vec(),
@@ -144,7 +175,7 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         // Call the user callback on the exception edge: an uncaught raise lands in
-        // `lp` (abort), never unwinding into the C caller's frame.
+        // `lp` (abort or sentinel), never unwinding into the C caller's frame.
         let lp = lf.new_block();
         let dest = if ret == Ty::Void {
             None
@@ -166,23 +197,64 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         lf.set_term(Term::Ret(dest));
-        // Landing pad: an uncaught exception aborts (v1). Mid-unwind on a possibly
-        // foreign thread we do NOT allocate or re-enter Zap — `zap_ffi_cb_abort`
-        // prints a fixed diagnostic and terminates.
+        // Landing pad: an uncaught exception reaches the C boundary.
         lf.position(lp);
         let exc = lf.new_value(Ty::Ptr);
         lf.emit(Inst::LandingPad { dest: exc });
-        lf.emit(Inst::Call {
-            dest: None,
-            func: "zap_ffi_cb_abort".to_string(),
-            args: vec![],
-        });
-        lf.set_term(Term::Unreachable);
+        match uncaught {
+            // v1 default: mid-unwind on a possibly foreign thread we do NOT
+            // allocate or re-enter Zap — `zap_ffi_cb_abort` prints a fixed
+            // diagnostic and terminates.
+            CbUncaught::Abort => {
+                lf.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_ffi_cb_abort".to_string(),
+                    args: vec![],
+                });
+                lf.set_term(Term::Unreachable);
+            }
+            // FFI-6b (#2260): swallow the exception and return the caller-chosen
+            // sentinel to C instead of aborting. `zap_eh_end_catch` balances the
+            // `__cxa_begin_catch` the landing pad began (so the caught exception
+            // object is released and later GC-collected — v1 drops it silently;
+            // surfacing it, by stash/log/retrieve, is a deliberate future option).
+            // `zap_ffi_cb_leave` marks the thread GC-safe exactly as on the normal
+            // return edge — the reverse-boundary GC re-entry (`zap_ffi_cb_enter`)
+            // is unchanged. Then return the typed sentinel constant.
+            sentinel => {
+                lf.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_eh_end_catch".to_string(),
+                    args: vec![],
+                });
+                lf.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_ffi_cb_leave".to_string(),
+                    args: vec![],
+                });
+                let sent = match sentinel {
+                    CbUncaught::SwallowInt(n) => {
+                        let d = lf.new_value(ret);
+                        lf.emit(Inst::IConst { dest: d, val: n });
+                        Some(d)
+                    }
+                    CbUncaught::SwallowNull => {
+                        let d = lf.new_value(ret);
+                        lf.emit(Inst::NullConst { dest: d });
+                        Some(d)
+                    }
+                    // Void callback: nothing to return — just swallow and return.
+                    CbUncaught::SwallowVoid => None,
+                    CbUncaught::Abort => unreachable!("handled above"),
+                };
+                lf.set_term(Term::Ret(sent));
+            }
+        }
         self.ctx.generated.borrow_mut().push(lf.func);
         self.ctx
             .cfn_trampolines
             .borrow_mut()
-            .insert(fname.to_string(), wname.clone());
+            .insert(wname.clone(), wname.clone());
         wname
     }
 
@@ -343,4 +415,85 @@ impl<'a> FnLower<'a> {
         }
         Ok(lf.func)
     }
+}
+
+/// What a `cfn` reverse-boundary trampoline does when the callback body raises an
+/// uncaught Zap exception (C FFI, FFI-6 / FFI-6b, #546 / #2260). The exception
+/// cannot unwind across the C caller's frame, so the trampoline's landing pad
+/// either aborts the process (the FFI-6 default) or swallows it and returns a
+/// caller-chosen sentinel to C (FFI-6b, via `ffi.callback(f, on_uncaught=…)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CbUncaught {
+    /// FFI-6 default: `zap_ffi_cb_abort` — print a diagnostic and terminate.
+    Abort,
+    /// Return this integer sentinel to C (an integer-returning callback).
+    SwallowInt(i64),
+    /// Return NULL to C (a pointer-returning callback).
+    SwallowNull,
+    /// Return (nothing) to C (a `void`/`cvoid` callback): swallow and return.
+    SwallowVoid,
+}
+
+/// Classify the landing-pad behaviour for a `cfn` coercion. `wrapped` is whether
+/// the coercion came through an `ffi.callback(...)` wrapper (vs a bare name, which
+/// always keeps the abort default); `lit` is the `on_uncaught=<lit>` value expr
+/// when present. Sema (ZAP5169) has already validated the sentinel against `ret`,
+/// so this trusts the shapes and only maps them to the behaviour.
+pub(super) fn classify_cb_uncaught(ret: &Ty, wrapped: bool, lit: Option<&Expr>) -> CbUncaught {
+    if !wrapped {
+        return CbUncaught::Abort;
+    }
+    match lit {
+        // A void callback requests swallow by the wrapper's presence alone (there
+        // is nothing to return); sema ensured no `on_uncaught` value here.
+        None => CbUncaught::SwallowVoid,
+        Some(e) => {
+            // A C-ABI pointer return (`cptr`/`cstr`/`void*`) lowers to `Ty::CPtr`;
+            // sema restricted `on_uncaught` to integer or pointer returns.
+            if matches!(ret, Ty::CPtr) {
+                CbUncaught::SwallowNull
+            } else {
+                CbUncaught::SwallowInt(int_literal_value(e).unwrap_or(0))
+            }
+        }
+    }
+}
+
+/// The signed value of an integer literal expression (`5`, `0`, `-1`), the only
+/// shape an `on_uncaught=` sentinel takes for an integer-returning callback.
+fn int_literal_value(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(s, _) => s.parse::<i64>().ok(),
+        Expr::Unary {
+            op: AstUn::Neg,
+            expr,
+            ..
+        } => match &**expr {
+            Expr::Int(s, _) => s.parse::<i64>().ok().map(|v| -v),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Recognize an `ffi.callback(f [, on_uncaught=<lit>])` sentinel wrapper (C FFI,
+/// FFI-6b / #2260) around a `cfn` coercion. Returns the inner callback expression
+/// (the first positional argument) and the `on_uncaught` value expr when present.
+/// `None` when `e` is not an `ffi.callback(...)` call.
+fn unwrap_ffi_callback(e: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    let Expr::Call { callee, args, .. } = e else {
+        return None;
+    };
+    let Expr::Attr { base, name, .. } = &**callee else {
+        return None;
+    };
+    if name != "callback" || !matches!(&**base, Expr::Name(n, _) if n == "ffi") {
+        return None;
+    }
+    let inner = &args.iter().find(|a| a.name.is_none())?.value;
+    let uncaught = args
+        .iter()
+        .find(|a| a.name.as_deref() == Some("on_uncaught"))
+        .map(|a| &a.value);
+    Some((inner, uncaught))
 }

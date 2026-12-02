@@ -4359,7 +4359,19 @@ impl Checker {
     /// are the same no-value return.
     fn check_cfn_arg(&mut self, arg: &Expr, target: &FnSig, fname: &str, argno: usize) {
         let span = expr_span(arg);
-        let name = match arg {
+        // Unwrap an `ffi.callback(f, on_uncaught=<lit>)` error-return sentinel
+        // wrapper (C FFI, FFI-6b / #2260): validate the sentinel against the
+        // target `cfn` return type here (where it is known), then check the inner
+        // callback `f` exactly as a bare name below. A bare name (no wrapper)
+        // keeps the FFI-6 abort-on-uncaught default and skips this.
+        let name_expr = match unwrap_ffi_callback_expr(arg) {
+            Some((inner, uncaught)) => {
+                self.check_cb_sentinel(inner, uncaught, target);
+                inner
+            }
+            None => arg,
+        };
+        let name = match name_expr {
             Expr::Name(n, _) => n.clone(),
             _ => {
                 self.error(
@@ -4431,6 +4443,121 @@ impl Checker {
                      return must match",
                     Ty::Func(Box::new(cand)).display(),
                     Ty::CFn(Box::new(target.clone())).display(),
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Validate an `ffi.callback(f, on_uncaught=<lit>)` error-return sentinel (C
+    /// FFI, FFI-6b / #2260) against the target `cfn`'s return type. The sentinel
+    /// is the value the synthesized trampoline returns to C when the callback body
+    /// raises an uncaught Zap exception, instead of aborting (the FFI-6 default).
+    /// It must be a compile-time literal whose type matches the return — an integer
+    /// literal for an integer return (required), `0`/NULL for a pointer return
+    /// (`cptr`/`cstr`, required), and omitted for a `void`/`cvoid` return (nothing
+    /// to return; the exception is swallowed and control returns to C). Any other
+    /// return has no sentinel form (catch inside the callback instead).
+    /// A sentinel only applies to a Zap `def` trampoline, never an `extern "c"`
+    /// callback (raw C cannot raise a Zap exception). Emits `ZAP5169` on any
+    /// violation; the inner callback `f` itself is checked by the caller.
+    fn check_cb_sentinel(&mut self, inner: &Expr, uncaught: Option<&Expr>, target: &FnSig) {
+        let span = expr_span(inner);
+        // The inner callback must be a bare name; a non-name is reported as the
+        // ordinary ZAP5160 by the caller, so only add the sentinel-specific note.
+        let Expr::Name(iname, _) = inner else {
+            return;
+        };
+        // A sentinel on an `extern "c"` function is meaningless: it is raw C with
+        // no Zap trampoline, so it can never raise a Zap exception to swallow.
+        if self.extern_c_fns.contains(iname) {
+            self.error(
+                ErrorCode::ZAP5169,
+                format!(
+                    "ffi.callback(): `{iname}` is an `extern \"c\"` function; an \
+                     `on_uncaught` error sentinel applies only to a Zap `def` callback \
+                     (an extern function is raw C and cannot raise a Zap exception)"
+                ),
+                span,
+            );
+            return;
+        }
+        let ret = &target.ret;
+        let is_void = matches!(ret, Ty::Unit | Ty::CVoid);
+        let is_int = matches!(
+            ret,
+            Ty::Int8
+                | Ty::Int16
+                | Ty::Int32
+                | Ty::Int64
+                | Ty::Uint8
+                | Ty::Uint16
+                | Ty::Uint32
+                | Ty::Uint64
+                | Ty::Usize
+        );
+        let is_ptr = matches!(ret, Ty::CPtr(_) | Ty::CStr | Ty::Str);
+        if is_void {
+            if uncaught.is_some() {
+                self.error(
+                    ErrorCode::ZAP5169,
+                    "ffi.callback(): a `void`/`cvoid` callback takes no `on_uncaught` value \
+                     — there is nothing to return to C; on an uncaught exception it is \
+                     swallowed and control returns. Write `ffi.callback(f)`."
+                        .to_string(),
+                    span,
+                );
+            }
+        } else if is_int {
+            match uncaught {
+                Some(e) if cfn_int_literal(e).is_some() => {}
+                Some(_) => self.error(
+                    ErrorCode::ZAP5169,
+                    format!(
+                        "ffi.callback(): the `on_uncaught` sentinel for the integer-returning \
+                         callback `{iname}` must be an integer literal (e.g. `-1`)"
+                    ),
+                    span,
+                ),
+                None => self.error(
+                    ErrorCode::ZAP5169,
+                    format!(
+                        "ffi.callback(): an integer-returning callback `{iname}` requires an \
+                         `on_uncaught=<int literal>` sentinel; without one use the bare name \
+                         `{iname}` (which aborts on an uncaught exception)"
+                    ),
+                    span,
+                ),
+            }
+        } else if is_ptr {
+            match uncaught {
+                Some(e) if cfn_int_literal(e) == Some(0) => {}
+                Some(_) => self.error(
+                    ErrorCode::ZAP5169,
+                    format!(
+                        "ffi.callback(): the `on_uncaught` sentinel for the pointer-returning \
+                         callback `{iname}` must be `0` (NULL)"
+                    ),
+                    span,
+                ),
+                None => self.error(
+                    ErrorCode::ZAP5169,
+                    format!(
+                        "ffi.callback(): a pointer-returning callback `{iname}` requires an \
+                         `on_uncaught=0` (NULL) sentinel; without one use the bare name `{iname}`"
+                    ),
+                    span,
+                ),
+            }
+        } else {
+            self.error(
+                ErrorCode::ZAP5169,
+                format!(
+                    "ffi.callback(): the callback `{iname}` returns {}, which has no error-return \
+                     sentinel form — `ffi.callback`/`on_uncaught` supports an integer return (any \
+                     int sentinel), a pointer return (`0`/NULL), or a `void` return (swallow). \
+                     Catch the exception inside the callback instead.",
+                    ret.display()
                 ),
                 span,
             );
@@ -17796,6 +17923,45 @@ fn tier1_enum_runtime_msg(t: &Ty, what: &str) -> String {
          a data-carrying (tier-3) enum, or type-test an `Any` value (#1727)",
         ty = t.display()
     )
+}
+
+/// Recognize an `ffi.callback(f [, on_uncaught=<lit>])` error-return sentinel
+/// wrapper (C FFI, FFI-6b / #2260) around a `cfn` coercion. Returns the inner
+/// callback expression (the first positional argument) and the `on_uncaught`
+/// value expr when present; `None` when `e` is not an `ffi.callback(...)` call.
+fn unwrap_ffi_callback_expr(e: &Expr) -> Option<(&Expr, Option<&Expr>)> {
+    let Expr::Call { callee, args, .. } = e else {
+        return None;
+    };
+    let Expr::Attr { base, name, .. } = &**callee else {
+        return None;
+    };
+    if name != "callback" || !matches!(&**base, Expr::Name(n, _) if n == "ffi") {
+        return None;
+    }
+    let inner = &args.iter().find(|a| a.name.is_none())?.value;
+    let uncaught = args
+        .iter()
+        .find(|a| a.name.as_deref() == Some("on_uncaught"))
+        .map(|a| &a.value);
+    Some((inner, uncaught))
+}
+
+/// The signed value of an integer-literal expression (`5`, `0`, `-1`), the shape
+/// an `ffi.callback(..., on_uncaught=)` sentinel takes. `None` for any non-literal.
+fn cfn_int_literal(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(s, _) => s.parse::<i64>().ok(),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => match &**expr {
+            Expr::Int(s, _) => s.parse::<i64>().ok().map(|v| -v),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn expr_span(e: &Expr) -> Span {
