@@ -486,14 +486,14 @@ void zap_datetime_require_comparable(int64_t a_aware, int64_t b_aware) {
 
 /* Floored integer division / modulo (toward negative infinity; C truncates
  * toward zero), for the Python-normalized `Duration` accessors (#1750). */
-static int64_t zap_ifloordiv(int64_t a, int64_t b) {
+static int64_t zap_dt_ifloordiv(int64_t a, int64_t b) {
     int64_t q = a / b, r = a % b;
     if (r != 0 && ((r < 0) != (b < 0))) {
         q--;
     }
     return q;
 }
-static int64_t zap_ifloormod(int64_t a, int64_t b) {
+static int64_t zap_dt_ifloormod(int64_t a, int64_t b) {
     int64_t r = a % b;
     if (r != 0 && ((r < 0) != (b < 0))) {
         r += b;
@@ -506,13 +506,13 @@ static int64_t zap_ifloormod(int64_t a, int64_t b) {
 /* Python-normalized `timedelta` components of a nanosecond `Duration` (#1750):
  * `days` (signed), `seconds` in 0..86399, `microseconds` in 0..999999. */
 int64_t zap_duration_days(int64_t nanos) {
-    return zap_ifloordiv(nanos, ZAP_NS_PER_DAY);
+    return zap_dt_ifloordiv(nanos, ZAP_NS_PER_DAY);
 }
 int64_t zap_duration_seconds(int64_t nanos) {
-    return zap_ifloormod(nanos, ZAP_NS_PER_DAY) / 1000000000LL;
+    return zap_dt_ifloormod(nanos, ZAP_NS_PER_DAY) / 1000000000LL;
 }
 int64_t zap_duration_micros(int64_t nanos) {
-    return zap_ifloormod(nanos, 1000000000LL) / 1000LL;
+    return zap_dt_ifloormod(nanos, 1000000000LL) / 1000LL;
 }
 
 /* `str(Duration)` — CPython `str(timedelta)`: `[D day[s], ]H:MM:SS[.ffffff]`,
@@ -520,8 +520,8 @@ int64_t zap_duration_micros(int64_t nanos) {
  * reads like `-1 day, 23:59:59` (#1750). The microsecond fraction is shown only
  * when non-zero (CPython), 6 digits. */
 void *zap_duration_pystr(int64_t nanos) {
-    int64_t days = zap_ifloordiv(nanos, ZAP_NS_PER_DAY);
-    int64_t rem = zap_ifloormod(nanos, ZAP_NS_PER_DAY); /* 0..86400e9-1 */
+    int64_t days = zap_dt_ifloordiv(nanos, ZAP_NS_PER_DAY);
+    int64_t rem = zap_dt_ifloormod(nanos, ZAP_NS_PER_DAY); /* 0..86400e9-1 */
     int64_t secs = rem / 1000000000LL;                  /* 0..86399 */
     int64_t us = (rem % 1000000000LL) / 1000LL;         /* 0..999999 */
     long long hh = (long long)(secs / 3600);

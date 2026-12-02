@@ -36,8 +36,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_datetime_weekday", &six, Some(i.into()));
     cg.declare_rt("zap_datetime_day_of_year", &six, Some(i.into()));
     cg.declare_rt("zap_datetime_format_iso", &six, Some(p.into()));
-    // (year, month, day, hour, minute, second, fmt: ZapStr*, offset, is_aware)
-    // -> ZapStr* (#286; offset/aware feed %z/%Z, #1045).
+    // (year, month, day, hour, minute, second, fmt: ZapStr*, offset, is_aware,
+    // nanos, zone_id) -> ZapStr* (#286; offset/aware/zone feed %z/%Z/%f, #1045/
+    // #1749).
     let six_fmt_tz = [
         i.into(),
         i.into(),
@@ -46,6 +47,8 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         i.into(),
         i.into(),
         p.into(),
+        i.into(),
+        i.into(),
         i.into(),
         i.into(),
     ];
@@ -78,10 +81,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // The host system's configured local zone as a bundled IANA name (#1171),
     // raising when it cannot be resolved (throwing).
     cg.declare_rt("zap_datetime_local_zone_name", &[], Some(p.into()));
-    // (y,mo,d,h,mi,s, offset, is_aware, nanos) -> RFC-3339 ZapStr* (offset suffix
-    // when aware, fractional second when non-zero #1148, bare civil ISO when
-    // naive + whole-second).
+    // (y,mo,d,h,mi,s, offset, is_aware, nanos, sep, timespec) -> RFC-3339/ISO
+    // ZapStr* (offset suffix when aware, fraction per #1148, sep/timespec per
+    // #1749).
     let six_and_tz_frac = [
+        i.into(),
+        i.into(),
         i.into(),
         i.into(),
         i.into(),
@@ -165,8 +170,108 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
 
     // Separate date / time-of-day renderers (#1046, D-0226).
-    // (year, month, day) -> "YYYY-MM-DD"; (hour, minute, second) -> "HH:MM:SS".
+    // (year, month, day) -> "YYYY-MM-DD".
     let three = [i.into(), i.into(), i.into()];
     cg.declare_rt("zap_date_isoformat", &three, Some(p.into()));
-    cg.declare_rt("zap_time_isoformat", &three, Some(p.into()));
+    // (hour, minute, second, nanos, timespec) -> "HH:MM:SS[.fff]" (#1745/#1749).
+    cg.declare_rt(
+        "zap_time_isoformat",
+        &[i.into(), i.into(), i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+
+    // --- #1740 CPython-parity sweep: new runtime symbols ---
+    let f = cg.ctx.f64_type();
+    let seven = [
+        i.into(),
+        i.into(),
+        i.into(),
+        i.into(),
+        i.into(),
+        i.into(),
+        i.into(),
+    ];
+    // Sub-second now / float timestamp (#1745).
+    cg.declare_rt("zap_datetime_now_wall_ns", &[], Some(i.into()));
+    cg.declare_rt("zap_datetime_float_ts_sec", &[f.into()], Some(i.into()));
+    cg.declare_rt("zap_datetime_float_ts_nanos", &[f.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_datetime_to_timestamp_float",
+        &[i.into(), i.into()],
+        Some(f.into()),
+    );
+    // Range validation (#1746): each raises; return void.
+    cg.declare_rt("zap_datetime_check_date", &three, None);
+    cg.declare_rt(
+        "zap_datetime_check_time",
+        &[i.into(), i.into(), i.into(), i.into()],
+        None,
+    );
+    cg.declare_rt("zap_datetime_check_datetime", &seven, None);
+    cg.declare_rt("zap_datetime_check_fold", &[i.into()], None);
+    cg.declare_rt("zap_datetime_check_offset_minutes", &[i.into()], None);
+    cg.declare_rt("zap_datetime_check_year_overflow", &[i.into()], None);
+    // Strict parse (#1744) + strptime (#1743).
+    cg.declare_rt("zap_datetime_parse_validate", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_datetime_parse_has_offset", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_datetime_parse_date_validate", &[p.into()], None);
+    cg.declare_rt("zap_datetime_parse_time_validate", &[p.into()], None);
+    cg.declare_rt(
+        "zap_datetime_parse_time_field",
+        &[p.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_datetime_strptime_validate",
+        &[p.into(), p.into()],
+        None,
+    );
+    for s in [
+        "zap_datetime_strptime_nanos",
+        "zap_datetime_strptime_offset",
+        "zap_datetime_strptime_has_offset",
+    ] {
+        cg.declare_rt(s, &[p.into(), p.into()], Some(i.into()));
+    }
+    // isoformat sep/timespec decoders (#1749); timespec_code raises on unknown.
+    cg.declare_rt("zap_datetime_sep_char", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_datetime_timespec_code", &[p.into()], Some(i.into()));
+    // tzname (#1752): (zone_id, inst, offset, is_aware) -> ZapStr*/NULL.
+    cg.declare_rt(
+        "zap_datetime_tzname",
+        &[i.into(), i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    // Operators / semantics (#1747/#1748).
+    cg.declare_rt(
+        "zap_datetime_cmp",
+        &[i.into(), i.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_datetime_require_comparable",
+        &[i.into(), i.into()],
+        None,
+    );
+    cg.declare_rt(
+        "zap_tz_resolve_preserve",
+        &[
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+        ],
+        Some(i.into()),
+    );
+    // Calendar (#1751): ordinal + ISO calendar.
+    cg.declare_rt("zap_datetime_to_ordinal", &three, Some(i.into()));
+    cg.declare_rt("zap_datetime_iso_year", &three, Some(i.into()));
+    cg.declare_rt("zap_datetime_iso_week", &three, Some(i.into()));
+    cg.declare_rt("zap_datetime_iso_weekday", &three, Some(i.into()));
+    cg.declare_rt("zap_datetime_from_isocalendar", &three, Some(i.into()));
 }

@@ -40,4 +40,29 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_time_ns_to_micros", &[i.into()], Some(f.into()));
     // human-readable Duration formatting (Go-style, #1055): nanos -> ZapStr*.
     cg.declare_rt("zap_duration_format", &[i.into()], Some(p.into()));
+    // Duration timedelta parity (#1750): normalized accessors, Python str,
+    // overflow-checked span + combined constructor.
+    cg.declare_rt("zap_duration_days", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_duration_seconds", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_duration_micros", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_duration_pystr", &[i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_duration_checked_span",
+        &[i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_duration_from_components",
+        &[
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+        ],
+        Some(i.into()),
+    );
 }
