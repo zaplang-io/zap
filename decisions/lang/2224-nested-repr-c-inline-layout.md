@@ -67,7 +67,7 @@ done here.
   value-copy discipline), and a sub-field read (`o.inner.x`) consumes the interior
   pointer immediately. The parent `@repr(c)` object is a GC **leaf** that the
   collector never traces into; the on-hardware goldens validate this under both
-  collectors + ASan.
+  collectors (ASan lane added in FFI-9, #549).
 - **Why keep the heap/by-pointer representation (not expand inline register
   passing).** The inline-register value-struct ABI (D-0051) deliberately excludes a
   struct with a value-aggregate field. Making a nested `@repr(c)` parent
@@ -100,7 +100,7 @@ done here.
   field lowers as `Ty::Struct(fsid)`, not `Ptr`
   (`crates/ir/tests/repr_c_layout_542.rs`). The end-to-end byte behaviour is the
   `tests/golden/repr_c_nested` golden, run on the zap-ci LLVM-18 box under both
-  collectors + ASan.
+  collectors (ASan lane added in FFI-9, #549).
 - Out of scope / follow-ups: by-value `@repr(c)` aggregate C-ABI passing (#2225);
   `cstr`/slice marshalling and handle ergonomics (FFI-4/#544). The C-FFI surface
   stays **Experimental** (STABILITY.md §1.5/§4).

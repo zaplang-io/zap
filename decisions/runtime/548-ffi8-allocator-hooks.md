@@ -97,7 +97,8 @@ tier-2 vendored adapter).
   (the 16-byte header guarantees `max_align_t` only); it is a follow-up.
 - Validation: host sema (`crates/sema/tests/ffi_alloc_548.rs`) + IR lowering
   (`crates/ir/tests/ffi_alloc_548.rs`); end-to-end `tests/golden_projects/ffi_alloc_*`
-  (SQLite-shape, zlib-shape, soft-limit) on CI under both collectors + ASan.
+  (SQLite-shape, zlib-shape, soft-limit) on CI under both collectors (ASan lane
+  added in FFI-9, #549).
 
 <!-- Related: [runtime/544-ffi4-mem-lifetimes](544-ffi4-mem-lifetimes.md),
      [runtime/546-ffi6-callbacks](546-ffi6-callbacks.md),

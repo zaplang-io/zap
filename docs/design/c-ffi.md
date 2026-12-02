@@ -678,17 +678,43 @@ follows the platform C ABI.
 
 ## 14. Testing strategy
 
+The five requirements below are normative. The "**As shipped**" notes record how
+FFI-9 (#549) satisfies each across the merged FFI-0..FFI-8 + FFI-6b stack; see
+`decisions/runtime/549-ffi9-test-matrix.md` for the full audit.
+
 - **Golden tests green under BOTH collectors** (gc-immix and gc-boehm),
   deterministic output, **no exact heap-byte assertions** (GC byte counts are
   non-deterministic across triggers).
+  *As shipped:* every FFI golden — `tests/golden/ffi_*.zap` and the
+  `tests/golden_projects/ffi_{alloc,link}_*` projects — runs under both collectors
+  via the `full` and `arm64` CI jobs' `gc: [gc-immix, gc-boehm]` matrix. The
+  immix-only runtime self-tests in `crates/driver/tests/gc.rs` are deliberately
+  single-collector because they assert *prompt precise reclamation* (which Boehm's
+  conservative scan cannot guarantee); the both-collector behavioural coverage of
+  those same seams is the goldens. **On heap bytes:** the `ffi_alloc_*` fixtures
+  print `live_bytes()`/`total_bytes()`, but those are the FFI allocator-hook's own
+  **request accounting** (the C library's deterministic malloc/free pattern routed
+  through the accounted passthrough), **not** GC heap bytes — deterministic by
+  construction, so they are not the kind of non-deterministic GC byte count this
+  rule forbids.
 - **Move-stress with C escapes:** allocate, hand pinned pointers to a C shim,
   force evacuation, assert the C shim still sees valid data and the program
   result is unchanged (models `immix_evac_pinned`).
+  *As shipped:* `tests/golden/ffi_boundary.zap` → the `move_stress` case.
 - **Leak/UAF:** run the FFI goldens under ASan/Valgrind in CI.
+  *As shipped:* the `ffi-asan` CI job (introduced in FFI-9) builds the runtime
+  with `-fsanitize=address` via `ZAP_CC_EXTRA` and runs the FFI golden subset
+  (`ZAP_GOLDEN_ONLY=ffi_`) under gc-immix — the precise moving collector, where
+  pin/root UAF risk lives — with LeakSanitizer on. No Valgrind lane: ASan covers
+  the leak/UAF intent at far lower cost on the LLVM-built runtime. Before FFI-9
+  no sanitizer lane existed, so the pre-FFI-9 FFI ADRs' "+ ASan on CI" wording was
+  aspirational for the ASan dimension; it is enforceable from FFI-9 onward.
 - **Boundary/GC:** a C callback that triggers a Zap allocation + GC while C holds
   a rooted handle; assert no premature collection.
+  *As shipped:* `tests/golden/ffi_cb.zap` → the `root_gc` case (the callback
+  churns to force a collection, then recovers the `ffi.root` handle intact).
 - Per the local-Docker constraint, CI is the sole gate for the full
-  multi-collector matrix.
+  multi-collector matrix (and for the ASan lane).
 
 ---
 

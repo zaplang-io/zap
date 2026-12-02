@@ -440,6 +440,75 @@ jobs:
       - name: "Test (${{ matrix.gc }})"
         run: ZAP_GOLDEN_JOBS=$(nproc) cargo test --workspace --features zapc/${{ matrix.gc }}
 
+  # AddressSanitizer on the FFI goldens (FFI-9, #549; docs/design/c-ffi.md §14
+  # bullet 3 "Leak/UAF: run the FFI goldens under ASan/Valgrind in CI"). The C
+  # FFI boundary is the one memory-unsafe surface in the language — pins, roots,
+  # finalizers, cstr/buffer marshalling and callback userdata all hand raw C
+  # pointers across a moving GC — and a UAF / heap-overflow / double-free / leak
+  # there would otherwise still print the right answer and pass the plain
+  # goldens. ASan turns that silent corruption into a hard CI failure. This lane
+  # was INTRODUCED in FFI-9; before it, the FFI ADRs' "both collectors + ASan on
+  # CI" line was true only for the both-collector half (the ASan half was
+  # aspirational until this job existed).
+  #
+  # Deliberately LEAN, to respect the tight action-minutes budget:
+  #   * ONE collector — gc-immix, the precise *moving* collector, where the
+  #     pin/root UAF risk actually lives. Boehm is non-moving and its own
+  #     conservative scanner is ASan-unfriendly, so a second ASan leg would add
+  #     cost for little coverage. (Both-collector *behavioural* coverage is the
+  #     ordinary `full`/`arm64` goldens.)
+  #   * ONLY the FFI goldens — `ZAP_GOLDEN_ONLY=ffi_` (a path substring; selects
+  #     tests/golden/ffi_*.zap + the tests/golden_projects/ffi_{alloc,link}_*
+  #     projects, and NOT the scheduler-only ffi0_phandoff_* fixtures), via the
+  #     `golden` test target only — not the whole workspace.
+  #   * No Valgrind lane (ASan covers §14's leak/UAF intent at far lower cost).
+  #   * Default (serial-ish) golden job width — ASan ~2-3x memory, so we do NOT
+  #     widen `ZAP_GOLDEN_JOBS` here.
+  # ZAP_CC_EXTRA threads `-fsanitize=address` into BOTH the runtime compile and
+  # the final link (crates/codegen/src/lib.rs); it is part of the runtime cache
+  # key, so the instrumented runtime is built fresh, never reused from a
+  # non-ASan cache entry. clang-18 (ASan/compiler-rt) is already in the image.
+  # Leak detection is left ON (LSan, bundled): a lost FFI malloc is exactly the
+  # defect this lane must catch — it is NOT suppressed. `allow_user_segv_handler`
+  # lets the runtime keep its own SIGSEGV fault handler (null-deref ->
+  # NullReferenceError, #1489) alongside ASan; FFI goldens do not fault, so this
+  # neither hides nor manufactures a finding.
+  ffi-asan:
+    name: "ASan (FFI goldens, gc-immix) — #549"
+    needs: changes
+    # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push
+    # (the LLVM-18 container + an instrumented runtime rebuild are too heavy for
+    # every push), exactly like `full`/`arm64`.
+    if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/zaplang-io/zap-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
+      LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ffi-asan
+
+      - name: "ASan — FFI goldens (gc-immix)"
+        env:
+          ZAP_CC_EXTRA: "-fsanitize=address -fno-omit-frame-pointer -g"
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:symbolize=1:allow_user_segv_handler=1"
+          ASAN_SYMBOLIZER_PATH: /usr/lib/llvm-18/bin/llvm-symbolizer
+          ZAP_GOLDEN_ONLY: ffi_
+        run: cargo test --workspace --features zapc/gc-immix --test golden
+
   # Windows coroutine context switch (ticket #195, platform epic #158 / Area A1).
   # REQUIRED (no `continue-on-error`): unlike the broader `windows` job below —
   # which stays non-blocking because a full Zap *program* cannot link on Windows
@@ -946,6 +1015,7 @@ jobs:
       - vscode-extension
       - full
       - arm64
+      - ffi-asan
       - windows-ctxswitch
       - windows-a3
       - windows-netpoller
@@ -961,6 +1031,7 @@ jobs:
           echo "vscode-extension:  ${{ needs.vscode-extension.result }}"
           echo "full:              ${{ needs.full.result }}"
           echo "arm64:             ${{ needs.arm64.result }}"
+          echo "ffi-asan:          ${{ needs.ffi-asan.result }}"
           echo "windows-ctxswitch: ${{ needs.windows-ctxswitch.result }}"
           echo "windows-a3:        ${{ needs.windows-a3.result }}"
           echo "windows-netpoller: ${{ needs.windows-netpoller.result }}"

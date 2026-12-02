@@ -109,7 +109,7 @@ lowering shape — a distinct per-`(def, sentinel)` trampoline whose landing pad
 `zap_eh_end_catch → zap_ffi_cb_leave → ret <sentinel>` and NOT `zap_ffi_cb_abort`,
 while a bare-name coercion keeps the abort pad
 (`crates/ir/tests/ffi_callback_sentinel_2260.rs`). Runtime (CI, gc-immix +
-gc-boehm + ASan): the merged golden `tests/golden/ffi_cb_sentinel.zap` — a callback
+gc-boehm; ASan lane from FFI-9, #549): the merged golden `tests/golden/ffi_cb_sentinel.zap` — a callback
 that raises returns the `-1` sentinel to a C shim (synchronous and on a C-spawned
 thread), the program continues past it and allocates/churns cleanly, and a
 non-raising wrapped callback returns its normal value.

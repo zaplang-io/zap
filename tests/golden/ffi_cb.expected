@@ -2,6 +2,8 @@
 42
 == case: recover ==
 7
+== case: root_gc ==
+1249975007
 == case: spawn ==
 42
 == case: spawn_gc ==

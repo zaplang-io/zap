@@ -356,7 +356,8 @@ asserts**, modelled on `tests/golden/scheduler_stress.zap` /
 
 Host `cargo test` covers only ir/sema and does **not** build or run this
 scheduler/GC C. Validation requires the on-hardware LLVM-18 CI both-collector
-build (and ASan on the stress goldens).
+build (and ASan on the stress goldens — the ASan CI lane was added later in
+FFI-9, #549).
 
 ## Consequences
 
