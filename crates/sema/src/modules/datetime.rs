@@ -39,7 +39,6 @@ const TIME: &str = "Time";
 /// with `time`, consumed by `add` and returned by `diff`.
 const DURATION: &str = "Duration";
 
-
 /// The fractional-second fields `replace` may override (#1148, D-0226):
 /// `microsecond=` (Python-faithful, scaled ×1000 to the stored nanoseconds) and
 /// `nanosecond=` (full precision). At most ONE may appear in a call — they both
