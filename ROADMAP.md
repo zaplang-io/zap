@@ -103,9 +103,14 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - Formatter, LSP, package tooling.
 - C FFI (`extern "C"`) — generalizes interop to all languages, incl. Go via
   `c-shared`. Epic #539 (`D-0012`, design
-  [`docs/design/c-ffi.md`](docs/design/c-ffi.md)); FFI-0 scheduler P-handoff
-  (#540) and the FFI-1 `extern`/`link` surface syntax (#541, SPEC §13.1) have
-  landed, with the type/ABI mapping (#542) and codegen boundary (#543) to follow.
+  [`docs/design/c-ffi.md`](docs/design/c-ffi.md)) — **complete**: the full stack
+  landed Experimental, from the FFI-0 scheduler P-handoff (#540) and the FFI-1
+  `extern`/`link` surface syntax (#541) through the type/ABI mapping (#542),
+  codegen + GC boundary (#543), memory/lifetimes (#544), error translation (#545),
+  callbacks (#546), build & linking (#547), per-library allocator hooks (#548), the
+  `zap bindgen` header generator (#550), and the experimental arena-backed C
+  allocator (FFI-11 / #551). The conservatively-scanned C arena and the global
+  `malloc` redirect remain tracked #539 follow-ups.
 - Arena / region allocation — scope-bound, non-moving, escape-checked (FFI
   accelerant, #553). Design is `D-0158` /
   [`docs/design/arena.md`](docs/design/arena.md); leaf-only v1 lands on today's

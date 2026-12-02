@@ -143,9 +143,16 @@ emits a raw, unsafe `-sys` module (`extern "c":` + `@repr(c)` + `const` enum/
 canonicalized through `zap fmt` (FFI-10 / #550; SPEC §13.10). `zap bindgen` drives
 `clang` as a subprocess to parse the header, so `clang` is a **generate-time**
 requirement — it is not needed to build the compiler or to use a generated
-binding, and the generated `-sys` layer is itself unsafe (wrap it per §11).
-Everything else under "Runtime / ABI" remains **Internal** (§4) and may change in
-any release.
+binding, and the generated `-sys` layer is itself unsafe (wrap it per §11). The
+last slice, the **experimental arena-backed C allocator** — `a.c_allocator()` on a
+`with arena(...)` handle, routing a trusted leaf library's allocations into the
+scope-bound, non-moving, bulk-freed arena (the one sound form of routing C memory
+through the GC under the precise collector; FFI-11 / #551; SPEC §13.9) — lands
+Experimental too, and is the most guarded part of the surface (opt-in,
+trusted-leaf, under an eligibility rule and a leaf/opaque "no sole Zap reference in
+arena memory" contract; its conservatively-scanned and global-`malloc`-redirect
+forms are not yet built), completing the C FFI epic (#539). Everything else under
+"Runtime / ABI" remains **Internal** (§4) and may change in any release.
 
 ---
 

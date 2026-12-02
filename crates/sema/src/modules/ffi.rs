@@ -918,12 +918,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named("Allocator".to_string()))
         }
-        // Internal accounting accessors behind the `Allocator` methods (FFI-8).
+        // Internal accounting accessors behind the `Allocator` methods (FFI-8)
+        // and the FFI-11 `CArena` methods (#551, `_arena_alloc_live`/`_count`).
         // Each takes the opaque context pointer (`_ctx`, a `cptr[cvoid]`) and
         // returns the int64 counter; `_alloc_set_limit` also takes the cap. These
-        // are not a user surface — the prelude `Allocator` methods call them — so
-        // a misuse is an internal error, reported with the FFI-8 code.
-        "_alloc_live" | "_alloc_bytes" | "_alloc_count" => {
+        // are not a user surface — the prelude `Allocator`/`CArena` methods call
+        // them — so a misuse is an internal error, reported with the FFI code.
+        "_alloc_live"
+        | "_alloc_bytes"
+        | "_alloc_count"
+        | "_arena_alloc_reserved"
+        | "_arena_alloc_count" => {
             if args.len() != 1 || args.iter().any(|a| a.name.is_some()) {
                 checker.error(
                     ErrorCode::ZAP5167,

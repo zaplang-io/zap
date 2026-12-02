@@ -2252,6 +2252,39 @@ struct Allocator:
         ffi._alloc_set_limit(self._ctx, n)
 
 
+# a.c_allocator() -> CArena — an EXPERIMENTAL arena-backed C allocator context
+# (C FFI, FFI-11 / #551; docs/design/c-ffi.md §9 option 3 + Appendix A). Returned
+# by the `c_allocator` method of a `with arena(...) as a:` handle (a compiler
+# intrinsic, like `a.alloc`/`a.new` — the body below is never run; lowering emits
+# `zap_ffi_arena_allocator_new(<arena handle>)` and this struct only gives `ca` a
+# type and `ca.opaque()` a type-check). Hand `.opaque()` to a TRUSTED LEAF
+# library's own allocator-registration API (through its `opaque`/`pAppData`
+# channel) so the library's malloc/free/realloc route into the arena's
+# NON-MOVING, bulk-freed region (NOT system `malloc` and NOT the moving heap);
+# `free` is a no-op (the whole region is freed at the arena's block exit) and
+# `realloc`-grow copies into a fresh arena block. Sound ONLY when the library
+# allocates synchronously, on this coroutine's own thread, inside the `with arena`
+# block — an async/background/pre-init allocator must use `ffi.allocator()`
+# (FFI-8) instead. `.reserved_bytes()` is the cumulative byte total this
+# allocator has drawn from the arena (free is a no-op, so it only grows until
+# block exit) and `.allocations()` the successful-alloc count; the arena's `cap`
+# bounds total reservation (past it a hook returns NULL, the library's OOM path).
+# A `CArena` is region-bound to its arena and may not escape the block (the
+# @scoped escape check, ZAP5129/ZAP5131). `_ctx` is the opaque token set by the
+# lowering (a leaf control block allocated in the arena, freed with it).
+struct CArena:
+    cptr[cvoid] _ctx
+
+    def opaque(self) -> cptr[cvoid]:
+        return self._ctx
+
+    def reserved_bytes(self) -> int64:
+        return ffi._arena_alloc_reserved(self._ctx)
+
+    def allocations(self) -> int64:
+        return ffi._arena_alloc_count(self._ctx)
+
+
 # The parsed form of one `Set-Cookie` header value (#989, D-0231), returned by
 # `http.parse_set_cookie(value)`. Field order is load-bearing: the lowering sets
 # fields by index (name 0 … same_site 8). Absent string attributes are empty and
@@ -4321,6 +4354,11 @@ fn references_prelude(module: &Module) -> bool {
         // struct (returned by `ffi.allocator()`) ships in the prelude; `ffi`
         // already triggers it, this also covers a direct `Allocator` reference.
         "\"Allocator\"",
+        // The FFI-11 experimental arena-backed C allocator (C FFI, #551): the
+        // `CArena` struct (returned by `a.c_allocator()`) ships in the prelude;
+        // `arena`/`ffi` already trigger it, this also covers a direct `CArena`
+        // reference. An unused injection emits no code.
+        "\"CArena\"",
         // The keep-alive `http.Client` (#990, D-0230): the `HttpClient` struct +
         // `__http_client` factory ship in the prelude, injected for any program
         // that names the `http` module (so `http.Client(...)` — which parses to

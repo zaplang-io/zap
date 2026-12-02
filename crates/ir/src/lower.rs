@@ -13842,8 +13842,37 @@ impl<'a> FnLower<'a> {
                 self.fill_struct_fields(dest, tsid, &args[1..])?;
                 Ok((dest, Ty::Struct(tsid)))
             }
+            "c_allocator" => {
+                // FFI-11 (#551): `a.c_allocator()` -> a `CArena` wrapping an
+                // arena-backed C allocator context. `zap_ffi_arena_allocator_new`
+                // allocates a small leaf control block IN the arena (bulk-freed at
+                // block exit) that remembers the arena handle, and returns it as
+                // the opaque `cptr[cvoid]` token. Sema (`check_arena_method`) has
+                // already rejected any arguments. Mirrors the FFI-8 `ffi.allocator`
+                // lowering (crates/ir/src/lower/modules/ffi.rs).
+                let ctx = self.new_value(Ty::CPtr);
+                self.emit(Inst::Call {
+                    dest: Some(ctx),
+                    func: "zap_ffi_arena_allocator_new".to_string(),
+                    args: vec![recv],
+                });
+                self.arena_oom_guard(ctx);
+                let sid =
+                    self.ctx.ids.get("CArena").copied().ok_or_else(|| {
+                        err("CArena struct unavailable (built-in prelude missing)")
+                    })?;
+                let ca = self.new_value(Ty::Struct(sid));
+                self.emit(Inst::StructNew { dest: ca, sid });
+                self.emit(Inst::FieldSet {
+                    base: ca,
+                    sid,
+                    idx: 0,
+                    val: ctx,
+                });
+                Ok((ca, Ty::Struct(sid)))
+            }
             other => Err(err(format!(
-                "`arena` has no method '{other}' (use `alloc`/`new`)"
+                "`arena` has no method '{other}' (use `alloc`/`new`/`c_allocator`)"
             ))),
         }
     }

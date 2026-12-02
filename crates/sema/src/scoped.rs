@@ -961,8 +961,13 @@ fn collect_arena_taint(b: &Block, handles: &HashSet<String>, out: &mut HashSet<S
 fn is_arena_source(e: &Expr, handles: &HashSet<String>, tainted: &HashSet<String>) -> bool {
     match e {
         Expr::Call { callee, .. } => {
+            // `a.alloc`/`a.new` yield arena-interior memory; `a.c_allocator()`
+            // (FFI-11, #551) yields a `CArena` whose `_ctx` points into the arena,
+            // so the handle itself is region-bound and must not escape the block
+            // (its `.opaque()` token may still be *borrowed* into a call). All are
+            // tainted at their bare handle `a`.
             matches!(&**callee, Expr::Attr { base, name, .. }
-                if (name == "alloc" || name == "new")
+                if (name == "alloc" || name == "new" || name == "c_allocator")
                     && matches!(&**base, Expr::Name(h, _) if handles.contains(h)))
         }
         Expr::Name(n, _) => tainted.contains(n),

@@ -15339,12 +15339,31 @@ impl Checker {
                     }
                 }
             }
+            // FFI-11 (#551): the EXPERIMENTAL arena-backed C allocator context.
+            // `a.c_allocator()` takes no arguments and returns a `CArena` whose
+            // `.opaque()` token a trusted leaf library's allocator-registration API
+            // receives (docs/design/c-ffi.md §9 option 3 + Appendix A). Like every
+            // arena value the result is region-bound to `a` and cannot escape the
+            // block (enforced by the @scoped escape pass, ZAP5129/ZAP5131).
+            "c_allocator" => {
+                if !args.is_empty() {
+                    self.error(
+                        ErrorCode::ZAP5173,
+                        "a.c_allocator() takes no arguments".to_string(),
+                        span,
+                    );
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                }
+                Ty::Named("CArena".to_string())
+            }
             other => {
                 self.error(
                     ErrorCode::ZAP5130,
                     format!(
-                        "`arena` has no method `{other}`; use `a.alloc(bytes, n)` or \
-                         `a.new(T, ...)`"
+                        "`arena` has no method `{other}`; use `a.alloc(bytes, n)`, \
+                         `a.new(T, ...)`, or `a.c_allocator()`"
                     ),
                     span,
                 );

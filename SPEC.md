@@ -1923,8 +1923,45 @@ print(a.live_bytes())           # outstanding bytes; also .total_bytes(), .alloc
   re-entering the GC (which a Zap `cfn` body would do) is unsound. `ffi.allocator()`
   misuse is `ZAP5167`; `Allocator.set_limit` misuse is `ZAP5168`.
 - The GC-tracked / segregated-arena allocator target (routing C allocations into a
-  non-moving, conservatively-scanned region beside the heap) is the experimental
-  FFI-11 (#551) and is not part of this surface. See `docs/design/c-ffi.md` §9.
+  non-moving region beside the heap) is the experimental **FFI-11 (#551)**,
+  described in §13.9. See `docs/design/c-ffi.md` §9.
+
+### 13.9 C FFI — experimental arena-backed C allocator (FFI-11 / #551)
+
+The one sound form of routing C memory *through the GC* under the precise collector:
+a trusted leaf library's allocations go into a scope-bound, **non-moving**,
+bulk-freed arena (the #553 / D-0158 `with arena(...)` region) instead of system
+`malloc`. `a.c_allocator()` on an arena handle returns a `CArena`:
+
+```zap
+with arena(cap = 64 * 1024 * 1024) as a:   # the scope-bound non-moving region (§…)
+    auto ca = a.c_allocator()               # an arena-backed C allocator context
+    zap_zlib_install(ca.opaque())           # register with the library (its opaque/pAppData)
+    ...                                     # the library allocates INTO the arena
+    print(ca.reserved_bytes())              # cumulative bytes drawn; also .allocations()
+# arena close -> every library allocation is bulk-freed here
+```
+
+- Registration reuses §13.8's two-tier convention: a tier-2 vendored C adapter
+  (`link: source`, including the shipped `zap_ffi_arena.h`) forwards the library's
+  hooks to the runtime primitives `zap_ffi_arena_alloc`/`_free`/`_realloc`/`_calloc`/
+  `_usable`, carrying the `ca.opaque()` context through the library's own
+  `opaque`/`pAppData` channel. Allocations are 16-aligned; `free` is a **no-op** (the
+  region is bulk-freed at block exit); a `realloc`-grow copies into a fresh arena
+  block; the arena's `cap` bounds total reservation (past it a hook returns NULL — the
+  library's OOM path — and nothing raises across the boundary).
+- **Leaf/opaque contract:** the arena is never scanned by the collector, so C must
+  **not** store the sole surviving reference to a live Zap object in arena memory (to
+  retain a Zap object across a safepoint, C uses the FFI-4 `ffi.root` handle table).
+  A `CArena` is region-bound to its arena and may not escape the block (the `@scoped`
+  escape rule, `ZAP5129`/`ZAP5131`).
+- **Eligibility:** sound only for a library allocating synchronously, on the calling
+  coroutine's own thread, inside the block — an async/background/pre-init allocator
+  must use §13.8's system-`malloc` passthrough. `a.c_allocator()` misuse is `ZAP5173`.
+- The precise collector model is **unchanged** (it reuses the shipped non-moving arena
+  on both collectors). The fully-general conservatively-scanned C arena and the global
+  `malloc` redirect (musl-only) are tracked #539 follow-ups. See
+  `docs/design/c-ffi.md` §9 option 3 + Appendix A.
 
 ## 14. Regular expressions (D-0010)
 
