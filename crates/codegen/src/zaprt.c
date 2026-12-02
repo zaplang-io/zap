@@ -684,6 +684,22 @@ static inline int zap_gc_pthread_join(pthread_t t, void **rv) {
     zap_np_end(np);
     return rc;
 }
+/* Create a RAW OS thread — deliberately NOT via `GC_pthread_create`, so the
+ * collector has never seen it (FFI-6 / #546): this is exactly how a C library
+ * that spawns its own thread and then invokes a Zap `cfn` callback appears, which
+ * the callback's `zap_ffi_cb_enter` must register on the fly. It still belongs in
+ * the guarded layer with a no-preempt window (I#888): `pthread_create` takes the
+ * allocator lock, and a coroutine preempted inside it would self-deadlock the next
+ * allocation on its M. Used by the FFI-6 callback test shim; a real C library's
+ * own `pthread_create` is of course outside our runtime entirely. */
+static inline int zap_raw_pthread_create(pthread_t *t, const pthread_attr_t *a,
+                                         void *(*fn)(void *), void *arg) {
+    int *np = zap_np_slot();
+    zap_np_begin(np);
+    int rc = pthread_create(t, a, fn, arg);
+    zap_np_end(np);
+    return rc;
+}
 /* ZAP_GC_GUARDED_LAYER_END */
 
 /* One-object string layout (#837, D-0145). The byte payload is a flexible array
@@ -9163,7 +9179,9 @@ int64_t zap_cbtest_spawn_call1(int64_t (*cb)(int64_t), int64_t x) {
     c.x = x;
     c.out = 0;
     pthread_t t;
-    if (pthread_create(&t, NULL, zap_cbtest_thread_main, &c) != 0) {
+    /* RAW create (foreign thread) via the guarded wrapper — see
+     * `zap_raw_pthread_create`. */
+    if (zap_raw_pthread_create(&t, NULL, zap_cbtest_thread_main, &c) != 0) {
         return -1;
     }
     pthread_join(t, NULL);
