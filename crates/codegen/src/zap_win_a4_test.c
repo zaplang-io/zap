@@ -56,6 +56,8 @@ extern void *zap_os_path_join(void *a, void *b);
 extern void *zap_os_listdir(void *path);
 /* fs / io */
 extern void *zap_fs_mkdtemp(void);
+extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
+extern int64_t zap_fs_is_dir(void *path);
 extern void zap_fs_write_file(void *path, void *data);
 extern void *zap_fs_read_file(void *path);
 extern int64_t zap_fs_size(void *path);
@@ -160,6 +162,12 @@ int main(void) {
     CHECK(!zap_fs_exists(bad_file) && !zap_fs_is_file(bad_file),
           "T1 path queries reject embedded NUL before looking up the prefix");
     CHECK(zap_list_len(zap_os_listdir(dir)) == 1, "T1 listdir sees the one file");
+
+    void *nested = zap_os_path_join(dir, s("one\\two\\"));
+    zap_fs_makedirs(nested, 0700, 0);
+    zap_fs_makedirs(nested, 0777, 1);
+    CHECK(zap_fs_is_dir(zap_os_path_join(dir, s("one/two"))),
+          "T1 makedirs creates nested entries on a drive-qualified path");
 
     /* T2 os/env round-trip. */
     zap_os_setenv(s("ZAP_WIN_SMOKE"), s("hello-win"));

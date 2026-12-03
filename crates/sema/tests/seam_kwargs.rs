@@ -738,6 +738,30 @@ fn os_error_metadata_types_and_strerror_keyword() {
 }
 
 #[test]
+fn fs_makedirs_modes_and_existence_keywords() {
+    assert_ok(&prog(
+        r#"    fs.makedirs("x")
+    fs.makedirs("x", 448, False)
+    fs.makedirs(exist_ok=False, path="x")
+    fs.makedirs(mode=448, path="x")"#,
+    ));
+    for (call, code) in [
+        (r#"fs.makedirs()"#, "ZAP4025"),
+        (r#"fs.makedirs(mode=448)"#, "ZAP4025"),
+        (r#"fs.makedirs(1)"#, "ZAP4021"),
+        (r#"fs.makedirs("x", True)"#, "ZAP4021"),
+        (r#"fs.makedirs("x", mode="448")"#, "ZAP4022"),
+        (r#"fs.makedirs("x", exist_ok=1)"#, "ZAP4022"),
+        (
+            r#"fs.makedirs("x", exist_ok=False, mode=448, path="y")"#,
+            "ZAP4023",
+        ),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
 fn fs_write_file_keyword_and_unknown() {
     assert_ok(&prog("    fs.write_file(path=\"/tmp/x\", data=\"hi\")\n"));
     assert_code(

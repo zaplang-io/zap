@@ -1146,34 +1146,99 @@ void zap_fs_move(void *src_, void *dst_) {
     zap_sys_fail_errno_paths("fs.move", errno, src, dst);
 }
 
-/* fs.makedirs(path): create `path` and every missing parent (Python
- * `os.makedirs`, Go `MkdirAll`). An already-existing directory is not an error;
- * an existing non-directory component is. */
-void zap_fs_makedirs(void *path_) {
-    const ZapStr *p = (const ZapStr *)path_;
-    int64_t n = p->len;
-    if (n == 0) {
-        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "fs.makedirs", "empty path");
+/* Directory mode is an octal POSIX mode, cast only after validation. */
+static int zap_fs_dir_mode(int64_t mode, const char *op) {
+    if (mode < 0 || mode > 07777) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "mode must be between 0 and 07777");
     }
-    char *buf = zap_sys_cstr(p, "fs.makedirs");
-    /* create each prefix ending at a '/', then the whole path. */
-    for (int64_t i = 1; i <= n; i++) {
-        if (i == n || buf[i] == '/') {
-            char saved = buf[i];
-            buf[i] = '\0';
-            if (buf[0] != '\0' && !(i == 1 && buf[0] == '/')) {
+    return (int)mode;
+}
+
+static int zap_fs_mkdir_one(const char *path, int mode) {
 #if defined(ZAP_PLATFORM_WINDOWS)
-                int rc = _mkdir(buf);
+    (void)mode;
+    return _mkdir(path);
 #else
-                int rc = mkdir(buf, 0777);
+    return mkdir(path, (mode_t)mode);
 #endif
-                if (rc != 0 && errno != EEXIST) {
-                    zap_sys_fail_path("fs.makedirs", errno, buf);
+}
+
+/* Offset beyond a root prefix. Never try to create drive or UNC roots as if
+ * they were directories beneath the current directory. */
+static size_t zap_fs_makedirs_root(const char *path, size_t len) {
+    size_t offset = 0;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int extended = len >= 4 && zap_path_is_sep(path[0]) && zap_path_is_sep(path[1])
+                              && path[2] == '?' && zap_path_is_sep(path[3]);
+    if (extended) {
+        offset = 4;
+    }
+    int unc = (!extended && len >= 2 && zap_path_is_sep(path[0]) && zap_path_is_sep(path[1]))
+           || (extended && len >= 8 && _strnicmp(path + 4, "UNC", 3) == 0 && zap_path_is_sep(path[7]));
+    if (unc) {
+        offset = extended ? 8 : 2;
+        /* Skip the server and share name. */
+        for (int part = 0; part < 2; part++) {
+            while (offset < len && zap_path_is_sep(path[offset])) offset++;
+            while (offset < len && !zap_path_is_sep(path[offset])) offset++;
+        }
+    } else if (len >= offset + 2 && path[offset + 1] == ':') {
+        offset += 2;
+    }
+#endif
+    while (offset < len && zap_path_is_sep(path[offset])) {
+        offset++;
+    }
+    return offset;
+}
+
+static void zap_fs_makedirs_impl(void *path_, int64_t mode_, int64_t exist_ok, const char *op) {
+    const ZapStr *path = (const ZapStr *)path_;
+    char *buf = zap_sys_cstr(path, op);
+    size_t len = (size_t)path->len;
+    if (len == 0) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "empty path");
+    }
+    int mode = zap_fs_dir_mode(mode_, op);
+    size_t root = zap_fs_makedirs_root(buf, len);
+    while (len > root && zap_path_is_sep(buf[len - 1])) {
+        buf[--len] = '\0';
+    }
+    if (root == len) {
+        struct stat st;
+        if (stat(buf, &st) != 0) {
+            zap_sys_fail_path(op, errno, buf);
+        }
+        if (!exist_ok || !S_ISDIR(st.st_mode)) {
+            zap_sys_fail_path(op, EEXIST, buf);
+        }
+        return;
+    }
+    for (size_t i = root + 1; i <= len; i++) {
+        if (i < len && (!zap_path_is_sep(buf[i]) || zap_path_is_sep(buf[i - 1]))) {
+            continue;
+        }
+        char saved = buf[i];
+        buf[i] = '\0';
+        int leaf = i == len;
+        if (zap_fs_mkdir_one(buf, leaf ? mode : 0777) != 0) {
+            int err = errno;
+            if (err == EEXIST && (!leaf || exist_ok)) {
+                struct stat st;
+                if (stat(buf, &st) == 0) {
+                    err = S_ISDIR(st.st_mode) ? 0 : (leaf ? EEXIST : ENOTDIR);
                 }
             }
-            buf[i] = saved;
+            if (err) {
+                zap_sys_fail_path(op, err, buf);
+            }
         }
+        buf[i] = saved;
     }
+}
+
+void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok) {
+    zap_fs_makedirs_impl(path, mode, exist_ok, "fs.makedirs");
 }
 
 /* fs.rmtree(path): recursively remove a directory tree (Python `shutil.rmtree`).

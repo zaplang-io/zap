@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 8 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 9 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -477,6 +477,62 @@ def c7_main():
 
     fs.rmtree(root)
 
+# === case: os_makedirs ===
+def c8_main():
+    auto root = fs.mkdtemp()
+    auto nested = root + "/a//b/"
+    fs.makedirs(nested, exist_ok=False, mode=448)
+    fs.makedirs(nested)
+    print(fs.is_dir(nested))
+    if not os.path_isabs("C:/"):
+        assert fs.stat(nested).mode & 63 == 0
+
+    try:
+        fs.makedirs(nested, exist_ok=False)
+    except FileExistsError:
+        print("existing-directory")
+
+    auto plain = root + "/plain"
+    fs.write_file(plain, "keep")
+    try:
+        fs.makedirs(plain)
+    except FileExistsError:
+        print("existing-file")
+    try:
+        fs.makedirs(plain + "/child")
+    except NotADirectoryError:
+        print("intermediate-file")
+    try:
+        fs.makedirs(root + "/invalid", mode=-1)
+    except ValueError:
+        print("invalid-mode")
+    try:
+        fs.makedirs("")
+    except ValueError:
+        print("empty-path")
+    print(fs.read_file(plain))
+
+    if not os.path_isabs("C:/"):
+        auto dir_link = root + "/dir-link"
+        auto file_link = root + "/file-link"
+        process.check_run(["ln", "-s", "a/b", dir_link])
+        process.check_run(["ln", "-s", "plain", file_link])
+        fs.makedirs(dir_link)
+        try:
+            fs.makedirs(dir_link, exist_ok=False)
+            assert False
+        except FileExistsError:
+            assert fs.is_dir(dir_link)
+        try:
+            fs.makedirs(file_link)
+            assert False
+        except FileExistsError:
+            assert fs.is_file(file_link)
+        os.remove(dir_link)
+        os.remove(file_link)
+
+    fs.rmtree(root)
+
 def main():
     print("== case: os_env ==")
     c0_main()
@@ -494,3 +550,5 @@ def main():
     c6_main()
     print("== case: os_error_metadata ==")
     c7_main()
+    print("== case: os_makedirs ==")
+    c8_main()

@@ -284,7 +284,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("fs", "rename", &["src", "dst"]),
     ("fs", "move", &["src", "dst"]),
     ("fs", "copy", &["src", "dst"]),
-    ("fs", "makedirs", &["path"]),
+    ("fs", "makedirs", &["path", "mode", "exist_ok"]),
     ("fs", "rmtree", &["path"]),
     ("fs", "read_bytes", &["path"]),
     ("fs", "write_bytes", &["path", "data"]),
@@ -758,6 +758,7 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("fs", "makedirs", "mode", SeamDefault::Int("511")),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
     ("threading", "Barrier", "action", SeamDefault::None),
     ("hex", "encode", "sep", SeamDefault::Omitted),

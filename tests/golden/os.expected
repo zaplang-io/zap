@@ -128,3 +128,11 @@ synthetic
 True
 directory-parent:exception
 is-directory-parent:oserror
+== case: os_makedirs ==
+True
+existing-directory
+existing-file
+intermediate-file
+invalid-mode
+empty-path
+keep

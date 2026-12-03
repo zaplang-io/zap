@@ -17,6 +17,21 @@ use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "fs", lower };
 
+pub(super) fn lower_makedirs(
+    lowerer: &mut FnLower,
+    mut args: Vec<Value>,
+    symbol: &str,
+    exist_ok: bool,
+) -> (Value, Ty) {
+    if args.len() == 1 {
+        args.push(lowerer.iconst(Ty::I64, 0o777));
+    }
+    if args.len() == 2 {
+        args.push(lowerer.iconst(Ty::I64, i64::from(exist_ok)));
+    }
+    call_void(lowerer, symbol, args, true)
+}
+
 /// Build the prelude `Stat` value struct from the per-field getters. Field order
 /// matches `PRELUDE_SRC`: size(0), mtime(1), ctime(2), mode(3) are `int64`;
 /// is_dir(4), is_file(5), is_symlink(6) are `bool`.
@@ -299,7 +314,7 @@ fn lower(
         "rename" => call_void(lowerer, "zap_fs_rename", a, true),
         "move" => call_void(lowerer, "zap_fs_move", a, true),
         "copy" => call_void(lowerer, "zap_fs_copy", a, true),
-        "makedirs" => call_void(lowerer, "zap_fs_makedirs", a, true),
+        "makedirs" => lower_makedirs(lowerer, a, "zap_fs_makedirs", true),
         "rmtree" => call_void(lowerer, "zap_fs_rmtree", a, true),
         "read_bytes" => call_ret(lowerer, "zap_fs_read_bytes", a, Ty::Bytes, true),
         "write_bytes" => call_void(lowerer, "zap_fs_write_bytes", a, true),

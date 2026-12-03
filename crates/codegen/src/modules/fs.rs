@@ -51,7 +51,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_fs_rename", &[p.into(), p.into()], None);
     cg.declare_rt("zap_fs_move", &[p.into(), p.into()], None);
     cg.declare_rt("zap_fs_copy", &[p.into(), p.into()], None);
-    cg.declare_rt("zap_fs_makedirs", &[p.into()], None);
+    cg.declare_rt("zap_fs_makedirs", &[p.into(), i.into(), i.into()], None);
     cg.declare_rt("zap_fs_rmtree", &[p.into()], None);
     // Binary I/O: read_bytes -> bytes (ptr); write_bytes/append take a bytes/str.
     cg.declare_rt("zap_fs_read_bytes", &[p.into()], Some(p.into()));

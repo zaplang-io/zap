@@ -213,7 +213,15 @@ pub(crate) fn check_builtin_module_call(
     let bound;
     let args = match zapc_syntax::seam_sigs::seam_method_params(module, method) {
         Some(params) => {
-            bound = bind_seam_args(checker, module, method, params, args, span, module == "os");
+            bound = bind_seam_args(
+                checker,
+                module,
+                method,
+                params,
+                args,
+                span,
+                matches!(module, "os" | "fs"),
+            );
             &bound[..]
         }
         None => args,
