@@ -5349,7 +5349,12 @@ impl Checker {
                             dtype = ty_to_dtype(&at);
                         }
                     }
-                    Ty::Array(dtype)
+                    // The annotation surface `array[dtype]` carries a dtype but NO
+                    // rank (there is no `array[f64, 2]`-style rank syntax, #2293),
+                    // so an annotated array is rank-unknown (`rank: None`). Rank is
+                    // established from literals and rank-transforming ops only — we
+                    // do not invent annotation syntax here.
+                    Ty::Array(dtype, None)
                 }
                 "dict" => {
                     let k = args
@@ -8836,7 +8841,7 @@ impl Checker {
                 | Ty::Set(_)
                 // A numeric array renders through the Display protocol, exactly
                 // as the pre-#2291 loose (`Unknown`) array did in an f-string.
-                | Ty::Array(_)
+                | Ty::Array(..)
         ) && !ty.is_numeric()
         {
             self.error(
@@ -9160,13 +9165,17 @@ impl Checker {
                 if let Some(ty) = self.check_struct_unary(*op, &t, *span) {
                     return ty;
                 }
-                // A unary operator on an array DECAYS to `Array(None)` (#2291):
+                // A unary operator on an array decays its DTYPE to `None` (#2291):
                 // `-a` negates element-wise and `~m` inverts a boolean mask
                 // (#510), both yielding a dtype-unknown array — exactly the loose
                 // result the pre-#2291 `Unknown` array produced, now typed. No
                 // scalar "needs a number/integer" error ever fires for an array.
-                if matches!(t, Ty::Array(_)) && matches!(op, UnOp::Neg | UnOp::Pos | UnOp::BitNot) {
-                    return Ty::Array(None);
+                // RANK is PRESERVED (#2293): a unary op is element-wise, so it
+                // keeps the operand's axis count (`None` if the operand's rank was
+                // unknown).
+                if matches!(t, Ty::Array(..)) && matches!(op, UnOp::Neg | UnOp::Pos | UnOp::BitNot)
+                {
+                    return Ty::Array(None, array_rank(&t));
                 }
                 match op {
                     UnOp::Not => Ty::Bool,
@@ -9361,8 +9370,23 @@ impl Checker {
                 // (#2291), and an `Unknown` operand (an earlier error / genexpr)
                 // stays `Unknown`; either is interchangeable downstream. Concrete
                 // scalar comparisons remain a strict `bool`.
-                if tys.iter().any(|t| matches!(t, Ty::Array(_))) {
-                    Ty::Array(None)
+                if tys.iter().any(|t| matches!(t, Ty::Array(..))) {
+                    // A comparison mask has the broadcast shape of its array
+                    // operands, so its RANK (#2293) is the `max` of their known
+                    // ranks — but only when EVERY array operand's rank is known;
+                    // a single rank-unknown array operand makes the mask's rank
+                    // unknown too. The dtype always decays (a mask is boolean,
+                    // typed loosely as `Array(None)`, exactly as Phase 1).
+                    let mut rank: Option<u8> = Some(0);
+                    for t in &tys {
+                        if let Ty::Array(_, r) = t {
+                            rank = match (rank, r) {
+                                (Some(acc), Some(n)) => Some(acc.max(*n)),
+                                _ => None,
+                            };
+                        }
+                    }
+                    Ty::Array(None, rank)
                 } else if tys.iter().any(|t| matches!(t, Ty::Unknown)) {
                     Ty::Unknown
                 } else {
@@ -9410,36 +9434,44 @@ impl Checker {
                 if self.struct_info(&b).is_some() {
                     return self.op_result(&b, "__getitem__", "Index", "[]", *span);
                 }
-                // Indexing a numeric array (#2291). A SCALAR integer index `a[i]`
-                // on a known-dtype array reads one element back, so it yields the
-                // scalar `Ty` of that dtype (`array[f64]` → `float64`,
-                // `array[i32]` → `int64`, matching the get-ABI — see
-                // `dtype_scalar_ty`); on a decayed array it is `Unknown`. EVERY
-                // other array index — a boolean-mask / fancy integer-array gather,
-                // a slice spec, or a multi-axis tuple (`a[mask]`, `m[:, 1]`,
-                // `m[2, ::2]`) — produces another array and so DECAYS to
-                // `Array(None)` (rank/shape are not static in Phase 1). This is at
-                // least as permissive as the pre-#2291 `Unknown` fall-through for
-                // every form, and only ADDS the scalar-leaf precision. (`a[i:j]`
-                // slices parse as `Expr::Slice`, handled separately below.)
-                if matches!(b, Ty::Array(_)) {
-                    // Indexing a numeric array (#2291). Phase 1 carries NO rank,
-                    // so a plain integer index `a[i]` is ambiguous — on a 1-D
-                    // array it names a scalar element, but on an N-D array it is a
-                    // rank-reduced sub-array (`m[1]` is a row, per SPEC §15) — and
-                    // a multi-axis subscript (`m[i, j]` vs `m[:, j]`) is likewise
-                    // scalar-or-array depending on rank/kind. Narrowing either to
-                    // a scalar would wrongly reject `m[1].ndim`, so those stay
-                    // `Unknown` (exactly the pre-#2291 loose result), pending rank
-                    // tracking (#2293). Only an index that is ITSELF an array — a
-                    // boolean mask (`a[a > 3]`) or a fancy integer-array gather
-                    // (`a[array[i64]([...])]`) — provably yields an array at ANY
-                    // rank, so it soundly decays to `Array(None)`. (`a[i:j]`
-                    // slices parse as `Expr::Slice`, handled below.)
-                    return if matches!(index_ty, Ty::Array(_)) {
-                        Ty::Array(None)
-                    } else {
-                        Ty::Unknown
+                // Indexing a numeric array (#2291, #2293). A single SCALAR index
+                // `a[i]` DROPS ONE AXIS (NumPy/SPEC §15 `m[1]` is a row): on a
+                // known-rank array the result is a rank-`(n-1)` array keeping the
+                // dtype, and at rank 1 the dropped axis reaches a scalar ELEMENT,
+                // typed as the dtype's scalar `Ty` (`array[f64]` → `float64`; a
+                // decayed dtype → `Unknown`). When the rank is NOT statically
+                // known, a plain index is ambiguous (scalar on a 1-D array, a
+                // sub-array on an N-D one) — narrowing it would wrongly reject
+                // `m[1].ndim` — so it stays `Unknown`, exactly the pre-#2291
+                // loose result. An index that is ITSELF an array (a boolean mask
+                // `a[a > 3]` or a fancy integer-array gather `a[array[i64](...)]`)
+                // and a multi-axis tuple subscript (`m[i, j]`, `m[:, 1]`) are
+                // scalar-or-array depending on rank/kind that this phase does not
+                // resolve, so they decay to a rank-unknown `Array(None, None)` (an
+                // array) / `Unknown` respectively — both as permissive as before.
+                // (`a[i:j]` slices parse as `Expr::Slice`, handled separately.)
+                if let Ty::Array(dtype, rank) = &b {
+                    // A mask / fancy gather (array-typed index) → an array whose
+                    // rank is not statically known.
+                    if matches!(index_ty, Ty::Array(..)) {
+                        return Ty::Array(None, None);
+                    }
+                    // A multi-axis subscript `m[i, j]` / `m[:, 1]` (the index is a
+                    // tuple): scalar-or-array by the mix of integer vs slice axes,
+                    // which Phase 3 does not analyse — stay `Unknown`, exactly the
+                    // pre-#2291 loose result (no shape analysis, RFC non-goal).
+                    if matches!(index.as_ref(), Expr::Tuple(..)) {
+                        return Ty::Unknown;
+                    }
+                    // A single scalar index drops one axis.
+                    return match rank {
+                        // Rank 1: the dropped axis reaches a scalar element.
+                        Some(1) => dtype.map(dtype_scalar_ty).unwrap_or(Ty::Unknown),
+                        // Rank ≥ 2: a rank-`(n-1)` sub-array, dtype preserved.
+                        Some(n) if *n >= 2 => Ty::Array(*dtype, Some(n - 1)),
+                        // Rank unknown (or the degenerate `Some(0)`): ambiguous,
+                        // stay loose — never narrow without a known rank.
+                        _ => Ty::Unknown,
                     };
                 }
                 match b {
@@ -9487,11 +9519,16 @@ impl Checker {
                     self.infer(part);
                 }
                 match b {
-                    // An `array` slice `a[i:j]` is a view of the parent, but rank
-                    // and shape are not static in Phase 1 (#2291), so it DECAYS to
-                    // a dtype-unknown array `Array(None)` — the loose array the
-                    // pre-#2291 `Unknown` erasure already produced here.
-                    Ty::Array(_) => Ty::Array(None),
+                    // A basic (single-axis) `array` slice `a[i:j]` / `a[::k]` is a
+                    // view of the parent that PRESERVES RANK (#2293): basic
+                    // slicing never adds or drops an axis (a 1-D slice is 1-D, an
+                    // N-D axis-0 window keeps rank). The dtype still decays (shape
+                    // and element identity of a view are not tracked), so the
+                    // result is `Array(None, rank_of_parent)` — the loose array the
+                    // pre-#2291 `Unknown` erasure produced, now carrying rank.
+                    // (Multi-axis slices `m[:, 1]` parse as `Expr::Index` with a
+                    // tuple index, handled above.)
+                    Ty::Array(_, r) => Ty::Array(None, r),
                     // A `list[T]` slice is a `list[T]` copy (D-0030).
                     // A `tuple[T]` slice is a `tuple[T]` (#1475), like a list copy.
                     Ty::List(_) | Ty::VarTuple(_) => b,
@@ -9851,18 +9888,26 @@ impl Checker {
         // an array, exactly as the pre-#2291 `Unknown` array never did. Because
         // the result is `Array(None)` (not a known leaf), no dtype-mismatch
         // diagnostic can ever fire inside array arithmetic.
-        if matches!(l, Ty::Array(_)) || matches!(r, Ty::Array(_)) {
+        if matches!(l, Ty::Array(..)) || matches!(r, Ty::Array(..)) {
             // #2292 Phase 2 (RFC #2290): NARROW the Phase-1 "decay on every op"
             // rule for the non-surprising arithmetic cases, so a dtype known at
             // the inputs survives a simple op. `array_arith_dtype` returns the
             // carried dtype for exactly the subset it can type soundly (and
             // non-surprisingly), computed to AGREE with what the lowering
             // produces; anything ambiguous/cross-family/mixed-sign still decays
-            // to `Array(None)` and still compiles — strictly more precise, never
-            // more restrictive. Non-arithmetic array ops (comparison masks,
-            // bitwise, `@`, unary, `**`/`//`/`%`) are not in the subset and keep
-            // decaying, exactly as Phase 1.
-            return Ty::Array(array_arith_dtype(op, l, r));
+            // to `None` and still compiles — strictly more precise, never more
+            // restrictive. Non-arithmetic array ops (comparison masks, bitwise,
+            // `@`, unary, `**`/`//`/`%`) are not in the dtype subset and keep
+            // decaying their dtype, exactly as Phase 1.
+            //
+            // RANK (#2293, Phase 3) is INDEPENDENT of the dtype: every binary op
+            // here is element-wise, so the result carries the NumPy broadcast
+            // rank (`max` of the operand ranks, or the array operand's rank for
+            // `array OP scalar`) whenever it is statically known, regardless of
+            // whether the dtype survived. `array_broadcast_rank` yields `None`
+            // when a rank is unknown, keeping the fully-decayed array for the
+            // ambiguous cases.
+            return Ty::Array(array_arith_dtype(op, l, r), array_broadcast_rank(l, r));
         }
         let numeric = (l.is_numeric() || matches!(l, Ty::Unknown))
             && (r.is_numeric() || matches!(r, Ty::Unknown));
@@ -10257,7 +10302,7 @@ impl Checker {
             // ZIR computes the real per-element scalar). This keeps `sum(a)`,
             // `min(a)`/`max(a)`, `for x in a`, and array comprehensions accepting
             // an array argument, decaying its dtype on the reduction/iteration.
-            Ty::Array(_) => Some(Ty::Unknown),
+            Ty::Array(..) => Some(Ty::Unknown),
             // A value typed as the built-in generic `Iterator[T]` / `Iterable[T]`
             // interface (#1382 phase 1, RFC #1417) iterates at element type `T`:
             // the instantiation's single argument (#1428 carries it on the type).
@@ -11401,12 +11446,12 @@ impl Checker {
                 // `Array(None)` or any non-array pinnable captures `None`, so its
                 // `p.ptr` stays the opaque `cptr[cvoid]`).
                 self.pin_operand_dtype = match &at {
-                    Ty::Array(Some(d)) => Some(*d),
+                    Ty::Array(Some(d), _) => Some(*d),
                     _ => None,
                 };
                 let pinnable = matches!(
                     at,
-                    Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Array(_) | Ty::Unknown
+                    Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Array(..) | Ty::Unknown
                 );
                 if !pinnable {
                     self.error(
@@ -11752,7 +11797,14 @@ impl Checker {
                     Expr::Name(n, _) => array_dtype_from_name(n),
                     _ => None,
                 };
-                return Ty::Array(dtype);
+                // The literal's RANK (#2293) is the nesting depth of the list
+                // argument: a flat `[...]` is rank 1, a nested rectangular literal
+                // is N-D (`[[...], [...]]` is rank 2, per #500/D-0164). Rank comes
+                // from the FIRST element chain; rectangularity is enforced in
+                // lowering, so an N-D literal is always a known-rank leaf. A
+                // non-list argument (already diagnosed ZAP4028) has no static rank.
+                let rank = args.first().and_then(|a| array_literal_rank(&a.value));
+                return Ty::Array(dtype, rank);
             }
             // Array constructors `zeros[T](shape)` / `ones` / `full[T](shape, v)` /
             // `arange[T](...)` / `linspace[T](...)` (#504, D-0167). Validate the
@@ -12497,7 +12549,7 @@ impl Checker {
                         // A numeric array is an iterable (#2291); `min(a)`/`max(a)`
                         // reduce it to a loose scalar, exactly as the pre-#2291
                         // `Unknown` array did (the ZIR computes the real scalar).
-                        Ty::Unknown | Ty::Array(_) => Ty::Unknown,
+                        Ty::Unknown | Ty::Array(..) => Ty::Unknown,
                         other => {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -12599,10 +12651,11 @@ impl Checker {
                         return sig.ret;
                     }
                     // `abs` maps element-wise over a numeric array (#2291),
-                    // yielding an array — accepted and typed loosely (`Array(None)`),
-                    // exactly as the pre-#2291 `Unknown` array was.
-                    if matches!(t, Ty::Array(_)) {
-                        return Ty::Array(None);
+                    // yielding an array — accepted and typed loosely (dtype
+                    // decays), exactly as the pre-#2291 `Unknown` array was. Being
+                    // element-wise it PRESERVES RANK (#2293).
+                    if matches!(t, Ty::Array(..)) {
+                        return Ty::Array(None, array_rank(&t));
                     }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
@@ -13671,7 +13724,7 @@ impl Checker {
                                 // A numeric array renders via the Display protocol
                                 // (element list), exactly as the pre-#2291 loose
                                 // (`Unknown`) array did (#2291).
-                                | Ty::Array(_)
+                                | Ty::Array(..)
                         ) && !at.is_numeric()
                         {
                             self.error(
@@ -13715,7 +13768,7 @@ impl Checker {
                                 // A numeric array renders via the Display protocol
                                 // (element list), exactly as the pre-#2291 loose
                                 // (`Unknown`) array did (#2291).
-                                | Ty::Array(_)
+                                | Ty::Array(..)
                         ) && !at.is_numeric()
                         {
                             self.error(
@@ -18922,6 +18975,61 @@ fn ty_to_dtype(t: &Ty) -> Option<Dtype> {
 /// `**`/`//`/`%`) decaying by passing only `+ - * /` through to a non-`None`
 /// result here. Minimal by design — NOT the full NumPy promotion lattice (an
 /// explicit RFC non-goal). Strictly more precise, never more restrictive.
+/// The static rank of an `array[dtype]([...])` literal (#2293): the nesting
+/// depth of the (possibly nested) list argument. A flat list `[...]` is rank 1;
+/// a nested rectangular literal is N-D (`[[...]]` is rank 2, …). Rank is read
+/// off the FIRST element chain — rectangularity is enforced in lowering, so a
+/// well-formed literal's first-element depth is its rank, and a ragged (already
+/// diagnosed) literal gets a best-effort rank that is harmless (its type is not
+/// relied on). A non-list argument has no static rank (`None`). The depth is
+/// capped at `u8::MAX` (astronomically beyond any real array).
+fn array_literal_rank(e: &Expr) -> Option<u8> {
+    let Expr::List(..) = e else { return None };
+    let mut depth: u8 = 0;
+    let mut cur = e;
+    while let Expr::List(elems, _) = cur {
+        depth = depth.saturating_add(1);
+        match elems.first() {
+            Some(first) => cur = first, // descend the first element chain
+            None => break,              // empty at this level: depth is the rank
+        }
+    }
+    Some(depth)
+}
+
+/// The statically-known rank of a type, if it is a known-rank numeric array
+/// (#2293). Any non-array, or a rank-decayed array `Array(_, None)`, is `None`
+/// (rank-unknown). The dtype is irrelevant to the rank.
+fn array_rank(t: &Ty) -> Option<u8> {
+    match t {
+        Ty::Array(_, r) => *r,
+        _ => None,
+    }
+}
+
+/// The rank of an element-wise binary op's result (#2293), for the array guard
+/// in [`Self::arith_result`]. At least one operand is an array (the caller's
+/// guard guarantees it). NumPy broadcasting gives the result the LARGER of the
+/// operands' ranks, so:
+///
+/// - `array[.] OP array[.]` carries `Some(max(m, n))` only when BOTH ranks are
+///   known; if either array operand is rank-decayed it is `None`.
+/// - `array[.] OP scalar` (either order) carries the array operand's own rank.
+///
+/// This is strictly more precise than the Phase-1/2 `None` and never rejects:
+/// rank does not gate assignability, and every result is still an array.
+fn array_broadcast_rank(l: &Ty, r: &Ty) -> Option<u8> {
+    match (l, r) {
+        (Ty::Array(_, a), Ty::Array(_, b)) => match (a, b) {
+            (Some(x), Some(y)) => Some((*x).max(*y)),
+            _ => None,
+        },
+        (Ty::Array(_, a), _) => *a,
+        (_, Ty::Array(_, b)) => *b,
+        _ => None,
+    }
+}
+
 fn array_arith_dtype(op: BinOp, l: &Ty, r: &Ty) -> Option<Dtype> {
     use BinOp::*;
     // Only genuine element-wise arithmetic carries a dtype. Comparisons/masks
@@ -18952,7 +19060,7 @@ fn array_arith_dtype(op: BinOp, l: &Ty, r: &Ty) -> Option<Dtype> {
     };
     match (l, r) {
         // array ⊗ array — both dtypes known.
-        (Ty::Array(Some(a)), Ty::Array(Some(b))) => {
+        (Ty::Array(Some(a), _), Ty::Array(Some(b), _)) => {
             if !plain(*a) || !plain(*b) {
                 return None;
             }
@@ -18973,7 +19081,7 @@ fn array_arith_dtype(op: BinOp, l: &Ty, r: &Ty) -> Option<Dtype> {
             None
         }
         // array ⊗ scalar (either order).
-        (Ty::Array(Some(d)), other) | (other, Ty::Array(Some(d))) => {
+        (Ty::Array(Some(d), _), other) | (other, Ty::Array(Some(d), _)) => {
             if !plain(*d) {
                 return None;
             }
