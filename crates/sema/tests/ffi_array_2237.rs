@@ -2,14 +2,16 @@
 //! `docs/design/c-ffi.md` §4/§5).
 //!
 //! A numeric `array[T]` is pinnable: `with pin(xs) as p:` type-checks and binds
-//! `p : Pin`, whose `p.ptr` (`cptr[cvoid]`) and `p.len` (`int64`) flow into an
-//! `extern "c"` call. Numeric arrays reach sema as `Ty::Unknown` (#24, typed
-//! loosely so array arithmetic is not wrongly rejected), so acceptance is through
-//! the `Unknown` arm of the ZAP5146 pinnable set; the precise dtype/rank dispatch
-//! and the runtime contiguity check live in lowering + runtime (pinned by the
-//! `ffi_array` golden). Genuinely non-pinnable operands (a scalar, a `list`) still
-//! raise ZAP5146. Element typing of `p.ptr` as a typed `cptr[T]` is a deferred
-//! follow-up gated on numeric arrays gaining a parameterised sema type (#24).
+//! `p : Pin`, whose `p.ptr` and `p.len` (`int64`) flow into an `extern "c"` call.
+//! Since #2291 a numeric array reaches sema as `Ty::Array(_)` (a known-dtype leaf
+//! or a decayed `Array(None)`, replacing the old loose `Ty::Unknown`), so
+//! acceptance is through the `Array(_)` arm of the ZAP5146 pinnable set; the
+//! precise rank dispatch and the runtime contiguity check live in lowering +
+//! runtime (pinned by the `ffi_array` golden). Genuinely non-pinnable operands (a
+//! scalar, a `list`) still raise ZAP5146. These tests pin only the ACCEPTANCE
+//! surface; element typing of `p.ptr` as a per-dtype `cptr[T]` shipped in #2246
+//! (`crates/sema/tests/typed_pin_ptr_2246.rs`), so these fixtures keep the opaque
+//! `cptr[cvoid]` externs that cvoid-sink any typed `p.ptr`.
 
 use zapc_sema::check_str;
 

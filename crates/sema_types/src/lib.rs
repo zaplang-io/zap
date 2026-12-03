@@ -948,6 +948,30 @@ fn optional_payload_assignable(a: &Ty, b: &Ty) -> bool {
     }
 }
 
+/// Whether two `cptr[...]` pointee types are compatible across the C FFI
+/// boundary (#2246, refining #544's blanket raw-pointer interconversion). The
+/// outer `cptr[a] == cptr[b]` case is already admitted by [`assignable`]'s
+/// `from == to` fast path, so this is consulted only for UNEQUAL pointees:
+///
+/// - `cvoid` on either side is the universal `void*` sink — compatible with any
+///   pointee, in both directions (so `p.ptr : cptr[cvoid]` for a decayed/opaque
+///   pin keeps satisfying any typed `extern`, and a C `void*` flows anywhere);
+/// - an erased pointee (`Unknown`/`py` — the opaque forward-declared-handle case
+///   `cptr[PGconn]` resolves to `cptr[Unknown]`) is a wildcard;
+/// - otherwise the pointees are both known-concrete and unequal → REJECT, the
+///   one mismatch #2246 adds.
+///
+/// This is the raw-pointer analogue of the `fn_sigs_compatible` tightening
+/// (D-0067): concrete-vs-concrete disagreement rejects; every erased / one-sided
+/// pairing stays permissive.
+fn cptr_pointee_compatible(a: &Ty, b: &Ty) -> bool {
+    matches!(a, Ty::CVoid)
+        || matches!(b, Ty::CVoid)
+        || matches!(a, Ty::Unknown | Ty::Py)
+        || matches!(b, Ty::Unknown | Ty::Py)
+        || a == b
+}
+
 pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if from == to {
         return true;
@@ -1090,17 +1114,33 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
         (Ty::Tuple(a), Ty::Tuple(b)) => {
             a.len() == b.len() && a.iter().zip(b).all(|(x, y)| assignable(x, y))
         }
-        // C FFI raw pointers (FFI-4, #544): every raw C pointer type interconverts
-        // at the boundary — `cstr` is a `const char*`, `cptr[T]` a `T*`, and C does
-        // no pointer-type checking across the FFI. This makes marshalling usable:
-        // `ffi.to_cstr(s)` + `with pin(cs) as p:` yields `p.ptr : cptr[cvoid]`, which
-        // must pass to a `cstr` parameter, and a C-returned pointer flows between
-        // raw-pointer parameters (and into `ffi.from_cstr`). These types arise ONLY
-        // in `extern "c"` signatures and `pin.ptr`, so no non-FFI value is widened.
-        // A Zap `str`/`bytes` is deliberately NOT assignable to `cstr` here —
-        // str->cstr marshalling stays explicit via `ffi.to_cstr` (it copies and adds
-        // the NUL, and rejects an embedded NUL).
-        (Ty::CPtr(_) | Ty::CStr, Ty::CPtr(_) | Ty::CStr) => true,
+        // C FFI raw pointers (FFI-4, #544; refined by #2246). `cstr` (a
+        // `const char*`) stays interconvertible with EVERY raw pointer, and
+        // `cptr[cvoid]` (the opaque `void*`) is the universal sink on BOTH sides,
+        // so #544's marshalling intent is preserved intact: `ffi.to_cstr(s)` +
+        // `with pin(cs) as p:` yields `p.ptr : cptr[cvoid]`, which still passes to
+        // a `cstr` parameter and to any typed `cptr[T]` extern, and a C-returned
+        // `void*` still flows between raw-pointer parameters (and into
+        // `ffi.from_cstr`). A decayed/opaque pin's `cptr[cvoid]` therefore keeps
+        // relying on the `extern` decl exactly as before. These types arise ONLY
+        // in `extern "c"` signatures and `pin.ptr`, so no non-FFI value is
+        // widened; a Zap `str`/`bytes` is still NOT assignable to `cstr`
+        // (str->cstr stays explicit via `ffi.to_cstr`, which copies + NUL-checks).
+        //
+        // THE #2246 REFINEMENT: two raw `cptr[...]` pointees that are BOTH known
+        // and concrete and DIFFER now reject (a genuine pointer-type mismatch,
+        // e.g. a pinned `array[f64]`'s `p.ptr : cptr[f64]` passed to a `cptr[f32]`
+        // extern parameter) — the typed `p.ptr` from #2291 makes this mismatch a
+        // hard compile error instead of silently interconverting. `cvoid` on
+        // either side and an erased pointee (`cptr[Unknown]`, the opaque
+        // forward-declared-handle case `cptr[PGconn]`) stay wildcards. This
+        // mirrors the `fn_sigs_compatible` precedent (D-0067): a permissive
+        // boundary rule tightened to reject concrete-vs-concrete disagreement
+        // while every erased / one-sided pairing stays permissive. (`cptr[d] ==
+        // cptr[d]` is already admitted by the `from == to` fast path above, so
+        // reaching a `(CPtr, CPtr)` arm here means the pointees are not equal.)
+        (Ty::CStr, Ty::CPtr(_)) | (Ty::CPtr(_), Ty::CStr) | (Ty::CStr, Ty::CStr) => true,
+        (Ty::CPtr(a), Ty::CPtr(b)) => cptr_pointee_compatible(a, b),
         _ => false,
     }
 }
