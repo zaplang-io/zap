@@ -426,3 +426,55 @@ fn checked_out_raise_is_an_invoke_inside_a_try() {
         "inside a try the checked_out raise must be an Invoke so the handler catches it"
     );
 }
+
+// ---- FFI-5 follow-up (#2252): errcheck= over the out-param code -------------
+//
+// `ffi.checked_out(..., errcheck=pred)` replaces the `code != ok` comparison with
+// a user predicate over the OUT-PARAM code, run AFTER exitsyscall (on the active
+// mutator), as a throwing_call. It reads no errno (out-param convention).
+
+/// Extern block + a top-level Zap predicate over the status code.
+const EXTERN_OUT_PRED: &str = "extern \"c\":\n    \
+     def c_outp(int32 status, cptr[int32] out) -> int32\n\
+     \ndef bad_code(int32 code) -> bool:\n    return code != 0 and code != 11\n";
+
+#[test]
+fn checked_out_errcheck_runs_predicate_after_exit_and_reads_no_errno() {
+    let m = lower_ok(&format!(
+        "{EXTERN_OUT_PRED}def main():\n    int32 st = 0\n    int32 data = ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=bad_code)\n    print(int64(data))\n"
+    ));
+    let seq = main_call_seq(&m);
+    // The wrapped call keeps its plain boundary bracket.
+    assert!(
+        contains_window(&seq, &["zap_entersyscall", "c_outp", "zap_exitsyscall"]),
+        "checked_out keeps the bare boundary bracket; got {seq:?}"
+    );
+    // No errno read — the status is caller memory, not thread-local errno.
+    assert!(
+        !seq.iter().any(|s| s == "zap_errno_read"),
+        "checked_out errcheck reads NO errno; got {seq:?}"
+    );
+    // The predicate runs AFTER exitsyscall (not in any gap), on the out-param code.
+    assert!(
+        contains_window(&seq, &["zap_exitsyscall", "bad_code"]),
+        "the errcheck predicate must run after exitsyscall; got {seq:?}"
+    );
+    // On failure it still raises the returned-code family.
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_raise_code"),
+        "errcheck failure raises zap_ffi_raise_code; got {seq:?}"
+    );
+}
+
+#[test]
+fn checked_out_errcheck_predicate_is_invoke_inside_a_try() {
+    let m = lower_ok(&format!(
+        "{EXTERN_OUT_PRED}def main():\n    try:\n        int32 st = 0\n        int32 data = ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=bad_code)\n        print(int64(data))\n    except OSError:\n        print(-1)\n"
+    ));
+    // The predicate is user Zap code that can raise, so it is a throwing_call
+    // (Invoke) inside the try — the handler must be able to catch it.
+    assert!(
+        has_invoke(&m, "bad_code"),
+        "the errcheck predicate call must be an Invoke inside a try"
+    );
+}

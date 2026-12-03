@@ -37,6 +37,11 @@
 #                      `exitsyscall` never clobbers; no errno is read).
 # - out_code_ok      : an out-param status equal to `ok` does not raise; the raw
 #                      RETURN value (the data, 100) flows out.
+# - out_errcheck_fail    : `ffi.checked_out(call, errcheck=pred)` runs the user
+#                      predicate over the OUT-PARAM code (not the return value),
+#                      replacing `ok=`; a code of 7 fails -> OSError "error code 7".
+# - out_errcheck_success : the predicate fully supplies the verdict — an out-param
+#                      code of 5 is not a failure, so the raw return (100) flows.
 # - out_errno_eacces : `errno=True` maps the out-param code 13 (EACCES) through
 #                      the errno hierarchy -> OSError (NOT FileNotFoundError).
 # - out_errno_enoent : `errno=True` maps the out-param code 2 (ENOENT) ->
@@ -141,6 +146,31 @@ def main():
         ok=0,
     )
     print(int64(d2))
+
+    print("== case: out_errcheck_fail ==")
+    # `errcheck=` runs the predicate over the OUT-PARAM code (7), replacing `ok=`:
+    # is_seven(7) is true, so it raises the returned-code OSError on code 7.
+    try:
+        int32 oste1 = 0
+        int32 de1 = ffi.checked_out(
+            zap_ffitest_outparam_call(7, ffi.out(oste1)),
+            code=oste1,
+            errcheck=is_seven,
+        )
+        print("no raise")
+    except OSError as e:
+        print(e)
+
+    print("== case: out_errcheck_success ==")
+    # The predicate fully supplies the verdict: an out-param code of 5 is NOT a
+    # failure (is_seven(5) is false), so the raw RETURN value (100) flows out.
+    int32 oste2 = 0
+    int32 de2 = ffi.checked_out(
+        zap_ffitest_outparam_call(5, ffi.out(oste2)),
+        code=oste2,
+        errcheck=is_seven,
+    )
+    print(int64(de2))
 
     print("== case: out_errno_eacces ==")
     try:

@@ -13435,12 +13435,14 @@ impl<'a> FnLower<'a> {
     /// bare returned-code message (`zap_ffi_raise_code`). The raise is a
     /// [`Self::throwing_call`] so an enclosing `with pin` / `try` unwinds. The raw
     /// return value flows out unchanged on success (a `void` extern yields unit).
+    #[allow(clippy::too_many_arguments)]
     fn lower_extern_call_checked_out(
         &mut self,
         fname: &str,
         args: &[ast::Arg],
         out_var: &str,
         ok: i64,
+        errcheck: Option<String>,
         errno: bool,
         strerror: Option<String>,
     ) -> Result<(Value, Ty), LowerError> {
@@ -13474,16 +13476,34 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         // Read the status the C call wrote into the out-param slot — caller memory
-        // `exitsyscall` never clobbers — and compare it to the success code.
+        // `exitsyscall` never clobbers. The failure test is either an `errcheck=`
+        // predicate over that code (#2252) or the `code != ok` comparison; both run
+        // here AFTER `exitsyscall`, on the ACTIVE mutator.
         let code = self.load(slot, vty);
-        let okv = self.iconst(vty, ok);
-        let is_fail = self.new_value(Ty::I1);
-        self.emit(Inst::ICmp {
-            dest: is_fail,
-            pred: CmpPred::Ne,
-            lhs: code,
-            rhs: okv,
-        });
+        let is_fail = if let Some(pred) = &errcheck {
+            // A user `def(code) -> bool`: a direct Zap call that can itself raise,
+            // so it goes through `throwing_call` (invoke), exactly as the
+            // `ffi.checked` errcheck path does. It receives the out-param code.
+            let param = self
+                .sigs
+                .get(pred)
+                .and_then(|(p, _)| p.first().copied())
+                .unwrap_or(vty);
+            let arg = self.coerce(code, vty, param);
+            let b = self.new_value(Ty::I1);
+            self.throwing_call(Some(b), pred, vec![arg]);
+            b
+        } else {
+            let okv = self.iconst(vty, ok);
+            let is_fail = self.new_value(Ty::I1);
+            self.emit(Inst::ICmp {
+                dest: is_fail,
+                pred: CmpPred::Ne,
+                lhs: code,
+                rhs: okv,
+            });
+            is_fail
+        };
         let throw_bb = self.new_block();
         let cont_bb = self.new_block();
         self.set_term(Term::BrIf {

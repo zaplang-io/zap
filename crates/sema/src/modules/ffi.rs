@@ -79,20 +79,33 @@ fn is_cstr_ret(t: &Ty) -> bool {
     matches!(t, Ty::CStr | Ty::CPtr(_) | Ty::Unknown)
 }
 
-/// Validate an `errcheck=` predicate reference (FFI-5 follow-up / #2241): a bare
-/// reference to a TOP-LEVEL `def` taking a single parameter that accepts the
-/// wrapped call's return type `ret` and returning `bool`. A bare top-level name
-/// captures nothing, so the predicate is non-capturing by construction. Emits
-/// ZAP5153 on any violation; otherwise a no-op.
-fn check_errcheck_pred(checker: &mut Checker, e: &Expr, ret: &Ty) {
+/// Validate an `errcheck=` predicate reference: a bare reference to a TOP-LEVEL
+/// `def` taking a single parameter that accepts `accepts` and returning `bool`. A
+/// bare top-level name captures nothing, so the predicate is non-capturing by
+/// construction. Emits ZAP5153 on any violation; otherwise a no-op.
+///
+/// `ctx` is the intrinsic name for the message (`ffi.checked` / `ffi.checked_out`)
+/// and `accepts_desc` names what the predicate's parameter receives — the wrapped
+/// call's **return value** for `ffi.checked` (FFI-5 follow-up / #2241), or the
+/// **out-param status code** for `ffi.checked_out` (FFI-5 follow-up / #2252). The
+/// two are a deliberately different parameter source (recorded in the ADR); the
+/// predicate shape — bare, non-capturing, `(T) -> bool` — is identical.
+fn check_errcheck_pred(
+    checker: &mut Checker,
+    e: &Expr,
+    ctx: &str,
+    accepts: &Ty,
+    accepts_desc: &str,
+) {
     let name = match e {
         Expr::Name(n, _) => n.clone(),
         _ => {
             checker.error(
                 ErrorCode::ZAP5153,
-                "ffi.checked(): `errcheck=` must be a bare top-level `def` name, not a lambda \
-                 or an expression"
-                    .to_string(),
+                format!(
+                    "{ctx}(): `errcheck=` must be a bare top-level `def` name, not a lambda \
+                     or an expression"
+                ),
                 expr_span(e),
             );
             return;
@@ -103,7 +116,7 @@ fn check_errcheck_pred(checker: &mut Checker, e: &Expr, ret: &Ty) {
         checker.error(
             ErrorCode::ZAP5153,
             format!(
-                "ffi.checked(): `errcheck={name}` names an `extern \"c\"` function; the \
+                "{ctx}(): `errcheck={name}` names an `extern \"c\"` function; the \
                  predicate must be a Zap `def` returning `bool`"
             ),
             expr_span(e),
@@ -116,7 +129,7 @@ fn check_errcheck_pred(checker: &mut Checker, e: &Expr, ret: &Ty) {
             checker.error(
                 ErrorCode::ZAP5153,
                 format!(
-                    "ffi.checked(): `errcheck={name}` is not a top-level `def`; `errcheck=` takes \
+                    "{ctx}(): `errcheck={name}` is not a top-level `def`; `errcheck=` takes \
                      a bare predicate function name"
                 ),
                 expr_span(e),
@@ -128,22 +141,22 @@ fn check_errcheck_pred(checker: &mut Checker, e: &Expr, ret: &Ty) {
         checker.error(
             ErrorCode::ZAP5153,
             format!(
-                "ffi.checked(): the `errcheck=` predicate `{name}` must take exactly one \
-                 parameter (the wrapped call's return value), found {}",
+                "{ctx}(): the `errcheck=` predicate `{name}` must take exactly one \
+                 parameter ({accepts_desc}), found {}",
                 params.len()
             ),
             expr_span(e),
         );
         return;
     }
-    if !matches!(ret, Ty::Unknown) && !assignable(ret, &params[0].ty) {
+    if !matches!(accepts, Ty::Unknown) && !assignable(accepts, &params[0].ty) {
         checker.error(
             ErrorCode::ZAP5153,
             format!(
-                "ffi.checked(): the `errcheck=` predicate `{name}` takes {}, which does not \
-                 accept the wrapped call's return type {}",
+                "{ctx}(): the `errcheck=` predicate `{name}` takes {}, which does not \
+                 accept {accepts_desc} (type {})",
                 params[0].ty.display(),
-                ret.display()
+                accepts.display()
             ),
             expr_span(e),
         );
@@ -152,7 +165,7 @@ fn check_errcheck_pred(checker: &mut Checker, e: &Expr, ret: &Ty) {
         checker.error(
             ErrorCode::ZAP5153,
             format!(
-                "ffi.checked(): the `errcheck=` predicate `{name}` must return `bool`, found {}",
+                "{ctx}(): the `errcheck=` predicate `{name}` must return `bool`, found {}",
                 pret.display()
             ),
             expr_span(e),
@@ -573,7 +586,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     // on the raw return value; the errno is still gap-captured.
                     Some("errcheck") => {
                         saw_errcheck = true;
-                        check_errcheck_pred(checker, &a.value, &ret);
+                        check_errcheck_pred(
+                            checker,
+                            &a.value,
+                            "ffi.checked",
+                            &ret,
+                            "the wrapped call's return value",
+                        );
                     }
                     _ => {
                         checker.infer(&a.value);
@@ -799,9 +818,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 }
                 None => None,
             };
+            // The out-param status code's type — what an `errcheck=` predicate
+            // must accept (the parameter source that differs from `ffi.checked`,
+            // whose predicate takes the return value; recorded in the ADR).
+            let code_ty = out_name
+                .as_deref()
+                .and_then(|n| checker.lookup(n))
+                .unwrap_or(Ty::Unknown);
             // Keyword arguments: code= (required; names the out var), ok= (int
-            // literal), errno= (bool literal), strerror= (extern "c" mapper).
+            // literal), errno= (bool literal), strerror= (extern "c" mapper),
+            // errcheck= (predicate over the out-param code — #2252, mutually
+            // exclusive with ok=).
             let mut saw_code = false;
+            let mut saw_ok = false;
+            let mut saw_errcheck = false;
             let mut saw_errno_true = false;
             let mut saw_strerror = false;
             for a in &args[1..] {
@@ -838,6 +868,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         }
                     }
                     Some("ok") => {
+                        saw_ok = true;
                         if !is_int_literal(&a.value) {
                             checker.error(
                                 ErrorCode::ZAP5158,
@@ -847,6 +878,21 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                                 expr_span(&a.value),
                             );
                         }
+                    }
+                    // `errcheck=<top-level def>` (#2252): a user predicate over the
+                    // OUT-PARAM STATUS CODE (not the return value — the return value
+                    // is data here), replacing the `ok=` comparison. The predicate
+                    // is the complete failure test, so it is mutually exclusive with
+                    // `ok=`; `errno=`/`strerror=` still shape the message.
+                    Some("errcheck") => {
+                        saw_errcheck = true;
+                        check_errcheck_pred(
+                            checker,
+                            &a.value,
+                            "ffi.checked_out",
+                            &code_ty,
+                            "the out-param status code",
+                        );
                     }
                     Some("errno") => match &a.value {
                         Expr::Bool(b, _) => {
@@ -873,13 +919,25 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         checker.infer(&a.value);
                         checker.error(
                             ErrorCode::ZAP5158,
-                            "ffi.checked_out() accepts only `code=var`, `ok=N`, `errno=true`, \
-                             and `strerror=<extern fn>` besides the wrapped call"
+                            "ffi.checked_out() accepts only `code=var`, `ok=N`, `errcheck=<def>`, \
+                             `errno=true`, and `strerror=<extern fn>` besides the wrapped call"
                                 .to_string(),
                             expr_span(&a.value),
                         );
                     }
                 }
+            }
+            // `errcheck=` is the complete failure test and supplies its own verdict
+            // over the out-param code, so it may not also carry an `ok=` comparison
+            // (the analogue of `ffi.checked`'s errcheck-vs-`fails=` rule, ZAP5154).
+            if saw_errcheck && saw_ok {
+                checker.error(
+                    ErrorCode::ZAP5154,
+                    "ffi.checked_out(): `errcheck=` is a complete failure predicate over the \
+                     out-param code and may not be combined with `ok=`"
+                        .to_string(),
+                    span,
+                );
             }
             if !saw_code {
                 checker.error(

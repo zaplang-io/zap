@@ -432,6 +432,89 @@ fn checked_out_errno_false_is_the_code_convention() {
     ));
 }
 
+// ---- ffi.checked_out(..., errcheck=<def>) over the out-param code (#2252) --
+
+#[test]
+fn checked_out_errcheck_ok() {
+    // A predicate over the OUT-PARAM code (not the return value), replacing `ok=`.
+    assert_ok(&prog(
+        "def failed_out(int32 code) -> bool:\n    return code != 0 and code != 11\n\
+         def f() -> int32:\n    int32 st = 0\n    \
+         return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=failed_out)\n",
+    ));
+}
+
+#[test]
+fn checked_out_errcheck_composes_with_strerror() {
+    // `errcheck=` is the failure TEST; `strerror=` still shapes the message.
+    assert_ok(&prog(
+        "def failed_out(int32 code) -> bool:\n    return code != 0\n\
+         def f() -> int32:\n    int32 st = 0\n    \
+         return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=failed_out, strerror=c_strerr)\n",
+    ));
+}
+
+#[test]
+fn checked_out_errcheck_and_ok_conflict_is_zap5154() {
+    // `errcheck=` is a complete failure test; combining it with `ok=` is ZAP5154.
+    assert_code(
+        &prog(
+            "def failed_out(int32 code) -> bool:\n    return code != 0\n\
+             def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, ok=0, errcheck=failed_out)\n",
+        ),
+        "ZAP5154",
+    );
+}
+
+#[test]
+fn checked_out_errcheck_rejects_extern_function() {
+    // An `extern "c"` fn is not a Zap `(code) -> bool` predicate.
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=c_rc)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn checked_out_errcheck_rejects_wrong_param_type() {
+    // The predicate must accept the out-param code type (int32), not `cstr`.
+    assert_code(
+        &prog(
+            "def bad(cstr code) -> bool:\n    return False\n\
+             def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=bad)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn checked_out_errcheck_rejects_non_bool_return() {
+    assert_code(
+        &prog(
+            "def bad(int32 code) -> int32:\n    return code\n\
+             def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=bad)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
+#[test]
+fn checked_out_errcheck_rejects_lambda() {
+    assert_code(
+        &prog(
+            "def f() -> int32:\n    int32 st = 0\n    \
+             return ffi.checked_out(c_outp(5, ffi.out(st)), code=st, errcheck=lambda c: c != 0)\n",
+        ),
+        "ZAP5153",
+    );
+}
+
 // ---- ZAP5157: invalid ffi.out marker ---------------------------------------
 
 #[test]

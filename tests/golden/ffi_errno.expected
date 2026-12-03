@@ -20,6 +20,10 @@ FileNotFoundError
 zap_ffitest_outparam_call: error code 5
 == case: out_code_ok ==
 100
+== case: out_errcheck_fail ==
+zap_ffitest_outparam_call: error code 7
+== case: out_errcheck_success ==
+100
 == case: out_errno_eacces ==
 OSError
 == case: out_errno_enoent ==
