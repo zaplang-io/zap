@@ -137,6 +137,41 @@ fn lower_wrapper_ctor(
     Ok((d, Ty::Struct(sid)))
 }
 
+fn lower_condition_ctor(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    if let Some(arg) = args.first() {
+        let (lock, ty) = lowerer.expr(&arg.value)?;
+        if let Ty::Struct(sid) = ty {
+            let name = lowerer.ctx.names.get(sid as usize).map(String::as_str);
+            let plain = match name {
+                Some("Lock") if wrapper_id(lowerer, "Lock")? == sid => 1,
+                Some("RLock") if wrapper_id(lowerer, "RLock")? == sid => 0,
+                _ => return Err(err("threading.Condition requires Lock or RLock")),
+            };
+            let handle = lowerer.new_value(Ty::Bytes);
+            lowerer.emit(Inst::FieldGet {
+                dest: handle,
+                base: lock,
+                sid,
+                idx: 0,
+            });
+            let plain = lowerer.iconst(Ty::I64, plain);
+            return lower_wrapper_ctor(
+                lowerer,
+                "Condition",
+                "zap_cond_with_lock",
+                vec![handle, plain],
+            );
+        }
+        if ty != Ty::Ptr {
+            return Err(err("threading.Condition requires Lock, RLock or None"));
+        }
+    }
+    lower_wrapper_ctor(lowerer, "Condition", "zap_cond_new", vec![])
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -144,14 +179,15 @@ fn lower(
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     // The constructors build a prelude wrapper struct inline; the rest are flat
     // runtime calls over the opaque handle.
-    if method == "Thread" {
-        return Ok(Some(lower_thread_ctor(lowerer, args)?));
+    match method {
+        "Thread" => return Ok(Some(lower_thread_ctor(lowerer, args)?)),
+        "Condition" => return Ok(Some(lower_condition_ctor(lowerer, args)?)),
+        _ => {}
     }
     if let Some((type_name, new_func)) = match method {
         "Lock" => Some(("Lock", "zap_mutex_new")),
         "RLock" => Some(("RLock", "zap_rlock_new")),
         "Event" => Some(("Event", "zap_event_new")),
-        "Condition" => Some(("Condition", "zap_cond_new")),
         _ => None,
     } {
         return Ok(Some(lower_wrapper_ctor(
@@ -190,6 +226,13 @@ fn lower(
         // Thread lifecycle over the handle.
         "_register" => call_void(lowerer, "zap_thread_register", a, true),
         "_finish" => call_void(lowerer, "zap_thread_finish", a, false),
+        "_lock_locked" => call_bool(lowerer, "zap_thread_lock_locked", a),
+        "_rlock_locked" => call_bool(lowerer, "zap_thread_rlock_locked", a),
+        "_rlock_timeout" => call_bool_throwing(lowerer, "zap_rlock_lock_timeout", a),
+        "_cond_acquire_timeout" => call_bool_throwing(lowerer, "zap_cond_acquire_timeout", a),
+        "_cond_wait_timeout" => call_bool_throwing(lowerer, "zap_cond_wait_timeout", a),
+        "_sem_release" => call_void(lowerer, "zap_sem_release_n", a, true),
+        "_validate_timeout" => call_void(lowerer, "zap_threading_validate_timeout", a, true),
         "_lock_release" => call_void(lowerer, "zap_thread_lock_release", a, true),
         "_join" => call_void(lowerer, "zap_thread_join", a, true),
         "_join_timeout" => call_bool_throwing(lowerer, "zap_thread_join_timeout", a),

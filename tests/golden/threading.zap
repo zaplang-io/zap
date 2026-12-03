@@ -248,6 +248,57 @@ def timed_waits():
         checks.add(1)
     print(checks.load())
 
+def signature_parity():
+    auto l = threading.Lock()
+    print(l.acquire(blocking=False))
+    print(l.locked())
+    print(l.acquire(timeout=0.0))
+    l.release()
+    print(l.locked())
+    auto r = threading.RLock()
+    print(r.acquire(timeout=0.0))
+    print(r.acquire(blocking=False))
+    r.release()
+    r.release()
+
+    auto e = threading.Event()
+    print(e.wait(timeout=0.0))
+    e.set()
+    print(e.wait(timeout=None))
+
+    auto s = threading.Semaphore(value=0)
+    print(s.try_acquire())
+    s.release(n=2)
+    print(s.acquire(blocking=False))
+    print(s.acquire(timeout=0.0))
+    print(s.acquire(timeout=0.0))
+
+    auto c = threading.Condition(lock=l)
+    with l:
+        c.notify_all()
+        print(c.wait(timeout=0.0))
+    print(l.locked())
+    auto recursive = threading.Condition(r)
+    with r:
+        with recursive:
+            print(recursive.wait_for(lambda: True, timeout=0.0))
+            print(recursive.wait_for(lambda: False, timeout=0.0))
+
+    Atomic[int64] failures = Atomic(0)
+    try:
+        l.acquire(blocking=False, timeout=0.0)
+    except ValueError as error:
+        failures.add(1)
+    try:
+        s.acquire(blocking=False, timeout=-1.0)
+    except ValueError as error:
+        failures.add(1)
+    try:
+        s.release(0)
+    except ValueError as error:
+        failures.add(1)
+    print(failures.load())
+
 def main():
     os.setenv("MAXPROCS", "1")
     print("== case: threading_counter ==")
@@ -264,3 +315,5 @@ def main():
     primitive_misuse()
     print("== case: threading_timeouts ==")
     timed_waits()
+    print("== case: threading_signatures ==")
+    signature_parity()

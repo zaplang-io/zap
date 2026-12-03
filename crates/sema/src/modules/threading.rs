@@ -160,6 +160,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
+            "Condition" => {
+                if args.len() > 1 {
+                    expect_argc_range(checker, "threading", method, args, 0, 1, span);
+                } else if let Some(lock) = args.first() {
+                    let ty = checker.infer(&lock.value);
+                    match &ty {
+                        Ty::Named(name)
+                            if matches!(name.as_str(), "Lock" | "RLock")
+                                && checker.structs.get(name).is_some_and(|s| s.is_prelude) => {}
+                        Ty::Unknown => {}
+                        _ => require_type(checker, lock, "lock", "Lock, RLock or None", &ty),
+                    }
+                }
+            }
             "Semaphore" => {
                 if args.len() > 1 {
                     expect_argc_range(checker, "threading", method, args, 0, 1, span);
@@ -182,19 +196,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "threading", method, args, 0, span);
             Some(Ty::Unit)
         }
-        "_register" | "_finish" => {
+        "_register" | "_finish" | "_sem_release" => {
             infer_all(checker, method, args, 2, 2, span);
             Some(Ty::Unit)
         }
-        "_enter" | "_join" | "_lock_release" => {
+        "_enter" | "_join" | "_lock_release" | "_validate_timeout" => {
             infer_all(checker, method, args, 1, 1, span);
             Some(Ty::Unit)
         }
-        "_join_timeout" => {
+        "_join_timeout" | "_rlock_timeout" | "_cond_acquire_timeout" | "_cond_wait_timeout" => {
             infer_all(checker, method, args, 2, 2, span);
             Some(Ty::Bool)
         }
-        "_is_alive" => {
+        "_is_alive" | "_lock_locked" | "_rlock_locked" => {
             infer_all(checker, method, args, 1, 1, span);
             Some(Ty::Bool)
         }

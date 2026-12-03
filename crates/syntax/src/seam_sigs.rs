@@ -669,6 +669,18 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("concurrent", "Counter", &["start"]),
     ("threading", "Thread", &["target", "daemon"]),
     ("threading", "Semaphore", &["value"]),
+    ("threading", "Condition", &["lock"]),
+    ("threading", "_lock_locked", &["lock"]),
+    ("threading", "_rlock_locked", &["lock"]),
+    ("threading", "_rlock_timeout", &["lock", "timeout"]),
+    ("threading", "_sem_release", &["semaphore", "n"]),
+    (
+        "threading",
+        "_cond_acquire_timeout",
+        &["condition", "timeout"],
+    ),
+    ("threading", "_cond_wait_timeout", &["condition", "timeout"]),
+    ("threading", "_validate_timeout", &["timeout"]),
     // ---- bisect (ticket #102): binary search over a sorted list (Python names) ----
     ("bisect", "bisect_left", &["a", "x"]),
     ("bisect", "bisect_right", &["a", "x"]),

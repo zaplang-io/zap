@@ -229,12 +229,12 @@ static void thread_timer_unparked(Waiter *w) {
 /* Hold the timer mutex until copark switches out, closing the race between
  * arming the timer and parking. copark drops it before leaving the GC blocking
  * region on a native thread. Return with neither mutex held. */
-static int copark_timed(pthread_mutex_t *mu, Waiter **head, Waiter **tail, double secs) {
+static int copark_timed(pthread_mutex_t *mu, Waiter **head, Waiter **tail, double secs, void *owner) {
     if (secs <= 0.0) {
         zap_np_unlock(mu);
         return 0;
     }
-    Waiter w = {0};
+    Waiter w = {.val = (uint64_t)(uintptr_t)owner};
     ThreadTimer timer = {
         .waiter = &w,
         .handle_mu = mu,
@@ -389,7 +389,7 @@ int64_t zap_thread_join_timeout(void *tp, double secs) {
         zap_np_unlock(&t->mu);
         return 1;
     }
-    return copark_timed(&t->mu, &t->wq_head, &t->wq_tail, secs);
+    return copark_timed(&t->mu, &t->wq_head, &t->wq_tail, secs, NULL);
 }
 
 int64_t zap_thread_is_alive(void *tp) {
@@ -420,18 +420,28 @@ int64_t zap_mutex_lock_timeout(void *mp, double secs) {
         return 1;
     }
     ZapMutex *m = (ZapMutex *)mp;
+    void *self = thr_self_id();
     zap_np_lock(&m->mu);
     if (!m->locked) {
         m->locked = 1;
+        m->owner = self;
         zap_np_unlock(&m->mu);
         zap_race_mutex_acquire(mp);
         return 1;
     }
-    int got = copark_timed(&m->mu, &m->wq_head, &m->wq_tail, secs);
+    int got = copark_timed(&m->mu, &m->wq_head, &m->wq_tail, secs, self);
     if (got) {
         zap_race_mutex_acquire(mp);
     }
     return got;
+}
+
+int64_t zap_thread_lock_locked(void *mp) {
+    ZapMutex *m = (ZapMutex *)mp;
+    zap_np_lock(&m->mu);
+    int locked = m->locked;
+    zap_np_unlock(&m->mu);
+    return locked;
 }
 
 /* ---- RLock: reentrant lock, owner-tracked ---------------------------------
@@ -451,14 +461,6 @@ static const ZapTypeDesc zap_desc_rlock = {(int64_t)sizeof(ZapRLock), ZAP_TD_ATO
  * the woken waiter, which overwrites it with its own id. Never a real id (G
  * pointers are heap addresses; a thread id is never 1). */
 #define ZAP_RLOCK_HANDOFF ((void *)(uintptr_t)1)
-
-static void *thr_self_id(void) {
-    M *m = cur_m;
-    if (m && m->current) {
-        return (void *)m->current; /* the coroutine (pinned Thread or ordinary) */
-    }
-    return (void *)(uintptr_t)pthread_self(); /* main / non-coroutine thread */
-}
 
 static void rlock_init(ZapRLock *r) {
     pthread_mutex_init(&r->mu, NULL);
@@ -515,6 +517,40 @@ int64_t zap_rlock_trylock(void *rp) {
     }
     zap_np_unlock(&r->mu);
     return got;
+}
+
+int64_t zap_rlock_lock_timeout(void *rp, double secs) {
+    if (!threading_check_timeout(secs, 1)) {
+        return 0;
+    }
+    if (secs == -1.0) {
+        zap_rlock_lock(rp);
+        return 1;
+    }
+    ZapRLock *r = (ZapRLock *)rp;
+    void *self = thr_self_id();
+    zap_np_lock(&r->mu);
+    if (r->owner == self || r->owner == NULL) {
+        r->owner = self;
+        r->count++;
+        zap_np_unlock(&r->mu);
+        return 1;
+    }
+    if (!copark_timed(&r->mu, &r->wq_head, &r->wq_tail, secs, NULL)) {
+        return 0;
+    }
+    zap_np_lock(&r->mu);
+    r->owner = self;
+    zap_np_unlock(&r->mu);
+    return 1;
+}
+
+int64_t zap_thread_rlock_locked(void *rp) {
+    ZapRLock *r = (ZapRLock *)rp;
+    zap_np_lock(&r->mu);
+    int locked = r->owner != NULL;
+    zap_np_unlock(&r->mu);
+    return locked;
 }
 
 /* Drop all reentrant acquisitions and hand off to the next acquirer. */
@@ -610,7 +646,7 @@ int64_t zap_event_wait_timeout(void *ep, double secs) {
         zap_np_unlock(&e->mu);
         return 1;
     }
-    return copark_timed(&e->mu, &e->wq_head, &e->wq_tail, secs);
+    return copark_timed(&e->mu, &e->wq_head, &e->wq_tail, secs, NULL);
 }
 
 /* ---- Semaphore: counting ---------------------------------------------------
@@ -660,76 +696,163 @@ int64_t zap_sem_acquire_timeout(void *sp, double secs) {
         zap_np_unlock(&s->mu);
         return 1;
     }
-    return copark_timed(&s->mu, &s->wq_head, &s->wq_tail, secs);
+    return copark_timed(&s->mu, &s->wq_head, &s->wq_tail, secs, NULL);
 }
 
-void zap_sem_release(void *sp) {
+void zap_sem_release_n(void *sp, int64_t n) {
+    if (n < 1) {
+        threading_error(ZAP_EXC_VALUE_ERROR, "semaphore release count must be positive");
+        return;
+    }
     ZapSem *s = (ZapSem *)sp;
     zap_np_lock(&s->mu);
-    Waiter *nx = threading_q_pop(&s->wq_head, &s->wq_tail);
-    if (nx) {
-        threading_coready(nx); /* hand the permit straight to a waiter; count unchanged */
-    } else {
-        s->count++;
+    if (n > INT64_MAX - s->count) {
+        zap_np_unlock(&s->mu);
+        threading_error(ZAP_EXC_OVERFLOW_ERROR, "semaphore permit count overflow");
+        return;
     }
+    while (n > 0) {
+        Waiter *w = threading_q_pop(&s->wq_head, &s->wq_tail);
+        if (!w) {
+            break;
+        }
+        threading_coready(w);
+        n--;
+    }
+    s->count += n;
     zap_np_unlock(&s->mu);
 }
 
-/* ---- Condition: a wait queue and a reentrant lock. ------------------------
- * Acquire the queue mutex before releasing the lock to park. A notifier holds
- * the logical lock and takes the queue mutex, so it cannot miss the waiter.
- * Wait restores the full recursion depth, including after a spurious wake. */
+void zap_sem_release(void *sp) { zap_sem_release_n(sp, 1); }
+
+/* ---- Condition: a wait queue and an owned Lock or RLock. ------------------
+ * Acquire the queue mutex before releasing the condition lock to park. A
+ * notifier holding that lock cannot miss the waiter. */
 typedef struct {
     pthread_mutex_t mu;
-    ZapRLock lock;
+    ZapRLock default_lock;
+    void *external_lock;
+    int is_plain_lock;
     Waiter *head, *tail;
 } ZapCond;
 
-static const ZapTypeDesc zap_desc_cond = {(int64_t)sizeof(ZapCond), ZAP_TD_ATOMIC, 0, NULL};
+static const int32_t zap_cond_ptrs[] = {(int32_t)offsetof(ZapCond, external_lock)};
+static const ZapTypeDesc zap_desc_cond = {(int64_t)sizeof(ZapCond), ZAP_TD_PRECISE, 1,
+                                         zap_cond_ptrs};
 
-void *zap_cond_new(void) {
+void *zap_cond_with_lock(void *lock, int64_t plain) {
     ZapCond *c = (ZapCond *)zap_obj(&zap_desc_cond);
     pthread_mutex_init(&c->mu, NULL);
-    rlock_init(&c->lock);
+    if (!lock) {
+        rlock_init(&c->default_lock);
+    }
+    c->external_lock = lock;
+    c->is_plain_lock = plain != 0;
     c->head = c->tail = NULL;
     return c;
 }
 
-void zap_cond_acquire(void *cp) {
-    zap_rlock_lock(&((ZapCond *)cp)->lock);
+void *zap_cond_new(void) { return zap_cond_with_lock(NULL, 0); }
+
+static ZapRLock *cond_rlock(ZapCond *c) {
+    return c->external_lock ? (ZapRLock *)c->external_lock : &c->default_lock;
+}
+
+static pthread_mutex_t *cond_lock_guard(ZapCond *c) {
+    return c->is_plain_lock ? &((ZapMutex *)c->external_lock)->mu : &cond_rlock(c)->mu;
+}
+
+static int64_t cond_owned_depth(ZapCond *c, void *self) {
+    if (c->is_plain_lock) {
+        ZapMutex *m = (ZapMutex *)c->external_lock;
+        return m->owner == self ? 1 : 0;
+    }
+    ZapRLock *r = cond_rlock(c);
+    return r->owner == self ? r->count : 0;
+}
+
+static void cond_drop_locked(ZapCond *c, int all) {
+    if (c->is_plain_lock) {
+        mutex_release_locked((ZapMutex *)c->external_lock);
+    } else {
+        ZapRLock *r = cond_rlock(c);
+        if (all || --r->count == 0) {
+            rlock_release_locked(r);
+        }
+    }
+}
+
+static void cond_acquire_depth(ZapCond *c, int64_t depth) {
+    if (c->is_plain_lock) {
+        zap_mutex_lock(c->external_lock);
+    } else {
+        rlock_acquire_depth(cond_rlock(c), depth);
+    }
+}
+
+void zap_cond_acquire(void *cp) { cond_acquire_depth((ZapCond *)cp, 1); }
+
+int64_t zap_cond_acquire_timeout(void *cp, double secs) {
+    ZapCond *c = (ZapCond *)cp;
+    return c->is_plain_lock ? zap_mutex_lock_timeout(c->external_lock, secs)
+                            : zap_rlock_lock_timeout(cond_rlock(c), secs);
 }
 
 void zap_cond_release(void *cp) {
-    zap_rlock_unlock(&((ZapCond *)cp)->lock);
-}
-
-void zap_cond_wait(void *cp) {
     ZapCond *c = (ZapCond *)cp;
-    ZapRLock *r = &c->lock;
     void *self = thr_self_id();
-    zap_np_lock(&c->mu);
-    zap_np_lock(&r->mu);
-    if (r->owner != self) {
-        zap_np_unlock(&r->mu);
-        zap_np_unlock(&c->mu);
-        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot wait on un-acquired lock");
+    pthread_mutex_t *guard = cond_lock_guard(c);
+    zap_np_lock(guard);
+    if (!cond_owned_depth(c, self)) {
+        zap_np_unlock(guard);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot release un-acquired condition lock");
         return;
     }
-    int64_t depth = r->count;
-    rlock_release_locked(r);
-    zap_np_unlock(&r->mu);
-    Waiter w = {0};
-    q_push(&c->head, &c->tail, &w);
-    copark(&c->mu, &w);
-    rlock_acquire_depth(r, depth);
+    cond_drop_locked(c, 0);
+    zap_np_unlock(guard);
 }
+
+static int cond_wait(ZapCond *c, int timed, double secs) {
+    void *self = thr_self_id();
+    pthread_mutex_t *guard = cond_lock_guard(c);
+    zap_np_lock(&c->mu);
+    zap_np_lock(guard);
+    int64_t depth = cond_owned_depth(c, self);
+    if (!depth) {
+        zap_np_unlock(guard);
+        zap_np_unlock(&c->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot wait on un-acquired lock");
+        return 0;
+    }
+    cond_drop_locked(c, 1);
+    zap_np_unlock(guard);
+    int signalled = 1;
+    if (timed) {
+        signalled = copark_timed(&c->mu, &c->head, &c->tail, secs, NULL);
+    } else {
+        Waiter w = {0};
+        q_push(&c->head, &c->tail, &w);
+        copark(&c->mu, &w);
+    }
+    cond_acquire_depth(c, depth);
+    return signalled;
+}
+
+void zap_cond_wait(void *cp) { (void)cond_wait((ZapCond *)cp, 0, 0.0); }
+
+int64_t zap_cond_wait_timeout(void *cp, double secs) {
+    return threading_check_timeout(secs, 0) ? cond_wait((ZapCond *)cp, 1, secs) : 0;
+}
+
+void zap_threading_validate_timeout(double secs) { (void)threading_check_timeout(secs, 0); }
 
 static void cond_notify_n(ZapCond *c, int64_t n, int all) {
     void *self = thr_self_id();
+    pthread_mutex_t *guard = cond_lock_guard(c);
     zap_np_lock(&c->mu);
-    zap_np_lock(&c->lock.mu);
-    int owned = c->lock.owner == self;
-    zap_np_unlock(&c->lock.mu);
+    zap_np_lock(guard);
+    int owned = cond_owned_depth(c, self) != 0;
+    zap_np_unlock(guard);
     if (!owned) {
         zap_np_unlock(&c->mu);
         threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot notify on un-acquired lock");

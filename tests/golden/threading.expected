@@ -23,3 +23,21 @@ False
 11
 == case: threading_timeouts ==
 7
+== case: threading_signatures ==
+True
+True
+False
+False
+True
+True
+False
+True
+False
+True
+True
+False
+False
+False
+True
+False
+3

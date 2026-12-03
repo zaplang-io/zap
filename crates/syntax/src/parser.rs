@@ -493,8 +493,11 @@ struct Thread:
         threading._register(self._handle, self._daemon)
         spawn detached __thread_entry(self._target, self._handle, self._daemon)
 
-    def join(self):
-        threading._join(self._handle)
+    def join(self, Optional[float64] timeout = None):
+        if timeout.is_some():
+            threading._join_timeout(self._handle, timeout.unwrap())
+        else:
+            threading._join(self._handle)
 
     def join_timeout(self, float64 timeout) -> bool:
         return threading._join_timeout(self._handle, timeout)
@@ -521,12 +524,19 @@ def __thread_entry(fn() target, bytes handle, bool daemon):
 # cooperatively on the shared scheduler primitive — so they work equally from a
 # coroutine and from a `threading.Thread`.
 
-# Lock — non-reentrant mutual exclusion (reuses sync.Mutex).
+# Plain Lock and RLock share the blocking/timeout contract.
+def __threading_check_blocking(bool blocking, bool has_timeout):
+    if not blocking and has_timeout:
+        raise ValueError(\"can't specify a timeout for a non-blocking call\")
+
 struct Lock:
     bytes _h
 
-    def acquire(self):
-        sync.lock(self._h)
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return self.try_acquire()
+        return self.acquire_timeout(timeout)
 
     def acquire_timeout(self, float64 timeout) -> bool:
         return sync.lock_timeout(self._h, timeout)
@@ -534,43 +544,55 @@ struct Lock:
     def try_acquire(self) -> bool:
         return sync.trylock(self._h)
 
+    def locked(self) -> bool:
+        return threading._lock_locked(self._h)
+
     def release(self):
         threading._lock_release(self._h)
 
     def __enter__(self) -> Lock:
-        sync.lock(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        threading._lock_release(self._h)
+        self.release()
 
-# RLock — reentrant lock, owned by the acquiring coroutine/Thread.
 struct RLock:
     bytes _h
 
-    def acquire(self):
-        sync.rlock_lock(self._h)
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return self.try_acquire()
+        return self.acquire_timeout(timeout)
+
+    def acquire_timeout(self, float64 timeout) -> bool:
+        return threading._rlock_timeout(self._h, timeout)
 
     def try_acquire(self) -> bool:
         return sync.rlock_trylock(self._h)
+
+    def locked(self) -> bool:
+        return threading._rlock_locked(self._h)
 
     def release(self):
         sync.rlock_unlock(self._h)
 
     def __enter__(self) -> RLock:
-        sync.rlock_lock(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.rlock_unlock(self._h)
+        self.release()
 
-# Event — a latch; `wait` blocks until `set_` (Python's `set`, renamed: `set`
-# is a reserved type keyword in Zap).
 struct Event:
     bytes _h
 
-    def set_(self):
+    def set(self):
         sync.event_set(self._h)
+
+    def set_(self):
+        self.set()
 
     def clear(self):
         sync.event_clear(self._h)
@@ -578,53 +600,97 @@ struct Event:
     def is_set(self) -> bool:
         return sync.event_is_set(self._h)
 
-    def wait(self):
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
         sync.event_wait(self._h)
+        return True
 
     def wait_timeout(self, float64 timeout) -> bool:
         return sync.event_wait_timeout(self._h, timeout)
 
-# Semaphore — counting semaphore.
 struct Semaphore:
     bytes _h
 
-    def acquire(self):
+    def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
+        __threading_check_blocking(blocking, timeout.is_some())
+        if not blocking:
+            return self.try_acquire()
+        if timeout.is_some():
+            return self.acquire_timeout(timeout.unwrap())
         sync.sem_acquire(self._h)
+        return True
 
     def acquire_timeout(self, float64 timeout) -> bool:
         return sync.sem_acquire_timeout(self._h, timeout)
 
-    def release(self):
-        sync.sem_release(self._h)
+    def try_acquire(self) -> bool:
+        return self.acquire_timeout(0.0)
+
+    def release(self, int64 n = 1):
+        threading._sem_release(self._h, n)
 
     def __enter__(self) -> Semaphore:
-        sync.sem_acquire(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.sem_release(self._h)
+        self.release()
 
-# Condition — a condition variable over its own internal lock (matches Python's
-# default `Condition()`). `wait` atomically releases the lock, parks, and
-# reacquires on wake.
 struct Condition:
     bytes _h
 
-    def acquire(self):
-        sync.cond_acquire(self._h)
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return self.try_acquire()
+        return self.acquire_timeout(timeout)
+
+    def try_acquire(self) -> bool:
+        return self.acquire_timeout(0.0)
+
+    def acquire_timeout(self, float64 timeout) -> bool:
+        return threading._cond_acquire_timeout(self._h, timeout)
 
     def release(self):
         sync.cond_release(self._h)
 
     def __enter__(self) -> Condition:
-        sync.cond_acquire(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.cond_release(self._h)
+        self.release()
 
-    def wait(self):
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
         sync.cond_wait(self._h)
+        return True
+
+    def wait_timeout(self, float64 timeout) -> bool:
+        return threading._cond_wait_timeout(self._h, timeout)
+
+    def wait_for(self, fn() -> bool predicate, Optional[float64] timeout = None) -> bool:
+        bool result = predicate()
+        if result:
+            return True
+        if timeout.is_none():
+            while not result:
+                self.wait()
+                result = predicate()
+            return result
+        float64 remaining = timeout.unwrap()
+        threading._validate_timeout(remaining)
+        float64 deadline = time.monotonic() + remaining
+        while not result:
+            if not self.wait_timeout(remaining):
+                return predicate()
+            result = predicate()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return result
+        return result
 
     def notify(self, int64 n = 1):
         sync.cond_notify(self._h, n)
@@ -5002,7 +5068,7 @@ impl Parser {
         let decos = self.parse_decorators();
         match self.peek() {
             TokenKind::Keyword(Keyword::Def) => {
-                items.push(Item::Function(self.parse_function(decos)))
+                items.push(Item::Function(self.parse_function(decos, false)))
             }
             TokenKind::Keyword(Keyword::Struct) => {
                 items.push(Item::Struct(self.parse_struct(decos, false)))
@@ -5163,10 +5229,14 @@ impl Parser {
         v
     }
 
-    fn parse_function(&mut self, decorators: Vec<Decorator>) -> Function {
+    fn parse_function(&mut self, decorators: Vec<Decorator>, method: bool) -> Function {
         let start = self.peek_span().start;
         self.expect_kw(Keyword::Def, "'def'");
-        let name = self.ident("function name");
+        let name = if method && self.eat_kw(Keyword::Set) {
+            "set".to_string()
+        } else {
+            self.ident("function name")
+        };
         let generics = self.parse_generics();
         self.expect(&TokenKind::LParen, "'('");
         let params = self.parse_params();
@@ -5630,7 +5700,7 @@ impl Parser {
             }
             let decos = self.parse_decorators();
             if self.is_kw(Keyword::Def) {
-                methods.push(self.parse_function(decos));
+                methods.push(self.parse_function(decos, true));
             } else {
                 let fstart = self.peek_span().start;
                 let ty = self.parse_type();
@@ -5715,7 +5785,7 @@ impl Parser {
             // body, parsed exactly like a struct method.
             let decos = self.parse_decorators();
             if self.is_kw(Keyword::Def) {
-                methods.push(self.parse_function(decos));
+                methods.push(self.parse_function(decos, true));
                 if self.pos == before {
                     self.bump();
                 }
@@ -5823,7 +5893,11 @@ impl Parser {
             }
             let mstart = self.peek_span().start;
             self.expect_kw(Keyword::Def, "'def'");
-            let mname = self.ident("method name");
+            let mname = if self.eat_kw(Keyword::Set) {
+                "set".to_string()
+            } else {
+                self.ident("method name")
+            };
             self.expect(&TokenKind::LParen, "'('");
             let params = self.parse_params();
             self.expect(&TokenKind::RParen, "')'");

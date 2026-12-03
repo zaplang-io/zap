@@ -68,7 +68,7 @@ fn lower(
         "semaphore" => call_ret(lowerer, "zap_sem_new", a, Ty::Bytes, true),
         "sem_acquire" => call_void(lowerer, "zap_sem_acquire", a, false),
         "sem_acquire_timeout" => call_bool_throwing(lowerer, "zap_sem_acquire_timeout", a),
-        "sem_release" => call_void(lowerer, "zap_sem_release", a, false),
+        "sem_release" => call_void(lowerer, "zap_sem_release", a, true),
         // Condition (I#175).
         "condition" => call_ret(lowerer, "zap_cond_new", a, Ty::Bytes, false),
         "cond_acquire" => call_void(lowerer, "zap_cond_acquire", a, false),

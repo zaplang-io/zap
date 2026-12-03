@@ -34,3 +34,15 @@ Timeouts are seconds. NaN raises `ValueError`. Infinite timeouts and positive
 values above `threading.TIMEOUT_MAX` raise `OverflowError`. The plain lock
 accepts `-1` as unbounded and rejects other negative timeouts. A negative join,
 event or semaphore timeout polls immediately.
+
+## Synchronization signatures
+
+`Lock`, `RLock`, `Condition` and `Semaphore` acquire methods return a bool.
+The locks accept `blocking=True, timeout=-1.0`. Semaphores use
+`blocking=True, timeout=None`. Combining nonblocking mode and a finite timeout
+raises `ValueError`. `Semaphore.release(n=1)` releases several permits at once.
+A condition can share an existing `Lock` or `RLock`. Its `wait` returns whether
+it was notified, and `wait_for` checks a callback with a single timeout budget.
+`Event.wait` accepts an optional timeout and returns whether it was signaled.
+`Thread.join(timeout=None)` returns `None`. Existing `try_acquire`,
+`*_timeout`, and `Event.set_()` spellings remain available.

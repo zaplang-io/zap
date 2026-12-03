@@ -2877,3 +2877,23 @@ fn threading_wrapper_cannot_be_forged_or_shadowed() {
         assert_code(&module, "ZAP4024");
     }
 }
+
+#[test]
+fn threading_condition_binds_only_builtin_locks() {
+    let source = |call: &str| {
+        format!("import threading\ndef f():\n    auto result = threading.Condition({call})\n")
+    };
+    for call in [
+        "",
+        "None",
+        "lock=None",
+        "lock=threading.Lock()",
+        "threading.RLock()",
+    ] {
+        assert_ok(&source(call));
+    }
+    assert_code(&source("lock=threading.Event()"), "ZAP4024");
+    assert_code(&source("lock=3"), "ZAP4024");
+    assert_code(&source("lck=threading.Lock()"), "ZAP4023");
+    assert_code(&source("None, lock=None"), "ZAP4023");
+}

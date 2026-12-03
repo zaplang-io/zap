@@ -16,6 +16,19 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let f = cg.ctx.f64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
+    for name in ["zap_thread_lock_locked", "zap_thread_rlock_locked"] {
+        cg.declare_rt(name, &[p.into()], Some(i.into()));
+    }
+    for name in [
+        "zap_rlock_lock_timeout",
+        "zap_cond_acquire_timeout",
+        "zap_cond_wait_timeout",
+    ] {
+        cg.declare_rt(name, &[p.into(), f.into()], Some(i.into()));
+    }
+    cg.declare_rt("zap_cond_with_lock", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_sem_release_n", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_threading_validate_timeout", &[f.into()], None);
     // Thread lifecycle.
     cg.declare_rt("zap_thread_lock_release", &[p.into()], None);
     cg.declare_rt("zap_thread_new", &[], Some(p.into()));
