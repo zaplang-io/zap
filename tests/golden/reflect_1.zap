@@ -94,7 +94,7 @@ def c1_main():
 def _rd_int(JsonValue v) -> int64:
     match v:
         case JsonValue.Int(i):
-            return i
+            return int64(i)
         case _:
             return 0
 
@@ -116,7 +116,7 @@ def _dec[E](JsonValue v) -> E:
     if reflect.type_info(E).name == "int64":
         match v:
             case JsonValue.Int(i):
-                return i
+                return int64(i)
             case _:
                 return 0
     elif reflect.type_info(E).kind.name == "list":

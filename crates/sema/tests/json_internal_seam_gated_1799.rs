@@ -1,7 +1,7 @@
 //! `json._*` internal seam is not reachable from user code (#1799).
 //!
 //! The underscore-prefixed tokenizer/serializer primitives (`_lex_new`,
-//! `_lex_next`, `_lex_int`, `_lex_float`, `_lex_str`, `_escape`, `_i64_str`,
+//! `_lex_next`, `_lex_int`, `_lex_float`, `_lex_num`, `_lex_str`, `_escape`, `_i64_str`,
 //! `_f64_str`, `_obj_keys`, `_join`) are the internal seam the prelude DOM
 //! builders and `JsonScanner` drive. They take raw, unchecked cursor/handle/list
 //! values; a hand-made "cursor" would make the C tokenizer read memory it does
@@ -43,6 +43,7 @@ fn every_underscore_primitive_is_unreachable_from_user_code() {
         ("_lex_next", "json._lex_next(b\"abc\")"),
         ("_lex_int", "json._lex_int(b\"abc\")"),
         ("_lex_float", "json._lex_float(b\"abc\")"),
+        ("_lex_num", "json._lex_num(b\"abc\")"),
         ("_lex_str", "json._lex_str(b\"\")"),
         ("_escape", "json._escape(5)"),
         ("_i64_str", "json._i64_str(5)"),

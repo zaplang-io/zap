@@ -175,7 +175,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // ---- json / yaml (tickets #100/#149): serialize / deserialize ----
     // Only the public surface; the `_`-prefixed lexer/encoder helpers are
     // internal and keep the legacy positional path.
-    ("json", "loads", &["s"]),
+    // `parse_float` (#1806) is a trailing optional: `"float"` (default, lossy
+    // float64) or `"decimal"` (exact Decimal). The binder fills it when omitted,
+    // so `json.loads(s)` stays a one-argument call.
+    ("json", "loads", &["s", "parse_float"]),
     ("json", "scan", &["s"]),
     ("json", "dumps", &["v"]),
     ("yaml", "load", &["s"]),

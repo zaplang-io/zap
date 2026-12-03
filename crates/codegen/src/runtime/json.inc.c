@@ -58,6 +58,12 @@ typedef struct {
                         * valid if the source string is relocated (#1799) */
     int64_t slen;      /* ZAP_JTOK_STR: raw content length */
     int64_t has_esc;   /* ZAP_JTOK_STR: content contains backslash escapes */
+    int64_t noff;      /* ZAP_JTOK_INT/FLOAT: offset of the raw number token text
+                        * from the source bytes (a byte OFFSET, never a raw
+                        * pointer — #1799), so the exact literal can be recovered
+                        * for an arbitrary-precision integer or an exact Decimal
+                        * (#1806) without the i64/double round-trip losing it. */
+    int64_t nlen;      /* ZAP_JTOK_INT/FLOAT: raw number token length */
 } ZapJsonLex;
 
 /* The cursor is a PRECISE GC object with exactly one pointer field, `src`
@@ -226,6 +232,8 @@ void *zap_json_lex_new(void *s) {
     lx->soff = 0;
     lx->slen = 0;
     lx->has_esc = 0;
+    lx->noff = 0;
+    lx->nlen = 0;
     return lx;
 }
 
@@ -323,22 +331,37 @@ int64_t zap_json_lex_next(void *h) {
             }
         }
         int64_t tlen = i - start;
+        /* Record the raw literal span so the DOM builder can recover the exact
+         * text: an integer of ANY magnitude via `bigint(text)` and an exact
+         * fraction via `Decimal(text)` (#1806). A byte offset, not a pointer, so
+         * it survives a moving collection (#1799). */
+        lx->noff = start;
+        lx->nlen = tlen;
         char buf[80];
         int64_t cl = tlen < 79 ? tlen : 79;
         memcpy(buf, d + start, (size_t)cl);
         buf[cl] = 0;
         if (!is_float) {
+            /* An integer literal is ALWAYS an INT token, whatever its magnitude
+             * (#1806): no silent widening to float. `ival` carries the value
+             * when it fits i64 (the fast path some callers read); the builder
+             * reconstructs an arbitrary-precision `bigint` from the raw token
+             * text (`_lex_num`) regardless, so an out-of-i64 integer keeps every
+             * digit. `strtoll` saturates at LLONG_MIN/MAX on overflow, which the
+             * builder never consults for a big literal. */
             errno = 0;
             char *end = NULL;
             long long v = strtoll(buf, &end, 10);
-            if (errno == 0 && end == buf + cl) {
-                lx->ival = (int64_t)v;
-                lx->kind = ZAP_JTOK_INT;
-                lx->pos = i;
-                return lx->kind;
-            }
-            /* overflow / out-of-i64: fall back to float (D-0059) */
+            lx->ival = (errno == 0 && end == buf + cl) ? (int64_t)v : 0;
+            lx->kind = ZAP_JTOK_INT;
+            lx->pos = i;
+            return lx->kind;
         }
+        /* A fraction/exponent literal: `fval` is the double (the default
+         * carrier); the builder reads the raw text instead when the caller asked
+         * for an exact `Decimal` (#1806). `buf` is bounded at 79 chars, so a
+         * pathologically long float literal loses trailing precision in `fval`
+         * only — the exact Decimal path reads the full source span, not `buf`. */
         lx->fval = strtod(buf, NULL);
         lx->kind = ZAP_JTOK_FLOAT;
         lx->pos = i;
@@ -351,6 +374,19 @@ int64_t zap_json_lex_next(void *h) {
 
 int64_t zap_json_lex_int(void *h) { return ((ZapJsonLex *)h)->ival; }
 double zap_json_lex_float(void *h) { return ((ZapJsonLex *)h)->fval; }
+
+/* The raw text of the current number token (#1806), resolved from the traced
+ * source + recorded offset exactly like `_lex_str` (so a relocation between
+ * `_lex_next` and here is seen via the updated `src`, never a dangling interior
+ * pointer — #1799). The builder feeds this to `bigint(text)` for an exact
+ * integer of any size, or to `Decimal(text)` for an exact fraction. The token
+ * was validated by `zap_json_document_valid`, so it is a well-formed JSON
+ * number. */
+void *zap_json_lex_num(void *h) {
+    ZapJsonLex *lx = (ZapJsonLex *)h;
+    const char *s = ((ZapStr *)lx->src)->data + lx->noff;
+    return zap_str_new(s, lx->nlen);
+}
 
 /* Build a ZapStr from the current STR token, decoding escapes if present.
  * Escapes never expand: a 6-byte `\uXXXX` decodes to at most 3 UTF-8 bytes, and

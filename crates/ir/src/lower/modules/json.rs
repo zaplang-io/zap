@@ -28,15 +28,25 @@ fn lower(
     // json.loads(s) -> JsonValue: call the prelude tree builder, whose result
     // type is the compiler-known `JsonValue` enum struct.
     if method == "loads" {
-        let (s, _) = lowerer.expr(&args[0].value)?;
         let sid = lowerer
             .ctx
             .ids
             .get("JsonValue")
             .copied()
             .ok_or_else(|| err("JsonValue unavailable (built-in prelude missing)"))?;
+        let (s, _) = lowerer.expr(&args[0].value)?;
         let d = lowerer.new_value(Ty::Struct(sid));
-        lowerer.throwing_call(Some(d), "__json_loads", vec![s]);
+        // `json.loads(s)` → the default builder (fractions become lossy
+        // `Float`); `json.loads(s, parse_float="decimal")` → the parse-hook
+        // builder that threads the carrier tag so a fraction decodes to an exact
+        // `Decimal` (#1806). The seam binder guarantees arg order; a 2-arg call
+        // routes to `__json_loads_pf`.
+        if args.len() == 2 {
+            let (pf, _) = lowerer.expr(&args[1].value)?;
+            lowerer.throwing_call(Some(d), "__json_loads_pf", vec![s, pf]);
+        } else {
+            lowerer.throwing_call(Some(d), "__json_loads", vec![s]);
+        }
         return Ok(Some((d, Ty::Struct(sid))));
     }
     // json.scan(s) -> JsonScanner: a prelude struct holding the tokenizer cursor;
@@ -75,6 +85,7 @@ fn lower(
         "_lex_int" => call_ret(lowerer, "zap_json_lex_int", a, Ty::I64, false),
         "_lex_float" => call_ret(lowerer, "zap_json_lex_float", a, Ty::F64, false),
         "_lex_str" => call_ret(lowerer, "zap_json_lex_str", a, Ty::Ptr, false),
+        "_lex_num" => call_ret(lowerer, "zap_json_lex_num", a, Ty::Ptr, false),
         // dumps helpers.
         "_escape" => call_ret(lowerer, "zap_json_escape", a, Ty::Ptr, false),
         "_i64_str" => call_ret(lowerer, "zap_i64_to_str", a, Ty::Ptr, false),

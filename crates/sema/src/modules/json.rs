@@ -50,16 +50,41 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         return None;
     }
     match method {
-        // json.loads(s: str|bytes) -> JsonValue (the dynamic DOM).
+        // json.loads(s: str|bytes, parse_float: str = "float") -> JsonValue (the
+        // dynamic DOM). `parse_float` (#1806) selects how a fraction/exponent
+        // number literal is carried: the default `"float"` keeps a lossy
+        // `JsonValue.Float(float64)` (CPython's default), and `"decimal"` reads it
+        // into an exact `JsonValue.Decimal(Decimal)` — the typed-DOM analogue of
+        // CPython's `parse_float=Decimal`. Integers are ALWAYS exact
+        // (`JsonValue.Int(bigint)`) and need no hook, so there is deliberately no
+        // `parse_int`. The seam binder (seam_sigs.rs) fills the omitted trailing
+        // optional, so `json.loads(s)` still type-checks as one argument.
         "loads" => {
-            if args.len() != 1 {
+            if args.is_empty() || args.len() > 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("json.loads(s) takes 1 argument, found {}", args.len()),
+                    format!(
+                        "json.loads(s, parse_float=\"float\") takes 1 or 2 arguments, found {}",
+                        args.len()
+                    ),
                     span,
                 );
             } else {
                 expect_strbytes(checker, "loads", &args[0]);
+                if args.len() == 2 {
+                    let t = checker.infer(&args[1].value);
+                    if !assignable(&t, &Ty::Str) {
+                        checker.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "json.loads() parse_float expects a str \
+                                 (\"float\" or \"decimal\"), found {}",
+                                t.display()
+                            ),
+                            expr_span(&args[1].value),
+                        );
+                    }
+                }
             }
             Some(Ty::Named("JsonValue".to_string()))
         }
@@ -164,6 +189,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 checker.infer(&args[0].value);
             }
             Some(Ty::Float64)
+        }
+        // json._lex_num(h) -> str: the raw text of the current number token
+        // (#1806), fed to `bigint(text)` / `Decimal(text)` for exact decode.
+        "_lex_num" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!("json._lex_num(h) takes 1 argument, found {}", args.len()),
+                    span,
+                );
+            } else {
+                checker.infer(&args[0].value);
+            }
+            Some(Ty::Str)
         }
         // json._lex_str(h) -> str.
         "_lex_str" => {
