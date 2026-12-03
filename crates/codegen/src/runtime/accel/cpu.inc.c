@@ -434,8 +434,8 @@ __attribute__((constructor)) static void zap_cpu__warm(void) { (void)zap_cpu(); 
 /* sys.cpu_has(name) -> bool. Lowered via call_bool, so the C return is an i64
  * 0/1. An unknown name (-1 from zap_cpu_has_name) collapses to false. */
 int64_t zap_sys_cpu_has(void *name_) {
-    const char *name = zap_sys_cstr((ZapStr *)name_);
-    return zap_cpu_has_name(name) > 0 ? 1 : 0;
+    const ZapStr *name = (const ZapStr *)name_;
+    return !zap_sys_has_nul(name) && zap_cpu_has_name(zap_sys_cstr_copy(name)) > 0;
 }
 
 /* sys.cpu_source() -> str: which detection path produced the answer. */

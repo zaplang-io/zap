@@ -54,7 +54,7 @@ fn lower(
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "getenv" => call_ret(lowerer, "zap_os_getenv", a, Ty::Ptr, false),
+        "getenv" => call_ret(lowerer, "zap_os_getenv", a, Ty::Ptr, true),
         "hasenv" => call_bool(lowerer, "zap_os_hasenv", a),
         "setenv" => call_void(lowerer, "zap_os_setenv", a, true),
         "getpid" => call_ret(lowerer, "zap_os_getpid", a, Ty::I64, false),

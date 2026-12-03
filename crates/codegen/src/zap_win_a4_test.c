@@ -156,12 +156,18 @@ int main(void) {
           "T1 read_file is byte-exact (O_BINARY, no CRLF/NUL mangling)");
     CHECK(zap_fs_size(file) == (int64_t)sizeof(payload) - 1, "T1 fs.size matches");
     CHECK(zap_fs_is_file(file) == 1 && zap_fs_exists(file) == 1, "T1 is_file/exists");
+    void *bad_file = zap_os_path_join(dir, zap_str_new("data.bin\0.bak", 13));
+    CHECK(!zap_fs_exists(bad_file) && !zap_fs_is_file(bad_file),
+          "T1 path queries reject embedded NUL before looking up the prefix");
     CHECK(zap_list_len(zap_os_listdir(dir)) == 1, "T1 listdir sees the one file");
 
     /* T2 os/env round-trip. */
     zap_os_setenv(s("ZAP_WIN_SMOKE"), s("hello-win"));
     CHECK(zap_os_hasenv(s("ZAP_WIN_SMOKE")) == 1, "T2 hasenv after setenv");
     CHECK(streq(zap_os_getenv(s("ZAP_WIN_SMOKE")), "hello-win"), "T2 getenv round-trip");
+    const char bad_key[] = "ZAP_WIN_SMOKE\0suffix";
+    CHECK(!zap_os_hasenv(zap_str_new(bad_key, sizeof(bad_key) - 1)),
+          "T2 hasenv rejects embedded NUL before looking up the prefix");
     CHECK(((ZapStr *)zap_os_getcwd())->len > 0, "T2 getcwd");
 
     /* T3 path_join: '/'-joined output; '\\' and drive-absolute right operands. */
