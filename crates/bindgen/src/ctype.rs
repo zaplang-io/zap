@@ -99,10 +99,14 @@ fn map_normalized(s: &str, ctx: &TypeCtx, pos: Pos, depth: usize) -> Result<Stri
 
     // A function-pointer (or pointer-to-array) declarator — `R (*)(A,...)`,
     // `T (*)[N]` — is pointer-width. It never ends in a bare `*`, so detect the
-    // `(*` declarator here and keep the slot pointer-correct and opaque (mapping
-    // a function pointer to `cfn` is the FFI-10a follow-up).
+    // `(*` declarator here. A function pointer whose whole signature is in the
+    // mappable subset becomes a faithful `cfn[(A,B)->R]` (FFI-10a / #2273, the
+    // target type shipped with FFI-6); a pointer-to-array `T (*)[N]`, a variadic
+    // function pointer (no `cfn` for the C varargs ABI), or any unmappable
+    // parameter/return falls back to the pointer-width opaque `cptr[cvoid]`
+    // (sound — the slot stays pointer-correct, only the signature is lost).
     if s.contains("(*") {
-        return Ok("cptr[cvoid]".to_string());
+        return Ok(map_fn_pointer(s, ctx, depth).unwrap_or_else(|| "cptr[cvoid]".to_string()));
     }
 
     // Pointer: split off the *last* `*` and map the pointee.
@@ -245,6 +249,31 @@ fn map_scalar(s: &str) -> Option<&'static str> {
     })
 }
 
+/// Map a C **bitfield** base type to a bitfield-eligible Zap type (FFI-10b /
+/// #2274). Unlike [`map_type`], this never yields a `c_*` alias: the I#173
+/// bitfield rule (`crates/sema` `bitfield_field_type`) accepts only the literal
+/// fixed-width integers / `bool`, so `int` → `int32`, `unsigned int` → `uint32`,
+/// etc. A C `enum`-typed bitfield maps to its `int32` storage. A float / pointer
+/// base is ineligible (`None`), which drops the whole struct.
+pub(crate) fn map_bitfield_base(qual: &str) -> Option<&'static str> {
+    let norm = normalize(qual);
+    let s = strip_leading_qual(&norm).unwrap_or(norm.as_str()).trim();
+    if s.starts_with("enum ") {
+        return Some("int32");
+    }
+    match map_scalar(s) {
+        Some("c_int") => Some("int32"),
+        Some("c_long") => Some("int64"),
+        Some("c_char") => Some("int8"),
+        Some("c_size") => Some("usize"),
+        // A float base is not a legal C bitfield; reject so the struct drops.
+        Some("float32") | Some("float64") => None,
+        // Already an eligible fixed-width int / bool spelling (int8…uint64, the
+        // unsigned/short/long-long LP64 mappings, `bool`).
+        other => other,
+    }
+}
+
 /// If `s` names a record (`struct X`/`union X`/`enum X`/a tagless typedef'd
 /// record or enum), return the bare name to use inside a `cptr[...]`.
 fn record_like_name(s: &str, ctx: &TypeCtx) -> Option<String> {
@@ -261,6 +290,108 @@ fn record_like_name(s: &str, ctx: &TypeCtx) -> Option<String> {
         return Some(s.to_string());
     }
     None
+}
+
+/// Map a C function-pointer spelling `R (*)(A, B)` to a `cfn[(mapA, mapB) -> mapR]`
+/// (FFI-10a / #2273), or `None` to fall back to the opaque `cptr[cvoid]`.
+///
+/// `None` is returned for anything outside the faithfully-mappable subset: a
+/// pointer-to-array (`T (*)[N]`, no parameter list), a variadic function pointer
+/// (the C varargs ABI has no `cfn` form), or any parameter/return type that is
+/// itself unmappable. The caller keeps the slot pointer-width in every such case.
+fn map_fn_pointer(s: &str, ctx: &TypeCtx, depth: usize) -> Option<String> {
+    let (ret, params, variadic) = parse_fn_pointer(s)?;
+    if variadic {
+        return None;
+    }
+    let ret_ty = map_normalized(&normalize(&ret), ctx, Pos::Return, depth + 1).ok()?;
+    // A lone `void` parameter list is C for "no parameters".
+    let is_void_only = params.len() == 1 && params[0].trim() == "void";
+    let mut ps: Vec<String> = Vec::new();
+    if !is_void_only {
+        for p in &params {
+            let p = p.trim();
+            if p.is_empty() {
+                continue;
+            }
+            ps.push(map_normalized(&normalize(p), ctx, Pos::Param, depth + 1).ok()?);
+        }
+    }
+    Some(format!("cfn[({}) -> {ret_ty}]", ps.join(", ")))
+}
+
+/// Split a function-pointer spelling `R (*)(P1, P2)` into its return spelling,
+/// its parameter spellings, and whether it is variadic. Returns `None` when the
+/// spelling is not a plain function pointer (e.g. a pointer-to-array `(*)[N]`,
+/// which has no parameter list after the declarator).
+fn parse_fn_pointer(s: &str) -> Option<(String, Vec<String>, bool)> {
+    let star = s.find("(*")?;
+    let ret = s[..star].trim().to_string();
+    // Scan from the declarator's opening `(` to its matching `)` (the `(*)` or
+    // `(* name)` group), then the parameter group must follow.
+    let decl_close = matching_paren(s, star)?;
+    let rest = s[decl_close + 1..].trim_start();
+    if !rest.starts_with('(') {
+        // Pointer-to-array / pointer-to-member / anything without a `(params)`
+        // group after the declarator — not a function pointer we map.
+        return None;
+    }
+    let pclose = matching_paren(rest, 0)?;
+    let params_str = &rest[1..pclose];
+    let params = split_top_level_commas(params_str);
+    let variadic = params.iter().any(|p| p.trim() == "...");
+    let params: Vec<String> = params.into_iter().filter(|p| p.trim() != "...").collect();
+    Some((ret, params, variadic))
+}
+
+/// The index of the `)` matching the `(` at byte index `open` in `s`, or `None`
+/// if unbalanced. ASCII parens only (C type spellings are ASCII here).
+fn matching_paren(s: &str, open: usize) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.get(open) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut i = open;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Split a C parameter list on top-level commas (commas not nested inside
+/// parentheses or brackets), so a nested function-pointer or array parameter
+/// stays one element.
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                out.push(s[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let last = s[start..].trim();
+    if !last.is_empty() || !out.is_empty() {
+        out.push(s[start..].to_string());
+    }
+    out
 }
 
 /// A plain C identifier (what a typedef/record name looks like).
@@ -387,10 +518,57 @@ mod tests {
     }
 
     #[test]
-    fn function_pointer_field_is_opaque() {
-        // A function-pointer parameter/field stays pointer-width opaque in v1.
-        ok("void (*)(void *)", Pos::Field, "cptr[cvoid]");
-        ok("int (*)(int, int)", Pos::Param, "cptr[cvoid]");
+    fn function_pointer_maps_to_cfn() {
+        // FFI-10a (#2273): a function pointer whose signature is in the mappable
+        // subset becomes a faithful `cfn`, in any position.
+        ok("void (*)(void *)", Pos::Field, "cfn[(cptr[cvoid]) -> void]");
+        ok(
+            "int (*)(int, int)",
+            Pos::Param,
+            "cfn[(c_int, c_int) -> c_int]",
+        );
+        // A lone `void` parameter list is C for "no parameters".
+        ok("int (*)(void)", Pos::Param, "cfn[() -> c_int]");
+        ok("void (*)(void)", Pos::Field, "cfn[() -> void]");
+        // Parameters recurse through the full map (named handle, const char*).
+        ok(
+            "int (*)(struct P *, const char *)",
+            Pos::Param,
+            "cfn[(cptr[P], cstr) -> c_int]",
+        );
+        // The return type maps too (a pointer return).
+        ok("char *(*)(int)", Pos::Param, "cfn[(c_int) -> cptr[c_char]]");
+    }
+
+    #[test]
+    fn function_pointer_falls_back_to_opaque_when_unmappable() {
+        // A variadic function pointer has no `cfn` form (C varargs ABI).
+        ok("int (*)(const char *, ...)", Pos::Param, "cptr[cvoid]");
+        // A pointer-to-array is not a function pointer — stays pointer-width.
+        ok("int (*)[4]", Pos::Field, "cptr[cvoid]");
+        // An unmappable parameter type sinks the whole signature to opaque.
+        ok("void (*)(long double)", Pos::Param, "cptr[cvoid]");
+    }
+
+    #[test]
+    fn bitfield_base_maps_to_fixed_width() {
+        // c_* aliases are NOT bitfield-eligible, so they map to fixed-width ints.
+        assert_eq!(map_bitfield_base("int"), Some("int32"));
+        assert_eq!(map_bitfield_base("unsigned int"), Some("uint32"));
+        assert_eq!(map_bitfield_base("unsigned"), Some("uint32"));
+        assert_eq!(map_bitfield_base("short"), Some("int16"));
+        assert_eq!(map_bitfield_base("unsigned short"), Some("uint16"));
+        assert_eq!(map_bitfield_base("long"), Some("int64"));
+        assert_eq!(map_bitfield_base("char"), Some("int8"));
+        assert_eq!(map_bitfield_base("unsigned char"), Some("uint8"));
+        assert_eq!(map_bitfield_base("_Bool"), Some("bool"));
+        assert_eq!(map_bitfield_base("uint16_t"), Some("uint16"));
+        assert_eq!(map_bitfield_base("enum Color"), Some("int32"));
+        assert_eq!(map_bitfield_base("const int"), Some("int32"));
+        // Ineligible bases → None (the struct is dropped whole).
+        assert_eq!(map_bitfield_base("float"), None);
+        assert_eq!(map_bitfield_base("double"), None);
+        assert_eq!(map_bitfield_base("void *"), None);
     }
 
     #[test]

@@ -9,7 +9,9 @@
 //! front end and that `zap bindgen`'s hard errors carry their stable codes.
 
 use zapc::mcp::check::check_source;
-use zapc_bindgen::{generate_from_ast_json, GenOptions, IntDefine, LinkDirective, LinkKind};
+use zapc_bindgen::{
+    generate_from_ast_json, Define, DefineValue, GenOptions, LinkDirective, LinkKind,
+};
 
 const AST: &str = include_str!("../../bindgen/tests/fixtures/demo.ast.json");
 
@@ -23,13 +25,13 @@ fn generated() -> String {
     generate_from_ast_json(
         AST,
         vec![
-            IntDefine {
+            Define {
                 name: "DEMO_VERSION".into(),
-                value: 3,
+                value: DefineValue::Int(3),
             },
-            IntDefine {
+            Define {
                 name: "DEMO_FLAG".into(),
-                value: 16,
+                value: DefineValue::Int(16),
             },
         ],
         std::path::Path::new("demo.h"),

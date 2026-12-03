@@ -31,6 +31,25 @@ impl GlobSet {
         GlobSet { patterns }
     }
 
+    /// Parse an allowlist **file** body (FFI-10e / #2277): one pattern per line,
+    /// `#` line comments and blank lines ignored. A trailing `# …` comment on a
+    /// pattern line is stripped. Lets a large surface be selected from a checked-in
+    /// file instead of a long `--only` string.
+    pub fn parse_lines(body: &str) -> GlobSet {
+        let patterns = body
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .collect();
+        GlobSet { patterns }
+    }
+
+    /// Merge another set's patterns into this one (union of allowlists).
+    pub fn extend(&mut self, other: GlobSet) {
+        self.patterns.extend(other.patterns);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.patterns.is_empty()
     }
@@ -93,6 +112,25 @@ mod tests {
         assert!(!g.matches("Z_12")); // `?` is exactly one char
         assert!(!g.matches("inflate"));
         assert!(!g.matches(""));
+    }
+
+    #[test]
+    fn allowlist_file_lines_and_comments() {
+        let g = GlobSet::parse_lines(
+            "# an allowlist file\nSSL_*\n\n  ssl_ctx_new  # trailing comment\n# bare comment\n",
+        );
+        assert!(g.matches("SSL_connect"));
+        assert!(g.matches("ssl_ctx_new"));
+        assert!(!g.matches("BIO_new"));
+    }
+
+    #[test]
+    fn extend_unions_patterns() {
+        let mut g = GlobSet::parse("foo*");
+        g.extend(GlobSet::parse("bar"));
+        assert!(g.matches("foobar"));
+        assert!(g.matches("bar"));
+        assert!(!g.matches("baz"));
     }
 
     #[test]

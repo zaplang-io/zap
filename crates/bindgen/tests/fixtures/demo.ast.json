@@ -1,5 +1,5 @@
 {
-  "id": "0x7f9b2a836008",
+  "id": "0x7f7b0303f208",
   "kind": "TranslationUnitDecl",
   "loc": {},
   "range": {
@@ -8,7 +8,7 @@
   },
   "inner": [
     {
-      "id": "0x7f9b2a836be0",
+      "id": "0x7f7b0303fde0",
       "kind": "TypedefDecl",
       "loc": {},
       "range": {
@@ -22,7 +22,7 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a8365d0",
+          "id": "0x7f7b0303f7d0",
           "kind": "BuiltinType",
           "type": {
             "qualType": "__int128"
@@ -31,7 +31,7 @@
       ]
     },
     {
-      "id": "0x7f9b2a836c50",
+      "id": "0x7f7b0303fe50",
       "kind": "TypedefDecl",
       "loc": {},
       "range": {
@@ -45,7 +45,7 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a8365f0",
+          "id": "0x7f7b0303f7f0",
           "kind": "BuiltinType",
           "type": {
             "qualType": "unsigned __int128"
@@ -54,7 +54,7 @@
       ]
     },
     {
-      "id": "0x7f9b2a836f60",
+      "id": "0x7f7b03040160",
       "kind": "TypedefDecl",
       "loc": {},
       "range": {
@@ -68,13 +68,13 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a836d30",
+          "id": "0x7f7b0303ff30",
           "kind": "RecordType",
           "type": {
             "qualType": "struct __NSConstantString_tag"
           },
           "decl": {
-            "id": "0x7f9b2a836ca8",
+            "id": "0x7f7b0303fea8",
             "kind": "RecordDecl",
             "name": "__NSConstantString_tag"
           }
@@ -82,7 +82,7 @@
       ]
     },
     {
-      "id": "0x7f9b2a836888",
+      "id": "0x7f7b0303fa88",
       "kind": "TypedefDecl",
       "loc": {},
       "range": {
@@ -96,14 +96,14 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a836840",
+          "id": "0x7f7b0303fa40",
           "kind": "PointerType",
           "type": {
             "qualType": "char *"
           },
           "inner": [
             {
-              "id": "0x7f9b2a8360b0",
+              "id": "0x7f7b0303f2b0",
               "kind": "BuiltinType",
               "type": {
                 "qualType": "char"
@@ -114,7 +114,7 @@
       ]
     },
     {
-      "id": "0x7f9b2a836b70",
+      "id": "0x7f7b0303fd70",
       "kind": "TypedefDecl",
       "loc": {},
       "range": {
@@ -128,7 +128,7 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a836b20",
+          "id": "0x7f7b0303fd20",
           "kind": "ConstantArrayType",
           "type": {
             "qualType": "struct __va_list_tag[1]"
@@ -136,13 +136,13 @@
           "size": 1,
           "inner": [
             {
-              "id": "0x7f9b2a836960",
+              "id": "0x7f7b0303fb60",
               "kind": "RecordType",
               "type": {
                 "qualType": "struct __va_list_tag"
               },
               "decl": {
-                "id": "0x7f9b2a8368e0",
+                "id": "0x7f7b0303fae0",
                 "kind": "RecordDecl",
                 "name": "__va_list_tag"
               }
@@ -152,23 +152,23 @@
       ]
     },
     {
-      "id": "0x7f9b2a896e00",
+      "id": "0x7f7b03093400",
       "kind": "EnumDecl",
       "loc": {
-        "offset": 437,
+        "offset": 771,
         "file": "demo.h",
-        "line": 9,
+        "line": 15,
         "col": 6,
         "tokLen": 11
       },
       "range": {
         "begin": {
-          "offset": 432,
+          "offset": 766,
           "col": 1,
           "tokLen": 4
         },
         "end": {
-          "offset": 484,
+          "offset": 818,
           "col": 53,
           "tokLen": 1
         }
@@ -176,21 +176,21 @@
       "name": "demo_status",
       "inner": [
         {
-          "id": "0x7f9b2a896ec0",
+          "id": "0x7f7b030934c0",
           "kind": "EnumConstantDecl",
           "loc": {
-            "offset": 451,
+            "offset": 785,
             "col": 20,
             "tokLen": 7
           },
           "range": {
             "begin": {
-              "offset": 451,
+              "offset": 785,
               "col": 20,
               "tokLen": 7
             },
             "end": {
-              "offset": 451,
+              "offset": 785,
               "col": 20,
               "tokLen": 7
             }
@@ -201,21 +201,21 @@
           }
         },
         {
-          "id": "0x7f9b2a896f58",
+          "id": "0x7f7b03093558",
           "kind": "EnumConstantDecl",
           "loc": {
-            "offset": 460,
+            "offset": 794,
             "col": 29,
             "tokLen": 8
           },
           "range": {
             "begin": {
-              "offset": 460,
+              "offset": 794,
               "col": 29,
               "tokLen": 8
             },
             "end": {
-              "offset": 471,
+              "offset": 805,
               "col": 40,
               "tokLen": 1
             }
@@ -226,16 +226,16 @@
           },
           "inner": [
             {
-              "id": "0x7f9b2a896f38",
+              "id": "0x7f7b03093538",
               "kind": "ConstantExpr",
               "range": {
                 "begin": {
-                  "offset": 471,
+                  "offset": 805,
                   "col": 40,
                   "tokLen": 1
                 },
                 "end": {
-                  "offset": 471,
+                  "offset": 805,
                   "col": 40,
                   "tokLen": 1
                 }
@@ -247,16 +247,16 @@
               "value": "5",
               "inner": [
                 {
-                  "id": "0x7f9b2a896f18",
+                  "id": "0x7f7b03093518",
                   "kind": "IntegerLiteral",
                   "range": {
                     "begin": {
-                      "offset": 471,
+                      "offset": 805,
                       "col": 40,
                       "tokLen": 1
                     },
                     "end": {
-                      "offset": 471,
+                      "offset": 805,
                       "col": 40,
                       "tokLen": 1
                     }
@@ -272,21 +272,21 @@
           ]
         },
         {
-          "id": "0x7f9b2a896fb0",
+          "id": "0x7f7b030935b0",
           "kind": "EnumConstantDecl",
           "loc": {
-            "offset": 474,
+            "offset": 808,
             "col": 43,
             "tokLen": 9
           },
           "range": {
             "begin": {
-              "offset": 474,
+              "offset": 808,
               "col": 43,
               "tokLen": 9
             },
             "end": {
-              "offset": 474,
+              "offset": 808,
               "col": 43,
               "tokLen": 9
             }
@@ -299,23 +299,23 @@
       ]
     },
     {
-      "id": "0x7f9b2a897008",
+      "id": "0x7f7b03093608",
       "kind": "RecordDecl",
       "loc": {
-        "offset": 495,
-        "line": 11,
+        "offset": 829,
+        "line": 17,
         "col": 8,
         "tokLen": 10
       },
       "range": {
         "begin": {
-          "offset": 488,
+          "offset": 822,
           "col": 1,
           "tokLen": 6
         },
         "end": {
-          "offset": 554,
-          "line": 15,
+          "offset": 888,
+          "line": 21,
           "col": 1,
           "tokLen": 1
         }
@@ -325,22 +325,22 @@
       "completeDefinition": true,
       "inner": [
         {
-          "id": "0x7f9b2a8970c8",
+          "id": "0x7f7b030936c8",
           "kind": "FieldDecl",
           "loc": {
-            "offset": 516,
-            "line": 12,
+            "offset": 850,
+            "line": 18,
             "col": 9,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 512,
+              "offset": 846,
               "col": 5,
               "tokLen": 3
             },
             "end": {
-              "offset": 516,
+              "offset": 850,
               "col": 9,
               "tokLen": 1
             }
@@ -351,22 +351,22 @@
           }
         },
         {
-          "id": "0x7f9b2a897130",
+          "id": "0x7f7b03093730",
           "kind": "FieldDecl",
           "loc": {
-            "offset": 528,
-            "line": 13,
+            "offset": 862,
+            "line": 19,
             "col": 10,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 523,
+              "offset": 857,
               "col": 5,
               "tokLen": 4
             },
             "end": {
-              "offset": 528,
+              "offset": 862,
               "col": 10,
               "tokLen": 1
             }
@@ -377,22 +377,22 @@
           }
         },
         {
-          "id": "0x7f9b2a897198",
+          "id": "0x7f7b03093798",
           "kind": "FieldDecl",
           "loc": {
-            "offset": 547,
-            "line": 14,
+            "offset": 881,
+            "line": 20,
             "col": 17,
             "tokLen": 5
           },
           "range": {
             "begin": {
-              "offset": 535,
+              "offset": 869,
               "col": 5,
               "tokLen": 5
             },
             "end": {
-              "offset": 547,
+              "offset": 881,
               "col": 17,
               "tokLen": 5
             }
@@ -405,22 +405,22 @@
       ]
     },
     {
-      "id": "0x7f9b2a8971e8",
+      "id": "0x7f7b030937e8",
       "kind": "RecordDecl",
       "loc": {
-        "offset": 565,
-        "line": 17,
+        "offset": 899,
+        "line": 23,
         "col": 8,
         "tokLen": 8
       },
       "range": {
         "begin": {
-          "offset": 558,
+          "offset": 892,
           "col": 1,
           "tokLen": 6
         },
         "end": {
-          "offset": 565,
+          "offset": 899,
           "col": 8,
           "tokLen": 8
         }
@@ -429,22 +429,518 @@
       "tagUsed": "struct"
     },
     {
-      "id": "0x7f9b2a897408",
+      "id": "0x7f7b03093890",
+      "kind": "RecordDecl",
+      "loc": {
+        "offset": 1051,
+        "line": 26,
+        "col": 8,
+        "tokLen": 10
+      },
+      "range": {
+        "begin": {
+          "offset": 1044,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 1114,
+          "line": 29,
+          "col": 1,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_flags",
+      "tagUsed": "struct",
+      "completeDefinition": true,
+      "inner": [
+        {
+          "id": "0x7f7b03093988",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1081,
+            "line": 27,
+            "col": 18,
+            "tokLen": 2
+          },
+          "range": {
+            "begin": {
+              "offset": 1068,
+              "col": 5,
+              "tokLen": 8
+            },
+            "end": {
+              "offset": 1086,
+              "col": 23,
+              "tokLen": 1
+            }
+          },
+          "name": "lo",
+          "type": {
+            "qualType": "unsigned int"
+          },
+          "isBitfield": true,
+          "inner": [
+            {
+              "id": "0x7f7b03093968",
+              "kind": "ConstantExpr",
+              "range": {
+                "begin": {
+                  "offset": 1086,
+                  "col": 23,
+                  "tokLen": 1
+                },
+                "end": {
+                  "offset": 1086,
+                  "col": 23,
+                  "tokLen": 1
+                }
+              },
+              "type": {
+                "qualType": "int"
+              },
+              "valueCategory": "prvalue",
+              "value": "3",
+              "inner": [
+                {
+                  "id": "0x7f7b03093930",
+                  "kind": "IntegerLiteral",
+                  "range": {
+                    "begin": {
+                      "offset": 1086,
+                      "col": 23,
+                      "tokLen": 1
+                    },
+                    "end": {
+                      "offset": 1086,
+                      "col": 23,
+                      "tokLen": 1
+                    }
+                  },
+                  "type": {
+                    "qualType": "int"
+                  },
+                  "valueCategory": "prvalue",
+                  "value": "3"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "id": "0x7f7b03093a30",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1106,
+            "line": 28,
+            "col": 18,
+            "tokLen": 2
+          },
+          "range": {
+            "begin": {
+              "offset": 1093,
+              "col": 5,
+              "tokLen": 8
+            },
+            "end": {
+              "offset": 1111,
+              "col": 23,
+              "tokLen": 1
+            }
+          },
+          "name": "hi",
+          "type": {
+            "qualType": "unsigned int"
+          },
+          "isBitfield": true,
+          "inner": [
+            {
+              "id": "0x7f7b03093a10",
+              "kind": "ConstantExpr",
+              "range": {
+                "begin": {
+                  "offset": 1111,
+                  "col": 23,
+                  "tokLen": 1
+                },
+                "end": {
+                  "offset": 1111,
+                  "col": 23,
+                  "tokLen": 1
+                }
+              },
+              "type": {
+                "qualType": "int"
+              },
+              "valueCategory": "prvalue",
+              "value": "5",
+              "inner": [
+                {
+                  "id": "0x7f7b030939d8",
+                  "kind": "IntegerLiteral",
+                  "range": {
+                    "begin": {
+                      "offset": 1111,
+                      "col": 23,
+                      "tokLen": 1
+                    },
+                    "end": {
+                      "offset": 1111,
+                      "col": 23,
+                      "tokLen": 1
+                    }
+                  },
+                  "type": {
+                    "qualType": "int"
+                  },
+                  "valueCategory": "prvalue",
+                  "value": "5"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "0x7f7b03093a80",
+      "kind": "RecordDecl",
+      "loc": {
+        "offset": 1204,
+        "line": 32,
+        "col": 8,
+        "tokLen": 9
+      },
+      "range": {
+        "begin": {
+          "offset": 1197,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 1285,
+          "line": 38,
+          "col": 1,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_pair",
+      "tagUsed": "struct",
+      "completeDefinition": true,
+      "inner": [
+        {
+          "id": "0x7f7b03093b38",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1224,
+            "line": 33,
+            "col": 9,
+            "tokLen": 3
+          },
+          "range": {
+            "begin": {
+              "offset": 1220,
+              "col": 5,
+              "tokLen": 3
+            },
+            "end": {
+              "offset": 1224,
+              "col": 9,
+              "tokLen": 3
+            }
+          },
+          "name": "tag",
+          "type": {
+            "qualType": "int"
+          }
+        },
+        {
+          "id": "0x7f7b03093b88",
+          "kind": "RecordDecl",
+          "loc": {
+            "offset": 1233,
+            "line": 34,
+            "col": 5,
+            "tokLen": 6
+          },
+          "range": {
+            "begin": {
+              "offset": 1233,
+              "col": 5,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 1276,
+              "line": 37,
+              "col": 5,
+              "tokLen": 1
+            }
+          },
+          "tagUsed": "struct",
+          "completeDefinition": true,
+          "inner": [
+            {
+              "id": "0x7f7b03093c48",
+              "kind": "FieldDecl",
+              "loc": {
+                "offset": 1254,
+                "line": 35,
+                "col": 13,
+                "tokLen": 1
+              },
+              "range": {
+                "begin": {
+                  "offset": 1250,
+                  "col": 9,
+                  "tokLen": 3
+                },
+                "end": {
+                  "offset": 1254,
+                  "col": 13,
+                  "tokLen": 1
+                }
+              },
+              "name": "a",
+              "type": {
+                "qualType": "int"
+              }
+            },
+            {
+              "id": "0x7f7b03093cb0",
+              "kind": "FieldDecl",
+              "loc": {
+                "offset": 1269,
+                "line": 36,
+                "col": 13,
+                "tokLen": 1
+              },
+              "range": {
+                "begin": {
+                  "offset": 1265,
+                  "col": 9,
+                  "tokLen": 3
+                },
+                "end": {
+                  "offset": 1269,
+                  "col": 13,
+                  "tokLen": 1
+                }
+              },
+              "name": "b",
+              "type": {
+                "qualType": "int"
+              }
+            }
+          ]
+        },
+        {
+          "id": "0x7f7b03093d58",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1278,
+            "line": 37,
+            "col": 7,
+            "tokLen": 5
+          },
+          "range": {
+            "begin": {
+              "offset": 1233,
+              "line": 34,
+              "col": 5,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 1278,
+              "line": 37,
+              "col": 7,
+              "tokLen": 5
+            }
+          },
+          "name": "inner",
+          "type": {
+            "desugaredQualType": "struct demo_pair::(unnamed at demo.h:34:5)",
+            "qualType": "struct (unnamed struct at demo.h:34:5)"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f7b03093da8",
+      "kind": "RecordDecl",
+      "loc": {
+        "offset": 1370,
+        "line": 41,
+        "col": 8,
+        "tokLen": 10
+      },
+      "range": {
+        "begin": {
+          "offset": 1363,
+          "col": 1,
+          "tokLen": 6
+        },
+        "end": {
+          "offset": 1444,
+          "line": 44,
+          "col": 1,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_hooks",
+      "tagUsed": "struct",
+      "completeDefinition": true,
+      "inner": [
+        {
+          "id": "0x7f7b03093fe0",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1395,
+            "line": 42,
+            "col": 13,
+            "tokLen": 5
+          },
+          "range": {
+            "begin": {
+              "offset": 1387,
+              "col": 5,
+              "tokLen": 4
+            },
+            "end": {
+              "offset": 1415,
+              "col": 33,
+              "tokLen": 1
+            }
+          },
+          "name": "alloc",
+          "type": {
+            "qualType": "void *(*)(unsigned long)"
+          }
+        },
+        {
+          "id": "0x7f7b030941b8",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1429,
+            "line": 43,
+            "col": 12,
+            "tokLen": 4
+          },
+          "range": {
+            "begin": {
+              "offset": 1422,
+              "col": 5,
+              "tokLen": 4
+            },
+            "end": {
+              "offset": 1441,
+              "col": 24,
+              "tokLen": 1
+            }
+          },
+          "name": "free",
+          "type": {
+            "qualType": "void (*)(void *)"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f7b03094208",
+      "kind": "RecordDecl",
+      "loc": {
+        "offset": 1527,
+        "line": 47,
+        "col": 7,
+        "tokLen": 12
+      },
+      "range": {
+        "begin": {
+          "offset": 1521,
+          "col": 1,
+          "tokLen": 5
+        },
+        "end": {
+          "offset": 1566,
+          "line": 50,
+          "col": 1,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_variant",
+      "tagUsed": "union",
+      "completeDefinition": true,
+      "inner": [
+        {
+          "id": "0x7f7b030942c8",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1550,
+            "line": 48,
+            "col": 9,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 1546,
+              "col": 5,
+              "tokLen": 3
+            },
+            "end": {
+              "offset": 1550,
+              "col": 9,
+              "tokLen": 1
+            }
+          },
+          "name": "i",
+          "type": {
+            "qualType": "int"
+          }
+        },
+        {
+          "id": "0x7f7b03094330",
+          "kind": "FieldDecl",
+          "loc": {
+            "offset": 1563,
+            "line": 49,
+            "col": 11,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 1557,
+              "col": 5,
+              "tokLen": 5
+            },
+            "end": {
+              "offset": 1563,
+              "col": 11,
+              "tokLen": 1
+            }
+          },
+          "name": "f",
+          "type": {
+            "qualType": "float"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f7b030944f8",
       "kind": "FunctionDecl",
       "loc": {
-        "offset": 626,
-        "line": 19,
+        "offset": 1574,
+        "line": 52,
         "col": 5,
         "tokLen": 8
       },
       "range": {
         "begin": {
-          "offset": 622,
+          "offset": 1570,
           "col": 1,
           "tokLen": 3
         },
         "end": {
-          "offset": 647,
+          "offset": 1595,
           "col": 26,
           "tokLen": 1
         }
@@ -456,21 +952,21 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a8972a8",
+          "id": "0x7f7b03094398",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 639,
+            "offset": 1587,
             "col": 18,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 635,
+              "offset": 1583,
               "col": 14,
               "tokLen": 3
             },
             "end": {
-              "offset": 639,
+              "offset": 1587,
               "col": 18,
               "tokLen": 1
             }
@@ -481,21 +977,21 @@
           }
         },
         {
-          "id": "0x7f9b2a897328",
+          "id": "0x7f7b03094418",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 646,
+            "offset": 1594,
             "col": 25,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 642,
+              "offset": 1590,
               "col": 21,
               "tokLen": 3
             },
             "end": {
-              "offset": 646,
+              "offset": 1594,
               "col": 25,
               "tokLen": 1
             }
@@ -508,22 +1004,22 @@
       ]
     },
     {
-      "id": "0x7f9b2a897768",
+      "id": "0x7f7b03094858",
       "kind": "FunctionDecl",
       "loc": {
-        "offset": 657,
-        "line": 20,
+        "offset": 1605,
+        "line": 53,
         "col": 8,
         "tokLen": 10
       },
       "range": {
         "begin": {
-          "offset": 650,
+          "offset": 1598,
           "col": 1,
           "tokLen": 6
         },
         "end": {
-          "offset": 703,
+          "offset": 1651,
           "col": 54,
           "tokLen": 1
         }
@@ -535,21 +1031,21 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a8975c8",
+          "id": "0x7f7b030946b8",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 687,
+            "offset": 1635,
             "col": 38,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 668,
+              "offset": 1616,
               "col": 19,
               "tokLen": 6
             },
             "end": {
-              "offset": 687,
+              "offset": 1635,
               "col": 38,
               "tokLen": 1
             }
@@ -560,21 +1056,21 @@
           }
         },
         {
-          "id": "0x7f9b2a897648",
+          "id": "0x7f7b03094738",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 697,
+            "offset": 1645,
             "col": 48,
             "tokLen": 6
           },
           "range": {
             "begin": {
-              "offset": 690,
+              "offset": 1638,
               "col": 41,
               "tokLen": 6
             },
             "end": {
-              "offset": 697,
+              "offset": 1645,
               "col": 48,
               "tokLen": 6
             }
@@ -587,22 +1083,22 @@
       ]
     },
     {
-      "id": "0x7f9b2a8979e8",
+      "id": "0x7f7b03094ad8",
       "kind": "FunctionDecl",
       "loc": {
-        "offset": 723,
-        "line": 21,
+        "offset": 1671,
+        "line": 54,
         "col": 18,
         "tokLen": 9
       },
       "range": {
         "begin": {
-          "offset": 706,
+          "offset": 1654,
           "col": 1,
           "tokLen": 6
         },
         "end": {
-          "offset": 749,
+          "offset": 1697,
           "col": 44,
           "tokLen": 1
         }
@@ -614,21 +1110,21 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a897838",
+          "id": "0x7f7b03094928",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 745,
+            "offset": 1693,
             "col": 40,
             "tokLen": 4
           },
           "range": {
             "begin": {
-              "offset": 733,
+              "offset": 1681,
               "col": 28,
               "tokLen": 5
             },
             "end": {
-              "offset": 745,
+              "offset": 1693,
               "col": 40,
               "tokLen": 4
             }
@@ -641,22 +1137,22 @@
       ]
     },
     {
-      "id": "0x7f9b2a897bd0",
+      "id": "0x7f7b03094cc0",
       "kind": "FunctionDecl",
       "loc": {
-        "offset": 757,
-        "line": 22,
+        "offset": 1705,
+        "line": 55,
         "col": 6,
         "tokLen": 10
       },
       "range": {
         "begin": {
-          "offset": 752,
+          "offset": 1700,
           "col": 1,
           "tokLen": 4
         },
         "end": {
-          "offset": 786,
+          "offset": 1734,
           "col": 35,
           "tokLen": 1
         }
@@ -668,21 +1164,21 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a897ac0",
+          "id": "0x7f7b03094bb0",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 785,
+            "offset": 1733,
             "col": 34,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 768,
+              "offset": 1716,
               "col": 17,
               "tokLen": 6
             },
             "end": {
-              "offset": 785,
+              "offset": 1733,
               "col": 34,
               "tokLen": 1
             }
@@ -695,22 +1191,22 @@
       ]
     },
     {
-      "id": "0x7f9b2a897e00",
+      "id": "0x7f7b03094ea8",
       "kind": "FunctionDecl",
       "loc": {
-        "offset": 798,
-        "line": 23,
+        "offset": 1746,
+        "line": 56,
         "col": 10,
         "tokLen": 10
       },
       "range": {
         "begin": {
-          "offset": 789,
+          "offset": 1737,
           "col": 1,
           "tokLen": 8
         },
         "end": {
-          "offset": 828,
+          "offset": 1776,
           "col": 40,
           "tokLen": 1
         }
@@ -722,21 +1218,21 @@
       },
       "inner": [
         {
-          "id": "0x7f9b2a897ca0",
+          "id": "0x7f7b03094d90",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 827,
+            "offset": 1775,
             "col": 39,
             "tokLen": 1
           },
           "range": {
             "begin": {
-              "offset": 809,
+              "offset": 1757,
               "col": 21,
               "tokLen": 6
             },
             "end": {
-              "offset": 827,
+              "offset": 1775,
               "col": 39,
               "tokLen": 1
             }
@@ -749,22 +1245,101 @@
       ]
     },
     {
-      "id": "0x7f9b2a897fa0",
+      "id": "0x7f7b030952e0",
       "kind": "FunctionDecl",
       "loc": {
-        "offset": 835,
-        "line": 24,
+        "offset": 1836,
+        "line": 58,
+        "col": 6,
+        "tokLen": 9
+      },
+      "range": {
+        "begin": {
+          "offset": 1831,
+          "col": 1,
+          "tokLen": 4
+        },
+        "end": {
+          "offset": 1890,
+          "col": 60,
+          "tokLen": 1
+        }
+      },
+      "name": "demo_each",
+      "mangledName": "_demo_each",
+      "type": {
+        "qualType": "void (struct demo_point *, int (*)(int, int))"
+      },
+      "inner": [
+        {
+          "id": "0x7f7b03094f80",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 1865,
+            "col": 35,
+            "tokLen": 1
+          },
+          "range": {
+            "begin": {
+              "offset": 1846,
+              "col": 16,
+              "tokLen": 6
+            },
+            "end": {
+              "offset": 1865,
+              "col": 35,
+              "tokLen": 1
+            }
+          },
+          "name": "p",
+          "type": {
+            "qualType": "struct demo_point *"
+          }
+        },
+        {
+          "id": "0x7f7b030951c8",
+          "kind": "ParmVarDecl",
+          "loc": {
+            "offset": 1874,
+            "col": 44,
+            "tokLen": 5
+          },
+          "range": {
+            "begin": {
+              "offset": 1868,
+              "col": 38,
+              "tokLen": 3
+            },
+            "end": {
+              "offset": 1889,
+              "col": 59,
+              "tokLen": 1
+            }
+          },
+          "name": "visit",
+          "type": {
+            "qualType": "int (*)(int, int)"
+          }
+        }
+      ]
+    },
+    {
+      "id": "0x7f7b030954e0",
+      "kind": "FunctionDecl",
+      "loc": {
+        "offset": 1897,
+        "line": 59,
         "col": 5,
         "tokLen": 11
       },
       "range": {
         "begin": {
-          "offset": 831,
+          "offset": 1893,
           "col": 1,
           "tokLen": 3
         },
         "end": {
-          "offset": 867,
+          "offset": 1929,
           "col": 37,
           "tokLen": 1
         }
@@ -777,21 +1352,21 @@
       "variadic": true,
       "inner": [
         {
-          "id": "0x7f9b2a897ec8",
+          "id": "0x7f7b03095400",
           "kind": "ParmVarDecl",
           "loc": {
-            "offset": 859,
+            "offset": 1921,
             "col": 29,
             "tokLen": 3
           },
           "range": {
             "begin": {
-              "offset": 847,
+              "offset": 1909,
               "col": 17,
               "tokLen": 5
             },
             "end": {
-              "offset": 859,
+              "offset": 1921,
               "col": 29,
               "tokLen": 3
             }

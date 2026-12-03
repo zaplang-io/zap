@@ -796,9 +796,17 @@ Proposed epic: **"C FFI (D-0012)"**. Sub-issues, ordered by dependency:
     dependency, no libclang; `clang` is a generate-time requirement only. v1 is a
     curated subset (functions, simple structs, typedefs, int enums/`#define`s)
     under the LP64 model; an unsupported construct degrades to a skip-with-`#
-    NOTE:` comment, never an unsound binding. Function pointers → `cfn`, unions/
-    anonymous aggregates/bitfields, function-like/non-int macros, varargs, and
-    real system-header robustness are tracked follow-ups (FFI-10a..e).*
+    NOTE:` comment, never an unsound binding. **Breadth shipped (FFI-10a..e,
+    #2273-#2277):** function pointers → `cfn` (in parameters, returns, and
+    `@repr(c)` fields); all-bitfield structs → `@repr(c) value struct` (the I#173
+    subset) and anonymous nested aggregates → synthesized `@repr(c)` records;
+    string/float object-like `#define`s → `const str`/`const float64`; transitive
+    record/enum/typedef dependencies pulled from included headers, with an
+    `--allowlist-file` for large surfaces. By design, **unions are not bound by
+    value** (no Zap union type — a union is noted and usable only behind a
+    pointer) and **variadic C functions are not bound** (no safe variadic-`extern`
+    form); each is skipped with an explanatory `# NOTE:`. Function-like macros and
+    real system-header libclang ingestion remain out of scope.*
 12. **FFI-11 · (experimental) segregated C arena** (§9 option 3, §A) — *shipped
     (#551). `a.c_allocator()` on a `with arena(...)` handle returns a `CArena` whose
     `.opaque()` token routes a trusted leaf library's allocations into the #553

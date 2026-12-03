@@ -12,7 +12,7 @@
 //! build the `zap` compiler or to build a project that *uses* a generated
 //! binding (that binding is committed source).
 
-use crate::emit::IntDefine;
+use crate::emit::{Define, DefineValue};
 use crate::error::{BindgenError, Fail};
 use std::path::Path;
 use std::process::Command;
@@ -69,13 +69,10 @@ pub fn ast_dump(clang: &str, header: &Path, extra: &[String]) -> Result<String, 
     run_capture(&mut cmd, clang).map(|(stdout, _)| stdout)
 }
 
-/// Run clang to dump all active macros, and return the object-like integer
-/// `#define`s declared by the header (baseline compiler/CLI macros subtracted).
-pub fn int_defines(
-    clang: &str,
-    header: &Path,
-    extra: &[String],
-) -> Result<Vec<IntDefine>, BindgenError> {
+/// Run clang to dump all active macros, and return the object-like `#define`s
+/// declared by the header whose body is a single integer / string / float
+/// literal (baseline compiler/CLI macros subtracted).
+pub fn defines(clang: &str, header: &Path, extra: &[String]) -> Result<Vec<Define>, BindgenError> {
     // Header macros.
     let mut cmd = Command::new(clang);
     cmd.args(["-x", "c", "-dM", "-E"]);
@@ -97,8 +94,11 @@ pub fn int_defines(
     Ok(parse_defines(&header_dump, &baseline))
 }
 
-/// Parse `#define` lines, keeping object-like integer macros not in `baseline`.
-pub fn parse_defines(header_dump: &str, baseline: &str) -> Vec<IntDefine> {
+/// Parse `#define` lines, keeping object-like macros (not in `baseline`) whose
+/// body is a single integer, string, or float literal (FFI-10c / #2275).
+/// Function-like macros, multi-token/expression bodies, and bodies that are not
+/// a single literal are dropped.
+pub fn parse_defines(header_dump: &str, baseline: &str) -> Vec<Define> {
     let base_names: std::collections::BTreeSet<&str> =
         baseline.lines().filter_map(define_name).collect();
 
@@ -123,14 +123,30 @@ pub fn parse_defines(header_dump: &str, baseline: &str) -> Vec<IntDefine> {
         if nm.contains('(') {
             continue; // function-like macro
         }
-        if let Some(v) = parse_int_literal(body) {
-            out.push(IntDefine {
+        if let Some(value) = parse_define_value(body) {
+            out.push(Define {
                 name: nm.to_string(),
-                value: v,
+                value,
             });
         }
     }
     out
+}
+
+/// Classify a `#define` body as a single integer / string / float literal, or
+/// `None` for a function-like, multi-token, or expression body. Integer is tried
+/// first (so `0x10` is an int, not mis-read), then string, then float.
+fn parse_define_value(body: &str) -> Option<DefineValue> {
+    if let Some(v) = parse_int_literal(body) {
+        return Some(DefineValue::Int(v));
+    }
+    if let Some(lit) = parse_str_literal(body) {
+        return Some(DefineValue::Str(lit));
+    }
+    if let Some(lit) = parse_float_literal(body) {
+        return Some(DefineValue::Float(lit));
+    }
+    None
 }
 
 /// The macro name of a `#define NAME ...` line (object- or function-like),
@@ -177,6 +193,67 @@ fn parse_int_literal(body: &str) -> Option<i64> {
     Some(if neg { -mag } else { mag })
 }
 
+/// Recognize a C body that is a **single** string literal (`"text"`), returning
+/// it verbatim **with** its surrounding quotes for direct re-emission as a Zap
+/// string literal (C and Zap share the `\n`/`\t`/`\\`/`\"` escape basics). A
+/// prefixed (`L"…"`, `u8"…"`), concatenated (`"a" "b"`), or otherwise non-single
+/// literal body is rejected (returns `None`) rather than mis-emitted.
+fn parse_str_literal(body: &str) -> Option<String> {
+    let s = body.trim();
+    // Must be a bare double-quoted literal: starts and ends with an *unescaped*
+    // `"`, with no unescaped `"` in between (which would be concatenation or a
+    // trailing token). No `L`/`u`/`U`/`u8` encoding prefix in v1.
+    if s.len() < 2 || !s.starts_with('"') || !s.ends_with('"') {
+        return None;
+    }
+    let inner = &s[1..s.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,     // skip an escape pair
+            b'"' => return None, // an unescaped inner quote ⇒ not a single literal
+            _ => i += 1,
+        }
+    }
+    // A trailing backslash would have consumed the closing quote in the scan
+    // above (odd length run); guard it so the literal is well-formed.
+    if inner.ends_with('\\') && !inner.ends_with("\\\\") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Recognize a C body that is a **single** floating-point literal (`3.14`,
+/// `1.5e-3`, `.5`, `2.`, `6.022e23`, with an optional `f`/`F`/`l`/`L` suffix),
+/// returning its spelling with the suffix stripped (Zap's `FLOAT` grammar accepts
+/// the same forms). A hex float, an integer (handled earlier), or a multi-token
+/// expression is rejected.
+fn parse_float_literal(body: &str) -> Option<String> {
+    let s = body.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // A leading sign is allowed; everything else must be digits, one dot, and an
+    // optional decimal exponent — no spaces, operators, or hex.
+    let core = s.strip_prefix(['-', '+']).unwrap_or(s);
+    // Strip a single float suffix.
+    let stripped = core.strip_suffix(['f', 'F', 'l', 'L']).unwrap_or(core);
+    if stripped.contains(['x', 'X']) {
+        return None; // hex float — out of scope
+    }
+    let has_dot = stripped.contains('.');
+    let has_exp = stripped.contains(['e', 'E']);
+    if !has_dot && !has_exp {
+        return None; // an integer (already tried) or a bare identifier
+    }
+    // Validate it parses as an f64 (rejects `1.2.3`, `1e`, stray chars, …).
+    let sign = if s.starts_with('-') { "-" } else { "" };
+    let candidate = format!("{sign}{stripped}");
+    candidate.parse::<f64>().ok()?;
+    Some(candidate)
+}
+
 /// Spawn `cmd`, capturing stdout/stderr; map failures to the tool's codes.
 fn run_capture(cmd: &mut Command, clang: &str) -> Result<(String, String), BindgenError> {
     let output = cmd.output().map_err(|e| {
@@ -201,35 +278,88 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_header_int_defines_only() {
+    fn keeps_int_string_and_float_object_like_defines() {
         let header = "#define __STDC__ 1\n#define WIDTH 10\n#define NAME \"hi\"\n\
                       #define MAX(a,b) ((a)>(b)?(a):(b))\n#define HEX 0x1F\n\
-                      #define NEG -3\n#define OCT 0777\n#define EXPR (1+2)\n";
+                      #define NEG -3\n#define OCT 0777\n#define EXPR (1+2)\n\
+                      #define PI 3.14159\n#define SCALE 1.5e-3\n#define VER \"1.2.0\"\n\
+                      #define CONCAT \"a\" \"b\"\n#define BIG 2.0f\n";
         let baseline = "#define __STDC__ 1\n";
         let mut got = parse_defines(header, baseline);
         got.sort_by(|a, b| a.name.cmp(&b.name));
         assert_eq!(
             got,
             vec![
-                IntDefine {
+                Define {
+                    name: "BIG".into(),
+                    value: DefineValue::Float("2.0".into())
+                },
+                Define {
                     name: "HEX".into(),
-                    value: 31
+                    value: DefineValue::Int(31)
                 },
-                IntDefine {
+                Define {
+                    name: "NAME".into(),
+                    value: DefineValue::Str("\"hi\"".into())
+                },
+                Define {
                     name: "NEG".into(),
-                    value: -3
+                    value: DefineValue::Int(-3)
                 },
-                IntDefine {
+                Define {
                     name: "OCT".into(),
-                    value: 0o777
+                    value: DefineValue::Int(0o777)
                 },
-                IntDefine {
+                Define {
+                    name: "PI".into(),
+                    value: DefineValue::Float("3.14159".into())
+                },
+                Define {
+                    name: "SCALE".into(),
+                    value: DefineValue::Float("1.5e-3".into())
+                },
+                Define {
+                    name: "VER".into(),
+                    value: DefineValue::Str("\"1.2.0\"".into())
+                },
+                Define {
                     name: "WIDTH".into(),
-                    value: 10
+                    value: DefineValue::Int(10)
                 },
             ],
-            "string/function-like/expression/baseline macros all dropped"
+            "int/string/float literals kept; function-like, expression, \
+             concatenated-string, and baseline macros all dropped"
         );
+    }
+
+    #[test]
+    fn str_literal_forms() {
+        assert_eq!(parse_str_literal("\"hi\""), Some("\"hi\"".into()));
+        assert_eq!(
+            parse_str_literal("\"with \\\"quote\\\"\""),
+            Some("\"with \\\"quote\\\"\"".into())
+        );
+        // Not single literals / unsupported.
+        assert_eq!(parse_str_literal("\"a\" \"b\""), None); // concatenation
+        assert_eq!(parse_str_literal("L\"wide\""), None); // encoding prefix
+        assert_eq!(parse_str_literal("\"a\" x"), None); // trailing token
+        assert_eq!(parse_str_literal("notquoted"), None);
+    }
+
+    #[test]
+    fn float_literal_forms() {
+        assert_eq!(parse_float_literal("3.14159"), Some("3.14159".into()));
+        assert_eq!(parse_float_literal("1.5e-3"), Some("1.5e-3".into()));
+        assert_eq!(parse_float_literal(".5"), Some(".5".into()));
+        assert_eq!(parse_float_literal("2."), Some("2.".into()));
+        assert_eq!(parse_float_literal("6.022e23"), Some("6.022e23".into()));
+        assert_eq!(parse_float_literal("2.0f"), Some("2.0".into()));
+        assert_eq!(parse_float_literal("-1.5"), Some("-1.5".into()));
+        // Not floats.
+        assert_eq!(parse_float_literal("10"), None); // integer
+        assert_eq!(parse_float_literal("0x1p4"), None); // hex float, out of scope
+        assert_eq!(parse_float_literal("1.0 + 2.0"), None); // expression
+        assert_eq!(parse_float_literal("scale"), None); // identifier with 'e'
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! comment naming why. Pointer fields whose pointee we cannot map are kept as
 //! `cptr[cvoid]` (pointer-width, so the layout stays correct).
 
-use crate::ctype::{map_type, Pos, TypeCtx};
+use crate::ctype::{map_bitfield_base, map_type, Pos, TypeCtx};
 use crate::glob::GlobSet;
 use crate::model::{CDecl, Unit};
 
@@ -39,11 +39,27 @@ impl LinkKind {
     }
 }
 
-/// An integer `#define NAME value` harvested from `clang -dM -E`.
+/// An object-like `#define NAME value` harvested from `clang -dM -E` whose body
+/// is a single literal the generator can emit as a module `const` (FFI-10c /
+/// #2275). Integer, string, and float literals are kept; function-like macros,
+/// multi-token bodies, and expression bodies are dropped.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct IntDefine {
+pub struct Define {
     pub name: String,
-    pub value: i64,
+    pub value: DefineValue,
+}
+
+/// The value of an emittable object-like macro.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefineValue {
+    /// An integer literal → `const c_int NAME = <decimal>`.
+    Int(i64),
+    /// A single string literal, stored verbatim **with** its surrounding quotes
+    /// (C and Zap share the `\n`/`\t`/`\\`/`\"` escape basics) → `const str`.
+    Str(String),
+    /// A float literal, stored as its source spelling with any `f`/`l` suffix
+    /// stripped (Zap's `FLOAT` grammar accepts the same forms) → `const float64`.
+    Float(String),
 }
 
 /// Everything the emitter needs besides the parsed unit.
@@ -52,8 +68,8 @@ pub struct EmitOptions<'a> {
     pub header_label: &'a str,
     /// The module name used in the comment (`<lib>_sys`).
     pub module_label: &'a str,
-    /// Integer object-like `#define`s to emit as `const c_int`.
-    pub defines: Vec<IntDefine>,
+    /// Object-like `#define`s to emit as module `const`s (int/string/float).
+    pub defines: Vec<Define>,
     /// Linkage directives (`--link system:z`, …).
     pub links: Vec<LinkDirective>,
     /// Name allowlist; empty = keep everything (in the main file).
@@ -72,16 +88,29 @@ pub fn emit(unit: &Unit, opts: &EmitOptions) -> Result<String, zapc_fmt::FmtErro
 pub fn render(unit: &Unit, opts: &EmitOptions) -> String {
     let keep = |name: &str| opts.only.is_empty() || opts.only.matches(name);
 
+    // Transitive dependencies (FFI-10e / #2277): a bound main-file root may
+    // reference a record/enum/typedef that lives in an included header. Pull in
+    // the closure of such deps so the emitted module type-checks even when the
+    // main header only forward-declares what it uses. Included deps are always
+    // emitted (they are pulled by need, not by the `--only`/allowlist selection).
+    let included = close_over_deps(unit, &keep);
+    let included_names: std::collections::BTreeSet<&str> =
+        included.iter().filter_map(|d| decl_name(d)).collect();
+    // Keep a decl when the allowlist keeps it OR it was pulled as a dependency.
+    let keep_or_dep = |name: &str| keep(name) || included_names.contains(name);
+    // Every decl to emit: main-file roots then the pulled dependencies.
+    let all_decls: Vec<&CDecl> = unit.decls.iter().chain(included.iter().copied()).collect();
+
     // Build the resolution context from the *kept* records/enums (so a by-value
     // reference to a filtered-out aggregate is reported, not silently bound to a
     // type we never emit) plus *all* typedefs (resolution-only, never emitted).
     let mut ctx = TypeCtx::default();
-    for d in &unit.decls {
+    for d in &all_decls {
         match d {
-            CDecl::Record { name, .. } if !name.is_empty() && keep(name) => {
+            CDecl::Record { name, .. } if !name.is_empty() && keep_or_dep(name) => {
                 ctx.records.insert(name.clone());
             }
-            CDecl::Enum { name, .. } if !name.is_empty() && keep(name) => {
+            CDecl::Enum { name, .. } if !name.is_empty() && keep_or_dep(name) => {
                 ctx.enums.insert(name.clone());
             }
             CDecl::Typedef { name, underlying } => {
@@ -97,13 +126,14 @@ pub fn render(unit: &Unit, opts: &EmitOptions) -> String {
     // ---- constants: enum members (source order) then sorted int #defines ----
     let mut const_lines: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
-    for d in &unit.decls {
+    for d in &all_decls {
         if let CDecl::Enum { name, consts } = d {
             for (cname, val) in consts {
                 // Keep a constant when: no allowlist, or its enum name matches,
-                // or its own name matches (covers anonymous enums).
+                // or its own name matches (covers anonymous enums), or the enum
+                // was pulled in as a dependency.
                 let keep_this =
-                    opts.only.is_empty() || (!name.is_empty() && keep(name)) || keep(cname);
+                    opts.only.is_empty() || (!name.is_empty() && keep_or_dep(name)) || keep(cname);
                 if keep_this {
                     const_lines.push(format!("const c_int {cname} = {val}"));
                 }
@@ -114,11 +144,15 @@ pub fn render(unit: &Unit, opts: &EmitOptions) -> String {
     defs.sort_by(|a, b| a.name.cmp(&b.name));
     for d in &defs {
         if keep(&d.name) {
-            const_lines.push(format!("const c_int {} = {}", d.name, d.value));
+            const_lines.push(match &d.value {
+                DefineValue::Int(v) => format!("const c_int {} = {}", d.name, v),
+                DefineValue::Str(lit) => format!("const str {} = {}", d.name, lit),
+                DefineValue::Float(lit) => format!("const float64 {} = {}", d.name, lit),
+            });
         }
     }
     if !const_lines.is_empty() {
-        out.push_str("# ---- constants (enum members + integer #defines) ----\n");
+        out.push_str("# ---- constants (enum members + object-like #defines) ----\n");
         for l in &const_lines {
             out.push_str(l);
             out.push('\n');
@@ -127,9 +161,9 @@ pub fn render(unit: &Unit, opts: &EmitOptions) -> String {
     }
 
     // ---- @repr(c) structs (declaration order; fields in C layout order) ----
-    for d in &unit.decls {
+    for d in &all_decls {
         if let CDecl::Record { name, fields } = d {
-            if name.is_empty() || !keep(name) {
+            if name.is_empty() || !keep_or_dep(name) {
                 continue;
             }
             match render_struct(name, fields, &ctx) {
@@ -142,9 +176,22 @@ pub fn render(unit: &Unit, opts: &EmitOptions) -> String {
         }
     }
 
+    // ---- unions: not bound by value (no Zap union type), noted never silent ----
+    for d in &all_decls {
+        if let CDecl::Union { name } = d {
+            if keep(name) {
+                notes.push(format!(
+                    "# NOTE: skipped union `{name}`: Zap has no union type, so a C union \
+                     cannot be bound by value (FFI-10b / #2274); use it behind a pointer \
+                     (`cptr[{name}]`), which maps as an opaque handle"
+                ));
+            }
+        }
+    }
+
     // ---- extern "c": block (functions) ----
     let mut extern_lines: Vec<String> = Vec::new();
-    for d in &unit.decls {
+    for d in &all_decls {
         if let CDecl::Func {
             name,
             params,
@@ -198,6 +245,95 @@ pub fn render(unit: &Unit, opts: &EmitOptions) -> String {
     out
 }
 
+/// Compute the transitive closure of record/enum/typedef **dependencies** that
+/// the bound (kept) main-file roots reference but that live in included headers
+/// (FFI-10e / #2277). Returns the pulled dep decls in `unit.deps` source order
+/// (so emission stays deterministic). Resolution is purely name-based: a root's
+/// type spellings are tokenized into identifiers, and any identifier that names a
+/// dep is pulled and its own references followed. A name that resolves to nothing
+/// in the dep pool is simply not pulled (an opaque forward-declared handle, which
+/// maps soundly to `cptr[Name]` anyway).
+fn close_over_deps<'a>(unit: &'a Unit, keep: &dyn Fn(&str) -> bool) -> Vec<&'a CDecl> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let pool: BTreeMap<&str, &CDecl> = unit
+        .deps
+        .iter()
+        .filter_map(|d| decl_name(d).map(|n| (n, d)))
+        .collect();
+    if pool.is_empty() {
+        return Vec::new();
+    }
+    let mut included: BTreeSet<String> = BTreeSet::new();
+    let mut work: Vec<String> = Vec::new();
+    // Seed from the type references of every kept main-file root.
+    for d in &unit.decls {
+        if decl_name(d).map(keep).unwrap_or(true) {
+            work.extend(referenced_names(d));
+        }
+    }
+    while let Some(n) = work.pop() {
+        if let Some(dep) = pool.get(n.as_str()) {
+            if included.insert(n.clone()) {
+                work.extend(referenced_names(dep));
+            }
+        }
+    }
+    unit.deps
+        .iter()
+        .filter(|d| decl_name(d).is_some_and(|n| included.contains(n)))
+        .collect()
+}
+
+/// The bound name of a declaration (the key other decls reference it by), or
+/// `None` for an anonymous enum.
+fn decl_name(d: &CDecl) -> Option<&str> {
+    match d {
+        CDecl::Func { name, .. }
+        | CDecl::Record { name, .. }
+        | CDecl::Typedef { name, .. }
+        | CDecl::Union { name } => Some(name).filter(|n| !n.is_empty()).map(|n| n.as_str()),
+        CDecl::Enum { name, .. } => {
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.as_str())
+            }
+        }
+    }
+}
+
+/// The identifier tokens appearing in a declaration's type spellings — the set of
+/// names it could depend on. Over-approximate (it also yields `int`, `struct`,
+/// `const`, …), which is harmless: only tokens that actually name a dep are
+/// pulled.
+fn referenced_names(d: &CDecl) -> Vec<String> {
+    let mut quals: Vec<&str> = Vec::new();
+    match d {
+        CDecl::Record { fields, .. } => quals.extend(fields.iter().map(|f| f.qual.as_str())),
+        CDecl::Typedef { underlying, .. } => quals.push(underlying),
+        CDecl::Func { params, ret, .. } => {
+            quals.extend(params.iter().map(|(_, q)| q.as_str()));
+            quals.push(ret);
+        }
+        CDecl::Enum { .. } | CDecl::Union { .. } => {}
+    }
+    let mut out = Vec::new();
+    for q in quals {
+        let mut cur = String::new();
+        for c in q.chars() {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                cur.push(c);
+            } else if !cur.is_empty() {
+                out.push(std::mem::take(&mut cur));
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
 fn header_comment(out: &mut String, opts: &EmitOptions) {
     out.push_str(&format!(
         "# {module} — GENERATED by `zap bindgen` from `{header}`.\n\
@@ -227,11 +363,13 @@ fn render_struct(
     if fields.is_empty() {
         return Err("no representable fields".into());
     }
+    // A struct with any bitfield must be an all-bitfield `@repr(c) value struct`
+    // (the I#173 subset); a mixed struct is dropped whole (FFI-10b / #2274).
+    if fields.iter().any(|f| f.bits.is_some()) {
+        return render_bitfield_struct(name, fields);
+    }
     let mut body = String::new();
     for f in fields {
-        if f.bitfield {
-            return Err(format!("field `{}` is a bitfield (beyond I#173)", f.name));
-        }
         if f.name.is_empty() {
             return Err("has an anonymous member (nested aggregate)".into());
         }
@@ -242,6 +380,43 @@ fn render_struct(
     Ok(format!("@repr(c)\nstruct {name}:\n{body}"))
 }
 
+/// Render an **all-bitfield** struct as a `@repr(c) value struct` (the I#173 /
+/// D-0068 subset the language supports). Every field must carry a width, map to
+/// a bitfield-eligible fixed-width base, and the widths must sum to ≤ 64 bits; a
+/// struct that mixes bitfields with full-width fields, has an unnamed (padding)
+/// bitfield, an ineligible base, or over-packs is dropped whole (`Err`).
+fn render_bitfield_struct(name: &str, fields: &[crate::model::CField]) -> Result<String, String> {
+    let mut body = String::new();
+    let mut total: u64 = 0;
+    for f in fields {
+        let Some(width) = f.bits else {
+            return Err(format!(
+                "mixes a full-width field `{}` with bitfields; the I#173 bitfield subset \
+                 requires an all-bitfield struct",
+                f.name
+            ));
+        };
+        if f.name.is_empty() {
+            return Err("has an unnamed (padding) bitfield, which Zap cannot represent".into());
+        }
+        let base = map_bitfield_base(&f.qual).ok_or_else(|| {
+            format!(
+                "bitfield `{}` has base type `{}`, which is not a bitfield-eligible fixed-width \
+                 integer or bool (I#173/D-0068)",
+                f.name, f.qual
+            )
+        })?;
+        total += u64::from(width);
+        body.push_str(&format!("    {base} {}: {width}\n", f.name));
+    }
+    if total > 64 {
+        return Err(format!(
+            "packs {total} bits, more than one 64-bit machine word (I#173/D-0068)"
+        ));
+    }
+    Ok(format!("@repr(c)\nvalue struct {name}:\n{body}"))
+}
+
 fn render_func(
     name: &str,
     params: &[(String, String)],
@@ -250,7 +425,12 @@ fn render_func(
     ctx: &TypeCtx,
 ) -> Result<String, String> {
     if variadic {
-        return Err("variadic (`...`) functions are a tracked follow-up (FFI-10d)".into());
+        return Err(
+            "variadic (`...`) C functions are not bound — the C varargs calling \
+                    convention has no safe Zap `extern` form, and binding only the fixed \
+                    parameters would be ABI-unsound (FFI-10d / #2276, by design)"
+                .into(),
+        );
     }
     let ret_ty = map_type(ret, ctx, Pos::Return).map_err(|e| format!("return type: {}", e.0))?;
     let mut ps: Vec<String> = Vec::new();
@@ -283,12 +463,12 @@ mod tests {
                         CField {
                             name: "x".into(),
                             qual: "int".into(),
-                            bitfield: false,
+                            bits: None,
                         },
                         CField {
                             name: "name".into(),
                             qual: "const char *".into(),
-                            bitfield: false,
+                            bits: None,
                         },
                     ],
                 },
@@ -299,6 +479,7 @@ mod tests {
                     variadic: false,
                 },
             ],
+            deps: Vec::new(),
         }
     }
 
@@ -306,9 +487,9 @@ mod tests {
         EmitOptions {
             header_label: "sample.h",
             module_label: "sample_sys",
-            defines: vec![IntDefine {
+            defines: vec![Define {
                 name: "WIDTH".into(),
-                value: 10,
+                value: DefineValue::Int(10),
             }],
             links: vec![LinkDirective {
                 kind: LinkKind::System,
@@ -337,7 +518,9 @@ mod tests {
     }
 
     #[test]
-    fn struct_with_bitfield_is_skipped_whole() {
+    fn struct_mixing_bitfield_and_full_width_is_skipped_whole() {
+        // A struct that mixes a full-width field with a bitfield is outside the
+        // I#173 all-bitfield subset and is dropped whole (FFI-10b / #2274).
         let u = Unit {
             decls: vec![CDecl::Record {
                 name: "Flags".into(),
@@ -345,15 +528,16 @@ mod tests {
                     CField {
                         name: "a".into(),
                         qual: "int".into(),
-                        bitfield: false,
+                        bits: None,
                     },
                     CField {
                         name: "b".into(),
-                        qual: "int".into(),
-                        bitfield: true,
+                        qual: "unsigned int".into(),
+                        bits: Some(3),
                     },
                 ],
             }],
+            deps: Vec::new(),
         };
         let out = render(&u, &opts());
         assert!(
@@ -365,6 +549,131 @@ mod tests {
     }
 
     #[test]
+    fn all_bitfield_struct_emits_a_value_struct() {
+        // An all-bitfield struct within one 64-bit word emits a
+        // `@repr(c) value struct` with per-field widths, bases mapped to
+        // bitfield-eligible fixed-width ints (FFI-10b / #2274).
+        let u = Unit {
+            decls: vec![CDecl::Record {
+                name: "Bits".into(),
+                fields: vec![
+                    CField {
+                        name: "lo".into(),
+                        qual: "unsigned int".into(),
+                        bits: Some(3),
+                    },
+                    CField {
+                        name: "hi".into(),
+                        qual: "int".into(),
+                        bits: Some(5),
+                    },
+                    CField {
+                        name: "flag".into(),
+                        qual: "_Bool".into(),
+                        bits: Some(1),
+                    },
+                ],
+            }],
+            deps: Vec::new(),
+        };
+        let out = emit(&u, &opts()).expect("fmt ok");
+        assert!(out.contains("@repr(c)\nvalue struct Bits:"));
+        assert!(out.contains("uint32 lo: 3"));
+        assert!(out.contains("int32 hi: 5"));
+        assert!(out.contains("bool flag: 1"));
+    }
+
+    #[test]
+    fn over_packed_bitfield_struct_is_skipped_whole() {
+        let u = Unit {
+            decls: vec![CDecl::Record {
+                name: "Big".into(),
+                fields: vec![
+                    CField {
+                        name: "a".into(),
+                        qual: "unsigned long".into(),
+                        bits: Some(40),
+                    },
+                    CField {
+                        name: "b".into(),
+                        qual: "unsigned long".into(),
+                        bits: Some(40),
+                    },
+                ],
+            }],
+            deps: Vec::new(),
+        };
+        let out = render(&u, &opts());
+        assert!(!out.contains("struct Big:"));
+        assert!(out.contains("# NOTE: skipped struct `Big`"));
+        assert!(out.contains("64-bit machine word"));
+    }
+
+    #[test]
+    fn anonymous_nested_aggregate_gets_a_synthesized_name() {
+        // `struct Outer { int tag; struct { int x; int y; } inner; }` emits the
+        // anonymous member as its own `@repr(c) struct Outer_inner` and types the
+        // field to it (FFI-10b / #2274). The parser synthesizes the record; here
+        // we exercise the emitter with the shape the parser produces.
+        let u = Unit {
+            decls: vec![
+                CDecl::Record {
+                    name: "Outer_inner".into(),
+                    fields: vec![
+                        CField {
+                            name: "x".into(),
+                            qual: "int".into(),
+                            bits: None,
+                        },
+                        CField {
+                            name: "y".into(),
+                            qual: "int".into(),
+                            bits: None,
+                        },
+                    ],
+                },
+                CDecl::Record {
+                    name: "Outer".into(),
+                    fields: vec![
+                        CField {
+                            name: "tag".into(),
+                            qual: "int".into(),
+                            bits: None,
+                        },
+                        CField {
+                            name: "inner".into(),
+                            qual: "Outer_inner".into(),
+                            bits: None,
+                        },
+                    ],
+                },
+            ],
+            deps: Vec::new(),
+        };
+        let out = emit(&u, &opts()).expect("fmt ok");
+        assert!(out.contains("struct Outer_inner:"));
+        assert!(out.contains("struct Outer:"));
+        assert!(
+            out.contains("Outer_inner inner"),
+            "inner typed to the synthesized record"
+        );
+    }
+
+    #[test]
+    fn union_is_noted_not_silently_dropped() {
+        let u = Unit {
+            decls: vec![CDecl::Union {
+                name: "Variant".into(),
+            }],
+            deps: Vec::new(),
+        };
+        let out = render(&u, &opts());
+        assert!(!out.contains("struct Variant"));
+        assert!(out.contains("# NOTE: skipped union `Variant`"));
+        assert!(out.contains("cptr[Variant]"));
+    }
+
+    #[test]
     fn variadic_function_is_skipped_with_note() {
         let u = Unit {
             decls: vec![CDecl::Func {
@@ -373,6 +682,7 @@ mod tests {
                 ret: "int".into(),
                 variadic: true,
             }],
+            deps: Vec::new(),
         };
         let out = render(&u, &opts());
         assert!(!out.contains("def printk"));
@@ -389,6 +699,7 @@ mod tests {
                 ret: "long".into(),
                 variadic: false,
             }],
+            deps: Vec::new(),
         };
         let out = render(&u, &opts());
         assert!(out.contains("def now() -> c_long"));
