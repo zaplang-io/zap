@@ -102,6 +102,8 @@ static void test_encoding(void) {
     EXPECT(zap_hex_encode(data, 0, 2, 0, STR("\0"), 1, -1), "f0\0f1");
     ZapByteArray array = {data->len, data->len, data->data};
     EXPECT(zap_hex_encode(&array, 0, -1, 1, sep, 2, 2), "f0f1:f2f3:f4f5");
+    /* A windowed bytearray honors `off`/`len` like the immutable-bytes path. */
+    EXPECT(zap_hex_encode(&array, 2, 3, 1, sep, 2, 2), "f2:f3f4");
     ZapByteArray empty = {0, 0, NULL};
     EXPECT(zap_hex_encode(&empty, 0, -1, 1, sep, 2, 2), "");
 }

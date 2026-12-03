@@ -2528,8 +2528,9 @@ window. `crypto.hex` and `crypto.unhex` share these behaviors.
 one ASCII character in a `str` or `bytes` value (invalid values raise
 `ValueError`). The signed 64-bit group size defaults to `1`. Positive values
 count from the right, negative values count from the left, and `0` disables
-grouping. An omitted separator also disables grouping. Malformed strict
-decode input raises a catchable exception.
+grouping. An omitted separator disables grouping; supplying `bytes_per_sep`
+without a separator is a compile error, since grouping needs a delimiter.
+Malformed strict decode input raises a catchable exception.
 
 `bytes.hex()`, `bytearray.hex()`, and `bytesview.hex()` share the encoder
 and its optional positional or keyword grouping arguments. `bytes.fromhex(s)`

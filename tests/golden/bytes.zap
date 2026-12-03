@@ -148,7 +148,7 @@ def hex_grouping():
     assert hex.encode(data, ":", 4) == "f0f1:f2f3f4f5"
     assert hex.encode(data, ":", -4) == "f0f1f2f3:f4f5"
     assert hex.encode(data, ":", 0) == "f0f1f2f3f4f5"
-    assert hex.encode(data, bytes_per_sep=2) == "f0f1f2f3f4f5"
+    assert hex.encode(data, sep="_", bytes_per_sep=2) == "f0f1_f2f3_f4f5"
     assert hex.encode(data, ":", smallest) == "f0f1f2f3f4f5"
     assert hex.encode(data, ":", largest) == "f0f1f2f3f4f5"
     assert hex.encode(data, ":", len(data)) == "f0f1f2f3f4f5"
@@ -167,7 +167,7 @@ def hex_grouping():
     assert hex.decode(b"xF0f1y".view(1, 5)) == data[:2]
     assert hex.decode(b"x".view(1, 1)) == b""
     assert crypto.hex(bytearray(data), bytes_per_sep=-4, sep=":") == "f0f1f2f3:f4f5"
-    assert crypto.hex(data=view, bytes_per_sep=1) == "f2f3"
+    assert crypto.hex(data=view, sep=":", bytes_per_sep=1) == "f2:f3"
     assert crypto.unhex(bytearray(b"F0f1")) == data[:2]
     assert crypto.unhex(b"xF0f1y".view(1, 5)) == data[:2]
     assert hex.encode(bytes_per_sep=hex_arg_count(), sep=hex_arg_sep(), data=hex_arg_data()) == "6162:63"
@@ -217,9 +217,9 @@ def hex_methods():
     assert b"123".hex("_", 2) == "31_3233"
     assert bytearray(b"123").hex(sep=b".", bytes_per_sep=-2) == "3132.33"
     assert b"x123y".view(1, 4).hex(bytes_per_sep=2, sep=":") == "31:3233"
-    assert b"123".hex(bytes_per_sep=2) == "313233"
-    assert bytearray(b"123").hex(bytes_per_sep=2) == "313233"
-    assert b"x123y".view(1, 4).hex(bytes_per_sep=2) == "313233"
+    assert b"123".hex(sep="_", bytes_per_sep=2) == "31_3233"
+    assert bytearray(b"123").hex(sep="_", bytes_per_sep=2) == "31_3233"
+    assert b"x123y".view(1, 4).hex(sep="-", bytes_per_sep=-2) == "3132-33"
     assert hex_arg_data().hex(bytes_per_sep=hex_arg_count(), sep=hex_arg_sep()) == "6162:63"
 
     auto all_bytes = bytes([i for i in range(256)])

@@ -67,6 +67,21 @@ fn check_separator_args(checker: &mut Checker, func: &str, args: &[Arg]) {
         }
     }
     if let Some(count) = args.get(1) {
+        // `bytes_per_sep` groups the output with `sep`, so it is meaningless
+        // without one: CPython has no such call form (`sep`/`bytes_per_sep` are
+        // positional-only, so a lone `bytes_per_sep` is a `TypeError`). Because
+        // Zap binds them by keyword, diagnose the combination explicitly rather
+        // than silently emitting ungrouped hex (#1932 review).
+        let separator_omitted = args
+            .first()
+            .map_or(true, |a| is_omitted_seam_expr(&a.value));
+        if separator_omitted {
+            checker.error(
+                ErrorCode::ZAP4025,
+                format!("{func}() bytes_per_sep requires a sep separator"),
+                expr_span(&count.value),
+            );
+        }
         let ty = checker.infer(&count.value);
         if matches!(count.value, Expr::None(_))
             || !(ty.is_signed_int()

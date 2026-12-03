@@ -10,8 +10,19 @@ static int64_t zap_hex_input_len(const void *data, int64_t len, int64_t is_bytea
 
 static const unsigned char *zap_hex_input_data(const void *data, int64_t off,
                                                int64_t is_bytearray) {
+    /* `off` is honored for every buffer kind so a borrowed byte window is read
+     * from its start. Today only the immutable-`bytes` path supplies a nonzero
+     * `off` (a `bytesview`); the `bytearray` and whole-`bytes` callers pass 0.
+     * Honoring `off` on the bytearray branch too keeps the helper correct if a
+     * windowed `bytearray` is ever lowered, instead of silently dropping the
+     * offset. `zap_hex_input_len` already honors an explicit window `len`.
+     * A bytearray's `data` is NULL when empty (len 0), and pointer arithmetic
+     * on NULL — even `NULL + 0` — is undefined, so guard the offset there; the
+     * empty case reads nothing. A `ZapStr`'s `data` is an inline flexible-array
+     * member, never NULL, so its branch needs no guard. */
     if (is_bytearray) {
-        return (const unsigned char *)((const ZapByteArray *)data)->data;
+        const char *base = ((const ZapByteArray *)data)->data;
+        return (const unsigned char *)(base ? base + off : base);
     }
     return (const unsigned char *)((const ZapStr *)data)->data + off;
 }

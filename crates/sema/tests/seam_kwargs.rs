@@ -2966,7 +2966,7 @@ fn hex_codecs_bind_separator_keywords_and_accept_binary_buffers() {
         for args in [
             "data=\"café\"",
             "bytearray(b\"abc\"), b\":\", -2",
-            "bytes_per_sep=2, data=b\"abc\".view(1, 3)",
+            "sep=\":\", bytes_per_sep=2, data=b\"abc\".view(1, 3)",
             "bytes_per_sep=-2, sep=\":\", data=b\"abc\"",
         ] {
             assert_ok(&prog(&format!("    str out = {encode}({args})\n")));
@@ -2975,6 +2975,9 @@ fn hex_codecs_bind_separator_keywords_and_accept_binary_buffers() {
             ("", "ZAP4025"),
             ("sep=\":\", bytes_per_sep=2", "ZAP4025"),
             ("b\"abc\", \":\", 2, 3", "ZAP4025"),
+            // `bytes_per_sep` is meaningless without a separator (#1932 review).
+            ("b\"abc\", bytes_per_sep=2", "ZAP4025"),
+            ("data=b\"abc\", bytes_per_sep=-1", "ZAP4025"),
             ("42", "ZAP4024"),
             ("b\"abc\", 1", "ZAP4024"),
             ("b\"abc\", sep=None", "ZAP4024"),
@@ -3005,7 +3008,7 @@ fn hex_method_keywords_and_located_diagnostics() {
             "",
             "b\".\"",
             "\":\", -2",
-            "bytes_per_sep=2",
+            "\":\", bytes_per_sep=2",
             "bytes_per_sep=-2, sep=\":\"",
         ] {
             assert_ok(&prog(&format!("    str out = {receiver}.hex({args})\n")));
@@ -3016,6 +3019,8 @@ fn hex_method_keywords_and_located_diagnostics() {
             ("bytes_per_sep=\"2\"", "ZAP4024"),
             ("bytes_per_sep=None", "ZAP4024"),
             ("\":\", 2, 3", "ZAP4025"),
+            // `bytes_per_sep` without a separator is rejected (#1932 review).
+            ("bytes_per_sep=2", "ZAP4025"),
             ("count=1", "ZAP4023"),
             ("b\".\", sep=\":\"", "ZAP4023"),
         ] {
