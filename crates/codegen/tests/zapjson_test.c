@@ -24,6 +24,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* This harness stubs GC allocation (`zap_obj` / `zap_buf` / `zap_str_new`) with
+ * malloc/calloc and never runs a collector, so the lexer objects and token
+ * strings it allocates stay reachable only until exit — not leaks in the real
+ * GC-managed runtime, but LeakSanitizer (on by default alongside ASan on Linux;
+ * absent on macOS) would report them. Turn leak detection off so this stays a
+ * tokenizer-correctness + out-of-bounds/UB gate; ASan's bounds/UB checks (the
+ * reason for the harness) remain on. `__asan_default_options` is the weak hook
+ * ASan reads at startup. */
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
+
 /* --- the runtime shapes / symbols the fragment relies on (match zaprt.c) ----
  * The json fragment reads only `ZapStr::{len,data}`, so a minimal {len, data[]}
  * layout is faithful for this TU. */
