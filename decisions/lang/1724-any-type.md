@@ -163,13 +163,20 @@ str nm = t.name
   type at run time. No implicit coercion between a comptime `TypeInfo` and a
   runtime descriptor in v1.
 - **Out of v1** (follow-ups tracked on epic #1724): `match x { T v => … }`
-  type-switch over `Any`; `Any` as a hashable *key* (`set[Any]`,
-  `dict[Any, _]`, which need hash-through-descriptor dispatch); and cross-
-  compilation-unit / dynamic-loading identity via `type_id`.
+  type-switch over `Any`; and cross-compilation-unit / dynamic-loading identity
+  via `type_id`.
 - **Explicitly rejected**: `Any` as a general-purpose type or default container
-  element (the lint discourages it); implicit upcast to `Any`; and `eval`/`exec`
+  element (the lint discourages it); implicit upcast to `Any`; `eval`/`exec`
   (runtime execution of code from a string — a separate VM-shaped discussion,
-  #1389).
+  #1389); and `Any` as a hashable/ordered collection **key** (`set[Any]`,
+  `dict[Any, _]`, …). The key rejection — originally deferred here as a
+  follow-up (#2159) — is now a settled decision: descriptor-identity key
+  equality contradicts the locked cross-type-equality rule
+  (`decisions/lang/2179-cross-type-equality.md`: `1 == 1.0` is `True` while
+  `int`/`float` have distinct descriptors), and an `Any`-restricted-to-hashable
+  key does not compose to user-defined containers. The composable vehicle for a
+  heterogeneous hashed key is the `Hashable` interface (`[K: Hashable]`), not
+  `Any`. See `decisions/lang/2159-any-not-a-hashable-key.md`.
 
 <!-- Related: design Discussion #1723; tracking epic #1724 (subs #1725–#1732);
 introspection builtins #1383; python-builtin parity epic #1387; compile-time
