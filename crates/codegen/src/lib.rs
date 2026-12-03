@@ -4046,8 +4046,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
 
         self.declare_rt("zap_bigint_from_str", &[p.into()], Some(p.into()));
         self.declare_rt("zap_bigint_from_i64", &[i.into()], Some(p.into()));
+        // Unsigned source -> bigint (#2283): u64 is physically i64 in codegen.
+        self.declare_rt("zap_bigint_from_u64", &[i.into()], Some(p.into()));
         self.declare_rt("zap_bigint_from_f64", &[f.into()], Some(p.into()));
         self.declare_rt("zap_bigint_to_i64", &[p.into()], Some(i.into()));
+        // bigint -> uint64 (#2283): returns the low-64-bit value (i64-physical).
+        self.declare_rt("zap_bigint_to_u64", &[p.into()], Some(i.into()));
         self.declare_rt(
             "zap_bigint_to_i32",
             &[p.into()],

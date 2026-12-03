@@ -338,6 +338,31 @@ few deliberate departures:
 - `math.round` (half away from zero) and the element-wise array mapping of some
   functions (#505) are Zap-only extras.
 
+### `bigint` ↔ fixed-width integer conversion (#2283, #552)
+
+CPython has a single arbitrary-precision `int` and no fixed-width unsigned types,
+so these conversions have no Python equivalent; Zap's `bigint` is the
+arbitrary-precision type and the conversions to/from the fixed-width signed
+(`int8`/`16`/`32`/`64`) and unsigned (`uint8`/`16`/`32`/`64`, `usize`) integers
+behave as follows:
+
+- **Unsigned → `bigint` preserves the value.** `bigint(u)` zero-extends the
+  unsigned source, so `bigint(uint64(18446744073709551615))` is
+  `18446744073709551615` (not `-1`).
+- **`bigint` → fixed-width is range-checked, not modular-wrapping.** Converting a
+  `bigint` that does not fit the target *raises*, rather than truncating:
+  `int64(bigint)` raises for a value outside `int64` range, and `uint64(bigint)`
+  raises a catchable **`OverflowError`** for a **negative** bigint
+  (`cannot convert negative bigint to uint64`) or one **`>= 2^64`**
+  (`bigint does not fit in uint64`). `OverflowError` ⊂ `ArithmeticError`, matching
+  CPython's `int` → fixed-width-via-`ctypes`/`to_bytes` overflow behaviour.
+- **Narrowing within range still wraps.** Once a `bigint` is confirmed to be in
+  `[0, 2^64)`, narrowing to a smaller unsigned width truncates modulo `2^width`
+  (`uint8(bigint("300")) == 44`), exactly as `uint8(uint64(300))` does (#552).
+- **Fixed-width ↔ fixed-width is unchanged:** a same-width signed↔unsigned cast
+  such as `uint64(int64(-1))` is a pure bit reinterpret (`18446744073709551615`),
+  because there is no "true value" to range-check — only a `bigint` carries one.
+
 ### `str.translate` key form (#1034, D-0214; #1637)
 
 Zap's `str.translate(table)` takes a `dict[str, str]` keyed by **1-character
