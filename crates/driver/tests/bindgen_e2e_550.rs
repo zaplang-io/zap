@@ -77,3 +77,68 @@ fn bindgen_generate_compile_call() {
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// FFI-10 breadth end-to-end (#2273 fn-ptr→cfn, #2277 transitive include): the
+/// generated binding pulls a record from an included header, binds a C
+/// function-pointer parameter as a `cfn`, and the vendored C **calls** that
+/// `cfn` — passing a bare Zap `def` across the reverse boundary — plus a by-value
+/// pulled struct and an integer `#define`. `lib_scaled({4})=12` +
+/// `lib_apply(5, triple)=15` + `LIB_SCALE=3` → `30`.
+#[test]
+fn bindgen_breadth_cfn_param_and_transitive_include() {
+    let zap = env!("CARGO_BIN_EXE_zap");
+    let fx = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ffi_bindgen_breadth");
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let work = std::env::temp_dir().join(format!(
+        "zap_bindgen_breadth_{}_{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(work.join("csrc")).expect("mkdir work/csrc");
+    std::fs::copy(fx.join("csrc/lib.c"), work.join("csrc/lib.c")).expect("copy lib.c");
+
+    // LIVE generate from the main header (clang resolves the transitive include).
+    let gen = Command::new(zap)
+        .arg("bindgen")
+        .arg(fx.join("lib.h"))
+        .args(["--link", "source:csrc/lib.c", "--module", "lib_sys"])
+        .output()
+        .expect("spawn `zap bindgen`");
+    assert!(
+        gen.status.success(),
+        "`zap bindgen` failed (clang on PATH?): {}",
+        String::from_utf8_lossy(&gen.stderr)
+    );
+    let mut program = String::from_utf8(gen.stdout).expect("utf8 bindings");
+    // The pulled transitive type and the cfn parameter must both be emitted.
+    assert!(
+        program.contains("struct lib_opts:"),
+        "transitive dep `lib_opts` not pulled into the binding:\n{program}"
+    );
+    assert!(
+        program.contains("cfn[(c_int) -> c_int]"),
+        "function-pointer parameter not mapped to cfn:\n{program}"
+    );
+    program.push_str(&std::fs::read_to_string(fx.join("main_tail.zap")).expect("read tail"));
+    std::fs::write(work.join("prog.zap"), &program).expect("write prog.zap");
+
+    let run = Command::new(zap)
+        .arg("run")
+        .arg("prog.zap")
+        .current_dir(&work)
+        .output()
+        .expect("spawn `zap run`");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "`zap run` of the generated breadth binding failed:\n{stderr}"
+    );
+    assert_eq!(stdout.trim(), "30", "wrong result:\n{stderr}");
+
+    let _ = std::fs::remove_dir_all(&work);
+}

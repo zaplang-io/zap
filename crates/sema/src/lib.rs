@@ -1557,6 +1557,12 @@ fn non_c_abi_field_reason(ty: &Ty, repr_c_names: &HashSet<&str>) -> Option<Strin
         | Ty::Char
         | Ty::CPtr(_)
         | Ty::CStr => None,
+        // A C function pointer `cfn[(A,B)->R]` (FFI-6 / #546) is a bare C-ABI
+        // code address — exactly pointer-width and holding no GC reference — so it
+        // is a sound `@repr(c)` field (FFI-10a / #2273, e.g. a `zalloc`-style
+        // callback slot in a C struct). Its inner callback signature is checked
+        // for C-ABI-ness separately in [`Checker::check_repr_c`] (ZAP5161).
+        Ty::CFn(_) => None,
         // `cvoid` is the valueless C `void`: it has no storage, so it cannot be a
         // field. An opaque pointer field is `cptr[cvoid]` (`void*`).
         Ty::CVoid => Some(
@@ -4234,6 +4240,15 @@ impl Checker {
                         f.span,
                     );
                 }
+                // A `cfn` field's own callback signature must also be C-ABI (its
+                // parameters/return are invoked with the C ABI), exactly as in an
+                // extern signature position (ZAP5161).
+                self.check_cfn_inner_abi(
+                    &ty,
+                    &repr_c_names,
+                    &format!("field '{}' of `@repr(c)` struct '{}'", f.name, s.name),
+                    f.span,
+                );
             }
         }
     }

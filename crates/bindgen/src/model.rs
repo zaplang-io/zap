@@ -44,6 +44,14 @@ pub enum CDecl {
         name: String,
         underlying: String,
     },
+    /// A named C `union` (FFI-10b / #2274). Zap has no union type and a `@repr(c)`
+    /// field cannot be a by-value byte blob (no fixed-size array field), so a
+    /// union is **not bound by value**; the emitter records a `# NOTE:` for it so
+    /// the drop is never silent. A union used behind a pointer still maps as an
+    /// opaque `cptr[Name]` handle at the use site.
+    Union {
+        name: String,
+    },
 }
 
 /// One field of a C record.
@@ -51,15 +59,23 @@ pub enum CDecl {
 pub struct CField {
     pub name: String,
     pub qual: String,
-    /// `true` for a bitfield (`int x : 3`) — v1 cannot represent it, so a record
-    /// with any bitfield is skipped whole.
-    pub bitfield: bool,
+    /// `Some(width)` for a C bitfield (`int x : 3`), else `None`. A struct that is
+    /// **all** bitfields of eligible base types summing to ≤64 bits is emitted as
+    /// a `@repr(c) value struct` (FFI-10b / #2274, the I#173 subset); a struct
+    /// that *mixes* bitfield and full-width fields is dropped whole.
+    pub bits: Option<u32>,
 }
 
 /// The decls parsed from a translation unit, in source order.
 #[derive(Default, Debug)]
 pub struct Unit {
+    /// Declarations from the **main** header — the roots the generator binds
+    /// (subject to `--only`/`--allowlist-file`).
     pub decls: Vec<CDecl>,
+    /// Record / enum / typedef declarations from **included** headers, available
+    /// to be pulled in as transitive dependencies of a bound root (FFI-10e /
+    /// #2277). Functions from included headers are never pulled.
+    pub deps: Vec<CDecl>,
 }
 
 /// Parse clang's `-ast-dump=json` output, keeping only decls whose sticky
@@ -83,11 +99,16 @@ pub fn parse_ast(ast_json: &str, main_file: &str) -> Result<Unit, String> {
             .as_deref()
             .map(|f| same_file(f, main_file))
             .unwrap_or(false);
-        if !in_main {
-            continue;
-        }
-        if let Some(decl) = parse_decl(node) {
-            unit.decls.push(decl);
+        if in_main {
+            unit.decls.extend(parse_decl(node));
+        } else {
+            // An included header's records/enums/typedefs are candidate transitive
+            // dependencies of a bound root; its functions are never pulled.
+            for d in parse_decl(node) {
+                if !matches!(d, CDecl::Func { .. } | CDecl::Union { .. }) {
+                    unit.deps.push(d);
+                }
+            }
         }
     }
     Ok(unit)
@@ -133,13 +154,13 @@ fn basename(p: &str) -> &str {
     p.rsplit(['/', '\\']).next().unwrap_or(p)
 }
 
-fn parse_decl(node: &Json) -> Option<CDecl> {
+fn parse_decl(node: &Json) -> Vec<CDecl> {
     match node.get("kind").and_then(|k| k.as_str()) {
-        Some("FunctionDecl") => parse_func(node),
-        Some("RecordDecl") => parse_record(node),
-        Some("EnumDecl") => parse_enum(node),
-        Some("TypedefDecl") => parse_typedef(node),
-        _ => None,
+        Some("FunctionDecl") => parse_func(node).into_iter().collect(),
+        Some("RecordDecl") => parse_record(node, None),
+        Some("EnumDecl") => parse_enum(node).into_iter().collect(),
+        Some("TypedefDecl") => parse_typedef(node).into_iter().collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -185,41 +206,126 @@ fn parse_func(node: &Json) -> Option<CDecl> {
     })
 }
 
-fn parse_record(node: &Json) -> Option<CDecl> {
-    // Only a complete `struct` definition (not a union, not a forward decl).
-    if node.get("tagUsed").and_then(|t| t.as_str()) != Some("struct") {
-        return None;
-    }
+/// Parse a `struct` RecordDecl into a `CDecl::Record`, plus any **nested** record
+/// definitions it contains (FFI-10b / #2274). A nested aggregate is emitted as
+/// its own `@repr(c) struct`: a named one keeps its name; an anonymous one
+/// (`struct { … } inner;`) is given a synthesized name `<outer>_<field>`. The
+/// returned vec is nested-records-first (so a by-value member references an
+/// already-defined struct), then the outer record.
+///
+/// `forced_name` overrides `node.name` (used to name a synthesized nested record
+/// from its enclosing field).
+fn parse_record(node: &Json, forced_name: Option<String>) -> Vec<CDecl> {
+    let tag = node.get("tagUsed").and_then(|t| t.as_str());
     if !is_true(node, "completeDefinition") {
-        return None;
+        return Vec::new(); // a forward declaration binds nothing
     }
-    let name = node.get("name").and_then(|n| n.as_str())?.to_string();
-    let mut fields = Vec::new();
+    // A named complete `union` is recorded (not bound) so its drop is noted; an
+    // anonymous nested union is left to the outer struct to drop whole (no Zap
+    // union type — FFI-10b decision).
+    if tag == Some("union") {
+        return match node.get("name").and_then(|n| n.as_str()) {
+            Some(n) if !n.is_empty() && forced_name.is_none() => {
+                vec![CDecl::Union {
+                    name: n.to_string(),
+                }]
+            }
+            _ => Vec::new(),
+        };
+    }
+    if tag != Some("struct") {
+        return Vec::new();
+    }
+    let name = match forced_name.or_else(|| {
+        node.get("name")
+            .and_then(|n| n.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+    }) {
+        Some(n) => n,
+        None => return Vec::new(), // a top-level anonymous struct has no name to bind
+    };
+
+    let mut extra: Vec<CDecl> = Vec::new();
+    let mut fields: Vec<CField> = Vec::new();
+    // The most recent nested RecordDecl, awaiting the FieldDecl that uses it (the
+    // `struct { … } field;` pattern emits the RecordDecl immediately before the
+    // field). Named nested records are emitted immediately and not held here.
+    let mut pending_anon: Option<&Json> = None;
+
     if let Some(children) = node.get("inner").and_then(|i| i.as_array()) {
         for c in children {
-            if c.get("kind").and_then(|k| k.as_str()) != Some("FieldDecl") {
-                continue;
+            match c.get("kind").and_then(|k| k.as_str()) {
+                Some("RecordDecl") => {
+                    let nested_named = c
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|s| !s.is_empty());
+                    if nested_named {
+                        // A named inline aggregate — emit it under its own name; a
+                        // field referencing it resolves normally (`struct Name`).
+                        extra.extend(parse_record(c, None));
+                        pending_anon = None;
+                    } else {
+                        // Hold an anonymous aggregate for the next field to name.
+                        pending_anon = Some(c);
+                    }
+                }
+                Some("FieldDecl") => {
+                    let fname = c
+                        .get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let mut qual = c
+                        .get("type")
+                        .and_then(|t| t.get("qualType"))
+                        .and_then(|q| q.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let bits = field_bits(c);
+
+                    // An anonymous aggregate member: `struct { … } inner;`. Give
+                    // the pending anonymous record a synthesized name and type the
+                    // field to it. A member with no name (fully anonymous,
+                    // field-injecting) or an anonymous union is left with its raw
+                    // `(unnamed …)` qualType, which is unmappable → the outer
+                    // struct is dropped whole.
+                    if qual.contains("(unnamed") || qual.contains("(anonymous") {
+                        if let (Some(anon), false) = (pending_anon.take(), fname.is_empty()) {
+                            let synth = format!("{name}_{fname}");
+                            extra.extend(parse_record(anon, Some(synth.clone())));
+                            qual = synth;
+                        }
+                    }
+                    pending_anon = None;
+                    fields.push(CField {
+                        name: fname,
+                        qual,
+                        bits,
+                    });
+                }
+                _ => {}
             }
-            let fname = c
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or("")
-                .to_string();
-            let qual = c
-                .get("type")
-                .and_then(|t| t.get("qualType"))
-                .and_then(|q| q.as_str())
-                .unwrap_or("")
-                .to_string();
-            let bitfield = is_true(c, "isBitfield");
-            fields.push(CField {
-                name: fname,
-                qual,
-                bitfield,
-            });
         }
     }
-    Some(CDecl::Record { name, fields })
+
+    extra.push(CDecl::Record { name, fields });
+    extra
+}
+
+/// The declared width of a bitfield `FieldDecl` (`int x : 3` → `Some(3)`), or
+/// `None` for a non-bitfield. clang carries the width as a constant-expression
+/// child of the field; we read the first integer value under it.
+fn field_bits(field: &Json) -> Option<u32> {
+    if !is_true(field, "isBitfield") {
+        return None;
+    }
+    field
+        .get("inner")
+        .and_then(|i| i.as_array())
+        .and_then(|xs| xs.iter().find_map(find_constant_value))
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 fn parse_enum(node: &Json) -> Option<CDecl> {
@@ -375,6 +481,95 @@ mod tests {
     }
 
     #[test]
+    fn extracts_bitfield_widths() {
+        let json = r#"{"kind":"TranslationUnitDecl","inner":[
+          {"kind":"RecordDecl","loc":{"file":"/h.h"},"tagUsed":"struct",
+           "completeDefinition":true,"name":"BF","inner":[
+             {"kind":"FieldDecl","name":"lo","type":{"qualType":"unsigned int"},
+              "isBitfield":true,
+              "inner":[{"kind":"ConstantExpr","value":"3",
+                        "inner":[{"kind":"IntegerLiteral","value":"3"}]}]},
+             {"kind":"FieldDecl","name":"hi","type":{"qualType":"unsigned int"},
+              "isBitfield":true,
+              "inner":[{"kind":"ConstantExpr","value":"5"}]}
+           ]}
+        ]}"#;
+        let u = parse_ast(json, "/h.h").unwrap();
+        match &u.decls[0] {
+            CDecl::Record { name, fields } => {
+                assert_eq!(name, "BF");
+                assert_eq!(fields[0].bits, Some(3));
+                assert_eq!(fields[1].bits, Some(5));
+            }
+            other => panic!("expected record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn anonymous_nested_aggregate_is_synthesized_as_its_own_record() {
+        // `struct Outer { int tag; struct { int x; int y; } inner; }`.
+        let json = r#"{"kind":"TranslationUnitDecl","inner":[
+          {"kind":"RecordDecl","loc":{"file":"/h.h"},"tagUsed":"struct",
+           "completeDefinition":true,"name":"Outer","inner":[
+             {"kind":"FieldDecl","name":"tag","type":{"qualType":"int"}},
+             {"kind":"RecordDecl","tagUsed":"struct","completeDefinition":true,
+              "inner":[
+                {"kind":"FieldDecl","name":"x","type":{"qualType":"int"}},
+                {"kind":"FieldDecl","name":"y","type":{"qualType":"int"}}
+              ]},
+             {"kind":"FieldDecl","name":"inner",
+              "type":{"qualType":"struct (unnamed struct at h.h:1:1)"}}
+           ]}
+        ]}"#;
+        let u = parse_ast(json, "/h.h").unwrap();
+        // Nested-first ordering: the synthesized record, then the outer.
+        assert_eq!(u.decls.len(), 2);
+        match &u.decls[0] {
+            CDecl::Record { name, fields } => {
+                assert_eq!(name, "Outer_inner");
+                assert_eq!(fields.len(), 2);
+            }
+            other => panic!("expected synthesized record, got {other:?}"),
+        }
+        match &u.decls[1] {
+            CDecl::Record { name, fields } => {
+                assert_eq!(name, "Outer");
+                let inner = fields.iter().find(|f| f.name == "inner").unwrap();
+                assert_eq!(
+                    inner.qual, "Outer_inner",
+                    "field retyped to the synth record"
+                );
+            }
+            other => panic!("expected outer record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fully_anonymous_member_keeps_unnamed_qual_so_outer_drops() {
+        // A member with no name (field-injecting) cannot be represented; its raw
+        // `(unnamed …)` qualType stays, which is unmappable downstream.
+        let json = r#"{"kind":"TranslationUnitDecl","inner":[
+          {"kind":"RecordDecl","loc":{"file":"/h.h"},"tagUsed":"struct",
+           "completeDefinition":true,"name":"Inj","inner":[
+             {"kind":"RecordDecl","tagUsed":"struct","completeDefinition":true,
+              "inner":[{"kind":"FieldDecl","name":"a","type":{"qualType":"int"}}]},
+             {"kind":"FieldDecl","name":"",
+              "type":{"qualType":"struct (unnamed struct at h.h:1:1)"}}
+           ]}
+        ]}"#;
+        let u = parse_ast(json, "/h.h").unwrap();
+        let outer = u.decls.iter().find_map(|d| match d {
+            CDecl::Record { name, fields } if name == "Inj" => Some(fields),
+            _ => None,
+        });
+        let fields = outer.expect("Inj present");
+        assert!(
+            fields[0].qual.contains("(unnamed"),
+            "unnamed member stays unmappable"
+        );
+    }
+
+    #[test]
     fn union_and_forward_decl_are_dropped() {
         let json = r#"{"kind":"TranslationUnitDecl","inner":[
           {"kind":"RecordDecl","loc":{"file":"/h.h"},"tagUsed":"union",
@@ -382,9 +577,8 @@ mod tests {
           {"kind":"RecordDecl","loc":{"line":2},"tagUsed":"struct","name":"Fwd"}
         ]}"#;
         let u = parse_ast(json, "/h.h").unwrap();
-        assert!(
-            u.decls.is_empty(),
-            "union + forward-decl struct both dropped"
-        );
+        // The forward-decl struct binds nothing; the named union is RECORDED (so
+        // the emitter can NOTE it, never a silent drop) but not bound by value.
+        assert_eq!(u.decls, vec![CDecl::Union { name: "U".into() }]);
     }
 }

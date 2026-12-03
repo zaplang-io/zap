@@ -215,3 +215,27 @@ fn a_bare_def_to_a_plain_cptr_param_does_not_become_a_cfn_error() {
         "ZAP4021",
     );
 }
+
+// ---- a `cfn` is a legal `@repr(c)` field (FFI-10a / #2273) -----------------
+
+#[test]
+fn cfn_is_a_legal_repr_c_field() {
+    // A C struct that stores a callback slot — e.g. an allocator hook table —
+    // binds to a `@repr(c)` struct with a `cfn` field (pointer-width, GC-free).
+    assert_ok(
+        "@repr(c)\nstruct Hooks:\n    cfn[(cptr[cvoid], c_size) -> cptr[cvoid]] alloc\n    \
+         cfn[(cptr[cvoid]) -> void] free\n    c_int flags\n\
+         def main():\n    print(1)\n",
+    );
+}
+
+#[test]
+fn a_cfn_repr_c_field_still_enforces_c_abi_inner_signature() {
+    // The callback's own signature is invoked with the C ABI, so a GC value in
+    // it is rejected in a field position exactly as in an extern signature.
+    assert_code(
+        "@repr(c)\nstruct Bad:\n    cfn[(str) -> void] cb\n\
+         def main():\n    print(1)\n",
+        "ZAP5161",
+    );
+}

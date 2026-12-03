@@ -144,6 +144,14 @@ canonicalized through `zap fmt` (FFI-10 / #550; SPEC §13.10). `zap bindgen` dri
 `clang` as a subprocess to parse the header, so `clang` is a **generate-time**
 requirement — it is not needed to build the compiler or to use a generated
 binding, and the generated `-sys` layer is itself unsafe (wrap it per §11). The
+generator's breadth follow-ups shipped (FFI-10a..e, #2273-#2277): C function
+pointers map to `cfn` (including as an `@repr(c)` field — a `cfn` is a legal,
+pointer-width C-ABI field), all-bitfield structs to `@repr(c) value struct` and
+anonymous nested aggregates to synthesized `@repr(c)` records, string/float
+object-like `#define`s to `const str`/`const float64`, and a bound root's
+transitive record/enum/typedef dependencies are pulled from included headers
+(with `--allowlist-file` for large surfaces); unions (by value) and variadic
+functions are, by design, not bound (each noted, never silently dropped). The
 last slice, the **experimental arena-backed C allocator** — `a.c_allocator()` on a
 `with arena(...)` handle, routing a trusted leaf library's allocations into the
 scope-bound, non-moving, bulk-freed arena (the one sound form of routing C memory

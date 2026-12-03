@@ -9,11 +9,13 @@
 # x86-64 Linux, arm64 macOS): `unsigned int`->`uint32`, `unsigned long`->`uint64`,
 # etc. Regenerate with `zap bindgen` after a header change; do not hand-edit.
 
-# ---- constants (enum members + integer #defines) ----
+# ---- constants (enum members + object-like #defines) ----
 const c_int DEMO_OK = 0
 const c_int DEMO_ERR = 5
 const c_int DEMO_BUSY = 6
 const c_int DEMO_FLAG = 16
+const str DEMO_NAME = "demo"
+const float64 DEMO_PI = 3.14159
 const c_int DEMO_VERSION = 3
 
 @repr(c)
@@ -22,14 +24,36 @@ struct demo_point:
     c_long y
     cstr label
 
+@repr(c)
+value struct demo_flags:
+    uint32 lo: 3
+    uint32 hi: 5
+
+@repr(c)
+struct demo_pair_inner:
+    c_int a
+    c_int b
+
+@repr(c)
+struct demo_pair:
+    c_int tag
+    demo_pair_inner inner
+
+@repr(c)
+struct demo_hooks:
+    cfn[(uint64) -> cptr[cvoid]] alloc
+    cfn[(cptr[cvoid]) -> void] free
+
 extern "c":
     def demo_add(c_int a, c_int b) -> c_int
     def demo_scale(cptr[demo_point] p, float64 factor) -> float64
     def demo_open(cstr path) -> cptr[demo_ctx]
     def demo_close(cptr[demo_ctx] c) -> void
     def demo_count(demo_point p) -> uint32
+    def demo_each(cptr[demo_point] p, cfn[(c_int, c_int) -> c_int] visit) -> void
 
-# NOTE: skipped function `demo_printf`: variadic (`...`) functions are a tracked follow-up (FFI-10d)
+# NOTE: skipped function `demo_printf`: variadic (`...`) C functions are not bound — the C varargs calling convention has no safe Zap `extern` form, and binding only the fixed parameters would be ABI-unsound (FFI-10d / #2276, by design)
+# NOTE: skipped union `demo_variant`: Zap has no union type, so a C union cannot be bound by value (FFI-10b / #2274); use it behind a pointer (`cptr[demo_variant]`), which maps as an opaque handle
 
 link:
     system "demo"

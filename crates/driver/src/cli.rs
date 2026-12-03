@@ -99,7 +99,7 @@ pub enum Command {
         out: Option<String>,
         private: bool,
     },
-    /// `zap bindgen <header.h> [--link KIND:VALUE]... [--only GLOB,...]
+    /// `zap bindgen <header.h> [--link KIND:VALUE]... [--only GLOB,...] [--allowlist-file FILE]
     /// [--module NAME] [--clang PATH] [--out FILE] [-- <clang args>...]` —
     /// generate a raw, UNSAFE `-sys` binding module from a C header (C FFI,
     /// FFI-10 / #550). Drives `clang` as a subprocess to parse the header; emits
@@ -113,6 +113,9 @@ pub enum Command {
         links: Vec<String>,
         /// Comma-separated name globs; empty keeps every main-file declaration.
         only: Option<String>,
+        /// A file of name globs (one per line, `#` comments) unioned with `--only`
+        /// (FFI-10e / #2277) — for selecting a large surface from a checked-in list.
+        allowlist_file: Option<String>,
         /// Override the emitted module label (default `<stem>_sys`).
         module: Option<String>,
         /// The `clang` executable (default `clang`).
@@ -682,6 +685,7 @@ fn parse_bindgen(args: &[String]) -> Result<Command, String> {
     let mut out: Option<String> = None;
     let mut links: Vec<String> = Vec::new();
     let mut only: Option<String> = None;
+    let mut allowlist_file: Option<String> = None;
     let mut module: Option<String> = None;
     let mut clang: Option<String> = None;
     let mut clang_args: Vec<String> = Vec::new();
@@ -702,6 +706,10 @@ fn parse_bindgen(args: &[String]) -> Result<Command, String> {
             }
             "--only" => {
                 only = Some(need_value(args, i, "--only")?.clone());
+                i += 1;
+            }
+            "--allowlist-file" => {
+                allowlist_file = Some(need_value(args, i, "--allowlist-file")?.clone());
                 i += 1;
             }
             "--module" => {
@@ -732,6 +740,7 @@ fn parse_bindgen(args: &[String]) -> Result<Command, String> {
         out,
         links,
         only,
+        allowlist_file,
         module,
         clang,
         clang_args,
@@ -820,6 +829,7 @@ fn cmd_bindgen(
     out: Option<String>,
     links: Vec<String>,
     only: Option<String>,
+    allowlist_file: Option<String>,
     module: Option<String>,
     clang: Option<String>,
     clang_args: Vec<String>,
@@ -830,6 +840,15 @@ fn cmd_bindgen(
     opts.module = module;
     if let Some(spec) = only {
         opts.only = zapc_bindgen::GlobSet::parse(&spec);
+    }
+    if let Some(path) = allowlist_file {
+        match fs::read_to_string(&path) {
+            Ok(body) => opts.only.extend(zapc_bindgen::GlobSet::parse_lines(&body)),
+            Err(e) => {
+                eprintln!("zap bindgen: --allowlist-file {path}: {e}");
+                return ExitCode::from(2);
+            }
+        }
     }
     for l in &links {
         match zapc_bindgen::parse_link_arg(l) {
@@ -1372,10 +1391,20 @@ pub fn execute(cmd: Command) -> ExitCode {
             out,
             links,
             only,
+            allowlist_file,
             module,
             clang,
             clang_args,
-        } => cmd_bindgen(header, out, links, only, module, clang, clang_args),
+        } => cmd_bindgen(
+            header,
+            out,
+            links,
+            only,
+            allowlist_file,
+            module,
+            clang,
+            clang_args,
+        ),
         Command::Doc {
             file,
             format,
@@ -2094,6 +2123,8 @@ C FFI (experimental):
       --link KIND:VALUE populate the link: block (system:z | static:pq |
                         source:csrc/shim.c); repeatable
       --only GLOB,...   keep only declarations whose name matches a glob
+      --allowlist-file FILE  like --only, read from a file (one glob per line,
+                        # comments); unioned with --only
       --module NAME     module label for the header comment (default <stem>_sys)
       --clang PATH      clang executable to use (default: clang)
       --out FILE        write to FILE (default: stdout)

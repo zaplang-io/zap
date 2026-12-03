@@ -30,7 +30,7 @@ mod error;
 mod glob;
 mod model;
 
-pub use emit::{IntDefine, LinkDirective, LinkKind};
+pub use emit::{Define, DefineValue, LinkDirective, LinkKind};
 pub use error::{BindgenError, Fail};
 pub use glob::GlobSet;
 
@@ -106,7 +106,7 @@ pub fn generate(opts: &GenOptions) -> Result<String, BindgenError> {
     let abs = std::fs::canonicalize(&opts.header).unwrap_or_else(|_| opts.header.clone());
     let clang = clang::resolve(opts.clang.as_deref());
     let ast = clang::ast_dump(&clang, &abs, &opts.clang_args)?;
-    let defines = clang::int_defines(&clang, &abs, &opts.clang_args)?;
+    let defines = clang::defines(&clang, &abs, &opts.clang_args)?;
     emit_from_parts(&ast, defines, &abs, opts)
 }
 
@@ -115,7 +115,7 @@ pub fn generate(opts: &GenOptions) -> Result<String, BindgenError> {
 /// macros; `main_file` is the header path clang recorded in that AST.
 pub fn generate_from_ast_json(
     ast_json: &str,
-    defines: Vec<IntDefine>,
+    defines: Vec<Define>,
     main_file: &Path,
     opts: &GenOptions,
 ) -> Result<String, BindgenError> {
@@ -124,7 +124,7 @@ pub fn generate_from_ast_json(
 
 fn emit_from_parts(
     ast_json: &str,
-    defines: Vec<IntDefine>,
+    defines: Vec<Define>,
     main_file: &Path,
     opts: &GenOptions,
 ) -> Result<String, BindgenError> {
@@ -205,9 +205,9 @@ mod tests {
         }];
         let out = generate_from_ast_json(
             SAMPLE_AST,
-            vec![IntDefine {
+            vec![Define {
                 name: "WIDTH".into(),
-                value: 10,
+                value: DefineValue::Int(10),
             }],
             Path::new("/sample.h"),
             &opts,
