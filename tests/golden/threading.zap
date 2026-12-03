@@ -439,6 +439,84 @@ def extra_threading_classes():
     data.clear()
     print(data.get().is_none())
 
+# === case: threading_local_isolation ===
+# Two concurrent dedicated threads write distinct values to the SAME
+# threading.local[int64] and, after a rendezvous, each re-reads it. Isolation
+# holds iff each thread still observes its own value (checks == 2) — pins the
+# per-thread storage guarantee the single-thread local test cannot, and guards
+# the thread_local_slot logical-thread selection between two live threads.
+def local_writer(
+    ThreadLocal[int64] data,
+    int64 value,
+    Event ready,
+    Event go,
+    Atomic[int64] checks,
+):
+    data.set(value)
+    ready.set_()
+    go.wait()
+    if data.get().unwrap() == value:
+        checks.add(1)
+
+def local_isolation():
+    Atomic[int64] checks = Atomic(0)
+    auto data = threading.local[int64]()
+    auto ready_a = threading.Event()
+    auto ready_b = threading.Event()
+    auto go = threading.Event()
+    auto a = threading.Thread(
+        target=lambda: local_writer(data, 11, ready_a, go, checks),
+    )
+    auto b = threading.Thread(
+        target=lambda: local_writer(data, 22, ready_b, go, checks),
+    )
+    a.start()
+    b.start()
+    ready_a.wait()
+    ready_b.wait()
+    go.set_()
+    a.join()
+    b.join()
+    print(checks.load())
+
+# === case: threading_timed_expiry ===
+# Force the native timer service's DEADLINE-EXPIRY path (thread_timer_main ->
+# coready), which the handoff-satisfied and timeout==0.0 waits never reach (the
+# latter short-circuits before a ThreadTimer is armed). Under the MAXPROCS=1 set
+# in main(), a parked timed waiter frees its worker M, so the timer thread is the
+# only thing that can resume it. Covers event + lock + join timeouts that truly
+# elapse, plus repeated GC while a waiter is parked on a live timer; checks == 3.
+def expiry_worker(Event blocked, bytes done, Atomic[int64] checks):
+    if not blocked.wait_timeout(0.2):
+        checks.add(1)
+    sync.done(done)
+
+def gate_wait(Event gate):
+    gate.wait()
+
+def timed_expiry():
+    Atomic[int64] checks = Atomic(0)
+    auto blocked = threading.Event()
+    auto done = sync.waitgroup()
+    sync.add(done, 1)
+    spawn expiry_worker(blocked, done, checks)
+    for i in range(0, 3):
+        gc.collect()
+    sync.wait(done)
+    auto lock = threading.Lock()
+    lock.acquire()
+    if not lock.acquire_timeout(0.1):
+        checks.add(1)
+    lock.release()
+    auto gate = threading.Event()
+    auto live = threading.Thread(target=lambda: gate_wait(gate))
+    live.start()
+    if not live.join_timeout(0.1):
+        checks.add(1)
+    gate.set_()
+    live.join()
+    print(checks.load())
+
 def main():
     os.setenv("MAXPROCS", "1")
     print("== case: threading_attributes ==")
@@ -453,11 +531,15 @@ def main():
     extra_threading_classes()
     print("== case: threading_lifecycle ==")
     lifecycle()
+    print("== case: threading_local_isolation ==")
+    local_isolation()
     print("== case: threading_misuse ==")
     primitive_misuse()
     print("== case: threading_primitives ==")
     c3_main()
     print("== case: threading_signatures ==")
     signature_parity()
+    print("== case: threading_timed_expiry ==")
+    timed_expiry()
     print("== case: threading_timeouts ==")
     timed_waits()

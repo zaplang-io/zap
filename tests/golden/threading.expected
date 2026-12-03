@@ -42,6 +42,8 @@ True
 True
 False
 6
+== case: threading_local_isolation ==
+2
 == case: threading_misuse ==
 11
 == case: threading_primitives ==
@@ -71,6 +73,8 @@ False
 False
 True
 False
+3
+== case: threading_timed_expiry ==
 3
 == case: threading_timeouts ==
 7
