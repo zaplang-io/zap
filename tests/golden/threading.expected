@@ -14,3 +14,8 @@ main done
 0
 0
 999
+== case: threading_lifecycle ==
+True
+True
+False
+6

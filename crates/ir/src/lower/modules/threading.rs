@@ -11,7 +11,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_bool, call_void, lower_args};
+use super::support::{call_bool, call_bool_throwing, call_void, lower_args};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -173,12 +173,13 @@ fn lower(
     Ok(Some(match method {
         // Pin / unpin the calling coroutine's dedicated OS thread.
         "_pin" => call_void(lowerer, "zap_threading_pin", a, false),
+        "_enter" => call_void(lowerer, "zap_thread_enter", a, false),
         "_unpin" => call_void(lowerer, "zap_runtime_unlock_os_thread", a, false),
         // Thread lifecycle over the handle.
-        "_register" => call_void(lowerer, "zap_thread_register", a, false),
+        "_register" => call_void(lowerer, "zap_thread_register", a, true),
         "_finish" => call_void(lowerer, "zap_thread_finish", a, false),
-        "_join" => call_void(lowerer, "zap_thread_join", a, false),
-        "_join_timeout" => call_bool(lowerer, "zap_thread_join_timeout", a),
+        "_join" => call_void(lowerer, "zap_thread_join", a, true),
+        "_join_timeout" => call_bool_throwing(lowerer, "zap_thread_join_timeout", a),
         "_is_alive" => call_bool(lowerer, "zap_thread_is_alive", a),
         _ => return Ok(None),
     }))

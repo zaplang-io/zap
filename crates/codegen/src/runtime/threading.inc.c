@@ -102,12 +102,17 @@ static void q_remove(Waiter **head, Waiter **tail, Waiter *w) {
     }
 }
 
+static void threading_error(int64_t type, const char *message) {
+    zap_panic_typed(type, zap_str_new(message, (int64_t)strlen(message)));
+}
+
 /* ---- Thread handle: liveness + join ---------------------------------------
  * `started`/`done` drive `is_alive`; `wq` holds coroutines/threads in `join`. */
 typedef struct {
     pthread_mutex_t mu;
     int started;               /* Thread.start has been called                 */
     int done;                  /* the thread body has finished                  */
+    G *running;                /* current coroutine, published before target  */
     Waiter *wq_head, *wq_tail; /* joiners parked in join()/join_timeout()       */
 } ZapThread;
 
@@ -118,6 +123,7 @@ void *zap_thread_new(void) {
     pthread_mutex_init(&t->mu, NULL);
     t->started = 0;
     t->done = 0;
+    t->running = NULL;
     t->wq_head = t->wq_tail = NULL;
     return t;
 }
@@ -127,8 +133,12 @@ void *zap_thread_new(void) {
 void zap_thread_register(void *tp, int64_t daemon) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
+    if (t->started) {
+        zap_np_unlock(&t->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "threads can only be started once");
+        return;
+    }
     t->started = 1;
-    t->done = 0;
     zap_np_unlock(&t->mu);
     if (!daemon) {
         zap_np_lock(&g_live_mu);
@@ -137,12 +147,37 @@ void zap_thread_register(void *tp, int64_t daemon) {
     }
 }
 
+void zap_thread_enter(void *tp) {
+    ZapThread *t = (ZapThread *)tp;
+    M *m = cur_m;
+    zap_np_lock(&t->mu);
+    t->running = m ? m->current : NULL;
+    zap_np_unlock(&t->mu);
+}
+
+/* Called with t->mu held. On error release it before unwinding. */
+static int thread_check_join(ZapThread *t) {
+    M *m = cur_m;
+    if (!t->started) {
+        zap_np_unlock(&t->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot join thread before it is started");
+        return 0;
+    }
+    if (t->running && m && t->running == m->current) {
+        zap_np_unlock(&t->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot join current thread");
+        return 0;
+    }
+    return 1;
+}
+
 /* Called from the thread body's `finally`: publish completion (waking joiners)
  * and drop a non-daemon thread's `g_live` reference. */
 void zap_thread_finish(void *tp, int64_t daemon) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
     t->done = 1;
+    t->running = NULL;
     Waiter *x;
     while ((x = q_pop(&t->wq_head, &t->wq_tail)) != NULL) {
         coready(x);
@@ -160,6 +195,9 @@ void zap_thread_finish(void *tp, int64_t daemon) {
 void zap_thread_join(void *tp) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
+    if (!thread_check_join(t)) {
+        return;
+    }
     if (t->done) {
         zap_np_unlock(&t->mu);
         return;
@@ -174,6 +212,9 @@ void zap_thread_join(void *tp) {
 int64_t zap_thread_join_timeout(void *tp, double secs) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
+    if (!thread_check_join(t)) {
+        return 0;
+    }
     if (t->done) {
         zap_np_unlock(&t->mu);
         return 1;

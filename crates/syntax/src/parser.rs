@@ -506,6 +506,7 @@ struct Thread:
 # publish completion + unpin (even if the target raises).
 def __thread_entry(fn() target, bytes handle, bool daemon):
     threading._pin()
+    threading._enter(handle)
     try:
         target()
     finally:

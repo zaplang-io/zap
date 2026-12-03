@@ -30,4 +30,5 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // Dedicated-OS-thread pin (threading-compat, not counted in the #172 join
     // barrier). Unpin reuses runtime::zap_runtime_unlock_os_thread.
     cg.declare_rt("zap_threading_pin", &[], None);
+    cg.declare_rt("zap_thread_enter", &[p.into()], None);
 }

@@ -113,6 +113,50 @@ def c3_main() -> int64:
     print(999)
     return 0
 
+# Exercise both join forms before start and from the target itself. The gate
+# holds the target alive while main attempts the second start.
+def lifecycle_target(list[Thread] threads, Event gate, Atomic[int64] checks):
+    try:
+        threads[0].join()
+    except RuntimeError as e:
+        checks.add(1)
+    try:
+        threads[0].join_timeout(0.0)
+    except RuntimeError as e:
+        checks.add(1)
+    gate.wait()
+
+def lifecycle():
+    auto gate = threading.Event()
+    Atomic[int64] checks = Atomic(0)
+    list[Thread] threads = []
+    auto t = threading.Thread(target=lambda: lifecycle_target(threads, gate, checks))
+    threads.append(t)
+    try:
+        t.join()
+    except RuntimeError as e:
+        checks.add(1)
+    try:
+        t.join_timeout(0.0)
+    except RuntimeError as e:
+        checks.add(1)
+    t.start()
+    try:
+        t.start()
+    except RuntimeError as e:
+        checks.add(1)
+    print(t.is_alive())
+    gate.set_()
+    t.join()
+    t.join()
+    print(t.join_timeout(0.0))
+    print(t.is_alive())
+    try:
+        t.start()
+    except RuntimeError as e:
+        checks.add(1)
+    print(checks.load())
+
 def main():
     print("== case: threading_counter ==")
     c0_main()
@@ -122,3 +166,5 @@ def main():
     c2_main()
     print("== case: threading_primitives ==")
     c3_main()
+    print("== case: threading_lifecycle ==")
+    lifecycle()
