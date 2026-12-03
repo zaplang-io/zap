@@ -29,11 +29,37 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_cond_with_lock", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_sem_release_n", &[p.into(), i.into()], None);
     cg.declare_rt("zap_threading_validate_timeout", &[f.into()], None);
+    cg.declare_rt("zap_thread_name", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_thread_await_entry", &[p.into()], None);
+    cg.declare_rt("zap_threading_install_main", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_thread_set_daemon", &[p.into(), i.into()], None);
+    for name in [
+        "zap_thread_ident",
+        "zap_thread_native_id",
+        "zap_thread_daemon",
+    ] {
+        cg.declare_rt(name, &[p.into()], Some(i.into()));
+    }
+    for name in [
+        "zap_threading_get_ident",
+        "zap_threading_get_native_id",
+        "zap_threading_active_count",
+        "zap_threading_has_main",
+    ] {
+        cg.declare_rt(name, &[], Some(i.into()));
+    }
+    for name in [
+        "zap_threading_current",
+        "zap_threading_main",
+        "zap_threading_enumerate",
+    ] {
+        cg.declare_rt(name, &[], Some(p.into()));
+    }
     // Thread lifecycle.
     cg.declare_rt("zap_thread_lock_release", &[p.into()], None);
-    cg.declare_rt("zap_thread_new", &[], Some(p.into()));
-    cg.declare_rt("zap_thread_register", &[p.into(), i.into()], None);
-    cg.declare_rt("zap_thread_finish", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_thread_new", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_thread_register", &[p.into()], None);
+    cg.declare_rt("zap_thread_finish", &[p.into()], None);
     cg.declare_rt("zap_thread_join", &[p.into()], None);
     cg.declare_rt(
         "zap_thread_join_timeout",
@@ -44,5 +70,5 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // Dedicated-OS-thread pin (threading-compat, not counted in the #172 join
     // barrier). Unpin reuses runtime::zap_runtime_unlock_os_thread.
     cg.declare_rt("zap_threading_pin", &[], None);
-    cg.declare_rt("zap_thread_enter", &[p.into()], None);
+    cg.declare_rt("zap_thread_enter", &[p.into(), p.into()], None);
 }

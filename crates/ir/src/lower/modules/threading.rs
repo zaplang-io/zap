@@ -11,7 +11,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_bool, call_bool_throwing, call_void, lower_args};
+use super::support::{call_bool, call_bool_throwing, call_ret, call_void, lower_args};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -60,7 +60,7 @@ fn lower_thread_ctor(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value,
     let [target, rest @ ..] = args else {
         return Err(err("threading.Thread requires target=..."));
     };
-    if args.len() > 2 || args.iter().any(|a| a.name.is_some()) {
+    if args.len() > 3 || args.iter().any(|a| a.name.is_some()) {
         return Err(err("invalid threading.Thread arguments"));
     }
     let target_ty = lowerer.ctx.fields[sid as usize][0].1;
@@ -76,12 +76,16 @@ fn lower_thread_ctor(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value,
             d
         }
     };
-    let handle = lowerer.new_value(Ty::Ptr);
-    lowerer.emit(Inst::Call {
-        dest: Some(handle),
-        func: "zap_thread_new".to_string(),
-        args: vec![],
-    });
+    let name = match rest.get(1) {
+        Some(arg) => lowerer.expr_coerced(&arg.value, Ty::Ptr, zapc_diag::ErrorCode::ZAP4021)?,
+        None => {
+            let null = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::NullConst { dest: null });
+            null
+        }
+    };
+    let (name, _) = call_ret(lowerer, "zap_thread_name", vec![name], Ty::Ptr, false);
+    let (handle, _) = call_ret(lowerer, "zap_thread_new", vec![daemon_v], Ty::Bytes, false);
     let d = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest: d, sid });
     lowerer.emit(Inst::FieldSet {
@@ -100,7 +104,7 @@ fn lower_thread_ctor(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value,
         base: d,
         sid,
         idx: 2,
-        val: daemon_v,
+        val: name,
     });
     Ok((d, Ty::Struct(sid)))
 }
@@ -217,10 +221,38 @@ fn lower(
             vec![count],
         )?));
     }
+    let thread_result = match method {
+        "main_thread" => Some(("__threading_main", false)),
+        "current_thread" => Some(("__threading_current", false)),
+        "enumerate" => Some(("__threading_enumerate", true)),
+        "_load_main" => Some(("zap_threading_main", false)),
+        "_current" => Some(("zap_threading_current", false)),
+        "_enumerate" => Some(("zap_threading_enumerate", true)),
+        _ => None,
+    };
+    if let Some((function, list)) = thread_result {
+        let sid = wrapper_id(lowerer, "Thread")?;
+        let ty = if list {
+            Ty::List(Elem::Struct(sid))
+        } else {
+            Ty::Struct(sid)
+        };
+        return Ok(Some(call_ret(lowerer, function, vec![], ty, false)));
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
         // Pin / unpin the calling coroutine's dedicated OS thread.
         "_pin" => call_void(lowerer, "zap_threading_pin", a, false),
+        "active_count" => call_ret(lowerer, "zap_threading_active_count", a, Ty::I64, false),
+        "get_ident" => call_ret(lowerer, "zap_threading_get_ident", a, Ty::I64, false),
+        "get_native_id" => call_ret(lowerer, "zap_threading_get_native_id", a, Ty::I64, false),
+        "_has_main" => call_bool(lowerer, "zap_threading_has_main", a),
+        "_install_main" => call_void(lowerer, "zap_threading_install_main", a, false),
+        "_ident" => call_ret(lowerer, "zap_thread_ident", a, Ty::I64, false),
+        "_native_id" => call_ret(lowerer, "zap_thread_native_id", a, Ty::I64, false),
+        "_daemon" => call_bool(lowerer, "zap_thread_daemon", a),
+        "_set_daemon" => call_void(lowerer, "zap_thread_set_daemon", a, true),
+        "_await_entry" => call_void(lowerer, "zap_thread_await_entry", a, false),
         "_enter" => call_void(lowerer, "zap_thread_enter", a, false),
         "_unpin" => call_void(lowerer, "zap_runtime_unlock_os_thread", a, false),
         // Thread lifecycle over the handle.
@@ -239,4 +271,31 @@ fn lower(
         "_is_alive" => call_bool(lowerer, "zap_thread_is_alive", a),
         _ => return Ok(None),
     }))
+}
+
+impl FnLower<'_> {
+    pub(in crate::lower) fn thread_property_method(
+        &self,
+        sid: u32,
+        name: &str,
+    ) -> Option<&'static str> {
+        if self.ctx.prelude_ids.contains(&sid) && self.ctx.names[sid as usize] == "Thread" {
+            zapc_syntax::parser::thread_property_getter(name)
+        } else {
+            None
+        }
+    }
+
+    pub(in crate::lower) fn lower_thread_property_set(
+        &mut self,
+        receiver: Value,
+        property: &str,
+        value: Value,
+    ) -> Result<(), LowerError> {
+        if property != "daemon" {
+            return Err(err(format!("Thread.{property} is read-only")));
+        }
+        self.throwing_call(None, "Thread___set_daemon", vec![receiver, value]);
+        Ok(())
+    }
 }

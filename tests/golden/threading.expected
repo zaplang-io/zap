@@ -41,3 +41,16 @@ False
 True
 False
 3
+== case: threading_attributes ==
+MainThread
+True
+True
+True
+True
+True
+renamed
+True
+True
+True
+True
+3

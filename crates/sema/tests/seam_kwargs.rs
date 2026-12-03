@@ -2897,3 +2897,41 @@ fn threading_condition_binds_only_builtin_locks() {
     assert_code(&source("lck=threading.Lock()"), "ZAP4023");
     assert_code(&source("None, lock=None"), "ZAP4023");
 }
+
+#[test]
+fn threading_names_and_attributes_are_typed() {
+    let source =
+        |body: &str| format!("import threading\ndef work():\n    pass\ndef f():\n{body}\n");
+    assert_ok(&source(
+        "    auto t = threading.Thread(name=\"worker\", target=work)\n    str name = t.name\n    Optional[int64] ident = t.ident\n    Optional[int64] native = t.native_id\n    bool daemon = t.daemon\n    t.daemon = True\n    t.run()\n    list[Thread] alive = threading.enumerate()",
+    ));
+    assert_ok(&source(
+        "    auto t = threading.Thread(target=work, name=None)",
+    ));
+    assert_code(
+        &source("    auto t = threading.Thread(target=work, name=3)"),
+        "ZAP4024",
+    );
+    assert_code(
+        &source("    auto t = threading.Thread(name=\"worker\")"),
+        "ZAP4025",
+    );
+    assert_code(
+        &source("    auto t = threading.Thread(target=work)\n    t.ident = 1"),
+        "ZAP4001",
+    );
+    assert_code(
+        &source("    auto t = threading.Thread(target=work)\n    t.daemon = 1"),
+        "ZAP4001",
+    );
+    for call in [
+        "active_count",
+        "current_thread",
+        "main_thread",
+        "enumerate",
+        "get_ident",
+        "get_native_id",
+    ] {
+        assert_code(&source(&format!("    threading.{call}(bad=1)")), "ZAP4025");
+    }
+}

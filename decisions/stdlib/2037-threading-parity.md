@@ -46,3 +46,20 @@ it was notified, and `wait_for` checks a callback with a single timeout budget.
 `Event.wait` accepts an optional timeout and returns whether it was signaled.
 `Thread.join(timeout=None)` returns `None`. Existing `try_acquire`,
 `*_timeout`, and `Event.set_()` spellings remain available.
+
+## Thread identity
+
+`Thread(target=…, name=…, daemon=…)` uses a `Thread-N` name when the name is
+omitted or `None`. The name is writable. The daemon flag is writable before
+`start()`. `ident` and `native_id` are read-only optional integers. They are
+empty before start, published when the dedicated OS thread begins, and remain
+available after join. `run()` invokes the target synchronously. Zap has no
+Thread subclassing. Supply a closure to specialize the target.
+
+`current_thread()` returns the current dedicated `Thread`, or the main-thread
+representative from ordinary coroutines. `main_thread()` returns that same
+representative. `get_ident()` returns the corresponding logical identifier.
+`get_native_id()` reports the OS thread executing the caller at that instant,
+which can change when a coroutine migrates. `enumerate()` and `active_count()`
+include the main thread and the active dedicated threads. The main-thread
+representative cannot be started or joined.

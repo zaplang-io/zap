@@ -146,8 +146,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 if args.iter().any(|arg| arg.name.is_some()) {
                     return Some(Ty::Unknown);
                 }
-                if !(1..=2).contains(&args.len()) {
-                    expect_argc_range(checker, "threading", method, args, 1, 2, span);
+                if !(1..=3).contains(&args.len()) {
+                    expect_argc_range(checker, "threading", method, args, 1, 3, span);
                 } else {
                     check_callback(checker, &args[0], "target");
                     if let Some(daemon) = args.get(1) {
@@ -156,6 +156,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                             || !matches!(ty, Ty::Bool | Ty::Unknown)
                         {
                             require_type(checker, daemon, "daemon", "bool", &ty);
+                        }
+                    }
+                    if let Some(name) = args.get(2) {
+                        let ty = checker.infer(&name.value);
+                        if !matches!(ty, Ty::Str | Ty::Unknown) {
+                            require_type(checker, name, "name", "str or None", &ty);
                         }
                     }
                 }
@@ -190,17 +196,42 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         return Some(Ty::Named(method.to_string()));
     }
     match method {
-        // --- Flat runtime entry points (used by the prelude wrappers) ----
-        // Thread lifecycle.
+        "current_thread" | "main_thread" | "enumerate" | "_current" | "_load_main"
+        | "_enumerate" => {
+            expect_argc(checker, "threading", method, args, 0, span);
+            if !checker.structs.get("Thread").is_some_and(|s| s.is_prelude) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    "the prelude Thread type is shadowed",
+                    span,
+                );
+                return Some(Ty::Unknown);
+            }
+            let thread = Ty::Named("Thread".to_string());
+            if matches!(method, "enumerate" | "_enumerate") {
+                Some(Ty::List(Box::new(thread)))
+            } else {
+                Some(thread)
+            }
+        }
+        "active_count" | "get_ident" | "get_native_id" => {
+            expect_argc(checker, "threading", method, args, 0, span);
+            Some(Ty::Int64)
+        }
         "_pin" | "_unpin" => {
             expect_argc(checker, "threading", method, args, 0, span);
             Some(Ty::Unit)
         }
-        "_register" | "_finish" | "_sem_release" => {
+        "_has_main" => {
+            expect_argc(checker, "threading", method, args, 0, span);
+            Some(Ty::Bool)
+        }
+        "_enter" | "_set_daemon" | "_install_main" | "_sem_release" => {
             infer_all(checker, method, args, 2, 2, span);
             Some(Ty::Unit)
         }
-        "_enter" | "_join" | "_lock_release" | "_validate_timeout" => {
+        "_register" | "_finish" | "_await_entry" | "_join" | "_lock_release"
+        | "_validate_timeout" => {
             infer_all(checker, method, args, 1, 1, span);
             Some(Ty::Unit)
         }
@@ -208,9 +239,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             infer_all(checker, method, args, 2, 2, span);
             Some(Ty::Bool)
         }
-        "_is_alive" | "_lock_locked" | "_rlock_locked" => {
+        "_is_alive" | "_daemon" | "_lock_locked" | "_rlock_locked" => {
             infer_all(checker, method, args, 1, 1, span);
             Some(Ty::Bool)
+        }
+        "_ident" | "_native_id" => {
+            infer_all(checker, method, args, 1, 1, span);
+            Some(Ty::Int64)
         }
         _ => None,
     }

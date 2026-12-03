@@ -10197,6 +10197,13 @@ impl<'a> FnLower<'a> {
                 let Ty::Struct(sid) = bty else {
                     return Err(err("field access on a non-struct value"));
                 };
+                if let Some(getter) = self.thread_property_method(sid, name) {
+                    let callee = format!("Thread__{getter}");
+                    let ty = self.sigs[&callee].1;
+                    let result = self.new_value(ty);
+                    self.throwing_call(Some(result), &callee, vec![bv]);
+                    return Ok((result, ty));
+                }
                 let (idx, fty) = self
                     .ctx
                     .field(sid, name)
@@ -19232,6 +19239,10 @@ impl<'a> FnLower<'a> {
             let Ty::Struct(sid) = bty else {
                 return Err(err("field assignment on a non-struct value"));
             };
+            if self.thread_property_method(sid, name).is_some() {
+                let value = self.coerce(v, vt, Ty::I1);
+                return self.lower_thread_property_set(bv, name, value);
+            }
             let (idx, fty) = self
                 .ctx
                 .field(sid, name)

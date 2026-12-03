@@ -274,31 +274,115 @@ static int copark_timed(pthread_mutex_t *mu, Waiter **head, Waiter **tail, doubl
     return timer.signalled;
 }
 
-/* ---- Thread handle: liveness + join ---------------------------------------
- * `started`/`done` drive `is_alive`; `wq` holds coroutines/threads in `join`. */
-typedef struct {
+/* ---- Thread lifecycle and active registry ------------------------------- */
+typedef struct ZapThread {
     pthread_mutex_t mu;
-    int started;               /* Thread.start has been called                 */
-    int done;                  /* the thread body has finished                  */
-    G *running;                /* current coroutine, published before target  */
-    Waiter *wq_head, *wq_tail; /* joiners parked in join()/join_timeout()       */
+    int started;
+    int done;
+    int daemon;
+    int is_main;
+    int64_t ident, native_id;
+    G *running;
+    void *object;
+    struct ZapThread *active_next;
+    Waiter *wq_head, *wq_tail;
+    Waiter *entry_head, *entry_tail;
 } ZapThread;
 
-static const ZapTypeDesc zap_desc_thread = {(int64_t)sizeof(ZapThread), ZAP_TD_ATOMIC, 0, NULL};
+static const int32_t zap_thread_ptrs[] = {(int32_t)offsetof(ZapThread, object)};
+static const ZapTypeDesc zap_desc_thread = {(int64_t)sizeof(ZapThread), ZAP_TD_PRECISE, 1,
+                                           zap_thread_ptrs};
+static pthread_mutex_t g_thread_registry_mu = PTHREAD_MUTEX_INITIALIZER;
+static ZapThread *g_thread_main, *g_thread_active;
+static int64_t g_thread_main_native_id;
+static int64_t g_thread_seq = 1;
+static int64_t g_thread_name_seq;
 
-void *zap_thread_new(void) {
+int64_t zap_threading_get_native_id(void) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return (int64_t)GetCurrentThreadId();
+#elif defined(__APPLE__)
+    uint64_t id = 0;
+    (void)pthread_threadid_np(NULL, &id);
+    return (int64_t)id;
+#elif defined(__linux__)
+    return (int64_t)syscall(SYS_gettid);
+#else
+    return (int64_t)(uintptr_t)pthread_self();
+#endif
+}
+
+__attribute__((constructor)) static void threading_capture_main(void) {
+    g_thread_main_native_id = zap_threading_get_native_id();
+}
+
+#ifdef ZAP_GC_IMMIX
+static void threading_mark_roots(void) {
+    /* Registry writers are stopped mutators. Pin the C-held handles. Their
+     * precise descriptors trace and update the language objects. */
+    zap_gc_mark(g_thread_main);
+    for (ZapThread *t = g_thread_active; t; t = t->active_next) {
+        zap_gc_mark(t);
+    }
+}
+#endif
+
+void *zap_thread_new(int64_t daemon) {
     ZapThread *t = (ZapThread *)zap_obj(&zap_desc_thread);
+    memset(t, 0, sizeof(*t));
     pthread_mutex_init(&t->mu, NULL);
-    t->started = 0;
-    t->done = 0;
-    t->running = NULL;
-    t->wq_head = t->wq_tail = NULL;
+    t->daemon = daemon != 0;
     return t;
 }
 
-/* Called synchronously inside `Thread.start`, before the coroutine is spawned,
- * so a non-daemon thread is counted in `g_live` with no start race. */
-void zap_thread_register(void *tp, int64_t daemon) {
+void *zap_thread_name(void *name) {
+    if (name) {
+        return name;
+    }
+    char buf[48];
+    int64_t seq = __atomic_add_fetch(&g_thread_name_seq, 1, __ATOMIC_RELAXED);
+    int n = snprintf(buf, sizeof(buf), "Thread-%lld", (long long)seq);
+    return zap_str_new(buf, n);
+}
+
+int64_t zap_thread_daemon(void *tp) {
+    ZapThread *t = (ZapThread *)tp;
+    zap_np_lock(&t->mu);
+    int daemon = t->daemon;
+    zap_np_unlock(&t->mu);
+    return daemon;
+}
+
+void zap_thread_set_daemon(void *tp, int64_t daemon) {
+    ZapThread *t = (ZapThread *)tp;
+    zap_np_lock(&t->mu);
+    if (t->started) {
+        zap_np_unlock(&t->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot set daemon status of an active thread");
+        return;
+    }
+    t->daemon = daemon != 0;
+    zap_np_unlock(&t->mu);
+}
+
+int64_t zap_thread_ident(void *tp) {
+    ZapThread *t = (ZapThread *)tp;
+    zap_np_lock(&t->mu);
+    int64_t ident = t->ident;
+    zap_np_unlock(&t->mu);
+    return ident;
+}
+
+int64_t zap_thread_native_id(void *tp) {
+    ZapThread *t = (ZapThread *)tp;
+    zap_np_lock(&t->mu);
+    int64_t native_id = t->native_id;
+    zap_np_unlock(&t->mu);
+    return native_id;
+}
+
+/* Register liveness before the coroutine is spawned. */
+void zap_thread_register(void *tp) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
     if (t->started) {
@@ -307,6 +391,7 @@ void zap_thread_register(void *tp, int64_t daemon) {
         return;
     }
     t->started = 1;
+    int daemon = t->daemon;
     zap_np_unlock(&t->mu);
     if (!daemon) {
         zap_np_lock(&g_live_mu);
@@ -315,12 +400,114 @@ void zap_thread_register(void *tp, int64_t daemon) {
     }
 }
 
-void zap_thread_enter(void *tp) {
+void zap_thread_enter(void *tp, void *object) {
     ZapThread *t = (ZapThread *)tp;
     M *m = cur_m;
+    int64_t id = zap_threading_get_native_id();
     zap_np_lock(&t->mu);
+    zap_np_lock(&g_thread_registry_mu);
     t->running = m ? m->current : NULL;
+    t->ident = __atomic_add_fetch(&g_thread_seq, 1, __ATOMIC_RELAXED);
+    t->native_id = id;
+    zap_gc_write_barrier(&t->object);
+    t->object = object;
+    t->active_next = g_thread_active;
+    g_thread_active = t;
+    zap_np_unlock(&g_thread_registry_mu);
+    Waiter *w;
+    while ((w = q_pop(&t->entry_head, &t->entry_tail)) != NULL) {
+        coready(w);
+    }
     zap_np_unlock(&t->mu);
+}
+
+void zap_thread_await_entry(void *tp) {
+    ZapThread *t = (ZapThread *)tp;
+    zap_np_lock(&t->mu);
+    if (t->ident != 0) {
+        zap_np_unlock(&t->mu);
+        return;
+    }
+    Waiter w = {0};
+    q_push(&t->entry_head, &t->entry_tail, &w);
+    copark(&t->mu, &w);
+}
+
+static ZapThread *threading_current_locked(void) {
+    M *m = cur_m;
+    if (m && m->current) {
+        for (ZapThread *t = g_thread_active; t; t = t->active_next) {
+            if (t->running == m->current) {
+                return t;
+            }
+        }
+    }
+    return g_thread_main;
+}
+
+int64_t zap_threading_get_ident(void) {
+    zap_np_lock(&g_thread_registry_mu);
+    ZapThread *t = threading_current_locked();
+    int64_t id = t ? t->ident : 1;
+    zap_np_unlock(&g_thread_registry_mu);
+    return id;
+}
+
+int64_t zap_threading_has_main(void) {
+    zap_np_lock(&g_thread_registry_mu);
+    int present = g_thread_main != NULL;
+    zap_np_unlock(&g_thread_registry_mu);
+    return present;
+}
+
+void zap_threading_install_main(void *tp, void *object) {
+    ZapThread *t = (ZapThread *)tp;
+    zap_np_lock(&g_thread_registry_mu);
+    if (!g_thread_main) {
+        t->started = 1;
+        t->is_main = 1;
+        t->ident = 1;
+        t->native_id = g_thread_main_native_id;
+        zap_gc_write_barrier(&t->object);
+        t->object = object;
+        g_thread_main = t;
+    }
+    zap_np_unlock(&g_thread_registry_mu);
+}
+
+void *zap_threading_main(void) {
+    zap_np_lock(&g_thread_registry_mu);
+    void *object = g_thread_main->object;
+    zap_np_unlock(&g_thread_registry_mu);
+    return object;
+}
+
+void *zap_threading_current(void) {
+    zap_np_lock(&g_thread_registry_mu);
+    void *object = threading_current_locked()->object;
+    zap_np_unlock(&g_thread_registry_mu);
+    return object;
+}
+
+int64_t zap_threading_active_count(void) {
+    zap_np_lock(&g_thread_registry_mu);
+    int64_t count = 1;
+    for (ZapThread *t = g_thread_active; t; t = t->active_next) {
+        count++;
+    }
+    zap_np_unlock(&g_thread_registry_mu);
+    return count;
+}
+
+void *zap_threading_enumerate(void) {
+    ZapList *list = (ZapList *)zap_list_new();
+    zap_np_lock(&g_thread_registry_mu);
+    zap_list_push_ptr(list, g_thread_main->object);
+    for (ZapThread *t = g_thread_active; t; t = t->active_next) {
+        zap_list_push_ptr(list, t->object);
+    }
+    zap_np_unlock(&g_thread_registry_mu);
+    return list;
 }
 
 /* Called with t->mu held. On error release it before unwinding. */
@@ -331,7 +518,7 @@ static int thread_check_join(ZapThread *t) {
         threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot join thread before it is started");
         return 0;
     }
-    if (t->running && m && t->running == m->current) {
+    if (t->is_main || (t->running && m && t->running == m->current)) {
         zap_np_unlock(&t->mu);
         threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot join current thread");
         return 0;
@@ -341,11 +528,23 @@ static int thread_check_join(ZapThread *t) {
 
 /* Called from the thread body's `finally`: publish completion (waking joiners)
  * and drop a non-daemon thread's `g_live` reference. */
-void zap_thread_finish(void *tp, int64_t daemon) {
+void zap_thread_finish(void *tp) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
     t->done = 1;
+    int daemon = t->daemon;
+    zap_np_lock(&g_thread_registry_mu);
+    ZapThread **link = &g_thread_active;
+    while (*link && *link != t) {
+        link = &(*link)->active_next;
+    }
+    if (*link) {
+        *link = t->active_next;
+    }
+    t->active_next = NULL;
     t->running = NULL;
+    t->object = NULL;
+    zap_np_unlock(&g_thread_registry_mu);
     Waiter *x;
     while ((x = threading_q_pop(&t->wq_head, &t->wq_tail)) != NULL) {
         threading_coready(x);

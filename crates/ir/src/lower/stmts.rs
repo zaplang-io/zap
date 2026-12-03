@@ -87,6 +87,11 @@ impl<'a> FnLower<'a> {
                     let Ty::Struct(sid) = bty else {
                         return Err(err("field assignment on a non-struct value"));
                     };
+                    if self.thread_property_method(sid, name).is_some() {
+                        let value =
+                            self.expr_coerced(value, Ty::I1, zapc_diag::ErrorCode::ZAP4001)?;
+                        return self.lower_thread_property_set(bv, name, value);
+                    }
                     let (idx, fty) = self
                         .ctx
                         .field(sid, name)

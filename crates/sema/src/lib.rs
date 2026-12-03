@@ -7571,7 +7571,7 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else {
+                } else if !self.check_thread_property_store(target, value, &vt) {
                     self.infer(target);
                 }
             }
@@ -7622,7 +7622,9 @@ impl Checker {
                             }
                         }
                         Expr::Index { .. } | Expr::Attr { .. } => {
-                            self.infer(target);
+                            if !self.check_thread_property_store(target, value, &vt) {
+                                self.infer(target);
+                            }
                         }
                         other => self.error(
                             ErrorCode::ZAP4001,
@@ -8530,6 +8532,45 @@ impl Checker {
         }
     }
 
+    fn check_thread_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
+        let Expr::Attr { base, name, span } = target else {
+            return false;
+        };
+        if name != "name" && zapc_syntax::parser::thread_property_getter(name).is_none() {
+            return false;
+        }
+        let receiver = self.infer(base);
+        if !matches!(&receiver, Ty::Named(n) if n == "Thread")
+            || !self.struct_info(&receiver).is_some_and(|s| s.is_prelude)
+        {
+            return false;
+        }
+        let expected = match name.as_str() {
+            "name" => Ty::Str,
+            "daemon" => Ty::Bool,
+            _ => {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!("Thread.{name} is read-only"),
+                    *span,
+                );
+                return true;
+            }
+        };
+        if matches!(value, Expr::None(_)) || !self.coercible(ty, &expected) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!(
+                    "Thread.{name} expects {}, found {}",
+                    expected.display(),
+                    ty.display()
+                ),
+                expr_span(value),
+            );
+        }
+        true
+    }
+
     // --- expression inference ---
 
     /// Infer the type of `e`, recording `(span, ty)` in analysis mode. The
@@ -9421,6 +9462,13 @@ impl Checker {
                 // exactly as before. An unknown attribute still falls through to
                 // `Unknown` here (its reporting is unchanged).
                 if let Some(info) = self.struct_info(&b) {
+                    if info.is_prelude && matches!(&b, Ty::Named(n) if n == "Thread") {
+                        if let Some(getter) = zapc_syntax::parser::thread_property_getter(name) {
+                            if let Some(sig) = info.methods.get(getter) {
+                                return sig.ret.clone();
+                            }
+                        }
+                    }
                     if let Some(f) = info.fields.iter().find(|f| f.name == *name) {
                         return f.ty.clone();
                     }

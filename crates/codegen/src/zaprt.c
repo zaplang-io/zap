@@ -133,6 +133,7 @@ static void *GC_get_my_stackbottom(struct GC_stack_base *sb) {
 #include <signal.h> /* SIGURG / sigaction / pthread_kill: async preemption (#172) */
 #include <setjmp.h> /* zap_repl_call: catch an uncaught exception at a REPL entry (I#159) */
 #if defined(__linux__)
+#include <sys/syscall.h> /* SYS_gettid */
 #include <sys/random.h> /* getentropy for the per-process hash seed (#1064) */
 #endif
 
@@ -14361,12 +14362,15 @@ static void zap_reflect_mark_roots(void) {
     }
 }
 
+static void threading_mark_roots(void);
+
 /* Register the precise collector's static roots once at startup. */
 __attribute__((constructor)) static void zap_gc_register_statics(void) {
     zap_gc_add_root((void **)&g_cancelled);
     zap_gc_add_root((void **)&zap_current_exc);
     zap_gc_add_root((void **)&zap_main_coctx); /* #1237: main-thread context chain */
     zap_gc_add_root_fn(zap_reflect_mark_roots);
+    zap_gc_add_root_fn(threading_mark_roots);
     zap_gc_add_root_fn(zap_scope_wait_mark_roots);
     zap_gc_add_root_fn(zap_netpoll_mark_roots);
     zap_gc_add_root_fn(zap_sig_mark_roots); /* ticket #77: notify subscribers    */

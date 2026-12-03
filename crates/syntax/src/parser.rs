@@ -485,13 +485,16 @@ struct Atomic[T]:
 struct Thread:
     fn() _target
     bytes _handle
-    bool _daemon
+    str name
 
     def start(self):
-        # Register liveness synchronously (before the coroutine runs, so a
-        # non-daemon thread has no exit race), then launch the pinned trampoline.
-        threading._register(self._handle, self._daemon)
-        spawn detached __thread_entry(self._target, self._handle, self._daemon)
+        threading._register(self._handle)
+        spawn detached __thread_entry(self)
+        threading._await_entry(self._handle)
+
+    def run(self):
+        fn() target = self._target
+        target()
 
     def join(self, Optional[float64] timeout = None):
         if timeout.is_some():
@@ -505,16 +508,51 @@ struct Thread:
     def is_alive(self) -> bool:
         return threading._is_alive(self._handle)
 
-# The thread body: pin to a dedicated OS thread, run the target, and always
-# publish completion + unpin (even if the target raises).
-def __thread_entry(fn() target, bytes handle, bool daemon):
+    def _get_ident(self) -> Optional[int64]:
+        int64 ident = threading._ident(self._handle)
+        if ident == 0:
+            return None
+        return ident
+
+    def _get_native_id(self) -> Optional[int64]:
+        int64 native_id = threading._native_id(self._handle)
+        if native_id == 0:
+            return None
+        return native_id
+
+    def _get_daemon(self) -> bool:
+        return threading._daemon(self._handle)
+
+    def _set_daemon(self, bool daemon):
+        threading._set_daemon(self._handle, daemon)
+
+# Pin before publishing the real OS ID. Always publish completion after the
+# target returns or raises, then let detached exception policy apply.
+def __thread_entry(Thread thread):
     threading._pin()
-    threading._enter(handle)
+    threading._enter(thread._handle, thread)
     try:
-        target()
+        thread.run()
     finally:
         threading._unpin()
-        threading._finish(handle, daemon)
+        threading._finish(thread._handle)
+
+def __threading_main_target():
+    pass
+
+def __threading_main() -> Thread:
+    if not threading._has_main():
+        auto candidate = threading.Thread(target=__threading_main_target, name=\"MainThread\")
+        threading._install_main(candidate._handle, candidate)
+    return threading._load_main()
+
+def __threading_current() -> Thread:
+    __threading_main()
+    return threading._current()
+
+def __threading_enumerate() -> list[Thread]:
+    __threading_main()
+    return threading._enumerate()
 
 # The synchronization primitives are implemented ONCE in the runtime and exposed
 # on two surfaces: the flat `sync.*` functions (idiomatic, over opaque handles)
@@ -4252,6 +4290,16 @@ pub fn prelude_items() -> Vec<crate::ast::Item> {
 /// (`references_prelude_derivable`), so a program that does not derive Json is
 /// byte-for-byte unchanged.
 pub const JSON_DERIVE_SRC: &str = include_str!("json_derive.zap");
+
+/// Computed attributes of the prelude Thread use synchronized accessors.
+pub fn thread_property_getter(name: &str) -> Option<&'static str> {
+    match name {
+        "ident" => Some("_get_ident"),
+        "native_id" => Some("_get_native_id"),
+        "daemon" => Some("_get_daemon"),
+        _ => None,
+    }
+}
 
 /// Parse the library `@derive(Json)` codec source ([`JSON_DERIVE_SRC`]) into AST
 /// items. Must parse cleanly, like the other prelude sources.

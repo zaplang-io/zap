@@ -299,6 +299,50 @@ def signature_parity():
         failures.add(1)
     print(failures.load())
 
+def observe_thread(Thread t, Event ready, Event done, Atomic[int64] checks):
+    auto current = threading.current_thread()
+    if current.name == t.name and current.ident.unwrap() == threading.get_ident():
+        checks.add(1)
+    if current.native_id.unwrap() == threading.get_native_id():
+        checks.add(1)
+    ready.set()
+    done.wait()
+
+def thread_attributes():
+    auto main_thread = threading.main_thread()
+    print(main_thread.name)
+    print(main_thread.ident.unwrap() == threading.get_ident())
+    print(main_thread.native_id.unwrap() == threading.get_native_id())
+    auto ready = threading.Event()
+    auto done = threading.Event()
+    Atomic[int64] checks = Atomic(0)
+    list[Thread] threads = []
+    auto t = threading.Thread(name="worker", target=lambda: observe_thread(threads[0], ready, done, checks))
+    threads.append(t)
+    print(t.ident.is_none())
+    print(t.native_id.is_none())
+    t.name = "renamed"
+    t.daemon = True
+    print(t.daemon)
+    print(t.name)
+    t.start()
+    ready.wait()
+    try:
+        t.daemon = False
+    except RuntimeError as error:
+        checks.add(1)
+    bool found = False
+    for item in threading.enumerate():
+        if item.name == "renamed":
+            found = True
+    print(found)
+    print(threading.active_count() == len(threading.enumerate()))
+    done.set()
+    t.join()
+    print(t.ident.is_some())
+    print(t.native_id.is_some())
+    print(checks.load())
+
 def main():
     os.setenv("MAXPROCS", "1")
     print("== case: threading_counter ==")
@@ -317,3 +361,5 @@ def main():
     timed_waits()
     print("== case: threading_signatures ==")
     signature_parity()
+    print("== case: threading_attributes ==")
+    thread_attributes()
