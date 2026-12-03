@@ -714,6 +714,30 @@ fn os_argument_count_and_names_still_checked() {
 }
 
 #[test]
+fn os_error_metadata_types_and_strerror_keyword() {
+    assert_ok(&prog(
+        r#"    try:
+        raise FileExistsError("exists")
+    except OSError as e:
+        Optional[int64] code = e.errno
+        Optional[str] source = e.filename
+        Optional[str] destination = e.filename2
+        Optional[str] message = e.strerror
+        str detail = os.strerror(code=code.unwrap())"#,
+    ));
+    assert_code(
+        &prog(
+            r#"    try:
+        raise OSError("failure")
+    except OSError as e:
+        str bad = e.errno"#,
+        ),
+        "ZAP4001",
+    );
+    assert_code(&prog(r#"    os.strerror(code="1")"#), "ZAP4022");
+}
+
+#[test]
 fn fs_write_file_keyword_and_unknown() {
     assert_ok(&prog("    fs.write_file(path=\"/tmp/x\", data=\"hi\")\n"));
     assert_code(

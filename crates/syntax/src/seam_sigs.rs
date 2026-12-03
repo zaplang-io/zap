@@ -246,6 +246,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // ---- os (ticket #97): environment + filesystem path helpers ----
     // (getpid/getcwd take no args, so no row.) These keyword names are newly
     // introduced (the seam checker used positional arity only) — reviewable.
+    ("os", "strerror", &["code"]),
     ("os", "getenv", &["name"]),
     ("os", "hasenv", &["name"]),
     ("os", "setenv", &["name", "value"]),

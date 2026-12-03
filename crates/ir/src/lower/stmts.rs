@@ -2212,6 +2212,9 @@ impl<'a> FnLower<'a> {
                 let obj_slot = self.alloca(Ty::Ptr);
                 self.store(obj_slot, exc);
                 self.declare(&exc_obj_key(bind), obj_slot, Ty::Ptr);
+                if matches!(type_id, Some(19..=21 | 27..=30)) {
+                    self.declare(&format!("$os_error${bind}"), obj_slot, Ty::Ptr);
+                }
                 // If this clause catches a package-defined `@exception` struct
                 // (#1432), record its struct id against the stashed object slot
                 // so `e.<field>` reads declared fields off the exception's

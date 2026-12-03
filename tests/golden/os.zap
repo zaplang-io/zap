@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 7 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 8 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -432,6 +432,51 @@ def c6_main():
     print(len(fs.read_file(file)))
     fs.rmtree(root)
 
+# === case: os_error_metadata ===
+def c7_main():
+    auto root = fs.mkdtemp()
+    auto missing = root + "/missing"
+    auto dest = root + "/target"
+    try:
+        fs.rename(missing, dest)
+    except FileNotFoundError as e:
+        print(e.errno.is_some())
+        print(e.filename.unwrap() == missing)
+        print(e.filename2.unwrap() == dest)
+        print(e.strerror.unwrap() == os.strerror(code=e.errno.unwrap()))
+        print(missing in e and dest in e)
+
+    try:
+        os.mkdir(root)
+    except FileExistsError as e:
+        print(e.errno.is_some())
+        print(e.filename.unwrap() == root)
+        print(e.filename2.is_none())
+
+    try:
+        os.chdir(missing)
+    except OSError as e:
+        print(e.filename.unwrap() == missing)
+        print(e.filename2.is_none())
+
+    try:
+        raise PermissionError("synthetic")
+    except OSError as e:
+        print(e)
+        print(e.errno.is_none() and e.strerror.is_none() and e.filename.is_none())
+
+    try:
+        raise NotADirectoryError("not a directory")
+    except Exception:
+        print("directory-parent:exception")
+
+    try:
+        raise IsADirectoryError("is a directory")
+    except OSError:
+        print("is-directory-parent:oserror")
+
+    fs.rmtree(root)
+
 def main():
     print("== case: os_env ==")
     c0_main()
@@ -447,3 +492,5 @@ def main():
     c5_main()
     print("== case: os_embedded_nul ==")
     c6_main()
+    print("== case: os_error_metadata ==")
+    c7_main()

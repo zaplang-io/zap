@@ -1128,6 +1128,10 @@ const BUILTINS: &[&str] = &[
     "MemoryError",
     "OSError",
     "FileNotFoundError",
+    "FileExistsError",
+    "PermissionError",
+    "IsADirectoryError",
+    "NotADirectoryError",
     "ResponseTooLargeError",
     "NullReferenceError",
     "RegexError",
@@ -1180,6 +1184,19 @@ const BUILTINS: &[&str] = &[
     "__ht_resize_count",
 ];
 
+fn is_os_error_type(name: &str) -> bool {
+    matches!(
+        name,
+        "OSError"
+            | "FileNotFoundError"
+            | "FileExistsError"
+            | "PermissionError"
+            | "IsADirectoryError"
+            | "NotADirectoryError"
+            | "ResponseTooLargeError"
+    )
+}
+
 fn is_exception_type(name: &str) -> bool {
     matches!(
         name,
@@ -1205,6 +1222,10 @@ fn is_exception_type(name: &str) -> bool {
             | "MemoryError"
             | "OSError"
             | "FileNotFoundError"
+            | "FileExistsError"
+            | "PermissionError"
+            | "IsADirectoryError"
+            | "NotADirectoryError"
             | "ResponseTooLargeError"
             | "NullReferenceError"
             | "RegexError"
@@ -8233,6 +8254,17 @@ impl Checker {
                     self.push_scope();
                     if let Some(b) = &ex.binding {
                         self.declare(b, Ty::Unknown, ex.span);
+                        if !ex.is_star
+                            && matches!(&ex.ty,
+                                Some(Type::Named { name, args, .. }) if args.is_empty() && is_os_error_type(name)
+                            )
+                        {
+                            // The declared value still behaves like its message.
+                            self.scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(format!("$os_error${b}"), Ty::Unit);
+                        }
                     }
                     for st in &ex.body.stmts {
                         self.check_stmt(st);
@@ -9454,6 +9486,19 @@ impl Checker {
                                 return Ty::Unknown;
                             }
                         }
+                    }
+                    if matches!(
+                        name.as_str(),
+                        "errno" | "strerror" | "filename" | "filename2"
+                    ) && self
+                        .scopes
+                        .iter()
+                        .rev()
+                        .find(|s| s.contains_key(tyname))
+                        .is_some_and(|s| s.contains_key(&format!("$os_error${tyname}")))
+                    {
+                        let payload = if name == "errno" { Ty::Int64 } else { Ty::Str };
+                        return Ty::Optional(Box::new(payload));
                     }
                     // Built-in module constant `math.pi`-style access (ticket
                     // #98, D-0056/D-0058): recognized only when the name is not

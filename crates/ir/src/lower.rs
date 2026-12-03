@@ -10216,6 +10216,32 @@ impl<'a> FnLower<'a> {
                             }
                         }
                     }
+                    let error_field = match name.as_str() {
+                        "errno" => Some(("zap_exception_errno", Ty::I64, "Optional$int64")),
+                        "strerror" => Some(("zap_exception_strerror", Ty::Ptr, "Optional$str")),
+                        "filename" => Some(("zap_exception_filename", Ty::Ptr, "Optional$str")),
+                        "filename2" => Some(("zap_exception_filename2", Ty::Ptr, "Optional$str")),
+                        _ => None,
+                    };
+                    if let Some((getter, payload, optional_name)) = error_field {
+                        let key = format!("$os_error${tyname}");
+                        if let Some((slot, _)) = self
+                            .scopes
+                            .iter()
+                            .rev()
+                            .find(|scope| scope.contains_key(tyname))
+                            .and_then(|scope| scope.get(&key))
+                            .copied()
+                        {
+                            let obj = self.load(slot, Ty::Ptr);
+                            return self.lower_caught_os_error_field(
+                                obj,
+                                getter,
+                                payload,
+                                optional_name,
+                            );
+                        }
+                    }
                     // Built-in module constant `math.pi`-style access (ticket
                     // #98), intercepted before the base is lowered as a value
                     // (module names are not bindings). Not intercepted when
@@ -12943,6 +12969,64 @@ impl<'a> FnLower<'a> {
                 sig.ret
             },
         ))
+    }
+
+    /// Read native OSError metadata from the caught object.
+    fn lower_caught_os_error_field(
+        &mut self,
+        obj: Value,
+        getter: &str,
+        payload: Ty,
+        optional_name: &str,
+    ) -> Result<(Value, Ty), LowerError> {
+        let sid = *self
+            .ctx
+            .ids
+            .get(optional_name)
+            .ok_or_else(|| err(format!("missing {optional_name} for OS error fields")))?;
+        let ty = Ty::Struct(sid);
+        let opt = optional_layout(self.ctx, ty).ok_or_else(|| {
+            err(format!(
+                "invalid {optional_name} layout for OS error fields"
+            ))
+        })?;
+        let raw = self.new_value(payload);
+        self.emit(Inst::Call {
+            dest: Some(raw),
+            func: getter.to_string(),
+            args: vec![obj],
+        });
+        if opt.niche {
+            return Ok((gen_opt_some(self, &opt, raw), ty));
+        }
+
+        let zero = self.iconst(Ty::I64, 0);
+        let has_value = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: has_value,
+            pred: CmpPred::Ne,
+            lhs: raw,
+            rhs: zero,
+        });
+        let slot = self.alloca(ty);
+        let some_bb = self.new_block();
+        let none_bb = self.new_block();
+        let done = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: has_value,
+            then_bb: some_bb,
+            else_bb: none_bb,
+        });
+        self.position(some_bb);
+        let some = gen_opt_some(self, &opt, raw);
+        self.store(slot, some);
+        self.set_term(Term::Br(done));
+        self.position(none_bb);
+        let none = gen_opt_none(self, &opt);
+        self.store(slot, none);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        Ok((self.load(slot, ty), ty))
     }
 
     /// Does a value of ZIR type `it` denote a bare **payload** for an
@@ -21220,6 +21304,10 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "MemoryError" => 18,
         "OSError" => 19,
         "FileNotFoundError" => 20,
+        "FileExistsError" => 27,
+        "PermissionError" => 28,
+        "IsADirectoryError" => 29,
+        "NotADirectoryError" => 30,
         "ResponseTooLargeError" => 21,
         "NullReferenceError" => 22,
         "RegexError" => 23,

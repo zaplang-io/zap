@@ -15,6 +15,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_getenv", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_hasenv", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_os_setenv", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_strerror", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_os_getpid", &[], Some(i.into()));
     cg.declare_rt("zap_os_getcwd", &[], Some(p.into()));
     cg.declare_rt("zap_os_chdir", &[p.into()], None);

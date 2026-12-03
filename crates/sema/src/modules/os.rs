@@ -10,6 +10,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "os", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     let (result, types): (Ty, &[Ty]) = match method {
+        "strerror" => (Ty::Str, &[Ty::Int64]),
         "getenv" => (Ty::Str, &[Ty::Str]),
         "hasenv" => (Ty::Bool, &[Ty::Str]),
         "setenv" => (Ty::Unit, &[Ty::Str, Ty::Str]),

@@ -113,3 +113,18 @@ False
 original
 original
 7
+== case: os_error_metadata ==
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+synthetic
+True
+directory-parent:exception
+is-directory-parent:oserror

@@ -134,16 +134,55 @@ static void zap_os_check_env_name(const ZapStr *name, const char *op) {
     }
 }
 
-/* An errno-driven OS/filesystem failure: `ENOENT` -> `FileNotFoundError`, every
- * other errno -> the generic `OSError` (#1311 for reads, generalized in #1320).
- * CPython parity: `FileNotFoundError` subclass of `OSError` subclass of
- * `Exception`, so `except FileNotFoundError` selects only a missing path while
- * `except OSError` / `except Exception` catch any failure. The errno is passed
- * in by the caller, captured at the failing syscall, so an intervening
- * allocation cannot clobber it before the message is built. Never returns. */
+/* Snapshot errno and its paths at the failed syscall. Catching a parent
+ * OSError preserves the same metadata and message as a subclass catch. */
+static void zap_sys_fail_errno_paths(const char *op, int err, const char *path,
+                                     const char *path2) {
+    int64_t type_id;
+    switch (err) {
+    case ENOENT: type_id = ZAP_EXC_FILE_NOT_FOUND_ERROR; break;
+    case EEXIST: type_id = ZAP_EXC_FILE_EXISTS_ERROR; break;
+    case EACCES: case EPERM: type_id = ZAP_EXC_PERMISSION_ERROR; break;
+    case EISDIR: type_id = ZAP_EXC_IS_A_DIRECTORY_ERROR; break;
+    case ENOTDIR: type_id = ZAP_EXC_NOT_A_DIRECTORY_ERROR; break;
+    default: type_id = ZAP_EXC_OS_ERROR; break;
+    }
+    const char *detail = strerror(err);
+    void *description = zap_str_new(detail, (int64_t)strlen(detail));
+    void *message = zap_str_concat(
+        zap_str_concat(zap_str_new(op, (int64_t)strlen(op)), zap_str_new(": ", 2)),
+        description);
+    void *filename = path ? zap_str_new(path, (int64_t)strlen(path)) : NULL;
+    void *filename2 = path2 ? zap_str_new(path2, (int64_t)strlen(path2)) : NULL;
+    if (filename) {
+        message = zap_str_concat(zap_str_concat(message, zap_str_new(": ", 2)), filename);
+    }
+    if (filename2) {
+        message = zap_str_concat(zap_str_concat(message, zap_str_new(" -> ", 4)), filename2);
+    }
+
+    ZapException *exc = (ZapException *)zap_exception_new(type_id, message);
+    exc->os_errno = err;
+    exc->os_strerror = description;
+    exc->filename = filename;
+    exc->filename2 = filename2;
+    zap_raise(exc);
+}
+
 static void zap_sys_fail_errno(const char *op, int err) {
-    int64_t type_id = (err == ENOENT) ? ZAP_EXC_FILE_NOT_FOUND_ERROR : ZAP_EXC_OS_ERROR;
-    zap_sys_fail_typed(type_id, op, strerror(err));
+    zap_sys_fail_errno_paths(op, err, NULL, NULL);
+}
+
+static void zap_sys_fail_path(const char *op, int err, const char *path) {
+    zap_sys_fail_errno_paths(op, err, path, NULL);
+}
+
+void *zap_os_strerror(int64_t code) {
+    if (code < INT_MIN || code > INT_MAX) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.strerror", "error code is outside the native int range");
+    }
+    const char *detail = strerror((int)code);
+    return zap_str_new(detail, (int64_t)strlen(detail));
 }
 
 /* An allocation failure -> `MemoryError` (#882 / #1320), never a bare
@@ -198,34 +237,38 @@ void *zap_os_getcwd(void) {
 
 /* os.chdir(path). */
 void zap_os_chdir(void *path_) {
-    if (chdir(zap_sys_cstr((const ZapStr *)path_, "os.chdir")) != 0) {
-        zap_sys_fail_errno("os.chdir", errno);
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.chdir");
+    if (chdir(path) != 0) {
+        zap_sys_fail_path("os.chdir", errno, path);
     }
 }
 
 /* os.mkdir(path) (mode 0777 before umask on POSIX; Windows has no mode arg and
  * applies the default ACL — _mkdir takes the path only). */
 void zap_os_mkdir(void *path_) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.mkdir");
 #if defined(ZAP_PLATFORM_WINDOWS)
-    if (_mkdir(zap_sys_cstr((const ZapStr *)path_, "os.mkdir")) != 0) {
+    if (_mkdir(path) != 0) {
 #else
-    if (mkdir(zap_sys_cstr((const ZapStr *)path_, "os.mkdir"), 0777) != 0) {
+    if (mkdir(path, 0777) != 0) {
 #endif
-        zap_sys_fail_errno("os.mkdir", errno);
+        zap_sys_fail_path("os.mkdir", errno, path);
     }
 }
 
 /* os.remove(path): unlink a file. */
 void zap_os_remove(void *path_) {
-    if (unlink(zap_sys_cstr((const ZapStr *)path_, "os.remove")) != 0) {
-        zap_sys_fail_errno("os.remove", errno);
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.remove");
+    if (unlink(path) != 0) {
+        zap_sys_fail_path("os.remove", errno, path);
     }
 }
 
 /* os.rmdir(path): remove an empty directory. */
 void zap_os_rmdir(void *path_) {
-    if (rmdir(zap_sys_cstr((const ZapStr *)path_, "os.rmdir")) != 0) {
-        zap_sys_fail_errno("os.rmdir", errno);
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.rmdir");
+    if (rmdir(path) != 0) {
+        zap_sys_fail_path("os.rmdir", errno, path);
     }
 }
 
@@ -235,7 +278,7 @@ void *zap_os_listdir(void *path_) {
     char *path = zap_sys_cstr((const ZapStr *)path_, "os.listdir");
     DIR *d = opendir(path);
     if (d == NULL) {
-        zap_sys_fail_errno("os.listdir", errno);
+        zap_sys_fail_path("os.listdir", errno, path);
     }
     void *out = zap_list_new();
     struct dirent *e;
@@ -491,6 +534,7 @@ void *zap_sys_platform(void) {
 
 /* io.open(path, mode) -> fd. Modes mirror C stdio: r r+ w w+ a a+. */
 int64_t zap_io_open(void *path_, void *mode_) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "io.open");
     const char *mode = zap_sys_cstr((const ZapStr *)mode_, "io.open");
     int flags;
     if (strcmp(mode, "r") == 0) {
@@ -509,9 +553,9 @@ int64_t zap_io_open(void *path_, void *mode_) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "io.open", "invalid mode (want one of: r r+ w w+ a a+)");
         return -1; /* unreachable */
     }
-    int fd = open(zap_sys_cstr((const ZapStr *)path_, "io.open"), flags | ZAP_O_BINARY, 0644);
+    int fd = open(path, flags | ZAP_O_BINARY, 0644);
     if (fd < 0) {
-        zap_sys_fail_errno("io.open", errno);
+        zap_sys_fail_path("io.open", errno, path);
     }
     return (int64_t)fd;
 }
@@ -605,9 +649,7 @@ static void *zap_read_all_fd(int fd) {
             if (errno == EINTR) {
                 continue;
             }
-            /* Post-open read error (the fd is already valid, so never ENOENT):
-             * a generic OSError (#1311). */
-            zap_sys_fail_errno("fs.read_file", errno);
+            return NULL;  /* Preserve errno for the caller's cleanup. */
         }
         if (r == 0) {
             break;
@@ -619,22 +661,28 @@ static void *zap_read_all_fd(int fd) {
 
 /* fs.read_file(path) -> str: the whole file. */
 void *zap_fs_read_file(void *path_) {
-    int fd = open(zap_sys_cstr((const ZapStr *)path_, "fs.read_file"), O_RDONLY | ZAP_O_BINARY);
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.read_file");
+    int fd = open(path, O_RDONLY | ZAP_O_BINARY);
     if (fd < 0) {
         /* ENOENT -> FileNotFoundError, every other errno -> OSError (#1311). */
-        zap_sys_fail_errno("fs.read_file", errno);
+        zap_sys_fail_path("fs.read_file", errno, path);
     }
     void *s = zap_read_all_fd(fd);
+    int err = errno;
     close(fd);
+    if (s == NULL) {
+        zap_sys_fail_path("fs.read_file", err, path);
+    }
     return s;
 }
 
 /* fs.write_file(path, data): create/truncate and write the whole string. */
 void zap_fs_write_file(void *path_, void *data_) {
-    int fd = open(zap_sys_cstr((const ZapStr *)path_, "fs.write_file"), O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_file");
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
                   0644);
     if (fd < 0) {
-        zap_sys_fail_errno("fs.write_file", errno);
+        zap_sys_fail_path("fs.write_file", errno, path);
     }
     (void)zap_io_write((int64_t)fd, data_);
     close(fd);
@@ -678,9 +726,10 @@ int64_t zap_fs_is_file(void *path_) {
 
 /* fs.size(path) -> int64: file size in bytes (raises if it does not exist). */
 int64_t zap_fs_size(void *path_) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.size");
     struct stat st;
-    if (stat(zap_sys_cstr((const ZapStr *)path_, "fs.size"), &st) != 0) {
-        zap_sys_fail_errno("fs.size", errno);
+    if (stat(path, &st) != 0) {
+        zap_sys_fail_path("fs.size", errno, path);
     }
     return (int64_t)st.st_size;
 }
@@ -766,7 +815,7 @@ void *zap_fs_mkdtemp(void) {
 #else
     if (mkdtemp(tmpl) == NULL) {
 #endif
-        zap_sys_fail_errno("fs.mkdtemp", errno);
+        zap_sys_fail_path("fs.mkdtemp", errno, tmpl);
     }
     return zap_str_new(tmpl, (int64_t)strlen(tmpl));
 }
@@ -820,7 +869,7 @@ static int zap_temp_create(char *tmpl, size_t xoff, const char *op) {
             return fd;
         }
         if (errno != EEXIST) {
-            zap_sys_fail_errno(op, errno);
+            zap_sys_fail_path(op, errno, tmpl);
         }
     }
     errno = EEXIST;
@@ -909,7 +958,7 @@ void zap_fs_write_atomic(void *path_, void *data_) {
             close(fd);
             unlink(tmpl);
             errno = e;
-            zap_sys_fail_errno("fs.write_atomic", errno);
+            zap_sys_fail_path("fs.write_atomic", errno, path);
         }
         p += w;
         left -= w;
@@ -930,7 +979,7 @@ void zap_fs_write_atomic(void *path_, void *data_) {
         int e = errno;
         unlink(tmpl);
         errno = e;
-        zap_sys_fail_errno("fs.write_atomic", errno);
+        zap_sys_fail_path("fs.write_atomic", errno, path);
     }
 #endif
 }
@@ -944,7 +993,7 @@ void zap_fs_write_atomic(void *path_, void *data_) {
 void zap_fs_unlink_quiet(void *path_) {
     const char *p = zap_sys_cstr((const ZapStr *)path_, "fs.temp_file");
     if (unlink(p) != 0 && errno != ENOENT) {
-        zap_sys_fail_errno("fs.temp_file", errno);
+        zap_sys_fail_path("fs.temp_file", errno, p);
     }
 }
 
@@ -966,8 +1015,9 @@ void zap_fs_unlink_quiet(void *path_) {
  * so an eager `fs.stat` surfaces ENOENT at the call. `is_symlink` uses lstat
  * (the others follow symlinks, like Python `os.stat`). */
 static void zap_fs_do_stat(void *path_, struct stat *st, const char *op) {
-    if (stat(zap_sys_cstr((const ZapStr *)path_, op), st) != 0) {
-        zap_sys_fail_errno(op, errno);
+    const char *path = zap_sys_cstr((const ZapStr *)path_, op);
+    if (stat(path, st) != 0) {
+        zap_sys_fail_path(op, errno, path);
     }
 }
 int64_t zap_fs_stat_size(void *path_) {
@@ -1006,9 +1056,10 @@ int64_t zap_fs_stat_is_symlink(void *path_) {
     (void)path_;
     return 0;
 #else
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.stat");
     struct stat st;
-    if (lstat(zap_sys_cstr((const ZapStr *)path_, "fs.stat"), &st) != 0) {
-        zap_sys_fail_errno("fs.stat", errno);
+    if (lstat(path, &st) != 0) {
+        zap_sys_fail_path("fs.stat", errno, path);
     }
     return S_ISLNK(st.st_mode) ? 1 : 0;
 #endif
@@ -1022,7 +1073,7 @@ void zap_fs_rename(void *src_, void *dst_) {
     char *src = zap_sys_cstr((const ZapStr *)src_, "fs.rename");
     char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.rename");
     if (rename(src, dst) != 0) {
-        zap_sys_fail_errno("fs.rename", errno);
+        zap_sys_fail_errno_paths("fs.rename", errno, src, dst);
     }
 }
 
@@ -1073,7 +1124,7 @@ void zap_fs_copy(void *src_, void *dst_) {
     char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copy");
     char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copy");
     if (zap_fs_copy_file(src, dst) != 0) {
-        zap_sys_fail_errno("fs.copy", errno);
+        zap_sys_fail_errno_paths("fs.copy", errno, src, dst);
     }
 }
 
@@ -1092,7 +1143,7 @@ void zap_fs_move(void *src_, void *dst_) {
         }
     }
 #endif
-    zap_sys_fail_errno("fs.move", errno);
+    zap_sys_fail_errno_paths("fs.move", errno, src, dst);
 }
 
 /* fs.makedirs(path): create `path` and every missing parent (Python
@@ -1117,7 +1168,7 @@ void zap_fs_makedirs(void *path_) {
                 int rc = mkdir(buf, 0777);
 #endif
                 if (rc != 0 && errno != EEXIST) {
-                    zap_sys_fail_errno("fs.makedirs", errno);
+                    zap_sys_fail_path("fs.makedirs", errno, buf);
                 }
             }
             buf[i] = saved;
@@ -1137,17 +1188,17 @@ static void zap_fs_rmtree_cstr(const char *path) {
 #else
     if (lstat(path, &st) != 0) {
 #endif
-        zap_sys_fail_errno("fs.rmtree", errno);
+        zap_sys_fail_path("fs.rmtree", errno, path);
     }
     if (!S_ISDIR(st.st_mode)) {
         if (unlink(path) != 0) {
-            zap_sys_fail_errno("fs.rmtree", errno);
+            zap_sys_fail_path("fs.rmtree", errno, path);
         }
         return;
     }
     DIR *d = opendir(path);
     if (d == NULL) {
-        zap_sys_fail_errno("fs.rmtree", errno);
+        zap_sys_fail_path("fs.rmtree", errno, path);
     }
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
@@ -1166,7 +1217,7 @@ static void zap_fs_rmtree_cstr(const char *path) {
     }
     closedir(d);
     if (rmdir(path) != 0) {
-        zap_sys_fail_errno("fs.rmtree", errno);
+        zap_sys_fail_path("fs.rmtree", errno, path);
     }
 }
 void zap_fs_rmtree(void *path_) {
@@ -1296,11 +1347,11 @@ static void zap_fs_dirrecs_free(ZapDirRec *arr, int64_t n) {
 static void zap_fs_copytree_cstr(const char *src, const char *dst) {
     struct stat st;
     if (stat(src, &st) != 0) {
-        zap_sys_fail_errno("fs.copytree", errno);
+        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
     }
     if (!S_ISDIR(st.st_mode)) {
         if (zap_fs_copy_file(src, dst) != 0) {
-            zap_sys_fail_errno("fs.copytree", errno);
+            zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
         }
         return;
     }
@@ -1310,12 +1361,12 @@ static void zap_fs_copytree_cstr(const char *src, const char *dst) {
     int rc = mkdir(dst, 0777);
 #endif
     if (rc != 0 && errno != EEXIST) {
-        zap_sys_fail_errno("fs.copytree", errno);
+        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
     }
     ZapDirRec *recs = NULL;
     int64_t n = 0;
     if (zap_fs_read_dir_sorted(src, "fs.copytree", &recs, &n) != 0) {
-        zap_sys_fail_errno("fs.copytree", errno);
+        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
     }
     for (int64_t i = 0; i < n; i++) {
         size_t sneed = strlen(src) + 1 + strlen(recs[i].name) + 1;
@@ -1361,7 +1412,7 @@ void *zap_fs_scandir(void *path_) {
     ZapDirRec *recs = NULL;
     int64_t n = 0;
     if (zap_fs_read_dir_sorted(path, "fs.scandir", &recs, &n) != 0) {
-        zap_sys_fail_errno("fs.scandir", errno);
+        zap_sys_fail_path("fs.scandir", errno, path);
     }
     void *names = zap_list_new();
     void *kinds = zap_list_new();
@@ -1446,7 +1497,7 @@ void *zap_fs_walk(void *root_) {
      * at the call rather than silently yielding nothing. */
     DIR *probe = opendir(root);
     if (probe == NULL) {
-        zap_sys_fail_errno("fs.walk", errno);
+        zap_sys_fail_path("fs.walk", errno, root);
     }
     closedir(probe);
     void *dirpaths = zap_list_new();
@@ -1469,22 +1520,28 @@ void *zap_fs_walk_files(void *h, int64_t i) { return zap_list_get_ptr(((ZapWalk 
 /* fs.read_bytes(path) -> bytes: the whole file as raw bytes (physically a
  * `ZapStr` buffer, typed `bytes` by the lowerer). */
 void *zap_fs_read_bytes(void *path_) {
-    int fd = open(zap_sys_cstr((const ZapStr *)path_, "fs.read_bytes"), O_RDONLY | ZAP_O_BINARY);
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.read_bytes");
+    int fd = open(path, O_RDONLY | ZAP_O_BINARY);
     if (fd < 0) {
         /* ENOENT -> FileNotFoundError, every other errno -> OSError (#1311). */
-        zap_sys_fail_errno("fs.read_bytes", errno);
+        zap_sys_fail_path("fs.read_bytes", errno, path);
     }
     void *s = zap_read_all_fd(fd);
+    int err = errno;
     close(fd);
+    if (s == NULL) {
+        zap_sys_fail_path("fs.read_bytes", err, path);
+    }
     return s;
 }
 
 /* fs.write_bytes(path, data): create/truncate and write all of `data` (bytes). */
 void zap_fs_write_bytes(void *path_, void *data_) {
-    int fd = open(zap_sys_cstr((const ZapStr *)path_, "fs.write_bytes"), O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_bytes");
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
                   0644);
     if (fd < 0) {
-        zap_sys_fail_errno("fs.write_bytes", errno);
+        zap_sys_fail_path("fs.write_bytes", errno, path);
     }
     (void)zap_io_write((int64_t)fd, data_);
     close(fd);
@@ -1492,10 +1549,11 @@ void zap_fs_write_bytes(void *path_, void *data_) {
 
 /* fs.append(path, data): create if absent, append `data` at the end. */
 void zap_fs_append(void *path_, void *data_) {
-    int fd = open(zap_sys_cstr((const ZapStr *)path_, "fs.append"), O_WRONLY | O_CREAT | O_APPEND | ZAP_O_BINARY,
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.append");
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | ZAP_O_BINARY,
                   0644);
     if (fd < 0) {
-        zap_sys_fail_errno("fs.append", errno);
+        zap_sys_fail_path("fs.append", errno, path);
     }
     (void)zap_io_write((int64_t)fd, data_);
     close(fd);
@@ -1656,16 +1714,17 @@ void *zap_os_path_abspath(void *path_) {
 /* os.path_realpath(path): canonical absolute path with symlinks resolved
  * (libc realpath). Raises if the path cannot be resolved. */
 void *zap_os_path_realpath(void *path_) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.path_realpath");
 #if defined(ZAP_PLATFORM_WINDOWS)
     char buf[4096];
-    if (_fullpath(buf, zap_sys_cstr((const ZapStr *)path_, "os.path_realpath"), sizeof buf) == NULL) {
+    if (_fullpath(buf, path, sizeof buf) == NULL) {
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "os.path_realpath", "cannot resolve path");
     }
     return zap_str_new(buf, (int64_t)strlen(buf));
 #else
     char buf[4096];
-    if (realpath(zap_sys_cstr((const ZapStr *)path_, "os.path_realpath"), buf) == NULL) {
-        zap_sys_fail_errno("os.path_realpath", errno);
+    if (realpath(path, buf) == NULL) {
+        zap_sys_fail_path("os.path_realpath", errno, path);
     }
     return zap_str_new(buf, (int64_t)strlen(buf));
 #endif
@@ -2410,14 +2469,23 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
     r->err = NULL;
     if (capture) {
         r->out = (ZapStr *)zap_read_all_fd(ofd);
+        int read_err = r->out ? 0 : errno;
         close(ofd);
         unlink(otmpl);
         if (merge) {
             r->err = (ZapStr *)zap_str_new("", 0);
         } else {
-            r->err = (ZapStr *)zap_read_all_fd(efd);
+            if (!read_err) {
+                r->err = (ZapStr *)zap_read_all_fd(efd);
+                if (!r->err) {
+                    read_err = errno;
+                }
+            }
             close(efd);
             unlink(etmpl);
+        }
+        if (read_err) {
+            zap_sys_fail_errno(op, read_err);
         }
     } else {
         r->out = (ZapStr *)zap_str_new("", 0);
