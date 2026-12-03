@@ -9931,8 +9931,18 @@ impl<'a> FnLower<'a> {
                 // element-wise SIMD kernel (NumPy true division, inf/nan on a
                 // zero element, not a raise).
                 let any_array = matches!(lt, Ty::Array(..)) || matches!(rt, Ty::Array(..));
+                // A struct left operand must reach `binop` -> `struct_binop` so
+                // its operator dunder (and, since #2270, the operand-type
+                // overload) is dispatched — never a numeric fast path, which
+                // would reinterpret the struct pointer as a scalar (`q / 2`
+                // calling `as_f64` on the struct). `__truediv__` / `__lshift__` /
+                // `__rshift__` by a literal are exactly the forms these fast
+                // paths would otherwise capture.
+                let struct_left = matches!(lt, Ty::Struct(_));
                 match op {
-                    AstBin::Div if !any_array && Self::is_nonzero_numeric_literal(rhs) => {
+                    AstBin::Div
+                        if !any_array && !struct_left && Self::is_nonzero_numeric_literal(rhs) =>
+                    {
                         let lf = self.as_f64(l, lt);
                         let rf = self.as_f64(r, rt);
                         let d = self.new_value(Ty::F64);
@@ -9960,7 +9970,9 @@ impl<'a> FnLower<'a> {
                         self.throwing_call(Some(d), "zap_ipow_neg", vec![bf, ei]);
                         Ok((d, Ty::F64))
                     }
-                    AstBin::Shl | AstBin::Shr if !any_array && Self::is_safe_shift_literal(rhs) => {
+                    AstBin::Shl | AstBin::Shr
+                        if !any_array && !struct_left && Self::is_safe_shift_literal(rhs) =>
+                    {
                         // Preserve unsignedness so `>>` on an unsigned value
                         // lowers to a *logical* shift (codegen keys `lshr` vs
                         // `ashr` off the result type, #552). A mixed signed/
@@ -20951,10 +20963,42 @@ impl<'a> FnLower<'a> {
     fn forward_overload_sym(&self, sid: u32, dunder: &str, arg: Ty) -> Option<String> {
         let name = self.ctx.names.get(sid as usize)?;
         let syms = operator_overload_symbols(name, dunder, |s| self.sigs.contains_key(s));
+        // A single declaration keeps the #1200 permissive accept
+        // (`op_param_accepts`), so one-overload dispatch is byte-identical to
+        // before #2270. With MULTIPLE overloads the selection must be precise —
+        // `op_param_accepts` treats any numeric↔numeric pair as acceptable (its
+        // job is the forward/reflected *fall-through* decision, kept permissive
+        // so sound dispatch is never rerouted), which cannot tell `__mul__(int)`
+        // from `__mul__(float)`. `overload_param_accepts` adds the one
+        // distinction sema's `coercible` makes: a float argument does NOT match
+        // an integer parameter (there is no implicit float→int), so `d * 2.5`
+        // selects the float overload while `d * 2` selects the int one.
+        let multiple = syms.len() > 1;
         syms.into_iter().find(|sym| match self.sigs.get(sym) {
-            Some((ptys, _)) => ptys.get(1).is_some_and(|p| self.op_param_accepts(arg, *p)),
+            Some((ptys, _)) => ptys.get(1).is_some_and(|p| {
+                if multiple {
+                    self.overload_param_accepts(arg, *p)
+                } else {
+                    self.op_param_accepts(arg, *p)
+                }
+            }),
             None => false,
         })
+    }
+
+    /// Operand acceptance for selecting among **multiple** operator-dunder
+    /// overloads (#2270). Like [`op_param_accepts`](Self::op_param_accepts) but
+    /// with the one extra rejection sema's `coercible` makes and the permissive
+    /// fall-through test deliberately omits: a float argument does not fit an
+    /// integer parameter (no implicit float→int), so an operand picks the
+    /// float-typed overload over the int-typed one. Everything else defers to
+    /// `op_param_accepts`, so int→int, int→float, exact, interface, and dynamic
+    /// (`py`) operands behave identically.
+    fn overload_param_accepts(&self, arg: Ty, param: Ty) -> bool {
+        if arg != param && arg.is_float() && param.int_width().is_some() {
+            return false;
+        }
+        self.op_param_accepts(arg, param)
     }
 
     /// Whether a value of type `arg` may be passed where the operator parameter

@@ -128,6 +128,33 @@ fn overloaded_dunders_lower_to_distinct_symbols() {
 }
 
 #[test]
+fn struct_div_and_shift_by_literal_dispatch_to_the_dunder() {
+    // Regression: a struct `/`/`<<`/`>>` by a *literal* right operand must reach
+    // `struct_binop` and call the dunder — not the scalar `Div`/`Shl`/`Shr`
+    // fast path, which would `as_f64`/`coerce` the struct POINTER as a number
+    // (`q / 2` reinterpreting the Q as a float). `q / 2` has a nonzero-literal
+    // divisor and `q << 1` a safe-shift literal, exactly the forms those fast
+    // paths capture.
+    let m = lower_ok(&prog(
+        "    auto q = Q(n=10)\n    Q c = q / 2\n    print(c.n)\n",
+    ));
+    assert!(
+        calls_symbol(&m, "Q____truediv__"),
+        "q / <literal> must call Q.__truediv__, not the scalar float-division fast path"
+    );
+    let src = "\
+struct S:\n\
+\x20   int64 n\n\
+\x20   def __lshift__(self, int64 k) -> S:\n        return S(n=self.n * k)\n\
+\ndef main():\n    auto s = S(n=3)\n    S t = s << 1\n    print(t.n)\n";
+    let m = lower_ok(src);
+    assert!(
+        calls_symbol(&m, "S____lshift__"),
+        "s << <literal> must call S.__lshift__, not the scalar shift fast path"
+    );
+}
+
+#[test]
 fn reflected_rmul_lowers() {
     lower_ok(&prog(
         "    auto q = Q(n=10)\n    Q a = 2 * q\n    print(a.n)\n",
