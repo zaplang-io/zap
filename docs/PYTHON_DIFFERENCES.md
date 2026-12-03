@@ -669,34 +669,50 @@ differs in a few places:
   (`TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` on Linux, `TCP_KEEPALIVE` on
   macOS) and multicast membership are not yet exposed.
 
-### `os` / `fs` / `io` errors (#1311, #1320; decisions/lang/1311-filesystem-notfound-error.md, decisions/lang/1320-os-fs-typed-errors.md)
+### `os` environment and filesystem (#1776)
 
-- **`FileNotFoundError` ⊂ `OSError`, matching CPython — but a narrow subtree.**
-  Across the `os` / `fs` / `io` surface an errno-driven failure raises `OSError`,
-  and a missing path raises `FileNotFoundError` (`os.listdir`, `fs.read_file`/
-  `read_bytes`/`size`/`stat`/`rename`/`move`/`copy`/`scandir`/`walk`/`makedirs`/
-  `rmtree`/`write_file`/`write_bytes`/`append`, `io.open`/`read`/`write`,
-  `os.chdir`/`remove`/`rmdir`/`mkdir`/`path_abspath`/`realpath`). Both descend
-  from `Exception`, so `except Exception` catches every failure, exactly as
-  before. The hierarchy edge is the same as CPython (`FileNotFoundError` ⊂
-  `OSError` ⊂ `Exception`), so Python code reads across unchanged. A missing
-  executable passed to `process.run` / `process.Popen` likewise raises
-  `FileNotFoundError` (as CPython's `subprocess` does).
-- **`MemoryError` for allocation failures, `ValueError` for bad input.** An
-  out-of-memory condition raises `MemoryError`; an invalid `io.open` mode or an
-  empty path raises `ValueError`. `process.run` / `check_run` raise `RuntimeError`
-  for a non-zero child exit (a process result, not an OS error); `input()` raises
-  `EOFError`; a `process` timeout raises `TimeoutError`.
-- **No `IOError` spelling in Zap source.** CPython keeps `IOError` as a legacy
-  alias of `OSError`; Zap source spells it `OSError`. (A Python-interop
-  exception named `IOError` still maps to Zap's `OSError`.)
-- **The finer `OSError` errno subtree is not exposed yet.** CPython has
-  `PermissionError`, `IsADirectoryError`, `FileExistsError`, `NotADirectoryError`,
-  and the rest; Zap currently distinguishes only the missing-path case
-  (`FileNotFoundError`) from everything else (`OSError`). Match on `OSError` for
-  the non-missing failures. Platform "not supported" failures also raise
-  `OSError` (CPython uses `OSError` / `NotImplementedError`; Zap has no
-  `NotImplementedError` type yet).
+- `os.getenv(key)` and `os.getenv(key, None)` return `Optional[str]`. A string
+  default returns `str`. A present empty value is distinguishable from a
+  missing value. `os.putenv(key, value)`, `os.setenv(name, value)` and
+  `os.unsetenv(key)` change the environment inherited by child processes.
+  `os.environ()` returns a snapshot dictionary. Subsequent snapshots reflect
+  both setters. CPython's `os.putenv` updates the process environment
+  independently of its `os.environ` mapping. Use the environment functions
+  for persistent writes.
+- `os.listdir()` and `os.scandir()` default to the working directory. Zap's
+  `Stat` and `DirEntry` are shared with `fs`. `scandir` returns an eager, sorted
+  list. The directory APIs accept path strings and omit Python's descriptor
+  and `dir_fd` variants. `os.replace` replaces an existing compatible destination
+  on POSIX and Windows.
+- `os.makedirs(name, mode=511, exist_ok=False)` follows Python's collision
+  default. `fs.makedirs(path, mode=511, exist_ok=True)` allows an existing
+  directory by default. Both reject an existing file. POSIX applies mode to
+  the leaf after the umask and Windows uses inherited permissions.
+- `os.walk(top, topdown=True, followlinks=False)` and `fs.walk(root, ...)`
+  return eager lists with sorted names. Cycles back to an ancestor are
+  skipped even when following links. Mutating a `dirs` list changes the
+  snapshot and has no effect on traversal. Both APIs omit `onerror` and skip
+  unreadable descendants. `os.walk` returns an empty list for an inaccessible
+  root and `fs.walk` raises.
+- Embedded NUL in an OS-bound path, environment string, process argument, or
+  glob pattern raises `ValueError`. `os.hasenv`, `os.path_exists`, `fs.exists`,
+  `fs.is_dir` and `fs.is_file` return `False` for malformed names.
+
+### `os` / `fs` / `io` errors (#1311, #1320, #1778)
+
+- The errno-driven seam maps missing paths, existing entries, denied access,
+  and directory type mismatches to `FileNotFoundError`, `FileExistsError`,
+  `PermissionError`, `IsADirectoryError` and `NotADirectoryError`. All are
+  catchable as `OSError` and `Exception`. Other errno failures use `OSError`.
+- In a catch naming a built-in OS error type, `e.errno` is `Optional[int64]`
+  and `e.strerror`, `e.filename` and `e.filename2` are `Optional[str]`. Native errno
+  failures populate the available fields. The caught binding itself retains
+  the diagnostic message for string operations. `os.strerror(code)` uses the
+  host error table.
+- `MemoryError` denotes allocation failures and `ValueError` denotes input
+  validation failures. An unsupported platform operation raises `OSError`.
+  Nonzero results from `process.check_run` raise `RuntimeError`. `IOError`
+  maps to `OSError` through Python interop.
 
 ### Terminal I/O — `io.isatty`, `sys.getpass` (#1685, #1684; decisions/stdlib/1685-isatty-terminal-detection.md, decisions/stdlib/1684-getpass-hidden-input.md)
 

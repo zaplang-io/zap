@@ -17,16 +17,30 @@ use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "fs", lower };
 
+pub(super) fn lower_makedirs(
+    lowerer: &mut FnLower,
+    mut args: Vec<Value>,
+    symbol: &str,
+    exist_ok: bool,
+) -> (Value, Ty) {
+    if args.len() == 1 {
+        args.push(lowerer.iconst(Ty::I64, 0o777));
+    }
+    if args.len() == 2 {
+        args.push(lowerer.iconst(Ty::I64, i64::from(exist_ok)));
+    }
+    call_void(lowerer, symbol, args, true)
+}
+
 /// Build the prelude `Stat` value struct from the per-field getters. Field order
 /// matches `PRELUDE_SRC`: size(0), mtime(1), ctime(2), mode(3) are `int64`;
 /// is_dir(4), is_file(5), is_symlink(6) are `bool`.
-fn lower_stat(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), LowerError> {
+pub(super) fn lower_stat(lowerer: &mut FnLower, path: Value) -> Result<(Value, Ty), LowerError> {
     let sid = *lowerer
         .ctx
         .ids
         .get("Stat")
         .ok_or_else(|| err("Stat struct unavailable (built-in prelude missing)"))?;
-    let (path, _) = lowerer.expr(&arg.value)?;
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
 
@@ -255,11 +269,6 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    // stat builds a value struct from the path arg; the rest are single runtime
-    // calls over the lowered argument words.
-    if method == "stat" {
-        return Ok(Some(lower_stat(lowerer, &args[0])?));
-    }
     // open_reader composes io.open + io.reader and wraps the handle in the
     // prelude `LineReader` iterable (#1031, D-0223) — not a single flat call.
     if method == "open_reader" {
@@ -295,27 +304,29 @@ fn lower(
         // throwing void call (not a plain Call).
         "_unlink_quiet" => call_void(lowerer, "zap_fs_unlink_quiet", a, true),
         // Filesystem gaps (#968, D-0211).
+        "stat" => lower_stat(lowerer, a[0])?,
         "mtime" => call_ret(lowerer, "zap_fs_mtime", a, Ty::I64, true),
         "rename" => call_void(lowerer, "zap_fs_rename", a, true),
         "move" => call_void(lowerer, "zap_fs_move", a, true),
         "copy" => call_void(lowerer, "zap_fs_copy", a, true),
-        "makedirs" => call_void(lowerer, "zap_fs_makedirs", a, true),
+        "makedirs" => lower_makedirs(lowerer, a, "zap_fs_makedirs", true),
         "rmtree" => call_void(lowerer, "zap_fs_rmtree", a, true),
         "read_bytes" => call_ret(lowerer, "zap_fs_read_bytes", a, Ty::Bytes, true),
         "write_bytes" => call_void(lowerer, "zap_fs_write_bytes", a, true),
         "append" => call_void(lowerer, "zap_fs_append", a, true),
         // Line-oriented input (#969, D-0212): whole-file read split into lines.
         "lines" => call_ret(lowerer, "zap_fs_lines", a, Ty::List(Elem::Ptr), true),
-        // Path matching (#1033, D-0216). Neither raises: a bad pattern or an
-        // unreadable directory simply yields no match.
+        // Path matching (#1033, D-0216). fnmatch works on length-aware strings.
+        // glob raises ValueError for embedded NUL in its root or pattern and
+        // yields no matches for an unreadable directory.
         "fnmatch" => call_bool(lowerer, "zap_fs_fnmatch", a),
-        "glob" => call_ret(lowerer, "zap_fs_glob", a, Ty::List(Elem::Ptr), false),
+        "glob" => call_ret(lowerer, "zap_fs_glob", a, Ty::List(Elem::Ptr), true),
         // Directory traversal (#1032, D-0224). scandir / walk call the runtime for
         // an opaque handle, then enumerate it into a list[DirEntry] / list of
         // (dirpath, dirs, files) tuples (the req_headers pattern). copytree is a
         // plain throwing void call.
         "scandir" => lowerer.lower_fs_scandir(a[0]),
-        "walk" => lowerer.lower_fs_walk(a[0]),
+        "walk" => lowerer.lower_fs_walk("zap_fs_walk", a),
         "copytree" => call_void(lowerer, "zap_fs_copytree", a, true),
         _ => return Ok(None),
     }))

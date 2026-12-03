@@ -975,6 +975,10 @@ typedef struct {
      * flight. The `message` slot still drives `str(e)` and the diagnostic, so
      * existing message-only catches are unchanged. */
     void *payload;
+    int64_t os_errno; /* zero if no errno metadata was captured */
+    void *os_strerror;
+    void *filename;
+    void *filename2;
 } ZapException;
 #define ZAP_EXCEPTION_MAGIC UINT64_C(0x5a41504558434550)
 static const int32_t zap_exc_ptr_offsets[] = {
@@ -982,9 +986,12 @@ static const int32_t zap_exc_ptr_offsets[] = {
     (int32_t)offsetof(ZapException, cause),
     (int32_t)offsetof(ZapException, children),
     (int32_t)offsetof(ZapException, payload),
+    (int32_t)offsetof(ZapException, os_strerror),
+    (int32_t)offsetof(ZapException, filename),
+    (int32_t)offsetof(ZapException, filename2),
 };
 static const ZapTypeDesc zap_desc_exception = {
-    (int64_t)sizeof(ZapException), ZAP_TD_PRECISE, 4, zap_exc_ptr_offsets, 0, "Exception"};
+    (int64_t)sizeof(ZapException), ZAP_TD_PRECISE, 7, zap_exc_ptr_offsets, 0, "Exception"};
 static void *zap_current_exc;
 
 enum {
@@ -1099,6 +1106,10 @@ enum {
      * `except OverflowError` and `except ArithmeticError` catch it. */
     ZAP_EXC_OVERFLOW_ERROR = 25,
     ZAP_EXC_BROKEN_BARRIER_ERROR = 26,
+    ZAP_EXC_FILE_EXISTS_ERROR = 27,
+    ZAP_EXC_PERMISSION_ERROR = 28,
+    ZAP_EXC_IS_A_DIRECTORY_ERROR = 29,
+    ZAP_EXC_NOT_A_DIRECTORY_ERROR = 30,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1109,12 +1120,29 @@ void *zap_exception_new(int64_t type_id, void *message) {
     e->cause = NULL;
     e->children = NULL;
     e->payload = NULL;
+    e->os_errno = 0;
+    e->os_strerror = NULL;
+    e->filename = NULL;
+    e->filename2 = NULL;
     return e;
 }
 
 void *zap_exception_message(void *exc) {
     ZapException *e = (ZapException *)exc;
     return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->message : NULL;
+}
+
+int64_t zap_exception_errno(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->os_errno : 0;
+}
+void *zap_exception_strerror(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->os_strerror : NULL;
+}
+void *zap_exception_filename(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->filename : NULL;
+}
+void *zap_exception_filename2(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->filename2 : NULL;
 }
 
 /* Attach / read the declared struct instance of a package-defined exception
@@ -1215,6 +1243,8 @@ static int64_t zap_exception_parent(int64_t type_id) {
         return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
+    case ZAP_EXC_FILE_EXISTS_ERROR: case ZAP_EXC_PERMISSION_ERROR:
+    case ZAP_EXC_IS_A_DIRECTORY_ERROR: case ZAP_EXC_NOT_A_DIRECTORY_ERROR:
         return ZAP_EXC_OS_ERROR;
     case ZAP_EXC_REGEX_ERROR: return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;

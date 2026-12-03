@@ -3,7 +3,7 @@
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, expect_argc_range, ModuleCheck};
+use super::{expect_argc, expect_argc_range, expect_typed_args, ModuleCheck};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "fs", check };
@@ -56,12 +56,16 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `for (dirpath, dirs, files) in fs.walk(root)`. dirs/files are the
         // entry names at `dirpath` (sorted); the whole tree is materialised.
         "walk" => {
-            expect_argc(checker, "fs", method, args, 1, span);
-            Ty::List(Box::new(Ty::Tuple(vec![
-                Ty::Str,
-                Ty::List(Box::new(Ty::Str)),
-                Ty::List(Box::new(Ty::Str)),
-            ])))
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                1,
+                &[Ty::Str, Ty::Bool, Ty::Bool],
+                span,
+            );
+            walk_type()
         }
         // fs.copytree(src, dst) -> unit: recursive directory copy (shutil.copytree,
         // merging into an existing dst). Reuses the #968 file-copy primitives.
@@ -140,7 +144,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "fs", method, args, 2, span);
             Ty::Unit
         }
-        "makedirs" | "rmtree" => {
+        "makedirs" => {
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                1,
+                &[Ty::Str, Ty::Int64, Ty::Bool],
+                span,
+            );
+            Ty::Unit
+        }
+        "rmtree" => {
             expect_argc(checker, "fs", method, args, 1, span);
             Ty::Unit
         }
@@ -155,4 +171,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         _ => return None,
     })
+}
+
+pub(super) fn walk_type() -> Ty {
+    Ty::List(Box::new(Ty::Tuple(vec![
+        Ty::Str,
+        Ty::List(Box::new(Ty::Str)),
+        Ty::List(Box::new(Ty::Str)),
+    ])))
 }

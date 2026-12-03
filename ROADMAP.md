@@ -104,6 +104,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   generational "Immix++" with FFI pinning — is `D-0127` /
   [`docs/design/gc-immixpp.md`](docs/design/gc-immixpp.md) (epic #714; Phase-2
   concurrent evacuation deferred to #713).
+- OS parity (#1776) tracks the error, environment, and directory API updates
+  alongside follow-up issues for metadata snapshots, descriptor operations,
+  platform queries and process control.
 - N-D array completeness + optimized SIMD kernels.
 - Formatter, LSP, package tooling.
 - C FFI (`extern "C"`) — generalizes interop to all languages, incl. Go via

@@ -3016,6 +3016,14 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             Some(ptr.into()),
         );
         self.declare_rt("zap_exception_message", &[ptr.into()], Some(ptr.into()));
+        self.declare_rt("zap_exception_errno", &[ptr.into()], Some(i64t.into()));
+        for getter in [
+            "zap_exception_strerror",
+            "zap_exception_filename",
+            "zap_exception_filename2",
+        ] {
+            self.declare_rt(getter, &[ptr.into()], Some(ptr.into()));
+        }
         self.declare_rt(
             "zap_exception_is_a",
             &[ptr.into(), i64t.into()],

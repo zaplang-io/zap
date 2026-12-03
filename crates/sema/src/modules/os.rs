@@ -3,83 +3,56 @@
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_typed_args, ModuleCheck};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "os", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    Some(match method {
-        // environment
-        "getenv" => {
-            expect_argc(checker, "os", method, args, 1, span);
+    if method == "getenv" {
+        let optional = Ty::Optional(Box::new(Ty::Str));
+        let actual = expect_typed_args(
+            checker,
+            "os",
+            method,
+            args,
+            1,
+            &[Ty::Str, optional.clone()],
+            span,
+        );
+        return Some(if args.len() == 2 && actual == Ty::Str {
             Ty::Str
-        }
-        "hasenv" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Bool
-        }
-        "setenv" => {
-            expect_argc(checker, "os", method, args, 2, span);
-            Ty::Unit
-        }
-        "getpid" => {
-            expect_argc(checker, "os", method, args, 0, span);
-            Ty::Int64
-        }
-        // working directory & entries
-        "getcwd" => {
-            expect_argc(checker, "os", method, args, 0, span);
-            Ty::Str
-        }
-        "chdir" | "mkdir" | "remove" | "rmdir" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Unit
-        }
-        "listdir" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::List(Box::new(Ty::Str))
-        }
-        // path helpers (flat names: `os.path_join`, …)
-        "path_join" => {
-            expect_argc(checker, "os", method, args, 2, span);
-            Ty::Str
-        }
-        "path_exists" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Bool
-        }
-        "path_basename" | "path_dirname" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Str
-        }
-        // Tuple-returning path decomposition (#1030, D-0219), CPython os.path.
-        // path_split -> (head, tail); path_splitext -> (root, ext).
-        "path_split" | "path_splitext" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Tuple(vec![Ty::Str, Ty::Str])
-        }
-        // Filesystem gaps (#968, D-0211).
-        "environ" => {
-            expect_argc(checker, "os", method, args, 0, span);
-            Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))
-        }
-        "sep" => {
-            expect_argc(checker, "os", method, args, 0, span);
-            Ty::Str
-        }
-        "path_isabs" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Bool
-        }
-        "path_expanduser" | "path_normpath" | "path_abspath" | "path_realpath" => {
-            expect_argc(checker, "os", method, args, 1, span);
-            Ty::Str
-        }
-        "path_relpath" => {
-            expect_argc(checker, "os", method, args, 2, span);
-            Ty::Str
-        }
+        } else {
+            optional
+        });
+    }
+    let (result, types, min): (Ty, &[Ty], usize) = match method {
+        "strerror" => (Ty::Str, &[Ty::Int64], 1),
+        "hasenv" => (Ty::Bool, &[Ty::Str], 1),
+        "unsetenv" => (Ty::Unit, &[Ty::Str], 1),
+        "setenv" | "putenv" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
+        "getpid" => (Ty::Int64, &[], 0),
+        "getcwd" | "sep" => (Ty::Str, &[], 0),
+        "chdir" | "remove" | "unlink" | "rmdir" | "removedirs" => (Ty::Unit, &[Ty::Str], 1),
+        "mkdir" => (Ty::Unit, &[Ty::Str, Ty::Int64], 1),
+        "makedirs" => (Ty::Unit, &[Ty::Str, Ty::Int64, Ty::Bool], 1),
+        "rename" | "replace" | "renames" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
+        "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
+        "stat" => (Ty::Named("Stat".to_owned()), &[Ty::Str], 1),
+        "scandir" => (
+            Ty::List(Box::new(Ty::Named("DirEntry".to_owned()))),
+            &[Ty::Str],
+            0,
+        ),
+        "walk" => (super::fs::walk_type(), &[Ty::Str, Ty::Bool, Ty::Bool], 1),
+        "path_join" | "path_relpath" => (Ty::Str, &[Ty::Str, Ty::Str], 2),
+        "path_exists" | "path_isabs" => (Ty::Bool, &[Ty::Str], 1),
+        "path_basename" | "path_dirname" | "path_expanduser" | "path_normpath" | "path_abspath"
+        | "path_realpath" => (Ty::Str, &[Ty::Str], 1),
+        "path_split" | "path_splitext" => (Ty::Tuple(vec![Ty::Str, Ty::Str]), &[Ty::Str], 1),
+        "environ" => (Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)), &[], 0),
         _ => return None,
-    })
+    };
+    expect_typed_args(checker, "os", method, args, min, types, span);
+    Some(result)
 }

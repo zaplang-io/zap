@@ -1,8 +1,96 @@
+== case: os_directory_api ==
+os.makedirs:no-clobber
+os.mkdir:invalid-mode
+new
+missing -> renamed.txt
+moved
+os.removedirs:nonempty
+== case: os_embedded_nul ==
+remove:valueerror
+rmdir:valueerror
+chdir:valueerror
+mkdir:valueerror
+listdir:valueerror
+realpath:valueerror
+getenv:valueerror
+setenv-name:valueerror
+setenv-value:valueerror
+setenv-equals:valueerror
+setenv-empty:valueerror
+read-file:valueerror
+write-file:valueerror
+read-bytes:valueerror
+write-bytes:valueerror
+append:valueerror
+size:valueerror
+stat:valueerror
+mtime:valueerror
+rename:valueerror
+move:valueerror
+copy:valueerror
+mkdirs:valueerror
+rmtree:valueerror
+copytree:valueerror
+scandir:valueerror
+walk:valueerror
+glob-root:valueerror
+glob-pattern:valueerror
+mkstemp-prefix:valueerror
+mkstemp-suffix:valueerror
+mkstemp-dir:valueerror
+named-temp:valueerror
+atomic-write:valueerror
+open-path:valueerror
+open-mode:valueerror
+open-reader:valueerror
+lines:valueerror
+process-argv:valueerror
+process-cwd:valueerror
+process-shell:valueerror
+process-env-name:valueerror
+process-env-value:valueerror
+False
+False
+False
+False
+False
+False
+False
+False
+1
+original
+original
+7
 == case: os_env ==
 hello
 has_set
 no_unset
 []
+== case: os_environment_parity ==
+fallback
+optional
+True
+[]
+π=値
+True
+True
+invalid-value
+invalid-key
+== case: os_error_metadata ==
+True
+True
+True
+True
+True
+True
+True
+True
+True
+True
+synthetic
+True
+directory-parent:exception
+is-directory-parent:oserror
 == case: os_fs_error_buckets ==
 alloc
 alloc-as-exception
@@ -49,6 +137,14 @@ readfile-dir:exception
 open-badmode:valueerror
 == case: os_listdir ==
 2
+== case: os_makedirs ==
+True
+existing-directory
+existing-file
+intermediate-file
+invalid-mode
+empty-path
+keep
 == case: os_path ==
 a/b
 a/b
@@ -57,3 +153,10 @@ baz.txt
 /foo/bar
 plain
 .
+== case: os_walk_links ==
+2
+root
+True
+child-first
+parent-last
+missing-root

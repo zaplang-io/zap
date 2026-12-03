@@ -36,6 +36,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <wchar.h>
+#include <windows.h>
 
 /* The one-object string (RUNTIME-ABI.md, #837/D-0145): header + inline byte
  * payload as a flexible array member, matching the runtime layout so `z->data`
@@ -50,12 +52,19 @@ extern void *zap_str_new(const char *data, int64_t len);
 /* os / env */
 extern void *zap_os_getcwd(void);
 extern void zap_os_setenv(void *name, void *val);
-extern void *zap_os_getenv(void *name);
+extern void *zap_os_getenv(void *key, void *fallback);
+extern void zap_os_putenv(void *key, void *value);
+extern void zap_os_unsetenv(void *key);
 extern int64_t zap_os_hasenv(void *name);
 extern void *zap_os_path_join(void *a, void *b);
 extern void *zap_os_listdir(void *path);
+extern void zap_os_replace(void *src, void *dst);
 /* fs / io */
 extern void *zap_fs_mkdtemp(void);
+extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
+extern int64_t zap_fs_is_dir(void *path);
+extern void *zap_fs_walk(void *root, int64_t topdown, int64_t followlinks);
+extern int64_t zap_fs_walk_count(void *handle);
 extern void zap_fs_write_file(void *path, void *data);
 extern void *zap_fs_read_file(void *path);
 extern int64_t zap_fs_size(void *path);
@@ -156,13 +165,76 @@ int main(void) {
           "T1 read_file is byte-exact (O_BINARY, no CRLF/NUL mangling)");
     CHECK(zap_fs_size(file) == (int64_t)sizeof(payload) - 1, "T1 fs.size matches");
     CHECK(zap_fs_is_file(file) == 1 && zap_fs_exists(file) == 1, "T1 is_file/exists");
+    void *bad_file = zap_os_path_join(dir, zap_str_new("data.bin\0.bak", 13));
+    CHECK(!zap_fs_exists(bad_file) && !zap_fs_is_file(bad_file),
+          "T1 path queries reject embedded NUL before looking up the prefix");
     CHECK(zap_list_len(zap_os_listdir(dir)) == 1, "T1 listdir sees the one file");
+
+    void *nested = zap_os_path_join(dir, s("one\\two\\"));
+    zap_fs_makedirs(nested, 0700, 0);
+    zap_fs_makedirs(nested, 0777, 1);
+    CHECK(zap_fs_is_dir(zap_os_path_join(dir, s("one/two"))),
+          "T1 makedirs creates nested entries on a drive-qualified path");
+
+    CHECK(zap_fs_walk_count(zap_fs_walk(dir, 1, 0)) == 3,
+          "T1 walk visits root and both levels of the nested directory");
+    ZapStr *root_path = (ZapStr *)dir;
+    char link[MAX_PATH], target[MAX_PATH], cycle[MAX_PATH];
+    CHECK(root_path->len < MAX_PATH - 20, "T1 temp path fits Windows link test");
+    snprintf(link, sizeof link, "%.*s\\alias", (int)root_path->len, root_path->data);
+    snprintf(target, sizeof target, "%.*s\\one\\two", (int)root_path->len, root_path->data);
+    snprintf(cycle, sizeof cycle, "%s\\loop", target);
+    /* Flag 0x2 enables unprivileged creation when Windows Developer Mode is on. */
+    if (CreateSymbolicLinkA(link, target, SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2) ||
+        CreateSymbolicLinkA(link, target, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+        CHECK(CreateSymbolicLinkA(cycle, "..\\..", SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2) ||
+              CreateSymbolicLinkA(cycle, "..\\..", SYMBOLIC_LINK_FLAG_DIRECTORY),
+              "T1 create an ancestor symlink");
+        CHECK(zap_fs_walk_count(zap_fs_walk(dir, 1, 0)) == 3,
+              "T1 default walk skips directory reparse points");
+        CHECK(zap_fs_walk_count(zap_fs_walk(dir, 0, 1)) == 4,
+              "T1 following a directory alias still terminates at a cycle");
+        CHECK(RemoveDirectoryA(cycle) && RemoveDirectoryA(link), "T1 remove directory links");
+    } else {
+        CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "T1 symlink creation failure");
+        puts("T1 directory links require Windows symlink privileges");
+    }
+
+    void *replacement = zap_os_path_join(dir, s("replacement.bin"));
+    zap_fs_write_file(replacement, s("replacement"));
+    zap_os_replace(replacement, file);
+    CHECK(streq(zap_fs_read_file(file), "replacement") && !zap_fs_exists(replacement),
+          "T1 os.replace overwrites the destination on Windows");
 
     /* T2 os/env round-trip. */
     zap_os_setenv(s("ZAP_WIN_SMOKE"), s("hello-win"));
     CHECK(zap_os_hasenv(s("ZAP_WIN_SMOKE")) == 1, "T2 hasenv after setenv");
-    CHECK(streq(zap_os_getenv(s("ZAP_WIN_SMOKE")), "hello-win"), "T2 getenv round-trip");
+    CHECK(streq(zap_os_getenv(s("ZAP_WIN_SMOKE"), NULL), "hello-win"), "T2 getenv round-trip");
+    const char bad_key[] = "ZAP_WIN_SMOKE\0suffix";
+    CHECK(!zap_os_hasenv(zap_str_new(bad_key, sizeof(bad_key) - 1)),
+          "T2 hasenv rejects embedded NUL before looking up the prefix");
     CHECK(((ZapStr *)zap_os_getcwd())->len > 0, "T2 getcwd");
+
+    void *env_key = s("ZAP_WIN_UNICODE");
+    zap_os_unsetenv(env_key);
+    CHECK(!zap_os_hasenv(env_key) && zap_os_getenv(env_key, NULL) == NULL,
+          "T2 missing variable has a null optional result");
+    CHECK(streq(zap_os_getenv(env_key, s("fallback")), "fallback"),
+          "T2 missing variable returns its fallback");
+    zap_os_putenv(env_key, s(""));
+    CHECK(zap_os_hasenv(env_key) && streq(zap_os_getenv(env_key, NULL), ""),
+          "T2 empty variable is present in the native Windows environment");
+    zap_os_putenv(env_key, s("\xcf\x80=\xe5\x80\xa4"));
+    CHECK(streq(zap_os_getenv(env_key, NULL), "\xcf\x80=\xe5\x80\xa4"),
+          "T2 Unicode and equals round-trip through Windows environment");
+    wchar_t native[16];
+    CHECK(GetEnvironmentVariableW(L"ZAP_WIN_UNICODE", native, 16) == 3 &&
+              wcscmp(native, L"\x03c0=\x5024") == 0,
+          "T2 Windows children inherit the native UTF-16 value");
+    zap_os_unsetenv(env_key);
+    CHECK(GetEnvironmentVariableW(L"ZAP_WIN_UNICODE", native, 16) == 0 &&
+              GetLastError() == ERROR_ENVVAR_NOT_FOUND,
+          "T2 unset removes the value from the native Windows environment");
 
     /* T3 path_join: '/'-joined output; '\\' and drive-absolute right operands. */
     CHECK(streq(zap_os_path_join(s("a/b"), s("c")), "a/b/c"), "T3 join inserts '/'");

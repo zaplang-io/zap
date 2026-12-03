@@ -609,7 +609,238 @@ fn os_setenv_keyword_and_reorder() {
 
 #[test]
 fn os_unknown_keyword_rejected() {
-    assert_code(&prog("    auto v = os.getenv(key=\"PATH\")\n"), "ZAP4023");
+    assert_code(&prog("    auto v = os.getenv(name=\"PATH\")\n"), "ZAP4023");
+}
+
+#[test]
+fn os_arguments_match_user_function_type_diagnostics() {
+    let methods: &[(&str, &[&str])] = &[
+        ("getenv", &["key"]),
+        ("hasenv", &["name"]),
+        ("setenv", &["name", "value"]),
+        ("chdir", &["path"]),
+        ("mkdir", &["path"]),
+        ("remove", &["path"]),
+        ("rmdir", &["path"]),
+        ("listdir", &["path"]),
+        ("path_join", &["a", "b"]),
+        ("path_exists", &["path"]),
+        ("path_basename", &["path"]),
+        ("path_dirname", &["path"]),
+        ("path_split", &["path"]),
+        ("path_splitext", &["path"]),
+        ("path_isabs", &["path"]),
+        ("path_expanduser", &["path"]),
+        ("path_normpath", &["path"]),
+        ("path_abspath", &["path"]),
+        ("path_realpath", &["path"]),
+        ("path_relpath", &["path", "start"]),
+    ];
+    let values = [
+        ("1", "int"),
+        ("3.5", "float"),
+        ("True", "bool"),
+        ("xs", "list[str]"),
+        ("maybe", "Optional[str]"),
+        ("record", "Item"),
+        ("raw", "bytes"),
+        ("None", "None"),
+    ];
+    let setup = r#"struct Item:
+    int64 value
+
+def f():
+    list[str] xs = ["x"]
+    Optional[str] maybe = None
+    auto record = Item(1)
+    bytes raw = b"x"
+"#;
+    let mut positive = setup.to_owned();
+    let mut negative = setup.to_owned();
+    let mut expected = Vec::new();
+    for &(method, names) in methods {
+        for keywords in [false, true] {
+            let call = |args: &[&str]| {
+                let mut parts: Vec<_> = args
+                    .iter()
+                    .zip(names)
+                    .map(|(arg, name)| {
+                        if keywords {
+                            format!("{name}={arg}")
+                        } else {
+                            (*arg).to_owned()
+                        }
+                    })
+                    .collect();
+                if keywords {
+                    parts.reverse();
+                }
+                format!("    os.{method}({})\n", parts.join(", "))
+            };
+            positive.push_str(&call(&vec![r#""x""#; names.len()]));
+            for (slot, name) in names.iter().enumerate() {
+                for (value, ty) in values {
+                    let mut args = vec![r#""x""#; names.len()];
+                    args[slot] = value;
+                    negative.push_str(&call(&args));
+                    let (code, argument) = if keywords {
+                        ("ZAP4022", format!("keyword argument '{name}'"))
+                    } else {
+                        ("ZAP4021", format!("argument {}", slot + 1))
+                    };
+                    expected.push((
+                        code.to_owned(),
+                        format!("{argument} to 'os.{method}' has type {ty}, expected str"),
+                    ));
+                }
+            }
+        }
+    }
+    assert_ok(&positive);
+    let mut actual = sema_errors(&negative);
+    // Reordered keywords may be diagnosed in parameter order.
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn os_argument_count_and_names_still_checked() {
+    for call in ["os.getcwd(1)", "os.chdir()", r#"os.setenv("x")"#] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4025");
+    }
+    for call in [r#"os.chdir(bad="x")"#, r#"os.chdir("x", path="y")"#] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4023");
+    }
+}
+
+#[test]
+fn os_error_metadata_types_and_strerror_keyword() {
+    assert_ok(&prog(
+        r#"    try:
+        raise FileExistsError("exists")
+    except OSError as e:
+        Optional[int64] code = e.errno
+        Optional[str] source = e.filename
+        Optional[str] destination = e.filename2
+        Optional[str] message = e.strerror
+        str detail = os.strerror(code=code.unwrap())"#,
+    ));
+    assert_code(
+        &prog(
+            r#"    try:
+        raise OSError("failure")
+    except OSError as e:
+        str bad = e.errno"#,
+        ),
+        "ZAP4001",
+    );
+    assert_code(&prog(r#"    os.strerror(code="1")"#), "ZAP4022");
+}
+
+#[test]
+fn fs_makedirs_modes_and_existence_keywords() {
+    assert_ok(&prog(
+        r#"    fs.makedirs("x")
+    fs.makedirs("x", 448, False)
+    fs.makedirs(exist_ok=False, path="x")
+    fs.makedirs(mode=448, path="x")"#,
+    ));
+    for (call, code) in [
+        (r#"fs.makedirs()"#, "ZAP4025"),
+        (r#"fs.makedirs(mode=448)"#, "ZAP4025"),
+        (r#"fs.makedirs(1)"#, "ZAP4021"),
+        (r#"fs.makedirs("x", True)"#, "ZAP4021"),
+        (r#"fs.makedirs("x", mode="448")"#, "ZAP4022"),
+        (r#"fs.makedirs("x", exist_ok=1)"#, "ZAP4022"),
+        (
+            r#"fs.makedirs("x", exist_ok=False, mode=448, path="y")"#,
+            "ZAP4023",
+        ),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn fs_walk_options_and_root_types() {
+    assert_ok(&prog(
+        r#"    fs.walk(".")
+    fs.walk(".", False, True)
+    fs.walk(followlinks=True, root=".")
+    fs.walk(topdown=False, root=".")"#,
+    ));
+    for (call, code) in [
+        (r#"fs.walk()"#, "ZAP4025"),
+        (r#"fs.walk(followlinks=True)"#, "ZAP4025"),
+        (r#"fs.walk(42)"#, "ZAP4021"),
+        (r#"fs.walk(".", topdown=0)"#, "ZAP4022"),
+        (r#"fs.walk(".", followlinks="yes")"#, "ZAP4022"),
+        (r#"fs.walk(".", onerror=None)"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn os_directory_api_binds_python_keywords() {
+    assert_ok(&prog(
+        r#"    os.mkdir(mode=448, path="x")
+    list[str] a = os.listdir()
+    list[str] b = os.listdir(path=".")
+    list[DirEntry] entries = os.scandir(path=".")
+    Stat st = os.stat(path="x")
+    os.walk(followlinks=True, top=".")
+    os.makedirs(exist_ok=True, name="x/y")
+    os.rename(dst="b", src="a")
+    os.replace(dst="b", src="a")
+    os.unlink(path="b")
+    os.removedirs(name="x/y")
+    os.renames(new="b", old="a")"#,
+    ));
+    for (call, code) in [
+        (r#"os.mkdir(mode=448)"#, "ZAP4025"),
+        (r#"os.mkdir("x", mode="448")"#, "ZAP4022"),
+        (r#"os.listdir(path=False)"#, "ZAP4022"),
+        (r#"os.scandir(1)"#, "ZAP4021"),
+        (r#"os.stat(path=1)"#, "ZAP4022"),
+        (r#"os.walk(topdown=True)"#, "ZAP4025"),
+        (r#"os.makedirs(name="x", exist_ok=7)"#, "ZAP4022"),
+        (r#"os.rename(dst="b")"#, "ZAP4025"),
+        (r#"os.replace(dst=5, src="a")"#, "ZAP4022"),
+        (r#"os.unlink(name="x")"#, "ZAP4023"),
+        (r#"os.removedirs(name=None)"#, "ZAP4022"),
+        (r#"os.renames(src="x", dst="y")"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn os_environment_getenv_overloads_and_mutations() {
+    assert_ok(&prog(
+        r#"    Optional[str] a = os.getenv(key="KEY")
+    Optional[str] b = os.getenv(key="KEY", default=None)
+    Optional[str] c = os.getenv("KEY", a)
+    str d = os.getenv(default="fallback", key="KEY")
+    os.putenv(value="value", key="KEY")
+    os.unsetenv(key="KEY")
+    dict[str, str] snapshot = os.environ()"#,
+    ));
+    for (call, code) in [
+        (r#"os.getenv(default="fallback")"#, "ZAP4025"),
+        (r#"os.getenv("KEY", 4)"#, "ZAP4021"),
+        (r#"os.getenv("KEY", default=4)"#, "ZAP4022"),
+        (r#"os.getenv("KEY", fallback="str")"#, "ZAP4023"),
+        (r#"os.putenv("KEY")"#, "ZAP4025"),
+        (r#"os.putenv(key="KEY", value=False)"#, "ZAP4022"),
+        (r#"os.unsetenv(4)"#, "ZAP4021"),
+        (r#"os.unsetenv(name="KEY")"#, "ZAP4023"),
+        (r#"os.environ(4)"#, "ZAP4025"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+    assert_code(&prog(r#"    str missing = os.getenv("KEY")"#), "ZAP4001");
 }
 
 #[test]

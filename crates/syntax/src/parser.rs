@@ -4558,6 +4558,9 @@ fn references_prelude(module: &Module) -> bool {
         // `fs.read_file`-only program is harmless (the unused struct emits no code).
         "\"Stat\"",
         "\"fs\"",
+        // os.stat and os.scandir share these prelude return types.
+        "\"stat\"",
+        "\"scandir\"",
         // The `fs.scandir` directory entry (#1032, D-0224): the `DirEntry` value
         // struct ships in the prelude, injected for any program that names the
         // struct (`fs` already covers `fs.scandir`/`fs.walk`/`fs.copytree`).
@@ -4730,18 +4733,20 @@ fn references_prelude(module: &Module) -> bool {
     NEEDLES.iter().any(|n| dbg.contains(n))
 }
 
-/// Does `module` contain a `.get(...)` attribute access? The built-in
-/// `dict.get(key)` returns the prelude `Optional[V]` (I#154/#281) without the
-/// program ever spelling `Optional`, so an inline `d.get(k).unwrap_or(...)`
-/// still needs the `Optional[T]` enum injected even though [`references_prelude`]
-/// — which keys off the spelled type name — does not fire (#497). The scan is
-/// over the derived `Debug` of the AST for the `name: "get"` field of an
-/// `Expr::Attr`, mirroring the quoted-needle style of [`references_prelude`]. A
-/// false positive (a `.get` on some other receiver) only injects an *unused*
-/// generic `Optional[T]`, which monomorphization drops (it emits no code), so it
-/// never changes observable behaviour or output.
-fn references_optional_get(module: &Module) -> bool {
-    format!("{module:?}").contains("name: \"get\"")
+/// Some built-in methods and exception attributes produce Optional without
+/// an explicit source type. Inject its enum without pulling in the full prelude.
+fn references_implicit_optional(module: &Module) -> bool {
+    let ast = format!("{module:?}");
+    [
+        "get",
+        "getenv",
+        "errno",
+        "strerror",
+        "filename",
+        "filename2",
+    ]
+    .iter()
+    .any(|name| ast.contains(&format!("name: \"{name}\"")))
 }
 
 /// Does this prelude item mention any of the given (user-shadowed) prelude type
@@ -4843,7 +4848,7 @@ fn references_operator_iface(module: &Module) -> bool {
 /// surface a program sees (ticket #77, D-0058).
 ///
 /// When the heavier prelude surface is not referenced but the program uses a
-/// `.get(...)` call (see [`references_optional_get`]), only the generic
+/// `.get(...)` call (see [`references_implicit_optional`]), only the generic
 /// `Optional[T]` enum is injected — just enough for an inline
 /// `d.get(k).unwrap_or(...)` to resolve and monomorphize (#497) — keeping every
 /// other program byte-for-byte unchanged.
@@ -4886,12 +4891,12 @@ pub fn with_prelude(module: &Module) -> Module {
     let wants_json_derive = references_prelude_derivable(module);
     let full = references_prelude(module) || wants_json_derive;
     // `dict.get(key) -> Optional[V]` produces an `Optional` without the program
-    // ever naming it. `references_optional_get` catches a parsed `.get(...)`
+    // ever naming it. `references_implicit_optional` catches a parsed `.get(...)`
     // call (#497/#555); a `.get` that occurs only inside an f-string field is
     // hidden in the literal's text (re-parsed only at lowering), so also inject
     // for any program that uses a dict (#498). Either way only the generic
     // `Optional[T]` enum is added, and an unused injection emits no code.
-    let optional_only = !full && (references_optional_get(module) || uses_dict(module));
+    let optional_only = !full && (references_implicit_optional(module) || uses_dict(module));
     // The operator-capability interfaces (#1199) are injected only when a type
     // parameter is actually bounded by one (`[T: RMul[f64, T]]`). The trigger is
     // a PRECISE structural scan of bounds — not a Debug-substring needle — so a

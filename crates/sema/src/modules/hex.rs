@@ -122,7 +122,7 @@ pub(super) fn check_decode(checker: &mut Checker, func: &str, args: &[Arg], span
 pub(crate) fn check_method(checker: &mut Checker, receiver: &str, args: &[Arg], span: Span) -> Ty {
     let params = zapc_syntax::seam_sigs::seam_method_params(receiver, "hex")
         .expect("binary hex method signature");
-    let args = super::bind_seam_args(checker, receiver, "hex", params, args, span);
+    let args = super::bind_seam_args(checker, receiver, "hex", params, args, span, false);
     let func = format!("{receiver}.hex");
     if args.len() > 2 {
         checker.error(

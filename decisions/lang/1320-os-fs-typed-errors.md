@@ -6,12 +6,15 @@ pr:
 date: 2026-11-23
 domain: lang
 supersedes:
-superseded-by:
+superseded-by: 1778
 ---
 
 # Typed `OSError` family across the `os` / `fs` / `io` surface
 
 **Status:** Locked
+
+[Decision #1778](../stdlib/1778-os-error-details.md) expands the errno subtree,
+captures native error fields and includes paths in diagnostics.
 
 ## Decision
 

@@ -63,6 +63,41 @@ fn unknown_subcommand_exits_2() {
     assert!(stderr.contains("unknown subcommand"), "got: {stderr}");
 }
 
+#[test]
+fn os_calls_infer_prelude_result_types_without_annotations() {
+    let dir = scratch("os_implicit_types");
+    for (name, program, symbols) in [
+        (
+            "getenv",
+            "import os as system\ndef main():\n    print(system.getenv(key=\"KEY\").is_none())\n    print(system.getenv(default=None, key=\"KEY\").is_none())\n",
+            &["zap_os_getenv", "Optional$str__is_none"][..],
+        ),
+        (
+            "error",
+            "def main():\n    try:\n        raise FileExistsError(\"test\")\n    except OSError as e:\n        print(e.filename.is_none() and e.errno.is_none())\n",
+            &["zap_exception_filename", "zap_exception_errno", "Optional$int64__is_none"][..],
+        ),
+        (
+            "directory",
+            "import os\ndef main():\n    print(os.stat(\".\").is_dir)\n    print(len(os.scandir()))\n",
+            &["zap_fs_stat_size", "zap_fs_scandir"][..],
+        ),
+    ] {
+        let source = dir.join(format!("{name}.zap"));
+        std::fs::write(&source, program).unwrap();
+        let out = zap().arg("ir").arg(&source).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ir = String::from_utf8_lossy(&out.stdout);
+        for symbol in symbols {
+            assert!(ir.contains(symbol), "{name} did not emit {symbol}");
+        }
+    }
+}
+
 // --- package manager: `zap add` / `zap remove` (issue #69, D-0052) -----------
 
 /// `zap add --path` edits `zap.toml` and writes a `zap.lock` with a checksum;

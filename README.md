@@ -340,6 +340,17 @@ not widen memory safety — the `arch.*` intrinsics above are memory-safe and ne
 no `unsafe` — it exists to gate the SIGILL-risking target-feature calls. See
 [D-0200](DECISIONS.md#d-0200--user-facing-target_feature--archcpu_has--the-unsafe-block-isa-acceleration-epic-139--963).
 
+### Environment and filesystem
+
+Use `os.getenv("HOME")` for an `Optional[str]` or `os.getenv("HOME", ".")`
+for a string with a fallback. `os.putenv` and `os.unsetenv` update the
+environment inherited by children. `os.environ()` returns a snapshot.
+
+`os.listdir()` and `os.scandir()` default to the working directory. `os.replace`
+replaces an existing compatible destination, and `os.makedirs` and `os.walk`
+accept Python-shaped options. See the [directory API decision](decisions/stdlib/1779-os-directory-surface.md)
+and [Python compatibility notes](docs/PYTHON_DIFFERENCES.md#os-environment-and-filesystem-1776).
+
 ## License
 
 Licensed under either of

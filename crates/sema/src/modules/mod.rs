@@ -17,7 +17,7 @@ use zapc_syntax::ast::{Arg, ArgSpread, Expr};
 use zapc_syntax::seam_sigs::{seam_param_default, SeamDefault};
 use zapc_syntax::span::Span;
 
-use crate::{Checker, Ty};
+use crate::{expr_span, Checker, Ty};
 
 /// Synthesize the argument a seam parameter's [`SeamDefault`] stands for, used
 /// to fill an *interior* optional hole (#986) so the per-method checker, which
@@ -213,7 +213,15 @@ pub(crate) fn check_builtin_module_call(
     let bound;
     let args = match zapc_syntax::seam_sigs::seam_method_params(module, method) {
         Some(params) => {
-            bound = bind_seam_args(checker, module, method, params, args, span);
+            bound = bind_seam_args(
+                checker,
+                module,
+                method,
+                params,
+                args,
+                span,
+                matches!(module, "os" | "fs"),
+            );
             &bound[..]
         }
         None => args,
@@ -243,9 +251,9 @@ pub(crate) fn check_builtin_module_call(
 ///
 /// Binding rules mirror the user-function convention (and Python): positionals
 /// fill parameters left to right, each keyword binds to the parameter of that
-/// name, and the result is the supplied arguments in declared order with their
-/// `name`s stripped (so downstream positional reads just work) and any omitted
-/// trailing parameters simply absent. Diagnostics mirror the user-function
+/// name, and the result is the supplied arguments in declared order. Typed checkers can
+/// retain keyword names for diagnostics; legacy checkers receive positional
+/// arguments. Omitted trailing parameters remain absent. Diagnostics mirror the user-function
 /// path — an unknown keyword is the same `ZAP4023` a user function emits.
 ///
 /// On any binding error the original `args` are returned unchanged (after the
@@ -260,6 +268,7 @@ pub(super) fn bind_seam_args(
     params: &[&str],
     args: &[Arg],
     span: Span,
+    retain_keywords: bool,
 ) -> Vec<Arg> {
     use zapc_syntax::ast::ArgSpread;
 
@@ -323,7 +332,9 @@ pub(super) fn bind_seam_args(
                             return args.to_vec();
                         }
                         let mut bound = a.clone();
-                        bound.name = None; // normalize to positional for the checker
+                        if !retain_keywords {
+                            bound.name = None;
+                        }
                         slots[idx] = Some(bound);
                     }
                 }
@@ -392,16 +403,7 @@ pub(super) fn expect_argc(
     n: usize,
     span: Span,
 ) {
-    if args.len() != n {
-        checker.error(
-            ErrorCode::ZAP4025,
-            format!(
-                "{module}.{method}() takes {n} argument(s), found {}",
-                args.len()
-            ),
-            span,
-        );
-    }
+    check_seam_arity(checker, module, method, args.len(), n, n, span);
     for a in args {
         checker.infer(&a.value);
     }
@@ -419,17 +421,87 @@ pub(super) fn expect_argc_range(
     max: usize,
     span: Span,
 ) {
-    if args.len() < min || args.len() > max {
-        checker.error(
-            ErrorCode::ZAP4025,
-            format!(
-                "{module}.{method}() takes {min} to {max} argument(s), found {}",
-                args.len()
-            ),
-            span,
-        );
-    }
+    check_seam_arity(checker, module, method, args.len(), min, max, span);
     for a in args {
         checker.infer(&a.value);
     }
+}
+
+fn check_seam_arity(
+    checker: &mut Checker,
+    module: &str,
+    method: &str,
+    found: usize,
+    min: usize,
+    max: usize,
+    span: Span,
+) {
+    if !(min..=max).contains(&found) {
+        let accepted = if min == max {
+            min.to_string()
+        } else {
+            format!("{min} to {max}")
+        };
+        checker.error(
+            ErrorCode::ZAP4025,
+            format!("{module}.{method}() takes {accepted} argument(s), found {found}"),
+            span,
+        );
+    }
+}
+
+/// Validate each bound argument before it can reach a typed native ABI.
+/// Numeric literals use the same compatibility rules as user-function calls.
+pub(super) fn expect_typed_args(
+    checker: &mut Checker,
+    module: &str,
+    method: &str,
+    args: &[Arg],
+    min: usize,
+    types: &[Ty],
+    span: Span,
+) -> Ty {
+    check_seam_arity(checker, module, method, args.len(), min, types.len(), span);
+    let params = zapc_syntax::seam_sigs::seam_method_params(module, method);
+    let mut last = Ty::Unknown;
+    for (index, arg) in args.iter().enumerate() {
+        last = checker.infer(&arg.value);
+        let actual = &last;
+        let Some(expected) = types.get(index) else {
+            continue;
+        };
+        let keyword = arg.name.as_deref();
+        if keyword.is_some_and(|name| params.and_then(|p| p.get(index)) != Some(&name)) {
+            // The binder already diagnosed an invalid keyword or missing slot.
+            continue;
+        }
+        let is_none = matches!(arg.value, Expr::None(_));
+        if actual == expected
+            || (*actual == Ty::Unknown && !is_none)
+            || matches!(expected, Ty::Optional(inner) if is_none || inner.as_ref() == actual)
+            || (expected.is_numeric()
+                && matches!(actual, Ty::UntypedInt | Ty::UntypedFloat)
+                && checker.coercible(actual, expected))
+        {
+            continue;
+        }
+        let (code, label) = match keyword {
+            Some(name) => (ErrorCode::ZAP4022, format!("keyword argument '{name}'")),
+            None => (ErrorCode::ZAP4021, format!("argument {}", index + 1)),
+        };
+        checker.error(
+            code,
+            format!(
+                "{label} to '{module}.{method}' has type {}, expected {}",
+                if is_none {
+                    "None".to_owned()
+                } else {
+                    actual.display()
+                },
+                expected.display(),
+            ),
+            expr_span(&arg.value),
+        );
+    }
+    last
 }

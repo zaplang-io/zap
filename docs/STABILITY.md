@@ -547,6 +547,10 @@ contract for that surface.
   promise. The runtime/ABI (§1.5), ZIR, codegen, and diagnostic command output
   live here.
 
+The pre-1.0 `os.getenv(key)` return type is `Optional[str]`. Callers can
+supply a string fallback to retain a `str` result. Existing directory creation
+policies are documented with the [OS parity changes](PYTHON_DIFFERENCES.md#os-environment-and-filesystem-1776).
+
 ### 4.1 Signposting experimental surfaces
 
 Pre-1.0 (§2) **everything is effectively Experimental** regardless of label.

@@ -1197,6 +1197,10 @@ static int64_t zap_py_exception_type_id(const char *name) {
     /* #1311: CPython's `FileNotFoundError` ⊂ `OSError`; `IOError` is a legacy
      * alias of `OSError`, so a Python-interop `IOError` maps to the same id. */
     if (strcmp(name, "FileNotFoundError") == 0) return ZAP_EXC_FILE_NOT_FOUND_ERROR;
+    if (strcmp(name, "FileExistsError") == 0) return ZAP_EXC_FILE_EXISTS_ERROR;
+    if (strcmp(name, "PermissionError") == 0) return ZAP_EXC_PERMISSION_ERROR;
+    if (strcmp(name, "IsADirectoryError") == 0) return ZAP_EXC_IS_A_DIRECTORY_ERROR;
+    if (strcmp(name, "NotADirectoryError") == 0) return ZAP_EXC_NOT_A_DIRECTORY_ERROR;
     if (strcmp(name, "OSError") == 0) return ZAP_EXC_OS_ERROR;
     if (strcmp(name, "IOError") == 0) return ZAP_EXC_OS_ERROR;
     if (strcmp(name, "BaseException") == 0) return ZAP_EXC_BASE;
