@@ -115,6 +115,11 @@ decorator_name ::= dotted_name | "range" ;
 
 function      ::= decorators "def" IDENT [ generics ]
                   "(" [ param_list ] ")" [ "->" type ] block ;
+method_def    ::= decorators "def" ( IDENT | "set" ) [ generics ]
+                  "(" [ param_list ] ")" [ "->" type ] block ;
+                  (* `set` is contextual as a method name (#2042). The
+                     existing attribute and call grammar covers `Event.set()`
+                     and the threading constructor signatures (#2037). *)
 
 generics      ::= "[" type_param { "," type_param } "]" ;
 type_param    ::= IDENT [ ":" type ] ;
@@ -178,7 +183,7 @@ param         ::= { "@" decorator_name [ "(" [ arg_list ] ")" ] }
 (* ---------- Structs, interfaces, enums (D-0015, D-0016, D-0018) ---------- *)
 
 struct_def    ::= decorators [ "value" ] "struct" IDENT [ generics ] ":" NEWLINE
-                  INDENT { field | function | "pass" NEWLINE } DEDENT ;
+                  INDENT { field | method_def | "pass" NEWLINE } DEDENT ;
                   (* a bare `pass` is the explicit spelling of an empty struct
                      body (#591), mirroring the empty-enum case; declares no
                      field. *)
@@ -227,10 +232,10 @@ supertype_list ::= type { "," type } ;
                      unambiguous because the body is INDENT-delimited, not
                      `:`-delimited. The compiler-known capability interfaces are
                      `Equatable` and its refinements `Hashable` / `Comparable`. *)
-method_sig    ::= "def" IDENT "(" [ param_list ] ")" [ "->" type ] NEWLINE ;
+method_sig    ::= "def" ( IDENT | "set" ) "(" [ param_list ] ")" [ "->" type ] NEWLINE ;
 
 enum_def      ::= decorators "enum" IDENT [ generics ] ":" NEWLINE
-                  INDENT { enum_member | function | "pass" NEWLINE } DEDENT ;
+                  INDENT { enum_member | method_def | "pass" NEWLINE } DEDENT ;
                   (* tier-1 (all bare constants) -> unboxed int; a data-carrying
                      variant makes the whole enum a tagged value (D-0018/D-0046).
                      `function` = methods on the enum (D-0046); [ generics ] is

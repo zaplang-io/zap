@@ -2808,3 +2808,154 @@ fn url_unquote_plus_unknown_keyword_is_rejected() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn threading_constructors_bind_and_check_arguments() {
+    let source = |call: &str| {
+        format!(
+            "import threading\ndef work():\n    pass\ndef takes_arg(int64 n):\n    pass\ndef returns_int() -> int64:\n    return 1\ndef f():\n    auto result = {call}\n"
+        )
+    };
+    for call in [
+        "threading.Thread(target=work)",
+        "threading.Thread(daemon=True, target=work)",
+        "threading.Thread(target=lambda: work())",
+        "threading.Semaphore()",
+        "threading.Lock()",
+        "threading.Semaphore(2)",
+        "threading.Semaphore(value=2)",
+    ] {
+        assert_ok(&source(call));
+    }
+    for (call, code) in [
+        ("threading.Thread(None, work)", "ZAP4023"),
+        ("threading.Thread(work)", "ZAP4023"),
+        ("threading.Thread(daemon=True)", "ZAP4025"),
+        ("threading.Thread(target=work, args=(1, 2))", "ZAP4023"),
+        ("threading.Thread(target=work, kwargs={})", "ZAP4023"),
+        ("threading.Thread(target=work, bogus=True)", "ZAP4023"),
+        ("threading.Thread(target=work, target=work)", "ZAP4023"),
+        ("threading.Thread(target=work, daemon=\"yes\")", "ZAP4024"),
+        ("threading.Thread(target=takes_arg)", "ZAP4024"),
+        ("threading.Thread(target=returns_int)", "ZAP4024"),
+        ("threading.Thread(target=lambda x: work())", "ZAP4024"),
+        ("threading.Thread(target=lambda: 1)", "ZAP4024"),
+        ("threading.Thread(target=None)", "ZAP4024"),
+        ("threading.Semaphore(valu=3)", "ZAP4023"),
+        ("threading.Semaphore(1, value=3)", "ZAP4023"),
+        ("threading.Semaphore(\"three\")", "ZAP4024"),
+        ("threading.Semaphore(True)", "ZAP4024"),
+        ("threading.Semaphore(None)", "ZAP4024"),
+        ("threading.Thread(target=work, daemon=None)", "ZAP4024"),
+        ("threading.Semaphore(1.5)", "ZAP4024"),
+    ] {
+        let errors = sema_errors(&source(call));
+        assert!(
+            errors.iter().any(|(actual, _)| actual == code),
+            "{call}: expected {code}, got {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn threading_wrapper_cannot_be_forged_or_shadowed() {
+    for wrapper in ["Thread", "Lock", "RLock", "Event", "Condition", "Semaphore"] {
+        let bare = format!("import threading\ndef f():\n    auto result = {wrapper}()\n");
+        assert_code(&bare, "ZAP4025");
+        let user = format!(
+            "struct {wrapper}:\n    int64 id\n\ndef f():\n    auto result = {wrapper}(3)\n"
+        );
+        assert_ok(&user);
+        let args = if wrapper == "Thread" {
+            "target=lambda: work()"
+        } else {
+            ""
+        };
+        let module = format!(
+            "import threading\nstruct {wrapper}:\n    int64 id\ndef work():\n    pass\ndef f():\n    auto result = threading.{wrapper}({args})\n"
+        );
+        assert_code(&module, "ZAP4024");
+    }
+}
+
+#[test]
+fn threading_condition_binds_only_builtin_locks() {
+    let source = |call: &str| {
+        format!("import threading\ndef f():\n    auto result = threading.Condition({call})\n")
+    };
+    for call in [
+        "",
+        "None",
+        "lock=None",
+        "lock=threading.Lock()",
+        "threading.RLock()",
+    ] {
+        assert_ok(&source(call));
+    }
+    assert_code(&source("lock=threading.Event()"), "ZAP4024");
+    assert_code(&source("lock=3"), "ZAP4024");
+    assert_code(&source("lck=threading.Lock()"), "ZAP4023");
+    assert_code(&source("None, lock=None"), "ZAP4023");
+}
+
+#[test]
+fn threading_names_and_attributes_are_typed() {
+    let source =
+        |body: &str| format!("import threading\ndef work():\n    pass\ndef f():\n{body}\n");
+    assert_ok(&source(
+        "    auto t = threading.Thread(name=\"worker\", target=work)\n    str name = t.name\n    Optional[int64] ident = t.ident\n    Optional[int64] native = t.native_id\n    bool daemon = t.daemon\n    t.daemon = True\n    t.run()\n    list[Thread] alive = threading.enumerate()",
+    ));
+    assert_ok(&source(
+        "    auto t = threading.Thread(target=work, name=None)",
+    ));
+    assert_code(
+        &source("    auto t = threading.Thread(target=work, name=3)"),
+        "ZAP4024",
+    );
+    assert_code(
+        &source("    auto t = threading.Thread(name=\"worker\")"),
+        "ZAP4025",
+    );
+    assert_code(
+        &source("    auto t = threading.Thread(target=work)\n    t.ident = 1"),
+        "ZAP4001",
+    );
+    assert_code(
+        &source("    auto t = threading.Thread(target=work)\n    t.daemon = 1"),
+        "ZAP4001",
+    );
+    for call in [
+        "active_count",
+        "current_thread",
+        "main_thread",
+        "enumerate",
+        "get_ident",
+        "get_native_id",
+    ] {
+        assert_code(&source(&format!("    threading.{call}(bad=1)")), "ZAP4025");
+    }
+}
+
+#[test]
+fn threading_extra_constructors_and_properties_are_typed() {
+    let source =
+        |body: &str| format!("import threading\ndef work():\n    pass\ndef f():\n{body}\n");
+    assert_ok(&source(
+        "    auto b = threading.Barrier(timeout=0.5, parties=2)\n    int64 parties = b.parties\n    bool broken = b.broken\n    auto t = threading.Timer(function=work, interval=0.5)\n    auto s = threading.BoundedSemaphore(value=2)\n    auto local_data = threading.local[int64]()\n    local_data.set(4)",
+    ));
+    for body in [
+        "    auto b = threading.Barrier(party=2)",
+        "    auto b = threading.Barrier(parties=\"two\")",
+        "    auto b = threading.Barrier(parties=2, action=3)",
+        "    auto b = threading.Barrier(parties=2, timeout=\"later\")",
+        "    auto b = threading.Barrier(2)\n    b.parties = 3",
+        "    auto t = threading.Timer(0.1, work, args=())",
+        "    auto t = threading.Timer(interval=\"later\", function=work)",
+        "    auto s = threading.BoundedSemaphore(value=0.25)",
+        "    auto s = threading.BoundedSemaphore(1, value=3)",
+        "    auto local_data = threading.local[int64](1)",
+    ] {
+        let errors = sema_errors(&source(body));
+        assert!(!errors.is_empty(), "expected a diagnostic for {body}");
+    }
+}

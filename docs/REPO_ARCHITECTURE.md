@@ -172,6 +172,13 @@ built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 `list`/`set`/`heap` — in #983/D-0208, so they are no longer module facets;
 `bisect` stays a module, now generic over any `Comparable` list element.)
 
+The `threading` wrappers live in the syntax prelude. Their seam facets share
+the C mutex, condition, event and semaphore implementations with `sync`.
+The timed-wait service arbitrates timeout and handoff without owning a
+scheduler worker. The thread registry traces active wrapper objects and
+dedicated-thread local bindings. See
+[threading compatibility](../decisions/stdlib/2037-threading-parity.md).
+
 Per-surface stability tiering (Stable / Experimental / Internal) is **not** here —
 it lives in [`docs/STABILITY.md`](STABILITY.md) (D-0076).
 

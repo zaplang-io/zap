@@ -137,7 +137,11 @@ pub(super) struct ModuleConst {
 
 /// The registered modules that expose compile-time constants (ticket #98). Keep
 /// in step with `zapc_sema::modules::CONST_MODULES`.
-pub(super) const CONST_MODULES: &[ModuleConst] = &[math::MODULE_CONST, logging::MODULE_CONST];
+pub(super) const CONST_MODULES: &[ModuleConst] = &[
+    math::MODULE_CONST,
+    logging::MODULE_CONST,
+    threading::MODULE_CONST,
+];
 
 /// Lower a built-in `signal`/`gc`/`runtime`-style module call, or return
 /// `Ok(None)` if `module` is not a registered built-in module (so the caller
@@ -174,7 +178,12 @@ pub(super) fn lower_builtin_module_call(
                             .iter()
                             .all(|a| matches!(a.spread, ast::ArgSpread::None));
                     if needs_order_fix {
-                        let materialized = lowerer.materialize_seam_args(args)?;
+                        let callback = if module == "threading" {
+                            threading::callback_type(lowerer, method)?
+                        } else {
+                            None
+                        };
+                        let materialized = lowerer.materialize_seam_args(args, callback)?;
                         let reordered = reorder_seam_args(module, method, params, &materialized);
                         (desc.lower)(lowerer, method, &reordered)
                     } else {
@@ -288,6 +297,7 @@ fn seam_default_arg(def: zapc_syntax::seam_sigs::SeamDefault, args: &[ast::Arg])
         .map(|a| a.span)
         .unwrap_or_else(|| zapc_syntax::span::Span::new(0, 0));
     let value = match def {
+        zapc_syntax::seam_sigs::SeamDefault::None => ast::Expr::None(span),
         zapc_syntax::seam_sigs::SeamDefault::EmptyDict => ast::Expr::Dict(Vec::new(), span),
         zapc_syntax::seam_sigs::SeamDefault::Float(lexeme) => {
             ast::Expr::Float(lexeme.to_string(), span)

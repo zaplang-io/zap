@@ -137,6 +137,20 @@ pub(super) fn call_bool(lowerer: &mut FnLower, func: &str, args: Vec<Value>) -> 
         func: func.to_string(),
         args,
     });
+    bool_from_word(lowerer, word)
+}
+
+pub(super) fn call_bool_throwing(
+    lowerer: &mut FnLower,
+    func: &str,
+    args: Vec<Value>,
+) -> (Value, Ty) {
+    let word = lowerer.new_value(Ty::I64);
+    lowerer.throwing_call(Some(word), func, args);
+    bool_from_word(lowerer, word)
+}
+
+fn bool_from_word(lowerer: &mut FnLower, word: Value) -> (Value, Ty) {
     let zero = lowerer.iconst(Ty::I64, 0);
     let d = lowerer.new_value(Ty::I1);
     lowerer.emit(Inst::ICmp {

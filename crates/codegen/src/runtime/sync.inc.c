@@ -33,6 +33,16 @@
  * (re-locking deadlocks — a bug, per D-0032).
  * ========================================================================== */
 
+/* Stable synchronization owner across coroutine migrations. A native caller
+ * (including main) is identified by its native pthread handle. */
+static void *thr_self_id(void) {
+    M *m = cur_m;
+    if (m && m->current) {
+        return m->current;
+    }
+    return (void *)(uintptr_t)pthread_self();
+}
+
 /* ---- Mutex: non-reentrant, FIFO, parks the waiter --------------------------
  * `locked` is handed off directly on unlock: `unlock` dequeues one waiter and
  * wakes it *without clearing* `locked`, so the woken waiter owns the lock on
@@ -40,6 +50,7 @@
 typedef struct {
     pthread_mutex_t mu;           /* guards `locked` + the wait queue           */
     int locked;                   /* 1 iff the lock is held                     */
+    void *owner;                  /* used for Condition ownership              */
     Waiter *wq_head, *wq_tail;    /* coroutines/threads waiting to acquire      */
 } ZapMutex;
 
@@ -49,15 +60,18 @@ void *zap_mutex_new(void) {
     ZapMutex *m = (ZapMutex *)zap_obj(&zap_desc_mutex);
     pthread_mutex_init(&m->mu, NULL);
     m->locked = 0;
+    m->owner = NULL;
     m->wq_head = m->wq_tail = NULL;
     return m;
 }
 
 void zap_mutex_lock(void *mp) {
     ZapMutex *m = (ZapMutex *)mp;
+    void *self = thr_self_id();
     zap_np_lock(&m->mu);
     if (!m->locked) {
         m->locked = 1;
+        m->owner = self;
         zap_np_unlock(&m->mu);
         /* --race: acquire edge — join the lock's published clock into this
          * coroutine's vector clock (#678). The previous holder's `unlock`
@@ -67,8 +81,7 @@ void zap_mutex_lock(void *mp) {
     }
     /* Contended: enqueue and park. On wake the lock has been handed to us
      * directly (see `zap_mutex_unlock`); `copark` releases `m->mu`. */
-    Waiter w;
-    w.g = NULL;
+    Waiter w = {.val = (uint64_t)(uintptr_t)self};
     q_push(&m->wq_head, &m->wq_tail, &w);
     copark(&m->mu, &w);
     /* Woken with ownership (direct handoff): acquire the lock's clock now. */
@@ -78,33 +91,46 @@ void zap_mutex_lock(void *mp) {
 /* Try to acquire without blocking: 1 on success, 0 if already held. */
 int64_t zap_mutex_trylock(void *mp) {
     ZapMutex *m = (ZapMutex *)mp;
+    void *self = thr_self_id();
     zap_np_lock(&m->mu);
-    int64_t got = 0;
-    if (!m->locked) {
+    int64_t got = !m->locked;
+    if (got) {
         m->locked = 1;
-        got = 1;
+        m->owner = self;
     }
     zap_np_unlock(&m->mu);
+    if (got) {
+        zap_race_mutex_acquire(mp);
+    }
     return got;
 }
 
-void zap_mutex_unlock(void *mp) {
-    ZapMutex *m = (ZapMutex *)mp;
-    /* --race: release edge — publish this coroutine's vector clock into the
-     * lock's clock BEFORE the direct handoff below, so the next locker's acquire
-     * sees it (#678). Runs before `coready`, so the publish happens-before the
-     * woken waiter's acquire. */
-    zap_race_mutex_release(mp);
-    zap_np_lock(&m->mu);
-    Waiter *nx = q_pop(&m->wq_head, &m->wq_tail);
+static void mutex_release_locked(ZapMutex *m) {
+    /* Publish the release clock before a waiter can acquire the lock. */
+    zap_race_mutex_release(m);
+    Waiter *nx = threading_q_pop(&m->wq_head, &m->wq_tail);
     if (nx) {
-        /* Direct handoff: ownership passes to `nx`; `locked` stays 1. */
-        coready(nx);
+        m->owner = (void *)(uintptr_t)nx->val;
+        threading_coready(nx);
     } else {
         m->locked = 0;
+        m->owner = NULL;
     }
-    zap_np_unlock(&m->mu);
 }
+
+static int mutex_unlock(void *mp, int require_locked) {
+    ZapMutex *m = (ZapMutex *)mp;
+    zap_np_lock(&m->mu);
+    if (!m->locked && require_locked) {
+        zap_np_unlock(&m->mu);
+        return 0;
+    }
+    mutex_release_locked(m);
+    zap_np_unlock(&m->mu);
+    return 1;
+}
+
+void zap_mutex_unlock(void *mp) { (void)mutex_unlock(mp, 0); }
 
 /* ---- WaitGroup: the primary join for fire-and-forget `spawn`s (D-0032) -----
  * `wait()` parks until the counter returns to 0. `done()` is `add(-1)`. A

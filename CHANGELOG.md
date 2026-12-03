@@ -19,6 +19,8 @@ written and how a release is cut is described in
 
 ## [Unreleased]
 
+Upcoming changes are also tracked in [changelog fragments](changelog.d/README.md).
+
 The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.

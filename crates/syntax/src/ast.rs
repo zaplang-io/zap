@@ -393,6 +393,8 @@ pub struct StructDef {
     /// assign/pass/return, laid out inline (no heap header). A plain `struct`
     /// stays a reference type (D-0023) and has `is_value == false`.
     pub is_value: bool,
+    /// True for definitions injected from the built-in prelude.
+    pub is_prelude: bool,
     pub span: Span,
 }
 

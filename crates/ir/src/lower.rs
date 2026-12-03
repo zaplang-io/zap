@@ -348,6 +348,7 @@ struct TyEnv<'a> {
 struct StructCtx {
     ids: HashMap<String, u32>,
     names: Vec<String>,
+    prelude_ids: HashSet<u32>,
     fields: Vec<Vec<(String, Ty)>>,
     /// Struct ids that are `value struct`s (value types, D-0051). A value struct
     /// has value semantics: copied on assign/pass/return (no shared identity). A
@@ -1268,6 +1269,7 @@ pub fn lower_module_opts_with_types_located(
     // (whose field type is the enum itself) resolves to a pointer.
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
+    let mut prelude_ids = HashSet::new();
     let mut value_ids: HashSet<u32> = HashSet::new();
     let mut repr_c_ids: HashSet<u32> = HashSet::new();
     for item in &module.items {
@@ -1276,6 +1278,9 @@ pub fn lower_module_opts_with_types_located(
                 let sid = names.len() as u32;
                 ids.insert(s.name.clone(), sid);
                 names.push(s.name.clone());
+                if s.is_prelude {
+                    prelude_ids.insert(sid);
+                }
                 // Record the value-vs-reference kind (D-0051); a `value struct`
                 // gets value semantics at lowering. A `@repr(c)` struct (#542) is
                 // a C-ABI value aggregate, so it is a value struct too even when
@@ -1944,6 +1949,7 @@ pub fn lower_module_opts_with_types_located(
     let mut ctx = StructCtx {
         ids,
         names,
+        prelude_ids,
         fields,
         value_ids,
         repr_c_ids,
@@ -8180,10 +8186,27 @@ impl<'a> FnLower<'a> {
     pub(super) fn materialize_seam_args(
         &mut self,
         args: &[ast::Arg],
+        callback: Option<(&str, usize, Ty)>,
     ) -> Result<Vec<ast::Arg>, LowerError> {
         let mut out = Vec::with_capacity(args.len());
-        for a in args {
-            let (v, vt) = self.expr(&a.value)?;
+        for (index, a) in args.iter().enumerate() {
+            if callback.is_some() && matches!(&a.value, Expr::None(_)) {
+                out.push(a.clone());
+                continue;
+            }
+            let (v, vt) = match callback {
+                Some((name, position, ty))
+                    if matches!(&a.value, Expr::Lambda { .. })
+                        && (a.name.as_deref() == Some(name)
+                            || (a.name.is_none() && index == position)) =>
+                {
+                    (
+                        self.expr_coerced(&a.value, ty, zapc_diag::ErrorCode::ZAP4021)?,
+                        ty,
+                    )
+                }
+                _ => self.expr(&a.value)?,
+            };
             let slot = self.entry_alloca(vt);
             self.store(slot, v);
             let name = format!("$seamarg{slot}");
@@ -10248,6 +10271,14 @@ impl<'a> FnLower<'a> {
                 let Ty::Struct(sid) = bty else {
                     return Err(err("field access on a non-struct value"));
                 };
+                if let Some(getter) = self.thread_property_method(sid, name) {
+                    let wrapper = &self.ctx.names[sid as usize];
+                    let callee = format!("{wrapper}__{getter}");
+                    let ty = self.sigs[&callee].1;
+                    let result = self.new_value(ty);
+                    self.throwing_call(Some(result), &callee, vec![bv]);
+                    return Ok((result, ty));
+                }
                 let (idx, fty) = self
                     .ctx
                     .field(sid, name)
@@ -13018,6 +13049,9 @@ impl<'a> FnLower<'a> {
             if it == target {
                 return Ok((iv, target));
             }
+            if let (Ty::Func(_), Ty::Func(sig)) = (it, opt.payload_ty) {
+                self.check_fn_coercion(&it, sig, zapc_diag::ErrorCode::ZAP4021)?;
+            }
             if self.opt_payload_source(&it, opt.payload_ty) {
                 let inner = self.coerce(iv, it, opt.payload_ty);
                 // The `Some` payload is an aggregate field (a pointer): box a
@@ -13034,6 +13068,9 @@ impl<'a> FnLower<'a> {
             return Ok((iv, it));
         }
         match (e, target) {
+            (Expr::Lambda { params, body, .. }, Ty::Func(sig)) => {
+                self.lower_lambda(params, body, sig)
+            }
             (Expr::List(items, _), Ty::List(elem)) => {
                 self.lower_list_lit_expected(items, Some(elem))
             }
@@ -19350,6 +19387,10 @@ impl<'a> FnLower<'a> {
             let Ty::Struct(sid) = bty else {
                 return Err(err("field assignment on a non-struct value"));
             };
+            if self.thread_property_method(sid, name).is_some() {
+                let value = self.coerce(v, vt, Ty::I1);
+                return self.lower_thread_property_set(bv, sid, name, value);
+            }
             let (idx, fty) = self
                 .ctx
                 .field(sid, name)
@@ -21150,6 +21191,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "ArithmeticError" => 8,
         "ZeroDivisionError" => 9,
         "OverflowError" => 25,
+        "BrokenBarrierError" => 26,
         "RuntimeError" => 10,
         "StopIteration" => 11,
         "Cancelled" => 12,

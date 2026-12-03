@@ -133,6 +133,7 @@ static void *GC_get_my_stackbottom(struct GC_stack_base *sb) {
 #include <signal.h> /* SIGURG / sigaction / pthread_kill: async preemption (#172) */
 #include <setjmp.h> /* zap_repl_call: catch an uncaught exception at a REPL entry (I#159) */
 #if defined(__linux__)
+#include <sys/syscall.h> /* SYS_gettid */
 #include <sys/random.h> /* getentropy for the per-process hash seed (#1064) */
 #endif
 
@@ -1097,6 +1098,7 @@ enum {
      * CPython's `OverflowError` is a subclass of `ArithmeticError`, so both
      * `except OverflowError` and `except ArithmeticError` catch it. */
     ZAP_EXC_OVERFLOW_ERROR = 25,
+    ZAP_EXC_BROKEN_BARRIER_ERROR = 26,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1215,6 +1217,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
         return ZAP_EXC_OS_ERROR;
     case ZAP_EXC_REGEX_ERROR: return ZAP_EXC_VALUE_ERROR;
+    case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
         return ZAP_EXC_ARITHMETIC_ERROR;
     case ZAP_EXC_CANCELLED: return ZAP_EXC_BASE;
@@ -6802,6 +6805,7 @@ typedef struct M {
  * waiter blocks on its own condvar. The waker fills `val`/`ok`/`closed` under
  * the channel lock *before* waking, so the woken waiter reads its outcome
  * without re-locking. */
+struct ThreadTimer;
 struct SelState; /* fwd: set on a waiter that belongs to a `select` (D-0031) */
 typedef struct Waiter {
     struct Waiter *next;
@@ -6818,6 +6822,7 @@ typedef struct Waiter {
      * plain send/recv site) means an ordinary single-op waiter. */
     struct SelState *sel;
     int sel_case;         /* which select case index this waiter represents */
+    struct ThreadTimer *thread_timer; /* timed synchronization waiter only */
 } Waiter;
 
 /* ---- scheduler globals ---------------------------------------------------- */
@@ -10249,10 +10254,12 @@ void zap_spawn_detached(void *fn_, void *arg) {
 /* The implicit root scope's join at program exit (emitted at `main`'s return):
  * block until every spawned G (and its descendants) has finished, then stop the
  * worker Ms. A no-op if nothing ever spawned (scheduler never started). */
+static void threading_timers_shutdown(void);
 static void netpoll_shutdown(void);   /* fwd (netpoller section, below) */
 static void zap_signal_shutdown(void); /* fwd (signals section, #77, below) */
 void zap_rt_join_all(void) {
     if (!g_ms) {
+        threading_timers_shutdown();
         /* main may have used signals / the netpoller without ever spawning. Stop
          * the signal thread first (it parks ON the netpoller), then the poller. */
         zap_signal_shutdown();
@@ -10297,6 +10304,7 @@ void zap_rt_join_all(void) {
         pthread_cond_signal(&m->run_cv);
     }
     zap_np_unlock(&g_sched_mu);
+    threading_timers_shutdown();
     /* Stop the preemption monitor (it polls g_shutdown every slice) BEFORE we
      * free any g_allm node — the monitor walks g_allm lock-free. */
     if (g_monitor_started) {
@@ -10589,6 +10597,7 @@ typedef struct ZapCtxVar {
     int64_t default_word; /* int64 default (!elem_ptr); untraced                */
     uint8_t has_default;/* 1 iff get() returns the default when unbound         */
     uint8_t elem_ptr;   /* 1 iff values are references (get/set_ptr), else word */
+    uint8_t thread_local_key; /* private key reserved for threading.local */
 } ZapCtxVar;
 
 typedef struct ZapCtxNode {
@@ -10603,6 +10612,9 @@ typedef struct ZapCtxToken {
     struct ZapCtxVar *var;        /* the var set() bound (diagnostics only)     */
 } ZapCtxToken;
 
+static void *thread_local_get(ZapCtxVar *var);
+static void thread_local_set(ZapCtxVar *var, void *ref);
+
 /* Allocate a ContextVar key object. `_ptr` stores a reference default, `_i64` a
  * word default; `has_default` says whether the default is meaningful. */
 void *zap_ctxvar_new_ptr(void *name, void *dflt, int64_t has_default) {
@@ -10612,6 +10624,7 @@ void *zap_ctxvar_new_ptr(void *name, void *dflt, int64_t has_default) {
     v->default_word = 0;
     v->has_default = has_default ? 1 : 0;
     v->elem_ptr = 1;
+    v->thread_local_key = 0;
     return v;
 }
 
@@ -10622,6 +10635,7 @@ void *zap_ctxvar_new_i64(void *name, int64_t dflt, int64_t has_default) {
     v->default_word = dflt;
     v->has_default = has_default ? 1 : 0;
     v->elem_ptr = 0;
+    v->thread_local_key = 0;
     return v;
 }
 
@@ -10663,6 +10677,13 @@ __attribute__((noreturn)) static void zap_ctxvar_unbound(ZapCtxVar *var) {
 
 void *zap_ctxvar_get_ptr(void *var_) {
     ZapCtxVar *var = (ZapCtxVar *)var_;
+    if (var->thread_local_key) {
+        void *value = thread_local_get(var);
+        if (value) {
+            return value;
+        }
+        zap_ctxvar_unbound(var);
+    }
     ZapCtxNode *n = zap_ctxvar_find(var);
     if (n) {
         return n->value_ref;
@@ -10704,7 +10725,12 @@ static void *zap_ctxvar_set_common(ZapCtxVar *var, void *ref, int64_t word) {
 }
 
 void *zap_ctxvar_set_ptr(void *var_, void *val) {
-    return zap_ctxvar_set_common((ZapCtxVar *)var_, val, 0);
+    ZapCtxVar *var = (ZapCtxVar *)var_;
+    if (var->thread_local_key) {
+        thread_local_set(var, val);
+        return NULL;
+    }
+    return zap_ctxvar_set_common(var, val, 0);
 }
 
 void *zap_ctxvar_set_i64(void *var_, int64_t val) {
@@ -11104,7 +11130,7 @@ static void coready(Waiter *w) {
  * This is the one shared park primitive the whole runtime blocks on — channels
  * (`chan_block`), scope joins, and the netpoller (ticket #80) all reuse it, so a
  * blocked coroutine is always parked rather than tying up an M. */
-static void copark(pthread_mutex_t *mu, Waiter *w) {
+static void copark_impl(pthread_mutex_t *mu, Waiter *w, void (*overflow)(Waiter *)) {
     M *m = cur_m;
     if (m && m->current) {
         G *g = m->current;
@@ -11112,7 +11138,11 @@ static void copark(pthread_mutex_t *mu, Waiter *w) {
          * page under conservative GC; see the section header). */
         char probe;
         if ((char *)&probe - (char *)g->stack < ZAP_STACK_REDZONE) {
-            pthread_mutex_unlock(mu);
+            if (overflow) {
+                overflow(w);
+            } else {
+                pthread_mutex_unlock(mu);
+            }
             zap_panic(zap_str_new("stack overflow", 14));
             return;
         }
@@ -11141,6 +11171,10 @@ static void copark(pthread_mutex_t *mu, Waiter *w) {
         pthread_mutex_unlock(mu);
         zap_leave_blocking();
     }
+}
+
+static void copark(pthread_mutex_t *mu, Waiter *w) {
+    copark_impl(mu, w, NULL);
 }
 
 /* Live channel waits, including cancellation references, stay rooted until the
@@ -14348,12 +14382,15 @@ static void zap_reflect_mark_roots(void) {
     }
 }
 
+static void threading_mark_roots(void);
+
 /* Register the precise collector's static roots once at startup. */
 __attribute__((constructor)) static void zap_gc_register_statics(void) {
     zap_gc_add_root((void **)&g_cancelled);
     zap_gc_add_root((void **)&zap_current_exc);
     zap_gc_add_root((void **)&zap_main_coctx); /* #1237: main-thread context chain */
     zap_gc_add_root_fn(zap_reflect_mark_roots);
+    zap_gc_add_root_fn(threading_mark_roots);
     zap_gc_add_root_fn(zap_scope_wait_mark_roots);
     zap_gc_add_root_fn(zap_netpoll_mark_roots);
     zap_gc_add_root_fn(zap_sig_mark_roots); /* ticket #77: notify subscribers    */
@@ -14420,6 +14457,8 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/csv.inc.c"
 #include "runtime/yaml.inc.c"
 #include "runtime/zlib.inc.c"
+static Waiter *threading_q_pop(Waiter **head, Waiter **tail);
+static void threading_coready(Waiter *w);
 #include "runtime/sync.inc.c"
 #include "runtime/net_http.inc.c"
 #include "runtime/tls.inc.c"

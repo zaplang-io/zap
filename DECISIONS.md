@@ -12602,3 +12602,11 @@ with `SeamDefault::Int`). seam kwargs: `crates/sema/tests/seam_kwargs.rs`. Golde
 `tests/golden/statistics_module` (every function at known values, both quantile
 methods, int-vs-float inputs, mode/multimode ties, even/odd median, and the
 empty/single-point/non-positive/length-mismatch/constant-input raises).
+
+## Threading compatibility (I#2037)
+
+The experimental `threading` module uses dedicated pinned coroutines for
+`Thread` and shares synchronization primitives with `sync`. Timed waits park
+cooperatively. The constructor rules, exception behavior, thread identity, and
+typed thread-local storage are recorded in
+[threading compatibility](decisions/stdlib/2037-threading-parity.md).

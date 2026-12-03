@@ -485,16 +485,22 @@ struct Atomic[T]:
 struct Thread:
     fn() _target
     bytes _handle
-    bool _daemon
+    str name
 
     def start(self):
-        # Register liveness synchronously (before the coroutine runs, so a
-        # non-daemon thread has no exit race), then launch the pinned trampoline.
-        threading._register(self._handle, self._daemon)
-        spawn detached __thread_entry(self._target, self._handle, self._daemon)
+        threading._register(self._handle)
+        spawn detached __thread_entry(self)
+        threading._await_entry(self._handle)
 
-    def join(self):
-        threading._join(self._handle)
+    def run(self):
+        fn() target = self._target
+        target()
+
+    def join(self, Optional[float64] timeout = None):
+        if timeout.is_some():
+            threading._join_timeout(self._handle, timeout.unwrap())
+        else:
+            threading._join(self._handle)
 
     def join_timeout(self, float64 timeout) -> bool:
         return threading._join_timeout(self._handle, timeout)
@@ -502,15 +508,51 @@ struct Thread:
     def is_alive(self) -> bool:
         return threading._is_alive(self._handle)
 
-# The thread body: pin to a dedicated OS thread, run the target, and always
-# publish completion + unpin (even if the target raises).
-def __thread_entry(fn() target, bytes handle, bool daemon):
+    def _get_ident(self) -> Optional[int64]:
+        int64 ident = threading._ident(self._handle)
+        if ident == 0:
+            return None
+        return ident
+
+    def _get_native_id(self) -> Optional[int64]:
+        int64 native_id = threading._native_id(self._handle)
+        if native_id == 0:
+            return None
+        return native_id
+
+    def _get_daemon(self) -> bool:
+        return threading._daemon(self._handle)
+
+    def _set_daemon(self, bool daemon):
+        threading._set_daemon(self._handle, daemon)
+
+# Pin before publishing the real OS ID. Always publish completion after the
+# target returns or raises, then let detached exception policy apply.
+def __thread_entry(Thread thread):
     threading._pin()
+    threading._enter(thread._handle, thread)
     try:
-        target()
+        thread.run()
     finally:
         threading._unpin()
-        threading._finish(handle, daemon)
+        threading._finish(thread._handle)
+
+def __threading_main_target():
+    pass
+
+def __threading_main() -> Thread:
+    if not threading._has_main():
+        auto candidate = threading.Thread(target=__threading_main_target, name=\"MainThread\")
+        threading._install_main(candidate._handle, candidate)
+    return threading._load_main()
+
+def __threading_current() -> Thread:
+    __threading_main()
+    return threading._current()
+
+def __threading_enumerate() -> list[Thread]:
+    __threading_main()
+    return threading._enumerate()
 
 # The synchronization primitives are implemented ONCE in the runtime and exposed
 # on two surfaces: the flat `sync.*` functions (idiomatic, over opaque handles)
@@ -520,12 +562,19 @@ def __thread_entry(fn() target, bytes handle, bool daemon):
 # cooperatively on the shared scheduler primitive — so they work equally from a
 # coroutine and from a `threading.Thread`.
 
-# Lock — non-reentrant mutual exclusion (reuses sync.Mutex).
+# Plain Lock and RLock share the blocking/timeout contract.
+def __threading_check_blocking(bool blocking, bool has_timeout):
+    if not blocking and has_timeout:
+        raise ValueError(\"can't specify a timeout for a non-blocking call\")
+
 struct Lock:
     bytes _h
 
-    def acquire(self):
-        sync.lock(self._h)
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return self.try_acquire()
+        return self.acquire_timeout(timeout)
 
     def acquire_timeout(self, float64 timeout) -> bool:
         return sync.lock_timeout(self._h, timeout)
@@ -533,43 +582,55 @@ struct Lock:
     def try_acquire(self) -> bool:
         return sync.trylock(self._h)
 
+    def locked(self) -> bool:
+        return threading._lock_locked(self._h)
+
     def release(self):
-        sync.unlock(self._h)
+        threading._lock_release(self._h)
 
     def __enter__(self) -> Lock:
-        sync.lock(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.unlock(self._h)
+        self.release()
 
-# RLock — reentrant lock, owned by the acquiring coroutine/Thread.
 struct RLock:
     bytes _h
 
-    def acquire(self):
-        sync.rlock_lock(self._h)
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return self.try_acquire()
+        return self.acquire_timeout(timeout)
+
+    def acquire_timeout(self, float64 timeout) -> bool:
+        return threading._rlock_timeout(self._h, timeout)
 
     def try_acquire(self) -> bool:
         return sync.rlock_trylock(self._h)
+
+    def locked(self) -> bool:
+        return threading._rlock_locked(self._h)
 
     def release(self):
         sync.rlock_unlock(self._h)
 
     def __enter__(self) -> RLock:
-        sync.rlock_lock(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.rlock_unlock(self._h)
+        self.release()
 
-# Event — a latch; `wait` blocks until `set_` (Python's `set`, renamed: `set`
-# is a reserved type keyword in Zap).
 struct Event:
     bytes _h
 
-    def set_(self):
+    def set(self):
         sync.event_set(self._h)
+
+    def set_(self):
+        self.set()
 
     def clear(self):
         sync.event_clear(self._h)
@@ -577,59 +638,260 @@ struct Event:
     def is_set(self) -> bool:
         return sync.event_is_set(self._h)
 
-    def wait(self):
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
         sync.event_wait(self._h)
+        return True
 
     def wait_timeout(self, float64 timeout) -> bool:
         return sync.event_wait_timeout(self._h, timeout)
 
-# Semaphore — counting semaphore.
+def __threading_sem_acquire(bytes handle, bool blocking, Optional[float64] timeout) -> bool:
+    __threading_check_blocking(blocking, timeout.is_some())
+    if not blocking:
+        return sync.sem_acquire_timeout(handle, 0.0)
+    if timeout.is_some():
+        return sync.sem_acquire_timeout(handle, timeout.unwrap())
+    sync.sem_acquire(handle)
+    return True
+
 struct Semaphore:
     bytes _h
 
-    def acquire(self):
-        sync.sem_acquire(self._h)
+    def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
+        return __threading_sem_acquire(self._h, blocking, timeout)
 
     def acquire_timeout(self, float64 timeout) -> bool:
         return sync.sem_acquire_timeout(self._h, timeout)
 
-    def release(self):
-        sync.sem_release(self._h)
+    def try_acquire(self) -> bool:
+        return self.acquire_timeout(0.0)
+
+    def release(self, int64 n = 1):
+        threading._sem_release(self._h, n)
 
     def __enter__(self) -> Semaphore:
-        sync.sem_acquire(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.sem_release(self._h)
+        self.release()
 
-# Condition — a condition variable over its own internal lock (matches Python's
-# default `Condition()`). `wait` atomically releases the lock, parks, and
-# reacquires on wake.
+struct BoundedSemaphore:
+    bytes _h
+
+    def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
+        return __threading_sem_acquire(self._h, blocking, timeout)
+
+    def acquire_timeout(self, float64 timeout) -> bool:
+        return sync.sem_acquire_timeout(self._h, timeout)
+
+    def try_acquire(self) -> bool:
+        return self.acquire_timeout(0.0)
+
+    def release(self, int64 n = 1):
+        threading._sem_release(self._h, n)
+
+    def __enter__(self) -> BoundedSemaphore:
+        self.acquire()
+        return self
+
+    def __exit__(self):
+        self.release()
+
 struct Condition:
     bytes _h
 
-    def acquire(self):
-        sync.cond_acquire(self._h)
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return self.try_acquire()
+        return self.acquire_timeout(timeout)
+
+    def try_acquire(self) -> bool:
+        return self.acquire_timeout(0.0)
+
+    def acquire_timeout(self, float64 timeout) -> bool:
+        return threading._cond_acquire_timeout(self._h, timeout)
 
     def release(self):
         sync.cond_release(self._h)
 
     def __enter__(self) -> Condition:
-        sync.cond_acquire(self._h)
+        self.acquire()
         return self
 
     def __exit__(self):
-        sync.cond_release(self._h)
+        self.release()
 
-    def wait(self):
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
         sync.cond_wait(self._h)
+        return True
+
+    def wait_timeout(self, float64 timeout) -> bool:
+        return threading._cond_wait_timeout(self._h, timeout)
+
+    def wait_for(self, fn() -> bool predicate, Optional[float64] timeout = None) -> bool:
+        bool result = predicate()
+        if result:
+            return True
+        if timeout.is_none():
+            while not result:
+                self.wait()
+                result = predicate()
+            return result
+        float64 remaining = timeout.unwrap()
+        threading._validate_timeout(remaining)
+        float64 deadline = time.monotonic() + remaining
+        while not result:
+            if not self.wait_timeout(remaining):
+                return predicate()
+            result = predicate()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                return result
+        return result
 
     def notify(self, int64 n = 1):
         sync.cond_notify(self._h, n)
 
     def notify_all(self):
         sync.cond_notify_all(self._h)
+
+struct ThreadBarrierCycle:
+    int64 waiting = 0
+    bool released = False
+    bool broken = False
+
+struct Barrier:
+    int64 _parties
+    Optional[fn()] _action
+    Optional[float64] _timeout
+    Condition _condition
+    ThreadBarrierCycle _cycle
+
+    def _break_cycle(self, ThreadBarrierCycle cycle):
+        cycle.broken = True
+        self._condition.notify_all()
+
+    def wait(self, Optional[float64] timeout = None) -> int64:
+        if timeout.is_none():
+            timeout = self._timeout
+        if timeout.is_some():
+            threading._validate_timeout(timeout.unwrap())
+        with self._condition:
+            auto cycle = self._cycle
+            if cycle.broken:
+                raise BrokenBarrierError(\"barrier is broken\")
+            int64 index = cycle.waiting
+            cycle.waiting += 1
+            if cycle.waiting == self._parties:
+                try:
+                    if self._action.is_some():
+                        fn() action = self._action.unwrap()
+                        action()
+                except BaseException:
+                    self._break_cycle(cycle)
+                    raise
+                if cycle.broken:
+                    raise BrokenBarrierError(\"barrier is broken\")
+                cycle.released = True
+                self._cycle = ThreadBarrierCycle()
+                self._condition.notify_all()
+                return index
+            if not self._condition.wait_for(lambda: cycle.released or cycle.broken, timeout):
+                self._break_cycle(cycle)
+            if cycle.broken:
+                raise BrokenBarrierError(\"barrier is broken\")
+            return index
+
+    def reset(self):
+        with self._condition:
+            self._break_cycle(self._cycle)
+            self._cycle = ThreadBarrierCycle()
+
+    def abort(self):
+        with self._condition:
+            self._break_cycle(self._cycle)
+
+    def _get_parties(self) -> int64:
+        return self._parties
+
+    def _get_n_waiting(self) -> int64:
+        with self._condition:
+            if self._cycle.broken:
+                return 0
+            return self._cycle.waiting
+
+    def _get_broken(self) -> bool:
+        with self._condition:
+            return self._cycle.broken
+
+def __threading_barrier(int64 parties, Optional[fn()] action = None, Optional[float64] timeout = None) -> Barrier:
+    if parties < 1:
+        raise ValueError(\"barrier parties must be positive\")
+    if timeout.is_some():
+        threading._validate_timeout(timeout.unwrap())
+    return Barrier(parties, action, timeout, threading.Condition(), ThreadBarrierCycle())
+
+struct Timer:
+    Thread _thread
+    Event _cancelled
+
+    def start(self):
+        self._thread.start()
+
+    def cancel(self):
+        self._cancelled.set()
+
+    def join(self, Optional[float64] timeout = None):
+        self._thread.join(timeout)
+
+    def join_timeout(self, float64 timeout) -> bool:
+        return self._thread.join_timeout(timeout)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+def __threading_timer_target(float64 interval, fn() function, Event cancelled):
+    cancelled.wait_timeout(interval)
+    if not cancelled.is_set():
+        function()
+
+def __threading_timer(float64 interval, fn() function) -> Timer:
+    threading._validate_timeout(interval)
+    auto cancelled = threading.Event()
+    auto worker = threading.Thread(target=lambda: __threading_timer_target(interval, function, cancelled))
+    return Timer(worker, cancelled)
+
+# ContextVar provides a typed reference key. The threading runtime selects
+# storage by logical thread, without inheriting any of the caller's bindings.
+struct ThreadLocalCell[T]:
+    T value
+
+struct ThreadLocal[T]:
+    ContextVar[ThreadLocalCell[T]] _key
+
+    def get(self) -> Optional[T]:
+        try:
+            auto cell = self._key.get()
+            return cell.value
+        except LookupError:
+            return None
+
+    def set(self, T value):
+        self._key.set(ThreadLocalCell[T](value))
+
+    def clear(self):
+        threading._local_clear(self._key)
+
+def __threading_local[T]() -> ThreadLocal[T]:
+    auto key = ContextVar[ThreadLocalCell[T]](\"threading.local\")
+    threading._local_key(key)
+    return ThreadLocal[T](key)
 
 # LineReader — a line iterator over a buffered io.reader handle (#1031, D-0223).
 # A thin reference struct over the opaque reader (like Lock/Thread wrap the
@@ -4165,7 +4427,12 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    let (module, perrs, lerrs) = parse_str(PRELUDE_SRC);
+    let (mut module, perrs, lerrs) = parse_str(PRELUDE_SRC);
+    for item in &mut module.items {
+        if let crate::ast::Item::Struct(s) = item {
+            s.is_prelude = true;
+        }
+    }
     debug_assert!(
         perrs.is_empty() && lerrs.is_empty(),
         "built-in prelude must parse cleanly: {perrs:?} {lerrs:?}"
@@ -4180,6 +4447,19 @@ pub fn prelude_items() -> Vec<crate::ast::Item> {
 /// (`references_prelude_derivable`), so a program that does not derive Json is
 /// byte-for-byte unchanged.
 pub const JSON_DERIVE_SRC: &str = include_str!("json_derive.zap");
+
+/// Computed attributes of the prelude Thread use synchronized accessors.
+pub fn threading_property_getter(wrapper: &str, name: &str) -> Option<&'static str> {
+    match (wrapper, name) {
+        ("Thread", "ident") => Some("_get_ident"),
+        ("Thread", "native_id") => Some("_get_native_id"),
+        ("Thread", "daemon") => Some("_get_daemon"),
+        ("Barrier", "parties") => Some("_get_parties"),
+        ("Barrier", "n_waiting") => Some("_get_n_waiting"),
+        ("Barrier", "broken") => Some("_get_broken"),
+        _ => None,
+    }
+}
 
 /// Parse the library `@derive(Json)` codec source ([`JSON_DERIVE_SRC`]) into AST
 /// items. Must parse cleanly, like the other prelude sources.
@@ -4996,7 +5276,7 @@ impl Parser {
         let decos = self.parse_decorators();
         match self.peek() {
             TokenKind::Keyword(Keyword::Def) => {
-                items.push(Item::Function(self.parse_function(decos)))
+                items.push(Item::Function(self.parse_function(decos, false)))
             }
             TokenKind::Keyword(Keyword::Struct) => {
                 items.push(Item::Struct(self.parse_struct(decos, false)))
@@ -5157,10 +5437,14 @@ impl Parser {
         v
     }
 
-    fn parse_function(&mut self, decorators: Vec<Decorator>) -> Function {
+    fn parse_function(&mut self, decorators: Vec<Decorator>, method: bool) -> Function {
         let start = self.peek_span().start;
         self.expect_kw(Keyword::Def, "'def'");
-        let name = self.ident("function name");
+        let name = if method && self.eat_kw(Keyword::Set) {
+            "set".to_string()
+        } else {
+            self.ident("function name")
+        };
         let generics = self.parse_generics();
         self.expect(&TokenKind::LParen, "'('");
         let params = self.parse_params();
@@ -5597,6 +5881,7 @@ impl Parser {
             fields,
             methods,
             is_value,
+            is_prelude: false,
             span: self.span_from(start),
         }
     }
@@ -5623,7 +5908,7 @@ impl Parser {
             }
             let decos = self.parse_decorators();
             if self.is_kw(Keyword::Def) {
-                methods.push(self.parse_function(decos));
+                methods.push(self.parse_function(decos, true));
             } else {
                 let fstart = self.peek_span().start;
                 let ty = self.parse_type();
@@ -5708,7 +5993,7 @@ impl Parser {
             // body, parsed exactly like a struct method.
             let decos = self.parse_decorators();
             if self.is_kw(Keyword::Def) {
-                methods.push(self.parse_function(decos));
+                methods.push(self.parse_function(decos, true));
                 if self.pos == before {
                     self.bump();
                 }
@@ -5816,7 +6101,11 @@ impl Parser {
             }
             let mstart = self.peek_span().start;
             self.expect_kw(Keyword::Def, "'def'");
-            let mname = self.ident("method name");
+            let mname = if self.eat_kw(Keyword::Set) {
+                "set".to_string()
+            } else {
+                self.ident("method name")
+            };
             self.expect(&TokenKind::LParen, "'('");
             let params = self.parse_params();
             self.expect(&TokenKind::RParen, "')'");

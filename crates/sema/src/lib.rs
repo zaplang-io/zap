@@ -1116,6 +1116,7 @@ const BUILTINS: &[&str] = &[
     "ArithmeticError",
     "ZeroDivisionError",
     "OverflowError",
+    "BrokenBarrierError",
     "RuntimeError",
     "StopIteration",
     "Cancelled",
@@ -1192,6 +1193,7 @@ fn is_exception_type(name: &str) -> bool {
             | "ArithmeticError"
             | "ZeroDivisionError"
             | "OverflowError"
+            | "BrokenBarrierError"
             | "RuntimeError"
             | "StopIteration"
             | "Cancelled"
@@ -4031,6 +4033,7 @@ impl Checker {
         StructInfo {
             methods,
             is_value: s.is_value,
+            is_prelude: s.is_prelude,
             fields,
             operator_overloads,
         }
@@ -5133,6 +5136,7 @@ impl Checker {
             StructInfo {
                 methods,
                 is_value: false,
+                is_prelude: false,
                 fields: Vec::new(),
                 operator_overloads: HashMap::new(),
             },
@@ -7592,7 +7596,7 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else {
+                } else if !self.check_thread_property_store(target, value, &vt) {
                     self.infer(target);
                 }
             }
@@ -7643,7 +7647,9 @@ impl Checker {
                             }
                         }
                         Expr::Index { .. } | Expr::Attr { .. } => {
-                            self.infer(target);
+                            if !self.check_thread_property_store(target, value, &vt) {
+                                self.infer(target);
+                            }
                         }
                         other => self.error(
                             ErrorCode::ZAP4001,
@@ -8551,6 +8557,51 @@ impl Checker {
         }
     }
 
+    fn check_thread_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
+        let Expr::Attr { base, name, span } = target else {
+            return false;
+        };
+        use zapc_syntax::parser::threading_property_getter;
+        if name != "name"
+            && threading_property_getter("Thread", name).is_none()
+            && threading_property_getter("Barrier", name).is_none()
+        {
+            return false;
+        }
+        let receiver = self.infer(base);
+        let Ty::Named(wrapper) = &receiver else {
+            return false;
+        };
+        if !self.struct_info(&receiver).is_some_and(|s| s.is_prelude) {
+            return false;
+        }
+        let expected = match (wrapper.as_str(), name.as_str()) {
+            ("Thread", "name") => Ty::Str,
+            ("Thread", "daemon") => Ty::Bool,
+            _ if threading_property_getter(wrapper, name).is_some() => {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!("{wrapper}.{name} is read-only"),
+                    *span,
+                );
+                return true;
+            }
+            _ => return false,
+        };
+        if matches!(value, Expr::None(_)) || !self.coercible(ty, &expected) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!(
+                    "Thread.{name} expects {}, found {}",
+                    expected.display(),
+                    ty.display()
+                ),
+                expr_span(value),
+            );
+        }
+        true
+    }
+
     // --- expression inference ---
 
     /// Infer the type of `e`, recording `(span, ty)` in analysis mode. The
@@ -9442,6 +9493,15 @@ impl Checker {
                 // exactly as before. An unknown attribute still falls through to
                 // `Unknown` here (its reporting is unchanged).
                 if let Some(info) = self.struct_info(&b) {
+                    if let (true, Ty::Named(wrapper)) = (info.is_prelude, &b) {
+                        if let Some(getter) =
+                            zapc_syntax::parser::threading_property_getter(wrapper, name)
+                        {
+                            if let Some(sig) = info.methods.get(getter) {
+                                return sig.ret.clone();
+                            }
+                        }
+                    }
                     if let Some(f) = info.fields.iter().find(|f| f.name == *name) {
                         return f.ty.clone();
                     }
@@ -10076,6 +10136,7 @@ impl Checker {
                 StructInfo {
                     methods,
                     is_value: false,
+                    is_prelude: false,
                     fields: Vec::new(),
                     operator_overloads: HashMap::new(),
                 },
@@ -11005,6 +11066,16 @@ impl Checker {
         // ordinary generic-call type-check below runs on the bare name; the
         // monomorphizer applies the twin rewrite on the lowering path.
         let desugared = zapc_syntax::seam::desugar_seam_ctor_callee(callee);
+        if let (Some(factory), false) = (&desugared, args.is_empty()) {
+            let base = match factory {
+                Expr::Index { base, .. } => base.as_ref(),
+                _ => factory,
+            };
+            if matches!(base, Expr::Name(name, _) if name == "__threading_local") {
+                modules::expect_argc(self, "threading", "local[T]", args, 0, span);
+                return Ty::Unknown;
+            }
+        }
         let callee = desugared.as_ref().unwrap_or(callee);
         // `reflect.<fn>(...)` — a comptime reflection builtin (E2/E3 surface,
         // #1298): `reflect.type_info(T)` (whose argument is a TYPE, not a value),
@@ -14883,6 +14954,14 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
+                            if info.is_prelude && modules::is_threading_wrapper(fname) {
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    format!("construct {fname} with threading.{fname}()"),
+                                    span,
+                                );
+                                return Ty::Unknown;
+                            }
                             self.check_struct_field_types(fname, &info, args);
                         } else {
                             for a in args {

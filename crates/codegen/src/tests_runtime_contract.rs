@@ -372,7 +372,7 @@ fn every_switch_out_site_is_a_no_preempt_window_until_the_swap() {
         "static void g_bootstrap(void) {",
         "static void cosched(void) {",
         "static void copreempt(void) {",
-        "static void copark(pthread_mutex_t *mu, Waiter *w) {",
+        "static void copark_impl(pthread_mutex_t *mu, Waiter *w, void (*overflow)(Waiter *)) {",
     ] {
         let body = c_fn_body(sig);
         let swap = body

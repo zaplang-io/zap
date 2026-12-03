@@ -75,6 +75,19 @@ extern void zap_spawn(void *fn, void *arg);
 extern void zap_chan_send_i64(void *ch, int64_t v);
 extern int64_t zap_chan_recv_i64(void *ch);
 extern void zap_rt_join_all(void);
+extern void *zap_event_new(void);
+extern void zap_event_set(void *event);
+extern int64_t zap_event_wait_timeout(void *event, double seconds);
+extern void *zap_sem_new(int64_t count);
+extern int64_t zap_sem_acquire_timeout(void *sem, double seconds);
+extern void zap_sem_release(void *sem);
+extern void zap_sem_release_n(void *sem, int64_t n);
+extern void *zap_bounded_sem_new(int64_t count);
+extern void *zap_cond_new(void);
+extern void zap_cond_acquire(void *cond);
+extern int64_t zap_cond_wait_timeout(void *cond, double seconds);
+extern void zap_cond_release(void *cond);
+extern int64_t zap_threading_get_native_id(void);
 /* scheduler-aware sleep (parks the coroutine on the netpoller timer, #1357/#1360) */
 extern void zap_time_sleep_cancellable_ns(int64_t ns);
 
@@ -110,6 +123,20 @@ static void *napper(void *arg) {
     void *ch = arg;
     zap_time_sleep_cancellable_ns(20LL * 1000000LL); /* 20ms */
     zap_chan_send_i64(ch, 0x5A37); /* 'Z7' */
+    return NULL;
+}
+
+/* Queue a setter on this same worker, then park. With MAXPROCS=1 the only
+ * worker must be released by the timed wait before the setter can run. */
+static void *timed_setter(void *event) {
+    zap_event_set(event);
+    return NULL;
+}
+
+static void *timed_waiter(void *ch) {
+    void *event = zap_event_new();
+    zap_spawn((void *)timed_setter, event);
+    zap_chan_send_i64(ch, zap_event_wait_timeout(event, 2.0));
     return NULL;
 }
 
@@ -155,6 +182,8 @@ int main(void) {
     CHECK(port > 0 && port < 65536, "T5 net.listen binds an ephemeral port");
     zap_net_close(lst);
 
+    zap_os_setenv(s("MAXPROCS"), s("1"));
+
     /* T6 the M:N scheduler runs a coroutine on Windows (A1 ctx switch + A4). */
     void *ch = zap_chan_new(1);
     zap_spawn((void *)producer, ch);
@@ -167,6 +196,33 @@ int main(void) {
     zap_spawn((void *)napper, ch2);
     int64_t slept = zap_chan_recv_i64(ch2);
     CHECK(slept == 0x5A37, "T7 coroutine time.sleep parks on the IOCP timer and resumes");
+
+    void *ch3 = zap_chan_new(1);
+    zap_spawn((void *)timed_waiter, ch3);
+    CHECK(zap_chan_recv_i64(ch3) == 1, "T8 timed wait lets the only worker run a setter");
+
+    void *sem = zap_sem_new(0);
+    CHECK(!zap_sem_acquire_timeout(sem, 0.005), "T8 native timed waiter expires");
+    zap_sem_release(sem);
+    CHECK(zap_sem_acquire_timeout(sem, 0.0), "T8 expiry does not consume the next permit");
+
+    void *cond = zap_cond_new();
+    zap_cond_acquire(cond);
+    zap_cond_acquire(cond);
+    CHECK(!zap_cond_wait_timeout(cond, 0.005), "T9 a recursive condition wait expires");
+    zap_cond_release(cond);
+    zap_cond_release(cond);
+    CHECK(zap_threading_get_native_id() > 0, "T9 Windows exposes a native thread id");
+
+    void *bounded = zap_bounded_sem_new(2);
+    CHECK(zap_sem_acquire_timeout(bounded, 0.0) &&
+              zap_sem_acquire_timeout(bounded, 0.0) &&
+              !zap_sem_acquire_timeout(bounded, 0.0),
+          "T10 bounded semaphore exhausts its initial permits");
+    zap_sem_release_n(bounded, 2);
+    CHECK(zap_sem_acquire_timeout(bounded, 0.0) &&
+              zap_sem_acquire_timeout(bounded, 0.0),
+          "T10 release(n) restores exactly n permits");
 
     zap_rt_join_all();
 
