@@ -160,6 +160,29 @@ impl<'a> FnLower<'a> {
             )));
         };
         let mangled = format!("{tyname}__{dunder}");
+        self.call_dunder_sym(sid, &mangled, dunder, args)
+    }
+
+    /// Like [`call_dunder`](Self::call_dunder) but targets an explicit mangled
+    /// symbol `symbol` rather than the base `{ty}__{dunder}` name (#2270): the
+    /// forward/reflected operator dispatch resolves which operand-type overload
+    /// (`$ov{k}`) to call and passes that symbol here. `dunder` is still the
+    /// source dunder name, used only for the `__getitem__`/`__setitem__`
+    /// representation gate and the diagnostics.
+    pub(super) fn call_dunder_sym(
+        &mut self,
+        sid: u32,
+        symbol: &str,
+        dunder: &str,
+        args: Vec<(Value, Ty)>,
+    ) -> Result<(Value, Ty), LowerError> {
+        let Some(tyname) = self.ctx.names.get(sid as usize).cloned() else {
+            return Err(err(format!(
+                "this value's type does not define '{dunder}' (required by this \
+                 operator; D-0047)"
+            )));
+        };
+        let mangled = symbol.to_string();
         let (ptys, ret) = self.sigs.get(&mangled).cloned().ok_or_else(|| {
             err(format!(
                 "type '{tyname}' does not define '{dunder}' (required by this operator; D-0047)"

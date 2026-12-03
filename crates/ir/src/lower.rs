@@ -1105,6 +1105,50 @@ fn reflected_op_dunder(op: AstBin) -> Option<&'static str> {
     })
 }
 
+/// The ZIR symbol for a struct/enum method, applying the #2270 operator-overload
+/// suffixing. A struct may declare several same-named *operator* dunders (one
+/// per operand type); the first keeps the base `{ty}__{name}` symbol, and each
+/// later same-named operator dunder gets a distinct `{ty}__{name}$ov{k}` symbol
+/// (`k` = the count of earlier declarations of that name, 1, 2, …). A
+/// non-operator method, and a single operator-dunder declaration, always get the
+/// base name — so interface itables, direct method calls, reflection, and the
+/// `@derive`d dunders are untouched. `$` already separates compiler-internal
+/// symbol parts (`{Enum}$box__m`, `$gen:…`), and no code recovers the struct /
+/// method by splitting on `__`, so the suffix is collision-free.
+fn method_symbol(ty: &str, mname: &str, prior_same_name: usize) -> String {
+    let base = format!("{ty}__{mname}");
+    if prior_same_name > 0 && zapc_sema_types::is_overloadable_operator_dunder(mname) {
+        format!("{base}$ov{prior_same_name}")
+    } else {
+        base
+    }
+}
+
+/// The ordered list of ZIR symbols for an operator dunder's overload set on a
+/// struct whose base name is `{ty}__{dunder}` (#2270): the base symbol if
+/// present, then `$ov1`, `$ov2`, … as long as each is a registered signature.
+/// `has` reports whether a candidate symbol exists (the lowerer passes a
+/// `self.sigs` membership test). Returns an empty vector when the struct defines
+/// no such dunder.
+fn operator_overload_symbols(ty: &str, dunder: &str, has: impl Fn(&str) -> bool) -> Vec<String> {
+    let base = format!("{ty}__{dunder}");
+    if !has(&base) {
+        return Vec::new();
+    }
+    let mut out = vec![base.clone()];
+    let mut k = 1usize;
+    loop {
+        let cand = format!("{base}$ov{k}");
+        if has(&cand) {
+            out.push(cand);
+            k += 1;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
 /// Borrowed source handle for the located runtime diagnostics the lowerer bakes
 /// into exception messages (#1489/#1493): the entry file's display name and its
 /// source text. Spans are byte offsets into this source (the same entry-source
@@ -2035,13 +2079,19 @@ pub fn lower_module_opts_with_types_located(
             }
             ast::Item::Struct(s) => {
                 let sid = ctx.ids[&s.name];
+                // Per-name declaration counter for #2270 operator-overload
+                // suffixing (`method_symbol`): the k-th same-named operator
+                // dunder gets a distinct `$ov{k}` symbol.
+                let mut name_counts: HashMap<String, usize> = HashMap::new();
                 for m in &s.methods {
                     let params = m
                         .params
                         .iter()
                         .map(|p| param_ty(p, Some(sid), &ctx))
                         .collect();
-                    let mangled = format!("{}__{}", s.name, m.name);
+                    let prior = *name_counts.get(&m.name).unwrap_or(&0);
+                    *name_counts.entry(m.name.clone()).or_insert(0) += 1;
+                    let mangled = method_symbol(&s.name, &m.name, prior);
                     // A generator method (I#429): calling it returns its synthetic
                     // iterator state struct (like a free generator, I#67), not the
                     // declared/`void` type — its body is compiled into the state
@@ -2403,8 +2453,15 @@ pub fn lower_module_opts_with_types_located(
                 if is_atomic_struct(&ctx, sid) {
                     continue;
                 }
+                // Per-name declaration counter (#2270): must mirror the
+                // sig-registration loop above so each overloaded operator dunder
+                // lowers its body under the same `$ov{k}` symbol its signature
+                // was registered with.
+                let mut name_counts: HashMap<String, usize> = HashMap::new();
                 for m in &s.methods {
-                    let name = format!("{}__{}", s.name, m.name);
+                    let prior = *name_counts.get(&m.name).unwrap_or(&0);
+                    *name_counts.entry(m.name.clone()).or_insert(0) += 1;
+                    let name = method_symbol(&s.name, &m.name, prior);
                     // A generator method (I#429) is lowered to its state struct's
                     // `__iter__`/`__next__`, not to a function named
                     // `Struct__method` — exactly like a free generator (I#67). Its
@@ -11396,6 +11453,14 @@ impl<'a> FnLower<'a> {
                     return Err(err("abs() takes exactly one positional numeric argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                // A struct that defines `__abs__` dispatches to it (#2270):
+                // `abs(d)` is `d.__abs__()`. Must precede the numeric paths,
+                // which would otherwise `coerce` the struct pointer to an int.
+                if let Ty::Struct(sid) = vt {
+                    if self.struct_has_dunder(sid, "__abs__") {
+                        return self.call_dunder(sid, "__abs__", vec![(v, vt)]);
+                    }
+                }
                 if matches!(vt, Ty::F32 | Ty::F64) {
                     let f = self.as_f64(v, vt);
                     let d = self.new_value(Ty::F64);
@@ -11476,6 +11541,45 @@ impl<'a> FnLower<'a> {
                 }
                 let (l, lt) = self.expr(&args[0].value)?;
                 let (r, rt) = self.expr(&args[1].value)?;
+                // A struct left dispatches to its operator dunders (#2270):
+                // `divmod(a, b)` is `a.__divmod__(b)` when defined, otherwise the
+                // pair `(a.__floordiv__(b), a.__mod__(b))`. Must precede the
+                // numeric paths, which would reinterpret the struct pointer.
+                if let Ty::Struct(sid) = lt {
+                    if self.struct_has_dunder(sid, "__divmod__") {
+                        return self.call_dunder(sid, "__divmod__", vec![(l, lt), (r, rt)]);
+                    }
+                    if self.struct_has_dunder(sid, "__floordiv__")
+                        && self.struct_has_dunder(sid, "__mod__")
+                    {
+                        // Build `(a // b, a % b)` by routing each component
+                        // through `struct_binop`, which already selects the
+                        // operand-type overload of `__floordiv__` / `__mod__`.
+                        let (q, qt) = self.struct_binop(AstBin::FloorDiv, sid, l, r, rt)?;
+                        let (m, mt) = self.struct_binop(AstBin::Mod, sid, l, r, rt)?;
+                        let tsid = self.ctx.tuples.borrow_mut().intern(vec![qt, mt]);
+                        let dest = self.new_value(Ty::Struct(tsid));
+                        self.emit(Inst::StructNew { dest, sid: tsid });
+                        self.emit(Inst::FieldSet {
+                            base: dest,
+                            sid: tsid,
+                            idx: 0,
+                            val: q,
+                        });
+                        self.emit(Inst::FieldSet {
+                            base: dest,
+                            sid: tsid,
+                            idx: 1,
+                            val: m,
+                        });
+                        return Ok((dest, Ty::Struct(tsid)));
+                    }
+                    return Err(err(format!(
+                        "divmod() on '{}' requires '__divmod__', or both \
+                         '__floordiv__' and '__mod__' (D-0047, #2270)",
+                        self.ctx.names[sid as usize],
+                    )));
+                }
                 let is_float = matches!(lt, Ty::F32 | Ty::F64) || matches!(rt, Ty::F32 | Ty::F64);
                 let (q, rem, elem_ty) = if is_float {
                     let lf = self.as_f64(l, lt);
@@ -20833,21 +20937,24 @@ impl<'a> FnLower<'a> {
     /// perform for a generic left whose forward parameter is a type variable: by
     /// here the type variable has been substituted, so `self.sigs` holds the
     /// real parameter type. An arity-short (malformed) signature accepts nothing.
-    fn forward_param_accepts(&self, sid: u32, dunder: &str, arg: Ty) -> bool {
-        // Guard the name lookup exactly as `struct_has_dunder` does: an anonymous
-        // layout (tuple / view / closure env) has no `ctx.names` entry and no
-        // dunder, so it accepts nothing (#2059 / #1870).
-        let Some(name) = self.ctx.names.get(sid as usize) else {
-            return false;
-        };
-        let mangled = format!("{name}__{dunder}");
-        match self.sigs.get(&mangled) {
-            Some((ptys, _)) => match ptys.get(1) {
-                Some(param) => self.op_param_accepts(arg, *param),
-                None => false,
-            },
+    /// The ZIR symbol of the forward/reflected operator `dunder` *overload* on
+    /// struct `sid` whose monomorphized right-operand parameter accepts operand
+    /// type `arg` (#2270), scanning the overload set (base, `$ov1`, …) in
+    /// declaration order and returning the first match. `None` when `sid` defines
+    /// no such dunder, or when every overload's parameter provably rejects `arg`
+    /// (so operator dispatch falls through to the reflected handler or a clean
+    /// error). Supersedes the #1200 single-dunder `forward_param_accepts`: a
+    /// struct with one declaration of the dunder has a one-element overload set,
+    /// so this reduces to the earlier concrete accept/reject test. An anonymous
+    /// layout (tuple / view / closure env, #2059 / #1870) has no `ctx.names`
+    /// entry and therefore no symbol.
+    fn forward_overload_sym(&self, sid: u32, dunder: &str, arg: Ty) -> Option<String> {
+        let name = self.ctx.names.get(sid as usize)?;
+        let syms = operator_overload_symbols(name, dunder, |s| self.sigs.contains_key(s));
+        syms.into_iter().find(|sym| match self.sigs.get(sym) {
+            Some((ptys, _)) => ptys.get(1).is_some_and(|p| self.op_param_accepts(arg, *p)),
             None => false,
-        }
+        })
     }
 
     /// Whether a value of type `arg` may be passed where the operator parameter

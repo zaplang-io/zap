@@ -447,6 +447,20 @@ implementing, consistent with D-0047:
 - A struct `dict`/`set` key needs **both `__hash__` and `__eq__`**; the compiler
   warns on an `Eq`-without-`Hash` key and errors in lowering if a key type lacks
   either.
+- **Operator dunders may be overloaded by operand type** (I#2270, see
+  [lang/2270-operator-overloading-by-operand-type](../decisions/lang/2270-operator-overloading-by-operand-type.md)).
+  A struct may declare **several** same-named forward/reflected operator dunders,
+  one per right-operand type, each with its own return type — e.g. `__mul__(self,
+  int64)` and `__mul__(self, float64)` both → `Duration`, or `__truediv__(self,
+  int64) -> Duration` alongside `__truediv__(self, Duration) -> float64` (the
+  ratio). `a OP b` scans the overload set in source order and selects the first
+  candidate whose parameter accepts `b`, taking that overload's return type;
+  otherwise the reflected fall-through applies (I#1200). This supersedes the
+  earlier "one forward dunder per name" restriction for these binary operators
+  only — comparison, index, unary and non-operator methods stay single-definition
+  (they have no right operand to dispatch on). The `abs` / `divmod` / `sum`
+  builtins dispatch to `__abs__` / `__divmod__` (or `__floordiv__`+`__mod__`) /
+  `__add__` accordingly.
 
 #### 2.6 Iteration protocol (D-0048)
 

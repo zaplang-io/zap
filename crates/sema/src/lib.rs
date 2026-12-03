@@ -3929,9 +3929,30 @@ impl Checker {
     /// the signatures of the dunders those derives will generate.
     fn struct_info_of(&self, s: &StructDef) -> StructInfo {
         let mut methods: HashMap<String, FnSig> = HashMap::new();
+        // Operator-dunder overload sets (#2270): a struct may declare several
+        // same-named *operator* dunders, one per right-operand type. Every
+        // declaration is recorded in source order so operator dispatch can pick
+        // by operand type; `methods` keeps the FIRST declaration (via
+        // `or_insert`) so interface conformance / reflection / a direct method
+        // call still see one stable signature. A non-overloadable method keeps
+        // the pre-#2270 last-declaration-wins behaviour in `methods`.
+        let mut operator_overloads: HashMap<String, Vec<FnSig>> = HashMap::new();
         for m in &s.methods {
-            methods.insert(m.name.clone(), self.sig_of_method(m, &s.name));
+            let sig = self.sig_of_method(m, &s.name);
+            if is_overloadable_operator_dunder(&m.name) {
+                operator_overloads
+                    .entry(m.name.clone())
+                    .or_default()
+                    .push(sig.clone());
+                methods.entry(m.name.clone()).or_insert(sig);
+            } else {
+                methods.insert(m.name.clone(), sig);
+            }
         }
+        // Drop the singleton overload sets: a dunder declared exactly once is an
+        // ordinary single method, so `operator_candidates` falls back to
+        // `methods` for it and the map stays small (only genuine overloads).
+        operator_overloads.retain(|_, v| v.len() > 1);
         let mut derived: HashSet<String> = HashSet::new();
         for d in &s.decorators {
             if d.name == "derive" {
@@ -4011,6 +4032,7 @@ impl Checker {
             methods,
             is_value: s.is_value,
             fields,
+            operator_overloads,
         }
     }
 
@@ -5112,6 +5134,7 @@ impl Checker {
                 methods,
                 is_value: false,
                 fields: Vec::new(),
+                operator_overloads: HashMap::new(),
             },
         );
     }
@@ -10054,6 +10077,7 @@ impl Checker {
                     methods,
                     is_value: false,
                     fields: Vec::new(),
+                    operator_overloads: HashMap::new(),
                 },
             );
         }
@@ -10322,11 +10346,22 @@ impl Checker {
             //    program whose RHS matches is unchanged; the fall-through below
             //    is reached only when the forward parameter provably rejects the
             //    RHS — a case that previously errored or silently reinterpreted.
+            //    A struct may declare several same-named forward operator
+            //    dunders, one per right-operand type (#2270): the overload set
+            //    is scanned in source order and the first candidate whose
+            //    parameter accepts the RHS owns the operator, the expression
+            //    taking THAT overload's return type (so `d / int` and
+            //    `d / Duration` can return different types). With a single
+            //    declaration this reduces to the original by-name forward check.
             let mut forward_rejected = false;
             if left_is_struct {
-                if let Some(fsig) = self.lookup_dunder(l, dunder) {
-                    if self.forward_accepts(&fsig, r) {
-                        return Some(fsig.ret);
+                let cands: Vec<FnSig> = self
+                    .struct_info(l)
+                    .map(|i| i.operator_candidates(dunder).into_iter().cloned().collect())
+                    .unwrap_or_default();
+                if !cands.is_empty() {
+                    if let Some(fsig) = cands.iter().find(|s| self.forward_accepts(s, r)) {
+                        return Some(fsig.ret.clone());
                     }
                     forward_rejected = true;
                 }
@@ -10349,11 +10384,21 @@ impl Checker {
             //    that dunder's declared return type. Reached either when the left
             //    defines no forward dunder, or (since #1200) when the left's
             //    forward dunder provably rejects this RHS.
+            //    The reflected dunder may also be overloaded by left-operand
+            //    type (#2270): scan the overload set and take the first whose
+            //    parameter accepts the LHS.
             if self.struct_info(r).is_some() {
-                if let Some(sig) = self.lookup_dunder(r, rdunder) {
-                    if self.reflected_accepts(&sig, l) {
-                        return Some(sig.ret);
-                    }
+                let rcands: Vec<FnSig> = self
+                    .struct_info(r)
+                    .map(|i| {
+                        i.operator_candidates(rdunder)
+                            .into_iter()
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(sig) = rcands.iter().find(|s| self.reflected_accepts(s, l)) {
+                    return Some(sig.ret.clone());
                 }
             }
             // 2b. Reflected-via-bound (#1199): the right operand is a value of a
@@ -10557,6 +10602,19 @@ impl Checker {
         sig.params
             .get(1)
             .is_some_and(|p| self.coercible(right, &p.ty))
+    }
+
+    /// The return type of `t`'s forward operator `dunder` overload that accepts
+    /// `operand` as its right operand, or `None` if `t` is not a struct, defines
+    /// no such dunder, or no overload accepts `operand` (#2270). Scans the
+    /// overload set in source order (a single declaration is a one-element set).
+    /// Used by the `abs`/`divmod`/`sum` builtin struct dispatch.
+    fn forward_dunder_ret(&self, t: &Ty, dunder: &str, operand: &Ty) -> Option<Ty> {
+        let info = self.struct_info(t)?;
+        info.operator_candidates(dunder)
+            .into_iter()
+            .find(|s| self.forward_accepts(s, operand))
+            .map(|s| s.ret.clone())
     }
 
     /// Resolve an operator through a bounded type parameter (#1199). If
@@ -11879,7 +11937,73 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
-                    let elem = match self.iterable_elem(&t) {
+                    let elem_opt = self.iterable_elem(&t);
+                    // Infer the start value once (if present) — its type is used
+                    // both for the struct-accumulation path (#2270) and the
+                    // numeric start check below.
+                    let start_ty = if argc == 2 {
+                        Some(self.infer(&args[1].value))
+                    } else {
+                        None
+                    };
+                    // #2270: a struct that defines `__add__` accumulates through
+                    // it. The total's type is the struct `S` — the start value's
+                    // type when a struct start is given (so `sum([], S())` is the
+                    // start, even though an empty literal's element type is
+                    // unresolved), otherwise the element type. `sum(xs)` with no
+                    // start folds the elements; `sum(xs, start)` seeds with
+                    // `start`. A concrete element/start of a *different* type is
+                    // a located error, not a silent accumulation.
+                    let struct_cand = if start_ty
+                        .as_ref()
+                        .is_some_and(|s| self.struct_info(s).is_some())
+                    {
+                        start_ty.clone()
+                    } else if elem_opt
+                        .as_ref()
+                        .is_some_and(|e| self.struct_info(e).is_some())
+                    {
+                        elem_opt.clone()
+                    } else {
+                        None
+                    };
+                    if let Some(s) = struct_cand {
+                        if self.lookup_dunder(&s, "__add__").is_some() {
+                            if let Some(e) = &elem_opt {
+                                if !matches!(e, Ty::Unknown) && !self.coercible(e, &s) {
+                                    self.error(
+                                        ErrorCode::ZAP4024,
+                                        format!(
+                                            "sum() over '{}' accumulates with its \
+                                             '__add__', but the iterable's elements are \
+                                             '{}' (D-0047, #2270)",
+                                            s.display(),
+                                            e.display()
+                                        ),
+                                        span,
+                                    );
+                                }
+                            }
+                            if let Some(st) = &start_ty {
+                                if !matches!(st, Ty::Unknown) && !self.coercible(st, &s) {
+                                    self.error(
+                                        ErrorCode::ZAP4024,
+                                        format!(
+                                            "sum() start value '{}' is not compatible with \
+                                             the accumulated type '{}' (#2270)",
+                                            st.display(),
+                                            s.display()
+                                        ),
+                                        span,
+                                    );
+                                }
+                            }
+                            return s;
+                        }
+                        // A struct element/start without `__add__` falls through
+                        // to the numeric-element error below (ZAP4024).
+                    }
+                    let elem = match elem_opt {
                         Some(e) if e.is_numeric() && !matches!(e, Ty::Bigint | Ty::Complex) => {
                             default_type(e)
                         }
@@ -11912,10 +12036,9 @@ impl Checker {
                         _ => Ty::Unknown,
                     };
                     // `sum(xs, start)` (#1299): the optional start value seeds the
-                    // accumulator; it must be numeric and compatible with the
-                    // element type (the result stays the element type).
-                    if argc == 2 {
-                        let st = self.infer(&args[1].value);
+                    // accumulator; for a numeric reduction it must itself be
+                    // numeric (the struct-accumulation path returned above).
+                    if let Some(st) = &start_ty {
                         if !st.is_numeric() && !matches!(st, Ty::Unknown) {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -12125,6 +12248,11 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
+                    // A struct that defines `__abs__` dispatches to it (#2270):
+                    // `abs(d)` is `d.__abs__()`, result the dunder's return type.
+                    if let Some(sig) = self.lookup_dunder(&t, "__abs__") {
+                        return sig.ret;
+                    }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
                         || (t.is_int() && !matches!(t, Ty::Bigint));
@@ -12180,6 +12308,32 @@ impl Checker {
                     }
                     let ta = self.infer(&args[0].value);
                     let tb = self.infer(&args[1].value);
+                    // A struct left dispatches to its operator dunders (#2270):
+                    // `divmod(a, b)` is `a.__divmod__(b)` if defined, otherwise
+                    // `(a.__floordiv__(b), a.__mod__(b))` — each component taking
+                    // its dunder's own (operand-selected) return type.
+                    if self.struct_info(&ta).is_some() {
+                        if let Some(ret) = self.forward_dunder_ret(&ta, "__divmod__", &tb) {
+                            return ret;
+                        }
+                        let q = self.forward_dunder_ret(&ta, "__floordiv__", &tb);
+                        let m = self.forward_dunder_ret(&ta, "__mod__", &tb);
+                        if let (Some(q), Some(m)) = (q, m) {
+                            return Ty::Tuple(vec![q, m]);
+                        }
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "divmod() on '{}' requires it to define '__divmod__', or \
+                                 both '__floordiv__' and '__mod__', accepting operand \
+                                 type '{}' (D-0047, #2270)",
+                                ta.display(),
+                                tb.display()
+                            ),
+                            span,
+                        );
+                        return Ty::Unknown;
+                    }
                     let numeric_scalar = |t: &Ty| {
                         matches!(t, Ty::Unknown)
                             || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
@@ -27367,8 +27521,9 @@ def main():
     #[test]
     fn sum_over_non_numeric_elements_errors() {
         // Exhaustive over the reference types the audit named: str, list, dict,
-        // tuple, a plain struct, and a struct that defines `__add__` (which is
-        // never called — supporting it is #1858). All must be ZAP4024.
+        // tuple, and a plain struct (no `__add__`). All must be ZAP4024. A
+        // struct that DOES define `__add__` now accumulates (#2270) — see
+        // `sum_over_struct_with_add_now_accumulates`.
         assert!(has_code(
             "def main():\n    print(sum([\"a\", \"b\"]))\n",
             ErrorCode::ZAP4024
@@ -27390,12 +27545,24 @@ def main():
              auto ps = [P(v=1), P(v=2)]\n    print(sum(ps))\n",
             ErrorCode::ZAP4024
         ));
-        assert!(has_code(
-            "struct P:\n    int64 v\n\n    \
-             def __add__(self, P o) -> P:\n        return P(v=self.v + o.v)\n\n\
-             def main():\n    auto ps = [P(v=1), P(v=2)]\n    print(sum(ps))\n",
-            ErrorCode::ZAP4024
-        ));
+    }
+
+    #[test]
+    fn sum_over_struct_with_add_now_accumulates() {
+        // #2270: a struct element that defines `__add__` is summed through it
+        // (the #1858 follow-up this supersedes). `sum(ps)` folds the elements;
+        // the result is the struct type, bound into a struct slot without error.
+        ok("struct P:\n    int64 v\n\n    \
+            def __add__(self, P o) -> P:\n        return P(v=self.v + o.v)\n\n\
+            def main():\n    auto ps = [P(v=1), P(v=2)]\n    P s = sum(ps)\n    print(s.v)\n");
+        // With an explicit struct start, and over an empty list seeded by the
+        // start.
+        ok("struct P:\n    int64 v\n\n    \
+            def __add__(self, P o) -> P:\n        return P(v=self.v + o.v)\n\n\
+            def main():\n    auto ps = [P(v=1), P(v=2)]\n    P s = sum(ps, P(v=0))\n    print(s.v)\n");
+        ok("struct P:\n    int64 v\n\n    \
+            def __add__(self, P o) -> P:\n        return P(v=self.v + o.v)\n\n\
+            def main():\n    list[P] ps = []\n    P s = sum(ps, P(v=0))\n    print(s.v)\n");
     }
 
     #[test]

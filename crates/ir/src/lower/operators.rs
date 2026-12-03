@@ -199,7 +199,7 @@ impl<'a> FnLower<'a> {
     /// matching dunder (D-0047). Equality/relational operators derive from
     /// `__eq__` / `__cmp__`; `and`/`or` use truthiness; the rest call their
     /// arithmetic/bitwise dunder directly and take its return type.
-    fn struct_binop(
+    pub(super) fn struct_binop(
         &mut self,
         op: AstBin,
         sid: u32,
@@ -323,18 +323,26 @@ impl<'a> FnLower<'a> {
                 // (`Unknown`, permissive), so it kept the forward commit and left
                 // the real accept/reject decision to here, where `self.sigs`
                 // holds the monomorphized signature.
-                let forward_ok = self.struct_has_dunder(sid, dunder)
-                    && self.forward_param_accepts(sid, dunder, rt);
-                if forward_ok {
-                    return self.call_dunder(sid, dunder, vec![(l, lt), (r, rt)]);
+                // The left owns the operator when ANY of its forward-dunder
+                // overloads accepts the right operand's type (#2270 extends the
+                // #1200 single-dunder check to an overload set): pick the first
+                // overload symbol whose monomorphized parameter accepts `rt` and
+                // call exactly that symbol, so `d * int` and `d * float` — and
+                // `d / int` (→ Duration) vs `d / Duration` (→ float) — each reach
+                // their own body with their own return type. A single forward
+                // dunder reduces to the #1200 behaviour.
+                if let Some(sym) = self.forward_overload_sym(sid, dunder, rt) {
+                    return self.call_dunder_sym(sid, &sym, dunder, vec![(l, lt), (r, rt)]);
                 }
-                // Reflected fallback (#1180/#1200): the right operand's reflected
-                // dunder (`a + b` -> `b.__radd__(a)`), reached when the left
-                // struct defines no forward dunder OR its forward dunder provably
-                // rejects this RHS. `self` is the right operand.
+                // Reflected fallback (#1180/#1200/#2270): the right operand's
+                // reflected dunder (`a + b` -> `b.__radd__(a)`), reached when the
+                // left struct defines no forward dunder OR no forward overload
+                // accepts this RHS. `self` is the right operand; the reflected
+                // dunder may itself be overloaded by the LEFT operand's type, so
+                // select the overload whose parameter accepts `lt`.
                 if let (Some(rdunder), Ty::Struct(rsid)) = (reflected_op_dunder(op), rt) {
-                    if self.struct_has_dunder(rsid, rdunder) {
-                        return self.call_dunder(rsid, rdunder, vec![(r, rt), (l, lt)]);
+                    if let Some(sym) = self.forward_overload_sym(rsid, rdunder, lt) {
+                        return self.call_dunder_sym(rsid, &sym, rdunder, vec![(r, rt), (l, lt)]);
                     }
                 }
                 // The left's forward dunder rejects the RHS and no reflected

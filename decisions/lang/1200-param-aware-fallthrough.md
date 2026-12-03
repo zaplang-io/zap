@@ -47,6 +47,13 @@ operator (name-keyed, no overload set). "Parameter-aware" means *this one*
 forward dunder is selected only if its parameter accepts the RHS — not that the
 compiler chooses among several same-named forward dunders.
 
+> **Amended by I#2270** ([lang/2270-operator-overloading-by-operand-type](2270-operator-overloading-by-operand-type.md)):
+> a struct may now declare **several** same-named forward/reflected operator
+> dunders, one per operand type, and dispatch selects the first (in source order)
+> whose parameter accepts the operand — generalizing this clause from one dunder
+> to an overload set. The rest of this ADR (the accept test, the two-site split,
+> `ZAP4071`) is unchanged.
+
 ### Where the accept test lives (the erased-generic crux)
 
 The accept test is `coercible(rhs, D.params[1])` on the left, `coercible(lhs,
