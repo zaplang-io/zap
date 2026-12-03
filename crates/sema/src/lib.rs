@@ -3299,6 +3299,110 @@ impl Checker {
         false
     }
 
+    /// Is `ty` an interface element type admissible in a hashed/ordered **key**
+    /// position — i.e. `Hashable` itself or an interface that refines it (#2300,
+    /// ADR `decisions/lang/2300-hashable-existential-key.md`)? A `Hashable`-
+    /// refining interface value carries `__hash__` (and, via `Equatable`,
+    /// `__eq__`) in its itable, so a `set[I]` / `dict[I, _]` key dispatches hash
+    /// and equality through the key's own itable (the `KEY_FN` trampoline). An
+    /// interface that is not `Hashable` stays rejected at a key position — the
+    /// deliberate "keys stay exact" stance holds for every non-`Hashable`
+    /// interface, and for a concrete conformer of one.
+    fn is_hashable_key_iface(&self, ty: &Ty) -> bool {
+        let name = match ty {
+            Ty::Named(n) | Ty::Iface(n, _) => n.as_str(),
+            _ => return false,
+        };
+        self.is_interface(name) && (name == "Hashable" || self.interface_refines(name, "Hashable"))
+    }
+
+    /// Key-position coercion (#2300). At a hashed/ordered key position a concrete
+    /// conformer coerces into the key **only** when the declared key type is a
+    /// `Hashable`-refining interface (so the stored value is a fat pointer whose
+    /// itable carries `__hash__`/`__eq__`). For every other key type the position
+    /// stays exact — `assignable`, the historical "keys stay exact" rule — so a
+    /// conformer of a non-`Hashable` interface, or a plain covariant mismatch, is
+    /// still rejected exactly as before.
+    fn coercible_key(&self, from: &Ty, to: &Ty) -> bool {
+        if self.is_hashable_key_iface(to) {
+            self.coercible(from, to)
+        } else {
+            assignable(from, to)
+        }
+    }
+
+    /// The three built-in capability interfaces (`register_builtin_capabilities`):
+    /// `Equatable`, `Hashable`, `Comparable`. A hashable/ordered primitive
+    /// presents as one of these without declaring user methods (#2300), so this
+    /// gates the primitive-conformance arm in [`Self::coercible`].
+    fn is_capability_iface(&self, name: &str) -> bool {
+        matches!(name, "Equatable" | "Hashable" | "Comparable")
+    }
+
+    /// Is `t` a leaf primitive that hashes directly (a scalar, `bool`, `char`,
+    /// `str`, `bytes`, a float, or a tier-1 enum)? These are the kinds the
+    /// runtime hashes through the intrinsic path (`zap_i64_hash`/`zap_str_hash`/
+    /// float hash), and the kinds a boxed `Hashable` key synthesizes an itable
+    /// for (#2300). Aggregates (`tuple`, `VarTuple`, value structs) are covered
+    /// by the conformance arms, not here.
+    fn is_hashable_primitive(&self, t: &Ty) -> bool {
+        match t {
+            Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::Uint8
+            | Ty::Uint16
+            | Ty::Uint32
+            | Ty::Uint64
+            | Ty::Usize
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Str
+            | Ty::Bytes
+            | Ty::Float64
+            | Ty::Float32
+            | Ty::UntypedInt
+            | Ty::UntypedFloat => true,
+            // A tier-1 (constant) enum hashes as its backing int; a tier-3 (sum)
+            // enum is a value aggregate, handled by conformance, not here.
+            Ty::Named(n) => self.enums.get(n).is_some_and(|e| !e.is_sum),
+            _ => false,
+        }
+    }
+
+    /// Does the primitive `from` satisfy the capability interface `iface` without
+    /// user-declared methods (#2300)? `Equatable`/`Hashable` are satisfied by any
+    /// hashable primitive; `Comparable` by the ordered primitives (numeric,
+    /// `bool`, `char`, `str`, `bytes`) — a tier-1 enum's ordering stays explicit,
+    /// matching the auto-derive policy that leaves `Comparable`/`Ord` opt-in.
+    fn primitive_satisfies_capability(&self, from: &Ty, iface: &str) -> bool {
+        match iface {
+            "Equatable" | "Hashable" => self.is_hashable_primitive(from),
+            "Comparable" => matches!(
+                from,
+                Ty::Int64
+                    | Ty::Int32
+                    | Ty::Int16
+                    | Ty::Int8
+                    | Ty::Uint8
+                    | Ty::Uint16
+                    | Ty::Uint32
+                    | Ty::Uint64
+                    | Ty::Usize
+                    | Ty::Bool
+                    | Ty::Char
+                    | Ty::Str
+                    | Ty::Bytes
+                    | Ty::Float64
+                    | Ty::Float32
+                    | Ty::UntypedInt
+                    | Ty::UntypedFloat
+            ),
+            _ => false,
+        }
+    }
+
     /// The static subtype relation behind `issubclass(A, B)` (#1383): `A` is a
     /// subtype of `B` iff they are the same type, or `B` is an interface that `A`
     /// conforms to — a struct/enum by structural conformance, a refining
@@ -3500,7 +3604,31 @@ impl Checker {
             // rejected. Channels are invariant (`assignable` has no channel arm),
             // so they are untouched too.
             (Ty::List(a), Ty::List(b)) => self.coercible(a, b),
-            (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => assignable(ak, bk) && self.coercible(av, bv),
+            // Key positions now admit a `Hashable`-refining interface key with a
+            // concrete conformer coercing in (#2300, `coercible_key`); every
+            // non-`Hashable` key type still matches exactly (keys stay exact).
+            // `set` / `heap` / `oset` are single-key containers; `dict`'s key is
+            // position 0, its value covariant as before.
+            (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => {
+                self.coercible_key(ak, bk) && self.coercible(av, bv)
+            }
+            (Ty::Set(a), Ty::Set(b)) | (Ty::Heap(a), Ty::Heap(b)) | (Ty::OSet(a), Ty::OSet(b)) => {
+                self.coercible_key(a, b)
+            }
+            // A hashable primitive (`int*`/`float*`/`bool`/`char`/`str`/`bytes`/
+            // a tier-1 enum) presents as a `Hashable`-family interface value
+            // (#2300): it boxes into a fat pointer whose synthesized itable
+            // routes `__hash__`/`__eq__` to the intrinsic hash/by-value compare.
+            // Named structs/enums are handled by the conformance arms above; this
+            // arm covers the non-`Named` hashable scalars so `set[Hashable]` can
+            // hold `{1, "a", 3.0}`. Admitted only for the `Hashable`/`Equatable`/
+            // `Comparable` capability interfaces, never an arbitrary user
+            // interface (a scalar has no user methods to satisfy one).
+            (from, Ty::Named(i) | Ty::Iface(i, _))
+                if self.is_capability_iface(i) && self.primitive_satisfies_capability(from, i) =>
+            {
+                true
+            }
             // Bare-payload widening into `Optional[T]` (#1265): a concrete value
             // of type `T` coerces to `Optional[T]` by implicit `Some(T)` wrapping,
             // matching Python's `x: Optional[int] = 1`, and completing the bare-
@@ -3677,9 +3805,20 @@ impl Checker {
                 (matches!(**ve, Ty::Unknown) && self.ty_mentions_interface(de))
                     || self.collection_literal_needs_elem_recheck(ve, de)
             }
-            (Ty::Dict(_, vv), Ty::Dict(_, dv)) => {
+            (Ty::Dict(vk, vv), Ty::Dict(dk, dv)) => {
                 (matches!(**vv, Ty::Unknown) && self.ty_mentions_interface(dv))
+                    || (matches!(**vk, Ty::Unknown) && self.is_hashable_key_iface(dk))
                     || self.collection_literal_needs_elem_recheck(vv, dv)
+            }
+            // A `set` member / `heap` / `oset` element is a key (hash) position.
+            // When it widened to `Unknown` against a `Hashable`-refining key
+            // interface (#2300), re-verify each member expression so a slipped
+            // non-`Hashable` element is a clean `ZAP4001` rather than a lowering
+            // crash — the key-position analogue of the #831 value recheck.
+            (Ty::Set(ve), Ty::Set(de))
+            | (Ty::Heap(ve), Ty::Heap(de))
+            | (Ty::OSet(ve), Ty::OSet(de)) => {
+                matches!(**ve, Ty::Unknown) && self.is_hashable_key_iface(de)
             }
             _ => false,
         }
@@ -3722,11 +3861,29 @@ impl Checker {
                     self.verify_elem_expr_conformance(el, de);
                 }
             }
-            (Expr::Dict(items, _), Ty::Dict(_, dv)) => {
+            (Expr::Dict(items, _), Ty::Dict(dk, dv)) => {
+                let key_is_iface = self.is_hashable_key_iface(dk);
                 for it in items {
-                    if let DictItem::Pair(_, v) = it {
+                    if let DictItem::Pair(k, v) = it {
+                        // A `Hashable`-refining key interface (#2300) is a
+                        // conformance position too: re-verify the key expression
+                        // so a non-`Hashable` key in a heterogeneous literal is a
+                        // clean `ZAP4001`. A non-interface key stays exact.
+                        if key_is_iface {
+                            self.verify_elem_expr_conformance(k, dk);
+                        }
                         self.verify_elem_expr_conformance(v, dv);
                     }
+                }
+            }
+            // `set` members are key (hash) positions; descend them when the
+            // declared element is a `Hashable`-refining interface (#2300).
+            (Expr::Set(elems, _), Ty::Set(de)) if self.is_hashable_key_iface(de) => {
+                for el in elems {
+                    if let Expr::Starred { .. } = el {
+                        continue;
+                    }
+                    self.verify_elem_expr_conformance(el, de);
                 }
             }
             _ => {}
