@@ -322,6 +322,11 @@ fn lower(
             let mut ok = 0i64;
             let mut errno = false;
             let mut strerror: Option<String> = None;
+            // `errcheck=<top-level def>` (#2252): a user predicate over the
+            // out-param code, replacing the `ok=` comparison. Sema (ZAP5153/5154)
+            // has validated it is a bare top-level `def` and not combined with
+            // `ok=`, so a bare name here is total.
+            let mut errcheck: Option<String> = None;
             for a in &args[1..] {
                 match a.name.as_deref() {
                     // `code=` names the out-param variable; sema has checked it
@@ -332,6 +337,14 @@ fn lower(
                         ok = int_literal(&a.value).ok_or_else(|| {
                             err("ffi.checked_out: `ok` must be an integer literal")
                         })?;
+                    }
+                    Some("errcheck") => {
+                        match &a.value {
+                            Expr::Name(n, _) => errcheck = Some(n.clone()),
+                            _ => return Err(err(
+                                "ffi.checked_out: `errcheck` must be a bare top-level `def` name",
+                            )),
+                        }
                     }
                     Some("errno") => match &a.value {
                         Expr::Bool(b, _) => errno = *b,
@@ -348,8 +361,9 @@ fn lower(
                     _ => return Err(err("ffi.checked_out: unexpected argument")),
                 }
             }
-            let (v, t) = lowerer
-                .lower_extern_call_checked_out(&fname, &call_args, &out_var, ok, errno, strerror)?;
+            let (v, t) = lowerer.lower_extern_call_checked_out(
+                &fname, &call_args, &out_var, ok, errcheck, errno, strerror,
+            )?;
             Ok(Some((v, t)))
         }
         // ffi.allocator() -> Allocator (C FFI, FFI-8 / #548): create an accounted

@@ -508,21 +508,28 @@ rc   = ffi.checked_code(sqlite3_open(path, out), ok=0)
     ```zap
     db = ffi.checked_code(sqlite3_open(path, out), ok=0, strerror=sqlite3_errstr)
     ```
-  - `ffi.checked_out(call, code=var, ok=N [, errno=true] [, strerror=fn])`
-    (#2244) covers a C API that reports failure through an **out-parameter** (an
-    `int*` argument the caller passes by address) rather than the return value.
-    An `ffi.out(var)` marker in the wrapped call names which argument is the
-    out-param; `var` is a bare local of a fixed-width integer type, and `code=`
-    names that same variable. The status lives in caller-owned memory that
-    `exitsyscall` never clobbers, so — unlike the errno convention — there is no
-    gap subtlety: the out-param is read back AFTER the boundary and compared to
+  - `ffi.checked_out(call, code=var, ok=N [, errcheck=pred] [, errno=true]
+    [, strerror=fn])` (#2244, #2252) covers a C API that reports failure through an
+    **out-parameter** (an `int*` argument the caller passes by address) rather than
+    the return value. An `ffi.out(var)` marker in the wrapped call names which
+    argument is the out-param; `var` is a bare local of a fixed-width integer type,
+    and `code=` names that same variable. The status lives in caller-owned memory
+    that `exitsyscall` never clobbers, so — unlike the errno convention — there is
+    no gap subtlety: the out-param is read back AFTER the boundary and compared to
     `ok` (default `0`). On mismatch it raises `OSError "<fn>: error code <code>"`;
     `errno=true` maps the out-param code through the errno hierarchy
     (`ENOENT` → `FileNotFoundError`, else `OSError`) and `strerror=fn` renders a
     library-domain message like `ffi.checked_code`'s hook (the two are mutually
-    exclusive). The raw return value flows out on success. Malformed uses are
-    `ZAP5157` (the `ffi.out` marker), `ZAP5158` (the surface), `ZAP5159`
-    (`errno=`/`strerror=` conflict).
+    exclusive). `errcheck=pred` (#2252) replaces the `ok=` comparison with a bare
+    top-level `def pred(code) -> bool` **over the out-param status code** (mutually
+    exclusive with `ok=`, composes with `errno=`/`strerror=` which still shape the
+    message). **Note the deliberate parameter-source divergence:** `errcheck=` on
+    `ffi.checked` is a predicate over the *return value*, while on
+    `ffi.checked_out` it is a predicate over the *out-param code* — on each, the
+    predicate is over that intrinsic's own failure signal. The raw return value
+    flows out on success. Malformed uses are `ZAP5157` (the `ffi.out` marker),
+    `ZAP5158` (the surface), `ZAP5159` (`errno=`/`strerror=` conflict), `ZAP5153`
+    (the `errcheck=` predicate), `ZAP5154` (`errcheck=` combined with `ok=`).
     ```zap
     status: int32 = 0
     data = ffi.checked_out(parse(src, ffi.out(status)), code=status, ok=0)
