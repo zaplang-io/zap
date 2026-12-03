@@ -2996,6 +2996,18 @@ impl<'a> FnLower<'a> {
                 )))
             }
         };
+        // #2270: a struct element that defines `__add__` accumulates through it
+        // rather than the integer `Add` below (which would reinterpret the
+        // element pointers). The total's type is the struct. `sum(xs, start)`
+        // seeds the accumulator with `start`; `sum(xs)` with no start folds from
+        // the first element (an empty iterable with no start raises ValueError —
+        // there is no additive identity for an arbitrary struct). An empty
+        // iterable WITH a start reduces to the start.
+        if let Ty::Struct(asid) = elem_ty {
+            if self.struct_has_dunder(asid, "__add__") {
+                return self.lower_sum_struct(v, vt, asid, elem_ty, start);
+            }
+        }
         let acc = self.alloca(elem_ty);
         // Seed the accumulator with the start value (coerced to the element
         // type) when given (#1299), else the additive identity 0.
@@ -3029,6 +3041,103 @@ impl<'a> FnLower<'a> {
             Ty::Bytes => self.iterate_bytes(v, add)?,
             Ty::ByteArray => self.iterate_bytearray(v, add)?,
             _ => unreachable!("element type already classified above"),
+        }
+        let result = self.load(acc, elem_ty);
+        Ok((result, elem_ty))
+    }
+
+    /// `sum` over a struct whose element type `asid` defines `__add__` (#2270).
+    /// Accumulates through `__add__` (via `struct_binop`, so an operand-type
+    /// overload is honoured). With a `start`, the accumulator is seeded with it
+    /// and every element is added; with no start, the fold begins at the first
+    /// element and an empty iterable raises `ValueError` (a struct has no
+    /// additive identity to return). The result is the struct type `elem_ty`.
+    fn lower_sum_struct(
+        &mut self,
+        v: Value,
+        vt: Ty,
+        asid: u32,
+        elem_ty: Ty,
+        start: Option<(Value, Ty)>,
+    ) -> Result<(Value, Ty), LowerError> {
+        let acc = self.alloca(elem_ty);
+        // `seen` tracks whether the accumulator holds a value yet: true from the
+        // start when a `start` was given, false otherwise (set on the first
+        // element). It drives the fold-from-first and the empty-no-start raise.
+        let seen = self.alloca(Ty::I1);
+        let has_start = start.is_some();
+        match start {
+            Some((sv, st)) => {
+                let s0 = self.coerce(sv, st, elem_ty);
+                self.store(acc, s0);
+                let one = self.iconst(Ty::I1, 1);
+                self.store(seen, one);
+            }
+            None => {
+                // Seed with a null placeholder (never read before the first
+                // element stores a real value — the `seen` guard ensures it).
+                let nullp = self.new_value(elem_ty);
+                self.emit(Inst::NullConst { dest: nullp });
+                self.store(acc, nullp);
+                let zero = self.iconst(Ty::I1, 0);
+                self.store(seen, zero);
+            }
+        }
+        let add = move |s: &mut FnLower<'a>, ev: Value, et: Ty| -> Result<(), LowerError> {
+            let ev = s.coerce(ev, et, elem_ty);
+            let flag = s.load(seen, Ty::I1);
+            let add_bb = s.new_block();
+            let first_bb = s.new_block();
+            let done_bb = s.new_block();
+            s.set_term(Term::BrIf {
+                cond: flag,
+                then_bb: add_bb,
+                else_bb: first_bb,
+            });
+            // First element with no start: the accumulator becomes it.
+            s.position(first_bb);
+            s.store(acc, ev);
+            let one = s.iconst(Ty::I1, 1);
+            s.store(seen, one);
+            s.set_term(Term::Br(done_bb));
+            // Subsequent (or any, when a start was given): acc = acc + ev.
+            s.position(add_bb);
+            let cur = s.load(acc, elem_ty);
+            let (sum, _) = s.struct_binop(AstBin::Add, asid, cur, ev, elem_ty)?;
+            s.store(acc, sum);
+            s.set_term(Term::Br(done_bb));
+            s.position(done_bb);
+            Ok(())
+        };
+        match vt {
+            Ty::Struct(sid) => self.drive_iteration(v, sid, add)?,
+            Ty::List(e) => self.iterate_list(v, e, add)?,
+            other => {
+                return Err(err(format!(
+                    "sum() over a struct accumulator expects a list or iterator, found {other:?}"
+                )))
+            }
+        }
+        // An empty iterable with no start has nothing to return — raise
+        // ValueError (CPython raises `TypeError`, but Zap models an empty
+        // reduction with no identity as a located `ValueError`).
+        if !has_start {
+            let flag = self.load(seen, Ty::I1);
+            let empty_bb = self.new_block();
+            let ok_bb = self.new_block();
+            self.set_term(Term::BrIf {
+                cond: flag,
+                then_bb: ok_bb,
+                else_bb: empty_bb,
+            });
+            self.position(empty_bb);
+            let msg = self.strconst("sum() of an empty iterable with no start value");
+            let verr = self.iconst(Ty::I64, 3); // ZAP_EXC_VALUE_ERROR (zaprt.c)
+            self.throwing_call(None, "zap_panic_typed", vec![verr, msg]);
+            if !self.terminated() {
+                self.set_term(Term::Unreachable);
+            }
+            self.position(ok_bb);
         }
         let result = self.load(acc, elem_ty);
         Ok((result, elem_ty))

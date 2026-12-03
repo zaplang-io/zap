@@ -1512,6 +1512,18 @@ pub struct StructInfo {
     /// fieldless struct). Compiler-synthesized types (e.g. a generator state
     /// `$gen:…`) register with no fields.
     pub fields: Vec<FieldInfo>,
+    /// Forward/reflected operator-dunder **overload sets**, keyed by dunder name
+    /// (#2270). A struct may declare several same-named *operator* dunders — one
+    /// per right-operand type — dispatched on the operand's type with a
+    /// per-operand return type (the `timedelta` shapes `d * int`/`d * float`,
+    /// `d / int` → Duration but `d / Duration` → float, `d // int` → Duration
+    /// but `d // Duration` → int). Each entry holds every declaration of that
+    /// dunder in source order; [`methods`](Self::methods) still holds the first
+    /// declaration so interface conformance, reflection and a direct method call
+    /// keep a single stable signature. Only the overloadable operator dunders
+    /// (see [`is_overloadable_operator_dunder`]) are recorded here; every other
+    /// method is single-definition and lives only in `methods`.
+    pub operator_overloads: HashMap<String, Vec<FnSig>>,
 }
 
 impl StructInfo {
@@ -1519,6 +1531,58 @@ impl StructInfo {
     pub fn has(&self, dunder: &str) -> bool {
         self.methods.contains_key(dunder)
     }
+
+    /// Every declared signature of an operator dunder, in source order (#2270):
+    /// the overload set if `dunder` was declared more than once, otherwise the
+    /// single `methods` entry as a one-element list, or empty when the struct
+    /// does not define `dunder` at all. This is the forward/reflected operator
+    /// dispatch's candidate list — the caller picks the first signature whose
+    /// operand parameter accepts the actual operand type.
+    pub fn operator_candidates(&self, dunder: &str) -> Vec<&FnSig> {
+        if let Some(ovs) = self.operator_overloads.get(dunder) {
+            return ovs.iter().collect();
+        }
+        self.methods.get(dunder).into_iter().collect()
+    }
+}
+
+/// Whether `name` is an operator dunder that may be **overloaded by operand
+/// type** (#2270): the forward binary arithmetic/bitwise/shift/matmul dunders
+/// and their reflected forms, the operators with a right-operand type to
+/// dispatch on. Comparison (`__eq__`/`__cmp__`), index (`__getitem__`), unary
+/// (`__abs__`/`__neg__`), and every non-operator method stay single-definition
+/// — a second declaration of one of those is not an overload (a later one wins,
+/// the pre-#2270 behaviour), only these binary operators overload.
+pub fn is_overloadable_operator_dunder(name: &str) -> bool {
+    matches!(
+        name,
+        "__add__"
+            | "__sub__"
+            | "__mul__"
+            | "__truediv__"
+            | "__floordiv__"
+            | "__mod__"
+            | "__matmul__"
+            | "__pow__"
+            | "__and__"
+            | "__or__"
+            | "__xor__"
+            | "__lshift__"
+            | "__rshift__"
+            | "__radd__"
+            | "__rsub__"
+            | "__rmul__"
+            | "__rtruediv__"
+            | "__rfloordiv__"
+            | "__rmod__"
+            | "__rmatmul__"
+            | "__rpow__"
+            | "__rand__"
+            | "__ror__"
+            | "__rxor__"
+            | "__rlshift__"
+            | "__rrshift__"
+    )
 }
 
 /// A registered structural interface (D-0016). The method set is the interface's
