@@ -49,7 +49,14 @@ void *zap_str_new(const char *data, int64_t len) {
     return (void *)data;
 }
 /* `zap_buf` is the GC bump-allocator; the bigint objects under test are
- * pointer-free leaves, so malloc is a faithful stand-in for a host unit test. */
+ * pointer-free leaves, so malloc is a faithful stand-in for a host unit test.
+ * The harness deliberately never frees these GC-stub allocations (the real GC
+ * owns object lifetime), so turn OFF LeakSanitizer — which ships with ASan on
+ * Linux CI but not macOS, and would otherwise fail the run on the intentional
+ * leaks. ASan's bounds/UB checks (the actual point of this harness) stay on. */
+const char *__asan_default_options(void) {
+    return "detect_leaks=0";
+}
 static void *zap_buf(int64_t n) {
     void *p = malloc((size_t)n);
     if (!p) abort();
