@@ -18,6 +18,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_json_lex_next", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_json_lex_int", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_json_lex_float", &[p.into()], Some(f.into()));
+    // The raw text of the current number token (#1806), for the exact
+    // bigint / Decimal DOM path; a str, like `_lex_str`.
+    cg.declare_rt("zap_json_lex_num", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_json_lex_str", &[p.into()], Some(p.into()));
     // dumps helpers (object keys, string escaping, fragment join). Number
     // formatting reuses the core zap_i64_to_str / zap_f64_to_str declarations.
