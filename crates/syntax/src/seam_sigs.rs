@@ -169,6 +169,9 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("hex", "encode", &["data", "sep", "bytes_per_sep"]),
     ("crypto", "hex", &["data", "sep", "bytes_per_sep"]),
     ("hex", "decode", &["data"]),
+    ("bytes", "hex", &["sep", "bytes_per_sep"]),
+    ("bytearray", "hex", &["sep", "bytes_per_sep"]),
+    ("bytesview", "hex", &["sep", "bytes_per_sep"]),
     ("hash", "crc32c", &["data"]),
     // ---- json / yaml (tickets #100/#149): serialize / deserialize ----
     // Only the public surface; the `_`-prefixed lexer/encoder helpers are
@@ -758,6 +761,9 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("threading", "Barrier", "action", SeamDefault::None),
     ("hex", "encode", "sep", SeamDefault::Omitted),
     ("crypto", "hex", "sep", SeamDefault::Omitted),
+    ("bytes", "hex", "sep", SeamDefault::Omitted),
+    ("bytearray", "hex", "sep", SeamDefault::Omitted),
+    ("bytesview", "hex", "sep", SeamDefault::Omitted),
     // `argparse.ArgumentParser(prog="", description="")` (#997, D-0238): both
     // optional, so `prog` must default when a caller supplies only
     // `description=` by keyword (`description` is trailing, filled in lowering).

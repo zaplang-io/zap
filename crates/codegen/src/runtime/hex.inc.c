@@ -100,3 +100,59 @@ void *zap_hex_decode(void *data, int64_t off, int64_t len, int64_t is_bytearray)
     }
     return out;
 }
+
+/* fromhex skips exactly the six ASCII whitespace characters, before a pair. */
+static int zap_hex_whitespace(unsigned char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+
+static _Noreturn void zap_fromhex_invalid(int64_t pos) {
+    char message[96];
+    int len = snprintf(message, sizeof(message),
+                       "non-hexadecimal number found in fromhex() arg at position %lld",
+                       (long long)pos);
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(message, len));
+    abort();
+}
+
+static int64_t zap_fromhex_write(const ZapStr *s, char *out) {
+    const unsigned char *src = (const unsigned char *)s->data;
+    int64_t written = 0;
+    for (int64_t i = 0; i < s->len;) {
+        if (zap_hex_whitespace(src[i])) {
+            i++;
+            continue;
+        }
+        int hi = zap_hex_val(src[i]);
+        if (hi < 0) {
+            zap_fromhex_invalid(i);
+        }
+        i++;
+        int lo = i < s->len ? zap_hex_val(src[i]) : -1;
+        if (lo < 0) {
+            zap_fromhex_invalid(i);
+        }
+        i++;
+        out[written++] = (char)((hi << 4) | lo);
+    }
+    return written;
+}
+
+void *zap_bytes_fromhex(void *data, int64_t as_bytearray) {
+    const ZapStr *s = (const ZapStr *)data;
+    if (!s) {
+        const char *message = "fromhex() requires a string";
+        zap_panic_typed(ZAP_EXC_NULL_REFERENCE_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+        abort();
+    }
+    int64_t capacity = s->len / 2;
+    if (as_bytearray) {
+        ZapByteArray *out = (ZapByteArray *)zap_bytearray_new();
+        zap_bytearray_reserve(out, capacity);
+        out->len = zap_fromhex_write(s, out->data);
+        return out;
+    }
+    ZapStr *out = zap_str_alloc(capacity);
+    out->len = zap_fromhex_write(s, out->data);
+    return out;
+}

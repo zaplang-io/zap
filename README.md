@@ -299,11 +299,13 @@ P-521/ES512 (`crypto.p384_sha384_*`, `crypto.p521_sha512_*`, with
 `crypto.digest`, `crypto.hmac_sha256_raw`, and `crypto.random_bytes` return
 binary `bytes`, supporting indexing, slicing, concatenation, and equality on
 inferred variables. Streaming hash constructors return opaque handles for
-`crypto.update`/`digest`/`hexdigest`; hex APIs return text.
+`crypto.update`/`digest`/`hexdigest`. Hex encoders return text.
 
 For grouped lowercase hex, use `hex.encode(data, sep=":", bytes_per_sep=2)`.
 `hex.encode` and `hex.decode` accept strings, bytes, bytearrays, and byte views.
-`crypto.hex` and `crypto.unhex` expose the same codecs.
+`crypto.hex` and `crypto.unhex` expose the same codecs. Call `.hex()` on a
+`bytes`, `bytearray`, or `bytesview`. Use `bytes.fromhex("61 62")` or
+`bytearray.fromhex("61 62")` to decode hex with whitespace between byte pairs.
 
 Both RSA sign APIs return binary `bytes`, supporting indexing, slicing,
 concatenation, and equality on inferred signature variables.

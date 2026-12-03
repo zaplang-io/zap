@@ -10595,6 +10595,12 @@ impl<'a> FnLower<'a> {
                     {
                         return Ok(r);
                     }
+                    if name == "fromhex"
+                        && matches!(tyname.as_str(), "bytes" | "bytearray")
+                        && !self.ctx.ids.contains_key(tyname)
+                    {
+                        return modules::hex::lower_fromhex(self, tyname == "bytearray", args);
+                    }
                 }
                 // `Struct.from_json(s)` / `Struct.from_csv(s)` — the derived
                 // decode associated functions (D-0059, I#100/I#132). Dispatched
@@ -12618,6 +12624,17 @@ impl<'a> FnLower<'a> {
             {
                 return self.lower_intrinsic_capability_dunder(recv, bty, name, args);
             }
+            if name == "hex" {
+                let receiver = match bty {
+                    Ty::Bytes => Some("bytes"),
+                    Ty::ByteArray => Some("bytearray"),
+                    Ty::Struct(sid) if self.is_bytesview_sid(sid) => Some("bytesview"),
+                    _ => None,
+                };
+                if let Some(receiver) = receiver {
+                    return modules::hex::lower_method(self, receiver, recv, bty, args);
+                }
+            }
             // `bytearray` mutation methods (#1385): `append` / `extend`.
             if bty == Ty::ByteArray {
                 return self.lower_bytearray_method(recv, name, args);
@@ -12629,7 +12646,7 @@ impl<'a> FnLower<'a> {
                 return self.lower_str_method(recv, name, args);
             }
             // `bytes.view()` → a borrowed `bytesview` (#1082 follow-up). `view` is
-            // the only method a `bytes` receiver carries; bounds are byte indices.
+            // the result is a borrowed range with byte-indexed bounds.
             if bty == Ty::Bytes && name == "view" {
                 if args.len() > 2 {
                     return Err(err("bytes.view() takes 0, 1, or 2 arguments"));

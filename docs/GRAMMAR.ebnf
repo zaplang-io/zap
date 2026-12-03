@@ -814,7 +814,10 @@ call_expr     ::= postfix "(" [ arg_list ] ")" ;
                   (* Hex codecs (#1932) use ordinary calls. The optional sep
                      and bytes_per_sep parameters of hex.encode and crypto.hex
                      can be positional or named. A bytes_per_sep keyword can
-                     be supplied with sep omitted. *)
+                     be supplied with sep omitted. The same arguments apply
+                     to .hex() on bytes, bytearray and bytesview. An unshadowed
+                     bytes.fromhex(s) or bytearray.fromhex(s) call takes one
+                     positional text argument (#1931). *)
 
 subscript     ::= index_elem { "," index_elem } ;  (* multi-axis: N-D array index/slice (#502), or type args *)
 index_elem    ::= func_type                       (* a function type as a generic type argument, g[fn(A) -> B], #1488 *)

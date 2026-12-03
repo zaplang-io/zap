@@ -398,7 +398,13 @@ callers holding a digest or key as `bytes`.
 support Python-style `sep` and `bytes_per_sep` grouping.
 `hex.decode` and `crypto.unhex` require contiguous pairs of hex digits, as
 `binascii.unhexlify` does. Malformed input currently raises `Exception` in
-Zap (#1926). `crypto.token_hex` and `crypto.token_urlsafe` match
+Zap (#1926). `.hex()` works on `bytes`, `bytearray`, and `bytesview` (the
+read-only byte window corresponding to a Python `memoryview`).
+`bytes.fromhex(s)` and `bytearray.fromhex(s)` follow Python 3.13's positional
+`str` API. They skip ASCII whitespace at byte boundaries and raise
+`ValueError` on malformed hex.
+
+`crypto.token_hex` and `crypto.token_urlsafe` match
 `secrets.token_hex` and `secrets.token_urlsafe`.
 
 ### `decimal.Decimal` (#981, #981)

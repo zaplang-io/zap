@@ -86,3 +86,36 @@ pub(super) fn lower_decode(
     lowerer.throwing_call(Some(dest), "zap_hex_decode", operands);
     Ok((dest, Ty::Bytes))
 }
+
+pub(in crate::lower) fn lower_method(
+    lowerer: &mut FnLower,
+    receiver: &str,
+    data: Value,
+    ty: Ty,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    let params = zapc_syntax::seam_sigs::seam_method_params(receiver, "hex")
+        .expect("binary hex method signature");
+    let args = super::lower_seam_args(lowerer, receiver, "hex", params, args)?;
+    encode(lowerer, data, ty, &args)
+}
+
+pub(in crate::lower) fn lower_fromhex(
+    lowerer: &mut FnLower,
+    as_bytearray: bool,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    let [arg] = args else {
+        return Err(err("fromhex requires one text argument"));
+    };
+    let (data, _) = lowerer.expr(&arg.value)?;
+    let result_ty = if as_bytearray {
+        Ty::ByteArray
+    } else {
+        Ty::Bytes
+    };
+    let mutable = lowerer.iconst(Ty::I64, i64::from(as_bytearray));
+    let dest = lowerer.new_value(result_ty);
+    lowerer.throwing_call(Some(dest), "zap_bytes_fromhex", vec![data, mutable]);
+    Ok((dest, result_ty))
+}

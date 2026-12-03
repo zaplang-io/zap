@@ -11389,6 +11389,14 @@ impl Checker {
                     {
                         return ty;
                     }
+                    // Resolve these type-qualified intrinsics only for the
+                    // unshadowed built-in types.
+                    if name == "fromhex"
+                        && matches!(tyname.as_str(), "bytes" | "bytearray")
+                        && !self.structs.contains_key(tyname)
+                    {
+                        return modules::hex::check_fromhex(self, tyname, args, span);
+                    }
                 }
                 // `Type.name(...)` where `Type` is a known user struct but `name`
                 // is neither an associated function / instance method (both handled
@@ -15128,6 +15136,17 @@ impl Checker {
             if matches!(bt, Ty::Str) {
                 return self.check_str_method(name, args, *span);
             }
+            if name == "hex" {
+                let receiver = match bt {
+                    Ty::Bytes => Some("bytes"),
+                    Ty::ByteArray => Some("bytearray"),
+                    Ty::BytesView => Some("bytesview"),
+                    _ => None,
+                };
+                if let Some(receiver) = receiver {
+                    return modules::hex::check_method(self, receiver, args, *span);
+                }
+            }
             // `bytearray` mutation methods (#1385): append / extend.
             if matches!(bt, Ty::ByteArray) {
                 return self.check_bytearray_method(name, args, *span);
@@ -15137,7 +15156,7 @@ impl Checker {
                 return self.check_strview_method(name, args, *span);
             }
             // `bytes.view()` → a borrowed `bytesview` (#1082 follow-up). `view` is
-            // the only method `bytes` carries; bounds are byte indices (I#337).
+            // a borrowed range; bounds are byte indices (I#337).
             if matches!(bt, Ty::Bytes) && name == "view" {
                 if args.len() > 2 {
                     self.error(

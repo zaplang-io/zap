@@ -33,7 +33,7 @@ mod gc;
 mod gzip;
 mod hash;
 mod heap;
-mod hex;
+pub(super) mod hex;
 mod http;
 mod io;
 mod json;
@@ -163,33 +163,8 @@ pub(super) fn lower_builtin_module_call(
             // with no registry row keeps legacy positional behavior.
             match zapc_syntax::seam_sigs::seam_method_params(module, method) {
                 Some(params) => {
-                    // Keyword arguments trigger a reorder into declared
-                    // positional order, and the per-method lowering reads the
-                    // reordered arguments positionally — which would evaluate a
-                    // side-effecting argument out of written order (#1922). When
-                    // a reorder can happen (a keyword present, no spread),
-                    // evaluate the arguments once in written order into
-                    // temporaries first and reorder those side-effect-free
-                    // references instead. An all-positional (or spread) call is
-                    // already evaluated in written order, so it passes through
-                    // untouched.
-                    let needs_order_fix = args.iter().any(|a| a.name.is_some())
-                        && args
-                            .iter()
-                            .all(|a| matches!(a.spread, ast::ArgSpread::None));
-                    if needs_order_fix {
-                        let callback = if module == "threading" {
-                            threading::callback_type(lowerer, method)?
-                        } else {
-                            None
-                        };
-                        let materialized = lowerer.materialize_seam_args(args, callback)?;
-                        let reordered = reorder_seam_args(module, method, params, &materialized);
-                        (desc.lower)(lowerer, method, &reordered)
-                    } else {
-                        let reordered = reorder_seam_args(module, method, params, args);
-                        (desc.lower)(lowerer, method, &reordered)
-                    }
+                    let ordered = lower_seam_args(lowerer, module, method, params, args)?;
+                    (desc.lower)(lowerer, method, &ordered)
                 }
                 None => (desc.lower)(lowerer, method, args),
             }
@@ -216,6 +191,35 @@ pub(super) fn lower_builtin_module_const(
 /// statement-position call (no result), yielding a throwaway `i32 0` so the call
 /// expression still has a value; any other `ret` yields a fresh typed value.
 /// Mirrors the pre-seam `call0` closure.
+/// Evaluate source arguments in written order before binding their keywords
+/// to positional slots (#1922). All-positional and spread calls keep their
+/// existing lowering path.
+fn lower_seam_args(
+    lowerer: &mut FnLower,
+    module: &str,
+    method: &str,
+    params: &[&str],
+    args: &[ast::Arg],
+) -> Result<Vec<ast::Arg>, LowerError> {
+    let needs_order_fix = args.iter().any(|a| a.name.is_some())
+        && args
+            .iter()
+            .all(|a| matches!(a.spread, ast::ArgSpread::None));
+    if needs_order_fix {
+        // `threading`'s constructors take a callback whose expected type the
+        // materializer needs so a lambda argument lowers against it (main).
+        let callback = if module == "threading" {
+            threading::callback_type(lowerer, method)?
+        } else {
+            None
+        };
+        let materialized = lowerer.materialize_seam_args(args, callback)?;
+        Ok(reorder_seam_args(module, method, params, &materialized))
+    } else {
+        Ok(reorder_seam_args(module, method, params, args))
+    }
+}
+
 /// Reorder a seam call's keyword arguments into declared positional order so the
 /// positional lowering below (`args[0]`, `args.get(1)`, …) emits the runtime
 /// call with the arguments in the right slots (#998). The twin of

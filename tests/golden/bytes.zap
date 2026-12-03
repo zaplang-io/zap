@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 5 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 6 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -197,6 +197,80 @@ def hex_grouping():
     print("hex grouping ok")
 
 
+struct HexReader:
+    int64 offset
+
+    def fromhex(self, int64 value) -> int64:
+        return self.offset + value
+
+
+def hex_shadow():
+    auto bytes = HexReader(offset=5)
+    assert bytes.fromhex(7) == 12
+
+
+def hex_methods():
+    assert b"".hex() == ""
+    assert bytearray().hex() == ""
+    assert b"abc".view(1, 1).hex() == ""
+    assert b"Ab\x00\xff".hex() == "416200ff"
+    assert b"123".hex("_", 2) == "31_3233"
+    assert bytearray(b"123").hex(sep=b".", bytes_per_sep=-2) == "3132.33"
+    assert b"x123y".view(1, 4).hex(bytes_per_sep=2, sep=":") == "31:3233"
+    assert b"123".hex(bytes_per_sep=2) == "313233"
+    assert bytearray(b"123").hex(bytes_per_sep=2) == "313233"
+    assert b"x123y".view(1, 4).hex(bytes_per_sep=2) == "313233"
+    assert hex_arg_data().hex(bytes_per_sep=hex_arg_count(), sep=hex_arg_sep()) == "6162:63"
+
+    auto all_bytes = bytes([i for i in range(256)])
+    assert all_bytes.hex() == hex.encode(all_bytes)
+    assert bytearray(all_bytes).hex() == all_bytes.hex()
+    assert (b"!" + all_bytes + b"!").view(1, 257).hex() == all_bytes.hex()
+    assert bytes.fromhex(all_bytes.hex()) == all_bytes
+    assert bytes(bytearray.fromhex(all_bytes.hex())) == all_bytes
+
+    assert bytes.fromhex("2Ef0 F1f2  ") == b".\xf0\xf1\xf2"
+    assert bytes.fromhex(" 61\t62\n63\r\x0b\x0c") == b"abc"
+    assert bytes.fromhex("") == b""
+    assert bytes.fromhex(" \t\n\r\x0b\x0c") == b""
+    assert bytearray.fromhex("") == bytearray()
+    assert bytearray.fromhex(" \t\n\r\x0b\x0c") == bytearray()
+    bytearray mutable = bytearray.fromhex("  61 62\t63\n")
+    mutable.append(100)
+    mutable[0] = 65
+    assert bytes(mutable) == b"Abcd"
+
+    for invalid in ["a b", "abc", "zz", "6\t1", "61 6 ", "61\u00a062", "61\x0062", "61 0x", "é1"]:
+        try:
+            bytes.fromhex(invalid)
+            assert False
+        except ValueError:
+            pass
+        try:
+            bytearray.fromhex(invalid)
+            assert False
+        except ValueError:
+            pass
+    try:
+        b"ab".hex("--")
+        assert False
+    except ValueError:
+        pass
+    try:
+        bytearray().hex(b"\xff")
+        assert False
+    except ValueError:
+        pass
+    try:
+        b"ab".view().hex("é")
+        assert False
+    except ValueError:
+        pass
+
+    hex_shadow()
+    print("hex methods ok")
+
+
 def main():
     print("== case: bytes_basics ==")
     c0_main()
@@ -208,3 +282,5 @@ def main():
     c3_main()
     print("== case: hex_grouping ==")
     hex_grouping()
+    print("== case: hex_methods ==")
+    hex_methods()

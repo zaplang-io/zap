@@ -45,3 +45,8 @@ count
 sep
 data
 hex grouping ok
+== case: hex_methods ==
+data
+count
+sep
+hex methods ok

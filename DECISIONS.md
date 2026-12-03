@@ -35,6 +35,7 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 
 | Governing (newer) | What it changes | Affected (older) |
 |---|---|---|
+| [#1931](decisions/lang/1931-binary-hex-methods.md) | hex methods and whitespace-aware binary constructors | D-0056 |
 | [#1932](decisions/stdlib/1932-hex-separators-and-buffers.md) | grouped hex encoding and bytes-like inputs for the hex codecs and crypto aliases | D-0056, D-0133 |
 | D-0188 ★ | `eigvals` returns `array[complex]` (was `list[complex]`, a stopgap); general-matrix `eig` implemented (was deferred) | D-0185 |
 | D-0182 | drops the `ZAP_NO_BLAS` build opt-out | D-0179 |

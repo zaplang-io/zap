@@ -103,3 +103,54 @@ pub(super) fn check_decode(checker: &mut Checker, func: &str, args: &[Arg], span
     }
     Ty::Bytes
 }
+
+pub(crate) fn check_method(checker: &mut Checker, receiver: &str, args: &[Arg], span: Span) -> Ty {
+    let params = zapc_syntax::seam_sigs::seam_method_params(receiver, "hex")
+        .expect("binary hex method signature");
+    let args = super::bind_seam_args(checker, receiver, "hex", params, args, span);
+    let func = format!("{receiver}.hex");
+    if args.len() > 2 {
+        checker.error(
+            ErrorCode::ZAP4025,
+            format!("{func}() takes at most 2 arguments, found {}", args.len()),
+            span,
+        );
+    }
+    check_separator_args(checker, &func, &args);
+    Ty::Str
+}
+
+pub(crate) fn check_fromhex(checker: &mut Checker, receiver: &str, args: &[Arg], span: Span) -> Ty {
+    if args.len() != 1 {
+        checker.error(
+            ErrorCode::ZAP4025,
+            format!(
+                "{receiver}.fromhex() takes 1 argument, found {}",
+                args.len()
+            ),
+            span,
+        );
+    }
+    for arg in args {
+        if arg.name.is_some() {
+            checker.error(
+                ErrorCode::ZAP4023,
+                format!("{receiver}.fromhex() takes a positional argument"),
+                arg.span,
+            );
+        }
+        let ty = checker.infer(&arg.value);
+        if matches!(arg.value, Expr::None(_)) || !matches!(ty, Ty::Str | Ty::Unknown) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!("{receiver}.fromhex() expects a str, found {}", ty.display()),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if receiver == "bytearray" {
+        Ty::ByteArray
+    } else {
+        Ty::Bytes
+    }
+}

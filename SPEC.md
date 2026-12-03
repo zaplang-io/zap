@@ -2531,8 +2531,14 @@ count from the right, negative values count from the left, and `0` disables
 grouping. An omitted separator also disables grouping. Malformed strict
 decode input raises a catchable exception.
 
-Together with
-`crypto` (SHA-256/HMAC over `str`/`bytes`), these cover request-body, checksum
+`bytes.hex()`, `bytearray.hex()`, and `bytesview.hex()` share the encoder
+and its optional positional or keyword grouping arguments. `bytes.fromhex(s)`
+and `bytearray.fromhex(s)` take one positional `str` and construct the indicated
+type. They skip ASCII space, tab, LF, CR, vertical tab, and form feed around
+and between complete byte pairs. A split pair, incomplete pair, or non-hex
+character raises `ValueError`.
+
+Together with `crypto` (SHA-256/HMAC over `str`/`bytes`), these cover request-body, checksum
 and SigV4 payload-hashing needs.
 
 **`http` client (#104, #280).** The plaintext/TLS HTTP/1.1 client verbs

@@ -71,7 +71,7 @@ mod gc;
 mod gzip;
 mod hash;
 mod heap;
-mod hex;
+pub(super) mod hex;
 mod http;
 mod io;
 mod json;

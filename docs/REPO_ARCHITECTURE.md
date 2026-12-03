@@ -149,7 +149,9 @@ its header documents the seam and names the twin registries.
 
 `hex` and its `crypto` aliases share type checking and lowering in the two
 `modules/hex.rs` facets. [`runtime/hex.inc.c`](../crates/codegen/src/runtime/hex.inc.c)
-consumes whole buffers or borrowed byte windows. Its native tests are in
+consumes whole buffers or borrowed byte windows. Binary `.hex()` calls
+use the same encoder. The two `fromhex` constructors use a whitespace-aware
+decoder in that runtime fragment. Its native tests are in
 [`zaphex_test.c`](../crates/codegen/tests/zaphex_test.c), and the compiler-to-runtime
 cases run in the [bytes golden](../tests/golden/bytes.zap).
 
