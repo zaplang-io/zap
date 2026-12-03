@@ -65,11 +65,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 &[Ty::Str, Ty::Bool, Ty::Bool],
                 span,
             );
-            Ty::List(Box::new(Ty::Tuple(vec![
-                Ty::Str,
-                Ty::List(Box::new(Ty::Str)),
-                Ty::List(Box::new(Ty::Str)),
-            ])))
+            walk_type()
         }
         // fs.copytree(src, dst) -> unit: recursive directory copy (shutil.copytree,
         // merging into an existing dst). Reuses the #968 file-copy primitives.
@@ -175,4 +171,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         _ => return None,
     })
+}
+
+pub(super) fn walk_type() -> Ty {
+    Ty::List(Box::new(Ty::Tuple(vec![
+        Ty::Str,
+        Ty::List(Box::new(Ty::Str)),
+        Ty::List(Box::new(Ty::Str)),
+    ])))
 }

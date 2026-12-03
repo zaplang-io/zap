@@ -35,13 +35,12 @@ pub(super) fn lower_makedirs(
 /// Build the prelude `Stat` value struct from the per-field getters. Field order
 /// matches `PRELUDE_SRC`: size(0), mtime(1), ctime(2), mode(3) are `int64`;
 /// is_dir(4), is_file(5), is_symlink(6) are `bool`.
-fn lower_stat(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), LowerError> {
+pub(super) fn lower_stat(lowerer: &mut FnLower, path: Value) -> Result<(Value, Ty), LowerError> {
     let sid = *lowerer
         .ctx
         .ids
         .get("Stat")
         .ok_or_else(|| err("Stat struct unavailable (built-in prelude missing)"))?;
-    let (path, _) = lowerer.expr(&arg.value)?;
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
 
@@ -270,11 +269,6 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    // stat builds a value struct from the path arg; the rest are single runtime
-    // calls over the lowered argument words.
-    if method == "stat" {
-        return Ok(Some(lower_stat(lowerer, &args[0])?));
-    }
     // open_reader composes io.open + io.reader and wraps the handle in the
     // prelude `LineReader` iterable (#1031, D-0223) — not a single flat call.
     if method == "open_reader" {
@@ -310,6 +304,7 @@ fn lower(
         // throwing void call (not a plain Call).
         "_unlink_quiet" => call_void(lowerer, "zap_fs_unlink_quiet", a, true),
         // Filesystem gaps (#968, D-0211).
+        "stat" => lower_stat(lowerer, a[0])?,
         "mtime" => call_ret(lowerer, "zap_fs_mtime", a, Ty::I64, true),
         "rename" => call_void(lowerer, "zap_fs_rename", a, true),
         "move" => call_void(lowerer, "zap_fs_move", a, true),

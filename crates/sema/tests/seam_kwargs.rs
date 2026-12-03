@@ -644,6 +644,7 @@ fn os_arguments_match_user_function_type_diagnostics() {
         ("maybe", "Optional[str]"),
         ("record", "Item"),
         ("raw", "bytes"),
+        ("None", "None"),
     ];
     let setup = r#"struct Item:
     int64 value
@@ -776,6 +777,40 @@ fn fs_walk_options_and_root_types() {
         (r#"fs.walk(".", topdown=0)"#, "ZAP4022"),
         (r#"fs.walk(".", followlinks="yes")"#, "ZAP4022"),
         (r#"fs.walk(".", onerror=None)"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn os_directory_api_binds_python_keywords() {
+    assert_ok(&prog(
+        r#"    os.mkdir(mode=448, path="x")
+    list[str] a = os.listdir()
+    list[str] b = os.listdir(path=".")
+    list[DirEntry] entries = os.scandir(path=".")
+    Stat st = os.stat(path="x")
+    os.walk(followlinks=True, top=".")
+    os.makedirs(exist_ok=True, name="x/y")
+    os.rename(dst="b", src="a")
+    os.replace(dst="b", src="a")
+    os.unlink(path="b")
+    os.removedirs(name="x/y")
+    os.renames(new="b", old="a")"#,
+    ));
+    for (call, code) in [
+        (r#"os.mkdir(mode=448)"#, "ZAP4025"),
+        (r#"os.mkdir("x", mode="448")"#, "ZAP4022"),
+        (r#"os.listdir(path=False)"#, "ZAP4022"),
+        (r#"os.scandir(1)"#, "ZAP4021"),
+        (r#"os.stat(path=1)"#, "ZAP4022"),
+        (r#"os.walk(topdown=True)"#, "ZAP4025"),
+        (r#"os.makedirs(name="x", exist_ok=7)"#, "ZAP4022"),
+        (r#"os.rename(dst="b")"#, "ZAP4025"),
+        (r#"os.replace(dst=5, src="a")"#, "ZAP4022"),
+        (r#"os.unlink(name="x")"#, "ZAP4023"),
+        (r#"os.removedirs(name=None)"#, "ZAP4022"),
+        (r#"os.renames(src="x", dst="y")"#, "ZAP4023"),
     ] {
         assert_code(&prog(&format!("    {call}")), code);
     }

@@ -55,6 +55,7 @@ extern void *zap_os_getenv(void *name);
 extern int64_t zap_os_hasenv(void *name);
 extern void *zap_os_path_join(void *a, void *b);
 extern void *zap_os_listdir(void *path);
+extern void zap_os_replace(void *src, void *dst);
 /* fs / io */
 extern void *zap_fs_mkdtemp(void);
 extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
@@ -195,6 +196,12 @@ int main(void) {
         CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "T1 symlink creation failure");
         puts("T1 directory links require Windows symlink privileges");
     }
+
+    void *replacement = zap_os_path_join(dir, s("replacement.bin"));
+    zap_fs_write_file(replacement, s("replacement"));
+    zap_os_replace(replacement, file);
+    CHECK(streq(zap_fs_read_file(file), "replacement") && !zap_fs_exists(replacement),
+          "T1 os.replace overwrites the destination on Windows");
 
     /* T2 os/env round-trip. */
     zap_os_setenv(s("ZAP_WIN_SMOKE"), s("hello-win"));

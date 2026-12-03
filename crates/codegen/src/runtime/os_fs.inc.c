@@ -243,15 +243,12 @@ void zap_os_chdir(void *path_) {
     }
 }
 
-/* os.mkdir(path) (mode 0777 before umask on POSIX; Windows has no mode arg and
- * applies the default ACL — _mkdir takes the path only). */
-void zap_os_mkdir(void *path_) {
+static int zap_fs_dir_mode(int64_t mode, const char *op);
+static int zap_fs_mkdir_one(const char *path, int mode);
+
+void zap_os_mkdir(void *path_, int64_t mode) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "os.mkdir");
-#if defined(ZAP_PLATFORM_WINDOWS)
-    if (_mkdir(path) != 0) {
-#else
-    if (mkdir(path, 0777) != 0) {
-#endif
+    if (zap_fs_mkdir_one(path, zap_fs_dir_mode(mode, "os.mkdir")) != 0) {
         zap_sys_fail_path("os.mkdir", errno, path);
     }
 }
@@ -1267,6 +1264,79 @@ static int zap_win_path_errno(DWORD err) {
 }
 #endif
 
+void zap_os_makedirs(void *name, int64_t mode, int64_t exist_ok) {
+    zap_fs_makedirs_impl(name, mode, exist_ok, "os.makedirs");
+}
+
+static void zap_os_rename_impl(const char *src, const char *dst, int replace, const char *op) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (!MoveFileExA(src, dst, replace ? MOVEFILE_REPLACE_EXISTING : 0)) {
+        zap_sys_fail_errno_paths(op, zap_win_path_errno(GetLastError()), src, dst);
+    }
+#else
+    (void)replace; /* POSIX rename already replaces an existing destination. */
+    if (rename(src, dst) != 0) {
+        zap_sys_fail_errno_paths(op, errno, src, dst);
+    }
+#endif
+}
+
+static void zap_os_rename_paths(void *src_, void *dst_, int replace, const char *op) {
+    const char *src = zap_sys_cstr((const ZapStr *)src_, op);
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, op);
+    zap_os_rename_impl(src, dst, replace, op);
+}
+
+void zap_os_rename(void *src, void *dst) {
+    zap_os_rename_paths(src, dst, 0, "os.rename");
+}
+
+void zap_os_replace(void *src, void *dst) {
+    zap_os_rename_paths(src, dst, 1, "os.replace");
+}
+
+static size_t zap_fs_parent_len(const char *path, size_t len, size_t root) {
+    while (len > root && zap_path_is_sep(path[len - 1])) len--;
+    while (len > root && !zap_path_is_sep(path[len - 1])) len--;
+    while (len > root && zap_path_is_sep(path[len - 1])) len--;
+    return len;
+}
+
+/* After a successful leaf operation, stop pruning at the first parent that
+ * cannot be removed. It is normal for another entry to keep a parent alive. */
+static void zap_os_prune_dirs(char *path) {
+    size_t len = strlen(path);
+    size_t root = zap_fs_makedirs_root(path, len);
+    while ((len = zap_fs_parent_len(path, len, root)) > root) {
+        path[len] = '\0';
+        if (rmdir(path) != 0) {
+            return;
+        }
+    }
+}
+
+void zap_os_removedirs(void *name) {
+    char *path = zap_sys_cstr((const ZapStr *)name, "os.removedirs");
+    if (rmdir(path) != 0) {
+        zap_sys_fail_path("os.removedirs", errno, path);
+    }
+    zap_os_prune_dirs(path);
+}
+
+void zap_os_renames(void *old_, void *new_) {
+    const char *op = "os.renames";
+    char *old_path = zap_sys_cstr((const ZapStr *)old_, op);
+    const char *new_path = zap_sys_cstr((const ZapStr *)new_, op);
+    size_t new_len = strlen(new_path);
+    size_t root = zap_fs_makedirs_root(new_path, new_len);
+    size_t parent = zap_fs_parent_len(new_path, new_len, root);
+    if (parent > root) {
+        zap_fs_makedirs_impl(zap_str_new(new_path, (int64_t)parent), 0777, 1, op);
+    }
+    zap_os_rename_impl(old_path, new_path, 0, op);
+    zap_os_prune_dirs(old_path);
+}
+
 /* POSIX symlinks and Windows directory reparse points (including junctions)
  * can point to an ancestor or to a tree outside the caller's root. */
 static int zap_fs_is_link(const char *path) {
@@ -1677,6 +1747,10 @@ static void *zap_fs_walk_impl(void *root_, int64_t topdown, int64_t followlinks,
 
 void *zap_fs_walk(void *root, int64_t topdown, int64_t followlinks) {
     return zap_fs_walk_impl(root, topdown, followlinks, 1, "fs.walk");
+}
+
+void *zap_os_walk(void *top, int64_t topdown, int64_t followlinks) {
+    return zap_fs_walk_impl(top, topdown, followlinks, 0, "os.walk");
 }
 
 int64_t zap_fs_walk_count(void *h) { return zap_list_len(((ZapWalk *)h)->dirpaths); }

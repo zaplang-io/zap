@@ -473,8 +473,9 @@ pub(super) fn expect_typed_args(
             // The binder already diagnosed an invalid keyword or missing slot.
             continue;
         }
+        let is_none = matches!(arg.value, Expr::None(_));
         if &actual == expected
-            || actual == Ty::Unknown
+            || (actual == Ty::Unknown && !is_none)
             || (matches!(actual, Ty::UntypedInt | Ty::UntypedFloat)
                 && checker.coercible(&actual, expected))
         {
@@ -488,7 +489,11 @@ pub(super) fn expect_typed_args(
             code,
             format!(
                 "{label} to '{module}.{method}' has type {}, expected {}",
-                actual.display(),
+                if is_none {
+                    "None".to_owned()
+                } else {
+                    actual.display()
+                },
                 expected.display(),
             ),
             expr_span(&arg.value),

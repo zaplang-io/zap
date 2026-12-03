@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 10 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 11 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -593,6 +593,60 @@ def c9_main():
 
     fs.rmtree(parent)
 
+# === case: os_directory_api ===
+def c10_main():
+    auto root = fs.mkdtemp()
+    auto previous = os.getcwd()
+    os.chdir(root)
+    os.mkdir(path="first", mode=448)
+    os.makedirs(exist_ok=False, name="a/b")
+    os.makedirs("a/b", exist_ok=True)
+    try:
+        os.makedirs("a/b")
+    except FileExistsError:
+        print("os.makedirs:no-clobber")
+
+    assert os.stat(path="first").is_dir
+    assert len(os.listdir()) == 2
+    assert len(os.scandir()) == 2
+    assert len(os.walk(top=".")) == 4
+    assert len(os.walk(top="missing")) == 0
+    try:
+        os.mkdir("invalid", mode=4096)
+    except ValueError:
+        print("os.mkdir:invalid-mode")
+
+    fs.write_file("original.txt", "new")
+    fs.write_file("destination.txt", "old")
+    os.replace(dst="destination.txt", src="original.txt")
+    print(fs.read_file("destination.txt"))
+    assert not fs.exists("original.txt")
+    os.rename(dst="renamed.txt", src="destination.txt")
+    assert not fs.exists("destination.txt")
+    assert len(os.walk("renamed.txt")) == 0
+    os.unlink(path="renamed.txt")
+    assert not fs.exists("renamed.txt")
+    try:
+        os.replace(src="missing", dst="renamed.txt")
+    except FileNotFoundError as e:
+        print(e.filename.unwrap() + " -> " + e.filename2.unwrap())
+
+    fs.write_file("a/b/file", "moved")
+    os.renames(new="c/d/file", old="a/b/file")
+    assert not fs.exists("a")
+    print(fs.read_file("c/d/file"))
+    try:
+        os.removedirs(name="c/d")
+    except OSError:
+        print("os.removedirs:nonempty")
+    os.unlink("c/d/file")
+    os.removedirs("c/d")
+    assert not fs.exists("c")
+    assert os.listdir() == ["first"]
+
+    os.chdir(previous)
+    fs.rmtree(root)
+
 def main():
     print("== case: os_env ==")
     c0_main()
@@ -614,3 +668,5 @@ def main():
     c8_main()
     print("== case: os_walk_links ==")
     c9_main()
+    print("== case: os_directory_api ==")
+    c10_main()

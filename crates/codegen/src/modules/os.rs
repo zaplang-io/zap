@@ -19,7 +19,17 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_getpid", &[], Some(i.into()));
     cg.declare_rt("zap_os_getcwd", &[], Some(p.into()));
     cg.declare_rt("zap_os_chdir", &[p.into()], None);
-    cg.declare_rt("zap_os_mkdir", &[p.into()], None);
+    cg.declare_rt("zap_os_mkdir", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_os_makedirs", &[p.into(), i.into(), i.into()], None);
+    cg.declare_rt(
+        "zap_os_walk",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    for symbol in ["zap_os_rename", "zap_os_replace", "zap_os_renames"] {
+        cg.declare_rt(symbol, &[p.into(), p.into()], None);
+    }
+    cg.declare_rt("zap_os_removedirs", &[p.into()], None);
     cg.declare_rt("zap_os_remove", &[p.into()], None);
     cg.declare_rt("zap_os_rmdir", &[p.into()], None);
     cg.declare_rt("zap_os_listdir", &[p.into()], Some(p.into()));

@@ -143,3 +143,10 @@ True
 child-first
 parent-last
 missing-root
+== case: os_directory_api ==
+os.makedirs:no-clobber
+os.mkdir:invalid-mode
+new
+missing -> renamed.txt
+moved
+os.removedirs:nonempty

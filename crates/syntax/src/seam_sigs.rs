@@ -251,7 +251,16 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "hasenv", &["name"]),
     ("os", "setenv", &["name", "value"]),
     ("os", "chdir", &["path"]),
-    ("os", "mkdir", &["path"]),
+    ("os", "mkdir", &["path", "mode"]),
+    ("os", "makedirs", &["name", "mode", "exist_ok"]),
+    ("os", "rename", &["src", "dst"]),
+    ("os", "replace", &["src", "dst"]),
+    ("os", "renames", &["old", "new"]),
+    ("os", "removedirs", &["name"]),
+    ("os", "unlink", &["path"]),
+    ("os", "stat", &["path"]),
+    ("os", "scandir", &["path"]),
+    ("os", "walk", &["top", "topdown", "followlinks"]),
     ("os", "remove", &["path"]),
     ("os", "rmdir", &["path"]),
     ("os", "listdir", &["path"]),
@@ -758,6 +767,8 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("os", "walk", "topdown", SeamDefault::Bool(true)),
+    ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),

@@ -52,7 +52,15 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    let a = lower_args(lowerer, args)?;
+    let mut a = lower_args(lowerer, args)?;
+    if a.is_empty() && matches!(method, "listdir" | "scandir") {
+        let current = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: current,
+            bytes: vec![b'.'],
+        });
+        a.push(current);
+    }
     Ok(Some(match method {
         "strerror" => call_ret(lowerer, "zap_os_strerror", a, Ty::Ptr, true),
         "getenv" => call_ret(lowerer, "zap_os_getenv", a, Ty::Ptr, true),
@@ -61,8 +69,21 @@ fn lower(
         "getpid" => call_ret(lowerer, "zap_os_getpid", a, Ty::I64, false),
         "getcwd" => call_ret(lowerer, "zap_os_getcwd", a, Ty::Ptr, true),
         "chdir" => call_void(lowerer, "zap_os_chdir", a, true),
-        "mkdir" => call_void(lowerer, "zap_os_mkdir", a, true),
-        "remove" => call_void(lowerer, "zap_os_remove", a, true),
+        "mkdir" => {
+            if a.len() == 1 {
+                a.push(lowerer.iconst(Ty::I64, 0o777));
+            }
+            call_void(lowerer, "zap_os_mkdir", a, true)
+        }
+        "makedirs" => super::fs::lower_makedirs(lowerer, a, "zap_os_makedirs", false),
+        "rename" => call_void(lowerer, "zap_os_rename", a, true),
+        "replace" => call_void(lowerer, "zap_os_replace", a, true),
+        "renames" => call_void(lowerer, "zap_os_renames", a, true),
+        "removedirs" => call_void(lowerer, "zap_os_removedirs", a, true),
+        "stat" => super::fs::lower_stat(lowerer, a[0])?,
+        "scandir" => lowerer.lower_fs_scandir(a[0]),
+        "walk" => lowerer.lower_fs_walk("zap_os_walk", a),
+        "remove" | "unlink" => call_void(lowerer, "zap_os_remove", a, true),
         "rmdir" => call_void(lowerer, "zap_os_rmdir", a, true),
         "listdir" => call_ret(lowerer, "zap_os_listdir", a, Ty::List(Elem::Ptr), true),
         "path_join" => call_ret(lowerer, "zap_os_path_join", a, Ty::Ptr, false),
