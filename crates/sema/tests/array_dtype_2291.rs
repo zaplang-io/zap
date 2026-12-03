@@ -202,21 +202,27 @@ fn non_dtype_array_argument_decays() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn elementwise_array_array_op_decays() {
-    // `a OP b` (same dtype) → `Array(None)`; NO promotion lattice in Phase 1.
+fn elementwise_array_array_op_now_promotes_in_phase2() {
+    // SUPERSEDED BY PHASE 2 (#2292): `a OP b` on the SAME dtype used to decay to
+    // `Array(None)` in Phase 1; Phase 2 now carries the dtype through the simple
+    // arithmetic cases (`array[f64] + array[f64]` → `array[f64]`). The exhaustive
+    // promotion matrix lives in `array_dtype_promote_2292.rs`; this pins only that
+    // Phase 1's blanket "decay on every op" no longer holds for same-dtype `+`.
     assert_probe(
         &main_of(
             "    auto a = array[f64]([1.0, 2.0])\n    auto b = array[f64]([3.0, 4.0])\n\
              \x20   auto probe = a + b\n    print(sum(probe))\n",
         ),
-        "array",
+        "array[f64]",
     );
 }
 
 #[test]
-fn mixed_dtype_op_decays_no_promotion() {
-    // Phase-1 explicit non-goal: `array[i32] * array[f64]` is `Array(None)`, not a
-    // promoted `array[f64]` (that is Phase 2, #2292). It must still type-check.
+fn cross_family_mixed_dtype_op_still_decays() {
+    // Cross-family `array[i32] * array[f64]` (int×float) is NOT a minimal
+    // same-family case, so it keeps decaying to `Array(None)` even under Phase 2
+    // (#2292) — the Phase-2 rule is deliberately minimal, not the full NumPy
+    // promotion lattice (an explicit RFC non-goal). It must still type-check.
     assert_probe(
         &main_of(
             "    auto a = array[i32]([1, 2])\n    auto b = array[f64]([3.0, 4.0])\n\
@@ -227,11 +233,14 @@ fn mixed_dtype_op_decays_no_promotion() {
 }
 
 #[test]
-fn array_scalar_op_decays() {
-    // `a OP scalar` (broadcast) → `Array(None)`.
+fn array_scalar_op_now_promotes_in_phase2() {
+    // SUPERSEDED BY PHASE 2 (#2292): `float_array OP scalar` kept its float dtype
+    // in Phase 2 (weak NEP-50 scalar), where Phase 1 decayed it. (Full scalar
+    // matrix, including the int-array/int-division/sign-cross decays, is in
+    // `array_dtype_promote_2292.rs`.)
     assert_probe(
         &main_of("    auto a = array[f64]([1.0, 2.0])\n    auto probe = a * 2.0\n    print(sum(probe))\n"),
-        "array",
+        "array[f64]",
     );
 }
 
@@ -419,19 +428,28 @@ fn every_crossdtype_annotated_binding_mismatch_is_rejected() {
 }
 
 #[test]
-fn array_arithmetic_never_fires_a_dtype_mismatch() {
-    // The critical no-false-positive invariant: mixed-dtype arithmetic decays to
-    // `Array(None)` BEFORE any assignability check, so it NEVER raises the
-    // mismatch — even assigning the result into a differently-typed array binding
-    // (the result is decayed, not a known leaf, so it widens freely).
+fn decayed_array_arithmetic_never_fires_a_dtype_mismatch() {
+    // The no-false-positive invariant for every result that DECAYS: a decayed
+    // `Array(None)` is produced BEFORE any assignability check and widens freely,
+    // so it never raises the known-leaf mismatch. Cross-family (`a * b`), a
+    // comparison mask (`a > 1`), and (under Phase 2) integer true division
+    // (`a / a` → f64, a dtype change we decay) all decay.
     assert_ok(&main_of(
         "    auto a = array[i32]([1, 2, 3])\n    auto b = array[f64]([1.0, 2.0, 3.0])\n\
-         \x20   auto c = a * b\n    auto d = a + a\n    auto e = a > 1\n    print(sum(c), sum(d), sum(e))\n",
+         \x20   auto c = a * b\n    auto e = a > 1\n    auto q = a / a\n    print(sum(c), sum(e), sum(q))\n",
     ));
-    // A decayed arithmetic result assigned into ANY annotated array binding is
-    // accepted (decay → known-leaf widening), so arithmetic still never fires it.
+    // A DECAYED arithmetic result assigned into ANY annotated array binding is
+    // accepted (decay → known-leaf widening): `a * b` is cross-family → decays.
     assert_ok(&main_of(
-        "    auto a = array[i32]([1, 2, 3])\n    array[f64] r = a + a\n    print(len(r))\n",
+        "    auto a = array[i32]([1, 2, 3])\n    auto b = array[f64]([1.0, 2.0, 3.0])\n\
+         \x20   array[f64] r = a * b\n    print(len(r))\n",
+    ));
+    // Phase-2 NOTE: a result that now CARRIES a dtype (`a + a` → `array[i32]`)
+    // assigned into a MISMATCHED annotation IS the RFC's sanctioned one new
+    // diagnostic (ZAP4001) — covered in `array_dtype_promote_2292.rs`. A MATCHING
+    // annotation stays clean:
+    assert_ok(&main_of(
+        "    auto a = array[i32]([1, 2, 3])\n    array[i32] r = a + a\n    print(len(r))\n",
     ));
 }
 

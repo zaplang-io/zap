@@ -290,11 +290,25 @@ fn typed_ptr_cstr_extern_still_accepted() {
 
 #[test]
 fn decayed_op_flowed_array_falls_back_to_cvoid() {
-    // An element-wise op decays `array[f64]` to `Array(None)` (#2291); pinning the
-    // result yields the opaque `cptr[cvoid]`, not a typed pointer.
+    // A CROSS-FAMILY element-wise op decays to `Array(None)` (int×float is not a
+    // minimal same-family case even under Phase 2, #2292); pinning the result
+    // yields the opaque `cptr[cvoid]`, not a typed pointer.
+    let src = "def main():\n    auto xs = array[i32]([1, 2, 3])\n    \
+         auto ys = array[f64]([1.0, 2.0, 3.0])\n    \
+         auto zs = xs * ys\n    with pin(zs) as p:\n        auto probe = p.ptr\n        print(p.len)\n";
+    assert_probe(src, "cptr[cvoid]");
+}
+
+#[test]
+fn phase2_promoted_op_result_pins_to_typed_ptr() {
+    // Phase-2 bonus (#2292): a SAME-dtype arithmetic result now CARRIES its dtype
+    // (`array[f64] + array[f64]` → `array[f64]`), so pinning it reads a typed
+    // `p.ptr : cptr[float64]` — a free precision gain, still sound (the runtime
+    // array is f64). This is the interaction that flips the Phase-1 decay the
+    // test above used to rely on.
     let src = "def main():\n    auto xs = array[f64]([1.0, 2.0, 3.0])\n    \
          auto ys = xs + xs\n    with pin(ys) as p:\n        auto probe = p.ptr\n        print(p.len)\n";
-    assert_probe(src, "cptr[cvoid]");
+    assert_probe(src, "cptr[float64]");
 }
 
 #[test]
