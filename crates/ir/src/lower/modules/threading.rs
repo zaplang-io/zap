@@ -97,7 +97,17 @@ fn lower_thread_ctor(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value,
         }
     };
     let (name, _) = call_ret(lowerer, "zap_thread_name", vec![name], Ty::Ptr, false);
-    let (handle, _) = call_ret(lowerer, "zap_thread_new", vec![daemon_v], Ty::Bytes, false);
+    // `zap_thread_new` takes the daemon flag as an i64 word (its declared ABI);
+    // widen the bool so the call parameter matches the function signature (an i1
+    // argument produces an invalid LLVM module — caught only on the codegen leg).
+    let daemon_word = lowerer.coerce(daemon_v, Ty::I1, Ty::I64);
+    let (handle, _) = call_ret(
+        lowerer,
+        "zap_thread_new",
+        vec![daemon_word],
+        Ty::Bytes,
+        false,
+    );
     let d = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest: d, sid });
     lowerer.emit(Inst::FieldSet {
