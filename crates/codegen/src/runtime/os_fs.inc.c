@@ -1241,14 +1241,113 @@ void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok) {
     zap_fs_makedirs_impl(path, mode, exist_ok, "fs.makedirs");
 }
 
+#if defined(ZAP_PLATFORM_WINDOWS)
+/* Convert Win32 path failures into the errno namespace used by OSError. */
+static int zap_win_path_errno(DWORD err) {
+    switch (err) {
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: case ERROR_INVALID_DRIVE:
+        return ENOENT;
+    case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS:
+        return EEXIST;
+    case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: case ERROR_PRIVILEGE_NOT_HELD:
+        return EACCES;
+    case ERROR_DIRECTORY:
+        return ENOTDIR;
+    case ERROR_NOT_SAME_DEVICE:
+        return EXDEV;
+    case ERROR_DIR_NOT_EMPTY:
+        return ENOTEMPTY;
+    case ERROR_FILENAME_EXCED_RANGE:
+        return ENAMETOOLONG;
+    case ERROR_DISK_FULL:
+        return ENOSPC;
+    default:
+        return EIO;
+    }
+}
+#endif
+
+/* POSIX symlinks and Windows directory reparse points (including junctions)
+ * can point to an ancestor or to a tree outside the caller's root. */
+static int zap_fs_is_link(const char *path) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD attrs = GetFileAttributesA(path);
+    return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+#else
+    struct stat st;
+    return lstat(path, &st) == 0 && S_ISLNK(st.st_mode);
+#endif
+}
+
+static char *zap_fs_child_path(const char *parent, const char *name) {
+    size_t len = strlen(parent);
+    size_t namelen = strlen(name);
+    int sep = len > 0 && !zap_path_is_sep(parent[len - 1]);
+    char *child = (char *)zap_buf((int64_t)(len + sep + namelen + 1));
+    memcpy(child, parent, len);
+    if (sep) child[len++] = '/';
+    memcpy(child + len, name, namelen + 1);
+    return child;
+}
+
+/* Track the target identities on the current recursion chain. An alias into
+ * another branch is allowed; an alias back into an ancestor is a cycle. */
+typedef struct ZapDirIdentity {
+    uint64_t device;
+    uint64_t node;
+    const struct ZapDirIdentity *parent;
+} ZapDirIdentity;
+
+static int zap_fs_dir_identity(const char *path, ZapDirIdentity *id) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        errno = zap_win_path_errno(GetLastError());
+        return -1;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(h, &info);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(h);
+    if (!ok) {
+        errno = zap_win_path_errno(err);
+        return -1;
+    }
+    id->device = info.dwVolumeSerialNumber;
+    id->node = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return -1;
+    }
+    id->device = (uint64_t)st.st_dev;
+    id->node = (uint64_t)st.st_ino;
+#endif
+    return 0;
+}
+
+static int zap_fs_dir_is_ancestor(const ZapDirIdentity *id) {
+    for (const ZapDirIdentity *p = id->parent; p; p = p->parent) {
+        if (id->device == p->device && id->node == p->node) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* fs.rmtree(path): recursively remove a directory tree (Python `shutil.rmtree`).
  * A plain file is unlinked. */
 static void zap_fs_rmtree_cstr(const char *path) {
     struct stat st;
-    /* lstat (don't follow a symlink to a dir — unlink it) on POSIX; the MSVC CRT
-     * has no lstat, so Windows uses stat (symlink-dir edge case is a follow-up,
-     * like `fs.stat`'s is_symlink). */
 #if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        int rc = attrs & FILE_ATTRIBUTE_DIRECTORY ? _rmdir(path) : unlink(path);
+        if (rc != 0) zap_sys_fail_path("fs.rmtree", errno, path);
+        return;
+    }
     if (stat(path, &st) != 0) {
 #else
     if (lstat(path, &st) != 0) {
@@ -1299,8 +1398,9 @@ void zap_fs_rmtree(void *path_) {
 
 /* 1 = directory, 2 = regular file, 0 = anything else. `dirpath` is the parent,
  * needed to build the full path for the stat fallback. */
-static int zap_fs_entry_kind(const char *dirpath, struct dirent *e) {
-#if defined(DT_DIR)
+static int zap_fs_entry_kind(const char *dirpath, struct dirent *e, int *linked) {
+    *linked = 0;
+#if defined(DT_DIR) && !defined(ZAP_PLATFORM_WINDOWS)
     if (e->d_type == DT_DIR) {
         return 1;
     }
@@ -1310,35 +1410,23 @@ static int zap_fs_entry_kind(const char *dirpath, struct dirent *e) {
     if (e->d_type != DT_UNKNOWN && e->d_type != DT_LNK) {
         return 0;
     }
-    /* DT_UNKNOWN / DT_LNK: stat the full path (follow symlinks). */
 #endif
-    {
-        size_t need = strlen(dirpath) + 1 + strlen(e->d_name) + 1;
-        char *full = (char *)malloc(need);
-        if (full == NULL) {
-            return 0;
-        }
-        snprintf(full, need, "%s/%s", dirpath, e->d_name);
-        struct stat st;
-        int ok = stat(full, &st) == 0;
-        free(full);
-        if (!ok) {
-            return 0;
-        }
-        if (S_ISDIR(st.st_mode)) {
-            return 1;
-        }
-        if (S_ISREG(st.st_mode)) {
-            return 2;
-        }
+    const char *full = zap_fs_child_path(dirpath, e->d_name);
+    *linked = zap_fs_is_link(full);
+    struct stat st;
+    if (stat(full, &st) != 0) {
         return 0;
     }
+    if (S_ISDIR(st.st_mode)) {
+        return 1;
+    }
+    return S_ISREG(st.st_mode) ? 2 : 0;
 }
 
-/* One directory entry: an owned NUL-terminated name plus its kind. */
 typedef struct {
     char *name;
     int kind;
+    int linked;
 } ZapDirRec;
 
 static int zap_dirrec_cmp(const void *a, const void *b) {
@@ -1387,7 +1475,7 @@ static int zap_fs_read_dir_sorted(const char *dirpath, const char *op, ZapDirRec
         }
         memcpy(nm, e->d_name, nl + 1);
         arr[n].name = nm;
-        arr[n].kind = zap_fs_entry_kind(dirpath, e);
+        arr[n].kind = zap_fs_entry_kind(dirpath, e, &arr[n].linked);
         n++;
     }
     closedir(d);
@@ -1409,51 +1497,60 @@ static void zap_fs_dirrecs_free(ZapDirRec *arr, int64_t n) {
  * `dst` is merged into (the `dirs_exist_ok=True` behaviour). Regular files are
  * copied with `zap_fs_copy_file`; a symlink is copied as the content of its
  * target (the file-copy policy of #968). */
-static void zap_fs_copytree_cstr(const char *src, const char *dst) {
+static int zap_fs_copytree_cstr(const char *src, const char *dst,
+                               const ZapDirIdentity *parents) {
     struct stat st;
     if (stat(src, &st) != 0) {
-        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
+        return -1;
     }
     if (!S_ISDIR(st.st_mode)) {
-        if (zap_fs_copy_file(src, dst) != 0) {
-            zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
-        }
-        return;
+        return zap_fs_copy_file(src, dst);
     }
-#if defined(ZAP_PLATFORM_WINDOWS)
-    int rc = _mkdir(dst);
-#else
-    int rc = mkdir(dst, 0777);
-#endif
-    if (rc != 0 && errno != EEXIST) {
-        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
+    ZapDirIdentity id = {.parent = parents};
+    if (zap_fs_dir_identity(src, &id) != 0) {
+        return -1;
+    }
+    if (zap_fs_dir_is_ancestor(&id)) {
+        errno = ELOOP;
+        return -1;
+    }
+    if (zap_fs_mkdir_one(dst, 0777) != 0) {
+        if (errno != EEXIST || stat(dst, &st) != 0) {
+            return -1;
+        }
+        if (!S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            return -1;
+        }
     }
     ZapDirRec *recs = NULL;
     int64_t n = 0;
     if (zap_fs_read_dir_sorted(src, "fs.copytree", &recs, &n) != 0) {
-        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
+        return -1;
     }
+    int err = 0;
     for (int64_t i = 0; i < n; i++) {
-        size_t sneed = strlen(src) + 1 + strlen(recs[i].name) + 1;
-        size_t dneed = strlen(dst) + 1 + strlen(recs[i].name) + 1;
-        char *cs = (char *)malloc(sneed);
-        char *cd = (char *)malloc(dneed);
-        if (cs == NULL || cd == NULL) {
-            free(cs);
-            free(cd);
-            zap_fs_dirrecs_free(recs, n);
-            zap_sys_oom("fs.copytree");
+        char *cs = zap_fs_child_path(src, recs[i].name);
+        char *cd = zap_fs_child_path(dst, recs[i].name);
+        if (zap_fs_copytree_cstr(cs, cd, &id) != 0) {
+            err = errno;
+            break;
         }
-        snprintf(cs, sneed, "%s/%s", src, recs[i].name);
-        snprintf(cd, dneed, "%s/%s", dst, recs[i].name);
-        zap_fs_copytree_cstr(cs, cd);
-        free(cs);
-        free(cd);
     }
     zap_fs_dirrecs_free(recs, n);
+    if (err) {
+        errno = err;
+        return -1;
+    }
+    return 0;
 }
+
 void zap_fs_copytree(void *src_, void *dst_) {
-    zap_fs_copytree_cstr(zap_sys_cstr((const ZapStr *)src_, "fs.copytree"), zap_sys_cstr((const ZapStr *)dst_, "fs.copytree"));
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copytree");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copytree");
+    if (zap_fs_copytree_cstr(src, dst, NULL) != 0) {
+        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
+    }
 }
 
 /* fs.scandir(path) -> handle (Python `os.scandir`): read one directory level
@@ -1500,12 +1597,7 @@ int64_t zap_fs_scandir_is_file(void *h, int64_t i) {
     return zap_list_get_i64(((ZapScan *)h)->kinds, i) == 2;
 }
 
-/* fs.walk(root) -> handle (Python `os.walk`, top-down): a parallel list per
- * visited directory of its path (str), its subdirectory names (list[str]) and
- * its file names (list[str]), which the lowering enumerates into a
- * `list[(str, list[str], list[str])]`. The whole tree is materialised eagerly.
- * An unreadable SUBdirectory is skipped silently (os.walk's default `onerror`);
- * an unreadable ROOT raises. Recursion follows the sorted subdir order. */
+/* Eager traversal handle with one parallel list per tuple field. */
 typedef struct {
     void *dirpaths; /* ZapList[str] */
     void *dirs;     /* ZapList[list[str]] */
@@ -1519,62 +1611,74 @@ static const int32_t zap_off_walk[] = {
 static const ZapTypeDesc zap_desc_walk = {(int64_t)sizeof(ZapWalk), ZAP_TD_PRECISE, 3,
                                           zap_off_walk};
 
-static void zap_fs_walk_rec(const char *dirpath, void *dirpaths, void *dirs, void *files) {
+typedef struct {
+    const char *op;
+    int topdown;
+    int followlinks;
+} ZapWalkOptions;
+
+static void zap_fs_walk_add(ZapWalk *walk, const char *path, void *dirs, void *files) {
+    zap_list_push_ptr(walk->dirpaths, zap_str_new(path, (int64_t)strlen(path)));
+    zap_list_push_ptr(walk->dirs, dirs);
+    zap_list_push_ptr(walk->files, files);
+}
+
+static int zap_fs_walk_rec(const char *dirpath, ZapWalk *walk, const ZapWalkOptions *options,
+                           const ZapDirIdentity *parents) {
+    ZapDirIdentity id = {.parent = parents};
+    if (options->followlinks) {
+        if (zap_fs_dir_identity(dirpath, &id) != 0) {
+            return -1;
+        }
+        if (zap_fs_dir_is_ancestor(&id)) {
+            return 0;
+        }
+    }
     ZapDirRec *recs = NULL;
     int64_t n = 0;
-    if (zap_fs_read_dir_sorted(dirpath, "fs.walk", &recs, &n) != 0) {
-        return; /* unreadable subdirectory: skip (os.walk default) */
+    if (zap_fs_read_dir_sorted(dirpath, options->op, &recs, &n) != 0) {
+        return -1;
     }
-    void *dnames = zap_list_new();
-    void *fnames = zap_list_new();
-    for (int64_t i = 0; i < n; i++) {
-        void *nm = zap_str_new(recs[i].name, (int64_t)strlen(recs[i].name));
-        if (recs[i].kind == 1) {
-            zap_list_push_ptr(dnames, nm);
-        } else {
-            zap_list_push_ptr(fnames, nm);
-        }
-    }
-    /* Record THIS directory first (top-down order). */
-    zap_list_push_ptr(dirpaths, zap_str_new(dirpath, (int64_t)strlen(dirpath)));
-    zap_list_push_ptr(dirs, dnames);
-    zap_list_push_ptr(files, fnames);
-    /* Then recurse into each subdirectory, in sorted order. */
-    for (int64_t i = 0; i < n; i++) {
-        if (recs[i].kind != 1) {
-            continue;
-        }
-        size_t need = strlen(dirpath) + 1 + strlen(recs[i].name) + 1;
-        char *child = (char *)malloc(need);
-        if (child == NULL) {
-            zap_fs_dirrecs_free(recs, n);
-            zap_sys_oom("fs.walk");
-        }
-        snprintf(child, need, "%s/%s", dirpath, recs[i].name);
-        zap_fs_walk_rec(child, dirpaths, dirs, files);
-        free(child);
-    }
-    zap_fs_dirrecs_free(recs, n);
-}
-void *zap_fs_walk(void *root_) {
-    char *root = zap_sys_cstr((const ZapStr *)root_, "fs.walk");
-    /* The root must be a readable directory — surface a typo/permission error
-     * at the call rather than silently yielding nothing. */
-    DIR *probe = opendir(root);
-    if (probe == NULL) {
-        zap_sys_fail_path("fs.walk", errno, root);
-    }
-    closedir(probe);
-    void *dirpaths = zap_list_new();
     void *dirs = zap_list_new();
     void *files = zap_list_new();
-    zap_fs_walk_rec(root, dirpaths, dirs, files);
+    for (int64_t i = 0; i < n; i++) {
+        void *name = zap_str_new(recs[i].name, (int64_t)strlen(recs[i].name));
+        zap_list_push_ptr(recs[i].kind == 1 ? dirs : files, name);
+    }
+    if (options->topdown) {
+        zap_fs_walk_add(walk, dirpath, dirs, files);
+    }
+    for (int64_t i = 0; i < n; i++) {
+        if (recs[i].kind == 1 && (options->followlinks || !recs[i].linked)) {
+            char *child = zap_fs_child_path(dirpath, recs[i].name);
+            zap_fs_walk_rec(child, walk, options, &id);
+        }
+    }
+    if (!options->topdown) {
+        zap_fs_walk_add(walk, dirpath, dirs, files);
+    }
+    zap_fs_dirrecs_free(recs, n);
+    return 0;
+}
+
+static void *zap_fs_walk_impl(void *root_, int64_t topdown, int64_t followlinks,
+                              int raise_root_error, const char *op) {
+    const char *root = zap_sys_cstr((const ZapStr *)root_, op);
+    const ZapWalkOptions options = {op, topdown != 0, followlinks != 0};
     ZapWalk *w = (ZapWalk *)zap_obj(&zap_desc_walk);
-    w->dirpaths = dirpaths;
-    w->dirs = dirs;
-    w->files = files;
+    w->dirpaths = zap_list_new();
+    w->dirs = zap_list_new();
+    w->files = zap_list_new();
+    if (zap_fs_walk_rec(root, w, &options, NULL) != 0 && raise_root_error) {
+        zap_sys_fail_path(op, errno, root);
+    }
     return w;
 }
+
+void *zap_fs_walk(void *root, int64_t topdown, int64_t followlinks) {
+    return zap_fs_walk_impl(root, topdown, followlinks, 1, "fs.walk");
+}
+
 int64_t zap_fs_walk_count(void *h) { return zap_list_len(((ZapWalk *)h)->dirpaths); }
 void *zap_fs_walk_dirpath(void *h, int64_t i) {
     return zap_list_get_ptr(((ZapWalk *)h)->dirpaths, i);
@@ -3769,18 +3873,6 @@ static int zap_glob_is_dir(const char *p) {
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
-/* True if `p` is a symlink. `**` does not descend through symlinks (matching
- * CPython's `glob`), which also makes a symlink cycle safe. */
-static int zap_glob_is_symlink(const char *p) {
-#if defined(ZAP_PLATFORM_WINDOWS)
-    (void)p;
-    return 0; /* MSVC CRT has no lstat; Windows symlinks are rare here */
-#else
-    struct stat st;
-    return lstat(p, &st) == 0 && S_ISLNK(st.st_mode);
-#endif
-}
-
 /* Match `segs[i..]` against the tree rooted at `dir`; `prefix` is the matched
  * path so far relative to the glob root. `**` matches zero or more directory
  * levels. A leading-dot entry is skipped unless its segment also starts with
@@ -3813,7 +3905,7 @@ static void zap_glob_rec(const char *dir, const char *prefix, char **segs, int n
                 continue; /* `**` never descends into dotted directories */
             }
             char *full = zap_glob_join(dir, e->d_name);
-            if (zap_glob_is_dir(full) && !zap_glob_is_symlink(full)) {
+            if (zap_glob_is_dir(full) && !zap_fs_is_link(full)) {
                 char *np = zap_glob_join(prefix, e->d_name);
                 zap_glob_rec(full, np, segs, nseg, i, acc);
                 free(np);

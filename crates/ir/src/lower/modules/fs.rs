@@ -330,7 +330,7 @@ fn lower(
         // (dirpath, dirs, files) tuples (the req_headers pattern). copytree is a
         // plain throwing void call.
         "scandir" => lowerer.lower_fs_scandir(a[0]),
-        "walk" => lowerer.lower_fs_walk(a[0]),
+        "walk" => lowerer.lower_fs_walk("zap_fs_walk", a),
         "copytree" => call_void(lowerer, "zap_fs_copytree", a, true),
         _ => return Ok(None),
     }))

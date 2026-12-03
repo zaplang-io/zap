@@ -16349,11 +16349,17 @@ impl<'a> FnLower<'a> {
     /// enumerates it with a count + indexed getters, building one
     /// `(dirpath, dirs, files)` tuple per visited directory. `dirs`/`files` are
     /// `list[str]` the runtime already built, handed back as pointers.
-    fn lower_fs_walk(&mut self, root: Value) -> (Value, Ty) {
+    fn lower_fs_walk(&mut self, symbol: &str, mut args: Vec<Value>) -> (Value, Ty) {
         // Materialise the whole tree into a handle first (raises on an unreadable
         // root), then enumerate it — the arg is the root path, not the handle.
         let handle = self.new_value(Ty::Ptr);
-        self.throwing_call(Some(handle), "zap_fs_walk", vec![root]);
+        if args.len() == 1 {
+            args.push(self.iconst(Ty::I64, 1));
+        }
+        if args.len() == 2 {
+            args.push(self.iconst(Ty::I64, 0));
+        }
+        self.throwing_call(Some(handle), symbol, args);
         // Intern the tuple with the REAL field types — `(str, list[str],
         // list[str])` — not three bare `Ptr`s. `bind_tuple_loop_target` types the
         // destructured `dirs`/`files` from these field types, so a bare `Ptr`

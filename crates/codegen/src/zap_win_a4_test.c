@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <windows.h>
 
 /* The one-object string (RUNTIME-ABI.md, #837/D-0145): header + inline byte
  * payload as a flexible array member, matching the runtime layout so `z->data`
@@ -58,6 +59,8 @@ extern void *zap_os_listdir(void *path);
 extern void *zap_fs_mkdtemp(void);
 extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
 extern int64_t zap_fs_is_dir(void *path);
+extern void *zap_fs_walk(void *root, int64_t topdown, int64_t followlinks);
+extern int64_t zap_fs_walk_count(void *handle);
 extern void zap_fs_write_file(void *path, void *data);
 extern void *zap_fs_read_file(void *path);
 extern int64_t zap_fs_size(void *path);
@@ -168,6 +171,30 @@ int main(void) {
     zap_fs_makedirs(nested, 0777, 1);
     CHECK(zap_fs_is_dir(zap_os_path_join(dir, s("one/two"))),
           "T1 makedirs creates nested entries on a drive-qualified path");
+
+    CHECK(zap_fs_walk_count(zap_fs_walk(dir, 1, 0)) == 3,
+          "T1 walk visits root and both levels of the nested directory");
+    ZapStr *root_path = (ZapStr *)dir;
+    char link[MAX_PATH], target[MAX_PATH], cycle[MAX_PATH];
+    CHECK(root_path->len < MAX_PATH - 20, "T1 temp path fits Windows link test");
+    snprintf(link, sizeof link, "%.*s\\alias", (int)root_path->len, root_path->data);
+    snprintf(target, sizeof target, "%.*s\\one\\two", (int)root_path->len, root_path->data);
+    snprintf(cycle, sizeof cycle, "%s\\loop", target);
+    /* Flag 0x2 enables unprivileged creation when Windows Developer Mode is on. */
+    if (CreateSymbolicLinkA(link, target, SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2) ||
+        CreateSymbolicLinkA(link, target, SYMBOLIC_LINK_FLAG_DIRECTORY)) {
+        CHECK(CreateSymbolicLinkA(cycle, "..\\..", SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2) ||
+              CreateSymbolicLinkA(cycle, "..\\..", SYMBOLIC_LINK_FLAG_DIRECTORY),
+              "T1 create an ancestor symlink");
+        CHECK(zap_fs_walk_count(zap_fs_walk(dir, 1, 0)) == 3,
+              "T1 default walk skips directory reparse points");
+        CHECK(zap_fs_walk_count(zap_fs_walk(dir, 0, 1)) == 4,
+              "T1 following a directory alias still terminates at a cycle");
+        CHECK(RemoveDirectoryA(cycle) && RemoveDirectoryA(link), "T1 remove directory links");
+    } else {
+        CHECK(GetLastError() == ERROR_PRIVILEGE_NOT_HELD, "T1 symlink creation failure");
+        puts("T1 directory links require Windows symlink privileges");
+    }
 
     /* T2 os/env round-trip. */
     zap_os_setenv(s("ZAP_WIN_SMOKE"), s("hello-win"));

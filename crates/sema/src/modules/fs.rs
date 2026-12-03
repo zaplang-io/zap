@@ -56,7 +56,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `for (dirpath, dirs, files) in fs.walk(root)`. dirs/files are the
         // entry names at `dirpath` (sorted); the whole tree is materialised.
         "walk" => {
-            expect_argc(checker, "fs", method, args, 1, span);
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                1,
+                &[Ty::Str, Ty::Bool, Ty::Bool],
+                span,
+            );
             Ty::List(Box::new(Ty::Tuple(vec![
                 Ty::Str,
                 Ty::List(Box::new(Ty::Str)),

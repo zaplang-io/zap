@@ -293,7 +293,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("fs", "lines", &["path"]),
     ("fs", "open_reader", &["path"]),
     ("fs", "scandir", &["path"]),
-    ("fs", "walk", &["root"]),
+    ("fs", "walk", &["root", "topdown", "followlinks"]),
     ("fs", "copytree", &["src", "dst"]),
     // Path matching (#1033, D-0216).
     ("fs", "fnmatch", &["name", "pattern"]),
@@ -758,6 +758,7 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
     ("threading", "Barrier", "action", SeamDefault::None),

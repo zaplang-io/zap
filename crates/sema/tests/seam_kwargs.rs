@@ -762,6 +762,26 @@ fn fs_makedirs_modes_and_existence_keywords() {
 }
 
 #[test]
+fn fs_walk_options_and_root_types() {
+    assert_ok(&prog(
+        r#"    fs.walk(".")
+    fs.walk(".", False, True)
+    fs.walk(followlinks=True, root=".")
+    fs.walk(topdown=False, root=".")"#,
+    ));
+    for (call, code) in [
+        (r#"fs.walk()"#, "ZAP4025"),
+        (r#"fs.walk(followlinks=True)"#, "ZAP4025"),
+        (r#"fs.walk(42)"#, "ZAP4021"),
+        (r#"fs.walk(".", topdown=0)"#, "ZAP4022"),
+        (r#"fs.walk(".", followlinks="yes")"#, "ZAP4022"),
+        (r#"fs.walk(".", onerror=None)"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
 fn fs_write_file_keyword_and_unknown() {
     assert_ok(&prog("    fs.write_file(path=\"/tmp/x\", data=\"hi\")\n"));
     assert_code(

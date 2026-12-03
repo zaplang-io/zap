@@ -80,7 +80,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into()],
         Some(i.into()),
     );
-    cg.declare_rt("zap_fs_walk", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_fs_walk",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt("zap_fs_walk_count", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_walk_dirpath", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_fs_walk_dirs", &[p.into(), i.into()], Some(p.into()));

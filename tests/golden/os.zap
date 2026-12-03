@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 9 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 10 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -533,6 +533,66 @@ def c8_main():
 
     fs.rmtree(root)
 
+# === case: os_walk_links ===
+def c9_main():
+    auto parent = fs.mkdtemp()
+    auto root = parent + "/tree"
+    auto subdir = root + "/sub"
+    fs.makedirs(subdir)
+    fs.write_file(subdir + "/item.txt", "data")
+
+    auto paths = fs.walk(root + "/")
+    print(len(paths))
+    for path, dirs, files in paths:
+        if path == root + "/":
+            print("root")
+        else:
+            print(path == subdir and files == ["item.txt"])
+    for path, dirs, files in fs.walk(topdown=False, root=root):
+        if path == root:
+            print("parent-last")
+        else:
+            print("child-first")
+
+    try:
+        auto _walk = fs.walk(root + "/missing")
+    except FileNotFoundError:
+        print("missing-root")
+
+    if not os.path_isabs("C:/"):
+        process.check_run(["ln", "-s", "sub", root + "/alias"])
+        process.check_run(["ln", "-s", "..", subdir + "/loop"])
+        process.check_run(["ln", "-s", "missing", root + "/broken"])
+
+        auto normal = fs.walk(root + "/")
+        assert len(normal) == 2
+        for path, dirs, files in normal:
+            if path == root + "/":
+                assert dirs == ["alias", "sub"]
+                assert files == ["broken"]
+            else:
+                assert path == subdir
+                assert dirs == ["loop"]
+        auto following = fs.walk(followlinks=True, root=root)
+        assert len(following) == 3
+        for path, dirs, files in following:
+            assert path == root or path == root + "/alias" or path == subdir
+        assert fs.glob(root, "**/item.txt") == ["sub/item.txt"]
+
+        try:
+            fs.copytree(root, parent + "/copy")
+            assert False
+        except OSError:
+            pass
+        os.remove(root + "/broken")
+        try:
+            fs.copytree(root, parent + "/cycle")
+            assert False
+        except OSError as e:
+            assert e.errno.is_some()
+
+    fs.rmtree(parent)
+
 def main():
     print("== case: os_env ==")
     c0_main()
@@ -552,3 +612,5 @@ def main():
     c7_main()
     print("== case: os_makedirs ==")
     c8_main()
+    print("== case: os_walk_links ==")
+    c9_main()

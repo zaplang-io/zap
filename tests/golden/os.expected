@@ -136,3 +136,10 @@ intermediate-file
 invalid-mode
 empty-path
 keep
+== case: os_walk_links ==
+2
+root
+True
+child-first
+parent-last
+missing-root
