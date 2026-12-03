@@ -301,6 +301,10 @@ binary `bytes`, supporting indexing, slicing, concatenation, and equality on
 inferred variables. Streaming hash constructors return opaque handles for
 `crypto.update`/`digest`/`hexdigest`; hex APIs return text.
 
+For grouped lowercase hex, use `hex.encode(data, sep=":", bytes_per_sep=2)`.
+`hex.encode` and `hex.decode` accept strings, bytes, bytearrays, and byte views.
+`crypto.hex` and `crypto.unhex` expose the same codecs.
+
 Both RSA sign APIs return binary `bytes`, supporting indexing, slicing,
 concatenation, and equality on inferred signature variables.
 

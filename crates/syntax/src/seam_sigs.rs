@@ -26,12 +26,9 @@
 //! dispatch does the binding, so the per-method `check`/`lower` bodies are
 //! untouched (they keep doing arity + type checks on the normalized args).
 //!
-//! **Convention for the rows.** Parameters are listed in declared positional
-//! order; any optional parameters must come **last** (the binder rejects an
-//! omitted parameter that is followed by a supplied one, so only trailing
-//! parameters may be dropped — which matches every current seam method, whose
-//! optionals are the trailing `level`/`headers`). A method with an *interior*
-//! optional would need a richer per-parameter model; none exists today. A
+//! **Convention for the rows.** List parameters in positional order. Trailing
+//! optional parameters can be omitted. Register defaults for interior optional
+//! parameters in SEAM_METHOD_DEFAULTS. A
 //! method with **no** row keeps the legacy positional-only behavior (names
 //! ignored), so migration is incremental and the eventual global default of
 //! *"an un-listed method rejects keywords"* can be turned on once every
@@ -169,7 +166,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("base64", "urlsafe_encode_nopad", &["data"]),
     ("base64", "decode", &["data"]),
     ("base64", "urlsafe_decode", &["data"]),
-    ("hex", "encode", &["data"]),
+    ("hex", "encode", &["data", "sep", "bytes_per_sep"]),
+    ("crypto", "hex", &["data", "sep", "bytes_per_sep"]),
     ("hex", "decode", &["data"]),
     ("hash", "crc32c", &["data"]),
     // ---- json / yaml (tickets #100/#149): serialize / deserialize ----
@@ -717,6 +715,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
 pub enum SeamDefault {
     /// An absent value for an optional parameter.
     None,
+    /// Absence when the API has no source-level value for the default.
+    Omitted,
     /// An empty `dict` display (`{}`): the default for an omitted `headers` map,
     /// which the runtime treats as "no caller headers".
     EmptyDict,
@@ -737,6 +737,18 @@ pub enum SeamDefault {
     Bool(bool),
 }
 
+// The parser cannot produce a name starting with '$'. Keep the omitted
+// slot distinct from every source expression, including an explicit None.
+const OMITTED_SEAM_ARGUMENT: &str = "$seam_omitted";
+
+pub fn omitted_seam_expr(span: crate::span::Span) -> crate::ast::Expr {
+    crate::ast::Expr::Name(OMITTED_SEAM_ARGUMENT.to_string(), span)
+}
+
+pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
+    matches!(expr, crate::ast::Expr::Name(name, _) if name == OMITTED_SEAM_ARGUMENT)
+}
+
 /// Parameters that carry a [`SeamDefault`], keyed by `(module, method,
 /// parameter)`. A parameter absent from this table has no default: if it is an
 /// interior hole the binder rejects the call as before. Only interior optionals
@@ -744,6 +756,8 @@ pub enum SeamDefault {
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
     ("threading", "Barrier", "action", SeamDefault::None),
+    ("hex", "encode", "sep", SeamDefault::Omitted),
+    ("crypto", "hex", "sep", SeamDefault::Omitted),
     // `argparse.ArgumentParser(prog="", description="")` (#997, D-0238): both
     // optional, so `prog` must default when a caller supplies only
     // `description=` by keyword (`description` is trailing, filled in lowering).

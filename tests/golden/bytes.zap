@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 4 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 5 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -124,6 +124,79 @@ def c3_main():
     auto ok = bytes.maketrans(b"a", b"Z")
     print(str(b"banana".translate(ok), "utf-8"))  # bZnZnZ
 
+def hex_arg_data() -> bytes:
+    print("data")
+    return b"abc"
+
+
+def hex_arg_sep() -> str:
+    print("sep")
+    return ":"
+
+
+def hex_arg_count() -> int64:
+    print("count")
+    return -2
+
+
+def hex_grouping():
+    auto data = bytes([240, 241, 242, 243, 244, 245])
+    int64 smallest = -9223372036854775807 - 1
+    int64 largest = 9223372036854775807
+    assert hex.encode(data, "-") == "f0-f1-f2-f3-f4-f5"
+    assert hex.encode(data, "_", 2) == "f0f1_f2f3_f4f5"
+    assert hex.encode(data, ":", 4) == "f0f1:f2f3f4f5"
+    assert hex.encode(data, ":", -4) == "f0f1f2f3:f4f5"
+    assert hex.encode(data, ":", 0) == "f0f1f2f3f4f5"
+    assert hex.encode(data, bytes_per_sep=2) == "f0f1f2f3f4f5"
+    assert hex.encode(data, ":", smallest) == "f0f1f2f3f4f5"
+    assert hex.encode(data, ":", largest) == "f0f1f2f3f4f5"
+    assert hex.encode(data, ":", len(data)) == "f0f1f2f3f4f5"
+    assert hex.encode(b"", ":") == ""
+    assert hex.encode(b"a", ":") == "61"
+    assert hex.encode(data, b".") == "f0.f1.f2.f3.f4.f5"
+    assert hex.encode(b"ab", b"\x00") == "61\x0062"
+    assert hex.encode("é", ":") == "c3:a9"
+    assert hex.encode(bytearray(data), "_", 2) == "f0f1_f2f3_f4f5"
+    assert hex.encode(bytearray(), ":") == ""
+    auto view = data.view(1, 5).view(1, 3)
+    assert hex.encode(view, b":") == "f2:f3"
+    assert hex.encode(data.view(2, 2), b":") == ""
+    assert hex.decode(bytearray(b"f0F1")) == data[:2]
+    assert hex.decode(bytearray()) == b""
+    assert hex.decode(b"xF0f1y".view(1, 5)) == data[:2]
+    assert hex.decode(b"x".view(1, 1)) == b""
+    assert crypto.hex(bytearray(data), bytes_per_sep=-4, sep=":") == "f0f1f2f3:f4f5"
+    assert crypto.hex(data=view, bytes_per_sep=1) == "f2f3"
+    assert crypto.unhex(bytearray(b"F0f1")) == data[:2]
+    assert crypto.unhex(b"xF0f1y".view(1, 5)) == data[:2]
+    assert hex.encode(bytes_per_sep=hex_arg_count(), sep=hex_arg_sep(), data=hex_arg_data()) == "6162:63"
+
+    for sep in ["", "--", "é"]:
+        try:
+            hex.encode(b"", sep)
+            assert False
+        except ValueError:
+            pass
+    try:
+        crypto.hex(data, b"\xff", 0)
+        assert False
+    except ValueError:
+        pass
+    for invalid in [b"a", b"zz", b" 6162 ", b"61  62"]:
+        try:
+            hex.decode(bytearray(invalid))
+            assert False
+        except Exception:
+            pass
+        try:
+            crypto.unhex(invalid.view())
+            assert False
+        except Exception:
+            pass
+    print("hex grouping ok")
+
+
 def main():
     print("== case: bytes_basics ==")
     c0_main()
@@ -133,3 +206,5 @@ def main():
     c2_main()
     print("== case: bytes_translate_reject ==")
     c3_main()
+    print("== case: hex_grouping ==")
+    hex_grouping()

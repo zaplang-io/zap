@@ -2959,3 +2959,41 @@ fn threading_extra_constructors_and_properties_are_typed() {
         assert!(!errors.is_empty(), "expected a diagnostic for {body}");
     }
 }
+
+#[test]
+fn hex_codecs_bind_separator_keywords_and_accept_binary_buffers() {
+    for encode in ["hex.encode", "crypto.hex"] {
+        for args in [
+            "data=\"café\"",
+            "bytearray(b\"abc\"), b\":\", -2",
+            "bytes_per_sep=2, data=b\"abc\".view(1, 3)",
+            "bytes_per_sep=-2, sep=\":\", data=b\"abc\"",
+        ] {
+            assert_ok(&prog(&format!("    str out = {encode}({args})\n")));
+        }
+        for (args, code) in [
+            ("", "ZAP4025"),
+            ("sep=\":\", bytes_per_sep=2", "ZAP4025"),
+            ("b\"abc\", \":\", 2, 3", "ZAP4025"),
+            ("42", "ZAP4024"),
+            ("b\"abc\", 1", "ZAP4024"),
+            ("b\"abc\", sep=None", "ZAP4024"),
+            ("b\"abc\", bytes_per_sep=1.5", "ZAP4024"),
+            ("b\"abc\", sepp=\":\"", "ZAP4023"),
+            ("b\"abc\", \":\", sep=\".\"", "ZAP4023"),
+        ] {
+            assert_code(&prog(&format!("    auto out = {encode}({args})\n")), code);
+        }
+    }
+
+    for decode in ["hex.decode", "crypto.unhex"] {
+        for data in ["bytearray(b\"61\")", "b\"x61y\".view(1, 3)"] {
+            assert_ok(&prog(&format!("    bytes out = {decode}({data})\n")));
+        }
+        assert_code(&prog(&format!("    auto out = {decode}(1)\n")), "ZAP4024");
+        assert_code(
+            &prog(&format!("    auto out = {decode}(b\"61\", \":\")\n")),
+            "ZAP4025",
+        );
+    }
+}

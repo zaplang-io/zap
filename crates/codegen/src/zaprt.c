@@ -14164,6 +14164,7 @@ int64_t zap_signal_selftest(void) {
  * reuses the `ZapStr` layout, the slice helpers, and the `zap_desc_bytearray`
  * descriptor defined below. */
 #include "runtime/bytearray.inc.c"
+#include "runtime/hex.inc.c"
 
 /* `with pin(ba) as p:` for a `bytearray` (FFI-4 #544). Defined here, after the
  * `ZapByteArray` struct is in scope. Unlike `bytes`/`str` (an inline

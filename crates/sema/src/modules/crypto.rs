@@ -130,10 +130,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // One-shot hashing: crypto.<algo>(data: str|bytes) -> str (hex digest).
         // sha384/sha224 (#765) complete the SHA-2 family (truncated SHA-512/256);
         // sha3_256/sha3_512/blake2b/blake2s (#770) are the OpenSSL-backed SHA-3
-        // and BLAKE2 families. crypto.hex(data) (#771) is the general lowercase
-        // hex encoder (like Python bytes.hex()), the same str result shape.
+        // and BLAKE2 families.
         "sha256" | "sha512" | "sha1" | "md5" | "sha384" | "sha224" | "sha3_256" | "sha3_512"
-        | "blake2b" | "blake2s" | "hex" => {
+        | "blake2b" | "blake2s" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -610,11 +609,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Str)
         }
-        // Encoding helpers (#771): crypto.unhex(s) and crypto.b64url_decode(s)
-        // decode text to bytes; crypto.b64url_encode(data) encodes bytes to an
-        // unpadded URL-safe base64 str. (crypto.hex is folded into the one-shot
-        // str-returning arm above.) All take a single str|bytes argument.
-        "unhex" | "b64url_decode" => {
+        // Hex aliases use the same signatures and input types as the hex module.
+        "hex" => Some(super::hex::check_encode(checker, "crypto.hex", args, span)),
+        "unhex" => Some(super::hex::check_decode(
+            checker,
+            "crypto.unhex",
+            args,
+            span,
+        )),
+        "b64url_decode" => {
             expect_argc(checker, "crypto", method, args, 1, span);
             if let Some(a) = args.first() {
                 expect_data(checker, method, a);

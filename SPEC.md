@@ -2518,8 +2518,20 @@ HTTP `Date`, and similar, from a UTC `DateTime` without run-time string slicing.
 and `urlsafe_encode_nopad` cover the standard and URL-safe alphabets with and
 without `=` padding; `base64.decode(s)` and `base64.urlsafe_decode(s)` return
 `bytes` and tolerate missing padding (both accept either alphabet).
-`hex.encode(data)` is lowercase hex and `hex.decode(s)` parses `[0-9a-fA-F]`
-(even length). Malformed codec input raises a catchable exception. Together with
+`hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
+`hex.decode(data)` returns `bytes` and requires a contiguous, even-length
+sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and
+`bytesview`. Text input supplies its UTF-8 bytes, and a view supplies its
+window. `crypto.hex` and `crypto.unhex` share these behaviors.
+
+`sep` and `bytes_per_sep` also bind by keyword. A supplied separator must be
+one ASCII character in a `str` or `bytes` value (invalid values raise
+`ValueError`). The signed 64-bit group size defaults to `1`. Positive values
+count from the right, negative values count from the left, and `0` disables
+grouping. An omitted separator also disables grouping. Malformed strict
+decode input raises a catchable exception.
+
+Together with
 `crypto` (SHA-256/HMAC over `str`/`bytes`), these cover request-body, checksum
 and SigV4 payload-hashing needs.
 

@@ -393,12 +393,13 @@ is likewise unpadded. The padded, standard variants remain available through the
 `base64.urlsafe_b64*` exactly); `crypto.b64url_*` is the unpadded convenience for
 callers holding a digest or key as `bytes`.
 
-**Faithful (no divergence):** `crypto.hex` / `crypto.unhex` match Python's
-lowercase `bytes.hex()` / `binascii.hexlify` and the strict `bytes.fromhex`
-decode (odd length or non-hex → `ValueError`); `crypto.token_hex` and
-`crypto.token_urlsafe` match `secrets.token_hex` / `secrets.token_urlsafe`. All
-of these live under the Zap-only `crypto` namespace (Python has no `crypto`
-module), so they are additive surface, not behavioral changes.
+`hex.encode` and its alias `crypto.hex` return lowercase `str`, as Python's
+`bytes.hex()` does. They accept UTF-8 text as well as binary buffers and
+support Python-style `sep` and `bytes_per_sep` grouping.
+`hex.decode` and `crypto.unhex` require contiguous pairs of hex digits, as
+`binascii.unhexlify` does. Malformed input currently raises `Exception` in
+Zap (#1926). `crypto.token_hex` and `crypto.token_urlsafe` match
+`secrets.token_hex` and `secrets.token_urlsafe`.
 
 ### `decimal.Decimal` (#981, #981)
 

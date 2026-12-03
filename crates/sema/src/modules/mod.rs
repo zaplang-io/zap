@@ -28,6 +28,7 @@ fn seam_default_arg(def: SeamDefault, span: Span) -> Arg {
         SeamDefault::None => Expr::None(span),
         // `{}` — an empty dict display; infers to `dict[?, ?]` and lowers to an
         // empty dict (the runtime reads it as "no caller headers").
+        SeamDefault::Omitted => zapc_syntax::seam_sigs::omitted_seam_expr(span),
         SeamDefault::EmptyDict => Expr::Dict(Vec::new(), span),
         // A float literal (its raw lexeme), e.g. `math.isclose`'s `rel_tol=1e-9`.
         SeamDefault::Float(lexeme) => Expr::Float(lexeme.to_string(), span),
