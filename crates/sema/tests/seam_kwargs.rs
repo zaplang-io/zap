@@ -613,6 +613,107 @@ fn os_unknown_keyword_rejected() {
 }
 
 #[test]
+fn os_arguments_match_user_function_type_diagnostics() {
+    let methods: &[(&str, &[&str])] = &[
+        ("getenv", &["name"]),
+        ("hasenv", &["name"]),
+        ("setenv", &["name", "value"]),
+        ("chdir", &["path"]),
+        ("mkdir", &["path"]),
+        ("remove", &["path"]),
+        ("rmdir", &["path"]),
+        ("listdir", &["path"]),
+        ("path_join", &["a", "b"]),
+        ("path_exists", &["path"]),
+        ("path_basename", &["path"]),
+        ("path_dirname", &["path"]),
+        ("path_split", &["path"]),
+        ("path_splitext", &["path"]),
+        ("path_isabs", &["path"]),
+        ("path_expanduser", &["path"]),
+        ("path_normpath", &["path"]),
+        ("path_abspath", &["path"]),
+        ("path_realpath", &["path"]),
+        ("path_relpath", &["path", "start"]),
+    ];
+    let values = [
+        ("1", "int"),
+        ("3.5", "float"),
+        ("True", "bool"),
+        ("xs", "list[str]"),
+        ("maybe", "Optional[str]"),
+        ("record", "Item"),
+        ("raw", "bytes"),
+    ];
+    let setup = r#"struct Item:
+    int64 value
+
+def f():
+    list[str] xs = ["x"]
+    Optional[str] maybe = None
+    auto record = Item(1)
+    bytes raw = b"x"
+"#;
+    let mut positive = setup.to_owned();
+    let mut negative = setup.to_owned();
+    let mut expected = Vec::new();
+    for &(method, names) in methods {
+        for keywords in [false, true] {
+            let call = |args: &[&str]| {
+                let mut parts: Vec<_> = args
+                    .iter()
+                    .zip(names)
+                    .map(|(arg, name)| {
+                        if keywords {
+                            format!("{name}={arg}")
+                        } else {
+                            (*arg).to_owned()
+                        }
+                    })
+                    .collect();
+                if keywords {
+                    parts.reverse();
+                }
+                format!("    os.{method}({})\n", parts.join(", "))
+            };
+            positive.push_str(&call(&vec![r#""x""#; names.len()]));
+            for (slot, name) in names.iter().enumerate() {
+                for (value, ty) in values {
+                    let mut args = vec![r#""x""#; names.len()];
+                    args[slot] = value;
+                    negative.push_str(&call(&args));
+                    let (code, argument) = if keywords {
+                        ("ZAP4022", format!("keyword argument '{name}'"))
+                    } else {
+                        ("ZAP4021", format!("argument {}", slot + 1))
+                    };
+                    expected.push((
+                        code.to_owned(),
+                        format!("{argument} to 'os.{method}' has type {ty}, expected str"),
+                    ));
+                }
+            }
+        }
+    }
+    assert_ok(&positive);
+    let mut actual = sema_errors(&negative);
+    // Reordered keywords may be diagnosed in parameter order.
+    actual.sort();
+    expected.sort();
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn os_argument_count_and_names_still_checked() {
+    for call in ["os.getcwd(1)", "os.chdir()", r#"os.setenv("x")"#] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4025");
+    }
+    for call in [r#"os.chdir(bad="x")"#, r#"os.chdir("x", path="y")"#] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4023");
+    }
+}
+
+#[test]
 fn fs_write_file_keyword_and_unknown() {
     assert_ok(&prog("    fs.write_file(path=\"/tmp/x\", data=\"hi\")\n"));
     assert_code(
