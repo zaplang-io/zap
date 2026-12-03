@@ -19,3 +19,8 @@ path = "src/lib.rs"
 
 [dependencies]
 zapc_syntax = { path = "../syntax" }
+# The closed numeric-array element dtype (`Dtype`) is shared with the ZIR, so
+# the first-class `array[dtype]` sema type (#2291, RFC #2290) reuses it rather
+# than duplicating the enum. `ir_core` is a dependency-free leaf crate, so this
+# introduces no cycle (it does not, and must not, depend on the type model).
+zapc_ir_core = { path = "../ir_core" }

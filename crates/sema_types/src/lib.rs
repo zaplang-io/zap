@@ -13,6 +13,14 @@ use std::collections::{HashMap, HashSet};
 use zapc_syntax::ast::{BinOp, Type};
 use zapc_syntax::span::Span;
 
+/// The closed numeric-array element dtype, re-exported from the ZIR's
+/// [`zapc_ir_core::Dtype`] (#2291, RFC #2290). The first-class `array[dtype]`
+/// sema type [`Ty::Array`] carries an `Option<Dtype>` over exactly this enum, so
+/// the element vocabulary is shared with the lowering rather than duplicated —
+/// `array[dtype]`, not an arbitrary `Array[T]` (object sequences stay
+/// [`Ty::List`]). Downstream names it as `zapc_sema_types::Dtype`.
+pub use zapc_ir_core::Dtype;
+
 /// Which streaming-crypto context family an opaque [`Ty::CryptoCtx`] handle
 /// belongs to (#1942). Two handles of different kinds are distinct types (an
 /// HMAC context cannot stand in for a hash context and vice versa), which is
@@ -161,6 +169,32 @@ pub enum Ty {
     /// field-based `Atomic[T]` (D-0066) cannot express. A GC-managed reference
     /// type; `@shareable` so it may back a mutable module global (D-0113).
     AtomicArray(Box<Ty>),
+    /// A first-class numeric array `array[dtype]` (#2291, RFC #2290, epic #2294),
+    /// carrying its element [`Dtype`] **precisely at the leaves and decaying to
+    /// unknown on flow** ("carry at leaves, decay on flow").
+    ///
+    /// - `Some(d)` — a **leaf** whose dtype is certain: an `array[d]([...])`
+    ///   literal, a binding/parameter/return annotated `array[d]`, or (when that
+    ///   construct exists) a dtype cast `array(x, dtype=d)`.
+    /// - `None` — a **dtype-unknown** array: the result of any operation this
+    ///   phase does not statically type (slice, transpose, reshape, `a OP b`,
+    ///   `a OP scalar`, a reduction, an array from a non-annotated call). This is
+    ///   the *decay state* and behaves **exactly like the pre-#2291 loose array**
+    ///   (which erased to [`Ty::Unknown`]).
+    ///
+    /// The design is **strictly more precise, never more restrictive** than the
+    /// erase-to-`Unknown` model it replaces (#24): `Array(Some(d))` is assignable
+    /// to `Array(None)` and to every context that accepted a loose array, and
+    /// `Array(None)` is interchangeable with the old `Unknown` array. The ONE new
+    /// diagnostic is a dtype **mismatch between two KNOWN leaves** (`array[f64] a
+    /// = array[i32]([...])`) — the equal-dtype rule in [`assignable`] — never
+    /// inside array arithmetic (which decays to `Array(None)` first).
+    ///
+    /// Codegen/runtime are unchanged: the ZIR `zapc_ir_core::Ty::Array(Dtype,
+    /// rank)` stays authoritative and the lowering already has the dtype, so this
+    /// is a front-end-typing-only refinement. No rank and no promotion lattice in
+    /// Phase 1 (deferred to #2293 / #2292).
+    Array(Option<Dtype>),
     /// A coroutine-local execution-context variable `ContextVar[T]` (#1237,
     /// PROVISIONAL): a key under which a typed value is bound for the *current*
     /// coroutine and read by deep callees across suspension/resumption and
@@ -503,6 +537,12 @@ impl Ty {
             }
             Ty::Chan(t) => format!("channel[{}]", t.display()),
             Ty::AtomicArray(t) => format!("AtomicArray[{}]", t.display()),
+            // A first-class numeric array (#2291): a known-dtype leaf prints its
+            // element spelling (`array[f64]`), a decayed/unknown-dtype array the
+            // bare keyword (`array`), exactly the loose array a diagnostic named
+            // before #2291.
+            Ty::Array(Some(d)) => format!("array[{}]", d.suffix()),
+            Ty::Array(None) => "array".into(),
             Ty::ContextVar(t) => format!("ContextVar[{}]", t.display()),
             Ty::CtxToken => "ContextToken".into(),
             // The opaque HMAC handle (#1942) names the surface it comes from, so
@@ -682,6 +722,14 @@ impl Ty {
             // old `Ty::Unknown` modeling did). Its IR type is reconstructed from
             // `zapc_ir_core::Ty::Func` on the lowering side, not through this path.
             Ty::Func(_) => return None,
+            // A numeric array (#2291) does NOT bridge into monomorphization:
+            // before #2291 an array erased to `Ty::Unknown`, which fails closed
+            // here, so no mono instance was ever minted over an array element.
+            // Returning `None` preserves that exactly (the ZIR carries the dtype
+            // on the lowering side), rather than newly minting an untested
+            // `Foo$array`-style instance from the leaf dtype. (Phase 1 keeps the
+            // old Unknown-array mangling; #2293 may revisit if a need appears.)
+            Ty::Array(_) => return None,
             Ty::Unit | Ty::StrView | Ty::BytesView | Ty::Match | Ty::Py | Ty::Unknown => {
                 return None
             }
@@ -903,6 +951,26 @@ fn optional_payload_assignable(a: &Ty, b: &Ty) -> bool {
 pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if from == to {
         return true;
+    }
+    // Numeric arrays (#2291, RFC #2290). This is the ONLY place #2291 adds a new
+    // diagnostic, and it fires in exactly ONE shape: two arrays whose dtypes are
+    // BOTH known and DIFFER (`array[f64] a = array[i32]([...])`). The equal-dtype
+    // case is already admitted by the `from == to` fast path above, so reaching
+    // here with two `Some` means the dtypes differ → reject. Every OTHER array
+    // pairing stays as permissive as the pre-#2291 loose (`Unknown`) array was,
+    // so no valid program is newly rejected (the strictly-more-precise invariant):
+    //   - `Array(None)` on either side is the decay state ≡ the old `Unknown`
+    //     array, a wildcard;
+    //   - an array paired with ANY non-array type widens in both directions,
+    //     exactly as the old `Unknown`-typed array did (`int64 x = <array>` and
+    //     an array into a loose slot both type-checked before #2291).
+    // Only the two-known-leaf mismatch is new, and only where a concrete dtype
+    // was actually requested — never inside array arithmetic, which decays to
+    // `Array(None)` before any assignability check.
+    match (from, to) {
+        (Ty::Array(Some(a)), Ty::Array(Some(b))) => return a == b,
+        (Ty::Array(_), _) | (_, Ty::Array(_)) => return true,
+        _ => {}
     }
     if matches!(from, Ty::Unknown | Ty::Py) || matches!(to, Ty::Unknown | Ty::Py) {
         // Python handles (D-0012) are dynamic: values marshal across the

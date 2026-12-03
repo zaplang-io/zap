@@ -5251,15 +5251,27 @@ impl Checker {
                     Ty::List(Box::new(el))
                 }
                 "array" => {
-                    // Numeric arrays (ticket #24) are typed loosely for now:
-                    // element/dtype typing stays `Unknown` so array programs
-                    // type-check without false errors (modeling them as lists
-                    // would wrongly reject `array * array`). The ZIR lowering
-                    // carries the precise dtype.
-                    for a in args {
-                        let _ = self.resolve_type(a);
+                    // A numeric array `array[dtype]` (#2291, RFC #2290) is a
+                    // first-class dtype-carrying type that is PRECISE AT THE LEAF
+                    // and DECAYS TO UNKNOWN ON FLOW. An annotated binding /
+                    // parameter / return `array[dtype]` is a leaf, so when the
+                    // single argument is one of the closed numeric dtypes it gives
+                    // a known-dtype leaf `Array(Some(d))`; a bare `array` (no
+                    // argument) or a non-dtype argument decays to `Array(None)` —
+                    // the loose array that behaves EXACTLY like the pre-#2291
+                    // `Ty::Unknown` erasure (#24: modeling an array like a list
+                    // would wrongly reject `array * array`). The ZIR lowering's
+                    // `Ty::Array(Dtype, rank)` stays authoritative; this leaf
+                    // dtype is front-end typing only (better diagnostics + the
+                    // typed-pin read #2246 builds on).
+                    let mut dtype = None;
+                    for (i, a) in args.iter().enumerate() {
+                        let at = self.resolve_type(a);
+                        if i == 0 {
+                            dtype = ty_to_dtype(&at);
+                        }
                     }
-                    Ty::Unknown
+                    Ty::Array(dtype)
                 }
                 "dict" => {
                     let k = args
@@ -8715,6 +8727,9 @@ impl Checker {
                 | Ty::List(_)
                 | Ty::Dict(_, _)
                 | Ty::Set(_)
+                // A numeric array renders through the Display protocol, exactly
+                // as the pre-#2291 loose (`Unknown`) array did in an f-string.
+                | Ty::Array(_)
         ) && !ty.is_numeric()
         {
             self.error(
@@ -9038,6 +9053,14 @@ impl Checker {
                 if let Some(ty) = self.check_struct_unary(*op, &t, *span) {
                     return ty;
                 }
+                // A unary operator on an array DECAYS to `Array(None)` (#2291):
+                // `-a` negates element-wise and `~m` inverts a boolean mask
+                // (#510), both yielding a dtype-unknown array — exactly the loose
+                // result the pre-#2291 `Unknown` array produced, now typed. No
+                // scalar "needs a number/integer" error ever fires for an array.
+                if matches!(t, Ty::Array(_)) && matches!(op, UnOp::Neg | UnOp::Pos | UnOp::BitNot) {
+                    return Ty::Array(None);
+                }
                 match op {
                     UnOp::Not => Ty::Bool,
                     UnOp::Neg | UnOp::Pos => {
@@ -9226,9 +9249,14 @@ impl Checker {
                 }
                 // A comparison against a loose (array) operand is itself loose
                 // (#510): `a > 3` on an `array` is a boolean *mask*, not a scalar
-                // bool, so it must stay `Unknown` to combine with `& | ~` and to
-                // index. Concrete scalar comparisons remain a strict `bool`.
-                if tys.iter().any(|t| matches!(t, Ty::Unknown)) {
+                // bool, so it must stay array-typed to combine with `& | ~` and to
+                // index. A known-dtype array decays here to a mask `Array(None)`
+                // (#2291), and an `Unknown` operand (an earlier error / genexpr)
+                // stays `Unknown`; either is interchangeable downstream. Concrete
+                // scalar comparisons remain a strict `bool`.
+                if tys.iter().any(|t| matches!(t, Ty::Array(_))) {
+                    Ty::Array(None)
+                } else if tys.iter().any(|t| matches!(t, Ty::Unknown)) {
                     Ty::Unknown
                 } else {
                     Ty::Bool
@@ -9270,10 +9298,42 @@ impl Checker {
                         }
                     }
                 }
-                self.infer(index);
+                let index_ty = self.infer(index);
                 // Indexing overloading (D-0047): `a[i]` -> `a.__getitem__(i)`.
                 if self.struct_info(&b).is_some() {
                     return self.op_result(&b, "__getitem__", "Index", "[]", *span);
+                }
+                // Indexing a numeric array (#2291). A SCALAR integer index `a[i]`
+                // on a known-dtype array reads one element back, so it yields the
+                // scalar `Ty` of that dtype (`array[f64]` → `float64`,
+                // `array[i32]` → `int64`, matching the get-ABI — see
+                // `dtype_scalar_ty`); on a decayed array it is `Unknown`. EVERY
+                // other array index — a boolean-mask / fancy integer-array gather,
+                // a slice spec, or a multi-axis tuple (`a[mask]`, `m[:, 1]`,
+                // `m[2, ::2]`) — produces another array and so DECAYS to
+                // `Array(None)` (rank/shape are not static in Phase 1). This is at
+                // least as permissive as the pre-#2291 `Unknown` fall-through for
+                // every form, and only ADDS the scalar-leaf precision. (`a[i:j]`
+                // slices parse as `Expr::Slice`, handled separately below.)
+                if matches!(b, Ty::Array(_)) {
+                    // Indexing a numeric array (#2291). Phase 1 carries NO rank,
+                    // so a plain integer index `a[i]` is ambiguous — on a 1-D
+                    // array it names a scalar element, but on an N-D array it is a
+                    // rank-reduced sub-array (`m[1]` is a row, per SPEC §15) — and
+                    // a multi-axis subscript (`m[i, j]` vs `m[:, j]`) is likewise
+                    // scalar-or-array depending on rank/kind. Narrowing either to
+                    // a scalar would wrongly reject `m[1].ndim`, so those stay
+                    // `Unknown` (exactly the pre-#2291 loose result), pending rank
+                    // tracking (#2293). Only an index that is ITSELF an array — a
+                    // boolean mask (`a[a > 3]`) or a fancy integer-array gather
+                    // (`a[array[i64]([...])]`) — provably yields an array at ANY
+                    // rank, so it soundly decays to `Array(None)`. (`a[i:j]`
+                    // slices parse as `Expr::Slice`, handled below.)
+                    return if matches!(index_ty, Ty::Array(_)) {
+                        Ty::Array(None)
+                    } else {
+                        Ty::Unknown
+                    };
                 }
                 match b {
                     Ty::List(t) => *t,
@@ -9320,10 +9380,12 @@ impl Checker {
                     self.infer(part);
                 }
                 match b {
-                    // A `list[T]` slice is a `list[T]` copy (D-0030). An
-                    // `array[T]` slice is a view of the same type, but arrays are
-                    // typed loosely (ticket #24), so the base is already
-                    // `Unknown` and falls through below.
+                    // An `array` slice `a[i:j]` is a view of the parent, but rank
+                    // and shape are not static in Phase 1 (#2291), so it DECAYS to
+                    // a dtype-unknown array `Array(None)` — the loose array the
+                    // pre-#2291 `Unknown` erasure already produced here.
+                    Ty::Array(_) => Ty::Array(None),
+                    // A `list[T]` slice is a `list[T]` copy (D-0030).
                     // A `tuple[T]` slice is a `tuple[T]` (#1475), like a list copy.
                     Ty::List(_) | Ty::VarTuple(_) => b,
                     Ty::Str => Ty::Str,
@@ -9631,6 +9693,23 @@ impl Checker {
 
     fn arith_result(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Ty {
         use BinOp::*;
+        // Numeric arrays DECAY ON FLOW (#2291, RFC #2290): any binary operation
+        // with an array operand — element-wise arithmetic (`a + b`, `a * 2.0`),
+        // a comparison/mask (`a > 3`), a bitwise mask combinator (`m1 & m2`), a
+        // reduction helper, `@` matmul — yields a dtype-unknown array
+        // `Array(None)`. Phase 1 does NO dtype promotion (`array[i32] *
+        // array[f64]` is `Array(None)`, not a promoted leaf — that is Phase 2,
+        // #2292). This single guard replaces the scattered `matches!(_,
+        // Ty::Unknown) => Ty::Unknown` array handling the loose-array model used:
+        // it is reached only AFTER operator-overload dispatch (`check_struct_binop`
+        // runs first, so a user `__add__` still wins) and it NEVER emits the
+        // signed/unsigned (ZAP4015) or "needs numbers" (ZAP4012) scalar errors for
+        // an array, exactly as the pre-#2291 `Unknown` array never did. Because
+        // the result is `Array(None)` (not a known leaf), no dtype-mismatch
+        // diagnostic can ever fire inside array arithmetic.
+        if matches!(l, Ty::Array(_)) || matches!(r, Ty::Array(_)) {
+            return Ty::Array(None);
+        }
         let numeric = (l.is_numeric() || matches!(l, Ty::Unknown))
             && (r.is_numeric() || matches!(r, Ty::Unknown));
         // Reject mixing a concrete unsigned operand with a concrete *signed*
@@ -10019,6 +10098,12 @@ impl Checker {
             // 0..=255 (#1385), byte-wise like `bytes`.
             Ty::ByteArray => Some(Ty::Int64),
             Ty::Unknown | Ty::Py => Some(Ty::Unknown),
+            // A numeric array iterates loosely (#2291): element-wise, yielding an
+            // `Unknown` element exactly as the pre-#2291 `Unknown` array did (the
+            // ZIR computes the real per-element scalar). This keeps `sum(a)`,
+            // `min(a)`/`max(a)`, `for x in a`, and array comprehensions accepting
+            // an array argument, decaying its dtype on the reduction/iteration.
+            Ty::Array(_) => Some(Ty::Unknown),
             // A value typed as the built-in generic `Iterator[T]` / `Iterable[T]`
             // interface (#1382 phase 1, RFC #1417) iterates at element type `T`:
             // the instantiation's single argument (#1428 carries it on the type).
@@ -11153,7 +11238,15 @@ impl Checker {
                 // its `Ty::Array` dtype/rank (contiguity is a runtime check, since a
                 // strided view is not statically known). `Ty::Unknown` also keeps
                 // `pin` permissive for other not-yet-precisely-typed operands.
-                let pinnable = matches!(at, Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Unknown);
+                // Since #2291 a numeric array reaches here as `Ty::Array(_)` (a
+                // known-dtype leaf `array[f64]` or a decayed `Array(None)`), where
+                // before it was `Ty::Unknown`; both are accepted, so pin of an
+                // array is unchanged. This leaf dtype is exactly the read #2246
+                // builds `p.ptr : cptr[T]` on.
+                let pinnable = matches!(
+                    at,
+                    Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Array(_) | Ty::Unknown
+                );
                 if !pinnable {
                     self.error(
                         ErrorCode::ZAP5146,
@@ -11489,7 +11582,16 @@ impl Checker {
                         self.error(ErrorCode::ZAP4028, "array construction supports only a (possibly nested) list literal, not a list variable or iterable".to_string(), expr_span(&a.value));
                     }
                 }
-                return Ty::Unknown;
+                // An `array[dtype]([...])` literal is a LEAF (#2291): its dtype is
+                // written explicitly, so it produces the known-dtype leaf
+                // `Array(Some(d))`. An unsupported dtype (already diagnosed
+                // ZAP4028 above) has no `Dtype`, so it decays to `Array(None)` —
+                // the loose array, identical to the pre-#2291 `Unknown`.
+                let dtype = match index.as_ref() {
+                    Expr::Name(n, _) => array_dtype_from_name(n),
+                    _ => None,
+                };
+                return Ty::Array(dtype);
             }
             // Array constructors `zeros[T](shape)` / `ones` / `full[T](shape, v)` /
             // `arange[T](...)` / `linspace[T](...)` (#504, D-0167). Validate the
@@ -12231,7 +12333,10 @@ impl Checker {
                     let seq_ty = self.infer(&positionals[0].value);
                     let elem_ty = match &seq_ty {
                         Ty::List(e) => (**e).clone(),
-                        Ty::Unknown => Ty::Unknown,
+                        // A numeric array is an iterable (#2291); `min(a)`/`max(a)`
+                        // reduce it to a loose scalar, exactly as the pre-#2291
+                        // `Unknown` array did (the ZIR computes the real scalar).
+                        Ty::Unknown | Ty::Array(_) => Ty::Unknown,
                         other => {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -12331,6 +12436,12 @@ impl Checker {
                     // `abs(d)` is `d.__abs__()`, result the dunder's return type.
                     if let Some(sig) = self.lookup_dunder(&t, "__abs__") {
                         return sig.ret;
+                    }
+                    // `abs` maps element-wise over a numeric array (#2291),
+                    // yielding an array — accepted and typed loosely (`Array(None)`),
+                    // exactly as the pre-#2291 `Unknown` array was.
+                    if matches!(t, Ty::Array(_)) {
+                        return Ty::Array(None);
                     }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
@@ -13396,6 +13507,10 @@ impl Checker {
                                 | Ty::List(_)
                                 | Ty::Dict(_, _)
                                 | Ty::Set(_)
+                                // A numeric array renders via the Display protocol
+                                // (element list), exactly as the pre-#2291 loose
+                                // (`Unknown`) array did (#2291).
+                                | Ty::Array(_)
                         ) && !at.is_numeric()
                         {
                             self.error(
@@ -13436,6 +13551,10 @@ impl Checker {
                                 | Ty::List(_)
                                 | Ty::Dict(_, _)
                                 | Ty::Set(_)
+                                // A numeric array renders via the Display protocol
+                                // (element list), exactly as the pre-#2291 loose
+                                // (`Unknown`) array did (#2291).
+                                | Ty::Array(_)
                         ) && !at.is_numeric()
                         {
                             self.error(
@@ -18556,6 +18675,54 @@ fn numeric_literal(e: &Expr) -> Option<f64> {
 /// wildcards `Py`/`Any`/`Unknown`, a regex `Match`, `Optional[T]`, and the
 /// remaining reference types (`channel`/`AtomicArray`/`ContextVar`/…) are all
 /// left permissive.
+/// The array element [`Dtype`] a resolved scalar [`Ty`] denotes (#2291), or
+/// `None` if the type is not one of the closed numeric-array dtypes. Used to
+/// give an annotated `array[dtype]` (and an `array[dtype]([...])` literal) a
+/// known-dtype leaf type `Ty::Array(Some(d))`; a non-dtype or absent argument
+/// decays to `Ty::Array(None)` (the loose array, ≡ the pre-#2291 `Unknown`).
+/// The mapping mirrors the ZIR lowering's `dtype_of` so the sema leaf dtype and
+/// the authoritative ZIR dtype always agree.
+fn ty_to_dtype(t: &Ty) -> Option<Dtype> {
+    Some(match t {
+        Ty::Float64 => Dtype::F64,
+        Ty::Float32 => Dtype::F32,
+        Ty::Int64 => Dtype::I64,
+        Ty::Int32 => Dtype::I32,
+        Ty::Int16 => Dtype::I16,
+        Ty::Int8 => Dtype::I8,
+        Ty::Uint8 => Dtype::Uint8,
+        Ty::Uint16 => Dtype::U16,
+        Ty::Uint32 => Dtype::U32,
+        Ty::Uint64 => Dtype::U64,
+        Ty::Bool => Dtype::Bool,
+        Ty::Complex => Dtype::Complex,
+        _ => return None,
+    })
+}
+
+/// The array element [`Dtype`] named by a bare name in expression position
+/// (#2291), e.g. the `f64` in an `array[f64]([...])` construction subscript.
+/// The accepted spellings match the array-literal dtype guard (ZAP4028) and the
+/// ZIR `dtype_from_name`, so a valid literal gets a precise leaf type and an
+/// unsupported dtype (already diagnosed) decays to `Ty::Array(None)`.
+fn array_dtype_from_name(name: &str) -> Option<Dtype> {
+    Some(match name {
+        "float" | "float64" | "f64" => Dtype::F64,
+        "float32" | "f32" => Dtype::F32,
+        "int" | "int64" | "i64" => Dtype::I64,
+        "int32" | "i32" => Dtype::I32,
+        "int16" | "i16" => Dtype::I16,
+        "int8" | "i8" => Dtype::I8,
+        "uint8" | "u8" => Dtype::Uint8,
+        "uint16" | "u16" => Dtype::U16,
+        "uint32" | "u32" => Dtype::U32,
+        "uint64" | "u64" => Dtype::U64,
+        "bool" => Dtype::Bool,
+        "complex" => Dtype::Complex,
+        _ => return None,
+    })
+}
+
 fn ty_has_no_attributes(ty: &Ty) -> bool {
     matches!(
         ty,
