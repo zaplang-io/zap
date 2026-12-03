@@ -34,6 +34,9 @@ Compiler pipeline (mirrors Go): **lex/parse → type-check → typed IR →
 
 - Boehm GC integration (object layout + GC hooks) — **runtime ABI frozen here.**
 - `str` (immutable UTF-8, D-0025), `bytes`, `bool`, `f64`, `char`.
+- Hex parity for binary types and codecs (#1931, #1932). Binary methods
+  share the grouped encoder, and `fromhex` constructors accept ASCII
+  whitespace between pairs. [Hex parity epic](https://github.com/zaplang-io/zap/issues/1930).
 - Exceptions: `raise`, unwinding, `try`/`except`/`finally` + `with` (D-0007,
   D-0027, D-0029).
 - `list[T]`, `dict[K,V]`, tuples (runtime library behind the frozen ABI).

@@ -2959,3 +2959,131 @@ fn threading_extra_constructors_and_properties_are_typed() {
         assert!(!errors.is_empty(), "expected a diagnostic for {body}");
     }
 }
+
+#[test]
+fn hex_codecs_bind_separator_keywords_and_accept_binary_buffers() {
+    for encode in ["hex.encode", "crypto.hex"] {
+        for args in [
+            "data=\"café\"",
+            "bytearray(b\"abc\"), b\":\", -2",
+            "sep=\":\", bytes_per_sep=2, data=b\"abc\".view(1, 3)",
+            "bytes_per_sep=-2, sep=\":\", data=b\"abc\"",
+        ] {
+            assert_ok(&prog(&format!("    str out = {encode}({args})\n")));
+        }
+        for (args, code) in [
+            ("", "ZAP4025"),
+            ("sep=\":\", bytes_per_sep=2", "ZAP4025"),
+            ("b\"abc\", \":\", 2, 3", "ZAP4025"),
+            // `bytes_per_sep` is meaningless without a separator (#1932 review).
+            ("b\"abc\", bytes_per_sep=2", "ZAP4025"),
+            ("data=b\"abc\", bytes_per_sep=-1", "ZAP4025"),
+            ("42", "ZAP4024"),
+            ("b\"abc\", 1", "ZAP4024"),
+            ("b\"abc\", sep=None", "ZAP4024"),
+            ("b\"abc\", bytes_per_sep=1.5", "ZAP4024"),
+            ("b\"abc\", sepp=\":\"", "ZAP4023"),
+            ("b\"abc\", \":\", sep=\".\"", "ZAP4023"),
+        ] {
+            assert_code(&prog(&format!("    auto out = {encode}({args})\n")), code);
+        }
+    }
+
+    for decode in ["hex.decode", "crypto.unhex"] {
+        for data in ["bytearray(b\"61\")", "b\"x61y\".view(1, 3)"] {
+            assert_ok(&prog(&format!("    bytes out = {decode}({data})\n")));
+        }
+        assert_code(&prog(&format!("    auto out = {decode}(1)\n")), "ZAP4024");
+        assert_code(
+            &prog(&format!("    auto out = {decode}(b\"61\", \":\")\n")),
+            "ZAP4025",
+        );
+    }
+}
+
+#[test]
+fn hex_method_keywords_and_located_diagnostics() {
+    for receiver in ["b\"ab\"", "bytearray(b\"ab\")", "b\"xaby\".view(1, 3)"] {
+        for args in [
+            "",
+            "b\".\"",
+            "\":\", -2",
+            "\":\", bytes_per_sep=2",
+            "bytes_per_sep=-2, sep=\":\"",
+        ] {
+            assert_ok(&prog(&format!("    str out = {receiver}.hex({args})\n")));
+        }
+        for (args, code) in [
+            ("1", "ZAP4024"),
+            ("sep=None", "ZAP4024"),
+            ("bytes_per_sep=\"2\"", "ZAP4024"),
+            ("bytes_per_sep=None", "ZAP4024"),
+            ("\":\", 2, 3", "ZAP4025"),
+            // `bytes_per_sep` without a separator is rejected (#1932 review).
+            ("bytes_per_sep=2", "ZAP4025"),
+            ("count=1", "ZAP4023"),
+            ("b\".\", sep=\":\"", "ZAP4023"),
+        ] {
+            let src = prog(&format!("    auto out = {receiver}.hex({args})\n"));
+            assert_located_code(&src, code);
+        }
+    }
+}
+
+#[test]
+fn fromhex_types_and_arity() {
+    assert_ok(&prog(
+        "    bytes data = bytes.fromhex(\"61 62\")\n    bytearray mutable = bytearray.fromhex(\"61 62\")\n",
+    ));
+    for ty in ["bytes", "bytearray"] {
+        for (args, code) in [
+            ("", "ZAP4025"),
+            ("\"61\", \"62\"", "ZAP4025"),
+            ("1", "ZAP4024"),
+            ("b\"61\"", "ZAP4024"),
+            ("bytearray(b\"61\")", "ZAP4024"),
+            ("b\"61\".view()", "ZAP4024"),
+            ("None", "ZAP4024"),
+            ("s=\"61\"", "ZAP4023"),
+        ] {
+            let src = prog(&format!("    auto out = {ty}.fromhex({args})\n"));
+            assert_located_code(&src, code);
+        }
+    }
+}
+
+#[track_caller]
+fn assert_located_code(src: &str, code: &str) {
+    let (errors, parse, lex) = check_str(src);
+    assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.code.to_string() == code && e.span.start > 0 && e.span.end > e.span.start),
+        "expected located error {code}, got {errors:?}"
+    );
+}
+
+#[test]
+fn fromhex_respects_shadowing() {
+    assert_ok(
+        r#"struct Reader:
+    int64 offset
+    def fromhex(self, int64 value) -> int64:
+        return self.offset + value
+
+struct bytearray:
+    def fromhex(int64 value) -> int64:
+        return value + 1
+
+def f():
+    auto bytes = Reader(offset=5)
+    int64 a = bytes.fromhex(7)
+    int64 b = bytearray.fromhex(7)
+"#,
+    );
+    assert_located_code(
+        "struct bytearray:\n    int64 val\n\ndef f():\n    auto result = bytearray.fromhex(\"61\")\n",
+        "ZAP4087",
+    );
+}

@@ -40,3 +40,13 @@ short-table-caught
 long-table-caught
 maketrans-len-caught
 bZnZnZ
+== case: hex_grouping ==
+count
+sep
+data
+hex grouping ok
+== case: hex_methods ==
+data
+count
+sep
+hex methods ok

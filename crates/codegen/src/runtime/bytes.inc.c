@@ -5,9 +5,9 @@
  * crates/codegen/FOLDER_ARCHITECTURE.md for the add-a-fragment checklist.
  */
 /* ===========================================================================
- * bytes + base64 + hex (ticket #337). `bytes` reuses the ZapStr length-prefixed
+ * bytes + base64 (ticket #337). `bytes` reuses the ZapStr length-prefixed
  * byte buffer; these entry points give it byte-wise indexing/slicing/decoding,
- * construction from a list of ints, and the base64 / hex transfer codecs. Every
+ * construction from a list of ints, and the base64 transfer codecs. Every
  * result is a freshly allocated ZapStr over a pointer-free leaf buffer, so the
  * precise collector traces it correctly. `bytes` and `str` share the ZapStr
  * object — the only runtime distinction is these byte-wise helpers.
@@ -585,54 +585,3 @@ void *zap_base64_decode(void *sp, int64_t urlsafe) {
     }
     return zap_str_adopt((char *)out, o);
 }
-
-/* ---- hex ---- */
-/* encode(data) -> lowercase hex str (two chars per byte). */
-void *zap_hex_encode(void *bp) {
-    static const char HEX[] = "0123456789abcdef";
-    const ZapStr *b = (const ZapStr *)bp;
-    const unsigned char *d = (const unsigned char *)b->data;
-    int64_t n = b->len;
-    char *out = (char *)zap_buf(n * 2 > 0 ? n * 2 : 1);
-    for (int64_t i = 0; i < n; i++) {
-        out[i * 2] = HEX[(d[i] >> 4) & 0xF];
-        out[i * 2 + 1] = HEX[d[i] & 0xF];
-    }
-    return zap_str_adopt(out, n * 2);
-}
-
-static int zap_hex_val(unsigned char c) {
-    if (c >= '0' && c <= '9') {
-        return c - '0';
-    }
-    if (c >= 'a' && c <= 'f') {
-        return c - 'a' + 10;
-    }
-    if (c >= 'A' && c <= 'F') {
-        return c - 'A' + 10;
-    }
-    return -1;
-}
-
-/* decode(s) -> bytes. Requires an even number of hex digits ([0-9a-fA-F]);
- * malformed input faults. */
-void *zap_hex_decode(void *sp) {
-    const ZapStr *s = (const ZapStr *)sp;
-    const unsigned char *d = (const unsigned char *)s->data;
-    int64_t n = s->len;
-    if (n % 2 != 0) {
-        zap_bytes_raise("hex.decode: odd-length hex string");
-    }
-    int64_t m = n / 2;
-    char *out = (char *)zap_buf(m > 0 ? m : 1);
-    for (int64_t i = 0; i < m; i++) {
-        int hi = zap_hex_val(d[i * 2]);
-        int lo = zap_hex_val(d[i * 2 + 1]);
-        if (hi < 0 || lo < 0) {
-            zap_bytes_raise("hex.decode: invalid hex digit");
-        }
-        out[i] = (char)((hi << 4) | lo);
-    }
-    return zap_str_adopt(out, m);
-}
-

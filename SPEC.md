@@ -2518,9 +2518,28 @@ HTTP `Date`, and similar, from a UTC `DateTime` without run-time string slicing.
 and `urlsafe_encode_nopad` cover the standard and URL-safe alphabets with and
 without `=` padding; `base64.decode(s)` and `base64.urlsafe_decode(s)` return
 `bytes` and tolerate missing padding (both accept either alphabet).
-`hex.encode(data)` is lowercase hex and `hex.decode(s)` parses `[0-9a-fA-F]`
-(even length). Malformed codec input raises a catchable exception. Together with
-`crypto` (SHA-256/HMAC over `str`/`bytes`), these cover request-body, checksum
+`hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
+`hex.decode(data)` returns `bytes` and requires a contiguous, even-length
+sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and
+`bytesview`. Text input supplies its UTF-8 bytes, and a view supplies its
+window. `crypto.hex` and `crypto.unhex` share these behaviors.
+
+`sep` and `bytes_per_sep` also bind by keyword. A supplied separator must be
+one ASCII character in a `str` or `bytes` value (invalid values raise
+`ValueError`). The signed 64-bit group size defaults to `1`. Positive values
+count from the right, negative values count from the left, and `0` disables
+grouping. An omitted separator disables grouping; supplying `bytes_per_sep`
+without a separator is a compile error, since grouping needs a delimiter.
+Malformed strict decode input raises a catchable exception.
+
+`bytes.hex()`, `bytearray.hex()`, and `bytesview.hex()` share the encoder
+and its optional positional or keyword grouping arguments. `bytes.fromhex(s)`
+and `bytearray.fromhex(s)` take one positional `str` and construct the indicated
+type. They skip ASCII space, tab, LF, CR, vertical tab, and form feed around
+and between complete byte pairs. A split pair, incomplete pair, or non-hex
+character raises `ValueError`.
+
+Together with `crypto` (SHA-256/HMAC over `str`/`bytes`), these cover request-body, checksum
 and SigV4 payload-hashing needs.
 
 **`http` client (#104, #280).** The plaintext/TLS HTTP/1.1 client verbs

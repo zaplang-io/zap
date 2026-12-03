@@ -62,7 +62,6 @@ fn result_type(func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_ed25519_private_key_pem"
         | "zap_crypto_p384_sha384_sign"
         | "zap_crypto_p521_sha512_sign"
-        | "zap_hex_decode"
         | "zap_base64_decode"
         | "zap_crypto_random_bytes" => Ty::Bytes,
         "zap_crypto_sha256"
@@ -84,7 +83,6 @@ fn result_type(func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_token_urlsafe"
         | "zap_crypto_key_kind"
         | "zap_crypto_key_curve"
-        | "zap_hex_encode"
         | "zap_base64_encode"
         | "zap_crypto_new" => Ty::Ptr,
         "zap_crypto_rsa_sha256_verify"
@@ -153,7 +151,6 @@ fn call_crypto(
             | "zap_crypto_rsa_private_key_pem"
             | "zap_crypto_p256_private_key_pem"
             | "zap_crypto_ed25519_private_key_pem"
-            | "zap_hex_decode"
             | "zap_base64_decode"
     );
     Ok(match result_type(func)? {
@@ -602,11 +599,8 @@ fn lower(
         "sha3_512" => one_shot(lowerer, "zap_crypto_sha3_512"),
         "blake2b" => one_shot(lowerer, "zap_crypto_blake2b"),
         "blake2s" => one_shot(lowerer, "zap_crypto_blake2s"),
-        // Encoding helpers (#771): thin aliases over the existing hex/base64
-        // runtime. hex/b64url_encode never throw; unhex/b64url_decode raise a
-        // catchable error on malformed input.
-        "hex" => one_shot(lowerer, "zap_hex_encode"),
-        "unhex" => one_shot(lowerer, "zap_hex_decode"),
+        "hex" => Ok(Some(super::hex::lower_encode(lowerer, args)?)),
+        "unhex" => Ok(Some(super::hex::lower_decode(lowerer, args)?)),
         // b64url_encode(data) -> zap_base64_encode(data, urlsafe=1, pad=0).
         "b64url_encode" => {
             if args.len() != 1 {
