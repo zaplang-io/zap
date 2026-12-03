@@ -147,6 +147,13 @@ surface.
 Start at [`crates/sema/src/modules/mod.rs`](../crates/sema/src/modules/mod.rs) —
 its header documents the seam and names the twin registries.
 
+The `os` and `fs` facets share lowering for metadata and directory traversal.
+[The system runtime fragment](../crates/codegen/src/runtime/os_fs.inc.c)
+validates length-prefixed strings before passing them to native APIs and
+snapshots OS error details into the exception object. The ordinary catch
+binding remains a message string and its OS attributes read the traced
+exception fields.
+
 `hex` and its `crypto` aliases share type checking and lowering in the two
 `modules/hex.rs` facets. [`runtime/hex.inc.c`](../crates/codegen/src/runtime/hex.inc.c)
 consumes whole buffers or borrowed byte windows. Binary `.hex()` calls

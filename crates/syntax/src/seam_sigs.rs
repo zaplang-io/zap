@@ -247,7 +247,9 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // (getpid/getcwd take no args, so no row.) These keyword names are newly
     // introduced (the seam checker used positional arity only) — reviewable.
     ("os", "strerror", &["code"]),
-    ("os", "getenv", &["name"]),
+    ("os", "getenv", &["key", "default"]),
+    ("os", "putenv", &["key", "value"]),
+    ("os", "unsetenv", &["key"]),
     ("os", "hasenv", &["name"]),
     ("os", "setenv", &["name", "value"]),
     ("os", "chdir", &["path"]),

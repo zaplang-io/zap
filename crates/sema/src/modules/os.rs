@@ -9,11 +9,28 @@ use crate::{Checker, Ty};
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "os", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    if method == "getenv" {
+        let optional = Ty::Optional(Box::new(Ty::Str));
+        let actual = expect_typed_args(
+            checker,
+            "os",
+            method,
+            args,
+            1,
+            &[Ty::Str, optional.clone()],
+            span,
+        );
+        return Some(if args.len() == 2 && actual == Ty::Str {
+            Ty::Str
+        } else {
+            optional
+        });
+    }
     let (result, types, min): (Ty, &[Ty], usize) = match method {
         "strerror" => (Ty::Str, &[Ty::Int64], 1),
-        "getenv" => (Ty::Str, &[Ty::Str], 1),
         "hasenv" => (Ty::Bool, &[Ty::Str], 1),
-        "setenv" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
+        "unsetenv" => (Ty::Unit, &[Ty::Str], 1),
+        "setenv" | "putenv" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
         "getpid" => (Ty::Int64, &[], 0),
         "getcwd" | "sep" => (Ty::Str, &[], 0),
         "chdir" | "remove" | "unlink" | "rmdir" | "removedirs" => (Ty::Unit, &[Ty::Str], 1),

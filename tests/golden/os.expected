@@ -1,62 +1,10 @@
-== case: os_env ==
-hello
-has_set
-no_unset
-[]
-== case: os_fs_error_buckets ==
-alloc
-alloc-as-exception
-io
-bad-input
-os-as-exception
-== case: os_fs_gaps ==
-True
-5
-hello
-hello world
-11
-True
-False
-True
-False
-True
-hello world
-False
-True
-False
-False
-a/c/d
-/y
-..
-a
-True
-False
-/
-../b/c
-.
-c/d
-/a/c
-True
-/no/tilde
-yes
-== case: os_fs_typed_errors ==
-size-missing:filenotfound
-size-missing:oserror
-size-missing:exception
-listdir-missing:filenotfound
-readfile-dir:oserror
-readfile-dir:exception
-open-badmode:valueerror
-== case: os_listdir ==
-2
-== case: os_path ==
-a/b
-a/b
-/abs
-baz.txt
-/foo/bar
-plain
-.
+== case: os_directory_api ==
+os.makedirs:no-clobber
+os.mkdir:invalid-mode
+new
+missing -> renamed.txt
+moved
+os.removedirs:nonempty
 == case: os_embedded_nul ==
 remove:valueerror
 rmdir:valueerror
@@ -113,6 +61,21 @@ False
 original
 original
 7
+== case: os_env ==
+hello
+has_set
+no_unset
+[]
+== case: os_environment_parity ==
+fallback
+optional
+True
+[]
+π=値
+True
+True
+invalid-value
+invalid-key
 == case: os_error_metadata ==
 True
 True
@@ -128,6 +91,52 @@ synthetic
 True
 directory-parent:exception
 is-directory-parent:oserror
+== case: os_fs_error_buckets ==
+alloc
+alloc-as-exception
+io
+bad-input
+os-as-exception
+== case: os_fs_gaps ==
+True
+5
+hello
+hello world
+11
+True
+False
+True
+False
+True
+hello world
+False
+True
+False
+False
+a/c/d
+/y
+..
+a
+True
+False
+/
+../b/c
+.
+c/d
+/a/c
+True
+/no/tilde
+yes
+== case: os_fs_typed_errors ==
+size-missing:filenotfound
+size-missing:oserror
+size-missing:exception
+listdir-missing:filenotfound
+readfile-dir:oserror
+readfile-dir:exception
+open-badmode:valueerror
+== case: os_listdir ==
+2
 == case: os_makedirs ==
 True
 existing-directory
@@ -136,6 +145,14 @@ intermediate-file
 invalid-mode
 empty-path
 keep
+== case: os_path ==
+a/b
+a/b
+/abs
+baz.txt
+/foo/bar
+plain
+.
 == case: os_walk_links ==
 2
 root
@@ -143,10 +160,3 @@ True
 child-first
 parent-last
 missing-root
-== case: os_directory_api ==
-os.makedirs:no-clobber
-os.mkdir:invalid-mode
-new
-missing -> renamed.txt
-moved
-os.removedirs:nonempty

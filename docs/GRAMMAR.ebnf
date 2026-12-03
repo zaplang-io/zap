@@ -25,6 +25,12 @@
    Raw crypto buffer result typing (#647) uses the existing bytes type and
    call grammar; there are no new syntax productions.
 
+   OS seam signatures use the existing call and attribute productions.
+   os.getenv(key [, default]), os.mkdir(path [, mode]), os.listdir([path]),
+   os.makedirs(name [, mode, exist_ok]), and os.walk(top [, topdown, followlinks])
+   accept bound keyword arguments. OS error fields use attribute access in a
+   typed except arm. The stdlib contract is recorded in decisions/stdlib/.
+
    Notation:
      ::=        definition
      |          alternation

@@ -1132,10 +1132,18 @@ void *zap_exception_message(void *exc) {
     return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->message : NULL;
 }
 
-int64_t zap_exception_errno(const ZapException *e) { return e->os_errno; }
-void *zap_exception_strerror(const ZapException *e) { return e->os_strerror; }
-void *zap_exception_filename(const ZapException *e) { return e->filename; }
-void *zap_exception_filename2(const ZapException *e) { return e->filename2; }
+int64_t zap_exception_errno(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->os_errno : 0;
+}
+void *zap_exception_strerror(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->os_strerror : NULL;
+}
+void *zap_exception_filename(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->filename : NULL;
+}
+void *zap_exception_filename2(const ZapException *e) {
+    return e && e->magic == ZAP_EXCEPTION_MAGIC ? e->filename2 : NULL;
+}
 
 /* Attach / read the declared struct instance of a package-defined exception
  * (#1432). `payload` is the `@exception` struct built at the raise site; a typed

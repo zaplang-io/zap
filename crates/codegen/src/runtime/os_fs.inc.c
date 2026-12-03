@@ -35,6 +35,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stddef.h> /* offsetof */
+#include <wchar.h>
 #include <sys/stat.h>
 #if defined(ZAP_PLATFORM_POSIX)
 #include <poll.h>     /* poll: process streaming no-netpoller fallback           */
@@ -193,32 +194,165 @@ static void zap_sys_oom(const char *op) {
 
 /* --- os: environment -------------------------------------------------------- */
 
-/* os.getenv(name) -> str: the variable's value, or "" when unset (use
- * os.hasenv to distinguish unset from empty; there is no None in v1). */
-void *zap_os_getenv(void *name_) {
-    const ZapStr *name = (const ZapStr *)name_;
-    zap_os_check_env_name(name, "os.getenv");
-    const char *v = getenv(zap_sys_cstr_copy(name));
-    return v ? zap_str_new(v, (int64_t)strlen(v)) : zap_str_new("", 0);
+/* Keep snapshots and POSIX spawn's use of environ synchronized with setters.
+ * Critical sections use native memory and must not allocate Zap objects or
+ * raise exceptions while holding this lock. */
+static pthread_mutex_t zap_os_env_lock = PTHREAD_MUTEX_INITIALIZER;
+
+#if defined(ZAP_PLATFORM_WINDOWS)
+static int zap_win_path_errno(DWORD err);
+
+static wchar_t *zap_win_env_utf16(const ZapStr *str, const char *op) {
+    if (str->len == 0) {
+        wchar_t *empty = (wchar_t *)zap_buf(sizeof(wchar_t));
+        empty[0] = L'\0';
+        return empty;
+    }
+    int n = str->len <= INT_MAX
+        ? MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str->data, (int)str->len, NULL, 0)
+        : 0;
+    if (!n) {
+        if (op) {
+            zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "invalid UTF-8 environment text");
+        }
+        return NULL;
+    }
+    wchar_t *wide = (wchar_t *)zap_buf(((int64_t)n + 1) * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, str->data, (int)str->len, wide, n);
+    wide[n] = L'\0';
+    return wide;
 }
 
-/* os.hasenv(name) -> bool. */
+static void *zap_win_env_utf8(const wchar_t *wide, int len) {
+    if (!len) {
+        return zap_str_new("", 0);
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wide, len, NULL, 0, NULL, NULL);
+    char *bytes = (char *)zap_buf(n);
+    WideCharToMultiByte(CP_UTF8, 0, wide, len, bytes, n, NULL, NULL);
+    return zap_str_adopt(bytes, n);
+}
+
+static void *zap_win_getenv(const wchar_t *name, void *fallback) {
+    DWORD capacity = 0;
+    wchar_t *value = NULL;
+    for (;;) {
+        pthread_mutex_lock(&zap_os_env_lock);
+        SetLastError(ERROR_SUCCESS);
+        DWORD count = GetEnvironmentVariableW(name, value, capacity);
+        DWORD err = GetLastError();
+        pthread_mutex_unlock(&zap_os_env_lock);
+        if (count == 0) {
+            if (err == ERROR_SUCCESS) {
+                return zap_str_new("", 0);
+            }
+            if (err == ERROR_ENVVAR_NOT_FOUND) {
+                return fallback;
+            }
+            zap_sys_fail_errno("os.getenv", zap_win_path_errno(err));
+        }
+        if (count < capacity) {
+            return zap_win_env_utf8(value, (int)count);
+        }
+        capacity = count;
+        value = (wchar_t *)zap_buf((int64_t)count * sizeof(wchar_t));
+    }
+}
+#endif
+
+/* A NULL fallback and result represent None. A present empty value is a
+ * non-null, zero-length Zap string. */
+void *zap_os_getenv(void *name_, void *fallback) {
+    const ZapStr *name = (const ZapStr *)name_;
+    zap_os_check_env_name(name, "os.getenv");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return zap_win_getenv(zap_win_env_utf16(name, "os.getenv"), fallback);
+#else
+    const char *key = zap_sys_cstr_copy(name);
+    pthread_mutex_lock(&zap_os_env_lock);
+    const char *value = getenv(key);
+    int found = value != NULL;
+    char *copy = found ? strdup(value) : NULL;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    if (!found) {
+        return fallback;
+    }
+    if (!copy) {
+        zap_sys_oom("os.getenv");
+    }
+    void *result = zap_str_new(copy, (int64_t)strlen(copy));
+    free(copy);
+    return result;
+#endif
+}
+
 int64_t zap_os_hasenv(void *name_) {
     const ZapStr *name = (const ZapStr *)name_;
     if (zap_sys_has_nul(name) || !zap_os_env_name_valid(name)) {
         return 0;
     }
-    return getenv(zap_sys_cstr_copy(name)) != NULL;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    wchar_t *key = zap_win_env_utf16(name, NULL);
+    if (!key) {
+        return 0;
+    }
+    pthread_mutex_lock(&zap_os_env_lock);
+    SetLastError(ERROR_SUCCESS);
+    int found = GetEnvironmentVariableW(key, NULL, 0) != 0 || GetLastError() == ERROR_SUCCESS;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    return found;
+#else
+    const char *key = zap_sys_cstr_copy(name);
+    pthread_mutex_lock(&zap_os_env_lock);
+    int64_t found = getenv(key) != NULL;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    return found;
+#endif
 }
 
-/* os.setenv(name, value) (overwrites). */
-void zap_os_setenv(void *name_, void *val_) {
+static void zap_os_assign_env(void *name_, const ZapStr *value, const char *op) {
     const ZapStr *name = (const ZapStr *)name_;
-    zap_os_check_env_name(name, "os.setenv");
-    const char *value = zap_sys_cstr((const ZapStr *)val_, "os.setenv");
-    if (zap_setenv_compat(zap_sys_cstr_copy(name), value, 1) != 0) {
-        zap_sys_fail_errno("os.setenv", errno);
+    zap_os_check_env_name(name, op);
+    if (value) {
+        zap_sys_check_nul(value, op);
     }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    wchar_t *key = zap_win_env_utf16(name, op);
+    wchar_t *wide = value ? zap_win_env_utf16(value, op) : NULL;
+    pthread_mutex_lock(&zap_os_env_lock);
+    /* The CRT caches environment values used by runtime configuration.
+     * Its empty-value operation deletes the entry, so set the native
+     * value afterwards to preserve a deliberately empty variable. */
+    (void)_wputenv_s(key, wide ? wide : L"");
+    BOOL ok = SetEnvironmentVariableW(key, wide);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    pthread_mutex_unlock(&zap_os_env_lock);
+    if (!ok && (value || err != ERROR_ENVVAR_NOT_FOUND)) {
+        zap_sys_fail_errno(op, zap_win_path_errno(err));
+    }
+#else
+    const char *key = zap_sys_cstr_copy(name);
+    const char *text = value ? zap_sys_cstr_copy(value) : NULL;
+    pthread_mutex_lock(&zap_os_env_lock);
+    int rc = text ? setenv(key, text, 1) : unsetenv(key);
+    int err = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    if (rc != 0) {
+        zap_sys_fail_errno(op, err);
+    }
+#endif
+}
+
+void zap_os_setenv(void *name, void *value) {
+    zap_os_assign_env(name, (const ZapStr *)value, "os.setenv");
+}
+
+void zap_os_putenv(void *key, void *value) {
+    zap_os_assign_env(key, (const ZapStr *)value, "os.putenv");
+}
+
+void zap_os_unsetenv(void *key) {
+    zap_os_assign_env(key, NULL, "os.unsetenv");
 }
 
 /* os.getpid() -> int64. */
@@ -1802,23 +1936,73 @@ void zap_fs_append(void *path_, void *data_) {
     close(fd);
 }
 
-/* os.environ() -> dict[str, str]: every environment variable, split on the
- * first '='. */
+#if defined(ZAP_PLATFORM_POSIX)
+/* Copy environ to a malloc-owned block of NUL-terminated entries, ending with
+ * an empty entry. The caller holds zap_os_env_lock. */
+static char *zap_posix_env_snapshot_locked(void) {
+    size_t size = 1;
+    for (char **ep = environ; ep && *ep; ep++) {
+        size_t len = strlen(*ep);
+        if (len >= SIZE_MAX - size) {
+            return NULL;
+        }
+        size += len + 1;
+    }
+    char *block = (char *)malloc(size);
+    if (!block) {
+        return NULL;
+    }
+    char *dest = block;
+    for (char **ep = environ; ep && *ep; ep++) {
+        if (**ep != '\0') {
+            size_t len = strlen(*ep) + 1;
+            memcpy(dest, *ep, len);
+            dest += len;
+        }
+    }
+    *dest = '\0';
+    return block;
+}
+#endif
+
+/* Return a process-environment snapshot. Mutations to the dictionary are
+ * local. Split entries at the first '=' so a value can itself contain '='. */
 void *zap_os_environ(void) {
     void *d = zap_dict_new();
-    if (environ == NULL) {
-        return d;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    pthread_mutex_lock(&zap_os_env_lock);
+    LPWCH block = GetEnvironmentStringsW();
+    DWORD err = block ? ERROR_SUCCESS : GetLastError();
+    pthread_mutex_unlock(&zap_os_env_lock);
+    if (!block) {
+        zap_sys_fail_errno("os.environ", zap_win_path_errno(err));
     }
-    for (char **ep = environ; *ep != NULL; ep++) {
-        const char *entry = *ep;
-        const char *eq = strchr(entry, '=');
-        if (eq == NULL) {
-            continue;
+    for (const wchar_t *entry = block; *entry; entry += wcslen(entry) + 1) {
+        const wchar_t *eq = wcschr(entry, L'=');
+        if (eq && eq != entry) {
+            void *key = zap_win_env_utf8(entry, (int)(eq - entry));
+            void *value = zap_win_env_utf8(eq + 1, (int)wcslen(eq + 1));
+            zap_dict_set_str_ptr(d, key, value);
         }
-        void *k = zap_str_new(entry, (int64_t)(eq - entry));
-        void *v = zap_str_new(eq + 1, (int64_t)strlen(eq + 1));
-        zap_dict_set_str_ptr(d, k, v);
     }
+    FreeEnvironmentStringsW(block);
+#else
+    pthread_mutex_lock(&zap_os_env_lock);
+    char *block = zap_posix_env_snapshot_locked();
+    pthread_mutex_unlock(&zap_os_env_lock);
+    if (!block) {
+        zap_sys_oom("os.environ");
+    }
+    for (const char *entry = block; *entry; entry += strlen(entry) + 1) {
+        const char *eq = strchr(entry, '=');
+        if (eq && eq != entry) {
+            void *key = zap_str_new(entry, (int64_t)(eq - entry));
+            void *value = zap_str_new(eq + 1, (int64_t)strlen(eq + 1));
+            zap_dict_set_str_ptr(d, key, value);
+        }
+    }
+    free(block);
+#endif
     return d;
 }
 
@@ -2302,82 +2486,89 @@ static int64_t zap_proc_wait_timed(pid_t pid, double timeout_s, int *timed_out) 
 #endif /* ZAP_PLATFORM_POSIX */
 
 #if defined(ZAP_PLATFORM_WINDOWS)
-/* Build a Windows environment block ("K=V\0K=V\0...\0") from the parent block
- * augmented with the `env` dict's overrides/additions (#976). Returns a malloc'd
- * block the caller frees, or NULL when `env` is empty (inherit the parent block)
- * or on OOM (also inherit — safe). */
-static char *zap_win_build_env_block(const ZapDict *env) {
+typedef struct {
+    const wchar_t *text;
+    size_t key_len;
+} ZapWinEnvEntry;
+
+static int zap_win_env_entry_cmp(const void *a, const void *b) {
+    const ZapWinEnvEntry *left = (const ZapWinEnvEntry *)a;
+    const ZapWinEnvEntry *right = (const ZapWinEnvEntry *)b;
+    return CompareStringOrdinal(left->text, (int)left->key_len,
+                                right->text, (int)right->key_len, TRUE) - CSTR_EQUAL;
+}
+
+/* CreateProcess accepts a UTF-16 environment even with the ANSI command-line
+ * API. A block supplied for overrides must preserve inherited Unicode values. */
+static wchar_t *zap_win_build_env_block(const ZapDict *env) {
     if (!env || zap_dict_len((void *)env) == 0) {
         return NULL;
     }
-    char *parent = GetEnvironmentStringsA();
-    size_t cap = 1;
-    for (const char *p = parent; p && *p;) {
-        size_t l = strlen(p);
-        cap += l + 1;
-        p += l + 1;
+    pthread_mutex_lock(&zap_os_env_lock);
+    LPWCH parent = GetEnvironmentStringsW();
+    pthread_mutex_unlock(&zap_os_env_lock);
+    size_t parent_count = 0;
+    for (const wchar_t *p = parent; p && *p; p += wcslen(p) + 1) {
+        parent_count++;
     }
-    for (int64_t e = 0; e < env->cap; e++) {
-        if (zap_d_tags(env)[e] < 2) {
+    size_t max_entries = (size_t)zap_dict_len((void *)env) + parent_count;
+    ZapWinEnvEntry *entries = (ZapWinEnvEntry *)zap_buf((int64_t)(max_entries * sizeof(*entries)));
+    size_t n = 0;
+    for (int64_t i = 0; i < env->cap; i++) {
+        if (zap_d_tags(env)[i] < 2) {
             continue;
         }
-        const ZapStr *k = (const ZapStr *)(intptr_t)zap_d_keys(env)[e];
-        const ZapStr *v = (const ZapStr *)(intptr_t)zap_d_vals(env)[e];
-        cap += (size_t)k->len + 1 + (size_t)v->len + 1;
+        const ZapStr *key = (const ZapStr *)(intptr_t)zap_d_keys(env)[i];
+        const ZapStr *value = (const ZapStr *)(intptr_t)zap_d_vals(env)[i];
+        const wchar_t *k = zap_win_env_utf16(key, NULL);
+        const wchar_t *v = zap_win_env_utf16(value, NULL);
+        /* Key/value UTF-8 was validated before acquiring subprocess resources. */
+        size_t kn = wcslen(k), vn = wcslen(v);
+        wchar_t *row = (wchar_t *)zap_buf((int64_t)((kn + vn + 2) * sizeof(wchar_t)));
+        memcpy(row, k, kn * sizeof(wchar_t));
+        row[kn] = L'=';
+        memcpy(row + kn + 1, v, (vn + 1) * sizeof(wchar_t));
+        entries[n++] = (ZapWinEnvEntry){row, kn};
     }
-    cap += 1; /* final terminator */
-    char *block = (char *)malloc(cap);
-    if (!block) {
-        if (parent) {
-            FreeEnvironmentStringsA(parent);
+    size_t overrides = n;
+    for (const wchar_t *p = parent; p && *p; p += wcslen(p) + 1) {
+        /* Keep drive-current-directory records like =C:=C:\working. */
+        const wchar_t *eq = wcschr(p + (p[0] == L'='), L'=');
+        if (!eq) {
+            continue;
         }
-        return NULL;
-    }
-    size_t o = 0;
-    for (const char *p = parent; p && *p;) {
-        size_t l = strlen(p);
-        const char *eq = (const char *)memchr(p, '=', l);
+        size_t key_len = (size_t)(eq - p);
         int shadowed = 0;
-        if (eq) {
-            int64_t klen = (int64_t)(eq - p);
-            for (int64_t e = 0; e < env->cap; e++) {
-                if (zap_d_tags(env)[e] < 2) {
-                    continue;
-                }
-                const ZapStr *k = (const ZapStr *)(intptr_t)zap_d_keys(env)[e];
-                if (k->len == klen && memcmp(p, k->data, (size_t)klen) == 0) {
-                    shadowed = 1;
-                    break;
-                }
+        for (size_t i = 0; i < overrides; i++) {
+            if (key_len == entries[i].key_len &&
+                CompareStringOrdinal(p, (int)key_len, entries[i].text,
+                                     (int)key_len, TRUE) == CSTR_EQUAL) {
+                shadowed = 1;
+                break;
             }
         }
         if (!shadowed) {
-            memcpy(block + o, p, l + 1);
-            o += l + 1;
+            entries[n++] = (ZapWinEnvEntry){p, key_len};
         }
-        p += l + 1;
+    }
+    qsort(entries, n, sizeof(*entries), zap_win_env_entry_cmp);
+    size_t cap = 1;
+    for (size_t i = 0; i < n; i++) {
+        cap += wcslen(entries[i].text) + 1;
+    }
+    wchar_t *block = (wchar_t *)malloc(cap * sizeof(wchar_t));
+    if (block) {
+        size_t offset = 0;
+        for (size_t i = 0; i < n; i++) {
+            size_t len = wcslen(entries[i].text) + 1;
+            memcpy(block + offset, entries[i].text, len * sizeof(wchar_t));
+            offset += len;
+        }
+        block[offset] = L'\0';
     }
     if (parent) {
-        FreeEnvironmentStringsA(parent);
+        FreeEnvironmentStringsW(parent);
     }
-    for (int64_t e = 0; e < env->cap; e++) {
-        if (zap_d_tags(env)[e] < 2) {
-            continue;
-        }
-        const ZapStr *k = (const ZapStr *)(intptr_t)zap_d_keys(env)[e];
-        const ZapStr *v = (const ZapStr *)(intptr_t)zap_d_vals(env)[e];
-        if (k->len > 0) {
-            memcpy(block + o, k->data, (size_t)k->len);
-            o += (size_t)k->len;
-        }
-        block[o++] = '=';
-        if (v->len > 0) {
-            memcpy(block + o, v->data, (size_t)v->len);
-            o += (size_t)v->len;
-        }
-        block[o++] = '\0';
-    }
-    block[o++] = '\0';
     return block;
 }
 #endif /* ZAP_PLATFORM_WINDOWS */
@@ -2414,8 +2605,14 @@ static void zap_proc_check_env(const ZapDict *env, const char *op) {
     }
     for (int64_t i = 0; i < env->cap; i++) {
         if (zap_d_tags(env)[i] >= 2) {
-            zap_os_check_env_name((const ZapStr *)(intptr_t)zap_d_keys(env)[i], op);
-            zap_sys_check_nul((const ZapStr *)(intptr_t)zap_d_vals(env)[i], op);
+            const ZapStr *key = (const ZapStr *)(intptr_t)zap_d_keys(env)[i];
+            const ZapStr *value = (const ZapStr *)(intptr_t)zap_d_vals(env)[i];
+            zap_os_check_env_name(key, op);
+            zap_sys_check_nul(value, op);
+#if defined(ZAP_PLATFORM_WINDOWS)
+            (void)zap_win_env_utf16(key, op);
+            (void)zap_win_env_utf16(value, op);
+#endif
         }
     }
 }
@@ -2545,7 +2742,7 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
 #if defined(ZAP_PLATFORM_WINDOWS)
     char *cmdline = zap_win_build_cmdline(cargv, n);
     free(cargv);
-    char *envblock = zap_win_build_env_block(env);
+    wchar_t *envblock = zap_win_build_env_block(env);
     if (!cmdline) {
         if (envblock) {
             free(envblock);
@@ -2586,7 +2783,10 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
     si.hStdError = eh;
     PROCESS_INFORMATION pi;
     memset(&pi, 0, sizeof pi);
-    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, 0, envblock, cwdz, &si, &pi);
+    pthread_mutex_lock(&zap_os_env_lock);
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, TRUE,
+                             envblock ? CREATE_UNICODE_ENVIRONMENT : 0, envblock, cwdz, &si, &pi);
+    pthread_mutex_unlock(&zap_os_env_lock);
     free(cmdline);
     if (envblock) {
         free(envblock);
@@ -2655,10 +2855,12 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "cwd= is not supported on this platform");
 #endif
     }
+    pthread_mutex_lock(&zap_os_env_lock);
     char **built = zap_proc_build_envp(env);
     char **envp = built ? built : environ;
     pid_t pid = 0;
     int rc = posix_spawnp(&pid, cargv[0], &fa, NULL, cargv, envp);
+    pthread_mutex_unlock(&zap_os_env_lock);
     posix_spawn_file_actions_destroy(&fa);
     zap_proc_free_envp(built);
     free(cargv);
@@ -2975,10 +3177,12 @@ int64_t zap_popen_spawn(void *argv_list, void *env, void *cwd, int64_t flags) {
 #endif
     }
 
+    pthread_mutex_lock(&zap_os_env_lock);
     char **built = zap_proc_build_envp((const ZapDict *)env);
     char **envp = built ? built : environ;
     pid_t pid = 0;
     int rc = posix_spawnp(&pid, cargv[0], &fa, NULL, cargv, envp);
+    pthread_mutex_unlock(&zap_os_env_lock);
     posix_spawn_file_actions_destroy(&fa);
     zap_proc_free_envp(built);
     free(cargv);

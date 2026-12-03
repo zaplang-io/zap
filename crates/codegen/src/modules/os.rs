@@ -12,9 +12,11 @@ use super::Cg;
 pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
-    cg.declare_rt("zap_os_getenv", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_getenv", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_unsetenv", &[p.into()], None);
     cg.declare_rt("zap_os_hasenv", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_os_setenv", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_putenv", &[p.into(), p.into()], None);
     cg.declare_rt("zap_os_strerror", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_os_getpid", &[], Some(i.into()));
     cg.declare_rt("zap_os_getcwd", &[], Some(p.into()));

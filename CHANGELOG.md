@@ -25,6 +25,10 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
+The OS parity updates (#1776) add typed native error attributes, environment
+mutation, and Python-style directory operations. `os.getenv(key)` now returns
+`Optional[str]`. The two-argument string-default form returns `str`.
+
 ### Added
 
 - **`statistics` — descriptive statistics over scalar lists** (#980, D-0243,

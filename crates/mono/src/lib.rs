@@ -5756,6 +5756,19 @@ impl Mono<'_> {
                     }
                 }
             }
+            // The native getenv returns a nullable str pointer. Its omitted
+            // or optional default needs a concrete Optional[str] layout even
+            // when the call result is used without a type annotation.
+            if variant == "getenv"
+                && matches!(base.as_ref(), Expr::Name(m, _)
+                if env.lookup(m).is_none() && (m == "os" || matches!(
+                    self.types.type_at(span),
+                    Some(SemaTy::Optional(inner)) if inner.as_ref() == &SemaTy::Str
+                )))
+            {
+                let string = self.named("str", Vec::new());
+                self.request("Optional", &[string]);
+            }
             // Ordinary method call `recv.m(args)`.
             let (bexpr, bcty) = self.rewrite_expr(base, env, None)?;
             // Built-in `dict.get(key) -> Optional[V]` (ticket #281): a safe read.
@@ -6090,6 +6103,20 @@ impl Mono<'_> {
         env: &mut Env,
         expected: Option<&Type>,
     ) -> Result<(Expr, CTy), LowerError> {
+        if matches!(name, "errno" | "filename" | "filename2" | "strerror") {
+            if let Some(SemaTy::Optional(inner)) = self.types.type_at(span) {
+                let payload = match inner.as_ref() {
+                    SemaTy::Int64 => Some("int64"),
+                    SemaTy::Str => Some("str"),
+                    _ => None,
+                };
+                if let Some(payload) = payload {
+                    let payload = self.named(payload, Vec::new());
+                    self.request("Optional", &[payload]);
+                }
+            }
+        }
+
         // `reflect.type_info(T).name` as a VALUE (#1430, E4): fold to the concrete
         // type's name as a string literal during specialization, so a derive
         // generator can build `TypeName(...)` (e.g. a library `Repr`). The

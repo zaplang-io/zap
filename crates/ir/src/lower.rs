@@ -8190,7 +8190,7 @@ impl<'a> FnLower<'a> {
     ) -> Result<Vec<ast::Arg>, LowerError> {
         let mut out = Vec::with_capacity(args.len());
         for (index, a) in args.iter().enumerate() {
-            if callback.is_some() && matches!(&a.value, Expr::None(_)) {
+            if matches!(&a.value, Expr::None(_)) {
                 out.push(a.clone());
                 continue;
             }

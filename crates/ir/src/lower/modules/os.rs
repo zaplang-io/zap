@@ -5,7 +5,7 @@ use zapc_syntax::ast;
 use super::support::{call_bool, call_ret, call_void, lower_args};
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{FnLower, LowerError};
+use crate::lower::{err, gen_opt_some, optional_layout, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "os", lower };
 
@@ -47,11 +47,43 @@ fn build_path_pair(lowerer: &mut FnLower, path: Value, first: &str, second: &str
     (dest, Ty::Struct(sid))
 }
 
+fn lower_getenv(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let (key, _) = lowerer.expr(&args[0].value)?;
+    let (fallback, has_string_default) = match args.get(1) {
+        Some(arg) if !matches!(arg.value, ast::Expr::None(_)) => {
+            let (fallback, ty) = lowerer.expr(&arg.value)?;
+            (fallback, ty == Ty::Ptr)
+        }
+        _ => {
+            let fallback = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::NullConst { dest: fallback });
+            (fallback, false)
+        }
+    };
+    let (value, ty) = call_ret(lowerer, "zap_os_getenv", vec![key, fallback], Ty::Ptr, true);
+    if has_string_default {
+        return Ok((value, ty));
+    }
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get("Optional$str")
+        .ok_or_else(|| err("os.getenv requires the Optional[str] instance"))?;
+    let ty = Ty::Struct(sid);
+    let opt = optional_layout(lowerer.ctx, ty)
+        .filter(|opt| opt.niche)
+        .ok_or_else(|| err("os.getenv requires the nullable Optional[str] layout"))?;
+    Ok((gen_opt_some(lowerer, &opt, value), ty))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if method == "getenv" {
+        return lower_getenv(lowerer, args).map(Some);
+    }
     let mut a = lower_args(lowerer, args)?;
     if a.is_empty() && matches!(method, "listdir" | "scandir") {
         let current = lowerer.new_value(Ty::Ptr);
@@ -63,9 +95,10 @@ fn lower(
     }
     Ok(Some(match method {
         "strerror" => call_ret(lowerer, "zap_os_strerror", a, Ty::Ptr, true),
-        "getenv" => call_ret(lowerer, "zap_os_getenv", a, Ty::Ptr, true),
         "hasenv" => call_bool(lowerer, "zap_os_hasenv", a),
+        "unsetenv" => call_void(lowerer, "zap_os_unsetenv", a, true),
         "setenv" => call_void(lowerer, "zap_os_setenv", a, true),
+        "putenv" => call_void(lowerer, "zap_os_putenv", a, true),
         "getpid" => call_ret(lowerer, "zap_os_getpid", a, Ty::I64, false),
         "getcwd" => call_ret(lowerer, "zap_os_getcwd", a, Ty::Ptr, true),
         "chdir" => call_void(lowerer, "zap_os_chdir", a, true),
@@ -97,7 +130,7 @@ fn lower(
             "zap_os_environ",
             a,
             Ty::Dict(Elem::Ptr, Elem::Ptr),
-            false,
+            true,
         ),
         "sep" => call_ret(lowerer, "zap_os_sep", a, Ty::Ptr, false),
         "path_isabs" => call_bool(lowerer, "zap_os_path_isabs", a),

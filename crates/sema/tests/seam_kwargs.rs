@@ -609,13 +609,13 @@ fn os_setenv_keyword_and_reorder() {
 
 #[test]
 fn os_unknown_keyword_rejected() {
-    assert_code(&prog("    auto v = os.getenv(key=\"PATH\")\n"), "ZAP4023");
+    assert_code(&prog("    auto v = os.getenv(name=\"PATH\")\n"), "ZAP4023");
 }
 
 #[test]
 fn os_arguments_match_user_function_type_diagnostics() {
     let methods: &[(&str, &[&str])] = &[
-        ("getenv", &["name"]),
+        ("getenv", &["key"]),
         ("hasenv", &["name"]),
         ("setenv", &["name", "value"]),
         ("chdir", &["path"]),
@@ -814,6 +814,33 @@ fn os_directory_api_binds_python_keywords() {
     ] {
         assert_code(&prog(&format!("    {call}")), code);
     }
+}
+
+#[test]
+fn os_environment_getenv_overloads_and_mutations() {
+    assert_ok(&prog(
+        r#"    Optional[str] a = os.getenv(key="KEY")
+    Optional[str] b = os.getenv(key="KEY", default=None)
+    Optional[str] c = os.getenv("KEY", a)
+    str d = os.getenv(default="fallback", key="KEY")
+    os.putenv(value="value", key="KEY")
+    os.unsetenv(key="KEY")
+    dict[str, str] snapshot = os.environ()"#,
+    ));
+    for (call, code) in [
+        (r#"os.getenv(default="fallback")"#, "ZAP4025"),
+        (r#"os.getenv("KEY", 4)"#, "ZAP4021"),
+        (r#"os.getenv("KEY", default=4)"#, "ZAP4022"),
+        (r#"os.getenv("KEY", fallback="str")"#, "ZAP4023"),
+        (r#"os.putenv("KEY")"#, "ZAP4025"),
+        (r#"os.putenv(key="KEY", value=False)"#, "ZAP4022"),
+        (r#"os.unsetenv(4)"#, "ZAP4021"),
+        (r#"os.unsetenv(name="KEY")"#, "ZAP4023"),
+        (r#"os.environ(4)"#, "ZAP4025"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+    assert_code(&prog(r#"    str missing = os.getenv("KEY")"#), "ZAP4001");
 }
 
 #[test]

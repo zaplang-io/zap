@@ -18,6 +18,10 @@ time sink in language projects.
 > deleted — this stays the authority for `D-0001…D-0243` and the supersession
 > relationships recorded before the cutover.
 
+For the current OS environment and filesystem contracts, see the
+[environment decision](decisions/stdlib/1777-os-environment.md) and
+[directory API decision](decisions/stdlib/1779-os-directory-surface.md).
+
 Status legend: **Locked** · **Proposed** (baked into docs, pending confirmation)
 · **Open** · **Superseded**
 

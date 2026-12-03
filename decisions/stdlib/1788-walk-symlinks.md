@@ -20,8 +20,9 @@ and append child components with a single join separator.
 
 topdown=False emits each directory after its children. The eager snapshot
 lists siblings in lexical order. Editing a dirs list cannot prune the
-already-captured result. fs.walk raises for a bad root and skips unreadable
-children. It has no onerror callback.
+already-captured result. Both fs.walk and os.walk skip unreadable descendants.
+fs.walk raises for a bad root. os.walk returns an empty list. Both APIs omit
+the onerror callback.
 
 Recursive ** globs skip directory links. fs.copytree follows directory links
 as copies of their targets and raises an OSError on an ancestor cycle.

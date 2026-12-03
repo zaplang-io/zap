@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 11 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 12 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -6,21 +6,415 @@ import os
 import fs
 import io
 import process
+import sys
+import threading
+
+# === case: os_directory_api ===
+def c10_main():
+    auto root = fs.mkdtemp()
+    auto previous = os.getcwd()
+    os.chdir(root)
+    os.mkdir(path="first", mode=448)
+    os.makedirs(exist_ok=False, name="a/b")
+    os.makedirs("a/b", exist_ok=True)
+    try:
+        os.makedirs("a/b")
+    except FileExistsError:
+        print("os.makedirs:no-clobber")
+
+    assert os.stat(path="first").is_dir
+    assert len(os.listdir()) == 2
+    assert len(os.scandir()) == 2
+    assert len(os.walk(top=".")) == 4
+    assert len(os.walk(top="missing")) == 0
+    try:
+        os.mkdir("invalid", mode=4096)
+    except ValueError:
+        print("os.mkdir:invalid-mode")
+
+    fs.write_file("original.txt", "new")
+    fs.write_file("destination.txt", "old")
+    os.replace(dst="destination.txt", src="original.txt")
+    print(fs.read_file("destination.txt"))
+    assert not fs.exists("original.txt")
+    os.rename(dst="renamed.txt", src="destination.txt")
+    assert not fs.exists("destination.txt")
+    assert len(os.walk("renamed.txt")) == 0
+    os.unlink(path="renamed.txt")
+    assert not fs.exists("renamed.txt")
+    try:
+        os.replace(src="missing", dst="renamed.txt")
+    except FileNotFoundError as e:
+        print(e.filename.unwrap() + " -> " + e.filename2.unwrap())
+
+    fs.write_file("a/b/file", "moved")
+    os.renames(new="c/d/file", old="a/b/file")
+    assert not fs.exists("a")
+    print(fs.read_file("c/d/file"))
+    try:
+        os.removedirs(name="c/d")
+    except OSError:
+        print("os.removedirs:nonempty")
+    os.unlink("c/d/file")
+    os.removedirs("c/d")
+    assert not fs.exists("c")
+    assert os.listdir() == ["first"]
+
+    os.chdir(previous)
+    fs.rmtree(root)
+
+# === case: os_embedded_nul ===
+def c6_main():
+    auto root = fs.mkdtemp()
+    auto file = root + "/keep"
+    auto bad_file = file + "\0.bak"
+    auto bad_dir = root + "\0"
+    auto key = "ZAP_TEST_1786"
+    fs.write_file(file, "original")
+    os.setenv(key, "original")
+    try:
+        os.remove(bad_file)
+    except ValueError:
+        print("remove:valueerror")
+    try:
+        os.rmdir(bad_dir)
+    except ValueError:
+        print("rmdir:valueerror")
+    try:
+        os.chdir(bad_dir)
+    except ValueError:
+        print("chdir:valueerror")
+    try:
+        os.mkdir(root + "/new\0")
+    except ValueError:
+        print("mkdir:valueerror")
+    try:
+        auto _names = os.listdir(bad_dir)
+    except ValueError:
+        print("listdir:valueerror")
+    try:
+        auto _realpath = os.path_realpath(bad_file)
+    except ValueError:
+        print("realpath:valueerror")
+    try:
+        auto _value = os.getenv(key + "\0tail")
+    except ValueError:
+        print("getenv:valueerror")
+    try:
+        os.setenv("\0" + key, "bad")
+    except ValueError:
+        print("setenv-name:valueerror")
+    try:
+        os.setenv(key, "changed\0")
+    except ValueError:
+        print("setenv-value:valueerror")
+    try:
+        os.setenv(key + "=extra", "bad")
+    except ValueError:
+        print("setenv-equals:valueerror")
+    try:
+        os.setenv("", "bad")
+    except ValueError:
+        print("setenv-empty:valueerror")
+    try:
+        auto _file = fs.read_file(bad_file)
+    except ValueError:
+        print("read-file:valueerror")
+    try:
+        fs.write_file(bad_file, "changed")
+    except ValueError:
+        print("write-file:valueerror")
+    try:
+        auto _bytes = fs.read_bytes(bad_file)
+    except ValueError:
+        print("read-bytes:valueerror")
+    try:
+        fs.write_bytes(bad_file, b"changed")
+    except ValueError:
+        print("write-bytes:valueerror")
+    try:
+        fs.append(bad_file, "changed")
+    except ValueError:
+        print("append:valueerror")
+    try:
+        auto _size = fs.size(bad_file)
+    except ValueError:
+        print("size:valueerror")
+    try:
+        auto _stat = fs.stat(bad_file)
+    except ValueError:
+        print("stat:valueerror")
+    try:
+        auto _mtime = fs.mtime(bad_file)
+    except ValueError:
+        print("mtime:valueerror")
+    try:
+        fs.rename(file, bad_dir)
+    except ValueError:
+        print("rename:valueerror")
+    try:
+        fs.move(bad_file, root + "/moved")
+    except ValueError:
+        print("move:valueerror")
+    try:
+        fs.copy(file, root + "/copy\0")
+    except ValueError:
+        print("copy:valueerror")
+    try:
+        fs.makedirs(root + "/new\0/leaf")
+    except ValueError:
+        print("mkdirs:valueerror")
+    try:
+        fs.rmtree(bad_dir)
+    except ValueError:
+        print("rmtree:valueerror")
+    try:
+        fs.copytree(root, root + "/sub\0")
+    except ValueError:
+        print("copytree:valueerror")
+    try:
+        auto _entries = fs.scandir(bad_dir)
+    except ValueError:
+        print("scandir:valueerror")
+    try:
+        auto _walk = fs.walk(bad_dir)
+    except ValueError:
+        print("walk:valueerror")
+    try:
+        auto _matches = fs.glob(bad_dir, "*")
+    except ValueError:
+        print("glob-root:valueerror")
+    try:
+        auto _matches = fs.glob(root, "*\0")
+    except ValueError:
+        print("glob-pattern:valueerror")
+    try:
+        auto _temp = fs.mkstemp(prefix="prefix\0", dir=root)
+    except ValueError:
+        print("mkstemp-prefix:valueerror")
+    try:
+        auto _temp = fs.mkstemp(suffix="\0suffix", dir=root)
+    except ValueError:
+        print("mkstemp-suffix:valueerror")
+    try:
+        auto _temp = fs.mkstemp(dir=bad_dir)
+    except ValueError:
+        print("mkstemp-dir:valueerror")
+    try:
+        auto _temp = fs.temp_file(dir=bad_dir)
+    except ValueError:
+        print("named-temp:valueerror")
+    try:
+        fs.write_atomic(bad_file, "changed")
+    except ValueError:
+        print("atomic-write:valueerror")
+    try:
+        auto _fd = io.open(bad_file, "w")
+    except ValueError:
+        print("open-path:valueerror")
+    try:
+        auto _fd = io.open(file, "w\0")
+    except ValueError:
+        print("open-mode:valueerror")
+    try:
+        auto _reader = fs.open_reader(bad_file)
+    except ValueError:
+        print("open-reader:valueerror")
+    try:
+        auto _lines = fs.lines(bad_file)
+    except ValueError:
+        print("lines:valueerror")
+    try:
+        auto _p = process.run(["\0zap"])
+    except ValueError:
+        print("process-argv:valueerror")
+    try:
+        auto _p = process.run(["zap-executable-unused"], cwd=bad_dir, input="data")
+    except ValueError:
+        print("process-cwd:valueerror")
+    try:
+        auto _p = process.run_shell("echo bad\0ignored")
+    except ValueError:
+        print("process-shell:valueerror")
+    try:
+        auto _p = process.run(["zap-executable-unused"], env={"BAD=NAME": "bad"})
+    except ValueError:
+        print("process-env-name:valueerror")
+    try:
+        auto _p = process.run(["zap-executable-unused"], env={key: "bad\0"})
+    except ValueError:
+        print("process-env-value:valueerror")
+
+    # Predicates return False without consulting the truncated name.
+    print(os.hasenv(key + "\0"))
+    print(os.path_exists(bad_file))
+    print(fs.exists(bad_file))
+    print(fs.is_file(bad_file))
+    print(fs.is_dir(bad_dir))
+    print(fs.exists(root + "/new"))
+    print(fs.exists(root + "/moved"))
+    print(fs.exists(root + "/copy"))
+    print(len(os.listdir(root)))
+    print(fs.read_file(file))
+    print(os.getenv(key).unwrap())
+
+    # File contents have a length and keep legitimate NUL bytes.
+    fs.write_file(file, "\0hello\0")
+    print(len(fs.read_file(file)))
+    fs.rmtree(root)
 
 # === case: os_env ===
-# Golden fixture: os — environment get/set + hasenv (ticket #97). `os.getenv`
-# returns "" for an unset name; `os.hasenv` distinguishes unset from empty.
-# Predicates are exercised via `if` (their idiomatic use).
+# Set values and missing values have distinct forms.
 def c0_main():
     os.setenv("ZAP_TEST_97", "hello")
-    print(os.getenv("ZAP_TEST_97"))
+    print(os.getenv("ZAP_TEST_97").unwrap())
     if os.hasenv("ZAP_TEST_97"):
         print("has_set")
+    os.unsetenv("ZAP_UNSET_97")
     if os.hasenv("ZAP_UNSET_97"):
         print("has_unset")
     else:
         print("no_unset")
-    print("[" + os.getenv("ZAP_UNSET_97") + "]")
+    print("[" + os.getenv("ZAP_UNSET_97", "") + "]")
+
+# === case: os_environment_parity ===
+def c11_read_env(str key, Event ready, Event start, Atomic[int64] completed):
+    ready.set_()
+    start.wait()
+    for i in range(256):
+        auto value = os.getenv(key, "missing")
+        assert value == "missing" or value == "" or value == "first=one"
+        auto snapshot = os.environ()
+        if key in snapshot:
+            auto entry = snapshot[key]
+            assert entry == "" or entry == "first=one"
+    completed.add(1)
+
+def c11_write_env(str key, Event ready, Event start, Atomic[int64] completed):
+    ready.set_()
+    start.wait()
+    for i in range(256):
+        os.setenv(key, "first=one")
+        os.putenv(key, "")
+        os.unsetenv(key)
+    completed.add(1)
+
+def c11_check_concurrent_env(str key):
+    auto read_ready = threading.Event()
+    auto write_ready = threading.Event()
+    auto start = threading.Event()
+    Atomic[int64] completed = Atomic(0)
+    auto reader = threading.Thread(
+        target=lambda: c11_read_env(key, read_ready, start, completed),
+    )
+    auto writer = threading.Thread(
+        target=lambda: c11_write_env(key, write_ready, start, completed),
+    )
+    reader.start()
+    writer.start()
+    read_ready.wait()
+    write_ready.wait()
+    start.set_()
+    for i in range(32):
+        gc.collect()
+    reader.join()
+    writer.join()
+    assert completed.load() == 2
+    assert os.getenv(key).is_none()
+
+def c11_main():
+    auto key = "ZAP_TEST_1777"
+    os.unsetenv(key=key)
+    os.unsetenv(key)
+    auto missing = os.getenv(key=key)
+    assert missing.is_none()
+    assert os.getenv(default=None, key=key).is_none()
+    str fallback = os.getenv(default="fallback", key=key)
+    print(fallback)
+    Optional[str] optional_default = Optional.Some("optional")
+    print(os.getenv(key, optional_default).unwrap())
+
+    os.putenv(value="", key=key)
+    print(os.hasenv(key))
+    print("[" + os.getenv(key).unwrap() + "]")
+    assert os.getenv(key, "fallback") == ""
+    assert os.environ()[key] == ""
+
+    os.putenv(key, "π=値")
+    print(os.getenv(key).unwrap())
+    auto snapshot = os.environ()
+    snapshot[key] = "local-only"
+    assert os.getenv(key).unwrap() == "π=値"
+    os.unsetenv(key)
+    assert snapshot[key] == "local-only"
+    assert not key in os.environ()
+
+    list[str] child = ["printenv", key]
+    if sys.platform() == "win32":
+        child = ["cmd.exe", "/D", "/C", "set", key]
+    os.setenv(key, "child-value")
+    auto set_code, set_out, set_err = process.run(child)
+    print(set_code == 0 and "child-value" in set_out)
+    os.unsetenv(key)
+    auto unset_code, unset_out, unset_err = process.run(child)
+    print(unset_code != 0 and len(unset_out) == 0)
+
+    try:
+        os.putenv(key, "\0not-a-value")
+    except ValueError:
+        print("invalid-value")
+    try:
+        os.unsetenv("bad=key")
+    except ValueError:
+        print("invalid-key")
+
+    if sys.platform() != "win32":
+        c11_check_concurrent_env(key)
+
+# === case: os_error_metadata ===
+def c7_main():
+    auto root = fs.mkdtemp()
+    auto missing = root + "/missing"
+    auto dest = root + "/target"
+    try:
+        fs.rename(missing, dest)
+    except FileNotFoundError as e:
+        print(e.errno.is_some())
+        print(e.filename.unwrap() == missing)
+        print(e.filename2.unwrap() == dest)
+        print(e.strerror.unwrap() == os.strerror(code=e.errno.unwrap()))
+        print(missing in e and dest in e)
+
+    try:
+        os.mkdir(root)
+    except FileExistsError as e:
+        print(e.errno.is_some())
+        print(e.filename.unwrap() == root)
+        print(e.filename2.is_none())
+
+    try:
+        os.chdir(missing)
+    except OSError as e:
+        print(e.filename.unwrap() == missing)
+        print(e.filename2.is_none())
+
+    try:
+        raise PermissionError("synthetic")
+    except OSError as e:
+        print(e)
+        print(e.errno.is_none() and e.strerror.is_none() and e.filename.is_none())
+
+    try:
+        raise NotADirectoryError("not a directory")
+    except Exception:
+        print("directory-parent:exception")
+
+    try:
+        raise IsADirectoryError("is a directory")
+    except OSError:
+        print("is-directory-parent:oserror")
+
+    fs.rmtree(root)
 
 # === case: os_fs_error_buckets ===
 # Golden fixture (#1320, decisions/lang/1320-os-fs-typed-errors.md): the typed
@@ -221,262 +615,6 @@ def c4_main():
     os.remove(os.path_join(d, "b"))
     os.rmdir(d)
 
-# === case: os_path ===
-# Golden fixture: os — path join/basename/dirname (flat names; #97).
-def c5_main():
-    print(os.path_join("a", "b"))
-    print(os.path_join("a/", "b"))
-    print(os.path_join("a", "/abs"))
-    print(os.path_basename("/foo/bar/baz.txt"))
-    print(os.path_dirname("/foo/bar/baz.txt"))
-    print(os.path_basename("plain"))
-    print(os.path_dirname("plain"))
-
-# === case: os_embedded_nul ===
-def c6_main():
-    auto root = fs.mkdtemp()
-    auto file = root + "/keep"
-    auto bad_file = file + "\0.bak"
-    auto bad_dir = root + "\0"
-    auto key = "ZAP_TEST_1786"
-    fs.write_file(file, "original")
-    os.setenv(key, "original")
-    try:
-        os.remove(bad_file)
-    except ValueError:
-        print("remove:valueerror")
-    try:
-        os.rmdir(bad_dir)
-    except ValueError:
-        print("rmdir:valueerror")
-    try:
-        os.chdir(bad_dir)
-    except ValueError:
-        print("chdir:valueerror")
-    try:
-        os.mkdir(root + "/new\0")
-    except ValueError:
-        print("mkdir:valueerror")
-    try:
-        auto _names = os.listdir(bad_dir)
-    except ValueError:
-        print("listdir:valueerror")
-    try:
-        auto _realpath = os.path_realpath(bad_file)
-    except ValueError:
-        print("realpath:valueerror")
-    try:
-        auto _value = os.getenv(key + "\0tail")
-    except ValueError:
-        print("getenv:valueerror")
-    try:
-        os.setenv("\0" + key, "bad")
-    except ValueError:
-        print("setenv-name:valueerror")
-    try:
-        os.setenv(key, "changed\0")
-    except ValueError:
-        print("setenv-value:valueerror")
-    try:
-        os.setenv(key + "=extra", "bad")
-    except ValueError:
-        print("setenv-equals:valueerror")
-    try:
-        os.setenv("", "bad")
-    except ValueError:
-        print("setenv-empty:valueerror")
-    try:
-        auto _file = fs.read_file(bad_file)
-    except ValueError:
-        print("read-file:valueerror")
-    try:
-        fs.write_file(bad_file, "changed")
-    except ValueError:
-        print("write-file:valueerror")
-    try:
-        auto _bytes = fs.read_bytes(bad_file)
-    except ValueError:
-        print("read-bytes:valueerror")
-    try:
-        fs.write_bytes(bad_file, b"changed")
-    except ValueError:
-        print("write-bytes:valueerror")
-    try:
-        fs.append(bad_file, "changed")
-    except ValueError:
-        print("append:valueerror")
-    try:
-        auto _size = fs.size(bad_file)
-    except ValueError:
-        print("size:valueerror")
-    try:
-        auto _stat = fs.stat(bad_file)
-    except ValueError:
-        print("stat:valueerror")
-    try:
-        auto _mtime = fs.mtime(bad_file)
-    except ValueError:
-        print("mtime:valueerror")
-    try:
-        fs.rename(file, bad_dir)
-    except ValueError:
-        print("rename:valueerror")
-    try:
-        fs.move(bad_file, root + "/moved")
-    except ValueError:
-        print("move:valueerror")
-    try:
-        fs.copy(file, root + "/copy\0")
-    except ValueError:
-        print("copy:valueerror")
-    try:
-        fs.makedirs(root + "/new\0/leaf")
-    except ValueError:
-        print("mkdirs:valueerror")
-    try:
-        fs.rmtree(bad_dir)
-    except ValueError:
-        print("rmtree:valueerror")
-    try:
-        fs.copytree(root, root + "/sub\0")
-    except ValueError:
-        print("copytree:valueerror")
-    try:
-        auto _entries = fs.scandir(bad_dir)
-    except ValueError:
-        print("scandir:valueerror")
-    try:
-        auto _walk = fs.walk(bad_dir)
-    except ValueError:
-        print("walk:valueerror")
-    try:
-        auto _matches = fs.glob(bad_dir, "*")
-    except ValueError:
-        print("glob-root:valueerror")
-    try:
-        auto _matches = fs.glob(root, "*\0")
-    except ValueError:
-        print("glob-pattern:valueerror")
-    try:
-        auto _temp = fs.mkstemp(prefix="prefix\0", dir=root)
-    except ValueError:
-        print("mkstemp-prefix:valueerror")
-    try:
-        auto _temp = fs.mkstemp(suffix="\0suffix", dir=root)
-    except ValueError:
-        print("mkstemp-suffix:valueerror")
-    try:
-        auto _temp = fs.mkstemp(dir=bad_dir)
-    except ValueError:
-        print("mkstemp-dir:valueerror")
-    try:
-        auto _temp = fs.temp_file(dir=bad_dir)
-    except ValueError:
-        print("named-temp:valueerror")
-    try:
-        fs.write_atomic(bad_file, "changed")
-    except ValueError:
-        print("atomic-write:valueerror")
-    try:
-        auto _fd = io.open(bad_file, "w")
-    except ValueError:
-        print("open-path:valueerror")
-    try:
-        auto _fd = io.open(file, "w\0")
-    except ValueError:
-        print("open-mode:valueerror")
-    try:
-        auto _reader = fs.open_reader(bad_file)
-    except ValueError:
-        print("open-reader:valueerror")
-    try:
-        auto _lines = fs.lines(bad_file)
-    except ValueError:
-        print("lines:valueerror")
-    try:
-        auto _p = process.run(["\0zap"])
-    except ValueError:
-        print("process-argv:valueerror")
-    try:
-        auto _p = process.run(["zap-executable-unused"], cwd=bad_dir, input="data")
-    except ValueError:
-        print("process-cwd:valueerror")
-    try:
-        auto _p = process.run_shell("echo bad\0ignored")
-    except ValueError:
-        print("process-shell:valueerror")
-    try:
-        auto _p = process.run(["zap-executable-unused"], env={"BAD=NAME": "bad"})
-    except ValueError:
-        print("process-env-name:valueerror")
-    try:
-        auto _p = process.run(["zap-executable-unused"], env={key: "bad\0"})
-    except ValueError:
-        print("process-env-value:valueerror")
-
-    # Predicates return False without consulting the truncated name.
-    print(os.hasenv(key + "\0"))
-    print(os.path_exists(bad_file))
-    print(fs.exists(bad_file))
-    print(fs.is_file(bad_file))
-    print(fs.is_dir(bad_dir))
-    print(fs.exists(root + "/new"))
-    print(fs.exists(root + "/moved"))
-    print(fs.exists(root + "/copy"))
-    print(len(os.listdir(root)))
-    print(fs.read_file(file))
-    print(os.getenv(key))
-
-    # File contents have a length and keep legitimate NUL bytes.
-    fs.write_file(file, "\0hello\0")
-    print(len(fs.read_file(file)))
-    fs.rmtree(root)
-
-# === case: os_error_metadata ===
-def c7_main():
-    auto root = fs.mkdtemp()
-    auto missing = root + "/missing"
-    auto dest = root + "/target"
-    try:
-        fs.rename(missing, dest)
-    except FileNotFoundError as e:
-        print(e.errno.is_some())
-        print(e.filename.unwrap() == missing)
-        print(e.filename2.unwrap() == dest)
-        print(e.strerror.unwrap() == os.strerror(code=e.errno.unwrap()))
-        print(missing in e and dest in e)
-
-    try:
-        os.mkdir(root)
-    except FileExistsError as e:
-        print(e.errno.is_some())
-        print(e.filename.unwrap() == root)
-        print(e.filename2.is_none())
-
-    try:
-        os.chdir(missing)
-    except OSError as e:
-        print(e.filename.unwrap() == missing)
-        print(e.filename2.is_none())
-
-    try:
-        raise PermissionError("synthetic")
-    except OSError as e:
-        print(e)
-        print(e.errno.is_none() and e.strerror.is_none() and e.filename.is_none())
-
-    try:
-        raise NotADirectoryError("not a directory")
-    except Exception:
-        print("directory-parent:exception")
-
-    try:
-        raise IsADirectoryError("is a directory")
-    except OSError:
-        print("is-directory-parent:oserror")
-
-    fs.rmtree(root)
-
 # === case: os_makedirs ===
 def c8_main():
     auto root = fs.mkdtemp()
@@ -533,6 +671,17 @@ def c8_main():
 
     fs.rmtree(root)
 
+# === case: os_path ===
+# Golden fixture: os — path join/basename/dirname (flat names; #97).
+def c5_main():
+    print(os.path_join("a", "b"))
+    print(os.path_join("a/", "b"))
+    print(os.path_join("a", "/abs"))
+    print(os.path_basename("/foo/bar/baz.txt"))
+    print(os.path_dirname("/foo/bar/baz.txt"))
+    print(os.path_basename("plain"))
+    print(os.path_dirname("plain"))
+
 # === case: os_walk_links ===
 def c9_main():
     auto parent = fs.mkdtemp()
@@ -561,6 +710,7 @@ def c9_main():
 
     if not os.path_isabs("C:/"):
         process.check_run(["ln", "-s", "sub", root + "/alias"])
+        # This link resolves back to root from both sub and its alias.
         process.check_run(["ln", "-s", "..", subdir + "/loop"])
         process.check_run(["ln", "-s", "missing", root + "/broken"])
 
@@ -573,10 +723,12 @@ def c9_main():
             else:
                 assert path == subdir
                 assert dirs == ["loop"]
-        auto following = fs.walk(followlinks=True, root=root)
-        assert len(following) == 3
-        for path, dirs, files in following:
-            assert path == root or path == root + "/alias" or path == subdir
+        list[str] visited = []
+        for path, dirs, files in fs.walk(followlinks=True, root=root):
+            visited.append(path)
+            if path != root:
+                assert dirs == ["loop"]
+        assert visited == [root, root + "/alias", subdir]
         assert fs.glob(root, "**/item.txt") == ["sub/item.txt"]
 
         try:
@@ -593,63 +745,17 @@ def c9_main():
 
     fs.rmtree(parent)
 
-# === case: os_directory_api ===
-def c10_main():
-    auto root = fs.mkdtemp()
-    auto previous = os.getcwd()
-    os.chdir(root)
-    os.mkdir(path="first", mode=448)
-    os.makedirs(exist_ok=False, name="a/b")
-    os.makedirs("a/b", exist_ok=True)
-    try:
-        os.makedirs("a/b")
-    except FileExistsError:
-        print("os.makedirs:no-clobber")
-
-    assert os.stat(path="first").is_dir
-    assert len(os.listdir()) == 2
-    assert len(os.scandir()) == 2
-    assert len(os.walk(top=".")) == 4
-    assert len(os.walk(top="missing")) == 0
-    try:
-        os.mkdir("invalid", mode=4096)
-    except ValueError:
-        print("os.mkdir:invalid-mode")
-
-    fs.write_file("original.txt", "new")
-    fs.write_file("destination.txt", "old")
-    os.replace(dst="destination.txt", src="original.txt")
-    print(fs.read_file("destination.txt"))
-    assert not fs.exists("original.txt")
-    os.rename(dst="renamed.txt", src="destination.txt")
-    assert not fs.exists("destination.txt")
-    assert len(os.walk("renamed.txt")) == 0
-    os.unlink(path="renamed.txt")
-    assert not fs.exists("renamed.txt")
-    try:
-        os.replace(src="missing", dst="renamed.txt")
-    except FileNotFoundError as e:
-        print(e.filename.unwrap() + " -> " + e.filename2.unwrap())
-
-    fs.write_file("a/b/file", "moved")
-    os.renames(new="c/d/file", old="a/b/file")
-    assert not fs.exists("a")
-    print(fs.read_file("c/d/file"))
-    try:
-        os.removedirs(name="c/d")
-    except OSError:
-        print("os.removedirs:nonempty")
-    os.unlink("c/d/file")
-    os.removedirs("c/d")
-    assert not fs.exists("c")
-    assert os.listdir() == ["first"]
-
-    os.chdir(previous)
-    fs.rmtree(root)
-
 def main():
+    print("== case: os_directory_api ==")
+    c10_main()
+    print("== case: os_embedded_nul ==")
+    c6_main()
     print("== case: os_env ==")
     c0_main()
+    print("== case: os_environment_parity ==")
+    c11_main()
+    print("== case: os_error_metadata ==")
+    c7_main()
     print("== case: os_fs_error_buckets ==")
     c1_main()
     print("== case: os_fs_gaps ==")
@@ -658,15 +764,9 @@ def main():
     c3_main()
     print("== case: os_listdir ==")
     c4_main()
-    print("== case: os_path ==")
-    c5_main()
-    print("== case: os_embedded_nul ==")
-    c6_main()
-    print("== case: os_error_metadata ==")
-    c7_main()
     print("== case: os_makedirs ==")
     c8_main()
+    print("== case: os_path ==")
+    c5_main()
     print("== case: os_walk_links ==")
     c9_main()
-    print("== case: os_directory_api ==")
-    c10_main()

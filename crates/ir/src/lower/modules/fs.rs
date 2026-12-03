@@ -316,8 +316,9 @@ fn lower(
         "append" => call_void(lowerer, "zap_fs_append", a, true),
         // Line-oriented input (#969, D-0212): whole-file read split into lines.
         "lines" => call_ret(lowerer, "zap_fs_lines", a, Ty::List(Elem::Ptr), true),
-        // Path matching (#1033, D-0216). Neither raises: a bad pattern or an
-        // unreadable directory simply yields no match.
+        // Path matching (#1033, D-0216). fnmatch works on length-aware strings.
+        // glob raises ValueError for embedded NUL in its root or pattern and
+        // yields no matches for an unreadable directory.
         "fnmatch" => call_bool(lowerer, "zap_fs_fnmatch", a),
         "glob" => call_ret(lowerer, "zap_fs_glob", a, Ty::List(Elem::Ptr), true),
         // Directory traversal (#1032, D-0224). scandir / walk call the runtime for

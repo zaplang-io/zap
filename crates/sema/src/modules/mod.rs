@@ -460,11 +460,13 @@ pub(super) fn expect_typed_args(
     min: usize,
     types: &[Ty],
     span: Span,
-) {
+) -> Ty {
     check_seam_arity(checker, module, method, args.len(), min, types.len(), span);
     let params = zapc_syntax::seam_sigs::seam_method_params(module, method);
+    let mut last = Ty::Unknown;
     for (index, arg) in args.iter().enumerate() {
-        let actual = checker.infer(&arg.value);
+        last = checker.infer(&arg.value);
+        let actual = &last;
         let Some(expected) = types.get(index) else {
             continue;
         };
@@ -474,10 +476,12 @@ pub(super) fn expect_typed_args(
             continue;
         }
         let is_none = matches!(arg.value, Expr::None(_));
-        if &actual == expected
-            || (actual == Ty::Unknown && !is_none)
-            || (matches!(actual, Ty::UntypedInt | Ty::UntypedFloat)
-                && checker.coercible(&actual, expected))
+        if actual == expected
+            || (*actual == Ty::Unknown && !is_none)
+            || matches!(expected, Ty::Optional(inner) if is_none || inner.as_ref() == actual)
+            || (expected.is_numeric()
+                && matches!(actual, Ty::UntypedInt | Ty::UntypedFloat)
+                && checker.coercible(actual, expected))
         {
             continue;
         }
@@ -499,4 +503,5 @@ pub(super) fn expect_typed_args(
             expr_span(&arg.value),
         );
     }
+    last
 }
