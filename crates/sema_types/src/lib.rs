@@ -170,31 +170,43 @@ pub enum Ty {
     /// type; `@shareable` so it may back a mutable module global (D-0113).
     AtomicArray(Box<Ty>),
     /// A first-class numeric array `array[dtype]` (#2291, RFC #2290, epic #2294),
-    /// carrying its element [`Dtype`] **precisely at the leaves and decaying to
-    /// unknown on flow** ("carry at leaves, decay on flow").
+    /// carrying its element [`Dtype`] **and its rank** precisely at the leaves and
+    /// decaying to unknown on flow ("carry at leaves, decay on flow"). The two
+    /// payloads are independent `Option`s — `Array(dtype, rank)` — and EACH decays
+    /// to `None` on its own when it stops being statically certain:
     ///
-    /// - `Some(d)` — a **leaf** whose dtype is certain: an `array[d]([...])`
-    ///   literal, a binding/parameter/return annotated `array[d]`, or (when that
-    ///   construct exists) a dtype cast `array(x, dtype=d)`.
-    /// - `None` — a **dtype-unknown** array: the result of any operation this
-    ///   phase does not statically type (slice, transpose, reshape, `a OP b`,
-    ///   `a OP scalar`, a reduction, an array from a non-annotated call). This is
-    ///   the *decay state* and behaves **exactly like the pre-#2291 loose array**
-    ///   (which erased to [`Ty::Unknown`]).
+    /// - `dtype: Some(d)` — a leaf whose element dtype is certain (an
+    ///   `array[d]([...])` literal or a binding/parameter/return annotated
+    ///   `array[d]`); `None` — a dtype-unknown array.
+    /// - `rank: Some(n)` — the number of axes is statically certain: an N-D array
+    ///   **literal** (nesting depth), a rank-**preserving** op (element-wise
+    ///   arithmetic / comparison mask / bitwise / unary / a basic slice carry the
+    ///   broadcast rank), or a rank-**dropping** op (a scalar index drops one
+    ///   axis; a rank-1 scalar index reaches a scalar element). `None` — the rank
+    ///   is not statically known: a `reshape` to a runtime shape, a mask/fancy
+    ///   gather, a multi-axis subscript, a reduction, or any array whose rank was
+    ///   never established. Shape itself is **never** typed (RFC non-goal): rank
+    ///   is the axis *count* only, carried where it is certain (#2293, Phase 3).
+    ///
+    /// Both `None`s together (`Array(None, None)`) are the fully-decayed array and
+    /// behave **exactly like the pre-#2291 loose array** (which erased to
+    /// [`Ty::Unknown`]).
     ///
     /// The design is **strictly more precise, never more restrictive** than the
-    /// erase-to-`Unknown` model it replaces (#24): `Array(Some(d))` is assignable
-    /// to `Array(None)` and to every context that accepted a loose array, and
-    /// `Array(None)` is interchangeable with the old `Unknown` array. The ONE new
-    /// diagnostic is a dtype **mismatch between two KNOWN leaves** (`array[f64] a
-    /// = array[i32]([...])`) — the equal-dtype rule in [`assignable`] — never
-    /// inside array arithmetic (which decays to `Array(None)` first).
+    /// erase-to-`Unknown` model it replaces (#24): a more-precise array is
+    /// assignable to any less-precise one and to every context that accepted a
+    /// loose array. [`assignable`] compares ONLY the dtype (rank never gates
+    /// assignability — a known-rank array flows into any array slot), so the sole
+    /// new diagnostic stays the dtype **mismatch between two KNOWN leaves**
+    /// (`array[f64] a = array[i32]([...])`), never fired inside array arithmetic
+    /// (which decays its dtype first). Likewise [`display`] shows only the dtype
+    /// (`array[f64]` / `array`), so rank is invisible to every diagnostic string.
     ///
     /// Codegen/runtime are unchanged: the ZIR `zapc_ir_core::Ty::Array(Dtype,
-    /// rank)` stays authoritative and the lowering already has the dtype, so this
-    /// is a front-end-typing-only refinement. No rank and no promotion lattice in
-    /// Phase 1 (deferred to #2293 / #2292).
-    Array(Option<Dtype>),
+    /// rank)` stays authoritative and the lowering already has both, so this is a
+    /// front-end-typing-only refinement. No promotion lattice (Phase 2 #2292) and
+    /// no shape in Phase 3.
+    Array(Option<Dtype>, Option<u8>),
     /// A coroutine-local execution-context variable `ContextVar[T]` (#1237,
     /// PROVISIONAL): a key under which a typed value is bound for the *current*
     /// coroutine and read by deep callees across suspension/resumption and
@@ -541,8 +553,11 @@ impl Ty {
             // element spelling (`array[f64]`), a decayed/unknown-dtype array the
             // bare keyword (`array`), exactly the loose array a diagnostic named
             // before #2291.
-            Ty::Array(Some(d)) => format!("array[{}]", d.suffix()),
-            Ty::Array(None) => "array".into(),
+            // Only the dtype is shown — rank is invisible in diagnostics so the
+            // message text is identical to the pre-#2293 (and pre-#2291 loose)
+            // array spelling. `array[f64]` for a known leaf, `array` otherwise.
+            Ty::Array(Some(d), _) => format!("array[{}]", d.suffix()),
+            Ty::Array(None, _) => "array".into(),
             Ty::ContextVar(t) => format!("ContextVar[{}]", t.display()),
             Ty::CtxToken => "ContextToken".into(),
             // The opaque HMAC handle (#1942) names the surface it comes from, so
@@ -728,8 +743,8 @@ impl Ty {
             // Returning `None` preserves that exactly (the ZIR carries the dtype
             // on the lowering side), rather than newly minting an untested
             // `Foo$array`-style instance from the leaf dtype. (Phase 1 keeps the
-            // old Unknown-array mangling; #2293 may revisit if a need appears.)
-            Ty::Array(_) => return None,
+            // old Unknown-array mangling; neither dtype nor rank changes this.)
+            Ty::Array(..) => return None,
             Ty::Unit | Ty::StrView | Ty::BytesView | Ty::Match | Ty::Py | Ty::Unknown => {
                 return None
             }
@@ -990,10 +1005,13 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     //     an array into a loose slot both type-checked before #2291).
     // Only the two-known-leaf mismatch is new, and only where a concrete dtype
     // was actually requested — never inside array arithmetic, which decays to
-    // `Array(None)` before any assignability check.
+    // `Array(None, _)` before any assignability check. RANK NEVER GATES
+    // ASSIGNABILITY (#2293): a known-rank array flows into any array slot and
+    // vice versa, so a rank-m value is assignable to a rank-n annotation — only
+    // the dtype is compared, exactly as before rank was carried.
     match (from, to) {
-        (Ty::Array(Some(a)), Ty::Array(Some(b))) => return a == b,
-        (Ty::Array(_), _) | (_, Ty::Array(_)) => return true,
+        (Ty::Array(Some(a), _), Ty::Array(Some(b), _)) => return a == b,
+        (Ty::Array(..), _) | (_, Ty::Array(..)) => return true,
         _ => {}
     }
     if matches!(from, Ty::Unknown | Ty::Py) || matches!(to, Ty::Unknown | Ty::Py) {

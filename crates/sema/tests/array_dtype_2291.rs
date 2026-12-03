@@ -300,21 +300,24 @@ fn slice_decays_to_array() {
 }
 
 #[test]
-fn plain_index_stays_loose_pending_rank() {
-    // A plain integer index `a[i]` is AMBIGUOUS in Phase 1 (no rank in the type):
-    // on a 1-D array it names a scalar element, but on an N-D array it is a
-    // rank-reduced sub-array (`m[1]` is a row, SPEC §15). Narrowing it to a scalar
-    // would wrongly reject `m[1].ndim`, so it stays `<unknown>` — exactly the
-    // pre-#2291 loose result. Precise scalar-element typing is deferred to rank
-    // tracking (#2293). This holds regardless of the leaf dtype.
-    for (spelling, _suffix) in DTYPES {
-        let src = main_of(&format!(
-            "    auto a = array[{spelling}]([1, 2])\n    auto probe = a[0]\n    print(probe)\n"
-        ));
-        assert_probe(&src, "<unknown>");
-    }
-    // An N-D partial index (a row) stays loose, so attribute access on the result
-    // (`.ndim`) is NOT rejected — the regression this guards against.
+fn plain_index_on_known_rank_1_reaches_a_scalar_2293() {
+    // SUPERSEDED BY #2293 (Phase 3 rank tracking). In Phase 1 a plain index on a
+    // rank-1 literal was deliberately left `<unknown>` because the type carried no
+    // rank. Now the rank-1 literal is a known-rank leaf, so a single scalar index
+    // DROPS the only axis and reaches a scalar element — typed as the dtype's
+    // scalar `Ty` (NOT the decayed `<unknown>`). The full dtype×rank matrix lives
+    // in `array_rank_2293.rs`; here we pin the headline float/int scalar results.
+    assert_probe(
+        &main_of("    auto a = array[f64]([1, 2])\n    auto probe = a[0]\n    print(probe)\n"),
+        "float64",
+    );
+    assert_probe(
+        &main_of("    auto a = array[i64]([1, 2])\n    auto probe = a[0]\n    print(probe)\n"),
+        "int64",
+    );
+    // The N-D-partial-index regression the Phase-1 conservatism guarded against is
+    // STILL safe: `m[1]` is now a rank-1 `array[i64]` (not a scalar), so attribute
+    // access (`.ndim`), `len`, and a further scalar index all type-check.
     assert_ok(&main_of(
         "    auto m = array[i64]([[1, 2, 3], [4, 5, 6]])\n    auto row = m[1]\n\
          \x20   print(row.ndim, len(row), row[2])\n",
