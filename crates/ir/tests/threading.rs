@@ -29,6 +29,8 @@ fn threading_constructor_does_not_lower_to_shadowed_type() {
 #[test]
 fn consolidated_threading_program_lowers() {
     let source = include_str!("../../../tests/golden/threading.zap");
+    let (typed, _, _) = zapc_sema::check_str(source);
+    assert!(typed.is_empty(), "{typed:?}");
     let (ast, parse, lex) = parse_str(source);
     assert!(parse.is_empty() && lex.is_empty(), "{parse:?}, {lex:?}");
     let (_, errors) = lower_module(&ast);

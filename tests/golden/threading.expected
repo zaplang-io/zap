@@ -1,9 +1,49 @@
+== case: threading_attributes ==
+MainThread
+True
+True
+True
+True
+True
+renamed
+True
+True
+True
+True
+3
 == case: threading_counter ==
 80000
 == case: threading_daemon ==
 main done
 == case: threading_event ==
 7
+== case: threading_extra_classes ==
+True
+True
+False
+bounded excess
+True
+2
+2
+2
+0
+False
+barrier timed out
+True
+False
+barrier aborted
+True
+1
+3
+7
+True
+== case: threading_lifecycle ==
+True
+True
+False
+6
+== case: threading_misuse ==
+11
 == case: threading_primitives ==
 1
 0
@@ -14,15 +54,6 @@ main done
 0
 0
 999
-== case: threading_lifecycle ==
-True
-True
-False
-6
-== case: threading_misuse ==
-11
-== case: threading_timeouts ==
-7
 == case: threading_signatures ==
 True
 True
@@ -41,16 +72,5 @@ False
 True
 False
 3
-== case: threading_attributes ==
-MainThread
-True
-True
-True
-True
-True
-renamed
-True
-True
-True
-True
-3
+== case: threading_timeouts ==
+7

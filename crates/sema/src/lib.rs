@@ -1116,6 +1116,7 @@ const BUILTINS: &[&str] = &[
     "ArithmeticError",
     "ZeroDivisionError",
     "OverflowError",
+    "BrokenBarrierError",
     "RuntimeError",
     "StopIteration",
     "Cancelled",
@@ -1192,6 +1193,7 @@ fn is_exception_type(name: &str) -> bool {
             | "ArithmeticError"
             | "ZeroDivisionError"
             | "OverflowError"
+            | "BrokenBarrierError"
             | "RuntimeError"
             | "StopIteration"
             | "Cancelled"
@@ -8536,26 +8538,32 @@ impl Checker {
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
-        if name != "name" && zapc_syntax::parser::thread_property_getter(name).is_none() {
-            return false;
-        }
-        let receiver = self.infer(base);
-        if !matches!(&receiver, Ty::Named(n) if n == "Thread")
-            || !self.struct_info(&receiver).is_some_and(|s| s.is_prelude)
+        use zapc_syntax::parser::threading_property_getter;
+        if name != "name"
+            && threading_property_getter("Thread", name).is_none()
+            && threading_property_getter("Barrier", name).is_none()
         {
             return false;
         }
-        let expected = match name.as_str() {
-            "name" => Ty::Str,
-            "daemon" => Ty::Bool,
-            _ => {
+        let receiver = self.infer(base);
+        let Ty::Named(wrapper) = &receiver else {
+            return false;
+        };
+        if !self.struct_info(&receiver).is_some_and(|s| s.is_prelude) {
+            return false;
+        }
+        let expected = match (wrapper.as_str(), name.as_str()) {
+            ("Thread", "name") => Ty::Str,
+            ("Thread", "daemon") => Ty::Bool,
+            _ if threading_property_getter(wrapper, name).is_some() => {
                 self.error(
                     ErrorCode::ZAP4001,
-                    format!("Thread.{name} is read-only"),
+                    format!("{wrapper}.{name} is read-only"),
                     *span,
                 );
                 return true;
             }
+            _ => return false,
         };
         if matches!(value, Expr::None(_)) || !self.coercible(ty, &expected) {
             self.error(
@@ -9462,8 +9470,10 @@ impl Checker {
                 // exactly as before. An unknown attribute still falls through to
                 // `Unknown` here (its reporting is unchanged).
                 if let Some(info) = self.struct_info(&b) {
-                    if info.is_prelude && matches!(&b, Ty::Named(n) if n == "Thread") {
-                        if let Some(getter) = zapc_syntax::parser::thread_property_getter(name) {
+                    if let (true, Ty::Named(wrapper)) = (info.is_prelude, &b) {
+                        if let Some(getter) =
+                            zapc_syntax::parser::threading_property_getter(wrapper, name)
+                        {
                             if let Some(sig) = info.methods.get(getter) {
                                 return sig.ret.clone();
                             }
@@ -10998,6 +11008,16 @@ impl Checker {
         // ordinary generic-call type-check below runs on the bare name; the
         // monomorphizer applies the twin rewrite on the lowering path.
         let desugared = zapc_syntax::seam::desugar_seam_ctor_callee(callee);
+        if let (Some(factory), false) = (&desugared, args.is_empty()) {
+            let base = match factory {
+                Expr::Index { base, .. } => base.as_ref(),
+                _ => factory,
+            };
+            if matches!(base, Expr::Name(name, _) if name == "__threading_local") {
+                modules::expect_argc(self, "threading", "local[T]", args, 0, span);
+                return Ty::Unknown;
+            }
+        }
         let callee = desugared.as_ref().unwrap_or(callee);
         // `reflect.<fn>(...)` — a comptime reflection builtin (E2/E3 surface,
         // #1298): `reflect.type_info(T)` (whose argument is a TYPE, not a value),

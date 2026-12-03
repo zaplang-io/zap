@@ -375,6 +375,8 @@ const CORPUS: &[Case] = &[
     case("function", Reject, "def (int64 a):\n    return\n"),                   // missing name
     case("block", Reject, "def f()\n    return\n"),                             // missing ':'
     case("block", Reject, "def f():\nreturn\n"),                                // body not indented
+    case("method_def", Accept, "struct Flag:\n    def set(self):\n        pass\n"),
+    case("function", Reject, "def set():\n    pass\n"),
     case("function", Reject, "def if():\n    return\n"),                        // keyword as name
 
     // ---- types ----

@@ -647,17 +647,20 @@ struct Event:
     def wait_timeout(self, float64 timeout) -> bool:
         return sync.event_wait_timeout(self._h, timeout)
 
+def __threading_sem_acquire(bytes handle, bool blocking, Optional[float64] timeout) -> bool:
+    __threading_check_blocking(blocking, timeout.is_some())
+    if not blocking:
+        return sync.sem_acquire_timeout(handle, 0.0)
+    if timeout.is_some():
+        return sync.sem_acquire_timeout(handle, timeout.unwrap())
+    sync.sem_acquire(handle)
+    return True
+
 struct Semaphore:
     bytes _h
 
     def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
-        __threading_check_blocking(blocking, timeout.is_some())
-        if not blocking:
-            return self.try_acquire()
-        if timeout.is_some():
-            return self.acquire_timeout(timeout.unwrap())
-        sync.sem_acquire(self._h)
-        return True
+        return __threading_sem_acquire(self._h, blocking, timeout)
 
     def acquire_timeout(self, float64 timeout) -> bool:
         return sync.sem_acquire_timeout(self._h, timeout)
@@ -669,6 +672,28 @@ struct Semaphore:
         threading._sem_release(self._h, n)
 
     def __enter__(self) -> Semaphore:
+        self.acquire()
+        return self
+
+    def __exit__(self):
+        self.release()
+
+struct BoundedSemaphore:
+    bytes _h
+
+    def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
+        return __threading_sem_acquire(self._h, blocking, timeout)
+
+    def acquire_timeout(self, float64 timeout) -> bool:
+        return sync.sem_acquire_timeout(self._h, timeout)
+
+    def try_acquire(self) -> bool:
+        return self.acquire_timeout(0.0)
+
+    def release(self, int64 n = 1):
+        threading._sem_release(self._h, n)
+
+    def __enter__(self) -> BoundedSemaphore:
         self.acquire()
         return self
 
@@ -735,6 +760,138 @@ struct Condition:
 
     def notify_all(self):
         sync.cond_notify_all(self._h)
+
+struct ThreadBarrierCycle:
+    int64 waiting = 0
+    bool released = False
+    bool broken = False
+
+struct Barrier:
+    int64 _parties
+    Optional[fn()] _action
+    Optional[float64] _timeout
+    Condition _condition
+    ThreadBarrierCycle _cycle
+
+    def _break_cycle(self, ThreadBarrierCycle cycle):
+        cycle.broken = True
+        self._condition.notify_all()
+
+    def wait(self, Optional[float64] timeout = None) -> int64:
+        if timeout.is_none():
+            timeout = self._timeout
+        if timeout.is_some():
+            threading._validate_timeout(timeout.unwrap())
+        with self._condition:
+            auto cycle = self._cycle
+            if cycle.broken:
+                raise BrokenBarrierError(\"barrier is broken\")
+            int64 index = cycle.waiting
+            cycle.waiting += 1
+            if cycle.waiting == self._parties:
+                try:
+                    if self._action.is_some():
+                        fn() action = self._action.unwrap()
+                        action()
+                except BaseException:
+                    self._break_cycle(cycle)
+                    raise
+                if cycle.broken:
+                    raise BrokenBarrierError(\"barrier is broken\")
+                cycle.released = True
+                self._cycle = ThreadBarrierCycle()
+                self._condition.notify_all()
+                return index
+            if not self._condition.wait_for(lambda: cycle.released or cycle.broken, timeout):
+                self._break_cycle(cycle)
+            if cycle.broken:
+                raise BrokenBarrierError(\"barrier is broken\")
+            return index
+
+    def reset(self):
+        with self._condition:
+            self._break_cycle(self._cycle)
+            self._cycle = ThreadBarrierCycle()
+
+    def abort(self):
+        with self._condition:
+            self._break_cycle(self._cycle)
+
+    def _get_parties(self) -> int64:
+        return self._parties
+
+    def _get_n_waiting(self) -> int64:
+        with self._condition:
+            if self._cycle.broken:
+                return 0
+            return self._cycle.waiting
+
+    def _get_broken(self) -> bool:
+        with self._condition:
+            return self._cycle.broken
+
+def __threading_barrier(int64 parties, Optional[fn()] action = None, Optional[float64] timeout = None) -> Barrier:
+    if parties < 1:
+        raise ValueError(\"barrier parties must be positive\")
+    if timeout.is_some():
+        threading._validate_timeout(timeout.unwrap())
+    return Barrier(parties, action, timeout, threading.Condition(), ThreadBarrierCycle())
+
+struct Timer:
+    Thread _thread
+    Event _cancelled
+
+    def start(self):
+        self._thread.start()
+
+    def cancel(self):
+        self._cancelled.set()
+
+    def join(self, Optional[float64] timeout = None):
+        self._thread.join(timeout)
+
+    def join_timeout(self, float64 timeout) -> bool:
+        return self._thread.join_timeout(timeout)
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+def __threading_timer_target(float64 interval, fn() function, Event cancelled):
+    cancelled.wait_timeout(interval)
+    if not cancelled.is_set():
+        function()
+
+def __threading_timer(float64 interval, fn() function) -> Timer:
+    threading._validate_timeout(interval)
+    auto cancelled = threading.Event()
+    auto worker = threading.Thread(target=lambda: __threading_timer_target(interval, function, cancelled))
+    return Timer(worker, cancelled)
+
+# ContextVar provides a typed reference key. The threading runtime selects
+# storage by logical thread, without inheriting any of the caller's bindings.
+struct ThreadLocalCell[T]:
+    T value
+
+struct ThreadLocal[T]:
+    ContextVar[ThreadLocalCell[T]] _key
+
+    def get(self) -> Optional[T]:
+        try:
+            auto cell = self._key.get()
+            return cell.value
+        except LookupError:
+            return None
+
+    def set(self, T value):
+        self._key.set(ThreadLocalCell[T](value))
+
+    def clear(self):
+        threading._local_clear(self._key)
+
+def __threading_local[T]() -> ThreadLocal[T]:
+    auto key = ContextVar[ThreadLocalCell[T]](\"threading.local\")
+    threading._local_key(key)
+    return ThreadLocal[T](key)
 
 # LineReader — a line iterator over a buffered io.reader handle (#1031, D-0223).
 # A thin reference struct over the opaque reader (like Lock/Thread wrap the
@@ -4292,11 +4449,14 @@ pub fn prelude_items() -> Vec<crate::ast::Item> {
 pub const JSON_DERIVE_SRC: &str = include_str!("json_derive.zap");
 
 /// Computed attributes of the prelude Thread use synchronized accessors.
-pub fn thread_property_getter(name: &str) -> Option<&'static str> {
-    match name {
-        "ident" => Some("_get_ident"),
-        "native_id" => Some("_get_native_id"),
-        "daemon" => Some("_get_daemon"),
+pub fn threading_property_getter(wrapper: &str, name: &str) -> Option<&'static str> {
+    match (wrapper, name) {
+        ("Thread", "ident") => Some("_get_ident"),
+        ("Thread", "native_id") => Some("_get_native_id"),
+        ("Thread", "daemon") => Some("_get_daemon"),
+        ("Barrier", "parties") => Some("_get_parties"),
+        ("Barrier", "n_waiting") => Some("_get_n_waiting"),
+        ("Barrier", "broken") => Some("_get_broken"),
         _ => None,
     }
 }

@@ -76,7 +76,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   `where` (#510, `D-0175`, done) — which completes the #499 feature set. `D-0011`.
 - **Concurrency track** — coroutines + channels (unbuffered/buffered, `close`,
   `select`), sync primitives, structured concurrency, DRF-SC memory model.
-  `D-0008`, `D-0031`–`D-0034`.
+  `D-0008`, `D-0031`–`D-0034`. The experimental Python migration surface
+  includes `threading` identity and lifecycle, barriers, timers, and typed
+  thread-local storage ([#2037](decisions/stdlib/2037-threading-parity.md)).
 - **Generics track** — user-defined generics via monomorphization, building on
   the already-generic built-in containers. `D-0017`.
 - **Capability/bounds track** — unify collection-element typing onto the existing

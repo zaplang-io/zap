@@ -64,14 +64,14 @@ fn infer_all(
 pub(crate) fn is_threading_wrapper(name: &str) -> bool {
     matches!(
         name,
-        "Thread" | "Lock" | "RLock" | "Event" | "Condition" | "Semaphore"
+        "Thread" | "Lock" | "RLock" | "Event" | "Condition" | "Semaphore" | "BoundedSemaphore"
     )
 }
 
 /// Check restrictions that depend on the original call spelling before the
 /// shared binder normalizes keyword arguments to positional slots.
 pub(super) fn validate_arguments(checker: &mut Checker, method: &str, args: &[Arg]) -> bool {
-    if !is_threading_wrapper(method) {
+    if !is_threading_wrapper(method) && !matches!(method, "Barrier" | "Timer") {
         return true;
     }
     for arg in args {
@@ -103,7 +103,10 @@ fn require_type(checker: &mut Checker, arg: &Arg, parameter: &str, expected: &st
     );
 }
 
-fn check_callback(checker: &mut Checker, arg: &Arg, parameter: &str) {
+fn check_callback(checker: &mut Checker, arg: &Arg, parameter: &str, optional: bool) {
+    if optional && matches!(&arg.value, Expr::None(_)) {
+        return;
+    }
     if let Expr::Lambda { params, body, .. } = &arg.value {
         if params.is_empty() {
             let ty = checker.infer(body);
@@ -120,11 +123,31 @@ fn check_callback(checker: &mut Checker, arg: &Arg, parameter: &str) {
         return;
     }
     let ty = checker.infer(&arg.value);
+    let payload = match (&ty, optional) {
+        (Ty::Optional(inner), true) => inner,
+        _ => &ty,
+    };
     if matches!(&arg.value, Expr::None(_))
-        || (!matches!(&ty, Ty::Unknown)
-            && !matches!(&ty, Ty::Func(sig) if sig.params.is_empty() && sig.ret == Ty::Unit))
+        || (!matches!(payload, Ty::Unknown)
+            && !matches!(payload, Ty::Func(sig) if sig.params.is_empty() && sig.ret == Ty::Unit))
     {
         require_type(checker, arg, parameter, "fn() -> None", &ty);
+    }
+}
+
+fn check_seconds(checker: &mut Checker, arg: &Arg, parameter: &str, optional: bool) {
+    let ty = checker.infer(&arg.value);
+    let payload = match (&ty, optional) {
+        (Ty::Optional(inner), true) => inner,
+        _ => &ty,
+    };
+    let valid = (payload.is_int() && *payload != Ty::Bigint)
+        || matches!(
+            payload,
+            Ty::Float32 | Ty::Float64 | Ty::UntypedFloat | Ty::Unknown
+        );
+    if !valid || (!optional && matches!(&arg.value, Expr::None(_))) {
+        require_type(checker, arg, parameter, "seconds as a real number", &ty);
     }
 }
 
@@ -149,7 +172,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 if !(1..=3).contains(&args.len()) {
                     expect_argc_range(checker, "threading", method, args, 1, 3, span);
                 } else {
-                    check_callback(checker, &args[0], "target");
+                    check_callback(checker, &args[0], "target", false);
                     if let Some(daemon) = args.get(1) {
                         let ty = checker.infer(&daemon.value);
                         if matches!(&daemon.value, Expr::None(_))
@@ -180,7 +203,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     }
                 }
             }
-            "Semaphore" => {
+            "Semaphore" | "BoundedSemaphore" => {
                 if args.len() > 1 {
                     expect_argc_range(checker, "threading", method, args, 0, 1, span);
                 } else if let Some(value) = args.first() {
@@ -196,6 +219,44 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         return Some(Ty::Named(method.to_string()));
     }
     match method {
+        "Barrier" | "Timer" => {
+            if !checker.structs.get(method).is_some_and(|s| s.is_prelude) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!("the prelude {method} type is shadowed"),
+                    span,
+                );
+                return Some(Ty::Unknown);
+            }
+            if args.iter().any(|arg| arg.name.is_some()) {
+                return Some(Ty::Unknown);
+            }
+            if method == "Timer" {
+                if let [interval, function] = args {
+                    check_seconds(checker, interval, "interval", false);
+                    check_callback(checker, function, "function", false);
+                } else {
+                    expect_argc(checker, "threading", method, args, 2, span);
+                }
+            } else if !(1..=3).contains(&args.len()) {
+                expect_argc_range(checker, "threading", method, args, 1, 3, span);
+            } else {
+                let ty = checker.infer(&args[0].value);
+                if matches!(&args[0].value, Expr::None(_))
+                    || (!matches!(&ty, Ty::Unknown)
+                        && (!ty.is_int() || !checker.coercible(&ty, &Ty::Int64)))
+                {
+                    require_type(checker, &args[0], "parties", "an int64 count", &ty);
+                }
+                if let Some(action) = args.get(1) {
+                    check_callback(checker, action, "action", true);
+                }
+                if let Some(timeout) = args.get(2) {
+                    check_seconds(checker, timeout, "timeout", true);
+                }
+            }
+            Some(Ty::Named(method.to_string()))
+        }
         "current_thread" | "main_thread" | "enumerate" | "_current" | "_load_main"
         | "_enumerate" => {
             expect_argc(checker, "threading", method, args, 0, span);
@@ -242,6 +303,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "_is_alive" | "_daemon" | "_lock_locked" | "_rlock_locked" => {
             infer_all(checker, method, args, 1, 1, span);
             Some(Ty::Bool)
+        }
+        "_local_key" | "_local_clear" => {
+            infer_all(checker, method, args, 1, 1, span);
+            Some(Ty::Unit)
         }
         "_ident" | "_native_id" => {
             infer_all(checker, method, args, 1, 1, span);

@@ -55,6 +55,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     ] {
         cg.declare_rt(name, &[], Some(p.into()));
     }
+    cg.declare_rt("zap_bounded_sem_new", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_threading_local_key", &[p.into()], None);
+    cg.declare_rt("zap_threading_local_clear", &[p.into()], None);
     // Thread lifecycle.
     cg.declare_rt("zap_thread_lock_release", &[p.into()], None);
     cg.declare_rt("zap_thread_new", &[i.into()], Some(p.into()));

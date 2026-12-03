@@ -2935,3 +2935,27 @@ fn threading_names_and_attributes_are_typed() {
         assert_code(&source(&format!("    threading.{call}(bad=1)")), "ZAP4025");
     }
 }
+
+#[test]
+fn threading_extra_constructors_and_properties_are_typed() {
+    let source =
+        |body: &str| format!("import threading\ndef work():\n    pass\ndef f():\n{body}\n");
+    assert_ok(&source(
+        "    auto b = threading.Barrier(timeout=0.5, parties=2)\n    int64 parties = b.parties\n    bool broken = b.broken\n    auto t = threading.Timer(function=work, interval=0.5)\n    auto s = threading.BoundedSemaphore(value=2)\n    auto local_data = threading.local[int64]()\n    local_data.set(4)",
+    ));
+    for body in [
+        "    auto b = threading.Barrier(party=2)",
+        "    auto b = threading.Barrier(parties=\"two\")",
+        "    auto b = threading.Barrier(parties=2, action=3)",
+        "    auto b = threading.Barrier(parties=2, timeout=\"later\")",
+        "    auto b = threading.Barrier(2)\n    b.parties = 3",
+        "    auto t = threading.Timer(0.1, work, args=())",
+        "    auto t = threading.Timer(interval=\"later\", function=work)",
+        "    auto s = threading.BoundedSemaphore(value=0.25)",
+        "    auto s = threading.BoundedSemaphore(1, value=3)",
+        "    auto local_data = threading.local[int64](1)",
+    ] {
+        let errors = sema_errors(&source(body));
+        assert!(!errors.is_empty(), "expected a diagnostic for {body}");
+    }
+}

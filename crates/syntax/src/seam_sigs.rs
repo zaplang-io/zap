@@ -669,6 +669,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("concurrent", "Counter", &["start"]),
     ("threading", "Thread", &["target", "daemon", "name"]),
     ("threading", "Semaphore", &["value"]),
+    ("threading", "BoundedSemaphore", &["value"]),
+    ("threading", "Barrier", &["parties", "action", "timeout"]),
+    ("threading", "Timer", &["interval", "function"]),
+    ("threading", "_local_key", &["key"]),
+    ("threading", "_local_clear", &["key"]),
     ("threading", "Condition", &["lock"]),
     ("threading", "_lock_locked", &["lock"]),
     ("threading", "_rlock_locked", &["lock"]),
@@ -710,6 +715,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
 /// the only consumer today is `http`'s interior `headers` dict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeamDefault {
+    /// An absent value for an optional parameter.
+    None,
     /// An empty `dict` display (`{}`): the default for an omitted `headers` map,
     /// which the runtime treats as "no caller headers".
     EmptyDict,
@@ -736,6 +743,7 @@ pub enum SeamDefault {
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
+    ("threading", "Barrier", "action", SeamDefault::None),
     // `argparse.ArgumentParser(prog="", description="")` (#997, D-0238): both
     // optional, so `prog` must default when a caller supplies only
     // `description=` by keyword (`description` is trailing, filled in lowering).

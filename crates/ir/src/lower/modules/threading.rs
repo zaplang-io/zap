@@ -47,11 +47,23 @@ pub(super) fn callback_type(
     lowerer: &FnLower,
     method: &str,
 ) -> Result<Option<(&'static str, usize, Ty)>, LowerError> {
-    if method == "Thread" {
-        let sid = wrapper_id(lowerer, "Thread")?;
-        Ok(Some(("target", 0, lowerer.ctx.fields[sid as usize][0].1)))
-    } else {
-        Ok(None)
+    match method {
+        "Thread" => {
+            let sid = wrapper_id(lowerer, "Thread")?;
+            Ok(Some(("target", 0, lowerer.ctx.fields[sid as usize][0].1)))
+        }
+        "Timer" => Ok(Some((
+            "function",
+            1,
+            lowerer.sigs["__threading_timer"].0[1],
+        ))),
+        "Barrier" => {
+            let optional = lowerer.sigs["__threading_barrier"].0[1];
+            let layout = super::super::optional_layout(lowerer.ctx, optional)
+                .ok_or_else(|| err("threading.Barrier action is not optional"))?;
+            Ok(Some(("action", 1, layout.payload_ty)))
+        }
+        _ => Ok(None),
     }
 }
 
@@ -120,7 +132,7 @@ fn lower_wrapper_ctor(
     handle_args: Vec<Value>,
 ) -> Result<(Value, Ty), LowerError> {
     let handle = lowerer.new_value(Ty::Ptr);
-    if new_func == "zap_sem_new" {
+    if matches!(new_func, "zap_sem_new" | "zap_bounded_sem_new") {
         lowerer.throwing_call(Some(handle), new_func, handle_args);
     } else {
         lowerer.emit(Inst::Call {
@@ -186,6 +198,20 @@ fn lower(
     match method {
         "Thread" => return Ok(Some(lower_thread_ctor(lowerer, args)?)),
         "Condition" => return Ok(Some(lower_condition_ctor(lowerer, args)?)),
+        "Timer" | "Barrier" => {
+            wrapper_id(lowerer, method)?;
+            let first = args
+                .first()
+                .ok_or_else(|| err(format!("missing {method} arguments")))?;
+            let function = if method == "Timer" {
+                "__threading_timer"
+            } else {
+                "__threading_barrier"
+            };
+            return lowerer
+                .call(&ast::Expr::Name(function.to_string(), first.span), args)
+                .map(Some);
+        }
         _ => {}
     }
     if let Some((type_name, new_func)) = match method {
@@ -201,7 +227,7 @@ fn lower(
             vec![],
         )?));
     }
-    if method == "Semaphore" {
+    if matches!(method, "Semaphore" | "BoundedSemaphore") {
         // Semaphore(value=1): the initial permit count (defaults to 1).
         let count = match args.first() {
             Some(a) => {
@@ -216,8 +242,12 @@ fn lower(
         };
         return Ok(Some(lower_wrapper_ctor(
             lowerer,
-            "Semaphore",
-            "zap_sem_new",
+            method,
+            if method == "Semaphore" {
+                "zap_sem_new"
+            } else {
+                "zap_bounded_sem_new"
+            },
             vec![count],
         )?));
     }
@@ -252,6 +282,8 @@ fn lower(
         "_native_id" => call_ret(lowerer, "zap_thread_native_id", a, Ty::I64, false),
         "_daemon" => call_bool(lowerer, "zap_thread_daemon", a),
         "_set_daemon" => call_void(lowerer, "zap_thread_set_daemon", a, true),
+        "_local_key" => call_void(lowerer, "zap_threading_local_key", a, false),
+        "_local_clear" => call_void(lowerer, "zap_threading_local_clear", a, false),
         "_await_entry" => call_void(lowerer, "zap_thread_await_entry", a, false),
         "_enter" => call_void(lowerer, "zap_thread_enter", a, false),
         "_unpin" => call_void(lowerer, "zap_runtime_unlock_os_thread", a, false),
@@ -279,8 +311,8 @@ impl FnLower<'_> {
         sid: u32,
         name: &str,
     ) -> Option<&'static str> {
-        if self.ctx.prelude_ids.contains(&sid) && self.ctx.names[sid as usize] == "Thread" {
-            zapc_syntax::parser::thread_property_getter(name)
+        if self.ctx.prelude_ids.contains(&sid) {
+            zapc_syntax::parser::threading_property_getter(&self.ctx.names[sid as usize], name)
         } else {
             None
         }
@@ -289,11 +321,13 @@ impl FnLower<'_> {
     pub(in crate::lower) fn lower_thread_property_set(
         &mut self,
         receiver: Value,
+        sid: u32,
         property: &str,
         value: Value,
     ) -> Result<(), LowerError> {
         if property != "daemon" {
-            return Err(err(format!("Thread.{property} is read-only")));
+            let wrapper = &self.ctx.names[sid as usize];
+            return Err(err(format!("{wrapper}.{property} is read-only")));
         }
         self.throwing_call(None, "Thread___set_daemon", vec![receiver, value]);
         Ok(())

@@ -25,6 +25,7 @@ use crate::{Checker, Ty};
 /// and lowers like the literal a caller would have written.
 fn seam_default_arg(def: SeamDefault, span: Span) -> Arg {
     let value = match def {
+        SeamDefault::None => Expr::None(span),
         // `{}` — an empty dict display; infers to `dict[?, ?]` and lowers to an
         // empty dict (the runtime reads it as "no caller headers").
         SeamDefault::EmptyDict => Expr::Dict(Vec::new(), span),

@@ -61,6 +61,10 @@ over existing substrate:
 
 ## Proposal
 
+The surface and runtime behavior were extended in #2037. See
+[threading compatibility](../decisions/stdlib/2037-threading-parity.md) for the
+constructor rules, method signatures, supported classes, and divergences.
+
 ### Surface (Python-faithful)
 
 ```zap
@@ -79,7 +83,8 @@ def main() -> None:
         shared = shared + 1
 
     ev = threading.Event()
-    ev.set(); ev.wait()
+    ev.set()
+    ev.wait()
 ```
 
 Planned surface, mapped 1:1 from Python where feasible:
@@ -89,12 +94,14 @@ Planned surface, mapped 1:1 from Python where feasible:
 | `Thread(target=f).start()`     | `threading.Thread(target: fn()->None)` `.start()` |
 | `t.join()`                     | `t.join()`                                 |
 | `t.is_alive()`                 | `t.is_alive()`                             |
-| `threading.Lock()`             | `threading.Lock()` → `lock()/unlock()/acquire(blocking)->bool` |
+| `threading.Lock()`             | `acquire(blocking=True, timeout=-1.0)`, `release()`, `locked()` |
 | `threading.RLock()`            | `threading.RLock()` (reentrant, owner-tracked) |
 | `threading.Event()`            | `set()/clear()/wait(timeout?)->bool/is_set()` |
 | `threading.Condition(lock?)`   | `wait()/notify(n)/notify_all()` + lock pass-through |
 | `threading.Semaphore(n)`       | `acquire(blocking)->bool / release()`      |
-| `threading.current_thread()`   | handle of the running thread               |
+| `threading.current_thread()`   | Current dedicated thread or main-thread representative |
+| `threading.Barrier`, `BoundedSemaphore`, `Timer` | Available as prelude wrappers |
+| `threading.local()` | `threading.local[T]()` with `get()`, `set(value)`, `clear()` |
 
 ### Thread model (the core mechanism — as built)
 
@@ -104,16 +111,18 @@ Zap, in `PRELUDE_SRC`):
 
 ```
 # Thread.start(self):
-threading._register(self._handle, self._daemon)   # synchronous (see exit)
-spawn detached __thread_entry(self._target, self._handle, self._daemon)
+threading._register(self._handle)   # synchronous (see exit)
+spawn detached __thread_entry(self)
+threading._await_entry(self._handle)
 
-# __thread_entry(target: fn(), handle, daemon):
+# __thread_entry(thread):
 threading._pin()                 # dedicated OS thread (ded_joinable = 0)
+threading._enter(thread._handle, thread)
 try:
-    target()                     # CallClosure — the fn-value is called by Zap
+    thread.run()                 # calls the closure stored in Thread
 finally:
     threading._unpin()           # runtime.unlock_os_thread
-    threading._finish(handle, daemon)   # wake joiners; drop non-daemon g_live
+    threading._finish(thread._handle)   # wake joiners and update liveness
 ```
 
 **Note — no runtime C→Zap trampoline is needed.** Because the body runs as a
@@ -260,14 +269,14 @@ dedicated-M region.
 1. Runtime (zaprt.c): a new append-only `threading` banner section with the
    `Thread` handle (liveness + join/join-timeout), `zap_threading_pin`, and
    `RLock`/`Event`/`Semaphore`/`Condition` + `zap_mutex_lock_timeout`, all over
-   the shared `Waiter`/`copark`/`coready` machinery (untimed = cooperative park;
-   timed = `copark_timed`, a `pthread_cond_timedwait` on the waiter's condvar —
-   no scheduler timer exists to reuse).  Three small edits to the #172 region:
+   the shared `Waiter`/`copark`/`coready` machinery. Timed waits park cooperatively
+   on monotonic deadlines, coordinated by one native timer service (#2041).
+   The original #172 substrate changes were:
    an `M.ded_joinable` field, a `dedicated_pin(joinable)` refactor exposing
    `zap_threading_pin` (= `dedicated_pin(0)`), and a `ded_joinable` guard on the
    `g_ded_live` decrement.  **No** runtime C→Zap trampoline (the target is called
-   from the Zap prelude via `CallClosure`); **no** edit to `zap_rt_join_all`
-   (non-daemon liveness reuses `g_live`).
+   from the Zap prelude via `CallClosure`). Non-daemon liveness reuses `g_live`,
+   and `zap_rt_join_all` stops the timer service.
 2. Prelude (`PRELUDE_SRC`): the `Thread` struct + `__thread_entry`, and the
    `Lock`/`RLock`/`Event`/`Semaphore`/`Condition` wrapper structs delegating to
    `sync.*`; plus the `threading`/wrapper names added to the prelude-injection
@@ -300,28 +309,18 @@ IR schema change.
    never in `g_ded_live` (`ded_joinable = 0`); a non-daemon thread is awaited via
    `g_live` instead (registered in `start()`), a daemon thread via nothing —
    matching CPython, and with no edit to `zap_rt_join_all`.
-3. **Timeouts — SHIPPED in v1.**  No cooperative scheduler timer exists (even
-   `time.sleep` is a blocking `nanosleep`; the I#80 deadline path is fd/epoll-
-   bound), so the timed waits (`join`/`wait`/`acquire` timeout) block the calling
-   OS thread on the waiter's condvar via `pthread_cond_timedwait` (GC-safe,
-   returning Python-shaped bools).  Correct and apt for an OS-thread library; the
-   cost is that a timed wait ties up its OS thread (a worker M if the caller is an
-   ordinary coroutine) for the timeout.  A future cooperative scheduler timer
-   (benefiting `time.sleep` too) could make these park instead.
+3. **Timeouts.** A coroutine releases its worker while waiting. The
+   timer service and a notifier arbitrate before transferring the lock or
+   permit. A native caller waits on a condition variable and releases the
+   timer mutex before rejoining a collection.
 4. **`RLock`/`Event`/`Condition`/`Semaphore` — implement in the runtime ONCE,
    expose via BOTH `sync` and `threading`.**  DRY; these are the same primitives
    the `with lock:` context-manager work (I#185) will build on.  Names stay
    Python-shaped on the `threading` surface.
 
-## Open issues
+## Context managers and thread-local storage
 
-1. **`with lock:` ergonomics.**  Python idiom is `with lock:`; Zap `with` today
-   only does `expect_raises` (general context managers deferred, D-0027, tracked
-   by I#185).  Until then `threading.Lock` offers explicit `lock()/unlock()`; the
-   transpiler can emit try/finally.  Flag for the transpiler epic (I#157).
-2. **`spawn`/structured-concurrency composition.**  `Thread`s are explicitly
-   joined by the user, so the trampoline coroutine is *detached* from the
-   enclosing `scope` (D-0044 `spawn detached`) and joined through its own
-   `done_chan`, not the scope — confirm during implementation.
-3. **Thread-locals.**  `threading.local()` is common in migrated code; it needs a
-   per-dedicated-M TLS slot.  Fast-follow, not v1.
+Locks, conditions and semaphores support `with`. Threads use explicit
+`join()`. A dedicated thread starts with empty `threading.local[T]()` storage.
+The ordinary coroutine pool uses the main-thread bindings. The active
+registry traces wrapper objects and thread-local references until completion.

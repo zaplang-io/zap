@@ -226,6 +226,14 @@ def f():
     cov("function",          Compiles , r#"def f(int64 a) -> int64:
     return a
 "#),
+    cov("method_def",        Compiles , r#"struct Flag:
+    bool enabled
+    def set(self):
+        self.enabled = True
+def f():
+    auto flag = Flag(False)
+    flag.set()
+"#),
     cov("generics",          Compiles , r#"def id[T](T x) -> T:
     return x
 "#),

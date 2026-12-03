@@ -284,16 +284,20 @@ typedef struct ZapThread {
     int64_t ident, native_id;
     G *running;
     void *object;
+    ZapCtxNode *locals;
     struct ZapThread *active_next;
     Waiter *wq_head, *wq_tail;
     Waiter *entry_head, *entry_tail;
 } ZapThread;
 
-static const int32_t zap_thread_ptrs[] = {(int32_t)offsetof(ZapThread, object)};
-static const ZapTypeDesc zap_desc_thread = {(int64_t)sizeof(ZapThread), ZAP_TD_PRECISE, 1,
+static const int32_t zap_thread_ptrs[] = {
+    (int32_t)offsetof(ZapThread, object), (int32_t)offsetof(ZapThread, locals),
+};
+static const ZapTypeDesc zap_desc_thread = {(int64_t)sizeof(ZapThread), ZAP_TD_PRECISE, 2,
                                            zap_thread_ptrs};
 static pthread_mutex_t g_thread_registry_mu = PTHREAD_MUTEX_INITIALIZER;
 static ZapThread *g_thread_main, *g_thread_active;
+static ZapCtxNode *g_main_thread_locals;
 static int64_t g_thread_main_native_id;
 static int64_t g_thread_seq = 1;
 static int64_t g_thread_name_seq;
@@ -321,6 +325,7 @@ static void threading_mark_roots(void) {
     /* Registry writers are stopped mutators. Pin the C-held handles. Their
      * precise descriptors trace and update the language objects. */
     zap_gc_mark(g_thread_main);
+    zap_gc_mark(g_main_thread_locals);
     for (ZapThread *t = g_thread_active; t; t = t->active_next) {
         zap_gc_mark(t);
     }
@@ -445,6 +450,56 @@ static ZapThread *threading_current_locked(void) {
     return g_thread_main;
 }
 
+void zap_threading_local_key(void *var) {
+    ((ZapCtxVar *)var)->thread_local_key = 1;
+}
+
+/* Look up or update a thread-local binding while holding the registry mutex.
+ * Ordinary coroutines share the main thread's bindings. Dedicated threads
+ * begin with an empty chain and drop the whole chain at completion. */
+static ZapCtxNode **thread_local_slot(ZapCtxVar *key) {
+    ZapThread *t = threading_current_locked();
+    ZapCtxNode **slot = t && !t->is_main ? &t->locals : &g_main_thread_locals;
+    while (*slot && (*slot)->var != key) {
+        slot = &(*slot)->next;
+    }
+    return slot;
+}
+
+static void *thread_local_get(ZapCtxVar *var) {
+    zap_np_lock(&g_thread_registry_mu);
+    ZapCtxNode *node = *thread_local_slot(var);
+    void *value = node ? node->value_ref : NULL;
+    zap_np_unlock(&g_thread_registry_mu);
+    return value;
+}
+
+static void thread_local_set(ZapCtxVar *var, void *value) {
+    zap_np_lock(&g_thread_registry_mu);
+    ZapCtxNode **slot = thread_local_slot(var);
+    ZapCtxNode *node = *slot;
+    if (!node) {
+        node = (ZapCtxNode *)zap_obj(&zap_desc_ctxnode);
+        node->var = var;
+        node->next = NULL;
+        zap_gc_write_barrier((void **)slot);
+        *slot = node;
+    }
+    zap_gc_write_barrier(&node->value_ref);
+    node->value_ref = value;
+    zap_np_unlock(&g_thread_registry_mu);
+}
+
+void zap_threading_local_clear(void *key) {
+    zap_np_lock(&g_thread_registry_mu);
+    ZapCtxNode **slot = thread_local_slot((ZapCtxVar *)key);
+    if (*slot) {
+        zap_gc_write_barrier((void **)slot);
+        *slot = (*slot)->next;
+    }
+    zap_np_unlock(&g_thread_registry_mu);
+}
+
 int64_t zap_threading_get_ident(void) {
     zap_np_lock(&g_thread_registry_mu);
     ZapThread *t = threading_current_locked();
@@ -544,6 +599,7 @@ void zap_thread_finish(void *tp) {
     t->active_next = NULL;
     t->running = NULL;
     t->object = NULL;
+    t->locals = NULL;
     zap_np_unlock(&g_thread_registry_mu);
     Waiter *x;
     while ((x = threading_q_pop(&t->wq_head, &t->wq_tail)) != NULL) {
@@ -854,12 +910,13 @@ int64_t zap_event_wait_timeout(void *ep, double secs) {
 typedef struct {
     pthread_mutex_t mu;
     int64_t count;
+    int64_t bound; /* -1 for an unbounded semaphore */
     Waiter *wq_head, *wq_tail;
 } ZapSem;
 
 static const ZapTypeDesc zap_desc_sem = {(int64_t)sizeof(ZapSem), ZAP_TD_ATOMIC, 0, NULL};
 
-void *zap_sem_new(int64_t n) {
+static void *sem_new(int64_t n, int bounded) {
     if (n < 0) {
         threading_error(ZAP_EXC_VALUE_ERROR, "semaphore initial value must be nonnegative");
         return NULL;
@@ -867,9 +924,13 @@ void *zap_sem_new(int64_t n) {
     ZapSem *s = (ZapSem *)zap_obj(&zap_desc_sem);
     pthread_mutex_init(&s->mu, NULL);
     s->count = n;
+    s->bound = bounded ? n : -1;
     s->wq_head = s->wq_tail = NULL;
     return s;
 }
+
+void *zap_sem_new(int64_t n) { return sem_new(n, 0); }
+void *zap_bounded_sem_new(int64_t n) { return sem_new(n, 1); }
 
 void zap_sem_acquire(void *sp) {
     ZapSem *s = (ZapSem *)sp;
@@ -905,6 +966,11 @@ void zap_sem_release_n(void *sp, int64_t n) {
     }
     ZapSem *s = (ZapSem *)sp;
     zap_np_lock(&s->mu);
+    if (s->bound >= 0 && n > s->bound - s->count) {
+        zap_np_unlock(&s->mu);
+        threading_error(ZAP_EXC_VALUE_ERROR, "semaphore released too many times");
+        return;
+    }
     if (n > INT64_MAX - s->count) {
         zap_np_unlock(&s->mu);
         threading_error(ZAP_EXC_OVERFLOW_ERROR, "semaphore permit count overflow");

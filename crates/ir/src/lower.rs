@@ -8133,10 +8133,15 @@ impl<'a> FnLower<'a> {
     ) -> Result<Vec<ast::Arg>, LowerError> {
         let mut out = Vec::with_capacity(args.len());
         for (index, a) in args.iter().enumerate() {
+            if callback.is_some() && matches!(&a.value, Expr::None(_)) {
+                out.push(a.clone());
+                continue;
+            }
             let (v, vt) = match callback {
                 Some((name, position, ty))
-                    if a.name.as_deref() == Some(name)
-                        || (a.name.is_none() && index == position) =>
+                    if matches!(&a.value, Expr::Lambda { .. })
+                        && (a.name.as_deref() == Some(name)
+                            || (a.name.is_none() && index == position)) =>
                 {
                     (
                         self.expr_coerced(&a.value, ty, zapc_diag::ErrorCode::ZAP4021)?,
@@ -10198,7 +10203,8 @@ impl<'a> FnLower<'a> {
                     return Err(err("field access on a non-struct value"));
                 };
                 if let Some(getter) = self.thread_property_method(sid, name) {
-                    let callee = format!("Thread__{getter}");
+                    let wrapper = &self.ctx.names[sid as usize];
+                    let callee = format!("{wrapper}__{getter}");
                     let ty = self.sigs[&callee].1;
                     let result = self.new_value(ty);
                     self.throwing_call(Some(result), &callee, vec![bv]);
@@ -12927,6 +12933,9 @@ impl<'a> FnLower<'a> {
             if it == target {
                 return Ok((iv, target));
             }
+            if let (Ty::Func(_), Ty::Func(sig)) = (it, opt.payload_ty) {
+                self.check_fn_coercion(&it, sig, zapc_diag::ErrorCode::ZAP4021)?;
+            }
             if self.opt_payload_source(&it, opt.payload_ty) {
                 let inner = self.coerce(iv, it, opt.payload_ty);
                 // The `Some` payload is an aggregate field (a pointer): box a
@@ -12943,6 +12952,9 @@ impl<'a> FnLower<'a> {
             return Ok((iv, it));
         }
         match (e, target) {
+            (Expr::Lambda { params, body, .. }, Ty::Func(sig)) => {
+                self.lower_lambda(params, body, sig)
+            }
             (Expr::List(items, _), Ty::List(elem)) => {
                 self.lower_list_lit_expected(items, Some(elem))
             }
@@ -19241,7 +19253,7 @@ impl<'a> FnLower<'a> {
             };
             if self.thread_property_method(sid, name).is_some() {
                 let value = self.coerce(v, vt, Ty::I1);
-                return self.lower_thread_property_set(bv, name, value);
+                return self.lower_thread_property_set(bv, sid, name, value);
             }
             let (idx, fty) = self
                 .ctx
@@ -21008,6 +21020,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "ArithmeticError" => 8,
         "ZeroDivisionError" => 9,
         "OverflowError" => 25,
+        "BrokenBarrierError" => 26,
         "RuntimeError" => 10,
         "StopIteration" => 11,
         "Cancelled" => 12,

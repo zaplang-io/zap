@@ -1098,6 +1098,7 @@ enum {
      * CPython's `OverflowError` is a subclass of `ArithmeticError`, so both
      * `except OverflowError` and `except ArithmeticError` catch it. */
     ZAP_EXC_OVERFLOW_ERROR = 25,
+    ZAP_EXC_BROKEN_BARRIER_ERROR = 26,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1216,6 +1217,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
         return ZAP_EXC_OS_ERROR;
     case ZAP_EXC_REGEX_ERROR: return ZAP_EXC_VALUE_ERROR;
+    case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
         return ZAP_EXC_ARITHMETIC_ERROR;
     case ZAP_EXC_CANCELLED: return ZAP_EXC_BASE;
@@ -10595,6 +10597,7 @@ typedef struct ZapCtxVar {
     int64_t default_word; /* int64 default (!elem_ptr); untraced                */
     uint8_t has_default;/* 1 iff get() returns the default when unbound         */
     uint8_t elem_ptr;   /* 1 iff values are references (get/set_ptr), else word */
+    uint8_t thread_local_key; /* private key reserved for threading.local */
 } ZapCtxVar;
 
 typedef struct ZapCtxNode {
@@ -10609,6 +10612,9 @@ typedef struct ZapCtxToken {
     struct ZapCtxVar *var;        /* the var set() bound (diagnostics only)     */
 } ZapCtxToken;
 
+static void *thread_local_get(ZapCtxVar *var);
+static void thread_local_set(ZapCtxVar *var, void *ref);
+
 /* Allocate a ContextVar key object. `_ptr` stores a reference default, `_i64` a
  * word default; `has_default` says whether the default is meaningful. */
 void *zap_ctxvar_new_ptr(void *name, void *dflt, int64_t has_default) {
@@ -10618,6 +10624,7 @@ void *zap_ctxvar_new_ptr(void *name, void *dflt, int64_t has_default) {
     v->default_word = 0;
     v->has_default = has_default ? 1 : 0;
     v->elem_ptr = 1;
+    v->thread_local_key = 0;
     return v;
 }
 
@@ -10628,6 +10635,7 @@ void *zap_ctxvar_new_i64(void *name, int64_t dflt, int64_t has_default) {
     v->default_word = dflt;
     v->has_default = has_default ? 1 : 0;
     v->elem_ptr = 0;
+    v->thread_local_key = 0;
     return v;
 }
 
@@ -10669,6 +10677,13 @@ __attribute__((noreturn)) static void zap_ctxvar_unbound(ZapCtxVar *var) {
 
 void *zap_ctxvar_get_ptr(void *var_) {
     ZapCtxVar *var = (ZapCtxVar *)var_;
+    if (var->thread_local_key) {
+        void *value = thread_local_get(var);
+        if (value) {
+            return value;
+        }
+        zap_ctxvar_unbound(var);
+    }
     ZapCtxNode *n = zap_ctxvar_find(var);
     if (n) {
         return n->value_ref;
@@ -10710,7 +10725,12 @@ static void *zap_ctxvar_set_common(ZapCtxVar *var, void *ref, int64_t word) {
 }
 
 void *zap_ctxvar_set_ptr(void *var_, void *val) {
-    return zap_ctxvar_set_common((ZapCtxVar *)var_, val, 0);
+    ZapCtxVar *var = (ZapCtxVar *)var_;
+    if (var->thread_local_key) {
+        thread_local_set(var, val);
+        return NULL;
+    }
+    return zap_ctxvar_set_common(var, val, 0);
 }
 
 void *zap_ctxvar_set_i64(void *var_, int64_t val) {

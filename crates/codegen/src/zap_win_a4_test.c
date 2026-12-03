@@ -81,6 +81,13 @@ extern int64_t zap_event_wait_timeout(void *event, double seconds);
 extern void *zap_sem_new(int64_t count);
 extern int64_t zap_sem_acquire_timeout(void *sem, double seconds);
 extern void zap_sem_release(void *sem);
+extern void zap_sem_release_n(void *sem, int64_t n);
+extern void *zap_bounded_sem_new(int64_t count);
+extern void *zap_cond_new(void);
+extern void zap_cond_acquire(void *cond);
+extern int64_t zap_cond_wait_timeout(void *cond, double seconds);
+extern void zap_cond_release(void *cond);
+extern int64_t zap_threading_get_native_id(void);
 /* scheduler-aware sleep (parks the coroutine on the netpoller timer, #1357/#1360) */
 extern void zap_time_sleep_cancellable_ns(int64_t ns);
 
@@ -198,6 +205,24 @@ int main(void) {
     CHECK(!zap_sem_acquire_timeout(sem, 0.005), "T8 native timed waiter expires");
     zap_sem_release(sem);
     CHECK(zap_sem_acquire_timeout(sem, 0.0), "T8 expiry does not consume the next permit");
+
+    void *cond = zap_cond_new();
+    zap_cond_acquire(cond);
+    zap_cond_acquire(cond);
+    CHECK(!zap_cond_wait_timeout(cond, 0.005), "T9 a recursive condition wait expires");
+    zap_cond_release(cond);
+    zap_cond_release(cond);
+    CHECK(zap_threading_get_native_id() > 0, "T9 Windows exposes a native thread id");
+
+    void *bounded = zap_bounded_sem_new(2);
+    CHECK(zap_sem_acquire_timeout(bounded, 0.0) &&
+              zap_sem_acquire_timeout(bounded, 0.0) &&
+              !zap_sem_acquire_timeout(bounded, 0.0),
+          "T10 bounded semaphore exhausts its initial permits");
+    zap_sem_release_n(bounded, 2);
+    CHECK(zap_sem_acquire_timeout(bounded, 0.0) &&
+              zap_sem_acquire_timeout(bounded, 0.0),
+          "T10 release(n) restores exactly n permits");
 
     zap_rt_join_all();
 

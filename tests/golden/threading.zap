@@ -1,9 +1,10 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 4 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 10 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
 import time
 import math
+import gc
 import os
 
 # === case: threading_counter ===
@@ -197,7 +198,9 @@ def primitive_misuse():
     condition_intruder(c, failures)
     with c:
         with c:
-            auto intruder = threading.Thread(target=lambda: condition_intruder(c, failures))
+            auto intruder = threading.Thread(
+                target=lambda: condition_intruder(c, failures),
+            )
             intruder.start()
             intruder.join()
             c.notify()
@@ -211,6 +214,7 @@ def timed_worker(Event e, bytes done, Atomic[int64] checks, Event ready):
     sync.done(done)
 
 def timed_signal(Event e):
+    gc.collect()
     e.set_()
 
 def timed_waits():
@@ -317,7 +321,10 @@ def thread_attributes():
     auto done = threading.Event()
     Atomic[int64] checks = Atomic(0)
     list[Thread] threads = []
-    auto t = threading.Thread(name="worker", target=lambda: observe_thread(threads[0], ready, done, checks))
+    auto t = threading.Thread(
+        name="worker",
+        target=lambda: observe_thread(threads[0], ready, done, checks),
+    )
     threads.append(t)
     print(t.ident.is_none())
     print(t.native_id.is_none())
@@ -343,23 +350,114 @@ def thread_attributes():
     print(t.native_id.is_some())
     print(checks.load())
 
+def barrier_member(Barrier barrier, Atomic[int64] indices):
+    indices.add(barrier.wait())
+    indices.add(barrier.wait())
+
+def local_member(ThreadLocal[int64] data, Atomic[int64] checks):
+    if data.get().is_none():
+        checks.add(1)
+    data.set(900)
+    if data.get().unwrap() == 900:
+        checks.add(1)
+    data.clear()
+    if data.get().is_none():
+        checks.add(1)
+
+def barrier_failure():
+    raise ValueError("barrier action failed")
+
+def timer_action(Atomic[int64] ticks):
+    ticks.add(1)
+
+def extra_threading_classes():
+    auto sem = threading.BoundedSemaphore(value=2)
+    print(sem.acquire(blocking=False))
+    print(sem.acquire(blocking=False))
+    print(sem.acquire(blocking=False))
+    sem.release(2)
+    try:
+        sem.release()
+    except ValueError as error:
+        print("bounded excess")
+    print(sem.acquire(blocking=False))
+
+    Atomic[int64] actions = Atomic(0)
+    Atomic[int64] indices = Atomic(0)
+    auto barrier = threading.Barrier(
+        timeout=2.0,
+        parties=2,
+        action=lambda: timer_action(actions),
+    )
+    auto m = threading.Thread(target=lambda: barrier_member(barrier, indices))
+    m.start()
+    indices.add(barrier.wait())
+    indices.add(barrier.wait())
+    m.join()
+    print(indices.load())
+    print(actions.load())
+    print(barrier.parties)
+    print(barrier.n_waiting)
+    print(barrier.broken)
+    try:
+        barrier.wait(timeout=0.0)
+    except BrokenBarrierError as error:
+        print("barrier timed out")
+    print(barrier.broken)
+    barrier.reset()
+    print(barrier.broken)
+    barrier.abort()
+    try:
+        barrier.wait()
+    except RuntimeError as error:
+        print("barrier aborted")
+
+    auto action_barrier = threading.Barrier(1, action=barrier_failure)
+    try:
+        action_barrier.wait()
+    except ValueError as error:
+        print(action_barrier.broken)
+
+    Atomic[int64] ticks = Atomic(0)
+    auto timer = threading.Timer(function=lambda: timer_action(ticks), interval=0.0)
+    timer.start()
+    timer.join(timeout=None)
+    auto cancelled = threading.Timer(2.0, lambda: timer_action(ticks))
+    cancelled.cancel()
+    cancelled.start()
+    cancelled.join()
+    print(ticks.load())
+
+    Atomic[int64] isolation = Atomic(0)
+    auto data = threading.local[int64]()
+    data.set(7)
+    auto other = threading.Thread(target=lambda: local_member(data, isolation))
+    other.start()
+    other.join()
+    print(isolation.load())
+    print(data.get().unwrap())
+    data.clear()
+    print(data.get().is_none())
+
 def main():
     os.setenv("MAXPROCS", "1")
+    print("== case: threading_attributes ==")
+    thread_attributes()
     print("== case: threading_counter ==")
     c0_main()
     print("== case: threading_daemon ==")
     c1_main()
     print("== case: threading_event ==")
     c2_main()
-    print("== case: threading_primitives ==")
-    c3_main()
+    print("== case: threading_extra_classes ==")
+    extra_threading_classes()
     print("== case: threading_lifecycle ==")
     lifecycle()
     print("== case: threading_misuse ==")
     primitive_misuse()
-    print("== case: threading_timeouts ==")
-    timed_waits()
+    print("== case: threading_primitives ==")
+    c3_main()
     print("== case: threading_signatures ==")
     signature_parity()
-    print("== case: threading_attributes ==")
-    thread_attributes()
+    print("== case: threading_timeouts ==")
+    timed_waits()

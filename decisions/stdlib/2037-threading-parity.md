@@ -1,3 +1,14 @@
+---
+title: Python-shaped threading compatibility
+status: Accepted
+issue: 2037
+pr:
+date: 2026-12-03
+domain: stdlib
+supersedes:
+superseded-by:
+---
+
 # Threading compatibility
 
 ## Construction and lifecycle
@@ -63,3 +74,30 @@ representative. `get_ident()` returns the corresponding logical identifier.
 which can change when a coroutine migrates. `enumerate()` and `active_count()`
 include the main thread and the active dedicated threads. The main-thread
 representative cannot be started or joined.
+
+## Barrier, bounded semaphore, timer and local storage
+
+`Barrier(parties, action=None, timeout=None)` returns an arrival index from
+`wait(timeout=None)`. One participant runs the optional action before the
+others leave. Timeout, abort and action failure break the current generation,
+which wakes pending arrivals with `BrokenBarrierError` (a `RuntimeError`).
+The participant that runs a failing action receives the original exception.
+`reset()` breaks any outstanding generation and opens a new one.
+`parties`, `n_waiting` and `broken` are read-only.
+
+`BoundedSemaphore(value=1)` uses the semaphore methods and raises
+`ValueError` when a release would exceed the initial count.
+
+`Timer(interval, function)` runs a zero-parameter callback after the interval.
+It supports `start()`, `cancel()`, `join()`, `join_timeout()`, and `is_alive()`.
+Cancellation prevents execution while the timer is still waiting. Timer
+arguments are supplied through closures.
+
+`threading.local[T]()` constructs a typed slot with `get() -> Optional[T]`,
+`set(value)`, and `clear()`. A dedicated thread starts with an empty slot and
+releases its bindings on completion. Ordinary coroutines share the main
+thread's bindings. A slot is independent of the inherited `ContextVar` chain.
+
+`Barrier`, `Timer`, `Condition`, `Semaphore` and `BoundedSemaphore` accept
+positional or named arguments in their declared order. `Thread` uses named
+arguments. `threading.local[T]()` and the thread-query functions take no values.
