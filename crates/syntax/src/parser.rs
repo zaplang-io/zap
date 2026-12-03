@@ -535,14 +535,14 @@ struct Lock:
         return sync.trylock(self._h)
 
     def release(self):
-        sync.unlock(self._h)
+        threading._lock_release(self._h)
 
     def __enter__(self) -> Lock:
         sync.lock(self._h)
         return self
 
     def __exit__(self):
-        sync.unlock(self._h)
+        threading._lock_release(self._h)
 
 # RLock — reentrant lock, owned by the acquiring coroutine/Thread.
 struct RLock:

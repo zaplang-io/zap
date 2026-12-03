@@ -17,6 +17,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let f = cg.ctx.f64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
     // Thread lifecycle.
+    cg.declare_rt("zap_thread_lock_release", &[p.into()], None);
     cg.declare_rt("zap_thread_new", &[], Some(p.into()));
     cg.declare_rt("zap_thread_register", &[p.into(), i.into()], None);
     cg.declare_rt("zap_thread_finish", &[p.into(), i.into()], None);

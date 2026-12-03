@@ -65,17 +65,17 @@ fn lower(
         "event_wait" => call_void(lowerer, "zap_event_wait", a, false),
         "event_wait_timeout" => call_bool(lowerer, "zap_event_wait_timeout", a),
         // Semaphore (I#175).
-        "semaphore" => call_ret(lowerer, "zap_sem_new", a, Ty::Bytes, false),
+        "semaphore" => call_ret(lowerer, "zap_sem_new", a, Ty::Bytes, true),
         "sem_acquire" => call_void(lowerer, "zap_sem_acquire", a, false),
         "sem_acquire_timeout" => call_bool(lowerer, "zap_sem_acquire_timeout", a),
         "sem_release" => call_void(lowerer, "zap_sem_release", a, false),
         // Condition (I#175).
         "condition" => call_ret(lowerer, "zap_cond_new", a, Ty::Bytes, false),
         "cond_acquire" => call_void(lowerer, "zap_cond_acquire", a, false),
-        "cond_release" => call_void(lowerer, "zap_cond_release", a, false),
-        "cond_wait" => call_void(lowerer, "zap_cond_wait", a, false),
-        "cond_notify" => call_void(lowerer, "zap_cond_notify", a, false),
-        "cond_notify_all" => call_void(lowerer, "zap_cond_notify_all", a, false),
+        "cond_release" => call_void(lowerer, "zap_cond_release", a, true),
+        "cond_wait" => call_void(lowerer, "zap_cond_wait", a, true),
+        "cond_notify" => call_void(lowerer, "zap_cond_notify", a, true),
+        "cond_notify_all" => call_void(lowerer, "zap_cond_notify_all", a, true),
         _ => return Ok(None),
     }))
 }

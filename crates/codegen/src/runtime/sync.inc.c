@@ -88,14 +88,18 @@ int64_t zap_mutex_trylock(void *mp) {
     return got;
 }
 
-void zap_mutex_unlock(void *mp) {
+static int mutex_unlock(void *mp, int require_locked) {
     ZapMutex *m = (ZapMutex *)mp;
     /* --race: release edge — publish this coroutine's vector clock into the
      * lock's clock BEFORE the direct handoff below, so the next locker's acquire
      * sees it (#678). Runs before `coready`, so the publish happens-before the
      * woken waiter's acquire. */
-    zap_race_mutex_release(mp);
     zap_np_lock(&m->mu);
+    if (!m->locked && require_locked) {
+        zap_np_unlock(&m->mu);
+        return 0;
+    }
+    zap_race_mutex_release(mp);
     Waiter *nx = q_pop(&m->wq_head, &m->wq_tail);
     if (nx) {
         /* Direct handoff: ownership passes to `nx`; `locked` stays 1. */
@@ -104,7 +108,10 @@ void zap_mutex_unlock(void *mp) {
         m->locked = 0;
     }
     zap_np_unlock(&m->mu);
+    return 1;
 }
+
+void zap_mutex_unlock(void *mp) { (void)mutex_unlock(mp, 0); }
 
 /* ---- WaitGroup: the primary join for fire-and-forget `spawn`s (D-0032) -----
  * `wait()` parks until the counter returns to 0. `done()` is `add(-1)`. A

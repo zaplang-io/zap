@@ -238,6 +238,12 @@ int64_t zap_thread_is_alive(void *tp) {
     return alive;
 }
 
+void zap_thread_lock_release(void *mp) {
+    if (!mutex_unlock(mp, 1)) {
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "release unlocked lock");
+    }
+}
+
 /* ---- Lock (non-reentrant) and timed acquire -------------------------------
  * Reuses the `sync.Mutex` runtime (direct handoff on unlock). The timed acquire
  * is handoff-compatible: a woken waiter observes `w.done` under the lock, so a
@@ -288,27 +294,30 @@ static void *thr_self_id(void) {
     return (void *)(uintptr_t)pthread_self(); /* main / non-coroutine thread */
 }
 
-void *zap_rlock_new(void) {
-    ZapRLock *r = (ZapRLock *)zap_obj(&zap_desc_rlock);
+static void rlock_init(ZapRLock *r) {
     pthread_mutex_init(&r->mu, NULL);
     r->owner = NULL;
     r->count = 0;
     r->wq_head = r->wq_tail = NULL;
+}
+
+void *zap_rlock_new(void) {
+    ZapRLock *r = (ZapRLock *)zap_obj(&zap_desc_rlock);
+    rlock_init(r);
     return r;
 }
 
-void zap_rlock_lock(void *rp) {
-    ZapRLock *r = (ZapRLock *)rp;
+static void rlock_acquire_depth(ZapRLock *r, int64_t depth) {
     void *self = thr_self_id();
     zap_np_lock(&r->mu);
     if (r->owner == self) {
-        r->count++;
+        r->count += depth;
         zap_np_unlock(&r->mu);
         return;
     }
     if (r->owner == NULL) {
         r->owner = self;
-        r->count = 1;
+        r->count = depth;
         zap_np_unlock(&r->mu);
         return;
     }
@@ -320,8 +329,11 @@ void zap_rlock_lock(void *rp) {
      * sentinel and count is already 1; claim it by stamping our id. */
     zap_np_lock(&r->mu);
     r->owner = self;
+    r->count = depth;
     zap_np_unlock(&r->mu);
 }
+
+void zap_rlock_lock(void *rp) { rlock_acquire_depth((ZapRLock *)rp, 1); }
 
 int64_t zap_rlock_trylock(void *rp) {
     ZapRLock *r = (ZapRLock *)rp;
@@ -340,29 +352,30 @@ int64_t zap_rlock_trylock(void *rp) {
     return got;
 }
 
-void zap_rlock_unlock(void *rp) {
-    ZapRLock *r = (ZapRLock *)rp;
-    void *self = thr_self_id();
-    zap_np_lock(&r->mu);
-    if (r->owner != self || r->count <= 0) {
-        zap_np_unlock(&r->mu);
-        zap_panic(zap_str_new("cannot release un-acquired RLock", 32));
-        return;
-    }
-    if (--r->count > 0) {
-        zap_np_unlock(&r->mu);
-        return; /* still held by this owner */
-    }
+/* Drop all reentrant acquisitions and hand off to the next acquirer. */
+static void rlock_release_locked(ZapRLock *r) {
     Waiter *nx = q_pop(&r->wq_head, &r->wq_tail);
     if (nx) {
-        /* Hand off: reserve ownership (count stays 1) so no racer can slip in
-         * before the woken waiter stamps its own id. */
         r->owner = ZAP_RLOCK_HANDOFF;
         r->count = 1;
         coready(nx);
     } else {
         r->owner = NULL;
         r->count = 0;
+    }
+}
+
+void zap_rlock_unlock(void *rp) {
+    ZapRLock *r = (ZapRLock *)rp;
+    void *self = thr_self_id();
+    zap_np_lock(&r->mu);
+    if (r->owner != self) {
+        zap_np_unlock(&r->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot release un-acquired RLock");
+        return;
+    }
+    if (--r->count == 0) {
+        rlock_release_locked(r);
     }
     zap_np_unlock(&r->mu);
 }
@@ -453,9 +466,13 @@ typedef struct {
 static const ZapTypeDesc zap_desc_sem = {(int64_t)sizeof(ZapSem), ZAP_TD_ATOMIC, 0, NULL};
 
 void *zap_sem_new(int64_t n) {
+    if (n < 0) {
+        threading_error(ZAP_EXC_VALUE_ERROR, "semaphore initial value must be nonnegative");
+        return NULL;
+    }
     ZapSem *s = (ZapSem *)zap_obj(&zap_desc_sem);
     pthread_mutex_init(&s->mu, NULL);
-    s->count = n < 0 ? 0 : n;
+    s->count = n;
     s->wq_head = s->wq_tail = NULL;
     return s;
 }
@@ -505,16 +522,14 @@ void zap_sem_release(void *sp) {
     zap_np_unlock(&s->mu);
 }
 
-/* ---- Condition: own internal lock (matches Python's default Condition()) ---
- * `acquire`/`release` take the condition lock; `wait` atomically releases it,
- * parks, and reacquires on wake; `notify`/`notify_all` move waiters from the
- * condition queue to the lock queue. The internal lock is a non-reentrant
- * Mutex-style lock (documented; Python's default wraps an RLock). */
+/* ---- Condition: a wait queue and a reentrant lock. ------------------------
+ * Acquire the queue mutex before releasing the lock to park. A notifier holds
+ * the logical lock and takes the queue mutex, so it cannot miss the waiter.
+ * Wait restores the full recursion depth, including after a spurious wake. */
 typedef struct {
     pthread_mutex_t mu;
-    int locked;                /* condition lock held                           */
-    Waiter *lq_head, *lq_tail; /* waiters for the lock                          */
-    Waiter *cq_head, *cq_tail; /* waiters in wait(), awaiting notify            */
+    ZapRLock lock;
+    Waiter *head, *tail;
 } ZapCond;
 
 static const ZapTypeDesc zap_desc_cond = {(int64_t)sizeof(ZapCond), ZAP_TD_ATOMIC, 0, NULL};
@@ -522,81 +537,63 @@ static const ZapTypeDesc zap_desc_cond = {(int64_t)sizeof(ZapCond), ZAP_TD_ATOMI
 void *zap_cond_new(void) {
     ZapCond *c = (ZapCond *)zap_obj(&zap_desc_cond);
     pthread_mutex_init(&c->mu, NULL);
-    c->locked = 0;
-    c->lq_head = c->lq_tail = NULL;
-    c->cq_head = c->cq_tail = NULL;
+    rlock_init(&c->lock);
+    c->head = c->tail = NULL;
     return c;
 }
 
 void zap_cond_acquire(void *cp) {
-    ZapCond *c = (ZapCond *)cp;
-    zap_np_lock(&c->mu);
-    if (!c->locked) {
-        c->locked = 1;
-        zap_np_unlock(&c->mu);
-        return;
-    }
-    Waiter w;
-    w.g = NULL;
-    q_push(&c->lq_head, &c->lq_tail, &w);
-    copark(&c->mu, &w); /* direct handoff: we own the lock on wake */
-}
-
-/* Release the condition lock: hand off to a lock-waiter, else mark unlocked.
- * Caller must hold c->mu. */
-static void cond_release_locked(ZapCond *c) {
-    Waiter *nx = q_pop(&c->lq_head, &c->lq_tail);
-    if (nx) {
-        coready(nx); /* ownership passes; locked stays 1 */
-    } else {
-        c->locked = 0;
-    }
+    zap_rlock_lock(&((ZapCond *)cp)->lock);
 }
 
 void zap_cond_release(void *cp) {
-    ZapCond *c = (ZapCond *)cp;
-    zap_np_lock(&c->mu);
-    cond_release_locked(c);
-    zap_np_unlock(&c->mu);
+    zap_rlock_unlock(&((ZapCond *)cp)->lock);
 }
 
 void zap_cond_wait(void *cp) {
     ZapCond *c = (ZapCond *)cp;
+    ZapRLock *r = &c->lock;
+    void *self = thr_self_id();
     zap_np_lock(&c->mu);
-    /* Release the lock and park on the condition queue atomically under c->mu. */
-    cond_release_locked(c);
-    Waiter w;
-    w.g = NULL;
-    q_push(&c->cq_head, &c->cq_tail, &w);
+    zap_np_lock(&r->mu);
+    if (r->owner != self) {
+        zap_np_unlock(&r->mu);
+        zap_np_unlock(&c->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot wait on un-acquired lock");
+        return;
+    }
+    int64_t depth = r->count;
+    rlock_release_locked(r);
+    zap_np_unlock(&r->mu);
+    Waiter w = {0};
+    q_push(&c->head, &c->tail, &w);
     copark(&c->mu, &w);
-    /* notify moved us onto the lock queue and a handoff woke us: we own the
-     * lock again on return. */
+    rlock_acquire_depth(r, depth);
 }
 
-/* Move up to `n` condition-waiters onto the lock queue (they reacquire via the
- * handoff chain). notify_all uses n < 0. */
-static void cond_notify_n(ZapCond *c, int64_t n) {
+static void cond_notify_n(ZapCond *c, int64_t n, int all) {
+    void *self = thr_self_id();
     zap_np_lock(&c->mu);
-    while (n != 0) {
-        Waiter *x = q_pop(&c->cq_head, &c->cq_tail);
-        if (!x) {
+    zap_np_lock(&c->lock.mu);
+    int owned = c->lock.owner == self;
+    zap_np_unlock(&c->lock.mu);
+    if (!owned) {
+        zap_np_unlock(&c->mu);
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "cannot notify on un-acquired lock");
+        return;
+    }
+    while (all || n > 0) {
+        Waiter *w = q_pop(&c->head, &c->tail);
+        if (!w) {
             break;
         }
-        if (!c->locked) {
-            /* Lock free: hand it straight to this waiter. */
-            c->locked = 1;
-            coready(x);
-        } else {
-            /* Lock held: queue the waiter for the lock's handoff chain. */
-            q_push(&c->lq_head, &c->lq_tail, x);
-        }
-        if (n > 0) {
+        coready(w);
+        if (!all) {
             n--;
         }
     }
     zap_np_unlock(&c->mu);
 }
 
-void zap_cond_notify(void *cp, int64_t n) { cond_notify_n((ZapCond *)cp, n); }
-void zap_cond_notify_all(void *cp) { cond_notify_n((ZapCond *)cp, -1); }
-
+void zap_cond_notify(void *cp, int64_t n) { cond_notify_n((ZapCond *)cp, n, 0); }
+void zap_cond_notify_all(void *cp) { cond_notify_n((ZapCond *)cp, 0, 1); }

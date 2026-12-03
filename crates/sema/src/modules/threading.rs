@@ -181,7 +181,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             infer_all(checker, method, args, 2, 2, span);
             Some(Ty::Unit)
         }
-        "_enter" | "_join" => {
+        "_enter" | "_join" | "_lock_release" => {
             infer_all(checker, method, args, 1, 1, span);
             Some(Ty::Unit)
         }

@@ -108,11 +108,15 @@ fn lower_wrapper_ctor(
     handle_args: Vec<Value>,
 ) -> Result<(Value, Ty), LowerError> {
     let handle = lowerer.new_value(Ty::Ptr);
-    lowerer.emit(Inst::Call {
-        dest: Some(handle),
-        func: new_func.to_string(),
-        args: handle_args,
-    });
+    if new_func == "zap_sem_new" {
+        lowerer.throwing_call(Some(handle), new_func, handle_args);
+    } else {
+        lowerer.emit(Inst::Call {
+            dest: Some(handle),
+            func: new_func.to_string(),
+            args: handle_args,
+        });
+    }
     let sid = wrapper_id(lowerer, type_name)?;
     let d = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest: d, sid });
@@ -178,6 +182,7 @@ fn lower(
         // Thread lifecycle over the handle.
         "_register" => call_void(lowerer, "zap_thread_register", a, true),
         "_finish" => call_void(lowerer, "zap_thread_finish", a, false),
+        "_lock_release" => call_void(lowerer, "zap_thread_lock_release", a, true),
         "_join" => call_void(lowerer, "zap_thread_join", a, true),
         "_join_timeout" => call_bool_throwing(lowerer, "zap_thread_join_timeout", a),
         "_is_alive" => call_bool(lowerer, "zap_thread_is_alive", a),

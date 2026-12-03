@@ -157,6 +157,51 @@ def lifecycle():
         checks.add(1)
     print(checks.load())
 
+def condition_intruder(Condition c, Atomic[int64] failures):
+    try:
+        c.release()
+    except RuntimeError as e:
+        failures.add(1)
+    try:
+        c.notify()
+    except RuntimeError as e:
+        failures.add(1)
+    try:
+        c.notify_all()
+    except RuntimeError as e:
+        failures.add(1)
+    try:
+        c.wait()
+    except RuntimeError as e:
+        failures.add(1)
+
+def primitive_misuse():
+    Atomic[int64] failures = Atomic(0)
+    auto lock = threading.Lock()
+    try:
+        lock.release()
+    except RuntimeError as e:
+        failures.add(1)
+    auto rlock = threading.RLock()
+    try:
+        rlock.release()
+    except RuntimeError as e:
+        failures.add(1)
+    try:
+        auto invalid = threading.Semaphore(-1)
+    except ValueError as e:
+        failures.add(1)
+    auto c = threading.Condition()
+    condition_intruder(c, failures)
+    with c:
+        with c:
+            auto intruder = threading.Thread(target=lambda: condition_intruder(c, failures))
+            intruder.start()
+            intruder.join()
+            c.notify()
+        c.notify_all()
+    print(failures.load())
+
 def main():
     print("== case: threading_counter ==")
     c0_main()
@@ -168,3 +213,5 @@ def main():
     c3_main()
     print("== case: threading_lifecycle ==")
     lifecycle()
+    print("== case: threading_misuse ==")
+    primitive_misuse()
