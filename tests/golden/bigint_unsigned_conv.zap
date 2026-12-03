@@ -32,9 +32,11 @@ def c0_from_unsigned():
     print(bigint(zero))
     uint64 imax = 9223372036854775807  # int64 max
     print(bigint(imax))
-    uint64 imaxp1 = 9223372036854775808  # int64 max + 1 (was built as -1)
+    # A literal above int64 range is typed `bigint`, so build the above-int64
+    # uint64 values through uint64 arithmetic (no bigint->uint64 literal assign).
+    uint64 imaxp1 = uint64(9223372036854775807) + uint64(1)  # int64 max + 1 (was built as -1)
     print(bigint(imaxp1))
-    uint64 umax = 18446744073709551615  # uint64 max (was built as -1)
+    uint64 umax = uint64(0) - uint64(1)  # uint64 max (was built as -1)
     print(bigint(umax))
 
 def c1_neg_overflow():
@@ -63,11 +65,12 @@ def c1_neg_overflow():
 def c2_roundtrip():
     # uint64 -> bigint -> str, and bigint(str) -> uint64, both directions, for
     # a value above int64 range and a mid-range value.
-    uint64 big = 18446744073709551615
+    uint64 big = uint64(0) - uint64(1)  # uint64 max (built via uint64 arithmetic)
     print(str(bigint(big)))
     uint64 back = uint64(bigint("18446744073709551615"))
     print(back)
-    uint64 mid = 12345678901234567890
+    # 1234567890 * 1e10 + 1234567890 == 12345678901234567890 (< 2^64, no wrap)
+    uint64 mid = uint64(1234567890) * uint64(10000000000) + uint64(1234567890)
     print(bigint(mid))
     print(uint64(bigint("12345678901234567890")))
     uint32 u32 = 4294967295
