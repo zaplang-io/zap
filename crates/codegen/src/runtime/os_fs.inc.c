@@ -34,6 +34,7 @@
 #include <dirent.h> /* MinGW-w64 ships a dirent shim over FindFirstFile          */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h> /* INT_MIN / INT_MAX: os.strerror range check, env UTF-8 size */
 #include <stddef.h> /* offsetof */
 #include <wchar.h>
 #include <sys/stat.h>
