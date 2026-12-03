@@ -41,11 +41,11 @@ fn hex_entry_points_share_runtime_abi_and_keep_exception_edges() {
     auto data = b"x6162y"
     auto window = data.view(1, 5)
     try:
-        str a = hex.encode(data=window, bytes_per_sep=2)
+        str a = hex.encode(data=window, sep=":", bytes_per_sep=2)
         str b = crypto.hex(bytearray(b"abc"), b":", -2)
         str c = data.hex()
         str d = bytearray(data).hex(bytes_per_sep=-2, sep=":")
-        str e = window.hex(bytes_per_sep=2)
+        str e = window.hex(bytes_per_sep=2, sep=":")
         bytes f = hex.decode(window)
         bytes g = crypto.unhex(bytearray(b"61"))
         bytes h = bytes.fromhex("61 62")
