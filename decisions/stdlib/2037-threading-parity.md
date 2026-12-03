@@ -24,3 +24,13 @@ owns the lock. Default conditions are reentrant. Release, wait and notification
 require ownership on both the `threading` and `sync` surfaces. Waiting gives up
 all recursive acquisitions and restores their depth before returning.
 Both semaphore constructors raise `ValueError` for negative counts.
+
+## Timed waits
+
+Timed waits park the coroutine, allowing another coroutine to run even at
+`MAXPROCS=1`. Wakeup and expiry arbitrate before transferring a permit or
+lock. This applies to the existing `threading` and `sync` timeout functions.
+Timeouts are seconds. NaN raises `ValueError`. Infinite timeouts and positive
+values above `threading.TIMEOUT_MAX` raise `OverflowError`. The plain lock
+accepts `-1` as unbounded and rejects other negative timeouts. A negative join,
+event or semaphore timeout polls immediately.

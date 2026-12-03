@@ -137,7 +137,11 @@ pub(super) struct ModuleConst {
 
 /// The registered modules that expose compile-time constants (ticket #98). Keep
 /// in step with `zapc_sema::modules::CONST_MODULES`.
-pub(super) const CONST_MODULES: &[ModuleConst] = &[math::MODULE_CONST, logging::MODULE_CONST];
+pub(super) const CONST_MODULES: &[ModuleConst] = &[
+    math::MODULE_CONST,
+    logging::MODULE_CONST,
+    threading::MODULE_CONST,
+];
 
 /// Lower a built-in `signal`/`gc`/`runtime`-style module call, or return
 /// `Ok(None)` if `module` is not a registered built-in module (so the caller

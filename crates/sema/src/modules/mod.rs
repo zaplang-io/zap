@@ -172,7 +172,11 @@ pub(crate) struct ModuleConst {
 
 /// The registered modules that expose compile-time constants (ticket #98). Add
 /// a module: expose `pub(super) const MODULE_CONST: ModuleConst` and append it.
-pub(crate) const CONST_MODULES: &[ModuleConst] = &[math::MODULE_CONST, logging::MODULE_CONST];
+pub(crate) const CONST_MODULES: &[ModuleConst] = &[
+    math::MODULE_CONST,
+    logging::MODULE_CONST,
+    threading::MODULE_CONST,
+];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered
 /// in [`MODULES`] or exposing constants in [`CONST_MODULES`] (D-0056). Zap-to-Zap

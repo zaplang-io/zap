@@ -6802,6 +6802,7 @@ typedef struct M {
  * waiter blocks on its own condvar. The waker fills `val`/`ok`/`closed` under
  * the channel lock *before* waking, so the woken waiter reads its outcome
  * without re-locking. */
+struct ThreadTimer;
 struct SelState; /* fwd: set on a waiter that belongs to a `select` (D-0031) */
 typedef struct Waiter {
     struct Waiter *next;
@@ -6818,6 +6819,7 @@ typedef struct Waiter {
      * plain send/recv site) means an ordinary single-op waiter. */
     struct SelState *sel;
     int sel_case;         /* which select case index this waiter represents */
+    struct ThreadTimer *thread_timer; /* timed synchronization waiter only */
 } Waiter;
 
 /* ---- scheduler globals ---------------------------------------------------- */
@@ -10249,10 +10251,12 @@ void zap_spawn_detached(void *fn_, void *arg) {
 /* The implicit root scope's join at program exit (emitted at `main`'s return):
  * block until every spawned G (and its descendants) has finished, then stop the
  * worker Ms. A no-op if nothing ever spawned (scheduler never started). */
+static void threading_timers_shutdown(void);
 static void netpoll_shutdown(void);   /* fwd (netpoller section, below) */
 static void zap_signal_shutdown(void); /* fwd (signals section, #77, below) */
 void zap_rt_join_all(void) {
     if (!g_ms) {
+        threading_timers_shutdown();
         /* main may have used signals / the netpoller without ever spawning. Stop
          * the signal thread first (it parks ON the netpoller), then the poller. */
         zap_signal_shutdown();
@@ -10297,6 +10301,7 @@ void zap_rt_join_all(void) {
         pthread_cond_signal(&m->run_cv);
     }
     zap_np_unlock(&g_sched_mu);
+    threading_timers_shutdown();
     /* Stop the preemption monitor (it polls g_shutdown every slice) BEFORE we
      * free any g_allm node — the monitor walks g_allm lock-free. */
     if (g_monitor_started) {
@@ -11104,7 +11109,7 @@ static void coready(Waiter *w) {
  * This is the one shared park primitive the whole runtime blocks on — channels
  * (`chan_block`), scope joins, and the netpoller (ticket #80) all reuse it, so a
  * blocked coroutine is always parked rather than tying up an M. */
-static void copark(pthread_mutex_t *mu, Waiter *w) {
+static void copark_impl(pthread_mutex_t *mu, Waiter *w, void (*overflow)(Waiter *)) {
     M *m = cur_m;
     if (m && m->current) {
         G *g = m->current;
@@ -11112,7 +11117,11 @@ static void copark(pthread_mutex_t *mu, Waiter *w) {
          * page under conservative GC; see the section header). */
         char probe;
         if ((char *)&probe - (char *)g->stack < ZAP_STACK_REDZONE) {
-            pthread_mutex_unlock(mu);
+            if (overflow) {
+                overflow(w);
+            } else {
+                pthread_mutex_unlock(mu);
+            }
             zap_panic(zap_str_new("stack overflow", 14));
             return;
         }
@@ -11141,6 +11150,10 @@ static void copark(pthread_mutex_t *mu, Waiter *w) {
         pthread_mutex_unlock(mu);
         zap_leave_blocking();
     }
+}
+
+static void copark(pthread_mutex_t *mu, Waiter *w) {
+    copark_impl(mu, w, NULL);
 }
 
 /* Live channel waits, including cancellation references, stay rooted until the
@@ -14420,6 +14433,8 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/csv.inc.c"
 #include "runtime/yaml.inc.c"
 #include "runtime/zlib.inc.c"
+static Waiter *threading_q_pop(Waiter **head, Waiter **tail);
+static void threading_coready(Waiter *w);
 #include "runtime/sync.inc.c"
 #include "runtime/net_http.inc.c"
 #include "runtime/tls.inc.c"

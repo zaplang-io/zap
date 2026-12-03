@@ -3,6 +3,8 @@
 # Strategy: bin-packed (no symbol rename).
 
 import time
+import math
+import os
 
 # === case: threading_counter ===
 # Golden (I#175): N Python-threading-shaped OS threads each do atomic add(1) on
@@ -202,7 +204,52 @@ def primitive_misuse():
         c.notify_all()
     print(failures.load())
 
+def timed_worker(Event e, bytes done, Atomic[int64] checks, Event ready):
+    ready.set_()
+    if e.wait_timeout(2.0):
+        checks.add(1)
+    sync.done(done)
+
+def timed_signal(Event e):
+    e.set_()
+
+def timed_waits():
+    auto e = threading.Event()
+    auto ready = threading.Event()
+    auto done = sync.waitgroup()
+    Atomic[int64] checks = Atomic(0)
+    sync.add(done, 1)
+    spawn timed_worker(e, done, checks, ready)
+    ready.wait()
+    spawn timed_signal(e)
+    sync.wait(done)
+
+    if not sync.event_wait_timeout(sync.event(), -0.1):
+        checks.add(1)
+    try:
+        e.wait_timeout(math.inf)
+    except OverflowError as error:
+        checks.add(1)
+    try:
+        e.wait_timeout(threading.TIMEOUT_MAX + 1.0)
+    except OverflowError as error:
+        checks.add(1)
+    try:
+        e.wait_timeout(math.nan)
+    except ValueError as error:
+        checks.add(1)
+    auto lock = threading.Lock()
+    try:
+        lock.acquire_timeout(-2.0)
+    except ValueError as error:
+        checks.add(1)
+    if lock.acquire_timeout(-1.0):
+        lock.release()
+        checks.add(1)
+    print(checks.load())
+
 def main():
+    os.setenv("MAXPROCS", "1")
     print("== case: threading_counter ==")
     c0_main()
     print("== case: threading_daemon ==")
@@ -215,3 +262,5 @@ def main():
     lifecycle()
     print("== case: threading_misuse ==")
     primitive_misuse()
+    print("== case: threading_timeouts ==")
+    timed_waits()

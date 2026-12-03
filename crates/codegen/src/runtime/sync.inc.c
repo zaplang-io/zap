@@ -67,8 +67,7 @@ void zap_mutex_lock(void *mp) {
     }
     /* Contended: enqueue and park. On wake the lock has been handed to us
      * directly (see `zap_mutex_unlock`); `copark` releases `m->mu`. */
-    Waiter w;
-    w.g = NULL;
+    Waiter w = {0};
     q_push(&m->wq_head, &m->wq_tail, &w);
     copark(&m->mu, &w);
     /* Woken with ownership (direct handoff): acquire the lock's clock now. */
@@ -100,10 +99,10 @@ static int mutex_unlock(void *mp, int require_locked) {
         return 0;
     }
     zap_race_mutex_release(mp);
-    Waiter *nx = q_pop(&m->wq_head, &m->wq_tail);
+    Waiter *nx = threading_q_pop(&m->wq_head, &m->wq_tail);
     if (nx) {
         /* Direct handoff: ownership passes to `nx`; `locked` stays 1. */
-        coready(nx);
+        threading_coready(nx);
     } else {
         m->locked = 0;
     }

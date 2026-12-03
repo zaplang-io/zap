@@ -12,13 +12,21 @@
 use zapc_syntax::ast;
 
 use super::support::{call_bool, call_bool_throwing, call_void, lower_args};
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "threading",
     lower,
+};
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "threading",
+    lower: |lowerer, name| {
+        // Keep in sync with ZAP_THREAD_TIMEOUT_MAX in threading.inc.c.
+        (name == "TIMEOUT_MAX").then(|| (lowerer.fconst(Ty::F64, 9_223_372_036.0), Ty::F64))
+    },
 };
 
 fn wrapper_id(lowerer: &FnLower, name: &str) -> Result<u32, LowerError> {

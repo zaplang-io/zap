@@ -25,3 +25,12 @@ fn threading_constructor_does_not_lower_to_shadowed_type() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn consolidated_threading_program_lowers() {
+    let source = include_str!("../../../tests/golden/threading.zap");
+    let (ast, parse, lex) = parse_str(source);
+    assert!(parse.is_empty() && lex.is_empty(), "{parse:?}, {lex:?}");
+    let (_, errors) = lower_module(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+}

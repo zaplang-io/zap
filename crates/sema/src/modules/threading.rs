@@ -18,12 +18,17 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{Arg, ArgSpread, Expr};
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, expect_argc_range, ModuleCheck};
+use super::{expect_argc, expect_argc_range, ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "threading",
     check,
+};
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "threading",
+    const_ty: |name| (name == "TIMEOUT_MAX").then_some(Ty::Float64),
 };
 
 /// Infer every argument (so each is still type-checked) and return the given

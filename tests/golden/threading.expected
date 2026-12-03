@@ -21,3 +21,5 @@ False
 6
 == case: threading_misuse ==
 11
+== case: threading_timeouts ==
+7
