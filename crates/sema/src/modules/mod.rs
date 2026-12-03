@@ -86,6 +86,7 @@ mod statistics;
 mod sync;
 mod sys;
 mod threading;
+pub(crate) use threading::is_threading_wrapper;
 mod time;
 mod tls;
 mod url;
@@ -195,6 +196,9 @@ pub(crate) fn check_builtin_module_call(
     span: Span,
 ) -> Option<Ty> {
     let desc = MODULES.iter().find(|m| m.name == module)?;
+    if module == "threading" && !threading::validate_arguments(checker, method, args) {
+        return Some(Ty::Unknown);
+    }
     // Seam calling convention (#998, D-0204): if this method has a declared
     // signature in the registry, bind keyword arguments by name (reorder, fill
     // omitted trailing optionals, reject an unknown keyword with ZAP4023) and

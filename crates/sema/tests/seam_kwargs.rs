@@ -2808,3 +2808,72 @@ fn url_unquote_plus_unknown_keyword_is_rejected() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn threading_constructors_bind_and_check_arguments() {
+    let source = |call: &str| {
+        format!(
+            "import threading\ndef work():\n    pass\ndef takes_arg(int64 n):\n    pass\ndef returns_int() -> int64:\n    return 1\ndef f():\n    auto result = {call}\n"
+        )
+    };
+    for call in [
+        "threading.Thread(target=work)",
+        "threading.Thread(daemon=True, target=work)",
+        "threading.Thread(target=lambda: work())",
+        "threading.Semaphore()",
+        "threading.Lock()",
+        "threading.Semaphore(2)",
+        "threading.Semaphore(value=2)",
+    ] {
+        assert_ok(&source(call));
+    }
+    for (call, code) in [
+        ("threading.Thread(None, work)", "ZAP4023"),
+        ("threading.Thread(work)", "ZAP4023"),
+        ("threading.Thread(daemon=True)", "ZAP4025"),
+        ("threading.Thread(target=work, args=(1, 2))", "ZAP4023"),
+        ("threading.Thread(target=work, kwargs={})", "ZAP4023"),
+        ("threading.Thread(target=work, bogus=True)", "ZAP4023"),
+        ("threading.Thread(target=work, target=work)", "ZAP4023"),
+        ("threading.Thread(target=work, daemon=\"yes\")", "ZAP4024"),
+        ("threading.Thread(target=takes_arg)", "ZAP4024"),
+        ("threading.Thread(target=returns_int)", "ZAP4024"),
+        ("threading.Thread(target=lambda x: work())", "ZAP4024"),
+        ("threading.Thread(target=lambda: 1)", "ZAP4024"),
+        ("threading.Thread(target=None)", "ZAP4024"),
+        ("threading.Semaphore(valu=3)", "ZAP4023"),
+        ("threading.Semaphore(1, value=3)", "ZAP4023"),
+        ("threading.Semaphore(\"three\")", "ZAP4024"),
+        ("threading.Semaphore(True)", "ZAP4024"),
+        ("threading.Semaphore(None)", "ZAP4024"),
+        ("threading.Thread(target=work, daemon=None)", "ZAP4024"),
+        ("threading.Semaphore(1.5)", "ZAP4024"),
+    ] {
+        let errors = sema_errors(&source(call));
+        assert!(
+            errors.iter().any(|(actual, _)| actual == code),
+            "{call}: expected {code}, got {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn threading_wrapper_cannot_be_forged_or_shadowed() {
+    for wrapper in ["Thread", "Lock", "RLock", "Event", "Condition", "Semaphore"] {
+        let bare = format!("import threading\ndef f():\n    auto result = {wrapper}()\n");
+        assert_code(&bare, "ZAP4025");
+        let user = format!(
+            "struct {wrapper}:\n    int64 id\n\ndef f():\n    auto result = {wrapper}(3)\n"
+        );
+        assert_ok(&user);
+        let args = if wrapper == "Thread" {
+            "target=lambda: work()"
+        } else {
+            ""
+        };
+        let module = format!(
+            "import threading\nstruct {wrapper}:\n    int64 id\ndef work():\n    pass\ndef f():\n    auto result = threading.{wrapper}({args})\n"
+        );
+        assert_code(&module, "ZAP4024");
+    }
+}

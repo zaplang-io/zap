@@ -2250,6 +2250,7 @@ impl Mono<'_> {
                 fields,
                 methods,
                 is_value: s.is_value,
+                is_prelude: s.is_prelude,
                 span: s.span,
             };
             self.spec_structs.push(spec);
@@ -2381,6 +2382,7 @@ impl Mono<'_> {
             fields,
             methods,
             is_value: s.is_value,
+            is_prelude: s.is_prelude,
             span: s.span,
         })
     }

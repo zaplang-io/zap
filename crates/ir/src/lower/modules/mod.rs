@@ -174,7 +174,12 @@ pub(super) fn lower_builtin_module_call(
                             .iter()
                             .all(|a| matches!(a.spread, ast::ArgSpread::None));
                     if needs_order_fix {
-                        let materialized = lowerer.materialize_seam_args(args)?;
+                        let callback = if module == "threading" {
+                            threading::callback_type(lowerer, method)?
+                        } else {
+                            None
+                        };
+                        let materialized = lowerer.materialize_seam_args(args, callback)?;
                         let reordered = reorder_seam_args(module, method, params, &materialized);
                         (desc.lower)(lowerer, method, &reordered)
                     } else {

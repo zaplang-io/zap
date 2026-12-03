@@ -942,6 +942,7 @@ fn build_cache_wrapper(
         fields: key_fields,
         methods: Vec::new(),
         is_value: false,
+        is_prelude: false,
         span: sp,
     }));
 
@@ -974,6 +975,7 @@ fn build_cache_wrapper(
         ],
         methods: Vec::new(),
         is_value: false,
+        is_prelude: false,
         span: sp,
     }));
 

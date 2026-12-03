@@ -667,6 +667,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("xml", "element", &["name"]),
     // ---- concurrent (ticket #184): lock-free Counter; `start` optional ----
     ("concurrent", "Counter", &["start"]),
+    ("threading", "Thread", &["target", "daemon"]),
+    ("threading", "Semaphore", &["value"]),
     // ---- bisect (ticket #102): binary search over a sorted list (Python names) ----
     ("bisect", "bisect_left", &["a", "x"]),
     ("bisect", "bisect_right", &["a", "x"]),

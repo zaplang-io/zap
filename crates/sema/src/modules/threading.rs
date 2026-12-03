@@ -15,10 +15,10 @@
 //! surfaces); their Python-shaped wrapper constructors are typed here.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, ArgSpread, Expr};
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_argc, expect_argc_range, ModuleCheck};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -56,38 +56,121 @@ fn infer_all(
     }
 }
 
-fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    match method {
-        // --- Python-shaped wrapper constructors --------------------------
-        // threading.Thread(target=fn(), daemon=bool): a Thread over a dedicated
-        // OS thread. `daemon` is optional (defaults to non-daemon).
-        "Thread" => {
-            infer_all(checker, method, args, 1, 2, span);
-            Some(Ty::Named("Thread".to_string()))
-        }
-        // threading.Lock()/RLock()/Event()/Condition(): no-argument primitives.
-        "Lock" => {
-            expect_argc(checker, "threading", method, args, 0, span);
-            Some(Ty::Named("Lock".to_string()))
-        }
-        "RLock" => {
-            expect_argc(checker, "threading", method, args, 0, span);
-            Some(Ty::Named("RLock".to_string()))
-        }
-        "Event" => {
-            expect_argc(checker, "threading", method, args, 0, span);
-            Some(Ty::Named("Event".to_string()))
-        }
-        "Condition" => {
-            expect_argc(checker, "threading", method, args, 0, span);
-            Some(Ty::Named("Condition".to_string()))
-        }
-        // threading.Semaphore(value): a counting semaphore (value defaults to 1).
-        "Semaphore" => {
-            infer_all(checker, method, args, 0, 1, span);
-            Some(Ty::Named("Semaphore".to_string()))
-        }
+pub(crate) fn is_threading_wrapper(name: &str) -> bool {
+    matches!(
+        name,
+        "Thread" | "Lock" | "RLock" | "Event" | "Condition" | "Semaphore"
+    )
+}
 
+/// Check restrictions that depend on the original call spelling before the
+/// shared binder normalizes keyword arguments to positional slots.
+pub(super) fn validate_arguments(checker: &mut Checker, method: &str, args: &[Arg]) -> bool {
+    if !is_threading_wrapper(method) {
+        return true;
+    }
+    for arg in args {
+        let message = if !matches!(arg.spread, ArgSpread::None) {
+            "argument unpacking is unsupported"
+        } else if method == "Thread" && arg.name.is_none() {
+            "use named arguments, including target=..."
+        } else {
+            continue;
+        };
+        checker.error(
+            ErrorCode::ZAP4023,
+            format!("threading.{method}(): {message}"),
+            arg.span,
+        );
+        return false;
+    }
+    true
+}
+
+fn require_type(checker: &mut Checker, arg: &Arg, parameter: &str, expected: &str, ty: &Ty) {
+    checker.error(
+        ErrorCode::ZAP4024,
+        format!(
+            "threading parameter '{parameter}' expects {expected}, found {}",
+            ty.display()
+        ),
+        arg.span,
+    );
+}
+
+fn check_callback(checker: &mut Checker, arg: &Arg, parameter: &str) {
+    if let Expr::Lambda { params, body, .. } = &arg.value {
+        if params.is_empty() {
+            let ty = checker.infer(body);
+            if !matches!(ty, Ty::Unit | Ty::Unknown) {
+                require_type(checker, arg, parameter, "a lambda returning None", &ty);
+            }
+        } else {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!("threading parameter '{parameter}' expects a lambda with no parameters"),
+                arg.span,
+            );
+        }
+        return;
+    }
+    let ty = checker.infer(&arg.value);
+    if matches!(&arg.value, Expr::None(_))
+        || (!matches!(&ty, Ty::Unknown)
+            && !matches!(&ty, Ty::Func(sig) if sig.params.is_empty() && sig.ret == Ty::Unit))
+    {
+        require_type(checker, arg, parameter, "fn() -> None", &ty);
+    }
+}
+
+fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    if is_threading_wrapper(method) {
+        if !checker.structs.get(method).is_some_and(|s| s.is_prelude) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "threading.{method}() requires the prelude type '{method}', which is shadowed"
+                ),
+                span,
+            );
+            return Some(Ty::Unknown);
+        }
+        match method {
+            "Thread" => {
+                // A failed keyword bind leaves the original names intact.
+                if args.iter().any(|arg| arg.name.is_some()) {
+                    return Some(Ty::Unknown);
+                }
+                if !(1..=2).contains(&args.len()) {
+                    expect_argc_range(checker, "threading", method, args, 1, 2, span);
+                } else {
+                    check_callback(checker, &args[0], "target");
+                    if let Some(daemon) = args.get(1) {
+                        let ty = checker.infer(&daemon.value);
+                        if matches!(&daemon.value, Expr::None(_))
+                            || !matches!(ty, Ty::Bool | Ty::Unknown)
+                        {
+                            require_type(checker, daemon, "daemon", "bool", &ty);
+                        }
+                    }
+                }
+            }
+            "Semaphore" => {
+                if args.len() > 1 {
+                    expect_argc_range(checker, "threading", method, args, 0, 1, span);
+                } else if let Some(value) = args.first() {
+                    let ty = checker.infer(&value.value);
+                    if matches!(&value.value, Expr::None(_)) || (!ty.is_int() && ty != Ty::Unknown)
+                    {
+                        require_type(checker, value, "value", "an integer", &ty);
+                    }
+                }
+            }
+            _ => expect_argc(checker, "threading", method, args, 0, span),
+        }
+        return Some(Ty::Named(method.to_string()));
+    }
+    match method {
         // --- Flat runtime entry points (used by the prelude wrappers) ----
         // Thread lifecycle.
         "_pin" | "_unpin" => {

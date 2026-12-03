@@ -4010,6 +4010,7 @@ impl Checker {
         StructInfo {
             methods,
             is_value: s.is_value,
+            is_prelude: s.is_prelude,
             fields,
         }
     }
@@ -5111,6 +5112,7 @@ impl Checker {
             StructInfo {
                 methods,
                 is_value: false,
+                is_prelude: false,
                 fields: Vec::new(),
             },
         );
@@ -10053,6 +10055,7 @@ impl Checker {
                 StructInfo {
                     methods,
                     is_value: false,
+                    is_prelude: false,
                     fields: Vec::new(),
                 },
             );
@@ -14729,6 +14732,14 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
+                            if info.is_prelude && modules::is_threading_wrapper(fname) {
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    format!("construct {fname} with threading.{fname}()"),
+                                    span,
+                                );
+                                return Ty::Unknown;
+                            }
                             self.check_struct_field_types(fname, &info, args);
                         } else {
                             for a in args {

@@ -1496,6 +1496,7 @@ impl EnumInfo {
 /// can warn on an `Eq`-without-`Hash` dict/set key.
 #[derive(Clone)]
 pub struct StructInfo {
+    pub is_prelude: bool,
     /// Source method name -> signature (`self` is the first parameter).
     pub methods: HashMap<String, FnSig>,
     /// `true` for a `value struct` (D-0051): value semantics (copied on

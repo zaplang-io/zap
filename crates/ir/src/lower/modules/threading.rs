@@ -21,43 +21,44 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     lower,
 };
 
-/// Build a `Thread` struct: `{ _target: fn(), _handle: bytes, _daemon: bool }`.
-/// `target` is taken from the `target=` keyword (or a lone positional); `daemon`
-/// from the `daemon=` keyword, defaulting to `false`.
-fn lower_thread_ctor(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
-    let mut target_expr: Option<&ast::Expr> = None;
-    let mut daemon_expr: Option<&ast::Expr> = None;
-    for a in args {
-        match a.name.as_deref() {
-            Some("target") => target_expr = Some(&a.value),
-            Some("daemon") => daemon_expr = Some(&a.value),
-            Some(_) => {} // ignore unknown kwargs (e.g. name=); transpiler folds args= into the closure
-            None => {
-                if target_expr.is_none() {
-                    target_expr = Some(&a.value);
-                } else if daemon_expr.is_none() {
-                    daemon_expr = Some(&a.value);
-                }
-            }
-        }
-    }
-    let target_expr = target_expr.ok_or_else(|| err("threading.Thread requires a target"))?;
-    let sid = lowerer
+fn wrapper_id(lowerer: &FnLower, name: &str) -> Result<u32, LowerError> {
+    lowerer
         .ctx
         .ids
-        .get("Thread")
+        .get(name)
         .copied()
-        .ok_or_else(|| err("Thread unavailable (built-in prelude missing)"))?;
-    // Lower the target against the `_target` field's declared `fn()` type so a
-    // bare `lambda: ...` gets its function-typed context (I#163); a top-level fn
-    // name or stored `fn()` value coerces through unchanged.
-    let target_ty = lowerer.ctx.fields[sid as usize]
-        .first()
-        .map(|(_, t)| *t)
-        .ok_or_else(|| err("Thread struct layout missing its target field"))?;
-    let target_v = lowerer.expr_coerced(target_expr, target_ty, zapc_diag::ErrorCode::ZAP4021)?;
-    let daemon_v = match daemon_expr {
-        Some(e) => lowerer.expr(e)?.0,
+        .filter(|sid| lowerer.ctx.prelude_ids.contains(sid))
+        .ok_or_else(|| {
+            err(format!(
+                "threading.{name} requires the built-in prelude type"
+            ))
+        })
+}
+
+pub(super) fn callback_type(
+    lowerer: &FnLower,
+    method: &str,
+) -> Result<Option<(&'static str, usize, Ty)>, LowerError> {
+    if method == "Thread" {
+        let sid = wrapper_id(lowerer, "Thread")?;
+        Ok(Some(("target", 0, lowerer.ctx.fields[sid as usize][0].1)))
+    } else {
+        Ok(None)
+    }
+}
+
+fn lower_thread_ctor(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let sid = wrapper_id(lowerer, "Thread")?;
+    let [target, rest @ ..] = args else {
+        return Err(err("threading.Thread requires target=..."));
+    };
+    if args.len() > 2 || args.iter().any(|a| a.name.is_some()) {
+        return Err(err("invalid threading.Thread arguments"));
+    }
+    let target_ty = lowerer.ctx.fields[sid as usize][0].1;
+    let target_v = lowerer.expr_coerced(&target.value, target_ty, zapc_diag::ErrorCode::ZAP4021)?;
+    let daemon_v = match rest.first() {
+        Some(arg) => lowerer.expr_coerced(&arg.value, Ty::I1, zapc_diag::ErrorCode::ZAP4021)?,
         None => {
             let d = lowerer.new_value(Ty::I1);
             lowerer.emit(Inst::BConst {
@@ -112,11 +113,7 @@ fn lower_wrapper_ctor(
         func: new_func.to_string(),
         args: handle_args,
     });
-    let sid = lowerer.ctx.ids.get(type_name).copied().ok_or_else(|| {
-        err(format!(
-            "{type_name} unavailable (built-in prelude missing)"
-        ))
-    })?;
+    let sid = wrapper_id(lowerer, type_name)?;
     let d = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest: d, sid });
     lowerer.emit(Inst::FieldSet {
@@ -157,7 +154,7 @@ fn lower(
         let count = match args.first() {
             Some(a) => {
                 let (v, vt) = lowerer.expr(&a.value)?;
-                lowerer.coerce(v, vt, Ty::I64)
+                lowerer.convert(v, vt, Ty::I64)
             }
             None => {
                 let d = lowerer.new_value(Ty::I64);

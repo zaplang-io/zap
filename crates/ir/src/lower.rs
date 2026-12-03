@@ -348,6 +348,7 @@ struct TyEnv<'a> {
 struct StructCtx {
     ids: HashMap<String, u32>,
     names: Vec<String>,
+    prelude_ids: HashSet<u32>,
     fields: Vec<Vec<(String, Ty)>>,
     /// Struct ids that are `value struct`s (value types, D-0051). A value struct
     /// has value semantics: copied on assign/pass/return (no shared identity). A
@@ -1224,6 +1225,7 @@ pub fn lower_module_opts_with_types_located(
     // (whose field type is the enum itself) resolves to a pointer.
     let mut ids: HashMap<String, u32> = HashMap::new();
     let mut names: Vec<String> = Vec::new();
+    let mut prelude_ids = HashSet::new();
     let mut value_ids: HashSet<u32> = HashSet::new();
     let mut repr_c_ids: HashSet<u32> = HashSet::new();
     for item in &module.items {
@@ -1232,6 +1234,9 @@ pub fn lower_module_opts_with_types_located(
                 let sid = names.len() as u32;
                 ids.insert(s.name.clone(), sid);
                 names.push(s.name.clone());
+                if s.is_prelude {
+                    prelude_ids.insert(sid);
+                }
                 // Record the value-vs-reference kind (D-0051); a `value struct`
                 // gets value semantics at lowering. A `@repr(c)` struct (#542) is
                 // a C-ABI value aggregate, so it is a value struct too even when
@@ -1900,6 +1905,7 @@ pub fn lower_module_opts_with_types_located(
     let mut ctx = StructCtx {
         ids,
         names,
+        prelude_ids,
         fields,
         value_ids,
         repr_c_ids,
@@ -8123,10 +8129,22 @@ impl<'a> FnLower<'a> {
     pub(super) fn materialize_seam_args(
         &mut self,
         args: &[ast::Arg],
+        callback: Option<(&str, usize, Ty)>,
     ) -> Result<Vec<ast::Arg>, LowerError> {
         let mut out = Vec::with_capacity(args.len());
-        for a in args {
-            let (v, vt) = self.expr(&a.value)?;
+        for (index, a) in args.iter().enumerate() {
+            let (v, vt) = match callback {
+                Some((name, position, ty))
+                    if a.name.as_deref() == Some(name)
+                        || (a.name.is_none() && index == position) =>
+                {
+                    (
+                        self.expr_coerced(&a.value, ty, zapc_diag::ErrorCode::ZAP4021)?,
+                        ty,
+                    )
+                }
+                _ => self.expr(&a.value)?,
+            };
             let slot = self.entry_alloca(vt);
             self.store(slot, v);
             let name = format!("$seamarg{slot}");

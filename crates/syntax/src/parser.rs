@@ -4165,7 +4165,12 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    let (module, perrs, lerrs) = parse_str(PRELUDE_SRC);
+    let (mut module, perrs, lerrs) = parse_str(PRELUDE_SRC);
+    for item in &mut module.items {
+        if let crate::ast::Item::Struct(s) = item {
+            s.is_prelude = true;
+        }
+    }
     debug_assert!(
         perrs.is_empty() && lerrs.is_empty(),
         "built-in prelude must parse cleanly: {perrs:?} {lerrs:?}"
@@ -5597,6 +5602,7 @@ impl Parser {
             fields,
             methods,
             is_value,
+            is_prelude: false,
             span: self.span_from(start),
         }
     }
