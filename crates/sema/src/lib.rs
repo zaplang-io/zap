@@ -9788,6 +9788,8 @@ impl Checker {
         }
     }
 
+    // (array_arith_dtype is a free function defined below arith_result.)
+
     fn arith_result(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Ty {
         use BinOp::*;
         // Numeric arrays DECAY ON FLOW (#2291, RFC #2290): any binary operation
@@ -9805,7 +9807,17 @@ impl Checker {
         // the result is `Array(None)` (not a known leaf), no dtype-mismatch
         // diagnostic can ever fire inside array arithmetic.
         if matches!(l, Ty::Array(_)) || matches!(r, Ty::Array(_)) {
-            return Ty::Array(None);
+            // #2292 Phase 2 (RFC #2290): NARROW the Phase-1 "decay on every op"
+            // rule for the non-surprising arithmetic cases, so a dtype known at
+            // the inputs survives a simple op. `array_arith_dtype` returns the
+            // carried dtype for exactly the subset it can type soundly (and
+            // non-surprisingly), computed to AGREE with what the lowering
+            // produces; anything ambiguous/cross-family/mixed-sign still decays
+            // to `Array(None)` and still compiles — strictly more precise, never
+            // more restrictive. Non-arithmetic array ops (comparison masks,
+            // bitwise, `@`, unary, `**`/`//`/`%`) are not in the subset and keep
+            // decaying, exactly as Phase 1.
+            return Ty::Array(array_arith_dtype(op, l, r));
         }
         let numeric = (l.is_numeric() || matches!(l, Ty::Unknown))
             && (r.is_numeric() || matches!(r, Ty::Unknown));
@@ -18835,6 +18847,120 @@ fn ty_to_dtype(t: &Ty) -> Option<Dtype> {
         Ty::Complex => Dtype::Complex,
         _ => return None,
     })
+}
+
+/// The element [`Dtype`] of a numeric-array arithmetic result, for the minimal
+/// same-family promotion subset Phase 2 types precisely (#2292, RFC #2290); or
+/// `None` to DECAY to `Ty::Array(None)` (the Phase-1 loose array) for every
+/// ambiguous, cross-family, or non-arithmetic case.
+///
+/// **Soundness contract.** Whatever this returns MUST equal the dtype the
+/// lowering actually produces for the op (`crates/ir/src/lower/arrays.rs`:
+/// [`Dtype::promote`] / [`Dtype::promote_scalar`], with NumPy true-division's
+/// float lift). We therefore carry a dtype ONLY where the op **preserves** it
+/// within a family (so the carried value is self-evidently the runtime value):
+///
+/// - `array[d] OP array[d]` same INTEGER dtype, `OP` in `+ - *` → `d`
+///   (`promote(d, d) == d`; `*`/`+`/`-` do not lift).
+/// - float family `+ - * /` → the wider float (`promote` widens f32→f64; true
+///   division keeps a float dtype).
+/// - `array[f] OP scalar` (float array, weak numeric scalar) → `f`.
+/// - `array[d] OP int-scalar` (integer array, SAME-sign or untyped-literal
+///   scalar), `OP` in `+ - *` → `d`.
+///
+/// Everything else DECAYS (returns `None`): integer true division `/` (lifts to
+/// `f64` — a dtype change), mixed signed/unsigned (the #552 no-implicit rule —
+/// we never silently cross the sign boundary, we decay), cross-family int×float,
+/// mixed-width same-sign integers, `bool`/`complex` operands, an int array with
+/// a float or opposite-sign concrete scalar, and any `Array(None)` operand. The
+/// caller keeps every non-arithmetic array op (comparison masks, bitwise, `@`,
+/// `**`/`//`/`%`) decaying by passing only `+ - * /` through to a non-`None`
+/// result here. Minimal by design — NOT the full NumPy promotion lattice (an
+/// explicit RFC non-goal). Strictly more precise, never more restrictive.
+fn array_arith_dtype(op: BinOp, l: &Ty, r: &Ty) -> Option<Dtype> {
+    use BinOp::*;
+    // Only genuine element-wise arithmetic carries a dtype. Comparisons/masks
+    // (`== < …`), bitwise combinators, `@` matmul, and the array-unsupported
+    // `** // %` are not in the subset → decay (handled by returning None here).
+    if !matches!(op, Add | Sub | Mul | Div) {
+        return None;
+    }
+    let is_div = matches!(op, Div);
+    // A `bool`/`complex` array dtype is surprising (`bool + bool -> uint8`;
+    // `complex` dominates and routes to dedicated runtime helpers), so we never
+    // carry it in this minimal phase.
+    let plain = |d: Dtype| !matches!(d, Dtype::Bool | Dtype::Complex);
+    // The non-array operand's scalar kind, if it is a numeric scalar: `Some(true)`
+    // float, `Some(false)` integer, `None` not a numeric scalar (→ decay).
+    let scalar_is_float = |t: &Ty| -> Option<bool> {
+        if matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat) {
+            Some(true)
+        } else if t.int_width().is_some() || matches!(t, Ty::UntypedInt) {
+            // A concrete fixed-width integer or an untyped-int literal — exactly
+            // the integer scalars the lowering's `array_binop` accepts (it rejects
+            // `bigint`, whose `int_width` is `None`). An untyped literal adapts to
+            // the array's sign (handled by the cross-sign check below).
+            Some(false)
+        } else {
+            None
+        }
+    };
+    match (l, r) {
+        // array ⊗ array — both dtypes known.
+        (Ty::Array(Some(a)), Ty::Array(Some(b))) => {
+            if !plain(*a) || !plain(*b) {
+                return None;
+            }
+            if a.is_float() && b.is_float() {
+                // Float family, including widening f32×f64 → f64. `promote` picks
+                // the wider float; true division keeps it a float, so no lift.
+                return Some(Dtype::promote(*a, *b));
+            }
+            if a == b {
+                // Same integer dtype. `+ - *` keep it; `/` lifts to f64 (dtype
+                // change) → decay rather than carry a value the op changes.
+                if is_div {
+                    return None;
+                }
+                return Some(*a);
+            }
+            // Mixed sign, mixed width, or int×float → not the minimal case → decay.
+            None
+        }
+        // array ⊗ scalar (either order).
+        (Ty::Array(Some(d)), other) | (other, Ty::Array(Some(d))) => {
+            if !plain(*d) {
+                return None;
+            }
+            let sflt = scalar_is_float(other)?; // non-numeric scalar → decay
+            if d.is_float() {
+                // A weak scalar never changes a float array's dtype (an int or
+                // float scalar both keep the float width; `/` keeps a float), so
+                // the dtype is preserved for every arithmetic op.
+                return Some(*d);
+            }
+            // `d` is an integer dtype here.
+            if sflt {
+                // int array + float scalar lifts to f64 (dtype change) → decay.
+                return None;
+            }
+            if is_div {
+                // int array / int scalar lifts to f64 (dtype change) → decay.
+                return None;
+            }
+            // int array `+ - *` int scalar. #552: a CONCRETE opposite-sign scalar
+            // would silently cross the signed/unsigned boundary — decay, never
+            // promote. An untyped literal / `Unknown` adapts to the array's sign.
+            let crosses = !matches!(other, Ty::UntypedInt | Ty::Unknown)
+                && (other.is_unsigned() != d.is_unsigned());
+            if crosses {
+                return None;
+            }
+            Some(*d)
+        }
+        // A dtype-unknown `Array(None)` operand (or no numeric scalar) → decay.
+        _ => None,
+    }
 }
 
 /// The array element [`Dtype`] named by a bare name in expression position
