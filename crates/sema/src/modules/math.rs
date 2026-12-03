@@ -65,12 +65,21 @@ fn const_ty(name: &str) -> Option<Ty> {
 /// Whether a concrete type is a real number acceptable to a `math.*` float
 /// function: the numeric scalars (every int width incl. `bigint`, the floats,
 /// the untyped numeric literals) and `bool` (which converts to `0.0`/`1.0`).
-/// `Unknown` is permissive (an inference gap or a numeric `array`). `complex`,
-/// `str`, collections, `Optional`, structs, etc. are rejected.
+/// `Unknown` is permissive (an inference gap), and a numeric `array` (#2291,
+/// `Ty::Array(_)`, known-dtype leaf or decayed) is accepted because the `math.*`
+/// functions broadcast element-wise over an array (#1770) — exactly as the
+/// pre-#2291 loose (`Unknown`) array was accepted here. `complex`, `str`,
+/// collections, `Optional`, structs, etc. are rejected.
 fn is_real_scalar(t: &Ty) -> bool {
     matches!(
         t,
-        Ty::Unknown | Ty::Bool | Ty::UntypedInt | Ty::UntypedFloat | Ty::Float64 | Ty::Float32
+        Ty::Unknown
+            | Ty::Array(_)
+            | Ty::Bool
+            | Ty::UntypedInt
+            | Ty::UntypedFloat
+            | Ty::Float64
+            | Ty::Float32
     ) || t.is_int()
 }
 
@@ -122,7 +131,7 @@ fn expect_int_args(checker: &mut Checker, method: &str, args: &[Arg]) {
                 ),
                 expr_span(&a.value),
             );
-        } else if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Bool) {
+        } else if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Array(_) | Ty::Bool) {
             checker.error(
                 ErrorCode::ZAP4024,
                 format!(
@@ -241,7 +250,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "math", method, args, 1, span);
             let t = args.first().map(|a| checker.infer(&a.value));
             match t {
-                Some(Ty::Unknown) => Some(Ty::Unknown), // array (mapped) or inference gap
+                Some(Ty::Unknown) => Some(Ty::Unknown), // inference gap
+                // A numeric `array` maps element-wise and yields an **array**
+                // (#505, #2291): shape is preserved, so the result stays array-
+                // typed (decayed `Array(None)`) — e.g. `math.sqrt(m).ndim` — not a
+                // scalar `float64`. Matches the pre-#2291 loose (`Unknown`) result.
+                Some(Ty::Array(_)) => Some(Ty::Array(None)),
                 Some(t) => {
                     if !is_real_scalar(&t) {
                         checker.error(
@@ -268,6 +282,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 let t = args.first().map(|a| checker.infer(&a.value));
                 match t {
                     Some(Ty::Unknown) => Some(Ty::Unknown),
+                    // Array-mapped natural log yields an array (#2291), as above.
+                    Some(Ty::Array(_)) => Some(Ty::Array(None)),
                     Some(t) => {
                         if !is_real_scalar(&t) {
                             checker.error(
@@ -325,7 +341,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         "math.ldexp() exponent must fit the 64-bit integer domain".to_string(),
                         expr_span(&a.value),
                     );
-                } else if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Bool) {
+                } else if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Array(_) | Ty::Bool) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!(
@@ -356,7 +372,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             if let Some(a) = args.get(2) {
                 let t = checker.infer(&a.value);
-                if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Bool) {
+                if !t.is_int() && !matches!(t, Ty::Unknown | Ty::Array(_) | Ty::Bool) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!(
