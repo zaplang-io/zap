@@ -809,6 +809,23 @@ struct Checker {
     /// refinement no longer holds), so the shadow is removed and the name reverts
     /// to its declared type.
     narrowed: Vec<HashSet<String>>,
+    /// The pinned element [`Dtype`] per `with pin(xs) as p:` alias, parallel to
+    /// `scopes` (#2246, epic #2294). When the pinned operand `xs` has the Phase-1
+    /// known-dtype array type `Array(Some(d))` (#2291), the alias `p` is recorded
+    /// here with `d`, so a read of `p.ptr` is typed as the element-typed
+    /// `cptr[d]` (per-dtype) instead of the uniform opaque `cptr[cvoid]`. A pin of
+    /// a decayed `Array(None)`, or of a non-array pinnable (`bytes`/`str`/
+    /// `bytearray`/`leaf`), records nothing, so its `p.ptr` keeps the opaque
+    /// `cptr[cvoid]` exactly as before. Maintained alongside `scopes` in
+    /// `push_scope` / `pop_scope`; a (re)declaration of a name clears its entry in
+    /// the innermost frame (see `declare_kind`), so a rebinding never keeps a
+    /// stale pinned dtype.
+    pin_ptr_dtypes: Vec<HashMap<String, Dtype>>,
+    /// Transient: the pinned operand's element [`Dtype`] captured while inferring a
+    /// `pin(xs)` with-head (#2246), read once by the enclosing `with` handler to
+    /// record it against the alias in [`Self::pin_ptr_dtypes`]. `Some(d)` only when
+    /// `xs : Array(Some(d))`; reset to `None` before each `with` item is inferred.
+    pin_operand_dtype: Option<Dtype>,
     /// Interface bounds on the type parameters of the declaration currently being
     /// checked (I#164): type-parameter name -> bound interface name. Set while
     /// checking a bounded generic body so that a method call on a value of a
@@ -2123,6 +2140,8 @@ impl Checker {
             scopes: Vec::new(),
             const_scopes: Vec::new(),
             narrowed: Vec::new(),
+            pin_ptr_dtypes: Vec::new(),
+            pin_operand_dtype: None,
             tyvar_bounds: HashMap::new(),
             enclosing_type_bounds: Vec::new(),
             enclosing_type_params: Vec::new(),
@@ -2249,6 +2268,7 @@ impl Checker {
         self.scopes.push(HashMap::new());
         self.const_scopes.push(HashSet::new());
         self.narrowed.push(HashSet::new());
+        self.pin_ptr_dtypes.push(HashMap::new());
         if self.analysis.is_some() {
             self.def_scopes.push(HashMap::new());
         }
@@ -2258,6 +2278,7 @@ impl Checker {
         self.scopes.pop();
         self.const_scopes.pop();
         self.narrowed.pop();
+        self.pin_ptr_dtypes.pop();
         if self.analysis.is_some() {
             self.def_scopes.pop();
         }
@@ -2347,6 +2368,12 @@ impl Checker {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(name.to_string(), ty.clone());
         }
+        // A fresh (re)declaration of `name` in this frame never inherits a stale
+        // pinned-ptr dtype (#2246); the `with pin` handler re-records it right
+        // after declaring the alias when the operand is a known-dtype array.
+        if let Some(frame) = self.pin_ptr_dtypes.last_mut() {
+            frame.remove(name);
+        }
         if let Some(facts) = &mut self.analysis {
             facts.local_defs.push((def, ty, is_param));
             if let Some(ds) = self.def_scopes.last_mut() {
@@ -2400,6 +2427,36 @@ impl Checker {
         for scope in self.scopes.iter().rev() {
             if let Some(t) = scope.get(name) {
                 return Some(t.clone());
+            }
+        }
+        None
+    }
+
+    /// Record that the `with pin(...) as name:` alias `name` borrows a known-dtype
+    /// array of element [`Dtype`] `d` (#2246), so a read of `name.ptr` is the
+    /// element-typed `cptr[d]`. Stored in the innermost frame, alongside the alias
+    /// binding just made by [`declare`].
+    fn record_pin_ptr_dtype(&mut self, name: &str, d: Dtype) {
+        if let Some(frame) = self.pin_ptr_dtypes.last_mut() {
+            frame.insert(name.to_string(), d);
+        }
+    }
+
+    /// The pinned element [`Dtype`] recorded for `name`, resolved against exactly
+    /// the binding frame that [`lookup`] would pick (#2246): the first frame,
+    /// innermost-first, whose `scopes` entry binds `name` decides — so an inner
+    /// rebinding (which cleared its own frame's entry in [`declare_kind`]) shadows
+    /// an outer pin, and a non-pin inner binding correctly yields `None`
+    /// (fallback to the opaque `cptr[cvoid]`).
+    fn lookup_pin_ptr_dtype(&self, name: &str) -> Option<Dtype> {
+        for (vars, dtypes) in self
+            .scopes
+            .iter()
+            .rev()
+            .zip(self.pin_ptr_dtypes.iter().rev())
+        {
+            if vars.contains_key(name) {
+                return dtypes.get(name).copied();
             }
         }
         None
@@ -8273,14 +8330,32 @@ impl Checker {
                     // General context manager (I#185, D-0069): `as NAME` binds the
                     // `__enter__` result, so give it that type when the manager is
                     // a struct implementing the protocol (else stay permissive).
+                    //
+                    // #2246: capture the pinned element dtype a `pin(xs)` with-head
+                    // left in `pin_operand_dtype`. Reset first so a previous item's
+                    // value never leaks, and read it only for a genuine `pin(...)`
+                    // head (`mt == Pin`) so a non-pin manager — even one whose
+                    // argument contains a nested `pin(...)` — never mis-records.
+                    self.pin_operand_dtype = None;
                     let mt = self.infer(&it.expr);
+                    let pinned_dtype = self.pin_operand_dtype.take();
                     if let Some(a) = &it.alias {
                         let bind_ty = self
                             .struct_info(&mt)
                             .and_then(|si| si.methods.get("__enter__"))
                             .map(|sig| sig.ret.clone())
                             .unwrap_or(Ty::Unknown);
+                        let is_pin_alias =
+                            is_pin_with_head(&it.expr) && matches!(&mt, Ty::Named(n) if n == "Pin");
                         self.declare(a, bind_ty, it.span);
+                        // Record AFTER `declare` (which clears any stale entry for
+                        // the alias in this frame); typed only for a directly-pinned
+                        // known-dtype array, every other pin falls back to cvoid.
+                        if is_pin_alias {
+                            if let Some(d) = pinned_dtype {
+                                self.record_pin_ptr_dtype(a, d);
+                            }
+                        }
                     }
                 }
                 for st in &body.stmts {
@@ -9541,6 +9616,28 @@ impl Checker {
                         *span,
                     );
                     return Ty::Unknown;
+                }
+                // `p.ptr` of a `with pin(xs) as p:` handle where `xs` is a
+                // known-dtype numeric array `Array(Some(d))` (#2246, #2291): the
+                // raw element base is the element-typed `cptr[d]`
+                // (`array[f64]`→`cptr[f64]`, every dtype in the closed set) instead
+                // of the uniform opaque `cptr[cvoid]` the `Pin` prelude field
+                // declares. This makes a mismatched C `extern` signature a compile
+                // error (ZAP4021) rather than silently interconverting. It fires
+                // ONLY for a `p` recorded by the `with` handler as pinning a
+                // known-dtype array (see `record_pin_ptr_dtype`); a decayed
+                // `Array(None)` pin, a non-array pinnable (`bytes`/`str`/
+                // `bytearray`/`leaf`), a reassigned/non-`Name` base, or a `.len`
+                // read all fall through to the generic struct-field lookup below,
+                // yielding `cptr[cvoid]` / `int64` exactly as before. The runtime
+                // path (`zap_ffi_array_ptr`) is unchanged — this is front-end
+                // typing only.
+                if name == "ptr" && matches!(&b, Ty::Named(n) if n == "Pin") {
+                    if let Expr::Name(pname, _) = base.as_ref() {
+                        if let Some(d) = self.lookup_pin_ptr_dtype(pname) {
+                            return Ty::CPtr(Box::new(dtype_scalar_ty(d)));
+                        }
+                    }
                 }
                 // A struct field read yields the field's declared type (#1337).
                 // Before this, a value-position field read fell through to
@@ -11242,7 +11339,14 @@ impl Checker {
                 // known-dtype leaf `array[f64]` or a decayed `Array(None)`), where
                 // before it was `Ty::Unknown`; both are accepted, so pin of an
                 // array is unchanged. This leaf dtype is exactly the read #2246
-                // builds `p.ptr : cptr[T]` on.
+                // builds `p.ptr : cptr[T]` on — captured here for the enclosing
+                // `with` handler to record against the alias (a decayed
+                // `Array(None)` or any non-array pinnable captures `None`, so its
+                // `p.ptr` stays the opaque `cptr[cvoid]`).
+                self.pin_operand_dtype = match &at {
+                    Ty::Array(Some(d)) => Some(*d),
+                    _ => None,
+                };
                 let pinnable = matches!(
                     at,
                     Ty::Bytes | Ty::Str | Ty::ByteArray | Ty::Array(_) | Ty::Unknown
@@ -18682,6 +18786,39 @@ fn numeric_literal(e: &Expr) -> Option<f64> {
 /// decays to `Ty::Array(None)` (the loose array, ≡ the pre-#2291 `Unknown`).
 /// The mapping mirrors the ZIR lowering's `dtype_of` so the sema leaf dtype and
 /// the authoritative ZIR dtype always agree.
+/// Whether `e` is a `pin(...)` with-head — a call whose callee is the bare name
+/// `pin` (#2246). Used by the `with` handler to record the pinned element dtype
+/// only for a genuine pin head (not a context manager whose *argument* nests a
+/// `pin(...)`). Shadowing of `pin` is already handled upstream: the pin infer arm
+/// captures the operand dtype only when `pin` is unshadowed, so a shadowed `pin`
+/// leaves `pin_operand_dtype` as `None` and nothing is recorded regardless.
+fn is_pin_with_head(e: &Expr) -> bool {
+    matches!(e, Expr::Call { callee, .. } if matches!(&**callee, Expr::Name(n, _) if n == "pin"))
+}
+
+/// The scalar [`Ty`] a numeric-array element [`Dtype`] names (#2246) — the
+/// inverse of [`ty_to_dtype`]. Used to build the element-typed `cptr[d]` pointee
+/// for a pinned known-dtype array's `p.ptr` (`array[f64]` → `cptr[float64]`,
+/// `array[i32]` → `cptr[int32]`, …). Total over the closed `Dtype` set, so every
+/// dtype gets a precise C pointee; `bool` → `cptr[bool]` and `complex` →
+/// `cptr[complex]` match the dtype's natural scalar spelling.
+fn dtype_scalar_ty(d: Dtype) -> Ty {
+    match d {
+        Dtype::F64 => Ty::Float64,
+        Dtype::F32 => Ty::Float32,
+        Dtype::I64 => Ty::Int64,
+        Dtype::I32 => Ty::Int32,
+        Dtype::I16 => Ty::Int16,
+        Dtype::I8 => Ty::Int8,
+        Dtype::Uint8 => Ty::Uint8,
+        Dtype::U16 => Ty::Uint16,
+        Dtype::U32 => Ty::Uint32,
+        Dtype::U64 => Ty::Uint64,
+        Dtype::Bool => Ty::Bool,
+        Dtype::Complex => Ty::Complex,
+    }
+}
+
 fn ty_to_dtype(t: &Ty) -> Option<Dtype> {
     Some(match t {
         Ty::Float64 => Dtype::F64,
