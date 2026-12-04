@@ -15868,6 +15868,34 @@ impl Checker {
                 }
                 return Ty::Bytes;
             }
+            // Any other method on a `bytes` value is a located error (#2331),
+            // the same walled-garden class as the tuple guard (#2059) and the
+            // sibling `bytearray` / `bytesview` / `str` "has no method" arms
+            // (all ZAP4080). `bytes` exposes only `hex` / `view` / `translate`
+            // (handled above) plus the capability dunders; without this, an
+            // unknown method — above all the Python `b.decode()` habit — fell
+            // through to the loose `Unknown` fallback and only surfaced much
+            // later as the opaque `ZAP6001: method call on a non-struct value`
+            // in IR lowering. The blessed `bytes` -> `str` decode is
+            // `str(b, "utf-8")` (every `tests/golden/bytes*.zap`;
+            // decisions/stdlib/2178), which the message names. `__hash__` is
+            // already resolved precisely above; `__eq__` / `__cmp__` stay loose
+            // for the intrinsic-dunder lowering path (`is_capability_dunder`),
+            // so a hand-written struct dunder on a `bytes` field keeps working.
+            if matches!(bt, Ty::Bytes) && !is_capability_dunder(name) {
+                for a in args {
+                    self.infer(&a.value);
+                }
+                self.error(
+                    ErrorCode::ZAP4080,
+                    format!(
+                        "bytes has no method '{name}' (supported: hex, view, \
+                         translate) — decode to str with `str(b, \"utf-8\")`"
+                    ),
+                    *span,
+                );
+                return Ty::Unknown;
+            }
             // Borrowed `bytesview` (#1082 follow-up): the read-only subset.
             if matches!(bt, Ty::BytesView) {
                 return self.check_bytesview_method(name, args, *span);
@@ -16167,6 +16195,30 @@ impl Checker {
                         _ => sig.ret.clone(),
                     };
                 }
+            }
+            // A method call on an intrinsic scalar / float / bool / char value
+            // is a located error (#2331 sibling-scan), the same walled-garden
+            // class as `bytes` above and the tuple guard (#2059). These types
+            // expose no arbitrary methods, so `(5).bit_length()` and friends
+            // fell through to the loose `Unknown` fallback and only surfaced as
+            // the opaque `ZAP6001: method call on a non-struct value` in IR
+            // lowering. The intrinsic capability dunders (`__hash__` / `__eq__`
+            // / `__cmp__`, D-0139) are the one exception — IR lowers them on an
+            // intrinsic receiver (I#820) and a hand-written struct dunder names
+            // them on its scalar fields — so `is_capability_dunder` keeps them
+            // on the loose path (`__hash__` is already resolved precisely far
+            // above). `bigint` / `complex` keep their existing fall-through
+            // (they are not dict-hashable and have their own rejecting paths).
+            if is_intrinsic_scalar(&bt) && !is_capability_dunder(name) {
+                for a in args {
+                    self.infer(&a.value);
+                }
+                self.error(
+                    ErrorCode::ZAP4080,
+                    format!("value of type '{}' has no method '{name}'", bt.display()),
+                    *span,
+                );
+                return Ty::Unknown;
             }
             for a in args {
                 self.infer(&a.value);
@@ -18850,6 +18902,42 @@ fn sig_is_associated(sig: &FnSig) -> bool {
     }
 }
 
+/// The intrinsic capability dunders (D-0139): `__hash__` / `__eq__` / `__cmp__`.
+/// IR lowers these by name on an intrinsic receiver (scalar / `str` / `bytes` /
+/// `float`, I#820), and a hand-written struct dunder names them on its intrinsic
+/// fields, so the `bytes` (#2331) and scalar unknown-method guards leave them on
+/// the loose path rather than rejecting them. Kept in step with the lowering
+/// list at `crates/ir/src/lower.rs` (`lower_intrinsic_capability_dunder`).
+fn is_capability_dunder(name: &str) -> bool {
+    matches!(name, "__hash__" | "__eq__" | "__cmp__")
+}
+
+/// An intrinsic scalar value type — the numeric widths, `bool`, and `char` —
+/// that exposes no arbitrary methods (#2331). `str` / `bytes` / the borrowed
+/// views have their own method paths and are excluded here; `bigint` / `complex`
+/// keep their existing (separate) fall-through. Used to reject `(5).foo()` in
+/// sema rather than letting it detonate IR lowering with `ZAP6001`.
+fn is_intrinsic_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int64
+            | Ty::Int32
+            | Ty::Int16
+            | Ty::Int8
+            | Ty::Uint8
+            | Ty::Uint16
+            | Ty::Uint32
+            | Ty::Uint64
+            | Ty::Usize
+            | Ty::UntypedInt
+            | Ty::Bool
+            | Ty::Char
+            | Ty::Float64
+            | Ty::Float32
+            | Ty::UntypedFloat
+    )
+}
+
 /// A readable placeholder receiver name for the ZAP4086 "needs a receiver"
 /// diagnostic on `Type.method(...)` (#1260): the type name with its leading
 /// character lowercased (`Message` → `message`), so the suggested fix reads
@@ -20793,6 +20881,137 @@ def main():
                 "`{bad}` should be ZAP4025, got {e:?}"
             );
         }
+    }
+
+    // ---- bytes / scalar: unknown method is a located sema error (#2331) ----
+    //
+    // Same walled-garden class as the tuple guard (#2059): sema must not accept
+    // a method call that IR lowering cannot lower. A `bytes` value (and a scalar
+    // / float value) exposes no arbitrary methods, so `b"hi".decode()` — the
+    // Python habit — must be a located ZAP4080 at the call site, not a loose
+    // `Unknown` that only surfaces as the opaque `ZAP6001: method call on a
+    // non-struct value` in lowering. The blessed `bytes` -> `str` decode is
+    // `str(b, "utf-8")` (every `tests/golden/bytes*.zap`; decisions/stdlib/2178),
+    // which the message names.
+
+    /// A method call on a `bytes` value for a method it does not define reports a
+    /// single located ZAP4080 that names the method, the `bytes` type, and the
+    /// blessed `str(b, "utf-8")` decode path — never a bare accept.
+    #[test]
+    fn bytes_unknown_method_is_located_error() {
+        // The exact repro from the issue: the Python `.decode()` habit.
+        let e = errors("def main():\n    auto x = b\"hi\".decode()\n    print(x)\n");
+        assert_eq!(e.len(), 1, "expected exactly one error, got {e:?}");
+        assert_eq!(e[0].code, ErrorCode::ZAP4080, "got {e:?}");
+        assert!(
+            e[0].message.contains("has no method 'decode'"),
+            "message should name the method, got {e:?}"
+        );
+        assert!(
+            e[0].message.contains("bytes"),
+            "message should name the `bytes` type, got {e:?}"
+        );
+        assert!(
+            e[0].message.contains("str(b, \"utf-8\")"),
+            "message should point at the blessed decode path, got {e:?}"
+        );
+    }
+
+    #[test]
+    fn bytes_every_unknown_method_rejected() {
+        // Exhaustive: the decode habit, an encode habit, a str-only method, and a
+        // plain typo are ALL a located ZAP4080 on a `bytes` receiver — none falls
+        // through to lowering. Covered as an expression, a statement, through a
+        // `bytes`-typed parameter, and on a `bytes([..])` constructor result.
+        for method in ["decode", "encode", "upper", "split", "startswith", "nope"] {
+            for src in [
+                format!("def main():\n    auto z = b\"hi\".{method}()\n"),
+                format!("def main():\n    b\"hi\".{method}()\n"),
+                format!("def f(bytes b):\n    auto z = b.{method}()\n"),
+                format!("def main():\n    auto z = bytes([1, 2]).{method}()\n"),
+            ] {
+                let e = errors(&src);
+                assert!(
+                    e.iter().any(|x| x.code == ErrorCode::ZAP4080
+                        && x.message.contains(&format!("has no method '{method}'"))),
+                    "`{src}` should be a located ZAP4080 for '{method}', got {e:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_supported_methods_still_accepted() {
+        // Regression guard: the real `bytes` methods and the blessed decode path
+        // keep type-checking clean — the new reject arm must not shadow them.
+        ok(r#"def main():
+    auto h = b"hi".hex()
+    auto v = b"hi".view()
+    auto v2 = b"hello".view(1, 3)
+    auto table = bytes.maketrans(b"ab", b"AB")
+    auto t = b"abc".translate(table)
+    auto s = str(b"hi", "utf-8")
+    print(h + s)
+"#);
+        // `bytes.__hash__()` stays a precise `int64` (#1064, hashable scalar/str/
+        // bytes), so a hand-written struct `__hash__` can fold a bytes field.
+        ok("def main():\n    auto h = b\"hi\".__hash__()\n    print(h)\n");
+    }
+
+    #[test]
+    fn bytearray_unknown_method_still_rejected() {
+        // The already-guarded sibling (ZAP4080 via `check_bytearray_method`): lock
+        // that an unknown `bytearray` method stays a located error. `append` /
+        // `extend` are the only supported mutators.
+        for method in ["decode", "hex2", "upper", "nope"] {
+            let e = errors(&format!(
+                "def main():\n    auto b = bytearray(b\"hi\")\n    auto z = b.{method}()\n"
+            ));
+            assert!(
+                e.iter().any(|x| x.code == ErrorCode::ZAP4080),
+                "bytearray.{method}() should be ZAP4080, got {e:?}"
+            );
+        }
+        // `append` / `extend` keep working.
+        ok("def main():\n    auto b = bytearray(b\"hi\")\n    b.append(33)\n    b.extend(b\"!\")\n");
+    }
+
+    #[test]
+    fn scalar_and_float_unknown_method_is_located_error() {
+        // The scalar / float sibling gap (#2331 scan): a numeric / bool / char
+        // value exposes no arbitrary methods, so `(5).bit_length()` and friends
+        // must be a located ZAP4080, not a loose accept that detonates lowering
+        // with `ZAP6001`. Covered across int widths, unsigned, float, bool, char
+        // and an untyped literal receiver.
+        let cases = [
+            "def main():\n    auto z = (5).bit_length()\n",
+            "def main():\n    int32 n = 5\n    auto z = n.bit_length()\n",
+            "def main():\n    uint8 n = 5\n    auto z = n.to_bytes()\n",
+            "def main():\n    auto z = (3.5).is_integer()\n",
+            "def main():\n    float32 f = 1.0\n    auto z = f.hex()\n",
+            "def main():\n    bool b = True\n    auto z = b.bit_count()\n",
+            "def main():\n    char c = 'a'\n    auto z = c.upper()\n",
+        ];
+        for src in cases {
+            let e = errors(src);
+            assert!(
+                e.iter()
+                    .any(|x| x.code == ErrorCode::ZAP4080 && x.message.contains("has no method")),
+                "`{src}` should be a located ZAP4080, got {e:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scalar_capability_dunders_still_accepted() {
+        // The guard must NOT reject the intrinsic capability dunders
+        // (`__hash__` / `__eq__` / `__cmp__`, D-0139): IR lowering lowers them on
+        // an intrinsic receiver (I#820), and a hand-written struct dunder names
+        // them on its scalar / str fields. They stay accepted.
+        ok("def main():\n    auto h = (5).__hash__()\n    print(h)\n");
+        ok("def main():\n    auto e = (5).__eq__(6)\n    print(e)\n");
+        ok("def main():\n    auto c = (5).__cmp__(6)\n    print(c)\n");
+        ok("def main():\n    auto h = (1.5).__hash__()\n    print(h)\n");
     }
 
     // ---- os.path: path_split / path_splitext (#1030, D-0219) --------------
