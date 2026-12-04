@@ -414,6 +414,19 @@ struct StructCtx {
     /// after `$any`; its single `$desc` field holds the descriptor pointer the
     /// handle wraps.
     type_sid: u32,
+    /// The synthetic `$hashbox` struct id (#2300): the uniform heap box that
+    /// carries a bare hashable **primitive** (`int*`/`bool`/`char`/tier-1 enum /
+    /// `float*`/`str`/`bytes`) behind a `Hashable`/`Equatable`/`Comparable`
+    /// interface fat pointer, so a heterogeneous `set[Hashable]` /
+    /// `dict[Hashable, _]` key is one collection word dispatching hash/eq through
+    /// its itable. Layout `{ $tag:i64, $iword:i64, $fword:f64, $p:Ptr }` — a
+    /// numeric key uses `$iword`/`$fword` (and `$p` stays the null a zeroed
+    /// `StructNew` gives, so the precise tracer's one pointer slot is safe), a
+    /// `str`/`bytes` key uses `$p`. `None` unless the module uses a capability
+    /// interface in a value/element/supertype position
+    /// ([`module_uses_capability_key`]); reserved up front alongside the
+    /// capability interfaces' fat_sids so no id shifts for a module that does not.
+    hashbox_sid: Option<u32>,
     /// Interface metadata, indexed by interface id (`iid`); `iid` is the position
     /// in this vector. Used to map a `fat_sid` back to its interface for dynamic
     /// dispatch and to build the per-method dispatch-table slots.
@@ -517,6 +530,14 @@ struct StructCtx {
     /// the element-kind tag (0 word / 1 f64 / 2 str) so one pair is emitted per
     /// hashable element kind across the module (#1474).
     synth_vartuple_keyfns: RefCell<HashMap<i64, (String, String)>>,
+    /// Synthesized `Hashable`-key `(hashfn, eqfn)` itable-dispatch trampoline
+    /// pair, memoized by the key interface's `iid` (#2300). A `set[I]` /
+    /// `dict[I, _]` whose key `I` is `Hashable` (or refines it) routes through
+    /// the existing `KEY_FN` fn-pointer path with this type-independent pair:
+    /// `hashfn(cell)` dispatches the key's `__hash__` slot, `eqfn(a, b)` compares
+    /// itable identity then dispatches `__eq__`. One pair per distinct key
+    /// interface used across the module.
+    synth_ifacekeyfns: RefCell<HashMap<u32, (String, String)>>,
     /// Display-protocol renderer per concrete type used behind an interface
     /// (#707, D-0124), keyed by `concrete_sid`: the symbol of the function that
     /// renders a value of that type to a `str`. Populated at each concrete->
@@ -1419,6 +1440,39 @@ pub fn lower_module_opts_with_types_located(
     let type_sid = names.len() as u32;
     names.push("$type".to_string());
 
+    // The built-in capability interfaces as existential collection KEYS (#2300,
+    // ADR `decisions/lang/2300-hashable-existential-key.md`). `Hashable` /
+    // `Equatable` / `Comparable` are compiler-known (sema's
+    // `register_builtin_capabilities`) and normally appear only as monomorphized
+    // `[K: Hashable]` bounds, so they have no runtime fat-pointer representation.
+    // When a module uses one as a *value/element* type — `set[Hashable]`,
+    // `dict[Hashable, _]`, a field/param of a capability type, or an interface
+    // that refines one and is used as a key — they must become real interface
+    // layouts (so `resolve_ty` yields a fat pointer and the itable carries the
+    // folded `__hash__`/`__eq__`), and a uniform `$hashbox` is reserved to carry
+    // a bare hashable primitive behind that fat pointer. Reserved here, up front
+    // (before the tuple interner captures `names.len()`), but ONLY when the
+    // module actually uses a capability type in such a position — so a program
+    // that never does keeps byte-identical struct/interface/tuple ids (no shift),
+    // adds no extra structs or itables, and is unaffected. A `[K: Hashable]`
+    // bound is NOT such a use: it is monomorphized away before lowering, and
+    // `module_uses_capability_key` deliberately skips generic-parameter bounds.
+    let cap_used = module_uses_capability_key(module);
+    let mut cap_fat_sids: HashMap<&'static str, u32> = HashMap::new();
+    let hashbox_sid: Option<u32> = if cap_used {
+        for name in CAPABILITY_IFACES {
+            let fat_sid = names.len() as u32;
+            cap_fat_sids.insert(name, fat_sid);
+            ifaces.insert(name.to_string(), fat_sid);
+            names.push(format!("$iface:{name}"));
+        }
+        let sid = names.len() as u32;
+        names.push("$hashbox".to_string());
+        Some(sid)
+    } else {
+        None
+    };
+
     // Anonymous tuple layouts (D-0049) are interned after the named structs, so
     // their struct ids start at `names.len()`. The interner is shared across the
     // field/signature pre-passes and all body lowering, then its layouts are
@@ -1634,11 +1688,30 @@ pub fn lower_module_opts_with_types_located(
             }
         }
         // Lay out each interface's synthetic fat-pointer struct as
-        // `{ ptr data, ptr itable }` (D-0016, design/0006 §2.4).
+        // `{ ptr data, ptr itable }` (D-0016, design/0006 §2.4). This also lays
+        // out the #2300 capability interfaces' fat structs, since they were
+        // inserted into `ifaces` above.
         for &fat_sid in ifaces.values() {
             fields[fat_sid as usize] = vec![
                 ("$data".to_string(), Ty::Ptr),
                 ("$itable".to_string(), Ty::Ptr),
+            ];
+        }
+        // The `$hashbox` primitive-key box (#2300): a reference struct carrying a
+        // bare hashable primitive behind a capability interface fat pointer.
+        // `$tag` selects which field holds the value (HASHBOX_TAG_*): an integer-
+        // family key (int widths, `bool`, `char`, tier-1 enum) in `$iword`, a
+        // float in `$fword`, a `str`/`bytes` in `$p`. `$p` is the only pointer
+        // field, so the precise tracer walks exactly one slot — null (the zeroed
+        // `StructNew` default) for a numeric key, the `ZapStr` for a reference
+        // key. Field order is fixed: the synthesized `$hashbox` dunders and the
+        // boxing arm in `coerce.rs` index these slots by position.
+        if let Some(hb) = hashbox_sid {
+            fields[hb as usize] = vec![
+                ("$tag".to_string(), Ty::I64),
+                ("$iword".to_string(), Ty::I64),
+                ("$fword".to_string(), Ty::F64),
+                ("$p".to_string(), Ty::Ptr),
             ];
         }
         // The `$any` value's layout: `{ const ZapTypeDesc* desc, void* data }`
@@ -1723,6 +1796,55 @@ pub fn lower_module_opts_with_types_located(
                     .collect();
                 interfaces.push(InterfaceLow {
                     name: i.name.clone(),
+                    fat_sid,
+                    methods,
+                    supertypes,
+                });
+            }
+        }
+        // The built-in capability interfaces as existential keys (#2300). They
+        // are not AST items, so register their layouts here when the module uses
+        // one (the fat_sids were reserved above). Their declared method
+        // signatures mirror sema's `register_builtin_capabilities` and match the
+        // D-0047 dunder ABI (self is the leading `ptr`, excluded from `params`):
+        // `__hash__(self) -> i64`, `__eq__(self, other: ptr) -> bool`,
+        // `__cmp__(self, other: ptr) -> i64`. `Hashable` and `Comparable` refine
+        // `Equatable`, so the fold below gives `Hashable` the effective slot order
+        // `[__hash__, __eq__]` and `Comparable` `[__cmp__, __eq__]` — exactly what
+        // the `$hashbox` itable and the key trampoline (keys.rs) index.
+        for name in CAPABILITY_IFACES {
+            if let Some(&fat_sid) = cap_fat_sids.get(name) {
+                let iid = interfaces.len() as u32;
+                fat_to_iid.insert(fat_sid, iid);
+                let (methods, supertypes): (Vec<IfaceMethodLow>, Vec<String>) = match name {
+                    "Equatable" => (
+                        vec![IfaceMethodLow {
+                            name: "__eq__".to_string(),
+                            params: vec![Ty::Ptr],
+                            ret: Ty::I1,
+                        }],
+                        vec![],
+                    ),
+                    "Hashable" => (
+                        vec![IfaceMethodLow {
+                            name: "__hash__".to_string(),
+                            params: vec![],
+                            ret: Ty::I64,
+                        }],
+                        vec!["Equatable".to_string()],
+                    ),
+                    "Comparable" => (
+                        vec![IfaceMethodLow {
+                            name: "__cmp__".to_string(),
+                            params: vec![Ty::Ptr],
+                            ret: Ty::I64,
+                        }],
+                        vec!["Equatable".to_string()],
+                    ),
+                    _ => unreachable!("CAPABILITY_IFACES is exhaustive"),
+                };
+                interfaces.push(InterfaceLow {
+                    name: name.to_string(),
                     fat_sid,
                     methods,
                     supertypes,
@@ -1983,6 +2105,7 @@ pub fn lower_module_opts_with_types_located(
         ifaces,
         any_sid,
         type_sid,
+        hashbox_sid,
         interfaces,
         fat_to_iid,
         generators: HashMap::new(),
@@ -2003,6 +2126,7 @@ pub fn lower_module_opts_with_types_located(
         synth_reprfns: RefCell::new(HashMap::new()),
         synth_container_reprfns: RefCell::new(HashMap::new()),
         synth_vartuple_keyfns: RefCell::new(HashMap::new()),
+        synth_ifacekeyfns: RefCell::new(HashMap::new()),
         iface_renderers: RefCell::new(HashMap::new()),
         packed_layouts,
         field_defaults,
@@ -2624,6 +2748,18 @@ pub fn lower_module_opts_with_types_located(
         }
     }
 
+    // The `$hashbox` capability dunders (#2300): the `__hash__`/`__eq__`/
+    // `__cmp__` the `(hashbox_sid, capability)` itables point at, emitted once
+    // when the module uses a capability key. Needed before codegen builds an
+    // itable that boxes a bare primitive (`set[Hashable]` holding `1`/`"a"`).
+    if let Some(hb) = ctx.hashbox_sid {
+        for func in gen_hashbox_dunders(hb, &sigs, &ctx) {
+            if gen_names.insert(func.name.clone()) {
+                out.funcs.push(func);
+            }
+        }
+    }
+
     // Append the compiler-generated closure functions (I#163): lifted lambda
     // bodies and bare-function value wrappers, produced while lowering the bodies
     // above. They are already fully lowered ZIR functions.
@@ -2799,6 +2935,204 @@ fn cfn_inner_sig(t: &ast::Type, env: &TyEnv) -> Option<CfnTargetSig> {
         Option::None => Ty::Void,
     };
     Some((ps, r))
+}
+
+/// The three built-in capability interfaces (#2300), in the order their fat
+/// struct ids / interface ids are reserved. `Equatable` is first so its `iid`
+/// precedes `Hashable`/`Comparable` (which refine it) — the fold reads them by
+/// name, so order is not load-bearing for correctness, only for id stability.
+const CAPABILITY_IFACES: [&str; 3] = ["Equatable", "Hashable", "Comparable"];
+
+/// `$hashbox.$tag` values (#2300) — which field of the uniform primitive box
+/// holds the key, and which equality/hash family it belongs to. The two numeric
+/// tags are `< HASHBOX_TAG_STR`, so a numeric test is a single `tag < STR`
+/// compare. An integer-family key (int widths, `bool`, `char`, tier-1 enum)
+/// stores its exact value in `$iword` AND its `double` image in `$fword`; a
+/// float stores `$fword`; both numeric families therefore hash as
+/// `zap_numeric_key_hash($fword)`, so `1`, `1.0` and `True` collapse to one key
+/// (mirroring the cross-type-equality rule #2179). A `str`/`bytes` key stores
+/// `$p` and hashes/compares byte-wise.
+const HASHBOX_TAG_INT: i64 = 0;
+const HASHBOX_TAG_FLOAT: i64 = 1;
+const HASHBOX_TAG_STR: i64 = 2;
+const HASHBOX_TAG_BYTES: i64 = 3;
+
+// `$hashbox` field indices (see the layout in the field-population pass).
+const HASHBOX_FLD_TAG: u32 = 0;
+const HASHBOX_FLD_IWORD: u32 = 1;
+const HASHBOX_FLD_FWORD: u32 = 2;
+const HASHBOX_FLD_P: u32 = 3;
+
+/// Which `$hashbox` value slot a boxed primitive fills (#2300).
+enum HashBoxFill {
+    /// Integer-family (int widths, `bool`, `char`, tier-1 enum): the exact value
+    /// in `$iword` AND its `double` image in `$fword`.
+    Int,
+    /// A float: `$fword` only.
+    Float,
+    /// A `str`/`bytes`: the `ZapStr` pointer in `$p`.
+    Ptr,
+}
+
+/// Is the lowered type `vt` a bare hashable primitive that boxes into a
+/// `$hashbox` (#2300) — an integer-family scalar (`bool`/`char`/int widths), a
+/// float, a `str` (`Ty::Ptr`), or `bytes`? A tier-1 enum (`Ty::Enum`) is a
+/// hashable primitive too but boxes through its own `$box`, so it is excluded
+/// here (the caller handles `Ty::Enum` separately). Mirrors sema's
+/// `is_hashable_primitive` for the non-enum kinds.
+fn is_boxable_hashable_primitive(vt: Ty) -> bool {
+    matches!(
+        vt,
+        Ty::I1
+            | Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::Char
+            | Ty::F32
+            | Ty::F64
+            | Ty::Ptr
+            | Ty::Bytes
+    )
+}
+
+/// The `($tag, fill-slot)` for boxing a bare hashable primitive of lowered type
+/// `from` into a `$hashbox` (#2300). Sema has already restricted `from` to a
+/// hashable primitive; `Ty::Ptr` here is a `str`.
+fn hashbox_fill(from: Ty) -> (i64, HashBoxFill) {
+    match from {
+        Ty::F32 | Ty::F64 => (HASHBOX_TAG_FLOAT, HashBoxFill::Float),
+        Ty::Bytes => (HASHBOX_TAG_BYTES, HashBoxFill::Ptr),
+        Ty::Ptr => (HASHBOX_TAG_STR, HashBoxFill::Ptr),
+        // Int widths, `bool` (`I1`), `char`, and a tier-1 enum's backing integer.
+        _ => (HASHBOX_TAG_INT, HashBoxFill::Int),
+    }
+}
+
+/// Is `name` one of the built-in capability interfaces (#2300)?
+fn is_capability_iface_name(name: &str) -> bool {
+    matches!(name, "Equatable" | "Hashable" | "Comparable")
+}
+
+/// Does `t` — or any nested argument / tuple element / function-type component —
+/// name a built-in capability interface in a **value** position (#2300)? True
+/// for `Hashable`, `set[Hashable]`, `dict[Hashable, V]`, `tuple[Hashable]`, a
+/// field/param/return of such a type, and so on. Used only by
+/// [`module_uses_capability_key`] to decide whether a module needs the capability
+/// interfaces' runtime fat-pointer representation; a false negative only yields a
+/// clean "type not supported" error at `resolve_ty`, never a miscompile.
+fn type_mentions_capability(t: &ast::Type) -> bool {
+    match t {
+        ast::Type::Named { name, args, .. } => {
+            is_capability_iface_name(name) || args.iter().any(type_mentions_capability)
+        }
+        ast::Type::Tuple { elems, .. } => elems.iter().any(type_mentions_capability),
+        ast::Type::Func { params, ret, .. } => {
+            params.iter().any(type_mentions_capability)
+                || ret.as_deref().is_some_and(type_mentions_capability)
+        }
+    }
+}
+
+/// Does the module use a built-in capability interface (`Hashable` / `Equatable`
+/// / `Comparable`) as an existential collection key — or anywhere a runtime
+/// fat-pointer representation is needed (#2300)? This gates reserving the
+/// capability interface layouts and the `$hashbox` primitive box, so a program
+/// that never uses one is byte-identical to before (no id shift, no extra
+/// structs).
+///
+/// It scans **value** type positions — function params/returns, struct/enum
+/// fields, interface method signatures, interface supertypes (a refinement like
+/// `interface Key: Hashable`, which needs `Hashable`'s folded `__hash__`/`__eq__`
+/// in `Key`'s itable), and `let`/`let`-tuple annotations throughout every body.
+/// It deliberately does NOT look at generic-parameter *bounds* (`[K: Hashable]`):
+/// a bound is monomorphized away before lowering and must not trigger
+/// registration (that would shift ids for the many programs that use bounds). A
+/// capability used only in a bare collection *constructor* expression without an
+/// annotation (`auto s = set[Hashable]()`) is not scanned and is a documented
+/// follow-up — the annotated forms the issue specifies are covered.
+fn module_uses_capability_key(module: &ast::Module) -> bool {
+    module.items.iter().any(item_uses_capability)
+}
+
+fn item_uses_capability(item: &ast::Item) -> bool {
+    match item {
+        ast::Item::Function(f) => function_uses_capability(f),
+        ast::Item::Struct(s) => {
+            s.fields.iter().any(|fl| type_mentions_capability(&fl.ty))
+                || s.methods.iter().any(function_uses_capability)
+        }
+        ast::Item::Enum(e) => {
+            e.variants
+                .iter()
+                .any(|v| v.fields.iter().any(|vf| type_mentions_capability(&vf.ty)))
+                || e.methods.iter().any(function_uses_capability)
+        }
+        ast::Item::Interface(i) => {
+            i.supertypes.iter().any(type_mentions_capability)
+                || i.methods.iter().any(methodsig_uses_capability)
+        }
+        ast::Item::Stmt(s) => stmt_uses_capability(s),
+        _ => false,
+    }
+}
+
+fn function_uses_capability(f: &ast::Function) -> bool {
+    f.params
+        .iter()
+        .any(|p| p.ty.as_ref().is_some_and(type_mentions_capability))
+        || f.ret.as_ref().is_some_and(type_mentions_capability)
+        || block_uses_capability(&f.body)
+}
+
+fn methodsig_uses_capability(m: &ast::MethodSig) -> bool {
+    m.params
+        .iter()
+        .any(|p| p.ty.as_ref().is_some_and(type_mentions_capability))
+        || m.ret.as_ref().is_some_and(type_mentions_capability)
+}
+
+fn block_uses_capability(b: &ast::Block) -> bool {
+    b.stmts.iter().any(stmt_uses_capability)
+}
+
+fn stmt_uses_capability(s: &ast::Stmt) -> bool {
+    use ast::Stmt::*;
+    match s {
+        Let { ty, .. } | LetTuple { ty, .. } => ty.as_ref().is_some_and(type_mentions_capability),
+        If {
+            branches,
+            else_block,
+            ..
+        } => {
+            branches.iter().any(|(_, b)| block_uses_capability(b))
+                || else_block.as_ref().is_some_and(block_uses_capability)
+        }
+        While { body, .. }
+        | DoWhile { body, .. }
+        | For { body, .. }
+        | ComptimeFor { body, .. }
+        | Unsafe { body, .. }
+        | Scope { body, .. } => block_uses_capability(body),
+        Match { arms, .. } => arms.iter().any(|a| block_uses_capability(&a.body)),
+        Select { cases, .. } => cases.iter().any(|c| block_uses_capability(&c.body)),
+        Try {
+            body,
+            excepts,
+            finally,
+            ..
+        } => {
+            block_uses_capability(body)
+                || excepts.iter().any(|e| block_uses_capability(&e.body))
+                || finally.as_ref().is_some_and(block_uses_capability)
+        }
+        With { body, .. } => block_uses_capability(body),
+        _ => false,
+    }
 }
 
 fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
@@ -6881,6 +7215,381 @@ fn build_tier1_box_thunk(
     Ok(b.func)
 }
 
+/// Synthesize the three `$hashbox` capability dunders (#2300): `__hash__`,
+/// `__eq__`, and `__cmp__`, the implementations the `(hashbox_sid, capability)`
+/// itables point at. A `$hashbox` carries a bare hashable primitive and
+/// dispatches these through its itable when used as an existential `Hashable`
+/// key. All three switch on `$tag`:
+///
+/// - `__hash__(self) -> i64`: a numeric key (tag `< HASHBOX_TAG_STR`) hashes its
+///   `double` image (`zap_numeric_key_hash($fword)`), so `1`, `1.0` and `True`
+///   — which all store `$fword == 1.0` — hash equal; a `str`/`bytes` key hashes
+///   byte-wise (`zap_str_hash($p)`).
+/// - `__eq__(a, b) -> i1`: two numeric keys compare by value — exact `$iword`
+///   when both are integer-family, else by `$fword` (so cross-kind `1 == 1.0`
+///   holds, matching #2179); a `str`/`bytes` pair of the SAME tag compares
+///   byte-wise; every other tag pairing is unequal (a different non-numeric kind
+///   is a distinct key — the itable-identity gate in the key trampoline never
+///   even calls `__eq__` across different concrete itables, but a mixed pairing
+///   can still reach here within the shared `$hashbox` itable).
+/// - `__cmp__(a, b) -> i64`: the ordered-key (`Comparable`) counterpart, a
+///   three-way `-1/0/+1`. Numeric keys compare by `$fword`; `str`/`bytes` of the
+///   same tag by `zap_str_cmp`; an incomparable cross-kind pair orders by its
+///   tag so the ordering is at least total and deterministic.
+///
+/// Generated once per module (when a capability key is used); they need no
+/// signature registration — like the other synthesized key functions they are
+/// only ever called indirectly through an itable slot.
+fn gen_hashbox_dunders(
+    hb: u32,
+    sigs: &HashMap<String, (Vec<Ty>, Ty)>,
+    ctx: &StructCtx,
+) -> Vec<Func> {
+    let mut out = Vec::new();
+
+    // __hash__(self) -> i64
+    {
+        let mut b = FnLower::new(
+            format!("{}__{}", "$hashbox", "__hash__"),
+            vec![Ty::Struct(hb)],
+            Ty::I64,
+            false,
+            true,
+            sigs,
+            ctx,
+        );
+        let result = b.alloca(Ty::I64);
+        let tag = b.field_get(0, hb, HASHBOX_FLD_TAG, Ty::I64);
+        let str_tag = b.iconst(Ty::I64, HASHBOX_TAG_STR);
+        let is_num = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: is_num,
+            pred: CmpPred::Lt,
+            lhs: tag,
+            rhs: str_tag,
+        });
+        let num_bb = b.new_block();
+        let ref_bb = b.new_block();
+        let end_bb = b.new_block();
+        b.set_term(Term::BrIf {
+            cond: is_num,
+            then_bb: num_bb,
+            else_bb: ref_bb,
+        });
+        b.position(num_bb);
+        let fword = b.field_get(0, hb, HASHBOX_FLD_FWORD, Ty::F64);
+        let h = b.new_value(Ty::I64);
+        b.emit(Inst::Call {
+            dest: Some(h),
+            func: "zap_numeric_key_hash".to_string(),
+            args: vec![fword],
+        });
+        b.store(result, h);
+        b.set_term(Term::Br(end_bb));
+        b.position(ref_bb);
+        let p = b.field_get(0, hb, HASHBOX_FLD_P, Ty::Ptr);
+        let h2 = b.new_value(Ty::I64);
+        b.emit(Inst::Call {
+            dest: Some(h2),
+            func: "zap_str_hash".to_string(),
+            args: vec![p],
+        });
+        b.store(result, h2);
+        b.set_term(Term::Br(end_bb));
+        b.position(end_bb);
+        let r = b.load(result, Ty::I64);
+        b.set_term(Term::Ret(Some(r)));
+        out.push(b.func);
+    }
+
+    // __eq__(a, b) -> i1
+    {
+        let mut b = FnLower::new(
+            format!("{}__{}", "$hashbox", "__eq__"),
+            vec![Ty::Struct(hb), Ty::Struct(hb)],
+            Ty::I1,
+            false,
+            true,
+            sigs,
+            ctx,
+        );
+        let result = b.alloca(Ty::I1);
+        let ta = b.field_get(0, hb, HASHBOX_FLD_TAG, Ty::I64);
+        let tb = b.field_get(1, hb, HASHBOX_FLD_TAG, Ty::I64);
+        let str_tag = b.iconst(Ty::I64, HASHBOX_TAG_STR);
+        let int_tag = b.iconst(Ty::I64, HASHBOX_TAG_INT);
+        // numeric iff tag < STR
+        let a_num = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: a_num,
+            pred: CmpPred::Lt,
+            lhs: ta,
+            rhs: str_tag,
+        });
+        let b_num = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: b_num,
+            pred: CmpPred::Lt,
+            lhs: tb,
+            rhs: str_tag,
+        });
+        let both_num = b.new_value(Ty::I1);
+        b.emit(Inst::Bin {
+            dest: both_num,
+            op: BinOp::And,
+            lhs: a_num,
+            rhs: b_num,
+        });
+        let num_bb = b.new_block();
+        let ref_bb = b.new_block();
+        let end_bb = b.new_block();
+        b.set_term(Term::BrIf {
+            cond: both_num,
+            then_bb: num_bb,
+            else_bb: ref_bb,
+        });
+        // Numeric pair: exact integer compare when BOTH are integer-family,
+        // otherwise compare the `double` images (cross-kind `1 == 1.0`).
+        b.position(num_bb);
+        let a_int = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: a_int,
+            pred: CmpPred::Eq,
+            lhs: ta,
+            rhs: int_tag,
+        });
+        let b_int = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: b_int,
+            pred: CmpPred::Eq,
+            lhs: tb,
+            rhs: int_tag,
+        });
+        let both_int = b.new_value(Ty::I1);
+        b.emit(Inst::Bin {
+            dest: both_int,
+            op: BinOp::And,
+            lhs: a_int,
+            rhs: b_int,
+        });
+        let int_bb = b.new_block();
+        let float_bb = b.new_block();
+        b.set_term(Term::BrIf {
+            cond: both_int,
+            then_bb: int_bb,
+            else_bb: float_bb,
+        });
+        b.position(int_bb);
+        let ai = b.field_get(0, hb, HASHBOX_FLD_IWORD, Ty::I64);
+        let bi = b.field_get(1, hb, HASHBOX_FLD_IWORD, Ty::I64);
+        let eqi = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: eqi,
+            pred: CmpPred::Eq,
+            lhs: ai,
+            rhs: bi,
+        });
+        b.store(result, eqi);
+        b.set_term(Term::Br(end_bb));
+        b.position(float_bb);
+        let af = b.field_get(0, hb, HASHBOX_FLD_FWORD, Ty::F64);
+        let bf = b.field_get(1, hb, HASHBOX_FLD_FWORD, Ty::F64);
+        let eqf = b.new_value(Ty::I1);
+        b.emit(Inst::FCmp {
+            dest: eqf,
+            pred: CmpPred::Eq,
+            lhs: af,
+            rhs: bf,
+        });
+        b.store(result, eqf);
+        b.set_term(Term::Br(end_bb));
+        // Non-numeric: equal only when the tags match (both `str`, or both
+        // `bytes`) and the bytes compare equal. A differing tag is a distinct
+        // key (`str` != `bytes`, numeric != reference).
+        b.position(ref_bb);
+        let same_tag = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: same_tag,
+            pred: CmpPred::Eq,
+            lhs: ta,
+            rhs: tb,
+        });
+        let same_bb = b.new_block();
+        let false_bb = b.new_block();
+        b.set_term(Term::BrIf {
+            cond: same_tag,
+            then_bb: same_bb,
+            else_bb: false_bb,
+        });
+        b.position(same_bb);
+        let pa = b.field_get(0, hb, HASHBOX_FLD_P, Ty::Ptr);
+        let pb = b.field_get(1, hb, HASHBOX_FLD_P, Ty::Ptr);
+        let word = b.new_value(Ty::I64);
+        b.emit(Inst::Call {
+            dest: Some(word),
+            func: "zap_str_eq".to_string(),
+            args: vec![pa, pb],
+        });
+        let zero = b.iconst(Ty::I64, 0);
+        let eqs = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: eqs,
+            pred: CmpPred::Ne,
+            lhs: word,
+            rhs: zero,
+        });
+        b.store(result, eqs);
+        b.set_term(Term::Br(end_bb));
+        b.position(false_bb);
+        let f = b.bconst(false);
+        b.store(result, f);
+        b.set_term(Term::Br(end_bb));
+        b.position(end_bb);
+        let r = b.load(result, Ty::I1);
+        b.set_term(Term::Ret(Some(r)));
+        out.push(b.func);
+    }
+
+    // __cmp__(a, b) -> i64 (three-way, for an ordered `Comparable` key).
+    {
+        let mut b = FnLower::new(
+            format!("{}__{}", "$hashbox", "__cmp__"),
+            vec![Ty::Struct(hb), Ty::Struct(hb)],
+            Ty::I64,
+            false,
+            true,
+            sigs,
+            ctx,
+        );
+        let result = b.alloca(Ty::I64);
+        let ta = b.field_get(0, hb, HASHBOX_FLD_TAG, Ty::I64);
+        let tb = b.field_get(1, hb, HASHBOX_FLD_TAG, Ty::I64);
+        let same_tag = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: same_tag,
+            pred: CmpPred::Eq,
+            lhs: ta,
+            rhs: tb,
+        });
+        let str_tag = b.iconst(Ty::I64, HASHBOX_TAG_STR);
+        let a_num = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: a_num,
+            pred: CmpPred::Lt,
+            lhs: ta,
+            rhs: str_tag,
+        });
+        let b_num = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: b_num,
+            pred: CmpPred::Lt,
+            lhs: tb,
+            rhs: str_tag,
+        });
+        let both_num = b.new_value(Ty::I1);
+        b.emit(Inst::Bin {
+            dest: both_num,
+            op: BinOp::And,
+            lhs: a_num,
+            rhs: b_num,
+        });
+        let num_bb = b.new_block();
+        let nonnum_bb = b.new_block();
+        let end_bb = b.new_block();
+        b.set_term(Term::BrIf {
+            cond: both_num,
+            then_bb: num_bb,
+            else_bb: nonnum_bb,
+        });
+        // Numeric: three-way on the `double` images.
+        b.position(num_bb);
+        let af = b.field_get(0, hb, HASHBOX_FLD_FWORD, Ty::F64);
+        let bf = b.field_get(1, hb, HASHBOX_FLD_FWORD, Ty::F64);
+        let lt = b.new_value(Ty::I1);
+        b.emit(Inst::FCmp {
+            dest: lt,
+            pred: CmpPred::Lt,
+            lhs: af,
+            rhs: bf,
+        });
+        let gt = b.new_value(Ty::I1);
+        b.emit(Inst::FCmp {
+            dest: gt,
+            pred: CmpPred::Gt,
+            lhs: af,
+            rhs: bf,
+        });
+        // cmp = (gt as i64) - (lt as i64): -1, 0, or +1.
+        let gti = b.coerce(gt, Ty::I1, Ty::I64);
+        let lti = b.coerce(lt, Ty::I1, Ty::I64);
+        let c = b.new_value(Ty::I64);
+        b.emit(Inst::Bin {
+            dest: c,
+            op: BinOp::Sub,
+            lhs: gti,
+            rhs: lti,
+        });
+        b.store(result, c);
+        b.set_term(Term::Br(end_bb));
+        b.position(nonnum_bb);
+        let str_bb = b.new_block();
+        let tagcmp_bb = b.new_block();
+        // Reaching here, at least one operand is non-numeric. A matching tag then
+        // means both are the SAME reference kind (both `str` or both `bytes`, as
+        // two numeric tags were handled above) — compare byte-wise; a differing
+        // tag is an incomparable cross-kind pair — order by tag.
+        b.set_term(Term::BrIf {
+            cond: same_tag,
+            then_bb: str_bb,
+            else_bb: tagcmp_bb,
+        });
+        b.position(str_bb);
+        let pa = b.field_get(0, hb, HASHBOX_FLD_P, Ty::Ptr);
+        let pb = b.field_get(1, hb, HASHBOX_FLD_P, Ty::Ptr);
+        let sc = b.new_value(Ty::I64);
+        b.emit(Inst::Call {
+            dest: Some(sc),
+            func: "zap_str_cmp".to_string(),
+            args: vec![pa, pb],
+        });
+        b.store(result, sc);
+        b.set_term(Term::Br(end_bb));
+        // Incomparable cross-kind: order by tag (total, deterministic).
+        b.position(tagcmp_bb);
+        let tlt = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: tlt,
+            pred: CmpPred::Lt,
+            lhs: ta,
+            rhs: tb,
+        });
+        let tgt = b.new_value(Ty::I1);
+        b.emit(Inst::ICmp {
+            dest: tgt,
+            pred: CmpPred::Gt,
+            lhs: ta,
+            rhs: tb,
+        });
+        let tgti = b.coerce(tgt, Ty::I1, Ty::I64);
+        let tlti = b.coerce(tlt, Ty::I1, Ty::I64);
+        let tc = b.new_value(Ty::I64);
+        b.emit(Inst::Bin {
+            dest: tc,
+            op: BinOp::Sub,
+            lhs: tgti,
+            rhs: tlti,
+        });
+        b.store(result, tc);
+        b.set_term(Term::Br(end_bb));
+        b.position(end_bb);
+        let r = b.load(result, Ty::I64);
+        b.set_term(Term::Ret(Some(r)));
+        out.push(b.func);
+    }
+
+    out
+}
+
 /// Lower the module-level declarations (D-0112) — `const T NAME = expr`
 /// (immutable, #658 Phase 1) and `T NAME = expr` (mutable, #662 Phase 2) — into
 /// the synthetic `@__zap_init_globals` function, run once at the top of `main`.
@@ -8664,10 +9373,72 @@ impl<'a> FnLower<'a> {
     /// widening is a separate, unsupported conversion). Sema has already verified
     /// that `vt` actually conforms; this only recognizes the *shape* of a
     /// coercible source so [`coerce`] can box it via `Inst::IfaceMake`.
+    ///
+    /// Also true for a bare **hashable primitive** source (`int*`/`bool`/`char`/
+    /// `str`/`bytes`/`float`) when `want` is one of the built-in capability
+    /// interfaces (#2300): sema admits a scalar conformer only for
+    /// `Hashable`/`Equatable`/`Comparable`, and [`coerce`] boxes it into the
+    /// `$hashbox` fat pointer. (A tier-1 enum is already covered by the
+    /// `Ty::Enum` arm via its own box.)
     fn conforms_to_iface_elem(&self, vt: Ty, want: Elem, actual: Elem) -> bool {
-        self.iface_elem(want).is_some()
-            && self.iface_elem(actual).is_none()
-            && matches!(vt, Ty::Struct(_) | Ty::Enum(_))
+        if self.iface_elem(want).is_none() || self.iface_elem(actual).is_some() {
+            return false;
+        }
+        if matches!(vt, Ty::Struct(_) | Ty::Enum(_)) {
+            return true;
+        }
+        // A bare hashable primitive into a capability interface element.
+        let want_is_capability = self
+            .iface_elem(want)
+            .and_then(|sid| self.ctx.iid_of_fat_sid(sid))
+            .is_some_and(|iid| is_capability_iface_name(&self.ctx.interfaces[iid as usize].name));
+        want_is_capability && is_boxable_hashable_primitive(vt)
+    }
+
+    /// May a value of type `vt`, whose collection-element kind is `actual`, be
+    /// used where a key/member of kind `want` is expected? True on an exact
+    /// kind match, or when `vt` is a conformer that widens into an
+    /// interface-typed key — the `set[Hashable]` / `dict[Hashable, _]`
+    /// existential-key case (#2300) and user-interface element keys (#829).
+    /// Scalar-key operation sites gate their "wrong key type" rejection on this
+    /// instead of a bare `actual != want`, so a heterogeneous conforming key is
+    /// admitted into lowering rather than refused.
+    fn key_member_ok(&self, vt: Ty, want: Elem, actual: Elem) -> bool {
+        actual == want || self.conforms_to_iface_elem(vt, want, actual)
+    }
+
+    /// Coerce a key/member value `v` (type `vt`) to a collection's key element
+    /// kind `want` and box it as the one-word cell the key is stored in and
+    /// probed against. When `want` is an interface-typed key, a conforming
+    /// scalar / struct / tier-1 enum is widened into the `{data, itable}` fat
+    /// pointer (by [`coerce`], via `Inst::IfaceMake` — the scalar case boxing
+    /// through `$hashbox`, #2300) and then heap-boxed by [`box_elem_for_store`]
+    /// so the stored word is a stable, GC-traced pointer. For an ordinary
+    /// scalar / value-struct key this is exactly the historical `coerce` +
+    /// value-struct box, byte-for-byte unchanged (`box_elem_for_store` falls
+    /// through to [`box_if_value`] when the key is not an interface element).
+    fn coerce_key_member(&mut self, v: Value, vt: Ty, want: Elem) -> Value {
+        let v = self.coerce(v, vt, want.ty());
+        self.box_elem_for_store(v, want.ty())
+    }
+
+    /// Coerce a key value `v` (type `vt`) to a collection's key kind `want` for a
+    /// *probe* (lookup / membership / delete) — a key passed to a `zap_*_get_*`,
+    /// `zap_*_contains_*`, or `zap_*_del_*` entry point but **not** stored. For an
+    /// interface-typed key (the existential `Hashable` key, #2300) the coerced
+    /// value is a two-word `{data, itable}` fat pointer built on a stack alloca;
+    /// it must be heap-boxed to the one-word cell the key trampoline
+    /// (`$ifacekey$hash` / `$ifacekey$eq`) dereferences, exactly as a stored key
+    /// is. For every historical key (scalar / str / bytes / named-struct / tuple)
+    /// a probe key is passed un-boxed just as before — this is a plain `coerce` —
+    /// so no existing lowering changes.
+    fn coerce_probe_key(&mut self, v: Value, vt: Ty, want: Elem) -> Value {
+        let v = self.coerce(v, vt, want.ty());
+        if self.iface_elem(want).is_some() {
+            self.box_elem_for_store(v, want.ty())
+        } else {
+            v
+        }
     }
 
     /// A field-wise copy of value struct `sid` at `src` into a fresh instance.
@@ -10188,7 +10959,7 @@ impl<'a> FnLower<'a> {
             } => self.lower_regex_subst(subject, pattern, replacement, flags),
             Expr::List(elems, span) => self.lower_list_lit(elems, *span),
             Expr::Dict(items, span) => self.lower_dict_lit(items, *span),
-            Expr::Set(elems, _) => self.lower_set_lit(elems),
+            Expr::Set(elems, _) => self.lower_set_lit(elems, None),
             Expr::Tuple(elems, _) => self.lower_tuple_lit(elems),
             // A `*expr` is only meaningful as a direct element of a
             // list/set/tuple display, which consume it themselves (#598); sema
@@ -13250,6 +14021,12 @@ impl<'a> FnLower<'a> {
             (Expr::Dict(items, _), Ty::Dict(key, value)) => {
                 self.lower_dict_lit_expected(items, Some((key, value)))
             }
+            // A set literal against a declared `set[T]` type threads the expected
+            // element kind, so a heterogeneous conforming literal is admitted
+            // where `T` is an existential key such as `Hashable` (#2300). Without
+            // the expected kind the literal would infer a monomorphic kind from
+            // its first element and reject the rest.
+            (Expr::Set(elems, _), Ty::Set(elem)) => self.lower_set_lit(elems, Some(elem)),
             // A tuple literal against a declared tuple type (#1195): thread each
             // declared field type to its element, so a bare `None` element
             // lowers as that field's `Optional[T]` null (e.g.
@@ -14990,11 +15767,15 @@ impl<'a> FnLower<'a> {
                         Some((kk, vk)) => {
                             // A dict VALUE may be a concrete conformer of an
                             // interface-typed value position (#829): it is boxed
-                            // into the fat pointer below. Keys cannot be interface
-                            // typed (an interface value is unhashable), so the key
-                            // still requires an exact representation match.
+                            // into the fat pointer below. A KEY may likewise be a
+                            // conformer of an interface-typed *key* — the
+                            // existential hashed key `dict[Hashable, _]` (#2300) —
+                            // in which case it is widened + heap-boxed by
+                            // `coerce_key_member`; otherwise the key still requires
+                            // an exact representation match.
+                            let ka = elem_kind(kt, &self.ctx.nested)?;
                             let va = value_elem_kind(vt, &self.ctx.nested)?;
-                            if elem_kind(kt, &self.ctx.nested)? != kk
+                            if !self.key_member_ok(kt, kk, ka)
                                 || (va != vk && !self.conforms_to_iface_elem(vt, vk, va))
                             {
                                 return Err(err(
@@ -15013,9 +15794,8 @@ impl<'a> FnLower<'a> {
                             (kk, vk)
                         }
                     };
-                    let kv = self.coerce(kv, kt, kk.ty());
+                    let kv = self.coerce_key_member(kv, kt, kk);
                     let vv = self.coerce(vv, vt, vk.ty());
-                    let kv = self.box_if_value(kv, kk.ty());
                     let vv = self.box_elem_for_store(vv, vk.ty());
                     let kfns = self.key_fn_args(kk)?;
                     let mut cargs = vec![dict, kv, vv];
@@ -15095,22 +15875,30 @@ impl<'a> FnLower<'a> {
         })
     }
 
-    fn lower_set_lit(&mut self, elems: &[Expr]) -> Result<(Value, Ty), LowerError> {
+    fn lower_set_lit(
+        &mut self,
+        elems: &[Expr],
+        expected: Option<Elem>,
+    ) -> Result<(Value, Ty), LowerError> {
         // Build a fresh set and add each element in source order; a `*expr` splat
-        // (#598) iterates its operand and adds each spliced element. The element
-        // kind is fixed by the first added element (an empty `{}` is a dict, so a
-        // set literal always has >= 1 element).
-        let set = self.new_value(Ty::Set(Elem::I64));
+        // (#598) iterates its operand and adds each spliced element. With an
+        // `expected` element kind (a `set[Hashable] s = {1, "a"}` annotation, or a
+        // typed argument/field/return via `expr_collection_context`) the kind is
+        // fixed up-front, so a heterogeneous conforming literal — the
+        // existential-key case (#2300) — is admitted; otherwise the kind is
+        // inferred from the first added element and every later element must match
+        // it (an empty `{}` is a dict, so a set literal always has >= 1 element).
+        let set = self.new_value(Ty::Set(expected.unwrap_or(Elem::I64)));
         self.emit(Inst::Call {
             dest: Some(set),
             func: "zap_set_new".to_string(),
             args: vec![],
         });
-        let elem: std::cell::Cell<Option<Elem>> = std::cell::Cell::new(None);
+        let elem: std::cell::Cell<Option<Elem>> = std::cell::Cell::new(expected);
         let add = |s: &mut FnLower<'a>, v: Value, t: Ty| -> Result<(), LowerError> {
             let ek = match elem.get() {
                 Some(e) => {
-                    if elem_kind(t, &s.ctx.nested)? != e {
+                    if !s.key_member_ok(t, e, elem_kind(t, &s.ctx.nested)?) {
                         return Err(err("set elements must all have the same representation"));
                     }
                     e
@@ -15121,8 +15909,7 @@ impl<'a> FnLower<'a> {
                     e
                 }
             };
-            let v = s.coerce(v, t, ek.ty());
-            let v = s.box_if_value(v, ek.ty());
+            let v = s.coerce_key_member(v, t, ek);
             let kfns = s.key_fn_args(ek)?;
             let mut cargs = vec![set, v];
             cargs.extend_from_slice(&kfns);
@@ -15355,7 +16142,7 @@ impl<'a> FnLower<'a> {
         self.iterate(iterable, |s, v, t| {
             let ek = match elem.get() {
                 Some(e) => {
-                    if elem_kind(t, &s.ctx.nested)? != e {
+                    if !s.key_member_ok(t, e, elem_kind(t, &s.ctx.nested)?) {
                         return Err(err("set elements must all have the same representation"));
                     }
                     e
@@ -15366,8 +16153,7 @@ impl<'a> FnLower<'a> {
                     e
                 }
             };
-            let v = s.coerce(v, t, ek.ty());
-            let v = s.box_if_value(v, ek.ty());
+            let v = s.coerce_key_member(v, t, ek);
             let kfns = s.key_fn_args(ek)?;
             let mut cargs = vec![set, v];
             cargs.extend_from_slice(&kfns);
@@ -15599,12 +16385,16 @@ impl<'a> FnLower<'a> {
                     self.expr_coerced(&args[0].value, elem.ty(), zapc_diag::ErrorCode::ZAP4021)?
                 } else {
                     let (v, vt) = self.expr(&args[0].value)?;
-                    if elem_kind(vt, &self.ctx.nested)? != elem {
+                    if !self.key_member_ok(vt, elem, elem_kind(vt, &self.ctx.nested)?) {
                         return Err(err("add() value has the wrong element type"));
                     }
                     self.coerce(v, vt, elem.ty())
                 };
-                let v = self.box_if_value(v, elem.ty());
+                // `box_elem_for_store` heap-boxes a value-struct or interface
+                // element (the existential `set[Hashable]` key, #2300); it is a
+                // no-op for a scalar element, so the `None`/scalar paths are
+                // unchanged.
+                let v = self.box_elem_for_store(v, elem.ty());
                 let kfns = self.key_fn_args(elem)?;
                 let mut cargs = vec![recv, v];
                 cargs.extend_from_slice(&kfns);
@@ -15775,7 +16565,7 @@ impl<'a> FnLower<'a> {
                 vec![recv, base, off, len],
             )
         } else {
-            let key = self.coerce(kv, kt, kk.ty());
+            let key = self.coerce_probe_key(kv, kt, kk);
             let mut a = vec![recv, key];
             a.extend_from_slice(&self.key_fn_args(kk)?);
             (
@@ -15873,7 +16663,7 @@ impl<'a> FnLower<'a> {
                 vec![recv, base, off, len],
             )
         } else {
-            let key = self.coerce(kv, kt, kk.ty());
+            let key = self.coerce_probe_key(kv, kt, kk);
             let mut a = vec![recv, key];
             a.extend_from_slice(&self.key_fn_args(kk)?);
             (
@@ -18915,8 +19705,17 @@ impl<'a> FnLower<'a> {
                 // (`d[None]` on a `dict[Optional[T], _]`) lowers to the tagged
                 // Optional `None` instead of the unsupported-expression path (#704).
                 // A read passes the key transiently, so (like the pre-#704 path) it
-                // is not heap-boxed — only an insert persists the key.
+                // is not heap-boxed — only an insert persists the key. The one
+                // exception is an interface key (`dict[Hashable, _]`, #2300): its
+                // coerced form is a two-word stack fat pointer, so it is heap-boxed
+                // to the one-word cell the key trampoline dereferences even for a
+                // transient probe (a scalar / str / struct key is untouched).
                 let kv = self.expr_coerced(index, kk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
+                let kv = if self.iface_elem(kk).is_some() {
+                    self.box_elem_for_store(kv, kk.ty())
+                } else {
+                    kv
+                };
                 let kfns = self.key_fn_args(kk)?;
                 // The value's full type (#625): a nested-collection value reads back
                 // as its real `list`/`dict`/... type, not a bare `str` pointer.
@@ -19262,7 +20061,11 @@ impl<'a> FnLower<'a> {
                 // lowers to the tagged Optional `None` rather than hitting the
                 // generic unsupported-expression path (#704).
                 let kv = self.expr_coerced(index, kk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
-                let kv = self.box_if_value(kv, kk.ty());
+                // `box_elem_for_store` heap-boxes an interface key (the existential
+                // `dict[Hashable, _]` key, #2300) into the one-word `{data, itable}`
+                // cell; for a scalar / str / value-struct key it is the historical
+                // `box_if_value`, byte-for-byte unchanged.
+                let kv = self.box_elem_for_store(kv, kk.ty());
                 let (v, vt) = self.expr_collection_context(value, self.elem_ty(vk))?;
                 self.check_index_value(vt, vk, false)?;
                 let v = self.coerce(v, vt, vk.ty());
@@ -19444,8 +20247,17 @@ impl<'a> FnLower<'a> {
             }
             Ty::Dict(kk, vk) => {
                 // The key is evaluated once: transiently for the read, boxed for
-                // the write-back.
+                // the write-back. An interface key (`dict[Hashable, _]`, #2300) is
+                // heap-boxed to its one-word `{data, itable}` cell up-front and the
+                // SAME cell is reused for the read-probe and the write-back, so the
+                // two agree on key identity; a scalar / str / value-struct key is
+                // untouched here (boxed, if at all, at the write-back below).
                 let kv = self.expr_coerced(index, kk.ty(), zapc_diag::ErrorCode::ZAP4001)?;
+                let kv = if self.iface_elem(kk).is_some() {
+                    self.box_elem_for_store(kv, kk.ty())
+                } else {
+                    kv
+                };
                 let vty = self.elem_ty(vk);
                 let kfns = self.key_fn_args(kk)?;
                 let cur = self.new_value(vty);
@@ -19679,7 +20491,10 @@ impl<'a> FnLower<'a> {
             Ty::Dict(kk, vk) => {
                 let (kv, kt) = self.expr(index)?;
                 let kv = self.coerce(kv, kt, kk.ty());
-                let kv = self.box_if_value(kv, kk.ty());
+                // `box_elem_for_store` heap-boxes an interface key (#2300); for a
+                // scalar / str / value-struct key it is the historical
+                // `box_if_value`, unchanged.
+                let kv = self.box_elem_for_store(kv, kk.ty());
                 self.check_index_value(vt, vk, false)?;
                 let v = self.coerce(v, vt, vk.ty());
                 let v = self.box_if_value(v, vk.ty());
@@ -19746,7 +20561,11 @@ impl<'a> FnLower<'a> {
             Ty::Dict(kk, _) => {
                 let (kv, kt) = self.expr(index)?;
                 let kv = self.coerce(kv, kt, kk.ty());
-                let kv = self.box_if_value(kv, kk.ty());
+                // `box_elem_for_store` heap-boxes an interface key (#2300) into the
+                // one-word cell the `zap_dict_del_*` key trampoline dereferences;
+                // for a scalar / str / value-struct key it is the historical
+                // `box_if_value`, unchanged.
+                let kv = self.box_elem_for_store(kv, kk.ty());
                 let kfns = self.key_fn_args(kk)?;
                 let mut cargs = vec![bv, kv];
                 cargs.extend_from_slice(&kfns);

@@ -1,0 +1,42 @@
+== case: hetero_basic ==
+3
+True
+True
+True
+False
+False
+== case: numeric_identity ==
+1
+True
+True
+True
+False
+1
+30
+30
+== case: cross_type_distinct ==
+2
+True
+True
+== case: struct_keys ==
+2
+True
+True
+False
+== case: dict_hetero ==
+3
+one
+ay
+two-five
+True
+False
+False
+2
+== case: gc_stress ==
+600
+True
+True
+False
+600
+150
+300

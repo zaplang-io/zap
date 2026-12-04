@@ -1550,7 +1550,7 @@ impl<'a> FnLower<'a> {
                         }
                     }
                 }
-                let l = self.coerce(l, lt, kk.ty());
+                let l = self.coerce_probe_key(l, lt, kk);
                 let kfns = self.key_fn_args(kk)?;
                 let word = self.new_value(Ty::I64);
                 let mut cargs = vec![r, l];
@@ -1810,10 +1810,10 @@ impl<'a> FnLower<'a> {
             let Ty::Set(elem) = rt else {
                 return Err(err("'in' is only supported with a set on the right"));
             };
-            if elem_kind(lt, &self.ctx.nested)? != elem {
+            if !self.key_member_ok(lt, elem, elem_kind(lt, &self.ctx.nested)?) {
                 return Err(err("'in' element has the wrong type for this set"));
             }
-            let l = self.coerce(l, lt, elem.ty());
+            let l = self.coerce_probe_key(l, lt, elem);
             let kfns = self.key_fn_args(elem)?;
             let word = self.new_value(Ty::I64);
             let mut cargs = vec![r, l];

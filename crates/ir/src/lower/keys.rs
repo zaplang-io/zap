@@ -63,6 +63,29 @@ impl<'a> FnLower<'a> {
         let Elem::Struct(sid) = elem else {
             return Ok(vec![]);
         };
+        // A `Hashable`-refining **interface** key (#2300): the element is an
+        // interface fat pointer (`{data, itable}`), so route it through a
+        // type-independent `(hashfn, eqfn)` trampoline that dispatches the key's
+        // own `__hash__`/`__eq__` through its itable. This is what makes a
+        // heterogeneous `set[Hashable]` / `dict[Hashable, _]` key work — bare
+        // primitives (boxed in `$hashbox`), named-struct conformers, and user
+        // `interface K: Hashable` conformers all store one fat-pointer word and
+        // dispatch per key. Sema has already rejected a non-`Hashable` interface
+        // at a key position, so any interface fat sid reaching here is admissible.
+        if let Some(iid) = self.ctx.iid_of_fat_sid(sid) {
+            let (hashn, eqn) = self.iface_key_fns(iid, sid)?;
+            let hv = self.new_value(Ty::Ptr);
+            self.emit(Inst::FuncAddr {
+                dest: hv,
+                func: hashn,
+            });
+            let ev = self.new_value(Ty::Ptr);
+            self.emit(Inst::FuncAddr {
+                dest: ev,
+                func: eqn,
+            });
+            return Ok(vec![hv, ev]);
+        }
         // A tuple key (#680, D-0049): tuples intern as struct ids at or past
         // `TupleInterner.base` (= `names.len()`), so they have no `ctx.names`
         // entry — indexing `names[sid]` here was the ICE. A tuple is hashable
@@ -138,6 +161,132 @@ impl<'a> FnLower<'a> {
             func: eqn,
         });
         Ok(vec![hv, ev])
+    }
+
+    /// Synthesize (once per key interface `iid`, #2300) the type-independent
+    /// `(hashfn, eqfn)` trampoline pair for a `Hashable`-refining **interface**
+    /// key, returning their symbol names. Both take the stored element word — a
+    /// raw pointer to the heap-boxed `{data, itable}` fat pointer — and dispatch
+    /// through its itable:
+    ///
+    /// - `hashfn(cell) -> i64` calls the key's `__hash__` slot on its `data`.
+    /// - `eqfn(a, b) -> i1` first compares **itable identity**: two keys with
+    ///   different itables are different concrete types and thus distinct keys
+    ///   (`int` vs `str`, two different struct types — exactly #2179's
+    ///   non-numeric cross-kind rule), so it returns `false` without calling a
+    ///   type's `__eq__` on a foreign representation. With equal itables it
+    ///   dispatches `__eq__(a.data, b.data)`. All boxed primitives share the one
+    ///   `$hashbox` itable, so a numeric pair (`1` / `1.0` / `True`) passes the
+    ///   gate and `$hashbox.__eq__` compares them by value — the numeric
+    ///   key-identity the ADR locks.
+    ///
+    /// The pair is emitted into [`StructCtx::generated`] and referenced by
+    /// `Inst::FuncAddr` exactly like the struct/tuple key functions; it needs no
+    /// signature registration (only ever called indirectly by the collection
+    /// runtime). One pair per key interface, reused across every key use of it.
+    fn iface_key_fns(&mut self, iid: u32, fat_sid: u32) -> Result<(String, String), LowerError> {
+        if let Some(pair) = self.ctx.synth_ifacekeyfns.borrow().get(&iid) {
+            return Ok(pair.clone());
+        }
+        // Slot indices of `__hash__` / `__eq__` in the interface's *effective*
+        // method list (own methods first, then folded supertypes — #830): for a
+        // bare capability they are 0 / 1, for `interface K: Hashable` they follow
+        // `K`'s own methods, so resolve by name rather than assuming a position.
+        let (hash_slot, eq_slot) = {
+            let methods = &self.ctx.interfaces[iid as usize].methods;
+            let hash_slot = methods
+                .iter()
+                .position(|m| m.name == "__hash__")
+                .ok_or_else(|| err("internal: a Hashable key interface has no '__hash__' slot"))?
+                as u32;
+            let eq_slot = methods
+                .iter()
+                .position(|m| m.name == "__eq__")
+                .ok_or_else(|| err("internal: a Hashable key interface has no '__eq__' slot"))?
+                as u32;
+            (hash_slot, eq_slot)
+        };
+        let hashn = format!("$ifacekey${iid}$hash");
+        let eqn = format!("$ifacekey${iid}$eq");
+
+        // hashfn(cell) -> i64: dispatch the key's `__hash__` on its `data`.
+        {
+            let mut b = FnLower::new(
+                hashn.clone(),
+                vec![Ty::Ptr],
+                Ty::I64,
+                false,
+                true,
+                self.sigs,
+                self.ctx,
+            );
+            let h = b.new_value(Ty::I64);
+            b.emit(Inst::IfaceCall {
+                dest: Some(h),
+                iface: 0,
+                iid,
+                method: hash_slot,
+                args: vec![],
+            });
+            b.set_term(Term::Ret(Some(h)));
+            self.ctx.generated.borrow_mut().push(b.func);
+        }
+
+        // eqfn(a, b) -> i1: itable-identity gate, then dispatch `__eq__`.
+        {
+            let mut b = FnLower::new(
+                eqn.clone(),
+                vec![Ty::Ptr, Ty::Ptr],
+                Ty::I1,
+                false,
+                true,
+                self.sigs,
+                self.ctx,
+            );
+            // Load each fat pointer's itable (field 1) and compare identity.
+            let ita = b.field_get(0, fat_sid, 1, Ty::Ptr);
+            let itb = b.field_get(1, fat_sid, 1, Ty::Ptr);
+            let same = b.new_value(Ty::I1);
+            b.emit(Inst::ICmp {
+                dest: same,
+                pred: CmpPred::Eq,
+                lhs: ita,
+                rhs: itb,
+            });
+            let eq_bb = b.new_block();
+            let ne_bb = b.new_block();
+            b.set_term(Term::BrIf {
+                cond: same,
+                then_bb: eq_bb,
+                else_bb: ne_bb,
+            });
+            // Equal itables: same concrete type, so `__eq__(a.data, b.data)` is
+            // safe. `IfaceCall` loads `a`'s `data` (field 0) as `self`; pass
+            // `b`'s `data` as the `other` argument.
+            b.position(eq_bb);
+            let bdata = b.field_get(1, fat_sid, 0, Ty::Ptr);
+            let r = b.new_value(Ty::I1);
+            b.emit(Inst::IfaceCall {
+                dest: Some(r),
+                iface: 0,
+                iid,
+                method: eq_slot,
+                args: vec![bdata],
+            });
+            b.set_term(Term::Ret(Some(r)));
+            // Different itables: different concrete types -> distinct keys.
+            b.position(ne_bb);
+            let f = b.bconst(false);
+            b.set_term(Term::Ret(Some(f)));
+            self.ctx.generated.borrow_mut().push(b.func);
+        }
+
+        let pair = (hashn, eqn);
+        self.ctx
+            .synth_ifacekeyfns
+            .borrow_mut()
+            .insert(iid, pair.clone());
+        Ok(pair)
     }
 
     /// Synthesize (once per tuple id, #680 / D-0049) the structural `__hash__`

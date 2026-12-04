@@ -3607,14 +3607,20 @@ impl Checker {
             // Key positions now admit a `Hashable`-refining interface key with a
             // concrete conformer coercing in (#2300, `coercible_key`); every
             // non-`Hashable` key type still matches exactly (keys stay exact).
-            // `set` / `heap` / `oset` are single-key containers; `dict`'s key is
-            // position 0, its value covariant as before.
+            // `dict`'s key is position 0 (its value stays covariant); `set` is the
+            // single-key container. The existential key is a **hashed**-container
+            // feature in this PR: `heap` / `oset` are ordered and have no fn-keyed
+            // (interface) runtime slot yet, so they keep exact keys (a capability
+            // element is rejected here instead of admitted and then failing in
+            // lowering). `heap[Comparable]` / `oset[Hashable]` are a tracked
+            // follow-up. For every element type `heap`/`oset` already allow,
+            // `coercible_key` reduces to `assignable`, so this is behaviour-
+            // preserving for them.
             (Ty::Dict(ak, av), Ty::Dict(bk, bv)) => {
                 self.coercible_key(ak, bk) && self.coercible(av, bv)
             }
-            (Ty::Set(a), Ty::Set(b)) | (Ty::Heap(a), Ty::Heap(b)) | (Ty::OSet(a), Ty::OSet(b)) => {
-                self.coercible_key(a, b)
-            }
+            (Ty::Set(a), Ty::Set(b)) => self.coercible_key(a, b),
+            (Ty::Heap(a), Ty::Heap(b)) | (Ty::OSet(a), Ty::OSet(b)) => assignable(a, b),
             // A hashable primitive (`int*`/`float*`/`bool`/`char`/`str`/`bytes`/
             // a tier-1 enum) presents as a `Hashable`-family interface value
             // (#2300): it boxes into a fat pointer whose synthesized itable
@@ -17484,7 +17490,7 @@ impl Checker {
                 // no transient owned key.
                 if i == 0
                     && (n == 1 || n == 2)
-                    && !assignable(&at, k)
+                    && !self.coercible_key(&at, k)
                     && !matches!(at, Ty::Unknown)
                     && !(matches!(at, Ty::StrView) && *k == Ty::Str)
                     && !(matches!(at, Ty::BytesView) && *k == Ty::Bytes)
