@@ -455,6 +455,30 @@ __attribute__((noreturn)) static void zap_oom(const char *detail) {
     abort();
 }
 
+/* FFI-11a (#2281) — conservatively-scanned C arena gate (collector-uniform, so
+ * both the Immix zapgc.inc.c below and the Boehm arena share it; defined ahead of
+ * the #include so the Immix file sees it).
+ *   `zap_ffi_arena_scan_armed` — read ONCE at startup from ZAP_FFI_ARENA_SCAN; the
+ *     explicit opt-in. OFF by default, so the object-start bitmap is never
+ *     allocated, the conservative scan pass never runs, and the FFI boundary is
+ *     unchanged — the leaf/opaque arena stays the default and byte-identical. The
+ *     arm is at startup (not per-arena mid-run) because a conservative candidate
+ *     may reference an object allocated BEFORE the arena opened, so the
+ *     object-start oracle must cover every allocation since init.
+ *   `zap_ffi_scan_active` — count of currently-open scanned arenas; while > 0,
+ *     FFI C calls are made GC-synchronous (zap_entersyscall) so the stop-the-world
+ *     conservative scan under precise Immix always reads a QUIESCENT arena (the
+ *     Appendix-A reentrancy hazard). Maintained on both backends; consulted only
+ *     on the Immix FFI boundary (Boehm's STW already scans C stacks/registers). */
+static int zap_ffi_arena_scan_armed = 0;
+static int zap_ffi_scan_active = 0;
+__attribute__((constructor)) static void zap_ffi_arena_scan_read_env(void) {
+    const char *e = getenv("ZAP_FFI_ARENA_SCAN");
+    if (e && e[0] && e[0] != '0') {
+        zap_ffi_arena_scan_armed = 1;
+    }
+}
+
 /* Scope-bound arena / region allocator (#553, D-0158). Backend-uniform public
  * entry points: the precise-collector implementation is in zapgc.inc.c (pooled
  * non-moving regions, deterministic bulk free); the Boehm implementation is below
@@ -465,6 +489,11 @@ void *zap_arena_open(int64_t size_hint, int64_t cap);
 void *zap_arena_alloc_bytes(void *arena, int64_t n);
 void *zap_arena_alloc_atomic(void *arena, int64_t size);
 void zap_arena_close(void *arena);
+/* FFI-11a (#2281): enable the conservative scan for a `c_allocator()` arena.
+ * Backend-uniform (Immix: tag arena blocks for the pin-pass scan; Boehm: route the
+ * arena's allocations through the scanned `GC_MALLOC` so Boehm's own conservative
+ * scan keeps referenced Zap objects live). A no-op unless armed. */
+void zap_arena_set_scan(void *arena);
 /* Raised (from a generated NULL-check on an arena allocation) when the arena's
  * `cap` is exceeded or the heap is exhausted. A catchable RuntimeError whose
  * message names it a memory error; noreturn. (A first-class MemoryError type is a
@@ -876,6 +905,7 @@ int64_t zap_object_id(void *payload) {
 typedef struct ZapArena {
     size_t reserved;
     size_t cap;
+    int scan; /* FFI-11a (#2281): 1 iff a conservatively-scanned C arena         */
 } ZapArena;
 
 void *zap_arena_open(int64_t size_hint, int64_t cap) {
@@ -886,6 +916,7 @@ void *zap_arena_open(int64_t size_hint, int64_t cap) {
     }
     a->reserved = 0;
     a->cap = cap > 0 ? (size_t)cap : 0;
+    a->scan = 0; /* FFI-11a (#2281): leaf by default; set by zap_arena_set_scan   */
     /* A runtime `size > cap` (both set) can never be satisfied (#553, D-0158):
      * fail the open so the generated NULL-check raises. The constant case is a
      * compile error (ZAP5132). */
@@ -900,12 +931,29 @@ static void *zap_arena_boehm_alloc(ZapArena *a, size_t n, int atomic) {
     if (a->cap && a->reserved + n > a->cap) {
         return NULL; /* cap exceeded -> MemoryError */
     }
-    void *p = atomic ? zap_gc_malloc_atomic(n) : zap_gc_malloc(n);
+    /* FFI-11a (#2281): a conservatively-scanned arena must use Boehm's SCANNED
+     * allocator so a Zap pointer a trusted leaf library stores in arena memory is
+     * found by Boehm's own conservative mark and kept live (Boehm is non-moving,
+     * so the address stays stable). A non-scanned (default) arena stays atomic
+     * (unscanned), byte-identical with the shipped leaf arena. */
+    int use_atomic = atomic && !a->scan;
+    void *p = use_atomic ? zap_gc_malloc_atomic(n) : zap_gc_malloc(n);
     if (!p) {
         return NULL; /* heap OOM -> MemoryError */
     }
     a->reserved += n;
     return p;
+}
+
+/* FFI-11a (#2281): enable the conservative scan for this arena under Boehm —
+ * flip to the scanned allocator and bump the process-wide gate. Idempotent. */
+void zap_arena_set_scan(void *arena) {
+    ZapArena *a = (ZapArena *)arena;
+    if (!a || a->scan) {
+        return;
+    }
+    a->scan = 1;
+    __atomic_fetch_add(&zap_ffi_scan_active, 1, __ATOMIC_RELAXED);
 }
 
 void *zap_arena_alloc_bytes(void *arena, int64_t n) {
@@ -928,6 +976,10 @@ void *zap_arena_alloc_atomic(void *arena, int64_t size) {
 
 void zap_arena_close(void *arena) {
     /* Objects are GC-managed; just drop the cap-accounting control block. */
+    ZapArena *a = (ZapArena *)arena;
+    if (a && a->scan) {
+        __atomic_fetch_sub(&zap_ffi_scan_active, 1, __ATOMIC_RELAXED); /* FFI-11a */
+    }
     free(arena);
 }
 #endif /* !ZAP_GC_IMMIX */
@@ -6791,6 +6843,13 @@ typedef struct G {
      * only its head, so later child/parent mutations never leak across the
      * boundary. A GC-managed pointer -> listed in `zap_off_gobj`. */
     void *coctx;
+    /* FFI-11a (#2281): 1 while this coroutine is inside an `extern` C call that
+     * `zap_entersyscall` kept GC-synchronous (because a conservatively-scanned
+     * arena is open). Latched at enter, cleared at exit, so the enter/exit pair
+     * stays balanced even if another coroutine opens/closes a scanned arena during
+     * the call. Precise-Immix only; always 0 under Boehm and when unarmed. A plain
+     * int, not GC-managed. */
+    int ffi_syscall_inhibit;
 } G;
 
 /* P-handoff state machine (FFI-0, #540). A P is RUNNING (an M is actively
@@ -7792,6 +7851,7 @@ static G *galloc(void *fn, void *arg) {
     g->severed = 0; /* #825: not a timed-out orphan until a deadline severs it */
     g->shadow_head = NULL; /* precise GC (#48): a fresh G has an empty chain */
     g->race_gid = -1;      /* unassigned until the race engine first sees it */
+    g->ffi_syscall_inhibit = 0; /* FFI-11a (#2281): not in a GC-sync C call yet  */
     /* Coroutine-local context (#1237): a spawned child inherits a SNAPSHOT of
      * the spawning context's current head (Python `copy_context`). Spawned from a
      * coroutine, that is the parent G's head; spawned from `main`'s native thread
@@ -8588,7 +8648,33 @@ void zap_runtime_unlock_os_thread(void) {
  * scheduler stays live and the blocked thread is GC-safe — it does NOT make a
  * Zap pointer handed to C safe across a moving collection (FFI-3/FFI-4 pinning).
  */
+#if defined(ZAP_GC_IMMIX)
+/* FFI-11a (#2281): main-thread (no-coroutine) latch for the GC-synchronous FFI
+ * boundary; the coroutine case uses `G.ffi_syscall_inhibit`. */
+static __thread int zap_ts_ffi_syscall_inhibit = 0;
+#endif
+
 void zap_entersyscall(void) {
+#if defined(ZAP_GC_IMMIX)
+    /* FFI-11a (#2281): while a conservatively-scanned arena is open, DON'T become
+     * GC-safe for an `extern` C call — stay fully ACTIVE so a collection requested
+     * by another coroutine waits for this C call to return and the coroutine to
+     * reach a safepoint, at which point the arena is QUIESCENT and the STW
+     * conservative scan is race-free. The decision is LATCHED here and read in
+     * zap_exitsyscall, so the pair stays balanced even if `zap_ffi_scan_active`
+     * changes mid-call. Byte-identical when unarmed (the global is 0: one relaxed
+     * load, predicted not-taken). Boehm needs none of this — its STW already scans
+     * C stacks/registers. */
+    if (__atomic_load_n(&zap_ffi_scan_active, __ATOMIC_RELAXED) > 0) {
+        M *mi = cur_m;
+        if (mi && mi->current) {
+            mi->current->ffi_syscall_inhibit = 1;
+        } else {
+            zap_ts_ffi_syscall_inhibit = 1;
+        }
+        return; /* stay ACTIVE; no GC-safe transition, no P hand-off */
+    }
+#endif
     /* Read the COROUTINE identity first: `g` is migration-invariant (it is this
      * coroutine whichever M runs it), whereas `cur_m`/`m->p` are M-specific. On
      * gc-boehm an async preemption (copreempt) could migrate us between reads, so
@@ -8636,6 +8722,20 @@ void zap_entersyscall(void) {
 
 void zap_exitsyscall(void) {
     M *m = cur_m;
+#if defined(ZAP_GC_IMMIX)
+    /* FFI-11a (#2281): undo a GC-synchronous C call latched in zap_entersyscall.
+     * Read the LATCH (never re-read `zap_ffi_scan_active`, which may have changed),
+     * so enter/exit stay balanced: we did nothing on entry, so we undo nothing. */
+    if (m && m->current) {
+        if (m->current->ffi_syscall_inhibit) {
+            m->current->ffi_syscall_inhibit = 0;
+            return;
+        }
+    } else if (zap_ts_ffi_syscall_inhibit) {
+        zap_ts_ffi_syscall_inhibit = 0;
+        return;
+    }
+#endif
     if (!m || !m->current) {
         zap_leave_blocking();
         return;
@@ -9518,6 +9618,14 @@ void *zap_ffi_arena_allocator_new(void *arena) {
     /* zap_arena_alloc_atomic zeroes the payload: arena == NULL temporarily, so set
      * it; reserved/count start at 0. */
     c->arena = arena;
+    /* FFI-11a (#2281): if the conservative-scan opt-in is armed, enable scanning
+     * for this arena BEFORE the library allocates into it, so every C allocation
+     * (and any Zap pointer the library stores in it) is scanned — on Immix via the
+     * pin-pass arena scan, on Boehm via its scanned (GC_MALLOC) allocator. A no-op
+     * (leaf/opaque, byte-identical) when unarmed. */
+    if (zap_ffi_arena_scan_armed) {
+        zap_arena_set_scan(arena);
+    }
     return c;
 }
 

@@ -689,10 +689,31 @@ Three options, in order of preference:
    passthrough (`ffi.allocator()`) — Appendix-A hazards 5/6 are gated **out** by this
    eligibility rule, not solved. The feature is opt-in and marked Experimental.
 
-   The fully-general **conservatively-scanned** C arena (so a Zap object reachable
-   only through a pointer in C-arena memory stays live — a precise-collector change)
-   and the **global `malloc` redirect** (musl-only, needs #287) remain tracked #539
-   follow-ups; see §A for the hazard list and why they are not the default.
+   **Conservatively-scanned mode (EXPERIMENTAL — shipped opt-in, FFI-11a / #2281;
+   `decisions/runtime/2281-arena-conservative-scan.md`).** The fully-general form —
+   so a Zap object reachable *only* through a pointer stored in C-arena memory stays
+   live — is a change to the precise collector model and is therefore gated behind an
+   explicit opt-in, the startup environment variable `ZAP_FFI_ARENA_SCAN=1`. When
+   armed, the precise Immix collector treats `c_allocator()` arena blocks as a
+   **non-moving (pinned) conservative root region**: at the start of each mark, every
+   pointer-aligned word of used arena memory is resolved — interior pointers included,
+   via a per-block object-start bitmap — to the live Zap object it points into and
+   **marked in place** (pinned, so the raw C pointer never dangles and is never
+   rewritten). It relaxes the leaf/opaque "no sole Zap reference in arena memory"
+   contract above into a **trusted-leaf** one: the library may now hold the sole
+   reference, provided its stored pointers are plain (not tagged / XOR'd / hidden /
+   register-only — those a conservative scan still cannot find) and it allocates under
+   the same synchronous, own-thread, in-block eligibility rule. While a scanned arena
+   is open, `extern` C calls are made GC-synchronous so the stop-the-world scan always
+   reads a quiescent arena (the reentrancy hazard, A-4). **With the variable unset the
+   scan's cost and its bounded false-retention risk are never paid: the leaf/opaque
+   arena is the default and the heap is byte-identical.** Under the Boehm backend a
+   scanned arena is backed by Boehm's own scanned (`GC_MALLOC`) allocator instead of
+   the atomic one, so Boehm's existing conservative scan keeps the referenced objects
+   live with no new pass and no FFI-boundary change. See §A for the hazard list.
+
+   The **global `malloc` redirect** (musl-only, needs #287) remains a tracked #539
+   follow-up, not built; see §A for why it is not the default.
 
 ---
 
@@ -762,8 +783,10 @@ there is no cross-version binary-ABI promise for Zap itself — only the **C** s
 follows the platform C ABI. The experimental arena-backed C allocator (§9 option
 3 / FFI-11) is the most guarded part of the surface: opt-in (`a.c_allocator()`),
 for trusted leaf libraries under the eligibility rule above, with the leaf/opaque
-"no sole Zap reference in arena memory" contract — its shape may change, and the
-conservatively-scanned and global-`malloc`-redirect forms are not yet built.
+"no sole Zap reference in arena memory" contract — its shape may change. Its
+conservatively-scanned form (FFI-11a / #2281) ships as an explicit opt-in
+(`ZAP_FFI_ARENA_SCAN=1`), also Experimental and trusted-leaf; the
+global-`malloc`-redirect form is not yet built.
 
 ---
 
@@ -872,9 +895,10 @@ Proposed epic: **"C FFI (D-0012)"**. Sub-issues, ordered by dependency:
     (#551). `a.c_allocator()` on a `with arena(...)` handle returns a `CArena` whose
     `.opaque()` token routes a trusted leaf library's allocations into the #553
     arena's non-moving, bulk-freed region, with zero precise-collector change and on
-    both collectors. The fully-general conservatively-scanned arena and the global
-    `malloc` redirect (musl-only) are tracked #539 follow-ups. With this the epic is
-    complete.*
+    both collectors. The fully-general conservatively-scanned arena ships as an
+    opt-in follow-up (FFI-11a / #2281, `ZAP_FFI_ARENA_SCAN=1`); only the global
+    `malloc` redirect (musl-only) remains a tracked #539 follow-up. With this the epic
+    is complete.*
 
 **First C-backed package to validate the stack end-to-end:** a thin `redis` over
 **hiredis** (async-fd → netpoller path, modest surface), then `postgres` over
@@ -990,21 +1014,49 @@ bulk-freed at block exit. FFI-11 layers an **arena-backed C allocator** on it �
 `a.c_allocator()` → a `CArena` whose `.opaque()` token a trusted leaf library's
 allocator-registration API receives (§9 option 3) — so the sound form ships with
 **zero precise-collector change**, on both collectors. Two hazards above are
-handled by *design choices* rather than solved, and the two general forms that
-*would* reopen them stay deferred (#539):
+handled by *design choices* rather than solved; the default leaf/opaque arena ships
+them that way, the opt-in scanned arena below handles two more, and only the global
+`malloc` redirect stays deferred (#539):
 
-- The arena is **leaf / opaque — never scanned** (hazards 1/2/3 avoided): C must not
-  keep the sole reference to a live Zap object in arena memory (it uses the FFI-4
-  `ffi.root` handle table instead). The fully-general **conservatively-scanned**
-  arena — treating arena blocks as a conservative root region so a Zap object
-  reachable only through C-arena memory survives — IS a precise-collector change
-  (a new STW scan pass, with the hazard-2 false-retention risk) and is a deferred
-  follow-up, not built.
+- The default arena is **leaf / opaque — never scanned** (hazards 1/2/3 avoided): C
+  must not keep the sole reference to a live Zap object in arena memory (it uses the
+  FFI-4 `ffi.root` handle table instead).
+- **Shipped opt-in: the conservatively-scanned arena (FFI-11a / #2281,
+  `decisions/runtime/2281-arena-conservative-scan.md`).** Gated behind
+  `ZAP_FFI_ARENA_SCAN=1`, the precise Immix collector treats `c_allocator()` arena
+  blocks as a **non-moving conservative root region**, so a Zap object reachable only
+  through a pointer in C-arena memory survives and is pinned — relaxing the leaf/opaque
+  contract into a trusted-leaf one. This IS a precise-collector change (a new STW
+  scan pass run first in the mark, before any evacuation), so it is opt-in and the
+  heap is byte-identical with the variable unset. The reopened hazards are bounded,
+  not waved away:
+  - *Hazard 1 (no C-memory layout):* a per-block **object-start bitmap** is the sound
+    oracle. Every word of used arena memory is treated as a possibly-interior pointer
+    and resolved to the live object start it addresses; a word that resolves to no
+    live object start is ignored, so a non-pointer bit pattern can cause at most
+    **bounded false retention**, never a mark of a non-object (which would corrupt the
+    heap). Targets are marked **in place** (pinned), so the raw C pointer never dangles
+    and is never rewritten.
+  - *Hazard 2 (false retention):* bounded — one extra word of liveness per genuine
+    arena-resident pointer, plus the rare non-pointer-word coincidence above, all
+    reclaimed at arena close. Never unsound.
+  - *Hazard 3 (atomic-vs-pointerful unknowable):* the trusted-leaf contract requires
+    stored pointers to be **plain** — tagged / XOR'd / hidden / register-only pointers
+    are outside the contract (a conservative scan cannot find them), exactly as for a
+    Boehm heap.
+  - *Hazard 4 reentrancy (A-6):* while a scanned arena is open, `extern` C calls are
+    made **GC-synchronous** (the thread stays ACTIVE across the call instead of handing
+    off its P), so a collection never fires mid-C-call and the STW scan always reads a
+    quiescent arena. Immix-only; the Boehm build needs none of this (next bullet).
+  - *Boehm:* a scanned arena is backed by Boehm's own **scanned (`GC_MALLOC`)**
+    allocator rather than the atomic one, so Boehm's existing conservative scan of the
+    arena keeps the referenced objects live — no new pass, no FFI-boundary change.
 - The eligibility rule (allocate synchronously, on the calling coroutine's own
   thread, inside the `with arena` block) gates **out** hazards 5/6 (early/async and
-  reentrancy) rather than solving them. The **global `malloc` redirect** that would
-  reopen them (and hazard 4, static-link interposition) needs the musl/static link
-  mode (#287) and is a deferred follow-up, not built.
+  reentrancy) rather than solving them, for both the leaf and the scanned mode. The
+  **global `malloc` redirect** that would reopen them (and hazard 4, static-link
+  interposition) needs the musl/static link mode (#287) and is a deferred follow-up,
+  not built.
 
 ---
 

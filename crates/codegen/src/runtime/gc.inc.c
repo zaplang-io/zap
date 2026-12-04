@@ -80,6 +80,10 @@ typedef struct ZapBlock {
     uint8_t arena;                /* #553: 1 iff owned by a scope-bound arena —
                                    * never evacuated, never reclaimed by the
                                    * collector; freed as a unit at scope exit.  */
+    uint8_t scan;                 /* FFI-11a (#2281): 1 iff this arena block is a
+                                   * conservatively-scanned C-arena block (only
+                                   * ever set on `arena` blocks, only when armed);
+                                   * 0 for every normal / leaf-arena block.      */
     size_t los_size;              /* LOS: full object size incl. header         */
     uint32_t hole_cursor;         /* small: byte offset of next alloc           */
     uint32_t hole_limit;          /* small: end of current free run             */
@@ -88,6 +92,14 @@ typedef struct ZapBlock {
     uint32_t live_lines;          /* small: live lines at the last sweep (#120) */
     uint8_t evac_src;             /* small: selected evacuation source (#120)   */
     uint8_t line_mark[ZAP_LINES]; /* small: per-line liveness (set by tracing)  */
+    /* FFI-11a (#2281) object-start bitmap: one bit per 16-byte granule marking
+     * where a live object's header starts, the sound object-start oracle the
+     * conservative C-arena scan uses to resolve an interior pointer to its
+     * containing object. Allocated lazily ONLY when the scan is armed
+     * (ZAP_FFI_ARENA_SCAN), NULL and untouched otherwise, so the default heap is
+     * byte-identical. Adding this pointer + `scan` keeps sizeof(ZapBlock) within
+     * the same ZAP_RESERVED_BYTES (3 lines), so object placement is unchanged. */
+    uint8_t *obj_start;
 } ZapBlock;
 
 enum { ZAP_BK_SMALL = 0, ZAP_BK_LOS = 1 };
@@ -144,6 +156,14 @@ enum { ZAP_BK_SMALL = 0, ZAP_BK_LOS = 1 };
  * address and migrated on a move. See the identity subsystem below. */
 #define ZAP_IDHASH_BIT 4u
 #define ZAP_HAS_IDHASH(payload) (ZAP_HDR(payload) & ZAP_IDHASH_BIT)
+
+/* FFI-11a (#2281) object-start bitmap geometry: one bit per 16-byte granule of a
+ * 32 KiB block. `zap_ffi_arena_scan_armed` / `zap_ffi_scan_active` are defined in
+ * zaprt.c above this #include (collector-uniform, so the Boehm path shares them);
+ * they gate every object-start-bitmap and conservative-scan site below, so the
+ * default (unarmed) collector is byte-identical. */
+#define ZAP_GRANULES (ZAP_BLOCK / 16u)       /* 2048 granules per block           */
+#define ZAP_OBJMAP_BYTES (ZAP_GRANULES / 8u) /* 256-byte per-block start bitmap   */
 
 /* ---- heap globals --------------------------------------------------------- */
 static pthread_mutex_t zap_heap_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -290,6 +310,39 @@ static int zap_is_heap_ptr(void *p) {
     }
     /* Within the block's usable region (past the reserved metadata lines). */
     return (u - ZAP_HEADER_BYTES) - base >= ZAP_RESERVED_BYTES;
+}
+
+/* ---- FFI-11a (#2281) object-start bitmap -------------------------------------
+ * Record / query where an object's 16-byte header starts within its block, for
+ * the conservative C-arena scan's interior-pointer resolution. All three are
+ * called ONLY under an `armed` guard, so an unarmed collector never touches the
+ * bitmap (b->obj_start stays NULL). Set sites own the block single-threaded (the
+ * lock-free bump path or the collector at STW); the collector reads them only at
+ * STW, so no locking is needed here. */
+static inline void zap_objmap_set(ZapBlock *b, void *hdr) {
+    if (!b->obj_start) {
+        b->obj_start = (uint8_t *)calloc(ZAP_OBJMAP_BYTES, 1);
+        if (!b->obj_start) {
+            return; /* best-effort: a lost entry only weakens the oracle, never UB */
+        }
+    }
+    size_t g = ((uintptr_t)hdr - (uintptr_t)b) / 16u;
+    b->obj_start[g >> 3] |= (uint8_t)(1u << (g & 7u));
+}
+static inline int zap_objmap_get(const ZapBlock *b, size_t g) {
+    return b->obj_start && (b->obj_start[g >> 3] & (uint8_t)(1u << (g & 7u)));
+}
+/* Clear the start bits of one line's 8 granules (a line that went free at sweep):
+ * keeps the invariant "a set bit is a live object — or a dead one still sharing a
+ * live line — starting here", bounding false retention to the latter. */
+static inline void zap_objmap_clear_line(ZapBlock *b, uint32_t line) {
+    if (!b->obj_start) {
+        return;
+    }
+    size_t g0 = (size_t)line * (ZAP_LINE / 16u);
+    for (size_t g = g0; g < g0 + (ZAP_LINE / 16u); g++) {
+        b->obj_start[g >> 3] &= (uint8_t)~(1u << (g & 7u));
+    }
 }
 static size_t zap_gc_threshold = 4u * 1024u * 1024u; /* initial trigger (4 MiB)   */
 static size_t zap_heap_limit = 0;           /* hard cap (ZAP_GC_HEAP_LIMIT), 0=off */
@@ -1089,6 +1142,12 @@ static void *zap_evac_copy(void *payload) {
     void *old_hdr = (char *)payload - ZAP_HEADER_BYTES;
     void *new_hdr = (char *)zap_evac_tospace + zap_evac_cursor;
     memcpy(new_hdr, old_hdr, osize);
+    /* FFI-11a (#2281): the relocated copy is a fresh object start in to-space;
+     * record it so the conservative C-arena oracle can resolve a pointer to it.
+     * (The source's bit is cleared when its now-free lines are swept.) */
+    if (zap_ffi_arena_scan_armed) {
+        zap_objmap_set(zap_evac_tospace, new_hdr);
+    }
     zap_evac_cursor += (uint32_t)step;
     void *np = (char *)new_hdr + ZAP_HEADER_BYTES;
     /* --race (#684): let the data-race detector move any shadow state keyed in
@@ -1557,7 +1616,97 @@ static void zap_mark_shadow_chain(void *head) {
     }
 }
 
+/* FFI-11a (#2281): resolve one conservative candidate word `w` found in scanned
+ * C-arena memory to the live Zap heap object that CONTAINS it, and pin it in place
+ * (mark-in-place → the evacuator never relocates it, so the raw C pointer stays
+ * valid). Handles an exact payload pointer AND an interior pointer (any alignment,
+ * resolved via the object-start bitmap). A word that is not inside a live heap
+ * object is rejected, so a random non-pointer bit pattern yields at most bounded
+ * false retention — NEVER a mark of a non-object-start (which would corrupt a live
+ * object). Tagged / XOR'd / hidden / register-only pointers are out of the
+ * trusted-leaf contract (a conservative scan cannot find them); documented. */
+static void zap_conservative_mark(void *w) {
+    uintptr_t u = (uintptr_t)w;
+    if (u < ZAP_RESERVED_BYTES) {
+        return; /* NULL / tiny: cannot address a block's usable region */
+    }
+    uintptr_t base = u & ~(uintptr_t)(ZAP_BLOCK - 1);
+    if (!zap_reg_has(base)) {
+        return; /* not one of our heap blocks */
+    }
+    ZapBlock *b = (ZapBlock *)base;
+    if (b->arena) {
+        return; /* arena targets are non-collected / non-moving already */
+    }
+    uintptr_t off = u - base;
+    if (off < ZAP_RESERVED_BYTES) {
+        return; /* block metadata, never an object */
+    }
+    if (b->kind == ZAP_BK_LOS) {
+        /* One object per LOS block, at a fixed payload offset; resolve directly. */
+        uintptr_t payload = base + ZAP_RESERVED_BYTES + ZAP_HEADER_BYTES;
+        if (u >= payload && off < ZAP_RESERVED_BYTES + b->los_size) {
+            zap_mark_push((void *)payload);
+        }
+        return;
+    }
+    /* SMALL block: find the nearest object start at or below `w` via the bitmap,
+     * then confirm `w` lies within that object's footprint. The back-scan is
+     * bounded by the largest object a small block can hold (<= ZAP_LOS_THRESHOLD). */
+    if (!b->obj_start) {
+        return;
+    }
+    size_t g = off / 16u;
+    size_t limit = (ZAP_LOS_THRESHOLD / 16u) + 1u;
+    for (size_t k = 0; k <= g && k <= limit; k++) {
+        size_t s = g - k;
+        if (zap_objmap_get(b, s)) {
+            uintptr_t hdr = base + s * 16u;
+            void *payload = (void *)(hdr + ZAP_HEADER_BYTES);
+            size_t foot = (ZAP_HEADER_BYTES + ZAP_OSIZE(payload) + 15u) & ~(size_t)15u;
+            if (u < hdr + foot) {
+                zap_mark_push(payload); /* `w` is inside this live object */
+            }
+            return; /* the nearest start decides; objects never overlap */
+        }
+    }
+}
+
+/* FFI-11a (#2281): the conservative C-arena root scan. Walk every scanned arena
+ * block's used payload region at pointer alignment, treating each word as a
+ * potential (possibly interior) pointer into the Zap heap and pinning what it
+ * resolves to. Run FIRST in the pin pass (before any evacuation) so a target is
+ * marked in place and never relocated. Scanned only when armed, so an unarmed
+ * collection is byte-identical. The arena is quiescent at this STW point (FFI C
+ * calls are GC-synchronous while a scanned arena is open; see zaprt.c
+ * zap_entersyscall), so the reads below never race a concurrent C write. */
+static void zap_arena_conservative_scan(void) {
+    for (ZapBlock *b = zap_all_blocks; b; b = b->all_next) {
+        if (!(b->arena && b->scan)) {
+            continue;
+        }
+        uintptr_t lo = (uintptr_t)b + ZAP_RESERVED_BYTES;
+        uintptr_t hi = (b->kind == ZAP_BK_LOS) ? (uintptr_t)b + ZAP_RESERVED_BYTES + b->los_size
+                                               : (uintptr_t)b + b->hole_cursor;
+        for (uintptr_t p = lo; p + sizeof(void *) <= hi; p += sizeof(void *)) {
+            void *w = *(void **)p;
+            if (w) {
+                zap_conservative_mark(w);
+            }
+        }
+    }
+}
+
 static void zap_mark_roots(void) {
+    /* FFI-11a (#2281) PIN PASS, EARLIEST: conservatively scan C-arena blocks for
+     * Zap pointers and pin what they reference, BEFORE any slot below can
+     * evacuate — so an arena-referenced target is marked in place and the raw C
+     * pointer stays valid with no relocation and no slot rewrite. Inert (and
+     * byte-identical) unless armed; Immix-only (the Boehm build scans the arena
+     * via its own conservative collector). */
+    if (zap_ffi_arena_scan_armed) {
+        zap_arena_conservative_scan();
+    }
     pthread_mutex_lock(&zap_groots_mu);
     /* PIN PASS FIRST (ticket #120): custom root callbacks (the reflection and
      * signal tables) mark their objects via the non-slot `zap_gc_mark`, which
@@ -1697,6 +1846,11 @@ static void zap_sweep(void) {
         for (uint32_t i = ZAP_RESERVED_LINES; i < ZAP_LINES; i++) {
             if (b->line_mark[i]) {
                 used++;
+            } else if (zap_ffi_arena_scan_armed) {
+                /* FFI-11a (#2281): a line that went free loses its object-start
+                 * bits, so the conservative oracle never resolves a freed-and-
+                 * reused granule to a stale header. */
+                zap_objmap_clear_line(b, i);
             }
         }
         b->live_lines = used;
@@ -1940,6 +2094,8 @@ static ZapBlock *zap_map_block(void) {
     ZapBlock *b = (ZapBlock *)mem;
     b->kind = ZAP_BK_SMALL;
     b->arena = 0;
+    b->scan = 0;         /* FFI-11a (#2281): not a scanned arena block           */
+    b->obj_start = NULL; /* FFI-11a (#2281): object-start bitmap allocated lazily */
     b->all_next = zap_all_blocks;
     zap_all_blocks = b;
     zap_reg_insert((uintptr_t)b);
@@ -2094,6 +2250,8 @@ static void *zap_alloc_los(size_t osize) {
     ZapBlock *b = (ZapBlock *)mem;
     b->kind = ZAP_BK_LOS;
     b->arena = 0;
+    b->scan = 0;         /* FFI-11a (#2281)                                      */
+    b->obj_start = NULL; /* FFI-11a (#2281): LOS targets resolve without a bitmap */
     b->los_mark = 0;
     b->los_size = osize;
     b->all_next = zap_all_blocks;
@@ -2138,6 +2296,17 @@ static void *zap_gc_alloc_sized(const ZapTypeDesc *desc, size_t payload_size) {
      * returning NULL, so this guard is defense in depth: no allocation result is
      * ever handed to generated code unchecked (D-0119, #697). */
     if (!hdr) zap_oom(NULL);
+    /* FFI-11a (#2281): record this object's header start for the conservative
+     * C-arena scan's interior-pointer oracle. Only when armed, and only for small
+     * blocks (a LOS target resolves directly, with no bitmap). The block is owned
+     * single-threaded here (the lock-free bump path, or the fresh LOS mapping), so
+     * the lazy bitmap alloc + bit set needs no lock. */
+    if (zap_ffi_arena_scan_armed) {
+        ZapBlock *ob = (ZapBlock *)((uintptr_t)hdr & ~(uintptr_t)(ZAP_BLOCK - 1));
+        if (ob->kind == ZAP_BK_SMALL) {
+            zap_objmap_set(ob, hdr);
+        }
+    }
     void *payload = (char *)hdr + ZAP_HEADER_BYTES;
     ZAP_HDR(payload) = (uintptr_t)desc; /* mark bit 0 clear */
     ZAP_OSIZE(payload) = payload_size;
@@ -2178,6 +2347,7 @@ typedef struct ZapArena {
     ZapBlock *cur;     /* current small bump region (within `blocks`), or NULL    */
     size_t reserved;   /* total bytes reserved from the heap (cap accounting)     */
     size_t cap;        /* hard byte ceiling, 0 = unbounded                        */
+    uint8_t scan;      /* FFI-11a (#2281): 1 iff a conservatively-scanned C arena */
 } ZapArena;
 
 /* Claim one pooled 32 KiB region for the arena (caller holds zap_heap_mu). Drawn
@@ -2198,6 +2368,7 @@ static ZapBlock *zap_arena_claim_block(ZapArena *a) {
     b->kind = ZAP_BK_SMALL;
     zap_block_reset_marks(b);
     b->arena = 1;
+    b->scan = a->scan; /* FFI-11a (#2281): inherit the arena's scan tag          */
     b->hole_cursor = (uint32_t)ZAP_RESERVED_BYTES; /* bump cursor */
     b->hole_limit = ZAP_BLOCK;
     b->search_line = ZAP_RESERVED_LINES;
@@ -2235,6 +2406,8 @@ static void *zap_arena_alloc_raw(ZapArena *a, const ZapTypeDesc *desc, size_t pa
         ZapBlock *b = (ZapBlock *)mem;
         b->kind = ZAP_BK_LOS;
         b->arena = 1;
+        b->scan = a->scan;   /* FFI-11a (#2281): inherit the arena's scan tag    */
+        b->obj_start = NULL; /* FFI-11a (#2281)                                  */
         b->los_mark = 0;
         b->los_size = osize;
         b->all_next = zap_all_blocks;
@@ -2275,6 +2448,7 @@ void *zap_arena_open(int64_t size_hint, int64_t cap) {
     a->cur = NULL;
     a->reserved = 0;
     a->cap = cap > 0 ? (size_t)cap : 0;
+    a->scan = 0; /* FFI-11a (#2281): leaf by default; set by zap_arena_set_scan  */
     /* A runtime `size > cap` (both set) is a contradiction the arena can never
      * satisfy (#553, D-0158): fail the open so the generated NULL-check raises. The
      * static case (constant args) is already a compile error (ZAP5132). */
@@ -2326,6 +2500,27 @@ void *zap_arena_alloc_atomic(void *arena, int64_t size) {
     return zap_arena_alloc_raw(a, &zap_desc_atomic, (size_t)(size < 0 ? 0 : size));
 }
 
+/* FFI-11a (#2281): enable the conservative scan for this arena (the Immix side of
+ * the backend-uniform `zap_arena_set_scan`). Tags the arena and every block it
+ * currently owns — and, via `zap_arena_claim_block`, every block it claims on
+ * growth — so the collector's pin pass scans them; and bumps the process-wide
+ * `zap_ffi_scan_active` gate so a scanned-arena FFI C call is GC-synchronous
+ * (zaprt.c). Idempotent: only the first enable bumps the gate. Called by
+ * `zap_ffi_arena_allocator_new` only when armed (ZAP_FFI_ARENA_SCAN). */
+void zap_arena_set_scan(void *arena) {
+    ZapArena *a = (ZapArena *)arena;
+    if (!a || a->scan) {
+        return;
+    }
+    pthread_mutex_lock(&zap_heap_mu);
+    a->scan = 1;
+    for (ZapBlock *b = a->blocks; b; b = b->next) {
+        b->scan = 1;
+    }
+    pthread_mutex_unlock(&zap_heap_mu);
+    __atomic_fetch_add(&zap_ffi_scan_active, 1, __ATOMIC_RELAXED);
+}
+
 /* Bulk-free the whole arena at block exit: pooled regions are reset and returned
  * to the free pool; humongous mappings are unmapped. O(regions), no per-object
  * sweep. The control block is freed. Idempotent on NULL. */
@@ -2359,6 +2554,7 @@ void zap_arena_close(void *arena) {
              * the free list from zap_all_blocks and re-adds it consistently. */
             zap_arena_reserved -= ZAP_BLOCK; /* returned to the free pool (#2080) */
             b->arena = 0;
+            b->scan = 0; /* FFI-11a (#2281): no longer a scanned arena block     */
             b->kind = ZAP_BK_SMALL;
             zap_block_reset_marks(b);
             b->search_line = ZAP_RESERVED_LINES;
@@ -2371,7 +2567,11 @@ void zap_arena_close(void *arena) {
         }
         b = nx;
     }
+    int was_scan = a->scan; /* FFI-11a (#2281): drop the GC-sync gate below      */
     pthread_mutex_unlock(&zap_heap_mu);
+    if (was_scan) {
+        __atomic_fetch_sub(&zap_ffi_scan_active, 1, __ATOMIC_RELAXED);
+    }
     free(a);
 }
 
