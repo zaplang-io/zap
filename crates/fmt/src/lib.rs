@@ -364,7 +364,13 @@ impl<'a> Printer<'a> {
         self.block_fresh = true;
         for it in &l.items {
             self.advance_to(it.span.start, 1);
-            self.push_line(&format!("{} \"{}\"", it.kind.as_str(), it.value));
+            // FFI-7a (#2322): render an optional `when target.*:` guard as a
+            // one-line prefix, reusing the cfg-predicate spelling.
+            let guard = match &it.cond {
+                Some(cond) => format!("when {}: ", cfg_predicate_str(cond)),
+                None => String::new(),
+            };
+            self.push_line(&format!("{}{} \"{}\"", guard, it.kind.as_str(), it.value));
             self.last_end = it.span.end;
             self.take_trailing(it.span.end);
         }
@@ -1426,6 +1432,18 @@ mod tests {
                    system \"pq\"\n    \
                    static \"pq\"\n    \
                    source \"csrc/shim.c\"\n";
+        assert_eq!(format_source(src).unwrap(), src);
+    }
+
+    #[test]
+    fn ffi_link_probe_and_guard_round_trip() {
+        // FFI-7a (#2322): the probe directives and the one-line `when target.*:`
+        // guard re-emit byte-for-byte.
+        let src = "link:\n    \
+                   pkg_config \"libpq\"\n    \
+                   cflags_from_pkg_config \"zlib\"\n    \
+                   when target.os == .linux: system \"rt\"\n    \
+                   when target.arch == .x86_64: source \"csrc/sse.c\"\n";
         assert_eq!(format_source(src).unwrap(), src);
     }
 

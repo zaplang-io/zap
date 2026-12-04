@@ -292,14 +292,25 @@ link_block    ::= "link" ":" NEWLINE INDENT { link_item } DEDENT ;
                      now ACTIVE at build time (FFI-7 / #547): they emit real link
                      inputs, resolved+validated in the module linker (ZAP5163-5166).
                      At least one `link_item` is required (ZAP2025). *)
-link_item     ::= ( "system" | "static" | "source" ) STRING NEWLINE ;
+link_item     ::= [ link_guard ]
+                  ( "system" | "static" | "source"
+                  | "pkg_config" | "cflags_from_pkg_config" ) STRING NEWLINE ;
                   (* One linkage directive: `system "name"` links a system library
                      (-lname), `static "name"` a static archive (libname.a), and
-                     `source "path"` compiles+links a vendored C source. The
-                     directive keywords `system`/`static`/`source` are contextual
-                     keywords, local to a `link` block; an unknown directive
-                     keyword or a non-STRING argument is a diagnostic (ZAP2024).
-                     The argument is not interpreted in FFI-1. *)
+                     `source "path"` compiles+links a vendored C source. FFI-7a
+                     (#2322) adds two build-time pkg-config probes: `pkg_config
+                     "mod"` feeds the validated `--cflags` to vendored-C compiles
+                     and `--libs` to the link; `cflags_from_pkg_config "mod"` takes
+                     only the `--cflags`. All directive keywords are contextual,
+                     local to a `link` block; an unknown directive keyword or a
+                     non-STRING argument is a diagnostic (ZAP2024). *)
+link_guard    ::= "when" ( "target" "." "arch" "==" "." arch_name
+                         | "target" "." "os" "==" "." os_name ) ":" ;
+                  (* FFI-7a (#2322): an optional one-line target guard; the
+                     directive is active only on a matching host target. Reuses the
+                     cfg-predicate surface (cfg_pred) restricted to `target.os` /
+                     `target.arch` — a `target.has(...)` feature guard is rejected
+                     here (ZAP2024). *)
 
 enum_member   ::= variant_name [ "=" expr ] NEWLINE          (* tier-1 constant *)
                 | variant_name "(" variant_field { "," variant_field } ")" NEWLINE ;

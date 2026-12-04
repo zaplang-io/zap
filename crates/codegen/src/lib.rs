@@ -852,23 +852,144 @@ pub(crate) struct LinkInputs {
     pub archives: Vec<std::path::PathBuf>,
     /// `source "x.c"` → absolute paths to vendored C to compile and link.
     pub sources: Vec<std::path::PathBuf>,
+    /// `pkg_config "x"` → pkg-config module names whose validated `--cflags` AND
+    /// `--libs` are probed at build time (FFI-7a / #2322).
+    pub pkg_config: Vec<String>,
+    /// `cflags_from_pkg_config "x"` → pkg-config module names whose validated
+    /// `--cflags` only are probed (FFI-7a / #2322).
+    pub pkg_config_cflags_only: Vec<String>,
 }
 
-pub(crate) fn program_link_directives(module: &AstModule) -> LinkInputs {
+/// Collect the active `link:` directives of a merged module into [`LinkInputs`],
+/// evaluating any FFI-7a (#2322) `when target.*` guard against `target` and
+/// dropping a directive whose guard the target does not satisfy. Pure: the
+/// pkg-config probe itself runs later in [`build_executable`] (build-only), not
+/// here, so this stays host-environment-independent and unit-testable.
+pub(crate) fn program_link_directives(
+    module: &AstModule,
+    target: &zapc_syntax::cfg::Target,
+) -> LinkInputs {
     use zapc_syntax::ast::{Item, LinkKind};
     let mut out = LinkInputs::default();
     for it in &module.items {
         if let Item::Link(lb) = it {
             for li in &lb.items {
+                // A guarded directive is active only when the target satisfies it.
+                if let Some(cond) = &li.cond {
+                    if !target.satisfies(cond) {
+                        continue;
+                    }
+                }
                 match li.kind {
                     LinkKind::System => out.system.push(li.value.clone()),
                     LinkKind::Static => out.archives.push(std::path::PathBuf::from(&li.value)),
                     LinkKind::Source => out.sources.push(std::path::PathBuf::from(&li.value)),
+                    LinkKind::PkgConfig => out.pkg_config.push(li.value.clone()),
+                    LinkKind::CflagsFromPkgConfig => {
+                        out.pkg_config_cflags_only.push(li.value.clone())
+                    }
                 }
             }
         }
     }
     out
+}
+
+/// The four flag classes a validated pkg-config token may belong to (FFI-7a /
+/// #2322). Any token outside these is rejected, so a `.pc` file can never splice
+/// an arbitrary linker/compiler argument (`-Wl,…`, `-framework`, a bare path, a
+/// `@response` file, …) through a `pkg_config` directive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlagClass {
+    /// `-I<dir>` — an include search path (a compile flag).
+    Include,
+    /// `-D<name>[=val]` — a preprocessor define (a compile flag).
+    Define,
+    /// `-L<dir>` — a library search path (a link flag).
+    LibPath,
+    /// `-l<name>` — link a library (a link flag).
+    Lib,
+}
+
+/// Classify one pkg-config output token, or `None` if it is not one of the four
+/// bounded forms. Only the **joined** forms (`-I/path`, not `-I /path`) are
+/// accepted; a split or exotic flag classifies as `None` and is rejected by the
+/// caller — a safe failure, never a passthrough.
+pub(crate) fn classify_link_flag(tok: &str) -> Option<FlagClass> {
+    for (prefix, class) in [
+        ("-I", FlagClass::Include),
+        ("-D", FlagClass::Define),
+        ("-L", FlagClass::LibPath),
+        ("-l", FlagClass::Lib),
+    ] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            if !rest.is_empty() {
+                return Some(class);
+            }
+        }
+    }
+    None
+}
+
+/// Run `pkg-config` for one module (`pkg_config` / `cflags_from_pkg_config`,
+/// FFI-7a / #2322) and return its `(cflags, libs)` of **validated** tokens. The
+/// `--cflags` output is filtered to `-I`/`-D`; the `--libs` output (skipped when
+/// `cflags_only`) to `-L`/`-l`. Any token outside those forms is a hard error
+/// (never passed through) so a `.pc` file cannot inject an arbitrary argument.
+/// A missing or failing `pkg-config` is a build error naming the module. The
+/// tool is `$PKG_CONFIG` or `pkg-config`; it runs only here, on the build path.
+fn run_pkg_config_probe(
+    kind_str: &str,
+    name: &str,
+    cflags_only: bool,
+) -> Result<(Vec<String>, Vec<String>), String> {
+    let pkg_config = std::env::var("PKG_CONFIG").unwrap_or_else(|_| "pkg-config".to_string());
+    let probe = |args: &[&str]| -> Result<Vec<u8>, String> {
+        let out = Command::new(&pkg_config).args(args).output().map_err(|e| {
+            format!(
+                "`link: {kind_str} {name:?}`: could not run `{pkg_config}` ({e}); \
+                     is pkg-config installed and on PATH?"
+            )
+        })?;
+        if !out.status.success() {
+            return Err(format!(
+                "`link: {kind_str} {name:?}`: `{pkg_config} {} {name}` failed: {}",
+                args.first().copied().unwrap_or(""),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(out.stdout)
+    };
+
+    let mut cflags = Vec::new();
+    for tok in String::from_utf8_lossy(&probe(&["--cflags", name])?).split_whitespace() {
+        match classify_link_flag(tok) {
+            Some(FlagClass::Include | FlagClass::Define) => cflags.push(tok.to_string()),
+            _ => {
+                return Err(format!(
+                    "`link: {kind_str} {name:?}`: refusing pkg-config `--cflags` token \
+                     {tok:?} (only `-I`/`-D` flags are accepted from a probe; vendor the \
+                     source or use ZAP_CC_EXTRA for anything else)"
+                ));
+            }
+        }
+    }
+
+    let mut libs = Vec::new();
+    if !cflags_only {
+        for tok in String::from_utf8_lossy(&probe(&["--libs", name])?).split_whitespace() {
+            match classify_link_flag(tok) {
+                Some(FlagClass::Lib | FlagClass::LibPath) => libs.push(tok.to_string()),
+                _ => {
+                    return Err(format!(
+                        "`link: {kind_str} {name:?}`: refusing pkg-config `--libs` token \
+                         {tok:?} (only `-l`/`-L` flags are accepted from a probe)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok((cflags, libs))
 }
 
 /// Compile a vendored C source (`link: source "…"`, FFI-7 / #547) to a native
@@ -883,6 +1004,7 @@ fn compile_vendored_c(
     src: &Path,
     triple: &str,
     opt_flag: &str,
+    probe_cflags: &[String],
 ) -> Result<std::path::PathBuf, String> {
     use std::hash::{Hash, Hasher};
 
@@ -890,14 +1012,16 @@ fn compile_vendored_c(
         .map_err(|e| format!("failed to read vendored C source `{}`: {e}", src.display()))?;
     let extra = std::env::var("ZAP_CC_EXTRA").unwrap_or_default();
 
-    // Cache key: the source bytes + everything that changes the object.
+    // Cache key: the source bytes + everything that changes the object (incl.
+    // the validated pkg-config `--cflags` from any FFI-7a probe, #2322).
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src_bytes.hash(&mut h);
     cc.hash(&mut h);
     triple.hash(&mut h);
     opt_flag.hash(&mut h);
     extra.hash(&mut h);
-    "ffi7-vendored-c-v1".hash(&mut h);
+    probe_cflags.hash(&mut h);
+    "ffi7-vendored-c-v2".hash(&mut h);
     if let Ok(out) = Command::new(cc).arg("--version").output() {
         out.stdout.hash(&mut h);
     }
@@ -922,6 +1046,11 @@ fn compile_vendored_c(
     // Let the shim `#include` sibling headers vendored under its own directory.
     if let Some(dir) = src.parent() {
         rc.arg(format!("-I{}", dir.display()));
+    }
+    // Validated `-I`/`-D` from an FFI-7a pkg-config probe (#2322), so a vendored
+    // shim can `#include` a system library's headers it discovered.
+    for a in probe_cflags {
+        rc.arg(a);
     }
     for a in extra.split_whitespace() {
         rc.arg(a);
@@ -1326,7 +1455,40 @@ pub fn build_executable(
     // has already resolved+validated them (absolute in-package `source`/`static`
     // paths, validated `system` names); here they only become link inputs, the
     // same way the backend gates above do. Empty for a program with no `link:`.
-    let link_inputs = program_link_directives(module);
+    // Codegen emits for the host triple only (see above), so a `when target.*`
+    // link guard (FFI-7a / #2322) is evaluated against the host.
+    let link_inputs = program_link_directives(module, &zapc_syntax::cfg::Target::host());
+    // Run any FFI-7a pkg-config probe now (build-only), collecting the validated
+    // `--cflags` (fed to each vendored-C compile below) and `--libs` (pushed on
+    // the link line). A probe failure fails the build fast, before any work.
+    let (ffi_pkg_cflags, ffi_pkg_libs) = {
+        let mut cflags: Vec<String> = Vec::new();
+        let mut libs: Vec<String> = Vec::new();
+        let probes = link_inputs
+            .pkg_config
+            .iter()
+            .map(|n| ("pkg_config", n, false))
+            .chain(
+                link_inputs
+                    .pkg_config_cflags_only
+                    .iter()
+                    .map(|n| ("cflags_from_pkg_config", n, true)),
+            );
+        for (kind_str, name, cflags_only) in probes {
+            match run_pkg_config_probe(kind_str, name, cflags_only) {
+                Ok((c, l)) => {
+                    cflags.extend(c);
+                    libs.extend(l);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_file(&prog_path);
+                    let _ = std::fs::remove_dir_all(&build_dir);
+                    return Err(e);
+                }
+            }
+        }
+        (cflags, libs)
+    };
     let no_regex = !backends.regex;
     let no_zlib = !backends.zlib;
     let no_openssl = !backends.openssl;
@@ -1548,7 +1710,7 @@ pub fn build_executable(
     let ffi_opt = runtime_opt_flag(debug);
     let mut ffi_objs: Vec<std::path::PathBuf> = Vec::new();
     for src in &link_inputs.sources {
-        match compile_vendored_c(&cc, src, triple_str.as_str(), ffi_opt) {
+        match compile_vendored_c(&cc, src, triple_str.as_str(), ffi_opt, &ffi_pkg_cflags) {
             Ok(obj) => ffi_objs.push(obj),
             Err(e) => {
                 let _ = std::fs::remove_file(&prog_path);
@@ -1838,6 +2000,11 @@ pub fn build_executable(
     }
     for name in &link_inputs.system {
         cmd.arg(format!("-l{name}"));
+    }
+    // Validated `-l`/`-L` from an FFI-7a `pkg_config` probe (#2322), in the same
+    // spot as the explicit `system`/`static` inputs and the stdlib libs.
+    for a in &ffi_pkg_libs {
+        cmd.arg(a);
     }
     cmd
         // `-lpthread` backs the coroutine runtime (ticket #25): each `spawn`
@@ -9353,8 +9520,15 @@ mod link_directive_tests {
     //! resolved/validated the values. (Path resolution + rejection codes are
     //! tested in the driver's modlink tests; end-to-end compile+link is in the
     //! `tests/golden_projects/ffi_link_*` fixtures.)
-    use super::program_link_directives;
+    use super::{classify_link_flag, program_link_directives, FlagClass};
+    use zapc_syntax::cfg::Target;
     use zapc_syntax::parser::parse_str;
+
+    fn paths(ps: &[std::path::PathBuf]) -> Vec<String> {
+        ps.iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    }
 
     #[test]
     fn buckets_each_directive_kind_and_accumulates_blocks() {
@@ -9367,20 +9541,11 @@ mod link_directive_tests {
         );
         assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
         assert!(perrs.is_empty(), "parse errors: {perrs:?}");
-        let got = program_link_directives(&ast);
+        let got = program_link_directives(&ast, &Target::host());
         assert_eq!(got.system, vec!["pq".to_string(), "z".to_string()]);
+        assert_eq!(paths(&got.archives), vec!["shim".to_string()]);
         assert_eq!(
-            got.archives
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
-            vec!["shim".to_string()]
-        );
-        assert_eq!(
-            got.sources
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>(),
+            paths(&got.sources),
             vec!["a.c".to_string(), "b.c".to_string()]
         );
     }
@@ -9388,8 +9553,79 @@ mod link_directive_tests {
     #[test]
     fn no_link_block_is_empty() {
         let (ast, _, _) = parse_str("def main():\n    print(1)\n");
-        let got = program_link_directives(&ast);
+        let got = program_link_directives(&ast, &Target::host());
         assert!(got.system.is_empty() && got.archives.is_empty() && got.sources.is_empty());
+    }
+
+    #[test]
+    fn buckets_pkg_config_probes() {
+        // FFI-7a (#2322): the two probe directives land in their own buckets,
+        // separate from `system`.
+        let (ast, perrs, lerrs) = parse_str(
+            "link:\n    pkg_config \"libpq\"\n    cflags_from_pkg_config \"zlib\"\n\n\
+             def main():\n    print(1)\n",
+        );
+        assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
+        assert!(perrs.is_empty(), "parse errors: {perrs:?}");
+        let got = program_link_directives(&ast, &Target::host());
+        assert_eq!(got.pkg_config, vec!["libpq".to_string()]);
+        assert_eq!(got.pkg_config_cflags_only, vec!["zlib".to_string()]);
+        assert!(got.system.is_empty());
+    }
+
+    #[test]
+    fn when_guard_selects_by_target() {
+        // FFI-7a (#2322): a guarded directive is kept only on a matching target.
+        let src = "link:\n    \
+                   when target.os == .linux: system \"rt\"\n    \
+                   when target.os == .macos: system \"mac\"\n    \
+                   when target.arch == .x86_64: system \"sse\"\n    \
+                   system \"always\"\n\n\
+                   def main():\n    print(1)\n";
+        let (ast, perrs, lerrs) = parse_str(src);
+        assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
+        assert!(perrs.is_empty(), "parse errors: {perrs:?}");
+        use zapc_syntax::ast::{CfgArch, CfgOs};
+        let linux_x86 = Target::new(Some(CfgArch::X86_64), Some(CfgOs::Linux));
+        let got = program_link_directives(&ast, &linux_x86);
+        assert_eq!(
+            got.system,
+            vec!["rt".to_string(), "sse".to_string(), "always".to_string()]
+        );
+        let mac_arm = Target::new(Some(CfgArch::Aarch64), Some(CfgOs::Macos));
+        let got = program_link_directives(&ast, &mac_arm);
+        assert_eq!(got.system, vec!["mac".to_string(), "always".to_string()]);
+    }
+
+    #[test]
+    fn classify_link_flag_accepts_only_bounded_forms() {
+        assert_eq!(
+            classify_link_flag("-I/usr/include"),
+            Some(FlagClass::Include)
+        );
+        assert_eq!(classify_link_flag("-DFOO=1"), Some(FlagClass::Define));
+        assert_eq!(classify_link_flag("-L/usr/lib"), Some(FlagClass::LibPath));
+        assert_eq!(classify_link_flag("-lpq"), Some(FlagClass::Lib));
+        // Rejected: linker passthrough, frameworks, bare paths, response files,
+        // the bare flag with no payload, and anything else.
+        for bad in [
+            "-Wl,-rpath,/evil",
+            "-Xlinker",
+            "-framework",
+            "Accelerate",
+            "/abs/path.a",
+            "@response",
+            "-pthread",
+            "-I",
+            "-l",
+            "",
+        ] {
+            assert_eq!(
+                classify_link_flag(bad),
+                None,
+                "token {bad:?} must be rejected"
+            );
+        }
     }
 }
 

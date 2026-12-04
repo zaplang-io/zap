@@ -1304,6 +1304,45 @@ fn link_system_name_passes_through() {
 }
 
 #[test]
+fn link_pkg_config_names_pass_through() {
+    // FFI-7a (#2322): a valid `pkg_config` / `cflags_from_pkg_config` module name
+    // passes modlink unchanged (the probe runs later, in codegen).
+    use zapc_syntax::ast::LinkKind;
+    let p = Project::new("link_pkgconfig_ok");
+    p.write(
+        "src/main.zap",
+        "link:\n    pkg_config \"libpq\"\n    cflags_from_pkg_config \"zlib\"\n\n\
+         def main():\n    print(1)\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let items = link_items(&m);
+    assert_eq!(
+        items,
+        vec![
+            (LinkKind::PkgConfig, "libpq".to_string()),
+            (LinkKind::CflagsFromPkgConfig, "zlib".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn link_pkg_config_invalid_name_reports() {
+    // A pkg-config module name becomes a `pkg-config` argument, so a non-bare
+    // token is rejected (ZAP5165) exactly like a `system` library name.
+    let p = Project::new("link_pkgconfig_bad");
+    p.write(
+        "src/main.zap",
+        "link:\n    pkg_config \"lib pq; rm -rf\"\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.code == ErrorCode::ZAP5165),
+        "expected ZAP5165, got {:?}",
+        err.iter().map(|d| d.code).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn link_missing_source_reports() {
     let p = Project::new("link_source_missing");
     p.write(

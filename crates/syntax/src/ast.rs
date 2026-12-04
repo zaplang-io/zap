@@ -351,15 +351,25 @@ pub struct LinkBlock {
 /// One directive inside a [`LinkBlock`] (FFI-1 / #541): a [`LinkKind`] and its
 /// string argument (a system library name, a static archive name, or a vendored
 /// C source path). The argument's meaning is not interpreted in FFI-1.
+///
+/// FFI-7a (#2322) adds an optional target guard (`when target.os == .linux:
+/// …`): a directive carrying a `cond` is active only on a matching host target,
+/// and dropped otherwise. The guard reuses the conditional-compilation predicate
+/// surface ([`CfgPredicate`], D-0079), restricted to `target.os`/`target.arch`.
 #[derive(Clone, Debug)]
 pub struct LinkItem {
     pub kind: LinkKind,
     /// The string argument as written (library name or source path).
     pub value: String,
+    /// An optional `when target.<os|arch> == .<value>:` guard (FFI-7a / #2322).
+    /// The directive is active only when the host target satisfies it; `None` is
+    /// unconditional.
+    pub cond: Option<CfgPredicate>,
     pub span: Span,
 }
 
-/// The kind of a [`LinkItem`] directive (FFI-1 / #541).
+/// The kind of a [`LinkItem`] directive (FFI-1 / #541; probes added FFI-7a /
+/// #2322).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkKind {
     /// `system "name"` — link a system-provided library (`-lname`).
@@ -368,15 +378,24 @@ pub enum LinkKind {
     Static,
     /// `source "path"` — compile and link a vendored C source file.
     Source,
+    /// `pkg_config "name"` — the compiler runs `pkg-config` and feeds the
+    /// validated `--cflags` to vendored-C compiles and `--libs` to the link
+    /// (FFI-7a / #2322).
+    PkgConfig,
+    /// `cflags_from_pkg_config "name"` — like `pkg_config` but takes only the
+    /// validated `--cflags` (`-I`/`-D`), not the link libraries (FFI-7a / #2322).
+    CflagsFromPkgConfig,
 }
 
 impl LinkKind {
-    /// The canonical directive keyword (`system`/`static`/`source`).
+    /// The canonical directive keyword.
     pub fn as_str(self) -> &'static str {
         match self {
             LinkKind::System => "system",
             LinkKind::Static => "static",
             LinkKind::Source => "source",
+            LinkKind::PkgConfig => "pkg_config",
+            LinkKind::CflagsFromPkgConfig => "cflags_from_pkg_config",
         }
     }
 }

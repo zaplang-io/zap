@@ -195,6 +195,27 @@ impl Rewriter<'_> {
                         li.value = abs;
                     }
                 }
+                // FFI-7a (#2322): `pkg_config "<name>"` /
+                // `cflags_from_pkg_config "<name>"` name a pkg-config module the
+                // compiler probes at build time. The name becomes an argument to
+                // `pkg-config`, so it is validated here as a bare token (ZAP5165)
+                // — exactly like a `system` library name — so a directive can
+                // never splice extra pkg-config arguments. The probe itself runs
+                // in codegen (build-only), not here.
+                LinkKind::PkgConfig | LinkKind::CflagsFromPkgConfig => {
+                    if !is_valid_lib_name(&li.value) {
+                        self.diag(
+                            ErrorCode::ZAP5165,
+                            format!(
+                                "`link: {} {:?}` is not a valid pkg-config module name \
+                                 (a bare token like `libpq`)",
+                                li.kind.as_str(),
+                                li.value
+                            ),
+                            li.span,
+                        );
+                    }
+                }
             }
         }
     }

@@ -1232,12 +1232,14 @@ define_codes! {
          system-installed static library is a tracked follow-up.)";
     ZAP5165 = 5165 : "invalid `link` library name",
         "A `link: system \"<name>\"` or `link: static \"<name>\"` directive (C \
-         FFI, FFI-7 / #547, docs/design/c-ffi.md §10) takes a library name that \
-         becomes a linker argument (`-l<name>` or `lib<name>.a`). The name is \
-         empty or contains characters that are not a bare library token \
-         (whitespace, a path separator, or a shell metacharacter), which is \
-         rejected so a directive can never inject extra linker/shell arguments. \
-         Use a plain library name such as `pq` or `z`.";
+         FFI, FFI-7 / #547, docs/design/c-ffi.md §10), or an FFI-7a (#2322) \
+         `link: pkg_config \"<name>\"` / `cflags_from_pkg_config \"<name>\"` \
+         probe, takes a name that becomes a linker or `pkg-config` argument \
+         (`-l<name>`, `lib<name>.a`, or `pkg-config <name>`). The name is empty or \
+         contains characters that are not a bare token (whitespace, a path \
+         separator, or a shell metacharacter), which is rejected so a directive \
+         can never inject extra linker / pkg-config / shell arguments. Use a \
+         plain name such as `pq`, `z`, or `libpq`.";
     ZAP5166 = 5166 : "`link` path escapes its package",
         "A `link: source`/`static` path (C FFI, FFI-7 / #547, \
          docs/design/c-ffi.md §10) must be a relative path that stays within the \
