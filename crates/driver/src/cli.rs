@@ -174,6 +174,11 @@ pub enum Command {
     /// operation, printing the outcome. Driven by `tests/sandbox.rs`; not for
     /// direct use. The raw arguments are passed through to the selftest parser.
     SandboxSelftest(Vec<String>),
+    /// `zap build-worker …` — the hidden worker (FFI-7a-2, #2324) the build
+    /// orchestrator spawns to run a package's compute-only build script confined
+    /// by the build-time sandbox (#2323). Driven by the compiler; not for direct
+    /// use. The raw arguments are passed through to the worker's own parser.
+    BuildWorker(Vec<String>),
     /// `zap inspect <pid> [--gc | --profile [--seconds N]]` — signal a running
     /// Zap process to dump diagnostics (ticket #77/#78, D-0058), so operators
     /// need not hand-run `kill`. Default: SIGQUIT (coroutine stacks +
@@ -387,6 +392,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "playground" => parse_playground(rest),
         "playground-worker" => parse_playground_worker(rest),
         "__sandbox-selftest" => Ok(Command::SandboxSelftest(rest.to_vec())),
+        "build-worker" => Ok(Command::BuildWorker(rest.to_vec())),
         "inspect" => parse_inspect(rest),
         "explain" => match first_positional(rest) {
             Some(code) => Ok(Command::Explain { code }),
@@ -1435,6 +1441,7 @@ pub fn execute(cmd: Command) -> ExitCode {
         Command::Playground { host, port, open } => crate::playground::serve(host, port, open),
         Command::PlaygroundWorker => crate::playground::worker_main(),
         Command::SandboxSelftest(args) => crate::sandbox::selftest::run(&args),
+        Command::BuildWorker(args) => crate::build_worker::worker_main(&args),
         Command::Inspect {
             pid,
             gc,
