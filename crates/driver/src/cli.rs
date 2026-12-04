@@ -169,6 +169,11 @@ pub enum Command {
     /// spawns: it reads one snippet from stdin, runs it through a fresh
     /// `Session`, and prints a JSON result. Not for direct use.
     PlaygroundWorker,
+    /// `zap __sandbox-selftest <op> …` — a hidden verb (FFI-7a-1, #2323) that
+    /// applies the sandbox to itself and attempts one potentially-forbidden
+    /// operation, printing the outcome. Driven by `tests/sandbox.rs`; not for
+    /// direct use. The raw arguments are passed through to the selftest parser.
+    SandboxSelftest(Vec<String>),
     /// `zap inspect <pid> [--gc | --profile [--seconds N]]` — signal a running
     /// Zap process to dump diagnostics (ticket #77/#78, D-0058), so operators
     /// need not hand-run `kill`. Default: SIGQUIT (coroutine stacks +
@@ -381,6 +386,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         "lsp" => parse_lsp(rest),
         "playground" => parse_playground(rest),
         "playground-worker" => parse_playground_worker(rest),
+        "__sandbox-selftest" => Ok(Command::SandboxSelftest(rest.to_vec())),
         "inspect" => parse_inspect(rest),
         "explain" => match first_positional(rest) {
             Some(code) => Ok(Command::Explain { code }),
@@ -1428,6 +1434,7 @@ pub fn execute(cmd: Command) -> ExitCode {
         Command::Lsp => crate::lsp::serve(),
         Command::Playground { host, port, open } => crate::playground::serve(host, port, open),
         Command::PlaygroundWorker => crate::playground::worker_main(),
+        Command::SandboxSelftest(args) => crate::sandbox::selftest::run(&args),
         Command::Inspect {
             pid,
             gc,
@@ -2763,6 +2770,26 @@ mod tests {
             Command::PlaygroundWorker
         );
         assert!(p(&["playground-worker", "x"]).is_err());
+    }
+
+    #[test]
+    fn sandbox_selftest_passes_args_through() {
+        // The hidden selftest verb (FFI-7a-1, #2323) forwards its raw arguments
+        // to the selftest parser; the CLI layer does not interpret them.
+        assert_eq!(
+            p(&["__sandbox-selftest", "net", "--write-dir", "/tmp/out"]).unwrap(),
+            Command::SandboxSelftest(vec![
+                "net".to_string(),
+                "--write-dir".to_string(),
+                "/tmp/out".to_string(),
+            ])
+        );
+        // No positional/flags is still accepted at the CLI layer (the selftest
+        // parser rejects it at run time with a usage error).
+        assert_eq!(
+            p(&["__sandbox-selftest"]).unwrap(),
+            Command::SandboxSelftest(vec![])
+        );
     }
 
     #[test]

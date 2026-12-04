@@ -747,6 +747,14 @@ Three options, in order of preference:
   **FFI-7a epic (#2264)**, gated on the §13 build-time sandbox (RFC: Discussion
   #2321 — the chosen model is a *compute-only* build script in a deny-all sandbox
   shared with the playground hardening, #255).
+- **Build-time sandbox substrate (FFI-7a-1 / #2323).** The deny-all-capability
+  confinement that gates the executable `build.zap` has landed as an internal
+  substrate (`crate::sandbox`): a process confines itself before running untrusted
+  code — no `exec`, no network, no filesystem outside a declared read-set + one
+  write dir — Linux-only (seccomp-bpf + Landlock, unprivileged), refusing on a
+  host that cannot enforce it. It is dormant: no user-facing surface until the
+  executable `build.zap` (#2324) is wired onto it, which stays gated along with the
+  trust model for running a dependency's script (#2325).
 - **Declarative probe vocabulary (FFI-7a-0 / #2322).** The `link:` block takes two
   **compiler-executed** pkg-config probes — `pkg_config "<mod>"` (the compiler runs
   `pkg-config --cflags --libs <mod>`, feeds the validated `--cflags` to vendored-C

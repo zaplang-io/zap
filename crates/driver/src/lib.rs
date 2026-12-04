@@ -33,6 +33,10 @@ pub mod lsp;
 pub mod mcp;
 pub mod playground;
 pub mod repl;
+/// The build-time / untrusted-code sandbox substrate (FFI-7a-1, #2323; shared
+/// with the playground OS-sandbox hardening #255). Host-safe (no LLVM); Linux-only
+/// enforcement, with a degraded-refuse stub elsewhere.
+pub mod sandbox;
 pub mod testing;
 /// Shared test-only temp-path helpers (issue #917): one pid+counter mechanism
 /// for every test module, so the `SystemTime`-nanosecond collision class (#180)
