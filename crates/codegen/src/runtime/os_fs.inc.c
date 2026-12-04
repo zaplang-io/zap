@@ -5143,3 +5143,135 @@ int64_t zap_os_waitpid_status(void *h) {
 void zap_os_exit(int64_t code) { _exit((int)code); }
 void zap_os_abort(void) { abort(); }
 
+/* --- #1789: system / spawn / exec ----------------------------------------- */
+
+/* os.system(cmd) -> int64: run cmd through the system shell, inheriting the
+ * parent's stdio, and return the raw platform status (a wait-encoded status on
+ * POSIX, the command's exit code on Windows) — CPython parity per platform.
+ * Wrapped in enter/leave_blocking so a concurrent STW GC need not wait for the
+ * child. system()'s internal waitpid targets only its own child, so it does not
+ * disturb the process module's per-pid Popen reaping. */
+int64_t zap_os_system(void *cmd_) {
+    const char *cmd = zap_sys_cstr((const ZapStr *)cmd_, "os.system");
+    zap_enter_blocking();
+    int rc = system(cmd);
+    zap_leave_blocking();
+    return (int64_t)rc;
+}
+
+#if defined(ZAP_PLATFORM_POSIX)
+/* Marshal a list[str] argv into a malloc'd NULL-terminated char** (the string
+ * bodies are GC buffers via zap_sys_cstr_copy, so only the array is freed). An
+ * empty list or an embedded NUL raises before any allocation the caller must
+ * undo. Shared by os.posix_spawn and the exec* family (#1789). */
+static char **zap_os_spawn_argv(void *argv_, const char *op, int64_t *out_n) {
+    int64_t n = zap_list_len(argv_);
+    if (n < 1) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "empty argument list");
+    }
+    zap_proc_check_argv(argv_, n, op);
+    char **cargv = (char **)malloc(sizeof(char *) * (size_t)(n + 1));
+    if (!cargv) {
+        zap_sys_oom(op);
+    }
+    for (int64_t i = 0; i < n; i++) {
+        cargv[i] = zap_sys_cstr_copy((const ZapStr *)zap_list_get_ptr(argv_, i));
+    }
+    cargv[n] = NULL;
+    *out_n = n;
+    return cargv;
+}
+#endif
+
+/* os.posix_spawn(path, argv, env) -> int64 pid: launch `path` without forking
+ * (the fork replacement). An empty env dict inherits the parent environment
+ * (the Zap process convention). Raises OSError on failure (posix_spawn returns
+ * the error number directly). */
+int64_t zap_os_posix_spawn(void *path_, void *argv_, void *env_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.posix_spawn");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.posix_spawn", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    char **built = zap_proc_build_envp((const ZapDict *)env_);
+    char **envp = built ? built : environ;
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, path, NULL, NULL, cargv, envp);
+    pthread_mutex_unlock(&zap_os_env_lock);
+    zap_proc_free_envp(built);
+    free(cargv);
+    if (rc != 0) {
+        zap_sys_fail_errno("os.posix_spawn", rc);
+    }
+    return (int64_t)pid;
+#else
+    (void)path_;
+    (void)argv_;
+    (void)env_;
+    zap_os_not_on_windows("os.posix_spawn");
+    return 0;
+#endif
+}
+
+/* os.execv(path, argv) / os.execvp(file, argv) / os.execve(path, argv, env):
+ * replace the current process image. On success they never return; any return
+ * is a failure and raises OSError. execvp searches PATH; execve takes an
+ * explicit environment (empty dict inherits, the Zap process convention). */
+void zap_os_execv(void *path_, void *argv_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.execv");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.execv", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    execv(path, cargv);
+    int e = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    free(cargv);
+    zap_sys_fail_errno("os.execv", e);
+#else
+    (void)path_;
+    (void)argv_;
+    zap_os_not_on_windows("os.execv");
+#endif
+}
+
+void zap_os_execvp(void *file_, void *argv_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *file = zap_sys_cstr((const ZapStr *)file_, "os.execvp");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.execvp", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    execvp(file, cargv);
+    int e = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    free(cargv);
+    zap_sys_fail_errno("os.execvp", e);
+#else
+    (void)file_;
+    (void)argv_;
+    zap_os_not_on_windows("os.execvp");
+#endif
+}
+
+void zap_os_execve(void *path_, void *argv_, void *env_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.execve");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.execve", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    char **built = zap_proc_build_envp((const ZapDict *)env_);
+    char **envp = built ? built : environ;
+    execve(path, cargv, envp);
+    int e = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    zap_proc_free_envp(built);
+    free(cargv);
+    zap_sys_fail_errno("os.execve", e);
+#else
+    (void)path_;
+    (void)argv_;
+    (void)env_;
+    zap_os_not_on_windows("os.execve");
+#endif
+}
+

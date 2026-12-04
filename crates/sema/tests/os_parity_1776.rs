@@ -474,3 +474,88 @@ fn os_exit_and_abort_are_unit() {
     assert_code(&prog("    os._exit(\"x\")\n"), "ZAP4021");
     assert_code(&prog("    int64 x = os.abort()\n"), "ZAP4001");
 }
+
+// ===========================================================================
+// #1789 — system / spawn / exec (provided set + omitted-with-hint set)
+// ===========================================================================
+
+#[test]
+fn os_system_returns_int64_status() {
+    assert_ok(&prog("    int64 status = os.system(\"echo hi\")\n"));
+    assert_code(
+        &prog("    str status = os.system(\"echo hi\")\n"),
+        "ZAP4001",
+    );
+    assert_code(&prog("    int64 status = os.system(42)\n"), "ZAP4021");
+}
+
+#[test]
+fn os_posix_spawn_returns_pid() {
+    assert_ok(&prog(
+        "    list[str] argv = [\"ls\", \"-l\"]\n\
+         \x20   dict[str, str] env = {}\n\
+         \x20   int64 pid = os.posix_spawn(\"/bin/ls\", argv, env)\n",
+    ));
+    // all three arguments are required (path, argv, env).
+    assert_code(
+        &prog("    int64 pid = os.posix_spawn(\"/bin/ls\", [\"ls\"])\n"),
+        "ZAP4025",
+    );
+    // argv must be a list[str], env a dict[str,str].
+    assert_code(
+        &prog("    int64 pid = os.posix_spawn(\"/bin/ls\", \"ls\", {})\n"),
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn os_exec_family_is_unit() {
+    assert_ok(&prog("    os.execv(\"/bin/ls\", [\"ls\", \"-l\"])\n"));
+    assert_ok(&prog("    os.execvp(\"ls\", [\"ls\", \"-l\"])\n"));
+    assert_ok(&prog(
+        "    dict[str, str] env = {}\n    os.execve(\"/bin/ls\", [\"ls\"], env)\n",
+    ));
+    // exec* never return a value.
+    assert_code(
+        &prog("    int64 x = os.execv(\"/bin/ls\", [\"ls\"])\n"),
+        "ZAP4001",
+    );
+    // argv must be list[str].
+    assert_code(&prog("    os.execv(\"/bin/ls\", \"ls\")\n"), "ZAP4021");
+}
+
+#[test]
+fn os_fork_is_omitted_with_a_pointer_to_posix_spawn() {
+    let errs = sema_errors(&prog("    int64 p = os.fork()\n"));
+    assert!(
+        errs.iter().any(|(c, m)| c == "ZAP3003"
+            && m.contains("os.fork")
+            && (m.contains("posix_spawn") || m.contains("process"))),
+        "expected an os.fork hint pointing to the replacement, got: {errs:?}",
+    );
+}
+
+#[test]
+fn os_popen_is_omitted_with_a_pointer_to_process() {
+    let errs = sema_errors(&prog("    auto f = os.popen(\"ls\")\n"));
+    assert!(
+        errs.iter()
+            .any(|(c, m)| c == "ZAP3003" && m.contains("os.popen") && m.contains("process")),
+        "expected an os.popen hint pointing to process, got: {errs:?}",
+    );
+}
+
+#[test]
+fn os_spawn_and_execl_families_are_omitted_with_hints() {
+    for call in [
+        "os.spawnv(0, \"/bin/ls\", [\"ls\"])",
+        "os.spawnvp(0, \"ls\", [\"ls\"])",
+        "os.spawnl(0, \"/bin/ls\", \"ls\")",
+        "os.execl(\"/bin/ls\", \"ls\")",
+        "os.execlp(\"ls\", \"ls\")",
+        "os.execvpe(\"ls\", [\"ls\"], {})",
+    ] {
+        let src = prog(&format!("    auto x = {call}\n"));
+        assert_code(&src, "ZAP3003");
+    }
+}

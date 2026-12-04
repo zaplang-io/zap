@@ -390,6 +390,15 @@ fn lower(
         // call is correct (control after it is dead).
         "abort" => call_void(lowerer, "zap_os_abort", a, false),
         "_exit" => call_void(lowerer, "zap_os_exit", a, false),
+        // System / spawn / exec (#1789). system returns the raw wait status and
+        // never raises; posix_spawn raises on failure and returns the child pid;
+        // the exec* family replaces the process image (throwing — they only
+        // return on failure, which raises OSError).
+        "system" => call_ret(lowerer, "zap_os_system", a, Ty::I64, false),
+        "posix_spawn" => call_ret(lowerer, "zap_os_posix_spawn", a, Ty::I64, true),
+        "execv" => call_void(lowerer, "zap_os_execv", a, true),
+        "execvp" => call_void(lowerer, "zap_os_execvp", a, true),
+        "execve" => call_void(lowerer, "zap_os_execve", a, true),
         // System queries (#1784). cpu_count/process_cpu_count never raise;
         // urandom raises ValueError on a negative size (throwing).
         "cpu_count" => call_ret(lowerer, "zap_os_cpu_count", a, Ty::I64, false),

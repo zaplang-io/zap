@@ -148,4 +148,17 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_waitpid_status", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_os_abort", &[], None);
     cg.declare_rt("zap_os_exit", &[i.into()], None);
+    // System / spawn / exec (#1789). system(cmd) -> raw status; posix_spawn(path,
+    // argv, env) -> pid; the exec* family takes (path/file, argv[, env]) as
+    // ptrs (str + list[str] + dict[str,str]) and returns nothing (they replace
+    // the image or raise).
+    cg.declare_rt("zap_os_system", &[p.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_os_posix_spawn",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_execv", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_execvp", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_execve", &[p.into(), p.into(), p.into()], None);
 }

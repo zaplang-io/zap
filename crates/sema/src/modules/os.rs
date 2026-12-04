@@ -41,7 +41,57 @@ fn const_ty(name: &str) -> Option<Ty> {
     }
 }
 
+/// The Python `os` process-launch names Zap deliberately does NOT provide
+/// (#1789), each mapped to the Zap replacement a user should reach for instead.
+/// `os.system` / `os.posix_spawn` / `os.execv` / `os.execvp` / `os.execve` are
+/// provided; everything else in the launch surface is omitted with a hint so
+/// the diagnostic names the replacement rather than a bare "no such function".
+/// The full rationale lives in docs/PYTHON_DIFFERENCES.md.
+fn omitted_launch_hint(name: &str) -> Option<&'static str> {
+    Some(match name {
+        // fork() cannot be made safe under Zap's M:N scheduler and moving GC
+        // (it would duplicate only the calling thread, leaving runtime locks and
+        // the collector mid-flight).
+        "fork" => {
+            "os.fork is not available in Zap: forking is unsafe under the \
+                   threaded runtime and moving GC. Use os.posix_spawn to launch a \
+                   program, or process.Popen / process.run for a managed subprocess"
+        }
+        // popen returns a CPython text file object; Zap streams through Popen.
+        "popen" => {
+            "os.popen is not available in Zap. Use process.Popen for a \
+                    streaming pipe, or process.run_shell(cmd) to run a shell \
+                    command and capture its output"
+        }
+        // The exec* convenience forms (variadic / PATH+env combos).
+        "execl" | "execle" | "execlp" | "execlpe" => {
+            "this os.execl* form is not available in Zap. Use os.execv(path, args), \
+             os.execvp(file, args) or os.execve(path, args, env) with an explicit \
+             argument list"
+        }
+        "execvpe" => {
+            "os.execvpe is not available in Zap. Use os.execve(path, args, \
+                      env) with a resolved path, or os.execvp(file, args) to search \
+                      PATH with the inherited environment"
+        }
+        // The spawn* family (P_WAIT / P_NOWAIT modes).
+        "spawnl" | "spawnle" | "spawnlp" | "spawnlpe" | "spawnv" | "spawnve" | "spawnvp"
+        | "spawnvpe" => {
+            "the os.spawn* family is not available in Zap. Use os.posix_spawn(path, \
+             args, env) to start a child (then os.waitpid to wait), or process.run \
+             for a managed subprocess"
+        }
+        _ => return None,
+    })
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // Deliberately-omitted launch functions (#1789): emit a replacement hint
+    // instead of the bare "module has no function" so the fix is obvious.
+    if let Some(hint) = omitted_launch_hint(method) {
+        checker.error(ErrorCode::ZAP3003, hint.to_owned(), span);
+        return Some(Ty::Unknown);
+    }
     if method == "getenv" {
         let optional = Ty::Optional(Box::new(Ty::Str));
         let actual = expect_typed_args(
@@ -133,6 +183,33 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         ),
         "abort" => (Ty::Unit, &[], 0),
         "_exit" => (Ty::Unit, &[Ty::Int64], 1),
+        // System / spawn / exec (#1789). os.system runs a shell command and
+        // returns its raw wait status. os.posix_spawn launches a program without
+        // forking (the sanctioned fork replacement) and returns the child pid.
+        // The exec* family replaces the current process image and never returns
+        // on success. env is a dict[str,str]; an empty dict inherits the parent
+        // environment (the Zap `process` convention, documented divergence from
+        // CPython's empty-environment meaning).
+        "system" => (Ty::Int64, &[Ty::Str], 1),
+        "posix_spawn" => (
+            Ty::Int64,
+            &[
+                Ty::Str,
+                Ty::List(Box::new(Ty::Str)),
+                Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)),
+            ],
+            3,
+        ),
+        "execv" | "execvp" => (Ty::Unit, &[Ty::Str, Ty::List(Box::new(Ty::Str))], 2),
+        "execve" => (
+            Ty::Unit,
+            &[
+                Ty::Str,
+                Ty::List(Box::new(Ty::Str)),
+                Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)),
+            ],
+            3,
+        ),
         "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
         // os.stat(path, follow_symlinks=True) / os.lstat(path) (#1781): one
         // snapshot syscall; the optional trailing bool selects stat vs lstat.
