@@ -164,7 +164,9 @@ trusted-leaf, under an eligibility rule and a leaf/opaque "no sole Zap reference
 arena memory" contract; its conservatively-scanned form ships as an explicit opt-in,
 `ZAP_FFI_ARENA_SCAN=1`, FFI-11a / #2281 — also Experimental and trusted-leaf, and a
 precise-collector-model change paid only when armed — and only its
-global-`malloc`-redirect form is not yet built), completing the C FFI epic (#539). Everything else under
+global-`malloc`-redirect form (FFI-11b / #2282) is not yet built: it is designed
+(`decisions/runtime/2282-arena-malloc-redirect.md`) but blocked on the musl /
+fully-static link mode, epic #2314, which does not exist yet), completing the C FFI epic (#539). Everything else under
 "Runtime / ABI" remains **Internal** (§4) and may change in any release.
 
 ---

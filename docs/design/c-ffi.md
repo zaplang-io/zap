@@ -712,8 +712,14 @@ Three options, in order of preference:
    the atomic one, so Boehm's existing conservative scan keeps the referenced objects
    live with no new pass and no FFI-boundary change. See §A for the hazard list.
 
-   The **global `malloc` redirect** (musl-only, needs #287) remains a tracked #539
-   follow-up, not built; see §A for why it is not the default.
+   The **global `malloc` redirect** (musl-only) remains a tracked #539 follow-up,
+   **designed but not built** — FFI-11b, #2282,
+   `decisions/runtime/2282-arena-malloc-redirect.md`. It is blocked on the musl /
+   fully-static link mode (epic **#2314**,
+   `decisions/runtime/2314-musl-static-link-mode.md`), which does not exist yet:
+   `--portable` (#287) is **glibc**-static, and glibc defeats symbol interposition
+   (Appendix-A hazard 4), so only a musl build can carry the redirect. See §A for
+   the model and for why it is not the default.
 
 ---
 
@@ -921,11 +927,15 @@ soundness and should be sequenced ahead of the FFI tickets.
 
 **Accelerants** (FFI ships faster / safer / more static):
 
-- **musl / fully-static link mode** (Open; the #287 portability work notes "a
-  static/musl link mode" needing musl builds of OpenSSL/zlib/GC). Gives `-sys`
-  packages clean self-contained static binaries and makes the Appendix-A
-  interposition viable; shares the vendored-C build muscle FFI-7 needs. *Pairs
-  with FFI-7.*
+- **musl / fully-static link mode** (designed, tracked — epic **#2314**,
+  `decisions/runtime/2314-musl-static-link-mode.md`; **not built**). Needs a musl
+  toolchain and musl builds of OpenSSL/zlib/PCRE2/Boehm-GC across x86_64 + aarch64,
+  plus a `--static-musl` codegen profile and a CI matrix leg (sub-issues
+  #2315–#2318). Distinct from #287's `--portable`, which is **glibc**-static. Gives
+  `-sys` packages clean self-contained static binaries and makes the Appendix-A
+  interposition viable (glibc defeats it, hazard 4); shares the vendored-C build
+  muscle FFI-7 needs. *Pairs with FFI-7; is the hard prerequisite for FFI-11b
+  (#2282).*
 - **Arena / region allocation** (deferred — its own gate, "revisit **after**
   precise GC lands," is now satisfied by I#116/I#120). A `scope:`-bound,
   non-moving, escape-checked region is the principled primitive for pinning
@@ -1054,9 +1064,21 @@ them that way, the opt-in scanned arena below handles two more, and only the glo
 - The eligibility rule (allocate synchronously, on the calling coroutine's own
   thread, inside the `with arena` block) gates **out** hazards 5/6 (early/async and
   reentrancy) rather than solving them, for both the leaf and the scanned mode. The
-  **global `malloc` redirect** that would reopen them (and hazard 4, static-link
-  interposition) needs the musl/static link mode (#287) and is a deferred follow-up,
-  not built.
+  **global `malloc` redirect** (FFI-11b, #2282,
+  `decisions/runtime/2282-arena-malloc-redirect.md`) that would reopen them is
+  **designed but not built**, and is blocked on the musl / fully-static link mode
+  (epic **#2314**, `decisions/runtime/2314-musl-static-link-mode.md`) — not #287,
+  whose `--portable` is **glibc**-static and so cannot carry the interposition
+  (hazard 4). The designed model: it is musl-only and emitted only under
+  `--static-musl` (hazard 4 made structural); it **pairs with the scanned arena
+  above** (#2281), which is what retains Zap objects through descriptor-less
+  redirected allocations; it is scoped (passthrough to the real allocator outside an
+  open redirect arena) and GC-synchronous while open (hazard 6); and hazard 5
+  (early / async `malloc` before GC init, on signal paths, on never-seen threads) is
+  **refused, not solved** — allocations outside the scope hit the real allocator and
+  an allocation reaching the redirect on an unregistered thread aborts with a
+  diagnostic. It stays Experimental, trusted-leaf, four-gated (musl build + explicit
+  opt-in + open-scope + the trusted-leaf contract), never a default.
 
 ---
 
