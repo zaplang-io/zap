@@ -345,23 +345,35 @@ value struct KeyInfo:
     str curve
     bool is_private
 
-# Uuid — an RFC 4122 / RFC 9562 UUID value (#975, D-0232). A `value struct`
-# wrapping the 16 raw bytes, so it auto-derives structural Eq + Hash (D-0139):
-# `==`/`!=` and dict/set-key use work by byte content. Produced by the `uuid`
-# module (`uuid4`/`uuid7`/`uuid1`/`uuid3`/`uuid5`/`parse`/`nil`/`max`/the
-# namespace_* constants). The canonical 8-4-4-4-12 form is the Display protocol
-# (`str(u)` / `print(u)` / f-strings, #274); `str`/`bytes` are type keywords and
-# so cannot be member names — the raw bytes are `u.to_bytes()`, matching Go's
-# method-style accessors. The method bodies delegate to the `uuid` module's
-# `_format`/`_hex`/`_urn`/`_version`/`_variant` seam helpers.
+# Uuid — an RFC 4122 / RFC 9562 UUID value (#975, D-0232; Python-parity #1958).
+# A `value struct` wrapping the 16 raw bytes, so it auto-derives structural
+# Eq + Hash (D-0139): `==`/`!=` and dict/set-key use work by byte content.
+# `@derive(Ord)` adds total ordering by the 16 raw bytes as an unsigned
+# big-endian 128-bit integer, so `<`/`<=`/`>`/`>=` and `sorted`/`min`/`max`
+# match CPython (#1954). `@validate(min_len=16, max_len=16)` makes the positional
+# constructor `Uuid(raw)` raise a catchable `ValueError` on a wrong-length value,
+# and `u.raw` is read-only, so no accessor can ever read past the representation
+# (#1953); the module generators build valid values directly.
+#
+# Produced by the `uuid` module (`uuid4`/`uuid6`/`uuid7`/`uuid1`/`uuid8`/`uuid3`/
+# `uuid5`/`parse`/`UUID`/`from_*`/`nil`/`max`/the `NAMESPACE_*` constants). The
+# accessors have CPython attribute spelling (`u.hex`, `u.int`, `u.version`, …;
+# see `threading_property_getter`) AND the method spelling (`u.hex()`); the one
+# CPython name with no spelling is `u.bytes` (`bytes` is a type keyword) — the
+# raw big-endian bytes are `u.to_bytes()`. The method bodies delegate to the
+# `uuid` module's `_format`/`_hex`/`_urn`/`_bytes_le`/`_int`/`_field`/`_version`/
+# `_variant` seam helpers. The canonical 8-4-4-4-12 form is the Display protocol
+# (`str(u)` / `print(u)` / f-strings, #274); `repr(u)` is `UUID('…')`.
+@derive(Ord)
 value struct Uuid:
+    @validate(min_len=16, max_len=16)
     bytes raw
 
     def __str__(self) -> str:
         return uuid._format(self.raw)
 
     def __repr__(self) -> str:
-        return \"Uuid('\" + uuid._format(self.raw) + \"')\"
+        return \"UUID('\" + uuid._format(self.raw) + \"')\"
 
     def hex(self) -> str:
         return uuid._hex(self.raw)
@@ -372,11 +384,59 @@ value struct Uuid:
     def to_bytes(self) -> bytes:
         return self.raw
 
-    def version(self) -> int64:
+    def bytes_le(self) -> bytes:
+        return uuid._bytes_le(self.raw)
+
+    def int(self) -> bigint:
+        return uuid._int(self.raw)
+
+    # version(): the RFC 4122/9562 version 1..8, or None for a non-RFC variant
+    # (CPython returns None unless variant == RFC_4122).
+    def version(self) -> Optional[int64]:
+        if uuid._variant(self.raw) != 1:
+            return None
         return uuid._version(self.raw)
 
-    def variant(self) -> int64:
-        return uuid._variant(self.raw)
+    # variant(): the CPython classification string, equal to the module's
+    # `RESERVED_NCS` / `RFC_4122` / `RESERVED_MICROSOFT` / `RESERVED_FUTURE`.
+    def variant(self) -> str:
+        int64 v = uuid._variant(self.raw)
+        if v == 0:
+            return \"reserved for NCS compatibility\"
+        if v == 1:
+            return \"specified in RFC 4122\"
+        if v == 2:
+            return \"reserved for Microsoft compatibility\"
+        return \"reserved for future definition\"
+
+    def time_low(self) -> int64:
+        return uuid._field(self.raw, 0)
+
+    def time_mid(self) -> int64:
+        return uuid._field(self.raw, 1)
+
+    def time_hi_version(self) -> int64:
+        return uuid._field(self.raw, 2)
+
+    def clock_seq_hi_variant(self) -> int64:
+        return uuid._field(self.raw, 3)
+
+    def clock_seq_low(self) -> int64:
+        return uuid._field(self.raw, 4)
+
+    def node(self) -> int64:
+        return uuid._field(self.raw, 5)
+
+    def clock_seq(self) -> int64:
+        return uuid._field(self.raw, 6)
+
+    def time(self) -> int64:
+        return uuid._field(self.raw, 7)
+
+    # fields(): (time_low, time_mid, time_hi_version, clock_seq_hi_variant,
+    # clock_seq_low, node), matching CPython's `UUID.fields` tuple.
+    def fields(self) -> (int64, int64, int64, int64, int64, int64):
+        return (uuid._field(self.raw, 0), uuid._field(self.raw, 1), uuid._field(self.raw, 2), uuid._field(self.raw, 3), uuid._field(self.raw, 4), uuid._field(self.raw, 5))
 
 value struct UrlParts:
     str scheme
@@ -4496,7 +4556,16 @@ pub fn prelude_items() -> Vec<crate::ast::Item> {
 /// byte-for-byte unchanged.
 pub const JSON_DERIVE_SRC: &str = include_str!("json_derive.zap");
 
-/// Computed attributes of the prelude Thread use synchronized accessors.
+/// Computed attributes of a prelude value struct: a bare attribute access
+/// `recv.<name>` (no parens) resolves to the zero-argument method named here,
+/// giving CPython-style property spelling for compiler-known prelude wrappers.
+/// Both the sema attribute path and the lowering attribute path consult this
+/// generically for any prelude struct. The `Thread`/`Barrier` entries are the
+/// synchronized threading accessors (#1412); the `Uuid` entries (#1956) are the
+/// CPython `uuid.UUID` read-only attributes — each name maps to the identically
+/// named `Uuid` method, so `u.hex` and `u.hex()` resolve to the same accessor.
+/// (`bytes` is a Zap type keyword and so cannot be an attribute name; the raw
+/// big-endian bytes stay `u.to_bytes()` — see the `Uuid` prelude comment.)
 pub fn threading_property_getter(wrapper: &str, name: &str) -> Option<&'static str> {
     match (wrapper, name) {
         ("Thread", "ident") => Some("_get_ident"),
@@ -4505,6 +4574,21 @@ pub fn threading_property_getter(wrapper: &str, name: &str) -> Option<&'static s
         ("Barrier", "parties") => Some("_get_parties"),
         ("Barrier", "n_waiting") => Some("_get_n_waiting"),
         ("Barrier", "broken") => Some("_get_broken"),
+        ("Uuid", "hex") => Some("hex"),
+        ("Uuid", "urn") => Some("urn"),
+        ("Uuid", "version") => Some("version"),
+        ("Uuid", "variant") => Some("variant"),
+        ("Uuid", "int") => Some("int"),
+        ("Uuid", "bytes_le") => Some("bytes_le"),
+        ("Uuid", "fields") => Some("fields"),
+        ("Uuid", "time_low") => Some("time_low"),
+        ("Uuid", "time_mid") => Some("time_mid"),
+        ("Uuid", "time_hi_version") => Some("time_hi_version"),
+        ("Uuid", "clock_seq_hi_variant") => Some("clock_seq_hi_variant"),
+        ("Uuid", "clock_seq_low") => Some("clock_seq_low"),
+        ("Uuid", "clock_seq") => Some("clock_seq"),
+        ("Uuid", "node") => Some("node"),
+        ("Uuid", "time") => Some("time"),
         _ => None,
     }
 }

@@ -426,14 +426,39 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("url", "parse_query_first", &["q"]),
     ("url", "encode_query_multi", &["d"]),
     ("url", "join", &["base", "ref"]),
-    // ---- uuid (ticket #975, D-0232/D-0233): namespaced UUIDs + parse ----
-    // The generators (uuid4/uuid7/uuid1/nil/max/namespace_*) take no args, so no
-    // row. `nanoid` stays positional (its 0/1/2-arg forms bind different
-    // parameters, which the positional binder cannot express). `uuid3`/`uuid5`
-    // and `parse` are keyword-capable.
-    ("uuid", "uuid3", &["ns", "name"]),
-    ("uuid", "uuid5", &["ns", "name"]),
+    // ---- uuid (ticket #975, D-0232/D-0233; Python-parity #1958) ----
+    // uuid4/uuid7/nil/max/namespace_*/getnode take no args, so no row. `nanoid`
+    // stays positional (its 0/1/2-arg forms bind different parameters, which the
+    // positional binder cannot express). `uuid3`/`uuid5` use CPython's keyword
+    // names `namespace`/`name`. The time-based generators and the constructors
+    // mirror CPython's keyword surface; their omittable interior parameters carry
+    // an `Omitted` default (see SEAM_METHOD_DEFAULTS) so a later keyword binds.
+    // CPython's `UUID(bytes=...)` keyword collides with the `bytes` type keyword,
+    // so the byte sources are `from_bytes`/`from_bytes_le`/`from_int`/
+    // `from_fields` (see the module docs for the recorded decision).
+    ("uuid", "uuid3", &["namespace", "name"]),
+    ("uuid", "uuid5", &["namespace", "name"]),
+    ("uuid", "uuid1", &["node", "clock_seq"]),
+    ("uuid", "uuid6", &["node", "clock_seq"]),
+    ("uuid", "uuid8", &["a", "b", "c"]),
     ("uuid", "parse", &["s"]),
+    ("uuid", "UUID", &["hex", "version"]),
+    ("uuid", "from_bytes", &["data", "version"]),
+    ("uuid", "from_bytes_le", &["bytes_le", "version"]),
+    ("uuid", "from_int", &["value", "version"]),
+    (
+        "uuid",
+        "from_fields",
+        &[
+            "time_low",
+            "time_mid",
+            "time_hi_version",
+            "clock_seq_hi_variant",
+            "clock_seq_low",
+            "node",
+            "version",
+        ],
+    ),
     // ---- io (ticket #97): raw fd I/O ----
     ("io", "open", &["path", "mode"]),
     ("io", "read", &["fd", "n"]),
@@ -779,6 +804,16 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    // uuid time-based generators (#1957): `node` (uuid1/uuid6) and `a`/`b`
+    // (uuid8) precede a later optional, so each must fill with the omitted-seam
+    // marker when a caller supplies only a following keyword (e.g.
+    // `uuid.uuid1(clock_seq=2)` or `uuid.uuid8(c=...)`); the lowering reads the
+    // marker as "draw this part randomly". The trailing `clock_seq` / `c` /
+    // `version` are left absent when omitted.
+    ("uuid", "uuid1", "node", SeamDefault::Omitted),
+    ("uuid", "uuid6", "node", SeamDefault::Omitted),
+    ("uuid", "uuid8", "a", SeamDefault::Omitted),
+    ("uuid", "uuid8", "b", SeamDefault::Omitted),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),
