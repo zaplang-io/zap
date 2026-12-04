@@ -7,6 +7,12 @@
 # is a fast-follow, because a `container:` job can only pull an image that is
 # already published (see CI_DOCKER_IMAGES/README.md → Rollout).
 #
+# The image is MULTI-ARCH (linux/amd64 + linux/arm64, issue #2306): the amd64
+# manifest serves the `full`/`ffi-asan` legs and the arm64 manifest serves the
+# aarch64 `arm64` leg, so NO Linux CI leg installs a compiler toolchain from a
+# third-party mirror at run time. The arm64 image is built under QEMU emulation
+# on the amd64 runner (see the setup-qemu step) and both arches are smoke-tested.
+#
 # This workflow is SEPARATE from ci.yml and OFF the required `CI gate`
 # (publishing an image is not a PR gate). It is PATH-SCOPED: it triggers only
 # when the image definition changes, so it never burns action minutes on
@@ -56,6 +62,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.3.0
 
+      # Register QEMU binfmt handlers so this amd64 runner can build AND run the
+      # linux/arm64 image (needed for the arm64 smoke test and the multi-arch
+      # publish below). #2306.
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
@@ -79,43 +93,70 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-,enable={{is_default_branch}}
 
-      # Build once and load into the local daemon so the smoke test runs against
-      # the exact image. GitHub Actions layer cache reuses the expensive LLVM +
-      # Rust layers across runs.
-      - name: Build image (load for smoke test)
+      # Build each arch into the local daemon so the smoke test runs against the
+      # exact image. `load: true` can only load a SINGLE platform, so amd64 and
+      # arm64 are built as separate load steps here; the publish step below does
+      # one combined multi-arch build+push. The GitHub Actions layer cache (scope
+      # zap-ci) is shared across all three builds, so the expensive LLVM + Rust
+      # layers are built once per arch and reused by the push, not rebuilt.
+      - name: Build image — linux/amd64 (load for smoke test)
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: CI_DOCKER_IMAGES
+          platforms: linux/amd64
           load: true
-          tags: zap-ci-local:smoke
+          tags: zap-ci-local:smoke-amd64
           cache-from: type=gha,scope=zap-ci
           cache-to: type=gha,mode=max,scope=zap-ci
 
-      # Prove the baked toolchain is present and coherent: Rust (+ clippy),
-      # clang-18 / llvm-config at the 18.1 series, Node, git, and that
-      # LLVM_SYS_180_PREFIX points at a real LLVM 18.
-      - name: Smoke test the image
+      # arm64 builds and runs under QEMU emulation (setup-qemu above). The LLVM +
+      # Rust layers are SLOW to build emulated the first time, then layer-cached
+      # across runs. If the emulated build time becomes painful, split this to a
+      # native `ubuntu-24.04-arm` build leg + a `docker manifest` merge (#2306).
+      - name: Build image — linux/arm64 (load for smoke test)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: CI_DOCKER_IMAGES
+          platforms: linux/arm64
+          load: true
+          tags: zap-ci-local:smoke-arm64
+          cache-from: type=gha,scope=zap-ci
+          cache-to: type=gha,mode=max,scope=zap-ci
+
+      # Prove the baked toolchain is present and coherent on BOTH arches: Rust
+      # (+ clippy), clang-18 / llvm-config at the 18.1 series, lld, mold, Node,
+      # git, and that LLVM_SYS_180_PREFIX points at a real LLVM 18. The arm64
+      # image runs under QEMU binfmt. Confirms every pinned apt package (incl.
+      # libopenblas-dev, liblapacke-dev, mold, sccache) resolved on arm64/noble.
+      - name: Smoke test the image (both arches)
         run: |
           set -euxo pipefail
-          run() { docker run --rm zap-ci-local:smoke bash -lc "$1"; }
-          run 'rustc --version'
-          run 'cargo --version'
-          run 'cargo clippy --version'
-          run 'test "$(/usr/lib/llvm-18/bin/llvm-config --version | cut -d. -f1-2)" = "18.1"'
-          run 'clang-18 --version'
-          run '/usr/lib/llvm-18/bin/ld.lld --version'
-          run 'mold --version'
-          run 'node --version'
-          run 'git --version'
-          run 'test -x "$LLVM_SYS_180_PREFIX/bin/llvm-config"'
+          run() { docker run --rm "$IMG" bash -lc "$1"; }
+          for IMG in zap-ci-local:smoke-amd64 zap-ci-local:smoke-arm64; do
+            echo "::group::smoke $IMG"
+            run 'rustc --version'
+            run 'cargo --version'
+            run 'cargo clippy --version'
+            run 'test "$(/usr/lib/llvm-18/bin/llvm-config --version | cut -d. -f1-2)" = "18.1"'
+            run 'clang-18 --version'
+            run '/usr/lib/llvm-18/bin/ld.lld --version'
+            run 'mold --version'
+            run 'sccache --version'
+            run 'node --version'
+            run 'git --version'
+            run 'test -x "$LLVM_SYS_180_PREFIX/bin/llvm-config"'
+            echo "::endgroup::"
+          done
 
-      # Publish only on main. Fully cache-hits the build above, so this re-tags
-      # and pushes rather than rebuilding.
-      - name: Build and push to GHCR
+      # Publish only on main, as a single multi-arch manifest (amd64 + arm64).
+      # Fully cache-hits the per-arch builds above (shared gha scope), so this
+      # assembles the manifest and pushes rather than rebuilding.
+      - name: Build and push to GHCR (multi-arch)
         if: github.event_name != 'pull_request'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: CI_DOCKER_IMAGES
+          platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

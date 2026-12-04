@@ -1,10 +1,13 @@
 # CI toolchain base image
 
-**Image:** `ghcr.io/zaplang-io/zap-ci` · **Issue:** [#854](https://github.com/zaplang-io/zap/issues/854) (folds in [#296](https://github.com/zaplang-io/zap/issues/296)) · **Platform:** Linux x86_64
+**Image:** `ghcr.io/zaplang-io/zap-ci` · **Issue:** [#854](https://github.com/zaplang-io/zap/issues/854) (folds in [#296](https://github.com/zaplang-io/zap/issues/296); multi-arch per [#2306](https://github.com/zaplang-io/zap/issues/2306)) · **Platform:** Linux **multi-arch** (`linux/amd64` + `linux/arm64`)
 
 The build environment Zap's Linux CI runs **inside**. It bakes the full LLVM 18
-+ Rust + C-dependency toolchain so the `full` CI leg no longer installs LLVM and
++ Rust + C-dependency toolchain so the Linux CI legs no longer install LLVM and
 the C headers from third-party mirrors (apt.llvm.org and friends) on every job.
+It is published as a single multi-arch manifest, so the amd64 legs
+(`full`/`ffi-asan`) and the aarch64 `arm64` leg all pull one `:latest` tag and
+Docker selects the right arch.
 
 ## Why
 
@@ -49,11 +52,15 @@ action minutes on unrelated PRs.
 | Event | Behaviour |
 | --- | --- |
 | **PR** touching `CI_DOCKER_IMAGES/**` | Build the image and smoke-test it — **no push** (validate the Dockerfile only). |
-| **Push to `main`** | Build, smoke-test, and push `:latest` **and** `:sha-<short>` to `ghcr.io/zaplang-io/zap-ci`. |
+| **Push to `main`** | Build, smoke-test, and push a multi-arch `:latest` **and** `:sha-<short>` manifest (amd64 + arm64) to `ghcr.io/zaplang-io/zap-ci`. |
 
-The smoke test runs the built image and checks the toolchain reports itself
-(`rustc`, `cargo clippy`, `clang-18`, `llvm-config`, `node`, `git`, and that
-`LLVM_SYS_180_PREFIX` points at a real LLVM 18).
+Both arches are built (amd64 natively, arm64 under QEMU emulation via
+`docker/setup-qemu-action`) and each is smoke-tested: the test runs the built
+image and checks the toolchain reports itself (`rustc`, `cargo clippy`,
+`clang-18`, `llvm-config`, `mold`, `sccache`, `node`, `git`, and that
+`LLVM_SYS_180_PREFIX` points at a real LLVM 18). The arm64 emulated build is
+slow the first time and then layer-cached; if it becomes painful it can be split
+to a native `ubuntu-24.04-arm` build leg + a manifest merge.
 
 > **Local Docker is intentionally not used** — this project's dev environment
 > cannot build Docker images locally, so the Dockerfile is authored and
@@ -61,20 +68,22 @@ The smoke test runs the built image and checks the toolchain reports itself
 
 ## How CI consumes it
 
-The Linux `full` leg (LLVM 18 + codegen + goldens) in `.github/workflows/ci.yml`
-runs as `container: ghcr.io/zaplang-io/zap-ci:latest` and **drops** its per-job
-LLVM + C-dep install and its per-job `rustup` install. Zap CI always pulls
-**`:latest`**; the `:sha-<short>` tag exists only if we later want to pin a leg
-to an exact image for reproducibility.
+The Linux `full` / `ffi-asan` legs (amd64) and the `arm64` leg (aarch64) in
+`.github/workflows/ci.yml` run as `container: ghcr.io/zaplang-io/zap-ci:latest`
+and **drop** their per-job LLVM + C-dep install and `rustup` install — Docker
+pulls the arch-matching manifest from the multi-arch `:latest`. Zap CI always
+pulls **`:latest`**; the `:sha-<short>` tag exists only if we later want to pin a
+leg to an exact image for reproducibility.
 
 > **Rollout (bootstrap order).** A `container:` job can only pull an image that
 > already exists in the registry, but this image is published *on merge to
-> `main`*. So the image and the `full`-leg flip cannot land in one green PR: the
-> flip's CI would try to pull an image that does not exist yet. The image +
-> this workflow land first (this folder); the `full`-leg flip in `ci.yml` is a
-> fast-follow that goes green once `:latest` is live and readable by Actions
-> (the consuming job authenticates to GHCR with the repo `GITHUB_TOKEN` +
-> `packages: read`).
+> `main`*. So an image change and a `container:`-flip cannot land in one green
+> PR: the flip's CI would try to pull an image (or an arch manifest) that does
+> not exist yet. The same split used for the amd64 `full` flip (#854) applies to
+> the arm64 flip (#2306): the multi-arch image change lands first, then the
+> `ci.yml` `arm64` `container:` flip is a fast-follow that goes green once the
+> multi-arch `:latest` is live and readable by Actions (the consuming job
+> authenticates to GHCR with the repo `GITHUB_TOKEN` + `packages: read`).
 
 ### Tags
 
@@ -86,11 +95,12 @@ to an exact image for reproducibility.
 - **`host` (no-LLVM leg)** stays on the bare runner: it exists to prove the
   default members build and test **without** LLVM, and it installs no LLVM / C
   deps, so it is not a hang source.
-- **`arm64` (aarch64)** stays on the bare runner: this image is x86_64 only
-  (#854 is Linux x86_64 scoped); a multi-arch builder image is a future
-  follow-up.
+- **`arm64` (aarch64)** now runs inside this image too (the arm64 manifest of
+  the multi-arch `:latest`, #2306) and no longer apt-installs the toolchain.
 - **macOS / Windows** legs keep their own toolchain setup — a Linux container
-  cannot serve them (out of scope, tracked separately).
+  cannot serve them (out of scope, tracked separately). Windows no longer hits
+  the MSYS2 mirror per run either: its `setup-msys2` steps cache the MinGW
+  packages in the GitHub Actions cache (#2305).
 
 ## Updating the image
 
