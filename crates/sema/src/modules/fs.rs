@@ -131,8 +131,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // Filesystem gaps (#968, D-0211).
         // Metadata: `stat` returns the prelude `Stat` value struct; `mtime` an int.
+        // `stat(path, follow_symlinks=True)` / `lstat(path)` take one snapshot
+        // syscall (#1781); the optional bool selects stat vs lstat.
         "stat" => {
-            expect_argc(checker, "fs", method, args, 1, span);
+            expect_typed_args(checker, "fs", method, args, 1, &[Ty::Str, Ty::Bool], span);
+            Ty::Named("Stat".to_string())
+        }
+        "lstat" => {
+            expect_typed_args(checker, "fs", method, args, 1, &[Ty::Str], span);
             Ty::Named("Stat".to_string())
         }
         "mtime" => {

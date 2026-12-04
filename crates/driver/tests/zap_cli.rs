@@ -80,7 +80,11 @@ fn os_calls_infer_prelude_result_types_without_annotations() {
         (
             "directory",
             "import os\ndef main():\n    print(os.stat(\".\").is_dir)\n    print(len(os.scandir()))\n",
-            &["zap_fs_stat_size", "zap_fs_scandir"][..],
+            // os.stat lowers to the one-syscall snapshot handle (#1781):
+            // zap_fs_stat_open opens it and the per-field f_* getters read it
+            // back (here zap_fs_stat_f_size), replacing the old per-field
+            // zap_fs_stat_size call.
+            &["zap_fs_stat_open", "zap_fs_stat_f_size", "zap_fs_scandir"][..],
         ),
     ] {
         let source = dir.join(format!("{name}.zap"));

@@ -388,6 +388,16 @@ value struct UrlParts:
     str query
     str fragment
 
+# os.stat_result / fs.stat (#968, D-0211; extended for #1781). Built from ONE
+# stat(2)/lstat(2) snapshot (the lowering reads every field from one cached
+# handle). Field names follow the existing Zap convention (no Python `st_`
+# prefix). Times are exposed as integer whole seconds (mtime/ctime/atime) AND
+# integer nanoseconds (mtime_ns/ctime_ns/atime_ns) rather than a lossy float —
+# this mirrors Python's precise `st_*_ns` form. `is_symlink` reflects the stat
+# that was performed: `fs.stat`/`os.stat` follow symlinks, so it is False for a
+# followed link; `fs.lstat`/`os.lstat` do not, so it is True for a symlink.
+# Fields 0..6 are the original #968 layout (unchanged indices); 7..15 are the
+# #1781 additions. The field order here IS the lowering's FieldSet index order.
 value struct Stat:
     int64 size
     int64 mtime
@@ -396,16 +406,54 @@ value struct Stat:
     bool is_dir
     bool is_file
     bool is_symlink
+    int64 atime
+    int64 mtime_ns
+    int64 ctime_ns
+    int64 atime_ns
+    int64 ino
+    int64 dev
+    int64 nlink
+    int64 uid
+    int64 gid
 
-# One entry from fs.scandir (#1032, D-0224): the entry name plus its type, taken
-# from readdir's d_type where available (no per-entry stat). A reference struct
-# (a heap object), so a `list[DirEntry]` holds pointers — built element by element
-# in the lowering (crates/ir/src/lower.rs), the `http.req_headers` pattern. Field
-# order matches that lowering.
+# One entry from fs.scandir (#1032, D-0224; extended for #1781): the entry name,
+# its cached type, its full `path` (the scandir argument joined with the name),
+# and whether the entry itself is a symlink — all from the one directory read (no
+# per-entry stat in the common case). `is_dir`/`is_file`/`is_symlink` are FIELDS
+# (an eager snapshot), not Python's methods: write `e.is_dir`, not `e.is_dir()`.
+# `stat()` and `inode()` ARE methods (they may touch the filesystem). A reference
+# struct (a heap object), so a `list[DirEntry]` holds pointers — built element by
+# element in the lowering. Field order matches that lowering.
 struct DirEntry:
     str name
     bool is_dir
     bool is_file
+    str path
+    bool is_symlink
+
+    # Metadata of the entry's target, following symlinks (Python DirEntry.stat()
+    # default). One stat(2) at call time — the fields above stay the cheap
+    # directory-read snapshot.
+    def stat(self) -> Stat:
+        return fs.stat(self.path)
+
+    # The entry's own inode number, without following a symlink (Python
+    # DirEntry.inode()).
+    def inode(self) -> int64:
+        return fs.lstat(self.path).ino
+
+# os.uname() result (#1784): the five POSIX uname(2) fields, one snapshot.
+value struct UnameResult:
+    str sysname
+    str nodename
+    str release
+    str version
+    str machine
+
+# os.get_terminal_size() result (#1784): matches CPython os.terminal_size.
+value struct TerminalSize:
+    int64 columns
+    int64 lines
 
 enum Optional[T]:
     Some(T value)
@@ -4561,6 +4609,13 @@ fn references_prelude(module: &Module) -> bool {
         // os.stat and os.scandir share these prelude return types.
         "\"stat\"",
         "\"scandir\"",
+        // os system-query result structs (#1784): os.uname() -> UnameResult,
+        // os.get_terminal_size() -> TerminalSize. Injected for any program that
+        // names the query method or the struct directly.
+        "\"UnameResult\"",
+        "\"uname\"",
+        "\"TerminalSize\"",
+        "\"get_terminal_size\"",
         // The `fs.scandir` directory entry (#1032, D-0224): the `DirEntry` value
         // struct ships in the prelude, injected for any program that names the
         // struct (`fs` already covers `fs.scandir`/`fs.walk`/`fs.copytree`).
@@ -5229,20 +5284,18 @@ impl Parser {
     /// types (I#154 Fork O), so `opt.None` / `case Optional.None:` must read it as
     /// a member rather than the null literal.
     fn member_name(&mut self, what: &str) -> String {
-        if self.is_kw(Keyword::None) {
+        if let TokenKind::Keyword(k) = self.peek() {
+            // After a `.`, a member name is unambiguous, so ANY keyword is
+            // accepted as the member/method name (#1782: `os.close`, where
+            // `close` is the channel-close keyword and would otherwise fail to
+            // parse). This generalises the earlier narrow allowance for `None`
+            // and the built-in nominal type names (#1237: `ContextVar.set`). It
+            // is scoped to the `.name` postfix / qualified-pattern positions, the
+            // only callers of `member_name`; a bare keyword elsewhere is still a
+            // keyword. See docs/GRAMMAR.ebnf (member-name production).
+            let name = k.as_str().to_string();
             self.bump();
-            "None".to_string()
-        } else if let TokenKind::Keyword(k) = self.peek() {
-            // A built-in nominal type name (`set`, `list`, `str`, …) is a hard
-            // keyword in type position but unambiguous as a `.name` member, so it
-            // is accepted here as a member/method name (#1237: `ContextVar.set`).
-            if k.is_nominal_type() {
-                let name = k.as_str().to_string();
-                self.bump();
-                name
-            } else {
-                self.ident(what)
-            }
+            name
         } else {
             self.ident(what)
         }

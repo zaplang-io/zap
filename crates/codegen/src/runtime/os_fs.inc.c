@@ -39,15 +39,23 @@
 #include <wchar.h>
 #include <sys/stat.h>
 #if defined(ZAP_PLATFORM_POSIX)
-#include <poll.h>     /* poll: process streaming no-netpoller fallback           */
-#include <signal.h>   /* kill / SIGTERM / SIGKILL: process.run timeout + Popen    */
-#include <spawn.h>    /* posix_spawn: process.run (POSIX)                        */
-#include <sys/wait.h> /* waitpid                                                 */
-#include <termios.h>  /* tcgetattr / tcsetattr: sys.getpass echo toggle (#1684)  */
-#include <time.h>     /* nanosleep: process.run timeout poll                     */
+#include <poll.h>         /* poll: process streaming no-netpoller fallback       */
+#include <signal.h>       /* kill / SIGTERM / SIGKILL: process.run + os.kill     */
+#include <spawn.h>        /* posix_spawn: process.run + os.posix_spawn (POSIX)   */
+#include <sys/ioctl.h>    /* TIOCGWINSZ: os.get_terminal_size (#1784)            */
+#include <sys/time.h>     /* utimes fallback: os.utime (#1780)                   */
+#include <sys/utsname.h>  /* uname: os.uname (#1784)                             */
+#include <sys/wait.h>     /* waitpid: os.waitpid (#1783)                         */
+#include <termios.h>      /* tcgetattr / tcsetattr: sys.getpass echo toggle      */
+#include <time.h>         /* nanosleep: process.run timeout poll                 */
+#include <unistd.h>       /* fd ops, process identity (#1782/#1783)              */
 #endif
 #if defined(__APPLE__)
 #include <crt_externs.h> /* _NSGetArgc / _NSGetArgv */
+#endif
+#if defined(ZAP_PLATFORM_WINDOWS)
+#include <io.h>        /* _chmod / _access / _chsize / _umask (#1780/#1782)       */
+#include <sys/utime.h> /* _utime / struct _utimbuf: os.utime (#1780)              */
 #endif
 
 #if defined(ZAP_PLATFORM_POSIX)
@@ -1200,6 +1208,104 @@ int64_t zap_fs_stat_is_symlink(void *path_) {
 /* fs.mtime(path) -> int64 (seconds since the epoch). */
 int64_t zap_fs_mtime(void *path_) { return zap_fs_stat_mtime(path_); }
 
+/* fs.stat / os.stat / os.lstat / os.fstat snapshot (#1781). One stat(2)/lstat(2)/
+ * fstat(2) is cached in an opaque handle (a ZapStr buffer holding the raw
+ * `struct stat`); every field the prelude `Stat` struct carries is then read
+ * back from that one snapshot, so a file changing concurrently can no longer
+ * yield fields from different states (the pre-#1781 per-field re-stat bug). The
+ * `open` call is the throwing/validating gate; the getters never raise and never
+ * touch the filesystem. `is_symlink` is S_ISLNK of the cached mode, so it
+ * reflects the stat that was performed (follow -> False for a link target;
+ * lstat -> True for a symlink), matching Python's `stat.S_ISLNK(st.st_mode)`. */
+#if defined(__APPLE__)
+#define ZAP_NSEC_MTIM(s) ((long)(s)->st_mtimespec.tv_nsec)
+#define ZAP_NSEC_CTIM(s) ((long)(s)->st_ctimespec.tv_nsec)
+#define ZAP_NSEC_ATIM(s) ((long)(s)->st_atimespec.tv_nsec)
+#elif defined(ZAP_PLATFORM_WINDOWS)
+#define ZAP_NSEC_MTIM(s) ((void)(s), 0L)
+#define ZAP_NSEC_CTIM(s) ((void)(s), 0L)
+#define ZAP_NSEC_ATIM(s) ((void)(s), 0L)
+#else
+#define ZAP_NSEC_MTIM(s) ((long)(s)->st_mtim.tv_nsec)
+#define ZAP_NSEC_CTIM(s) ((long)(s)->st_ctim.tv_nsec)
+#define ZAP_NSEC_ATIM(s) ((long)(s)->st_atim.tv_nsec)
+#endif
+
+static int64_t zap_stat_ns(int64_t sec, long nsec) {
+    return sec * 1000000000LL + (int64_t)nsec;
+}
+
+/* Allocate a stat handle from a filled `struct stat`. The ZapStr data buffer is
+ * >=8-byte aligned (it already backs int64/reader handles), so the cast is
+ * sound. */
+static void *zap_fs_stat_alloc(const struct stat *st) {
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(struct stat));
+    memcpy(h->data, st, sizeof *st);
+    return h;
+}
+static const struct stat *zap_statbuf(void *h) {
+    return (const struct stat *)(const void *)((ZapStr *)h)->data;
+}
+
+/* os.stat(path, follow_symlinks=True) / fs.stat / os.lstat (follow=0). */
+void *zap_fs_stat_open(void *path_, int64_t follow) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.stat");
+    struct stat st;
+    int rc;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)follow; /* no lstat on the MSVC CRT; symlink inspection is a follow-up */
+    rc = stat(path, &st);
+#else
+    rc = follow ? stat(path, &st) : lstat(path, &st);
+#endif
+    if (rc != 0) {
+        zap_sys_fail_path("os.stat", errno, path);
+    }
+    return zap_fs_stat_alloc(&st);
+}
+
+/* os.fstat(fd) (#1782): the stat of an open descriptor, same handle shape. */
+void *zap_fs_fstat_open(int64_t fd) {
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) {
+        zap_sys_fail_errno("os.fstat", errno);
+    }
+    return zap_fs_stat_alloc(&st);
+}
+
+int64_t zap_fs_stat_f_size(void *h) { return (int64_t)zap_statbuf(h)->st_size; }
+int64_t zap_fs_stat_f_mtime(void *h) { return (int64_t)zap_statbuf(h)->st_mtime; }
+int64_t zap_fs_stat_f_ctime(void *h) { return (int64_t)zap_statbuf(h)->st_ctime; }
+int64_t zap_fs_stat_f_atime(void *h) { return (int64_t)zap_statbuf(h)->st_atime; }
+int64_t zap_fs_stat_f_mode(void *h) { return (int64_t)zap_statbuf(h)->st_mode; }
+int64_t zap_fs_stat_f_nlink(void *h) { return (int64_t)zap_statbuf(h)->st_nlink; }
+int64_t zap_fs_stat_f_uid(void *h) { return (int64_t)zap_statbuf(h)->st_uid; }
+int64_t zap_fs_stat_f_gid(void *h) { return (int64_t)zap_statbuf(h)->st_gid; }
+int64_t zap_fs_stat_f_ino(void *h) { return (int64_t)zap_statbuf(h)->st_ino; }
+int64_t zap_fs_stat_f_dev(void *h) { return (int64_t)zap_statbuf(h)->st_dev; }
+int64_t zap_fs_stat_f_mtime_ns(void *h) {
+    const struct stat *s = zap_statbuf(h);
+    return zap_stat_ns((int64_t)s->st_mtime, ZAP_NSEC_MTIM(s));
+}
+int64_t zap_fs_stat_f_ctime_ns(void *h) {
+    const struct stat *s = zap_statbuf(h);
+    return zap_stat_ns((int64_t)s->st_ctime, ZAP_NSEC_CTIM(s));
+}
+int64_t zap_fs_stat_f_atime_ns(void *h) {
+    const struct stat *s = zap_statbuf(h);
+    return zap_stat_ns((int64_t)s->st_atime, ZAP_NSEC_ATIM(s));
+}
+int64_t zap_fs_stat_f_is_dir(void *h) { return S_ISDIR(zap_statbuf(h)->st_mode) ? 1 : 0; }
+int64_t zap_fs_stat_f_is_file(void *h) { return S_ISREG(zap_statbuf(h)->st_mode) ? 1 : 0; }
+int64_t zap_fs_stat_f_is_symlink(void *h) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)h;
+    return 0;
+#else
+    return S_ISLNK(zap_statbuf(h)->st_mode) ? 1 : 0;
+#endif
+}
+
 /* fs.rename(src, dst): atomic within a filesystem (POSIX rename). */
 void zap_fs_rename(void *src_, void *dst_) {
     char *src = zap_sys_cstr((const ZapStr *)src_, "fs.rename");
@@ -1764,14 +1870,18 @@ void zap_fs_copytree(void *src_, void *dst_) {
  * `d_type` where the filesystem provides it — no per-entry stat in the common
  * case. */
 typedef struct {
-    void *names; /* ZapList[str] */
-    void *kinds; /* ZapList[i64]: 1 dir / 2 file / 0 other */
+    void *names; /* ZapList[str]                                                */
+    void *kinds; /* ZapList[i64]: 1 dir / 2 file / 0 other                       */
+    void *links; /* ZapList[i64]: 1 if the entry itself is a symlink (#1781)     */
+    void *paths; /* ZapList[str]: scandir arg joined with the name (#1781)       */
 } ZapScan;
 static const int32_t zap_off_scan[] = {
     (int32_t)offsetof(ZapScan, names),
     (int32_t)offsetof(ZapScan, kinds),
+    (int32_t)offsetof(ZapScan, links),
+    (int32_t)offsetof(ZapScan, paths),
 };
-static const ZapTypeDesc zap_desc_scan = {(int64_t)sizeof(ZapScan), ZAP_TD_PRECISE, 2,
+static const ZapTypeDesc zap_desc_scan = {(int64_t)sizeof(ZapScan), ZAP_TD_PRECISE, 4,
                                           zap_off_scan};
 
 void *zap_fs_scandir(void *path_) {
@@ -1783,23 +1893,34 @@ void *zap_fs_scandir(void *path_) {
     }
     void *names = zap_list_new();
     void *kinds = zap_list_new();
+    void *links = zap_list_new();
+    void *paths = zap_list_new();
     for (int64_t i = 0; i < n; i++) {
         zap_list_push_ptr(names, zap_str_new(recs[i].name, (int64_t)strlen(recs[i].name)));
         zap_list_push_i64(kinds, (int64_t)recs[i].kind);
+        zap_list_push_i64(links, (int64_t)(recs[i].linked ? 1 : 0));
+        const char *full = zap_fs_child_path(path, recs[i].name);
+        zap_list_push_ptr(paths, zap_str_new(full, (int64_t)strlen(full)));
     }
     zap_fs_dirrecs_free(recs, n);
     ZapScan *s = (ZapScan *)zap_obj(&zap_desc_scan);
     s->names = names;
     s->kinds = kinds;
+    s->links = links;
+    s->paths = paths;
     return s;
 }
 int64_t zap_fs_scandir_count(void *h) { return zap_list_len(((ZapScan *)h)->names); }
 void *zap_fs_scandir_name(void *h, int64_t i) { return zap_list_get_ptr(((ZapScan *)h)->names, i); }
+void *zap_fs_scandir_path(void *h, int64_t i) { return zap_list_get_ptr(((ZapScan *)h)->paths, i); }
 int64_t zap_fs_scandir_is_dir(void *h, int64_t i) {
     return zap_list_get_i64(((ZapScan *)h)->kinds, i) == 1;
 }
 int64_t zap_fs_scandir_is_file(void *h, int64_t i) {
     return zap_list_get_i64(((ZapScan *)h)->kinds, i) == 2;
+}
+int64_t zap_fs_scandir_is_symlink(void *h, int64_t i) {
+    return zap_list_get_i64(((ZapScan *)h)->links, i);
 }
 
 /* Eager traversal handle with one parallel list per tuple field. */
@@ -4302,5 +4423,855 @@ void *zap_sys_stderr(void) {
 int64_t zap_sys_write(void *w_, void *data_) {
     int64_t fd = *(int64_t *)(void *)((ZapStr *)w_)->data;
     return zap_io_write(fd, data_);
+}
+
+/* ===========================================================================
+ * os: Python-parity gaps — epic #1776. Everything below mirrors CPython 3.13
+ * `os` semantics. POSIX-only syscalls are gated `#if defined(ZAP_PLATFORM_POSIX)`
+ * and raise `OSError` "not supported on Windows" on the MSVC/MinGW CRT, matching
+ * the existing os/fs surface (CPython makes those names AttributeError on
+ * Windows; Zap keeps the compile-time surface uniform and diverges at runtime —
+ * see docs/PYTHON_DIFFERENCES.md). Flag/mode constants that are libc-numeric
+ * (O_*, access modes) are Zap-STABLE codes (defined once in the lowering's
+ * const table) translated to the native values here, so a program is never
+ * built with a foreign libc's flag bits (the D-0211 portability policy).
+ * ========================================================================== */
+
+/* zap_crypto_random_bytes lives in crypto.inc.c, which is #include'd AFTER this
+ * fragment in the single runtime TU; forward-declare it so os.urandom can reuse
+ * the one audited CSPRNG rather than duplicate the entropy plumbing. */
+void *zap_crypto_random_bytes(int64_t n);
+
+static void zap_os_not_on_windows(const char *op) {
+    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "not supported on Windows");
+}
+
+/* --- #1784: system queries ------------------------------------------------- */
+
+/* os.cpu_count() -> int64: logical CPUs, or 0 when indeterminable (CPython
+ * returns None there; Zap has no None scalar, so 0 is the sentinel — doc). */
+int64_t zap_os_cpu_count(void) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int64_t)si.dwNumberOfProcessors;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 0;
+#endif
+}
+
+/* os.process_cpu_count() -> int64: CPUs usable by this process. Zap currently
+ * reports the logical-CPU count (it does not yet consult the CPU-affinity mask);
+ * an affinity-aware refinement is a documented follow-up. Matches CPython's own
+ * fallback when affinity is unavailable. */
+int64_t zap_os_process_cpu_count(void) { return zap_os_cpu_count(); }
+
+/* os.urandom(size) -> bytes: `size` cryptographically-random bytes from the OS
+ * CSPRNG. A negative size is a ValueError (CPython parity); zero yields b"". */
+void *zap_os_urandom(int64_t size) {
+    if (size < 0) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.urandom", "negative byte count");
+    }
+    return zap_crypto_random_bytes(size);
+}
+
+/* os.uname() -> UnameResult. One uname(2) cached in an opaque handle so the five
+ * field reads are a snapshot of one syscall. POSIX only. */
+void *zap_os_uname(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    struct utsname u;
+    if (uname(&u) != 0) {
+        zap_sys_fail_errno("os.uname", errno);
+    }
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(struct utsname));
+    memcpy(h->data, &u, sizeof u);
+    return h;
+#else
+    zap_os_not_on_windows("os.uname");
+    return NULL;
+#endif
+}
+#if defined(ZAP_PLATFORM_POSIX)
+static void *zap_os_uname_field(void *h, size_t off) {
+    const struct utsname *u = (const struct utsname *)(const void *)((ZapStr *)h)->data;
+    const char *f = (const char *)((const char *)u + off);
+    return zap_str_new(f, (int64_t)strlen(f));
+}
+void *zap_os_uname_sysname(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, sysname)); }
+void *zap_os_uname_nodename(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, nodename)); }
+void *zap_os_uname_release(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, release)); }
+void *zap_os_uname_version(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, version)); }
+void *zap_os_uname_machine(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, machine)); }
+#else
+void *zap_os_uname_sysname(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_nodename(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_release(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_version(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_machine(void *h) { (void)h; return zap_str_new("", 0); }
+#endif
+
+/* os.get_terminal_size(fd=1) -> TerminalSize. One query cached as two int64
+ * (columns, lines) in an opaque handle. Raises OSError when `fd` is not a
+ * terminal (CPython parity — os.get_terminal_size does NOT consult env, unlike
+ * shutil.get_terminal_size). */
+void *zap_os_term_open(int64_t fd) {
+    ZapStr *h = zap_str_alloc((int64_t)(2 * sizeof(int64_t)));
+    int64_t *slot = (int64_t *)(void *)h->data;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD which = (fd == 2) ? STD_ERROR_HANDLE : (fd == 0 ? STD_INPUT_HANDLE : STD_OUTPUT_HANDLE);
+    HANDLE con = GetStdHandle(which);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (con == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(con, &info)) {
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "os.get_terminal_size", "not a terminal");
+    }
+    slot[0] = (int64_t)(info.srWindow.Right - info.srWindow.Left + 1);
+    slot[1] = (int64_t)(info.srWindow.Bottom - info.srWindow.Top + 1);
+#else
+    struct winsize ws;
+    if (ioctl((int)fd, TIOCGWINSZ, &ws) != 0) {
+        zap_sys_fail_errno("os.get_terminal_size", errno);
+    }
+    slot[0] = (int64_t)ws.ws_col;
+    slot[1] = (int64_t)ws.ws_row;
+#endif
+    return h;
+}
+int64_t zap_os_term_columns(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0]; }
+int64_t zap_os_term_lines(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1]; }
+
+/* --- #1780: permission / ownership / link / timestamp -------------------- */
+
+/* os.chmod(path, mode): set the file mode bits. POSIX chmod; on Windows the CRT
+ * only tracks the read-only attribute, so the write bit (0o200) is mapped to
+ * _S_IWRITE (matching CPython's own Windows os.chmod). */
+void zap_os_chmod(void *path_, int64_t mode) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.chmod");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int wmode = (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD;
+    if (_chmod(path, wmode) != 0) {
+        zap_sys_fail_path("os.chmod", errno, path);
+    }
+#else
+    if (chmod(path, (mode_t)mode) != 0) {
+        zap_sys_fail_path("os.chmod", errno, path);
+    }
+#endif
+}
+
+/* os.access(path, mode) -> int64 0/1: real-uid access check. Never raises — any
+ * failure (including a bad path) is False, matching CPython. `mode` is a
+ * Zap-stable code (F_OK=0, X_OK=1, W_OK=2, R_OK=4), translated here to the
+ * native access() bits; Windows _access has no execute bit, so X_OK degrades to
+ * an existence check (CPython parity). */
+int64_t zap_os_access(void *path_, int64_t mode) {
+    const ZapStr *s = (const ZapStr *)path_;
+    if (zap_sys_has_nul(s)) {
+        return 0;
+    }
+    const char *path = zap_sys_cstr_copy(s);
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int nm = 0;
+    if (mode & 4) nm |= 4; /* R_OK */
+    if (mode & 2) nm |= 2; /* W_OK */
+    return _access(path, nm) == 0 ? 1 : 0;
+#else
+    int nm = (mode == 0) ? F_OK : 0;
+    if (mode & 4) nm |= R_OK;
+    if (mode & 2) nm |= W_OK;
+    if (mode & 1) nm |= X_OK;
+    return access(path, nm) == 0 ? 1 : 0;
+#endif
+}
+
+/* os.chown(path, uid, gid): change ownership. POSIX only. */
+void zap_os_chown(void *path_, int64_t uid, int64_t gid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.chown");
+    if (chown(path, (uid_t)uid, (gid_t)gid) != 0) {
+        zap_sys_fail_path("os.chown", errno, path);
+    }
+#else
+    (void)path_;
+    (void)uid;
+    (void)gid;
+    zap_os_not_on_windows("os.chown");
+#endif
+}
+
+/* os.umask(mask) -> int64: set the process file-creation mask, returning the
+ * previous value. Available on both platforms (_umask on Windows). */
+int64_t zap_os_umask(int64_t mask) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return (int64_t)_umask((int)mask);
+#else
+    return (int64_t)umask((mode_t)mask);
+#endif
+}
+
+/* os.symlink(src, dst): create `dst` as a symlink to `src`. POSIX only. */
+void zap_os_symlink(void *src_, void *dst_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "os.symlink");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "os.symlink");
+    if (symlink(src, dst) != 0) {
+        zap_sys_fail_errno_paths("os.symlink", errno, src, dst);
+    }
+#else
+    (void)src_;
+    (void)dst_;
+    zap_os_not_on_windows("os.symlink");
+#endif
+}
+
+/* os.readlink(path) -> str: the target of a symlink. POSIX only. Grows the
+ * buffer until the link content fits (readlink does not NUL-terminate and
+ * returns the number of bytes written, truncated to the buffer size). */
+void *zap_os_readlink(void *path_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.readlink");
+    size_t cap = 256;
+    for (;;) {
+        char *buf = (char *)zap_buf((int64_t)cap);
+        ssize_t n = readlink(path, buf, cap);
+        if (n < 0) {
+            zap_sys_fail_path("os.readlink", errno, path);
+        }
+        if ((size_t)n < cap) {
+            return zap_str_new(buf, (int64_t)n);
+        }
+        cap *= 2; /* possibly truncated — retry with a larger buffer */
+    }
+#else
+    (void)path_;
+    zap_os_not_on_windows("os.readlink");
+    return NULL;
+#endif
+}
+
+/* os.link(src, dst): create `dst` as a hard link to `src`. POSIX only. */
+void zap_os_link(void *src_, void *dst_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "os.link");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "os.link");
+    if (link(src, dst) != 0) {
+        zap_sys_fail_errno_paths("os.link", errno, src, dst);
+    }
+#else
+    (void)src_;
+    (void)dst_;
+    zap_os_not_on_windows("os.link");
+#endif
+}
+
+/* os.utime(path, atime, mtime, now): set access/modification times (whole
+ * seconds). now != 0 sets both to the current time (the arity-1 os.utime(path)
+ * form), ignoring atime/mtime. */
+void zap_os_utime(void *path_, int64_t atime, int64_t mtime, int64_t now) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.utime");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    struct _utimbuf tb;
+    if (now) {
+        if (_utime(path, NULL) != 0) {
+            zap_sys_fail_path("os.utime", errno, path);
+        }
+        return;
+    }
+    tb.actime = (time_t)atime;
+    tb.modtime = (time_t)mtime;
+    if (_utime(path, &tb) != 0) {
+        zap_sys_fail_path("os.utime", errno, path);
+    }
+#else
+    if (now) {
+        if (utimensat(AT_FDCWD, path, NULL, 0) != 0) {
+            zap_sys_fail_path("os.utime", errno, path);
+        }
+        return;
+    }
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)atime;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = (time_t)mtime;
+    ts[1].tv_nsec = 0;
+    if (utimensat(AT_FDCWD, path, ts, 0) != 0) {
+        zap_sys_fail_path("os.utime", errno, path);
+    }
+#endif
+}
+
+/* os.truncate(path, length): set the file's size. */
+void zap_os_truncate(void *path_, int64_t length) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.truncate");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int fd = open(path, O_RDWR | ZAP_O_BINARY);
+    if (fd < 0) {
+        zap_sys_fail_path("os.truncate", errno, path);
+    }
+    int rc = _chsize_s(fd, (int64_t)length);
+    close(fd);
+    if (rc != 0) {
+        zap_sys_fail_path("os.truncate", rc, path);
+    }
+#else
+    if (truncate(path, (off_t)length) != 0) {
+        zap_sys_fail_path("os.truncate", errno, path);
+    }
+#endif
+}
+
+/* --- #1782: file-descriptor operations ----------------------------------- */
+
+/* Zap-stable os.open flag codes. These are NOT the host libc's O_* values; the
+ * low two bits are the access mode and the rest are feature bits, translated to
+ * native flags in zap_os_open. Keep in lockstep with the lowering const table
+ * (crates/ir/src/lower/modules/os.rs). */
+#define ZAP_OPEN_RDONLY 0
+#define ZAP_OPEN_WRONLY 1
+#define ZAP_OPEN_RDWR 2
+#define ZAP_OPEN_ACCMODE 3
+#define ZAP_OPEN_CREAT (1 << 6)
+#define ZAP_OPEN_EXCL (1 << 7)
+#define ZAP_OPEN_TRUNC (1 << 9)
+#define ZAP_OPEN_APPEND (1 << 10)
+#define ZAP_OPEN_NONBLOCK (1 << 11)
+#define ZAP_OPEN_SYNC (1 << 12)
+#define ZAP_OPEN_CLOEXEC (1 << 19)
+
+/* os.open(path, flags, mode=0o777) -> fd. Translates the Zap-stable flag set to
+ * native open() flags (O_BINARY added on Windows, as for io.open). */
+int64_t zap_os_open(void *path_, int64_t zflags, int64_t mode) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.open");
+    int acc = (int)(zflags & ZAP_OPEN_ACCMODE);
+    int flags = (acc == ZAP_OPEN_RDWR) ? O_RDWR : (acc == ZAP_OPEN_WRONLY ? O_WRONLY : O_RDONLY);
+    if (zflags & ZAP_OPEN_CREAT) flags |= O_CREAT;
+    if (zflags & ZAP_OPEN_EXCL) flags |= O_EXCL;
+    if (zflags & ZAP_OPEN_TRUNC) flags |= O_TRUNC;
+    if (zflags & ZAP_OPEN_APPEND) flags |= O_APPEND;
+#ifdef O_NONBLOCK
+    if (zflags & ZAP_OPEN_NONBLOCK) flags |= O_NONBLOCK;
+#endif
+#ifdef O_SYNC
+    if (zflags & ZAP_OPEN_SYNC) flags |= O_SYNC;
+#endif
+#ifdef O_CLOEXEC
+    if (zflags & ZAP_OPEN_CLOEXEC) flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags | ZAP_O_BINARY, (mode_t)mode);
+    if (fd < 0) {
+        zap_sys_fail_path("os.open", errno, path);
+    }
+    return (int64_t)fd;
+}
+
+/* os.read(fd, n) -> bytes: up to `n` bytes (b"" at EOF). Binary-safe (unlike
+ * io.read, which types its result str). */
+void *zap_os_read(int64_t fd, int64_t n) {
+    if (n < 0) {
+        n = 0;
+    }
+    char *buf = (char *)zap_buf(n > 0 ? n : 1);
+    ssize_t got;
+    do {
+        got = read((int)fd, buf, (size_t)n);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        zap_sys_fail_errno("os.read", errno);
+    }
+    return zap_str_new(buf, (int64_t)got);
+}
+
+/* os.write(fd, data) -> int64: bytes written (the whole buffer). */
+int64_t zap_os_write(int64_t fd, void *data_) { return zap_io_write(fd, data_); }
+
+/* os.close(fd). */
+void zap_os_close(int64_t fd) {
+    if (close((int)fd) != 0) {
+        zap_sys_fail_errno("os.close", errno);
+    }
+}
+
+/* os.lseek(fd, pos, how) -> int64 new offset. `how` is the Zap-stable
+ * SEEK_SET/CUR/END (0/1/2), translated to native whence (the C-standard values
+ * are 0/1/2 too, but translate explicitly for portability). */
+int64_t zap_os_lseek(int64_t fd, int64_t pos, int64_t how) {
+    int whence = (how == 1) ? SEEK_CUR : (how == 2 ? SEEK_END : SEEK_SET);
+    off_t r = lseek((int)fd, (off_t)pos, whence);
+    if (r == (off_t)-1) {
+        zap_sys_fail_errno("os.lseek", errno);
+    }
+    return (int64_t)r;
+}
+
+/* os.pipe() -> (r, w): a new pipe, returned via a 2-int64 handle the lowering
+ * reads into a tuple. */
+void *zap_os_pipe_open(void) {
+    int fds[2];
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (_pipe(fds, 4096, _O_BINARY) != 0) {
+        zap_sys_fail_errno("os.pipe", errno);
+    }
+#else
+    if (pipe(fds) != 0) {
+        zap_sys_fail_errno("os.pipe", errno);
+    }
+#endif
+    ZapStr *h = zap_str_alloc((int64_t)(2 * sizeof(int64_t)));
+    int64_t *slot = (int64_t *)(void *)h->data;
+    slot[0] = (int64_t)fds[0];
+    slot[1] = (int64_t)fds[1];
+    return h;
+}
+int64_t zap_os_pipe_r(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0]; }
+int64_t zap_os_pipe_w(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1]; }
+
+/* os.dup(fd) -> fd2; os.dup2(fd, fd2) -> fd2. */
+int64_t zap_os_dup(int64_t fd) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int r = _dup((int)fd);
+#else
+    int r = dup((int)fd);
+#endif
+    if (r < 0) {
+        zap_sys_fail_errno("os.dup", errno);
+    }
+    return (int64_t)r;
+}
+int64_t zap_os_dup2(int64_t fd, int64_t fd2) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int r = _dup2((int)fd, (int)fd2);
+    if (r != 0) {
+        zap_sys_fail_errno("os.dup2", errno);
+    }
+    return fd2;
+#else
+    int r = dup2((int)fd, (int)fd2);
+    if (r < 0) {
+        zap_sys_fail_errno("os.dup2", errno);
+    }
+    return (int64_t)r;
+#endif
+}
+
+/* os.fsync(fd): flush file data to disk. */
+void zap_os_fsync(int64_t fd) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (_commit((int)fd) != 0) {
+        zap_sys_fail_errno("os.fsync", errno);
+    }
+#else
+    if (fsync((int)fd) != 0) {
+        zap_sys_fail_errno("os.fsync", errno);
+    }
+#endif
+}
+
+/* os.ftruncate(fd, length): set the size of an open descriptor. */
+void zap_os_ftruncate(int64_t fd, int64_t length) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int rc = _chsize_s((int)fd, (int64_t)length);
+    if (rc != 0) {
+        zap_sys_fail_errno("os.ftruncate", rc);
+    }
+#else
+    if (ftruncate((int)fd, (off_t)length) != 0) {
+        zap_sys_fail_errno("os.ftruncate", errno);
+    }
+#endif
+}
+
+/* os.isatty(fd) -> int64 0/1 (reuses the io.isatty query; never raises). */
+int64_t zap_os_isatty(int64_t fd) { return zap_io_isatty(fd); }
+
+/* os.pread(fd, n, offset) -> bytes; os.pwrite(fd, data, offset) -> int64.
+ * Positioned, atomic I/O that does not move the descriptor offset. POSIX only. */
+void *zap_os_pread(int64_t fd, int64_t n, int64_t offset) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (n < 0) {
+        n = 0;
+    }
+    char *buf = (char *)zap_buf(n > 0 ? n : 1);
+    ssize_t got;
+    do {
+        got = pread((int)fd, buf, (size_t)n, (off_t)offset);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        zap_sys_fail_errno("os.pread", errno);
+    }
+    return zap_str_new(buf, (int64_t)got);
+#else
+    (void)fd;
+    (void)n;
+    (void)offset;
+    zap_os_not_on_windows("os.pread");
+    return NULL;
+#endif
+}
+int64_t zap_os_pwrite(int64_t fd, void *data_, int64_t offset) {
+#if defined(ZAP_PLATFORM_POSIX)
+    ZapStr *s = (ZapStr *)data_;
+    size_t off = 0;
+    while (off < (size_t)s->len) {
+        ssize_t w = pwrite((int)fd, s->data + off, (size_t)s->len - off, (off_t)offset + (off_t)off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            zap_sys_fail_errno("os.pwrite", errno);
+        }
+        off += (size_t)w;
+    }
+    return (int64_t)off;
+#else
+    (void)fd;
+    (void)data_;
+    (void)offset;
+    zap_os_not_on_windows("os.pwrite");
+    return 0;
+#endif
+}
+
+/* --- #1783: process identity, signalling and wait ------------------------- */
+
+/* The credential, session and signal calls are POSIX with no portable Windows
+ * equivalent, so on Windows they raise OSError (not supported) via
+ * zap_os_not_on_windows. os._exit / os.abort map to the C-library primitives on
+ * every platform. Signal numbers are the raw POSIX numbers the caller passes
+ * (0 is a liveness probe), the same ints the process module uses for
+ * terminate(15) / kill(9). */
+
+int64_t zap_os_getppid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getppid();
+#else
+    zap_os_not_on_windows("os.getppid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_getuid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getuid();
+#else
+    zap_os_not_on_windows("os.getuid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_geteuid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)geteuid();
+#else
+    zap_os_not_on_windows("os.geteuid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_getgid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getgid();
+#else
+    zap_os_not_on_windows("os.getgid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_getegid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getegid();
+#else
+    zap_os_not_on_windows("os.getegid");
+    return 0;
+#endif
+}
+
+/* os.getgroups() -> list[int64]: the process's supplementary group ids. */
+void *zap_os_getgroups(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    int n = getgroups(0, NULL);
+    if (n < 0) {
+        zap_sys_fail_errno("os.getgroups", errno);
+    }
+    void *out = zap_list_new();
+    if (n > 0) {
+        gid_t *buf = (gid_t *)malloc((size_t)n * sizeof(gid_t));
+        if (!buf) {
+            zap_sys_fail_typed(ZAP_EXC_MEMORY_ERROR, "os.getgroups", "out of memory");
+        }
+        int m = getgroups(n, buf);
+        if (m < 0) {
+            int saved = errno;
+            free(buf);
+            zap_sys_fail_errno("os.getgroups", saved);
+        }
+        for (int i = 0; i < m; i++) {
+            zap_list_push_i64(out, (int64_t)buf[i]);
+        }
+        free(buf);
+    }
+    return out;
+#else
+    zap_os_not_on_windows("os.getgroups");
+    return NULL;
+#endif
+}
+
+/* os.getlogin() -> str: the login name of the controlling terminal. Uses the
+ * reentrant getlogin_r (plain getlogin shares a static buffer). */
+void *zap_os_getlogin(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    char buf[256];
+    int rc = getlogin_r(buf, sizeof(buf));
+    if (rc != 0) {
+        zap_sys_fail_errno("os.getlogin", rc);
+    }
+    return zap_str_new(buf, (int64_t)strlen(buf));
+#else
+    zap_os_not_on_windows("os.getlogin");
+    return NULL;
+#endif
+}
+
+/* os.getpgid(pid) -> int64: pid 0 means the calling process (POSIX). */
+int64_t zap_os_getpgid(int64_t pid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    pid_t r = getpgid((pid_t)pid);
+    if (r < 0) {
+        zap_sys_fail_errno("os.getpgid", errno);
+    }
+    return (int64_t)r;
+#else
+    (void)pid;
+    zap_os_not_on_windows("os.getpgid");
+    return 0;
+#endif
+}
+
+/* os.setsid() -> int64: start a new session, returning its id. */
+int64_t zap_os_setsid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    pid_t r = setsid();
+    if (r < 0) {
+        zap_sys_fail_errno("os.setsid", errno);
+    }
+    return (int64_t)r;
+#else
+    zap_os_not_on_windows("os.setsid");
+    return 0;
+#endif
+}
+
+void zap_os_setuid(int64_t uid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (setuid((uid_t)uid) != 0) {
+        zap_sys_fail_errno("os.setuid", errno);
+    }
+#else
+    (void)uid;
+    zap_os_not_on_windows("os.setuid");
+#endif
+}
+
+void zap_os_setgid(int64_t gid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (setgid((gid_t)gid) != 0) {
+        zap_sys_fail_errno("os.setgid", errno);
+    }
+#else
+    (void)gid;
+    zap_os_not_on_windows("os.setgid");
+#endif
+}
+
+/* os.kill(pid, sig): sig 0 probes liveness without delivering a signal. */
+void zap_os_kill(int64_t pid, int64_t sig) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (kill((pid_t)pid, (int)sig) != 0) {
+        zap_sys_fail_errno("os.kill", errno);
+    }
+#else
+    (void)pid;
+    (void)sig;
+    zap_os_not_on_windows("os.kill");
+#endif
+}
+
+/* os.waitpid(pid, options) -> (pid, status): wait for a child and return the
+ * reaped pid with its raw wait status, via a two-int64 handle. With WNOHANG and
+ * no child ready, the reaped pid is 0 and status 0 (CPython parity). The wait
+ * is wrapped in enter/leave_blocking so a concurrent STW GC need not stall on
+ * it. NOTE: this must not target a process.Popen child — the Popen machinery
+ * reaps its own children, and a double wait here would race it (ECHILD). */
+void *zap_os_waitpid_open(int64_t pid, int64_t options) {
+#if defined(ZAP_PLATFORM_POSIX)
+    int zopts = 0;
+    if (options & 1) {
+        zopts |= WNOHANG; /* ZAP WNOHANG == 1 */
+    }
+    int status = 0;
+    pid_t w;
+    zap_enter_blocking();
+    do {
+        w = waitpid((pid_t)pid, &status, zopts);
+    } while (w < 0 && errno == EINTR);
+    zap_leave_blocking();
+    if (w < 0) {
+        zap_sys_fail_errno("os.waitpid", errno);
+    }
+    ZapStr *h = zap_str_alloc((int64_t)(2 * sizeof(int64_t)));
+    int64_t *slot = (int64_t *)(void *)h->data;
+    slot[0] = (int64_t)w;
+    slot[1] = (int64_t)status;
+    return h;
+#else
+    (void)pid;
+    (void)options;
+    zap_os_not_on_windows("os.waitpid");
+    return NULL;
+#endif
+}
+int64_t zap_os_waitpid_pid(void *h) {
+    return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0];
+}
+int64_t zap_os_waitpid_status(void *h) {
+    return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1];
+}
+
+/* os._exit(code): terminate immediately without flushing C stdio or running
+ * atexit handlers (CPython parity). os.abort(): raise SIGABRT. Neither returns;
+ * neither flushes buffered output. */
+void zap_os_exit(int64_t code) { _exit((int)code); }
+void zap_os_abort(void) { abort(); }
+
+/* --- #1789: system / spawn / exec ----------------------------------------- */
+
+/* os.system(cmd) -> int64: run cmd through the system shell, inheriting the
+ * parent's stdio, and return the raw platform status (a wait-encoded status on
+ * POSIX, the command's exit code on Windows) — CPython parity per platform.
+ * Wrapped in enter/leave_blocking so a concurrent STW GC need not wait for the
+ * child. system()'s internal waitpid targets only its own child, so it does not
+ * disturb the process module's per-pid Popen reaping. */
+int64_t zap_os_system(void *cmd_) {
+    const char *cmd = zap_sys_cstr((const ZapStr *)cmd_, "os.system");
+    zap_enter_blocking();
+    int rc = system(cmd);
+    zap_leave_blocking();
+    return (int64_t)rc;
+}
+
+#if defined(ZAP_PLATFORM_POSIX)
+/* Marshal a list[str] argv into a malloc'd NULL-terminated char** (the string
+ * bodies are GC buffers via zap_sys_cstr_copy, so only the array is freed). An
+ * empty list or an embedded NUL raises before any allocation the caller must
+ * undo. Shared by os.posix_spawn and the exec* family (#1789). */
+static char **zap_os_spawn_argv(void *argv_, const char *op, int64_t *out_n) {
+    int64_t n = zap_list_len(argv_);
+    if (n < 1) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, "empty argument list");
+    }
+    zap_proc_check_argv(argv_, n, op);
+    char **cargv = (char **)malloc(sizeof(char *) * (size_t)(n + 1));
+    if (!cargv) {
+        zap_sys_oom(op);
+    }
+    for (int64_t i = 0; i < n; i++) {
+        cargv[i] = zap_sys_cstr_copy((const ZapStr *)zap_list_get_ptr(argv_, i));
+    }
+    cargv[n] = NULL;
+    *out_n = n;
+    return cargv;
+}
+#endif
+
+/* os.posix_spawn(path, argv, env) -> int64 pid: launch `path` without forking
+ * (the fork replacement). An empty env dict inherits the parent environment
+ * (the Zap process convention). Raises OSError on failure (posix_spawn returns
+ * the error number directly). */
+int64_t zap_os_posix_spawn(void *path_, void *argv_, void *env_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.posix_spawn");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.posix_spawn", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    char **built = zap_proc_build_envp((const ZapDict *)env_);
+    char **envp = built ? built : environ;
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, path, NULL, NULL, cargv, envp);
+    pthread_mutex_unlock(&zap_os_env_lock);
+    zap_proc_free_envp(built);
+    free(cargv);
+    if (rc != 0) {
+        zap_sys_fail_errno("os.posix_spawn", rc);
+    }
+    return (int64_t)pid;
+#else
+    (void)path_;
+    (void)argv_;
+    (void)env_;
+    zap_os_not_on_windows("os.posix_spawn");
+    return 0;
+#endif
+}
+
+/* os.execv(path, argv) / os.execvp(file, argv) / os.execve(path, argv, env):
+ * replace the current process image. On success they never return; any return
+ * is a failure and raises OSError. execvp searches PATH; execve takes an
+ * explicit environment (empty dict inherits, the Zap process convention). */
+void zap_os_execv(void *path_, void *argv_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.execv");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.execv", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    execv(path, cargv);
+    int e = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    free(cargv);
+    zap_sys_fail_errno("os.execv", e);
+#else
+    (void)path_;
+    (void)argv_;
+    zap_os_not_on_windows("os.execv");
+#endif
+}
+
+void zap_os_execvp(void *file_, void *argv_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *file = zap_sys_cstr((const ZapStr *)file_, "os.execvp");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.execvp", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    execvp(file, cargv);
+    int e = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    free(cargv);
+    zap_sys_fail_errno("os.execvp", e);
+#else
+    (void)file_;
+    (void)argv_;
+    zap_os_not_on_windows("os.execvp");
+#endif
+}
+
+void zap_os_execve(void *path_, void *argv_, void *env_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.execve");
+    int64_t n = 0;
+    char **cargv = zap_os_spawn_argv(argv_, "os.execve", &n);
+    pthread_mutex_lock(&zap_os_env_lock);
+    char **built = zap_proc_build_envp((const ZapDict *)env_);
+    char **envp = built ? built : environ;
+    execve(path, cargv, envp);
+    int e = errno;
+    pthread_mutex_unlock(&zap_os_env_lock);
+    zap_proc_free_envp(built);
+    free(cargv);
+    zap_sys_fail_errno("os.execve", e);
+#else
+    (void)path_;
+    (void)argv_;
+    (void)env_;
+    zap_os_not_on_windows("os.execve");
+#endif
 }
 

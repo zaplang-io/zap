@@ -260,7 +260,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "renames", &["old", "new"]),
     ("os", "removedirs", &["name"]),
     ("os", "unlink", &["path"]),
-    ("os", "stat", &["path"]),
+    ("os", "stat", &["path", "follow_symlinks"]),
+    ("os", "lstat", &["path"]),
     ("os", "scandir", &["path"]),
     ("os", "walk", &["top", "topdown", "followlinks"]),
     ("os", "remove", &["path"]),
@@ -280,6 +281,14 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "path_abspath", &["path"]),
     ("os", "path_realpath", &["path"]),
     ("os", "path_relpath", &["path", "start"]),
+    // system queries (#1784): cpu_count/process_cpu_count/uname/urandom are
+    // zero-arg or positional-only in CPython, so no row. get_terminal_size takes
+    // a named optional `fd`.
+    ("os", "get_terminal_size", &["fd"]),
+    // file-descriptor operations (#1782): read/write/close/lseek/dup/dup2/fsync/
+    // ftruncate/isatty/pread/pwrite are positional-only in CPython (os.read(fd,
+    // n, /)), so no rows. os.open names its optional `mode`.
+    ("os", "open", &["path", "flags", "mode"]),
     // ---- fs (ticket #97): file read/write + stat ----
     // (mkdtemp takes no args, so no row.)
     ("fs", "read_file", &["path"]),
@@ -290,7 +299,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("fs", "size", &["path"]),
     ("fs", "listdir", &["path"]),
     // filesystem gaps (#968, D-0211).
-    ("fs", "stat", &["path"]),
+    ("fs", "stat", &["path", "follow_symlinks"]),
+    ("fs", "lstat", &["path"]),
     ("fs", "mtime", &["path"]),
     ("fs", "rename", &["src", "dst"]),
     ("fs", "move", &["src", "dst"]),
@@ -771,6 +781,7 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
+    ("os", "open", "mode", SeamDefault::Int("511")),
     ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),

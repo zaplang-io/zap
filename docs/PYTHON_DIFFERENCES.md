@@ -697,6 +697,67 @@ differs in a few places:
 - Embedded NUL in an OS-bound path, environment string, process argument, or
   glob pattern raises `ValueError`. `os.hasenv`, `os.path_exists`, `fs.exists`,
   `fs.is_dir` and `fs.is_file` return `False` for malformed names.
+- Constants and system queries (#1784). `os.sep`, `os.name`, `os.extsep`,
+  `os.pathsep`, `os.linesep`, `os.curdir`, `os.pardir`, `os.devnull` and
+  `os.defpath` are compile-time POSIX-portable `str` values (identical on every
+  target). `os.altsep` is intentionally absent (Python's is `None` on POSIX); a
+  missing `os` attribute reports a module-aware error, not "unknown name 'os'".
+  `os.cpu_count()` and `os.process_cpu_count()` return `int64`, using `0` as the
+  "indeterminable" sentinel where CPython returns `None` (Zap has no `None`
+  scalar). `os.urandom(n)` returns `bytes`; `os.uname()` returns a `UnameResult`
+  (`sysname`/`nodename`/`release`/`version`/`machine`); `os.get_terminal_size(fd=1)`
+  returns a `TerminalSize` (`columns`/`lines`).
+- Permissions, ownership, links and timestamps (#1780). `os.chmod`, `os.access`,
+  `os.chown`, `os.umask`, `os.symlink`, `os.readlink`, `os.link`, `os.utime` and
+  `os.truncate` are positional and omit Python's `dir_fd` / `follow_symlinks`
+  keyword variants. `os.access` never raises — any failure, a missing path
+  included, is `False` — and its mode flags `os.F_OK`/`R_OK`/`W_OK`/`X_OK` are
+  `int64`. `os.utime(path)` sets both times to now; `os.utime(path, atime, mtime)`
+  sets whole-second times (the lossy float and `ns=` / `times=` tuple forms are
+  omitted — a 2-argument call is a compile error, not a silent drop).
+- `Stat` snapshot and `DirEntry` (#1781). `os.stat(path, follow_symlinks=True)`,
+  `os.lstat(path)` and `os.fstat(fd)` take a single snapshot syscall; the
+  returned `Stat` is shared with `fs`. Timestamps are exposed as integer seconds
+  (`mtime`, `atime`) plus separate integer-nanosecond fields (`mtime_ns`,
+  `ctime_ns`, `atime_ns`) rather than CPython's lossy float `st_atime`; `Stat`
+  also carries `ino`, `dev`, `nlink`, `uid`, `gid`. `Stat.is_symlink` reflects
+  the stat that was performed — `lstat` reports the link, `stat` follows it.
+  `DirEntry` gains `path`, `is_symlink`, `stat()` and `inode()`.
+- File-descriptor operations (#1782). `os.open`, `os.read`, `os.write`,
+  `os.close`, `os.lseek`, `os.pipe`, `os.dup`, `os.dup2`, `os.fsync`,
+  `os.ftruncate`, `os.isatty`, `os.pread` and `os.pwrite`. `read`/`pread` return
+  `bytes` and `write`/`pwrite` take `bytes` (binary-exact, unlike the text
+  `io` surface). The flag constants `os.O_*` and whence `os.SEEK_*` are
+  Zap-stable codes translated to the host's native values. `os.pread`/`os.pwrite`
+  are POSIX-only (they raise `OSError` on Windows). `dir_fd` variants are omitted.
+  `os.open`'s `mode` binds by name and defaults to `0o777`; the rest are
+  positional-only, as in CPython. (`os.close` works even though `close` is a
+  keyword.)
+- Process identity, signalling and wait (#1783). `os.getppid`, `os.getuid`,
+  `os.geteuid`, `os.getgid`, `os.getegid`, `os.getpgid`, `os.getgroups`
+  (`list[int64]`), `os.getlogin`, `os.setsid`, `os.setuid`, `os.setgid`,
+  `os.kill`, `os.waitpid`, `os._exit` and `os.abort`. These are POSIX-only: the
+  credential, session and signal calls raise `OSError` on Windows. Signal numbers
+  are the raw POSIX numbers passed as `int64` (`0` is a liveness probe); Zap keeps
+  the named `SIG*` constants in the `signal` module, as CPython does, so `os` does
+  not redefine them. `os.waitpid(pid, options)` returns `(pid, status)` with the
+  raw wait status and `os.WNOHANG`; with no children it raises `ECHILD`
+  (`OSError`), and it must not target a `process.Popen` child — the `Popen`
+  machinery reaps its own children. `os._exit` and `os.abort` terminate without
+  flushing buffered output, as in CPython.
+- System, spawn and exec (#1789). `os.system(cmd)` returns the raw platform wait
+  status; `process.run_shell(cmd, capture_output=False)` is the equivalent that
+  inherits the parent's stdout/stderr. `os.posix_spawn(path, argv, env)` launches
+  without forking (the sanctioned `os.fork` replacement) and returns the child
+  pid; `os.execv(path, argv)`, `os.execvp(file, argv)` and
+  `os.execve(path, argv, env)` replace the process image and raise `OSError` on
+  failure. For `os.posix_spawn` and `os.execve`, an **empty `env` dict inherits**
+  the parent environment (the Zap `process` convention) rather than giving the
+  child an empty environment — a deliberate divergence from CPython. `os.fork`
+  (unsafe under the M:N scheduler and moving GC), `os.popen`, the `os.spawn*`
+  family and the `os.execl*` / `os.execvpe` convenience forms are omitted; each
+  reports a diagnostic naming its Zap replacement (`os.posix_spawn`,
+  `process.Popen`, `process.run_shell`).
 
 ### `os` / `fs` / `io` errors (#1311, #1320, #1778)
 

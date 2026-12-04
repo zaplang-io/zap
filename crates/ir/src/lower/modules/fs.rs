@@ -32,40 +32,61 @@ pub(super) fn lower_makedirs(
     call_void(lowerer, symbol, args, true)
 }
 
-/// Build the prelude `Stat` value struct from the per-field getters. Field order
-/// matches `PRELUDE_SRC`: size(0), mtime(1), ctime(2), mode(3) are `int64`;
-/// is_dir(4), is_file(5), is_symlink(6) are `bool`.
-pub(super) fn lower_stat(lowerer: &mut FnLower, path: Value) -> Result<(Value, Ty), LowerError> {
+/// Build the prelude `Stat` value struct from ONE stat(2)/lstat(2) snapshot
+/// (#1781). `zap_fs_stat_open(path, follow)` is the throwing/validating gate — it
+/// performs the single syscall and caches the `struct stat` in an opaque handle,
+/// raising a catchable error on a bad path. Every field is then read back from
+/// that one snapshot by an infallible getter, so the struct can never mix fields
+/// from different states of a concurrently-changing file (the pre-#1781 per-field
+/// re-stat bug). `follow` selects stat (True) vs lstat (False). The field/getter
+/// order below IS the `PRELUDE_SRC` `Stat` layout.
+pub(super) fn lower_stat(
+    lowerer: &mut FnLower,
+    path: Value,
+    follow: Value,
+) -> Result<(Value, Ty), LowerError> {
     let sid = *lowerer
         .ctx
         .ids
         .get("Stat")
         .ok_or_else(|| err("Stat struct unavailable (built-in prelude missing)"))?;
+    // The single syscall + validating gate.
+    let handle = lowerer.new_value(Ty::Ptr);
+    lowerer.throwing_call(Some(handle), "zap_fs_stat_open", vec![path, follow]);
+    build_stat_from_handle(lowerer, sid, handle)
+}
+
+/// Build the `Stat` struct (sid) from a stat handle already produced by a
+/// throwing `*_open` call. Shared by `fs.stat`/`os.stat`/`os.lstat` and
+/// `os.fstat` (#1782).
+pub(super) fn build_stat_from_handle(
+    lowerer: &mut FnLower,
+    sid: u32,
+    handle: Value,
+) -> Result<(Value, Ty), LowerError> {
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
-
-    // Field 0: size (int64) — the validating gate, throwing (raises on a bad path).
-    let size = lowerer.new_value(Ty::I64);
-    lowerer.throwing_call(Some(size), "zap_fs_stat_size", vec![path]);
-    lowerer.emit(Inst::FieldSet {
-        base: dest,
-        sid,
-        idx: 0,
-        val: size,
-    });
-
-    // Fields 1..=3: mtime / ctime / mode (int64). Reached only once `size`
-    // validated the path, so they never raise for a readable path.
+    // int64 fields (indices into the PRELUDE_SRC Stat layout).
     for (idx, func) in [
-        (1u32, "zap_fs_stat_mtime"),
-        (2, "zap_fs_stat_ctime"),
-        (3, "zap_fs_stat_mode"),
+        (0u32, "zap_fs_stat_f_size"),
+        (1, "zap_fs_stat_f_mtime"),
+        (2, "zap_fs_stat_f_ctime"),
+        (3, "zap_fs_stat_f_mode"),
+        (7, "zap_fs_stat_f_atime"),
+        (8, "zap_fs_stat_f_mtime_ns"),
+        (9, "zap_fs_stat_f_ctime_ns"),
+        (10, "zap_fs_stat_f_atime_ns"),
+        (11, "zap_fs_stat_f_ino"),
+        (12, "zap_fs_stat_f_dev"),
+        (13, "zap_fs_stat_f_nlink"),
+        (14, "zap_fs_stat_f_uid"),
+        (15, "zap_fs_stat_f_gid"),
     ] {
         let v = lowerer.new_value(Ty::I64);
         lowerer.emit(Inst::Call {
             dest: Some(v),
             func: func.to_string(),
-            args: vec![path],
+            args: vec![handle],
         });
         lowerer.emit(Inst::FieldSet {
             base: dest,
@@ -74,14 +95,13 @@ pub(super) fn lower_stat(lowerer: &mut FnLower, path: Value) -> Result<(Value, T
             val: v,
         });
     }
-
-    // Fields 4..=6: is_dir / is_file / is_symlink (bool) — C int64 0/1 -> i1.
+    // bool fields (C int64 0/1 -> i1).
     for (idx, func) in [
-        (4u32, "zap_fs_stat_is_dir"),
-        (5, "zap_fs_stat_is_file"),
-        (6, "zap_fs_stat_is_symlink"),
+        (4u32, "zap_fs_stat_f_is_dir"),
+        (5, "zap_fs_stat_f_is_file"),
+        (6, "zap_fs_stat_f_is_symlink"),
     ] {
-        let (v, _) = call_bool(lowerer, func, vec![path]);
+        let (v, _) = call_bool(lowerer, func, vec![handle]);
         lowerer.emit(Inst::FieldSet {
             base: dest,
             sid,
@@ -89,7 +109,6 @@ pub(super) fn lower_stat(lowerer: &mut FnLower, path: Value) -> Result<(Value, T
             val: v,
         });
     }
-
     Ok((dest, Ty::Struct(sid)))
 }
 
@@ -303,8 +322,18 @@ fn lower(
         // already-gone file. A real error must reach try/except, so it is a
         // throwing void call (not a plain Call).
         "_unlink_quiet" => call_void(lowerer, "zap_fs_unlink_quiet", a, true),
-        // Filesystem gaps (#968, D-0211).
-        "stat" => lower_stat(lowerer, a[0])?,
+        // Filesystem gaps (#968, D-0211); one-syscall snapshot + lstat (#1781).
+        "stat" => {
+            let follow = a
+                .get(1)
+                .copied()
+                .unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
+            lower_stat(lowerer, a[0], follow)?
+        }
+        "lstat" => {
+            let no_follow = lowerer.iconst(Ty::I64, 0);
+            lower_stat(lowerer, a[0], no_follow)?
+        }
         "mtime" => call_ret(lowerer, "zap_fs_mtime", a, Ty::I64, true),
         "rename" => call_void(lowerer, "zap_fs_rename", a, true),
         "move" => call_void(lowerer, "zap_fs_move", a, true),

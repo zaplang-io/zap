@@ -54,4 +54,111 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_path_abspath", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_path_realpath", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_path_relpath", &[p.into(), p.into()], Some(p.into()));
+    // System queries (#1784). uname / get_terminal_size return an opaque handle
+    // the lowerer reads into the prelude UnameResult / TerminalSize struct.
+    cg.declare_rt("zap_os_cpu_count", &[], Some(i.into()));
+    cg.declare_rt("zap_os_process_cpu_count", &[], Some(i.into()));
+    cg.declare_rt("zap_os_urandom", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_uname", &[], Some(p.into()));
+    for symbol in [
+        "zap_os_uname_sysname",
+        "zap_os_uname_nodename",
+        "zap_os_uname_release",
+        "zap_os_uname_version",
+        "zap_os_uname_machine",
+    ] {
+        cg.declare_rt(symbol, &[p.into()], Some(p.into()));
+    }
+    cg.declare_rt("zap_os_term_open", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_term_columns", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_term_lines", &[p.into()], Some(i.into()));
+    // Permission / ownership / link / timestamp (#1780).
+    cg.declare_rt("zap_os_chmod", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_os_access", &[p.into(), i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_chown", &[p.into(), i.into(), i.into()], None);
+    cg.declare_rt("zap_os_umask", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_symlink", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_readlink", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_link", &[p.into(), p.into()], None);
+    cg.declare_rt(
+        "zap_os_utime",
+        &[p.into(), i.into(), i.into(), i.into()],
+        None,
+    );
+    cg.declare_rt("zap_os_truncate", &[p.into(), i.into()], None);
+    // File-descriptor operations (#1782). read/pread hand back a bytes ZapStr*
+    // (ptr); open/write/lseek/dup/dup2/pwrite return an int64 fd or count; the
+    // void ops close/fsync/ftruncate return nothing. os.pipe() opens an opaque
+    // two-fd handle, then reads the read/write ends back by getter.
+    cg.declare_rt(
+        "zap_os_open",
+        &[p.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_read", &[i.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_write", &[i.into(), p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_close", &[i.into()], None);
+    cg.declare_rt(
+        "zap_os_lseek",
+        &[i.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_pipe_open", &[], Some(p.into()));
+    cg.declare_rt("zap_os_pipe_r", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_pipe_w", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_dup", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_dup2", &[i.into(), i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_fsync", &[i.into()], None);
+    cg.declare_rt("zap_os_ftruncate", &[i.into(), i.into()], None);
+    cg.declare_rt("zap_os_isatty", &[i.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_os_pread",
+        &[i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_os_pwrite",
+        &[i.into(), p.into(), i.into()],
+        Some(i.into()),
+    );
+    // os.fstat (#1782) builds a Stat from the shared fs stat handle; its runtime
+    // symbol zap_fs_fstat_open is declared by the fs facet.
+    // Process identity / signalling / wait (#1783). The identity reads return an
+    // int64 id; getgroups returns a list[int64] (ptr); getlogin a str (ptr); the
+    // setters/kill return nothing; os.waitpid opens a two-int64 handle read back
+    // by getter. _exit/abort never return (declared void).
+    for symbol in [
+        "zap_os_getppid",
+        "zap_os_getuid",
+        "zap_os_geteuid",
+        "zap_os_getgid",
+        "zap_os_getegid",
+        "zap_os_setsid",
+    ] {
+        cg.declare_rt(symbol, &[], Some(i.into()));
+    }
+    cg.declare_rt("zap_os_getgroups", &[], Some(p.into()));
+    cg.declare_rt("zap_os_getlogin", &[], Some(p.into()));
+    cg.declare_rt("zap_os_getpgid", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_setuid", &[i.into()], None);
+    cg.declare_rt("zap_os_setgid", &[i.into()], None);
+    cg.declare_rt("zap_os_kill", &[i.into(), i.into()], None);
+    cg.declare_rt("zap_os_waitpid_open", &[i.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_waitpid_pid", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_waitpid_status", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_abort", &[], None);
+    cg.declare_rt("zap_os_exit", &[i.into()], None);
+    // System / spawn / exec (#1789). system(cmd) -> raw status; posix_spawn(path,
+    // argv, env) -> pid; the exec* family takes (path/file, argv[, env]) as
+    // ptrs (str + list[str] + dict[str,str]) and returns nothing (they replace
+    // the image or raise).
+    cg.declare_rt("zap_os_system", &[p.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_os_posix_spawn",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_execv", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_execvp", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_execve", &[p.into(), p.into(), p.into()], None);
 }

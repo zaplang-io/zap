@@ -17161,6 +17161,16 @@ impl<'a> FnLower<'a> {
         });
         let is_dir = self.scandir_bool("zap_fs_scandir_is_dir", handle, i);
         let is_file = self.scandir_bool("zap_fs_scandir_is_file", handle, i);
+        // #1781: the entry's full path (scandir arg joined with the name) and
+        // whether the entry itself is a symlink — both from the one directory
+        // read. `path` is a str pointer; `is_symlink` is a C int64 0/1 -> i1.
+        let entry_path = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(entry_path),
+            func: "zap_fs_scandir_path".to_string(),
+            args: vec![handle, i],
+        });
+        let is_symlink = self.scandir_bool("zap_fs_scandir_is_symlink", handle, i);
         let de = self.new_value(Ty::Struct(de_sid));
         self.emit(Inst::StructNew {
             dest: de,
@@ -17183,6 +17193,18 @@ impl<'a> FnLower<'a> {
             sid: de_sid,
             idx: 2,
             val: is_file,
+        });
+        self.emit(Inst::FieldSet {
+            base: de,
+            sid: de_sid,
+            idx: 3,
+            val: entry_path,
+        });
+        self.emit(Inst::FieldSet {
+            base: de,
+            sid: de_sid,
+            idx: 4,
+            val: is_symlink,
         });
         self.emit(Inst::Call {
             dest: None,

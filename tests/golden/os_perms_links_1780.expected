@@ -1,0 +1,13 @@
+chmod_ok
+chmod2_ok
+exists
+readable
+missing_false
+umask_ok
+readlink_ok
+lstat_symlink
+stat_follows
+hardlink_ok
+utime_ok
+utime_now_ok
+truncate_ok
