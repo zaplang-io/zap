@@ -139,7 +139,13 @@ vendored C file, with the `<lib>-sys` (unsafe) + `<lib>` (safe) two-layer packag
 convention (FFI-7 / #547; SPEC §13.7) — extended by the **declarative probe
 vocabulary** (`pkg_config`/`cflags_from_pkg_config` compiler-run pkg-config probes
 with bounded `-I`/`-D`/`-L`/`-l` flag validation, and the one-line
-`when target.os/arch == .<v>:` target guard on a directive; FFI-7a-0 / #2322) —
+`when target.os/arch == .<v>:` target guard on a directive; FFI-7a-0 / #2322), and
+further by the **executable `build.zap`** — a `build = "<script>.zap"` manifest key
+whose `def build(buildkit.BuildCtx ctx):` script *computes* the same link inputs
+(via the bundled `buildkit` module), run **compute-only** and **confined** in the
+#2323 build-time sandbox, folded into the one validated probe/compile/link path;
+first-party only, with a dependency's `build` refused until the #2325 trust model
+(FFI-7a-2 / #2324; Linux-only, inheriting the sandbox) —
 and the **per-library allocator-hook**
 surface — `ffi.allocator()` and the `Allocator` accounting handle that routes a C
 library's own malloc/free/realloc hooks to an accounted, system-`malloc`-backed

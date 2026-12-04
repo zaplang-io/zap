@@ -1893,10 +1893,26 @@ file/archive not found is `ZAP5163`/`ZAP5164`) — and a `system`/`static` libra
 **name must be a bare library token** (`ZAP5165`); a `pkg_config` module name is
 validated the same way, and the flags it emits are validated to the bounded
 `-I`/`-D`/`-L`/`-l` set (an out-of-set flag or an unresolvable module is a build
-error). An executable `build.zap` package build script is the FFI-7a epic (#2264),
-gated on a build-time sandbox (RFC Discussion #2321); the shipped surface is the
-declarative `link:` block plus the #2322 pkg-config probe vocabulary and target
-guards. The C-backed-package convention is two
+error).
+
+Beyond the declarative `link:` block, a package may declare an **executable
+`build.zap`** that *computes* its link inputs (FFI-7a-2 / #2324): a `build =
+"<script>.zap"` manifest key names a script defining `def build(buildkit.BuildCtx
+ctx):` (importing the bundled `buildkit` module) that declares inputs on the
+context — `link_system`, `link_archive`, `compile_source`, `add_cflag`,
+`generated_source(rel, content)` — and may probe pkg-config via
+`ctx.probe_pkg_config(name) -> {found, cflags, libs}`. The script is
+**compute-only** (it never spawns the toolchain and performs no ambient I/O) and
+runs **confined**: the compiler module-links and JIT-compiles it unconfined, then
+applies the build-time sandbox (FFI-7a-1 / #2323 — read: the package tree + a
+probe dir; write: one output dir) and calls it. Its declared inputs are validated
+to the same bounds as the `link:` block and folded into the same
+probe/compile/link path; pkg-config is run by the compiler out-of-sandbox and fed
+back over a filesystem channel to a fixpoint loop. It is **first-party only**: a
+materialized dependency that declares `build` fails the build, citing the #2325
+trust model (running a dependency's script is deferred until then). Linux-only,
+inheriting the sandbox; a macOS backend is deferred. The C-backed-package
+convention is two
 layers: `<lib>-sys` (raw `extern` + `link:` + vendored C, explicitly **unsafe**)
 and `<lib>` (the safe wrapper). Honored by `zap build`/`zap run`; see
 `docs/design/c-ffi.md` §10.
