@@ -12,6 +12,20 @@
  * laptop CI that cannot build the precise-Immix codegen (local Docker is
  * banned). The harness holds the assertions; the Rust wrapper builds it, runs
  * it, and fails if it exits non-zero. */
+
+/* POSIX feature-test macros, set BEFORE any system header: the fragment's time
+ * paths use clock_gettime(CLOCK_REALTIME) (uuid1/6/7), which glibc's <time.h>
+ * hides under a strict `-std=c11` (it defines __STRICT_ANSI__). The real build's
+ * top-level TU (zaprt) sets an equivalent feature level before it #includes this
+ * fragment; this harness plays that role for the standalone build.
+ * _POSIX_C_SOURCE>=199309L is what exposes the realtime clock. */
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE 1
+#endif
+
 #include <assert.h>
 #include <setjmp.h>
 #include <stdint.h>
