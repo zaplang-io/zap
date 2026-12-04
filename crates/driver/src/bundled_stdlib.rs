@@ -22,6 +22,7 @@
 pub fn bundled_source(name: &str) -> Option<&'static str> {
     match name {
         "serde" => Some(include_str!("../stdlib_zap/serde.zap")),
+        "buildkit" => Some(include_str!("../stdlib_zap/buildkit.zap")),
         _ => None,
     }
 }
@@ -56,6 +57,18 @@ mod tests {
         let src = bundled_source("serde").expect("serde source embedded");
         assert!(src.contains("def serialize[T, S: Serializer]"));
         assert!(src.contains("interface Deserializer:"));
+    }
+
+    #[test]
+    fn buildkit_is_a_nonempty_bundled_module() {
+        // `buildkit`, not `build`, so a build script's entry `def build(...)` does
+        // not clash with the module name (a module and a value cannot share a
+        // name — ZAP3015).
+        assert!(is_bundled("buildkit"));
+        assert!(!is_bundled("build"));
+        let src = bundled_source("buildkit").expect("buildkit source embedded");
+        assert!(src.contains("struct BuildCtx:"));
+        assert!(src.contains("def probe_pkg_config(self, str name) -> ProbeResult:"));
     }
 
     #[test]

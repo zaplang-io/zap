@@ -845,7 +845,7 @@ pub(crate) fn program_uses_cpython(module: &AstModule) -> bool {
 /// diagnostics. Link directives emit NO IR — they are purely a build concern —
 /// so lowering drops the block and this is the only consumer.
 #[derive(Clone, Default)]
-pub(crate) struct LinkInputs {
+pub struct LinkInputs {
     /// `system "x"` → `-lx` system libraries, in declaration order.
     pub system: Vec<String>,
     /// `static "x"` → absolute paths to vendored archives (`lib x .a`).
@@ -858,6 +858,27 @@ pub(crate) struct LinkInputs {
     /// `cflags_from_pkg_config "x"` → pkg-config module names whose validated
     /// `--cflags` only are probed (FFI-7a / #2322).
     pub pkg_config_cflags_only: Vec<String>,
+    /// Extra compile flags (`-I…` / `-D…`) applied to every vendored/generated
+    /// C compile. The static `link:` block never sets these (so it is empty for
+    /// the program path); an executable `build.zap` fills them from `add_cflag`
+    /// (FFI-7a-2 / #2324). Validated bare `-I`/`-D` tokens only, as for pkg-config.
+    pub cflags: Vec<String>,
+}
+
+impl LinkInputs {
+    /// Fold `other`'s inputs into `self` (declaration order preserved; no
+    /// de-duplication — duplicate `-lx`/flags are harmless). Used to merge an
+    /// executable `build.zap`'s declared inputs (#2324) with the static `link:`
+    /// block's before the probe/compile/link steps.
+    pub fn merge(&mut self, other: &LinkInputs) {
+        self.system.extend(other.system.iter().cloned());
+        self.archives.extend(other.archives.iter().cloned());
+        self.sources.extend(other.sources.iter().cloned());
+        self.pkg_config.extend(other.pkg_config.iter().cloned());
+        self.pkg_config_cflags_only
+            .extend(other.pkg_config_cflags_only.iter().cloned());
+        self.cflags.extend(other.cflags.iter().cloned());
+    }
 }
 
 /// Collect the active `link:` directives of a merged module into [`LinkInputs`],
@@ -938,7 +959,13 @@ pub(crate) fn classify_link_flag(tok: &str) -> Option<FlagClass> {
 /// (never passed through) so a `.pc` file cannot inject an arbitrary argument.
 /// A missing or failing `pkg-config` is a build error naming the module. The
 /// tool is `$PKG_CONFIG` or `pkg-config`; it runs only here, on the build path.
-fn run_pkg_config_probe(
+/// Probe `pkg-config` for `name`, returning its validated (`--cflags`, `--libs`)
+/// — each token bounded to `-I`/`-D` (cflags) or `-L`/`-l` (libs) via
+/// [`classify_link_flag`], so a `.pc` file can never splice an arbitrary
+/// argument. `cflags_only` skips the `--libs` probe. Build-only (shells out to
+/// `pkg-config`); shared by the static `link:` path and the `build.zap`
+/// orchestrator (#2324), which writes the result into the sandbox probe dir.
+pub fn run_pkg_config_probe(
     kind_str: &str,
     name: &str,
     cflags_only: bool,
@@ -1332,7 +1359,7 @@ fn blas_build_flags() -> Option<(Vec<String>, Vec<String>)> {
 /// affects only the default object-link path's runtime compile (see
 /// [`runtime_opt_flag`]; `-O2` by default on every target) and is a no-op under
 /// `ZAP_LTO`.
-#[allow(clippy::too_many_arguments)] // +`loc` for located NullReferenceError messages (#1493)
+#[allow(clippy::too_many_arguments)] // +`loc` for #1493, +`extra_link` for the build.zap orchestrator (#2324)
 pub fn build_executable(
     module: &AstModule,
     types: &TypeMap,
@@ -1342,6 +1369,7 @@ pub fn build_executable(
     debug: bool,
     fp: zir::FpPolicy,
     loc: Option<SourceLoc>,
+    extra_link: &LinkInputs,
 ) -> Result<(), String> {
     // `ZAP_PORTABLE` (any value) is an environment-level alias for `--portable`:
     // it lets a deployment image default all builds to the portable profile.
@@ -1457,7 +1485,12 @@ pub fn build_executable(
     // same way the backend gates above do. Empty for a program with no `link:`.
     // Codegen emits for the host triple only (see above), so a `when target.*`
     // link guard (FFI-7a / #2322) is evaluated against the host.
-    let link_inputs = program_link_directives(module, &zapc_syntax::cfg::Target::host());
+    let mut link_inputs = program_link_directives(module, &zapc_syntax::cfg::Target::host());
+    // Fold in an executable `build.zap`'s declared inputs (FFI-7a-2 / #2324),
+    // which the driver's build orchestrator produced by running the script
+    // confined; from here they are indistinguishable from static `link:`
+    // directives (probed, compiled and linked by the same steps below).
+    link_inputs.merge(extra_link);
     // Run any FFI-7a pkg-config probe now (build-only), collecting the validated
     // `--cflags` (fed to each vendored-C compile below) and `--libs` (pushed on
     // the link line). A probe failure fails the build fast, before any work.
@@ -1487,6 +1520,10 @@ pub fn build_executable(
                 }
             }
         }
+        // An executable `build.zap`'s `add_cflag` flags (#2324) also apply to
+        // every vendored/generated C compile. The orchestrator has already
+        // bounded them to `-I`/`-D`, matching the pkg-config token rule.
+        cflags.extend(link_inputs.cflags.iter().cloned());
         (cflags, libs)
     };
     let no_regex = !backends.regex;

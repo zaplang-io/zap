@@ -768,6 +768,24 @@ Three options, in order of preference:
   `-I`/`-D`/`-L`/`-l` set, so a `.pc` file can neither splice an arbitrary linker
   argument (`-Wl,…`, `-framework`, a bare path, a `@response` file) nor run code.
   Guard selection is evaluated against the host (codegen is host-triple-only).
+- **Executable `build.zap` (FFI-7a-2 / #2324).** A package may declare
+  `build = "<script>.zap"` to run an executable build script that *computes* its
+  native link inputs (the `build.rs`/`cc`-crate/cgo analogue), closing the gap the
+  declarative `link:` block cannot (branch on a probe, generate + compile C). The
+  script imports the bundled `buildkit` stdlib module and defines
+  `def build(buildkit.BuildCtx ctx):`, declaring inputs on the context
+  (`link_system`, `link_archive`, `compile_source`, `add_cflag`,
+  `generated_source`, `probe_pkg_config`). It is **compute-only** and runs
+  **confined**: the compiler module-links + JIT-compiles the script unconfined,
+  then applies the #2323 sandbox (read: package tree + probe dir; write: one output
+  dir) and calls it. The context's calls emit a validated `@@ZAPBUILD@@` line
+  protocol the compiler parses out-of-sandbox and folds into the same
+  probe/compile/link path as the static `link:` block, with the same bounds (§13);
+  pkg-config is run by the compiler and fed back over a filesystem channel to a
+  fixpoint loop (cap 8 passes). **First-party only:** a materialized dependency
+  that declares `build` fails the build, citing the #2325 trust model — running a
+  dependency's script unvetted is exactly the deferred risk. Linux-only (inherits
+  the #2323 sandbox); a macOS backend is deferred.
 - **Security (§13).** A `source`/`static` path may not be absolute and may not
   escape the declaring package's own source directory (`..`), a
   `system`/`static`/probe library name must be a bare token, and a probe's emitted
