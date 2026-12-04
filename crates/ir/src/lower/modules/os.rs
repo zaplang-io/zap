@@ -3,11 +3,83 @@
 use zapc_syntax::ast;
 
 use super::support::{call_bool, call_ret, call_void, lower_args};
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, gen_opt_some, optional_layout, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "os", lower };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "os",
+    lower: const_lower,
+};
+
+/// Lower an `os.<name>` constant (#1784). The path/OS constants are compile-time
+/// POSIX-portable `str` literals (D-0211 single-"/" policy extended to the whole
+/// OS model): identical on every target, so a cross-built program sees the same
+/// values. `altsep` is intentionally absent (Python's is `None` on POSIX). The
+/// numeric flag/access/wait constants are lowered by their owning sub-issue and
+/// MUST agree bit-for-bit with the Zap-stable codes the runtime translates.
+fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    // String path/OS constants (#1784).
+    let s: &[u8] = match name {
+        "name" => b"posix",
+        "sep" => b"/",
+        "extsep" => b".",
+        "pathsep" => b":",
+        "linesep" => b"\n",
+        "curdir" => b".",
+        "pardir" => b"..",
+        "devnull" => b"/dev/null",
+        "defpath" => b":/bin:/usr/bin",
+        _ => return None,
+    };
+    let d = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::StrConst {
+        dest: d,
+        bytes: s.to_vec(),
+    });
+    Some((d, Ty::Ptr))
+}
+
+/// Build a prelude struct `name` from an opaque runtime handle: the throwing
+/// `open` call is the validating gate (a bad fd / unsupported platform raises
+/// before any field is read), then each cached field is read back from the
+/// handle by an infallible getter. Shared by `os.uname` and
+/// `os.get_terminal_size` (the `fs.stat` snapshot pattern, #1781). `getters` is
+/// the per-field `(runtime-symbol, field-type)` list, in declared field order.
+fn build_from_handle(
+    lowerer: &mut FnLower,
+    struct_name: &str,
+    open_sym: &str,
+    open_args: Vec<Value>,
+    getters: &[(&str, Ty)],
+) -> Result<(Value, Ty), LowerError> {
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get(struct_name)
+        .ok_or_else(|| err(format!("{struct_name} struct unavailable (built-in prelude missing)")))?;
+    let handle = lowerer.new_value(Ty::Ptr);
+    lowerer.throwing_call(Some(handle), open_sym, open_args);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, (sym, fty)) in getters.iter().enumerate() {
+        let v = lowerer.new_value(fty.clone());
+        lowerer.emit(Inst::Call {
+            dest: Some(v),
+            func: sym.to_string(),
+            args: vec![handle],
+        });
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val: v,
+        });
+    }
+    Ok((dest, Ty::Struct(sid)))
+}
 
 /// Build a `(str, str)` tuple from two path getters over `path` (#1030, D-0219)
 /// — the `process.run` aggregate path (intern + StructNew + FieldSet), so
@@ -152,6 +224,38 @@ fn lower(
             "zap_os_path_splitext_root",
             "zap_os_path_splitext_ext",
         ),
+        // System queries (#1784). cpu_count/process_cpu_count never raise;
+        // urandom raises ValueError on a negative size (throwing).
+        "cpu_count" => call_ret(lowerer, "zap_os_cpu_count", a, Ty::I64, false),
+        "process_cpu_count" => call_ret(lowerer, "zap_os_process_cpu_count", a, Ty::I64, false),
+        "urandom" => call_ret(lowerer, "zap_os_urandom", a, Ty::Bytes, true),
+        "uname" => build_from_handle(
+            lowerer,
+            "UnameResult",
+            "zap_os_uname",
+            vec![],
+            &[
+                ("zap_os_uname_sysname", Ty::Ptr),
+                ("zap_os_uname_nodename", Ty::Ptr),
+                ("zap_os_uname_release", Ty::Ptr),
+                ("zap_os_uname_version", Ty::Ptr),
+                ("zap_os_uname_machine", Ty::Ptr),
+            ],
+        )?,
+        "get_terminal_size" => {
+            // fd defaults to 1 (stdout), matching CPython.
+            let fd = a.into_iter().next().unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
+            build_from_handle(
+                lowerer,
+                "TerminalSize",
+                "zap_os_term_open",
+                vec![fd],
+                &[
+                    ("zap_os_term_columns", Ty::I64),
+                    ("zap_os_term_lines", Ty::I64),
+                ],
+            )?
+        }
         _ => return Ok(None),
     }))
 }

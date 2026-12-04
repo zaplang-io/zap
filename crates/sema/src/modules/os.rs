@@ -3,10 +3,30 @@
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_typed_args, ModuleCheck};
+use super::{expect_typed_args, ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "os", check };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "os",
+    const_ty,
+};
+
+/// Type of an `os.<name>` constant attribute access (#1784). The path/OS
+/// constants are `str` (compile-time POSIX-portable literals, D-0211). Adding
+/// `os` here is also what lets the Python spelling `os.sep` resolve instead of
+/// reporting the misleading "unknown name 'os'". The numeric flag/access/wait
+/// constants (`O_*`, `F_OK`, `SEEK_*`, `WNOHANG`) are registered alongside their
+/// owning sub-issue (#1782/#1780/#1783) so sema and the lowering const table
+/// stay in lockstep.
+fn const_ty(name: &str) -> Option<Ty> {
+    match name {
+        "name" | "sep" | "extsep" | "pathsep" | "linesep" | "curdir" | "pardir" | "devnull"
+        | "defpath" => Some(Ty::Str),
+        _ => None,
+    }
+}
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     if method == "getenv" {
@@ -51,6 +71,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         | "path_realpath" => (Ty::Str, &[Ty::Str], 1),
         "path_split" | "path_splitext" => (Ty::Tuple(vec![Ty::Str, Ty::Str]), &[Ty::Str], 1),
         "environ" => (Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)), &[], 0),
+        // System queries (#1784). cpu_count/process_cpu_count take no argument
+        // and return int64 (0 when indeterminable; Zap has no None scalar).
+        "cpu_count" | "process_cpu_count" => (Ty::Int64, &[], 0),
+        "urandom" => (Ty::Bytes, &[Ty::Int64], 1),
+        "uname" => (Ty::Named("UnameResult".to_owned()), &[], 0),
+        // os.get_terminal_size(fd=1): the fd is an optional trailing int64.
+        "get_terminal_size" => (Ty::Named("TerminalSize".to_owned()), &[Ty::Int64], 0),
         _ => return None,
     };
     expect_typed_args(checker, "os", method, args, min, types, span);

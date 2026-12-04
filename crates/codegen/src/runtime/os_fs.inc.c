@@ -39,12 +39,16 @@
 #include <wchar.h>
 #include <sys/stat.h>
 #if defined(ZAP_PLATFORM_POSIX)
-#include <poll.h>     /* poll: process streaming no-netpoller fallback           */
-#include <signal.h>   /* kill / SIGTERM / SIGKILL: process.run timeout + Popen    */
-#include <spawn.h>    /* posix_spawn: process.run (POSIX)                        */
-#include <sys/wait.h> /* waitpid                                                 */
-#include <termios.h>  /* tcgetattr / tcsetattr: sys.getpass echo toggle (#1684)  */
-#include <time.h>     /* nanosleep: process.run timeout poll                     */
+#include <poll.h>         /* poll: process streaming no-netpoller fallback       */
+#include <signal.h>       /* kill / SIGTERM / SIGKILL: process.run + os.kill     */
+#include <spawn.h>        /* posix_spawn: process.run + os.posix_spawn (POSIX)   */
+#include <sys/ioctl.h>    /* TIOCGWINSZ: os.get_terminal_size (#1784)            */
+#include <sys/time.h>     /* utimes fallback: os.utime (#1780)                   */
+#include <sys/utsname.h>  /* uname: os.uname (#1784)                             */
+#include <sys/wait.h>     /* waitpid: os.waitpid (#1783)                         */
+#include <termios.h>      /* tcgetattr / tcsetattr: sys.getpass echo toggle      */
+#include <time.h>         /* nanosleep: process.run timeout poll                 */
+#include <unistd.h>       /* fd ops, process identity (#1782/#1783)              */
 #endif
 #if defined(__APPLE__)
 #include <crt_externs.h> /* _NSGetArgc / _NSGetArgv */
@@ -4303,4 +4307,119 @@ int64_t zap_sys_write(void *w_, void *data_) {
     int64_t fd = *(int64_t *)(void *)((ZapStr *)w_)->data;
     return zap_io_write(fd, data_);
 }
+
+/* ===========================================================================
+ * os: Python-parity gaps — epic #1776. Everything below mirrors CPython 3.13
+ * `os` semantics. POSIX-only syscalls are gated `#if defined(ZAP_PLATFORM_POSIX)`
+ * and raise `OSError` "not supported on Windows" on the MSVC/MinGW CRT, matching
+ * the existing os/fs surface (CPython makes those names AttributeError on
+ * Windows; Zap keeps the compile-time surface uniform and diverges at runtime —
+ * see docs/PYTHON_DIFFERENCES.md). Flag/mode constants that are libc-numeric
+ * (O_*, access modes) are Zap-STABLE codes (defined once in the lowering's
+ * const table) translated to the native values here, so a program is never
+ * built with a foreign libc's flag bits (the D-0211 portability policy).
+ * ========================================================================== */
+
+/* zap_crypto_random_bytes lives in crypto.inc.c, which is #include'd AFTER this
+ * fragment in the single runtime TU; forward-declare it so os.urandom can reuse
+ * the one audited CSPRNG rather than duplicate the entropy plumbing. */
+void *zap_crypto_random_bytes(int64_t n);
+
+static void zap_os_not_on_windows(const char *op) {
+    zap_sys_fail_typed(ZAP_EXC_OS_ERROR, op, "not supported on Windows");
+}
+
+/* --- #1784: system queries ------------------------------------------------- */
+
+/* os.cpu_count() -> int64: logical CPUs, or 0 when indeterminable (CPython
+ * returns None there; Zap has no None scalar, so 0 is the sentinel — doc). */
+int64_t zap_os_cpu_count(void) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    return (int64_t)si.dwNumberOfProcessors;
+#else
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    return n > 0 ? (int64_t)n : 0;
+#endif
+}
+
+/* os.process_cpu_count() -> int64: CPUs usable by this process. Zap currently
+ * reports the logical-CPU count (it does not yet consult the CPU-affinity mask);
+ * an affinity-aware refinement is a documented follow-up. Matches CPython's own
+ * fallback when affinity is unavailable. */
+int64_t zap_os_process_cpu_count(void) { return zap_os_cpu_count(); }
+
+/* os.urandom(size) -> bytes: `size` cryptographically-random bytes from the OS
+ * CSPRNG. A negative size is a ValueError (CPython parity); zero yields b"". */
+void *zap_os_urandom(int64_t size) {
+    if (size < 0) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.urandom", "negative byte count");
+    }
+    return zap_crypto_random_bytes(size);
+}
+
+/* os.uname() -> UnameResult. One uname(2) cached in an opaque handle so the five
+ * field reads are a snapshot of one syscall. POSIX only. */
+void *zap_os_uname(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    struct utsname u;
+    if (uname(&u) != 0) {
+        zap_sys_fail_errno("os.uname", errno);
+    }
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(struct utsname));
+    memcpy(h->data, &u, sizeof u);
+    return h;
+#else
+    zap_os_not_on_windows("os.uname");
+    return NULL;
+#endif
+}
+#if defined(ZAP_PLATFORM_POSIX)
+static void *zap_os_uname_field(void *h, size_t off) {
+    const struct utsname *u = (const struct utsname *)(const void *)((ZapStr *)h)->data;
+    const char *f = (const char *)((const char *)u + off);
+    return zap_str_new(f, (int64_t)strlen(f));
+}
+void *zap_os_uname_sysname(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, sysname)); }
+void *zap_os_uname_nodename(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, nodename)); }
+void *zap_os_uname_release(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, release)); }
+void *zap_os_uname_version(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, version)); }
+void *zap_os_uname_machine(void *h) { return zap_os_uname_field(h, offsetof(struct utsname, machine)); }
+#else
+void *zap_os_uname_sysname(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_nodename(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_release(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_version(void *h) { (void)h; return zap_str_new("", 0); }
+void *zap_os_uname_machine(void *h) { (void)h; return zap_str_new("", 0); }
+#endif
+
+/* os.get_terminal_size(fd=1) -> TerminalSize. One query cached as two int64
+ * (columns, lines) in an opaque handle. Raises OSError when `fd` is not a
+ * terminal (CPython parity — os.get_terminal_size does NOT consult env, unlike
+ * shutil.get_terminal_size). */
+void *zap_os_term_open(int64_t fd) {
+    ZapStr *h = zap_str_alloc((int64_t)(2 * sizeof(int64_t)));
+    int64_t *slot = (int64_t *)(void *)h->data;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD which = (fd == 2) ? STD_ERROR_HANDLE : (fd == 0 ? STD_INPUT_HANDLE : STD_OUTPUT_HANDLE);
+    HANDLE con = GetStdHandle(which);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (con == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(con, &info)) {
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "os.get_terminal_size", "not a terminal");
+    }
+    slot[0] = (int64_t)(info.srWindow.Right - info.srWindow.Left + 1);
+    slot[1] = (int64_t)(info.srWindow.Bottom - info.srWindow.Top + 1);
+#else
+    struct winsize ws;
+    if (ioctl((int)fd, TIOCGWINSZ, &ws) != 0) {
+        zap_sys_fail_errno("os.get_terminal_size", errno);
+    }
+    slot[0] = (int64_t)ws.ws_col;
+    slot[1] = (int64_t)ws.ws_row;
+#endif
+    return h;
+}
+int64_t zap_os_term_columns(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0]; }
+int64_t zap_os_term_lines(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1]; }
 

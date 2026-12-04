@@ -280,6 +280,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "path_abspath", &["path"]),
     ("os", "path_realpath", &["path"]),
     ("os", "path_relpath", &["path", "start"]),
+    // system queries (#1784): cpu_count/process_cpu_count/uname/urandom are
+    // zero-arg or positional-only in CPython, so no row. get_terminal_size takes
+    // a named optional `fd`.
+    ("os", "get_terminal_size", &["fd"]),
     // ---- fs (ticket #97): file read/write + stat ----
     // (mkdtemp takes no args, so no row.)
     ("fs", "read_file", &["path"]),

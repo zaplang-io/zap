@@ -3318,3 +3318,18 @@ def f():
         "ZAP4087",
     );
 }
+
+// ---------------------------------------------------------------------------
+// os epic (#1776): the kwargful os functions bind by name and reject typos.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn os_get_terminal_size_fd_keyword() {
+    assert_ok(&prog("    auto t = os.get_terminal_size(fd=2)\n"));
+    assert_ok(&prog("    auto t = os.get_terminal_size()\n"));
+}
+
+#[test]
+fn os_get_terminal_size_unknown_keyword_rejected() {
+    assert_code(&prog("    auto t = os.get_terminal_size(descriptor=2)\n"), "ZAP4023");
+}

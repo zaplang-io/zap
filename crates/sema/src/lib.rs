@@ -9941,6 +9941,20 @@ impl Checker {
                         if let Some(ty) = modules::check_builtin_module_const(module_name, name) {
                             return ty;
                         }
+                        // A bare attribute access on a known built-in module whose
+                        // name is neither a constant nor (this is not a call) a
+                        // value: report the module and attribute rather than the
+                        // misleading "unknown name 'os'" the value fall-through
+                        // would emit (#1784). A function member must be *called*
+                        // (`os.getpid()`); a bare reference is not a value.
+                        if modules::is_builtin_module(module_name) {
+                            self.error(
+                                ErrorCode::ZAP3003,
+                                format!("module '{module_name}' has no attribute '{name}'"),
+                                *span,
+                            );
+                            return Ty::Unknown;
+                        }
                     }
                 }
                 // Payload-free variant of a GENERIC enum with explicit type

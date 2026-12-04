@@ -54,4 +54,22 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_path_abspath", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_path_realpath", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_path_relpath", &[p.into(), p.into()], Some(p.into()));
+    // System queries (#1784). uname / get_terminal_size return an opaque handle
+    // the lowerer reads into the prelude UnameResult / TerminalSize struct.
+    cg.declare_rt("zap_os_cpu_count", &[], Some(i.into()));
+    cg.declare_rt("zap_os_process_cpu_count", &[], Some(i.into()));
+    cg.declare_rt("zap_os_urandom", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_uname", &[], Some(p.into()));
+    for symbol in [
+        "zap_os_uname_sysname",
+        "zap_os_uname_nodename",
+        "zap_os_uname_release",
+        "zap_os_uname_version",
+        "zap_os_uname_machine",
+    ] {
+        cg.declare_rt(symbol, &[p.into()], Some(p.into()));
+    }
+    cg.declare_rt("zap_os_term_open", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_term_columns", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_term_lines", &[p.into()], Some(i.into()));
 }

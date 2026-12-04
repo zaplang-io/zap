@@ -178,6 +178,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     math::MODULE_CONST,
     logging::MODULE_CONST,
     threading::MODULE_CONST,
+    os::MODULE_CONST,
 ];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered

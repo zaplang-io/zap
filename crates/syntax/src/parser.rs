@@ -407,6 +407,19 @@ struct DirEntry:
     bool is_dir
     bool is_file
 
+# os.uname() result (#1784): the five POSIX uname(2) fields, one snapshot.
+value struct UnameResult:
+    str sysname
+    str nodename
+    str release
+    str version
+    str machine
+
+# os.get_terminal_size() result (#1784): matches CPython os.terminal_size.
+value struct TerminalSize:
+    int64 columns
+    int64 lines
+
 enum Optional[T]:
     Some(T value)
     None
@@ -4561,6 +4574,13 @@ fn references_prelude(module: &Module) -> bool {
         // os.stat and os.scandir share these prelude return types.
         "\"stat\"",
         "\"scandir\"",
+        // os system-query result structs (#1784): os.uname() -> UnameResult,
+        // os.get_terminal_size() -> TerminalSize. Injected for any program that
+        // names the query method or the struct directly.
+        "\"UnameResult\"",
+        "\"uname\"",
+        "\"TerminalSize\"",
+        "\"get_terminal_size\"",
         // The `fs.scandir` directory entry (#1032, D-0224): the `DirEntry` value
         // struct ships in the prelude, injected for any program that names the
         // struct (`fs` already covers `fs.scandir`/`fs.walk`/`fs.copytree`).
