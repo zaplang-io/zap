@@ -30,7 +30,7 @@ def main():
     auto data = zlib.decompress(zlib.compress("é€"))
     assert len(data) == 5
     assert data == bytes([0xc3, 0xa9, 0xe2, 0x82, 0xac])
-    assert data.decode() == "é€"
+    assert str(data, "utf-8") == "é€"
     assert data.hex() == "c3a9e282ac"
     # Compressed output is arbitrary binary: len counts bytes, indexing is int.
     auto comp = zlib.compress(b"abc")
