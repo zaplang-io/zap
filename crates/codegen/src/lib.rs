@@ -1359,8 +1359,7 @@ fn blas_build_flags() -> Option<(Vec<String>, Vec<String>)> {
 /// affects only the default object-link path's runtime compile (see
 /// [`runtime_opt_flag`]; `-O2` by default on every target) and is a no-op under
 /// `ZAP_LTO`.
-#[allow(clippy::too_many_arguments)] // +`loc` for located NullReferenceError messages (#1493)
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)] // +`loc` for #1493, +`extra_link` for the build.zap orchestrator (#2324)
 pub fn build_executable(
     module: &AstModule,
     types: &TypeMap,

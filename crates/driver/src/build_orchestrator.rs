@@ -209,9 +209,11 @@ fn parse_pass(stdout: &str) -> Pass {
 /// a modlink-validated static `link:` directive; cflags are bounded to `-I`/`-D`
 /// as pkg-config tokens are.
 fn directives_to_link_inputs(p: Pass, root: &Path, out_dir: &Path) -> Result<LinkInputs, String> {
-    let mut li = LinkInputs::default();
-    li.system = p.system;
-    li.pkg_config = p.probes;
+    let mut li = LinkInputs {
+        system: p.system,
+        pkg_config: p.probes,
+        ..Default::default()
+    };
 
     for raw in &p.cflags {
         if is_bounded_cflag(raw) {

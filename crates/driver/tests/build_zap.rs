@@ -171,7 +171,10 @@ fn dependency_build_script_is_refused() {
     let (ok, out, exe) = build(&dir, &entry);
     assert!(!ok, "build unexpectedly succeeded:\n{out}");
     assert!(out.contains("2325"), "missing the #2325 citation:\n{out}");
-    assert!(out.contains("baddep"), "missing the dependency name:\n{out}");
+    assert!(
+        out.contains("baddep"),
+        "missing the dependency name:\n{out}"
+    );
     assert!(!exe.is_file());
 }
 
