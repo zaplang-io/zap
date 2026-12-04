@@ -4479,6 +4479,87 @@ impl Checker {
     /// are the same no-value return.
     fn check_cfn_arg(&mut self, arg: &Expr, target: &FnSig, fname: &str, argno: usize) {
         let span = expr_span(arg);
+        // Capturing-closure callback (C FFI, FFI-6a / #2259): a `lambda` literal
+        // or a local value of a matching `fn(...) -> ...` type (`Ty::Func`) MAY
+        // become a `cfn` — its captured environment is carried across the C
+        // boundary through an FFI-4 rooted handle, recovered inside a per-site
+        // synthesized thunk (lowering `make_closure_cfn_thunk`). This is checked
+        // on the RAW `arg` (a closure is never an `ffi.callback(...)` wrapper — an
+        // `on_uncaught` sentinel is a bare-`def`-only feature in v1), so a wrapped
+        // closure still falls through to the ordinary bare-name path and its
+        // non-`Name` inner is rejected with `ZAP5160` there. `cfn` stays strictly
+        // disjoint from `Ty::Func` (D-0067): C never receives a closure record,
+        // only the thunk's bare C-ABI address.
+        match arg {
+            // A `lambda` is untyped on the surface (it infers `Unknown` and is
+            // typed from the expected signature only in lowering), so only its
+            // ARITY is checkable here — the parameter and return types are the
+            // `cfn`'s by construction (`lower_lambda` coerces to them). A wrong
+            // arity is `ZAP5161` (the thunk has a fixed C ABI, like a bare `def`).
+            Expr::Lambda { params, .. } => {
+                if params.len() != target.params.len() {
+                    self.error(
+                        ErrorCode::ZAP5161,
+                        format!(
+                            "argument {argno} to '{fname}': this `lambda` takes {} parameter(s), \
+                             but the expected `cfn` callback `{}` takes {} — a `cfn` coercion is \
+                             exact (the synthesized thunk has a fixed C ABI)",
+                            params.len(),
+                            Ty::CFn(Box::new(target.clone())).display(),
+                            target.params.len(),
+                        ),
+                        span,
+                    );
+                }
+                return;
+            }
+            // A local binding that holds a first-class function value (`Ty::Func`,
+            // a lambda / closure / bound fn value) coerces iff its signature
+            // matches the `cfn` target exactly (`fn_sigs_compatible`); otherwise
+            // `ZAP5161`. A local of any OTHER type is not a function value at all
+            // (`ZAP5160`). A bare top-level `def` / `extern` name is NOT a local
+            // (`lookup` is `None` for it), so it falls through to the existing
+            // address-of-a-trampoline path below, unchanged.
+            Expr::Name(n, _) => {
+                if let Some(ty) = self.lookup(n) {
+                    match &ty {
+                        Ty::Func(sig) => {
+                            if !fn_sigs_compatible(sig, target) {
+                                self.error(
+                                    ErrorCode::ZAP5161,
+                                    format!(
+                                        "argument {argno} to '{fname}': `{n}` has type `{}`, which \
+                                         does not match the expected `cfn` callback `{}` — a `cfn` \
+                                         coercion is exact (the synthesized thunk has a fixed C \
+                                         ABI), so the arity, each parameter type, and the return \
+                                         must match",
+                                        ty.display(),
+                                        Ty::CFn(Box::new(target.clone())).display(),
+                                    ),
+                                    span,
+                                );
+                            }
+                            return;
+                        }
+                        _ => {
+                            self.error(
+                                ErrorCode::ZAP5160,
+                                format!(
+                                    "argument {argno} to '{fname}': `{n}` is a local value of type \
+                                     `{}`, not a function value — a `cfn` C function pointer takes \
+                                     a bare top-level `def`, an `extern \"c\"` function, a \
+                                     `lambda`, or a local `fn(...) -> ...` value",
+                                    ty.display(),
+                                ),
+                                span,
+                            );
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         // Unwrap an `ffi.callback(f, on_uncaught=<lit>)` error-return sentinel
         // wrapper (C FFI, FFI-6b / #2260): validate the sentinel against the
         // target `cfn` return type here (where it is known), then check the inner

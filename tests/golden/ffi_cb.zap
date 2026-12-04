@@ -10,6 +10,20 @@
 # trampoline (crates/ir/src/lower/fnvalues.rs) — NOT a closure record. The C test
 # shims (zaprt.c) invoke it like a real C library would.
 #
+# FFI-6a (#2259) extends this to a CAPTURING closure (a `lambda` / local fn value):
+# the closure is rooted at the coercion site (FFI-4 handle in a per-site int64 slot)
+# and recovered inside a per-site thunk `__zap_cfn_site<K>` via `zap_ffi_deref`, so
+# its captured environment crosses the boundary — and survives a forced collection,
+# on the main thread and on a C-spawned one — intact. The `capture_*` cases below
+# pin this under BOTH collectors + ASan (the GC-critical half the host tests cannot
+# reach).
+#
+# - capture_gc    : a capturing closure invoked synchronously whose body forces a
+#                   collection, then reads a CAPTURED heap object back intact.
+# - capture_spawn : a capturing closure fired on a C-spawned thread that churns
+#                   (collecting on the foreign thread) and reads a captured int.
+# - capture_sync  : the simplest capturing closure — a free int across a sync call.
+#
 # - call_sync : a C shim calls a Zap callback on the CURRENT thread (an M that is
 #               BLOCKED in the extern bracket). `zap_ffi_cb_enter` flips it back
 #               ACTIVE, runs the callback, `zap_ffi_cb_leave` marks it GC-safe.
@@ -83,6 +97,35 @@ def churn_then_recover(int64 tok) -> int64:
 def main():
     print("== case: call_sync ==")
     print(zap_cbtest_call1(dbl, 21))
+
+    # FFI-6a (#2259): a CAPTURING closure (a `lambda` with a free variable) passed
+    # to a `cfn` parameter. The closure is rooted at the coercion site and recovered
+    # inside a per-site thunk; its captures ride the rooted record across the C
+    # boundary — and across a forced collection — intact.
+
+    # capture_gc: a capturing closure invoked synchronously whose body allocates and
+    # churns 50000 lists (forcing a collection, an evacuation under immix) and then
+    # reads a CAPTURED heap object (`data`). The captured list survives the callback's
+    # own GC and its first element reads back intact. churn_cb(50000)=1249975000, so
+    # the result is 1249975000 + data[0] = 1249975010.
+    print("== case: capture_gc ==")
+    auto data = [10, 20, 30]
+    print(zap_cbtest_call1(lambda n: churn_cb(n) + data[0], 50000))
+
+    # capture_spawn: THE reverse-boundary + capture crux — a capturing closure fires
+    # on a thread C spawned with raw pthread_create (never seen by the collector). The
+    # thunk's `zap_ffi_cb_enter` registers that thread; the closure's body churns
+    # (forcing collections ON the foreign thread) and adds a captured int `offset`,
+    # which survives. churn_cb(50000)=1249975000 + offset(500) = 1249975500.
+    print("== case: capture_spawn ==")
+    int64 offset = 500
+    print(zap_cbtest_spawn_call1(lambda n: churn_cb(n) + offset, 50000))
+
+    # capture_sync: the simplest capturing closure — a free int `base` carried across
+    # a synchronous C callback. zap_cbtest_call1(cb, 42) -> cb(42) = 42 + 1000 = 1042.
+    print("== case: capture_sync ==")
+    int64 base = 1000
+    print(zap_cbtest_call1(lambda n: n + base, 42))
 
     print("== case: recover ==")
     Box bx = Box(7)

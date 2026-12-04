@@ -75,7 +75,44 @@ impl<'a> FnLower<'a> {
     /// value, or `None` if `arg` is not a recognizable bare function name (in
     /// which case the caller falls back to the ordinary coercion path, which will
     /// surface the problem).
-    pub(super) fn lower_cfn_arg(&mut self, arg: &Expr) -> Option<Value> {
+    pub(super) fn lower_cfn_arg(
+        &mut self,
+        arg: &Expr,
+        target_sig: Option<&CfnTargetSig>,
+    ) -> Option<Value> {
+        // Capturing-closure callback (C FFI, FFI-6a / #2259): a `lambda` literal or
+        // a local `fn(...) -> ...` value becomes a `cfn` by carrying its captured
+        // environment across the C boundary through an FFI-4 rooted handle. Unlike
+        // a bare `def` (a static trampoline suffices), a closure has a per-INSTANCE
+        // env a static thunk cannot reach, so each such argument is a SITE with its
+        // own rooted-slot global and synthesized thunk (`emit_closure_cfn_site`).
+        // Checked on the RAW `arg` (a closure is never an `ffi.callback(...)`
+        // wrapper — sema keeps `on_uncaught` sentinels a bare-`def` feature in v1),
+        // so the ordinary bare-name path below is reached only for a `def`/`extern`
+        // name or an `ffi.callback(...)` wrapper, exactly as in FFI-6.
+        match arg {
+            // A `lambda` is typed from the expected `cfn` signature (sema left it
+            // `Unknown`): intern that signature and lower the lambda to a closure
+            // record against it (captures resolved in the enclosing scope).
+            Expr::Lambda { params, body, .. } => {
+                let (ptys, ret) = target_sig?;
+                let sig_idx = self.ctx.fn_sigs.borrow_mut().intern(ptys.clone(), *ret);
+                let (clo, _) = self.lower_lambda(params, body, sig_idx).ok()?;
+                return Some(self.emit_closure_cfn_site(clo, sig_idx));
+            }
+            // A local binding that holds a first-class function value: load it and
+            // root THAT value. Its own interned signature is authoritative (sema
+            // ZAP5161 has already proven it matches the `cfn` target). A local of a
+            // non-`Func` type, or a bare top-level `def`/`extern` name (never a
+            // local), is not matched here and falls through below.
+            Expr::Name(n, _) => {
+                if let Some((slot, Ty::Func(sig_idx))) = self.lookup(n) {
+                    let clo = self.load(slot, Ty::Func(sig_idx));
+                    return Some(self.emit_closure_cfn_site(clo, sig_idx));
+                }
+            }
+            _ => {}
+        }
         // Unwrap an `ffi.callback(f, on_uncaught=<lit>)` error-return sentinel
         // wrapper (C FFI, FFI-6b / #2260): the callback is the inner bare name and
         // the sentinel decides the landing-pad behaviour. A bare name (no wrapper)
@@ -255,6 +292,164 @@ impl<'a> FnLower<'a> {
             .cfn_trampolines
             .borrow_mut()
             .insert(wname.clone(), wname.clone());
+        wname
+    }
+
+    /// Emit a capturing-closure `cfn` coercion SITE (C FFI, FFI-6a / #2259) and
+    /// return the bare C-ABI address C receives. `clo` is the already-lowered
+    /// closure record (`Ty::Func(sig_idx)`); `sig_idx` its interned signature.
+    ///
+    /// Each site owns a module-global `int64` slot holding the FFI-4 handle id of
+    /// the live closure, plus a synthesized per-site thunk `__zap_cfn_site<K>`
+    /// whose address (never the closure record — `cfn` stays disjoint from
+    /// `Ty::Func`) is handed to C. At the site, in the GC-ACTIVE caller:
+    ///
+    /// ```text
+    ///   old = load slotK                 ; the previous handle (0 on first use)
+    ///   zap_ffi_unroot(old)              ; release it (a safe no-op when old == 0)
+    ///   h   = zap_ffi_root(clo)          ; root the closure BEFORE C can call it,
+    ///   store slotK = h                  ; so its env survives a forced GC
+    ///   &__zap_cfn_site<K>               ; the bare C-ABI address
+    /// ```
+    ///
+    /// The root (scanned by `zap_gc_mark` over the FFI root table) keeps the
+    /// closure and its captures alive for as long as the slot holds the id; the
+    /// thunk re-derefs the live root on every call. DOCUMENTED LIMITATION
+    /// (c-ffi.md §6): exactly ONE live closure per site — re-coercing the same site
+    /// (e.g. registering in a loop) releases the prior handle and keeps only the
+    /// last. A register-and-keep-many user wants the non-capturing `def` +
+    /// `ffi.root(userdata)` pattern instead. At most one inert leaked handle per
+    /// site (bounded) when the site is never re-coerced to retire it.
+    fn emit_closure_cfn_site(&mut self, clo: Value, sig_idx: u32) -> Value {
+        let k = {
+            let mut c = self.ctx.cfn_site_counter.borrow_mut();
+            let n = *c;
+            *c += 1;
+            n
+        };
+        // A plain `int64` slot (the handle id, NOT a GC pointer): zero-initialized
+        // by codegen, never registered as a GC root (`is_ptr` is false for I64), so
+        // the closure is kept alive only by the FFI root table — exactly the intent.
+        let slot_idx = self
+            .ctx
+            .add_global(&format!("__zap_cfn_slot{k}"), Ty::I64, false);
+        let slotaddr = self.new_value(Ty::Ptr);
+        self.emit(Inst::GlobalAddr {
+            dest: slotaddr,
+            idx: slot_idx,
+        });
+        let old = self.load(slotaddr, Ty::I64);
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_unroot".to_string(),
+            args: vec![old],
+        });
+        let h = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(h),
+            func: "zap_ffi_root".to_string(),
+            args: vec![clo],
+        });
+        self.store(slotaddr, h);
+        let thunk = self.make_closure_cfn_thunk(k, sig_idx, slot_idx);
+        let dest = self.new_value(Ty::CPtr);
+        self.emit(Inst::FuncAddr { dest, func: thunk });
+        dest
+    }
+
+    /// Generate the per-site C-ABI reverse-boundary thunk `__zap_cfn_site<K>` for a
+    /// capturing-closure `cfn` coercion (C FFI, FFI-6a / #2259). It is the FFI-6
+    /// `<f>$cfn` trampoline with the static callee replaced by the LIVE closure the
+    /// site's rooted slot names:
+    ///
+    /// ```text
+    ///   zap_ffi_cb_enter()               ; register this (possibly C-spawned)
+    ///                                    ; thread as a GC mutator FIRST
+    ///   h   = load slotK                 ; the current handle id
+    ///   clo = zap_ffi_deref(h)           ; the rooted closure record (Ty::Func)
+    ///   r   = invoke clo(args…) unwind lp ; call the closure (reloads captures)
+    ///   zap_ffi_cb_leave()               ; mark GC-safe on the way back to C
+    ///   ret r
+    /// lp:
+    ///   landingpad; zap_ffi_cb_abort(); unreachable   ; an uncaught raise aborts
+    /// ```
+    ///
+    /// `zap_ffi_deref` is a plain (non-throwing) call here: the site stores a valid
+    /// handle immediately before handing C the address and keeps it valid for the
+    /// slot's lifetime, so the deref never hits the stale/released error path (a
+    /// `from_handle` on a user-supplied token stays a `throwing_call`). The closure
+    /// call uses the exception edge so an uncaught raise lands at `lp` (abort in
+    /// v1), never unwinding into the C caller's frame — capturing-closure callbacks
+    /// keep the FFI-6 abort-on-uncaught default (catch inside the closure).
+    fn make_closure_cfn_thunk(&self, k: u32, sig_idx: u32, slot_idx: u32) -> String {
+        let wname = format!("__zap_cfn_site{k}");
+        let sig = self.ctx.fn_sigs.borrow().get(sig_idx).clone();
+        let params = sig.params.clone();
+        let ret = sig.ret;
+        let mut lf = FnLower::new(
+            wname.clone(),
+            params.clone(),
+            ret,
+            false,
+            false,
+            self.sigs,
+            self.ctx,
+        );
+        // Values 0..n are the incoming callback arguments (C-ABI params; no env).
+        let argvals: Vec<Value> = (0..params.len() as u32).collect();
+        // Reverse boundary IN: become an ACTIVE mutator BEFORE touching any heap.
+        lf.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_cb_enter".to_string(),
+            args: vec![],
+        });
+        // Recover the live closure the site rooted (slot -> handle id -> record).
+        let slotaddr = lf.new_value(Ty::Ptr);
+        lf.emit(Inst::GlobalAddr {
+            dest: slotaddr,
+            idx: slot_idx,
+        });
+        let h = lf.load(slotaddr, Ty::I64);
+        let clo = lf.new_value(Ty::Func(sig_idx));
+        lf.emit(Inst::Call {
+            dest: Some(clo),
+            func: "zap_ffi_deref".to_string(),
+            args: vec![h],
+        });
+        // Invoke the closure on the exception edge (reloads its captures).
+        let lp = lf.new_block();
+        lf.used_lps.insert(lp);
+        let dest = if ret == Ty::Void {
+            None
+        } else {
+            Some(lf.new_value(ret))
+        };
+        lf.emit(Inst::CallClosure {
+            dest,
+            callee: clo,
+            args: argvals,
+            params: params.clone(),
+            ret,
+            unwind: Some(lp),
+        });
+        // Normal return: reverse boundary OUT, then hand the result back to C.
+        lf.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_cb_leave".to_string(),
+            args: vec![],
+        });
+        lf.set_term(Term::Ret(dest));
+        // Landing pad: an uncaught exception reaches the C boundary — abort (v1).
+        lf.position(lp);
+        let exc = lf.new_value(Ty::Ptr);
+        lf.emit(Inst::LandingPad { dest: exc });
+        lf.emit(Inst::Call {
+            dest: None,
+            func: "zap_ffi_cb_abort".to_string(),
+            args: vec![],
+        });
+        lf.set_term(Term::Unreachable);
+        self.ctx.generated.borrow_mut().push(lf.func);
         wname
     }
 

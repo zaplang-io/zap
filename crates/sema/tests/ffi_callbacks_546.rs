@@ -1,6 +1,7 @@
 //! C FFI callbacks front-end checks (FFI-6 / #546, `docs/design/c-ffi.md` §6):
-//! the `cfn[(A,B)->R]` C function-pointer type, its bare-top-level-def /
-//! `extern`-name-only coercion, the `ffi.from_handle(userdata)` userdata
+//! the `cfn[(A,B)->R]` C function-pointer type, its coercion from a bare
+//! top-level `def`, an `extern` name, and — since FFI-6a (#2259) — a matching
+//! `lambda` / local `fn(...)->...` value, the `ffi.from_handle(userdata)` userdata
 //! recovery, and the diagnostics ZAP5160/ZAP5161/ZAP5162.
 //!
 //! These are host-only front-end checks (types + diagnostics + the `cfn`/`Func`
@@ -73,24 +74,65 @@ fn an_extern_c_function_coerces_to_a_cfn() {
 }
 
 #[test]
-fn a_lambda_is_rejected_as_a_cfn() {
-    // A lambda carries a captured environment C cannot pass — ZAP5160.
+fn a_matching_lambda_coerces_to_a_cfn() {
+    // FFI-6a (#2259): a `lambda` whose arity matches the `cfn` callback coerces —
+    // its captured environment is carried across the boundary through a rooted
+    // handle (lowering's per-site thunk), so no ZAP5160/5161.
+    assert_ok(&format!(
+        "{EXTERN}def main():\n    set_cb(lambda n: n + 1)\n"
+    ));
+}
+
+#[test]
+fn a_capturing_lambda_coerces_to_a_cfn() {
+    // The crux of FFI-6a: a lambda that CAPTURES a free variable still coerces —
+    // the capture rides the rooted closure record across the boundary.
+    assert_ok(&format!(
+        "{EXTERN}def main():\n    c_int base = 100\n    set_cb(lambda n: n + base)\n"
+    ));
+}
+
+#[test]
+fn a_lambda_with_wrong_arity_is_rejected() {
+    // A `cfn` coercion is exact (the synthesized thunk has a fixed C ABI): a lambda
+    // of the wrong arity is ZAP5161, like a mismatched bare `def`.
     assert_code(
-        &format!("{EXTERN}def main():\n    set_cb(lambda n: n + 1)\n"),
-        "ZAP5160",
+        &format!("{EXTERN}def main():\n    set_cb(lambda a, b: a + b)\n"),
+        "ZAP5161",
     );
 }
 
 #[test]
-fn a_local_closure_value_is_rejected_as_a_cfn() {
-    // A local binding (even one holding a bare function value) is a runtime value,
-    // not a bare top-level def — ZAP5160. This is the source-level proof that a Zap
-    // fn VALUE does not flow into a `cfn` (the `cfn`/`Func` disjointness).
+fn a_matching_local_fn_value_coerces_to_a_cfn() {
+    // FFI-6a (#2259): a LOCAL binding that holds a first-class function value
+    // (`Ty::Func`) of a matching signature coerces — rooted and carried like a
+    // lambda. The `cfn`/`Func` type disjointness is preserved (C receives the
+    // thunk's bare address, never the closure record), but a matching fn VALUE is
+    // now an admissible SOURCE for that coercion.
+    assert_ok(&format!(
+        "{EXTERN}def on_tick(c_int n) -> c_int:\n    return n\n\
+         def main():\n    auto f = on_tick\n    set_cb(f)\n"
+    ));
+}
+
+#[test]
+fn a_local_fn_value_with_a_mismatched_signature_is_rejected() {
+    // A local fn value whose signature does not match the `cfn` target is ZAP5161
+    // (exact-match, fixed C ABI) — the fn-value source does not relax exactness.
     assert_code(
         &format!(
-            "{EXTERN}def on_tick(c_int n) -> c_int:\n    return n\n\
-             def main():\n    auto f = on_tick\n    set_cb(f)\n"
+            "{EXTERN}def two(c_int a, c_int b) -> c_int:\n    return a\n\
+             def main():\n    auto f = two\n    set_cb(f)\n"
         ),
+        "ZAP5161",
+    );
+}
+
+#[test]
+fn a_local_non_function_value_is_rejected_as_a_cfn() {
+    // A local that is not a function value at all cannot become a `cfn` — ZAP5160.
+    assert_code(
+        &format!("{EXTERN}def main():\n    c_int x = 7\n    set_cb(x)\n"),
         "ZAP5160",
     );
 }

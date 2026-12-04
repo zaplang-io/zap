@@ -343,6 +343,11 @@ struct TyEnv<'a> {
     nested: &'a RefCell<NestedInterner>,
 }
 
+/// A callback's resolved signature `(parameter types, return type)` — the inner
+/// shape of a `cfn[(A,B)->R]`, recovered for a capturing-closure coercion (C FFI,
+/// FFI-6a / #2259).
+type CfnTargetSig = (Vec<Ty>, Ty);
+
 /// Lower a type-checked module to ZIR.
 /// Struct layouts/ids collected before lowering function bodies.
 struct StructCtx {
@@ -450,6 +455,21 @@ struct StructCtx {
     /// `fnval_wrappers` — a `$cfn` trampoline is a C-ABI reverse-boundary thunk
     /// (register the thread with the GC, call `f`, leave), NOT a closure record.
     cfn_trampolines: RefCell<HashMap<String, String>>,
+    /// Resolved inner signature of each `extern "c"` function's `cfn[(A,B)->R]`
+    /// parameter (C FFI, FFI-6a / #2259), keyed by `(extern fn name, param index)`.
+    /// A `cfn` annotation collapses to a bare [`Ty::CPtr`] in the stored call
+    /// signature (`resolve_ty`), so the callback's `(A,B)->R` shape is lost by the
+    /// time an argument is lowered — but a CAPTURING closure / `lambda` argument
+    /// needs it to intern the `Ty::Func` signature its closure record and the
+    /// per-site thunk are built against. Captured here in the extern pre-pass,
+    /// where the declaration AST is still in hand, and consulted by
+    /// [`FnLower::lower_cfn_arg`]. Empty when no extern declares a `cfn` parameter.
+    cfn_param_sigs: RefCell<HashMap<(String, usize), CfnTargetSig>>,
+    /// Monotonic counter for capturing-closure `cfn` coercion SITES (FFI-6a /
+    /// #2259): each closure-valued `cfn` argument is one site with its own rooted
+    /// slot global and synthesized thunk `__zap_cfn_site<K>`. Distinct from
+    /// `closure_counter` (which numbers lifted lambda bodies).
+    cfn_site_counter: RefCell<u32>,
     /// First-class-function-value `spawn` thunks (I#475), keyed by the interned
     /// call signature: a generated `$spawnthunk$<sig>(closure, args…)` whose body
     /// is a single indirect [`Inst::CallClosure`], reused across every
@@ -1976,6 +1996,8 @@ pub fn lower_module_opts_with_types_located(
         captureless_env: RefCell::new(None),
         fnval_wrappers: RefCell::new(HashMap::new()),
         cfn_trampolines: RefCell::new(HashMap::new()),
+        cfn_param_sigs: RefCell::new(HashMap::new()),
+        cfn_site_counter: RefCell::new(0),
         spawn_thunks: RefCell::new(HashMap::new()),
         synth_keyfns: RefCell::new(HashMap::new()),
         synth_reprfns: RefCell::new(HashMap::new()),
@@ -2052,6 +2074,20 @@ pub fn lower_module_opts_with_types_located(
                             })
                             .collect(),
                     );
+                    // Capture each `cfn[(A,B)->R]` parameter's resolved inner
+                    // signature (C FFI, FFI-6a / #2259) before it collapses to a
+                    // bare `Ty::CPtr` in `sigs` — a capturing-closure argument
+                    // needs the `(A,B)->R` shape at lowering to build its closure
+                    // record and per-site thunk against it.
+                    for (i, p) in ef.params.iter().enumerate() {
+                        if let Some(sig) =
+                            p.ty.as_ref().and_then(|t| cfn_inner_sig(t, &ctx.tyenv()))
+                        {
+                            ctx.cfn_param_sigs
+                                .borrow_mut()
+                                .insert((ef.name.clone(), i), sig);
+                        }
+                    }
                     sigs.insert(ef.name.clone(), (params, ret));
                     extern_c.insert(ef.name.clone());
                 }
@@ -2399,7 +2435,6 @@ pub fn lower_module_opts_with_types_located(
         }
         Err(e) => errors.push(e),
     }
-    out.globals = ctx.globals.borrow().clone();
     for item in &module.items {
         match item {
             // A generator is lowered to its state struct's `__iter__`/`__next__`
@@ -2594,6 +2629,13 @@ pub fn lower_module_opts_with_types_located(
     // above. They are already fully lowered ZIR functions.
     out.funcs.append(&mut ctx.generated.borrow_mut());
 
+    // Snapshot the module global slots AFTER all bodies are lowered: a module
+    // `const` registers its slot in the init pre-pass, but a capturing-closure
+    // `cfn` coercion (FFI-6a / #2259) synthesizes a per-site rooted-handle slot
+    // while lowering the body that coerces it, so the clone must follow the
+    // function-lowering loop above (and its generated thunks) to capture them.
+    out.globals = ctx.globals.borrow().clone();
+
     // Append the interned tuple layouts (D-0049) after the named structs. Their
     // ids were handed out as `base + index` with `base == out.structs.len()`
     // here, so they line up positionally. A tuple is laid out exactly like an
@@ -2730,6 +2772,33 @@ fn any_desc_for_ty(ty: &Ty) -> Option<AnyDesc> {
         Ty::Struct(sid) => AnyDesc::Struct(*sid),
         _ => return Option::None,
     })
+}
+
+/// The resolved inner signature `(param tys, ret ty)` of a `cfn[(A,B)->R]` type
+/// (C FFI, FFI-6a / #2259), or `None` when `t` is not a well-formed `cfn`. Mirrors
+/// sema's `cfn` resolution (`"cfn" => [Type::Func{..}]`): a bare `cvoid`/absent
+/// return is `Ty::Void`. Used by the extern pre-pass to stash each `cfn` param's
+/// callback shape, which the stored `Ty::CPtr` call signature does not preserve.
+fn cfn_inner_sig(t: &ast::Type, env: &TyEnv) -> Option<CfnTargetSig> {
+    let ast::Type::Named { name, args, .. } = t else {
+        return Option::None;
+    };
+    if name != "cfn" {
+        return Option::None;
+    }
+    let [ast::Type::Func { params, ret, .. }] = args.as_slice() else {
+        return Option::None;
+    };
+    let ps = params
+        .iter()
+        .map(|p| resolve_ty(p, env))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let r = match ret {
+        Some(r) => resolve_ty(r, env).ok()?,
+        Option::None => Ty::Void,
+    };
+    Some((ps, r))
 }
 
 fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
@@ -13458,7 +13527,7 @@ impl<'a> FnLower<'a> {
             )));
         }
         let mut argvals = Vec::with_capacity(args.len());
-        for (a, pty) in args.iter().zip(params.iter()) {
+        for (i, (a, pty)) in args.iter().zip(params.iter()).enumerate() {
             // A `cfn[(A,B)->R]` parameter lowers to `Ty::CPtr` (like every C
             // pointer). When the argument is a bare top-level `def` / `extern`
             // name, it is a `cfn` coercion (FFI-6 / #546): hand C a bare C-ABI code
@@ -13469,7 +13538,16 @@ impl<'a> FnLower<'a> {
             // argument (an actual pointer value) is unaffected: `lower_cfn_arg`
             // returns `None` and the ordinary coercion runs.
             if *pty == Ty::CPtr {
-                if let Some(v) = self.lower_cfn_arg(&a.value) {
+                // A `cfn` parameter carries a callback signature the stored
+                // `Ty::CPtr` dropped (captured in the extern pre-pass); a
+                // capturing-closure / `lambda` argument (FFI-6a / #2259) needs it.
+                let target = self
+                    .ctx
+                    .cfn_param_sigs
+                    .borrow()
+                    .get(&(fname.to_string(), i))
+                    .cloned();
+                if let Some(v) = self.lower_cfn_arg(&a.value, target.as_ref()) {
                     argvals.push(v);
                     continue;
                 }

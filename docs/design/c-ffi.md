@@ -206,7 +206,7 @@ struct Timespec:
 | `cstr` | `const char*` | NUL-terminated; see below |
 | `@repr(c) struct` | `struct` | C layout: field order, padding, alignment |
 | C bitfields | — | reuse C-style bitfields (I#173) |
-| `cfn[(A,B) -> R]` | function pointer | non-capturing only (§6) |
+| `cfn[(A,B) -> R]` | function pointer | `def`/`extern`/`lambda`/local `fn` value (§6, §6a) |
 
 - **`@repr(c)`** guarantees C field order/padding/alignment (vs Zap's own value
   struct layout D-0051/D-0067, which is unspecified). This is the main new
@@ -329,13 +329,17 @@ address past that window.
 ## 6. Callbacks (C calling into Zap)
 
 A C function pointer is a bare code address; a Zap function value/closure (I#163)
-is a fat record. So only **non-capturing** functions may be passed as `cfn`, with
-state carried through C's conventional `void* userdata` (a rooted handle when it
-references Zap memory). A callback is the §2 Zap→C boundary **run in reverse**: the
-callback body must re-enter the Zap world — registering its thread with the GC if
-C spawned it (§7) — before touching any Zap object.
+is a fat record. The primary pattern is a **non-capturing** function passed as
+`cfn`, with state carried through C's conventional `void* userdata` (a rooted
+handle when it references Zap memory). A **capturing** closure (a `lambda` / local
+`fn` value) is also admissible — FFI-6a (#2259), below — by rooting the closure
+record and recovering it in a per-site thunk, with the two documented limitations
+noted there. A callback is the §2 Zap→C boundary **run in reverse**: the callback
+body must re-enter the Zap world — registering its thread with the GC if C spawned
+it (§7) — before touching any Zap object.
 
-**FFI-6 (#546) ships this surface.** It is **Experimental**.
+**FFI-6 (#546) ships the non-capturing surface; FFI-6a (#2259) adds capturing
+closures.** Both are **Experimental**.
 
 ```zap
 extern "c":
@@ -364,12 +368,16 @@ def main():
   **strictly disjoint** from a Zap `fn(...) -> ...` value (I#163): the two never
   convert in either direction. The callback signature's parameter and return types
   must themselves be C-ABI. `cfn` appears only in an `extern "c"` signature.
-- **Coercion** is restricted to a **bare top-level `def`** (non-capturing by
-  construction) or an **`extern "c"` function's own address**. A `lambda`, a local
-  closure value, a bound method, or a signature mismatch is rejected
+- **Coercion** admits a **bare top-level `def`** (non-capturing by construction),
+  an **`extern "c"` function's own address**, or — FFI-6a (#2259) — a **`lambda`**
+  or a **local `fn(...) -> ...` value** of a matching signature. A bound method, a
+  non-function value, or a signature mismatch is still rejected
   (`ZAP5160`/`ZAP5161`). A `def` is handed to C through a synthesized C-ABI
   reverse-boundary trampoline `<f>$cfn`; an `extern` fn through its raw symbol (it
-  is already a C function — no trampoline).
+  is already a C function — no trampoline); a closure through a per-site thunk that
+  recovers the rooted closure record (FFI-6a, below). `cfn` stays **strictly
+  disjoint** from `Ty::Func` throughout — C only ever receives a bare code address,
+  never a closure record.
 - **Userdata** is a Zap object rooted with `ffi.root(obj)` (§5): its
   generation-tagged handle **id** (`h._id`, an `int64`) is the token handed to C
   (ABI-compatible with a C `void*` on LP64). Inside the callback,
@@ -406,8 +414,54 @@ def main():
   ```
 - **v1 limitation** (tracked follow-up): a callback runs as a bare registered
   mutator with **no scheduler P** (allocate/compute/raise are fine; it does not
-  schedule heavy work). A **capturing** closure as a `cfn` (a per-closure C-ABI
-  trampoline, #2259) is deferred.
+  schedule heavy work).
+
+### 6a. Capturing-closure callbacks (FFI-6a / #2259) — Experimental
+
+A `lambda` or a local `fn(...) -> ...` value with a captured environment also
+coerces to a matching `cfn`. A C function pointer has no env slot, so the closure's
+per-instance captures are carried across the boundary through an FFI-4 **rooted
+handle**:
+
+```zap
+extern "c":
+    def set_cb(cfn[(int64) -> int64] cb) -> cvoid
+
+def main():
+    int64 base = 1000
+    set_cb(lambda n: n + base)   # `base` is captured and survives across the boundary
+```
+
+Each closure-valued `cfn` argument is a compile-time **coercion site** with its own
+machinery:
+
+- a module-global `int64` slot holding the live closure's rooted handle id (an
+  ordinary scalar, never a GC root);
+- a synthesized per-site thunk `__zap_cfn_site<K>` whose bare C-ABI address is
+  handed to C.
+
+At the site, in the GC-ACTIVE caller: `zap_ffi_unroot` the slot's previous handle
+(a safe no-op on the initial `0`), `zap_ffi_root` the closure (so its environment
+survives a collection — the FFI root table is marked by the collector), store the
+new id, and hand C the thunk's address. The thunk is the FFI-6 reverse boundary
+with the static callee replaced by the live closure: `zap_ffi_cb_enter` →
+`zap_ffi_deref(slot)` → invoke the closure on the exception edge → `zap_ffi_cb_leave`
+→ return. An uncaught exception keeps the **FFI-6 abort default** (catch inside the
+closure; the `ffi.callback` sentinel is a bare-`def` feature). No new runtime symbol
+and no new IR instruction — the mechanism is the shipped FFI-4 root table + FFI-6
+reverse boundary + the existing closure-call path.
+
+**Two documented limitations (acceptable for the Experimental acceptance scope —
+synchronous and C-spawned-thread callbacks that complete):**
+
+1. **One live closure per coercion site.** Re-coercing the same site (e.g.
+   registering closures in a loop) releases the prior handle and keeps only the
+   **last**. A register-and-keep-**many** API (an event-loop registry) wants the
+   non-capturing `def` + `ffi.root(userdata)` pattern (§6) instead — or a future
+   bounded-pool / libffi design.
+2. **A bounded inert handle leak.** A site that is never re-coerced leaves its one
+   rooted handle live until process exit (at most one per site — bounded, never
+   unbounded growth).
 
 ---
 
@@ -890,8 +944,11 @@ strategic reason to build FFI before most of the `#333` package work.
   opt *out* of handoff for known-fast calls.")
 - Granularity of `pin`: per-object (current evacuator model) vs per-call-arg
   automatic pinning inserted by codegen.
-- Do we expose `cfn` trampolines for capturing closures in v1 or defer? (Deferred
-  above.)
+- Do we expose `cfn` trampolines for capturing closures in v1 or defer? (RESOLVED,
+  FFI-6a / #2259: shipped via a per-coercion-site rooted-slot thunk, with two
+  documented Experimental limits — one live closure per site, a bounded one-per-site
+  handle leak; see §6a. Register-and-keep-many remains deferred to a future
+  pool / userdata-surface / libffi design.)
 - Minimum viable set of `c_*` platform aliases for the target matrix
   (Linux/macOS/Windows × x86_64/aarch64).
 
