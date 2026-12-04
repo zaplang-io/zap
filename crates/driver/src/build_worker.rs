@@ -27,8 +27,11 @@
 
 use std::process::ExitCode;
 
-/// A parsed `zap build-worker` invocation. Host-safe (no codegen needed to
-/// parse), so it is shared by the real worker and the no-codegen stub.
+/// A parsed `zap build-worker` invocation. Pure host-safe parsing (no codegen),
+/// exercised by the unit tests; the running worker is codegen-gated, and the
+/// no-codegen stub refuses before parsing, so this is unused in a plain
+/// no-codegen library build.
+#[cfg(any(feature = "codegen", test))]
 struct Args {
     /// The build script to run (absolute path to the package's `build.zap`).
     script: std::path::PathBuf,
@@ -50,6 +53,7 @@ struct Args {
     profile: String,
 }
 
+#[cfg(any(feature = "codegen", test))]
 fn parse(args: &[String]) -> Result<Args, String> {
     let mut script: Option<std::path::PathBuf> = None;
     let mut pkg_dir: Option<std::path::PathBuf> = None;
@@ -96,6 +100,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
 /// Render `s` as a Zap double-quoted string literal, escaping the backslash and
 /// double-quote (and control characters) so an embedded path can never break
 /// out of the harness source.
+#[cfg(any(feature = "codegen", test))]
 fn zap_str_lit(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -115,6 +120,7 @@ fn zap_str_lit(s: &str) -> String {
 
 /// The identifier of the harness entry the worker compiles and calls. Double
 /// underscores keep it clear of user names; it calls the script's `build`.
+#[cfg(any(feature = "codegen", test))]
 const ENTRY: &str = "__zap_build_entry";
 
 /// The sentinel tag the harness prints when the build script raises. The
@@ -122,6 +128,7 @@ const ENTRY: &str = "__zap_build_entry";
 /// failure. Catching the exception *in Zap*, inside the merged module, keeps it
 /// from ever unwinding across the JIT → C boundary (which the in-process JIT
 /// cannot catch for a module-linked program — it aborts; AOT is unaffected).
+#[cfg(any(feature = "codegen", test))]
 pub(crate) const ERROR_TAG: &str = "@@ZAPBUILD@@";
 
 /// Build the harness source: the user's script verbatim, then a `void` entry
@@ -129,6 +136,7 @@ pub(crate) const ERROR_TAG: &str = "@@ZAPBUILD@@";
 /// script's `build`, wrapped in a Zap `try/except` so a script error is reported
 /// as a tagged line rather than unwinding out of the JIT. The script supplies
 /// `import buildkit`.
+#[cfg(any(feature = "codegen", test))]
 fn harness_source(user_src: &str, a: &Args) -> String {
     format!(
         "{user_src}\n\n\
