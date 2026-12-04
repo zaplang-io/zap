@@ -20,6 +20,11 @@ use zapc_syntax::ast::Module;
 use zapc_syntax::cfg::Target;
 
 mod behavioral_decorator;
+/// Executable `build.zap` orchestration (FFI-7a-2, #2324): runs a package's
+/// build script confined (#2323) and folds its native link inputs into the link.
+/// Codegen-gated — it builds an executable, so a no-codegen build never reaches it.
+#[cfg(feature = "codegen")]
+mod build_orchestrator;
 mod build_worker;
 mod bundled_stdlib;
 pub mod cli;
@@ -581,9 +586,30 @@ fn backend(
         file,
         src: entry_src.as_str(),
     });
-    if let Err(e) =
-        zapc_codegen::build_executable(module, types, &exe, portable, race, debug, fp, loc)
-    {
+    // Run the package's executable `build.zap`, if it has one (FFI-7a-2, #2324):
+    // its declared native link inputs merge with the static `link:` block below.
+    // First-party only; a dependency build script fails the build (see the
+    // orchestrator). Runs before codegen so a build-script failure is reported
+    // before any compilation work.
+    let extra_link = match crate::build_orchestrator::run_for_entry(file, debug) {
+        Ok(li) => li,
+        Err(e) => {
+            eprintln!("{file}: build script error: {e}");
+            cleanup();
+            return ExitCode::from(1);
+        }
+    };
+    if let Err(e) = zapc_codegen::build_executable(
+        module,
+        types,
+        &exe,
+        portable,
+        race,
+        debug,
+        fp,
+        loc,
+        &extra_link,
+    ) {
         eprintln!("{file}: codegen error: {e}");
         cleanup();
         return ExitCode::from(1);
