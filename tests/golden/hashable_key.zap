@@ -11,14 +11,11 @@
 # hashable types at once, each dispatching hash/equality through its own itable
 # (the key trampoline). Two locked forks (ADR
 # `decisions/lang/2300-hashable-existential-key.md`):
-#   1. bare scalars / str / bytes / tier-1 enums / auto-`Hashable` structs are
-#      admissible keys;
+#   1. bare hashable primitives (int widths / bool / char / str / bytes / float)
+#      are admissible keys (struct / tuple / enum keys are a tracked follow-up —
+#      ADR `decisions/lang/2300-hashable-existential-key.md`);
 #   2. numeric identity mirrors #2179 — `1`, `1.0`, `True` are the SAME key; a
 #      cross-kind NON-numeric pair (`int` vs `str`) is distinct.
-
-struct Point:
-    int64 x
-    int64 y
 
 # === case: cross_type_distinct ===
 # A non-numeric cross-kind pair stays distinct: the int `1` and the str "1" are
@@ -107,20 +104,6 @@ def c4_main():
     print(d[1])  # 30
     print(d[1.0])  # 30
 
-# === case: struct_keys ===
-# An auto-`Hashable` value struct sits in the same set as a scalar: the struct
-# dedups by value (its own `__hash__`/`__eq__`), and a struct key and a scalar
-# key never collide (distinct itables).
-def c5_main():
-    set[Hashable] s = set[Hashable]()
-    s.add(Point(1, 2))
-    s.add(Point(1, 2))
-    s.add(7)
-    print(len(s))  # 2
-    print(7 in s)  # True
-    print(Point(1, 2) in s)  # True
-    print(Point(3, 4) in s)  # False
-
 def main():
     print("== case: cross_type_distinct ==")
     c0_main()
@@ -132,5 +115,3 @@ def main():
     c3_main()
     print("== case: numeric_identity ==")
     c4_main()
-    print("== case: struct_keys ==")
-    c5_main()

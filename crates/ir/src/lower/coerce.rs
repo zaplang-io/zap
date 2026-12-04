@@ -87,17 +87,27 @@ impl<'a> FnLower<'a> {
         // interface are documented follow-ups.
         if let Ty::Struct(to_sid) = to {
             if let Some(iid) = self.ctx.iid_of_fat_sid(to_sid) {
-                // A built-in capability interface target (#2300): a bare primitive
-                // or tier-1 enum conformer boxes into the uniform `$hashbox` (so
-                // its hashed-key identity mirrors #2179 — `1`/`1.0`/`True`/`Green`
-                // collapse by numeric value), NOT into a tier-1 `$box` (whose
-                // itable would need `__hash__`/`__eq__` thunks the enum never
-                // defines). A *struct* conformer still boxes via the normal struct
-                // arm below, keeping its own `__hash__`/`__eq__`.
+                // A built-in capability interface target (#2300): a bare hashable
+                // primitive (int widths / `bool` / `char` / `str` / `bytes` /
+                // float) conformer boxes into the uniform `$hashbox` (so its
+                // hashed-key identity mirrors #2179 — `1`/`1.0`/`True` collapse by
+                // numeric value). A struct / tuple / tier-1 enum conformer is NOT
+                // boxed for a capability target in this PR: its `__hash__`/`__eq__`
+                // are not exposed as interface-dispatchable itable methods (a
+                // tracked follow-up), so sema rejects such a key
+                // (`is_boxable_primitive_key`) and the arms below never fire for it.
                 let target_is_capability =
                     is_capability_iface_name(&self.ctx.interfaces[iid as usize].name);
                 if let Ty::Struct(from_sid) = from {
-                    if self.ctx.iid_of_fat_sid(from_sid).is_none() {
+                    // A struct conformer boxes into a USER interface's itable
+                    // (its real `__hash__`/`__eq__`/methods). A *capability*
+                    // interface target (#2300) is NOT handled here: a struct key
+                    // in a `set[Hashable]` / `dict[Hashable, _]` needs its derived
+                    // dunders exposed as itable methods, which is a tracked
+                    // follow-up — sema rejects it (`is_boxable_primitive_key`), so
+                    // this guard only keeps lowering from ever emitting an
+                    // `IfaceMake` codegen cannot resolve.
+                    if self.ctx.iid_of_fat_sid(from_sid).is_none() && !target_is_capability {
                         let data = if self.ctx.is_value_struct(from_sid) {
                             self.copy_value_struct(v, from_sid)
                         } else {
@@ -198,7 +208,7 @@ impl<'a> FnLower<'a> {
                 // the `$p` slot, every other primitive the numeric `$iword`/
                 // `$fword` pair (so `1`/`1.0`/`True` collapse to one key).
                 if let Some(hb) = self.ctx.hashbox_sid {
-                    if target_is_capability {
+                    if target_is_capability && is_boxable_hashable_primitive(from) {
                         let boxv = self.new_value(Ty::Struct(hb));
                         self.emit(Inst::StructNew {
                             dest: boxv,

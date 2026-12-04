@@ -3325,10 +3325,50 @@ impl Checker {
     /// still rejected exactly as before.
     fn coercible_key(&self, from: &Ty, to: &Ty) -> bool {
         if self.is_hashable_key_iface(to) {
-            self.coercible(from, to)
+            // #2300 is implemented for the bare hashable primitives that box into
+            // the uniform `$hashbox` carrier (int widths / `bool` / `char` / `str`
+            // / `bytes` / float). A struct / tuple / enum conformer would need its
+            // auto-derived (or refined) `__hash__`/`__eq__` dispatched through the
+            // fat-pointer itable, which is not yet wired — a tracked follow-up (ADR
+            // `decisions/lang/2300-hashable-existential-key.md`). Admit only the
+            // primitive conformers at a key position so a non-primitive key is a
+            // clean compile error rather than a codegen crash.
+            self.coercible(from, to) && self.is_boxable_primitive_key(from)
         } else {
             assignable(from, to)
         }
+    }
+
+    /// Is `t` a bare hashable primitive admissible as a `Hashable` existential
+    /// **key** in this PR (#2300) — an int width, `bool`, `char`, `str`, `bytes`,
+    /// or a float? These box into the uniform `$hashbox` carrier whose synthesized
+    /// itable routes `__hash__`/`__eq__` to the intrinsic hash / by-value compare.
+    /// A tier-1 enum, value struct, tuple, or other aggregate conformer is
+    /// deliberately excluded: it would need its own `__hash__`/`__eq__` exposed as
+    /// interface-dispatchable itable methods (auto-derived dunders are not yet),
+    /// which is a tracked follow-up. Mirrors lowering's
+    /// `is_boxable_hashable_primitive` so sema and IR agree on the admitted set.
+    fn is_boxable_primitive_key(&self, t: &Ty) -> bool {
+        matches!(
+            t,
+            Ty::Int64
+                | Ty::Int32
+                | Ty::Int16
+                | Ty::Int8
+                | Ty::Uint8
+                | Ty::Uint16
+                | Ty::Uint32
+                | Ty::Uint64
+                | Ty::Usize
+                | Ty::Bool
+                | Ty::Char
+                | Ty::Str
+                | Ty::Bytes
+                | Ty::Float64
+                | Ty::Float32
+                | Ty::UntypedInt
+                | Ty::UntypedFloat
+        )
     }
 
     /// The three built-in capability interfaces (`register_builtin_capabilities`):
@@ -3864,7 +3904,7 @@ impl Checker {
                     if let Expr::Starred { .. } = el {
                         continue;
                     }
-                    self.verify_elem_expr_conformance(el, de);
+                    self.verify_elem_expr_conformance(el, de, false);
                 }
             }
             (Expr::Dict(items, _), Ty::Dict(dk, dv)) => {
@@ -3874,11 +3914,13 @@ impl Checker {
                         // A `Hashable`-refining key interface (#2300) is a
                         // conformance position too: re-verify the key expression
                         // so a non-`Hashable` key in a heterogeneous literal is a
-                        // clean `ZAP4001`. A non-interface key stays exact.
+                        // clean `ZAP4001`. A non-interface key stays exact. The
+                        // key position checks with `coercible_key` (primitive-only
+                        // in this PR), the value position with `coercible`.
                         if key_is_iface {
-                            self.verify_elem_expr_conformance(k, dk);
+                            self.verify_elem_expr_conformance(k, dk, true);
                         }
-                        self.verify_elem_expr_conformance(v, dv);
+                        self.verify_elem_expr_conformance(v, dv, false);
                     }
                 }
             }
@@ -3889,18 +3931,22 @@ impl Checker {
                     if let Expr::Starred { .. } = el {
                         continue;
                     }
-                    self.verify_elem_expr_conformance(el, de);
+                    self.verify_elem_expr_conformance(el, de, true);
                 }
             }
             _ => {}
         }
     }
 
-    /// Verify one VALUE-position element expression `el` against the declared
-    /// element type `elem_ty` (#831). A nested display descends; a leaf whose
-    /// declared type is an interface must structurally conform (else `ZAP4001`);
-    /// any other declared type is left to the ordinary checker.
-    fn verify_elem_expr_conformance(&mut self, el: &Expr, elem_ty: &Ty) {
+    /// Verify one element expression `el` against the declared element type
+    /// `elem_ty` (#831). A nested display descends; a leaf whose declared type is
+    /// an interface must structurally conform (else `ZAP4001`); any other declared
+    /// type is left to the ordinary checker. `is_key` is set for a hash/key
+    /// position (a `set` member, a `dict` key) — there the leaf is checked with
+    /// `coercible_key`, which in this PR admits only the bare `$hashbox`-boxable
+    /// primitives for a `Hashable` existential key (#2300); a value position uses
+    /// the permissive `coercible` (a struct/enum conformer is a valid element).
+    fn verify_elem_expr_conformance(&mut self, el: &Expr, elem_ty: &Ty, is_key: bool) {
         match (el, elem_ty) {
             (Expr::List(_, _), Ty::List(_)) | (Expr::Dict(_, _), Ty::Dict(_, _)) => {
                 self.verify_collection_literal_conformance(el, elem_ty);
@@ -3912,17 +3958,38 @@ impl Checker {
             // rejected with the instantiation named.
             (_, Ty::Named(iname) | Ty::Iface(iname, _)) if self.is_interface(iname) => {
                 let et = self.infer(el);
-                if !self.coercible(&et, elem_ty) {
-                    self.error(
-                        ErrorCode::ZAP4001,
+                let ok = if is_key {
+                    self.coercible_key(&et, elem_ty)
+                } else {
+                    self.coercible(&et, elem_ty)
+                };
+                if !ok {
+                    // A key position that is a `Hashable`-refining interface but
+                    // whose element is NOT a bare admissible primitive (a value
+                    // struct, tuple, or enum conformer) gets a message naming the
+                    // scoped-out follow-up, rather than the misleading "does not
+                    // conform" (the aggregate may well conform to `Hashable`).
+                    let msg = if is_key
+                        && self.is_hashable_key_iface(elem_ty)
+                        && self.coercible(&et, elem_ty)
+                    {
+                        format!(
+                            "collection key of type {} is not an admissible '{}' key: \
+                             only bare hashable primitives (int/bool/char/str/bytes/float) \
+                             are supported as existential keys so far; struct/tuple/enum \
+                             keys are a tracked follow-up",
+                            et.display(),
+                            iname,
+                        )
+                    } else {
                         format!(
                             "collection element of type {} does not conform to interface '{}'{}",
                             et.display(),
                             iname,
                             self.conformance_detail(&et, elem_ty),
-                        ),
-                        expr_span(el),
-                    );
+                        )
+                    };
+                    self.error(ErrorCode::ZAP4001, msg, expr_span(el));
                 }
             }
             _ => {}

@@ -2,7 +2,7 @@
 title: `Hashable` as an existential hashed/ordered collection key
 status: Accepted
 issue: 2300
-pr:
+pr: 2308
 date: 2026-12-03
 domain: lang
 supersedes:
@@ -89,6 +89,33 @@ into a heap cell that stores as one collection word.
   keys costs a small, finite set of primitive hash shims that canonicalize
   numeric values; the alternative (type-identity gate) is cheaper but
   reintroduces a semantic wart the project already rejected.
+
+## Implementation status (PR #2308)
+
+This PR lands the design for the **bare hashable primitives** — the int widths,
+`bool`, `char`, `str`, `bytes`, and floats — which box into a single uniform
+`$hashbox` carrier whose synthesized `__hash__`/`__eq__` route to the intrinsic
+hash / by-value compare (Decision 3 and the numeric-identity half of Decision 4,
+end-to-end). A heterogeneous `set[Hashable]` / `dict[Hashable, _]` of scalars,
+strings and floats works, with `1`/`1.0`/`True` collapsing to one key and a
+non-numeric cross-kind pair (`int` vs `str`) staying distinct.
+
+**Scoped-out follow-up — struct / tuple / tier-1-enum conformer keys.** Decision
+1's "a concrete conformer coerces into the key interface" and Decision 3's tier-1
+enums are **not** yet implemented for a key position: a value struct / tuple /
+enum conformer would need its auto-derived (or refined) `__hash__`/`__eq__`
+exposed as *interface-dispatchable itable methods*, which the auto-derive does
+not yet emit (codegen reports `'<T>____hash__' not implemented` when such a value
+is boxed into a capability itable). Rather than crash, this PR rejects a
+non-primitive conformer at a `Hashable` key position as a clean compile error
+(sema `coercible_key` / `is_boxable_primitive_key`, with lowering
+`conforms_to_iface_elem` as the backstop). Wiring derived dunders into the
+capability itable so aggregate keys (and user-interface-refining-`Hashable`
+struct keys) work is a tracked follow-up; the design above is unchanged and
+remains the target.
+
+The ordered containers `heap` / `oset` (which additionally need `Comparable`)
+also remain a follow-up, as noted below.
 
 ## Consequences
 

@@ -250,23 +250,52 @@ fn dict_hashable_literal_and_get() {
     );
 }
 
-// ---- a named auto-`Hashable` struct key coexists with scalar keys -------
+// ---- a struct key is scoped out (primitive keys only, this PR) ----------
 
 #[test]
-fn struct_key_and_scalar_key_share_the_set() {
-    // A value struct auto-derives `Hashable`; it boxes into the SAME capability
-    // fat pointer as a scalar, so a heterogeneous `set[Hashable]` holds both.
-    let m = lower_main(
+fn struct_capability_key_rejected_in_lowering() {
+    // SCOPE (#2300): the capability existential key is implemented for the bare
+    // `$hashbox`-boxable primitives. A value struct conforms to `Hashable`, but
+    // boxing it into a capability fat pointer would need its auto-derived
+    // `__hash__`/`__eq__` exposed as interface-dispatchable itable methods (a
+    // tracked follow-up). Sema admits `set.add` loosely, so lowering is the
+    // backstop: it rejects the struct key cleanly (`conforms_to_iface_elem`
+    // returns false for a struct into a capability element) rather than boxing
+    // it and crashing codegen (`'Point____hash__' not implemented`).
+    let msg = lower_err(
         "struct Point:\n    int64 x\n    int64 y\n\n\
         def main():\n\
         \x20   set[Hashable] s = set[Hashable]()\n\
-        \x20   s.add(Point(1, 2))\n\
-        \x20   s.add(7)\n",
+        \x20   s.add(Point(1, 2))\n",
+    );
+    assert!(
+        !msg.is_empty(),
+        "a struct key into a capability `set[Hashable]` is rejected in lowering: {msg}"
+    );
+}
+
+#[test]
+fn scalar_capability_key_still_boxes_through_hashbox() {
+    // The in-scope counterpart: a bare scalar key boxes into `$hashbox` and uses
+    // the fn-keyed entry point (the mechanism the struct case is scoped out of).
+    let m = lower_main(
+        "def main():\n\
+        \x20   set[Hashable] s = set[Hashable]()\n\
+        \x20   s.add(7)\n\
+        \x20   s.add(\"a\")\n",
     );
     assert_eq!(
         calls_named(&m.insts, "zap_set_add_fn").len(),
         2,
-        "both the struct and the scalar key use the fn-keyed entry point"
+        "both scalar keys use the fn-keyed entry point"
+    );
+    // Each scalar key is widened into a capability fat pointer (`IfaceMake`); the
+    // `$hashbox` carrier is the concrete type behind both (checked structurally
+    // in `capability_iface_and_hashbox_are_registered_when_used`).
+    assert!(
+        count_ifacemake(&m.insts) >= 2,
+        "both scalar keys box through a capability fat pointer: {} IfaceMake(s)",
+        count_ifacemake(&m.insts)
     );
 }
 

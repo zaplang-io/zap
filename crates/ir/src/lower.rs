@@ -9384,15 +9384,25 @@ impl<'a> FnLower<'a> {
         if self.iface_elem(want).is_none() || self.iface_elem(actual).is_some() {
             return false;
         }
-        if matches!(vt, Ty::Struct(_) | Ty::Enum(_)) {
-            return true;
-        }
-        // A bare hashable primitive into a capability interface element.
         let want_is_capability = self
             .iface_elem(want)
             .and_then(|sid| self.ctx.iid_of_fat_sid(sid))
             .is_some_and(|iid| is_capability_iface_name(&self.ctx.interfaces[iid as usize].name));
-        want_is_capability && is_boxable_hashable_primitive(vt)
+        if want_is_capability {
+            // #2300: a capability existential key (`Hashable`/`Equatable`/
+            // `Comparable`) is implemented for the bare hashable primitives that
+            // box into the uniform `$hashbox` carrier. A struct / enum / tuple
+            // conformer would need its auto-derived `__hash__`/`__eq__` dispatched
+            // through the fat-pointer itable, which is not yet wired — a tracked
+            // follow-up. Sema already rejects a non-primitive capability key
+            // (`coercible_key` / `is_boxable_primitive_key`); this mirrors that so
+            // lowering never boxes a struct/enum into a capability itable (which
+            // codegen cannot resolve: `'<T>____hash__' not implemented`).
+            return is_boxable_hashable_primitive(vt);
+        }
+        // A user (non-capability) interface element (#829): a struct/enum
+        // conformer widens via `Inst::IfaceMake` through its real itable.
+        matches!(vt, Ty::Struct(_) | Ty::Enum(_))
     }
 
     /// May a value of type `vt`, whose collection-element kind is `actual`, be

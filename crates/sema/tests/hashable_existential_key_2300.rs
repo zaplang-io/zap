@@ -6,12 +6,20 @@
 //! holds keys of *different* concrete hashable types, each dispatching
 //! hash/equality through its own itable. Two forks are locked:
 //!
-//!   1. the bare hashable primitives (`int*`/`bool`/`char`/`str`/`bytes`/`float`/
-//!      a tier-1 enum) and auto-`Hashable` structs are admissible conformers of
-//!      a `Hashable` key, so `{1, "a", 3.0}` type-checks as `set[Hashable]`;
+//!   1. the bare hashable primitives (`int*`/`bool`/`char`/`str`/`bytes`/`float`)
+//!      are admissible conformers of a `Hashable` key, so `{1, "a", 3.0}`
+//!      type-checks as `set[Hashable]`;
 //!   2. keys stay exact for every *non*-`Hashable` key type — a non-`Hashable`
 //!      user interface, `Any`, and a plain covariant mismatch are still rejected
 //!      at a key position.
+//!
+//! SCOPE (this PR): only the bare `$hashbox`-boxable primitives above are
+//! admitted as a `Hashable` existential key. A value struct, tuple, or tier-1
+//! enum conformer is NOT yet admissible at a key position — its derived
+//! `__hash__`/`__eq__` would have to be exposed as interface-dispatchable itable
+//! methods, which is a tracked follow-up (ADR
+//! `decisions/lang/2300-hashable-existential-key.md`). Such a key is a clean
+//! compile error (`ZAP4001`), not a codegen crash.
 //!
 //! The ordered containers `heap` / `oset` are **not** part of this PR: they have
 //! no fn-keyed (interface) runtime slot yet, so an interface element is kept out
@@ -132,21 +140,43 @@ fn dict_hashable_get_with_mixed_keys() {
         \x20   print(v.unwrap_or(0))\n");
 }
 
-// ---- auto-`Hashable` struct and user-refining interface as keys ---------
+// ---- struct keys are a scoped-out follow-up (primitive keys only) -------
 
 const POINT: &str = "struct Point:\n    int64 x\n    int64 y\n\n";
 
 #[test]
-fn set_hashable_holds_auto_hashable_struct() {
-    // A value struct auto-derives `Equatable`+`Hashable`, so it conforms to the
-    // `Hashable` key and may sit in a heterogeneous `set[Hashable]`.
-    ok(&format!(
-        "{POINT}def main():\n\
-        \x20   set[Hashable] s = set[Hashable]()\n\
-        \x20   s.add(Point(1, 2))\n\
-        \x20   s.add(7)\n\
+fn set_hashable_literal_rejects_struct_member_for_now() {
+    // SCOPE: a value struct auto-derives `Equatable`+`Hashable` and *conforms*
+    // to `Hashable`, but this PR implements only the bare `$hashbox`-boxable
+    // primitive keys. A struct key would need its derived `__hash__`/`__eq__`
+    // dispatched through the fat-pointer itable (a tracked follow-up). The
+    // heterogeneous-literal key recheck routes a `set` member through
+    // `coercible_key` (primitive-only), so a struct member in a `set[Hashable]`
+    // literal is a clean `ZAP4001` at its own span — admitted-then-crash in
+    // codegen (`'Point____hash__' not implemented`) is thereby avoided.
+    code(
+        &format!(
+            "{POINT}def main():\n\
+        \x20   set[Hashable] s = {{Point(1, 2), 7}}\n\
         \x20   print(len(s))\n"
-    ));
+        ),
+        "ZAP4001",
+    );
+}
+
+#[test]
+fn dict_hashable_literal_rejects_struct_key_for_now() {
+    // The `dict` key position of a heterogeneous literal is rechecked through
+    // `coercible_key` too, so an auto-`Hashable` struct key is the same clean
+    // `ZAP4001` (while a non-interface `dict` key stays exact).
+    code(
+        &format!(
+            "{POINT}def main():\n\
+        \x20   dict[Hashable, int64] d = {{Point(1, 2): 1, 7: 2}}\n\
+        \x20   print(len(d))\n"
+        ),
+        "ZAP4001",
+    );
 }
 
 #[test]
