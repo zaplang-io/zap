@@ -60,6 +60,20 @@ rustyline = { version = "14.0", optional = true, default-features = false, featu
     "with-file-history",
 ] }
 
+# The build-time / untrusted-code sandbox substrate (FFI-7a-1, #2323, shared with
+# #255). Linux-only and host-safe (no LLVM): `crate::sandbox` is compiled on every
+# build, so the always-on `host (no LLVM)` CI leg (ubuntu) runs its confinement
+# tests. seccompiler denies the exec+socket syscall families (no exec, no
+# network); landlock confines the filesystem to a declared read-set + one write
+# dir; both are pure-Rust and unprivileged. `libc` here is non-optional (the
+# `[dependencies]` entry above keeps it optional/codegen-gated on other targets)
+# because the seccomp deny-list is keyed on `libc::SYS_*`. On non-Linux hosts the
+# backend is a stub that reports the sandbox unavailable (→ degraded-refuse).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2.169" }
+seccompiler = "0.5.0"
+landlock = "0.4.8"
+
 [features]
 # Internal: link the LLVM codegen backend. Both collector choices enable it, so
 # the driver keys its codegen paths on this (a plain `--features zapc/llvm`
