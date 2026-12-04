@@ -114,8 +114,7 @@ fn apply_seccomp() -> Result<(), SandboxError> {
         libc::SYS_process_vm_readv,
         libc::SYS_process_vm_writev,
     ];
-    let rules: BTreeMap<i64, Vec<SeccompRule>> =
-        denied.iter().map(|s| (*s, Vec::new())).collect();
+    let rules: BTreeMap<i64, Vec<SeccompRule>> = denied.iter().map(|s| (*s, Vec::new())).collect();
 
     let arch = std::env::consts::ARCH
         .try_into()
