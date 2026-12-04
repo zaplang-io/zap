@@ -925,7 +925,7 @@ mod tests {
     fn lookup_hits_and_misses() {
         assert_eq!(
             seam_method_params("zlib", "compress"),
-            Some(&["data", "level"][..])
+            Some(&["data", "level", "wbits"][..])
         );
         assert_eq!(
             seam_method_params("http", "get"),
@@ -949,7 +949,16 @@ mod tests {
         );
         assert_eq!(seam_param_default("http", "get", "timeout"), None);
         assert_eq!(seam_param_default("http", "get", "url"), None);
-        assert_eq!(seam_param_default("zlib", "compress", "level"), None);
+        // zlib.compress's `level` carries a seam default (#2103) so a caller can
+        // bind `wbits` by keyword while skipping it (an interior hole). `wbits`
+        // is the trailing parameter, so the lowering supplies its default and it
+        // needs no seam-default row; the leading `data` is unmarked too.
+        assert_eq!(
+            seam_param_default("zlib", "compress", "level"),
+            Some(SeamDefault::Int("-1"))
+        );
+        assert_eq!(seam_param_default("zlib", "compress", "wbits"), None);
+        assert_eq!(seam_param_default("zlib", "compress", "data"), None);
     }
 
     /// Every default row names a real parameter of its method (a typo would make
