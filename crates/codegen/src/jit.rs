@@ -116,9 +116,50 @@ impl ReplJit {
     /// (ok, or the caught runtime-error message). `entry` must name a function
     /// defined in `ast` that carries the implicit top-level landing pad.
     pub fn run_entry(&mut self, ast: &AstModule, entry: &str) -> Result<EntryOutcome, String> {
-        let addr = self.add_and_lookup(ast, entry)?;
-        // SAFETY: `zap_repl_call` is defined by the loaded runtime and takes a
-        // `void(*)(void)` thunk; `addr` is the JIT'd `entry` of that type.
+        let addr = self.compile_entry(ast, entry)?;
+        // SAFETY: `addr` is the `void()` entry just compiled from `ast` into this
+        // engine, exactly what `call_entry` requires.
+        unsafe { self.call_entry(addr) }
+    }
+
+    /// Compile `entry` from `ast` and return its JIT'd address **without calling
+    /// it**. Split from [`run_entry`](Self::run_entry) so a caller can do
+    /// something between JIT compilation — which happens in-process and may touch
+    /// the host (reading CPU features, mapping executable pages) — and the actual
+    /// call of the (untrusted) entry. The build worker (FFI-7a-2, #2324) uses this
+    /// to compile the build script unconfined and then confine the process (the
+    /// build-time sandbox, #2323) before calling it. Pair with
+    /// [`call_entry`](Self::call_entry).
+    pub fn compile_entry(&mut self, ast: &AstModule, entry: &str) -> Result<u64, String> {
+        self.add_and_lookup_with_types(ast, &zapc_ir::TypeMap::default(), entry)
+    }
+
+    /// Like [`compile_entry`](Self::compile_entry), but lowers `ast` with the
+    /// sema-inferred `types` instead of an empty map. A whole-program caller (the
+    /// build worker, FFI-7a-2 #2324) has already module-linked and type-checked
+    /// its program, so it threads that `TypeMap` through — needed once a build
+    /// script uses generics the monomorphizer's own inferer cannot derive
+    /// (#1132/#1162), where the empty-map default would mis-lower.
+    pub fn compile_entry_with_types(
+        &mut self,
+        ast: &AstModule,
+        types: &zapc_ir::TypeMap,
+        entry: &str,
+    ) -> Result<u64, String> {
+        self.add_and_lookup_with_types(ast, types, entry)
+    }
+
+    /// Call a `void(void)` entry thunk previously compiled by
+    /// [`compile_entry`](Self::compile_entry), catching a Zap exception the same
+    /// way [`run_entry`](Self::run_entry) does. The caller may have confined the
+    /// process between the two calls.
+    ///
+    /// # Safety
+    /// `addr` must be the address [`compile_entry`] returned for a `void()` entry
+    /// of a module still loaded in this engine.
+    pub unsafe fn call_entry(&self, addr: u64) -> Result<EntryOutcome, String> {
+        // SAFETY (caller-guaranteed): `addr` is a JIT'd `void()` entry, and
+        // `zap_repl_call` is the runtime's `int64(void(*)(void))` catch wrapper.
         let rc = unsafe {
             let call: extern "C" fn(thunk: extern "C" fn()) -> i64 =
                 std::mem::transmute(self.resolve("zap_repl_call")?);
@@ -137,18 +178,30 @@ impl ReplJit {
     /// address of `entry`. The module is named per generation so names never
     /// clash across entries.
     fn add_and_lookup(&mut self, ast: &AstModule, entry: &str) -> Result<u64, String> {
+        // The REPL JIT has no sema `TypeMap` (each line is evaluated
+        // incrementally), so generic inference uses the monomorphizer's own
+        // inferer (#1167): an empty map makes the sema backfill a no-op here.
+        self.add_and_lookup_with_types(ast, &zapc_ir::TypeMap::default(), entry)
+    }
+
+    /// Translate `ast` with the given `types`, add the module to the engine, and
+    /// return the JIT'd address of `entry`. The module is named per generation so
+    /// names never clash across entries.
+    fn add_and_lookup_with_types(
+        &mut self,
+        ast: &AstModule,
+        types: &zapc_ir::TypeMap,
+        entry: &str,
+    ) -> Result<u64, String> {
         self.gen += 1;
         let name = format!("zap_repl_{}", self.gen);
         let builder = self.ctx.create_builder();
         // The REPL JIT has no `--race` surface, so race instrumentation is off.
-        // It also has no sema `TypeMap` (each line is evaluated incrementally),
-        // so generic inference uses the monomorphizer's own inferer as before
-        // (#1167): an empty map makes the sema backfill a no-op here.
         let (module, _tm) = crate::build_llvm_module(
             self.ctx,
             &builder,
             ast,
-            &zapc_ir::TypeMap::default(),
+            types,
             &name,
             true,
             false,
