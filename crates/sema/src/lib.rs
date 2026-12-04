@@ -15664,6 +15664,19 @@ impl Checker {
                     return ret;
                 }
             }
+            // Numeric-array axis reduction (#2303, RFC #2290 Phase 3 follow-up):
+            // an axis reduction over a KNOWN-rank array drops one axis, so sema
+            // can type the result rank statically — the "method-level reduction
+            // typing" the Phase-3 ADR (#2293) flagged as a follow-up. RANK ONLY:
+            // the result dtype stays untracked (`None`), so this adds rank and
+            // nothing else. A non-reduction method, a full (axis-less / rank-1)
+            // scalar reduction, or a rank-unknown receiver returns `None` here
+            // and keeps the loose `Unknown` fallback below exactly as before.
+            if let Ty::Array(_, rank) = &bt {
+                if let Some(ret) = self.check_array_reduction_rank(name, args, *rank) {
+                    return ret;
+                }
+            }
             // A method call on a fixed or variadic tuple (#2059): a tuple is an
             // anonymous aggregate that exposes no methods, so `t.m(...)` is a
             // located type error (the same family as the `#1837` attribute-read
@@ -16933,6 +16946,63 @@ impl Checker {
     /// result type, or `None` for `append`/`sort`/any other name (left to the
     /// loose method fallback the lowerer validates). `remove`/`count` compare by
     /// value (`==` semantics); `count` is the only one that yields a value.
+    /// Static rank-drop for a numeric-array AXIS reduction (#2303, RFC #2290
+    /// Phase 3 follow-up). Returns the result type when the call is a recognised
+    /// axis reduction over a known-rank array, or `None` to keep the unchanged
+    /// loose `Unknown` method fallback.
+    ///
+    /// Zap's reduction convention (`crates/ir/src/lower/arrays.rs`
+    /// `lower_array_reduce`, #507 / D-0170): the reduction methods are `sum`,
+    /// `min`, `max`, `mean`, `prod`; `m.sum(axis=k)` on a rank-`n` (n ≥ 2) array
+    /// collapses ONE axis → a rank-`(n-1)` array (NumPy's axis-DROP convention —
+    /// the language has no `keepdims` and no multi-axis list, the lowering takes
+    /// a single `axis=` keyword only). A FULL reduction — no `axis=`, or `axis=`
+    /// on a rank-1 array — collapses to a scalar.
+    ///
+    /// The rank drop depends only on the PRESENCE of the `axis=` keyword, not on
+    /// which axis: a single axis keyword drops exactly one axis whatever integer
+    /// it names, so a dynamic `axis=k` is typed just as precisely as a literal.
+    ///
+    /// SCOPE IS RANK ONLY. The result dtype stays `None` (untracked), exactly the
+    /// pre-#2303 loose `Unknown`; the only new information is the result RANK,
+    /// which never gates `assignable` (every `Ty::Array(..)` pairing is a
+    /// wildcard unless both dtypes are known), so this is strictly more precise
+    /// and never more restrictive. The full (scalar) reduction is left loose
+    /// because typing its scalar dtype is the separate reduction-dtype concern.
+    /// Returns `None` for any non-reduction method, a full/scalar reduction, or a
+    /// rank-unknown receiver — all of which stay exactly as before #2303.
+    fn check_array_reduction_rank(
+        &mut self,
+        name: &str,
+        args: &[Arg],
+        rank: Option<u8>,
+    ) -> Option<Ty> {
+        if !matches!(name, "sum" | "min" | "max" | "mean" | "prod") {
+            return None;
+        }
+        // Without a statically known receiver rank there is no axis count to drop
+        // (stays the loose `Unknown`, i.e. rank-unknown).
+        let r = rank?;
+        // An axis reduction is signalled by an `axis=` keyword; the lowering
+        // accepts only the keyword form (a positional arg is a separate lowering
+        // error we do not pre-empt here). Only its presence matters to the rank.
+        let has_axis = args.iter().any(|a| a.name.as_deref() == Some("axis"));
+        // No axis, or an axis reduction over a rank-1 array, is the FULL (scalar)
+        // reduction — left loose (`Unknown`) as before #2303; typing its scalar
+        // dtype is the separate, out-of-scope reduction-dtype concern.
+        if !has_axis || r <= 1 {
+            return None;
+        }
+        // Axis reduction over a rank-(n >= 2) array → a rank-(n-1) array. Infer
+        // the arguments (so a mistake inside `axis=` still surfaces), mirroring
+        // the loose fallback, then type the dropped-rank result. The dtype stays
+        // `None`: reduction dtype is out of scope (#2303 is rank only).
+        for a in args {
+            self.infer(&a.value);
+        }
+        Some(Ty::Array(None, Some(r - 1)))
+    }
+
     fn check_list_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Option<Ty> {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);

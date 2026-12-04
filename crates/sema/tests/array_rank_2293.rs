@@ -16,9 +16,11 @@
 //!    array it reaches a scalar element (typed as the dtype's scalar `Ty`); on a
 //!    rank-`n` (n ≥ 2) array it is a rank-`(n-1)` sub-array keeping the dtype.
 //! 4. **Decay to rank-unknown.** A `reshape` to a runtime shape, a mask / fancy
-//!    (array-index) gather, a multi-axis tuple subscript, a reduction, and any
-//!    array whose rank was never established are rank-unknown — and still
-//!    type-check (strictly more precise, never more restrictive).
+//!    (array-index) gather, a multi-axis tuple subscript, and any array whose
+//!    rank was never established are rank-unknown — and still type-check
+//!    (strictly more precise, never more restrictive). (Phase 3 also left array
+//!    REDUCTIONS rank-unknown; #2303 — `array_reduction_rank_2303.rs` — later
+//!    types the axis-reduction rank drop statically, superseding that.)
 //! 5. **Rank never gates.** Rank is invisible to `display` and to `assignable`,
 //!    so a known-rank array flows into any `array[d]` slot and the Phase-1/2
 //!    dtype behaviour is unchanged.
@@ -363,15 +365,21 @@ fn multi_axis_subscript_stays_loose() {
 }
 
 #[test]
-fn reductions_are_rank_unknown() {
-    // A reduction (`m.sum(axis=0)`) is a method call, typed loosely (no static
-    // rank) — sound (never more restrictive) and exactly the pre-#2291 result.
-    // The axis-reduction rank DROP is left to the runtime/ZIR, which is
-    // authoritative; typing it statically needs method-level reduction typing
-    // sema does not do (tracked as a Phase-3 follow-up).
+fn reductions_type_check() {
+    // A reduction (`m.sum(axis=0)`) type-checks and supports the array surface.
+    // Phase 3 (this file) left reductions rank-UNKNOWN; the axis-reduction rank
+    // DROP is now typed statically by #2303 (see `array_reduction_rank_2303.rs`),
+    // which supersedes the earlier "reductions are rank-unknown" assertion. This
+    // test keeps the never-more-restrictive guard: the result still works with
+    // `.ndim` / `len` / a scalar index, whatever its recovered rank.
     assert_ok(&main_of(
         "    auto m = array[i64]([[1, 2, 3], [4, 5, 6]])\n    auto c0 = m.sum(axis=0)\n\
          \x20   print(c0.ndim, len(c0), c0[0])\n",
+    ));
+    // A full reduction (no axis) stays loose — its scalar dtype is a separate
+    // (out-of-#2303-scope) concern.
+    assert_ok(&main_of(
+        "    auto m = array[i64]([[1, 2, 3], [4, 5, 6]])\n    auto s = m.sum()\n    print(s)\n",
     ));
 }
 
