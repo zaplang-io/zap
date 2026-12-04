@@ -324,7 +324,10 @@ fn lower(
         "_unlink_quiet" => call_void(lowerer, "zap_fs_unlink_quiet", a, true),
         // Filesystem gaps (#968, D-0211); one-syscall snapshot + lstat (#1781).
         "stat" => {
-            let follow = a.get(1).copied().unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
+            let follow = a
+                .get(1)
+                .copied()
+                .unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
             lower_stat(lowerer, a[0], follow)?
         }
         "lstat" => {

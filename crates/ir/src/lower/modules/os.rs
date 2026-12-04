@@ -23,11 +23,22 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
     // os.access mode flags (#1780): Zap-stable codes; zap_os_access translates
     // them to the native access() bits (keep in sync with the runtime).
+    // os.open flags + os.lseek whence (#1782): Zap-stable codes; zap_os_open
+    // maps the O_* set to the native open(2) flags via the ZAP_OPEN_* macros
+    // (keep these values bit-for-bit in sync with the runtime). SEEK_* are the
+    // C-standard 0/1/2 and are passed to lseek(2) unchanged.
     if let Some(v) = match name {
-        "F_OK" => Some(0),
-        "X_OK" => Some(1),
-        "W_OK" => Some(2),
+        "F_OK" | "O_RDONLY" | "SEEK_SET" => Some(0),
+        "X_OK" | "O_WRONLY" | "SEEK_CUR" => Some(1),
+        "W_OK" | "O_RDWR" | "SEEK_END" => Some(2),
         "R_OK" => Some(4),
+        "O_CREAT" => Some(64),
+        "O_EXCL" => Some(128),
+        "O_TRUNC" => Some(512),
+        "O_APPEND" => Some(1024),
+        "O_NONBLOCK" => Some(2048),
+        "O_SYNC" => Some(4096),
+        "O_CLOEXEC" => Some(524288),
         _ => None,
     } {
         return Some((lowerer.iconst(Ty::I64, v), Ty::I64));
@@ -66,17 +77,17 @@ fn build_from_handle(
     open_args: Vec<Value>,
     getters: &[(&str, Ty)],
 ) -> Result<(Value, Ty), LowerError> {
-    let sid = *lowerer
-        .ctx
-        .ids
-        .get(struct_name)
-        .ok_or_else(|| err(format!("{struct_name} struct unavailable (built-in prelude missing)")))?;
+    let sid = *lowerer.ctx.ids.get(struct_name).ok_or_else(|| {
+        err(format!(
+            "{struct_name} struct unavailable (built-in prelude missing)"
+        ))
+    })?;
     let handle = lowerer.new_value(Ty::Ptr);
     lowerer.throwing_call(Some(handle), open_sym, open_args);
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
     for (idx, (sym, fty)) in getters.iter().enumerate() {
-        let v = lowerer.new_value(fty.clone());
+        let v = lowerer.new_value(*fty);
         lowerer.emit(Inst::Call {
             dest: Some(v),
             func: sym.to_string(),
@@ -126,6 +137,46 @@ fn build_path_pair(lowerer: &mut FnLower, path: Value, first: &str, second: &str
         sid,
         idx: 1,
         val: b,
+    });
+    (dest, Ty::Struct(sid))
+}
+
+/// Build the `(int64, int64)` tuple `os.pipe()` returns from the opaque
+/// two-fd handle `zap_os_pipe_open` produces (#1782). The open call is the
+/// throwing gate (pipe(2) failure raises before any fd is read); the read/write
+/// ends are then read back by infallible getters, mirroring the snapshot-handle
+/// pattern of `fs.stat`. Returns `(read_fd, write_fd)` — CPython's order.
+fn build_pipe_pair(lowerer: &mut FnLower, handle: Value) -> (Value, Ty) {
+    let r = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(r),
+        func: "zap_os_pipe_r".to_string(),
+        args: vec![handle],
+    });
+    let w = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(w),
+        func: "zap_os_pipe_w".to_string(),
+        args: vec![handle],
+    });
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::I64, Ty::I64]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 0,
+        val: r,
+    });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 1,
+        val: w,
     });
     (dest, Ty::Struct(sid))
 }
@@ -197,7 +248,10 @@ fn lower(
         "renames" => call_void(lowerer, "zap_os_renames", a, true),
         "removedirs" => call_void(lowerer, "zap_os_removedirs", a, true),
         "stat" => {
-            let follow = a.get(1).copied().unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
+            let follow = a
+                .get(1)
+                .copied()
+                .unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
             super::fs::lower_stat(lowerer, a[0], follow)?
         }
         "lstat" => {
@@ -276,6 +330,34 @@ fn lower(
             };
             call_void(lowerer, "zap_os_utime", vec![path, atime, mtime, now], true)
         }
+        // File-descriptor operations (#1782). open validates and may create the
+        // file (throwing); mode defaults to 0o777 (511), masked by the umask like
+        // CPython. read/pread return bytes; the rest return an int64 fd/offset or
+        // void. Every call that touches a descriptor can raise OSError, so all
+        // but isatty go through the throwing path.
+        "open" => {
+            if a.len() == 2 {
+                a.push(lowerer.iconst(Ty::I64, 0o777));
+            }
+            call_ret(lowerer, "zap_os_open", a, Ty::I64, true)
+        }
+        "read" => call_ret(lowerer, "zap_os_read", a, Ty::Bytes, true),
+        "write" => call_ret(lowerer, "zap_os_write", a, Ty::I64, true),
+        "close" => call_void(lowerer, "zap_os_close", a, true),
+        "lseek" => call_ret(lowerer, "zap_os_lseek", a, Ty::I64, true),
+        "pipe" => {
+            let handle = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(handle), "zap_os_pipe_open", vec![]);
+            build_pipe_pair(lowerer, handle)
+        }
+        "dup" => call_ret(lowerer, "zap_os_dup", a, Ty::I64, true),
+        "dup2" => call_ret(lowerer, "zap_os_dup2", a, Ty::I64, true),
+        "fsync" => call_void(lowerer, "zap_os_fsync", a, true),
+        "ftruncate" => call_void(lowerer, "zap_os_ftruncate", a, true),
+        // isatty never raises: a bad fd is simply "not a tty" (False).
+        "isatty" => call_bool(lowerer, "zap_os_isatty", a),
+        "pread" => call_ret(lowerer, "zap_os_pread", a, Ty::Bytes, true),
+        "pwrite" => call_ret(lowerer, "zap_os_pwrite", a, Ty::I64, true),
         // System queries (#1784). cpu_count/process_cpu_count never raise;
         // urandom raises ValueError on a negative size (throwing).
         "cpu_count" => call_ret(lowerer, "zap_os_cpu_count", a, Ty::I64, false),
@@ -296,7 +378,10 @@ fn lower(
         )?,
         "get_terminal_size" => {
             // fd defaults to 1 (stdout), matching CPython.
-            let fd = a.into_iter().next().unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
+            let fd = a
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
             build_from_handle(
                 lowerer,
                 "TerminalSize",

@@ -1,0 +1,10 @@
+open_write_ok
+read_ok
+lseek_ok
+seek_end_ok
+pread_pwrite_ok
+ftruncate_ok
+dup_ok
+dup2_ok
+isatty_false
+pipe_ok

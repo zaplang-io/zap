@@ -4720,3 +4720,214 @@ void zap_os_truncate(void *path_, int64_t length) {
 #endif
 }
 
+/* --- #1782: file-descriptor operations ----------------------------------- */
+
+/* Zap-stable os.open flag codes. These are NOT the host libc's O_* values; the
+ * low two bits are the access mode and the rest are feature bits, translated to
+ * native flags in zap_os_open. Keep in lockstep with the lowering const table
+ * (crates/ir/src/lower/modules/os.rs). */
+#define ZAP_OPEN_RDONLY 0
+#define ZAP_OPEN_WRONLY 1
+#define ZAP_OPEN_RDWR 2
+#define ZAP_OPEN_ACCMODE 3
+#define ZAP_OPEN_CREAT (1 << 6)
+#define ZAP_OPEN_EXCL (1 << 7)
+#define ZAP_OPEN_TRUNC (1 << 9)
+#define ZAP_OPEN_APPEND (1 << 10)
+#define ZAP_OPEN_NONBLOCK (1 << 11)
+#define ZAP_OPEN_SYNC (1 << 12)
+#define ZAP_OPEN_CLOEXEC (1 << 19)
+
+/* os.open(path, flags, mode=0o777) -> fd. Translates the Zap-stable flag set to
+ * native open() flags (O_BINARY added on Windows, as for io.open). */
+int64_t zap_os_open(void *path_, int64_t zflags, int64_t mode) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.open");
+    int acc = (int)(zflags & ZAP_OPEN_ACCMODE);
+    int flags = (acc == ZAP_OPEN_RDWR) ? O_RDWR : (acc == ZAP_OPEN_WRONLY ? O_WRONLY : O_RDONLY);
+    if (zflags & ZAP_OPEN_CREAT) flags |= O_CREAT;
+    if (zflags & ZAP_OPEN_EXCL) flags |= O_EXCL;
+    if (zflags & ZAP_OPEN_TRUNC) flags |= O_TRUNC;
+    if (zflags & ZAP_OPEN_APPEND) flags |= O_APPEND;
+#ifdef O_NONBLOCK
+    if (zflags & ZAP_OPEN_NONBLOCK) flags |= O_NONBLOCK;
+#endif
+#ifdef O_SYNC
+    if (zflags & ZAP_OPEN_SYNC) flags |= O_SYNC;
+#endif
+#ifdef O_CLOEXEC
+    if (zflags & ZAP_OPEN_CLOEXEC) flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags | ZAP_O_BINARY, (mode_t)mode);
+    if (fd < 0) {
+        zap_sys_fail_path("os.open", errno, path);
+    }
+    return (int64_t)fd;
+}
+
+/* os.read(fd, n) -> bytes: up to `n` bytes (b"" at EOF). Binary-safe (unlike
+ * io.read, which types its result str). */
+void *zap_os_read(int64_t fd, int64_t n) {
+    if (n < 0) {
+        n = 0;
+    }
+    char *buf = (char *)zap_buf(n > 0 ? n : 1);
+    ssize_t got;
+    do {
+        got = read((int)fd, buf, (size_t)n);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        zap_sys_fail_errno("os.read", errno);
+    }
+    return zap_str_new(buf, (int64_t)got);
+}
+
+/* os.write(fd, data) -> int64: bytes written (the whole buffer). */
+int64_t zap_os_write(int64_t fd, void *data_) { return zap_io_write(fd, data_); }
+
+/* os.close(fd). */
+void zap_os_close(int64_t fd) {
+    if (close((int)fd) != 0) {
+        zap_sys_fail_errno("os.close", errno);
+    }
+}
+
+/* os.lseek(fd, pos, how) -> int64 new offset. `how` is the Zap-stable
+ * SEEK_SET/CUR/END (0/1/2), translated to native whence (the C-standard values
+ * are 0/1/2 too, but translate explicitly for portability). */
+int64_t zap_os_lseek(int64_t fd, int64_t pos, int64_t how) {
+    int whence = (how == 1) ? SEEK_CUR : (how == 2 ? SEEK_END : SEEK_SET);
+    off_t r = lseek((int)fd, (off_t)pos, whence);
+    if (r == (off_t)-1) {
+        zap_sys_fail_errno("os.lseek", errno);
+    }
+    return (int64_t)r;
+}
+
+/* os.pipe() -> (r, w): a new pipe, returned via a 2-int64 handle the lowering
+ * reads into a tuple. */
+void *zap_os_pipe_open(void) {
+    int fds[2];
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (_pipe(fds, 4096, _O_BINARY) != 0) {
+        zap_sys_fail_errno("os.pipe", errno);
+    }
+#else
+    if (pipe(fds) != 0) {
+        zap_sys_fail_errno("os.pipe", errno);
+    }
+#endif
+    ZapStr *h = zap_str_alloc((int64_t)(2 * sizeof(int64_t)));
+    int64_t *slot = (int64_t *)(void *)h->data;
+    slot[0] = (int64_t)fds[0];
+    slot[1] = (int64_t)fds[1];
+    return h;
+}
+int64_t zap_os_pipe_r(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0]; }
+int64_t zap_os_pipe_w(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1]; }
+
+/* os.dup(fd) -> fd2; os.dup2(fd, fd2) -> fd2. */
+int64_t zap_os_dup(int64_t fd) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int r = _dup((int)fd);
+#else
+    int r = dup((int)fd);
+#endif
+    if (r < 0) {
+        zap_sys_fail_errno("os.dup", errno);
+    }
+    return (int64_t)r;
+}
+int64_t zap_os_dup2(int64_t fd, int64_t fd2) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int r = _dup2((int)fd, (int)fd2);
+    if (r != 0) {
+        zap_sys_fail_errno("os.dup2", errno);
+    }
+    return fd2;
+#else
+    int r = dup2((int)fd, (int)fd2);
+    if (r < 0) {
+        zap_sys_fail_errno("os.dup2", errno);
+    }
+    return (int64_t)r;
+#endif
+}
+
+/* os.fsync(fd): flush file data to disk. */
+void zap_os_fsync(int64_t fd) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (_commit((int)fd) != 0) {
+        zap_sys_fail_errno("os.fsync", errno);
+    }
+#else
+    if (fsync((int)fd) != 0) {
+        zap_sys_fail_errno("os.fsync", errno);
+    }
+#endif
+}
+
+/* os.ftruncate(fd, length): set the size of an open descriptor. */
+void zap_os_ftruncate(int64_t fd, int64_t length) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int rc = _chsize_s((int)fd, (int64_t)length);
+    if (rc != 0) {
+        zap_sys_fail_errno("os.ftruncate", rc);
+    }
+#else
+    if (ftruncate((int)fd, (off_t)length) != 0) {
+        zap_sys_fail_errno("os.ftruncate", errno);
+    }
+#endif
+}
+
+/* os.isatty(fd) -> int64 0/1 (reuses the io.isatty query; never raises). */
+int64_t zap_os_isatty(int64_t fd) { return zap_io_isatty(fd); }
+
+/* os.pread(fd, n, offset) -> bytes; os.pwrite(fd, data, offset) -> int64.
+ * Positioned, atomic I/O that does not move the descriptor offset. POSIX only. */
+void *zap_os_pread(int64_t fd, int64_t n, int64_t offset) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (n < 0) {
+        n = 0;
+    }
+    char *buf = (char *)zap_buf(n > 0 ? n : 1);
+    ssize_t got;
+    do {
+        got = pread((int)fd, buf, (size_t)n, (off_t)offset);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        zap_sys_fail_errno("os.pread", errno);
+    }
+    return zap_str_new(buf, (int64_t)got);
+#else
+    (void)fd;
+    (void)n;
+    (void)offset;
+    zap_os_not_on_windows("os.pread");
+    return NULL;
+#endif
+}
+int64_t zap_os_pwrite(int64_t fd, void *data_, int64_t offset) {
+#if defined(ZAP_PLATFORM_POSIX)
+    ZapStr *s = (ZapStr *)data_;
+    size_t off = 0;
+    while (off < (size_t)s->len) {
+        ssize_t w = pwrite((int)fd, s->data + off, (size_t)s->len - off, (off_t)offset + (off_t)off);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            zap_sys_fail_errno("os.pwrite", errno);
+        }
+        off += (size_t)w;
+    }
+    return (int64_t)off;
+#else
+    (void)fd;
+    (void)data_;
+    (void)offset;
+    zap_os_not_on_windows("os.pwrite");
+    return 0;
+#endif
+}
+

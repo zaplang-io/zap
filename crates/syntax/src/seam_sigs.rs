@@ -285,6 +285,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // zero-arg or positional-only in CPython, so no row. get_terminal_size takes
     // a named optional `fd`.
     ("os", "get_terminal_size", &["fd"]),
+    // file-descriptor operations (#1782): read/write/close/lseek/dup/dup2/fsync/
+    // ftruncate/isatty/pread/pwrite are positional-only in CPython (os.read(fd,
+    // n, /)), so no rows. os.open names its optional `mode`.
+    ("os", "open", &["path", "flags", "mode"]),
     // ---- fs (ticket #97): file read/write + stat ----
     // (mkdtemp takes no args, so no row.)
     ("fs", "read_file", &["path"]),
@@ -777,6 +781,7 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
+    ("os", "open", "mode", SeamDefault::Int("511")),
     ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),

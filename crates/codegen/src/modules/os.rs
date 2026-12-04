@@ -80,8 +80,47 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_symlink", &[p.into(), p.into()], None);
     cg.declare_rt("zap_os_readlink", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_link", &[p.into(), p.into()], None);
-    cg.declare_rt("zap_os_utime", &[p.into(), i.into(), i.into(), i.into()], None);
+    cg.declare_rt(
+        "zap_os_utime",
+        &[p.into(), i.into(), i.into(), i.into()],
+        None,
+    );
     cg.declare_rt("zap_os_truncate", &[p.into(), i.into()], None);
+    // File-descriptor operations (#1782). read/pread hand back a bytes ZapStr*
+    // (ptr); open/write/lseek/dup/dup2/pwrite return an int64 fd or count; the
+    // void ops close/fsync/ftruncate return nothing. os.pipe() opens an opaque
+    // two-fd handle, then reads the read/write ends back by getter.
+    cg.declare_rt(
+        "zap_os_open",
+        &[p.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_read", &[i.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_write", &[i.into(), p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_close", &[i.into()], None);
+    cg.declare_rt(
+        "zap_os_lseek",
+        &[i.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_pipe_open", &[], Some(p.into()));
+    cg.declare_rt("zap_os_pipe_r", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_pipe_w", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_dup", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_dup2", &[i.into(), i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_fsync", &[i.into()], None);
+    cg.declare_rt("zap_os_ftruncate", &[i.into(), i.into()], None);
+    cg.declare_rt("zap_os_isatty", &[i.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_os_pread",
+        &[i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_os_pwrite",
+        &[i.into(), p.into(), i.into()],
+        Some(i.into()),
+    );
     // os.fstat (#1782) builds a Stat from the shared fs stat handle; its runtime
     // symbol zap_fs_fstat_open is declared by the fs facet.
 }

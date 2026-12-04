@@ -5284,20 +5284,18 @@ impl Parser {
     /// types (I#154 Fork O), so `opt.None` / `case Optional.None:` must read it as
     /// a member rather than the null literal.
     fn member_name(&mut self, what: &str) -> String {
-        if self.is_kw(Keyword::None) {
+        if let TokenKind::Keyword(k) = self.peek() {
+            // After a `.`, a member name is unambiguous, so ANY keyword is
+            // accepted as the member/method name (#1782: `os.close`, where
+            // `close` is the channel-close keyword and would otherwise fail to
+            // parse). This generalises the earlier narrow allowance for `None`
+            // and the built-in nominal type names (#1237: `ContextVar.set`). It
+            // is scoped to the `.name` postfix / qualified-pattern positions, the
+            // only callers of `member_name`; a bare keyword elsewhere is still a
+            // keyword. See docs/GRAMMAR.ebnf (member-name production).
+            let name = k.as_str().to_string();
             self.bump();
-            "None".to_string()
-        } else if let TokenKind::Keyword(k) = self.peek() {
-            // A built-in nominal type name (`set`, `list`, `str`, …) is a hard
-            // keyword in type position but unambiguous as a `.name` member, so it
-            // is accepted here as a member/method name (#1237: `ContextVar.set`).
-            if k.is_nominal_type() {
-                let name = k.as_str().to_string();
-                self.bump();
-                name
-            } else {
-                self.ident(what)
-            }
+            name
         } else {
             self.ident(what)
         }

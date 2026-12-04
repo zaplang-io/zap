@@ -28,6 +28,13 @@ fn const_ty(name: &str) -> Option<Ty> {
         // os.access mode flags (#1780): Zap-stable codes translated in the
         // runtime (F_OK=0, X_OK=1, W_OK=2, R_OK=4).
         "F_OK" | "R_OK" | "W_OK" | "X_OK" => Some(Ty::Int64),
+        // os.open flag + os.lseek whence constants (#1782): Zap-stable codes
+        // translated in the runtime (O_* via ZAP_OPEN_* macros; SEEK_* are the
+        // C-standard 0/1/2 and pass through unchanged).
+        "O_RDONLY" | "O_WRONLY" | "O_RDWR" | "O_CREAT" | "O_EXCL" | "O_TRUNC" | "O_APPEND"
+        | "O_NONBLOCK" | "O_SYNC" | "O_CLOEXEC" | "SEEK_SET" | "SEEK_CUR" | "SEEK_END" => {
+            Some(Ty::Int64)
+        }
         _ => None,
     }
 }
@@ -94,6 +101,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "symlink" | "link" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
         "readlink" => (Ty::Str, &[Ty::Str], 1),
         "truncate" => (Ty::Unit, &[Ty::Str, Ty::Int64], 2),
+        // File-descriptor operations (#1782). All positional.
+        "open" => (Ty::Int64, &[Ty::Str, Ty::Int64, Ty::Int64], 2),
+        "read" => (Ty::Bytes, &[Ty::Int64, Ty::Int64], 2),
+        "write" => (Ty::Int64, &[Ty::Int64, Ty::Bytes], 2),
+        "close" | "fsync" => (Ty::Unit, &[Ty::Int64], 1),
+        "lseek" => (Ty::Int64, &[Ty::Int64, Ty::Int64, Ty::Int64], 3),
+        "pipe" => (Ty::Tuple(vec![Ty::Int64, Ty::Int64]), &[], 0),
+        "dup" => (Ty::Int64, &[Ty::Int64], 1),
+        "dup2" => (Ty::Int64, &[Ty::Int64, Ty::Int64], 2),
+        "ftruncate" => (Ty::Unit, &[Ty::Int64, Ty::Int64], 2),
+        "isatty" => (Ty::Bool, &[Ty::Int64], 1),
+        "pread" => (Ty::Bytes, &[Ty::Int64, Ty::Int64, Ty::Int64], 3),
+        "pwrite" => (Ty::Int64, &[Ty::Int64, Ty::Bytes, Ty::Int64], 3),
         "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
         // os.stat(path, follow_symlinks=True) / os.lstat(path) (#1781): one
         // snapshot syscall; the optional trailing bool selects stat vs lstat.

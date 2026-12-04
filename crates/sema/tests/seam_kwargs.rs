@@ -3331,5 +3331,29 @@ fn os_get_terminal_size_fd_keyword() {
 
 #[test]
 fn os_get_terminal_size_unknown_keyword_rejected() {
-    assert_code(&prog("    auto t = os.get_terminal_size(descriptor=2)\n"), "ZAP4023");
+    assert_code(
+        &prog("    auto t = os.get_terminal_size(descriptor=2)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn os_open_mode_keyword() {
+    // mode binds by name and defaults when omitted (0o777 via the seam).
+    assert_ok(&prog(
+        "    auto fd = os.open(\"f\", os.O_WRONLY | os.O_CREAT, mode=420)\n",
+    ));
+    assert_ok(&prog("    auto fd = os.open(\"f\", os.O_RDONLY)\n"));
+    // path and flags also bind by name.
+    assert_ok(&prog(
+        "    auto fd = os.open(path=\"f\", flags=os.O_RDONLY)\n",
+    ));
+}
+
+#[test]
+fn os_open_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto fd = os.open(\"f\", os.O_RDONLY, perm=420)\n"),
+        "ZAP4023",
+    );
 }

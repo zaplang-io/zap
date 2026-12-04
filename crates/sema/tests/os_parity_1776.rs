@@ -170,15 +170,22 @@ fn stat_keeps_the_original_fields() {
 #[test]
 fn os_stat_follow_symlinks_kwarg_and_lstat() {
     assert_ok(&prog("    Stat st = os.stat(\".\")\n"));
-    assert_ok(&prog("    Stat st = os.stat(\".\", follow_symlinks=False)\n"));
+    assert_ok(&prog(
+        "    Stat st = os.stat(\".\", follow_symlinks=False)\n",
+    ));
     assert_ok(&prog("    Stat st = os.lstat(\".\")\n"));
-    assert_ok(&prog("    Stat st = fs.stat(\".\", follow_symlinks=True)\n"));
+    assert_ok(&prog(
+        "    Stat st = fs.stat(\".\", follow_symlinks=True)\n",
+    ));
     assert_ok(&prog("    Stat st = fs.lstat(\".\")\n"));
 }
 
 #[test]
 fn os_stat_follow_symlinks_must_be_bool() {
-    assert_code(&prog("    Stat st = os.stat(\".\", follow_symlinks=3)\n"), "ZAP4022");
+    assert_code(
+        &prog("    Stat st = os.stat(\".\", follow_symlinks=3)\n"),
+        "ZAP4022",
+    );
 }
 
 #[test]
@@ -225,7 +232,9 @@ fn os_access_flags_are_int_consts() {
 
 #[test]
 fn os_access_returns_bool() {
-    assert_ok(&prog("    if os.access(\".\", os.R_OK):\n        print(\"ok\")\n"));
+    assert_ok(&prog(
+        "    if os.access(\".\", os.R_OK):\n        print(\"ok\")\n",
+    ));
 }
 
 #[test]
@@ -258,4 +267,129 @@ fn os_utime_rejects_two_args() {
 #[test]
 fn os_readlink_result_is_str() {
     assert_code(&prog("    int64 x = os.readlink(\"b\")\n"), "ZAP4001");
+}
+
+// ===========================================================================
+// #1782 — file-descriptor operations
+// ===========================================================================
+
+#[test]
+fn os_open_flag_and_whence_consts_are_int() {
+    // Every O_* flag and SEEK_* whence resolves as an int64 const and composes.
+    assert_ok(&prog("    int64 f = os.O_RDONLY\n"));
+    assert_ok(&prog(
+        "    int64 f = os.O_WRONLY | os.O_CREAT | os.O_TRUNC\n",
+    ));
+    assert_ok(&prog(
+        "    int64 f = os.O_RDWR | os.O_APPEND | os.O_EXCL | os.O_NONBLOCK\n",
+    ));
+    assert_ok(&prog("    int64 f = os.O_SYNC | os.O_CLOEXEC\n"));
+    assert_ok(&prog("    int64 w = os.SEEK_SET\n"));
+    assert_ok(&prog("    int64 w = os.SEEK_CUR | os.SEEK_END\n"));
+}
+
+#[test]
+fn os_open_flag_const_type_mismatch_is_flagged() {
+    assert_code(&prog("    str f = os.O_RDONLY\n"), "ZAP4001");
+}
+
+#[test]
+fn os_open_returns_int64_fd() {
+    assert_ok(&prog("    int64 fd = os.open(\"f\", os.O_RDONLY)\n"));
+    // mode is an optional trailing positional …
+    assert_ok(&prog(
+        "    int64 fd = os.open(\"f\", os.O_WRONLY | os.O_CREAT, 420)\n",
+    ));
+    // … and binds by name through the seam.
+    assert_ok(&prog(
+        "    int64 fd = os.open(\"f\", os.O_WRONLY | os.O_CREAT, mode=420)\n",
+    ));
+}
+
+#[test]
+fn os_open_result_is_not_str() {
+    assert_code(
+        &prog("    str fd = os.open(\"f\", os.O_RDONLY)\n"),
+        "ZAP4001",
+    );
+}
+
+#[test]
+fn os_open_path_must_be_str_and_flags_int() {
+    assert_code(&prog("    int64 fd = os.open(5, os.O_RDONLY)\n"), "ZAP4021");
+    assert_code(&prog("    int64 fd = os.open(\"f\", \"r\")\n"), "ZAP4021");
+}
+
+#[test]
+fn os_open_requires_path_and_flags() {
+    assert_code(&prog("    int64 fd = os.open(\"f\")\n"), "ZAP4025");
+}
+
+#[test]
+fn os_read_and_pread_return_bytes() {
+    assert_ok(&prog("    bytes b = os.read(3, 64)\n"));
+    assert_ok(&prog("    bytes b = os.pread(3, 64, 0)\n"));
+    assert_code(&prog("    str b = os.read(3, 64)\n"), "ZAP4001");
+}
+
+#[test]
+fn os_write_and_pwrite_return_int64() {
+    assert_ok(&prog("    int64 n = os.write(3, b\"xy\")\n"));
+    assert_ok(&prog("    int64 n = os.pwrite(3, b\"xy\", 0)\n"));
+    // the payload is bytes, not str.
+    assert_code(&prog("    int64 n = os.write(3, \"xy\")\n"), "ZAP4021");
+}
+
+#[test]
+fn os_close_and_fsync_are_unit() {
+    // `close` is a reserved keyword; os.close(...) must still parse and check.
+    assert_ok(&prog("    os.close(3)\n"));
+    assert_ok(&prog("    os.fsync(3)\n"));
+    // A unit result cannot be bound.
+    assert_code(&prog("    int64 x = os.close(3)\n"), "ZAP4001");
+}
+
+#[test]
+fn os_lseek_returns_int64_with_a_whence() {
+    assert_ok(&prog("    int64 off = os.lseek(3, 0, os.SEEK_END)\n"));
+    assert_code(
+        &prog("    int64 off = os.lseek(3, 0, \"end\")\n"),
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn os_pipe_returns_a_pair_of_fds() {
+    // Explicit tuple annotation.
+    assert_ok(&prog("    (int64, int64) p = os.pipe()\n"));
+    // Idiomatic destructuring into the two fd ends.
+    assert_ok(&prog(
+        "    auto r, w = os.pipe()\n\
+         \x20   int64 x = os.dup(r)\n\
+         \x20   os.close(w)\n",
+    ));
+}
+
+#[test]
+fn os_dup_and_dup2_return_int64() {
+    assert_ok(&prog("    int64 fd2 = os.dup(3)\n"));
+    assert_ok(&prog("    int64 fd2 = os.dup2(3, 4)\n"));
+}
+
+#[test]
+fn os_ftruncate_is_unit_and_isatty_is_bool() {
+    assert_ok(&prog("    os.ftruncate(3, 0)\n"));
+    assert_ok(&prog("    if os.isatty(1):\n        print(\"tty\")\n"));
+    // isatty is a bool, not an int you can bind to int64.
+    assert_code(&prog("    int64 x = os.isatty(1)\n"), "ZAP4001");
+}
+
+#[test]
+fn os_fd_ops_reject_a_str_fd() {
+    assert_code(&prog("    bytes b = os.read(\"3\", 8)\n"), "ZAP4021");
+    assert_code(&prog("    os.close(\"3\")\n"), "ZAP4021");
+    assert_code(
+        &prog("    int64 n = os.lseek(\"3\", 0, os.SEEK_SET)\n"),
+        "ZAP4021",
+    );
 }
