@@ -58,7 +58,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "makedirs" => (Ty::Unit, &[Ty::Str, Ty::Int64, Ty::Bool], 1),
         "rename" | "replace" | "renames" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
         "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
-        "stat" => (Ty::Named("Stat".to_owned()), &[Ty::Str], 1),
+        // os.stat(path, follow_symlinks=True) / os.lstat(path) (#1781): one
+        // snapshot syscall; the optional trailing bool selects stat vs lstat.
+        "stat" => (Ty::Named("Stat".to_owned()), &[Ty::Str, Ty::Bool], 1),
+        "lstat" => (Ty::Named("Stat".to_owned()), &[Ty::Str], 1),
+        "fstat" => (Ty::Named("Stat".to_owned()), &[Ty::Int64], 1),
         "scandir" => (
             Ty::List(Box::new(Ty::Named("DirEntry".to_owned()))),
             &[Ty::Str],

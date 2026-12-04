@@ -388,6 +388,16 @@ value struct UrlParts:
     str query
     str fragment
 
+# os.stat_result / fs.stat (#968, D-0211; extended for #1781). Built from ONE
+# stat(2)/lstat(2) snapshot (the lowering reads every field from one cached
+# handle). Field names follow the existing Zap convention (no Python `st_`
+# prefix). Times are exposed as integer whole seconds (mtime/ctime/atime) AND
+# integer nanoseconds (mtime_ns/ctime_ns/atime_ns) rather than a lossy float —
+# this mirrors Python's precise `st_*_ns` form. `is_symlink` reflects the stat
+# that was performed: `fs.stat`/`os.stat` follow symlinks, so it is False for a
+# followed link; `fs.lstat`/`os.lstat` do not, so it is True for a symlink.
+# Fields 0..6 are the original #968 layout (unchanged indices); 7..15 are the
+# #1781 additions. The field order here IS the lowering's FieldSet index order.
 value struct Stat:
     int64 size
     int64 mtime
@@ -396,16 +406,41 @@ value struct Stat:
     bool is_dir
     bool is_file
     bool is_symlink
+    int64 atime
+    int64 mtime_ns
+    int64 ctime_ns
+    int64 atime_ns
+    int64 ino
+    int64 dev
+    int64 nlink
+    int64 uid
+    int64 gid
 
-# One entry from fs.scandir (#1032, D-0224): the entry name plus its type, taken
-# from readdir's d_type where available (no per-entry stat). A reference struct
-# (a heap object), so a `list[DirEntry]` holds pointers — built element by element
-# in the lowering (crates/ir/src/lower.rs), the `http.req_headers` pattern. Field
-# order matches that lowering.
+# One entry from fs.scandir (#1032, D-0224; extended for #1781): the entry name,
+# its cached type, its full `path` (the scandir argument joined with the name),
+# and whether the entry itself is a symlink — all from the one directory read (no
+# per-entry stat in the common case). `is_dir`/`is_file`/`is_symlink` are FIELDS
+# (an eager snapshot), not Python's methods: write `e.is_dir`, not `e.is_dir()`.
+# `stat()` and `inode()` ARE methods (they may touch the filesystem). A reference
+# struct (a heap object), so a `list[DirEntry]` holds pointers — built element by
+# element in the lowering. Field order matches that lowering.
 struct DirEntry:
     str name
     bool is_dir
     bool is_file
+    str path
+    bool is_symlink
+
+    # Metadata of the entry's target, following symlinks (Python DirEntry.stat()
+    # default). One stat(2) at call time — the fields above stay the cheap
+    # directory-read snapshot.
+    def stat(self) -> Stat:
+        return fs.stat(self.path)
+
+    # The entry's own inode number, without following a symlink (Python
+    # DirEntry.inode()).
+    def inode(self) -> int64:
+        return fs.lstat(self.path).ino
 
 # os.uname() result (#1784): the five POSIX uname(2) fields, one snapshot.
 value struct UnameResult:

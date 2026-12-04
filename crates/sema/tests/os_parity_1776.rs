@@ -133,3 +133,82 @@ fn os_misspelled_attribute_names_the_module() {
 fn os_unknown_function_still_reports_zap3003() {
     assert_code(&prog("    auto x = os.nope_fn()\n"), "ZAP3003");
 }
+
+// ===========================================================================
+// #1781 — Stat snapshot new fields, lstat/fstat, DirEntry fields + methods
+// ===========================================================================
+
+#[test]
+fn stat_exposes_the_new_fields() {
+    assert_ok(&prog(
+        "    Stat st = fs.stat(\".\")\n\
+         \x20   int64 a = st.atime\n\
+         \x20   int64 mn = st.mtime_ns\n\
+         \x20   int64 cn = st.ctime_ns\n\
+         \x20   int64 an = st.atime_ns\n\
+         \x20   int64 ino = st.ino\n\
+         \x20   int64 dev = st.dev\n\
+         \x20   int64 nl = st.nlink\n\
+         \x20   int64 u = st.uid\n\
+         \x20   int64 g = st.gid\n",
+    ));
+}
+
+#[test]
+fn stat_keeps_the_original_fields() {
+    assert_ok(&prog(
+        "    Stat st = fs.stat(\".\")\n\
+         \x20   int64 s = st.size\n\
+         \x20   int64 m = st.mode\n\
+         \x20   int64 mt = st.mtime\n",
+    ));
+    assert_ok(&prog(
+        "    Stat st = fs.stat(\".\")\n    if st.is_dir:\n        print(\"d\")\n",
+    ));
+}
+
+#[test]
+fn os_stat_follow_symlinks_kwarg_and_lstat() {
+    assert_ok(&prog("    Stat st = os.stat(\".\")\n"));
+    assert_ok(&prog("    Stat st = os.stat(\".\", follow_symlinks=False)\n"));
+    assert_ok(&prog("    Stat st = os.lstat(\".\")\n"));
+    assert_ok(&prog("    Stat st = fs.stat(\".\", follow_symlinks=True)\n"));
+    assert_ok(&prog("    Stat st = fs.lstat(\".\")\n"));
+}
+
+#[test]
+fn os_stat_follow_symlinks_must_be_bool() {
+    assert_code(&prog("    Stat st = os.stat(\".\", follow_symlinks=3)\n"), "ZAP4022");
+}
+
+#[test]
+fn os_fstat_takes_a_fd() {
+    assert_ok(&prog("    Stat st = os.fstat(3)\n"));
+    assert_code(&prog("    Stat st = os.fstat(\".\")\n"), "ZAP4021");
+}
+
+#[test]
+fn direntry_new_fields_and_methods() {
+    assert_ok(
+        "def f():\n\
+         \x20   for e in fs.scandir(\".\"):\n\
+         \x20       str p = e.path\n\
+         \x20       Stat s = e.stat()\n\
+         \x20       int64 ino = e.inode()\n\
+         \x20       if e.is_symlink:\n\
+         \x20           print(p)\n",
+    );
+}
+
+#[test]
+fn direntry_keeps_name_and_type_fields() {
+    assert_ok(
+        "def f():\n\
+         \x20   for e in fs.scandir(\".\"):\n\
+         \x20       str n = e.name\n\
+         \x20       if e.is_dir:\n\
+         \x20           print(n)\n\
+         \x20       if e.is_file:\n\
+         \x20           print(n)\n",
+    );
+}

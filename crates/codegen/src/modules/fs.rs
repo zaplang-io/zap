@@ -47,6 +47,31 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_fs_stat_is_file", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_stat_is_symlink", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_mtime", &[p.into()], Some(i.into()));
+    // One-syscall Stat snapshot (#1781): `*_open` builds an opaque handle (the
+    // throwing/validating gate), and each `f_*` getter reads one cached field
+    // back (infallible). follow=1 -> stat, follow=0 -> lstat; fstat keys off fd.
+    cg.declare_rt("zap_fs_stat_open", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_fstat_open", &[i.into()], Some(p.into()));
+    for getter in [
+        "zap_fs_stat_f_size",
+        "zap_fs_stat_f_mtime",
+        "zap_fs_stat_f_ctime",
+        "zap_fs_stat_f_atime",
+        "zap_fs_stat_f_mode",
+        "zap_fs_stat_f_nlink",
+        "zap_fs_stat_f_uid",
+        "zap_fs_stat_f_gid",
+        "zap_fs_stat_f_ino",
+        "zap_fs_stat_f_dev",
+        "zap_fs_stat_f_mtime_ns",
+        "zap_fs_stat_f_ctime_ns",
+        "zap_fs_stat_f_atime_ns",
+        "zap_fs_stat_f_is_dir",
+        "zap_fs_stat_f_is_file",
+        "zap_fs_stat_f_is_symlink",
+    ] {
+        cg.declare_rt(getter, &[p.into()], Some(i.into()));
+    }
     // Mutation: all return unit and may raise.
     cg.declare_rt("zap_fs_rename", &[p.into(), p.into()], None);
     cg.declare_rt("zap_fs_move", &[p.into(), p.into()], None);
@@ -70,6 +95,13 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_fs_scandir", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_fs_scandir_count", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_scandir_name", &[p.into(), i.into()], Some(p.into()));
+    // #1781: the entry's full path + whether it is itself a symlink.
+    cg.declare_rt("zap_fs_scandir_path", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_fs_scandir_is_symlink",
+        &[p.into(), i.into()],
+        Some(i.into()),
+    );
     cg.declare_rt(
         "zap_fs_scandir_is_dir",
         &[p.into(), i.into()],

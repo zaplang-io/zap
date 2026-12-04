@@ -1204,6 +1204,104 @@ int64_t zap_fs_stat_is_symlink(void *path_) {
 /* fs.mtime(path) -> int64 (seconds since the epoch). */
 int64_t zap_fs_mtime(void *path_) { return zap_fs_stat_mtime(path_); }
 
+/* fs.stat / os.stat / os.lstat / os.fstat snapshot (#1781). One stat(2)/lstat(2)/
+ * fstat(2) is cached in an opaque handle (a ZapStr buffer holding the raw
+ * `struct stat`); every field the prelude `Stat` struct carries is then read
+ * back from that one snapshot, so a file changing concurrently can no longer
+ * yield fields from different states (the pre-#1781 per-field re-stat bug). The
+ * `open` call is the throwing/validating gate; the getters never raise and never
+ * touch the filesystem. `is_symlink` is S_ISLNK of the cached mode, so it
+ * reflects the stat that was performed (follow -> False for a link target;
+ * lstat -> True for a symlink), matching Python's `stat.S_ISLNK(st.st_mode)`. */
+#if defined(__APPLE__)
+#define ZAP_NSEC_MTIM(s) ((long)(s)->st_mtimespec.tv_nsec)
+#define ZAP_NSEC_CTIM(s) ((long)(s)->st_ctimespec.tv_nsec)
+#define ZAP_NSEC_ATIM(s) ((long)(s)->st_atimespec.tv_nsec)
+#elif defined(ZAP_PLATFORM_WINDOWS)
+#define ZAP_NSEC_MTIM(s) ((void)(s), 0L)
+#define ZAP_NSEC_CTIM(s) ((void)(s), 0L)
+#define ZAP_NSEC_ATIM(s) ((void)(s), 0L)
+#else
+#define ZAP_NSEC_MTIM(s) ((long)(s)->st_mtim.tv_nsec)
+#define ZAP_NSEC_CTIM(s) ((long)(s)->st_ctim.tv_nsec)
+#define ZAP_NSEC_ATIM(s) ((long)(s)->st_atim.tv_nsec)
+#endif
+
+static int64_t zap_stat_ns(int64_t sec, long nsec) {
+    return sec * 1000000000LL + (int64_t)nsec;
+}
+
+/* Allocate a stat handle from a filled `struct stat`. The ZapStr data buffer is
+ * >=8-byte aligned (it already backs int64/reader handles), so the cast is
+ * sound. */
+static void *zap_fs_stat_alloc(const struct stat *st) {
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(struct stat));
+    memcpy(h->data, st, sizeof *st);
+    return h;
+}
+static const struct stat *zap_statbuf(void *h) {
+    return (const struct stat *)(const void *)((ZapStr *)h)->data;
+}
+
+/* os.stat(path, follow_symlinks=True) / fs.stat / os.lstat (follow=0). */
+void *zap_fs_stat_open(void *path_, int64_t follow) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.stat");
+    struct stat st;
+    int rc;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)follow; /* no lstat on the MSVC CRT; symlink inspection is a follow-up */
+    rc = stat(path, &st);
+#else
+    rc = follow ? stat(path, &st) : lstat(path, &st);
+#endif
+    if (rc != 0) {
+        zap_sys_fail_path("os.stat", errno, path);
+    }
+    return zap_fs_stat_alloc(&st);
+}
+
+/* os.fstat(fd) (#1782): the stat of an open descriptor, same handle shape. */
+void *zap_fs_fstat_open(int64_t fd) {
+    struct stat st;
+    if (fstat((int)fd, &st) != 0) {
+        zap_sys_fail_errno("os.fstat", errno);
+    }
+    return zap_fs_stat_alloc(&st);
+}
+
+int64_t zap_fs_stat_f_size(void *h) { return (int64_t)zap_statbuf(h)->st_size; }
+int64_t zap_fs_stat_f_mtime(void *h) { return (int64_t)zap_statbuf(h)->st_mtime; }
+int64_t zap_fs_stat_f_ctime(void *h) { return (int64_t)zap_statbuf(h)->st_ctime; }
+int64_t zap_fs_stat_f_atime(void *h) { return (int64_t)zap_statbuf(h)->st_atime; }
+int64_t zap_fs_stat_f_mode(void *h) { return (int64_t)zap_statbuf(h)->st_mode; }
+int64_t zap_fs_stat_f_nlink(void *h) { return (int64_t)zap_statbuf(h)->st_nlink; }
+int64_t zap_fs_stat_f_uid(void *h) { return (int64_t)zap_statbuf(h)->st_uid; }
+int64_t zap_fs_stat_f_gid(void *h) { return (int64_t)zap_statbuf(h)->st_gid; }
+int64_t zap_fs_stat_f_ino(void *h) { return (int64_t)zap_statbuf(h)->st_ino; }
+int64_t zap_fs_stat_f_dev(void *h) { return (int64_t)zap_statbuf(h)->st_dev; }
+int64_t zap_fs_stat_f_mtime_ns(void *h) {
+    const struct stat *s = zap_statbuf(h);
+    return zap_stat_ns((int64_t)s->st_mtime, ZAP_NSEC_MTIM(s));
+}
+int64_t zap_fs_stat_f_ctime_ns(void *h) {
+    const struct stat *s = zap_statbuf(h);
+    return zap_stat_ns((int64_t)s->st_ctime, ZAP_NSEC_CTIM(s));
+}
+int64_t zap_fs_stat_f_atime_ns(void *h) {
+    const struct stat *s = zap_statbuf(h);
+    return zap_stat_ns((int64_t)s->st_atime, ZAP_NSEC_ATIM(s));
+}
+int64_t zap_fs_stat_f_is_dir(void *h) { return S_ISDIR(zap_statbuf(h)->st_mode) ? 1 : 0; }
+int64_t zap_fs_stat_f_is_file(void *h) { return S_ISREG(zap_statbuf(h)->st_mode) ? 1 : 0; }
+int64_t zap_fs_stat_f_is_symlink(void *h) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)h;
+    return 0;
+#else
+    return S_ISLNK(zap_statbuf(h)->st_mode) ? 1 : 0;
+#endif
+}
+
 /* fs.rename(src, dst): atomic within a filesystem (POSIX rename). */
 void zap_fs_rename(void *src_, void *dst_) {
     char *src = zap_sys_cstr((const ZapStr *)src_, "fs.rename");
@@ -1768,14 +1866,18 @@ void zap_fs_copytree(void *src_, void *dst_) {
  * `d_type` where the filesystem provides it — no per-entry stat in the common
  * case. */
 typedef struct {
-    void *names; /* ZapList[str] */
-    void *kinds; /* ZapList[i64]: 1 dir / 2 file / 0 other */
+    void *names; /* ZapList[str]                                                */
+    void *kinds; /* ZapList[i64]: 1 dir / 2 file / 0 other                       */
+    void *links; /* ZapList[i64]: 1 if the entry itself is a symlink (#1781)     */
+    void *paths; /* ZapList[str]: scandir arg joined with the name (#1781)       */
 } ZapScan;
 static const int32_t zap_off_scan[] = {
     (int32_t)offsetof(ZapScan, names),
     (int32_t)offsetof(ZapScan, kinds),
+    (int32_t)offsetof(ZapScan, links),
+    (int32_t)offsetof(ZapScan, paths),
 };
-static const ZapTypeDesc zap_desc_scan = {(int64_t)sizeof(ZapScan), ZAP_TD_PRECISE, 2,
+static const ZapTypeDesc zap_desc_scan = {(int64_t)sizeof(ZapScan), ZAP_TD_PRECISE, 4,
                                           zap_off_scan};
 
 void *zap_fs_scandir(void *path_) {
@@ -1787,23 +1889,34 @@ void *zap_fs_scandir(void *path_) {
     }
     void *names = zap_list_new();
     void *kinds = zap_list_new();
+    void *links = zap_list_new();
+    void *paths = zap_list_new();
     for (int64_t i = 0; i < n; i++) {
         zap_list_push_ptr(names, zap_str_new(recs[i].name, (int64_t)strlen(recs[i].name)));
         zap_list_push_i64(kinds, (int64_t)recs[i].kind);
+        zap_list_push_i64(links, (int64_t)(recs[i].linked ? 1 : 0));
+        const char *full = zap_fs_child_path(path, recs[i].name);
+        zap_list_push_ptr(paths, zap_str_new(full, (int64_t)strlen(full)));
     }
     zap_fs_dirrecs_free(recs, n);
     ZapScan *s = (ZapScan *)zap_obj(&zap_desc_scan);
     s->names = names;
     s->kinds = kinds;
+    s->links = links;
+    s->paths = paths;
     return s;
 }
 int64_t zap_fs_scandir_count(void *h) { return zap_list_len(((ZapScan *)h)->names); }
 void *zap_fs_scandir_name(void *h, int64_t i) { return zap_list_get_ptr(((ZapScan *)h)->names, i); }
+void *zap_fs_scandir_path(void *h, int64_t i) { return zap_list_get_ptr(((ZapScan *)h)->paths, i); }
 int64_t zap_fs_scandir_is_dir(void *h, int64_t i) {
     return zap_list_get_i64(((ZapScan *)h)->kinds, i) == 1;
 }
 int64_t zap_fs_scandir_is_file(void *h, int64_t i) {
     return zap_list_get_i64(((ZapScan *)h)->kinds, i) == 2;
+}
+int64_t zap_fs_scandir_is_symlink(void *h, int64_t i) {
+    return zap_list_get_i64(((ZapScan *)h)->links, i);
 }
 
 /* Eager traversal handle with one parallel list per tuple field. */

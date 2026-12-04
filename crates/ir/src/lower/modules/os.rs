@@ -185,7 +185,26 @@ fn lower(
         "replace" => call_void(lowerer, "zap_os_replace", a, true),
         "renames" => call_void(lowerer, "zap_os_renames", a, true),
         "removedirs" => call_void(lowerer, "zap_os_removedirs", a, true),
-        "stat" => super::fs::lower_stat(lowerer, a[0])?,
+        "stat" => {
+            let follow = a.get(1).copied().unwrap_or_else(|| lowerer.iconst(Ty::I64, 1));
+            super::fs::lower_stat(lowerer, a[0], follow)?
+        }
+        "lstat" => {
+            let no_follow = lowerer.iconst(Ty::I64, 0);
+            super::fs::lower_stat(lowerer, a[0], no_follow)?
+        }
+        // os.fstat(fd) (#1782): the stat of an open descriptor, same snapshot
+        // handle as os.stat, keyed off fstat(2) instead of a path.
+        "fstat" => {
+            let sid = *lowerer
+                .ctx
+                .ids
+                .get("Stat")
+                .ok_or_else(|| err("Stat struct unavailable (built-in prelude missing)"))?;
+            let handle = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(handle), "zap_fs_fstat_open", vec![a[0]]);
+            super::fs::build_stat_from_handle(lowerer, sid, handle)?
+        }
         "scandir" => lowerer.lower_fs_scandir(a[0]),
         "walk" => lowerer.lower_fs_walk("zap_os_walk", a),
         "remove" | "unlink" => call_void(lowerer, "zap_os_remove", a, true),
