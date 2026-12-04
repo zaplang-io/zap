@@ -87,8 +87,27 @@ impl<'a> FnLower<'a> {
         // interface are documented follow-ups.
         if let Ty::Struct(to_sid) = to {
             if let Some(iid) = self.ctx.iid_of_fat_sid(to_sid) {
+                // A built-in capability interface target (#2300): a bare hashable
+                // primitive (int widths / `bool` / `char` / `str` / `bytes` /
+                // float) conformer boxes into the uniform `$hashbox` (so its
+                // hashed-key identity mirrors #2179 — `1`/`1.0`/`True` collapse by
+                // numeric value). A struct / tuple / tier-1 enum conformer is NOT
+                // boxed for a capability target in this PR: its `__hash__`/`__eq__`
+                // are not exposed as interface-dispatchable itable methods (a
+                // tracked follow-up), so sema rejects such a key
+                // (`is_boxable_primitive_key`) and the arms below never fire for it.
+                let target_is_capability =
+                    is_capability_iface_name(&self.ctx.interfaces[iid as usize].name);
                 if let Ty::Struct(from_sid) = from {
-                    if self.ctx.iid_of_fat_sid(from_sid).is_none() {
+                    // A struct conformer boxes into a USER interface's itable
+                    // (its real `__hash__`/`__eq__`/methods). A *capability*
+                    // interface target (#2300) is NOT handled here: a struct key
+                    // in a `set[Hashable]` / `dict[Hashable, _]` needs its derived
+                    // dunders exposed as itable methods, which is a tracked
+                    // follow-up — sema rejects it (`is_boxable_primitive_key`), so
+                    // this guard only keeps lowering from ever emitting an
+                    // `IfaceMake` codegen cannot resolve.
+                    if self.ctx.iid_of_fat_sid(from_sid).is_none() && !target_is_capability {
                         let data = if self.ctx.is_value_struct(from_sid) {
                             self.copy_value_struct(v, from_sid)
                         } else {
@@ -127,7 +146,7 @@ impl<'a> FnLower<'a> {
                         }
                         return dest;
                     }
-                } else if let Ty::Enum(eid) = from {
+                } else if let (Ty::Enum(eid), false) = (from, target_is_capability) {
                     // Tier-1 (unboxed-integer) enum -> interface value (#731,
                     // D-0016). A tier-1 enum has no pointer identity, so box its
                     // scalar tag into a fresh heap cell `{Enum}$box = { $tag:i64 }`
@@ -174,6 +193,81 @@ impl<'a> FnLower<'a> {
                                 self.ctx.iface_renderers.borrow_mut().insert(box_sid, sym);
                             }
                         }
+                        return dest;
+                    }
+                }
+                // A bare hashable **primitive** -> a capability interface value
+                // (#2300): box it into the uniform `$hashbox` and build the fat
+                // pointer, mirroring the tier-1-enum box above. This is how a
+                // heterogeneous `set[Hashable]` / `dict[Hashable, _]` holds
+                // scalars (`{1, "a", 3.0}`): each primitive presents as a
+                // `Hashable` fat pointer whose `$hashbox` itable routes
+                // `__hash__`/`__eq__` to the numeric/byte-wise primitives. Only
+                // for a capability target (sema admits a scalar conformer only for
+                // `Hashable`/`Equatable`/`Comparable`); a `str`/`bytes` key uses
+                // the `$p` slot, every other primitive the numeric `$iword`/
+                // `$fword` pair (so `1`/`1.0`/`True` collapse to one key).
+                if let Some(hb) = self.ctx.hashbox_sid {
+                    if target_is_capability && is_boxable_hashable_primitive(from) {
+                        let boxv = self.new_value(Ty::Struct(hb));
+                        self.emit(Inst::StructNew {
+                            dest: boxv,
+                            sid: hb,
+                        });
+                        let (tag, fill) = hashbox_fill(from);
+                        let tagv = self.iconst(Ty::I64, tag);
+                        self.emit(Inst::FieldSet {
+                            base: boxv,
+                            sid: hb,
+                            idx: HASHBOX_FLD_TAG,
+                            val: tagv,
+                        });
+                        match fill {
+                            HashBoxFill::Int => {
+                                // Exact bits in `$iword`, the `double` image in
+                                // `$fword` — so numeric hash/eq route uniformly
+                                // through `$fword` while an integer-exact eq uses
+                                // `$iword`.
+                                let iw = self.coerce(v, from, Ty::I64);
+                                let fw = self.coerce(v, from, Ty::F64);
+                                self.emit(Inst::FieldSet {
+                                    base: boxv,
+                                    sid: hb,
+                                    idx: HASHBOX_FLD_IWORD,
+                                    val: iw,
+                                });
+                                self.emit(Inst::FieldSet {
+                                    base: boxv,
+                                    sid: hb,
+                                    idx: HASHBOX_FLD_FWORD,
+                                    val: fw,
+                                });
+                            }
+                            HashBoxFill::Float => {
+                                let fw = self.coerce(v, from, Ty::F64);
+                                self.emit(Inst::FieldSet {
+                                    base: boxv,
+                                    sid: hb,
+                                    idx: HASHBOX_FLD_FWORD,
+                                    val: fw,
+                                });
+                            }
+                            HashBoxFill::Ptr => {
+                                self.emit(Inst::FieldSet {
+                                    base: boxv,
+                                    sid: hb,
+                                    idx: HASHBOX_FLD_P,
+                                    val: v,
+                                });
+                            }
+                        }
+                        let dest = self.new_value(to);
+                        self.emit(Inst::IfaceMake {
+                            dest,
+                            data: boxv,
+                            iid,
+                            concrete_sid: hb,
+                        });
                         return dest;
                     }
                 }

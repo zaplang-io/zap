@@ -3570,6 +3570,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // Float field of a value aggregate used as a key (D-0139/#808): canonicalize
         // `-0.0`, reject `NaN`, return the canonical IEEE bits (#803 semantics).
         self.declare_rt("zap_f64_value_key_word", &[f64t.into()], Some(i.into()));
+        // Numeric hash for a `Hashable` existential key (#2300): CPython's
+        // `_Py_HashDouble`, so an integer and its equal float hash the same
+        // (`hash(1) == hash(1.0) == hash(True)`). Non-raising (`NaN` -> a fixed
+        // constant), since it is called from the collection runtime through the
+        // `$hashbox.__hash__` itable slot, off the Zap exception path.
+        self.declare_rt("zap_numeric_key_hash", &[f64t.into()], Some(i.into()));
 
         // Numeric-array entry points (ticket #24, see design/0002-arrays.md and
         // design/RUNTIME-ABI.md §"Collection layout"). Construction, element

@@ -3923,8 +3923,7 @@ impl<'a> FnLower<'a> {
             let (ev, et) = s.expr(elem_e)?;
             let ek = elem_kind(et, &s.ctx.nested)?;
             kind.set(Some(ek));
-            let ev = s.coerce(ev, et, ek.ty());
-            let ev = s.box_if_value(ev, ek.ty());
+            let ev = s.coerce_key_member(ev, et, ek);
             let kfns = s.key_fn_args(ek)?;
             let mut args = vec![set, ev];
             args.extend_from_slice(&kfns);
@@ -4112,9 +4111,8 @@ impl<'a> FnLower<'a> {
             let kk = elem_kind(kt, &s.ctx.nested)?;
             let vk = value_elem_kind(vt, &s.ctx.nested)?;
             kinds.set(Some((kk, vk)));
-            let kv = s.coerce(kv, kt, kk.ty());
+            let kv = s.coerce_key_member(kv, kt, kk);
             let vv = s.coerce(vv, vt, vk.ty());
-            let kv = s.box_if_value(kv, kk.ty());
             let vv = s.box_if_value(vv, vk.ty());
             let kfns = s.key_fn_args(kk)?;
             let mut args = vec![dict, kv, vv];

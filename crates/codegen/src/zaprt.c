@@ -2758,6 +2758,63 @@ int64_t zap_f64_value_key_word(double v) {
                             (int64_t)sizeof(ZAP_F64_DICT_KEY_NAN) - 1);
 }
 
+/* Numeric hash for a `Hashable` existential key (#2300), CPython's
+ * `_Py_HashDouble` (Objects/pyhash.c). A `set[Hashable]` / `dict[Hashable, _]`
+ * boxes every numeric key (int widths, `bool`, `char`, tier-1 enum, float) with
+ * its value's `double` image and hashes it here, so a value and its equal float
+ * hash identically — `hash(1) == hash(1.0) == hash(True)` — which, with the
+ * by-value `$hashbox.__eq__`, collapses them to one key (the numeric key
+ * identity ADR #2300 locks, mirroring cross-type equality #2179).
+ *
+ * Unlike `zap_f64_value_key_word` (a dict[float,_] key word that REJECTS NaN
+ * with a catchable ValueError) this is non-raising: it is invoked indirectly by
+ * the collection runtime through the `$hashbox` itable, off the Zap exception
+ * path, so a NaN key must not abort — it hashes to 0 (two NaN keys then never
+ * compare equal, so each is its own bucket-chained entry, as in CPython). The
+ * reduction is modulo the Mersenne prime 2**61-1, giving integral doubles the
+ * same hash the CPython `int` hash would. */
+int64_t zap_numeric_key_hash(double v) {
+    const uint64_t modulus = ((uint64_t)1 << 61) - 1; /* _PyHASH_MODULUS */
+    const int bits = 61;                              /* _PyHASH_BITS */
+    const int64_t inf_hash = 314159;                  /* _PyHASH_INF */
+    if (!isfinite(v)) {
+        if (isnan(v)) {
+            return 0;
+        }
+        return v > 0 ? inf_hash : -inf_hash;
+    }
+    int e;
+    int sign = 1;
+    double m = frexp(v, &e); /* v = m * 2**e, 0.5 <= |m| < 1 (or m == 0) */
+    if (m < 0) {
+        sign = -1;
+        m = -m;
+    }
+    uint64_t x = 0;
+    while (m != 0.0) {
+        x = ((x << 28) & modulus) | (x >> (bits - 28));
+        m *= 268435456.0; /* 2**28 */
+        e -= 28;
+        uint64_t y = (uint64_t)m; /* pull out the integer part of m */
+        m -= (double)y;
+        x += y;
+        if (x >= modulus) {
+            x -= modulus;
+        }
+    }
+    /* adjust for the exponent; e may be negative */
+    e = e % bits;
+    if (e < 0) {
+        e += bits;
+    }
+    x = ((x << e) & modulus) | (x >> (bits - e));
+    int64_t result = (int64_t)x * sign;
+    if (result == -1) {
+        result = -2; /* CPython reserves -1 for "error" */
+    }
+    return result;
+}
+
 /* `del xs[i]` (#595): remove the element at index `i`, shifting the tail down
  * one slot. The index is normalized (negatives count from the end) and bounds-
  * checked by `zap_list_norm`, so an out-of-range `del` raises the same catchable
