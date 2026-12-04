@@ -1,28 +1,7 @@
-== case: hetero_basic ==
-3
-True
-True
-True
-False
-False
-== case: numeric_identity ==
-1
-True
-True
-True
-False
-1
-30
-30
 == case: cross_type_distinct ==
 2
 True
 True
-== case: struct_keys ==
-2
-True
-True
-False
 == case: dict_hetero ==
 3
 one
@@ -40,3 +19,24 @@ False
 600
 150
 300
+== case: hetero_basic ==
+3
+True
+True
+True
+False
+False
+== case: numeric_identity ==
+1
+True
+True
+True
+False
+1
+30
+30
+== case: struct_keys ==
+2
+True
+True
+False
