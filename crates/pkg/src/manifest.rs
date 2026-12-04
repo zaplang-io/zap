@@ -473,9 +473,8 @@ bare = { registry = \"tiny\" }
         assert_eq!(m.package.build_script().unwrap(), None);
 
         // A plain relative path ⇒ Some(validated).
-        let m =
-            Manifest::parse("[package]\nname=\"x\"\nversion=\"0.1.0\"\nbuild=\"build.zap\"\n")
-                .unwrap();
+        let m = Manifest::parse("[package]\nname=\"x\"\nversion=\"0.1.0\"\nbuild=\"build.zap\"\n")
+            .unwrap();
         assert_eq!(
             m.package.build_script().unwrap(),
             Some(PathBuf::from("build.zap"))
