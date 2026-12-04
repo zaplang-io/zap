@@ -238,17 +238,17 @@ aaaaa
 152961502
 1
 == case: zlib_gzip_kwargs ==
-the quick brown fox jumps over the lazy dog
-the quick brown fox jumps over the lazy dog
-the quick brown fox jumps over the lazy dog
-the quick brown fox jumps over the lazy dog
-the quick brown fox jumps over the lazy dog
+b'the quick brown fox jumps over the lazy dog'
+b'the quick brown fox jumps over the lazy dog'
+b'the quick brown fox jumps over the lazy dog'
+b'the quick brown fox jumps over the lazy dog'
+b'the quick brown fox jumps over the lazy dog'
 == case: zlib_gzip_roundtrip ==
-Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+b'Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.'
 151
-Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+b'Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.'
 151
-Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
-Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.
+b'Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.'
+b'Zap compression: the quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog.'
 0
 0

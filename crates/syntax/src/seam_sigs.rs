@@ -48,12 +48,28 @@
 /// the seam registry name as dispatched (`"zlib"`, `"gzip"`, `"http"`, …), i.e.
 /// the same `module` string the sema/lowering dispatch receives.
 pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
-    // ---- zlib / gzip (ticket #106): compression with an optional level ----
-    // Shared check/lower path, so both modules carry the same signatures.
-    ("zlib", "compress", &["data", "level"]),
-    ("zlib", "decompress", &["data"]),
-    ("zlib", "crc32", &["data"]),
-    ("zlib", "adler32", &["data"]),
+    // ---- zlib (tickets #106, #2100): CPython 3.15 compression surface ----
+    // `compress(data, level=-1, wbits=MAX_WBITS)`,
+    // `decompress(data, wbits=MAX_WBITS, bufsize=DEF_BUF_SIZE)`,
+    // `crc32(data, value=0)`, `adler32(data, value=1)`,
+    // `crc32_combine`/`adler32_combine(a, b, len2)` (all three positional in
+    // Python but kept keyword-capable here, D-0213), and the streaming object
+    // constructors `compressobj`/`decompressobj`. Interior optionals carry
+    // SeamDefaults below so a keyword skipping them (e.g. `compress(data,
+    // wbits=-15)`) binds. `gzip` keeps its own two-arg signatures (gzip parity
+    // is epic #2091, out of scope for #2100).
+    ("zlib", "compress", &["data", "level", "wbits"]),
+    ("zlib", "decompress", &["data", "wbits", "bufsize"]),
+    ("zlib", "crc32", &["data", "value"]),
+    ("zlib", "adler32", &["data", "value"]),
+    ("zlib", "crc32_combine", &["crc1", "crc2", "len2"]),
+    ("zlib", "adler32_combine", &["adler1", "adler2", "len2"]),
+    (
+        "zlib",
+        "compressobj",
+        &["level", "method", "wbits", "memLevel", "strategy", "zdict"],
+    ),
+    ("zlib", "decompressobj", &["wbits", "zdict"]),
     ("gzip", "compress", &["data", "level"]),
     ("gzip", "decompress", &["data"]),
     // ---- http (ticket #104): client verbs take an optional trailing headers ----
@@ -779,6 +795,18 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    // zlib (#2100): `level` precedes the trailing `wbits` in `compress`, so it
+    // must default when a caller supplies only `wbits=` (`compress(data,
+    // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.
+    // The streaming constructors' options all precede the trailing `zdict`.
+    ("zlib", "compress", "level", SeamDefault::Int("-1")),
+    ("zlib", "decompress", "wbits", SeamDefault::Int("15")),
+    ("zlib", "compressobj", "level", SeamDefault::Int("-1")),
+    ("zlib", "compressobj", "method", SeamDefault::Int("8")),
+    ("zlib", "compressobj", "wbits", SeamDefault::Int("15")),
+    ("zlib", "compressobj", "memLevel", SeamDefault::Int("8")),
+    ("zlib", "compressobj", "strategy", SeamDefault::Int("0")),
+    ("zlib", "decompressobj", "wbits", SeamDefault::Int("15")),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),

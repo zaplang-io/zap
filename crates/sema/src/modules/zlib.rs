@@ -1,27 +1,70 @@
-//! `zlib` module — sema facet (ticket #106, D-0056/D-0060).
+//! `zlib` module — sema facet (tickets #106, #2100, D-0056/D-0060).
 //!
-//! DEFLATE compression with the zlib wrapper (RFC 1950): an Adler-32-checked
-//! stream. Backed by the system zlib (`-lz`), which the build already links.
-//! Surface (`import zlib` accepted but not required, like `crypto`):
+//! DEFLATE compression. The default wrapper is zlib (RFC 1950, Adler-32); a
+//! `wbits` argument selects raw DEFLATE, the gzip wrapper, header-window and
+//! auto-detect (#2103). Backed by the system zlib (`-lz`). Surface (`import
+//! zlib` accepted but not required, like `crypto`):
 //!
-//!   `zlib.compress(data: str|bytes, level?: int) -> bytes`
-//!   `zlib.decompress(data: str|bytes) -> bytes`
-//!   `zlib.crc32(data: str|bytes) -> int`     (ISO CRC32, poly 0x04C11DB7)
-//!   `zlib.adler32(data: str|bytes) -> int`   (Adler-32)
+//!   `zlib.compress(data: str|bytes, level?: int, wbits?: int) -> bytes`
+//!   `zlib.decompress(data: str|bytes, wbits?: int, bufsize?: int) -> bytes`
+//!   `zlib.crc32(data: str|bytes, value?: int) -> int`   (ISO CRC32)
+//!   `zlib.adler32(data: str|bytes, value?: int) -> int` (Adler-32)
+//!   `zlib.crc32_combine(crc1, crc2, len2) -> int`
+//!   `zlib.adler32_combine(adler1, adler2, len2) -> int`
+//!   `zlib.compressobj(...) -> Compress`   (streaming, #2104)
+//!   `zlib.decompressobj(...) -> Decompress`
 //!
-//! `gzip` (the RFC 1952 / CRC32 framing) is the sibling module `gzip`.
+//! plus the module constants (`MAX_WBITS`, `Z_*`, `DEFLATED`, `ZLIB_VERSION`,
+//! …) via [`MODULE_CONST`]. Failing streams raise a catchable `zlib.error`
+//! (#2102). `gzip` (the RFC 1952 / CRC32 framing) is the sibling module `gzip`.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::ModuleCheck;
+use super::{ModuleCheck, ModuleConst};
 use crate::{assignable, expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "zlib",
     check,
 };
+
+/// Module-level constants, accessed as `zlib.NAME` (#2103). Integer constants
+/// are the fixed zlib API values; `ZLIB_VERSION` / `ZLIB_RUNTIME_VERSION` are
+/// the build-time / run-time library version strings. Registered in
+/// `super::CONST_MODULES`; keep the name set in step with the lowering twin.
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "zlib",
+    const_ty,
+};
+
+fn const_ty(name: &str) -> Option<Ty> {
+    match name {
+        "MAX_WBITS"
+        | "DEF_MEM_LEVEL"
+        | "DEF_BUF_SIZE"
+        | "DEFLATED"
+        | "Z_NO_COMPRESSION"
+        | "Z_BEST_SPEED"
+        | "Z_BEST_COMPRESSION"
+        | "Z_DEFAULT_COMPRESSION"
+        | "Z_DEFAULT_STRATEGY"
+        | "Z_FILTERED"
+        | "Z_HUFFMAN_ONLY"
+        | "Z_RLE"
+        | "Z_FIXED"
+        | "Z_NO_FLUSH"
+        | "Z_PARTIAL_FLUSH"
+        | "Z_SYNC_FLUSH"
+        | "Z_FULL_FLUSH"
+        | "Z_FINISH"
+        | "Z_BLOCK"
+        | "Z_TREES" => Some(Ty::Int64),
+        "ZLIB_VERSION" | "ZLIB_RUNTIME_VERSION" => Some(Ty::Str),
+        _ => None,
+    }
+}
 
 /// A `str`/`bytes` value is required for the data argument (both share the
 /// `ZapStr` runtime layout). Infers the argument so it is still type-checked.
@@ -39,14 +82,27 @@ pub(super) fn expect_data(checker: &mut Checker, module: &str, func: &str, arg: 
     }
 }
 
-/// Type-check a `module.compress(data, level?)` call: a `str`/`bytes` data
-/// argument and an optional numeric compression level. Shared by `zlib` and
-/// `gzip` (see [`gzip`](super::gzip)).
+/// An integer-valued argument (`level`, `wbits`, `bufsize`, checksum `value`,
+/// flush mode, …). Infers it so a wrong type is still reported.
+fn expect_int(checker: &mut Checker, module: &str, func: &str, what: &str, arg: &Arg) {
+    let t = checker.infer(&arg.value);
+    if !t.is_numeric() && !matches!(t, Ty::Unknown) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!(
+                "{module}.{func}() {what} must be an int, found {}",
+                t.display()
+            ),
+            expr_span(&arg.value),
+        );
+    }
+}
+
+/// Type-check a `module.compress(data, level?)` call (the two-argument form kept
+/// for `gzip`, whose signature is `compress(data, level?)`). Shared by `gzip`;
+/// `zlib.compress` has its own three-argument form with `wbits`.
 pub(super) fn check_compress(checker: &mut Checker, module: &str, args: &[Arg], span: Span) {
-    // Keyword/default binding (`compress(data=..., level=...)`, reordered, with
-    // `level` omitted) is applied centrally from the seam signature registry
-    // (#998, D-0204) before this runs, so `args` is already normalized to
-    // positional order. Shared by `zlib` and `gzip`.
+    // Keyword binding applied centrally (#998, D-0204); `args` is normalized.
     if args.is_empty() || args.len() > 2 {
         checker.error(
             ErrorCode::ZAP4025,
@@ -63,24 +119,14 @@ pub(super) fn check_compress(checker: &mut Checker, module: &str, args: &[Arg], 
     }
     expect_data(checker, module, "compress", &args[0]);
     if let Some(level) = args.get(1) {
-        let lt = checker.infer(&level.value);
-        if !lt.is_numeric() && !matches!(lt, Ty::Unknown) {
-            checker.error(
-                ErrorCode::ZAP4024,
-                format!(
-                    "{module}.compress() level must be an int, found {}",
-                    lt.display()
-                ),
-                expr_span(&level.value),
-            );
-        }
+        expect_int(checker, module, "compress", "level", level);
     }
 }
 
-/// Type-check a `module.decompress(data)` call: a single `str`/`bytes` argument.
-/// Shared by `zlib` and `gzip`.
+/// Type-check a `module.decompress(data)` call (the single-argument form kept
+/// for `gzip`). Shared by `gzip`; `zlib.decompress` has its own `wbits`/`bufsize`
+/// form.
 pub(super) fn check_decompress(checker: &mut Checker, module: &str, args: &[Arg], span: Span) {
-    // Keyword binding applied centrally (#998, D-0204); `args` is normalized.
     if args.len() != 1 {
         checker.error(
             ErrorCode::ZAP4025,
@@ -98,26 +144,85 @@ pub(super) fn check_decompress(checker: &mut Checker, module: &str, args: &[Arg]
     expect_data(checker, module, "decompress", &args[0]);
 }
 
+/// Arity gate shared by the internal streaming seam helpers (positional, called
+/// only from the prelude objects): report a plain `ZAP4025` and still infer.
+fn exact_arity(checker: &mut Checker, func: &str, args: &[Arg], n: usize, span: Span) -> bool {
+    if args.len() != n {
+        checker.error(
+            ErrorCode::ZAP4025,
+            format!("zlib.{func} takes {n} arguments, found {}", args.len()),
+            span,
+        );
+        for a in args {
+            checker.infer(&a.value);
+        }
+        return false;
+    }
+    true
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
-        // zlib.compress(data, level?) -> bytes (RFC 1950, Adler-32 trailer).
+        // zlib.compress(data, level?, wbits?) -> bytes.
         "compress" => {
-            check_compress(checker, "zlib", args, span);
-            Some(Ty::Bytes)
-        }
-        // zlib.decompress(data) -> bytes.
-        "decompress" => {
-            check_decompress(checker, "zlib", args, span);
-            Some(Ty::Bytes)
-        }
-        // zlib.crc32(data) / zlib.adler32(data) -> int (the running checksum of
-        // `data` from the standard initial value), 0..2^32-1.
-        "crc32" | "adler32" => {
-            // Keyword binding applied centrally (#998, D-0204).
-            if args.len() != 1 {
+            if args.is_empty() || args.len() > 3 {
                 checker.error(
                     ErrorCode::ZAP4025,
-                    format!("zlib.{method}(data) takes 1 argument, found {}", args.len()),
+                    format!(
+                        "zlib.compress(data, level?, wbits?) takes 1 to 3 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, "zlib", "compress", &args[0]);
+                if let Some(level) = args.get(1) {
+                    expect_int(checker, "zlib", "compress", "level", level);
+                }
+                if let Some(wbits) = args.get(2) {
+                    expect_int(checker, "zlib", "compress", "wbits", wbits);
+                }
+            }
+            Some(Ty::Bytes)
+        }
+        // zlib.decompress(data, wbits?, bufsize?) -> bytes.
+        "decompress" => {
+            if args.is_empty() || args.len() > 3 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "zlib.decompress(data, wbits?, bufsize?) takes 1 to 3 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, "zlib", "decompress", &args[0]);
+                if let Some(wbits) = args.get(1) {
+                    expect_int(checker, "zlib", "decompress", "wbits", wbits);
+                }
+                if let Some(bufsize) = args.get(2) {
+                    expect_int(checker, "zlib", "decompress", "bufsize", bufsize);
+                }
+            }
+            Some(Ty::Bytes)
+        }
+        // zlib.crc32(data, value?) / zlib.adler32(data, value?) -> int, the
+        // running checksum of `data` from the given (or standard) start value.
+        "crc32" | "adler32" => {
+            if args.is_empty() || args.len() > 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "zlib.{method}(data, value?) takes 1 or 2 arguments, found {}",
+                        args.len()
+                    ),
                     span,
                 );
                 for a in args {
@@ -125,8 +230,111 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 }
             } else {
                 expect_data(checker, "zlib", method, &args[0]);
+                if let Some(value) = args.get(1) {
+                    expect_int(checker, "zlib", method, "value", value);
+                }
             }
             Some(Ty::Int64)
+        }
+        // zlib.crc32_combine(crc1, crc2, len2) / adler32_combine(...) -> int.
+        "crc32_combine" | "adler32_combine" => {
+            if exact_arity(checker, method, args, 3, span) {
+                for (i, name) in ["crc1", "crc2", "len2"].iter().enumerate() {
+                    expect_int(checker, "zlib", method, name, &args[i]);
+                }
+            }
+            Some(Ty::Int64)
+        }
+        // zlib.compressobj(level?, method?, wbits?, memLevel?, strategy?, zdict?)
+        // -> Compress (streaming object, #2104).
+        "compressobj" => {
+            if args.len() > 6 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "zlib.compressobj(...) takes at most 6 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+            for (i, a) in args.iter().enumerate() {
+                if i == 5 {
+                    expect_data(checker, "zlib", "compressobj", a);
+                } else {
+                    let what = ["level", "method", "wbits", "memLevel", "strategy"][i.min(4)];
+                    expect_int(checker, "zlib", "compressobj", what, a);
+                }
+            }
+            Some(Ty::Named("Compress".to_string()))
+        }
+        // zlib.decompressobj(wbits?, zdict?) -> Decompress.
+        "decompressobj" => {
+            if args.len() > 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "zlib.decompressobj(...) takes at most 2 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+            }
+            if let Some(w) = args.first() {
+                expect_int(checker, "zlib", "decompressobj", "wbits", w);
+            }
+            if let Some(z) = args.get(1) {
+                expect_data(checker, "zlib", "decompressobj", z);
+            }
+            Some(Ty::Named("Decompress".to_string()))
+        }
+        // --- internal streaming seam helpers (positional; prelude-only) --------
+        // Each takes the opaque handle (`bytes`) as the first argument.
+        "_compressobj_new" => {
+            if exact_arity(checker, method, args, 6, span) {
+                for a in &args[..5] {
+                    checker.infer(&a.value);
+                }
+                expect_data(checker, "zlib", method, &args[5]);
+            }
+            Some(Ty::Bytes)
+        }
+        "_decompressobj_new" => {
+            if exact_arity(checker, method, args, 2, span) {
+                checker.infer(&args[0].value);
+                expect_data(checker, "zlib", method, &args[1]);
+            }
+            Some(Ty::Bytes)
+        }
+        "_compressobj_compress" | "_decompressobj_flush" | "_compressobj_flush" => {
+            if exact_arity(checker, method, args, 2, span) {
+                expect_data(checker, "zlib", method, &args[0]);
+                checker.infer(&args[1].value);
+            }
+            Some(Ty::Bytes)
+        }
+        "_decompressobj_decompress" => {
+            if exact_arity(checker, method, args, 3, span) {
+                expect_data(checker, "zlib", method, &args[0]);
+                expect_data(checker, "zlib", method, &args[1]);
+                checker.infer(&args[2].value);
+            }
+            Some(Ty::Bytes)
+        }
+        "_compressobj_copy"
+        | "_decompressobj_copy"
+        | "_decompressobj_unused_data"
+        | "_decompressobj_unconsumed_tail" => {
+            if exact_arity(checker, method, args, 1, span) {
+                expect_data(checker, "zlib", method, &args[0]);
+            }
+            Some(Ty::Bytes)
+        }
+        "_decompressobj_eof" => {
+            if exact_arity(checker, method, args, 1, span) {
+                expect_data(checker, "zlib", method, &args[0]);
+            }
+            Some(Ty::Bool)
         }
         _ => None,
     }
