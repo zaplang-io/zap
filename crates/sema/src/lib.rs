@@ -1247,6 +1247,9 @@ fn is_exception_type(name: &str) -> bool {
             | "NullReferenceError"
             | "RegexError"
             | "AttributeError"
+            // #2102: `zlib.error` (CPython spelling) — a module-qualified
+            // built-in exception, flat ⊂ Exception, raised by zlib/gzip faults.
+            | "zlib.error"
     )
 }
 

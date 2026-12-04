@@ -1162,6 +1162,15 @@ enum {
     ZAP_EXC_PERMISSION_ERROR = 28,
     ZAP_EXC_IS_A_DIRECTORY_ERROR = 29,
     ZAP_EXC_NOT_A_DIRECTORY_ERROR = 30,
+    /* Raised by a `zlib`/`gzip` compression operation on a corrupt, truncated or
+     * otherwise failing DEFLATE stream, or for a bad compression level / window
+     * (zaplang-io/zap#2102, decisions/stdlib/2100-zlib-parity.md). A catchable
+     * exception directly under `Exception` (flat, like CPython's `zlib.error`),
+     * so `except zlib.error` selects just the compression-failure case while
+     * `except Exception` still catches it. The message carries zlib's return code
+     * and `strm.msg` detail. A zlib `Z_MEM_ERROR` / failed scratch allocation
+     * raises `MemoryError` instead. Raised by `zap_z_fault` / `zap_z_rc_fault`. */
+    ZAP_EXC_ZLIB_ERROR = 31,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1292,6 +1301,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_ASSERTION_ERROR: case ZAP_EXC_EOF_ERROR:
     case ZAP_EXC_MEMORY_ERROR: case ZAP_EXC_OS_ERROR:
     case ZAP_EXC_NULL_REFERENCE_ERROR: case ZAP_EXC_ATTRIBUTE_ERROR:
+    case ZAP_EXC_ZLIB_ERROR:
         return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
