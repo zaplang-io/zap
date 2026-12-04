@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1
 
-# Zap CI toolchain base image (x86_64 Linux) — issue #854; folds in #296.
+# Zap CI toolchain base image (multi-arch: linux/amd64 + linux/arm64) —
+# issue #854; multi-arch per #2306; folds in #296.
 #
 # This is the *build* environment Zap's Linux CI runs INSIDE, published to
 # ghcr.io/zaplang-io/zap-ci. It bakes the full LLVM 18 + Rust + C-dep toolchain
-# so the Linux `full` CI leg no longer installs LLVM and the C headers from
+# so the Linux CI legs (`full`/`ffi-asan` on amd64 and `arm64` on aarch64) no
+# longer install LLVM and the C headers from
 # third-party mirrors on every job — those per-job apt.llvm.org fetches are slow
 # and are the dominant source of CI *hangs* (a run wedges mid-download until it
 # times out). The only network step left for the leg is the image pull from
@@ -28,8 +30,10 @@
 # cargo cache.
 
 # Pin the base layer by digest for reproducibility. ubuntu:24.04 (noble) is the
-# platform all three images target. (This is the amd64/arm64 multi-arch index
-# digest; buildx selects the linux/amd64 manifest for this x86_64 image.)
+# platform all three images target. This is the amd64/arm64 multi-arch index
+# digest; buildx selects the manifest matching each `--platform` it is asked to
+# build (linux/amd64 and linux/arm64), so the whole apt set below resolves on
+# both arches from the same pinned base — no per-arch Dockerfile.
 FROM ubuntu:24.04@sha256:2198e4c65076e9cb0b3d695219df667c0e3b0072da64ca3c2648aca17dcecaf5
 
 ENV DEBIAN_FRONTEND=noninteractive

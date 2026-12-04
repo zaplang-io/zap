@@ -557,6 +557,12 @@ jobs:
           release: false
           suppress-deprecation-warnings: msystem-mingw64
           update: false
+          # Restore the installed MinGW packages from the GitHub Actions cache
+          # (setup-msys2 keys the entry on the `install:` list below) instead of
+          # re-fetching them from the upstream MSYS2 mirror every run. That mirror
+          # fetch is exactly what 504s/hangs and flakes these jobs; with the cache
+          # the mirror is touched only on a miss (a package-list change). #2305.
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-gc
@@ -631,6 +637,12 @@ jobs:
           release: false
           suppress-deprecation-warnings: msystem-mingw64
           update: false
+          # Restore the installed MinGW packages from the GitHub Actions cache
+          # (setup-msys2 keys the entry on the `install:` list below) instead of
+          # re-fetching them from the upstream MSYS2 mirror every run. That mirror
+          # fetch is exactly what 504s/hangs and flakes these jobs; with the cache
+          # the mirror is touched only on a miss (a package-list change). #2305.
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
 
@@ -691,6 +703,12 @@ jobs:
           release: false
           suppress-deprecation-warnings: msystem-mingw64
           update: false
+          # Restore the installed MinGW packages from the GitHub Actions cache
+          # (setup-msys2 keys the entry on the `install:` list below) instead of
+          # re-fetching them from the upstream MSYS2 mirror every run. That mirror
+          # fetch is exactly what 504s/hangs and flakes these jobs; with the cache
+          # the mirror is touched only on a miss (a package-list change). #2305.
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
 
@@ -758,6 +776,12 @@ jobs:
           release: false
           suppress-deprecation-warnings: msystem-mingw64
           update: false
+          # Restore the installed MinGW packages from the GitHub Actions cache
+          # (setup-msys2 keys the entry on the `install:` list below) instead of
+          # re-fetching them from the upstream MSYS2 mirror every run. That mirror
+          # fetch is exactly what 504s/hangs and flakes these jobs; with the cache
+          # the mirror is touched only on a miss (a package-list change). #2305.
+          cache: true
           install: >-
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-gc
