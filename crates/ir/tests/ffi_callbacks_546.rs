@@ -158,6 +158,188 @@ fn the_trampoline_is_emitted_once_per_def() {
     assert_eq!(n, 1, "the trampoline must be memoized once per source def");
 }
 
+// ---- FFI-6a (#2259): capturing-closure callbacks ---------------------------
+
+/// Every `ClosureMake` target function in a function's body.
+fn closure_makes(m: &Module, name: &str) -> usize {
+    func(m, name)
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, Inst::ClosureMake { .. }))
+        .count()
+}
+
+fn has_callclosure(m: &Module, caller: &str) -> bool {
+    func(m, caller)
+        .unwrap()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, Inst::CallClosure { .. }))
+}
+
+#[test]
+fn a_capturing_lambda_cfn_arg_roots_the_closure_and_hands_c_a_thunk_address() {
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    c_int base = 100\n    set_cb(lambda n: n + base)\n"
+    ));
+    // The site builds a closure record (the lambda + its capture)...
+    assert_eq!(
+        closure_makes(&m, "main"),
+        1,
+        "the capturing lambda must be lowered to a closure record at the site"
+    );
+    // ...roots it BEFORE handing C the address (release-prior then root)...
+    let seq = call_seq(&m, "main");
+    let root_i = seq.iter().position(|s| s == "zap_ffi_root");
+    let unroot_i = seq.iter().position(|s| s == "zap_ffi_unroot");
+    assert!(root_i.is_some(), "the closure must be rooted; got {seq:?}");
+    assert!(
+        unroot_i.is_some() && unroot_i < root_i,
+        "the prior handle is released before the new root; got {seq:?}"
+    );
+    // ...and hands C the per-site thunk's ADDRESS, never a closure record / symbol.
+    assert!(
+        seq.iter().any(|s| s == "&__zap_cfn_site0"),
+        "main must take the address of the per-site thunk; got {seq:?}"
+    );
+    assert!(
+        !has_funcaddr(&m, "main", "set_cb"),
+        "the extern symbol's address is never handed to C"
+    );
+}
+
+#[test]
+fn the_closure_thunk_derefs_the_rooted_slot_and_invokes_the_closure() {
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    c_int base = 1\n    set_cb(lambda n: n + base)\n"
+    ));
+    let seq = call_seq(&m, "__zap_cfn_site0");
+    // cb_enter is FIRST (register the possibly-foreign thread before any heap use).
+    assert_eq!(
+        seq.first().map(String::as_str),
+        Some("zap_ffi_cb_enter"),
+        "the thunk must enter the GC world first; got {seq:?}"
+    );
+    // It recovers the live closure from the rooted slot via zap_ffi_deref...
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_deref"),
+        "the thunk must deref the rooted slot; got {seq:?}"
+    );
+    // ...invokes it through the closure-call path (an indirect CallClosure)...
+    assert!(
+        has_callclosure(&m, "__zap_cfn_site0"),
+        "the thunk must invoke the closure via CallClosure; got {seq:?}"
+    );
+    // ...leaves the GC world before returning, and has an abort landing pad.
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_cb_leave"),
+        "the thunk must leave the GC world; got {seq:?}"
+    );
+    assert!(
+        has_landing_pad(&m, "__zap_cfn_site0"),
+        "the thunk must have a landing pad"
+    );
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_cb_abort"),
+        "an uncaught raise aborts at the boundary; got {seq:?}"
+    );
+}
+
+#[test]
+fn the_closure_thunk_invoke_is_on_an_exception_edge() {
+    // The closure call must be the CallClosure's own unwind edge (an invoke), so a
+    // raise lands at the abort pad instead of unwinding into the C caller.
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    c_int base = 1\n    set_cb(lambda n: n + base)\n"
+    ));
+    let f = func(&m, "__zap_cfn_site0").unwrap();
+    assert!(
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
+            i,
+            Inst::CallClosure {
+                unwind: Some(_),
+                ..
+            }
+        )),
+        "the thunk's CallClosure must carry an unwind edge"
+    );
+}
+
+#[test]
+fn a_local_fn_value_cfn_arg_roots_and_thunks_without_rebuilding_a_closure() {
+    // A local fn value is LOADED and rooted (no new ClosureMake at the site); it
+    // still gets its own per-site slot + thunk.
+    let m = lower_ok(&format!(
+        "{EXTERN}def on_tick(c_int n) -> c_int:\n    return n\n\
+         def main():\n    auto f = on_tick\n    set_cb(f)\n"
+    ));
+    let seq = call_seq(&m, "main");
+    assert!(
+        seq.iter().any(|s| s == "zap_ffi_root"),
+        "the local fn value must be rooted; got {seq:?}"
+    );
+    assert!(
+        seq.iter().any(|s| s == "&__zap_cfn_site0"),
+        "main must take the per-site thunk address; got {seq:?}"
+    );
+    assert!(
+        has_callclosure(&m, "__zap_cfn_site0"),
+        "the thunk invokes the fn value via CallClosure"
+    );
+}
+
+#[test]
+fn each_closure_cfn_site_gets_its_own_slot_and_thunk() {
+    // Two distinct coercion sites are two thunks (and two slots) — no memoization
+    // across sites (the per-site rooted-slot mechanism; one live closure per site).
+    let m = lower_ok(&format!(
+        "{EXTERN}def main():\n    c_int base = 1\n\
+         \x20   set_cb(lambda n: n + base)\n    set_cb(lambda n: n - base)\n"
+    ));
+    assert!(func(&m, "__zap_cfn_site0").is_some(), "first site thunk");
+    assert!(func(&m, "__zap_cfn_site1").is_some(), "second site thunk");
+    assert_eq!(
+        m.globals
+            .iter()
+            .filter(|g| g.name.starts_with("__zap_cfn_slot"))
+            .count(),
+        2,
+        "each site owns a distinct rooted-handle slot global"
+    );
+}
+
+#[test]
+fn a_closure_capturing_a_heap_object_and_calling_a_top_level_fn_lowers_clean() {
+    // The `capture_gc` golden shape: a capturing lambda whose body calls a
+    // top-level `def` AND reads a captured heap object (a list). Proves the free-var
+    // analysis captures `data` (heap) while leaving `churn` resolved in the lifted
+    // body, and that the whole thing lowers without error. `set_cb`'s `cfn` is
+    // `(int64)->int64` here so the lambda param / captures line up at int64.
+    let m = lower_ok(
+        "extern \"c\":\n    def set_cb(cfn[(int64) -> int64] cb) -> cvoid\n\
+         def churn(int64 n) -> int64:\n    return n * 2\n\
+         def main():\n    auto data = [10, 20, 30]\n\
+         \x20   set_cb(lambda n: churn(n) + data[0])\n",
+    );
+    assert!(
+        has_callclosure(&m, "__zap_cfn_site0"),
+        "the thunk must invoke the capturing closure"
+    );
+    assert_eq!(
+        closure_makes(&m, "main"),
+        1,
+        "the capturing lambda is one closure record at the site"
+    );
+    // The lifted lambda body itself makes the ordinary direct call to `churn`.
+    assert!(
+        m.funcs.iter().any(|f| f.name.starts_with("$closure$")),
+        "the lambda body is lifted to a top-level closure function"
+    );
+}
+
 #[test]
 fn from_handle_lowers_to_zap_ffi_deref() {
     let m = lower_ok(&format!(

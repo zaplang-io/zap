@@ -126,11 +126,14 @@ follow, each Experimental as it ships, as does the error-translation surface —
 returned code) into a typed exception (FFI-5 / #545) — the numeric-`array`
 `(ptr, len)` borrow that lets `with pin(...)` hand a contiguous `array[T]`'s
 element buffer to C (#2237, epic #539), and the **callbacks C→Zap** surface — the
-`cfn[(A,B)->R]` C function-pointer type, its non-capturing bare-`def`/`extern`-name
-coercion, `ffi.from_handle` userdata recovery, and the `ffi.callback(f,
-on_uncaught=<sentinel>)` error-return sentinel that makes an uncaught callback
-exception return a chosen value to C instead of aborting (FFI-6 / #546, FFI-6b /
-#2260; SPEC §13.6), and the **build & linking** surface — the now-active `link:` directives (`system`/
+`cfn[(A,B)->R]` C function-pointer type, its coercion from a bare `def`/`extern`
+name, from a `lambda`, and from a local `fn` value (a capturing closure is carried
+across the boundary through a rooted handle recovered in a per-site thunk, with two
+Experimental limits — one live closure per coercion site, and a bounded one-per-site
+handle leak; FFI-6a / #2259), `ffi.from_handle` userdata recovery, and the
+`ffi.callback(f, on_uncaught=<sentinel>)` error-return sentinel that makes an
+uncaught callback exception return a chosen value to C instead of aborting (FFI-6 /
+#546, FFI-6b / #2260; SPEC §13.6), and the **build & linking** surface — the now-active `link:` directives (`system`/
 `static`/`source`) that link a system library, a vendored archive, or a compiled
 vendored C file, with the `<lib>-sys` (unsafe) + `<lib>` (safe) two-layer package
 convention (FFI-7 / #547; SPEC §13.7), and the **per-library allocator-hook**

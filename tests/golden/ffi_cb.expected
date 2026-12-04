@@ -1,5 +1,11 @@
 == case: call_sync ==
 42
+== case: capture_gc ==
+1249975010
+== case: capture_spawn ==
+1249975500
+== case: capture_sync ==
+1042
 == case: recover ==
 7
 == case: root_gc ==
