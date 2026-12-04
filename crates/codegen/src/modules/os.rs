@@ -72,4 +72,16 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_term_open", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_os_term_columns", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_os_term_lines", &[p.into()], Some(i.into()));
+    // Permission / ownership / link / timestamp (#1780).
+    cg.declare_rt("zap_os_chmod", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_os_access", &[p.into(), i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_chown", &[p.into(), i.into(), i.into()], None);
+    cg.declare_rt("zap_os_umask", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_symlink", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_readlink", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_link", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_os_utime", &[p.into(), i.into(), i.into(), i.into()], None);
+    cg.declare_rt("zap_os_truncate", &[p.into(), i.into()], None);
+    // os.fstat (#1782) builds a Stat from the shared fs stat handle; its runtime
+    // symbol zap_fs_fstat_open is declared by the fs facet.
 }

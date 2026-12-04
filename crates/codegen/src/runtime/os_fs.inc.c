@@ -53,6 +53,10 @@
 #if defined(__APPLE__)
 #include <crt_externs.h> /* _NSGetArgc / _NSGetArgv */
 #endif
+#if defined(ZAP_PLATFORM_WINDOWS)
+#include <io.h>        /* _chmod / _access / _chsize / _umask (#1780/#1782)       */
+#include <sys/utime.h> /* _utime / struct _utimbuf: os.utime (#1780)              */
+#endif
 
 #if defined(ZAP_PLATFORM_POSIX)
 extern char **environ; /* process.run passes it to posix_spawnp (Windows inherits
@@ -4535,4 +4539,184 @@ void *zap_os_term_open(int64_t fd) {
 }
 int64_t zap_os_term_columns(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0]; }
 int64_t zap_os_term_lines(void *h) { return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1]; }
+
+/* --- #1780: permission / ownership / link / timestamp -------------------- */
+
+/* os.chmod(path, mode): set the file mode bits. POSIX chmod; on Windows the CRT
+ * only tracks the read-only attribute, so the write bit (0o200) is mapped to
+ * _S_IWRITE (matching CPython's own Windows os.chmod). */
+void zap_os_chmod(void *path_, int64_t mode) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.chmod");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int wmode = (mode & 0200) ? (_S_IREAD | _S_IWRITE) : _S_IREAD;
+    if (_chmod(path, wmode) != 0) {
+        zap_sys_fail_path("os.chmod", errno, path);
+    }
+#else
+    if (chmod(path, (mode_t)mode) != 0) {
+        zap_sys_fail_path("os.chmod", errno, path);
+    }
+#endif
+}
+
+/* os.access(path, mode) -> int64 0/1: real-uid access check. Never raises — any
+ * failure (including a bad path) is False, matching CPython. `mode` is a
+ * Zap-stable code (F_OK=0, X_OK=1, W_OK=2, R_OK=4), translated here to the
+ * native access() bits; Windows _access has no execute bit, so X_OK degrades to
+ * an existence check (CPython parity). */
+int64_t zap_os_access(void *path_, int64_t mode) {
+    const ZapStr *s = (const ZapStr *)path_;
+    if (zap_sys_has_nul(s)) {
+        return 0;
+    }
+    const char *path = zap_sys_cstr_copy(s);
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int nm = 0;
+    if (mode & 4) nm |= 4; /* R_OK */
+    if (mode & 2) nm |= 2; /* W_OK */
+    return _access(path, nm) == 0 ? 1 : 0;
+#else
+    int nm = (mode == 0) ? F_OK : 0;
+    if (mode & 4) nm |= R_OK;
+    if (mode & 2) nm |= W_OK;
+    if (mode & 1) nm |= X_OK;
+    return access(path, nm) == 0 ? 1 : 0;
+#endif
+}
+
+/* os.chown(path, uid, gid): change ownership. POSIX only. */
+void zap_os_chown(void *path_, int64_t uid, int64_t gid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.chown");
+    if (chown(path, (uid_t)uid, (gid_t)gid) != 0) {
+        zap_sys_fail_path("os.chown", errno, path);
+    }
+#else
+    (void)path_;
+    (void)uid;
+    (void)gid;
+    zap_os_not_on_windows("os.chown");
+#endif
+}
+
+/* os.umask(mask) -> int64: set the process file-creation mask, returning the
+ * previous value. Available on both platforms (_umask on Windows). */
+int64_t zap_os_umask(int64_t mask) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return (int64_t)_umask((int)mask);
+#else
+    return (int64_t)umask((mode_t)mask);
+#endif
+}
+
+/* os.symlink(src, dst): create `dst` as a symlink to `src`. POSIX only. */
+void zap_os_symlink(void *src_, void *dst_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "os.symlink");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "os.symlink");
+    if (symlink(src, dst) != 0) {
+        zap_sys_fail_errno_paths("os.symlink", errno, src, dst);
+    }
+#else
+    (void)src_;
+    (void)dst_;
+    zap_os_not_on_windows("os.symlink");
+#endif
+}
+
+/* os.readlink(path) -> str: the target of a symlink. POSIX only. Grows the
+ * buffer until the link content fits (readlink does not NUL-terminate and
+ * returns the number of bytes written, truncated to the buffer size). */
+void *zap_os_readlink(void *path_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.readlink");
+    size_t cap = 256;
+    for (;;) {
+        char *buf = (char *)zap_buf((int64_t)cap);
+        ssize_t n = readlink(path, buf, cap);
+        if (n < 0) {
+            zap_sys_fail_path("os.readlink", errno, path);
+        }
+        if ((size_t)n < cap) {
+            return zap_str_new(buf, (int64_t)n);
+        }
+        cap *= 2; /* possibly truncated — retry with a larger buffer */
+    }
+#else
+    (void)path_;
+    zap_os_not_on_windows("os.readlink");
+    return NULL;
+#endif
+}
+
+/* os.link(src, dst): create `dst` as a hard link to `src`. POSIX only. */
+void zap_os_link(void *src_, void *dst_) {
+#if defined(ZAP_PLATFORM_POSIX)
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "os.link");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "os.link");
+    if (link(src, dst) != 0) {
+        zap_sys_fail_errno_paths("os.link", errno, src, dst);
+    }
+#else
+    (void)src_;
+    (void)dst_;
+    zap_os_not_on_windows("os.link");
+#endif
+}
+
+/* os.utime(path, atime, mtime, now): set access/modification times (whole
+ * seconds). now != 0 sets both to the current time (the arity-1 os.utime(path)
+ * form), ignoring atime/mtime. */
+void zap_os_utime(void *path_, int64_t atime, int64_t mtime, int64_t now) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.utime");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    struct _utimbuf tb;
+    if (now) {
+        if (_utime(path, NULL) != 0) {
+            zap_sys_fail_path("os.utime", errno, path);
+        }
+        return;
+    }
+    tb.actime = (time_t)atime;
+    tb.modtime = (time_t)mtime;
+    if (_utime(path, &tb) != 0) {
+        zap_sys_fail_path("os.utime", errno, path);
+    }
+#else
+    if (now) {
+        if (utimensat(AT_FDCWD, path, NULL, 0) != 0) {
+            zap_sys_fail_path("os.utime", errno, path);
+        }
+        return;
+    }
+    struct timespec ts[2];
+    ts[0].tv_sec = (time_t)atime;
+    ts[0].tv_nsec = 0;
+    ts[1].tv_sec = (time_t)mtime;
+    ts[1].tv_nsec = 0;
+    if (utimensat(AT_FDCWD, path, ts, 0) != 0) {
+        zap_sys_fail_path("os.utime", errno, path);
+    }
+#endif
+}
+
+/* os.truncate(path, length): set the file's size. */
+void zap_os_truncate(void *path_, int64_t length) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "os.truncate");
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int fd = open(path, O_RDWR | ZAP_O_BINARY);
+    if (fd < 0) {
+        zap_sys_fail_path("os.truncate", errno, path);
+    }
+    int rc = _chsize_s(fd, (int64_t)length);
+    close(fd);
+    if (rc != 0) {
+        zap_sys_fail_path("os.truncate", rc, path);
+    }
+#else
+    if (truncate(path, (off_t)length) != 0) {
+        zap_sys_fail_path("os.truncate", errno, path);
+    }
+#endif
+}
 

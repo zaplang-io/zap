@@ -212,3 +212,50 @@ fn direntry_keeps_name_and_type_fields() {
          \x20           print(n)\n",
     );
 }
+
+// ===========================================================================
+// #1780 — permission / ownership / link / timestamp
+// ===========================================================================
+
+#[test]
+fn os_access_flags_are_int_consts() {
+    assert_ok(&prog("    int64 m = os.F_OK\n"));
+    assert_ok(&prog("    int64 m = os.R_OK | os.W_OK | os.X_OK\n"));
+}
+
+#[test]
+fn os_access_returns_bool() {
+    assert_ok(&prog("    if os.access(\".\", os.R_OK):\n        print(\"ok\")\n"));
+}
+
+#[test]
+fn os_perm_link_fns_type_check() {
+    assert_ok(&prog("    os.chmod(\"f\", 493)\n"));
+    assert_ok(&prog("    os.chown(\"f\", 0, 0)\n"));
+    assert_ok(&prog("    os.symlink(\"a\", \"b\")\n"));
+    assert_ok(&prog("    os.link(\"a\", \"b\")\n"));
+    assert_ok(&prog("    str t = os.readlink(\"b\")\n"));
+    assert_ok(&prog("    os.truncate(\"f\", 0)\n"));
+    assert_ok(&prog("    int64 prev = os.umask(18)\n"));
+}
+
+#[test]
+fn os_chmod_mode_must_be_int() {
+    assert_code(&prog("    os.chmod(\"f\", \"755\")\n"), "ZAP4021");
+}
+
+#[test]
+fn os_utime_accepts_one_or_three_args() {
+    assert_ok(&prog("    os.utime(\"f\")\n"));
+    assert_ok(&prog("    os.utime(\"f\", 100, 200)\n"));
+}
+
+#[test]
+fn os_utime_rejects_two_args() {
+    assert_code(&prog("    os.utime(\"f\", 100)\n"), "ZAP4025");
+}
+
+#[test]
+fn os_readlink_result_is_str() {
+    assert_code(&prog("    int64 x = os.readlink(\"b\")\n"), "ZAP4001");
+}

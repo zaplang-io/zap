@@ -21,6 +21,17 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 /// numeric flag/access/wait constants are lowered by their owning sub-issue and
 /// MUST agree bit-for-bit with the Zap-stable codes the runtime translates.
 fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    // os.access mode flags (#1780): Zap-stable codes; zap_os_access translates
+    // them to the native access() bits (keep in sync with the runtime).
+    if let Some(v) = match name {
+        "F_OK" => Some(0),
+        "X_OK" => Some(1),
+        "W_OK" => Some(2),
+        "R_OK" => Some(4),
+        _ => None,
+    } {
+        return Some((lowerer.iconst(Ty::I64, v), Ty::I64));
+    }
     // String path/OS constants (#1784).
     let s: &[u8] = match name {
         "name" => b"posix",
@@ -243,6 +254,28 @@ fn lower(
             "zap_os_path_splitext_root",
             "zap_os_path_splitext_ext",
         ),
+        // Permission / ownership / link / timestamp (#1780).
+        "chmod" => call_void(lowerer, "zap_os_chmod", a, true),
+        // access never raises — any failure (bad path included) is False.
+        "access" => call_bool(lowerer, "zap_os_access", a),
+        "chown" => call_void(lowerer, "zap_os_chown", a, true),
+        "umask" => call_ret(lowerer, "zap_os_umask", a, Ty::I64, false),
+        "symlink" => call_void(lowerer, "zap_os_symlink", a, true),
+        "readlink" => call_ret(lowerer, "zap_os_readlink", a, Ty::Ptr, true),
+        "link" => call_void(lowerer, "zap_os_link", a, true),
+        "truncate" => call_void(lowerer, "zap_os_truncate", a, true),
+        // os.utime(path) sets both times to now; os.utime(path, atime, mtime)
+        // sets whole-second times. The runtime takes (path, atime, mtime, now).
+        "utime" => {
+            let path = a[0];
+            let (atime, mtime, now) = if a.len() >= 3 {
+                (a[1], a[2], lowerer.iconst(Ty::I64, 0))
+            } else {
+                let z = lowerer.iconst(Ty::I64, 0);
+                (z, z, lowerer.iconst(Ty::I64, 1))
+            };
+            call_void(lowerer, "zap_os_utime", vec![path, atime, mtime, now], true)
+        }
         // System queries (#1784). cpu_count/process_cpu_count never raise;
         // urandom raises ValueError on a negative size (throwing).
         "cpu_count" => call_ret(lowerer, "zap_os_cpu_count", a, Ty::I64, false),

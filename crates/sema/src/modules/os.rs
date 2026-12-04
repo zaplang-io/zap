@@ -1,5 +1,6 @@
 //! `os` module — sema facet (ticket #97, D-0056).
 
+use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
@@ -24,6 +25,9 @@ fn const_ty(name: &str) -> Option<Ty> {
     match name {
         "name" | "sep" | "extsep" | "pathsep" | "linesep" | "curdir" | "pardir" | "devnull"
         | "defpath" => Some(Ty::Str),
+        // os.access mode flags (#1780): Zap-stable codes translated in the
+        // runtime (F_OK=0, X_OK=1, W_OK=2, R_OK=4).
+        "F_OK" | "R_OK" | "W_OK" | "X_OK" => Some(Ty::Int64),
         _ => None,
     }
 }
@@ -46,6 +50,31 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             optional
         });
     }
+    // os.utime(path) sets times to now; os.utime(path, atime, mtime) sets whole
+    // seconds (#1780). Arity is 1 or 3 — a 2-argument form is a mistake (it would
+    // silently ignore the lone time), so reject it explicitly.
+    if method == "utime" {
+        if args.len() != 1 && args.len() != 3 {
+            checker.error(
+                ErrorCode::ZAP4025,
+                format!(
+                    "os.utime() takes 1 or 3 argument(s) (path[, atime, mtime]), found {}",
+                    args.len()
+                ),
+                span,
+            );
+        }
+        expect_typed_args(
+            checker,
+            "os",
+            "utime",
+            args,
+            1,
+            &[Ty::Str, Ty::Int64, Ty::Int64],
+            span,
+        );
+        return Some(Ty::Unit);
+    }
     let (result, types, min): (Ty, &[Ty], usize) = match method {
         "strerror" => (Ty::Str, &[Ty::Int64], 1),
         "hasenv" => (Ty::Bool, &[Ty::Str], 1),
@@ -57,6 +86,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "mkdir" => (Ty::Unit, &[Ty::Str, Ty::Int64], 1),
         "makedirs" => (Ty::Unit, &[Ty::Str, Ty::Int64, Ty::Bool], 1),
         "rename" | "replace" | "renames" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
+        // Permission / ownership / link / timestamp (#1780). All positional.
+        "chmod" => (Ty::Unit, &[Ty::Str, Ty::Int64], 2),
+        "access" => (Ty::Bool, &[Ty::Str, Ty::Int64], 2),
+        "chown" => (Ty::Unit, &[Ty::Str, Ty::Int64, Ty::Int64], 3),
+        "umask" => (Ty::Int64, &[Ty::Int64], 1),
+        "symlink" | "link" => (Ty::Unit, &[Ty::Str, Ty::Str], 2),
+        "readlink" => (Ty::Str, &[Ty::Str], 1),
+        "truncate" => (Ty::Unit, &[Ty::Str, Ty::Int64], 2),
         "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
         // os.stat(path, follow_symlinks=True) / os.lstat(path) (#1781): one
         // snapshot syscall; the optional trailing bool selects stat vs lstat.
