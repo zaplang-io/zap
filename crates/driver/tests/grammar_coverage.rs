@@ -293,6 +293,10 @@ def f():
 "#),
     cov("link_item",         Compiles , r#"link:
     source "csrc/shim.c"
+    pkg_config "zlib"
+"#),
+    cov("link_guard",        Compiles , r#"link:
+    when target.os == .linux: system "rt"
 "#),
     cov("enum_member",       Compiles , r#"enum Opt:
     Some(int64 v)

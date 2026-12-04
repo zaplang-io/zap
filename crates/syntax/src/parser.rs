@@ -5871,10 +5871,37 @@ impl Parser {
             while !self.is(&TokenKind::Dedent) && !self.at_eof() {
                 let before = self.pos;
                 let item_start = self.peek_span().start;
+                // Optional target guard `when target.os == .linux:` / `when
+                // target.arch == .x86_64:` (FFI-7a / #2322). Reuses the D-0079
+                // conditional-compilation predicate surface, restricted to
+                // os/arch (a `target.has(...)` feature guard is rejected here —
+                // link directives gate on os/arch only).
+                let cond = if self.is_soft_kw("when") {
+                    self.bump(); // the `when`
+                    let pred = self.parse_cfg_predicate();
+                    self.expect(&TokenKind::Colon, "':' after a link `when` guard");
+                    match pred {
+                        CfgPredicate::HasFeature(_) => {
+                            self.error_at(
+                                self.span_from(item_start),
+                                ErrorCode::ZAP2024,
+                                "a link `when` guard tests `target.os` or `target.arch` only",
+                            );
+                            None
+                        }
+                        other => Some(other),
+                    }
+                } else {
+                    None
+                };
                 let kind = match self.peek() {
                     TokenKind::Ident(n) if n == "system" => Some(LinkKind::System),
                     TokenKind::Ident(n) if n == "static" => Some(LinkKind::Static),
                     TokenKind::Ident(n) if n == "source" => Some(LinkKind::Source),
+                    TokenKind::Ident(n) if n == "pkg_config" => Some(LinkKind::PkgConfig),
+                    TokenKind::Ident(n) if n == "cflags_from_pkg_config" => {
+                        Some(LinkKind::CflagsFromPkgConfig)
+                    }
                     _ => None,
                 };
                 match kind {
@@ -5897,13 +5924,15 @@ impl Parser {
                         items.push(LinkItem {
                             kind,
                             value,
+                            cond,
                             span: self.span_from(item_start),
                         });
                     }
                     None => {
                         self.error_here(
                             ErrorCode::ZAP2024,
-                            "a `link` directive must be `system`, `static`, or `source`",
+                            "a `link` directive must be `system`, `static`, `source`, \
+                             `pkg_config`, or `cflags_from_pkg_config`",
                         );
                         self.bump();
                     }
@@ -11932,7 +11961,64 @@ extern \"c\":
             assert_eq!(l.items.len(), 1);
             assert_eq!(l.items[0].kind, kind);
             assert_eq!(l.items[0].value, value);
+            assert!(l.items[0].cond.is_none(), "unguarded directive has no cond");
         }
+    }
+
+    #[test]
+    fn link_pkg_config_directives_parse() {
+        // FFI-7a (#2322): the two probe directive keywords parse to their kinds.
+        for (src, kind, value) in [
+            (
+                "link:\n    pkg_config \"libpq\"\n",
+                LinkKind::PkgConfig,
+                "libpq",
+            ),
+            (
+                "link:\n    cflags_from_pkg_config \"zlib\"\n",
+                LinkKind::CflagsFromPkgConfig,
+                "zlib",
+            ),
+        ] {
+            let m = parse_ok(src);
+            let l = only_link(&m);
+            assert_eq!(l.items.len(), 1);
+            assert_eq!(l.items[0].kind, kind);
+            assert_eq!(l.items[0].value, value);
+        }
+    }
+
+    #[test]
+    fn link_when_guard_parses_os_and_arch() {
+        // FFI-7a (#2322): a `when target.os/arch == .<v>:` guard attaches a cond.
+        let m = parse_ok(
+            "link:\n    \
+             when target.os == .linux: system \"rt\"\n    \
+             when target.arch == .x86_64: source \"csrc/sse.c\"\n    \
+             system \"always\"\n",
+        );
+        let l = only_link(&m);
+        assert_eq!(l.items.len(), 3);
+        assert_eq!(l.items[0].cond, Some(CfgPredicate::Os(CfgOs::Linux)));
+        assert_eq!(l.items[0].kind, LinkKind::System);
+        assert_eq!(l.items[1].cond, Some(CfgPredicate::Arch(CfgArch::X86_64)));
+        assert_eq!(l.items[1].kind, LinkKind::Source);
+        assert!(l.items[2].cond.is_none());
+    }
+
+    #[test]
+    fn link_when_guard_unknown_os_is_rejected() {
+        // An unknown os value reuses the cfg-predicate diagnostic (ZAP2016).
+        assert!(codes("link:\n    when target.os == .plan9: system \"x\"\n")
+            .contains(&ErrorCode::ZAP2016));
+    }
+
+    #[test]
+    fn link_when_guard_feature_is_rejected() {
+        // A `target.has(...)` feature guard is not allowed on a link directive
+        // (os/arch only) — ZAP2024.
+        assert!(codes("link:\n    when target.has(.avx2): system \"x\"\n")
+            .contains(&ErrorCode::ZAP2024));
     }
 
     #[test]

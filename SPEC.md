@@ -1556,6 +1556,8 @@ link:
     system "pq"               # link a system library  (-lpq)
     # static "pq"             # link a static archive   (libpq.a)
     # source "csrc/shim.c"    # compile + link vendored C source
+    # pkg_config "libpq"      # probe pkg-config for cflags + libs (FFI-7a)
+    # when target.os == .linux: system "rt"   # target-guarded (FFI-7a)
 ```
 
 - The ABI string names the calling convention. FFI-1 accepts only `"c"`; any
@@ -1564,11 +1566,14 @@ link:
 - An `extern` `def` is a **declaration only** — its implementation lives in the
   linked C library — so it carries no body; a trailing `:` body is a diagnostic
   (`ZAP2023`).
-- A `link` directive is one of `system "name"`, `static "name"`, or
-  `source "path"`; an unknown directive keyword or a non-string argument is a
-  diagnostic (`ZAP2024`). An empty `extern`/`link` block is rejected (`ZAP2025`).
-  The directives are **inert in FFI-1 but active from FFI-7** (§13.7): they emit
-  real link inputs at build time.
+- A `link` directive is one of `system "name"`, `static "name"`,
+  `source "path"`, or (FFI-7a / #2322) `pkg_config "mod"` /
+  `cflags_from_pkg_config "mod"`, optionally preceded by a one-line
+  `when target.os == .<os>:` / `when target.arch == .<arch>:` guard; an unknown
+  directive keyword, a non-string argument, or a `target.has(...)` feature guard
+  is a diagnostic (`ZAP2024`). An empty `extern`/`link` block is rejected
+  (`ZAP2025`). The directives are **inert in FFI-1 but active from FFI-7**
+  (§13.7): they emit real link inputs at build time.
 - The FFI type vocabulary `cstr`, `cptr[T]`, `cvoid`, `void`, and the `c_*`
   platform aliases (`c_int`, `c_long`, `c_size`, `c_char`) appears in a
   signature as an **ordinary type expression** with no special meaning in
@@ -1576,7 +1581,8 @@ link:
 - C-compatible aggregates use a `@repr(c)` decorator (parsed through the
   ordinary decorator machinery; its C-layout meaning is FFI-2).
 
-`extern`, `link`, and the directive words `system`/`static`/`source` are
+`extern`, `link`, and the directive words `system`/`static`/`source`/
+`pkg_config`/`cflags_from_pkg_config` (and `when` as a link guard) are
 **contextual keywords**: they are recognized only in these block slots and stay
 ordinary identifiers everywhere else.
 
@@ -1867,6 +1873,13 @@ one that already links the `zaprt` runtime).
   in `.a`, as that literal relative path).
 - `source "x.c"` compiles the vendored C file with the same C toolchain that
   builds `zaprt` and links the resulting object.
+- `pkg_config "mod"` (FFI-7a-0 / #2322) runs `pkg-config --cflags --libs mod` at
+  build time; the validated `--cflags` (`-I`/`-D`) are fed to the vendored-C
+  compiles and the validated `--libs` (`-L`/`-l`) to the link.
+  `cflags_from_pkg_config "mod"` takes only the validated `--cflags`.
+- A one-line **target guard** `when target.os == .<os>:` / `when target.arch ==
+  .<arch>:` (FFI-7a-0 / #2322) may precede any directive, which is then active
+  only on a matching host target (the D-0079 predicate surface, os/arch only).
 
 Link directives are a **build concern and emit no IR**. They are resolved and
 validated where the declaring module's path is known (the module linker): a
@@ -1877,9 +1890,13 @@ For safety (a `link:` block can invoke the builder's C compiler and linker), a
 `source`/`static` path **must be relative and stay within the declaring
 package's own source directory** — no absolute path, no `..` escape (`ZAP5166`,
 file/archive not found is `ZAP5163`/`ZAP5164`) — and a `system`/`static` library
-**name must be a bare library token** (`ZAP5165`). An executable `build.zap`
-package build script is a tracked follow-up gated on a build-time sandbox; v1 is
-the declarative `link:` block only. The C-backed-package convention is two
+**name must be a bare library token** (`ZAP5165`); a `pkg_config` module name is
+validated the same way, and the flags it emits are validated to the bounded
+`-I`/`-D`/`-L`/`-l` set (an out-of-set flag or an unresolvable module is a build
+error). An executable `build.zap` package build script is the FFI-7a epic (#2264),
+gated on a build-time sandbox (RFC Discussion #2321); the shipped surface is the
+declarative `link:` block plus the #2322 pkg-config probe vocabulary and target
+guards. The C-backed-package convention is two
 layers: `<lib>-sys` (raw `extern` + `link:` + vendored C, explicitly **unsafe**)
 and `<lib>` (the safe wrapper). Honored by `zap build`/`zap run`; see
 `docs/design/c-ffi.md` §10.

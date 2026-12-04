@@ -743,13 +743,32 @@ Three options, in order of preference:
   materializes with its source, so `import <lib>_sys` + its `link:` block is all
   the compiler needs). An **executable `build.zap`** package build script — the
   Cargo `build.rs` + `cc`-crate / cgo analogue — is strictly more powerful but is
-  **arbitrary code run on the builder's machine for every dependency**; it is
-  deferred to **FFI-7a**, gated on the §13 build-time sandbox.
+  **arbitrary code run on the builder's machine for every dependency**; it is the
+  **FFI-7a epic (#2264)**, gated on the §13 build-time sandbox (RFC: Discussion
+  #2321 — the chosen model is a *compute-only* build script in a deny-all sandbox
+  shared with the playground hardening, #255).
+- **Declarative probe vocabulary (FFI-7a-0 / #2322).** The `link:` block takes two
+  **compiler-executed** pkg-config probes — `pkg_config "<mod>"` (the compiler runs
+  `pkg-config --cflags --libs <mod>`, feeds the validated `--cflags` to vendored-C
+  compiles and the `--libs` to the link) and `cflags_from_pkg_config "<mod>"` (the
+  `--cflags` only) — and a one-line **target guard** `when target.os == .<os>:` /
+  `when target.arch == .<arch>:` on any directive (reusing the D-0079 conditional-
+  compilation predicate surface, os/arch only), active only on a matching host.
+  This covers the common `build.rs`/`cc`-crate cases (system-lib discovery +
+  per-target flags/sources) with **no code execution by the dependency**: the
+  *compiler* runs the fixed probe and validates every emitted flag to the bounded
+  `-I`/`-D`/`-L`/`-l` set, so a `.pc` file can neither splice an arbitrary linker
+  argument (`-Wl,…`, `-framework`, a bare path, a `@response` file) nor run code.
+  Guard selection is evaluated against the host (codegen is host-triple-only).
 - **Security (§13).** A `source`/`static` path may not be absolute and may not
-  escape the declaring package's own source directory (`..`), and a
-  `system`/`static` library name must be a bare library token — so a dependency's
+  escape the declaring package's own source directory (`..`), a
+  `system`/`static`/probe library name must be a bare token, and a probe's emitted
+  flags are validated to the bounded `-I`/`-D`/`-L`/`-l` set — so a dependency's
   `link:` block can neither reach an arbitrary file on the builder nor splice an
-  extra linker argument. Diagnostics ZAP5163–ZAP5166.
+  extra linker/pkg-config/shell argument. Diagnostics ZAP5163–ZAP5166; a probe
+  that pkg-config cannot resolve, or that emits an out-of-set flag, is a build
+  error naming the module. The probe runs the `pkg-config` tool (build-only),
+  which is itself a build-time dependency like `clang` for `zap bindgen`.
 - **Static vs dynamic.** Static link (vendored source or `.a`) preserves Zap's
   self-contained binary (D-0021). Fully-static + some system libs (glibc) is
   hostile; the documented escape hatches are **musl** static builds (the #287

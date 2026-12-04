@@ -136,7 +136,11 @@ uncaught callback exception return a chosen value to C instead of aborting (FFI-
 #546, FFI-6b / #2260; SPEC §13.6), and the **build & linking** surface — the now-active `link:` directives (`system`/
 `static`/`source`) that link a system library, a vendored archive, or a compiled
 vendored C file, with the `<lib>-sys` (unsafe) + `<lib>` (safe) two-layer package
-convention (FFI-7 / #547; SPEC §13.7), and the **per-library allocator-hook**
+convention (FFI-7 / #547; SPEC §13.7) — extended by the **declarative probe
+vocabulary** (`pkg_config`/`cflags_from_pkg_config` compiler-run pkg-config probes
+with bounded `-I`/`-D`/`-L`/`-l` flag validation, and the one-line
+`when target.os/arch == .<v>:` target guard on a directive; FFI-7a-0 / #2322) —
+and the **per-library allocator-hook**
 surface — `ffi.allocator()` and the `Allocator` accounting handle that routes a C
 library's own malloc/free/realloc hooks to an accounted, system-`malloc`-backed
 passthrough with a soft byte limit (FFI-8 / #548; SPEC §13.8), and the
