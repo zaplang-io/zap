@@ -712,8 +712,15 @@ Three options, in order of preference:
    the atomic one, so Boehm's existing conservative scan keeps the referenced objects
    live with no new pass and no FFI-boundary change. See §A for the hazard list.
 
-   The **global `malloc` redirect** (musl-only, needs #287) remains a tracked #539
-   follow-up, not built; see §A for why it is not the default.
+   The **global `malloc` redirect** (musl-only) was evaluated as FFI-11b (#2282,
+   closed — not planned) and **will not be built**. It needs symbol interposition,
+   which is viable only under a musl / fully-static link mode (`--portable`, #287, is
+   **glibc**-static, and glibc defeats interposition — Appendix-A hazard 4); that
+   prerequisite is itself not planned. Weighed against the shipped cooperative arena
+   and the split-heap + finalizer fallback, the redirect's added value (bulk-free and
+   accounting over an *uncooperative* library) is marginal while its hazard surface
+   (early/async/foreign-thread `malloc`) is the epic's largest, so it is not worth the
+   musl investment. See §16 and §A.
 
 ---
 
@@ -921,11 +928,15 @@ soundness and should be sequenced ahead of the FFI tickets.
 
 **Accelerants** (FFI ships faster / safer / more static):
 
-- **musl / fully-static link mode** (Open; the #287 portability work notes "a
-  static/musl link mode" needing musl builds of OpenSSL/zlib/GC). Gives `-sys`
-  packages clean self-contained static binaries and makes the Appendix-A
-  interposition viable; shares the vendored-C build muscle FFI-7 needs. *Pairs
-  with FFI-7.*
+- **musl / fully-static link mode** (considered — #2314, closed; **not planned**).
+  Would need a musl toolchain and musl builds of OpenSSL/zlib/PCRE2/Boehm-GC across
+  x86_64 + aarch64, plus a `--static-musl` codegen profile and a CI matrix leg —
+  a multi-part toolchain track distinct from #287's `--portable` (which is
+  **glibc**-static). Its two draws were clean self-contained static `-sys` binaries
+  and making the Appendix-A `malloc`-interposition viable (glibc defeats it,
+  hazard 4). With the interposition / redirect itself not planned (§16, §A), the
+  remaining draw does not justify the toolchain cost; revisit only if a concrete
+  need (e.g. a fully-static deploy target `--portable` cannot serve) arises.
 - **Arena / region allocation** (deferred — its own gate, "revisit **after**
   precise GC lands," is now satisfied by I#116/I#120). A `scope:`-bound,
   non-moving, escape-checked region is the principled primitive for pinning
@@ -956,6 +967,19 @@ strategic reason to build FFI before most of the `#333` package work.
   checking, and still needs the GC contract for retained pointers.
 - **Global `malloc`→GC redirect as default** — rejected (§A); unsound/brittle
   under a precise collector and under static linking.
+- **Global `malloc`→arena redirect as an opt-in feature (FFI-11b)** — evaluated
+  (#2282, closed) and **not planned**. It would route an *unmodified* C library's
+  `malloc`/`free` into a `with arena(...)` region by interposing the process
+  allocator (as Boehm's `--enable-redirect-malloc` does), and would pair with the
+  conservatively-scanned arena (§9, #2281). Declined on cost/benefit: it works only
+  under a musl / fully-static link mode (glibc defeats interposition, §A hazard 4),
+  which is a multi-part toolchain track of its own (also not planned); it reopens the
+  early/async/foreign-thread hazards (§A 5/6) that the shipped forms gate out; and
+  its gain over the shipped options for an uncooperative library — bulk-free and
+  accounting, on top of what the split-heap + finalizer fallback already gives — is
+  marginal. The mechanism is essentially a Boehm-lineage trick; precise/moving-GC
+  peers (Go cgo, OCaml, Java Panama, .NET) all decline it in favour of a scope-bound
+  native arena + root handles + finalizers, which Zap already ships (§5, §9).
 - **Default to Boehm for all FFI** — rejected as a *default* (throughput/locality
   cost on all programs) but retained as a per-program lever (§2.5).
 
@@ -1054,9 +1078,19 @@ them that way, the opt-in scanned arena below handles two more, and only the glo
 - The eligibility rule (allocate synchronously, on the calling coroutine's own
   thread, inside the `with arena` block) gates **out** hazards 5/6 (early/async and
   reentrancy) rather than solving them, for both the leaf and the scanned mode. The
-  **global `malloc` redirect** that would reopen them (and hazard 4, static-link
-  interposition) needs the musl/static link mode (#287) and is a deferred follow-up,
-  not built.
+  **global `malloc` redirect** (FFI-11b, #2282, closed) that would reopen them was
+  evaluated and is **not planned** (§16). It would interpose the process allocator so
+  an *unmodified* C library routes into the arena (as Boehm's
+  `--enable-redirect-malloc` does), pairing with the scanned arena above (#2281) to
+  retain Zap objects through descriptor-less redirected allocations. It is declined on
+  cost/benefit: it works only under a musl / fully-static link mode (glibc defeats
+  interposition — hazard 4; `--portable`/#287 is glibc-static), which is itself a
+  multi-part toolchain track and not planned; it reopens hazards 5/6 for *all* of a
+  library's allocations; and its gain over the shipped cooperative arena and the
+  split-heap + finalizer fallback — bulk-free and accounting over an uncooperative
+  library — is marginal. Hazard 5 in particular (early / async `malloc` before GC
+  init, on signal paths, on never-seen threads) could only be *refused*, never made
+  sound. So this remains the one Appendix-A form Zap does not pursue.
 
 ---
 
