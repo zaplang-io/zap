@@ -4931,3 +4931,215 @@ int64_t zap_os_pwrite(int64_t fd, void *data_, int64_t offset) {
 #endif
 }
 
+/* --- #1783: process identity, signalling and wait ------------------------- */
+
+/* The credential, session and signal calls are POSIX with no portable Windows
+ * equivalent, so on Windows they raise OSError (not supported) via
+ * zap_os_not_on_windows. os._exit / os.abort map to the C-library primitives on
+ * every platform. Signal numbers are the raw POSIX numbers the caller passes
+ * (0 is a liveness probe), the same ints the process module uses for
+ * terminate(15) / kill(9). */
+
+int64_t zap_os_getppid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getppid();
+#else
+    zap_os_not_on_windows("os.getppid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_getuid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getuid();
+#else
+    zap_os_not_on_windows("os.getuid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_geteuid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)geteuid();
+#else
+    zap_os_not_on_windows("os.geteuid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_getgid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getgid();
+#else
+    zap_os_not_on_windows("os.getgid");
+    return 0;
+#endif
+}
+
+int64_t zap_os_getegid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    return (int64_t)getegid();
+#else
+    zap_os_not_on_windows("os.getegid");
+    return 0;
+#endif
+}
+
+/* os.getgroups() -> list[int64]: the process's supplementary group ids. */
+void *zap_os_getgroups(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    int n = getgroups(0, NULL);
+    if (n < 0) {
+        zap_sys_fail_errno("os.getgroups", errno);
+    }
+    void *out = zap_list_new();
+    if (n > 0) {
+        gid_t *buf = (gid_t *)malloc((size_t)n * sizeof(gid_t));
+        if (!buf) {
+            zap_sys_fail_typed(ZAP_EXC_MEMORY_ERROR, "os.getgroups", "out of memory");
+        }
+        int m = getgroups(n, buf);
+        if (m < 0) {
+            int saved = errno;
+            free(buf);
+            zap_sys_fail_errno("os.getgroups", saved);
+        }
+        for (int i = 0; i < m; i++) {
+            zap_list_push_i64(out, (int64_t)buf[i]);
+        }
+        free(buf);
+    }
+    return out;
+#else
+    zap_os_not_on_windows("os.getgroups");
+    return NULL;
+#endif
+}
+
+/* os.getlogin() -> str: the login name of the controlling terminal. Uses the
+ * reentrant getlogin_r (plain getlogin shares a static buffer). */
+void *zap_os_getlogin(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    char buf[256];
+    int rc = getlogin_r(buf, sizeof(buf));
+    if (rc != 0) {
+        zap_sys_fail_errno("os.getlogin", rc);
+    }
+    return zap_str_new(buf, (int64_t)strlen(buf));
+#else
+    zap_os_not_on_windows("os.getlogin");
+    return NULL;
+#endif
+}
+
+/* os.getpgid(pid) -> int64: pid 0 means the calling process (POSIX). */
+int64_t zap_os_getpgid(int64_t pid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    pid_t r = getpgid((pid_t)pid);
+    if (r < 0) {
+        zap_sys_fail_errno("os.getpgid", errno);
+    }
+    return (int64_t)r;
+#else
+    (void)pid;
+    zap_os_not_on_windows("os.getpgid");
+    return 0;
+#endif
+}
+
+/* os.setsid() -> int64: start a new session, returning its id. */
+int64_t zap_os_setsid(void) {
+#if defined(ZAP_PLATFORM_POSIX)
+    pid_t r = setsid();
+    if (r < 0) {
+        zap_sys_fail_errno("os.setsid", errno);
+    }
+    return (int64_t)r;
+#else
+    zap_os_not_on_windows("os.setsid");
+    return 0;
+#endif
+}
+
+void zap_os_setuid(int64_t uid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (setuid((uid_t)uid) != 0) {
+        zap_sys_fail_errno("os.setuid", errno);
+    }
+#else
+    (void)uid;
+    zap_os_not_on_windows("os.setuid");
+#endif
+}
+
+void zap_os_setgid(int64_t gid) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (setgid((gid_t)gid) != 0) {
+        zap_sys_fail_errno("os.setgid", errno);
+    }
+#else
+    (void)gid;
+    zap_os_not_on_windows("os.setgid");
+#endif
+}
+
+/* os.kill(pid, sig): sig 0 probes liveness without delivering a signal. */
+void zap_os_kill(int64_t pid, int64_t sig) {
+#if defined(ZAP_PLATFORM_POSIX)
+    if (kill((pid_t)pid, (int)sig) != 0) {
+        zap_sys_fail_errno("os.kill", errno);
+    }
+#else
+    (void)pid;
+    (void)sig;
+    zap_os_not_on_windows("os.kill");
+#endif
+}
+
+/* os.waitpid(pid, options) -> (pid, status): wait for a child and return the
+ * reaped pid with its raw wait status, via a two-int64 handle. With WNOHANG and
+ * no child ready, the reaped pid is 0 and status 0 (CPython parity). The wait
+ * is wrapped in enter/leave_blocking so a concurrent STW GC need not stall on
+ * it. NOTE: this must not target a process.Popen child — the Popen machinery
+ * reaps its own children, and a double wait here would race it (ECHILD). */
+void *zap_os_waitpid_open(int64_t pid, int64_t options) {
+#if defined(ZAP_PLATFORM_POSIX)
+    int zopts = 0;
+    if (options & 1) {
+        zopts |= WNOHANG; /* ZAP WNOHANG == 1 */
+    }
+    int status = 0;
+    pid_t w;
+    zap_enter_blocking();
+    do {
+        w = waitpid((pid_t)pid, &status, zopts);
+    } while (w < 0 && errno == EINTR);
+    zap_leave_blocking();
+    if (w < 0) {
+        zap_sys_fail_errno("os.waitpid", errno);
+    }
+    ZapStr *h = zap_str_alloc((int64_t)(2 * sizeof(int64_t)));
+    int64_t *slot = (int64_t *)(void *)h->data;
+    slot[0] = (int64_t)w;
+    slot[1] = (int64_t)status;
+    return h;
+#else
+    (void)pid;
+    (void)options;
+    zap_os_not_on_windows("os.waitpid");
+    return NULL;
+#endif
+}
+int64_t zap_os_waitpid_pid(void *h) {
+    return ((const int64_t *)(const void *)((ZapStr *)h)->data)[0];
+}
+int64_t zap_os_waitpid_status(void *h) {
+    return ((const int64_t *)(const void *)((ZapStr *)h)->data)[1];
+}
+
+/* os._exit(code): terminate immediately without flushing C stdio or running
+ * atexit handlers (CPython parity). os.abort(): raise SIGABRT. Neither returns;
+ * neither flushes buffered output. */
+void zap_os_exit(int64_t code) { _exit((int)code); }
+void zap_os_abort(void) { abort(); }
+

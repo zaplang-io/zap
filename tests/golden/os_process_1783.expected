@@ -1,0 +1,8 @@
+ppid_ok
+uid_gid_ok
+euid_egid_ok
+groups_ok
+pgid_ok
+self_alive
+dead_pid_raises
+waitpid_echild

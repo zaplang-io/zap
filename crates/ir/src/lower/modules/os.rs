@@ -39,6 +39,9 @@ fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
         "O_NONBLOCK" => Some(2048),
         "O_SYNC" => Some(4096),
         "O_CLOEXEC" => Some(524288),
+        // os.waitpid options (#1783): Zap-stable WNOHANG; zap_os_waitpid_open
+        // maps it to the native WNOHANG (keep in sync with the runtime).
+        "WNOHANG" => Some(1),
         _ => None,
     } {
         return Some((lowerer.iconst(Ty::I64, v), Ty::I64));
@@ -141,22 +144,22 @@ fn build_path_pair(lowerer: &mut FnLower, path: Value, first: &str, second: &str
     (dest, Ty::Struct(sid))
 }
 
-/// Build the `(int64, int64)` tuple `os.pipe()` returns from the opaque
-/// two-fd handle `zap_os_pipe_open` produces (#1782). The open call is the
-/// throwing gate (pipe(2) failure raises before any fd is read); the read/write
-/// ends are then read back by infallible getters, mirroring the snapshot-handle
-/// pattern of `fs.stat`. Returns `(read_fd, write_fd)` — CPython's order.
-fn build_pipe_pair(lowerer: &mut FnLower, handle: Value) -> (Value, Ty) {
-    let r = lowerer.new_value(Ty::I64);
+/// Build an `(int64, int64)` tuple from a snapshot handle that packs two int64
+/// results of one syscall, read back by infallible getters (the `fs.stat`
+/// handle pattern). The opening throwing call must already have produced
+/// `handle`. Used by `os.pipe()` (read/write fds, #1782) and `os.waitpid()`
+/// (reaped pid + wait status, #1783).
+fn build_i64_pair(lowerer: &mut FnLower, handle: Value, first: &str, second: &str) -> (Value, Ty) {
+    let a = lowerer.new_value(Ty::I64);
     lowerer.emit(Inst::Call {
-        dest: Some(r),
-        func: "zap_os_pipe_r".to_string(),
+        dest: Some(a),
+        func: first.to_string(),
         args: vec![handle],
     });
-    let w = lowerer.new_value(Ty::I64);
+    let b = lowerer.new_value(Ty::I64);
     lowerer.emit(Inst::Call {
-        dest: Some(w),
-        func: "zap_os_pipe_w".to_string(),
+        dest: Some(b),
+        func: second.to_string(),
         args: vec![handle],
     });
     let sid = lowerer
@@ -170,13 +173,13 @@ fn build_pipe_pair(lowerer: &mut FnLower, handle: Value) -> (Value, Ty) {
         base: dest,
         sid,
         idx: 0,
-        val: r,
+        val: a,
     });
     lowerer.emit(Inst::FieldSet {
         base: dest,
         sid,
         idx: 1,
-        val: w,
+        val: b,
     });
     (dest, Ty::Struct(sid))
 }
@@ -348,7 +351,7 @@ fn lower(
         "pipe" => {
             let handle = lowerer.new_value(Ty::Ptr);
             lowerer.throwing_call(Some(handle), "zap_os_pipe_open", vec![]);
-            build_pipe_pair(lowerer, handle)
+            build_i64_pair(lowerer, handle, "zap_os_pipe_r", "zap_os_pipe_w")
         }
         "dup" => call_ret(lowerer, "zap_os_dup", a, Ty::I64, true),
         "dup2" => call_ret(lowerer, "zap_os_dup2", a, Ty::I64, true),
@@ -358,6 +361,35 @@ fn lower(
         "isatty" => call_bool(lowerer, "zap_os_isatty", a),
         "pread" => call_ret(lowerer, "zap_os_pread", a, Ty::Bytes, true),
         "pwrite" => call_ret(lowerer, "zap_os_pwrite", a, Ty::I64, true),
+        // Process identity / signalling / wait (#1783). POSIX-only: on Windows
+        // each raises OSError (zap_os_not_on_windows), so every call takes the
+        // throwing path even though on POSIX the identity reads never fail.
+        "getppid" => call_ret(lowerer, "zap_os_getppid", a, Ty::I64, true),
+        "getuid" => call_ret(lowerer, "zap_os_getuid", a, Ty::I64, true),
+        "geteuid" => call_ret(lowerer, "zap_os_geteuid", a, Ty::I64, true),
+        "getgid" => call_ret(lowerer, "zap_os_getgid", a, Ty::I64, true),
+        "getegid" => call_ret(lowerer, "zap_os_getegid", a, Ty::I64, true),
+        "getgroups" => call_ret(lowerer, "zap_os_getgroups", a, Ty::List(Elem::I64), true),
+        "getlogin" => call_ret(lowerer, "zap_os_getlogin", a, Ty::Ptr, true),
+        "getpgid" => call_ret(lowerer, "zap_os_getpgid", a, Ty::I64, true),
+        "setsid" => call_ret(lowerer, "zap_os_setsid", a, Ty::I64, true),
+        "setuid" => call_void(lowerer, "zap_os_setuid", a, true),
+        "setgid" => call_void(lowerer, "zap_os_setgid", a, true),
+        "kill" => call_void(lowerer, "zap_os_kill", a, true),
+        "waitpid" => {
+            let handle = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(handle), "zap_os_waitpid_open", a);
+            build_i64_pair(
+                lowerer,
+                handle,
+                "zap_os_waitpid_pid",
+                "zap_os_waitpid_status",
+            )
+        }
+        // os._exit(code) and os.abort() never return and never raise; a plain
+        // call is correct (control after it is dead).
+        "abort" => call_void(lowerer, "zap_os_abort", a, false),
+        "_exit" => call_void(lowerer, "zap_os_exit", a, false),
         // System queries (#1784). cpu_count/process_cpu_count never raise;
         // urandom raises ValueError on a negative size (throwing).
         "cpu_count" => call_ret(lowerer, "zap_os_cpu_count", a, Ty::I64, false),

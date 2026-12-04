@@ -35,6 +35,8 @@ fn const_ty(name: &str) -> Option<Ty> {
         | "O_NONBLOCK" | "O_SYNC" | "O_CLOEXEC" | "SEEK_SET" | "SEEK_CUR" | "SEEK_END" => {
             Some(Ty::Int64)
         }
+        // os.waitpid options (#1783): Zap-stable WNOHANG translated in the runtime.
+        "WNOHANG" => Some(Ty::Int64),
         _ => None,
     }
 }
@@ -114,6 +116,23 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "isatty" => (Ty::Bool, &[Ty::Int64], 1),
         "pread" => (Ty::Bytes, &[Ty::Int64, Ty::Int64, Ty::Int64], 3),
         "pwrite" => (Ty::Int64, &[Ty::Int64, Ty::Bytes, Ty::Int64], 3),
+        // Process identity / signalling / wait (#1783). POSIX-only; the
+        // credential and session calls raise on Windows. Signal numbers are the
+        // raw POSIX numbers (0 is a liveness probe), the same ints `process`
+        // uses for terminate(15) / kill(9).
+        "getppid" | "getuid" | "geteuid" | "getgid" | "getegid" | "setsid" => (Ty::Int64, &[], 0),
+        "getgroups" => (Ty::List(Box::new(Ty::Int64)), &[], 0),
+        "getlogin" => (Ty::Str, &[], 0),
+        "getpgid" => (Ty::Int64, &[Ty::Int64], 1),
+        "setuid" | "setgid" => (Ty::Unit, &[Ty::Int64], 1),
+        "kill" => (Ty::Unit, &[Ty::Int64, Ty::Int64], 2),
+        "waitpid" => (
+            Ty::Tuple(vec![Ty::Int64, Ty::Int64]),
+            &[Ty::Int64, Ty::Int64],
+            2,
+        ),
+        "abort" => (Ty::Unit, &[], 0),
+        "_exit" => (Ty::Unit, &[Ty::Int64], 1),
         "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
         // os.stat(path, follow_symlinks=True) / os.lstat(path) (#1781): one
         // snapshot syscall; the optional trailing bool selects stat vs lstat.

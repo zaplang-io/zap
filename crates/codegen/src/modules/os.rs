@@ -123,4 +123,29 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     // os.fstat (#1782) builds a Stat from the shared fs stat handle; its runtime
     // symbol zap_fs_fstat_open is declared by the fs facet.
+    // Process identity / signalling / wait (#1783). The identity reads return an
+    // int64 id; getgroups returns a list[int64] (ptr); getlogin a str (ptr); the
+    // setters/kill return nothing; os.waitpid opens a two-int64 handle read back
+    // by getter. _exit/abort never return (declared void).
+    for symbol in [
+        "zap_os_getppid",
+        "zap_os_getuid",
+        "zap_os_geteuid",
+        "zap_os_getgid",
+        "zap_os_getegid",
+        "zap_os_setsid",
+    ] {
+        cg.declare_rt(symbol, &[], Some(i.into()));
+    }
+    cg.declare_rt("zap_os_getgroups", &[], Some(p.into()));
+    cg.declare_rt("zap_os_getlogin", &[], Some(p.into()));
+    cg.declare_rt("zap_os_getpgid", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_os_setuid", &[i.into()], None);
+    cg.declare_rt("zap_os_setgid", &[i.into()], None);
+    cg.declare_rt("zap_os_kill", &[i.into(), i.into()], None);
+    cg.declare_rt("zap_os_waitpid_open", &[i.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_os_waitpid_pid", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_waitpid_status", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_abort", &[], None);
+    cg.declare_rt("zap_os_exit", &[i.into()], None);
 }

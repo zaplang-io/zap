@@ -393,3 +393,84 @@ fn os_fd_ops_reject_a_str_fd() {
         "ZAP4021",
     );
 }
+
+// ===========================================================================
+// #1783 — process identity / signalling / wait
+// ===========================================================================
+
+#[test]
+fn os_identity_reads_are_int64() {
+    assert_ok(&prog("    int64 p = os.getppid()\n"));
+    assert_ok(&prog("    int64 u = os.getuid()\n"));
+    assert_ok(&prog("    int64 e = os.geteuid()\n"));
+    assert_ok(&prog("    int64 g = os.getgid()\n"));
+    assert_ok(&prog("    int64 eg = os.getegid()\n"));
+    assert_ok(&prog("    int64 s = os.setsid()\n"));
+    assert_ok(&prog("    int64 pg = os.getpgid(0)\n"));
+}
+
+#[test]
+fn os_getppid_result_is_not_str() {
+    assert_code(&prog("    str p = os.getppid()\n"), "ZAP4001");
+}
+
+#[test]
+fn os_getgroups_is_a_list_of_int64() {
+    assert_ok(&prog("    list[int64] g = os.getgroups()\n"));
+    // not a list[str]
+    assert_code(&prog("    list[str] g = os.getgroups()\n"), "ZAP4001");
+}
+
+#[test]
+fn os_getlogin_is_str() {
+    assert_ok(&prog("    str name = os.getlogin()\n"));
+    assert_code(&prog("    int64 name = os.getlogin()\n"), "ZAP4001");
+}
+
+#[test]
+fn os_getpgid_requires_an_int_pid() {
+    assert_code(&prog("    int64 pg = os.getpgid(\"self\")\n"), "ZAP4021");
+    assert_code(&prog("    int64 pg = os.getpgid()\n"), "ZAP4025");
+}
+
+#[test]
+fn os_setuid_setgid_are_unit() {
+    assert_ok(&prog("    os.setuid(0)\n"));
+    assert_ok(&prog("    os.setgid(0)\n"));
+    assert_code(&prog("    int64 x = os.setuid(0)\n"), "ZAP4001");
+    assert_code(&prog("    os.setuid(\"root\")\n"), "ZAP4021");
+}
+
+#[test]
+fn os_kill_takes_pid_and_sig() {
+    assert_ok(&prog("    os.kill(1234, 15)\n"));
+    // sig 0 is the liveness probe.
+    assert_ok(&prog("    os.kill(1234, 0)\n"));
+    assert_code(&prog("    os.kill(1234)\n"), "ZAP4025");
+    assert_code(&prog("    os.kill(1234, \"TERM\")\n"), "ZAP4021");
+}
+
+#[test]
+fn os_waitpid_returns_pid_and_status() {
+    assert_ok(&prog("    (int64, int64) r = os.waitpid(-1, 0)\n"));
+    assert_ok(&prog(
+        "    auto pid, status = os.waitpid(-1, os.WNOHANG)\n\
+         \x20   print(pid)\n\
+         \x20   print(status)\n",
+    ));
+    assert_code(&prog("    auto r = os.waitpid(-1)\n"), "ZAP4025");
+}
+
+#[test]
+fn os_wnohang_is_an_int_const() {
+    assert_ok(&prog("    int64 o = os.WNOHANG\n"));
+    assert_code(&prog("    str o = os.WNOHANG\n"), "ZAP4001");
+}
+
+#[test]
+fn os_exit_and_abort_are_unit() {
+    assert_ok(&prog("    os._exit(0)\n"));
+    assert_ok(&prog("    os.abort()\n"));
+    assert_code(&prog("    os._exit(\"x\")\n"), "ZAP4021");
+    assert_code(&prog("    int64 x = os.abort()\n"), "ZAP4001");
+}
