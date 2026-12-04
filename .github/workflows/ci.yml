@@ -373,23 +373,42 @@ jobs:
   # `cargo` runs, halving this job's wall-clock. Clippy/fmt stay on x86 (`host`
   # and `full` already gate them; they are target-independent).
   #
-  # No container here: the CI toolchain image (ghcr.io/zaplang-io/zap-ci) the
-  # `full` leg runs in is x86_64-only (#854 is Linux x86_64 scoped), so it cannot
-  # serve this aarch64 leg — the apt install stays. A multi-arch *builder* image
-  # is a future follow-up.
+  # Runs INSIDE the multi-arch CI toolchain image (ghcr.io/zaplang-io/zap-ci:latest,
+  # #2306): on this aarch64 runner Docker pulls the image's arm64 manifest, which
+  # runs NATIVELY on the arm64 host — QEMU only ever built the arm64 image back in
+  # ci-image.yml; it is not in this run's path, so the "no emulation" guarantee
+  # above (real swapcontext-from-signal-handler on real aarch64) is unaffected. So
+  # this leg no longer apt-installs LLVM 18 + the C deps or `rustup` every run,
+  # exactly like `full`/`ffi-asan` on x86. The pull is authenticated with the repo
+  # GITHUB_TOKEN so it works while the GHCR package is private (owned by this org).
   arm64:
     name: arm64 (aarch64 Linux + codegen)
     needs: changes
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: ubuntu-24.04-arm
+    # Authenticate the image pull with the repo GITHUB_TOKEN so the leg works even
+    # while the GHCR package is private (owned by this repo's org, so
+    # `packages: read` can pull it) — identical to `full`/`ffi-asan`.
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ghcr.io/zaplang-io/zap-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
     strategy:
       fail-fast: false
       matrix:
         gc: [gc-immix, gc-boehm]
     env:
+      # Where llvm-sys / inkwell (llvm18-0) find LLVM 18. Also baked into the
+      # image env; set here too so the leg is explicit and matches `full`.
       LLVM_SYS_180_PREFIX: /usr/lib/llvm-18
       LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+      # mold link step for Rust's own binaries (#128). Target-specific, NOT baked
+      # into the image, so it must stay here.
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: "-Clink-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
@@ -400,34 +419,9 @@ jobs:
         run: |
           test "$(uname -m)" = aarch64
 
-      - name: Install LLVM 18 and system libraries
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            llvm-18 \
-            llvm-18-dev \
-            libpolly-18-dev \
-            clang-18 \
-            libclang-18-dev \
-            libgc-dev \
-            libpcre2-dev \
-            python3-dev \
-            pkg-config \
-            zlib1g-dev \
-            libzstd-dev \
-            libffi-dev \
-            libedit-dev \
-            libxml2-dev \
-            libncurses-dev \
-            libopenblas-dev \
-            liblapacke-dev \
-            mold
-
-      - name: Install pinned Rust toolchain
-        run: |
-          rustup toolchain install
-          rustup component add clippy rustfmt
-
+      # No LLVM / C-dep install and no `rustup` here: the multi-arch toolchain
+      # image's arm64 manifest already carries LLVM 18, mold, the C `-dev`
+      # libraries and Rust 1.99.1 (+ clippy, rustfmt). See CI_DOCKER_IMAGES/README.md.
       - name: Cache cargo registry and build
         uses: Swatinem/rust-cache@v2
         with:
