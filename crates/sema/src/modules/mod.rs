@@ -190,6 +190,18 @@ pub fn is_builtin_module(name: &str) -> bool {
     MODULES.iter().any(|m| m.name == name) || CONST_MODULES.iter().any(|m| m.name == name)
 }
 
+/// Whether `name` is a built-in module that exposes **constants**
+/// ([`CONST_MODULES`]: `os`, `math`, …). For these a bare `module.attr` is
+/// expected to resolve to a value (a constant), so a non-constant attribute is
+/// genuinely "no such attribute". This is deliberately NOT true of
+/// seam-sugar-call modules such as `concurrent`, where `concurrent.Queue(...)`
+/// is a constructor reachable only in call position and a bare `concurrent.Queue`
+/// is not a value — there "has no attribute" would misstate the feature, so the
+/// existing diagnostic is kept.
+pub fn is_const_module(name: &str) -> bool {
+    CONST_MODULES.iter().any(|m| m.name == name)
+}
+
 /// Type-check a built-in `signal`/`gc`/`runtime`-style module call, returning the
 /// result type, or `None` if `module` is not a registered built-in module (so the
 /// caller falls through to ordinary resolution). These modules are compiler-known
