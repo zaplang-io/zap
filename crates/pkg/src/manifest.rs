@@ -6,6 +6,7 @@
 //! `toml_edit` so an author's comments and formatting survive.
 
 use std::collections::BTreeMap;
+use std::path::{Component, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,53 @@ pub struct Manifest {
 pub struct Package {
     pub name: String,
     pub version: String,
+    /// An optional executable build script to run at build time (FFI-7a-2,
+    /// #2324): `build = "build.zap"`, a package-root-relative path to a Zap
+    /// source whose `build(ctx)` emits native-link declarations. Absent ⇒ no
+    /// build script. Opt-in by design: a package runs a build script only when
+    /// its manifest names one (no implicit `build.zap` discovery), and only for
+    /// first-party packages (the root and `path`/vendored deps) — a registry
+    /// dependency's build script is refused until the trust model (#2325) lands.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub build: Option<String>,
+}
+
+impl Package {
+    /// The validated executable build-script path (FFI-7a-2, #2324), relative to
+    /// the package root, or `None` if the manifest declares none. A build script
+    /// must be a package-root-relative path with no absolute root and no `..`
+    /// escape — the same containment the FFI-7 `source` directive enforces — so a
+    /// manifest can never point the builder at a file outside the package.
+    pub fn build_script(&self) -> Result<Option<PathBuf>> {
+        let Some(raw) = &self.build else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Err(Error::Manifest(
+                "`[package].build` is empty; give a path like `build.zap` or omit it".to_string(),
+            ));
+        }
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            return Err(Error::Manifest(format!(
+                "`[package].build` (`{raw}`) must be a package-relative path, not absolute"
+            )));
+        }
+        for comp in path.components() {
+            // Only plain path segments (and a leading `./`) keep the script inside
+            // the package; `..`, a root, or a drive prefix could escape it.
+            match comp {
+                Component::Normal(_) | Component::CurDir => {}
+                _ => {
+                    return Err(Error::Manifest(format!(
+                        "`[package].build` (`{raw}`) must stay within the package \
+                         (no `..`, no absolute root)"
+                    )));
+                }
+            }
+        }
+        Ok(Some(path))
+    }
 }
 
 /// A `[registries.<id>]` entry: where an alternate static index lives.
@@ -416,5 +464,58 @@ bare = { registry = \"tiny\" }
         assert!(!m.dependencies.contains_key("mathx"));
         assert!(m.dependencies.contains_key("jsonlib"));
         assert!(edit::remove_dependency(&out, "nope").is_err());
+    }
+
+    #[test]
+    fn build_script_absent_valid_and_contained() {
+        // Absent ⇒ None.
+        let m = Manifest::parse("[package]\nname=\"x\"\nversion=\"0.1.0\"\n").unwrap();
+        assert_eq!(m.package.build_script().unwrap(), None);
+
+        // A plain relative path ⇒ Some(validated).
+        let m =
+            Manifest::parse("[package]\nname=\"x\"\nversion=\"0.1.0\"\nbuild=\"build.zap\"\n")
+                .unwrap();
+        assert_eq!(
+            m.package.build_script().unwrap(),
+            Some(PathBuf::from("build.zap"))
+        );
+
+        // A nested path inside the package is fine.
+        let m = Manifest::parse(
+            "[package]\nname=\"x\"\nversion=\"0.1.0\"\nbuild=\"scripts/gen.zap\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            m.package.build_script().unwrap(),
+            Some(PathBuf::from("scripts/gen.zap"))
+        );
+    }
+
+    #[test]
+    fn build_script_rejects_escape_absolute_and_empty() {
+        // A `..` escape (even one that would net back inside), an absolute path,
+        // and an empty value are all rejected — a manifest cannot aim the builder
+        // outside the package.
+        for bad in ["../evil.zap", "a/../../x.zap", "/etc/passwd", ""] {
+            let m = Manifest::parse(&format!(
+                "[package]\nname=\"x\"\nversion=\"0.1.0\"\nbuild=\"{bad}\"\n"
+            ))
+            .unwrap();
+            assert!(
+                m.package.build_script().is_err(),
+                "expected build path `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn build_key_round_trips_through_serde() {
+        let m = Manifest::parse("[package]\nname=\"x\"\nversion=\"0.1.0\"\nbuild=\"build.zap\"\n")
+            .unwrap();
+        assert_eq!(m.package.build.as_deref(), Some("build.zap"));
+        // Absent stays absent (no spurious default emitted on the struct).
+        let m2 = Manifest::parse("[package]\nname=\"x\"\nversion=\"0.1.0\"\n").unwrap();
+        assert_eq!(m2.package.build, None);
     }
 }
