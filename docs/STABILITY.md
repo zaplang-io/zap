@@ -161,8 +161,10 @@ scope-bound, non-moving, bulk-freed arena (the one sound form of routing C memor
 through the GC under the precise collector; FFI-11 / #551; SPEC §13.9) — lands
 Experimental too, and is the most guarded part of the surface (opt-in,
 trusted-leaf, under an eligibility rule and a leaf/opaque "no sole Zap reference in
-arena memory" contract; its conservatively-scanned and global-`malloc`-redirect
-forms are not yet built), completing the C FFI epic (#539). Everything else under
+arena memory" contract; its conservatively-scanned form ships as an explicit opt-in,
+`ZAP_FFI_ARENA_SCAN=1`, FFI-11a / #2281 — also Experimental and trusted-leaf, and a
+precise-collector-model change paid only when armed — and only its
+global-`malloc`-redirect form is not yet built), completing the C FFI epic (#539). Everything else under
 "Runtime / ABI" remains **Internal** (§4) and may change in any release.
 
 ---
