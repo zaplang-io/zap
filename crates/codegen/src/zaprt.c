@@ -8648,12 +8648,6 @@ void zap_runtime_unlock_os_thread(void) {
  * scheduler stays live and the blocked thread is GC-safe — it does NOT make a
  * Zap pointer handed to C safe across a moving collection (FFI-3/FFI-4 pinning).
  */
-#if defined(ZAP_GC_IMMIX)
-/* FFI-11a (#2281): main-thread (no-coroutine) latch for the GC-synchronous FFI
- * boundary; the coroutine case uses `G.ffi_syscall_inhibit`. */
-static __thread int zap_ts_ffi_syscall_inhibit = 0;
-#endif
-
 void zap_entersyscall(void) {
 #if defined(ZAP_GC_IMMIX)
     /* FFI-11a (#2281): while a conservatively-scanned arena is open, DON'T become
@@ -8665,14 +8659,19 @@ void zap_entersyscall(void) {
      * changes mid-call. Byte-identical when unarmed (the global is 0: one relaxed
      * load, predicted not-taken). Boehm needs none of this — its STW already scans
      * C stacks/registers. */
-    if (__atomic_load_n(&zap_ffi_scan_active, __ATOMIC_RELAXED) > 0) {
+    {
         M *mi = cur_m;
-        if (mi && mi->current) {
+        if (__atomic_load_n(&zap_ffi_scan_active, __ATOMIC_RELAXED) > 0 && mi && mi->current) {
+            /* The latch lives on the COROUTINE (`G.ffi_syscall_inhibit`), which is
+             * migration-invariant — we stay ACTIVE so the coroutine does not hand
+             * off its P and cannot migrate during the call anyway, but the G field
+             * is the correct carrier regardless (I#891: a raw `__thread` would be
+             * unsound). A thread with no current coroutine is not inside a
+             * `with arena` C call, so it holds no scanned-arena pointer and simply
+             * takes the normal GC-safe boundary below. */
             mi->current->ffi_syscall_inhibit = 1;
-        } else {
-            zap_ts_ffi_syscall_inhibit = 1;
+            return; /* stay ACTIVE; no GC-safe transition, no P hand-off */
         }
-        return; /* stay ACTIVE; no GC-safe transition, no P hand-off */
     }
 #endif
     /* Read the COROUTINE identity first: `g` is migration-invariant (it is this
@@ -8726,13 +8725,8 @@ void zap_exitsyscall(void) {
     /* FFI-11a (#2281): undo a GC-synchronous C call latched in zap_entersyscall.
      * Read the LATCH (never re-read `zap_ffi_scan_active`, which may have changed),
      * so enter/exit stay balanced: we did nothing on entry, so we undo nothing. */
-    if (m && m->current) {
-        if (m->current->ffi_syscall_inhibit) {
-            m->current->ffi_syscall_inhibit = 0;
-            return;
-        }
-    } else if (zap_ts_ffi_syscall_inhibit) {
-        zap_ts_ffi_syscall_inhibit = 0;
+    if (m && m->current && m->current->ffi_syscall_inhibit) {
+        m->current->ffi_syscall_inhibit = 0;
         return;
     }
 #endif
