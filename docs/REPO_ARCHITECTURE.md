@@ -224,7 +224,7 @@ tools) run on top of `zapc_analysis` so they never need LLVM.
 | Golden end-to-end programs | `tests/golden/` | ~176 programs: `name.zap` + `name.expected` (stdout), optional `name.exit` (non-zero code), `name.stderr` (diagnostics), `name.env` |
 | Driver integration suites | `crates/driver/tests/` | `golden.rs`, `gc.rs`, `signals.rs`, `profiling.rs`, `zap_cli.rs`, `lsp.rs`, `repl.rs`, `playground.rs`, `doctest.rs`, `error_codes.rs` |
 | Unit tests | next to the code in each crate | `#[cfg(test)]` modules |
-| Runtime C tests | `crates/codegen/src/*_test.c` / `.cc` | Windows ctxswitch/IOCP/SEH unit tests |
+| Runtime C tests | `crates/codegen/src/*_test.c` / `.cc` | Windows context-switch, IOCP, SEH, and runtime harnesses run with MSYS2 UCRT64 in CI |
 
 Golden programs are the primary regression net; a new language or stdlib feature
 should land with one or more. Two rules bite people:

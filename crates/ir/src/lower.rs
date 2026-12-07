@@ -22251,6 +22251,8 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "NullReferenceError" => 22,
         "RegexError" => 23,
         "AttributeError" => 24,
+        // #2102: `zlib.error` (CPython spelling), flat ⊂ Exception.
+        "zlib.error" => 31,
         _ => return None,
     })
 }

@@ -180,6 +180,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     threading::MODULE_CONST,
     os::MODULE_CONST,
     uuid::MODULE_CONST,
+    zlib::MODULE_CONST,
 ];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered

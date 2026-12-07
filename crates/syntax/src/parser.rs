@@ -1082,6 +1082,65 @@ struct TempFile:
     def __exit__(self):
         self.close_()
 
+# zlib streaming objects (#2104) — the compressor/decompressor returned by
+# zlib.compressobj()/zlib.decompressobj(). Each is a thin reference struct over
+# an opaque, GC-finalized native z_stream handle (_h, the tls-context pattern):
+# the handle runs deflateEnd/inflateEnd and frees its scratch when the collector
+# proves it unreachable, so no explicit close is needed. The method/attribute
+# surface mirrors CPython's zlib.Compress / zlib.Decompress. Built by the
+# __zlib_compressobj / __zlib_decompressobj factories.
+struct Compress:
+    bytes _h
+
+    # Compress `data`, returning whatever output is now available (possibly b\"\").
+    def compress(self, bytes data) -> bytes:
+        return zlib._compressobj_compress(self._h, data)
+
+    # Flush the compressor. `mode` defaults to Z_FINISH (4), which ends the
+    # stream; a sync/partial-flush mode keeps it open. Compressing after a
+    # Z_FINISH flush raises zlib.error.
+    def flush(self, int64 mode = 4) -> bytes:
+        return zlib._compressobj_flush(self._h, mode)
+
+    # An independent copy of the compressor's current state (CPython's copy()).
+    def copy(self) -> Compress:
+        return Compress(_h=zlib._compressobj_copy(self._h))
+
+# The decompressor keeps CPython's attributes current after every call:
+# `unused_data` (bytes after the end of the stream), `unconsumed_tail` (input
+# left unconsumed under a `max_length` cap) and `eof` (the stream has ended).
+struct Decompress:
+    bytes _h
+    bytes unused_data = b\"\"
+    bytes unconsumed_tail = b\"\"
+    bool eof = False
+
+    # Decompress `data`. With `max_length` > 0 at most that many bytes are
+    # returned and the unconsumed input is kept in `unconsumed_tail` to feed back.
+    def decompress(self, bytes data, int64 max_length = 0) -> bytes:
+        auto out = zlib._decompressobj_decompress(self._h, data, max_length)
+        self.unconsumed_tail = zlib._decompressobj_unconsumed_tail(self._h)
+        self.unused_data = zlib._decompressobj_unused_data(self._h)
+        self.eof = zlib._decompressobj_eof(self._h)
+        return out
+
+    # Finish decompression, returning any remaining buffered output. `length`
+    # only hints the output buffer size (CPython's DEF_BUF_SIZE default).
+    def flush(self, int64 length = 0) -> bytes:
+        auto out = zlib._decompressobj_flush(self._h, length)
+        self.unused_data = zlib._decompressobj_unused_data(self._h)
+        self.eof = zlib._decompressobj_eof(self._h)
+        return out
+
+    # An independent copy of the decompressor's current state (CPython's copy()).
+    def copy(self) -> Decompress:
+        return Decompress(
+            _h=zlib._decompressobj_copy(self._h),
+            unused_data=self.unused_data,
+            unconsumed_tail=self.unconsumed_tail,
+            eof=self.eof,
+        )
+
 # Decimal — exact base-10 arithmetic (#981, #981, epic #966). A reference
 # struct over the arbitrary-precision `bigint`: value = coeff * 10**exp, the sign
 # carried by `coeff`. Built by the `decimal` module (`decimal.Decimal(str|int)` /
@@ -3986,6 +4045,22 @@ struct ArgumentParser:
 def __argparse_new(str prog, str description) -> ArgumentParser:
     return ArgumentParser(prog=prog, description=description)
 
+# zlib streaming constructors (#2104): build the prelude Compress / Decompress
+# around a fresh native handle. zlib.compressobj()/zlib.decompressobj() lower to
+# these (the argparse.ArgumentParser factory pattern); the per-call interior
+# defaults are supplied by the seam binder / lowering, so these see a full
+# argument list.
+def __zlib_compressobj(int64 level, int64 method, int64 wbits, int64 memLevel, int64 strategy, bytes zdict) -> Compress:
+    return Compress(_h=zlib._compressobj_new(level, method, wbits, memLevel, strategy, zdict))
+
+def __zlib_decompressobj(int64 wbits, bytes zdict) -> Decompress:
+    return Decompress(
+        _h=zlib._decompressobj_new(wbits, zdict),
+        unused_data=b\"\",
+        unconsumed_tail=b\"\",
+        eof=False,
+    )
+
 # Compute a destination name: strip leading dashes, map \"-\" to \"_\".
 def __argparse_dest(str name) -> str:
     auto s = name
@@ -4723,6 +4798,16 @@ fn references_prelude(module: &Module) -> bool {
         // module or the struct directly. Over-injection for an `io.read`-only
         // program is harmless — the unused struct emits no code.
         "\"Writer\"",
+        // The `zlib.compressobj()` / `zlib.decompressobj()` streaming objects
+        // (#2104) return the prelude `Compress` / `Decompress` structs, built by
+        // the `__zlib_compressobj` / `__zlib_decompressobj` factories. Injected
+        // for any program that names a constructor or a struct directly; a
+        // `zlib.compress`-only program names none of these, so it stays
+        // prelude-free (the unused structs emit no code anyway).
+        "\"compressobj\"",
+        "\"decompressobj\"",
+        "\"Compress\"",
+        "\"Decompress\"",
         "\"JsonValue\"",
         "\"json\"",
         "\"Json\"",

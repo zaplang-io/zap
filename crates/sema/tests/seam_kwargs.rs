@@ -158,6 +158,98 @@ fn wrong_type_keyword_still_type_checks() {
 }
 
 // ---------------------------------------------------------------------------
+// #2100 / #2103: the widened zlib surface — `wbits` on compress/decompress,
+// `bufsize`, checksum `value`, the combine helpers, and the streaming-object
+// constructors — is keyword-capable, with interior-optional defaults so a
+// keyword skipping an earlier optional still binds.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn zlib_compress_wbits_keyword() {
+    assert_ok(&prog("    auto a = zlib.compress(\"hi\", wbits=-15)\n"));
+    assert_ok(&prog("    auto b = zlib.compress(\"hi\", 9, 31)\n"));
+    // `level` is an interior optional before `wbits`: skipping it by keyword
+    // binds (it fills from the SeamDefault).
+    assert_ok(&prog("    auto c = zlib.compress(data=\"hi\", wbits=31)\n"));
+}
+
+#[test]
+fn zlib_compress_too_many_args_rejected() {
+    assert_code(
+        &prog("    auto a = zlib.compress(\"hi\", 9, 15, 1)\n"),
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn zlib_compress_wbits_wrong_type_checks() {
+    assert_code(
+        &prog("    auto a = zlib.compress(\"hi\", wbits=\"x\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn zlib_decompress_wbits_and_bufsize() {
+    assert_ok(&prog("    auto a = zlib.decompress(\"hi\", wbits=31)\n"));
+    // `wbits` interior optional skipped by a later `bufsize` keyword.
+    assert_ok(&prog(
+        "    auto b = zlib.decompress(\"hi\", bufsize=1024)\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = zlib.decompress(\"hi\", wbits=47, bufsize=1024)\n",
+    ));
+}
+
+#[test]
+fn zlib_checksum_value_argument() {
+    assert_ok(&prog("    auto a = zlib.crc32(\"hi\", 0)\n"));
+    assert_ok(&prog("    auto b = zlib.crc32(\"hi\", value=7)\n"));
+    assert_ok(&prog("    auto c = zlib.adler32(\"hi\", value=1)\n"));
+}
+
+#[test]
+fn zlib_checksum_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto a = zlib.crc32(\"hi\", start=1)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn zlib_combine_helpers() {
+    assert_ok(&prog("    auto a = zlib.crc32_combine(1, 2, 3)\n"));
+    assert_ok(&prog("    auto b = zlib.adler32_combine(1, 2, 3)\n"));
+    assert_ok(&prog(
+        "    auto c = zlib.crc32_combine(crc1=1, crc2=2, len2=3)\n",
+    ));
+}
+
+#[test]
+fn zlib_compressobj_keyword_and_defaults() {
+    assert_ok(&prog("    auto a = zlib.compressobj()\n"));
+    // Every option before `zdict` is an interior optional with a SeamDefault, so
+    // a lone `wbits=` / `strategy=` keyword binds.
+    assert_ok(&prog("    auto b = zlib.compressobj(wbits=-15)\n"));
+    assert_ok(&prog(
+        "    auto c = zlib.compressobj(level=9, zdict=b\"d\")\n",
+    ));
+}
+
+#[test]
+fn zlib_decompressobj_keyword_and_defaults() {
+    assert_ok(&prog("    auto a = zlib.decompressobj()\n"));
+    assert_ok(&prog("    auto b = zlib.decompressobj(wbits=31)\n"));
+    // `wbits` interior optional skipped by `zdict`.
+    assert_ok(&prog("    auto c = zlib.decompressobj(zdict=b\"d\")\n"));
+}
+
+#[test]
+fn zlib_compressobj_unknown_keyword_rejected() {
+    assert_code(&prog("    auto a = zlib.compressobj(levl=9)\n"), "ZAP4023");
+}
+
+// ---------------------------------------------------------------------------
 // The framework generalizes: `http` is driven by the same central registry
 // (#998, D-0204). The client verbs' optional trailing `headers` dict is the
 // former "n or n+1 args" overload, now a named optional parameter.
