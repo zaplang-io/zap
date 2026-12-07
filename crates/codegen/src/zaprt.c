@@ -3670,6 +3670,101 @@ void zap_list_sort_by(void *dstp, void *keysp, int64_t cmp_kind, int64_t reverse
     free(out);
 }
 
+/* Comparator sort for an ordered value-struct list (zaplang-io/zap#2329): order
+ * `dst` by the element type's three-way `__cmp__` (D-0047), handed in as `cmpfn`
+ * (a `int64 __cmp__(void *a, void *b)` returning -1 / 0 / +1). This is what makes
+ * `list[Uuid]` / `list[Date]` / `list[Time]` and any `@derive(Ord)` struct
+ * sortable directly, matching the `< <= > >=` operators — the word-compare
+ * `zap_list_sort_by` above never consults `__cmp__`.
+ *
+ * Unlike `zap_list_sort_by` (a GC leaf), this calls BACK into compiled Zap, so a
+ * moving collector may run at `cmpfn`'s safepoint and relocate `dst->data`. The
+ * routine therefore holds NO raw element pointer and NO raw `dst->data` base
+ * across a `cmpfn` call — it re-reads `dst->data[...]` fresh for every
+ * comparison, the same discipline the struct-keyed dict uses when a KEY_FN
+ * `__hash__`/`__eq__` callback may relocate its buffer. It sorts an index
+ * permutation in plain `malloc` scratch (indices, not pointers — relocation
+ * immune); the gather/writeback runs AFTER all comparisons (no callback), so it
+ * may cache `dst->data` there.
+ *
+ * `reverse` flips the order while preserving stability (equal elements keep input
+ * order), exactly like `zap_list_sort_by`. A `cmpfn` that raises unwinds through
+ * this C frame (the runtime is built with `-fexceptions`, #841); the caller
+ * `invoke`s it so a surrounding `try` catches, and the three scratch buffers are
+ * the only loss on that exceptional path. */
+typedef int64_t (*ZapCmpFn)(void *, void *);
+
+/* Stable bottom-up merge of the index array `idx[0..n)` by `cmpfn` over
+ * `dst->data[idx[.]]`, re-reading `dst->data` on every access so a relocation
+ * during `cmpfn` is picked up. `tmp` is caller scratch of `n` words. */
+static void zap_sort_indices_cmp(int64_t *idx, int64_t *tmp, int64_t n, ZapList *dst,
+                                 ZapCmpFn cmpfn, int64_t reverse) {
+    for (int64_t width = 1; width < n; width *= 2) {
+        for (int64_t lo = 0; lo < n; lo += 2 * width) {
+            int64_t mid = lo + width < n ? lo + width : n;
+            int64_t hi = lo + 2 * width < n ? lo + 2 * width : n;
+            int64_t i = lo, j = mid, k = lo;
+            while (i < mid && j < hi) {
+                /* Re-read dst->data each side: a cmpfn below may have relocated
+                 * the backing buffer under a moving collector. */
+                void *a = (void *)(intptr_t)dst->data[idx[i]];
+                void *b = (void *)(intptr_t)dst->data[idx[j]];
+                int64_t c = cmpfn(a, b);
+                if (reverse) {
+                    c = -c;
+                }
+                if (c <= 0) {
+                    tmp[k++] = idx[i++]; /* <= keeps the left (earlier) run first */
+                } else {
+                    tmp[k++] = idx[j++];
+                }
+            }
+            while (i < mid) {
+                tmp[k++] = idx[i++];
+            }
+            while (j < hi) {
+                tmp[k++] = idx[j++];
+            }
+        }
+        memcpy(idx, tmp, (size_t)n * sizeof(int64_t));
+    }
+}
+
+void zap_list_sort_cmp(void *dstp, void *cmpfnp, int64_t reverse) {
+    ZapList *dst = (ZapList *)dstp;
+    ZapCmpFn cmpfn = (ZapCmpFn)cmpfnp;
+    int64_t n = dst->len;
+    if (n < 2) {
+        return;
+    }
+    int64_t *idx = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *tmp = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    int64_t *out = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    if (!idx || !tmp || !out) {
+        /* Recoverable MemoryError (#1598), like zap_list_sort_by: the input is
+         * untouched (still sortable). free(NULL) is a no-op. */
+        free(idx);
+        free(tmp);
+        free(out);
+        const char *m = "out of memory sorting a list";
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    for (int64_t i = 0; i < n; i++) {
+        idx[i] = i;
+    }
+    zap_sort_indices_cmp(idx, tmp, n, dst, cmpfn, reverse);
+    /* Gather + write back: no callback runs here, so caching dst->data is safe
+     * (its final post-sort address). Reading every element before overwriting
+     * keeps the permutation correct. */
+    for (int64_t i = 0; i < n; i++) {
+        out[i] = dst->data[idx[i]];
+    }
+    memcpy(dst->data, out, (size_t)n * sizeof(int64_t));
+    free(idx);
+    free(tmp);
+    free(out);
+}
+
 /* Cumulative count of dict/set table reallocations (regrows), bumped by every
  * `*_resize_to` below. Not a language surface: read from a program only through
  * the internal `__ht_resize_count()` builtin (#1083), which lets the capacity /
