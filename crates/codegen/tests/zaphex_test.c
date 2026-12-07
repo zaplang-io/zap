@@ -61,7 +61,7 @@ static void zap_panic_typed(int64_t type, void *value) {
 }
 
 static _Noreturn void zap_bytes_raise(const char *msg) {
-    zap_panic_typed(ZAP_EXC_EXCEPTION, zap_str_new(msg, (int64_t)strlen(msg)));
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
     abort();
 }
 
@@ -122,7 +122,7 @@ static void expect_strict_failure(ZapStr *data, const char *message) {
         zap_hex_decode(data, 0, -1, 0);
         abort();
     }
-    assert(exception_type == ZAP_EXC_EXCEPTION);
+    assert(exception_type == ZAP_EXC_VALUE_ERROR);
     assert(strcmp(exception_message, message) == 0);
 }
 

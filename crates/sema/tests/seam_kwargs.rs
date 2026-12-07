@@ -3480,3 +3480,109 @@ fn os_open_unknown_keyword_rejected() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn base64_python_alphabet_and_validation_keywords() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.b64encode(altchars=b"-_", s=b"foo")
+    bytes b = base64.b64decode(validate=True, s="Zm9v")
+    bytes c = base64.b64decode(b, None, False)
+    bytes d = base64.b64decode(s=a, altchars=b"-_")
+    bytes e = base64.b64encode(s=d, altchars=None)
+"#,
+    ));
+    for (call, code) in [
+        (r#"base64.b64encode(data=b"foo")"#, "ZAP4023"),
+        (r#"base64.b64decode("Zg==", bogus=True)"#, "ZAP4023"),
+        (r#"base64.b64decode("Zg==", s="Zg==")"#, "ZAP4023"),
+        ("base64.b64decode(validate=True)", "ZAP4025"),
+        (r#"base64.b64decode("Zg==", validate=1)"#, "ZAP4024"),
+        (r#"base64.b64decode("Zg==", validate=None)"#, "ZAP4024"),
+        (r#"base64.b64encode("foo")"#, "ZAP4024"),
+        (r#"base64.b64encode(b"foo", altchars="-_")"#, "ZAP4024"),
+        ("base64.b64decode(None)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    auto result = {call}\n")), code);
+    }
+}
+
+#[test]
+fn base64_python_wrappers_bind_s() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.standard_b64encode(s=b"foo")
+    bytes b = base64.standard_b64decode(s="Zm9v")
+    bytes c = base64.urlsafe_b64encode(s=b)
+    bytes d = base64.urlsafe_b64decode(s=c)
+    bytes e = base64.encodebytes(s=d)
+    bytes f = base64.decodebytes(s=e)
+"#,
+    ));
+    for method in [
+        "standard_b64encode",
+        "urlsafe_b64encode",
+        "encodebytes",
+        "decodebytes",
+    ] {
+        assert_code(
+            &prog(&format!("    auto result = base64.{method}(s=\"foo\")\n")),
+            "ZAP4024",
+        );
+    }
+    assert_code(
+        &prog("    auto result = base64.urlsafe_b64decode(data=\"Zg==\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn base64_rfc4648_casefold_and_mapping_keywords() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.b16encode(s=b"foo")
+    bytes b = base64.b16decode(casefold=True, s=a)
+    bytes c = base64.b32encode(s=b)
+    bytes d = base64.b32decode(map01="L", s="M1======")
+    bytes e = base64.b32decode(s=c, casefold=False, map01=None)
+    bytes f = base64.b32hexencode(s=e)
+    bytes g = base64.b32hexdecode(casefold=True, s=f)
+"#,
+    ));
+    for (call, code) in [
+        (r#"base64.b32hexdecode("M1======", map01="L")"#, "ZAP4023"),
+        (r#"base64.b32decode("M1======", map01=1)"#, "ZAP4024"),
+        (r#"base64.b16decode("00", casefold="yes")"#, "ZAP4024"),
+        (r#"base64.b32hexdecode("00", casefold=None)"#, "ZAP4024"),
+        (r#"base64.b32encode(s="foo")"#, "ZAP4024"),
+        (r#"base64.b16decode(casefold=True)"#, "ZAP4025"),
+    ] {
+        assert_code(&prog(&format!("    auto result = {call}\n")), code);
+    }
+}
+
+#[test]
+fn base64_base85_keywords_and_defaults() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.a85encode(adobe=True, b=b"foo")
+    bytes b = base64.a85decode(ignorechars=b" ", adobe=True, b=a)
+    bytes c = base64.a85encode(b, wrapcol=5, pad=True, foldspaces=True)
+    bytes d = base64.a85decode(c, foldspaces=True)
+    bytes e = base64.b85encode(pad=True, b=d)
+    bytes f = base64.b85decode(b=e)
+    bytes g = base64.z85encode(b=f)
+    bytes h = base64.z85decode(b=g)
+"#,
+    ));
+    for (call, code) in [
+        (r#"base64.a85encode(b"x", True)"#, "ZAP4025"),
+        (r#"base64.a85decode(b"x", True)"#, "ZAP4025"),
+        (r#"base64.a85encode(b"x", wrapcol=1.5)"#, "ZAP4024"),
+        (r#"base64.a85encode(b"x", pad=1)"#, "ZAP4024"),
+        (r#"base64.a85decode(b"x", ignorechars=" ")"#, "ZAP4024"),
+        (r#"base64.a85decode(b"x", ignorechars=None)"#, "ZAP4024"),
+        (r#"base64.b85encode(b"x", adobe=True)"#, "ZAP4023"),
+        (r#"base64.z85encode(b"x", pad=True)"#, "ZAP4023"),
+        (r#"base64.z85encode(s=b"x")"#, "ZAP4023"),
+        (r#"base64.z85decode(s="x")"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    auto result = {call}\n")), code);
+    }
+}

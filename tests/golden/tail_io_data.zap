@@ -29,6 +29,197 @@ def c0_main():
     print(str(base64.decode("Zg"), "utf-8"))  # f  (missing padding tolerated)
     print(hex.encode(base64.urlsafe_decode("-_8=")))  # fbff
 
+    assert base64.decode(" \t\r\n") == b""
+    assert base64.urlsafe_decode("Zg=\r\n=") == b"f"
+    assert base64.decode("Zm8=") == b"fo"
+    assert base64.decode("Zm9v\nYmFy") == b"foobar"
+    assert base64.urlsafe_decode("Zm9v\r\nYmFy") == b"foobar"
+    for bad in ["Z", "Zm9vY", "A===", "Zg=", "=Zm9v", "Zm=9v", "Zg==!!!!", "Zg==Zm9v", "Zg===", "Zm9v=", "="]:
+        try:
+            auto ignored = base64.decode(bad)
+            assert False
+        except ValueError:
+            pass
+        try:
+            auto ignored = base64.urlsafe_decode(bad)
+            assert False
+        except ValueError:
+            pass
+
+    bytes custom = base64.b64encode(altchars=b"!@", s=bytes([251, 255]))
+    assert custom == b"!@8="
+    assert base64.b64decode(custom, altchars=b"!@", validate=True) == bytes([251, 255])
+    assert base64.b64decode(validate=True, s="Zg==") == b"f"
+    assert base64.b64decode("Zm9v!\x0cYmFy") == b"foobar"
+    assert base64.b64decode("=Zm=9v") == b"foo"
+    assert base64.b64decode("Zg==Zm9v") == b"f"
+    for bad in ["Zm9v!", "Zm9v\n", "=Zm9v", "Zm=9v", "Zg==!!!!", "Zg==Zm9v", "Zg===", "-_8="]:
+        try:
+            auto ignored = base64.b64decode(bad, validate=True)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["Z", "Zm9vY", "A===", "Zg", "Zg=", "-_8=", "Zm9vé"]:
+        try:
+            auto ignored = base64.b64decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for alt in [b"", b"?", b"???"]:
+        try:
+            auto ignored = base64.b64encode(b"", altchars=alt)
+            assert False
+        except ValueError:
+            pass
+        try:
+            auto ignored = base64.b64decode("", altchars=alt)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["-_8=", "+_8="]:
+        try:
+            auto ignored = base64.decode(bad)
+            assert False
+        except ValueError:
+            pass
+    assert base64.urlsafe_decode("+_8=") == bytes([251, 255])
+
+    auto inputs = [b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"]
+    auto b64 = [b"", b"Zg==", b"Zm8=", b"Zm9v", b"Zm9vYg==", b"Zm9vYmE=", b"Zm9vYmFy"]
+    for i in range(7):
+        assert base64.b64encode(inputs[i]) == b64[i]
+        assert base64.b64decode(b64[i]) == inputs[i]
+        assert base64.standard_b64encode(s=inputs[i]) == b64[i]
+        assert base64.standard_b64decode(s=b64[i]) == inputs[i]
+        assert base64.urlsafe_b64encode(s=inputs[i]) == b64[i]
+        assert base64.urlsafe_b64decode(s=b64[i]) == inputs[i]
+    bytes binary = bytes([251, 255, 0, 128])
+    assert base64.urlsafe_b64encode(binary) == b"-_8AgA=="
+    assert base64.urlsafe_b64decode(s="+/8AgA==") == binary
+    assert base64.urlsafe_b64decode(s="! -_8AgA==") == binary
+    try:
+        auto ignored = base64.urlsafe_b64decode("-_8AgA")
+        assert False
+    except ValueError:
+        pass
+    bytes mime_input = bytes([97 for i in range(114)])
+    for length in [0, 56, 57, 58, 114]:
+        bytes data = mime_input[:length]
+        bytes wrapped = base64.encodebytes(s=data)
+        assert base64.decodebytes(s=wrapped) == data
+        if length == 0:
+            assert wrapped == b""
+        else:
+            assert wrapped[76] == 10
+            assert wrapped[-1] == 10
+        if length == 58:
+            assert wrapped[77:] == b"YQ==\n"
+        if length == 114:
+            assert len(wrapped) == 154
+
+    auto b16 = [
+        b"",
+        b"66",
+        b"666F",
+        b"666F6F",
+        b"666F6F62",
+        b"666F6F6261",
+        b"666F6F626172",
+    ]
+    auto b32 = [
+        b"",
+        b"MY======",
+        b"MZXQ====",
+        b"MZXW6===",
+        b"MZXW6YQ=",
+        b"MZXW6YTB",
+        b"MZXW6YTBOI======",
+    ]
+    auto b32hex = [
+        b"",
+        b"CO======",
+        b"CPNG====",
+        b"CPNMU===",
+        b"CPNMUOG=",
+        b"CPNMUOJ1",
+        b"CPNMUOJ1E8======",
+    ]
+    for i in range(7):
+        assert base64.b16encode(s=inputs[i]) == b16[i]
+        assert base64.b32encode(s=inputs[i]) == b32[i]
+        assert base64.b32hexencode(s=inputs[i]) == b32hex[i]
+        assert base64.b16decode(s=b16[i]) == inputs[i]
+        assert base64.b32decode(s=b32[i]) == inputs[i]
+        assert base64.b32hexdecode(s=b32hex[i]) == inputs[i]
+    assert base64.b16decode(casefold=True, s="666f") == b"fo"
+    assert base64.b32decode(casefold=True, s="mzxw6===") == b"foo"
+    assert base64.b32hexdecode(casefold=True, s="cpnmu===") == b"foo"
+    assert base64.b32decode(map01="L", s="M1======") == b"b"
+    assert base64.b32decode(map01=b"I", s="M0======") == b"c"
+    for bad in ["666f", "a", "6G", "é"]:
+        try:
+            auto ignored = base64.b16decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["mzxw6===", "M1======", "M0======", "MZXW6==", "MZXW=====", "MZ?W6==="]:
+        try:
+            auto ignored = base64.b32decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["cpnmu===", "CPNMU==", "CPNM=====", "CP?MU==="]:
+        try:
+            auto ignored = base64.b32hexdecode(bad)
+            assert False
+        except ValueError:
+            pass
+    for invalid_map in ["", "IL", "?"]:
+        try:
+            auto ignored = base64.b32decode("M1======", map01=invalid_map)
+            assert False
+        except ValueError:
+            pass
+
+    assert base64.a85encode(b=b"foobar") == b"AoDTs@<)"
+    assert base64.b85encode(b=b"foobar") == b"W^Zp|VR8"
+    assert base64.z85encode(b=b"foobar") == b"w]zP%vr8"
+    assert base64.a85decode(b="AoDTs@<)") == b"foobar"
+    assert base64.b85decode(b="W^Zp|VR8") == b"foobar"
+    assert base64.z85decode(b="w]zP%vr8") == b"foobar"
+    bytes special = bytes([0, 0, 0, 0, 32, 32, 32, 32, 0])
+    assert base64.a85encode(adobe=True, wrapcol=5, b=special) == b"<~z+<\nVdL!!\n~>"
+    assert base64.a85encode(adobe=True, b=b"") == b"<~~>"
+    assert base64.a85encode(b=special, foldspaces=True, pad=True, adobe=True, wrapcol=5) == b"<~zyz\n~>"
+    assert base64.a85decode(b"<~zy!!~>", adobe=True, foldspaces=True) == special
+    assert base64.a85decode(b"z\t\x0by!!~>", adobe=True, foldspaces=True) == special
+    assert base64.a85decode(ignorechars=b"v", b="zv!!") == bytes([0, 0, 0, 0, 0])
+    assert base64.b85encode(pad=True, b=b"foo") == b"W^Zo*"
+    assert base64.b85decode("W^Zo*") == bytes([102, 111, 111, 0])
+    for bad in ["u", "uu", "uuuuu", "v", "!z", "y", "!!\x0c", "é"]:
+        try:
+            auto ignored = base64.a85decode(bad)
+            assert False
+        except ValueError:
+            pass
+    try:
+        auto ignored = base64.a85decode("<~!!", adobe=True)
+        assert False
+    except ValueError:
+        pass
+    for bad in ["0", "~~~~~", "W^Zp| "]:
+        try:
+            auto ignored = base64.b85decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["0", "#####", "w]zP%~"]:
+        try:
+            auto ignored = base64.z85decode(bad)
+            assert False
+        except ValueError:
+            pass
+
 # === case: binary_infer_optional ===
 # Binary expressions infer a generic type argument exactly as bare literals do
 # (#1128), mirroring sema's binary result-type rules. The argument `2 - 5`

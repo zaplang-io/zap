@@ -182,6 +182,34 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("base64", "urlsafe_encode_nopad", &["data"]),
     ("base64", "decode", &["data"]),
     ("base64", "urlsafe_decode", &["data"]),
+    ("base64", "b64encode", &["s", "altchars"]),
+    ("base64", "b64decode", &["s", "altchars", "validate"]),
+    ("base64", "standard_b64encode", &["s"]),
+    ("base64", "standard_b64decode", &["s"]),
+    ("base64", "urlsafe_b64encode", &["s"]),
+    ("base64", "urlsafe_b64decode", &["s"]),
+    ("base64", "encodebytes", &["s"]),
+    ("base64", "decodebytes", &["s"]),
+    ("base64", "b16encode", &["s"]),
+    ("base64", "b16decode", &["s", "casefold"]),
+    ("base64", "b32encode", &["s"]),
+    ("base64", "b32decode", &["s", "casefold", "map01"]),
+    ("base64", "b32hexencode", &["s"]),
+    ("base64", "b32hexdecode", &["s", "casefold"]),
+    (
+        "base64",
+        "a85encode",
+        &["b", "foldspaces", "wrapcol", "pad", "adobe"],
+    ),
+    (
+        "base64",
+        "a85decode",
+        &["b", "foldspaces", "adobe", "ignorechars"],
+    ),
+    ("base64", "b85encode", &["b", "pad"]),
+    ("base64", "b85decode", &["b"]),
+    ("base64", "z85encode", &["b"]),
+    ("base64", "z85decode", &["b"]),
     ("hex", "encode", &["data", "sep", "bytes_per_sep"]),
     ("crypto", "hex", &["data", "sep", "bytes_per_sep"]),
     ("hex", "decode", &["data"]),
@@ -849,6 +877,23 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
     ("threading", "Barrier", "action", SeamDefault::None),
+    ("base64", "b64decode", "altchars", SeamDefault::None),
+    ("base64", "b32decode", "casefold", SeamDefault::Bool(false)),
+    (
+        "base64",
+        "a85encode",
+        "foldspaces",
+        SeamDefault::Bool(false),
+    ),
+    ("base64", "a85encode", "wrapcol", SeamDefault::Int("0")),
+    ("base64", "a85encode", "pad", SeamDefault::Bool(false)),
+    (
+        "base64",
+        "a85decode",
+        "foldspaces",
+        SeamDefault::Bool(false),
+    ),
+    ("base64", "a85decode", "adobe", SeamDefault::Bool(false)),
     ("hex", "encode", "sep", SeamDefault::Omitted),
     ("crypto", "hex", "sep", SeamDefault::Omitted),
     ("bytes", "hex", "sep", SeamDefault::Omitted),
@@ -940,10 +985,16 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
         .map(|(_, _, _, d)| *d)
 }
 
-/// The declared positional parameter names of a seam method, or `None` when the
-/// method has no registered signature (then the caller keeps the legacy
-/// positional-only behavior). The `(module, method)` key is the seam registry
-/// name the dispatch uses.
+/// Index where a method's keyword-only tail begins, if any.
+pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
+    match (module, method) {
+        ("base64", "a85encode" | "a85decode") => Some(1),
+        _ => None,
+    }
+}
+
+/// The declared parameter names of a seam method, or `None` when the method
+/// has no registered signature and uses the legacy positional-only behavior.
 pub fn seam_method_params(module: &str, method: &str) -> Option<&'static [&'static str]> {
     SEAM_METHOD_SIGS
         .iter()

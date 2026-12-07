@@ -5,20 +5,20 @@
  * crates/codegen/FOLDER_ARCHITECTURE.md for the add-a-fragment checklist.
  */
 /* ===========================================================================
- * bytes + base64 (ticket #337). `bytes` reuses the ZapStr length-prefixed
- * byte buffer; these entry points give it byte-wise indexing/slicing/decoding,
- * construction from a list of ints, and the base64 transfer codecs. Every
+ * `bytes` (ticket #337) reuses the ZapStr length-prefixed byte buffer.
+ * These entry points provide byte-wise indexing, slicing, decoding and
+ * construction from a list of ints. Every
  * result is a freshly allocated ZapStr over a pointer-free leaf buffer, so the
  * precise collector traces it correctly. `bytes` and `str` share the ZapStr
  * object — the only runtime distinction is these byte-wise helpers.
  * =========================================================================== */
 
-/* Raise a catchable Zap exception carrying `msg` (so a bad codec input behaves
+/* Raise a catchable ValueError carrying `msg` (so a bad codec input behaves
  * like `raise`: a `try/except` can catch it, and an uncaught one exits 1 with
  * the message, ticket #337). Never returns. */
 __attribute__((noreturn)) static void zap_bytes_raise(const char *msg) {
-    zap_panic(zap_str_new(msg, (int64_t)strlen(msg)));
-    abort(); /* unreachable: zap_panic unwinds and never returns */
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    abort(); /* unreachable after unwinding */
 }
 
 /* b[i] -> the byte at byte index `i` as an int64 in 0..=255. Negative indices
@@ -71,7 +71,7 @@ void *zap_bytes_slice(void *bp, int64_t lo, int64_t hi, int64_t step, int64_t ha
 }
 
 /* bytes([...]): build bytes from a list of int64 element words, each validated
- * to lie in 0..=255 (Python raises ValueError; v1 faults). */
+ * to lie in 0..=255 (raises ValueError). */
 void *zap_bytes_from_list(void *lp) {
     ZapList *l = (ZapList *)lp;
     int64_t n = l->len;
@@ -480,108 +480,4 @@ void *zap_bytes_translate(void *sp, void *tp, void *dp, int64_t has_delete) {
         }
     }
     return zap_str_adopt(buf, outlen);
-}
-
-/* ---- base64 (RFC 4648) ---- */
-static const char ZAP_B64_STD[65] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-static const char ZAP_B64_URL[65] =
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-
-/* encode(data, urlsafe, pad) -> str. `urlsafe` picks the `-_` alphabet; `pad`
- * adds the `=` padding to a multiple of 4 chars. */
-void *zap_base64_encode(void *bp, int64_t urlsafe, int64_t pad) {
-    const ZapStr *b = (const ZapStr *)bp;
-    const unsigned char *d = (const unsigned char *)b->data;
-    int64_t n = b->len;
-    const char *alpha = urlsafe ? ZAP_B64_URL : ZAP_B64_STD;
-    int64_t groups = (n + 2) / 3;
-    char *out = (char *)zap_buf(groups * 4 + 1);
-    int64_t o = 0;
-    int64_t i = 0;
-    while (i + 3 <= n) {
-        uint32_t v =
-            ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8) | (uint32_t)d[i + 2];
-        out[o++] = alpha[(v >> 18) & 0x3F];
-        out[o++] = alpha[(v >> 12) & 0x3F];
-        out[o++] = alpha[(v >> 6) & 0x3F];
-        out[o++] = alpha[v & 0x3F];
-        i += 3;
-    }
-    int64_t rem = n - i;
-    if (rem == 1) {
-        uint32_t v = (uint32_t)d[i] << 16;
-        out[o++] = alpha[(v >> 18) & 0x3F];
-        out[o++] = alpha[(v >> 12) & 0x3F];
-        if (pad) {
-            out[o++] = '=';
-            out[o++] = '=';
-        }
-    } else if (rem == 2) {
-        uint32_t v = ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8);
-        out[o++] = alpha[(v >> 18) & 0x3F];
-        out[o++] = alpha[(v >> 12) & 0x3F];
-        out[o++] = alpha[(v >> 6) & 0x3F];
-        if (pad) {
-            out[o++] = '=';
-        }
-    }
-    return zap_str_adopt(out, o);
-}
-
-/* The 6-bit value of a base64 character, or -1. Accepts both the standard
- * (`+`/`/`) and URL-safe (`-`/`_`) alphabets, so decode is lenient about which
- * variant it is given. */
-static int zap_b64_val(unsigned char c) {
-    if (c >= 'A' && c <= 'Z') {
-        return c - 'A';
-    }
-    if (c >= 'a' && c <= 'z') {
-        return c - 'a' + 26;
-    }
-    if (c >= '0' && c <= '9') {
-        return c - '0' + 52;
-    }
-    if (c == '+' || c == '-') {
-        return 62;
-    }
-    if (c == '/' || c == '_') {
-        return 63;
-    }
-    return -1;
-}
-
-/* decode(s, urlsafe) -> bytes. Padding is optional (the bit count drives the
- * output), ASCII whitespace/newlines are skipped, and an invalid character
- * faults. The `urlsafe` flag is accepted for API symmetry; both alphabets are
- * always decoded. */
-void *zap_base64_decode(void *sp, int64_t urlsafe) {
-    (void)urlsafe;
-    const ZapStr *s = (const ZapStr *)sp;
-    const unsigned char *d = (const unsigned char *)s->data;
-    int64_t n = s->len;
-    unsigned char *out = (unsigned char *)zap_buf((n / 4 + 1) * 3 + 3);
-    int64_t o = 0;
-    uint32_t acc = 0;
-    int bits = 0;
-    for (int64_t i = 0; i < n; i++) {
-        unsigned char c = d[i];
-        if (c == '=') {
-            break;
-        }
-        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') {
-            continue;
-        }
-        int v = zap_b64_val(c);
-        if (v < 0) {
-            zap_bytes_raise("base64.decode: invalid character");
-        }
-        acc = (acc << 6) | (uint32_t)v;
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out[o++] = (unsigned char)((acc >> bits) & 0xFF);
-        }
-    }
-    return zap_str_adopt((char *)out, o);
 }

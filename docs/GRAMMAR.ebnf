@@ -31,6 +31,11 @@
    accept bound keyword arguments. OS error fields use attribute access in a
    typed except arm. The stdlib contract is recorded in decisions/stdlib/.
 
+   The Base-N codecs (#1923) use the existing qualified call and
+   keyword-argument syntax: base64.b64decode(s, validate=True) and
+   base64.a85encode(b, adobe=True) introduce no grammar productions.
+   Ascii85 options are keyword-only, enforced by seam argument binding.
+
    Notation:
      ::=        definition
      |          alternation

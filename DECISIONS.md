@@ -39,6 +39,7 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 
 | Governing (newer) | What it changes | Affected (older) |
 |---|---|---|
+| [#1923](decisions/stdlib/1923-base64-parity.md) | Base-N codecs, decoder validation, and typed input errors | D-0056, D-0133 |
 | [#1931](decisions/lang/1931-binary-hex-methods.md) | hex methods and whitespace-aware binary constructors | D-0056 |
 | [#1932](decisions/stdlib/1932-hex-separators-and-buffers.md) | grouped hex encoding and bytes-like inputs for the hex codecs and crypto aliases | D-0056, D-0133 |
 | D-0188 ★ | `eigvals` returns `array[complex]` (was `list[complex]`, a stopgap); general-matrix `eig` implemented (was deferred) | D-0185 |
@@ -6126,7 +6127,9 @@ that lower to the existing `zap_hex_encode`/`zap_hex_decode`/`zap_base64_encode`
 (urlsafe, no padding)/`zap_base64_decode` runtime — **no new C** — surfacing them
 where a caller holding a digest as `bytes` expects them (the gap flagged by the
 raw-HMAC work #153). `unhex`/`b64url_decode` raise a catchable error on malformed
-input; `hex`/`b64url_encode` never throw.
+input; `hex`/`b64url_encode` never throw. The
+[Base-N decision (#1923)](decisions/stdlib/1923-base64-parity.md) specifies the
+current decoder validation and `ValueError` contract.
 
 Across both KDF-family decisions (D-0132, D-0133) the KDFs/HMAC accept the SHA
 family by name and reject unknown names and bad arguments with catchable

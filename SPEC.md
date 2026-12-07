@@ -2550,7 +2550,48 @@ HTTP `Date`, and similar, from a UTC `DateTime` without run-time string slicing.
 `base64.encode(data)` (standard, padded) plus `encode_nopad`, `urlsafe_encode`
 and `urlsafe_encode_nopad` cover the standard and URL-safe alphabets with and
 without `=` padding; `base64.decode(s)` and `base64.urlsafe_decode(s)` return
-`bytes` and tolerate missing padding (both accept either alphabet).
+`bytes` and skip ASCII space, tab, CR and LF. A final group may omit all
+padding. If any padding is present, it must be complete and terminal. A
+one-character final group, misplaced padding and trailing data raise
+`ValueError`. The standard decoder rejects `-` and `_`; the URL-safe
+decoder also accepts `+` and `/`.
+
+`base64.b64encode(s, altchars=None)` accepts bytes and returns padded bytes.
+`base64.b64decode(s, altchars=None, validate=False)` accepts bytes or ASCII
+text and returns bytes. Both accept a two-byte `altchars` override for `+/`.
+The default decoder discards non-alphabet octets and stops at valid terminal
+padding. Strict validation rejects non-alphabet octets (including whitespace),
+misplaced padding, and trailing data. Both require complete padding for a
+partial final group and raise `ValueError` on invalid input.
+
+The `standard_b64encode(s)` and `standard_b64decode(s)` forms use the
+standard alphabet. `urlsafe_b64encode(s)` uses `-_`, and
+`urlsafe_b64decode(s)` accepts either alphabet with the same padding and
+discard policy as `b64decode`. `encodebytes(s)` and `decodebytes(s)` accept
+bytes. `encodebytes` emits a newline after each group of up to 76 encoded
+characters, including the last nonempty line, and `decodebytes` uses the
+default standard decoder. All these functions return bytes.
+
+The RFC 4648 `b16encode(s)`, `b32encode(s)`, and `b32hexencode(s)` functions
+encode bytes to uppercase bytes. The matching decoders accept bytes or ASCII
+text. `b16decode(s, casefold=False)`, `b32decode(s, casefold=False, map01=None)`,
+and `b32hexdecode(s, casefold=False)` reject lowercase by default and accept
+it with `casefold=True`. Base32 decoders require complete padding. When
+`map01` is supplied as a one-byte value, standard Base32 maps `0` to `O` and
+`1` to that value (usually `I` or `L`). Base32hex treats digits as part of the
+alphabet. Invalid input raises `ValueError`.
+
+Ascii85, Git Base85 and ZeroMQ Z85 round out the family. The Ascii85 options
+are keyword-only: `a85encode(b, *, foldspaces=False, wrapcol=0, pad=False,
+adobe=False)` and `a85decode(b, *, foldspaces=False, adobe=False,
+ignorechars=b" \t\n\r\x0b")`. Ascii85 encodes four zero bytes as `z` and
+can encode four spaces as `y` with `foldspaces=True`. Adobe decoding requires
+a terminal `~>` and accepts an optional opening `<~`. Ascii85 and
+`b85encode(b, pad=False)` can explicitly pad the input with zero bytes.
+`b85decode(b)`, `z85encode(b)` and `z85decode(b)` take one argument.
+Invalid digits, overflowing groups and one-character final groups raise
+`ValueError` in all three decoders.
+
 `hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
 `hex.decode(data)` returns `bytes` and requires a contiguous, even-length
 sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and
@@ -2563,7 +2604,7 @@ one ASCII character in a `str` or `bytes` value (invalid values raise
 count from the right, negative values count from the left, and `0` disables
 grouping. An omitted separator disables grouping; supplying `bytes_per_sep`
 without a separator is a compile error, since grouping needs a delimiter.
-Malformed strict decode input raises a catchable exception.
+Malformed strict decode input raises a catchable `ValueError`.
 
 `bytes.hex()`, `bytearray.hex()`, and `bytesview.hex()` share the encoder
 and its optional positional or keyword grouping arguments. `bytes.fromhex(s)`

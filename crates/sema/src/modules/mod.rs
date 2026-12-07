@@ -287,6 +287,17 @@ pub(super) fn bind_seam_args(
 ) -> Vec<Arg> {
     use zapc_syntax::ast::ArgSpread;
 
+    let first_extra_pos = zapc_syntax::seam_sigs::seam_keyword_only_start(module, method)
+        .and_then(|start| args.iter().filter(|a| a.name.is_none()).nth(start));
+    if let Some(arg) = first_extra_pos {
+        checker.error(
+            ErrorCode::ZAP4025,
+            format!("'{module}.{method}' takes options by keyword"),
+            arg.span,
+        );
+        return args.to_vec();
+    }
+
     // Nothing to reorder, or a spread is present → legacy positional path.
     if args.iter().all(|a| a.name.is_none())
         || args.iter().any(|a| !matches!(a.spread, ArgSpread::None))
