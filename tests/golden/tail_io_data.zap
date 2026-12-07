@@ -1229,6 +1229,54 @@ def c14_main():
     print(len(uuid.nanoid("abc", 8)))
     print(len(uuid.nanoid("abc", 0)))
     print(uuid.nanoid("a", 5))
+    # #2156: nanoid draws whole CHARACTERS, not bytes. A single-character
+    # alphabet is the one deterministic NanoID at every UTF-8 width (1/2/3/4
+    # bytes), and the result is always valid UTF-8 of exactly `size` characters.
+    print(uuid.nanoid("Z", 4))
+    print(uuid.nanoid("é", 5))
+    print(uuid.nanoid("♥", 3))
+    print(uuid.nanoid("🙂", 4))
+    # len() is the CHARACTER count for a multibyte / mixed-width alphabet (a
+    # byte-splitting bug would change the codepoint count and so this length).
+    print(len(uuid.nanoid("é", 5)))
+    print(len(uuid.nanoid("αβγ", 8)))
+    print(len(uuid.nanoid("🙂😀🎉", 6)))
+    # size == 0 still yields "" (length 0) for a multibyte alphabet.
+    print(len(uuid.nanoid("é", 0)))
+    # The 1..256 limit counts CHARACTERS: 256 two-byte characters (512 bytes) is
+    # accepted, and the single distinct character makes the output deterministic.
+    print(uuid.nanoid("é" * 256, 4))
+    print(len(uuid.nanoid("é" * 256, 10)))
+    # 257 characters raises the catchable ValueError (byte length is irrelevant).
+    try:
+        auto nano_too_long = uuid.nanoid("é" * 257, 4)
+        print(nano_too_long)
+    except ValueError:
+        print("alphabet-too-long")
+    # An empty alphabet and a negative size keep raising the catchable
+    # ValueError (validation runs before any output is allocated).
+    try:
+        auto nano_empty = uuid.nanoid("", 4)
+        print(nano_empty)
+    except ValueError:
+        print("empty-alphabet")
+    try:
+        auto nano_neg = uuid.nanoid("é", -1)
+        print(nano_neg)
+    except ValueError:
+        print("negative-size")
+    # Every character of a mixed-width result is a whole character of the
+    # alphabet (1/2/3/4-byte), and the count matches the requested size.
+    str nano_alpha = "aé♥🙂"
+    str nano_mix = uuid.nanoid(nano_alpha, 40)
+    assert len(nano_mix) == 40
+    for nch in nano_mix:
+        bool nfound = False
+        for nac in nano_alpha:
+            if nch == nac:
+                nfound = True
+        assert nfound
+    print("membership-ok")
 
 # === case: zlib_checksums ===
 # Golden fixture: zlib.crc32 / zlib.adler32 known vectors (ticket #106).

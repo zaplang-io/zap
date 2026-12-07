@@ -330,6 +330,33 @@ fn nanoid_arities_return_str() {
     assert_ok(&prog("    str s = uuid.nanoid()\n"));
     assert_ok(&prog("    str s = uuid.nanoid(10)\n"));
     assert_ok(&prog("    str s = uuid.nanoid(\"abcdef\", 12)\n"));
+    // A non-ASCII str alphabet is accepted (the runtime selects whole
+    // characters and returns a valid str, #2156).
+    assert_ok(&prog("    str s = uuid.nanoid(\"\u{e9}\", 5)\n"));
+    assert_ok(&prog(
+        "    str s = uuid.nanoid(\"\u{3b1}\u{3b2}\u{3b3}\", 8)\n",
+    ));
+}
+
+#[test]
+fn nanoid_bytes_alphabet_rejected() {
+    // A `bytes` alphabet could type-check while yielding an invalid `str`
+    // (the result is typed `str`); it is now rejected at compile time so the
+    // runtime is never handed bytes that would split a character (#2156).
+    assert_code(
+        &prog("    auto s = uuid.nanoid(b\"\\xff\", 3)\n"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    auto s = uuid.nanoid(b\"abc\", 4)\n"), "ZAP4024");
+    assert_code(
+        &prog("    bytes a = b\"xyz\"\n    auto s = uuid.nanoid(a, 4)\n"),
+        "ZAP4024",
+    );
+    // `bytes` is still accepted by the other uuid entry points (regression
+    // guard that the tightening is scoped to nanoid's alphabet).
+    assert_ok(&prog(
+        "    Uuid u = uuid.from_bytes(b\"0123456789abcdef\")\n",
+    ));
 }
 
 // ---------------------------------------------------------------------------
