@@ -2873,6 +2873,42 @@ def main():\n    \
     }
 
     #[test]
+    fn lower_jit_entry_thunks_get_top_level_handler() {
+        // #2333: every synthetic in-process-JIT entry thunk — not just `main`
+        // and the REPL's `__repl_entry_N`, but the build worker's
+        // `__zap_build_entry` (FFI-7a-2 #2324) — must install the implicit
+        // top-level landing pad routing an uncaught exception to `zap_uncaught`.
+        // Without it the raise unwinds past the runtime's `zap_repl_call` C
+        // catch frame into the Rust JIT host and aborts ("Rust cannot catch
+        // foreign exceptions").
+        for entry in ["__repl_entry_1", "__zap_build_entry"] {
+            let m = lower_ok(&format!("def {entry}():\n    raise \"boom\"\n"));
+            let text = format!("{m}");
+            assert!(
+                text.contains("call @zap_uncaught"),
+                "JIT entry `{entry}` must carry the top-level handler, text:\n{text}"
+            );
+        }
+
+        // A plain user function is NOT an entry thunk: its uncaught raise must
+        // propagate to its caller (no top-level handler planted in the callee,
+        // or it would swallow exceptions the caller means to catch).
+        let m = lower_ok(
+            "def helper():\n    raise \"boom\"\n\
+             def main():\n    helper()\n",
+        );
+        let text = format!("{m}");
+        let helper_body = text
+            .split("func @")
+            .find(|chunk| chunk.starts_with("helper("))
+            .expect("helper function in lowered text");
+        assert!(
+            !helper_body.contains("call @zap_uncaught"),
+            "a plain function must not carry the top-level handler, text:\n{text}"
+        );
+    }
+
+    #[test]
     fn lower_raise_from_sets_cause() {
         // #604 (D-0103): `raise E(...) from e` records the cause on the new
         // exception via `zap_exception_set_cause` before it unwinds, reusing the
