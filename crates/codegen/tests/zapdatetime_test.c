@@ -608,8 +608,32 @@ static void test_time_numeric(void) {
                  ZAP_EXC_OVERFLOW_ERROR, "range");
 }
 
+static void test_time_sleep_and_unit_bounds(void) {
+    CHECK_I64(zap_time_seconds_to_ns(INT64_MAX / 1000000000), 9223372036000000000LL);
+    CHECK_I64(zap_time_seconds_to_ns(INT64_MIN / 1000000000), -9223372036000000000LL);
+    CHECK_I64(zap_time_millis_to_ns(INT64_MAX / 1000000), 9223372036854000000LL);
+    CHECK_I64(zap_time_millis_to_ns(INT64_MIN / 1000000), -9223372036854000000LL);
+    CHECK_I64(zap_time_micros_to_ns(INT64_MAX / 1000), 9223372036854775000LL);
+    CHECK_I64(zap_time_micros_to_ns(INT64_MIN / 1000), -9223372036854775000LL);
+    CHECK_RAISES(zap_time_seconds_to_ns(INT64_MAX / 1000000000 + 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_seconds_to_ns(INT64_MIN / 1000000000 - 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_millis_to_ns(INT64_MAX / 1000000 + 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_millis_to_ns(INT64_MIN / 1000000 - 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_micros_to_ns(INT64_MAX / 1000 + 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_micros_to_ns(INT64_MIN / 1000 - 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_sleep_cancellable_ns(-1), ZAP_EXC_VALUE_ERROR, "non-negative");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(-0.1), ZAP_EXC_VALUE_ERROR, "non-negative");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(NAN), ZAP_EXC_VALUE_ERROR, "NaN");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(INFINITY), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(-INFINITY), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(9223372037.0), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_OK(zap_time_sleep_cancellable_ns(0));
+    CHECK_OK(zap_time_sleep_cancellable_seconds(-0.0));
+}
+
 int main(void) {
     test_time_numeric();
+    test_time_sleep_and_unit_bounds();
     test_1741_formatter_safety();
     test_1746_validation();
     test_1745_subsecond();

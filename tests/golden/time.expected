@@ -19,7 +19,8 @@ negative fired
 1
 1
 == case: time_sleep_edge ==
-zero/neg returned
+native invalid sleeps: 7
+coroutine invalid sleeps: 7
 huge deadline cancelled promptly
 == case: time_sleep_many ==
 all slept: 200
@@ -47,3 +48,5 @@ True
 bigint overflow
 negative bigint overflow
 unsigned overflow
+== case: time_unit_overflow ==
+unit overflows: 3

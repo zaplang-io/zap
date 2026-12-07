@@ -36,7 +36,7 @@ The blocking `nanosleep` remains only for a **native thread** (`main`, not on an
 M) and for platforms without the epoll poller (non-Linux v1), where
 `zap_time_timer_wait` returns `ZAP_POLL_CLOSED` and the caller blocks. Resolution
 on the parked path stays millisecond-class; the native-thread path stays
-nanosecond-exact. `ns <= 0` on a coroutine is a cooperative checkpoint. The
+nanosecond-exact. `ns == 0` on a coroutine is a cooperative checkpoint. The
 `time.sleep*` surface is unchanged.
 
 ## Rationale
@@ -84,3 +84,5 @@ Alternatives rejected:
 
 <!-- Related: decisions/runtime/1357-cancellable-coroutine-sleep.md (the in-scope
      cancellable park this generalizes). -->
+
+[#1883](https://github.com/zaplang-io/zap/issues/1883) adds validation before any wait or checkpoint. Negative lengths and NaN raise `ValueError`. Infinite seconds and positive lengths outside the signed nanosecond range raise `OverflowError`.

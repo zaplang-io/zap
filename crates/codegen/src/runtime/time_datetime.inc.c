@@ -93,11 +93,25 @@ void zap_time_sleep_ns(int64_t ns) {
     }
     zap_leave_blocking();
 }
-void zap_time_sleep_seconds(double s) {
-    if (s <= 0.0) {
-        return;
+static int64_t zap_sleep_seconds_to_ns(double seconds) {
+    if (isnan(seconds)) {
+        zap_dt_raise_value("sleep length cannot be NaN");
+        return 0;
     }
-    zap_time_sleep_ns((int64_t)(s * 1e9));
+    double ns = ceil(seconds * 1e9);
+    if (ns <= -0x1p63 || ns >= 0x1p63) {
+        zap_dt_raise_overflow("sleep length exceeds int64 nanosecond range");
+        return 0;
+    }
+    if (seconds < 0) {
+        zap_dt_raise_value("sleep length must be non-negative");
+        return 0;
+    }
+    return (int64_t)ns;
+}
+
+void zap_time_sleep_seconds(double s) {
+    zap_time_sleep_ns(zap_sleep_seconds_to_ns(s));
 }
 
 /* --- cancellable, scheduler-aware sleep (#1357, generalized #1360) ---
@@ -116,11 +130,15 @@ void zap_time_sleep_seconds(double s) {
  * The wake rides the poller's epoll tick, so resolution is MILLISECOND-class.
  * The blocking `zap_time_sleep_ns` path stays nanosecond-exact and is the
  * fallback where there is no M to free or no cooperative timer: a native thread
- * (`main`), or a platform without the epoll poller (non-Linux v1). `ns <= 0` on
+ * (`main`), or a platform without the epoll poller (non-Linux v1). `ns == 0` on
  * a coroutine is a cooperative checkpoint (observe a pending cancel, then yield
  * once), not a silent no-op, so a tight `sleep(0)` loop both cancels promptly
  * and lets siblings progress. */
 void zap_time_sleep_cancellable_ns(int64_t ns) {
+    if (ns < 0) {
+        zap_dt_raise_value("sleep length must be non-negative");
+        return;
+    }
     M *m = cur_m;
     G *g = m ? m->current : NULL;
     if (!g) {
@@ -129,7 +147,7 @@ void zap_time_sleep_cancellable_ns(int64_t ns) {
         zap_time_sleep_ns(ns);
         return;
     }
-    if (ns <= 0) {
+    if (ns == 0) {
         zap_checkpoint(); /* cancel-or-yield; never a no-op on a coroutine */
         return;
     }
@@ -150,18 +168,8 @@ void zap_time_sleep_cancellable_ns(int64_t ns) {
     /* ZAP_POLL_TIMEOUT: the deadline passed — normal wake, return. */
 }
 
-/* Seconds entry for the cancellable sleep (mirrors `zap_time_sleep_seconds`).
- * A non-positive or non-finite request routes through the ns path so it still
- * acts as a checkpoint inside a scope; a huge request is clamped to the max
- * nanosecond count to avoid undefined `double`->`int64` conversion. */
-void zap_time_sleep_cancellable_seconds(double s) {
-    if (!(s > 0.0)) { /* <= 0 or NaN */
-        zap_time_sleep_cancellable_ns(0);
-        return;
-    }
-    double ns = s * 1e9;
-    int64_t ins = (ns >= 9.2e18) ? INT64_MAX : (int64_t)ns;
-    zap_time_sleep_cancellable_ns(ins);
+void zap_time_sleep_cancellable_seconds(double seconds) {
+    zap_time_sleep_cancellable_ns(zap_sleep_seconds_to_ns(seconds));
 }
 
 /* --- one-shot timer channel: `time.after(d) -> channel[int64]` (#1395) ---
@@ -234,9 +242,18 @@ void *zap_time_after(int64_t ns) {
 }
 
 /* --- duration unit constructors (-> nanoseconds) --- */
-int64_t zap_time_seconds_to_ns(int64_t s) { return s * 1000000000LL; }
-int64_t zap_time_millis_to_ns(int64_t ms) { return ms * 1000000LL; }
-int64_t zap_time_micros_to_ns(int64_t us) { return us * 1000LL; }
+static int64_t zap_time_scale_to_ns(int64_t value, int64_t scale) {
+    int64_t ns;
+    if (__builtin_mul_overflow(value, scale, &ns)) {
+        zap_dt_raise_overflow("duration exceeds int64 nanosecond range");
+        return 0;
+    }
+    return ns;
+}
+
+int64_t zap_time_seconds_to_ns(int64_t s) { return zap_time_scale_to_ns(s, 1000000000); }
+int64_t zap_time_millis_to_ns(int64_t ms) { return zap_time_scale_to_ns(ms, 1000000); }
+int64_t zap_time_micros_to_ns(int64_t us) { return zap_time_scale_to_ns(us, 1000); }
 
 /* --- duration unit converters (nanoseconds -> unit as float) --- */
 double zap_time_ns_to_seconds(int64_t ns) { return (double)ns / 1e9; }
