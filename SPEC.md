@@ -2553,7 +2553,17 @@ without `=` padding; `base64.decode(s)` and `base64.urlsafe_decode(s)` return
 `bytes` and skip ASCII space, tab, CR and LF. A final group may omit all
 padding. If any padding is present, it must be complete and terminal. A
 one-character final group, misplaced padding and trailing data raise
-`ValueError`.
+`ValueError`. The standard decoder rejects `-` and `_`; the URL-safe
+decoder also accepts `+` and `/`.
+
+`base64.b64encode(s, altchars=None)` accepts bytes and returns padded bytes.
+`base64.b64decode(s, altchars=None, validate=False)` accepts bytes or ASCII
+text and returns bytes. Both accept a two-byte `altchars` override for `+/`.
+The default decoder discards non-alphabet octets and stops at valid terminal
+padding. Strict validation rejects non-alphabet octets (including whitespace),
+misplaced padding, and trailing data. Both require complete padding for a
+partial final group and raise `ValueError` on invalid input.
+
 `hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
 `hex.decode(data)` returns `bytes` and requires a contiguous, even-length
 sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and

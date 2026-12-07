@@ -76,8 +76,58 @@ static void test_legacy_base64(void) {
     }
 }
 
+static void expect_python_failure(const ZapStr *s, const ZapStr *altchars,
+                                  int validate, int is_text) {
+    if (setjmp(thrown) == 0) {
+        zap_base64_b64decode((void *)s, (void *)altchars, validate, is_text);
+        abort();
+    }
+}
+
+static void test_python_base64(void) {
+    ZapStr *alt = STR("!@");
+    EXPECT(zap_base64_b64encode(STR("\xfb\xff"), alt), "!@8=");
+    EXPECT(zap_base64_b64encode(STR("\xfb\xff"), STR("\0\xff")), "\0\xff" "8=");
+    EXPECT(zap_base64_b64decode(STR("!@8="), alt, 1, 1), "\xfb\xff");
+    EXPECT(zap_base64_b64decode(STR("+/8="), alt, 1, 1), "\xfb\xff");
+    EXPECT(zap_base64_b64decode(STR("\0\xff" "8="), STR("\0\xff"), 1, 0), "\xfb\xff");
+    EXPECT(zap_base64_b64decode(STR("Zm9v!"), NULL, 0, 1), "foo");
+    EXPECT(zap_base64_b64decode(STR("Zm9v\fYmFy"), NULL, 0, 1), "foobar");
+    EXPECT(zap_base64_b64decode(STR("Zm9v\xff"), NULL, 0, 0), "foo");
+    EXPECT(zap_base64_b64decode(STR("=Zm=9v"), NULL, 0, 1), "foo");
+    EXPECT(zap_base64_b64decode(STR("Zg=\n=Zm9v!"), NULL, 0, 1), "f");
+    EXPECT(zap_base64_b64decode(STR("Zg=="), NULL, 1, 1), "f");
+    EXPECT(zap_base64_b64decode(STR(""), NULL, 1, 1), "");
+    expect_python_failure(STR("Zm9v\xff"), NULL, 0, 1);
+    expect_python_failure(STR("Zg==\xff"), NULL, 0, 1);
+    expect_python_failure(STR("Zg=="), STR(""), 0, 1);
+    expect_python_failure(STR("Zg=="), STR("-"), 0, 1);
+    expect_python_failure(STR("Zg=="), STR("-_!"), 0, 1);
+    const ZapStr invalid_in_both[] = {
+        *STR("Z"), *STR("Zm9vY"), *STR("A==="), *STR("Zg"), *STR("Zg="), *STR("-_8="),
+    };
+    for (size_t i = 0; i < sizeof(invalid_in_both) / sizeof(invalid_in_both[0]); i++) {
+        expect_python_failure(&invalid_in_both[i], NULL, 0, 0);
+        expect_python_failure(&invalid_in_both[i], NULL, 1, 0);
+    }
+    const ZapStr strict_only[] = {
+        *STR("=Zm9v"), *STR("Zm=9v"), *STR("Zg==!!!!"), *STR("Zg==Zm9v"), *STR("Zg==="),
+        *STR("Zm9v="), *STR("Zm9v\n"), *STR("Zm9v "), *STR("Zm9v\t"), *STR("Zm9v\r"),
+        *STR("Zm9v\f"), *STR("Zm9v\0"),
+    };
+    for (size_t i = 0; i < sizeof(strict_only) / sizeof(strict_only[0]); i++) {
+        expect_python_failure(&strict_only[i], NULL, 1, 0);
+    }
+
+    expect_legacy_failure(STR("-_8="), 0);
+    expect_legacy_failure(STR("+_8="), 0);
+    EXPECT(zap_base64_decode(STR("+_8="), 1), "\xfb\xff");
+    EXPECT(zap_base64_decode(STR("+/8="), 1), "\xfb\xff");
+}
+
 int main(void) {
     test_legacy_base64();
+    test_python_base64();
     for (size_t i = 0; i < allocation_count; i++) {
         free(allocations[i]);
     }

@@ -46,6 +46,44 @@ def c0_main():
         except ValueError:
             pass
 
+    bytes custom = base64.b64encode(altchars=b"!@", s=bytes([251, 255]))
+    assert custom == b"!@8="
+    assert base64.b64decode(custom, altchars=b"!@", validate=True) == bytes([251, 255])
+    assert base64.b64decode(validate=True, s="Zg==") == b"f"
+    assert base64.b64decode("Zm9v!\x0cYmFy") == b"foobar"
+    assert base64.b64decode("=Zm=9v") == b"foo"
+    assert base64.b64decode("Zg==Zm9v") == b"f"
+    for bad in ["Zm9v!", "Zm9v\n", "=Zm9v", "Zm=9v", "Zg==!!!!", "Zg==Zm9v", "Zg===", "-_8="]:
+        try:
+            auto ignored = base64.b64decode(bad, validate=True)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["Z", "Zm9vY", "A===", "Zg", "Zg=", "-_8=", "Zm9vé"]:
+        try:
+            auto ignored = base64.b64decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for alt in [b"", b"?", b"???"]:
+        try:
+            auto ignored = base64.b64encode(b"", altchars=alt)
+            assert False
+        except ValueError:
+            pass
+        try:
+            auto ignored = base64.b64decode("", altchars=alt)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["-_8=", "+_8="]:
+        try:
+            auto ignored = base64.decode(bad)
+            assert False
+        except ValueError:
+            pass
+    assert base64.urlsafe_decode("+_8=") == bytes([251, 255])
+
 # === case: binary_infer_optional ===
 # Binary expressions infer a generic type argument exactly as bare literals do
 # (#1128), mirroring sema's binary result-type rules. The argument `2 - 5`

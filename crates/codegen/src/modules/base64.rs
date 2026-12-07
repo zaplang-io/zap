@@ -1,9 +1,6 @@
 //! `base64` module — runtime-symbol declarations (ticket #337, D-0056).
 //!
-//! The C implementations live in the base64/hex section of `zaprt.c`. All
-//! `str`/`bytes` values are `ZapStr*` pointers:
-//!   - `zap_base64_encode(data, urlsafe, pad) -> str`
-//!   - `zap_base64_decode(s, urlsafe) -> bytes`
+//! Runtime codecs use the shared `ZapStr*` representation of str and bytes.
 
 use inkwell::AddressSpace;
 
@@ -20,4 +17,14 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     // (s, urlsafe) -> bytes
     cg.declare_rt("zap_base64_decode", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_base64_b64encode",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_base64_b64decode",
+        &[p.into(), p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
 }

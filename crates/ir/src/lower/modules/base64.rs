@@ -1,13 +1,10 @@
 //! `base64` module — lowering facet (ticket #337, D-0056).
 //!
-//! Emits `zap_base64_encode(data, urlsafe, pad)` / `zap_base64_decode(s,
-//! urlsafe)` (implemented in `zaprt.c`). `str`/`bytes` arguments are already a
-//! `ZapStr*`, so they pass straight through; the `urlsafe`/`pad` selectors are
-//! `i64` constants. Encode results are `str` (`Ptr`); decode results are
-//! `bytes` (`Ty::Bytes`). Sema has type-checked these calls.
+//! Lower the Base64 seam to the runtime codecs in `base64.inc.c`.
 
 use zapc_syntax::ast;
 
+use super::support::call_ret;
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -17,11 +14,50 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     lower,
 };
 
+fn ptr_or_null(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<Value, LowerError> {
+    if let Some(arg) = arg.filter(|arg| !matches!(arg.value, ast::Expr::None(_))) {
+        return Ok(lowerer.expr(&arg.value)?.0);
+    }
+    let dest = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::NullConst { dest });
+    Ok(dest)
+}
+
+fn int_or(
+    lowerer: &mut FnLower,
+    arg: Option<&ast::Arg>,
+    default: i64,
+) -> Result<Value, LowerError> {
+    if let Some(arg) = arg {
+        let (value, ty) = lowerer.expr(&arg.value)?;
+        return Ok(lowerer.coerce(value, ty, Ty::I64));
+    }
+    Ok(lowerer.iconst(Ty::I64, default))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if matches!(method, "b64encode" | "b64decode") {
+        let data_arg = args
+            .first()
+            .ok_or_else(|| err("base64 codec requires data"))?;
+        let (data, ty) = lowerer.expr(&data_arg.value)?;
+        let altchars = ptr_or_null(lowerer, args.get(1))?;
+        let (func, runtime_args) = if method == "b64encode" {
+            ("zap_base64_b64encode", vec![data, altchars])
+        } else {
+            let validate = int_or(lowerer, args.get(2), 0)?;
+            let is_text = lowerer.iconst(Ty::I64, i64::from(ty == Ty::Ptr));
+            (
+                "zap_base64_b64decode",
+                vec![data, altchars, validate, is_text],
+            )
+        };
+        return Ok(Some(call_ret(lowerer, func, runtime_args, Ty::Bytes, true)));
+    }
     // Each method is `(runtime selectors, result type)`: encoders pick the
     // alphabet (urlsafe) and padding; decoders pick only the alphabet.
     let (urlsafe, pad, decode) = match method {

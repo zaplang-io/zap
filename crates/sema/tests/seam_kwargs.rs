@@ -3480,3 +3480,28 @@ fn os_open_unknown_keyword_rejected() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn base64_python_alphabet_and_validation_keywords() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.b64encode(altchars=b"-_", s=b"foo")
+    bytes b = base64.b64decode(validate=True, s="Zm9v")
+    bytes c = base64.b64decode(b, None, False)
+    bytes d = base64.b64decode(s=a, altchars=b"-_")
+    bytes e = base64.b64encode(s=d, altchars=None)
+"#,
+    ));
+    for (call, code) in [
+        (r#"base64.b64encode(data=b"foo")"#, "ZAP4023"),
+        (r#"base64.b64decode("Zg==", bogus=True)"#, "ZAP4023"),
+        (r#"base64.b64decode("Zg==", s="Zg==")"#, "ZAP4023"),
+        ("base64.b64decode(validate=True)", "ZAP4025"),
+        (r#"base64.b64decode("Zg==", validate=1)"#, "ZAP4024"),
+        (r#"base64.b64decode("Zg==", validate=None)"#, "ZAP4024"),
+        (r#"base64.b64encode("foo")"#, "ZAP4024"),
+        (r#"base64.b64encode(b"foo", altchars="-_")"#, "ZAP4024"),
+        ("base64.b64decode(None)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    auto result = {call}\n")), code);
+    }
+}
