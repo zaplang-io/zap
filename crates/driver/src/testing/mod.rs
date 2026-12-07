@@ -301,6 +301,8 @@ mod run_impl {
             false,
             zapc_ir::FpPolicy::default(),
             loc,
+            // The `@test` harness binary links no executable `build.zap` inputs.
+            &zapc_codegen::LinkInputs::default(),
         ) {
             results.push(file_error(&display, format!("codegen error: {e}")));
             return;
