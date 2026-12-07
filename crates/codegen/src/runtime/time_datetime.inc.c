@@ -14,6 +14,31 @@
  * <errno.h> are included near the top of this file.
  * =========================================================================== */
 
+static void zap_dt_raise_value(const char *msg);
+static void zap_dt_raise_overflow(const char *msg);
+
+int64_t zap_time_unsigned_to_i64(uint64_t value) {
+    if (value > INT64_MAX) {
+        zap_dt_raise_overflow("time integer exceeds int64 range");
+        return 0;
+    }
+    return (int64_t)value;
+}
+
+int64_t zap_time_fraction_to_ns(double value, int64_t scale) {
+    if (isnan(value)) {
+        zap_dt_raise_value("time value cannot be NaN");
+        return 0;
+    }
+    double ns = value * (double)scale;
+    /* INT64_MAX rounds up to 2^63 as a double. The upper bound is exclusive. */
+    if (ns < -0x1p63 || ns >= 0x1p63) {
+        zap_dt_raise_overflow("time value exceeds int64 nanosecond range");
+        return 0;
+    }
+    return (int64_t)ns;
+}
+
 /* --- clocks --- */
 int64_t zap_time_monotonic_ns(void) {
     struct timespec ts;

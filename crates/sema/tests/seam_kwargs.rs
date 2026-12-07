@@ -3586,3 +3586,51 @@ fn base64_base85_keywords_and_defaults() {
         assert_code(&prog(&format!("    auto result = {call}\n")), code);
     }
 }
+
+#[test]
+fn time_numeric_domains() {
+    for method in [
+        "sleep", "sleep_ns", "seconds", "millis", "micros", "nanos", "since",
+    ] {
+        for value in [
+            "1",
+            "int8(1)",
+            "int16(1)",
+            "int32(1)",
+            "int64(1)",
+            "uint8(1)",
+            "uint16(1)",
+            "uint32(1)",
+            "uint64(1)",
+            "bigint(1)",
+        ] {
+            assert_ok(&prog(&format!("    time.{method}({value})\n")));
+        }
+        for value in ["1.5", "float32(1.5)", "float64(1.5)"] {
+            let src = prog(&format!("    time.{method}({value})\n"));
+            if matches!(method, "sleep_ns" | "nanos" | "since") {
+                assert_code(&src, "ZAP4024");
+            } else {
+                assert_ok(&src);
+            }
+        }
+        for value in ["complex(1.0, 2.0)", "True", "\"1\""] {
+            assert_code(&prog(&format!("    time.{method}({value})\n")), "ZAP4024");
+        }
+    }
+}
+
+#[test]
+fn compress_levels_require_integers() {
+    for module in ["zlib", "gzip"] {
+        assert_ok(&prog(&format!(
+            "    {module}.compress(b\"x\", bigint(5))\n"
+        )));
+        for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)"] {
+            assert_code(
+                &prog(&format!("    {module}.compress(b\"x\", level={level})\n")),
+                "ZAP4024",
+            );
+        }
+    }
+}

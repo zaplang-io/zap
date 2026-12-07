@@ -323,6 +323,31 @@ def c13_main():
         case guard = <-time.after(time.millis(500)):
             print("stopped")
 
+def time_numeric_arguments():
+    print(time.seconds(1.5).nanos)
+    print(time.millis(float32(1.5)).nanos)
+    print(time.micros(-2.5).nanos)
+    print(time.micros(0.0015).nanos)
+    bigint b = 5
+    print(time.seconds(b).nanos, time.millis(b).nanos, time.micros(b).nanos)
+    print(time.nanos(b).nanos)
+    time.sleep(bigint(0))
+    time.sleep_ns(bigint(0))
+    print(time.since(bigint(time.monotonic_ns())).nanos >= 0)
+    try:
+        time.nanos(bigint("9223372036854775808"))
+    except OverflowError:
+        print("bigint overflow")
+    try:
+        time.nanos(bigint("-9223372036854775809"))
+    except OverflowError:
+        print("negative bigint overflow")
+    try:
+        time.nanos(uint64(bigint("9223372036854775808")))
+    except OverflowError:
+        print("unsigned overflow")
+
+
 def main():
     print("== case: time_after_exit_no_stall ==")
     c0_main()
@@ -352,3 +377,5 @@ def main():
     c12_main()
     print("== case: time_ticker_stop ==")
     c13_main()
+    print("== case: time_numeric_arguments ==")
+    time_numeric_arguments()

@@ -1,5 +1,5 @@
-/* zapbigint_test.c — standalone unit test for the bigint <-> unsigned-integer
- * runtime conversions added for zaplang-io/zap#2283. The `ZapBigInt` core lives
+/* zapbigint_test.c — standalone unit test for bigint conversions to and from
+ * signed and unsigned 64-bit integers (#1882, #2283). The `ZapBigInt` core lives
  * in the monolithic `crates/codegen/src/zaprt.c` (not a runtime .inc.c
  * fragment), so the functions under test are reproduced VERBATIM below behind a
  * malloc-backed `zap_buf` and a longjmp `zap_panic_typed` stub, then exercised
@@ -92,6 +92,21 @@ void *zap_bigint_from_u64(uint64_t x) {
     uint32_t limbs[2] = {(uint32_t)x, (uint32_t)(x >> 32)};
     return zap_big_make(1, limbs, limbs[1] ? 2 : limbs[0] ? 1 : 0);
 }
+int64_t zap_bigint_to_i64(void *p) {
+    const ZapBigInt *a = (const ZapBigInt *)p;
+    if (a->n > 2 || (a->n == 2 &&
+        ((a->sign >= 0 && a->limb[1] > 0x7fffffffU) ||
+         (a->sign < 0 && (a->limb[1] > 0x80000000U ||
+          (a->limb[1] == 0x80000000U && a->limb[0] != 0)))))) {
+        const char message[] = "bigint does not fit in int64";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new(message, sizeof message - 1));
+    }
+    uint64_t mag = a->n ? a->limb[0] : 0;
+    if (a->n > 1) mag |= (uint64_t)a->limb[1] << 32;
+    if (a->sign < 0) return mag == (1ULL << 63) ? INT64_MIN : -(int64_t)mag;
+    return (int64_t)mag;
+}
 uint64_t zap_bigint_to_u64(void *p) {
     const ZapBigInt *a = (const ZapBigInt *)p;
     if (a->sign < 0) {
@@ -167,6 +182,22 @@ static void check_to_u64_raises(void *b, const char *what) {
     }
 }
 
+static void check_to_i64_raises(void *b, const char *what) {
+    zb_code = -1;
+    zb_in_try = 1;
+    if (setjmp(zb_jmp) == 0) {
+        int64_t value = zap_bigint_to_i64(b);
+        zb_in_try = 0;
+        CHECK(0, "to_i64(%s) = %lld but expected OverflowError",
+              what, (long long)value);
+    } else {
+        zb_in_try = 0;
+        CHECK(zb_code == ZAP_EXC_OVERFLOW_ERROR,
+              "to_i64(%s) raised %lld, expected OverflowError(%d)",
+              what, (long long)zb_code, ZAP_EXC_OVERFLOW_ERROR);
+    }
+}
+
 int main(void) {
     (void)zap_big_trim_unused;
 
@@ -222,6 +253,21 @@ int main(void) {
             CHECK(0, "to_u64(uint64 max) unexpectedly raised");
         }
     }
+
+    /* Signed conversion preserves both inclusive boundaries and raises the
+     * typed exception the time module catches for out-of-range arguments. */
+    CHECK(zap_bigint_to_i64(zap_bigint_from_i64(INT64_MIN)) == INT64_MIN,
+          "int64 minimum must round-trip");
+    CHECK(zap_bigint_to_i64(zap_bigint_from_i64(INT64_MAX)) == INT64_MAX,
+          "int64 maximum must round-trip");
+    CHECK(zap_bigint_to_i64(zap_bigint_from_i64(0)) == 0,
+          "zero must round-trip");
+    check_to_i64_raises(zap_bigint_from_u64((uint64_t)INT64_MAX + 1), "2^63");
+    const uint32_t below_min[] = {1, 0x80000000u};
+    check_to_i64_raises(zap_big_make(-1, below_min, 2), "-2^63 - 1");
+    const uint32_t wide[] = {0, 0, 1};
+    check_to_i64_raises(zap_big_make(1, wide, 3), "2^64");
+    check_to_i64_raises(zap_big_make(-1, wide, 3), "-2^64");
 
     printf("zapbigint_test: %d passed, %d failed\n", zb_pass, zb_fail);
     return zb_fail == 0 ? 0 : 1;

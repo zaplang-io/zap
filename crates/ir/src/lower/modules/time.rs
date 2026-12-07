@@ -90,7 +90,21 @@ fn call0(lowerer: &mut FnLower, func: &str, ret: Ty) -> (Value, Ty) {
 /// Lower the single argument and coerce it to `to`.
 fn arg1(lowerer: &mut FnLower, args: &[ast::Arg], to: Ty) -> Result<Value, LowerError> {
     let (v, vt) = lowerer.expr(&args[0].value)?;
-    Ok(lowerer.coerce(v, vt, to))
+    Ok(if to == Ty::I64 {
+        checked_i64(lowerer, v, vt)
+    } else {
+        lowerer.coerce(v, vt, to)
+    })
+}
+
+fn checked_i64(lowerer: &mut FnLower, value: Value, ty: Ty) -> Value {
+    if ty == Ty::U64 {
+        let signed = lowerer.new_value(Ty::I64);
+        lowerer.throwing_call(Some(signed), "zap_time_unsigned_to_i64", vec![value]);
+        signed
+    } else {
+        lowerer.convert(value, ty, Ty::I64)
+    }
 }
 
 /// Emit a one-argument void runtime call that **may raise** (so it must be an
@@ -197,18 +211,26 @@ fn lower(
         // duration unit constructors (-> Duration, #1047): compute nanoseconds
         // via the existing runtime entries, then wrap.
         "seconds" | "millis" | "micros" => {
-            let n = arg1(lowerer, args, Ty::I64)?;
-            let func = match method {
-                "seconds" => "zap_time_seconds_to_ns",
-                "millis" => "zap_time_millis_to_ns",
-                _ => "zap_time_micros_to_ns",
+            let (value, ty) = lowerer.expr(&args[0].value)?;
+            let (function, arguments) = if ty.is_float() {
+                let scale = match method {
+                    "seconds" => 1_000_000_000,
+                    "millis" => 1_000_000,
+                    _ => 1_000,
+                };
+                let value = lowerer.as_f64(value, ty);
+                let scale = lowerer.iconst(Ty::I64, scale);
+                ("zap_time_fraction_to_ns", vec![value, scale])
+            } else {
+                let function = match method {
+                    "seconds" => "zap_time_seconds_to_ns",
+                    "millis" => "zap_time_millis_to_ns",
+                    _ => "zap_time_micros_to_ns",
+                };
+                (function, vec![checked_i64(lowerer, value, ty)])
             };
             let ns = lowerer.new_value(Ty::I64);
-            lowerer.emit(Inst::Call {
-                dest: Some(ns),
-                func: func.to_string(),
-                args: vec![n],
-            });
+            lowerer.throwing_call(Some(ns), function, arguments);
             return wrap_duration(lowerer, ns).map(Some);
         }
         // nanos(n): the identity on nanoseconds, wrapped.

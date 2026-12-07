@@ -594,7 +594,22 @@ static void test_1747_cmp(void) {
     CHECK_I64(zap_datetime_cmp(100, 7, 100, 7), 0);
 }
 
+static void test_time_numeric(void) {
+    CHECK_I64(zap_time_fraction_to_ns(1.5, 1000000000), 1500000000);
+    CHECK_I64(zap_time_fraction_to_ns(-1.5, 1000000), -1500000);
+    CHECK_I64(zap_time_fraction_to_ns(0.0015, 1000), 1);
+    CHECK_I64(zap_time_fraction_to_ns(-0.0015, 1000), -1);
+    CHECK_I64(zap_time_fraction_to_ns(-0x1p63, 1), INT64_MIN);
+    CHECK_RAISES(zap_time_fraction_to_ns(0x1p63, 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_fraction_to_ns(INFINITY, 1000), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_fraction_to_ns(NAN, 1000), ZAP_EXC_VALUE_ERROR, "NaN");
+    CHECK_I64(zap_time_unsigned_to_i64(INT64_MAX), INT64_MAX);
+    CHECK_RAISES(zap_time_unsigned_to_i64((uint64_t)INT64_MAX + 1),
+                 ZAP_EXC_OVERFLOW_ERROR, "range");
+}
+
 int main(void) {
+    test_time_numeric();
     test_1741_formatter_safety();
     test_1746_validation();
     test_1745_subsecond();

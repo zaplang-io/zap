@@ -30,6 +30,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // cap-1 channel + a detached firing coroutine and returns the channel ptr.
     let p = cg.ctx.ptr_type(inkwell::AddressSpace::default());
     cg.declare_rt("zap_time_after", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_time_unsigned_to_i64", &[i.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_time_fraction_to_ns",
+        &[f.into(), i.into()],
+        Some(i.into()),
+    );
     // duration unit constructors (-> nanoseconds)
     cg.declare_rt("zap_time_seconds_to_ns", &[i.into()], Some(i.into()));
     cg.declare_rt("zap_time_millis_to_ns", &[i.into()], Some(i.into()));

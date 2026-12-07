@@ -36,3 +36,14 @@ selected ticks: 2
 slow consumer got: 3
 == case: time_ticker_stop ==
 stopped
+== case: time_numeric_arguments ==
+1500000000
+1500000
+-2500
+1
+5000000000 5000000 5000
+5
+True
+bigint overflow
+negative bigint overflow
+unsigned overflow

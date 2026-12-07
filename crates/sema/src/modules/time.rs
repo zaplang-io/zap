@@ -47,9 +47,14 @@ fn expect_duration1(checker: &mut Checker, method: &str, args: &[Arg], span: Spa
     }
 }
 
-/// Require exactly one numeric argument (`int64` or `float64`), inferring it so
-/// it is still type-checked. Used by the duration-unit helpers and `sleep`.
-fn expect_numeric1(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+/// Require an integer, or a real number for APIs that accept fractions.
+fn expect_numeric1(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+    fractional: bool,
+) {
     if args.len() != 1 {
         checker.error(
             ErrorCode::ZAP4025,
@@ -62,10 +67,17 @@ fn expect_numeric1(checker: &mut Checker, method: &str, args: &[Arg], span: Span
         return;
     }
     let at = checker.infer(&args[0].value);
-    if !at.is_numeric() && !matches!(at, Ty::Unknown) {
+    let valid =
+        at.is_int() || (fractional && matches!(at, Ty::UntypedFloat | Ty::Float32 | Ty::Float64));
+    if !valid && !matches!(at, Ty::Unknown) {
+        let expected = if fractional {
+            "a real number"
+        } else {
+            "an integer"
+        };
         checker.error(
             ErrorCode::ZAP4024,
-            format!("time.{method}() expects a number, found {}", at.display()),
+            format!("time.{method}() expects {expected}, found {}", at.display()),
             expr_span(&args[0].value),
         );
     }
@@ -95,12 +107,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // --- sleep ---
         // time.sleep(seconds): accepts int or float seconds (Python-familiar).
         "sleep" => {
-            expect_numeric1(checker, "sleep", args, span);
+            expect_numeric1(checker, method, args, span, true);
             Some(Ty::Unit)
         }
         // time.sleep_ns(ns): nanosecond-precision sleep (raw int).
         "sleep_ns" => {
-            expect_numeric1(checker, "sleep_ns", args, span);
+            expect_numeric1(checker, method, args, span, false);
             Some(Ty::Unit)
         }
         // time.sleep_for(d): sleep for a Duration (#1047, D-0227).
@@ -130,12 +142,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // time.since(start_ns) -> Duration: elapsed since a saved monotonic_ns()
         // reading, as a typed Duration (#1055).
         "since" => {
-            expect_numeric1(checker, "since", args, span);
+            expect_numeric1(checker, method, args, span, false);
             Some(Ty::Named(DURATION.to_string()))
         }
         // --- duration unit constructors (-> Duration, #1047) ---
         "seconds" | "millis" | "micros" | "nanos" => {
-            expect_numeric1(checker, method, args, span);
+            expect_numeric1(checker, method, args, span, method != "nanos");
             Some(Ty::Named(DURATION.to_string()))
         }
         // --- duration unit converters (Duration -> unit as float, #1047) ---
