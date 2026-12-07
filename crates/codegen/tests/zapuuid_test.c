@@ -146,6 +146,31 @@ static void zap_hash_ctx_final(const zap_hash_ctx *c, uint8_t *out) {
     }
 }
 
+/* `zap_uuid_nanoid` (#2156) reads whole UTF-8 characters from the alphabet and
+ * may bail on allocation overflow. In the real build both helpers precede this
+ * fragment in zaprt.c (`zap_utf8_width` is array.inc.c's static UTF-8 lead-byte
+ * width; `zap_oom` aborts); stub them here so the fragment links standalone.
+ * `zap_utf8_width` mirrors the real definition exactly. */
+static int zap_utf8_width(unsigned char c) {
+    if (c < 0x80) {
+        return 1;
+    }
+    if ((c >> 5) == 0x6) {
+        return 2;
+    }
+    if ((c >> 4) == 0xE) {
+        return 3;
+    }
+    if ((c >> 3) == 0x1E) {
+        return 4;
+    }
+    return 1;
+}
+__attribute__((noreturn)) static void zap_oom(const char *detail) {
+    (void)detail;
+    abort();
+}
+
 /* The real fragment under test. */
 #include "../src/runtime/uuid.inc.c"
 
@@ -351,6 +376,75 @@ int main(void) {
     ZapStr *u5 = (ZapStr *)zap_uuid_v5(mk(DNS, 16), mk((const uint8_t *)"x", 1));
     CHECK(u3->len == 16 && zap_uuid_version(u3) == 3 && zap_uuid_variant(u3) == 1, "uuid3 v/var");
     CHECK(u5->len == 16 && zap_uuid_version(u5) == 5 && zap_uuid_variant(u5) == 1, "uuid5 v/var");
+
+    /* ---- #2156: nanoid draws whole CHARACTERS, not bytes. A single-character
+     * alphabet is deterministic at every UTF-8 width, and the result is valid
+     * UTF-8 of exactly `size` characters. */
+    struct {
+        const char *al;
+        int64_t size;
+        const char *want;
+    } nano_det[] = {
+        {"a", 5, "aaaaa"},                                   /* 1-byte */
+        {"\xC3\xA9", 5, "\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9\xC3\xA9"}, /* é*5 */
+        {"\xE2\x99\xA5", 3, "\xE2\x99\xA5\xE2\x99\xA5\xE2\x99\xA5"}, /* ♥*3 */
+        {"\xF0\x9F\x99\x82", 4,
+         "\xF0\x9F\x99\x82\xF0\x9F\x99\x82\xF0\x9F\x99\x82\xF0\x9F\x99\x82"}, /* 🙂*4 */
+    };
+    for (size_t i = 0; i < sizeof(nano_det) / sizeof(nano_det[0]); i++) {
+        ZapStr *r = (ZapStr *)zap_uuid_nanoid(
+            mk((const uint8_t *)nano_det[i].al, (int64_t)strlen(nano_det[i].al)),
+            nano_det[i].size);
+        CHECK(r->len == (int64_t)strlen(nano_det[i].want) &&
+                  memcmp(r->data, nano_det[i].want, (size_t)r->len) == 0,
+              "nanoid single-char alphabet is deterministic + valid UTF-8");
+    }
+    /* size == 0 yields "" even for a multibyte alphabet. */
+    {
+        ZapStr *r = (ZapStr *)zap_uuid_nanoid(mk((const uint8_t *)"\xC3\xA9", 2), 0);
+        CHECK(r->len == 0, "nanoid size 0 is empty");
+    }
+    /* The 1..256 limit counts CHARACTERS: a 256-character two-byte alphabet
+     * (512 bytes) is accepted; 257 raises the catchable ValueError. */
+    {
+        char a256[512];
+        for (int i = 0; i < 256; i++) {
+            a256[2 * i] = (char)0xC3;
+            a256[2 * i + 1] = (char)0xA9;
+        }
+        ZapStr *r = (ZapStr *)zap_uuid_nanoid(mk((const uint8_t *)a256, 512), 3);
+        CHECK(r->len == 6, "nanoid 256-char (512-byte) alphabet accepted");
+
+        char a257[514];
+        memcpy(a257, a256, 512);
+        a257[512] = (char)0xC3;
+        a257[513] = (char)0xA9;
+        g_raised = 0;
+        if (setjmp(g_thrown) == 0) {
+            (void)zap_uuid_nanoid(mk((const uint8_t *)a257, 514), 4);
+            CHECK(0, "nanoid 257-char alphabet must raise");
+        } else {
+            CHECK(g_raised && g_exc_type == ZAP_EXC_VALUE_ERROR,
+                  "nanoid 257-char alphabet raises ValueError");
+        }
+    }
+    /* Empty alphabet and negative size keep raising the catchable ValueError. */
+    g_raised = 0;
+    if (setjmp(g_thrown) == 0) {
+        (void)zap_uuid_nanoid(mk((const uint8_t *)"", 0), 4);
+        CHECK(0, "nanoid empty alphabet must raise");
+    } else {
+        CHECK(g_raised && g_exc_type == ZAP_EXC_VALUE_ERROR,
+              "nanoid empty alphabet raises ValueError");
+    }
+    g_raised = 0;
+    if (setjmp(g_thrown) == 0) {
+        (void)zap_uuid_nanoid(mk((const uint8_t *)"\xC3\xA9", 2), -1);
+        CHECK(0, "nanoid negative size must raise");
+    } else {
+        CHECK(g_raised && g_exc_type == ZAP_EXC_VALUE_ERROR,
+              "nanoid negative size raises ValueError");
+    }
 
     if (g_fails == 0) {
         printf("zapuuid_test: all %d checks passed\n", g_checks);
