@@ -536,14 +536,21 @@ jobs:
       - uses: actions/checkout@v4
 
       # MSYS2 / MinGW-w64 is the A5-chosen Windows toolchain (design/0017,0018).
-      # Install GCC and the thread-aware Boehm GC so the gc-boehm invariant
-      # test links `-lgc`. MSYS2 supplies Boehm GC through UCRT64 (I#794).
+      # Install gcc and the thread-aware Boehm GC (`mingw-w64-ucrt-x86_64-gc`) so
+      # the gc-boehm invariant test links `-lgc`. MSYS2 supplies Boehm GC through
+      # UCRT64 (I#794). Pinned, no full-system update, to keep the job fast and
+      # deterministic.
       - name: Set up MSYS2 / MinGW-w64 + Boehm GC
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          # Reuse the runner's MSYS2 installation and cache package downloads
-          # to reduce mirror requests (I#2305).
+          # Use the runner image's preinstalled MSYS2 instead of downloading a
+          # fresh base distribution: that fetch intermittently 504s from the
+          # upstream mirror and flakes these Windows jobs (A2/A3/A4/runtime), so we
+          # reuse the runner's MSYS2 and cache package downloads to cut mirror
+          # requests (I#2305). UCRT64 is setup-msys2's recommended environment, so
+          # there is no deprecation notice to suppress; this is the I#794 migration
+          # off the deprecated MINGW64 (MSVCRT) environment, validated under UCRT64.
           release: false
           update: false
           cache: true
@@ -613,8 +620,13 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          # Reuse the runner's MSYS2 installation and cache package downloads
-          # to reduce mirror requests (I#2305).
+          # Use the runner image's preinstalled MSYS2 instead of downloading a
+          # fresh base distribution: that fetch intermittently 504s from the
+          # upstream mirror and flakes these Windows jobs (A2/A3/A4/runtime), so we
+          # reuse the runner's MSYS2 and cache package downloads to cut mirror
+          # requests (I#2305). UCRT64 is setup-msys2's recommended environment, so
+          # there is no deprecation notice to suppress; this is the I#794 migration
+          # off the deprecated MINGW64 (MSVCRT) environment, validated under UCRT64.
           release: false
           update: false
           cache: true
@@ -670,8 +682,13 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          # Reuse the runner's MSYS2 installation and cache package downloads
-          # to reduce mirror requests (I#2305).
+          # Use the runner image's preinstalled MSYS2 instead of downloading a
+          # fresh base distribution: that fetch intermittently 504s from the
+          # upstream mirror and flakes these Windows jobs (A2/A3/A4/runtime), so we
+          # reuse the runner's MSYS2 and cache package downloads to cut mirror
+          # requests (I#2305). UCRT64 is setup-msys2's recommended environment, so
+          # there is no deprecation notice to suppress; this is the I#794 migration
+          # off the deprecated MINGW64 (MSVCRT) environment, validated under UCRT64.
           release: false
           update: false
           cache: true
@@ -734,8 +751,13 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          # Reuse the runner's MSYS2 installation and cache package downloads
-          # to reduce mirror requests (I#2305).
+          # Use the runner image's preinstalled MSYS2 instead of downloading a
+          # fresh base distribution: that fetch intermittently 504s from the
+          # upstream mirror and flakes these Windows jobs (A2/A3/A4/runtime), so we
+          # reuse the runner's MSYS2 and cache package downloads to cut mirror
+          # requests (I#2305). UCRT64 is setup-msys2's recommended environment, so
+          # there is no deprecation notice to suppress; this is the I#794 migration
+          # off the deprecated MINGW64 (MSVCRT) environment, validated under UCRT64.
           release: false
           update: false
           cache: true
