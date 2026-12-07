@@ -60,18 +60,6 @@ def cents(list[Money] xs) -> str:
     return out
 
 
-def uuids(list[uuid.Uuid] xs) -> str:
-    auto out = ""
-    auto first = True
-    for u in xs:
-        if first:
-            out = out + str(u)
-            first = False
-        else:
-            out = out + "\n" + str(u)
-    return out
-
-
 def main():
     # --- a plain @derive(Ord) user struct: sort orders by (x, y) ------------
     list[Pt] ps = [Pt(x=2, y=0), Pt(x=1, y=9), Pt(x=1, y=0)]
@@ -122,9 +110,10 @@ def main():
     print(str(min(one).x))  # 5
 
     # --- list[Uuid]: ordered by the 16 raw bytes (NIL < NAMESPACE_DNS < MAX) -
-    list[uuid.Uuid] us = [uuid.MAX, uuid.NIL, uuid.NAMESPACE_DNS]
+    auto us = [uuid.MAX, uuid.NIL, uuid.NAMESPACE_DNS]
     us.sort()
-    print(uuids(us))
+    for u in us:
+        print(str(u))  # NIL, NAMESPACE_DNS, MAX (ascending)
     print(str(min(us)))  # 00000000-0000-0000-0000-000000000000
     print(str(max(us)))  # ffffffff-ffff-ffff-ffff-ffffffffffff
 
