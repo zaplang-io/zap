@@ -176,6 +176,7 @@ pub(crate) struct ModuleConst {
 /// a module: expose `pub(super) const MODULE_CONST: ModuleConst` and append it.
 pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     math::MODULE_CONST,
+    time::MODULE_CONST,
     logging::MODULE_CONST,
     threading::MODULE_CONST,
     os::MODULE_CONST,

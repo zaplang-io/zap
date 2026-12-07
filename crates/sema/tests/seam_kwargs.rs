@@ -3644,3 +3644,20 @@ fn time_cpu_and_performance_clocks() {
         assert_code(&prog(&format!("    time.{name}_ns(value=1)\n")), "ZAP4025");
     }
 }
+
+#[test]
+fn time_clock_id_shape_and_positional_arguments() {
+    assert_ok(&prog("    int64 id = time.CLOCK_MONOTONIC\n    float64 s = time.clock_gettime(id)\n    int64 ns = time.clock_gettime_ns(id)\n    float64 tick = time.clock_getres(id)\n"));
+    assert_ok(&prog("    ClockInfo c = time.get_clock_info(\"monotonic\")\n    str impl = c.implementation\n    bool steady = c.monotonic\n    bool adjustable = c.adjustable\n    float64 tick = c.resolution\n"));
+    for name in ["clock_gettime", "clock_gettime_ns", "clock_getres"] {
+        assert_code(&prog(&format!("    time.{name}()\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}(1, 2)\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}(1.5)\n")), "ZAP4024");
+        assert_code(&prog(&format!("    time.{name}(clk_id=1)\n")), "ZAP4023");
+    }
+    assert_code(&prog("    time.get_clock_info(1)\n"), "ZAP4024");
+    assert_code(
+        &prog("    time.get_clock_info(name=\"monotonic\")\n"),
+        "ZAP4023",
+    );
+}

@@ -397,6 +397,24 @@ def time_cpu_clocks():
     print(time.thread_time() >= thread, time.thread_time_ns() >= thread_ns)
 
 
+def time_clock_ids():
+    print(time.clock_gettime(time.CLOCK_REALTIME) > 1577836800.0)
+    auto start = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    print(time.monotonic_ns() >= start)
+    for name in ["time", "monotonic", "perf_counter", "process_time", "thread_time"]:
+        auto info = time.get_clock_info(name)
+        print(info.implementation != "", info.monotonic, info.adjustable, info.resolution > 0.0)
+    print(time.clock_getres(time.CLOCK_MONOTONIC) > 0.0)
+    try:
+        time.clock_gettime(2147483647)
+    except OSError:
+        print("invalid clock id")
+    try:
+        time.get_clock_info("unknown")
+    except ValueError:
+        print("invalid clock name")
+
+
 def main():
     print("== case: time_after_exit_no_stall ==")
     c0_main()
@@ -432,3 +450,5 @@ def main():
     time_unit_overflow()
     print("== case: time_cpu_clocks ==")
     time_cpu_clocks()
+    print("== case: time_clock_ids ==")
+    time_clock_ids()

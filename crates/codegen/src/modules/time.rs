@@ -21,6 +21,15 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_time_process_cpu_seconds", &[], Some(f.into()));
     cg.declare_rt("zap_time_thread_cpu_ns", &[], Some(i.into()));
     cg.declare_rt("zap_time_thread_cpu_seconds", &[], Some(f.into()));
+    let p = cg.ctx.ptr_type(inkwell::AddressSpace::default());
+    cg.declare_rt("zap_clock_constant", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_clock_gettime", &[i.into()], Some(f.into()));
+    cg.declare_rt("zap_clock_gettime_ns", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_clock_getres", &[i.into()], Some(f.into()));
+    cg.declare_rt("zap_clock_info_id", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_clock_info_implementation", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_clock_info_monotonic", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_clock_info_adjustable", &[i.into()], Some(i.into()));
     // sleep (blocking nanosleep — native-thread / no-scope fallback)
     cg.declare_rt("zap_time_sleep_seconds", &[f.into()], None);
     cg.declare_rt("zap_time_sleep_ns", &[i.into()], None);
@@ -32,7 +41,6 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_time_sleep_cancellable_ns", &[i.into()], None);
     // one-shot timer channel `time.after(ns)` -> channel[int64] (#1395): makes a
     // cap-1 channel + a detached firing coroutine and returns the channel ptr.
-    let p = cg.ctx.ptr_type(inkwell::AddressSpace::default());
     cg.declare_rt("zap_time_after", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_time_unsigned_to_i64", &[i.into()], Some(i.into()));
     cg.declare_rt(

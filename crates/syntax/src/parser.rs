@@ -160,6 +160,12 @@ value struct MemStats:
     int64 gc_count
     int64 coroutines
 
+value struct ClockInfo:
+    str implementation
+    bool monotonic
+    bool adjustable
+    float64 resolution
+
 value struct DateTime:
     int64 year
     int64 month
@@ -4724,6 +4730,7 @@ fn references_prelude(module: &Module) -> bool {
         "\"cancel_on\"",
         "\"grace\"",
         "\"DateTime\"",
+        "\"ClockInfo\"",
         // The `datetime` timezone surface (#1045, D-0225): the `TimeZone` value
         // struct ships in the prelude (named/fixed zones for `astimezone`),
         // injected for any program that names the module or the struct.

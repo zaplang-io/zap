@@ -54,3 +54,14 @@ unit overflows: 3
 True True
 True True
 True True
+== case: time_clock_ids ==
+True
+True
+True False True True
+True True False True
+True True False True
+True True False True
+True True False True
+True
+invalid clock id
+invalid clock name

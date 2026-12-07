@@ -95,6 +95,154 @@ double zap_time_thread_cpu_seconds(void) {
     return zap_clock_seconds(zap_clock_read(CLOCK_THREAD_CPUTIME_ID, "time.thread_time"));
 }
 
+/* Selectors match time_clock_selector in zapc_syntax. These are looked up
+ * in the target runtime, so cross-compilation uses the target's <time.h>. */
+int64_t zap_clock_constant(int64_t selector) {
+    const char *name;
+    switch (selector) {
+    case 0:
+        return CLOCK_REALTIME;
+    case 1:
+        return CLOCK_MONOTONIC;
+    case 2:
+        return CLOCK_PROCESS_CPUTIME_ID;
+    case 3:
+        return CLOCK_THREAD_CPUTIME_ID;
+    case 4:
+#ifdef CLOCK_MONOTONIC_RAW
+        return CLOCK_MONOTONIC_RAW;
+#else
+        name = "time.CLOCK_MONOTONIC_RAW is unavailable on this platform";
+        break;
+#endif
+    case 5:
+#ifdef CLOCK_BOOTTIME
+        return CLOCK_BOOTTIME;
+#else
+        name = "time.CLOCK_BOOTTIME is unavailable on this platform";
+        break;
+#endif
+    case 6:
+#ifdef CLOCK_TAI
+        return CLOCK_TAI;
+#else
+        name = "time.CLOCK_TAI is unavailable on this platform";
+        break;
+#endif
+    case 7:
+#ifdef CLOCK_REALTIME_COARSE
+        return CLOCK_REALTIME_COARSE;
+#else
+        name = "time.CLOCK_REALTIME_COARSE is unavailable on this platform";
+        break;
+#endif
+    case 8:
+#ifdef CLOCK_MONOTONIC_COARSE
+        return CLOCK_MONOTONIC_COARSE;
+#else
+        name = "time.CLOCK_MONOTONIC_COARSE is unavailable on this platform";
+        break;
+#endif
+    case 9:
+#ifdef CLOCK_UPTIME_RAW
+        return CLOCK_UPTIME_RAW;
+#else
+        name = "time.CLOCK_UPTIME_RAW is unavailable on this platform";
+        break;
+#endif
+    case 10:
+#ifdef CLOCK_MONOTONIC_RAW_APPROX
+        return CLOCK_MONOTONIC_RAW_APPROX;
+#else
+        name = "time.CLOCK_MONOTONIC_RAW_APPROX is unavailable on this platform";
+        break;
+#endif
+    case 11:
+#ifdef CLOCK_UPTIME_RAW_APPROX
+        return CLOCK_UPTIME_RAW_APPROX;
+#else
+        name = "time.CLOCK_UPTIME_RAW_APPROX is unavailable on this platform";
+        break;
+#endif
+    case 12:
+#ifdef CLOCK_HIGHRES
+        return CLOCK_HIGHRES;
+#else
+        name = "time.CLOCK_HIGHRES is unavailable on this platform";
+        break;
+#endif
+    case 13:
+#ifdef CLOCK_PROF
+        return CLOCK_PROF;
+#else
+        name = "time.CLOCK_PROF is unavailable on this platform";
+        break;
+#endif
+    default:
+        name = "unknown time clock constant";
+        break;
+    }
+    zap_sys_fail_errno(name, ENOTSUP);
+    return 0;
+}
+
+static clockid_t zap_clock_id(int64_t id, const char *op) {
+    if (id < INT32_MIN || id > INT32_MAX) {
+        zap_sys_fail_errno(op, EINVAL);
+        return CLOCK_REALTIME;
+    }
+    return (clockid_t)id;
+}
+
+double zap_clock_gettime(int64_t id) {
+    const char *op = "time.clock_gettime";
+    return zap_clock_seconds(zap_clock_read(zap_clock_id(id, op), op));
+}
+
+int64_t zap_clock_gettime_ns(int64_t id) {
+    const char *op = "time.clock_gettime_ns";
+    return zap_clock_ns(zap_clock_read(zap_clock_id(id, op), op));
+}
+
+double zap_clock_getres(int64_t id) {
+    const char *op = "time.clock_getres";
+    struct timespec ts = {0};
+    if (clock_getres(zap_clock_id(id, op), &ts) != 0) {
+        zap_sys_fail_errno(op, errno);
+    }
+    return zap_clock_seconds(ts);
+}
+
+int64_t zap_clock_info_id(void *name) {
+    static const struct {
+        const char *name;
+        clockid_t id;
+    } clocks[] = {
+        {"time", CLOCK_REALTIME}, {"monotonic", CLOCK_MONOTONIC},
+        {"perf_counter", CLOCK_MONOTONIC}, {"process_time", CLOCK_PROCESS_CPUTIME_ID},
+        {"thread_time", CLOCK_THREAD_CPUTIME_ID},
+    };
+    ZapStr *s = (ZapStr *)name;
+    for (size_t i = 0; i < sizeof clocks / sizeof clocks[0]; i++) {
+        size_t len = strlen(clocks[i].name);
+        if (s->len == (int64_t)len && memcmp(s->data, clocks[i].name, len) == 0) {
+            return clocks[i].id;
+        }
+    }
+    zap_dt_raise_value("unknown clock name");
+    return CLOCK_REALTIME;
+}
+
+void *zap_clock_info_implementation(int64_t id) {
+    const char *name = id == CLOCK_REALTIME ? "clock_gettime(CLOCK_REALTIME)"
+                     : id == CLOCK_MONOTONIC ? "clock_gettime(CLOCK_MONOTONIC)"
+                     : id == CLOCK_PROCESS_CPUTIME_ID ? "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)"
+                     : "clock_gettime(CLOCK_THREAD_CPUTIME_ID)";
+    return zap_str_new(name, (int64_t)strlen(name));
+}
+int64_t zap_clock_info_monotonic(int64_t id) { return id != CLOCK_REALTIME; }
+int64_t zap_clock_info_adjustable(int64_t id) { return id == CLOCK_REALTIME; }
+
 /* --- sleep ---
  * This is the plain blocking nanosleep (EINTR-resuming): it blocks the current
  * OS thread, so under the M:N scheduler it pins that thread rather than yielding

@@ -12,13 +12,34 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_argc, expect_typed_args, ModuleCheck, ModuleConst};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "time",
     check,
 };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "time",
+    const_ty,
+};
+
+fn const_ty(name: &str) -> Option<Ty> {
+    zapc_syntax::seam_sigs::time_clock_selector(name).map(|_| Ty::Int64)
+}
+
+fn positional_only(checker: &mut Checker, method: &str, args: &[Arg]) {
+    for arg in args {
+        if arg.name.is_some() {
+            checker.error(
+                ErrorCode::ZAP4023,
+                format!("time.{method}() accepts positional arguments only"),
+                arg.span,
+            );
+        }
+    }
+}
 
 /// The prelude type name for a duration (#1047, D-0227): shared by `time` and
 /// `datetime`, an `int64`-nanosecond value struct.
@@ -93,6 +114,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "monotonic" | "time" | "perf_counter" | "process_time" | "thread_time" => {
             expect_argc(checker, "time", method, args, 0, span);
             Some(Ty::Float64)
+        }
+        "clock_gettime" | "clock_gettime_ns" | "clock_getres" => {
+            positional_only(checker, method, args);
+            expect_numeric1(checker, method, args, span, false);
+            Some(if method == "clock_gettime_ns" {
+                Ty::Int64
+            } else {
+                Ty::Float64
+            })
+        }
+        "get_clock_info" => {
+            positional_only(checker, method, args);
+            expect_typed_args(checker, "time", method, args, 1, &[Ty::Str], span);
+            Some(Ty::Named("ClockInfo".to_string()))
         }
         // --- sleep ---
         // time.sleep(seconds): accepts int or float seconds (Python-familiar).

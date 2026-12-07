@@ -653,9 +653,43 @@ static void test_cpu_clocks(void) {
     CHECK_I64(zap_time_process_cpu_seconds() >= 0, 1);
 }
 
+static void test_clock_ids(void) {
+    CHECK_I64(zap_clock_constant(0), CLOCK_REALTIME);
+    CHECK_I64(zap_clock_constant(1), CLOCK_MONOTONIC);
+    CHECK_I64(zap_clock_constant(2), CLOCK_PROCESS_CPUTIME_ID);
+    CHECK_I64(zap_clock_constant(3), CLOCK_THREAD_CPUTIME_ID);
+#ifdef CLOCK_MONOTONIC_RAW
+    CHECK_I64(zap_clock_constant(4), CLOCK_MONOTONIC_RAW);
+#else
+    CHECK_RAISES(zap_clock_constant(4), ZAP_EXC_OS_ERROR, "CLOCK_MONOTONIC_RAW");
+#endif
+#ifdef CLOCK_TAI
+    CHECK_I64(zap_clock_constant(6), CLOCK_TAI);
+#else
+    CHECK_RAISES(zap_clock_constant(6), ZAP_EXC_OS_ERROR, "CLOCK_TAI");
+#endif
+    CHECK_I64(zap_clock_info_id(ZSTR("perf_counter")), CLOCK_MONOTONIC);
+    CHECK_I64(zap_clock_info_id(ZSTR("process_time")), CLOCK_PROCESS_CPUTIME_ID);
+    CHECK_I64(zap_clock_info_id(ZSTR("thread_time")), CLOCK_THREAD_CPUTIME_ID);
+    CHECK_I64(zap_clock_info_id(ZSTR("time")), CLOCK_REALTIME);
+    CHECK_STR(zap_clock_info_implementation(CLOCK_MONOTONIC), "clock_gettime(CLOCK_MONOTONIC)");
+    CHECK_I64(zap_clock_info_monotonic(CLOCK_REALTIME), 0);
+    CHECK_I64(zap_clock_info_adjustable(CLOCK_REALTIME), 1);
+    CHECK_I64(zap_clock_info_adjustable(CLOCK_MONOTONIC), 0);
+    CHECK_I64(zap_clock_getres(CLOCK_MONOTONIC) > 0.0, 1);
+    CHECK_I64(zap_clock_gettime(CLOCK_REALTIME) > 1577836800.0, 1);
+    CHECK_I64(zap_clock_gettime_ns(CLOCK_MONOTONIC) > 0, 1);
+    CHECK_RAISES(zap_clock_info_id(ZSTR("monotonic_ns")), ZAP_EXC_VALUE_ERROR, "unknown clock");
+    CHECK_RAISES(zap_clock_info_id(zap_str_new("time\0", 5)), ZAP_EXC_VALUE_ERROR, "unknown clock");
+    CHECK_RAISES(zap_clock_gettime_ns(INT64_MAX), ZAP_EXC_OS_ERROR, "time.clock_gettime_ns");
+    CHECK_RAISES(zap_clock_gettime(INT32_MAX), ZAP_EXC_OS_ERROR, "time.clock_gettime");
+    CHECK_RAISES(zap_clock_getres(INT32_MAX), ZAP_EXC_OS_ERROR, "time.clock_getres");
+}
+
 int main(void) {
     test_time_numeric();
     test_cpu_clocks();
+    test_clock_ids();
     test_time_sleep_and_unit_bounds();
     test_1741_formatter_safety();
     test_1746_validation();

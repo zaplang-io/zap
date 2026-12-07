@@ -11,7 +11,7 @@
 
 use zapc_syntax::ast;
 
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
@@ -75,6 +75,67 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "time",
     lower,
 };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "time",
+    lower: const_lower,
+};
+
+fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    let selector = zapc_syntax::seam_sigs::time_clock_selector(name)?;
+    let selector = lowerer.iconst(Ty::I64, selector);
+    Some(call_throwing(
+        lowerer,
+        "zap_clock_constant",
+        vec![selector],
+        Ty::I64,
+    ))
+}
+
+fn clock_info(lowerer: &mut FnLower, name: Value) -> Result<(Value, Ty), LowerError> {
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get("ClockInfo")
+        .ok_or_else(|| err("ClockInfo prelude missing"))?;
+    let (id, _) = call_throwing(lowerer, "zap_clock_info_id", vec![name], Ty::I64);
+    let (resolution, _) = call_throwing(lowerer, "zap_clock_getres", vec![id], Ty::F64);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, (func, ret)) in [
+        ("zap_clock_info_implementation", Ty::Ptr),
+        ("zap_clock_info_monotonic", Ty::I64),
+        ("zap_clock_info_adjustable", Ty::I64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = lowerer.new_value(ret);
+        lowerer.emit(Inst::Call {
+            dest: Some(value),
+            func: func.to_string(),
+            args: vec![id],
+        });
+        let val = if ret == Ty::I64 {
+            lowerer.truthy(value, ret)
+        } else {
+            value
+        };
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 3,
+        val: resolution,
+    });
+    Ok((dest, Ty::Struct(sid)))
+}
 
 /// Emit a zero-argument runtime call returning `ret`.
 fn call0(lowerer: &mut FnLower, func: &str, ret: Ty) -> (Value, Ty) {
@@ -143,6 +204,19 @@ fn lower(
         "process_time_ns" => call_throwing(lowerer, "zap_time_process_cpu_ns", vec![], Ty::I64),
         "thread_time" => call_throwing(lowerer, "zap_time_thread_cpu_seconds", vec![], Ty::F64),
         "thread_time_ns" => call_throwing(lowerer, "zap_time_thread_cpu_ns", vec![], Ty::I64),
+        "clock_gettime" | "clock_gettime_ns" | "clock_getres" => {
+            let id = arg1(lowerer, args, Ty::I64)?;
+            let (func, ret) = match method {
+                "clock_gettime" => ("zap_clock_gettime", Ty::F64),
+                "clock_gettime_ns" => ("zap_clock_gettime_ns", Ty::I64),
+                _ => ("zap_clock_getres", Ty::F64),
+            };
+            call_throwing(lowerer, func, vec![id], ret)
+        }
+        "get_clock_info" => {
+            let name = arg1(lowerer, args, Ty::Ptr)?;
+            clock_info(lowerer, name)?
+        }
         // sleep (raw-number forms). Scheduler-aware + cancellable (#1357): on a
         // coroutine with an owning scope these park the G (freeing the M) and
         // raise `Cancelled` if the scope is cancelled mid-wait, so they are
