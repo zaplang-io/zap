@@ -671,6 +671,22 @@ enum IdxPart {
     Adv(Value, Dtype, u8),
 }
 
+/// How a `sort()` / `sorted()` orders its elements (ticket #336,
+/// zaplang-io/zap#2329), the output of [`FnLower::prepare_sort`] consumed by
+/// [`FnLower::emit_sort`].
+#[derive(Clone, Copy)]
+enum SortPlan {
+    /// Order by a parallel key list of orderable scalar words via
+    /// `zap_list_sort_by`. `keys` is the list whose words order the sort (the
+    /// list itself for the no-`key=` scalar case); `kind` is the `0` (signed
+    /// int) / `1` (byte-wise str) discriminant.
+    ByKeyWord { keys: Value, kind: Value },
+    /// Order ordered-value-struct elements by their `__cmp__` comparator
+    /// (D-0047) via `zap_list_sort_cmp`. `cmpfn` is the address of the element
+    /// type's `__cmp__`, handed to the runtime as a comparator (#2329).
+    ByCmp { cmpfn: Value },
+}
+
 /// One construction-time field validation constraint (`@validate`/`@range`,
 /// D-0101). Sema validated the argument shapes; lowering realizes each as a
 /// guard in the generated `{Struct}____validate__` method that raises a
@@ -11799,11 +11815,8 @@ impl<'a> FnLower<'a> {
                     }
                     _ => return Err(err("sorted() expects a list, tuple, or bytes value")),
                 };
-                let (keys, kind, reverse) = self.prepare_sort(copy, elem, "sorted", &rest)?;
-                // A scratch-allocation failure inside `zap_list_sort_by` raises a
-                // catchable `MemoryError` (#1598), so the call carries an unwind
-                // edge inside a `try`.
-                self.throwing_call(None, "zap_list_sort_by", vec![copy, keys, kind, reverse]);
+                let (plan, reverse) = self.prepare_sort(copy, elem, "sorted", &rest)?;
+                self.emit_sort(copy, plan, reverse);
                 return Ok((copy, Ty::List(elem)));
             }
             if fname == "print" {
@@ -20732,11 +20745,8 @@ impl<'a> FnLower<'a> {
             }
             // `xs.sort(key=..., reverse=...)` — stable, in place (ticket #336).
             "sort" => {
-                let (keys, kind, reverse) = self.prepare_sort(recv, elem, "sort", args)?;
-                // A scratch-allocation failure inside `zap_list_sort_by` raises a
-                // catchable `MemoryError` (#1598), so the call carries an unwind
-                // edge inside a `try`.
-                self.throwing_call(None, "zap_list_sort_by", vec![recv, keys, kind, reverse]);
+                let (plan, reverse) = self.prepare_sort(recv, elem, "sort", args)?;
+                self.emit_sort(recv, plan, reverse);
                 Ok((self.iconst(Ty::I32, 0), Ty::I32))
             }
             // clear(): drop every element in place (#977).
@@ -21211,23 +21221,50 @@ impl<'a> FnLower<'a> {
         self.load(slot, Ty::I64)
     }
 
-    /// Build the shared arguments for a `zap_list_sort_by` call from the optional
-    /// `key=` / `reverse=` keyword arguments of `sort()` / `sorted()` (ticket
-    /// #336). Returns `(keys, cmp_kind, reverse)` where `keys` is the list whose
-    /// words order the sort (the list itself when there is no `key=`), `cmp_kind`
-    /// is `0` (signed int) or `1` (byte-wise str), and `reverse` is a `0/1` flag.
+    /// Plan how a `sort()` / `sorted()` orders its elements (ticket #336,
+    /// zaplang-io/zap#2329), with the `reverse=` flag in [`Self::prepare_sort`].
+    fn emit_sort(&mut self, lst: Value, plan: SortPlan, reverse: Value) {
+        // A scratch-allocation failure inside either runtime raises a catchable
+        // `MemoryError` (#1598), and the comparator sort additionally calls the
+        // element `__cmp__` (which a hand-written one may make raise), so the
+        // call carries an unwind edge for a surrounding `try`.
+        match plan {
+            SortPlan::ByKeyWord { keys, kind } => {
+                self.throwing_call(None, "zap_list_sort_by", vec![lst, keys, kind, reverse]);
+            }
+            SortPlan::ByCmp { cmpfn } => {
+                self.throwing_call(None, "zap_list_sort_cmp", vec![lst, cmpfn, reverse]);
+            }
+        }
+    }
+
+    /// Plan the ordering for a `sort()` / `sorted()` from the optional `key=` /
+    /// `reverse=` keyword arguments (ticket #336, zaplang-io/zap#2329). Returns
+    /// the [`SortPlan`] and the `0/1` `reverse` flag; feed both to
+    /// [`Self::emit_sort`].
     ///
-    /// `fname` is the caller's name for diagnostics. A `key=` projection is a
-    /// first-class function value (I#163) whose return type selects `cmp_kind`;
-    /// its key list is built in compiled code by [`Self::build_key_list`] so the
-    /// growing list stays a GC root across the per-element calls.
+    /// Three orderings:
+    /// - A `key=` projection (a first-class function value, I#163) builds a
+    ///   parallel key list in compiled code ([`Self::build_key_list`], so the
+    ///   growing list stays a GC root across the per-element calls) and sorts by
+    ///   the projected word (`SortPlan::ByKeyWord`); the key's return type selects
+    ///   `cmp_kind` (`0` signed int / `1` byte-wise str).
+    /// - No `key=`, an **ordered value struct** element (one with `@derive(Ord)`
+    ///   or a hand-written `__cmp__`, D-0047): order by that `__cmp__` comparator
+    ///   (`SortPlan::ByCmp`), matching the binary operators and CPython. This is
+    ///   the #2329 fix — the word compare never consulted `__cmp__`.
+    /// - No `key=`, an orderable scalar-word element (int/bool/char/enum/str/
+    ///   bytes): order by the element's own word (`SortPlan::ByKeyWord` with
+    ///   `keys == lst`).
+    ///
+    /// `fname` is the caller's name for diagnostics.
     fn prepare_sort(
         &mut self,
         lst: Value,
         elem: Elem,
         fname: &str,
         args: &[ast::Arg],
-    ) -> Result<(Value, Value, Value), LowerError> {
+    ) -> Result<(SortPlan, Value), LowerError> {
         let mut key_expr: Option<&Expr> = None;
         let mut reverse_expr: Option<&Expr> = None;
         for a in args {
@@ -21281,7 +21318,7 @@ impl<'a> FnLower<'a> {
                 ))),
             }
         };
-        let (keys, kind) = match key_expr {
+        let plan = match key_expr {
             Some(e) => {
                 let (kv, kt) = self.expr(e)?;
                 let Ty::Func(sig_idx) = kt else {
@@ -21296,14 +21333,49 @@ impl<'a> FnLower<'a> {
                     "the sort key's return value",
                 )?;
                 let keys = self.build_key_list(lst, elem, kv, sig_idx, ret)?;
-                (keys, self.iconst(Ty::I64, kind))
+                SortPlan::ByKeyWord {
+                    keys,
+                    kind: self.iconst(Ty::I64, kind),
+                }
             }
             None => {
+                // An ordered value struct (e.g. `@derive(Ord)` or a hand-written
+                // `__cmp__`, D-0047) sorts by its `__cmp__` comparator, matching
+                // `< <= > >=` and CPython (#2329). The comparator function pointer
+                // is threaded into `zap_list_sort_cmp` — exactly how a struct-keyed
+                // dict hands its `__hash__`/`__eq__` to the runtime.
+                if let Elem::Struct(sid) = elem {
+                    if self.struct_has_dunder(sid, "__cmp__") {
+                        let name = self.ctx.names[sid as usize].clone();
+                        let sym = format!("{name}__{}", "__cmp__");
+                        let cmpfn = self.new_value(Ty::Ptr);
+                        self.emit(Inst::FuncAddr {
+                            dest: cmpfn,
+                            func: sym,
+                        });
+                        return Ok((SortPlan::ByCmp { cmpfn }, reverse));
+                    }
+                    // A NAMED value struct with no `__cmp__`: point at the fix
+                    // (derive or define it) rather than only the `key=` escape
+                    // hatch. An anonymous aggregate (a tuple/view layout past the
+                    // end of `ctx.names`) has no such hint, so it falls through to
+                    // the generic `orderable_kind` message below.
+                    if let Some(name) = self.ctx.names.get(sid as usize) {
+                        return Err(err(format!(
+                            "value struct '{name}' is not orderable: add @derive(Ord) \
+                             (or define __cmp__), or pass key= to sort by an orderable \
+                             projection (an int or str)"
+                        )));
+                    }
+                }
                 let kind = orderable_kind(elem, "this list's elements")?;
-                (lst, self.iconst(Ty::I64, kind))
+                SortPlan::ByKeyWord {
+                    keys: lst,
+                    kind: self.iconst(Ty::I64, kind),
+                }
             }
         };
-        Ok((keys, kind, reverse))
+        Ok((plan, reverse))
     }
 
     /// Emit a compiled loop that applies the `key` function to every element of
@@ -21425,6 +21497,38 @@ impl<'a> FnLower<'a> {
                     pred: CmpPred::Lt,
                     lhs: a,
                     rhs: b,
+                });
+            }
+            // An ordered value struct (`@derive(Ord)` or a hand-written
+            // `__cmp__`, D-0047): `a < b` is `a.__cmp__(b) < 0`, the same
+            // derivation the `<` operator uses (#2329). The call runs in the
+            // compiled reduce loop, where the best/candidate struct pointers are
+            // held in allocas and so stay GC-reachable across its safepoint.
+            Elem::Struct(sid) => {
+                if !self.struct_has_dunder(sid, "__cmp__") {
+                    let what = self
+                        .ctx
+                        .names
+                        .get(sid as usize)
+                        .map(|n| format!("value struct '{n}'"))
+                        .unwrap_or_else(|| "these elements".to_string());
+                    return Err(err(format!(
+                        "min()/max() cannot order {what}: add @derive(Ord) (or define \
+                         __cmp__), or pass key= to order by an orderable projection \
+                         (an int or str)"
+                    )));
+                }
+                let (cmp, _) = self.call_dunder(
+                    sid,
+                    "__cmp__",
+                    vec![(a, Ty::Struct(sid)), (b, Ty::Struct(sid))],
+                )?;
+                let zero = self.iconst(Ty::I64, 0);
+                self.emit(Inst::ICmp {
+                    dest: d,
+                    pred: CmpPred::Lt,
+                    lhs: cmp,
+                    rhs: zero,
                 });
             }
             other => {

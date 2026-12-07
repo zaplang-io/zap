@@ -3351,6 +3351,10 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), i.into(), i.into()],
             None,
         );
+        // Comparator sort for ordered value-struct lists (#2329): `(list, __cmp__
+        // fn ptr, reverse)`. Calls the element `__cmp__` back into compiled Zap,
+        // unlike the word-compare `zap_list_sort_by`.
+        self.declare_rt("zap_list_sort_cmp", &[p.into(), p.into(), i.into()], None);
         // list element removal `del xs[i]` (#595): normalize + bounds-check the
         // index (same `IndexError` as a read) and shift the tail down one slot.
         self.declare_rt("zap_list_del_at", &[p.into(), i.into()], None);
