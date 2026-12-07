@@ -179,6 +179,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     logging::MODULE_CONST,
     threading::MODULE_CONST,
     os::MODULE_CONST,
+    uuid::MODULE_CONST,
     zlib::MODULE_CONST,
 ];
 

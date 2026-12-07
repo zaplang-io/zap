@@ -2341,19 +2341,20 @@ fn fs_glob_fnmatch_keyword_and_positional() {
 
 #[test]
 fn uuid_namespaced_keyword_and_positional() {
-    // uuid3/uuid5 (#975, D-0232): keyword binding, reordering, positional.
+    // uuid3/uuid5 (#975, D-0232; #1958): CPython keyword names `namespace`/`name`,
+    // with reordering and positional still accepted.
     assert_ok(&prog(
-        "    auto u = uuid.uuid5(ns=uuid.namespace_dns(), name=\"example.com\")\n",
+        "    auto u = uuid.uuid5(namespace=uuid.NAMESPACE_DNS, name=\"example.com\")\n",
     ));
     assert_ok(&prog(
-        "    auto u = uuid.uuid5(name=\"example.com\", ns=uuid.namespace_dns())\n",
+        "    auto u = uuid.uuid5(name=\"example.com\", namespace=uuid.NAMESPACE_DNS)\n",
     ));
     assert_ok(&prog(
         "    auto u = uuid.uuid3(uuid.namespace_url(), \"https://example.com\")\n",
     ));
-    // Unknown keyword → ZAP4023 (the same a user function emits).
+    // The old `ns=` spelling is gone → unknown keyword (ZAP4023).
     assert_code(
-        &prog("    auto u = uuid.uuid5(namespace=uuid.namespace_dns(), name=\"x\")\n"),
+        &prog("    auto u = uuid.uuid5(ns=uuid.NAMESPACE_DNS, name=\"x\")\n"),
         "ZAP4023",
     );
 }
@@ -2367,6 +2368,36 @@ fn uuid_parse_keyword_and_positional() {
         "    auto u = uuid.parse(\"6ba7b810-9dad-11d1-80b4-00c04fd430c8\")\n",
     ));
     assert_code(&prog("    auto u = uuid.parse(value=\"x\")\n"), "ZAP4023");
+}
+
+#[test]
+fn uuid_generators_and_constructors_keywords() {
+    // uuid1/uuid6: node/clock_seq keywords, including the interior-hole case
+    // `clock_seq=` alone (the binder fills `node` with the omitted marker).
+    assert_ok(&prog("    auto u = uuid.uuid1(node=1, clock_seq=2)\n"));
+    assert_ok(&prog("    auto u = uuid.uuid1(clock_seq=2)\n"));
+    assert_ok(&prog("    auto u = uuid.uuid6(node=1)\n"));
+    assert_code(&prog("    auto u = uuid.uuid1(nod=1)\n"), "ZAP4023");
+    // uuid8: a/b/c keywords, interior-hole `c=` alone.
+    assert_ok(&prog("    auto u = uuid.uuid8(a=1, b=2, c=3)\n"));
+    assert_ok(&prog("    auto u = uuid.uuid8(c=3)\n"));
+    // UUID(hex=, version=) and the from_* constructors.
+    assert_ok(&prog(
+        "    auto u = uuid.UUID(hex=\"00000000000000000000000000000000\", version=4)\n",
+    ));
+    assert_ok(&prog(
+        "    auto u = uuid.from_bytes(data=uuid.nil().to_bytes(), version=4)\n",
+    ));
+    assert_ok(&prog(
+        "    auto u = uuid.from_bytes_le(bytes_le=uuid.nil().to_bytes())\n",
+    ));
+    assert_ok(&prog("    auto u = uuid.from_int(value=1, version=4)\n"));
+    assert_ok(&prog(
+        "    auto u = uuid.from_fields(time_low=1, time_mid=2, time_hi_version=3, \
+         clock_seq_hi_variant=4, clock_seq_low=5, node=6)\n",
+    ));
+    // A misspelled constructor keyword is ZAP4023.
+    assert_code(&prog("    auto u = uuid.UUID(hexx=\"x\")\n"), "ZAP4023");
 }
 
 // ---------------------------------------------------------------------------

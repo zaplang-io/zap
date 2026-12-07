@@ -6920,8 +6920,12 @@ fn gen_cmp_method(
 /// Three-way compare one field, returning an `i64` of −1 / 0 / +1.
 fn gen_field_cmp(b: &mut FnLower, a: Value, c: Value, fty: Ty) -> Result<Value, LowerError> {
     match fty {
-        Ty::Ptr => {
-            // Strings: lexicographic byte comparison via the runtime.
+        Ty::Ptr | Ty::Bytes => {
+            // Strings and bytes: lexicographic unsigned byte comparison via the
+            // runtime (`zap_str_cmp` is `memcmp` + length tiebreak over the
+            // shared `ZapStr {len, data}` layout). For fixed-width byte fields
+            // (e.g. a `Uuid`'s 16 raw bytes, #1954) this is exactly big-endian
+            // unsigned integer order.
             let d = b.new_value(Ty::I64);
             b.emit(Inst::Call {
                 dest: Some(d),
