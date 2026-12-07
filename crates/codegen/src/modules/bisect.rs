@@ -41,4 +41,29 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_bisect_insort_right_i64", &[p.into(), i.into()], None);
     cg.declare_rt("zap_bisect_insort_right_ptr", &[p.into(), p.into()], None);
     cg.declare_rt("zap_bisect_insort_right_f64", &[p.into(), f.into()], None);
+    // Ordered-value-struct entry points (`_fn`, zaplang-io/zap#2339): the search
+    // value is a struct `ptr` and the trailing `ptr` is the element `__cmp__`
+    // comparator function pointer, threaded in like a struct-keyed dict's
+    // `__hash__`/`__eq__`. Lowering emits these as `Invoke` (a hand-written
+    // `__cmp__` may raise), so an unwind edge reaches a surrounding `try`.
+    cg.declare_rt(
+        "zap_bisect_left_fn",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_bisect_right_fn",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_bisect_insort_left_fn",
+        &[p.into(), p.into(), p.into()],
+        None,
+    );
+    cg.declare_rt(
+        "zap_bisect_insort_right_fn",
+        &[p.into(), p.into(), p.into()],
+        None,
+    );
 }

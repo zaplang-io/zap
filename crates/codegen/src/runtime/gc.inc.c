@@ -1341,7 +1341,12 @@ static void zap_trace_children(void *payload) {
         ZapHeap *h = (ZapHeap *)payload;
         if (h->data) {
             zap_process_slot((void **)&h->data);
-            if (h->kind == HEAP_ELEM_STR) {
+            /* A pointer-element heap stores pointer words: `str`/`bytes`
+             * (HEAP_ELEM_STR) and an ordered value struct (HEAP_ELEM_FN,
+             * zaplang-io/zap#2338). Both must have every live element word marked
+             * and forwarded; an i64/f64 heap has no pointer elements. `cmpfn` is a
+             * static code pointer, never traced. */
+            if (h->kind == HEAP_ELEM_STR || h->kind == HEAP_ELEM_FN) {
                 int64_t *data = h->data;
                 for (int64_t i = 0; i < h->len; i++) {
                     zap_process_word(&data[i]);

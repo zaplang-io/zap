@@ -40,50 +40,84 @@ fn lower(
         )));
     };
     // `str` compares byte-wise (a `ptr` word), `f64` by total order, integer
-    // widths/`bool`/`char`/enum as plain `i64` words. Aggregate elements have no
-    // runtime ordering (follow-up).
-    let suffix = match elem {
-        Elem::I64 | Elem::Bool | Elem::Char | Elem::Enum(_) => "i64",
-        Elem::F64 => "f64",
+    // widths/`bool`/`char`/enum as plain `i64` words. An **ordered value struct**
+    // (one with `@derive(Ord)` or a hand-written `__cmp__`, D-0047) orders by that
+    // comparator, matching `< <= > >=`, `sort`/`min`/`max` (#2329), and CPython's
+    // `bisect` over comparable objects — the `fn` suffix threads the element
+    // `__cmp__` function pointer into the `zap_bisect_*_fn` runtime, exactly how
+    // the comparator sort (#2329) and a struct-keyed dict hand their callbacks to
+    // the runtime (zaplang-io/zap#2339). Any other aggregate still has no runtime
+    // ordering.
+    let (suffix, cmpfn) = match elem {
+        Elem::I64 | Elem::Bool | Elem::Char | Elem::Enum(_) => ("i64", None),
+        Elem::F64 => ("f64", None),
         // `str` and `bytes` are both byte-comparable `ZapStr` words (#1074).
-        Elem::Ptr | Elem::Bytes => "ptr",
+        Elem::Ptr | Elem::Bytes => ("ptr", None),
+        Elem::Struct(sid) if lowerer.struct_has_dunder(sid, "__cmp__") => {
+            ("fn", Some(lowerer.cmp_fn_addr(sid)))
+        }
+        Elem::Struct(sid) => {
+            // A NAMED value struct without `__cmp__`: point at the fix
+            // (`@derive(Ord)` or a hand-written `__cmp__`), not just the generic
+            // "not supported". An anonymous aggregate (tuple/view, no `ctx.names`
+            // entry) keeps the generic message.
+            if let Some(name) = lowerer.ctx.names.get(sid as usize) {
+                return Err(err(format!(
+                    "bisect cannot order value struct '{name}': add @derive(Ord) \
+                     (or define __cmp__); bisect orders by the element's own \
+                     ordering (there is no key= on bisect)"
+                )));
+            }
+            return Err(err(
+                "bisect over a list of this element type is not supported \
+                 (only integers, float64, str, char, or an ordered value struct)",
+            ));
+        }
         _ => {
             return Err(err(
                 "bisect over a list of this element type is not supported \
-                 (only integers, float64, str, or char)",
+                 (only integers, float64, str, char, or an ordered value struct)",
             ))
         }
     };
     let (v, vt) = lowerer.expr(&args[1].value)?;
     let v = lowerer.coerce(v, vt, elem.ty());
-    let cargs = vec![list_val, v];
+    // The comparator form appends the `__cmp__` function pointer and is throwing:
+    // a hand-written `__cmp__` may raise (a scratch failure cannot here, but the
+    // callback can), so it lowers to an `Invoke` that reaches a surrounding `try`.
+    // The word-compare forms are GC-leaf and non-throwing.
+    let mut cargs = vec![list_val, v];
+    if let Some(cmpfn) = cmpfn {
+        cargs.push(cmpfn);
+    }
+    let throwing = cmpfn.is_some();
     Ok(Some(match method {
         "bisect_left" => call_ret(
             lowerer,
             &format!("zap_bisect_left_{suffix}"),
             cargs,
             Ty::I64,
-            false,
+            throwing,
         ),
         "bisect_right" => call_ret(
             lowerer,
             &format!("zap_bisect_right_{suffix}"),
             cargs,
             Ty::I64,
-            false,
+            throwing,
         ),
         "insort_left" => call_void(
             lowerer,
             &format!("zap_bisect_insort_left_{suffix}"),
             cargs,
-            false,
+            throwing,
         ),
         // insort_right
         _ => call_void(
             lowerer,
             &format!("zap_bisect_insort_right_{suffix}"),
             cargs,
-            false,
+            throwing,
         ),
     }))
 }

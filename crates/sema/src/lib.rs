@@ -29033,6 +29033,67 @@ def main():
         ));
     }
 
+    #[test]
+    fn bisect_over_ordered_value_struct() {
+        // `bisect` over an ordered value struct — one providing `__cmp__` via
+        // `@derive(Ord)` or hand-written (D-0047) — type-checks, matching the
+        // operators, `sort`/`min`/`max` (#2329), and CPython's `bisect`
+        // (zaplang-io/zap#2339). The sema gate (ZAP4024) must accept it so the
+        // lowering comparator dispatch is reached.
+        ok(
+            "import bisect\n\n@derive(Ord)\nvalue struct Pt:\n    int64 x\n    int64 y\n\n\
+            def main():\n    list[Pt] xs = [Pt(x=1, y=0), Pt(x=3, y=0)]\n    \
+            auto i = bisect.bisect_left(xs, Pt(x=2, y=0))\n    print(i)\n",
+        );
+        // bisect_right / insort_left / insort_right over the same ordered struct.
+        ok(
+            "import bisect\n\n@derive(Ord)\nvalue struct Pt:\n    int64 x\n\n\
+            def main():\n    list[Pt] xs = [Pt(x=1), Pt(x=3)]\n    \
+            auto i = bisect.bisect_right(xs, Pt(x=2))\n    \
+            bisect.insort_left(xs, Pt(x=2))\n    \
+            bisect.insort_right(xs, Pt(x=4))\n    print(i)\n",
+        );
+        // A hand-written __cmp__ is accepted the same way.
+        ok(
+            "import bisect\n\nvalue struct Money:\n    int64 cents\n\n    \
+            def __cmp__(self, Money other) -> int64:\n        return self.cents - other.cents\n\n\
+            def main():\n    list[Money] xs = [Money(cents=1), Money(cents=3)]\n    \
+            auto i = bisect.bisect_left(xs, Money(cents=2))\n    print(i)\n",
+        );
+        // A value struct WITHOUT __cmp__ (no @derive(Ord)) is still rejected.
+        assert!(has_code(
+            "import bisect\n\nvalue struct Bare:\n    int64 a\n\n\
+             def main():\n    list[Bare] xs = [Bare(a=1), Bare(a=3)]\n    \
+             auto i = bisect.bisect_left(xs, Bare(a=2))\n    print(i)\n",
+            ErrorCode::ZAP4024
+        ));
+    }
+
+    #[test]
+    fn heap_over_ordered_value_struct_type_checks() {
+        // `heap[T]` holding an ordered value struct type-checks (zaplang-io/zap#2338):
+        // sema accepts the construction, push/pop/peek, heapify, replace/pushpop,
+        // and nlargest/nsmallest so the lowering comparator dispatch is reached.
+        // (The __cmp__ requirement is enforced in lowering, like the tuple case.)
+        ok(
+            "@derive(Ord)\nvalue struct Pt:\n    int64 x\n    int64 y\n\n\
+            def main():\n    auto h = heap[Pt]()\n    h.push(Pt(x=2, y=0))\n    \
+            auto top = h.peek()\n    auto popped = h.pop()\n    \
+            print(str(top.x + popped.x))\n",
+        );
+        // Heapify, max-heap, replace/pushpop.
+        ok("@derive(Ord)\nvalue struct Pt:\n    int64 x\n\n\
+            def main():\n    auto h = heap[Pt]([Pt(x=3), Pt(x=1)])\n    \
+            auto mx = heap[Pt](cmp=\"max\")\n    mx.push(Pt(x=5))\n    \
+            auto a = h.replace(Pt(x=2))\n    auto b = h.pushpop(Pt(x=0))\n    \
+            print(str(a.x + b.x + mx.pop().x))\n");
+        // heap.nlargest / nsmallest over a list[Pt] with no key=.
+        ok("@derive(Ord)\nvalue struct Pt:\n    int64 x\n\n\
+            def main():\n    list[Pt] xs = [Pt(x=2), Pt(x=1), Pt(x=3)]\n    \
+            auto top = heap.nlargest(2, xs)\n    auto bot = heap.nsmallest(2, xs)\n    \
+            print(str(len(top) + len(bot)))\n");
+    }
+
     // --- enumerate / zip in for-loops (#1302) ----------------------------------
 
     #[test]

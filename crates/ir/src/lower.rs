@@ -3380,12 +3380,39 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
                 if let Some(fat_sid) = env.ifaces.get(other) {
                     return Ok(Ty::Struct(*fat_sid));
                 }
-                match env.ids.get(other) {
-                    Some(id) => Ok(Ty::Struct(*id)),
-                    None => Err(err(format!(
-                        "type '{other}' is not supported by codegen yet"
-                    ))),
+                if let Some(id) = env.ids.get(other) {
+                    return Ok(Ty::Struct(*id));
                 }
+                // A **qualified module type** in a written annotation —
+                // `uuid.Uuid`, `datetime.Date` (zaplang-io/zap#2343). Sema accepts
+                // such a name (it resolves loosely), and `auto` inference reaches
+                // the struct fine, but the whole dotted spelling is not a key in
+                // `env.*`: a builtin module's type ships as a bare prelude struct
+                // (`Uuid` / `Date`), registered under its bare name, and modlink
+                // rewrites a *linkable* module's `alias.Type` to its mangled bare
+                // name before lowering — so the only dotted type annotations that
+                // reach here are builtin-module-qualified prelude types. Resolve
+                // the last segment (the real registered type name) so the
+                // annotated form matches the inferred one. A dotted name whose
+                // tail is itself unknown keeps the original error, spelled with
+                // the full qualified name the user wrote.
+                if let Some((_, tail)) = other.rsplit_once('.') {
+                    if let Some(e) = env.enums.get(tail) {
+                        if e.is_sum {
+                            return Ok(Ty::Struct(e.sid.expect("tier-3 enum has a struct id")));
+                        }
+                        return Ok(Ty::Enum(e.enum_id));
+                    }
+                    if let Some(fat_sid) = env.ifaces.get(tail) {
+                        return Ok(Ty::Struct(*fat_sid));
+                    }
+                    if let Some(id) = env.ids.get(tail) {
+                        return Ok(Ty::Struct(*id));
+                    }
+                }
+                Err(err(format!(
+                    "type '{other}' is not supported by codegen yet"
+                )))
             }
         },
         // A tuple type `(T, U, ...)` is an anonymous struct laid out positionally
@@ -3554,8 +3581,23 @@ fn heap_elem_of(t: &ast::Type, env: &TyEnv) -> Result<Elem, LowerError> {
         Ty::F64 => Ok(Elem::F64),
         Ty::Enum(id) => Ok(Elem::Enum(id)),
         Ty::Ptr => Ok(Elem::Ptr),
+        // An **ordered value struct** heap element (zaplang-io/zap#2338): a NAMED
+        // user struct (`env.ids` holds its bare name) is ordered by its `__cmp__`
+        // comparator (D-0047), matching `< <= > >=`, `sort`/`min`/`max` (#2329),
+        // and CPython's `heapq` over comparable objects. The TYPE resolves here so
+        // sema and lowering agree; the `__cmp__` requirement is enforced at
+        // construction (`lower_heap_new`), where `self` can look the dunder up and
+        // raise an actionable message. An anonymous aggregate — a tuple
+        // (`Type::Tuple`) or a `strview`/`bytesview` keyword type — is NOT in
+        // `env.ids`, so it stays rejected with "not supported yet" (the
+        // heap_tuple_ctor_reject golden), never silently treated as a comparator
+        // element.
+        Ty::Struct(sid) if matches!(t, ast::Type::Named { name, .. } if env.ids.contains_key(name)) => {
+            Ok(Elem::Struct(sid))
+        }
         other => Err(err(format!(
-            "heap[{other}] is not supported yet (only integer, float, and str elements)"
+            "heap[{other}] is not supported yet (only integer, float, str, or an \
+             ordered value struct element)"
         ))),
     }
 }
@@ -17460,6 +17502,69 @@ impl<'a> FnLower<'a> {
         // D-0057. Before, `Elem::Enum` fell into the `_` arm and picked `str`, so
         // `zap_heap_new` built a pointer-comparator heap and the first `push`
         // reached `zap_str_cmp` on the enum word and aborted (I#818).
+        let d = self.iconst(Ty::I64, dir);
+        // An **ordered value struct** heap (zaplang-io/zap#2338): order the
+        // elements by the type's `__cmp__` comparator (D-0047), matching `< <= >
+        // >=`, `sort`/`min`/`max` (#2329), and CPython's `heapq`. The comparator
+        // function pointer is threaded into `zap_heap_new_cmp` /
+        // `zap_heap_from_list_cmp` exactly how a struct-keyed dict hands its
+        // `__hash__`/`__eq__` to the runtime — the word-compare `zap_heap_new`
+        // never consults `__cmp__`. A NAMED value struct without `__cmp__` is
+        // rejected here with an actionable message (its TYPE already resolved via
+        // `heap_elem_of`); `heap.push` would otherwise sift on a raw pointer word.
+        if let Elem::Struct(sid) = elem {
+            if !self.struct_has_dunder(sid, "__cmp__") {
+                let name = self
+                    .ctx
+                    .names
+                    .get(sid as usize)
+                    .cloned()
+                    .unwrap_or_else(|| "this element".to_string());
+                return Err(err(format!(
+                    "heap[{name}] needs an ordered element: add @derive(Ord) to \
+                     '{name}' (or define __cmp__) so the heap can order it"
+                )));
+            }
+            let cmpfn = self.cmp_fn_addr(sid);
+            // Heapify form `heap[Pt](xs)` carries the comparator too.
+            if let Some(items_expr) = items {
+                let (lst, lty) = self.expr(items_expr)?;
+                let Ty::List(list_elem) = lty else {
+                    return Err(err(
+                        "heap[T](items) expects a list of the element type as its \
+                         positional argument",
+                    ));
+                };
+                if list_elem.val_suffix() != elem.val_suffix() {
+                    return Err(err(
+                        "heap[T](items) list element type does not match the heap element type",
+                    ));
+                }
+                let h = self.new_value(Ty::Heap(elem));
+                self.emit(Inst::Call {
+                    dest: Some(h),
+                    func: "zap_heap_from_list_cmp".to_string(),
+                    args: vec![lst, d, cmpfn],
+                });
+                return Ok((h, Ty::Heap(elem)));
+            }
+            let h = self.new_value(Ty::Heap(elem));
+            self.emit(Inst::Call {
+                dest: Some(h),
+                func: "zap_heap_new_cmp".to_string(),
+                args: vec![d, cmpfn],
+            });
+            return Ok((h, Ty::Heap(elem)));
+        }
+        // 0 = i64 word (integers/bools/chars, and a tier-1 enum carried as its
+        // backing `i64` discriminant), 1 = str (pointer bytes), 2 = f64 (IEEE value
+        // via a total-order comparator, #800). A tier-1 enum element MUST select
+        // the `i64` comparator, not the pointer/`str` one: it is an `i64` word
+        // (`Elem::Enum.val_suffix() == "i64"`, so `push`/`pop`/`peek` already route
+        // to `zap_heap_push_i64` &c.) and ordering it by backing value is D-0018 /
+        // D-0057. Before, `Elem::Enum` fell into the `_` arm and picked `str`, so
+        // `zap_heap_new` built a pointer-comparator heap and the first `push`
+        // reached `zap_str_cmp` on the enum word and aborted (I#818).
         let kind = self.iconst(
             Ty::I64,
             match elem {
@@ -17468,7 +17573,6 @@ impl<'a> FnLower<'a> {
                 _ => 1,
             },
         );
-        let d = self.iconst(Ty::I64, dir);
         // Heapify form `heap[T](xs)`: build the heap from the list's element
         // words in O(n) via `zap_heap_from_list` (Floyd), instead of an empty
         // `zap_heap_new` + N sift-up pushes. The element word representation must
@@ -17527,11 +17631,21 @@ impl<'a> FnLower<'a> {
                     return Err(err("push() value has the wrong element type"));
                 }
                 let v = self.coerce(v, vt, elem.ty());
-                self.emit(Inst::Call {
-                    dest: None,
-                    func: format!("zap_heap_push_{}", elem.val_suffix()),
-                    args: vec![recv, v],
-                });
+                // An ordered value struct heap (zaplang-io/zap#2338) sifts the
+                // pushed element through its `__cmp__`, which a hand-written one
+                // may make raise, so the struct push carries an unwind edge to a
+                // surrounding `try` (an `invoke`); a word-compare push is a GC
+                // leaf and never raises, so it stays a plain `Call`.
+                let push = format!("zap_heap_push_{}", elem.val_suffix());
+                if matches!(elem, Elem::Struct(_)) {
+                    self.throwing_call(None, &push, vec![recv, v]);
+                } else {
+                    self.emit(Inst::Call {
+                        dest: None,
+                        func: push,
+                        args: vec![recv, v],
+                    });
+                }
                 Ok((self.iconst(Ty::I32, 0), Ty::I32))
             }
             "pop" => {
@@ -17592,8 +17706,19 @@ impl<'a> FnLower<'a> {
                         &format!("zap_heap_replace_{}", elem.val_suffix()),
                         vec![recv, v],
                     );
+                } else if matches!(elem, Elem::Struct(_)) {
+                    // `pushpop` is total on the empty heap, but an ordered value
+                    // struct sifts the pushed element through its `__cmp__`, which
+                    // a hand-written one may make raise (zaplang-io/zap#2338), so
+                    // the struct form still needs the unwind edge.
+                    self.throwing_call(
+                        Some(d),
+                        &format!("zap_heap_pushpop_{}", elem.val_suffix()),
+                        vec![recv, v],
+                    );
                 } else {
-                    // `pushpop` is defined on the empty heap and does NOT raise.
+                    // `pushpop` is defined on the empty heap and a word-compare
+                    // element never raises, so it stays a plain `Inst::Call`.
                     self.emit(Inst::Call {
                         dest: Some(d),
                         func: format!("zap_heap_pushpop_{}", elem.val_suffix()),
@@ -17645,15 +17770,37 @@ impl<'a> FnLower<'a> {
         let elem_tag = self.iconst(Ty::I64, deque_elem_tag(elem));
 
         // No key: order the elements directly, so the element type itself must be
-        // one the heap can order (an `i64` word, `f64`, or `str`). A struct /
-        // nested-collection / complex element has no runtime ordering — it needs a
-        // `key=` that maps it to an orderable key (same rule as `heap[T]`).
+        // one the heap can order (an `i64` word, `f64`, or `str`), or an ordered
+        // value struct (`@derive(Ord)` / `__cmp__`, D-0047) ordered by its
+        // `__cmp__` comparator via `zap_heap_topk_cmp` (zaplang-io/zap#2338). A
+        // nested-collection / complex / unordered-struct element has no runtime
+        // ordering — it needs a `key=` that maps it to an orderable key.
         if args.len() < 3 {
+            if let Elem::Struct(sid) = elem {
+                if !self.struct_has_dunder(sid, "__cmp__") {
+                    let what = self
+                        .ctx
+                        .names
+                        .get(sid as usize)
+                        .map(|n| format!("value struct '{n}'"))
+                        .unwrap_or_else(|| "this element".to_string());
+                    return Err(err(format!(
+                        "heap.{name}() cannot order {what}: add @derive(Ord) (or \
+                         define __cmp__), or pass key= selecting an orderable key"
+                    )));
+                }
+                let cmpfn = self.cmp_fn_addr(sid);
+                let out = self.new_value(Ty::List(elem));
+                // Orders by `__cmp__` (a hand-written one may raise), so the call
+                // carries an unwind edge to a surrounding `try`.
+                self.throwing_call(Some(out), "zap_heap_topk_cmp", vec![lst, nv, d, cmpfn]);
+                return Ok((out, Ty::List(elem)));
+            }
             if !heap_orderable(elem) {
                 return Err(err(format!(
                     "heap.{name}() needs a list of an orderable element \
-                     (integer, bool, char, enum, float64, or str), or a key= \
-                     selecting an orderable key"
+                     (integer, bool, char, enum, float64, str, or an ordered \
+                     value struct), or a key= selecting an orderable key"
                 )));
             }
             let out = self.new_value(Ty::List(elem));
@@ -21346,13 +21493,7 @@ impl<'a> FnLower<'a> {
                 // dict hands its `__hash__`/`__eq__` to the runtime.
                 if let Elem::Struct(sid) = elem {
                     if self.struct_has_dunder(sid, "__cmp__") {
-                        let name = self.ctx.names[sid as usize].clone();
-                        let sym = format!("{name}__{}", "__cmp__");
-                        let cmpfn = self.new_value(Ty::Ptr);
-                        self.emit(Inst::FuncAddr {
-                            dest: cmpfn,
-                            func: sym,
-                        });
+                        let cmpfn = self.cmp_fn_addr(sid);
                         return Ok((SortPlan::ByCmp { cmpfn }, reverse));
                     }
                     // A NAMED value struct with no `__cmp__`: point at the fix
@@ -22148,6 +22289,26 @@ impl<'a> FnLower<'a> {
         };
         let mangled = format!("{name}__{dunder}");
         self.sigs.contains_key(&mangled)
+    }
+
+    /// Take the address of struct `sid`'s `__cmp__` (D-0047) as a comparator
+    /// function pointer (`int64 __cmp__(void *a, void *b)` → -1/0/+1), to thread
+    /// into an ordered-collection runtime that orders the struct by it:
+    /// `zap_list_sort_cmp` (#2329), `zap_heap_new_cmp` / `zap_heap_from_list_cmp`
+    /// / `zap_heap_topk_cmp` (#2338), and `zap_bisect_*_fn` (#2339). The symbol is
+    /// `{name}____cmp__` — the type's mangled `__cmp__` method — handed to the
+    /// runtime exactly as a struct-keyed dict hands its `__hash__`/`__eq__`. A
+    /// `FuncAddr` result is GC-rooted as a code pointer by codegen's `inst_dest`.
+    /// The caller must have checked `struct_has_dunder(sid, "__cmp__")`.
+    fn cmp_fn_addr(&mut self, sid: u32) -> Value {
+        let name = self.ctx.names[sid as usize].clone();
+        let sym = format!("{name}____cmp__");
+        let cmpfn = self.new_value(Ty::Ptr);
+        self.emit(Inst::FuncAddr {
+            dest: cmpfn,
+            func: sym,
+        });
+        cmpfn
     }
 
     /// Whether struct `sid`'s forward operator dunder accepts an operand of type
