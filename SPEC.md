@@ -2563,7 +2563,7 @@ one ASCII character in a `str` or `bytes` value (invalid values raise
 count from the right, negative values count from the left, and `0` disables
 grouping. An omitted separator disables grouping; supplying `bytes_per_sep`
 without a separator is a compile error, since grouping needs a delimiter.
-Malformed strict decode input raises a catchable exception.
+Malformed strict decode input raises a catchable `ValueError`.
 
 `bytes.hex()`, `bytearray.hex()`, and `bytesview.hex()` share the encoder
 and its optional positional or keyword grouping arguments. `bytes.fromhex(s)`

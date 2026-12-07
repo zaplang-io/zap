@@ -13,12 +13,12 @@
  * object — the only runtime distinction is these byte-wise helpers.
  * =========================================================================== */
 
-/* Raise a catchable Zap exception carrying `msg` (so a bad codec input behaves
+/* Raise a catchable ValueError carrying `msg` (so a bad codec input behaves
  * like `raise`: a `try/except` can catch it, and an uncaught one exits 1 with
  * the message, ticket #337). Never returns. */
 __attribute__((noreturn)) static void zap_bytes_raise(const char *msg) {
-    zap_panic(zap_str_new(msg, (int64_t)strlen(msg)));
-    abort(); /* unreachable: zap_panic unwinds and never returns */
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    abort(); /* unreachable after unwinding */
 }
 
 /* b[i] -> the byte at byte index `i` as an int64 in 0..=255. Negative indices
@@ -71,7 +71,7 @@ void *zap_bytes_slice(void *bp, int64_t lo, int64_t hi, int64_t step, int64_t ha
 }
 
 /* bytes([...]): build bytes from a list of int64 element words, each validated
- * to lie in 0..=255 (Python raises ValueError; v1 faults). */
+ * to lie in 0..=255 (raises ValueError). */
 void *zap_bytes_from_list(void *lp) {
     ZapList *l = (ZapList *)lp;
     int64_t n = l->len;
@@ -574,7 +574,7 @@ void *zap_base64_decode(void *sp, int64_t urlsafe) {
         }
         int v = zap_b64_val(c);
         if (v < 0) {
-            zap_bytes_raise("base64.decode: invalid character");
+            zap_bytes_raise("base64: invalid character");
         }
         acc = (acc << 6) | (uint32_t)v;
         bits += 6;
