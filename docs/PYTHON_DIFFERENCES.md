@@ -375,6 +375,13 @@ The rest of the codepoint-oriented `str` methods — `find`/`index`,
 `rfind`/`rindex`, `count`, `expandtabs`, char-set `strip`/`lstrip`/`rstrip` — are
 behaviorally faithful to CPython over the shared subset (epic #1638).
 
+### Base64 padding in Zap's short names (#1924)
+
+`base64.decode` and `base64.urlsafe_decode` accept a final group of two or
+three digits without padding. Explicit padding must be complete and terminal.
+A lone final digit, a short padding suffix or further data after padding raises
+`ValueError`.
+
 ### `crypto.b64url_encode` / `crypto.b64url_decode` (#771, D-0133)
 
 Zap's URL-safe base64 helpers follow the **JOSE/JWT convention** (unpadded),

@@ -2550,7 +2550,10 @@ HTTP `Date`, and similar, from a UTC `DateTime` without run-time string slicing.
 `base64.encode(data)` (standard, padded) plus `encode_nopad`, `urlsafe_encode`
 and `urlsafe_encode_nopad` cover the standard and URL-safe alphabets with and
 without `=` padding; `base64.decode(s)` and `base64.urlsafe_decode(s)` return
-`bytes` and tolerate missing padding (both accept either alphabet).
+`bytes` and skip ASCII space, tab, CR and LF. A final group may omit all
+padding. If any padding is present, it must be complete and terminal. A
+one-character final group, misplaced padding and trailing data raise
+`ValueError`.
 `hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
 `hex.decode(data)` returns `bytes` and requires a contiguous, even-length
 sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and

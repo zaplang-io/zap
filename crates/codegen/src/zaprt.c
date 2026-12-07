@@ -14359,6 +14359,7 @@ int64_t zap_signal_selftest(void) {
 /* uuid (#975, D-0232/D-0233): after crypto.inc.c — reuses its CSPRNG/MD5/SHA-1. */
 #include "runtime/uuid.inc.c"
 #include "runtime/bytes.inc.c"
+#include "runtime/base64.inc.c"
 /* bytearray (#1385): the mutable growable byte buffer. After bytes.inc.c — it
  * reuses the `ZapStr` layout, the slice helpers, and the `zap_desc_bytearray`
  * descriptor defined below. */

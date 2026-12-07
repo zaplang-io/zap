@@ -29,6 +29,23 @@ def c0_main():
     print(str(base64.decode("Zg"), "utf-8"))  # f  (missing padding tolerated)
     print(hex.encode(base64.urlsafe_decode("-_8=")))  # fbff
 
+    assert base64.decode(" \t\r\n") == b""
+    assert base64.urlsafe_decode("Zg=\r\n=") == b"f"
+    assert base64.decode("Zm8=") == b"fo"
+    assert base64.decode("Zm9v\nYmFy") == b"foobar"
+    assert base64.urlsafe_decode("Zm9v\r\nYmFy") == b"foobar"
+    for bad in ["Z", "Zm9vY", "A===", "Zg=", "=Zm9v", "Zm=9v", "Zg==!!!!", "Zg==Zm9v", "Zg===", "Zm9v=", "="]:
+        try:
+            auto ignored = base64.decode(bad)
+            assert False
+        except ValueError:
+            pass
+        try:
+            auto ignored = base64.urlsafe_decode(bad)
+            assert False
+        except ValueError:
+            pass
+
 # === case: binary_infer_optional ===
 # Binary expressions infer a generic type argument exactly as bare literals do
 # (#1128), mirroring sema's binary result-type rules. The argument `2 - 5`

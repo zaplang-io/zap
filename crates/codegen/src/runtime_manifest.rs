@@ -143,6 +143,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/base64.inc.c",
+        text: include_str!("runtime/base64.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         // Mutable growable byte buffer (#1385): the `ZapByteArray` object + its
         // constructors / index / grow / concat / compare entry points. Depends on
         // the `ZapStr` / `ZapList` layouts and the slice helpers declared earlier,
