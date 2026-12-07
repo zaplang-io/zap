@@ -3770,6 +3770,23 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), i.into(), i.into(), i.into(), i.into()],
             Some(p.into()),
         );
+        // Ordered-value-struct heap entry points (zaplang-io/zap#2338): a
+        // HEAP_ELEM_FN heap whose element pointer words order through the element
+        // type's `__cmp__` comparator, threaded in as the trailing `ptr` (like a
+        // struct-keyed dict's `__hash__`/`__eq__`). `new_cmp(dir, cmpfn)` and
+        // `from_list_cmp(xs, dir, cmpfn)` build the heap; `topk_cmp(xs, n, dir,
+        // cmpfn)` backs `heap.nlargest`/`nsmallest` over a struct list.
+        self.declare_rt("zap_heap_new_cmp", &[i.into(), p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_heap_from_list_cmp",
+            &[p.into(), i.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_heap_topk_cmp",
+            &[p.into(), i.into(), i.into(), p.into()],
+            Some(p.into()),
+        );
         // Struct-key hashing helpers (operator overloading, D-0047).
         self.declare_rt("zap_str_cmp", &[p.into(), p.into()], Some(i.into()));
         self.declare_rt("zap_str_hash", &[p.into()], Some(i.into()));

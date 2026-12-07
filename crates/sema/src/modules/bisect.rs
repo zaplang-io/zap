@@ -53,12 +53,19 @@ fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span:
     let vt = checker.infer(&args[1].value);
     match &t {
         Ty::List(elem) => {
-            if !is_bisect_comparable(elem) {
+            // An ordered value struct — one that provides `__cmp__` via
+            // `@derive(Ord)` or hand-written (D-0047) — is ordered by that
+            // `__cmp__`, matching the `< <= > >=` operators and `sort`/`min`/`max`
+            // (#2329), using the same `lookup_dunder` the operators use
+            // (zaplang-io/zap#2339). Only an element that is neither an orderable
+            // scalar nor `__cmp__`-comparable is rejected.
+            if !is_bisect_comparable(elem) && checker.lookup_dunder(elem, "__cmp__").is_none() {
                 checker.error(
                     ErrorCode::ZAP4024,
                     format!(
                         "bisect.{method}() needs a list of a comparable element \
-                         (integer, float64, str, or char), found list[{}]",
+                         (integer, float64, str, char, or a value struct with \
+                         @derive(Ord) / __cmp__), found list[{}]",
                         elem.display()
                     ),
                     expr_span(&args[0].value),

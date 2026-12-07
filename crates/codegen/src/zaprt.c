@@ -4723,11 +4723,17 @@ void *zap_set_items(void *sp) {
  * backing array and heap-sorts the copy, yielding priority (root-first) order
  * without disturbing the live heap.
  *
- * Deferred (clean follow-ups): user-struct elements ordered through a comparator
- * / `__cmp__` function pointer, float elements, and `cmp=` taking an arbitrary
- * comparator function (the surface is a direction selector for now). */
-enum { HEAP_ELEM_I64 = 0, HEAP_ELEM_STR = 1, HEAP_ELEM_F64 = 2 };
+ * An ordered value-struct element (zaplang-io/zap#2338) is HEAP_ELEM_FN: its
+ * pointer word is ordered through the element type's `__cmp__` comparator
+ * (D-0047), stored on the heap as `cmpfn` exactly how a struct-keyed dict stores
+ * its `__hash__`/`__eq__`. Deferred still: float32 elements, and `cmp=` taking an
+ * arbitrary comparator function (the surface is a direction selector for now). */
+enum { HEAP_ELEM_I64 = 0, HEAP_ELEM_STR = 1, HEAP_ELEM_F64 = 2, HEAP_ELEM_FN = 3 };
 enum { HEAP_MIN = 0, HEAP_MAX = 1 };
+
+/* An ordered-value-struct comparator (zaplang-io/zap#2338): the element type's
+ * three-way `__cmp__` (D-0047), `int64 __cmp__(void *a, void *b)` -> -1/0/+1. */
+typedef int64_t (*ZapHeapCmpFn)(void *, void *);
 
 /* Total order over `double` for ordered float collections (#800). IEEE `<`/`>`
  * leaves NaN unordered (every comparison false), which would break a heap's
@@ -4756,13 +4762,26 @@ typedef struct {
     int64_t len;
     int64_t cap;
     int64_t *data; /* `cap` element words */
-    int64_t kind;  /* HEAP_ELEM_I64 | HEAP_ELEM_STR */
+    int64_t kind;  /* HEAP_ELEM_I64 | HEAP_ELEM_STR | HEAP_ELEM_F64 | HEAP_ELEM_FN */
     int64_t dir;   /* HEAP_MIN | HEAP_MAX */
+    /* HEAP_ELEM_FN only (zaplang-io/zap#2338): the element type's `__cmp__`
+     * comparator. A static code pointer — NOT a heap object — so the GC tracer
+     * ignores it (it traces `data` and, for pointer-element heaps, each element
+     * word). NULL for the word-compare kinds. */
+    void *cmpfn;
 } ZapHeap;
 
 /* Three-way compare of two element words under the heap's ordering. Returns < 0
  * when `a` has higher priority than `b` (should sit closer to the root): for a
- * min-heap that is the smaller element, for a max-heap the larger. */
+ * min-heap that is the smaller element, for a max-heap the larger.
+ *
+ * HEAP_ELEM_FN calls BACK into compiled Zap (`__cmp__`): `a`/`b` are struct
+ * pointer words, read fresh from `h->data` by the caller and handed straight to
+ * the comparator. A moving collector may run at that callback's safepoint, but
+ * this routine holds no raw `h->data` base across it (the sift loops below
+ * re-read `h->data` each access) and does not use `a`/`b` after the call, so it
+ * is relocation-safe — the same discipline the comparator list sort (#2329) and
+ * a struct-keyed dict use. */
 static int64_t zap_heap_cmp(const ZapHeap *h, int64_t a, int64_t b) {
     int64_t c;
     if (h->kind == HEAP_ELEM_STR) {
@@ -4771,6 +4790,8 @@ static int64_t zap_heap_cmp(const ZapHeap *h, int64_t a, int64_t b) {
         /* Float elements are stored as reinterpreted words (#800); order them by
          * IEEE value under the NaN-greatest total order. */
         c = zap_f64_total_cmp(zap_f64_from_bits(a), zap_f64_from_bits(b));
+    } else if (h->kind == HEAP_ELEM_FN) {
+        c = ((ZapHeapCmpFn)h->cmpfn)((void *)(intptr_t)a, (void *)(intptr_t)b);
     } else {
         c = (a < b) ? -1 : (a > b ? 1 : 0);
     }
@@ -4868,6 +4889,18 @@ void *zap_heap_new(int64_t kind, int64_t dir) {
     h->data = NULL;
     h->kind = kind;
     h->dir = dir;
+    h->cmpfn = NULL;
+    return h;
+}
+
+/* An ordered-value-struct heap (zaplang-io/zap#2338): a HEAP_ELEM_FN heap whose
+ * element pointer words order through `cmpfn` (the element `__cmp__`). The
+ * comparator sort's discipline carries over — `cmpfn` is a static code pointer,
+ * so storing it needs no GC care, and the sift loops re-read `h->data` after each
+ * callback. */
+void *zap_heap_new_cmp(int64_t dir, void *cmpfn) {
+    ZapHeap *h = (ZapHeap *)zap_heap_new(HEAP_ELEM_FN, dir);
+    h->cmpfn = cmpfn;
     return h;
 }
 
@@ -4981,6 +5014,31 @@ void *zap_heap_from_list(void *lp, int64_t kind, int64_t dir) {
     return h;
 }
 
+/* O(n) heapify of an ordered-value-struct list (zaplang-io/zap#2338): like
+ * `zap_heap_from_list` but a HEAP_ELEM_FN heap ordered by `cmpfn` (the element
+ * `__cmp__`). The sift-down calls back into compiled `__cmp__`; `xs`/`h` are held
+ * as C locals (pinning their headers), and `zap_heap_sift_down` re-reads
+ * `h->data` after every comparison, so a relocation at the callback's safepoint
+ * is picked up. The element-word copy happens before any callback, so caching
+ * `xs->data`/`h->data` across the `memcpy` is safe. */
+void *zap_heap_from_list_cmp(void *lp, int64_t dir, void *cmpfn) {
+    ZapList *xs = (ZapList *)lp;
+    int64_t len = xs->len;
+    ZapHeap *h = (ZapHeap *)zap_heap_new_cmp(dir, cmpfn);
+    if (len == 0) {
+        return h;
+    }
+    while (h->cap < len) {
+        zap_heap_grow(h);
+    }
+    memcpy(h->data, xs->data, (size_t)len * sizeof(int64_t));
+    h->len = len;
+    for (int64_t i = len / 2 - 1; i >= 0; i--) {
+        zap_heap_sift_down(h, i);
+    }
+    return h;
+}
+
 /* heapreplace: pop the current root and push `x` in one step, returning the
  * popped (old) root. Because `x` is written straight into the root slot and
  * sifted down, the returned item may be SMALLER than `x` (that is the point of
@@ -5061,6 +5119,33 @@ void *zap_heap_topk(void *lp, int64_t n, int64_t dir, int64_t kind) {
         return out;
     }
     ZapHeap *h = (ZapHeap *)zap_heap_from_list(lp, kind, dir);
+    for (int64_t k = 0; k < n; k++) {
+        zap_list_push(out, zap_heap_pop_word(h));
+    }
+    return out;
+}
+
+/* nlargest/nsmallest over an ordered-value-struct list without a key=
+ * (zaplang-io/zap#2338): like `zap_heap_topk` but ordered by `cmpfn` (the element
+ * `__cmp__`). Struct elements are pointer words, so the result list is marked
+ * `elem_ptr` for precise GC. Each `zap_heap_pop_word` sifts through `__cmp__`; the
+ * popped pointer is a C local across that sift (conservatively pinned, so it stays
+ * valid) and is pushed into `out` immediately. */
+void *zap_heap_topk_cmp(void *lp, int64_t n, int64_t dir, void *cmpfn) {
+    ZapList *xs = (ZapList *)lp;
+    int64_t len = xs->len;
+    if (n < 0) {
+        n = 0;
+    }
+    if (n > len) {
+        n = len;
+    }
+    ZapList *out = (ZapList *)zap_list_new();
+    out->elem_ptr = 1; /* precise GC: struct elements are pointers */
+    if (n == 0) {
+        return out;
+    }
+    ZapHeap *h = (ZapHeap *)zap_heap_from_list_cmp(lp, dir, cmpfn);
     for (int64_t k = 0; k < n; k++) {
         zap_list_push(out, zap_heap_pop_word(h));
     }
