@@ -923,56 +923,114 @@ def c13_main():
 
 # === case: uuid_basic ===
 # Golden fixture: the uuid module (#975, D-0232/D-0233) — RFC 4122 / RFC 9562
-# UUIDs plus NanoID. UUID generation is random, so this asserts deterministic
-# properties only: the nil / max constants, the Appendix C DNS namespace, the
-# canonical RFC namespaced vectors (Python's documented NAMESPACE_DNS +
-# "python.org" examples), parse accepting every surface form and round-tripping,
-# the version / variant nibbles, and NanoID length + a single-character
-# alphabet (the one fully deterministic NanoID).
+# UUIDs plus NanoID, and the Python-parity epic #1958 surface
+# (#1953/#1954/#1955/#1956/#1957). UUID generation is random, so this asserts
+# deterministic properties only: the module constant VALUES (NIL/MAX/NAMESPACE_*
+# and the variant strings), repr, the full CPython accessor set over the fixed
+# v1 DNS namespace UUID, the CPython-shaped version (Optional) / variant (str),
+# every constructor round-tripping back to the DNS value, parse accepting every
+# surface form (incl. uppercase), the ordering operators, deterministic uuid1
+# node/clock_seq and getnode stability, the uuid6/7/8 version nibbles with uuid7
+# monotonicity, and NanoID length + the single-character alphabet.
 def c14_main():
-    # Nil / max: the two fixed UUIDs, plus their hex / urn / version / variant.
-    print(str(uuid.nil()))
-    print(str(uuid.max()))
-    print(uuid.nil().hex())
-    print(uuid.nil().urn())
-    print(uuid.nil().version())
-    print(uuid.nil().variant())
-    print(uuid.max().version())
-    print(uuid.max().variant())
-    # The DNS namespace constant (RFC 4122 Appendix C).
-    print(str(uuid.namespace_dns()))
-    # RFC namespaced vectors: the exact examples from the Python uuid docs.
-    print(str(uuid.uuid3(uuid.namespace_dns(), "python.org")))
-    print(str(uuid.uuid5(uuid.namespace_dns(), "python.org")))
-    print(uuid.uuid3(uuid.namespace_dns(), "python.org").version())
-    print(uuid.uuid5(uuid.namespace_dns(), "python.org").version())
+    # #1955: NIL / MAX / the four Appendix C namespaces are VALUES, with the
+    # canonical big-endian 8-4-4-4-12 string form.
+    print(str(uuid.NIL))
+    print(str(uuid.MAX))
+    print(str(uuid.NAMESPACE_DNS))
+    print(str(uuid.NAMESPACE_URL))
+    print(str(uuid.NAMESPACE_OID))
+    print(str(uuid.NAMESPACE_X500))
+    # #1954: the variant classification strings, as module constants.
+    print(uuid.RFC_4122)
+    print(uuid.RESERVED_NCS)
+    print(uuid.RESERVED_MICROSOFT)
+    print(uuid.RESERVED_FUTURE)
+    # #1955: repr is UUID('...').
+    print(repr(uuid.NIL))
+    # #1954: NIL / MAX are NOT RFC-4122, so version is None; variant is a string.
+    print(uuid.NIL.version().unwrap_or(-1))
+    print(uuid.NIL.version().is_none())
+    print(uuid.NIL.variant())
+    print(uuid.MAX.version().unwrap_or(-1))
+    print(uuid.MAX.variant())
+    # #1956: the DNS namespace is a fixed v1 RFC UUID — exercise EVERY accessor
+    # (both int/hex/urn/bytes_le and the named integer fields).
+    auto dns = uuid.NAMESPACE_DNS
+    print(dns.int())
+    print(dns.hex())
+    print(dns.urn())
+    print(dns.bytes_le().hex())
+    print(dns.version().unwrap_or(-1))
+    print(dns.variant())
+    print(dns.time_low())
+    print(dns.time_mid())
+    print(dns.time_hi_version())
+    print(dns.clock_seq_hi_variant())
+    print(dns.clock_seq_low())
+    print(dns.node())
+    print(dns.clock_seq())
+    print(dns.time())
+    auto f0, f1, f2, f3, f4, f5 = dns.fields()
+    print(f"{f0} {f1} {f2} {f3} {f4} {f5}")
+    # #1955: every constructor form round-trips back to the DNS value.
+    print(str(uuid.UUID("6ba7b810-9dad-11d1-80b4-00c04fd430c8")))
+    print(str(uuid.UUID("6BA7B810-9DAD-11D1-80B4-00C04FD430C8")))
+    print(str(uuid.from_bytes(dns.to_bytes())))
+    print(str(uuid.from_bytes_le(dns.bytes_le())))
+    print(str(uuid.from_int(dns.int())))
+    print(str(uuid.from_fields(1806153744, 40365, 4561, 128, 180, 825973027016)))
+    # Independent constructor vectors: little-endian byte order and a tiny int.
+    print(str(uuid.from_bytes_le(bytes.fromhex("000102030405060708090a0b0c0d0e0f"))))
+    print(str(uuid.from_int(bigint(1))))
+    # Namespaced v3 (MD5) / v5 (SHA-1): the exact Python-docs python.org vectors.
+    print(str(uuid.uuid3(uuid.NAMESPACE_DNS, "python.org")))
+    print(str(uuid.uuid5(uuid.NAMESPACE_DNS, "python.org")))
+    print(uuid.uuid3(uuid.NAMESPACE_DNS, "python.org").version().unwrap_or(-1))
+    print(uuid.uuid5(uuid.NAMESPACE_DNS, "python.org").version().unwrap_or(-1))
+    print(uuid.uuid5(uuid.NAMESPACE_DNS, "python.org").variant())
     # parse accepts the canonical, urn:uuid:, braced, and bare-32-hex forms,
     # all round-tripping to the same canonical string.
     print(str(uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8")))
     print(str(uuid.parse("urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8")))
     print(str(uuid.parse("{6ba7b810-9dad-11d1-80b4-00c04fd430c8}")))
     print(str(uuid.parse("6ba7b8109dad11d180b400c04fd430c8")))
-    print(uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8").version())
-    print(uuid.parse("6ba7b810-9dad-11d1-80b4-00c04fd430c8").variant())
+    # #1954: ordering operators compare the 128-bit value; equality via #0.
+    print(uuid.NIL < uuid.NAMESPACE_DNS)
+    print(uuid.NAMESPACE_DNS < uuid.MAX)
+    print(uuid.MAX > uuid.NIL)
+    print(uuid.NIL <= uuid.NIL)
+    print(uuid.NAMESPACE_DNS >= uuid.NAMESPACE_DNS)
+    print(uuid.NIL == uuid.from_int(bigint(0)))
     # uuid4: deterministic shape only (the value is random).
     auto u4 = uuid.uuid4()
     print(len(str(u4)))
     print(len(u4.hex()))
     print(len(u4.to_bytes()))
-    print(u4.version())
+    print(u4.version().unwrap_or(-1))
     print(u4.variant())
     # Round-trip through parse, using the auto-derived structural equality.
     if uuid.parse(str(u4)) == u4:
         print("roundtrip-ok")
     else:
         print("roundtrip-fail")
-    # uuid7 / uuid1: version + variant nibbles.
-    auto u7 = uuid.uuid7()
-    print(u7.version())
-    print(u7.variant())
-    auto u1 = uuid.uuid1()
-    print(u1.version())
+    # #1957: uuid7 is strictly monotonic within a process (counter per ms).
+    auto u7a = uuid.uuid7()
+    auto u7b = uuid.uuid7()
+    print(u7b > u7a)
+    print(u7a.version().unwrap_or(-1))
+    print(u7a.variant())
+    print(uuid.uuid6().version().unwrap_or(-1))
+    print(uuid.uuid8().version().unwrap_or(-1))
+    # #1957: uuid1 with an explicit node + clock_seq is deterministic in those
+    # fields (the timestamp is still live).
+    auto u1 = uuid.uuid1(825973027016, 180)
+    print(u1.node())
+    print(u1.clock_seq())
+    print(u1.version().unwrap_or(-1))
     print(u1.variant())
+    # #1957: getnode is process-stable (and never a hardware MAC).
+    print(uuid.getnode() == uuid.getnode())
     # NanoID: default 21 chars, custom size, custom alphabet + size, empty, and
     # the single-character alphabet (the one deterministic NanoID).
     print(len(uuid.nanoid()))

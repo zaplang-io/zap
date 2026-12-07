@@ -8998,8 +8998,10 @@ impl Checker {
         };
         use zapc_syntax::parser::threading_property_getter;
         if name != "name"
+            && name != "raw"
             && threading_property_getter("Thread", name).is_none()
             && threading_property_getter("Barrier", name).is_none()
+            && threading_property_getter("Uuid", name).is_none()
         {
             return false;
         }
@@ -9013,6 +9015,16 @@ impl Checker {
         let expected = match (wrapper.as_str(), name.as_str()) {
             ("Thread", "name") => Ty::Str,
             ("Thread", "daemon") => Ty::Bool,
+            // Uuid is immutable: the raw bytes are validated at construction, so
+            // the field (and the computed accessors) are read-only (#1953).
+            ("Uuid", "raw") => {
+                self.error(
+                    ErrorCode::ZAP4001,
+                    format!("{wrapper}.{name} is read-only"),
+                    *span,
+                );
+                return true;
+            }
             _ if threading_property_getter(wrapper, name).is_some() => {
                 self.error(
                     ErrorCode::ZAP4001,
