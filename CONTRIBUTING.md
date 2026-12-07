@@ -11,6 +11,11 @@ By participating you agree to the [Code of Conduct](CODE_OF_CONDUCT.md). To
 report a security problem, **do not open a public issue** — see
 [SECURITY.md](SECURITY.md).
 
+Before a PR is scheduled for the merge queue it must clear the review gate in
+[`REVIEWER.md`](REVIEWER.md) — a pre-merge-queue runbook usable by a human **or**
+an agent reviewer. This guide is the author-facing half of that same gate: run
+your own change through `REVIEWER.md` before you ask for review.
+
 ## Licensing of contributions
 
 Zap is dual-licensed under [Apache-2.0](LICENSE-APACHE) **or** [MIT](LICENSE-MIT),
@@ -70,9 +75,22 @@ only as the last step before you push.
 
 ## The CI gates
 
-CI (`.github/workflows/ci.yml`) runs on **both** `push` and `pull_request`, in two
-jobs — `host` (no LLVM) and `full` (LLVM 18 + codegen). A PR is mergeable only
-when all of it is green. Run these locally first:
+CI is split into two gates, aggregated by the single **`CI gate`** status check
+(so a PR is mergeable only when that is green):
+
+- **Fast PR gate** — runs on `pull_request`: the `host` job (front-end crates, no
+  LLVM — build + test + `cargo fmt` + clippy + `zap fmt`) and the Node extension
+  (`.github/workflows/ci.yml`). Quick feedback on every push.
+- **Full matrix** — runs on the `merge_group` candidate and on `push` to `main`,
+  **not** on `pull_request`: LLVM 18 + codegen under **both** collectors, aarch64
+  Linux, the Windows UCRT64 jobs, and the ASan FFI-goldens lane. The merge queue
+  therefore tests your PR rebased on `main` plus the PRs ahead of it.
+
+Two fast host-only process checks also run on every PR:
+[`process-checks.yml`](.github/workflows/process-checks.yml) (per-file ADR
+frontmatter + `changelog.d/` fragment names) and the non-blocking
+[`pr-size.yml`](.github/workflows/pr-size.yml) size advisory. Run the buildable
+parts locally first:
 
 ```bash
 # 1. Formatting + the LLVM-free clippy run (the host-job style gates, as one
@@ -109,10 +127,15 @@ Notes that have bitten people:
   of reddening CI after. Fix with
   `cargo run --bin zap -- fmt tests/golden tests/diff tests/conformance` (or
   `zap fmt <file>`). The style is specified in `docs/FORMAT.md`.
-- **Docs-only PRs still run every gate.** CI doesn't skip on file type; verify
-  the checks for *both* the `pull_request` and `push` triggers are green before
-  asking for review. A `push` run can fail when the `pull_request` run passed
-  (and vice versa), usually from a flaky or non-deterministic test.
+- **Change detection skips unaffected heavy jobs.** A `changes` job classifies
+  the diff: a pure docs change (every path a `*.md`, `docs/*`, or `design/*`
+  path) skips the Rust matrix and the Node job, so `CI gate` goes green on the
+  process checks alone — `cargo fmt` does **not** run on a docs-only PR. The one
+  exception is `docs/GRAMMAR.ebnf`, which is load-bearing and *does* trigger the
+  Rust jobs. Any other non-doc path runs the full set. Because the full matrix is
+  `merge_group`/`push`-only, a `push`-to-`main` run exercises more than the PR
+  run did; a green PR is necessary but not sufficient — the merge-queue matrix is
+  the real gate (see [`REVIEWER.md`](REVIEWER.md)).
 
 ## Tests
 
@@ -261,6 +284,58 @@ are not being migrated.
   `DECISIONS.md`). Don't add a crate or system dependency without discussing it
   in an issue first.
 
+## The golden rule: core defects are filed, never worked around
+
+Zap is **language-first.** When non-core library work — or any downstream code —
+runs into a defect or a missing capability in the **core language or the standard
+library**, the rule is non-negotiable:
+
+1. **File it** as an issue in
+   [`zaplang-io/zap`](https://github.com/zaplang-io/zap/issues) with a minimal
+   `.zap` repro — and stop at reporting it.
+2. **Never work around it.** Do not build the library around the defect, do not
+   add a shim that hides it, and do not silently degrade the feature to dodge it.
+   A core bug a workaround papers over is a core bug that ships.
+3. **Do not fix it unasked.** Opening a core fix — or continuing an existing one
+   — is the maintainer's call: the maintainer decides who fixes a core defect and
+   when. Keep the dependent work blocked or draft and report the dependency;
+   continue only independent work that does not bypass the defect.
+
+Non-core modules track their **own** issues in their own repositories; only
+language and stdlib gaps are filed in `zaplang-io/zap`.
+
+## Scope discipline
+
+One issue, one PR — only the maintainer bundles several small issues into a
+single PR. Keep the change to the issue it closes:
+
+- If you spot a **sibling** problem while fixing one (the same bug class in a
+  neighbouring function, say), **file it** — do not fix it inline. The only
+  exception is when the sibling is the *same* one-line change you are already
+  making and leaving it half-done would be the surprise.
+- When a fix is narrowly focused on one or two spots, first **scan for the same
+  pattern elsewhere** and report what you find before narrowing in.
+- No scope creep: a focused diff reviews faster and keeps `git bisect` clean.
+
+## Non-core packages mirror the Python equivalent
+
+An official non-core package's surface should match the equivalent popular Python
+library as closely as it can — same function names, argument order, and
+behaviour — so the Python-readable promise holds for libraries too. Where a
+faithful mirror is impossible or undesirable, **do not improvise**: report it, let
+the maintainer take the design decision, and record it as a per-file ADR in the
+owning repo's `decisions/`. See
+[`docs/OFFICIAL_PACKAGE_GUIDELINES.md`](docs/OFFICIAL_PACKAGE_GUIDELINES.md).
+
+## Attribution
+
+Commits, PR **descriptions**, and issue **descriptions** carry only the human
+author's name — **never** an agent-attribution line (`Co-Authored-By: …`,
+"Generated with …", "Authored by …", and the like). Agent involvement is
+acknowledged only in PR and issue **comments** (e.g. "Claude input on the
+GC-rooting review", "Reviewed by …"). Using a coding agent is welcome and
+expected; the authored artifact is still yours.
+
 ## Workflow: branches and pull requests
 
 1. Branch from a **fresh `origin/main`**. Descriptive branch names with the issue
@@ -289,6 +364,13 @@ are not being migrated.
    re-run it — the queue tests your PR rebased on `main` plus the PRs ahead of it.
    Keep your branch reasonably current, but don't rebase just to re-trigger CI.
 5. Don't force-push over review history without saying so.
+6. **The maintainer merges** — never the contributor or an agent, and never via
+   auto-merge. After human sign-off the maintainer schedules the PR into the
+   queue. Because the full matrix runs only on the merge-queue candidate, keep
+   your branch current with `origin/main` so the candidate is tested on current
+   `main`; the queue then re-tests it rebased on `main` plus the PRs ahead of it.
+   Sequence dependent same-repo codegen/gap PRs **one at a time** — a rebase of
+   one re-runs the whole matrix on the others, burning action minutes.
 
 Using a coding agent is welcome — Zap is built for it. Hold agent output to the
 same bar: it must pass the same gates, follow these conventions, and you are
