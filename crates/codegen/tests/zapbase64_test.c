@@ -125,9 +125,34 @@ static void test_python_base64(void) {
     EXPECT(zap_base64_decode(STR("+/8="), 1), "\xfb\xff");
 }
 
+#define A4 "YWFh"
+#define A16 A4 A4 A4 A4
+#define A64 A16 A16 A16 A16
+#define MIME_LINE A64 A4 A4 A4
+
+static void test_python_base64_wrappers(void) {
+    char data[114];
+    memset(data, 'a', sizeof(data));
+    const int lengths[] = {0, 56, 57, 58, 114};
+    const ZapStr expected[] = {
+        *STR(""), *STR(A64 A4 A4 "YWE=\n"), *STR(MIME_LINE "\n"),
+        *STR(MIME_LINE "\nYQ==\n"), *STR(MIME_LINE "\n" MIME_LINE "\n"),
+    };
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        ZapStr input = {lengths[i], data};
+        ZapStr *encoded = zap_base64_encodebytes(&input);
+        expect_string(encoded, &expected[i]);
+        expect_string(zap_base64_b64decode(encoded, NULL, 0, 0), &input);
+    }
+    EXPECT(zap_base64_urlsafe_b64decode(STR("-_8="), 1), "\xfb\xff");
+    EXPECT(zap_base64_urlsafe_b64decode(STR("+/8="), 1), "\xfb\xff");
+    EXPECT(zap_base64_urlsafe_b64decode(STR("+_8=\0!"), 0), "\xfb\xff");
+}
+
 int main(void) {
     test_legacy_base64();
     test_python_base64();
+    test_python_base64_wrappers();
     for (size_t i = 0; i < allocation_count; i++) {
         free(allocations[i]);
     }

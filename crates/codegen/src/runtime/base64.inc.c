@@ -6,14 +6,11 @@ static const char ZAP_B64_URL[65] =
 
 /* encode(data, urlsafe, pad) -> str. `urlsafe` picks the `-_` alphabet; `pad`
  * adds the `=` padding to a multiple of 4 chars. */
-static void *zap_b64_encode(const ZapStr *b, const char *alpha, int pad) {
-    const unsigned char *d = (const unsigned char *)b->data;
-    int64_t n = b->len;
-    int64_t groups = (n + 2) / 3;
-    char *out = (char *)zap_buf(groups * 4 + 1);
+static int64_t zap_b64_encode_into(char *out, const unsigned char *d, int64_t n,
+                                   const char *alpha, int pad) {
     int64_t o = 0;
     int64_t i = 0;
-    while (i + 3 <= n) {
+    while (n - i >= 3) {
         uint32_t v =
             ((uint32_t)d[i] << 16) | ((uint32_t)d[i + 1] << 8) | (uint32_t)d[i + 2];
         out[o++] = alpha[(v >> 18) & 0x3F];
@@ -40,7 +37,14 @@ static void *zap_b64_encode(const ZapStr *b, const char *alpha, int pad) {
             out[o++] = '=';
         }
     }
-    return zap_str_adopt(out, o);
+    return o;
+}
+
+static void *zap_b64_encode(const ZapStr *b, const char *alpha, int pad) {
+    int64_t groups = b->len / 3 + (b->len % 3 != 0);
+    char *out = zap_buf(groups * 4 + 1);
+    int64_t outlen = zap_b64_encode_into(out, (const unsigned char *)b->data, b->len, alpha, pad);
+    return zap_str_adopt(out, outlen);
 }
 
 void *zap_base64_encode(void *bp, int64_t urlsafe, int64_t pad) {
@@ -174,4 +178,28 @@ void *zap_base64_b64decode(void *sp, void *alt, int64_t validate, int64_t is_tex
     zap_base64_check_ascii(sp, is_text);
     return zap_b64_decode(sp, validate ? ZAP_B64_VALIDATE : ZAP_B64_DISCARD,
                           altchars ? (const unsigned char *)altchars->data : NULL);
+}
+
+void *zap_base64_urlsafe_b64decode(void *sp, int64_t is_text) {
+    zap_base64_check_ascii(sp, is_text);
+    return zap_b64_decode(sp, ZAP_B64_DISCARD, (const unsigned char *)"-_");
+}
+
+/* RFC 2045 wraps after 76 encoded bytes (57 input bytes) and terminates
+ * every nonempty line, including the last. */
+void *zap_base64_encodebytes(void *bp) {
+    const ZapStr *b = bp;
+    int64_t groups = b->len / 3 + (b->len % 3 != 0);
+    int64_t lines = b->len / 57 + (b->len % 57 != 0);
+    char *out = zap_buf(groups * 4 + lines + 1);
+    int64_t outlen = 0;
+    for (int64_t i = 0; i < b->len;) {
+        int64_t remaining = b->len - i;
+        int64_t count = remaining < 57 ? remaining : 57;
+        outlen += zap_b64_encode_into(out + outlen, (const unsigned char *)b->data + i,
+                                      count, ZAP_B64_STD, 1);
+        out[outlen++] = '\n';
+        i += count;
+    }
+    return zap_str_adopt(out, outlen);
 }

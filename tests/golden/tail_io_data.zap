@@ -84,6 +84,39 @@ def c0_main():
             pass
     assert base64.urlsafe_decode("+_8=") == bytes([251, 255])
 
+    auto inputs = [b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar"]
+    auto b64 = [b"", b"Zg==", b"Zm8=", b"Zm9v", b"Zm9vYg==", b"Zm9vYmE=", b"Zm9vYmFy"]
+    for i in range(7):
+        assert base64.b64encode(inputs[i]) == b64[i]
+        assert base64.b64decode(b64[i]) == inputs[i]
+        assert base64.standard_b64encode(s=inputs[i]) == b64[i]
+        assert base64.standard_b64decode(s=b64[i]) == inputs[i]
+        assert base64.urlsafe_b64encode(s=inputs[i]) == b64[i]
+        assert base64.urlsafe_b64decode(s=b64[i]) == inputs[i]
+    bytes binary = bytes([251, 255, 0, 128])
+    assert base64.urlsafe_b64encode(binary) == b"-_8AgA=="
+    assert base64.urlsafe_b64decode(s="+/8AgA==") == binary
+    assert base64.urlsafe_b64decode(s="! -_8AgA==") == binary
+    try:
+        auto ignored = base64.urlsafe_b64decode("-_8AgA")
+        assert False
+    except ValueError:
+        pass
+    bytes mime_input = bytes([97 for i in range(114)])
+    for length in [0, 56, 57, 58, 114]:
+        bytes data = mime_input[:length]
+        bytes wrapped = base64.encodebytes(s=data)
+        assert base64.decodebytes(s=wrapped) == data
+        if length == 0:
+            assert wrapped == b""
+        else:
+            assert wrapped[76] == 10
+            assert wrapped[-1] == 10
+        if length == 58:
+            assert wrapped[77:] == b"YQ==\n"
+        if length == 114:
+            assert len(wrapped) == 154
+
 # === case: binary_infer_optional ===
 # Binary expressions infer a generic type argument exactly as bare literals do
 # (#1128), mirroring sema's binary result-type rules. The argument `2 - 5`

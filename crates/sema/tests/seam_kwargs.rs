@@ -3505,3 +3505,31 @@ fn base64_python_alphabet_and_validation_keywords() {
         assert_code(&prog(&format!("    auto result = {call}\n")), code);
     }
 }
+
+#[test]
+fn base64_python_wrappers_bind_s() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.standard_b64encode(s=b"foo")
+    bytes b = base64.standard_b64decode(s="Zm9v")
+    bytes c = base64.urlsafe_b64encode(s=b)
+    bytes d = base64.urlsafe_b64decode(s=c)
+    bytes e = base64.encodebytes(s=d)
+    bytes f = base64.decodebytes(s=e)
+"#,
+    ));
+    for method in [
+        "standard_b64encode",
+        "urlsafe_b64encode",
+        "encodebytes",
+        "decodebytes",
+    ] {
+        assert_code(
+            &prog(&format!("    auto result = base64.{method}(s=\"foo\")\n")),
+            "ZAP4024",
+        );
+    }
+    assert_code(
+        &prog("    auto result = base64.urlsafe_b64decode(data=\"Zg==\")\n"),
+        "ZAP4023",
+    );
+}

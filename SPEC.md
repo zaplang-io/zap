@@ -2564,6 +2564,14 @@ padding. Strict validation rejects non-alphabet octets (including whitespace),
 misplaced padding, and trailing data. Both require complete padding for a
 partial final group and raise `ValueError` on invalid input.
 
+The `standard_b64encode(s)` and `standard_b64decode(s)` forms use the
+standard alphabet. `urlsafe_b64encode(s)` uses `-_`, and
+`urlsafe_b64decode(s)` accepts either alphabet with the same padding and
+discard policy as `b64decode`. `encodebytes(s)` and `decodebytes(s)` accept
+bytes. `encodebytes` emits a newline after each group of up to 76 encoded
+characters, including the last nonempty line, and `decodebytes` uses the
+default standard decoder. All these functions return bytes.
+
 `hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
 `hex.decode(data)` returns `bytes` and requires a contiguous, even-length
 sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and

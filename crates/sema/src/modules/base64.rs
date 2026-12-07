@@ -61,6 +61,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "decode" | "urlsafe_decode" => (&[Data], Ty::Bytes),
         "b64encode" => (&[Bytes, OptionalBytes], Ty::Bytes),
         "b64decode" => (&[Data, OptionalBytes, Bool], Ty::Bytes),
+        "standard_b64encode" | "urlsafe_b64encode" | "encodebytes" | "decodebytes" => {
+            (&[Bytes], Ty::Bytes)
+        }
+        "standard_b64decode" | "urlsafe_b64decode" => (&[Data], Ty::Bytes),
         _ => return None,
     };
     if !(1..=params.len()).contains(&args.len()) {

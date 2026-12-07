@@ -58,6 +58,46 @@ fn lower(
         };
         return Ok(Some(call_ret(lowerer, func, runtime_args, Ty::Bytes, true)));
     }
+    if matches!(
+        method,
+        "standard_b64encode"
+            | "urlsafe_b64encode"
+            | "standard_b64decode"
+            | "urlsafe_b64decode"
+            | "encodebytes"
+            | "decodebytes"
+    ) {
+        let data_arg = args
+            .first()
+            .ok_or_else(|| err("base64 codec requires data"))?;
+        let (data, ty) = lowerer.expr(&data_arg.value)?;
+        let is_text = lowerer.iconst(Ty::I64, i64::from(ty == Ty::Ptr));
+        let (func, runtime_args, throwing) = match method {
+            "standard_b64encode" | "urlsafe_b64encode" => {
+                let urlsafe = lowerer.iconst(Ty::I64, i64::from(method == "urlsafe_b64encode"));
+                let pad = lowerer.iconst(Ty::I64, 1);
+                ("zap_base64_encode", vec![data, urlsafe, pad], false)
+            }
+            "urlsafe_b64decode" => ("zap_base64_urlsafe_b64decode", vec![data, is_text], true),
+            "encodebytes" => ("zap_base64_encodebytes", vec![data], false),
+            _ => {
+                let altchars = ptr_or_null(lowerer, None)?;
+                let validate = lowerer.iconst(Ty::I64, 0);
+                (
+                    "zap_base64_b64decode",
+                    vec![data, altchars, validate, is_text],
+                    true,
+                )
+            }
+        };
+        return Ok(Some(call_ret(
+            lowerer,
+            func,
+            runtime_args,
+            Ty::Bytes,
+            throwing,
+        )));
+    }
     // Each method is `(runtime selectors, result type)`: encoders pick the
     // alphabet (urlsafe) and padding; decoders pick only the alphabet.
     let (urlsafe, pad, decode) = match method {

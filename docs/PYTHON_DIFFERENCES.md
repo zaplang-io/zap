@@ -375,12 +375,19 @@ The rest of the codepoint-oriented `str` methods — `find`/`index`,
 `rfind`/`rindex`, `count`, `expandtabs`, char-set `strip`/`lstrip`/`rstrip` — are
 behaviorally faithful to CPython over the shared subset (epic #1638).
 
-### Base64 padding in Zap's short names (#1924)
+### `base64` module (#1923)
 
 `base64.decode` and `base64.urlsafe_decode` accept a final group of two or
 three digits without padding. Explicit padding must be complete and terminal.
 A lone final digit, a short padding suffix or further data after padding raises
-`ValueError`.
+`ValueError`. Zap uses these short names for in-memory codecs. Python uses
+`encode(input, output)` and `decode(input, output)` for its legacy file-object
+API, which Zap does not provide.
+
+The Python-named functions target Python 3.13, so partial final groups of
+`urlsafe_b64decode` require padding. Zap's `urlsafe_decode` accepts completely
+unpadded input. The newer Python 3.15 Base64 `padded=` and `wrapcol=` options
+are outside this API. `altchars` is bytes in Zap, including on decode.
 
 ### `crypto.b64url_encode` / `crypto.b64url_decode` (#771, D-0133)
 
@@ -391,14 +398,12 @@ which differs from Python's `base64.urlsafe_b64encode` / `urlsafe_b64decode`:
   pads; the unpadded form in Python comes from `secrets.token_urlsafe` or a
   manual `.rstrip(b"=")`.
 - **Decode accepts input with *or* without padding.** Python's
-  `base64.urlsafe_b64decode` requires correct padding and raises on a missing
-  pad; Zap's is lenient.
+  3.13's `base64.urlsafe_b64decode` requires complete padding for a partial
+  group. `crypto.b64url_decode` also accepts a completely unpadded group.
 
 This matches `crypto.token_urlsafe` (and Python's `secrets.token_urlsafe`), which
-is likewise unpadded. The padded, standard variants remain available through the
-`base64` module (whose `urlsafe` / `pad` options reproduce Python's
-`base64.urlsafe_b64*` exactly); `crypto.b64url_*` is the unpadded convenience for
-callers holding a digest or key as `bytes`.
+is likewise unpadded. Use `base64.urlsafe_b64encode` for padded URL-safe
+bytes and `base64.urlsafe_b64decode` for the Python 3.13 decoding policy.
 
 `hex.encode` and its alias `crypto.hex` return lowercase `str`, as Python's
 `bytes.hex()` does. They accept UTF-8 text as well as binary buffers and

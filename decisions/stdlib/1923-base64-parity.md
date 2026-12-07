@@ -22,3 +22,17 @@ unused nonzero pad bits as Python 3.13 does.
 Zap. The Python decoder also permits the pair as ASCII text. Encoded input
 passed as `str` must contain only ASCII, while `bytes` input can contain any
 octet subject to the selected validation policy.
+
+## Python names and legacy names
+
+Python-named encoders accept Zap `bytes` and return `bytes`. Their decoders
+accept ASCII `str` or `bytes`, except `decodebytes`, which also requires
+`bytes`. Match the Python 3.13 names, including the standard and URL-safe
+wrappers and the MIME pair. `encodebytes` wraps every 76 columns and ends
+each nonempty line with LF.
+
+Keep the existing Zap short names and their types. `encode(data)` and
+`decode(data)` continue to operate in memory. Python's legacy file-object
+functions are out of scope, as are the Python 3.15 Base64 `padded=` and
+`wrapcol=` options. The existing `_nopad` encoders and short decoders cover
+explicitly unpadded workflows.
