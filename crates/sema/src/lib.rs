@@ -12928,12 +12928,21 @@ impl Checker {
                         // inferred (so it is checked); its precise fn(T)->K shape
                         // is validated in lowering.
                         self.infer(&ka.value);
-                    } else if !orderable(&elem_ty) {
+                    } else if !orderable(&elem_ty)
+                        && self.lookup_dunder(&elem_ty, "__cmp__").is_none()
+                    {
+                        // An ordered value struct — one that provides `__cmp__`
+                        // via `@derive(Ord)` or hand-written (D-0047) — is
+                        // reduced directly by that `__cmp__`, matching the
+                        // `< <= > >=` operators and `sort`/`sorted` (#2329). Only
+                        // an element that is neither an orderable scalar nor
+                        // `__cmp__`-comparable needs a `key=` projection.
                         self.error(
                             ErrorCode::ZAP4024,
                             format!(
                                 "{fname}() over a list of {} needs a key= projection \
-                                 to an orderable key (int, float, str, char, or bool)",
+                                 to an orderable key (int, float, str, char, or bool), \
+                                 or — for a value struct — @derive(Ord) (or a __cmp__)",
                                 elem_ty.display()
                             ),
                             span,
@@ -28996,6 +29005,32 @@ def main():
         // key= projects to an orderable key; the result is the element type.
         ok("def klen(str s) -> int64:\n    return len(s)\n\
             def main():\n    str s = min([\"bb\", \"a\", \"ccc\"], key=klen)\n    print(s)\n");
+    }
+
+    #[test]
+    fn iterable_min_max_over_ordered_value_struct() {
+        // An ordered value struct — one providing `__cmp__` via `@derive(Ord)` or
+        // hand-written (D-0047) — is reduced directly by that `__cmp__`, with no
+        // key= required (zaplang-io/zap#2329), matching `< <= > >=` and `sort`.
+        ok(
+            "@derive(Ord)\nvalue struct Pt:\n    int64 x\n    int64 y\n\n\
+            def main():\n    list[Pt] xs = [Pt(x=2, y=0), Pt(x=1, y=9)]\n    \
+            Pt lo = min(xs)\n    Pt hi = max(xs)\n    print(str(lo.x) + str(hi.x))\n",
+        );
+        // A hand-written __cmp__ is accepted the same way.
+        ok("value struct Money:\n    int64 cents\n\n    \
+            def __cmp__(self, Money other) -> int64:\n        return self.cents - other.cents\n\n\
+            def main():\n    list[Money] xs = [Money(cents=3), Money(cents=1)]\n    \
+            Money lo = min(xs)\n    print(str(lo.cents))\n");
+        // default= over an ordered struct list still type-checks.
+        ok("@derive(Ord)\nvalue struct Pt:\n    int64 x\n\n\
+            def main():\n    list[Pt] xs = []\n    Pt d = min(xs, default=Pt(x=7))\n    print(str(d.x))\n");
+        // A value struct WITHOUT __cmp__ (no @derive(Ord)) still needs key=.
+        assert!(has_code(
+            "value struct Bare:\n    int64 a\n\n\
+             def main():\n    list[Bare] xs = [Bare(a=2), Bare(a=1)]\n    print(str(min(xs).a))\n",
+            ErrorCode::ZAP4024
+        ));
     }
 
     // --- enumerate / zip in for-loops (#1302) ----------------------------------
