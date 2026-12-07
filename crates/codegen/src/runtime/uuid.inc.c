@@ -737,45 +737,118 @@ void *zap_uuid_from_fields(int64_t time_low, int64_t time_mid, int64_t time_hi_v
  * lowering facet crates/ir/src/lower/modules/uuid.rs), so it lives in exactly
  * one place. This function only ever sees an explicit alphabet. */
 
-/* generate(alphabet, size): `size` characters drawn uniformly from `alphabet`
- * via masked rejection sampling over the OS CSPRNG. alphabet length must be in
- * 1..256 and size must be >= 0 (0 yields ""). */
+/* generate(alphabet, size): `size` CHARACTERS drawn uniformly from `alphabet`
+ * via masked rejection sampling over the OS CSPRNG. The alphabet CHARACTER count
+ * must be in 1..256 and size must be >= 0 (0 yields "").
+ *
+ * The alphabet is a `str` (sema rejects a `bytes` alphabet, #2156), so it is
+ * valid UTF-8. We build a per-character byte-offset table over it, select a
+ * whole character per output position, and copy the character's bytes, so the
+ * result is always a valid `str` of exactly `size` characters and no multibyte
+ * character is ever split. For a pure-ASCII alphabet (character count == byte
+ * count) the original single-object direct-write fast path is kept, so the
+ * default URL-safe alphabet and every ASCII alphabet are byte-for-byte
+ * unchanged, CSPRNG stream included. */
 void *zap_uuid_nanoid(void *alphabet, int64_t size) {
     ZapStr *al = (ZapStr *)alphabet;
-    size_t len = (size_t)al->len;
+    size_t nbytes = (size_t)al->len;
     const uint8_t *chars = (const uint8_t *)al->data;
     if (size < 0) {
         const char *m = "uuid.nanoid: size must be non-negative";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
-    if (len < 1 || len > 256) {
+    /* Character offset table: coff[c] is the byte offset of character c and
+     * cwid[c] its byte width. At most 256 characters are retained; once the
+     * count passes 256 the alphabet is already out of range, so stop scanning.
+     * A truncated trailing sequence is clamped to the remaining bytes (a `str`
+     * is well-formed, so this is defensive only). */
+    uint32_t coff[256];
+    uint8_t cwid[256];
+    size_t nchars = 0;
+    size_t maxw = 1;
+    size_t i = 0;
+    while (i < nbytes) {
+        size_t w = (size_t)zap_utf8_width(chars[i]);
+        size_t remain = nbytes - i;
+        if (w > remain)
+            w = remain;
+        if (nchars < 256) {
+            coff[nchars] = (uint32_t)i;
+            cwid[nchars] = (uint8_t)w;
+            if (w > maxw)
+                maxw = w;
+        }
+        nchars++;
+        i += w;
+        if (nchars > 256)
+            break;
+    }
+    if (nchars < 1 || nchars > 256) {
         const char *m = "uuid.nanoid: alphabet length must be between 1 and 256";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
-    ZapStr *out = zap_str_alloc(size);
     if (size == 0)
-        return out;
-    /* smallest (2^k - 1) >= len-1 */
+        return zap_str_alloc(0);
+    /* smallest (2^k - 1) >= nchars-1 */
     size_t k = 0;
-    while (((size_t)1 << k) < len)
+    while (((size_t)1 << k) < nchars)
         k++;
     size_t mask = ((size_t)1 << k) - 1;
-    /* step ~ ceil(1.6 * mask * size / len); clamp to >= 1 so len==1 terminates. */
-    size_t step = (size_t)((1.6 * (double)mask * (double)size) / (double)len) + 1;
+    /* step ~ ceil(1.6 * mask * size / nchars); clamp to >= 1 so nchars==1
+     * terminates. */
+    size_t step = (size_t)((1.6 * (double)mask * (double)size) / (double)nchars) + 1;
     if (step < 1)
         step = 1;
     uint8_t buf[256];
+
+    if (maxw == 1) {
+        /* ASCII fast path: byte count == character count, so write directly into
+         * a single-object string of exactly `size` bytes (unchanged from the
+         * original implementation). */
+        ZapStr *out = zap_str_alloc(size);
+        size_t pos = 0;
+        while (pos < (size_t)size) {
+            size_t want = step;
+            if (want > sizeof(buf))
+                want = sizeof(buf);
+            zap_crypto_fill_random(buf, want);
+            for (size_t j = 0; j < want && pos < (size_t)size; j++) {
+                size_t idx = (size_t)buf[j] & mask;
+                if (idx < nchars)
+                    out->data[pos++] = (char)chars[coff[idx]];
+            }
+        }
+        return out;
+    }
+
+    /* Multibyte alphabet: the output byte length depends on which characters are
+     * drawn, so accumulate into a scratch buffer (upper-bounded by the widest
+     * character) and adopt it as a `str`. All validation that can raise is done
+     * above, before this allocation. */
+    if ((size_t)size > SIZE_MAX / maxw)
+        zap_oom(NULL);
+    size_t cap = (size_t)size * maxw;
+    char *data = (char *)malloc(cap);
+    if (!data)
+        zap_oom(NULL);
+    size_t olen = 0;
     size_t pos = 0;
     while (pos < (size_t)size) {
         size_t want = step;
         if (want > sizeof(buf))
             want = sizeof(buf);
         zap_crypto_fill_random(buf, want);
-        for (size_t i = 0; i < want && pos < (size_t)size; i++) {
-            size_t idx = (size_t)buf[i] & mask;
-            if (idx < len)
-                out->data[pos++] = (char)chars[idx];
+        for (size_t j = 0; j < want && pos < (size_t)size; j++) {
+            size_t idx = (size_t)buf[j] & mask;
+            if (idx < nchars) {
+                size_t w = cwid[idx];
+                memcpy(data + olen, chars + coff[idx], w);
+                olen += w;
+                pos++;
+            }
         }
     }
+    void *out = zap_str_new(data, (int64_t)olen);
+    free(data);
     return out;
 }

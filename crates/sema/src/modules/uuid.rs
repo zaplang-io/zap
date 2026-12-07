@@ -75,6 +75,21 @@ fn expect_data(checker: &mut Checker, func: &str, arg: &Arg) {
     }
 }
 
+/// A `str` value (the `nanoid` alphabet). Unlike [`expect_data`] a `bytes`
+/// alphabet is rejected: `nanoid` selects whole characters and returns a `str`,
+/// and a `str` is always valid UTF-8, so the runtime can never be handed bytes
+/// that would split a multibyte character or produce an invalid `str` (#2156).
+fn expect_str(checker: &mut Checker, func: &str, arg: &Arg) {
+    let t = checker.infer(&arg.value);
+    if !assignable(&t, &Ty::Str) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("{func}() alphabet must be a str, found {}", t.display()),
+            expr_span(&arg.value),
+        );
+    }
+}
+
 /// A `Uuid` value (the namespace argument of `uuid3`/`uuid5`).
 fn expect_uuid(checker: &mut Checker, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
@@ -313,7 +328,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 0 => {}
                 1 => expect_int(checker, "nanoid", &args[0]),
                 2 => {
-                    expect_data(checker, "nanoid", &args[0]);
+                    expect_str(checker, "nanoid", &args[0]);
                     expect_int(checker, "nanoid", &args[1]);
                 }
                 n => {
