@@ -28,18 +28,19 @@ enum Param {
     Bytes,
     Data,
     OptionalBytes,
+    OptionalData,
     Bool,
 }
 
 impl Param {
     fn accepts(self, arg: &Arg, ty: &Ty) -> bool {
         if matches!(arg.value, Expr::None(_)) {
-            return matches!(self, Self::OptionalBytes);
+            return matches!(self, Self::OptionalBytes | Self::OptionalData);
         }
         *ty == Ty::Unknown
             || match self {
                 Self::Bytes | Self::OptionalBytes => *ty == Ty::Bytes,
-                Self::Data => matches!(ty, Ty::Str | Ty::Bytes),
+                Self::Data | Self::OptionalData => matches!(ty, Ty::Str | Ty::Bytes),
                 Self::Bool => *ty == Ty::Bool,
             }
     }
@@ -49,6 +50,7 @@ impl Param {
             Self::Bytes => "bytes",
             Self::Data => "str or bytes",
             Self::OptionalBytes => "bytes or None",
+            Self::OptionalData => "str, bytes, or None",
             Self::Bool => "bool",
         }
     }
@@ -65,6 +67,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             (&[Bytes], Ty::Bytes)
         }
         "standard_b64decode" | "urlsafe_b64decode" => (&[Data], Ty::Bytes),
+        "b16encode" | "b32encode" | "b32hexencode" => (&[Bytes], Ty::Bytes),
+        "b16decode" | "b32hexdecode" => (&[Data, Bool], Ty::Bytes),
+        "b32decode" => (&[Data, Bool, OptionalData], Ty::Bytes),
         _ => return None,
     };
     if !(1..=params.len()).contains(&args.len()) {

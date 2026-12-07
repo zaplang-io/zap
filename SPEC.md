@@ -2572,6 +2572,15 @@ bytes. `encodebytes` emits a newline after each group of up to 76 encoded
 characters, including the last nonempty line, and `decodebytes` uses the
 default standard decoder. All these functions return bytes.
 
+The RFC 4648 `b16encode(s)`, `b32encode(s)`, and `b32hexencode(s)` functions
+encode bytes to uppercase bytes. The matching decoders accept bytes or ASCII
+text. `b16decode(s, casefold=False)`, `b32decode(s, casefold=False, map01=None)`,
+and `b32hexdecode(s, casefold=False)` reject lowercase by default and accept
+it with `casefold=True`. Base32 decoders require complete padding. When
+`map01` is supplied as a one-byte value, standard Base32 maps `0` to `O` and
+`1` to that value (usually `I` or `L`). Base32hex treats digits as part of the
+alphabet. Invalid input raises `ValueError`.
+
 `hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
 `hex.decode(data)` returns `bytes` and requires a contiguous, even-length
 sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and

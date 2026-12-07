@@ -98,6 +98,43 @@ fn lower(
             throwing,
         )));
     }
+    if matches!(
+        method,
+        "b16encode" | "b16decode" | "b32encode" | "b32hexencode" | "b32decode" | "b32hexdecode"
+    ) {
+        let data_arg = args
+            .first()
+            .ok_or_else(|| err("base64 codec requires data"))?;
+        let (data, _) = lowerer.expr(&data_arg.value)?;
+        let (func, runtime_args, throwing) = match method {
+            "b16encode" => ("zap_base64_b16encode", vec![data], false),
+            "b16decode" => {
+                let casefold = int_or(lowerer, args.get(1), 0)?;
+                ("zap_base64_b16decode", vec![data, casefold], true)
+            }
+            "b32encode" | "b32hexencode" => {
+                let hex = lowerer.iconst(Ty::I64, i64::from(method == "b32hexencode"));
+                ("zap_base64_b32encode", vec![data, hex], false)
+            }
+            _ => {
+                let casefold = int_or(lowerer, args.get(1), 0)?;
+                let map01 = ptr_or_null(lowerer, args.get(2))?;
+                let hex = lowerer.iconst(Ty::I64, i64::from(method == "b32hexdecode"));
+                (
+                    "zap_base64_b32decode",
+                    vec![data, casefold, map01, hex],
+                    true,
+                )
+            }
+        };
+        return Ok(Some(call_ret(
+            lowerer,
+            func,
+            runtime_args,
+            Ty::Bytes,
+            throwing,
+        )));
+    }
     // Each method is `(runtime selectors, result type)`: encoders pick the
     // alphabet (urlsafe) and padding; decoders pick only the alphabet.
     let (urlsafe, pad, decode) = match method {

@@ -3533,3 +3533,27 @@ fn base64_python_wrappers_bind_s() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn base64_rfc4648_casefold_and_mapping_keywords() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.b16encode(s=b"foo")
+    bytes b = base64.b16decode(casefold=True, s=a)
+    bytes c = base64.b32encode(s=b)
+    bytes d = base64.b32decode(map01="L", s="M1======")
+    bytes e = base64.b32decode(s=c, casefold=False, map01=None)
+    bytes f = base64.b32hexencode(s=e)
+    bytes g = base64.b32hexdecode(casefold=True, s=f)
+"#,
+    ));
+    for (call, code) in [
+        (r#"base64.b32hexdecode("M1======", map01="L")"#, "ZAP4023"),
+        (r#"base64.b32decode("M1======", map01=1)"#, "ZAP4024"),
+        (r#"base64.b16decode("00", casefold="yes")"#, "ZAP4024"),
+        (r#"base64.b32hexdecode("00", casefold=None)"#, "ZAP4024"),
+        (r#"base64.b32encode(s="foo")"#, "ZAP4024"),
+        (r#"base64.b16decode(casefold=True)"#, "ZAP4025"),
+    ] {
+        assert_code(&prog(&format!("    auto result = {call}\n")), code);
+    }
+}

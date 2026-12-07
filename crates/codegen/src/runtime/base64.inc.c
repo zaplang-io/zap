@@ -203,3 +203,106 @@ void *zap_base64_encodebytes(void *bp) {
     }
     return zap_str_adopt(out, outlen);
 }
+
+static const char ZAP_B16[] = "0123456789ABCDEF";
+static const char ZAP_B32[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+static const char ZAP_B32HEX[] = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+
+/* Base16 (4-bit digits) and Base32 (5-bit digits) share the RFC 4648
+ * most-significant-bit-first packing rule. */
+static void *zap_base_power_encode(const ZapStr *s, const char *alphabet, int width,
+                                   int group) {
+    int input_group = group * width / 8;
+    int64_t groups = s->len / input_group + (s->len % input_group != 0);
+    char *out = zap_buf(groups * group + 1);
+    int64_t outlen = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    unsigned int mask = (1u << width) - 1;
+    for (int64_t i = 0; i < s->len; i++) {
+        acc = (acc << 8) | (unsigned char)s->data[i];
+        bits += 8;
+        while (bits >= width) {
+            bits -= width;
+            out[outlen++] = alphabet[(acc >> bits) & mask];
+        }
+    }
+    if (bits != 0) {
+        out[outlen++] = alphabet[(acc << (width - bits)) & mask];
+        while (outlen % group) {
+            out[outlen++] = '=';
+        }
+    }
+    return zap_str_adopt(out, outlen);
+}
+
+static void *zap_base_power_decode(const ZapStr *s, const char *alphabet, int width,
+                                   int64_t end, int64_t casefold, const ZapStr *map01) {
+    char *out = zap_buf(end / 8 * width + end % 8 * width / 8 + 1);
+    int64_t outlen = 0;
+    uint32_t acc = 0;
+    int bits = 0;
+    for (int64_t i = 0; i < end; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        if (map01) {
+            if (c == '0') {
+                c = 'O';
+            } else if (c == '1') {
+                c = (unsigned char)map01->data[0];
+            }
+        }
+        if (casefold && c >= 'a' && c <= 'z') {
+            c = (unsigned char)(c - 'a' + 'A');
+        }
+        const char *digit = memchr(alphabet, c, (size_t)1 << width);
+        if (!digit) {
+            zap_bytes_raise("base64: invalid character");
+        }
+        acc = (acc << width) | (uint32_t)(digit - alphabet);
+        bits += width;
+        if (bits >= 8) {
+            bits -= 8;
+            out[outlen++] = (char)((acc >> bits) & 0xff);
+        }
+    }
+    return zap_str_adopt(out, outlen);
+}
+
+void *zap_base64_b16encode(void *bp) {
+    return zap_base_power_encode(bp, ZAP_B16, 4, 2);
+}
+
+void *zap_base64_b16decode(void *sp, int64_t casefold) {
+    const ZapStr *s = sp;
+    if (s->len % 2) {
+        zap_bytes_raise("base64: odd-length Base16 input");
+    }
+    return zap_base_power_decode(s, ZAP_B16, 4, s->len, casefold, NULL);
+}
+
+void *zap_base64_b32encode(void *bp, int64_t extended_hex) {
+    return zap_base_power_encode(bp, extended_hex ? ZAP_B32HEX : ZAP_B32, 5, 8);
+}
+
+void *zap_base64_b32decode(void *sp, int64_t casefold, void *map, int64_t extended_hex) {
+    const ZapStr *s = sp;
+    const ZapStr *map01 = map;
+    if (map01 && map01->len != 1) {
+        zap_bytes_raise("base64: map01 must contain exactly one character");
+    }
+    if (s->len % 8) {
+        zap_bytes_raise("base64: incorrect Base32 padding");
+    }
+    int64_t end = s->len;
+    while (end > 0 && s->data[end - 1] == '=') {
+        end--;
+    }
+    switch (s->len - end) {
+        case 0: case 1: case 3: case 4: case 6:
+            break;
+        default:
+            zap_bytes_raise("base64: incorrect Base32 padding");
+    }
+    return zap_base_power_decode(s, extended_hex ? ZAP_B32HEX : ZAP_B32, 5, end,
+                                 casefold, map01);
+}

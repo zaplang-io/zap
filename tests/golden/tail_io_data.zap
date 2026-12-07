@@ -117,6 +117,46 @@ def c0_main():
         if length == 114:
             assert len(wrapped) == 154
 
+    auto b16 = [b"", b"66", b"666F", b"666F6F", b"666F6F62", b"666F6F6261", b"666F6F626172"]
+    auto b32 = [b"", b"MY======", b"MZXQ====", b"MZXW6===", b"MZXW6YQ=", b"MZXW6YTB", b"MZXW6YTBOI======"]
+    auto b32hex = [b"", b"CO======", b"CPNG====", b"CPNMU===", b"CPNMUOG=", b"CPNMUOJ1", b"CPNMUOJ1E8======"]
+    for i in range(7):
+        assert base64.b16encode(s=inputs[i]) == b16[i]
+        assert base64.b32encode(s=inputs[i]) == b32[i]
+        assert base64.b32hexencode(s=inputs[i]) == b32hex[i]
+        assert base64.b16decode(s=b16[i]) == inputs[i]
+        assert base64.b32decode(s=b32[i]) == inputs[i]
+        assert base64.b32hexdecode(s=b32hex[i]) == inputs[i]
+    assert base64.b16decode(casefold=True, s="666f") == b"fo"
+    assert base64.b32decode(casefold=True, s="mzxw6===") == b"foo"
+    assert base64.b32hexdecode(casefold=True, s="cpnmu===") == b"foo"
+    assert base64.b32decode(map01="L", s="M1======") == b"b"
+    assert base64.b32decode(map01=b"I", s="M0======") == b"c"
+    for bad in ["666f", "a", "6G", "é"]:
+        try:
+            auto ignored = base64.b16decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["mzxw6===", "M1======", "M0======", "MZXW6==", "MZXW=====", "MZ?W6==="]:
+        try:
+            auto ignored = base64.b32decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["cpnmu===", "CPNMU==", "CPNM=====", "CP?MU==="]:
+        try:
+            auto ignored = base64.b32hexdecode(bad)
+            assert False
+        except ValueError:
+            pass
+    for invalid_map in ["", "IL", "?"]:
+        try:
+            auto ignored = base64.b32decode("M1======", map01=invalid_map)
+            assert False
+        except ValueError:
+            pass
+
 # === case: binary_infer_optional ===
 # Binary expressions infer a generic type argument exactly as bare literals do
 # (#1128), mirroring sema's binary result-type rules. The argument `2 - 5`

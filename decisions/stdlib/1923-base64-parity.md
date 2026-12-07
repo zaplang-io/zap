@@ -36,3 +36,12 @@ Keep the existing Zap short names and their types. `encode(data)` and
 functions are out of scope, as are the Python 3.15 Base64 `padded=` and
 `wrapcol=` options. The existing `_nopad` encoders and short decoders cover
 explicitly unpadded workflows.
+
+## Base16 and Base32
+
+Include the RFC 4648 uppercase Base16, Base32 and Base32hex codecs. Case-fold
+only by request. Standard Base32 can translate `0` to `O` and `1` to the
+caller's one-byte `map01` value. Require complete Base32 padding and keep the
+Python 3.13 acceptance of nonzero unused pad bits. Base32hex treats `0` and
+`1` as ordinary digits. Python 3.15's extended Base32 options remain outside
+this API.

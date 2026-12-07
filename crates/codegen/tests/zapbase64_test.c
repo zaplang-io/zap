@@ -149,10 +149,97 @@ static void test_python_base64_wrappers(void) {
     EXPECT(zap_base64_urlsafe_b64decode(STR("+_8=\0!"), 0), "\xfb\xff");
 }
 
+static void expect_rfc4648_failure(const ZapStr *s, int width, int hex,
+                                   const ZapStr *map01) {
+    if (setjmp(thrown) == 0) {
+        if (width == 4) {
+            zap_base64_b16decode((void *)s, 0);
+        } else {
+            zap_base64_b32decode((void *)s, 0, (void *)map01, hex);
+        }
+        abort();
+    }
+}
+
+static void test_rfc4648(void) {
+    const ZapStr inputs[] = {
+        *STR(""), *STR("f"), *STR("fo"), *STR("foo"), *STR("foob"), *STR("fooba"), *STR("foobar"),
+    };
+    const ZapStr b16[] = {
+        *STR(""), *STR("66"), *STR("666F"), *STR("666F6F"), *STR("666F6F62"),
+        *STR("666F6F6261"), *STR("666F6F626172"),
+    };
+    const ZapStr b32[] = {
+        *STR(""), *STR("MY======"), *STR("MZXQ===="), *STR("MZXW6==="),
+        *STR("MZXW6YQ="), *STR("MZXW6YTB"), *STR("MZXW6YTBOI======"),
+    };
+    const ZapStr b32hex[] = {
+        *STR(""), *STR("CO======"), *STR("CPNG===="), *STR("CPNMU==="),
+        *STR("CPNMUOG="), *STR("CPNMUOJ1"), *STR("CPNMUOJ1E8======"),
+    };
+    for (size_t i = 0; i < sizeof(inputs) / sizeof(inputs[0]); i++) {
+        ZapStr input = inputs[i];
+        ZapStr *encoded = zap_base64_b16encode(&input);
+        expect_string(encoded, &b16[i]);
+        expect_string(zap_base64_b16decode(encoded, 0), &input);
+        for (int hex = 0; hex <= 1; hex++) {
+            encoded = zap_base64_b32encode(&input, hex);
+            expect_string(encoded, hex ? &b32hex[i] : &b32[i]);
+            expect_string(zap_base64_b32decode(encoded, 0, NULL, hex), &input);
+        }
+    }
+
+    char all_bytes[256];
+    for (size_t i = 0; i < sizeof(all_bytes); i++) {
+        all_bytes[i] = (char)i;
+    }
+    ZapStr input = {sizeof(all_bytes), all_bytes};
+    expect_string(zap_base64_b16decode(zap_base64_b16encode(&input), 0), &input);
+    for (int hex = 0; hex <= 1; hex++) {
+        for (int remainder = 0; remainder < 5; remainder++) {
+            input.len = 250 + remainder;
+            expect_string(zap_base64_b32decode(zap_base64_b32encode(&input, hex),
+                                              0, NULL, hex), &input);
+        }
+        input.len = sizeof(all_bytes);
+        expect_string(zap_base64_b32decode(zap_base64_b32encode(&input, hex),
+                                          0, NULL, hex), &input);
+    }
+
+    EXPECT(zap_base64_b16decode(STR("666f"), 1), "fo");
+    EXPECT(zap_base64_b32decode(STR("mzxw6==="), 1, NULL, 0), "foo");
+    EXPECT(zap_base64_b32decode(STR("cpnmu==="), 1, NULL, 1), "foo");
+    EXPECT(zap_base64_b32decode(STR("M1======"), 0, STR("L"), 0), "b");
+    EXPECT(zap_base64_b32decode(STR("M1======"), 1, STR("i"), 0), "b");
+    EXPECT(zap_base64_b32decode(STR("M0======"), 0, STR("L"), 0), "c");
+    EXPECT(zap_base64_b32decode(STR("00======"), 0, NULL, 1), "\0");
+    expect_rfc4648_failure(STR("666f"), 4, 0, NULL);
+    expect_rfc4648_failure(STR("666"), 4, 0, NULL);
+    expect_rfc4648_failure(STR("66gF"), 4, 0, NULL);
+    expect_rfc4648_failure(STR("66\0F"), 4, 0, NULL);
+    expect_rfc4648_failure(STR("mzxw6==="), 5, 0, NULL);
+    expect_rfc4648_failure(STR("cpnmu==="), 5, 1, NULL);
+    expect_rfc4648_failure(STR("M0======"), 5, 0, NULL);
+    expect_rfc4648_failure(STR("M1======"), 5, 0, NULL);
+    expect_rfc4648_failure(STR("M1======"), 5, 0, STR(""));
+    expect_rfc4648_failure(STR("M1======"), 5, 0, STR("IL"));
+    expect_rfc4648_failure(STR("M1======"), 5, 0, STR("?"));
+    const ZapStr malformed[] = {
+        *STR("MZXW6"), *STR("MZXW====="), *STR("MZX====="), *STR("MZXW6Y=="),
+        *STR("M======="), *STR("========"), *STR("M=XT6==="), *STR("MZ?==="),
+        *STR("MZ?W6==="), *STR("MZ\0W6==="), *STR("MZXW6===\n"),
+    };
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); i++) {
+        expect_rfc4648_failure(&malformed[i], 5, 0, NULL);
+        expect_rfc4648_failure(&malformed[i], 5, 1, NULL);
+    }
+}
+
 int main(void) {
     test_legacy_base64();
     test_python_base64();
     test_python_base64_wrappers();
+    test_rfc4648();
     for (size_t i = 0; i < allocation_count; i++) {
         free(allocations[i]);
     }
