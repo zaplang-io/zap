@@ -1,24 +1,44 @@
 //! `time` module — sema facet (ticket #99, D-0056).
 //!
-//! Clocks, sleep, and durations. A **duration is an `int64` of nanoseconds**
-//! (Go `time.Duration` style; this also matches the int-millisecond convention
-//! signals' `grace=` uses, promoted here to nanoseconds). There is therefore no
-//! dedicated duration type to add to the prelude: durations compose with
-//! ordinary `int64` arithmetic (`a + b`, `end - start`), and the unit helpers
-//! below just convert between a human unit and nanoseconds. `import time` is
-//! accepted but not required (D-0056), like `signal`/`gc`/`runtime`.
+//! Checks clocks, sleeps, signed-nanosecond `Duration` constructors and the
+//! `StructTime` calendar surface. New Python-shaped calls are positional-only.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_argc, expect_typed_args, ModuleCheck, ModuleConst};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "time",
     check,
 };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "time",
+    const_ty,
+};
+
+fn const_ty(name: &str) -> Option<Ty> {
+    match name {
+        "timezone" | "altzone" | "daylight" => Some(Ty::Int64),
+        "tzname" => Some(Ty::Tuple(vec![Ty::Str, Ty::Str])),
+        _ => zapc_syntax::seam_sigs::time_clock_selector(name).map(|_| Ty::Int64),
+    }
+}
+
+fn positional_only(checker: &mut Checker, method: &str, args: &[Arg]) {
+    for arg in args {
+        if arg.name.is_some() {
+            checker.error(
+                ErrorCode::ZAP4023,
+                format!("time.{method}() accepts positional arguments only"),
+                arg.span,
+            );
+        }
+    }
+}
 
 /// The prelude type name for a duration (#1047, D-0227): shared by `time` and
 /// `datetime`, an `int64`-nanosecond value struct.
@@ -47,9 +67,14 @@ fn expect_duration1(checker: &mut Checker, method: &str, args: &[Arg], span: Spa
     }
 }
 
-/// Require exactly one numeric argument (`int64` or `float64`), inferring it so
-/// it is still type-checked. Used by the duration-unit helpers and `sleep`.
-fn expect_numeric1(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+/// Require an integer, or a real number for APIs that accept fractions.
+fn expect_numeric1(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+    fractional: bool,
+) {
     if args.len() != 1 {
         checker.error(
             ErrorCode::ZAP4025,
@@ -62,10 +87,17 @@ fn expect_numeric1(checker: &mut Checker, method: &str, args: &[Arg], span: Span
         return;
     }
     let at = checker.infer(&args[0].value);
-    if !at.is_numeric() && !matches!(at, Ty::Unknown) {
+    let valid =
+        at.is_int() || (fractional && matches!(at, Ty::UntypedFloat | Ty::Float32 | Ty::Float64));
+    if !valid && !matches!(at, Ty::Unknown) {
+        let expected = if fractional {
+            "a real number"
+        } else {
+            "an integer"
+        };
         checker.error(
             ErrorCode::ZAP4024,
-            format!("time.{method}() expects a number, found {}", at.display()),
+            format!("time.{method}() expects {expected}, found {}", at.display()),
             expr_span(&args[0].value),
         );
     }
@@ -74,33 +106,96 @@ fn expect_numeric1(checker: &mut Checker, method: &str, args: &[Arg], span: Span
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         // --- clocks ---
-        // monotonic clock (never goes backwards; for measuring elapsed time).
-        "monotonic_ns" => {
-            expect_argc(checker, "time", "monotonic_ns", args, 0, span);
+        "monotonic_ns" | "time_ns" | "perf_counter_ns" | "process_time_ns" | "thread_time_ns" => {
+            expect_argc(checker, "time", method, args, 0, span);
             Some(Ty::Int64)
         }
-        "monotonic" => {
-            expect_argc(checker, "time", "monotonic", args, 0, span);
+        "monotonic" | "time" | "perf_counter" | "process_time" | "thread_time" => {
+            expect_argc(checker, "time", method, args, 0, span);
             Some(Ty::Float64)
         }
-        // wall clock (Unix time since the epoch).
-        "time_ns" => {
-            expect_argc(checker, "time", "time_ns", args, 0, span);
-            Some(Ty::Int64)
+        "clock_gettime" | "clock_gettime_ns" | "clock_getres" => {
+            positional_only(checker, method, args);
+            expect_numeric1(checker, method, args, span, false);
+            Some(if method == "clock_gettime_ns" {
+                Ty::Int64
+            } else {
+                Ty::Float64
+            })
         }
-        "time" => {
-            expect_argc(checker, "time", "time", args, 0, span);
-            Some(Ty::Float64)
+        "get_clock_info" => {
+            positional_only(checker, method, args);
+            expect_typed_args(checker, "time", method, args, 1, &[Ty::Str], span);
+            Some(Ty::Named("ClockInfo".to_string()))
+        }
+        "gmtime" | "localtime" | "ctime" => {
+            positional_only(checker, method, args);
+            if !args.is_empty() {
+                expect_numeric1(checker, method, args, span, true);
+            }
+            Some(if method == "ctime" {
+                Ty::Str
+            } else {
+                struct_time_ty()
+            })
+        }
+        "struct_time" => {
+            positional_only(checker, method, args);
+            expect_typed_args(
+                checker,
+                "time",
+                method,
+                args,
+                1,
+                &[Ty::Tuple(vec![Ty::Int64; 9])],
+                span,
+            );
+            Some(struct_time_ty())
+        }
+        "mktime" | "asctime" => {
+            positional_only(checker, method, args);
+            expect_typed_args(
+                checker,
+                "time",
+                method,
+                args,
+                usize::from(method == "mktime"),
+                &[struct_time_ty()],
+                span,
+            );
+            Some(if method == "mktime" {
+                Ty::Float64
+            } else {
+                Ty::Str
+            })
+        }
+        "strftime" | "strptime" => {
+            positional_only(checker, method, args);
+            let formats = if method == "strftime" {
+                [Ty::Str, struct_time_ty()]
+            } else {
+                [Ty::Str, Ty::Str]
+            };
+            expect_typed_args(checker, "time", method, args, 1, &formats, span);
+            Some(if method == "strftime" {
+                Ty::Str
+            } else {
+                struct_time_ty()
+            })
+        }
+        "tzset" => {
+            expect_argc(checker, "time", method, args, 0, span);
+            Some(Ty::Unit)
         }
         // --- sleep ---
         // time.sleep(seconds): accepts int or float seconds (Python-familiar).
         "sleep" => {
-            expect_numeric1(checker, "sleep", args, span);
+            expect_numeric1(checker, method, args, span, true);
             Some(Ty::Unit)
         }
         // time.sleep_ns(ns): nanosecond-precision sleep (raw int).
         "sleep_ns" => {
-            expect_numeric1(checker, "sleep_ns", args, span);
+            expect_numeric1(checker, method, args, span, false);
             Some(Ty::Unit)
         }
         // time.sleep_for(d): sleep for a Duration (#1047, D-0227).
@@ -130,12 +225,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // time.since(start_ns) -> Duration: elapsed since a saved monotonic_ns()
         // reading, as a typed Duration (#1055).
         "since" => {
-            expect_numeric1(checker, "since", args, span);
+            expect_numeric1(checker, method, args, span, false);
             Some(Ty::Named(DURATION.to_string()))
         }
         // --- duration unit constructors (-> Duration, #1047) ---
         "seconds" | "millis" | "micros" | "nanos" => {
-            expect_numeric1(checker, method, args, span);
+            expect_numeric1(checker, method, args, span, method != "nanos");
             Some(Ty::Named(DURATION.to_string()))
         }
         // --- duration unit converters (Duration -> unit as float, #1047) ---
@@ -222,4 +317,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         _ => None,
     }
+}
+
+fn struct_time_ty() -> Ty {
+    Ty::Named("StructTime".to_string())
 }

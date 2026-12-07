@@ -62,7 +62,7 @@ fn try_compile(
     // explicitly so the standalone TU resolves on glibc, where neither gcc nor
     // clang links libm implicitly (order-sensitive: after the source). Harmless
     // on macOS, where libm is part of libSystem.
-    cmd.arg("-lm");
+    cmd.args(["-lm", "-pthread"]);
     let out = cmd.output().map_err(|e| format!("spawn {cc}: {e}"))?;
     if out.status.success() {
         Ok(())

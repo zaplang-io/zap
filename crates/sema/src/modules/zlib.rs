@@ -86,7 +86,7 @@ pub(super) fn expect_data(checker: &mut Checker, module: &str, func: &str, arg: 
 /// flush mode, …). Infers it so a wrong type is still reported.
 fn expect_int(checker: &mut Checker, module: &str, func: &str, what: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !t.is_numeric() && !matches!(t, Ty::Unknown) {
+    if !t.is_int() && !matches!(t, Ty::Unknown) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(

@@ -1932,7 +1932,9 @@ int64_t zap_bigint_to_i64(void *p) {
         ((a->sign >= 0 && a->limb[1] > 0x7fffffffU) ||
          (a->sign < 0 && (a->limb[1] > 0x80000000U ||
           (a->limb[1] == 0x80000000U && a->limb[0] != 0)))))) {
-        zap_panic(zap_str_new("bigint does not fit in int64", 28));
+        const char message[] = "bigint does not fit in int64";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new(message, sizeof message - 1));
     }
     uint64_t mag = a->n ? a->limb[0] : 0;
     if (a->n > 1) mag |= (uint64_t)a->limb[1] << 32;

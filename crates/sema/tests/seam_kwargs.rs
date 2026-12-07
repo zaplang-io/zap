@@ -3586,3 +3586,108 @@ fn base64_base85_keywords_and_defaults() {
         assert_code(&prog(&format!("    auto result = {call}\n")), code);
     }
 }
+
+#[test]
+fn time_numeric_domains() {
+    for method in [
+        "sleep", "sleep_ns", "seconds", "millis", "micros", "nanos", "since",
+    ] {
+        for value in [
+            "1",
+            "int8(1)",
+            "int16(1)",
+            "int32(1)",
+            "int64(1)",
+            "uint8(1)",
+            "uint16(1)",
+            "uint32(1)",
+            "uint64(1)",
+            "bigint(1)",
+        ] {
+            assert_ok(&prog(&format!("    time.{method}({value})\n")));
+        }
+        for value in ["1.5", "float32(1.5)", "float64(1.5)"] {
+            let src = prog(&format!("    time.{method}({value})\n"));
+            if matches!(method, "sleep_ns" | "nanos" | "since") {
+                assert_code(&src, "ZAP4024");
+            } else {
+                assert_ok(&src);
+            }
+        }
+        for value in ["complex(1.0, 2.0)", "True", "\"1\""] {
+            assert_code(&prog(&format!("    time.{method}({value})\n")), "ZAP4024");
+        }
+    }
+}
+
+#[test]
+fn compress_levels_require_integers() {
+    for module in ["zlib", "gzip"] {
+        assert_ok(&prog(&format!(
+            "    {module}.compress(b\"x\", bigint(5))\n"
+        )));
+        for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)"] {
+            assert_code(
+                &prog(&format!("    {module}.compress(b\"x\", level={level})\n")),
+                "ZAP4024",
+            );
+        }
+    }
+}
+
+#[test]
+fn time_cpu_and_performance_clocks() {
+    for name in ["perf_counter", "process_time", "thread_time"] {
+        assert_ok(&prog(&format!("    float64 t = time.{name}()\n")));
+        assert_ok(&prog(&format!("    int64 t = time.{name}_ns()\n")));
+        assert_code(&prog(&format!("    time.{name}(1)\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}_ns(value=1)\n")), "ZAP4025");
+    }
+}
+
+#[test]
+fn time_clock_id_shape_and_positional_arguments() {
+    assert_ok(&prog("    int64 id = time.CLOCK_MONOTONIC\n    float64 s = time.clock_gettime(id)\n    int64 ns = time.clock_gettime_ns(id)\n    float64 tick = time.clock_getres(id)\n"));
+    assert_ok(&prog("    ClockInfo c = time.get_clock_info(\"monotonic\")\n    str impl = c.implementation\n    bool steady = c.monotonic\n    bool adjustable = c.adjustable\n    float64 tick = c.resolution\n"));
+    for name in ["clock_gettime", "clock_gettime_ns", "clock_getres"] {
+        assert_code(&prog(&format!("    time.{name}()\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}(1, 2)\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}(1.5)\n")), "ZAP4024");
+        assert_code(&prog(&format!("    time.{name}(clk_id=1)\n")), "ZAP4023");
+    }
+    assert_code(&prog("    time.get_clock_info(1)\n"), "ZAP4021");
+    assert_code(
+        &prog("    time.get_clock_info(name=\"monotonic\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn time_struct_time_fields_and_calendar_signature() {
+    assert_ok(&prog("    StructTime t = time.gmtime(-0.5)\n    int64 s = t.tm_sec\n    int64 off = t.tm_gmtoff\n    str zone = t.tm_zone\n    int64 west = time.timezone\n    int64 alt = time.altzone\n    int64 dst = time.daylight\n    auto names = time.tzname\n    str a = names[0]\n    time.tzset()\n    float64 epoch = time.mktime(time.localtime(0))\n    str text = time.asctime(t)\n    str now = time.ctime()\n    StructTime copy = time.struct_time((1970, 1, 1, 0, 0, 0, 3, 1, -1))\n"));
+    for name in ["gmtime", "localtime", "ctime"] {
+        assert_ok(&prog(&format!("    time.{name}()\n")));
+        assert_code(&prog(&format!("    time.{name}(\"epoch\")\n")), "ZAP4024");
+        assert_code(&prog(&format!("    time.{name}(1, 2)\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}(secs=0)\n")), "ZAP4023");
+    }
+    assert_code(&prog("    time.asctime(0)\n"), "ZAP4021");
+    assert_code(&prog("    time.mktime()\n"), "ZAP4025");
+    assert_code(&prog("    time.mktime(0)\n"), "ZAP4021");
+    assert_code(&prog("    time.struct_time((1970, 1))\n"), "ZAP4021");
+    assert_code(&prog("    time.tzset(0)\n"), "ZAP4025");
+}
+
+#[test]
+fn time_format_parse_shapes_and_positional_arguments() {
+    assert_ok(&prog("    str now = time.strftime(\"%H:%M\")\n    str epoch = time.strftime(\"%Y\", time.gmtime(0))\n    StructTime t = time.strptime(\"Thu Jan  1 00:00:00 1970\")\n    StructTime date = time.strptime(\"2024-02-29\", \"%Y-%m-%d\")\n"));
+    assert_code(&prog("    time.strftime()\n"), "ZAP4025");
+    assert_code(&prog("    time.strptime()\n"), "ZAP4025");
+    assert_code(&prog("    time.strftime(\"%Y\", 0)\n"), "ZAP4021");
+    assert_code(&prog("    time.strptime(\"2024\", 1)\n"), "ZAP4021");
+    assert_code(&prog("    time.strftime(format=\"%Y\")\n"), "ZAP4023");
+    assert_code(
+        &prog("    time.strptime(\"2024\", format=\"%Y\")\n"),
+        "ZAP4023",
+    );
+}

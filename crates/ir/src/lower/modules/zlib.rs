@@ -97,7 +97,7 @@ fn int_or(
     match args.get(idx) {
         Some(a) => {
             let (v, vt) = lowerer.expr(&a.value)?;
-            Ok(lowerer.coerce(v, vt, Ty::I64))
+            Ok(lowerer.convert(v, vt, Ty::I64))
         }
         None => Ok(lowerer.iconst(Ty::I64, default)),
     }

@@ -24,7 +24,7 @@ sibling failure wakes the wait at once and raises `Cancelled` (surfaced to the
 caller as `ScopeTimeout` under a timed scope, per the #825 sever rules). On a
 native thread (`main`), on a coroutine with no owning scope, or on a platform
 without the netpoller (non-Linux v1), the sleeps keep the existing blocking
-`nanosleep`. A non-positive or already-past duration is a cooperative checkpoint
+`nanosleep`. A zero duration is a cooperative checkpoint
 (observe a pending cancel, then yield once), not a silent no-op.
 
 Resolution of the parked (cancellable) path is **millisecond-class** — the wake
@@ -82,3 +82,5 @@ Alternatives rejected:
   #1357.
 
 <!-- Related: [runtime/1100-channel-element-type](./1100-channel-element-type.md); scope sever semantics live with #825. -->
+
+[#1883](https://github.com/zaplang-io/zap/issues/1883) adds validation before any wait or checkpoint. Negative lengths and NaN raise `ValueError`. Infinite seconds and positive lengths outside the signed nanosecond range raise `OverflowError`.

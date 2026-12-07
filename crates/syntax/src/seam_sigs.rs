@@ -1002,6 +1002,27 @@ pub fn seam_method_params(module: &str, method: &str) -> Option<&'static [&'stat
         .map(|(_, _, params)| *params)
 }
 
+/// Map a time clock constant to the selector used by the native runtime.
+pub fn time_clock_selector(name: &str) -> Option<i64> {
+    Some(match name {
+        "CLOCK_REALTIME" => 0,
+        "CLOCK_MONOTONIC" => 1,
+        "CLOCK_PROCESS_CPUTIME_ID" => 2,
+        "CLOCK_THREAD_CPUTIME_ID" => 3,
+        "CLOCK_MONOTONIC_RAW" => 4,
+        "CLOCK_BOOTTIME" => 5,
+        "CLOCK_TAI" => 6,
+        "CLOCK_REALTIME_COARSE" => 7,
+        "CLOCK_MONOTONIC_COARSE" => 8,
+        "CLOCK_UPTIME_RAW" => 9,
+        "CLOCK_MONOTONIC_RAW_APPROX" => 10,
+        "CLOCK_UPTIME_RAW_APPROX" => 11,
+        "CLOCK_HIGHRES" => 12,
+        "CLOCK_PROF" => 13,
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

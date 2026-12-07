@@ -36,6 +36,9 @@
 #include <errno.h>
 #include <math.h>
 #include <setjmp.h>
+#include <pthread.h>
+
+static pthread_mutex_t zap_os_env_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* --- ZapStr: exact layout from zaprt.c (flexible array member) --- */
 typedef struct {
@@ -58,6 +61,7 @@ enum {
     ZAP_EXC_VALUE_ERROR = 3,
     ZAP_EXC_TYPE_ERROR = 4,
     ZAP_EXC_KEY_ERROR = 7,
+    ZAP_EXC_OS_ERROR = 19,
     ZAP_EXC_OVERFLOW_ERROR = 25,
 };
 
@@ -77,6 +81,12 @@ static void zap_panic_typed(int64_t exc_id, void *message) {
     longjmp(g_panic_jmp, 1);
 }
 static void zap_panic(void *exc) { zap_panic_typed(ZAP_EXC_EXCEPTION, exc); }
+
+static void zap_sys_fail_errno(const char *op, int err) {
+    char message[256];
+    snprintf(message, sizeof message, "%s: %s", op, strerror(err));
+    zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+}
 
 /* --- ZapTypeDesc + allocator (only needed so the TU compiles) --- */
 typedef struct ZapTypeDesc {
@@ -594,7 +604,233 @@ static void test_1747_cmp(void) {
     CHECK_I64(zap_datetime_cmp(100, 7, 100, 7), 0);
 }
 
+static void test_time_numeric(void) {
+    CHECK_I64(zap_time_fraction_to_ns(1.5, 1000000000), 1500000000);
+    CHECK_I64(zap_time_fraction_to_ns(-1.5, 1000000), -1500000);
+    CHECK_I64(zap_time_fraction_to_ns(0.0015, 1000), 1);
+    CHECK_I64(zap_time_fraction_to_ns(-0.0015, 1000), -1);
+    CHECK_I64(zap_time_fraction_to_ns(-0x1p63, 1), INT64_MIN);
+    CHECK_RAISES(zap_time_fraction_to_ns(0x1p63, 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_fraction_to_ns(INFINITY, 1000), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_fraction_to_ns(NAN, 1000), ZAP_EXC_VALUE_ERROR, "NaN");
+    CHECK_I64(zap_time_unsigned_to_i64(INT64_MAX), INT64_MAX);
+    CHECK_RAISES(zap_time_unsigned_to_i64((uint64_t)INT64_MAX + 1),
+                 ZAP_EXC_OVERFLOW_ERROR, "range");
+}
+
+static void test_time_sleep_and_unit_bounds(void) {
+    CHECK_I64(zap_time_seconds_to_ns(INT64_MAX / 1000000000), 9223372036000000000LL);
+    CHECK_I64(zap_time_seconds_to_ns(INT64_MIN / 1000000000), -9223372036000000000LL);
+    CHECK_I64(zap_time_millis_to_ns(INT64_MAX / 1000000), 9223372036854000000LL);
+    CHECK_I64(zap_time_millis_to_ns(INT64_MIN / 1000000), -9223372036854000000LL);
+    CHECK_I64(zap_time_micros_to_ns(INT64_MAX / 1000), 9223372036854775000LL);
+    CHECK_I64(zap_time_micros_to_ns(INT64_MIN / 1000), -9223372036854775000LL);
+    CHECK_RAISES(zap_time_seconds_to_ns(INT64_MAX / 1000000000 + 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_seconds_to_ns(INT64_MIN / 1000000000 - 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_millis_to_ns(INT64_MAX / 1000000 + 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_millis_to_ns(INT64_MIN / 1000000 - 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_micros_to_ns(INT64_MAX / 1000 + 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_micros_to_ns(INT64_MIN / 1000 - 1), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_sleep_cancellable_ns(-1), ZAP_EXC_VALUE_ERROR, "non-negative");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(-0.1), ZAP_EXC_VALUE_ERROR, "non-negative");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(NAN), ZAP_EXC_VALUE_ERROR, "NaN");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(INFINITY), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(-INFINITY), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_sleep_cancellable_seconds(9223372037.0), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_OK(zap_time_sleep_cancellable_ns(0));
+    CHECK_OK(zap_time_sleep_cancellable_seconds(-0.0));
+}
+
+static void test_cpu_clocks(void) {
+    int64_t wall_start = zap_time_monotonic_ns();
+    int64_t process_start = zap_time_process_cpu_ns();
+    int64_t thread_start = zap_time_thread_cpu_ns();
+    zap_time_sleep_ns(50000000);
+    int64_t thread_elapsed = zap_time_thread_cpu_ns() - thread_start;
+    int64_t process_elapsed = zap_time_process_cpu_ns() - process_start;
+    int64_t wall_elapsed = zap_time_monotonic_ns() - wall_start;
+    CHECK_I64(wall_elapsed >= 50000000, 1);
+    CHECK_I64(thread_elapsed >= 0 && thread_elapsed < wall_elapsed, 1);
+    CHECK_I64(process_elapsed >= 0 && process_elapsed < wall_elapsed, 1);
+    CHECK_I64(zap_time_thread_cpu_seconds() >= 0, 1);
+    CHECK_I64(zap_time_process_cpu_seconds() >= 0, 1);
+}
+
+static void test_clock_ids(void) {
+    CHECK_I64(zap_clock_constant(0), CLOCK_REALTIME);
+    CHECK_I64(zap_clock_constant(1), CLOCK_MONOTONIC);
+    CHECK_I64(zap_clock_constant(2), CLOCK_PROCESS_CPUTIME_ID);
+    CHECK_I64(zap_clock_constant(3), CLOCK_THREAD_CPUTIME_ID);
+#ifdef CLOCK_MONOTONIC_RAW
+    CHECK_I64(zap_clock_constant(4), CLOCK_MONOTONIC_RAW);
+#else
+    CHECK_RAISES(zap_clock_constant(4), ZAP_EXC_OS_ERROR, "CLOCK_MONOTONIC_RAW");
+#endif
+#ifdef CLOCK_TAI
+    CHECK_I64(zap_clock_constant(6), CLOCK_TAI);
+#else
+    CHECK_RAISES(zap_clock_constant(6), ZAP_EXC_OS_ERROR, "CLOCK_TAI");
+#endif
+    CHECK_I64(zap_clock_info_id(ZSTR("perf_counter")), CLOCK_MONOTONIC);
+    CHECK_I64(zap_clock_info_id(ZSTR("process_time")), CLOCK_PROCESS_CPUTIME_ID);
+    CHECK_I64(zap_clock_info_id(ZSTR("thread_time")), CLOCK_THREAD_CPUTIME_ID);
+    CHECK_I64(zap_clock_info_id(ZSTR("time")), CLOCK_REALTIME);
+    CHECK_STR(zap_clock_info_implementation(CLOCK_MONOTONIC), "clock_gettime(CLOCK_MONOTONIC)");
+    CHECK_I64(zap_clock_info_monotonic(CLOCK_REALTIME), 0);
+    CHECK_I64(zap_clock_info_adjustable(CLOCK_REALTIME), 1);
+    CHECK_I64(zap_clock_info_adjustable(CLOCK_MONOTONIC), 0);
+    CHECK_I64(zap_clock_getres(CLOCK_MONOTONIC) > 0.0, 1);
+    CHECK_I64(zap_clock_gettime(CLOCK_REALTIME) > 1577836800.0, 1);
+    CHECK_I64(zap_clock_gettime_ns(CLOCK_MONOTONIC) > 0, 1);
+    CHECK_RAISES(zap_clock_info_id(ZSTR("monotonic_ns")), ZAP_EXC_VALUE_ERROR, "unknown clock");
+    CHECK_RAISES(zap_clock_info_id(zap_str_new("time\0", 5)), ZAP_EXC_VALUE_ERROR, "unknown clock");
+    CHECK_RAISES(zap_clock_gettime_ns(INT64_MAX), ZAP_EXC_OS_ERROR, "time.clock_gettime_ns");
+    CHECK_RAISES(zap_clock_gettime(INT32_MAX), ZAP_EXC_OS_ERROR, "time.clock_gettime");
+    CHECK_RAISES(zap_clock_getres(INT32_MAX), ZAP_EXC_OS_ERROR, "time.clock_getres");
+}
+
+static void test_time_calendar(void) {
+    ZapCalendar *epoch = zap_time_calendar_open(0, 0);
+    CHECK_I64(epoch->fields[0], 1970);
+    CHECK_I64(epoch->fields[6], 3);
+    CHECK_I64(epoch->fields[7], 1);
+    CHECK_STR(zap_time_calendar_zone(epoch), "UTC");
+    CHECK_STR(zap_time_asctime_handle(epoch), "Thu Jan  1 00:00:00 1970");
+    CHECK_I64(zap_time_floor_timestamp(-0.01), -1);
+    CHECK_I64(zap_time_floor_timestamp(0.99), 0);
+    ZapCalendar *before = zap_time_calendar_open(-1, 0);
+    CHECK_I64(before->fields[0], 1969);
+    CHECK_I64(before->fields[5], 59);
+    CHECK_I64(before->fields[7], 365);
+    CHECK_RAISES(zap_time_calendar_open(INT64_MIN, 0), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_floor_timestamp(NAN), ZAP_EXC_VALUE_ERROR, "NaN");
+    CHECK_RAISES(zap_time_floor_timestamp(INFINITY), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_calendar_from_fields(2023, 2, 29, 0, 0, 0, 0, 60, -1),
+                 ZAP_EXC_VALUE_ERROR, "day");
+
+#ifndef _WIN32
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1);
+    zap_time_tzset();
+    CHECK_I64(zap_time_timezone_value(0), 18000);
+    CHECK_I64(zap_time_timezone_value(1), 14400);
+    CHECK_I64(zap_time_timezone_value(2), 1);
+    void *names = zap_time_tzname_open();
+    CHECK_STR(zap_time_tzname_part(names, 0), "EST");
+    CHECK_STR(zap_time_tzname_part(names, 1), "EDT");
+    CHECK_I64(zap_time_mktime(1969, 12, 31, 18, 59, 59, 2, 365, 0), -1);
+    /* 01:30 occurs twice during the autumn DST fold. */
+    double first = zap_time_mktime(2024, 11, 3, 1, 30, 0, 6, 308, 1);
+    double second = zap_time_mktime(2024, 11, 3, 1, 30, 0, 6, 308, 0);
+    CHECK_I64(second - first, 3600);
+    CHECK_I64(zap_time_calendar_offset(zap_time_calendar_open((int64_t)first, 1)), -14400);
+    CHECK_I64(zap_time_calendar_offset(zap_time_calendar_open((int64_t)second, 1)), -18000);
+    /* At the spring gap, an explicit standard-time hint maps to 03:30 DST. */
+    double gap = zap_time_mktime(2024, 3, 10, 2, 30, 0, 6, 70, 0);
+    ZapCalendar *normalized = zap_time_calendar_open((int64_t)gap, 1);
+    CHECK_I64(normalized->fields[3], 3);
+    CHECK_I64(normalized->fields[8], 1);
+    setenv("TZ", "UTC0", 1);
+    zap_time_tzset();
+    CHECK_I64(zap_time_timezone_value(0), 0);
+    CHECK_I64(zap_time_timezone_value(1), 0);
+    CHECK_I64(zap_time_timezone_value(2), 0);
+    CHECK_STR(zap_time_tzname_part(zap_time_tzname_open(), 0), "UTC");
+    CHECK_STR(zap_time_tzname_part(names, 0), "EST");
+#endif
+}
+
+static void test_time_format_parse(void) {
+    ZapCalendar *leap = zap_time_calendar_open(1709210096, 0);
+    const char *formats = "%a|%A|%b|%B|%d|%m|%y|%Y|%H|%I|%p|%M|%S|%j|%w|%u|%U|%W|%G|%V|%z|%Z|%%|%c|%x|%X";
+    CHECK_STR(zap_time_strftime_handle(leap, ZSTR(formats)),
+              "Thu|Thursday|Feb|February|29|02|24|2024|12|12|PM|34|56|060|4|4|08|09|2024|09|+0000|UTC|%|Thu Feb 29 12:34:56 2024|02/29/24|12:34:56");
+    CHECK_STR(zap_time_strftime_handle(leap, ZSTR("%f")), "%f");
+    CHECK_STR(zap_time_strftime_handle(leap, ZSTR("")), "");
+
+    const struct { const char *input, *format; } leap_cases[] = {
+        {"2024-02-29", "%Y-%m-%d"},
+        {"2024 060", "%Y %j"},
+        {"2024-W09-4", "%G-W%V-%u"},
+        {"2024 08 4", "%Y %U %w"},
+        {"2024 08 Thu", "%Y %U %a"},
+        {"2024 09 Thursday", "%Y %W %A"},
+        {"Thu Feb 29 12:34:56 2024", "%c"},
+        {"02/29/24 12:34:56", "%x %X"},
+        {"29 February 2024 12:34:56.2 PM %", "%d %B %Y %I:%M:%S.%f %p %%"},
+        {"FEB  29  2024", "%b %d %Y"},
+    };
+    for (size_t i = 0; i < sizeof leap_cases / sizeof leap_cases[0]; i++) {
+        ZapCalendar *t = zap_time_strptime(ZSTR(leap_cases[i].input), ZSTR(leap_cases[i].format));
+        CHECK_I64(t->fields[0], 2024);
+        CHECK_I64(t->fields[1], 2);
+        CHECK_I64(t->fields[2], 29);
+        CHECK_I64(t->fields[6], 3);
+        CHECK_I64(t->fields[7], 60);
+        CHECK_I64(t->fields[8], -1);
+    }
+    ZapCalendar *default_format = zap_time_strptime(ZSTR("Thu Jan  1 00:00:00 1970"), NULL);
+    CHECK_STR(zap_time_asctime_handle(default_format), "Thu Jan  1 00:00:00 1970");
+    ZapCalendar *default_date = zap_time_strptime(ZSTR("12:30 AM"), ZSTR("%I:%M %p"));
+    CHECK_I64(default_date->fields[0], 1900);
+    CHECK_I64(default_date->fields[1], 1);
+    CHECK_I64(default_date->fields[2], 1);
+    CHECK_I64(default_date->fields[3], 0);
+    CHECK_I64(default_date->fields[6], 0);
+    CHECK_I64(default_date->fields[7], 1);
+    CHECK_I64(default_date->fields[8], -1);
+    CHECK_STR(zap_time_strftime_handle(default_date, ZSTR("%z|%Z")), "|");
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("61"), ZSTR("%S")))->fields[5], 61);
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("Feb 29"), ZSTR("%b %d")))->fields[0], 1900);
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("1900 366"), ZSTR("%Y %j")))->fields[7], 366);
+
+    ZapCalendar *zone = zap_time_strptime(ZSTR("-05:30:45.5 GMT"), ZSTR("%z %Z"));
+    CHECK_I64(zone->offset, -19845);
+    CHECK_I64(zone->has_offset, 1);
+    CHECK_I64(zone->fields[8], 0);
+    CHECK_STR(zap_time_calendar_zone(zone), "GMT");
+    CHECK_STR(zap_time_strftime_handle(zone, ZSTR("%z %:z %Z")), "-053045 -05:30:45 GMT");
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("Z"), ZSTR("%z")))->has_offset, 1);
+    ZapCalendar *roundtrip = zap_time_strptime(
+        zap_time_strftime_handle(leap, ZSTR("%Y-%m-%d %H:%M:%S %z %Z")),
+        ZSTR("%Y-%m-%d %H:%M:%S %z %Z"));
+    CHECK_I64(zap_calendar_tm_unix(&(struct tm){.tm_year = (int)roundtrip->fields[0] - 1900,
+                .tm_mon = (int)roundtrip->fields[1] - 1, .tm_mday = (int)roundtrip->fields[2],
+                .tm_hour = (int)roundtrip->fields[3], .tm_min = (int)roundtrip->fields[4],
+                .tm_sec = (int)roundtrip->fields[5]}), 1709210096);
+    CHECK_STR(zap_time_calendar_zone(roundtrip), "UTC");
+
+    const struct { const char *input, *format; } invalid[] = {
+        {"2024-02-29extra", "%Y-%m-%d"}, {"2024/02/29", "%Y-%m-%d"}, {"2024", "%Q"},
+        {"2024%", "%Y%"}, {"24", "%Y"}, {"4", "%y"}, {"12:00", "%H %M"}, {"1230", "%H %M"},
+        {"00 PM", "%I %p"}, {"13 AM", "%I %p"}, {"62", "%S"},
+        {"2024 000", "%Y %j"}, {"2024 367", "%Y %j"}, {"7", "%w"}, {"0", "%u"},
+        {"2024-W00-1", "%G-W%V-%u"}, {"2024-W54-1", "%G-W%V-%u"}, {"2024-W01", "%G-W%V"},
+        {"+05", "%z"}, {"+0560", "%z"}, {"+24:00", "%z"}, {"+05:3045", "%z"},
+        {"+0530:45", "%z"}, {"+05:30:60", "%z"}, {"BADZONE", "%Z"}, {"January", "%b"},
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        CHECK_RAISES(zap_time_strptime(ZSTR(invalid[i].input), ZSTR(invalid[i].format)),
+                     ZAP_EXC_VALUE_ERROR, "");
+    }
+    CHECK_RAISES(zap_time_strptime(ZSTR("2024-02-30"), ZSTR("%Y-%m-%d")),
+                 ZAP_EXC_VALUE_ERROR, "day");
+#ifndef _WIN32
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1);
+    zap_time_tzset();
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("EST"), ZSTR("%Z")))->fields[8], 0);
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("edt"), ZSTR("%Z")))->fields[8], 1);
+    setenv("TZ", "UTC0", 1);
+    zap_time_tzset();
+#endif
+}
+
 int main(void) {
+    test_time_numeric();
+    test_cpu_clocks();
+    test_clock_ids();
+    test_time_calendar();
+    test_time_format_parse();
+    test_time_sleep_and_unit_bounds();
     test_1741_formatter_safety();
     test_1746_validation();
     test_1745_subsecond();
