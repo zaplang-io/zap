@@ -1,3 +1,14 @@
+---
+title: Time clocks and calendar parity
+status: Accepted
+issue: 1881
+pr:
+date: 2026-12-07
+domain: stdlib
+supersedes:
+superseded-by:
+---
+
 # Time clocks and calendar parity (#1881)
 
 `perf_counter` and `perf_counter_ns` read the same monotonic clock as
@@ -17,3 +28,17 @@ System clock mutation (`clock_settime` and `clock_settime_ns`) and
 `pthread_getcpuclockid` are omitted. The latter takes a native thread identifier
 whose lifetime Zap's coroutine and thread APIs cannot guarantee at the call
 site.
+
+`time` provides a named, value-typed `StructTime` and a positional
+`time.struct_time((year, month, day, hour, minute, second, weekday, yearday, isdst))`
+constructor. The weekday starts at Monday (0), and the yearday starts at 1.
+Explicit floating timestamps are floored. UTC handles years 1 through 9999
+independently of the target CRT, and the native C library determines the range
+and DST behavior of local conversions. Unknown zone metadata uses an empty
+abbreviation and zero offset.
+
+`time.tzset()` reloads the target library's `TZ` configuration. `timezone` and
+`altzone` report seconds west of UTC, `daylight` reports whether DST was observed
+in the current year, and `tzname` returns a pair of abbreviations. The metadata
+is a snapshot taken when first read or reloaded. The target C library defines
+which `TZ` spellings it accepts.

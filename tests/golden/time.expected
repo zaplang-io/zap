@@ -65,3 +65,18 @@ True True False True
 True
 invalid clock id
 invalid clock name
+== case: time_calendar ==
+1970 1 1 3 1
+0 UTC 0
+Thu Jan  1 00:00:00 1970
+1969 12 31 59
+2024 2 29 60
+Thu Jan  1 00:00:00 1970 -1
+True True
+True True
+True True
+True
+True
+timestamp overflow
+invalid timestamp
+invalid civil date

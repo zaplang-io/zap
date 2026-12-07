@@ -415,6 +415,38 @@ def time_clock_ids():
         print("invalid clock name")
 
 
+def time_calendar():
+    auto epoch = time.gmtime(0)
+    print(epoch.tm_year, epoch.tm_mon, epoch.tm_mday, epoch.tm_wday, epoch.tm_yday)
+    print(epoch.tm_isdst, epoch.tm_zone, epoch.tm_gmtoff)
+    print(time.asctime(epoch))
+    auto before = time.gmtime(-0.5)
+    print(before.tm_year, before.tm_mon, before.tm_mday, before.tm_sec)
+    auto leap = time.gmtime(1709164800)
+    print(leap.tm_year, leap.tm_mon, leap.tm_mday, leap.tm_yday)
+    auto made = time.struct_time((1970, 1, 1, 0, 0, 0, 3, 1, -1))
+    print(time.asctime(made), made.tm_isdst)
+    print(time.gmtime().tm_year >= 2020, time.localtime().tm_year >= 2020)
+    print(time.asctime() != "", time.ctime() != "")
+    time.tzset()
+    auto names = time.tzname
+    print(time.daylight >= 0, names[0] != "")
+    print(time.mktime(time.localtime(86400)) == 86400.0)
+    print(time.ctime(86400) == time.asctime(time.localtime(86400)))
+    try:
+        time.gmtime(9223372036854775807)
+    except OverflowError:
+        print("timestamp overflow")
+    try:
+        time.gmtime(math.nan)
+    except ValueError:
+        print("invalid timestamp")
+    try:
+        time.struct_time((2024, 2, 30, 0, 0, 0, 0, 1, -1))
+    except ValueError:
+        print("invalid civil date")
+
+
 def main():
     print("== case: time_after_exit_no_stall ==")
     c0_main()
@@ -452,3 +484,5 @@ def main():
     time_cpu_clocks()
     print("== case: time_clock_ids ==")
     time_clock_ids()
+    print("== case: time_calendar ==")
+    time_calendar()

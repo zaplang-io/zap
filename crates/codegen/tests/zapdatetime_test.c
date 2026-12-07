@@ -36,6 +36,9 @@
 #include <errno.h>
 #include <math.h>
 #include <setjmp.h>
+#include <pthread.h>
+
+static pthread_mutex_t zap_os_env_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* --- ZapStr: exact layout from zaprt.c (flexible array member) --- */
 typedef struct {
@@ -686,10 +689,61 @@ static void test_clock_ids(void) {
     CHECK_RAISES(zap_clock_getres(INT32_MAX), ZAP_EXC_OS_ERROR, "time.clock_getres");
 }
 
+static void test_time_calendar(void) {
+    ZapCalendar *epoch = zap_time_calendar_open(0, 0);
+    CHECK_I64(epoch->fields[0], 1970);
+    CHECK_I64(epoch->fields[6], 3);
+    CHECK_I64(epoch->fields[7], 1);
+    CHECK_STR(zap_time_calendar_zone(epoch), "UTC");
+    CHECK_STR(zap_time_asctime_handle(epoch), "Thu Jan  1 00:00:00 1970");
+    CHECK_I64(zap_time_floor_timestamp(-0.01), -1);
+    CHECK_I64(zap_time_floor_timestamp(0.99), 0);
+    ZapCalendar *before = zap_time_calendar_open(-1, 0);
+    CHECK_I64(before->fields[0], 1969);
+    CHECK_I64(before->fields[5], 59);
+    CHECK_I64(before->fields[7], 365);
+    CHECK_RAISES(zap_time_calendar_open(INT64_MIN, 0), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_floor_timestamp(NAN), ZAP_EXC_VALUE_ERROR, "NaN");
+    CHECK_RAISES(zap_time_floor_timestamp(INFINITY), ZAP_EXC_OVERFLOW_ERROR, "range");
+    CHECK_RAISES(zap_time_calendar_from_fields(2023, 2, 29, 0, 0, 0, 0, 60, -1),
+                 ZAP_EXC_VALUE_ERROR, "day");
+
+#ifndef _WIN32
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1);
+    zap_time_tzset();
+    CHECK_I64(zap_time_timezone_value(0), 18000);
+    CHECK_I64(zap_time_timezone_value(1), 14400);
+    CHECK_I64(zap_time_timezone_value(2), 1);
+    void *names = zap_time_tzname_open();
+    CHECK_STR(zap_time_tzname_part(names, 0), "EST");
+    CHECK_STR(zap_time_tzname_part(names, 1), "EDT");
+    CHECK_I64(zap_time_mktime(1969, 12, 31, 18, 59, 59, 2, 365, 0), -1);
+    /* 01:30 occurs twice during the autumn DST fold. */
+    double first = zap_time_mktime(2024, 11, 3, 1, 30, 0, 6, 308, 1);
+    double second = zap_time_mktime(2024, 11, 3, 1, 30, 0, 6, 308, 0);
+    CHECK_I64(second - first, 3600);
+    CHECK_I64(zap_time_calendar_offset(zap_time_calendar_open((int64_t)first, 1)), -14400);
+    CHECK_I64(zap_time_calendar_offset(zap_time_calendar_open((int64_t)second, 1)), -18000);
+    /* At the spring gap, an explicit standard-time hint maps to 03:30 DST. */
+    double gap = zap_time_mktime(2024, 3, 10, 2, 30, 0, 6, 70, 0);
+    ZapCalendar *normalized = zap_time_calendar_open((int64_t)gap, 1);
+    CHECK_I64(normalized->fields[3], 3);
+    CHECK_I64(normalized->fields[8], 1);
+    setenv("TZ", "UTC0", 1);
+    zap_time_tzset();
+    CHECK_I64(zap_time_timezone_value(0), 0);
+    CHECK_I64(zap_time_timezone_value(1), 0);
+    CHECK_I64(zap_time_timezone_value(2), 0);
+    CHECK_STR(zap_time_tzname_part(zap_time_tzname_open(), 0), "UTC");
+    CHECK_STR(zap_time_tzname_part(names, 0), "EST");
+#endif
+}
+
 int main(void) {
     test_time_numeric();
     test_cpu_clocks();
     test_clock_ids();
+    test_time_calendar();
     test_time_sleep_and_unit_bounds();
     test_1741_formatter_safety();
     test_1746_validation();

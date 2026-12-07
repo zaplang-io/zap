@@ -3655,9 +3655,25 @@ fn time_clock_id_shape_and_positional_arguments() {
         assert_code(&prog(&format!("    time.{name}(1.5)\n")), "ZAP4024");
         assert_code(&prog(&format!("    time.{name}(clk_id=1)\n")), "ZAP4023");
     }
-    assert_code(&prog("    time.get_clock_info(1)\n"), "ZAP4024");
+    assert_code(&prog("    time.get_clock_info(1)\n"), "ZAP4021");
     assert_code(
         &prog("    time.get_clock_info(name=\"monotonic\")\n"),
         "ZAP4023",
     );
+}
+
+#[test]
+fn time_struct_time_fields_and_calendar_signature() {
+    assert_ok(&prog("    StructTime t = time.gmtime(-0.5)\n    int64 s = t.tm_sec\n    int64 off = t.tm_gmtoff\n    str zone = t.tm_zone\n    int64 west = time.timezone\n    int64 alt = time.altzone\n    int64 dst = time.daylight\n    auto names = time.tzname\n    str a = names[0]\n    time.tzset()\n    float64 epoch = time.mktime(time.localtime(0))\n    str text = time.asctime(t)\n    str now = time.ctime()\n    StructTime copy = time.struct_time((1970, 1, 1, 0, 0, 0, 3, 1, -1))\n"));
+    for name in ["gmtime", "localtime", "ctime"] {
+        assert_ok(&prog(&format!("    time.{name}()\n")));
+        assert_code(&prog(&format!("    time.{name}(\"epoch\")\n")), "ZAP4024");
+        assert_code(&prog(&format!("    time.{name}(1, 2)\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}(secs=0)\n")), "ZAP4023");
+    }
+    assert_code(&prog("    time.asctime(0)\n"), "ZAP4021");
+    assert_code(&prog("    time.mktime()\n"), "ZAP4025");
+    assert_code(&prog("    time.mktime(0)\n"), "ZAP4021");
+    assert_code(&prog("    time.struct_time((1970, 1))\n"), "ZAP4021");
+    assert_code(&prog("    time.tzset(0)\n"), "ZAP4025");
 }

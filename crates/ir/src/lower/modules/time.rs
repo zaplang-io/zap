@@ -82,6 +82,41 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 };
 
 fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    if let Some(field) = match name {
+        "timezone" => Some(0),
+        "altzone" => Some(1),
+        "daylight" => Some(2),
+        _ => None,
+    } {
+        let field = lowerer.iconst(Ty::I64, field);
+        return Some(call_value(
+            lowerer,
+            "zap_time_timezone_value",
+            vec![field],
+            Ty::I64,
+        ));
+    }
+    if name == "tzname" {
+        let (handle, _) = call_value(lowerer, "zap_time_tzname_open", vec![], Ty::Ptr);
+        let sid = lowerer
+            .ctx
+            .tuples
+            .borrow_mut()
+            .intern(vec![Ty::Ptr, Ty::Ptr]);
+        let dest = lowerer.new_value(Ty::Struct(sid));
+        lowerer.emit(Inst::StructNew { dest, sid });
+        for idx in 0..2 {
+            let flag = lowerer.iconst(Ty::I64, i64::from(idx));
+            let (val, _) = call_value(lowerer, "zap_time_tzname_part", vec![handle, flag], Ty::Ptr);
+            lowerer.emit(Inst::FieldSet {
+                base: dest,
+                sid,
+                idx,
+                val,
+            });
+        }
+        return Some((dest, Ty::Struct(sid)));
+    }
     let selector = zapc_syntax::seam_sigs::time_clock_selector(name)?;
     let selector = lowerer.iconst(Ty::I64, selector);
     Some(call_throwing(
@@ -137,21 +172,102 @@ fn clock_info(lowerer: &mut FnLower, name: Value) -> Result<(Value, Ty), LowerEr
     Ok((dest, Ty::Struct(sid)))
 }
 
-/// Emit a zero-argument runtime call returning `ret`.
-fn call0(lowerer: &mut FnLower, func: &str, ret: Ty) -> (Value, Ty) {
-    let d = lowerer.new_value(ret);
+fn call_value(lowerer: &mut FnLower, func: &str, args: Vec<Value>, ret: Ty) -> (Value, Ty) {
+    let dest = lowerer.new_value(ret);
     lowerer.emit(Inst::Call {
-        dest: Some(d),
+        dest: Some(dest),
         func: func.to_string(),
-        args: vec![],
+        args,
     });
-    (d, ret)
+    (dest, ret)
+}
+
+fn call0(lowerer: &mut FnLower, func: &str, ret: Ty) -> (Value, Ty) {
+    call_value(lowerer, func, vec![], ret)
 }
 
 fn call_throwing(lowerer: &mut FnLower, func: &str, args: Vec<Value>, ret: Ty) -> (Value, Ty) {
     let dest = lowerer.new_value(ret);
     lowerer.throwing_call(Some(dest), func, args);
     (dest, ret)
+}
+
+fn struct_time_sid(lowerer: &FnLower) -> Result<u32, LowerError> {
+    lowerer
+        .ctx
+        .ids
+        .get("StructTime")
+        .copied()
+        .ok_or_else(|| err("StructTime prelude missing"))
+}
+
+fn calendar_fields(lowerer: &mut FnLower, base: Value, sid: u32) -> Vec<Value> {
+    (0..9)
+        .map(|idx| lowerer.field_get(base, sid, idx, Ty::I64))
+        .collect()
+}
+
+fn calendar_result(lowerer: &mut FnLower, handle: Value) -> Result<(Value, Ty), LowerError> {
+    let sid = struct_time_sid(lowerer)?;
+    let mut fields = Vec::with_capacity(12);
+    for idx in 0..9 {
+        let index = lowerer.iconst(Ty::I64, idx);
+        fields.push(
+            call_value(
+                lowerer,
+                "zap_time_calendar_field",
+                vec![handle, index],
+                Ty::I64,
+            )
+            .0,
+        );
+    }
+    fields.push(call_value(lowerer, "zap_time_calendar_zone", vec![handle], Ty::Ptr).0);
+    fields.push(call_value(lowerer, "zap_time_calendar_offset", vec![handle], Ty::I64).0);
+    let (known, ty) = call_value(
+        lowerer,
+        "zap_time_calendar_has_offset",
+        vec![handle],
+        Ty::I64,
+    );
+    fields.push(lowerer.truthy(known, ty));
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in fields.into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    Ok((dest, Ty::Struct(sid)))
+}
+
+fn calendar_open(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+    local: bool,
+) -> Result<Value, LowerError> {
+    let seconds = if let Some(arg) = args.first() {
+        let (value, ty) = lowerer.expr(&arg.value)?;
+        if ty.is_float() {
+            let value = lowerer.as_f64(value, ty);
+            call_throwing(lowerer, "zap_time_floor_timestamp", vec![value], Ty::I64).0
+        } else {
+            checked_i64(lowerer, value, ty)
+        }
+    } else {
+        call_throwing(lowerer, "zap_time_calendar_now", vec![], Ty::I64).0
+    };
+    let local = lowerer.iconst(Ty::I64, i64::from(local));
+    Ok(call_throwing(
+        lowerer,
+        "zap_time_calendar_open",
+        vec![seconds, local],
+        Ty::Ptr,
+    )
+    .0)
 }
 
 /// Lower the single argument and coerce it to `to`.
@@ -216,6 +332,45 @@ fn lower(
         "get_clock_info" => {
             let name = arg1(lowerer, args, Ty::Ptr)?;
             clock_info(lowerer, name)?
+        }
+        "gmtime" | "localtime" => {
+            let handle = calendar_open(lowerer, args, method == "localtime")?;
+            calendar_result(lowerer, handle)?
+        }
+        "ctime" => {
+            let handle = calendar_open(lowerer, args, true)?;
+            call_value(lowerer, "zap_time_asctime_handle", vec![handle], Ty::Ptr)
+        }
+        "asctime" if args.is_empty() => {
+            let handle = calendar_open(lowerer, args, true)?;
+            call_value(lowerer, "zap_time_asctime_handle", vec![handle], Ty::Ptr)
+        }
+        "mktime" | "asctime" => {
+            let (value, _) = lowerer.expr(&args[0].value)?;
+            let sid = struct_time_sid(lowerer)?;
+            let fields = calendar_fields(lowerer, value, sid);
+            if method == "mktime" {
+                call_throwing(lowerer, "zap_time_mktime", fields, Ty::F64)
+            } else {
+                call_throwing(lowerer, "zap_time_asctime", fields, Ty::Ptr)
+            }
+        }
+        "struct_time" => {
+            let (tuple, ty) = lowerer.expr(&args[0].value)?;
+            let Ty::Struct(sid) = ty else {
+                return Err(err("time.struct_time requires a tuple"));
+            };
+            let fields = calendar_fields(lowerer, tuple, sid);
+            let handle = call_throwing(lowerer, "zap_time_calendar_from_fields", fields, Ty::Ptr).0;
+            calendar_result(lowerer, handle)?
+        }
+        "tzset" => {
+            lowerer.emit(Inst::Call {
+                dest: None,
+                func: "zap_time_tzset".to_string(),
+                args: vec![],
+            });
+            (lowerer.iconst(Ty::I32, 0), Ty::I32)
         }
         // sleep (raw-number forms). Scheduler-aware + cancellable (#1357): on a
         // coroutine with an owning scope these park the G (freeing the M) and

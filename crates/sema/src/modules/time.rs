@@ -26,7 +26,11 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 };
 
 fn const_ty(name: &str) -> Option<Ty> {
-    zapc_syntax::seam_sigs::time_clock_selector(name).map(|_| Ty::Int64)
+    match name {
+        "timezone" | "altzone" | "daylight" => Some(Ty::Int64),
+        "tzname" => Some(Ty::Tuple(vec![Ty::Str, Ty::Str])),
+        _ => zapc_syntax::seam_sigs::time_clock_selector(name).map(|_| Ty::Int64),
+    }
 }
 
 fn positional_only(checker: &mut Checker, method: &str, args: &[Arg]) {
@@ -128,6 +132,51 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             positional_only(checker, method, args);
             expect_typed_args(checker, "time", method, args, 1, &[Ty::Str], span);
             Some(Ty::Named("ClockInfo".to_string()))
+        }
+        "gmtime" | "localtime" | "ctime" => {
+            positional_only(checker, method, args);
+            if !args.is_empty() {
+                expect_numeric1(checker, method, args, span, true);
+            }
+            Some(if method == "ctime" {
+                Ty::Str
+            } else {
+                struct_time_ty()
+            })
+        }
+        "struct_time" => {
+            positional_only(checker, method, args);
+            expect_typed_args(
+                checker,
+                "time",
+                method,
+                args,
+                1,
+                &[Ty::Tuple(vec![Ty::Int64; 9])],
+                span,
+            );
+            Some(struct_time_ty())
+        }
+        "mktime" | "asctime" => {
+            positional_only(checker, method, args);
+            expect_typed_args(
+                checker,
+                "time",
+                method,
+                args,
+                usize::from(method == "mktime"),
+                &[struct_time_ty()],
+                span,
+            );
+            Some(if method == "mktime" {
+                Ty::Float64
+            } else {
+                Ty::Str
+            })
+        }
+        "tzset" => {
+            expect_argc(checker, "time", method, args, 0, span);
+            Some(Ty::Unit)
         }
         // --- sleep ---
         // time.sleep(seconds): accepts int or float seconds (Python-familiar).
@@ -259,4 +308,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         _ => None,
     }
+}
+
+fn struct_time_ty() -> Ty {
+    Ty::Named("StructTime".to_string())
 }
