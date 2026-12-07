@@ -87,6 +87,12 @@ fn call0(lowerer: &mut FnLower, func: &str, ret: Ty) -> (Value, Ty) {
     (d, ret)
 }
 
+fn call_throwing(lowerer: &mut FnLower, func: &str, args: Vec<Value>, ret: Ty) -> (Value, Ty) {
+    let dest = lowerer.new_value(ret);
+    lowerer.throwing_call(Some(dest), func, args);
+    (dest, ret)
+}
+
 /// Lower the single argument and coerce it to `to`.
 fn arg1(lowerer: &mut FnLower, args: &[ast::Arg], to: Ty) -> Result<Value, LowerError> {
     let (v, vt) = lowerer.expr(&args[0].value)?;
@@ -129,10 +135,14 @@ fn lower(
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     let r = match method {
         // clocks
-        "monotonic_ns" => call0(lowerer, "zap_time_monotonic_ns", Ty::I64),
-        "monotonic" => call0(lowerer, "zap_time_monotonic_seconds", Ty::F64),
+        "monotonic_ns" | "perf_counter_ns" => call0(lowerer, "zap_time_monotonic_ns", Ty::I64),
+        "monotonic" | "perf_counter" => call0(lowerer, "zap_time_monotonic_seconds", Ty::F64),
         "time_ns" => call0(lowerer, "zap_time_wall_ns", Ty::I64),
         "time" => call0(lowerer, "zap_time_wall_seconds", Ty::F64),
+        "process_time" => call_throwing(lowerer, "zap_time_process_cpu_seconds", vec![], Ty::F64),
+        "process_time_ns" => call_throwing(lowerer, "zap_time_process_cpu_ns", vec![], Ty::I64),
+        "thread_time" => call_throwing(lowerer, "zap_time_thread_cpu_seconds", vec![], Ty::F64),
+        "thread_time_ns" => call_throwing(lowerer, "zap_time_thread_cpu_ns", vec![], Ty::I64),
         // sleep (raw-number forms). Scheduler-aware + cancellable (#1357): on a
         // coroutine with an owning scope these park the G (freeing the M) and
         // raise `Cancelled` if the scope is cancelled mid-wait, so they are

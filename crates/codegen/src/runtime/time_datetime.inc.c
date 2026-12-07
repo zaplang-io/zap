@@ -61,6 +61,40 @@ double zap_time_wall_seconds(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
+static struct timespec zap_clock_read(clockid_t clock, const char *op) {
+    struct timespec ts = {0};
+    if (clock_gettime(clock, &ts) != 0) {
+        zap_sys_fail_errno(op, errno);
+    }
+    return ts;
+}
+
+static int64_t zap_clock_ns(struct timespec ts) {
+    __int128 ns = (__int128)ts.tv_sec * 1000000000 + ts.tv_nsec;
+    if (ns < INT64_MIN || ns > INT64_MAX) {
+        zap_dt_raise_overflow("clock reading exceeds int64 nanosecond range");
+        return 0;
+    }
+    return (int64_t)ns;
+}
+
+static double zap_clock_seconds(struct timespec ts) {
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+int64_t zap_time_process_cpu_ns(void) {
+    return zap_clock_ns(zap_clock_read(CLOCK_PROCESS_CPUTIME_ID, "time.process_time_ns"));
+}
+double zap_time_process_cpu_seconds(void) {
+    return zap_clock_seconds(zap_clock_read(CLOCK_PROCESS_CPUTIME_ID, "time.process_time"));
+}
+int64_t zap_time_thread_cpu_ns(void) {
+    return zap_clock_ns(zap_clock_read(CLOCK_THREAD_CPUTIME_ID, "time.thread_time_ns"));
+}
+double zap_time_thread_cpu_seconds(void) {
+    return zap_clock_seconds(zap_clock_read(CLOCK_THREAD_CPUTIME_ID, "time.thread_time"));
+}
+
 /* --- sleep ---
  * This is the plain blocking nanosleep (EINTR-resuming): it blocks the current
  * OS thread, so under the M:N scheduler it pins that thread rather than yielding

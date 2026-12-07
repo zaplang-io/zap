@@ -384,6 +384,19 @@ def time_unit_overflow():
     print("unit overflows:", failures)
 
 
+def time_cpu_clocks():
+    auto perf = time.perf_counter()
+    auto perf_ns = time.perf_counter_ns()
+    auto process = time.process_time()
+    auto process_ns = time.process_time_ns()
+    auto thread = time.thread_time()
+    auto thread_ns = time.thread_time_ns()
+    time.sleep(0.002)
+    print(time.perf_counter() >= perf, time.perf_counter_ns() - perf_ns >= 2000000)
+    print(time.process_time() >= process, time.process_time_ns() >= process_ns)
+    print(time.thread_time() >= thread, time.thread_time_ns() >= thread_ns)
+
+
 def main():
     print("== case: time_after_exit_no_stall ==")
     c0_main()
@@ -417,3 +430,5 @@ def main():
     time_numeric_arguments()
     print("== case: time_unit_overflow ==")
     time_unit_overflow()
+    print("== case: time_cpu_clocks ==")
+    time_cpu_clocks()

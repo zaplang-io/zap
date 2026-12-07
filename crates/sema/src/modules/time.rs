@@ -86,22 +86,12 @@ fn expect_numeric1(
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         // --- clocks ---
-        // monotonic clock (never goes backwards; for measuring elapsed time).
-        "monotonic_ns" => {
-            expect_argc(checker, "time", "monotonic_ns", args, 0, span);
+        "monotonic_ns" | "time_ns" | "perf_counter_ns" | "process_time_ns" | "thread_time_ns" => {
+            expect_argc(checker, "time", method, args, 0, span);
             Some(Ty::Int64)
         }
-        "monotonic" => {
-            expect_argc(checker, "time", "monotonic", args, 0, span);
-            Some(Ty::Float64)
-        }
-        // wall clock (Unix time since the epoch).
-        "time_ns" => {
-            expect_argc(checker, "time", "time_ns", args, 0, span);
-            Some(Ty::Int64)
-        }
-        "time" => {
-            expect_argc(checker, "time", "time", args, 0, span);
+        "monotonic" | "time" | "perf_counter" | "process_time" | "thread_time" => {
+            expect_argc(checker, "time", method, args, 0, span);
             Some(Ty::Float64)
         }
         // --- sleep ---

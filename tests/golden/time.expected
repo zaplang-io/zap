@@ -50,3 +50,7 @@ negative bigint overflow
 unsigned overflow
 == case: time_unit_overflow ==
 unit overflows: 3
+== case: time_cpu_clocks ==
+True True
+True True
+True True

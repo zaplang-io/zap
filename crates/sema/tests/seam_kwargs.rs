@@ -3634,3 +3634,13 @@ fn compress_levels_require_integers() {
         }
     }
 }
+
+#[test]
+fn time_cpu_and_performance_clocks() {
+    for name in ["perf_counter", "process_time", "thread_time"] {
+        assert_ok(&prog(&format!("    float64 t = time.{name}()\n")));
+        assert_ok(&prog(&format!("    int64 t = time.{name}_ns()\n")));
+        assert_code(&prog(&format!("    time.{name}(1)\n")), "ZAP4025");
+        assert_code(&prog(&format!("    time.{name}_ns(value=1)\n")), "ZAP4025");
+    }
+}

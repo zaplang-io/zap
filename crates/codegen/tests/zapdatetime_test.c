@@ -58,6 +58,7 @@ enum {
     ZAP_EXC_VALUE_ERROR = 3,
     ZAP_EXC_TYPE_ERROR = 4,
     ZAP_EXC_KEY_ERROR = 7,
+    ZAP_EXC_OS_ERROR = 19,
     ZAP_EXC_OVERFLOW_ERROR = 25,
 };
 
@@ -77,6 +78,12 @@ static void zap_panic_typed(int64_t exc_id, void *message) {
     longjmp(g_panic_jmp, 1);
 }
 static void zap_panic(void *exc) { zap_panic_typed(ZAP_EXC_EXCEPTION, exc); }
+
+static void zap_sys_fail_errno(const char *op, int err) {
+    char message[256];
+    snprintf(message, sizeof message, "%s: %s", op, strerror(err));
+    zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+}
 
 /* --- ZapTypeDesc + allocator (only needed so the TU compiles) --- */
 typedef struct ZapTypeDesc {
@@ -631,8 +638,24 @@ static void test_time_sleep_and_unit_bounds(void) {
     CHECK_OK(zap_time_sleep_cancellable_seconds(-0.0));
 }
 
+static void test_cpu_clocks(void) {
+    int64_t wall_start = zap_time_monotonic_ns();
+    int64_t process_start = zap_time_process_cpu_ns();
+    int64_t thread_start = zap_time_thread_cpu_ns();
+    zap_time_sleep_ns(50000000);
+    int64_t thread_elapsed = zap_time_thread_cpu_ns() - thread_start;
+    int64_t process_elapsed = zap_time_process_cpu_ns() - process_start;
+    int64_t wall_elapsed = zap_time_monotonic_ns() - wall_start;
+    CHECK_I64(wall_elapsed >= 50000000, 1);
+    CHECK_I64(thread_elapsed >= 0 && thread_elapsed < wall_elapsed, 1);
+    CHECK_I64(process_elapsed >= 0 && process_elapsed < wall_elapsed, 1);
+    CHECK_I64(zap_time_thread_cpu_seconds() >= 0, 1);
+    CHECK_I64(zap_time_process_cpu_seconds() >= 0, 1);
+}
+
 int main(void) {
     test_time_numeric();
+    test_cpu_clocks();
     test_time_sleep_and_unit_bounds();
     test_1741_formatter_safety();
     test_1746_validation();

@@ -17,6 +17,10 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_time_monotonic_seconds", &[], Some(f.into()));
     cg.declare_rt("zap_time_wall_ns", &[], Some(i.into()));
     cg.declare_rt("zap_time_wall_seconds", &[], Some(f.into()));
+    cg.declare_rt("zap_time_process_cpu_ns", &[], Some(i.into()));
+    cg.declare_rt("zap_time_process_cpu_seconds", &[], Some(f.into()));
+    cg.declare_rt("zap_time_thread_cpu_ns", &[], Some(i.into()));
+    cg.declare_rt("zap_time_thread_cpu_seconds", &[], Some(f.into()));
     // sleep (blocking nanosleep — native-thread / no-scope fallback)
     cg.declare_rt("zap_time_sleep_seconds", &[f.into()], None);
     cg.declare_rt("zap_time_sleep_ns", &[i.into()], None);
