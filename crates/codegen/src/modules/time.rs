@@ -54,6 +54,15 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_time_mktime", &civil_fields, Some(f.into()));
     cg.declare_rt("zap_time_asctime", &civil_fields, Some(p.into()));
     cg.declare_rt("zap_time_asctime_handle", &[p.into()], Some(p.into()));
+    let mut format_fields = civil_fields.to_vec();
+    format_fields.extend_from_slice(&[p.into(), i.into(), i.into(), p.into()]);
+    cg.declare_rt("zap_time_strftime", &format_fields, Some(p.into()));
+    cg.declare_rt(
+        "zap_time_strftime_handle",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_time_strptime", &[p.into(), p.into()], Some(p.into()));
     cg.declare_rt("zap_time_tzset", &[], None);
     cg.declare_rt("zap_time_timezone_value", &[i.into()], Some(i.into()));
     cg.declare_rt("zap_time_tzname_open", &[], Some(p.into()));

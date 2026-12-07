@@ -201,6 +201,13 @@ scheduler worker. The thread registry traces active wrapper objects and
 dedicated-thread local bindings. See
 [threading compatibility](../decisions/stdlib/2037-threading-parity.md).
 
+The `time` facet materializes `ClockInfo` and `StructTime` from native
+clock IDs and calendar snapshots. The runtime resolves clock constants using
+the target C headers. The `time` and `datetime` facets share a C-locale
+formatter and parser in `crates/codegen/src/runtime/time_datetime.inc.c`.
+Calendar unit tests cover DST gap and fold behavior under a fixed `TZ`.
+See the [time parity decision](../decisions/stdlib/1881-time-parity.md).
+
 Per-surface stability tiering (Stable / Experimental / Internal) is **not** here —
 it lives in [`docs/STABILITY.md`](STABILITY.md) (D-0076).
 

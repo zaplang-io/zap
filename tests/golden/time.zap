@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206): 14 same-class
+# Merged golden fixtures (zaplang-io/zap#2206): 20 same-class
 # cases concatenated into one compile+link+run cycle. Each case prints a
 # `== case: <stem> ==` banner before its own output, so a golden diff still
 # localizes to the exact case. Colliding top-level symbols are per-case
@@ -403,7 +403,12 @@ def time_clock_ids():
     print(time.monotonic_ns() >= start)
     for name in ["time", "monotonic", "perf_counter", "process_time", "thread_time"]:
         auto info = time.get_clock_info(name)
-        print(info.implementation != "", info.monotonic, info.adjustable, info.resolution > 0.0)
+        print(
+            info.implementation != "",
+            info.monotonic,
+            info.adjustable,
+            info.resolution > 0.0,
+        )
     print(time.clock_getres(time.CLOCK_MONOTONIC) > 0.0)
     try:
         time.clock_gettime(2147483647)
@@ -447,6 +452,39 @@ def time_calendar():
         print("invalid civil date")
 
 
+def time_format_parse():
+    auto t = time.gmtime(1709210096)
+    auto format = "%Y-%m-%d %H:%M:%S %z %Z"
+    auto text = time.strftime(format, t)
+    print(text)
+    auto copy = time.strptime(text, format)
+    print(
+        copy.tm_year,
+        copy.tm_yday,
+        copy.tm_wday,
+        copy.tm_isdst,
+        copy.tm_zone,
+        copy.tm_gmtoff,
+    )
+    auto epoch = time.strptime("Thu Jan  1 00:00:00 1970")
+    print(time.strftime("%a %b %d %H:%M:%S %Y", epoch))
+    print(time.strftime("%H:%M") != "")
+    auto defaults = time.strptime("12:30", "%H:%M")
+    print(defaults.tm_year, defaults.tm_mon, defaults.tm_mday, defaults.tm_isdst)
+    try:
+        time.strptime("2024-02-30", "%Y-%m-%d")
+    except ValueError:
+        print("invalid date")
+    try:
+        time.strptime("2024-02-29junk", "%Y-%m-%d")
+    except ValueError:
+        print("trailing text")
+    try:
+        time.strptime("2024", "%Q")
+    except ValueError:
+        print("unknown directive")
+
+
 def main():
     print("== case: time_after_exit_no_stall ==")
     c0_main()
@@ -460,6 +498,16 @@ def main():
     c4_main()
     print("== case: time_basic ==")
     c5_main()
+    print("== case: time_calendar ==")
+    time_calendar()
+    print("== case: time_clock_ids ==")
+    time_clock_ids()
+    print("== case: time_cpu_clocks ==")
+    time_cpu_clocks()
+    print("== case: time_format_parse ==")
+    time_format_parse()
+    print("== case: time_numeric_arguments ==")
+    time_numeric_arguments()
     print("== case: time_sleep_edge ==")
     c6_main()
     print("== case: time_sleep_many ==")
@@ -476,13 +524,5 @@ def main():
     c12_main()
     print("== case: time_ticker_stop ==")
     c13_main()
-    print("== case: time_numeric_arguments ==")
-    time_numeric_arguments()
     print("== case: time_unit_overflow ==")
     time_unit_overflow()
-    print("== case: time_cpu_clocks ==")
-    time_cpu_clocks()
-    print("== case: time_clock_ids ==")
-    time_clock_ids()
-    print("== case: time_calendar ==")
-    time_calendar()

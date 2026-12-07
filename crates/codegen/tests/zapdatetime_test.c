@@ -739,11 +739,97 @@ static void test_time_calendar(void) {
 #endif
 }
 
+static void test_time_format_parse(void) {
+    ZapCalendar *leap = zap_time_calendar_open(1709210096, 0);
+    const char *formats = "%a|%A|%b|%B|%d|%m|%y|%Y|%H|%I|%p|%M|%S|%j|%w|%u|%U|%W|%G|%V|%z|%Z|%%|%c|%x|%X";
+    CHECK_STR(zap_time_strftime_handle(leap, ZSTR(formats)),
+              "Thu|Thursday|Feb|February|29|02|24|2024|12|12|PM|34|56|060|4|4|08|09|2024|09|+0000|UTC|%|Thu Feb 29 12:34:56 2024|02/29/24|12:34:56");
+    CHECK_STR(zap_time_strftime_handle(leap, ZSTR("%f")), "%f");
+    CHECK_STR(zap_time_strftime_handle(leap, ZSTR("")), "");
+
+    const struct { const char *input, *format; } leap_cases[] = {
+        {"2024-02-29", "%Y-%m-%d"},
+        {"2024 060", "%Y %j"},
+        {"2024-W09-4", "%G-W%V-%u"},
+        {"2024 08 4", "%Y %U %w"},
+        {"2024 08 Thu", "%Y %U %a"},
+        {"2024 09 Thursday", "%Y %W %A"},
+        {"Thu Feb 29 12:34:56 2024", "%c"},
+        {"02/29/24 12:34:56", "%x %X"},
+        {"29 February 2024 12:34:56.2 PM %", "%d %B %Y %I:%M:%S.%f %p %%"},
+        {"FEB  29  2024", "%b %d %Y"},
+    };
+    for (size_t i = 0; i < sizeof leap_cases / sizeof leap_cases[0]; i++) {
+        ZapCalendar *t = zap_time_strptime(ZSTR(leap_cases[i].input), ZSTR(leap_cases[i].format));
+        CHECK_I64(t->fields[0], 2024);
+        CHECK_I64(t->fields[1], 2);
+        CHECK_I64(t->fields[2], 29);
+        CHECK_I64(t->fields[6], 3);
+        CHECK_I64(t->fields[7], 60);
+        CHECK_I64(t->fields[8], -1);
+    }
+    ZapCalendar *default_format = zap_time_strptime(ZSTR("Thu Jan  1 00:00:00 1970"), NULL);
+    CHECK_STR(zap_time_asctime_handle(default_format), "Thu Jan  1 00:00:00 1970");
+    ZapCalendar *default_date = zap_time_strptime(ZSTR("12:30 AM"), ZSTR("%I:%M %p"));
+    CHECK_I64(default_date->fields[0], 1900);
+    CHECK_I64(default_date->fields[1], 1);
+    CHECK_I64(default_date->fields[2], 1);
+    CHECK_I64(default_date->fields[3], 0);
+    CHECK_I64(default_date->fields[6], 0);
+    CHECK_I64(default_date->fields[7], 1);
+    CHECK_I64(default_date->fields[8], -1);
+    CHECK_STR(zap_time_strftime_handle(default_date, ZSTR("%z|%Z")), "|");
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("61"), ZSTR("%S")))->fields[5], 61);
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("Feb 29"), ZSTR("%b %d")))->fields[0], 1900);
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("1900 366"), ZSTR("%Y %j")))->fields[7], 366);
+
+    ZapCalendar *zone = zap_time_strptime(ZSTR("-05:30:45.5 GMT"), ZSTR("%z %Z"));
+    CHECK_I64(zone->offset, -19845);
+    CHECK_I64(zone->has_offset, 1);
+    CHECK_I64(zone->fields[8], 0);
+    CHECK_STR(zap_time_calendar_zone(zone), "GMT");
+    CHECK_STR(zap_time_strftime_handle(zone, ZSTR("%z %:z %Z")), "-053045 -05:30:45 GMT");
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("Z"), ZSTR("%z")))->has_offset, 1);
+    ZapCalendar *roundtrip = zap_time_strptime(
+        zap_time_strftime_handle(leap, ZSTR("%Y-%m-%d %H:%M:%S %z %Z")),
+        ZSTR("%Y-%m-%d %H:%M:%S %z %Z"));
+    CHECK_I64(zap_calendar_tm_unix(&(struct tm){.tm_year = (int)roundtrip->fields[0] - 1900,
+                .tm_mon = (int)roundtrip->fields[1] - 1, .tm_mday = (int)roundtrip->fields[2],
+                .tm_hour = (int)roundtrip->fields[3], .tm_min = (int)roundtrip->fields[4],
+                .tm_sec = (int)roundtrip->fields[5]}), 1709210096);
+    CHECK_STR(zap_time_calendar_zone(roundtrip), "UTC");
+
+    const struct { const char *input, *format; } invalid[] = {
+        {"2024-02-29extra", "%Y-%m-%d"}, {"2024/02/29", "%Y-%m-%d"}, {"2024", "%Q"},
+        {"2024%", "%Y%"}, {"24", "%Y"}, {"4", "%y"}, {"12:00", "%H %M"}, {"1230", "%H %M"},
+        {"00 PM", "%I %p"}, {"13 AM", "%I %p"}, {"62", "%S"},
+        {"2024 000", "%Y %j"}, {"2024 367", "%Y %j"}, {"7", "%w"}, {"0", "%u"},
+        {"2024-W00-1", "%G-W%V-%u"}, {"2024-W54-1", "%G-W%V-%u"}, {"2024-W01", "%G-W%V"},
+        {"+05", "%z"}, {"+0560", "%z"}, {"+24:00", "%z"}, {"+05:3045", "%z"},
+        {"+0530:45", "%z"}, {"+05:30:60", "%z"}, {"BADZONE", "%Z"}, {"January", "%b"},
+    };
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+        CHECK_RAISES(zap_time_strptime(ZSTR(invalid[i].input), ZSTR(invalid[i].format)),
+                     ZAP_EXC_VALUE_ERROR, "");
+    }
+    CHECK_RAISES(zap_time_strptime(ZSTR("2024-02-30"), ZSTR("%Y-%m-%d")),
+                 ZAP_EXC_VALUE_ERROR, "day");
+#ifndef _WIN32
+    setenv("TZ", "EST5EDT,M3.2.0/2,M11.1.0/2", 1);
+    zap_time_tzset();
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("EST"), ZSTR("%Z")))->fields[8], 0);
+    CHECK_I64(((ZapCalendar *)zap_time_strptime(ZSTR("edt"), ZSTR("%Z")))->fields[8], 1);
+    setenv("TZ", "UTC0", 1);
+    zap_time_tzset();
+#endif
+}
+
 int main(void) {
     test_time_numeric();
     test_cpu_clocks();
     test_clock_ids();
     test_time_calendar();
+    test_time_format_parse();
     test_time_sleep_and_unit_bounds();
     test_1741_formatter_safety();
     test_1746_validation();

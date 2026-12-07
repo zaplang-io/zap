@@ -36,6 +36,12 @@
    base64.a85encode(b, adobe=True) introduce no grammar productions.
    Ascii85 options are keyword-only, enforced by seam argument binding.
 
+   Time parity (#1881) uses the existing qualified call and attribute forms.
+   time.gmtime([secs]), time.strftime(fmt [, struct_time]), time.strptime(text
+   [, fmt]), time.clock_gettime(clock_id), and the other new time APIs are
+   positional-only. time.CLOCK_MONOTONIC and StructTime.tm_year are attributes.
+   Fractional seconds use existing numeric expressions.
+
    Notation:
      ::=        definition
      |          alternation

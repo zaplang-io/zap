@@ -360,8 +360,57 @@ fn lower(
             let Ty::Struct(sid) = ty else {
                 return Err(err("time.struct_time requires a tuple"));
             };
-            let fields = calendar_fields(lowerer, tuple, sid);
+            let field_types = lowerer
+                .ctx
+                .tuples
+                .borrow()
+                .fields(sid)
+                .ok_or_else(|| err("time.struct_time requires a tuple"))?;
+            let fields = field_types
+                .into_iter()
+                .enumerate()
+                .map(|(index, ty)| {
+                    let field = lowerer.field_get(tuple, sid, index as u32, ty);
+                    lowerer.coerce(field, ty, Ty::I64)
+                })
+                .collect();
             let handle = call_throwing(lowerer, "zap_time_calendar_from_fields", fields, Ty::Ptr).0;
+            calendar_result(lowerer, handle)?
+        }
+        "strftime" => {
+            let format = arg1(lowerer, args, Ty::Ptr)?;
+            if let Some(arg) = args.get(1) {
+                let (value, _) = lowerer.expr(&arg.value)?;
+                let sid = struct_time_sid(lowerer)?;
+                let mut fields = calendar_fields(lowerer, value, sid);
+                fields.push(lowerer.field_get(value, sid, 9, Ty::Ptr));
+                fields.push(lowerer.field_get(value, sid, 10, Ty::I64));
+                let aware = lowerer.field_get(value, sid, 11, Ty::I1);
+                fields.push(lowerer.coerce(aware, Ty::I1, Ty::I64));
+                fields.push(format);
+                call_throwing(lowerer, "zap_time_strftime", fields, Ty::Ptr)
+            } else {
+                let handle = calendar_open(lowerer, &[], true)?;
+                call_value(
+                    lowerer,
+                    "zap_time_strftime_handle",
+                    vec![handle, format],
+                    Ty::Ptr,
+                )
+            }
+        }
+        "strptime" => {
+            let input = arg1(lowerer, args, Ty::Ptr)?;
+            let format = if let Some(arg) = args.get(1) {
+                let (value, ty) = lowerer.expr(&arg.value)?;
+                lowerer.coerce(value, ty, Ty::Ptr)
+            } else {
+                let dest = lowerer.new_value(Ty::Ptr);
+                lowerer.emit(Inst::NullConst { dest });
+                dest
+            };
+            let handle =
+                call_throwing(lowerer, "zap_time_strptime", vec![input, format], Ty::Ptr).0;
             calendar_result(lowerer, handle)?
         }
         "tzset" => {

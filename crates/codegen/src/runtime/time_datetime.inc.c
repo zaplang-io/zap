@@ -1225,20 +1225,16 @@ static int zap_iso_weeks_in_year(int64_t y) {
  * fixed offset. An unknown directive is emitted verbatim. Returns a fresh
  * `ZapStr*`. `nanos` is the sub-second fraction; `zone_id` the retained zone
  * (−1 = none). */
-void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
-                            int64_t mi, int64_t s, void *fmt, int64_t offset,
-                            int64_t is_aware, int64_t nanos, int64_t zone_id) {
+static void *zap_civil_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
+                                int64_t mi, int64_t s, void *fmt, int64_t offset,
+                                int64_t is_aware, int64_t nanos, int64_t zone_id,
+                                const ZapCalendar *calendar) {
     static const char *const MON_FULL[12] = {
         "January", "February", "March",     "April",   "May",      "June",
         "July",    "August",   "September", "October", "November", "December"};
-    static const char *const MON_ABBR[12] = {"Jan", "Feb", "Mar", "Apr",
-                                             "May", "Jun", "Jul", "Aug",
-                                             "Sep", "Oct", "Nov", "Dec"};
     static const char *const DAY_FULL[7] = {"Sunday",   "Monday", "Tuesday",
                                             "Wednesday", "Thursday",
                                             "Friday",   "Saturday"};
-    static const char *const DAY_ABBR[7] = {"Sun", "Mon", "Tue", "Wed",
-                                            "Thu", "Fri", "Sat"};
     ZapStr *f = (ZapStr *)fmt;
     int64_t flen = f->len < 0 ? 0 : f->len;
 
@@ -1257,10 +1253,10 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
         time_t t = (time_t)zap_datetime_to_unix(y, mo, d, h, mi, s);
         struct tm norm;
         zap_utc_tm(&t, &norm);
-        wday = norm.tm_wday;
-        yday0 = norm.tm_yday;
-        int wday_mon0 = (norm.tm_wday + 6) % 7;
-        week_U = (yday0 + 7 - norm.tm_wday) / 7;
+        wday = calendar ? (int)(calendar->fields[6] + 1) % 7 : norm.tm_wday;
+        yday0 = calendar ? (int)calendar->fields[7] - 1 : norm.tm_yday;
+        int wday_mon0 = (wday + 6) % 7;
+        week_U = (yday0 + 7 - wday) / 7;
         week_W = (yday0 + 7 - wday_mon0) / 7;
         iso_week = (yday0 - wday_mon0 + 10) / 7;
         if (iso_week < 1) {
@@ -1351,6 +1347,10 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
             APP_FMT("%02lld", (long long)s);
             break;
         case 'f':
+            if (calendar) {
+                APP_STR("%f", 2);
+                break;
+            }
             APP_FMT("%06lld", (long long)((nanos / 1000) % 1000000));
             break;
         case 'j':
@@ -1378,18 +1378,18 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
             APP_STR(DAY_FULL[(wday % 7 + 7) % 7], strlen(DAY_FULL[(wday % 7 + 7) % 7]));
             break;
         case 'a':
-            APP_STR(DAY_ABBR[(wday % 7 + 7) % 7], strlen(DAY_ABBR[(wday % 7 + 7) % 7]));
+            APP_STR(ZAP_TIME_WEEKDAYS[(wday % 7 + 7) % 7], strlen(ZAP_TIME_WEEKDAYS[(wday % 7 + 7) % 7]));
             break;
         case 'B':
             APP_STR(MON_FULL[((mo - 1) % 12 + 12) % 12], strlen(MON_FULL[((mo - 1) % 12 + 12) % 12]));
             break;
         case 'b':
         case 'h':
-            APP_STR(MON_ABBR[((mo - 1) % 12 + 12) % 12], strlen(MON_ABBR[((mo - 1) % 12 + 12) % 12]));
+            APP_STR(ZAP_TIME_MONTHS[((mo - 1) % 12 + 12) % 12], strlen(ZAP_TIME_MONTHS[((mo - 1) % 12 + 12) % 12]));
             break;
         case 'c': /* C locale: "%a %b %e %H:%M:%S %Y" */
             APP_FMT("%s %s %2lld %02lld:%02lld:%02lld %04lld",
-                    DAY_ABBR[(wday % 7 + 7) % 7], MON_ABBR[((mo - 1) % 12 + 12) % 12],
+                    ZAP_TIME_WEEKDAYS[(wday % 7 + 7) % 7], ZAP_TIME_MONTHS[((mo - 1) % 12 + 12) % 12],
                     (long long)d, (long long)h, (long long)mi, (long long)s,
                     (long long)y);
             break;
@@ -1430,7 +1430,9 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
             /* A retained named zone renders its abbreviation at the instant
              * (#1749); a fixed-offset aware value renders `UTC` / `UTC±HH:MM`
              * (CPython `timezone(...).tzname()`); naive is empty. */
-            if (zone_id >= 0) {
+            if (calendar) {
+                APP_STR(calendar->zone, strlen(calendar->zone));
+            } else if (zone_id >= 0) {
                 void *ab = zap_tz_abbr_at_id(zone_id, instant);
                 if (ab) {
                     ZapStr *a = (ZapStr *)ab;
@@ -1464,6 +1466,45 @@ void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
     free(out);
     return z;
 }
+
+void *zap_datetime_strftime(int64_t y, int64_t mo, int64_t d, int64_t h,
+                            int64_t mi, int64_t s, void *fmt, int64_t offset,
+                            int64_t is_aware, int64_t nanos, int64_t zone_id) {
+    return zap_civil_strftime(y, mo, d, h, mi, s, fmt, offset, is_aware, nanos,
+                             zone_id, NULL);
+}
+
+void *zap_time_strftime_handle(const ZapCalendar *calendar, void *fmt) {
+    const int64_t *f = calendar->fields;
+    return zap_civil_strftime(f[0], f[1], f[2], f[3], f[4], f[5], fmt,
+                             calendar->offset, calendar->has_offset, 0, -1, calendar);
+}
+
+void *zap_time_strftime(int64_t y, int64_t mo, int64_t d, int64_t h, int64_t mi,
+                         int64_t s, int64_t wd, int64_t yd, int64_t dst,
+                         const ZapStr *zone, int64_t offset, int64_t aware, void *fmt) {
+    ZapCalendar calendar = {
+        .fields = {y, mo, d, h, mi, s, wd, yd, dst}, .offset = offset, .has_offset = aware != 0,
+    };
+    if (y == 1900 && mo == 2 && d == 29) {
+        calendar.fields[0] = 1904;
+    }
+    if (!zap_calendar_validate(&calendar)) {
+        return NULL;
+    }
+    calendar.fields[0] = y;
+    if (offset <= -86400 || offset >= 86400) {
+        zap_dt_raise_value("UTC offset must be strictly within -24:00..+24:00");
+        return NULL;
+    }
+    if (zone && zone->len > 0) {
+        size_t n = (size_t)zone->len;
+        if (n >= sizeof calendar.zone) n = sizeof calendar.zone - 1;
+        memcpy(calendar.zone, zone->data, n);
+    }
+    return zap_time_strftime_handle(&calendar, fmt);
+}
+
 
 /* ===========================================================================
  * Strict ISO-8601 / RFC-3339 parsing (#1744, supersedes the lenient v1 sscanf
@@ -1916,7 +1957,67 @@ static int zap_rd_num(const char *p, int64_t len, int64_t *i, int maxw,
 typedef struct {
     int64_t y, mo, d, h, mi, s, nanos, offset;
     int has_offset, ok;
+    int weekday, dst, year_present;
+    int64_t input_yday;
+    char zone[64];
 } zap_strptime_result;
+
+/* CPython's %z accepts signed HHMM[SS[.ffffff]], either with consistent
+ * colons or with no colons. StructTime carries a whole-second offset. */
+static int zap_strptime_offset(const char *in, int64_t len, int64_t *pos,
+                               zap_strptime_result *r) {
+    int64_t i = *pos;
+    if (i == len) return 0;
+    if (in[i] == 'Z') {
+        r->has_offset = 1;
+        r->offset = 0;
+        *pos = i + 1;
+        return 1;
+    }
+    if (in[i] != '+' && in[i] != '-') return 0;
+    int sign = in[i++] == '-' ? -1 : 1;
+    int64_t h, m, s = 0;
+    if (!zap_rd_fixed(in, len, &i, 2, &h) || h > 23) return 0;
+    int colon = i < len && in[i] == ':';
+    if (colon) i++;
+    if (!zap_rd_fixed(in, len, &i, 2, &m) || m > 59) return 0;
+    if (i < len && (in[i] == ':' || (in[i] >= '0' && in[i] <= '9'))) {
+        if ((in[i] == ':') != colon) return 0;
+        if (colon) i++;
+        if (!zap_rd_fixed(in, len, &i, 2, &s) || s > 59) return 0;
+        if (i < len && in[i] == '.') {
+            int64_t fraction;
+            i++;
+            if (!zap_rd_num(in, len, &i, 6, &fraction)) return 0;
+        }
+    }
+    r->has_offset = 1;
+    r->offset = sign * (h * 3600 + m * 60 + s);
+    *pos = i;
+    return 1;
+}
+
+static int zap_strptime_zone(const char *in, int64_t len, int64_t *pos,
+                             const ZapTimeZone *local, zap_strptime_result *r) {
+    const char *names[] = {"UTC", "GMT", local->names[0], local->names[1]};
+    int longest = 0;
+    for (int i = 0; i < (local->daylight ? 4 : 3); i++) {
+        if (!names[i][0]) continue;
+        int n = zap_ci_prefix(in, len, *pos, names[i]);
+        if (n > longest) {
+            longest = n;
+            r->dst = i == 3;
+            if (i >= 2 && strcmp(local->names[0], local->names[1]) == 0 && local->daylight) {
+                r->dst = -1;
+            }
+        }
+    }
+    if (!longest) return 0;
+    memcpy(r->zone, in + *pos, (size_t)longest);
+    r->zone[longest] = 0;
+    *pos += longest;
+    return 1;
+}
 
 /* Strict `strptime` scanner (#1743, supersedes the lenient #99/#338 contract).
  * The inverse of `zap_datetime_strftime`, locale-free (English tables). Sets
@@ -1925,41 +2026,61 @@ typedef struct {
  * 1900-01-01 00:00:00 (CPython). Handles %Y %y(pivot) %m %d %H %I %p %M %S
  * %f(µs) %j %z(->aware) %Z %A %a %B %b %U %W %w %G %V %u %%. */
 static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
-                              int64_t flen, zap_strptime_result *R) {
+                              int64_t flen, const ZapTimeZone *local, zap_strptime_result *R) {
     static const char *const MON_FULL[12] = {
         "January", "February", "March",     "April",   "May",      "June",
         "July",    "August",   "September", "October", "November", "December"};
-    static const char *const MON_ABBR[12] = {"Jan", "Feb", "Mar", "Apr",
-                                             "May", "Jun", "Jul", "Aug",
-                                             "Sep", "Oct", "Nov", "Dec"};
     static const char *const DAY_FULL[7] = {
         "Sunday",   "Monday", "Tuesday",  "Wednesday",
         "Thursday", "Friday", "Saturday"};
-    static const char *const DAY_ABBR[7] = {"Sun", "Mon", "Tue", "Wed",
-                                            "Thu", "Fri", "Sat"};
     memset(R, 0, sizeof *R);
-    int64_t ip = 0, fp = 0, num = 0;
+    R->weekday = -1;
+    R->input_yday = -1;
+    R->dst = -1;
+    int64_t ip = 0, fp = 0;
+    const char *outer = NULL;
+    int64_t outer_len = 0, outer_pos = 0;
     int64_t year = 1900, mo = 1, d = 1, h = 0, mi = 0, sec = 0, nanos = 0;
-    int have_year = 0, have_md = 0;
+    int have_year = 0;
     int hour12 = -1, pm = -1;
     int64_t yday = -1;             /* %j */
     int64_t uw_week = -1, uw_mon0 = 0; /* %U/%W + weekday */
     int uw_starts_mon = 0, have_wday = 0;
     int64_t iso_year = -1, iso_week = -1, iso_wday = 1; /* %G/%V/%u */
 
-    while (fp < flen) {
+    while (fp < flen || outer) {
+        if (fp == flen) {
+            f = outer;
+            flen = outer_len;
+            fp = outer_pos;
+            outer = NULL;
+            continue;
+        }
         char fc = f[fp];
-        if (fc == '%' && fp + 1 < flen) {
+        if (fc == '%') {
+            if (fp + 1 == flen) return;
             char dir = f[fp + 1];
             fp += 2;
+            const char *composite = dir == 'c' ? "%a %b %d %H:%M:%S %Y"
+                                  : dir == 'x' ? "%m/%d/%y"
+                                  : dir == 'X' ? "%H:%M:%S" : NULL;
+            if (composite) {
+                outer = f;
+                outer_len = flen;
+                outer_pos = fp;
+                f = composite;
+                flen = (int64_t)strlen(composite);
+                fp = 0;
+                continue;
+            }
             switch (dir) {
             case 'Y':
-                if (zap_rd_num(in, ilen, &ip, 4, &year) == 0) return;
+                if (zap_rd_num(in, ilen, &ip, 4, &year) < (local ? 4 : 1)) return;
                 have_year = 1;
                 break;
             case 'y': {
                 int64_t yy;
-                if (zap_rd_num(in, ilen, &ip, 2, &yy) == 0) return;
+                if (zap_rd_num(in, ilen, &ip, 2, &yy) < (local ? 2 : 1)) return;
                 /* CPython pivot: 69..99 -> 1900+, 00..68 -> 2000+. */
                 year = (yy <= 68) ? 2000 + yy : 1900 + yy;
                 have_year = 1;
@@ -1967,11 +2088,10 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             }
             case 'm':
                 if (zap_rd_num(in, ilen, &ip, 2, &mo) == 0) return;
-                have_md = 1;
                 break;
             case 'd':
+                if (local && ip < ilen && in[ip] == ' ') ip++;
                 if (zap_rd_num(in, ilen, &ip, 2, &d) == 0) return;
-                have_md = 1;
                 break;
             case 'H':
                 if (zap_rd_num(in, ilen, &ip, 2, &h) == 0) return;
@@ -1979,6 +2099,7 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             case 'I': {
                 int64_t v;
                 if (zap_rd_num(in, ilen, &ip, 2, &v) == 0) return;
+                if (local && (v < 1 || v > 12)) return;
                 hour12 = (int)v;
                 break;
             }
@@ -1998,10 +2119,12 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             }
             case 'j':
                 if (zap_rd_num(in, ilen, &ip, 3, &yday) == 0) return;
+                if (local && (yday < 1 || yday > 366)) return;
                 break;
             case 'w': {
                 int64_t v;
                 if (zap_rd_num(in, ilen, &ip, 1, &v) == 0) return;
+                if (local && v > 6) return;
                 uw_mon0 = (v == 0) ? 6 : v - 1; /* %w Sun=0 -> Mon=0 */
                 have_wday = 1;
                 break;
@@ -2009,6 +2132,7 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             case 'u': {
                 int64_t v;
                 if (zap_rd_num(in, ilen, &ip, 1, &v) == 0) return;
+                if (local && (v < 1 || v > 7)) return;
                 uw_mon0 = v - 1; /* %u Mon=1 -> Mon=0 */
                 iso_wday = v;
                 have_wday = 1;
@@ -2016,17 +2140,20 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             }
             case 'U':
                 if (zap_rd_num(in, ilen, &ip, 2, &uw_week) == 0) return;
+                if (local && uw_week > 53) return;
                 uw_starts_mon = 0;
                 break;
             case 'W':
                 if (zap_rd_num(in, ilen, &ip, 2, &uw_week) == 0) return;
+                if (local && uw_week > 53) return;
                 uw_starts_mon = 1;
                 break;
             case 'G':
-                if (zap_rd_num(in, ilen, &ip, 4, &iso_year) == 0) return;
+                if (zap_rd_num(in, ilen, &ip, 4, &iso_year) < (local ? 4 : 1)) return;
                 break;
             case 'V':
                 if (zap_rd_num(in, ilen, &ip, 2, &iso_week) == 0) return;
+                if (local && (iso_week < 1 || iso_week > 53)) return;
                 break;
             case 'p':
                 if (zap_ci_prefix(in, ilen, ip, "AM")) {
@@ -2043,11 +2170,11 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             case 'b': {
                 int matched = 0;
                 for (int k = 0; k < 12; k++) {
-                    int l = zap_ci_prefix(in, ilen, ip, MON_FULL[k]);
-                    if (!l) l = zap_ci_prefix(in, ilen, ip, MON_ABBR[k]);
+                    int l = zap_ci_prefix(in, ilen, ip,
+                                          !local || dir == 'B' ? MON_FULL[k] : ZAP_TIME_MONTHS[k]);
+                    if (!local && !l) l = zap_ci_prefix(in, ilen, ip, ZAP_TIME_MONTHS[k]);
                     if (l) {
                         mo = k + 1;
-                        have_md = 1;
                         ip += l;
                         matched = 1;
                         break;
@@ -2060,9 +2187,14 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
             case 'a': {
                 int matched = 0;
                 for (int k = 0; k < 7; k++) {
-                    int l = zap_ci_prefix(in, ilen, ip, DAY_FULL[k]);
-                    if (!l) l = zap_ci_prefix(in, ilen, ip, DAY_ABBR[k]);
+                    int l = zap_ci_prefix(in, ilen, ip,
+                                          !local || dir == 'A' ? DAY_FULL[k] : ZAP_TIME_WEEKDAYS[k]);
+                    if (!local && !l) l = zap_ci_prefix(in, ilen, ip, ZAP_TIME_WEEKDAYS[k]);
                     if (l) {
+                        if (local) {
+                            uw_mon0 = (k + 6) % 7;
+                            have_wday = 1;
+                        }
                         ip += l;
                         matched = 1;
                         break;
@@ -2072,6 +2204,10 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
                 break;
             }
             case 'z':
+                if (local) {
+                    if (!zap_strptime_offset(in, ilen, &ip, R)) return;
+                    break;
+                }
                 if (ip < ilen && (in[ip] == 'Z' || in[ip] == 'z')) {
                     R->has_offset = 1;
                     R->offset = 0;
@@ -2092,6 +2228,10 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
                 }
                 break;
             case 'Z': {
+                if (local) {
+                    if (!zap_strptime_zone(in, ilen, &ip, local, R)) return;
+                    break;
+                }
                 int cnt = 0;
                 while (ip < ilen && ((in[ip] >= 'A' && in[ip] <= 'Z') ||
                                      (in[ip] >= 'a' && in[ip] <= 'z'))) {
@@ -2113,11 +2253,13 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
                 return;
             }
         } else if (fc == ' ' || fc == '\t' || fc == '\n') {
-            fp++;
+            int64_t before = ip;
+            do { fp++; } while (fp < flen && (f[fp] == ' ' || f[fp] == '\t' || f[fp] == '\n'));
             while (ip < ilen &&
                    (in[ip] == ' ' || in[ip] == '\t' || in[ip] == '\n')) {
                 ip++;
             }
+            if (local && before == ip) return;
         } else {
             if (ip < ilen && in[ip] == fc) {
                 ip++;
@@ -2135,22 +2277,29 @@ static void zap_strptime_scan(const char *in, int64_t ilen, const char *f,
         h = hour12 % 12;
         if (pm == 1) h += 12;
     }
-    (void)num;
+    if (local) {
+        if ((iso_year >= 0 || iso_week >= 0) && (iso_year < 0 || iso_week < 0 || !have_wday)) return;
+        if (have_wday) {
+            R->weekday = (int)uw_mon0;
+            iso_wday = uw_mon0 + 1;
+        }
+    }
+    R->year_present = have_year || iso_year >= 0;
     /* Resolve the date from the strongest source present (ISO week > %U/%W week
      * > %j day-of-year > explicit month/day). */
     if (iso_week >= 0) {
         int64_t iy = (iso_year >= 0) ? iso_year : (have_year ? year : 1900);
         zap_iso_week_to_ymd(iy, iso_week, iso_wday, &R->y, &R->mo, &R->d);
-    } else if (uw_week >= 0 && have_wday) {
+    } else if (uw_week >= 0 && have_wday && (!local || have_year)) {
         int64_t doy = zap_julian_from_uw(year, uw_week, uw_mon0, uw_starts_mon);
         zap_doy_to_ymd(year, doy, &R->y, &R->mo, &R->d);
     } else if (yday >= 0) {
         zap_doy_to_ymd(year, yday, &R->y, &R->mo, &R->d);
+        R->input_yday = yday;
     } else {
         R->y = year;
         R->mo = mo;
         R->d = d;
-        (void)have_md;
     }
     R->h = h;
     R->mi = mi;
@@ -2163,7 +2312,45 @@ static void zap_strptime_scan_str(void *s, void *fmt, zap_strptime_result *R) {
     ZapStr *zs = (ZapStr *)s;
     ZapStr *zf = (ZapStr *)fmt;
     zap_strptime_scan(zs->data, zs->len < 0 ? 0 : zs->len, zf->data,
-                      zf->len < 0 ? 0 : zf->len, R);
+                      zf->len < 0 ? 0 : zf->len, NULL, R);
+}
+
+void *zap_time_strptime(const ZapStr *input, const ZapStr *format) {
+    static const char default_format[] = "%a %b %d %H:%M:%S %Y";
+    ZapTimeZone zone = zap_time_zone_snapshot();
+    zap_strptime_result parsed;
+    zap_strptime_scan(input->data, input->len, format ? format->data : default_format,
+                      format ? format->len : (int64_t)(sizeof default_format - 1), &zone, &parsed);
+    if (!parsed.ok) {
+        zap_dt_raise_value("strptime: input does not match format");
+        return NULL;
+    }
+    /* Python accepts February 29 without a year, using a leap year to derive
+     * weekday and day-of-year and retaining 1900 as the default result year. */
+    int64_t civil_year = parsed.y;
+    if (!parsed.year_present && parsed.mo == 2 && parsed.d == 29) {
+        civil_year = 1904;
+    }
+    zap_datetime_check_date(civil_year, parsed.mo, parsed.d);
+    time_t midnight = (time_t)zap_datetime_to_unix(civil_year, parsed.mo, parsed.d, 0, 0, 0);
+    struct tm tm;
+    if (!zap_utc_tm(&midnight, &tm)) {
+        zap_dt_raise_overflow("parsed date is out of UTC calendar range");
+        return NULL;
+    }
+    int64_t weekday = parsed.weekday < 0 ? (tm.tm_wday + 6) % 7 : parsed.weekday;
+    int64_t yearday = parsed.input_yday < 0 ? tm.tm_yday + 1 : parsed.input_yday;
+    ZapCalendar calendar = {
+        .fields = {civil_year, parsed.mo, parsed.d, parsed.h, parsed.mi, parsed.s,
+                   weekday, yearday, parsed.dst},
+        .offset = parsed.offset, .has_offset = parsed.has_offset,
+    };
+    if (!zap_calendar_validate(&calendar)) {
+        return NULL;
+    }
+    calendar.fields[0] = parsed.y;
+    memcpy(calendar.zone, parsed.zone, sizeof calendar.zone);
+    return zap_calendar_copy(&calendar);
 }
 
 /* Strict `strptime` validate (#1743): raise a catchable `ValueError` on a

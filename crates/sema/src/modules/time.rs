@@ -1,12 +1,7 @@
 //! `time` module — sema facet (ticket #99, D-0056).
 //!
-//! Clocks, sleep, and durations. A **duration is an `int64` of nanoseconds**
-//! (Go `time.Duration` style; this also matches the int-millisecond convention
-//! signals' `grace=` uses, promoted here to nanoseconds). There is therefore no
-//! dedicated duration type to add to the prelude: durations compose with
-//! ordinary `int64` arithmetic (`a + b`, `end - start`), and the unit helpers
-//! below just convert between a human unit and nanoseconds. `import time` is
-//! accepted but not required (D-0056), like `signal`/`gc`/`runtime`.
+//! Checks clocks, sleeps, signed-nanosecond `Duration` constructors and the
+//! `StructTime` calendar surface. New Python-shaped calls are positional-only.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
@@ -172,6 +167,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 Ty::Float64
             } else {
                 Ty::Str
+            })
+        }
+        "strftime" | "strptime" => {
+            positional_only(checker, method, args);
+            let formats = if method == "strftime" {
+                [Ty::Str, struct_time_ty()]
+            } else {
+                [Ty::Str, Ty::Str]
+            };
+            expect_typed_args(checker, "time", method, args, 1, &formats, span);
+            Some(if method == "strftime" {
+                Ty::Str
+            } else {
+                struct_time_ty()
             })
         }
         "tzset" => {

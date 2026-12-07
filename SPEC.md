@@ -2840,6 +2840,39 @@ Default, opt-out, overridable handlers: `SIGQUIT` (stack+runtime dump), `SIGUSR1
 module (`gc.collect()`, `gc.stats()`, `runtime.coroutine_dump()`) exposes the same
 programmatically; `zap inspect <pid>` triggers them against a running process.
 
+### Time clocks, sleep, and calendar conversions
+
+`time.perf_counter()` shares the monotonic clock. `process_time()` and
+`thread_time()` count CPU time for the process and current OS thread,
+respectively. The corresponding `_ns` calls return `int64`. Seconds calls
+return `float64`. The clock ID family (`clock_gettime`, `clock_gettime_ns`,
+`clock_getres`) accepts the target's native IDs. Unavailable `CLOCK_*`
+attributes and failed native calls raise `OSError`. `get_clock_info(name)`
+returns a `ClockInfo` with `implementation`, `monotonic`, `adjustable` and
+`resolution`. It accepts `time`, `monotonic`, `perf_counter`, `process_time`
+and `thread_time`. An unknown name raises `ValueError`.
+
+`sleep`, `seconds`, `millis`, and `micros` accept real numbers.
+`sleep_ns`, `nanos`, and `since` require integers. The unit constructors
+truncate fractional nanoseconds toward zero. Negative sleep lengths and NaN
+raise `ValueError`. Infinity and lengths beyond signed 64-bit nanoseconds
+raise `OverflowError`. `sleep(0)` is a coroutine checkpoint.
+
+`gmtime([seconds])` and `localtime([seconds])` return `StructTime` with
+calendar, weekday, year-day, DST, zone, and offset fields. Floating timestamps
+are floored. `mktime(t)` converts local civil time to seconds and uses
+`tm_isdst` when resolving ambiguous times. `asctime([t])` and
+`ctime([seconds])` render the fixed C-locale layout. `timezone` and
+`altzone` count seconds west of UTC. `tzname` is a pair of abbreviations
+and `daylight` is 0 or 1. `tzset()` reloads the target library's zone rules.
+
+`strftime(fmt[, t])` defaults to local time. `strptime(text[, fmt])`
+defaults to `"%a %b %d %H:%M:%S %Y"`. Its missing fields default to
+1900-01-01 at midnight and an unknown DST state. Its C-locale directives
+include the week, ordinal date, timezone, and composite forms from Python's
+`time` module. A mismatch or unconsumed input raises `ValueError`.
+See the [time parity decision](decisions/stdlib/1881-time-parity.md).
+
 ## Appendix A — Reserved words (provisional)
 
 `def`, `return`, `if`, `elif`, `else`, `while`, `do`, `for`, `in`, `range`,

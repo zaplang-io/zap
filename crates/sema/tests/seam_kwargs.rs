@@ -3677,3 +3677,17 @@ fn time_struct_time_fields_and_calendar_signature() {
     assert_code(&prog("    time.struct_time((1970, 1))\n"), "ZAP4021");
     assert_code(&prog("    time.tzset(0)\n"), "ZAP4025");
 }
+
+#[test]
+fn time_format_parse_shapes_and_positional_arguments() {
+    assert_ok(&prog("    str now = time.strftime(\"%H:%M\")\n    str epoch = time.strftime(\"%Y\", time.gmtime(0))\n    StructTime t = time.strptime(\"Thu Jan  1 00:00:00 1970\")\n    StructTime date = time.strptime(\"2024-02-29\", \"%Y-%m-%d\")\n"));
+    assert_code(&prog("    time.strftime()\n"), "ZAP4025");
+    assert_code(&prog("    time.strptime()\n"), "ZAP4025");
+    assert_code(&prog("    time.strftime(\"%Y\", 0)\n"), "ZAP4021");
+    assert_code(&prog("    time.strptime(\"2024\", 1)\n"), "ZAP4021");
+    assert_code(&prog("    time.strftime(format=\"%Y\")\n"), "ZAP4023");
+    assert_code(
+        &prog("    time.strptime(\"2024\", format=\"%Y\")\n"),
+        "ZAP4023",
+    );
+}

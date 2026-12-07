@@ -235,6 +235,32 @@ semaphores, barriers, timers, and typed `threading.local[T]()`. Capture worker
 arguments with `threading.Thread(target=lambda: worker(7))`.
 See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
+### Time and clocks
+
+Use `time.perf_counter()` or `time.perf_counter_ns()` for elapsed time and
+`process_time()` or `thread_time()` for CPU time. The `_ns` forms return
+integer nanoseconds. A coroutine can resume on a different OS thread, so
+`thread_time()` samples on either side of a park may measure different threads.
+`time.get_clock_info("monotonic")` reports the implementation and resolution.
+
+```zap
+import time
+
+def main():
+    auto utc = time.gmtime(0)
+    print(time.strftime("%Y-%m-%d %H:%M:%S %Z", utc))
+    auto parsed = time.strptime("2024-02-29", "%Y-%m-%d")
+    print(parsed.tm_yday)
+```
+
+The calendar calls use positional arguments. Omitting the argument to
+`gmtime()`, `localtime()`, `asctime()`, or `ctime()` uses the current time.
+`time.sleep(0)` yields on a coroutine. Negative lengths and NaN raise
+`ValueError`. Infinite lengths and durations outside signed 64-bit
+nanoseconds raise `OverflowError`. See the [time module decision](decisions/stdlib/1881-time-parity.md).
+
+### Cryptography
+
 The experimental `crypto.rsa_*` APIs accept ordinary RSA PEM keys and use
 PKCS#1 v1.5 padding. Other key families, including RSA-PSS-only keys, are
 rejected; see [D-0102](DECISIONS.md#d-0102--crypto-rsa-pkcs1-v15-signing-i628).

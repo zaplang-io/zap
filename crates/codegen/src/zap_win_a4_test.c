@@ -100,6 +100,19 @@ extern int64_t zap_threading_get_native_id(void);
 /* scheduler-aware sleep (parks the coroutine on the netpoller timer, #1357/#1360) */
 extern void zap_time_sleep_cancellable_ns(int64_t ns);
 
+/* time runtime reads and calendar conversion (#1881) */
+extern int64_t zap_clock_constant(int64_t selector);
+extern int64_t zap_clock_gettime_ns(int64_t id);
+extern double zap_clock_getres(int64_t id);
+extern int64_t zap_time_process_cpu_ns(void);
+extern int64_t zap_time_thread_cpu_ns(void);
+extern void *zap_time_calendar_open(int64_t seconds, int64_t local);
+extern int64_t zap_time_calendar_field(const void *calendar, int64_t index);
+extern void *zap_time_strftime_handle(const void *calendar, void *format);
+extern void *zap_time_strptime(const void *input, const void *format);
+extern void zap_time_tzset(void);
+extern int64_t zap_time_timezone_value(int64_t selector);
+
 static int g_failures = 0;
 #define CHECK(cond, label)                                                                     \
     do {                                                                                       \
@@ -295,6 +308,28 @@ int main(void) {
     CHECK(zap_sem_acquire_timeout(bounded, 0.0) &&
               zap_sem_acquire_timeout(bounded, 0.0),
           "T10 release(n) restores exactly n permits");
+
+    int64_t monotonic = zap_clock_constant(1);
+    CHECK(zap_clock_gettime_ns(monotonic) > 0 && zap_clock_getres(monotonic) > 0.0,
+          "T11 read the native monotonic clock and resolution");
+    int64_t process_cpu = zap_time_process_cpu_ns();
+    int64_t thread_cpu = zap_time_thread_cpu_ns();
+    CHECK(process_cpu >= 0 && zap_time_process_cpu_ns() >= process_cpu &&
+              thread_cpu >= 0 && zap_time_thread_cpu_ns() >= thread_cpu,
+          "T11 read process and thread CPU clocks");
+    void *before_epoch = zap_time_calendar_open(-1, 0);
+    CHECK(zap_time_calendar_field(before_epoch, 0) == 1969 &&
+              streq(zap_time_strftime_handle(before_epoch, s("%Y-%m-%d %H:%M:%S %Z")),
+                    "1969-12-31 23:59:59 UTC"),
+          "T11 UTC calendar and formatter handle pre-epoch timestamps");
+    void *parsed = zap_time_strptime(s("1900-01-01"), s("%Y-%m-%d"));
+    CHECK(zap_time_calendar_field(parsed, 0) == 1900 &&
+              zap_time_calendar_field(parsed, 6) == 0,
+          "T11 parser derives weekdays before the epoch");
+    zap_os_setenv(s("TZ"), s("UTC0"));
+    zap_time_tzset();
+    CHECK(zap_time_timezone_value(0) == 0 && zap_time_timezone_value(2) == 0,
+          "T11 tzset reloads the CRT timezone");
 
     zap_rt_join_all();
 

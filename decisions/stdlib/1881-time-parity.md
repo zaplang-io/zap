@@ -42,3 +42,17 @@ abbreviation and zero offset.
 in the current year, and `tzname` returns a pair of abbreviations. The metadata
 is a snapshot taken when first read or reloaded. The target C library defines
 which `TZ` spellings it accepts.
+
+`time.strftime(format[, t])` uses local time when `t` is omitted.
+`time.strptime(text[, format])` uses `"%a %b %d %H:%M:%S %Y"` by default.
+Both share the `datetime` directive implementation and use the C locale.
+The parser rejects trailing input. `%Z` recognizes UTC, GMT, and the
+local zone's abbreviations. `%f` is a parse directive for `time`.
+`StructTime` stores time and UTC offset at whole-second precision.
+
+For sleep, NaN and negative lengths raise `ValueError` and infinite
+seconds and unrepresentable positive seconds raise `OverflowError`.
+Zero retains the cancellation check and yield behavior of coroutine sleep.
+Fractional duration units truncate toward zero at the nanosecond boundary.
+Integer nanosecond APIs require integer arguments, and integer conversions
+that exceed the representation raise `OverflowError`.
