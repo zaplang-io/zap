@@ -7043,6 +7043,29 @@ fn gen_hash_method(
     Ok(b.func)
 }
 
+/// Does `name` name a synthetic thunk the in-process JIT (`ReplJit`,
+/// design/0025-repl.md) invokes as its entry point via the runtime's
+/// `zap_repl_call` catch wrapper? Such a thunk MUST carry the implicit
+/// top-level landing pad (like `main`), so an uncaught Zap exception is caught
+/// at `zap_uncaught` — which longjmps back to `zap_repl_call` — rather than
+/// unwinding past that plain C catch frame into the (Rust) JIT host, where the
+/// Itanium unwind reaches a Rust frame and aborts with "Rust cannot catch
+/// foreign exceptions" (#2333).
+///
+/// Two callers drive the JIT today and every one of their entry names must be
+/// recognized here (a name this misses silently regresses to the #2333 abort):
+///   * the REPL (`__repl_entry_N`, I#159) — `crates/driver/src/repl.rs`;
+///   * the `build.zap` build worker (`__zap_build_entry`, FFI-7a-2 #2324) —
+///     `crates/driver/src/build_worker.rs` (its `ENTRY` constant). The REPL is
+///     itself module-linked (imports + the entry thunk), so the discriminant is
+///     the entry name, not whether the program was `modlink`-merged.
+///
+/// All are `__`-prefixed synthetic names no user function can collide with. A
+/// new JIT entry convention must be added here.
+fn is_jit_entry_thunk(name: &str) -> bool {
+    name.starts_with("__repl_entry") || name == "__zap_build_entry"
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_fn(
     f: &ast::Function,
@@ -7056,9 +7079,9 @@ fn lower_fn(
 ) -> Result<Func, LowerError> {
     let (params, ret) = sigs.get(&zir_name).cloned().unwrap();
     let is_main = zir_name == "main";
-    // `main` and each REPL entry thunk (`__repl_entry*`, I#159) get the implicit
+    // `main` and every synthetic in-process-JIT entry thunk get the implicit
     // top-level landing pad (computed before `zir_name` is moved into FnLower).
-    let wants_top_handler = is_main || zir_name.starts_with("__repl_entry");
+    let wants_top_handler = is_main || is_jit_entry_thunk(&zir_name);
     let mut b = FnLower::new(
         zir_name,
         params.clone(),

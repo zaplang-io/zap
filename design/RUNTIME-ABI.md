@@ -511,7 +511,12 @@ MCJIT that reuses this ABI unchanged. It adds a small, pay-only-when-used
 surface (no effect on ordinary program builds):
 
 - **`int64 zap_repl_call(void (*thunk)(void))`** runs one entry thunk (a JIT'd
-  `__repl_entry*` function that carries `main`'s implicit top-level landing pad).
+  function that carries `main`'s implicit top-level landing pad — a REPL
+  `__repl_entry*` thunk, or the `build.zap` worker's `__zap_build_entry`,
+  FFI-7a-2 / I#2324). Every synthetic in-process-JIT entry must carry that pad
+  (lowering plants it, I#2333); an entry without it lets an uncaught exception
+  unwind past this C frame into the (Rust) JIT host, which aborts with "Rust
+  cannot catch foreign exceptions".
   It installs a non-exiting catch: an uncaught exception that reaches
   `zap_uncaught` unwinds back here (the top-level pad already restored the shadow
   head) instead of `exit`ing, so the session survives. Returns 0 normally, 1 if

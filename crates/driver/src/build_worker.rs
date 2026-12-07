@@ -125,9 +125,12 @@ const ENTRY: &str = "__zap_build_entry";
 
 /// The sentinel tag the harness prints when the build script raises. The
 /// orchestrator turns a line `@@ZAPBUILD@@ ERROR <msg>` into a clean build
-/// failure. Catching the exception *in Zap*, inside the merged module, keeps it
-/// from ever unwinding across the JIT → C boundary (which the in-process JIT
-/// cannot catch for a module-linked program — it aborts; AOT is unaffected).
+/// failure. Catching the exception *in Zap*, inside the merged module, reports a
+/// script error over the line protocol rather than as a process exit, which is
+/// the right shape regardless. (It also used to be load-bearing: before I#2333
+/// the in-process JIT aborted when an uncaught exception unwound across the JIT
+/// → C boundary for this non-`__repl_entry` entry; that defect is now fixed, so
+/// `__zap_build_entry` carries the top-level landing pad like any JIT entry.)
 #[cfg(any(feature = "codegen", test))]
 pub(crate) const ERROR_TAG: &str = "@@ZAPBUILD@@";
 

@@ -97,4 +97,44 @@ def __repl_entry_1():
         .expect("entry 7")
         .runtime_error
         .is_none());
+
+    // Entry 8 (#2333): the build worker (FFI-7a-2, #2324) drives the in-process
+    // JIT with an entry named `__zap_build_entry`, not `__repl_entry_N`. An
+    // uncaught Zap exception out of *that* entry must be caught by the runtime's
+    // `zap_repl_call` catch exactly like a REPL entry — it must NOT unwind past
+    // the C catch frame into the (Rust) host and abort with "Rust cannot catch
+    // foreign exceptions". Before the fix the entry carried no implicit
+    // top-level landing pad (lowering keyed it off `main`/`__repl_entry*` only),
+    // so this raise aborted the whole test process. The raise crosses a callee
+    // frame (`build`), mirroring the real `__zap_build_entry` -> `build(ctx)`
+    // shape, so the unwind also exercises the merged program's invoke chain.
+    let m = parse(
+        "\
+def build(int64 n) -> int64:
+    if n > 0:
+        raise \"build boom\"
+    return n
+
+def __zap_build_entry():
+    auto x = build(1)
+    print(x)
+",
+    );
+    let o = jit
+        .run_entry(&m, "__zap_build_entry")
+        .expect("entry 8 (#2333 build-worker entry)");
+    assert_eq!(
+        o.runtime_error.as_deref(),
+        Some("build boom"),
+        "#2333: an uncaught exception out of the build-worker JIT entry must be \
+         caught, not abort the host"
+    );
+
+    // Entry 9: the session still runs after catching the build-worker raise.
+    let m = parse("def __repl_entry_9():\n    print(123)\n");
+    assert!(jit
+        .run_entry(&m, "__repl_entry_9")
+        .expect("entry 9")
+        .runtime_error
+        .is_none());
 }
