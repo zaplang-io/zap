@@ -389,6 +389,12 @@ The Python-named functions target Python 3.13, so partial final groups of
 unpadded input. The newer Python 3.15 Base64 `padded=` and `wrapcol=` options
 are outside this API. `altchars` is bytes in Zap, including on decode.
 
+Zap names the Z85 data parameter `b` to match its Ascii85 and Base85
+functions. Python names the Z85 parameter `s`. Zap rejects one-character final
+groups in all three Base85 decoders, as Python 3.15 does. Zap retains the
+Python 3.13 option set for Base32 and the Base85 family. The additional Python 3.15 options for padding, canonical
+encodings, wrapping and ignored characters are deferred.
+
 ### `crypto.b64url_encode` / `crypto.b64url_decode` (#771, D-0133)
 
 Zap's URL-safe base64 helpers follow the **JOSE/JWT convention** (unpadded),
@@ -397,9 +403,8 @@ which differs from Python's `base64.urlsafe_b64encode` / `urlsafe_b64decode`:
 - **Encode emits no `=` padding.** Python's `base64.urlsafe_b64encode` always
   pads; the unpadded form in Python comes from `secrets.token_urlsafe` or a
   manual `.rstrip(b"=")`.
-- **Decode accepts input with *or* without padding.** Python's
-  3.13's `base64.urlsafe_b64decode` requires complete padding for a partial
-  group. `crypto.b64url_decode` also accepts a completely unpadded group.
+- **Decode accepts input with *or* without padding.** In Python 3.13,
+  `base64.urlsafe_b64decode` requires complete padding for a partial group. `crypto.b64url_decode` also accepts a completely unpadded group.
 
 This matches `crypto.token_urlsafe` (and Python's `secrets.token_urlsafe`), which
 is likewise unpadded. Use `base64.urlsafe_b64encode` for padded URL-safe

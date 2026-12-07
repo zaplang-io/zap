@@ -5,9 +5,9 @@
  * crates/codegen/FOLDER_ARCHITECTURE.md for the add-a-fragment checklist.
  */
 /* ===========================================================================
- * bytes + base64 (ticket #337). `bytes` reuses the ZapStr length-prefixed
- * byte buffer; these entry points give it byte-wise indexing/slicing/decoding,
- * construction from a list of ints, and the base64 transfer codecs. Every
+ * `bytes` (ticket #337) reuses the ZapStr length-prefixed byte buffer.
+ * These entry points provide byte-wise indexing, slicing, decoding and
+ * construction from a list of ints. Every
  * result is a freshly allocated ZapStr over a pointer-free leaf buffer, so the
  * precise collector traces it correctly. `bytes` and `str` share the ZapStr
  * object — the only runtime distinction is these byte-wise helpers.

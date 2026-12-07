@@ -306,3 +306,171 @@ void *zap_base64_b32decode(void *sp, int64_t casefold, void *map, int64_t extend
     return zap_base_power_decode(s, extended_hex ? ZAP_B32HEX : ZAP_B32, 5, end,
                                  casefold, map01);
 }
+
+static const char ZAP_B85[] =
+    "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_`{|}~";
+static const char ZAP_Z85[] =
+    "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+static void *zap_base85_encode(const ZapStr *s, const char *alphabet, int64_t pad,
+                               int64_t foldspaces, int64_t wrapcol, int64_t adobe) {
+    int64_t groups = s->len / 4 + (s->len % 4 != 0);
+    int64_t encoded = groups * 5 + (adobe ? 4 : 0);
+    int64_t min_wrap = adobe ? 2 : 1;
+    if (wrapcol && wrapcol < min_wrap) {
+        wrapcol = min_wrap;
+    }
+    int64_t breaks = wrapcol ? encoded / wrapcol + 1 : 0;
+    char *out = zap_buf(encoded + breaks + 1);
+    int64_t outlen = 0;
+    int64_t column = 0;
+    if (adobe) {
+        out[outlen++] = '<';
+        out[outlen++] = '~';
+        column = 2;
+    }
+
+    for (int64_t i = 0; i < s->len;) {
+        int count = s->len - i >= 4 ? 4 : (int)(s->len - i);
+        uint32_t word = 0;
+        for (int j = 0; j < count; j++) {
+            word = (word << 8) | (unsigned char)s->data[i + j];
+        }
+        word <<= (4 - count) * 8;
+        i += count;
+
+        char digits[5];
+        int digit_count = pad || count == 4 ? 5 : count + 1;
+        if (!alphabet && digit_count == 5 && (word == 0 || (foldspaces && word == 0x20202020u))) {
+            digits[0] = word ? 'y' : 'z';
+            digit_count = 1;
+        } else {
+            for (int j = 4; j >= 0; j--) {
+                unsigned int digit = word % 85u;
+                digits[j] = alphabet ? alphabet[digit] : (char)('!' + digit);
+                word /= 85u;
+            }
+        }
+        for (int j = 0; j < digit_count; j++) {
+            if (wrapcol && column == wrapcol) {
+                out[outlen++] = '\n';
+                column = 0;
+            }
+            out[outlen++] = digits[j];
+            column++;
+        }
+    }
+    if (adobe) {
+        if (wrapcol && column > wrapcol - 2) {
+            out[outlen++] = '\n';
+        }
+        out[outlen++] = '~';
+        out[outlen++] = '>';
+    }
+    return zap_str_adopt(out, outlen);
+}
+
+static void zap_base85_unpack(char *out, uint64_t value, int count) {
+    if (value > UINT32_MAX) {
+        zap_bytes_raise("base64: Base85 group overflows 32 bits");
+    }
+    for (int i = 0; i < count; i++) {
+        out[i] = (char)((value >> (24 - 8 * i)) & 0xff);
+    }
+}
+
+/* No locale or machine byte order enters the codec. Ascii85 uses the
+ * contiguous !..u alphabet plus optional shorthands. Git Base85 and Z85
+ * differ only in their digit tables and take no whitespace. */
+static void *zap_base85_decode(const ZapStr *s, const char *alphabet, int64_t foldspaces,
+                               int64_t adobe, const unsigned char *ignore, size_t ignore_len) {
+    const unsigned char *data = (const unsigned char *)s->data;
+    int64_t start = 0;
+    int64_t end = s->len;
+    if (adobe) {
+        if (end < 2 || data[end - 2] != '~' || data[end - 1] != '>') {
+            zap_bytes_raise("base64: Adobe Ascii85 input must end with ~>");
+        }
+        end -= 2;
+        if (end >= 2 && data[0] == '<' && data[1] == '~') {
+            start = 2;
+        }
+    }
+
+    int64_t shorthands = 0;
+    if (!alphabet) {
+        for (int64_t i = start; i < end; i++) {
+            shorthands += data[i] == 'z' || (foldspaces && data[i] == 'y');
+        }
+    }
+    int64_t digits = end - start - shorthands;
+    char *out = zap_buf(digits / 5 * 4 + shorthands * 4 + 4);
+    int64_t outlen = 0;
+    int group_len = 0;
+    uint64_t value = 0;
+    for (int64_t i = start; i < end; i++) {
+        unsigned char c = data[i];
+        int digit = -1;
+        if (alphabet) {
+            const char *match = memchr(alphabet, c, 85);
+            if (match) {
+                digit = (int)(match - alphabet);
+            }
+        } else if (c >= '!' && c <= 'u') {
+            digit = c - '!';
+        } else if (c == 'z' || (foldspaces && c == 'y')) {
+            if (group_len) {
+                zap_bytes_raise("base64: Ascii85 shorthand inside a group");
+            }
+            memset(out + outlen, c == 'z' ? 0 : ' ', 4);
+            outlen += 4;
+            continue;
+        } else if (memchr(ignore, c, ignore_len)) {
+            continue;
+        }
+        if (digit < 0) {
+            zap_bytes_raise("base64: invalid Base85 character");
+        }
+        value = value * 85 + (unsigned int)digit;
+        if (++group_len == 5) {
+            zap_base85_unpack(out + outlen, value, 4);
+            outlen += 4;
+            value = 0;
+            group_len = 0;
+        }
+    }
+    if (group_len == 1) {
+        zap_bytes_raise("base64: one-character Base85 final group");
+    }
+    if (group_len > 1) {
+        for (int i = group_len; i < 5; i++) {
+            value = value * 85 + 84;
+        }
+        zap_base85_unpack(out + outlen, value, group_len - 1);
+        outlen += group_len - 1;
+    }
+    return zap_str_adopt(out, outlen);
+}
+
+void *zap_base64_a85encode(void *bp, int64_t foldspaces, int64_t wrapcol,
+                          int64_t pad, int64_t adobe) {
+    return zap_base85_encode(bp, NULL, pad, foldspaces, wrapcol, adobe);
+}
+
+void *zap_base64_a85decode(void *sp, int64_t foldspaces, int64_t adobe, void *ignorechars,
+                          int64_t is_text) {
+    static const unsigned char default_ignore[] = " \t\n\r\v";
+    const ZapStr *ignore = ignorechars;
+    zap_base64_check_ascii(sp, is_text);
+    return zap_base85_decode(sp, NULL, foldspaces, adobe,
+                             ignore ? (const unsigned char *)ignore->data : default_ignore,
+                             ignore ? (size_t)ignore->len : sizeof(default_ignore) - 1);
+}
+
+void *zap_base64_b85encode(void *bp, int64_t pad, int64_t z85) {
+    return zap_base85_encode(bp, z85 ? ZAP_Z85 : ZAP_B85, pad, 0, 0, 0);
+}
+
+void *zap_base64_b85decode(void *sp, int64_t z85) {
+    return zap_base85_decode(sp, z85 ? ZAP_Z85 : ZAP_B85, 0, 0, NULL, 0);
+}

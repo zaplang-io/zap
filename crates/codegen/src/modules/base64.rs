@@ -49,4 +49,24 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), p.into(), i.into()],
         Some(p.into()),
     );
+    cg.declare_rt(
+        "zap_base64_a85encode",
+        &[p.into(), i.into(), i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_base64_a85decode",
+        &[p.into(), i.into(), i.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_base64_b85encode",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_base64_b85decode",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
 }

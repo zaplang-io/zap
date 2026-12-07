@@ -34,6 +34,8 @@ Compiler pipeline (mirrors Go): **lex/parse → type-check → typed IR →
 
 - Boehm GC integration (object layout + GC hooks) — **runtime ABI frozen here.**
 - `str` (immutable UTF-8, D-0025), `bytes`, `bool`, `f64`, `char`.
+- Python-named Base16, Base32, Base64 and Base85-family codecs (#1923),
+  with strict decoding options, typed errors and unpadded Zap helpers.
 - Hex parity for binary types and codecs (#1931, #1932). Binary methods
   share the grouped encoder, and `fromhex` constructors accept ASCII
   whitespace between pairs. [Hex parity epic](https://github.com/zaplang-io/zap/issues/1930).

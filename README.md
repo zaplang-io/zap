@@ -301,6 +301,21 @@ binary `bytes`, supporting indexing, slicing, concatenation, and equality on
 inferred variables. Streaming hash constructors return opaque handles for
 `crypto.update`/`digest`/`hexdigest`. Hex encoders return text.
 
+The `base64` module offers Python-named codecs for Base64, Base16, Base32,
+Base32hex, Ascii85, Git Base85, and Z85. The Python-named encoders return
+`bytes`. Use `base64.b64decode(s, validate=True)` to check standard Base64 and
+`base64.urlsafe_decode(data)` for URL-safe input with optional padding.
+Malformed codec input raises `ValueError`.
+
+```zap
+def main():
+    bytes encoded = base64.b64encode(b"hello")
+    assert base64.b64decode(encoded, validate=True) == b"hello"
+```
+
+See the [codec specification](SPEC.md#18-standard-library--runtime-d-0056-d-0057-d-0058) and
+[Base-N decision](decisions/stdlib/1923-base64-parity.md).
+
 For grouped lowercase hex, use `hex.encode(data, sep=":", bytes_per_sep=2)`.
 `hex.encode` and `hex.decode` accept strings, bytes, bytearrays, and byte views.
 `crypto.hex` and `crypto.unhex` expose the same codecs. Call `.hex()` on a

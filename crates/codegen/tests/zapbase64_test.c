@@ -235,11 +235,110 @@ static void test_rfc4648(void) {
     }
 }
 
+static void expect_base85_failure(const ZapStr *s, int variant, int foldspaces,
+                                  int adobe, const ZapStr *ignore, int is_text) {
+    if (setjmp(thrown) == 0) {
+        if (variant == 0) {
+            zap_base64_a85decode((void *)s, foldspaces, adobe, (void *)ignore, is_text);
+        } else {
+            zap_base64_b85decode((void *)s, variant == 2);
+        }
+        abort();
+    }
+}
+
+static void test_base85(void) {
+    const char raw[] = "\0\xff\x80\x7f\1\xfe\0\x10\xf0";
+    const ZapStr a85[] = {
+        *STR(""), *STR("!!"), *STR("!<3"), *STR("!<7Q"), *STR("!<7S!"),
+        *STR("!<7S!!<"), *STR("!<7S!!WE"), *STR("!<7S!!WE'"), *STR("!<7S!!WE'1"),
+        *STR("!<7S!!WE'1n,"),
+    };
+    const ZapStr b85[] = {
+        *STR(""), *STR("00"), *STR("0RI"), *STR("0RMm"), *STR("0RMo0"),
+        *STR("0RMo00R"), *STR("0RMo00sa"), *STR("0RMo00sa6"), *STR("0RMo00sa6G"),
+        *STR("0RMo00sa6G@B"),
+    };
+    const ZapStr z85[] = {
+        *STR(""), *STR("00"), *STR("0ri"), *STR("0rmM"), *STR("0rmO0"),
+        *STR("0rmO00r"), *STR("0rmO00SA"), *STR("0rmO00SA6"), *STR("0rmO00SA6g"),
+        *STR("0rmO00SA6g[b"),
+    };
+    for (int64_t len = 0; len < (int64_t)sizeof(raw); len++) {
+        ZapStr input = {len, raw};
+        ZapStr *encoded = zap_base64_a85encode(&input, 0, 0, 0, 0);
+        expect_string(encoded, &a85[len]);
+        expect_string(zap_base64_a85decode(encoded, 0, 0, NULL, 0), &input);
+        for (int z = 0; z <= 1; z++) {
+            encoded = zap_base64_b85encode(&input, 0, z);
+            expect_string(encoded, z ? &z85[len] : &b85[len]);
+            expect_string(zap_base64_b85decode(encoded, z), &input);
+        }
+    }
+
+    EXPECT(zap_base64_b85encode(STR("\x86\x4f\xd2\x6f\xb5\x59\xf7\x5b"), 0, 1),
+           "HelloWorld");
+    EXPECT(zap_base64_a85encode(STR("foobar"), 0, 0, 0, 0), "AoDTs@<)");
+    EXPECT(zap_base64_b85encode(STR("foobar"), 0, 0), "W^Zp|VR8");
+    EXPECT(zap_base64_b85encode(STR("foobar"), 0, 1), "w]zP%vr8");
+    EXPECT(zap_base64_b85encode(STR("foo"), 1, 0), "W^Zo*");
+    EXPECT(zap_base64_b85decode(STR("W^Zo*"), 0), "foo\0");
+    ZapStr *special = STR("\0\0\0\0    \0");
+    EXPECT(zap_base64_a85encode(special, 0, 0, 0, 0), "z+<VdL!!");
+    EXPECT(zap_base64_a85encode(special, 1, 0, 0, 0), "zy!!");
+    EXPECT(zap_base64_a85encode(special, 0, 0, 1, 0), "z+<VdLz");
+    EXPECT(zap_base64_a85encode(special, 0, 0, 0, 1), "<~z+<VdL!!~>");
+    EXPECT(zap_base64_a85encode(special, 0, 5, 0, 1), "<~z+<\nVdL!!\n~>");
+    EXPECT(zap_base64_a85encode(special, 0, 1, 0, 1), "<~\nz+\n<V\ndL\n!!\n~>");
+    EXPECT(zap_base64_a85encode(special, 0, -1, 0, 0), "z\n+\n<\nV\nd\nL\n!\n!");
+    EXPECT(zap_base64_a85encode(special, 1, 5, 1, 1), "<~zyz\n~>");
+    EXPECT(zap_base64_a85encode(STR(""), 0, 1, 0, 1), "<~\n~>");
+    EXPECT(zap_base64_a85decode(STR("z \t\n\r\vy!!~>"), 1, 1, NULL, 1),
+           "\0\0\0\0    \0");
+    EXPECT(zap_base64_a85decode(STR("z\x00!!"), 0, 0, STR("\0"), 0), "\0\0\0\0\0");
+    EXPECT(zap_base64_a85decode(STR("!!"), 0, 0, STR("!"), 0), "\0");
+    EXPECT(zap_base64_a85decode(STR("<~~>"), 0, 1, NULL, 1), "");
+    EXPECT(zap_base64_a85decode(STR("s8W-!"), 0, 0, NULL, 1), "\xff\xff\xff\xff");
+
+    char all_bytes[256];
+    for (size_t i = 0; i < sizeof(all_bytes); i++) {
+        all_bytes[i] = (char)i;
+    }
+    ZapStr input = {sizeof(all_bytes), all_bytes};
+    for (int adobe = 0; adobe <= 1; adobe++) {
+        ZapStr *encoded = zap_base64_a85encode(&input, 1, 21, 0, adobe);
+        expect_string(zap_base64_a85decode(encoded, 1, adobe, NULL, 0), &input);
+    }
+    for (int z = 0; z <= 1; z++) {
+        expect_string(zap_base64_b85decode(zap_base64_b85encode(&input, 0, z), z), &input);
+    }
+
+    const ZapStr malformed[] = {
+        *STR("v"), *STR("!z"), *STR("!y"), *STR("u"), *STR("uuuuu"),
+        *STR("uu"), *STR("!!!!!u"), *STR("!!\f"), *STR("!!\0"),
+    };
+    for (size_t i = 0; i < sizeof(malformed) / sizeof(malformed[0]); i++) {
+        expect_base85_failure(&malformed[i], 0, 1, 0, NULL, 0);
+    }
+    expect_base85_failure(STR("y"), 0, 0, 0, NULL, 1);
+    expect_base85_failure(STR("!! \t"), 0, 0, 0, STR(""), 1);
+    expect_base85_failure(STR("<~!!"), 0, 0, 1, NULL, 1);
+    expect_base85_failure(STR("<~!!~>\n"), 0, 0, 1, NULL, 1);
+    expect_base85_failure(STR("!!\xff"), 0, 0, 0, STR("\xff"), 1);
+    expect_base85_failure(STR("0"), 1, 0, 0, NULL, 0);
+    expect_base85_failure(STR("~~~~~"), 1, 0, 0, NULL, 0);
+    expect_base85_failure(STR("W^Zp|\t"), 1, 0, 0, NULL, 0);
+    expect_base85_failure(STR("0"), 2, 0, 0, NULL, 0);
+    expect_base85_failure(STR("#####"), 2, 0, 0, NULL, 0);
+    expect_base85_failure(STR("w]zP%~"), 2, 0, 0, NULL, 0);
+}
+
 int main(void) {
     test_legacy_base64();
     test_python_base64();
     test_python_base64_wrappers();
     test_rfc4648();
+    test_base85();
     for (size_t i = 0; i < allocation_count; i++) {
         free(allocations[i]);
     }

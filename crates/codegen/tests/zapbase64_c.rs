@@ -21,7 +21,9 @@ fn base64_c_unit_test() {
         "compiling zapbase64_test.c failed:\n{}",
         String::from_utf8_lossy(&compile.stderr)
     );
-    let run = Command::new(bin).output().expect("run base64 runtime tests");
+    let run = Command::new(bin)
+        .output()
+        .expect("run base64 runtime tests");
     assert!(
         run.status.success(),
         "zapbase64_test failed:\n{}",

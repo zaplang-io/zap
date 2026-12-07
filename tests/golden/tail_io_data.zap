@@ -117,9 +117,33 @@ def c0_main():
         if length == 114:
             assert len(wrapped) == 154
 
-    auto b16 = [b"", b"66", b"666F", b"666F6F", b"666F6F62", b"666F6F6261", b"666F6F626172"]
-    auto b32 = [b"", b"MY======", b"MZXQ====", b"MZXW6===", b"MZXW6YQ=", b"MZXW6YTB", b"MZXW6YTBOI======"]
-    auto b32hex = [b"", b"CO======", b"CPNG====", b"CPNMU===", b"CPNMUOG=", b"CPNMUOJ1", b"CPNMUOJ1E8======"]
+    auto b16 = [
+        b"",
+        b"66",
+        b"666F",
+        b"666F6F",
+        b"666F6F62",
+        b"666F6F6261",
+        b"666F6F626172",
+    ]
+    auto b32 = [
+        b"",
+        b"MY======",
+        b"MZXQ====",
+        b"MZXW6===",
+        b"MZXW6YQ=",
+        b"MZXW6YTB",
+        b"MZXW6YTBOI======",
+    ]
+    auto b32hex = [
+        b"",
+        b"CO======",
+        b"CPNG====",
+        b"CPNMU===",
+        b"CPNMUOG=",
+        b"CPNMUOJ1",
+        b"CPNMUOJ1E8======",
+    ]
     for i in range(7):
         assert base64.b16encode(s=inputs[i]) == b16[i]
         assert base64.b32encode(s=inputs[i]) == b32[i]
@@ -153,6 +177,45 @@ def c0_main():
     for invalid_map in ["", "IL", "?"]:
         try:
             auto ignored = base64.b32decode("M1======", map01=invalid_map)
+            assert False
+        except ValueError:
+            pass
+
+    assert base64.a85encode(b=b"foobar") == b"AoDTs@<)"
+    assert base64.b85encode(b=b"foobar") == b"W^Zp|VR8"
+    assert base64.z85encode(b=b"foobar") == b"w]zP%vr8"
+    assert base64.a85decode(b="AoDTs@<)") == b"foobar"
+    assert base64.b85decode(b="W^Zp|VR8") == b"foobar"
+    assert base64.z85decode(b="w]zP%vr8") == b"foobar"
+    bytes special = bytes([0, 0, 0, 0, 32, 32, 32, 32, 0])
+    assert base64.a85encode(adobe=True, wrapcol=5, b=special) == b"<~z+<\nVdL!!\n~>"
+    assert base64.a85encode(adobe=True, b=b"") == b"<~~>"
+    assert base64.a85encode(b=special, foldspaces=True, pad=True, adobe=True, wrapcol=5) == b"<~zyz\n~>"
+    assert base64.a85decode(b"<~zy!!~>", adobe=True, foldspaces=True) == special
+    assert base64.a85decode(b"z\t\x0by!!~>", adobe=True, foldspaces=True) == special
+    assert base64.a85decode(ignorechars=b"v", b="zv!!") == bytes([0, 0, 0, 0, 0])
+    assert base64.b85encode(pad=True, b=b"foo") == b"W^Zo*"
+    assert base64.b85decode("W^Zo*") == bytes([102, 111, 111, 0])
+    for bad in ["u", "uu", "uuuuu", "v", "!z", "y", "!!\x0c", "é"]:
+        try:
+            auto ignored = base64.a85decode(bad)
+            assert False
+        except ValueError:
+            pass
+    try:
+        auto ignored = base64.a85decode("<~!!", adobe=True)
+        assert False
+    except ValueError:
+        pass
+    for bad in ["0", "~~~~~", "W^Zp| "]:
+        try:
+            auto ignored = base64.b85decode(bad)
+            assert False
+        except ValueError:
+            pass
+    for bad in ["0", "#####", "w]zP%~"]:
+        try:
+            auto ignored = base64.z85decode(bad)
             assert False
         except ValueError:
             pass

@@ -29,6 +29,11 @@ The OS parity updates (#1776) add typed native error attributes, environment
 mutation, and Python-style directory operations. `os.getenv(key)` now returns
 `Optional[str]`. The two-argument string-default form returns `str`.
 
+The Base-N codecs update (#1923) adds Python-named binary encoders and decoders
+and raises catchable `ValueError` for malformed Base64 or hex, out-of-range
+elements in `bytes([...])`, and invalid UTF-8 in the runtime's direct byte
+conversion. The short Zap Base64 decoders continue to accept unpadded input.
+
 ### Added
 
 - **`statistics` — descriptive statistics over scalar lists** (#980, D-0243,

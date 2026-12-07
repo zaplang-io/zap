@@ -30,6 +30,7 @@ enum Param {
     OptionalBytes,
     OptionalData,
     Bool,
+    Int,
 }
 
 impl Param {
@@ -42,6 +43,10 @@ impl Param {
                 Self::Bytes | Self::OptionalBytes => *ty == Ty::Bytes,
                 Self::Data | Self::OptionalData => matches!(ty, Ty::Str | Ty::Bytes),
                 Self::Bool => *ty == Ty::Bool,
+                Self::Int => {
+                    ty.is_signed_int()
+                        || matches!(ty, Ty::UntypedInt | Ty::Uint8 | Ty::Uint16 | Ty::Uint32)
+                }
             }
     }
 
@@ -52,6 +57,7 @@ impl Param {
             Self::OptionalBytes => "bytes or None",
             Self::OptionalData => "str, bytes, or None",
             Self::Bool => "bool",
+            Self::Int => "int",
         }
     }
 }
@@ -70,6 +76,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "b16encode" | "b32encode" | "b32hexencode" => (&[Bytes], Ty::Bytes),
         "b16decode" | "b32hexdecode" => (&[Data, Bool], Ty::Bytes),
         "b32decode" => (&[Data, Bool, OptionalData], Ty::Bytes),
+        "a85encode" => (&[Bytes, Bool, Int, Bool, Bool], Ty::Bytes),
+        "a85decode" => (&[Data, Bool, Bool, Bytes], Ty::Bytes),
+        "b85encode" => (&[Bytes, Bool], Ty::Bytes),
+        "z85encode" => (&[Bytes], Ty::Bytes),
+        "b85decode" | "z85decode" => (&[Data], Ty::Bytes),
         _ => return None,
     };
     if !(1..=params.len()).contains(&args.len()) {

@@ -679,6 +679,12 @@ The experimental `crypto.digest`, `crypto.hmac_sha256_raw`, and
 (#647). This corrects operations on inferred locals without changing their
 stability tier, pointer ABI, text-returning counterparts, or opaque hash handles.
 
+The experimental `base64` surface includes Python-named bytes codecs for
+Base16, Base32, Base64 and Base85-family encodings (#1923). The short Zap
+decoders still accept completely unpadded input. They raise `ValueError` for
+short explicit padding, misplaced padding and trailing data. JSON-derived
+bytes fields keep the padded standard Base64 wire format.
+
 The experimental asymmetric-key surface (#643, D-0126) adds `crypto.key_info`
 (returning the built-in `KeyInfo` value struct `kind`/`bits`/`curve`/
 `is_private`), validated public-key import from JWK components

@@ -3557,3 +3557,32 @@ fn base64_rfc4648_casefold_and_mapping_keywords() {
         assert_code(&prog(&format!("    auto result = {call}\n")), code);
     }
 }
+
+#[test]
+fn base64_base85_keywords_and_defaults() {
+    assert_ok(&prog(
+        r#"    bytes a = base64.a85encode(adobe=True, b=b"foo")
+    bytes b = base64.a85decode(ignorechars=b" ", adobe=True, b=a)
+    bytes c = base64.a85encode(b, wrapcol=5, pad=True, foldspaces=True)
+    bytes d = base64.a85decode(c, foldspaces=True)
+    bytes e = base64.b85encode(pad=True, b=d)
+    bytes f = base64.b85decode(b=e)
+    bytes g = base64.z85encode(b=f)
+    bytes h = base64.z85decode(b=g)
+"#,
+    ));
+    for (call, code) in [
+        (r#"base64.a85encode(b"x", True)"#, "ZAP4025"),
+        (r#"base64.a85decode(b"x", True)"#, "ZAP4025"),
+        (r#"base64.a85encode(b"x", wrapcol=1.5)"#, "ZAP4024"),
+        (r#"base64.a85encode(b"x", pad=1)"#, "ZAP4024"),
+        (r#"base64.a85decode(b"x", ignorechars=" ")"#, "ZAP4024"),
+        (r#"base64.a85decode(b"x", ignorechars=None)"#, "ZAP4024"),
+        (r#"base64.b85encode(b"x", adobe=True)"#, "ZAP4023"),
+        (r#"base64.z85encode(b"x", pad=True)"#, "ZAP4023"),
+        (r#"base64.z85encode(s=b"x")"#, "ZAP4023"),
+        (r#"base64.z85decode(s="x")"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    auto result = {call}\n")), code);
+    }
+}

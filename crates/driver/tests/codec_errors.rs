@@ -1,6 +1,7 @@
 //! Exercise typed and uncaught codec errors using one native binary per GC.
 #![cfg(feature = "codegen")]
 
+use std::fmt::Write;
 use std::path::Path;
 use std::process::Command;
 
@@ -26,31 +27,100 @@ fn codec_input_errors_are_value_errors() {
         ("str(bytes([255]), \"utf-8\")", "invalid UTF-8"),
         ("bytes([256])", "bytes(): list element out of range"),
         ("bytes([-1])", "bytes(): list element out of range"),
+        (
+            r#"base64.b64encode(b"", altchars=b"-")"#,
+            "base64: altchars must contain exactly two bytes",
+        ),
+        (
+            r#"base64.b64decode("Zg==", altchars=b"-")"#,
+            "base64: altchars must contain exactly two bytes",
+        ),
+        (
+            r#"base64.b64decode("Zm9v!", validate=True)"#,
+            "base64: invalid character",
+        ),
+        (
+            r#"base64.standard_b64decode("Zg")"#,
+            "base64: incorrect padding",
+        ),
+        (
+            r#"base64.urlsafe_b64decode("-_8")"#,
+            "base64: incorrect padding",
+        ),
+        (r#"base64.decodebytes(b"Zg")"#, "base64: incorrect padding"),
+        (
+            r#"base64.b16decode("0")"#,
+            "base64: odd-length Base16 input",
+        ),
+        (
+            r#"base64.b32decode("MY=====")"#,
+            "base64: incorrect Base32 padding",
+        ),
+        (
+            r#"base64.b32decode("MZX=====")"#,
+            "base64: incorrect Base32 padding",
+        ),
+        (
+            r#"base64.b32hexdecode("CP?MU===")"#,
+            "base64: invalid character",
+        ),
+        (
+            r#"base64.a85decode("!z")"#,
+            "base64: Ascii85 shorthand inside a group",
+        ),
+        (
+            r#"base64.a85decode("u")"#,
+            "base64: one-character Base85 final group",
+        ),
+        (
+            r#"base64.b85decode("0")"#,
+            "base64: one-character Base85 final group",
+        ),
+        (
+            r#"base64.b85decode("~~~~~")"#,
+            "base64: Base85 group overflows 32 bits",
+        ),
+        (
+            r#"base64.z85decode(b="0")"#,
+            "base64: one-character Base85 final group",
+        ),
+        (
+            "base64.z85decode(\"#####\")",
+            "base64: Base85 group overflows 32 bits",
+        ),
     ];
-    let mut program = String::from("def fail(str case):\n");
+    let mut dispatch = String::new();
     for (index, (expression, _)) in cases.iter().enumerate() {
-        program.push_str(&format!(
-            "    if case == \"{index}\":\n        print({expression})\n"
-        ));
+        writeln!(
+            dispatch,
+            "    if scenario == \"{index}\":\n        print({expression})"
+        )
+        .unwrap();
+    }
+    let mut program = format!("def fail(str scenario):\n{dispatch}");
+    // Put the codec calls themselves under the typed handler. This exercises
+    // the seam's local unwind edge as well as propagation to a caller.
+    program.push_str("\ndef catch_value_error(str scenario):\n    try:\n");
+    for line in dispatch.lines() {
+        writeln!(program, "    {line}").unwrap();
     }
     program.push_str(
-        r#"
+        r#"    except ValueError:
+        print("ValueError")
+
 def main():
     auto args = sys.argv()
-    auto case = args[1]
+    auto scenario = args[1]
     auto mode = args[2]
     if mode == "typed":
-        try:
-            fail(case)
-        except ValueError:
-            print("ValueError")
+        catch_value_error(scenario)
     elif mode == "parent":
         try:
-            fail(case)
+            fail(scenario)
         except Exception:
             print("Exception")
     else:
-        fail(case)
+        fail(scenario)
 "#,
     );
     std::fs::write(&source, program).unwrap();

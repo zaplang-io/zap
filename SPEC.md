@@ -2581,6 +2581,17 @@ it with `casefold=True`. Base32 decoders require complete padding. When
 `1` to that value (usually `I` or `L`). Base32hex treats digits as part of the
 alphabet. Invalid input raises `ValueError`.
 
+Ascii85, Git Base85 and ZeroMQ Z85 round out the family. The Ascii85 options
+are keyword-only: `a85encode(b, *, foldspaces=False, wrapcol=0, pad=False,
+adobe=False)` and `a85decode(b, *, foldspaces=False, adobe=False,
+ignorechars=b" \t\n\r\x0b")`. Ascii85 encodes four zero bytes as `z` and
+can encode four spaces as `y` with `foldspaces=True`. Adobe decoding requires
+a terminal `~>` and accepts an optional opening `<~`. Ascii85 and
+`b85encode(b, pad=False)` can explicitly pad the input with zero bytes.
+`b85decode(b)`, `z85encode(b)` and `z85decode(b)` take one argument.
+Invalid digits, overflowing groups and one-character final groups raise
+`ValueError` in all three decoders.
+
 `hex.encode(data[, sep[, bytes_per_sep]])` returns lowercase `str`.
 `hex.decode(data)` returns `bytes` and requires a contiguous, even-length
 sequence of `[0-9a-fA-F]` digits. Both accept `str`, `bytes`, `bytearray`, and
