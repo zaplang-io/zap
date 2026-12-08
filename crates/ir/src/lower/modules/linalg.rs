@@ -155,13 +155,25 @@ fn lower(
         // lstsq (#928): (a, b) -> (solution, residuals, rank, singular_values) —
         // a mixed tuple (rank is an int, the rest arrays), each its own hand-off.
         "lstsq" => {
-            if args.len() != 2 {
-                return Err(err("linalg.lstsq expects (a, b)"));
+            if args.len() < 2 || args.len() > 3 {
+                return Err(err("linalg.lstsq expects (a, b[, rcond])"));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
             let (b, bt) = lowerer.expr(&args[1].value)?;
             reject_complex(method, &bt)?;
+            // rcond (#2137): omitted / None uses NumPy 2.0's default rank cutoff
+            // (eps * max(M, N) * σ_max); a given value (including a negative one
+            // for LAPACK's legacy machine-eps) is passed through to dgelsd. The
+            // "default" signal is a separate `has_rcond` flag.
+            let (rcond, has_rcond) = match args.get(2) {
+                Some(x) if !matches!(x.value, ast::Expr::None(_)) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    (lowerer.coerce(v, vt, Ty::F64), 1i64)
+                }
+                _ => (lowerer.fconst(Ty::F64, 0.0), 0i64),
+            };
+            let has = lowerer.iconst(Ty::I64, has_rcond);
             let x_nd = match bt {
                 Ty::Array(_, nd) => nd,
                 _ => return Err(err("linalg.lstsq: b must be a 1-D or 2-D array")),
@@ -178,7 +190,12 @@ fn lower(
                 "zap_linalg_lstsq_rank",
                 "zap_linalg_lstsq_s",
             ];
-            Ok(Some(tuple_of_outputs(lowerer, &[a, b], &elems, &fns)))
+            Ok(Some(tuple_of_outputs(
+                lowerer,
+                &[a, b, rcond, has],
+                &elems,
+                &fns,
+            )))
         }
         // norm (#928): scalar f64. `ord` is optional; when omitted it lowers to a
         // NaN sentinel the runtime reads as "default" (2-norm / Frobenius).
@@ -193,7 +210,8 @@ fn lower(
             // A supplied numeric `ord` (even an explicit `math.nan`) lowers with
             // `has_ord = 1`, so the "default" signal can no longer collide with a
             // user value (#2136 — the old NaN sentinel did).
-            let (ord, has_ord) = if args.len() == 2 && !matches!(args[1].value, ast::Expr::None(_)) {
+            let (ord, has_ord) = if args.len() == 2 && !matches!(args[1].value, ast::Expr::None(_))
+            {
                 let (o, ot) = lowerer.expr(&args[1].value)?;
                 (lowerer.coerce(o, ot, Ty::F64), 1i64)
             } else {
@@ -205,14 +223,44 @@ fn lower(
             Ok(Some((d, Ty::F64)))
         }
         "pinv" => {
-            if args.len() != 1 {
-                return Err(err("linalg.pinv expects (a)"));
+            if args.is_empty() || args.len() > 4 {
+                return Err(err("linalg.pinv expects (a[, rcond, rtol, hermitian])"));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // rcond (#2137, NumPy default 1e-15); rtol (the Array-API name:
+            // when given it overrides rcond); hermitian (symmetric fast path via
+            // the eigendecomposition). rtol's "given" signal is a `has_rtol`
+            // flag so None falls back to rcond.
+            let rcond = match args.get(1) {
+                Some(x) if !matches!(x.value, ast::Expr::None(_)) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::F64)
+                }
+                _ => lowerer.fconst(Ty::F64, 1e-15),
+            };
+            let (rtol, has_rtol) = match args.get(2) {
+                Some(x) if !matches!(x.value, ast::Expr::None(_)) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    (lowerer.coerce(v, vt, Ty::F64), 1i64)
+                }
+                _ => (lowerer.fconst(Ty::F64, 0.0), 0i64),
+            };
+            let hermitian = match args.get(3) {
+                Some(x) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                None => lowerer.iconst(Ty::I64, 0),
+            };
+            let has = lowerer.iconst(Ty::I64, has_rtol);
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
-            lowerer.throwing_call(Some(d), "zap_linalg_pinv", vec![a]);
+            lowerer.throwing_call(
+                Some(d),
+                "zap_linalg_pinv",
+                vec![a, rcond, rtol, has, hermitian],
+            );
             Ok(Some((d, out)))
         }
         // matrix_power (#928): a**p for an integer p (binary exponentiation over

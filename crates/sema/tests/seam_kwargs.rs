@@ -1488,7 +1488,9 @@ fn net_multicast_keyword_and_positional() {
 // exercise the central binder, not linalg's own typing.
 // ---------------------------------------------------------------------------
 
-const MAT: &str = "    auto m = [[1.0, 2.0], [3.0, 4.0]]\n";
+// A real 2-D array operand: #2133 now rejects a non-array (e.g. a nested list)
+// at check time, so these binder tests use `array[f64]` rather than a raw list.
+const MAT: &str = "    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])\n";
 
 #[test]
 fn linalg_keyword_and_reorder() {
@@ -3870,4 +3872,83 @@ def f():
     ] {
         assert_code(&format!("{source}    {call}\n"), "ZAP4024");
     }
+}
+
+// ---------------------------------------------------------------------------
+// linalg lstsq/pinv keyword arguments (zaplang-io/zap#2137).
+// ---------------------------------------------------------------------------
+
+const MAT_SRC: &str =
+    "    auto m = array[f64]([[1.0, 0.0], [0.0, 1.0]])\n    auto v = array[f64]([1.0, 1.0])\n";
+
+#[test]
+fn lstsq_rcond_keyword_binds_and_reorders() {
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcond=1e-10)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcond=None)\n"
+    )));
+    // Reordered keywords still bind to the right slots.
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(rcond=1e-10, b=v, a=m)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(m, v)\n"
+    )));
+}
+
+#[test]
+fn lstsq_rejects_unknown_keyword_and_bad_rcond() {
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcnod=1e-10)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcond=\"x\")\n"
+        )),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn pinv_option_keywords_bind() {
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, rcond=1e-10)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, rtol=1e-10)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, hermitian=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, rcond=1e-10, hermitian=True)\n"
+    )));
+    assert_ok(&prog(&format!("{MAT_SRC}    auto p = linalg.pinv(m)\n")));
+}
+
+#[test]
+fn pinv_rejects_unknown_keyword_and_bad_types() {
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto p = linalg.pinv(m, rcnod=1e-10)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto p = linalg.pinv(m, rcond=\"x\")\n"
+        )),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto p = linalg.pinv(m, hermitian=1.5)\n"
+        )),
+        "ZAP4024",
+    );
 }

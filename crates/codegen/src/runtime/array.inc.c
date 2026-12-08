@@ -1915,7 +1915,7 @@ static void *zap_linalg_eigh_v_impl(ZapArray *a, int64_t n) {
  * otherwise). rcond=-1 uses machine precision (NumPy's default cutoff). */
 static int zap_linalg_gelsd_run(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
                                 int64_t nrhs, int b_is_1d, double *Bout, double *Sout,
-                                int64_t *rank_out, int64_t ldb) {
+                                int64_t *rank_out, int64_t ldb, double rcond_in, int has_rcond) {
     double *A = zap_linalg_colmajor_mn(a, m, n);
     double *B = (double *)zap_buf((size_t)(ldb * nrhs > 0 ? ldb * nrhs : 1) * sizeof(double));
     memset(B, 0, (size_t)(ldb * nrhs) * sizeof(double));
@@ -1924,7 +1924,14 @@ static int zap_linalg_gelsd_run(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
             B[i + r * ldb] = b_is_1d ? mm_load_f(b, i) : mm_load_f(b, i * nrhs + r);
     int64_t minmn = m < n ? m : n;
     int im = (int)m, in = (int)n, inr = (int)nrhs, ild = (int)ldb, rank = 0, info = 0, lw = -1;
-    double rcond = -1.0, wq = 0;
+    /* #2137: NumPy 2.0's default cutoff is `eps * max(M, N)` (relative to the
+     * largest singular value), not LAPACK's legacy `rcond < 0` (machine eps with
+     * no max(M, N) factor), which over-counted the rank on near-rank-deficient
+     * input. A user-supplied `rcond` — including a negative value to select the
+     * legacy machine-eps cutoff — is passed straight through to dgelsd. */
+    double rcond = has_rcond ? rcond_in
+                             : (2.220446049250313e-16 * (double)(m > n ? m : n));
+    double wq = 0;
     int iwq = 0;
     dgelsd_(&im, &in, &inr, A, &im, B, &ild, Sout, &rcond, &rank, &wq, &lw, &iwq, &info);
     lw = (int)wq;
@@ -1939,12 +1946,12 @@ static int zap_linalg_gelsd_run(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
     return rank;
 }
 static void *zap_linalg_lstsq_x_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                     int64_t nrhs, int b_is_1d) {
+                                     int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)((m < n ? m : n) > 0 ? (m < n ? m : n) : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     ZapArray *res;
     if (b_is_1d) {
         res = (ZapArray *)zap_array_new(DTYPE_F64, n);
@@ -1961,12 +1968,12 @@ static void *zap_linalg_lstsq_x_impl(ZapArray *a, ZapArray *b, int64_t m, int64_
     return res;
 }
 static void *zap_linalg_lstsq_resid_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                         int64_t nrhs, int b_is_1d) {
+                                         int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)((m < n ? m : n) > 0 ? (m < n ? m : n) : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     /* NumPy: residuals present only when m>n and rank==n (full column rank, an
      * over-determined system); otherwise an empty (0,) array. */
     if (m > n && rank == n) {
@@ -1984,22 +1991,22 @@ static void *zap_linalg_lstsq_resid_impl(ZapArray *a, ZapArray *b, int64_t m, in
     return zap_array_new(DTYPE_F64, 0);
 }
 static int64_t zap_linalg_lstsq_rank_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                          int64_t nrhs, int b_is_1d) {
+                                          int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)((m < n ? m : n) > 0 ? (m < n ? m : n) : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     return rank;
 }
 static void *zap_linalg_lstsq_s_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                     int64_t nrhs, int b_is_1d) {
+                                     int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     int64_t minmn = m < n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)(minmn > 0 ? minmn : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, minmn);
     for (int64_t i = 0; i < minmn; i++)
         arr_store_f(res, i, S[i]);
@@ -2025,7 +2032,7 @@ static void zap_linalg_singvals(ZapArray *a, int64_t m, int64_t n, double *S) {
 /* pinv (#928), Moore-Penrose pseudo-inverse of an (m x n) matrix via the reduced
  * SVD: pinv = V Σ⁺ Uᵀ, reciprocating singular values above rcond·σ_max (NumPy's
  * default rcond = 1e-15). Result is (n x m). */
-static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n) {
+static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n, double rel) {
     int64_t k = m < n ? m : n;
     double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
     double *Uc = (double *)zap_buf((size_t)(m * k > 0 ? m * k : 1) * sizeof(double));
@@ -2035,7 +2042,9 @@ static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n) {
     for (int64_t i = 0; i < k; i++)
         if (S[i] > smax)
             smax = S[i];
-    double cut = smax * 1e-15;
+    /* #2137: relative cutoff is `rtol` when supplied, else `rcond` (NumPy
+     * default 1e-15), threaded in by the caller. */
+    double cut = smax * rel;
     ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * m);
     zap_array_set_dim(res, 0, n);
     zap_array_set_dim(res, 1, m);
@@ -2046,6 +2055,38 @@ static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n) {
                 if (S[i] > cut)
                     acc += (Vc[i + j * k] / S[i]) * Uc[l + i * m];
             arr_store_f(res, j * m + l, acc);
+        }
+    return res;
+}
+
+/* pinv hermitian fast path (#2137): for a symmetric (`hermitian=True`) n x n
+ * matrix, pinv = V Λ⁺ Vᵀ from the eigendecomposition (reciprocate each
+ * eigenvalue whose magnitude exceeds `rel * max|λ|`, else 0). Reuses `dsyevd`
+ * (lower triangle, UPLO=L); V's columns are the orthonormal eigenvectors in the
+ * column-major buffer. Result is the symmetric n x n pseudo-inverse. */
+static void *zap_linalg_pinv_herm_impl(ZapArray *a, int64_t n, double rel) {
+    double *w = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
+    double *V = (double *)zap_buf((size_t)(n * n > 0 ? n * n : 1) * sizeof(double));
+    zap_linalg_syevd(a, n, w, V, 1); /* w ascending; V[i + j*n] = row i of eigvec j */
+    double amax = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double av = fabs(w[i]);
+        if (av > amax)
+            amax = av;
+    }
+    double cut = amax * rel;
+    double *recip = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
+    for (int64_t j = 0; j < n; j++)
+        recip[j] = (fabs(w[j]) > cut) ? (1.0 / w[j]) : 0.0;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+    zap_array_set_dim(res, 0, n);
+    zap_array_set_dim(res, 1, n);
+    for (int64_t r = 0; r < n; r++)
+        for (int64_t c = 0; c < n; c++) {
+            double acc = 0.0;
+            for (int64_t j = 0; j < n; j++)
+                acc += V[r + j * n] * recip[j] * V[c + j * n];
+            arr_store_f(res, r * n + c, acc);
         }
     return res;
 }
@@ -2439,53 +2480,61 @@ static void zap_linalg_lstsq_shapes(ZapArray *a, ZapArray *b, int64_t *m, int64_
                         zap_str_new("linalg.lstsq: a and b shapes are not aligned", 44));
     *nrhs = *b_is_1d ? 1 : b->dims[1];
 }
-void *zap_linalg_lstsq_x(void *ap, void *bp) {
+void *zap_linalg_lstsq_x(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_x_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_x_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-void *zap_linalg_lstsq_resid(void *ap, void *bp) {
+void *zap_linalg_lstsq_resid(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_resid_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_resid_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-int64_t zap_linalg_lstsq_rank(void *ap, void *bp) {
+int64_t zap_linalg_lstsq_rank(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_rank_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_rank_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return 0;
 #endif
 }
-void *zap_linalg_lstsq_s(void *ap, void *bp) {
+void *zap_linalg_lstsq_s(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_s_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_s_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return NULL;
@@ -2512,15 +2561,31 @@ double zap_linalg_norm(void *ap, double ord, int64_t has_ord) {
     return 0.0;
 #endif
 }
-void *zap_linalg_pinv(void *ap) {
+void *zap_linalg_pinv(void *ap, double rcond, double rtol, int64_t has_rtol,
+                      int64_t hermitian) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    /* Relative cutoff: `rtol` when supplied, else `rcond` (NumPy default 1e-15).
+     * `hermitian` uses the symmetric eigendecomposition path (square only). */
+    double rel = has_rtol ? rtol : rcond;
+    if (hermitian) {
+        int64_t n = zap_linalg_square(a);
+#if defined(ZAP_HAVE_BLAS)
+        return zap_linalg_pinv_herm_impl(a, n, rel);
+#else
+        (void)n;
+        (void)rel;
+        zap_linalg_need_provider();
+        return NULL;
+#endif
+    }
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_pinv_impl(a, m, n);
+    return zap_linalg_pinv_impl(a, m, n, rel);
 #else
     (void)m;
     (void)n;
+    (void)rel;
     zap_linalg_need_provider();
     return NULL;
 #endif

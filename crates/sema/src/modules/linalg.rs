@@ -64,6 +64,39 @@ fn expect_array_operand(checker: &mut Checker, method: &str, args: &[Arg], pos: 
     }
 }
 
+/// Whether a type is an acceptable numeric scalar (int/float/bool/untyped),
+/// used by `norm`'s `ord`, `lstsq`/`pinv`'s `rcond`/`rtol`.
+fn is_numeric_scalar(t: &Ty) -> bool {
+    matches!(
+        t,
+        Ty::Unknown
+            | Ty::Optional(_)
+            | Ty::Bool
+            | Ty::UntypedInt
+            | Ty::UntypedFloat
+            | Ty::Float64
+            | Ty::Float32
+    ) || t.is_int()
+}
+
+/// Type-check an optional numeric-or-`None` keyword argument (`rcond`/`rtol`),
+/// rejecting a concretely non-numeric, non-`None` value with `ZAP4024` (#2137).
+fn expect_numeric_or_none(checker: &mut Checker, method: &str, name: &str, arg: Option<&Arg>) {
+    if let Some(a) = arg {
+        let t = checker.infer(&a.value);
+        if !is_numeric_scalar(&t) && !is_none_literal(&a.value) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "linalg.{method}() expects a numeric '{name}' or None, found {}",
+                    t.display()
+                ),
+                expr_span(&a.value),
+            );
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     // `norm` has an optional trailing `ord`: `norm(a)` or `norm(a, ord)` (#928).
     if method == "norm" {
@@ -97,6 +130,41 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         return Some(Ty::Float64);
     }
+    // `lstsq(a, b, rcond=None)` (#2137): optional rank cutoff. Default (None)
+    // uses NumPy 2.0's `eps * max(M, N) * σ_max`.
+    if method == "lstsq" {
+        super::expect_argc_range(checker, "linalg", method, args, 2, 3, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        expect_array_operand(checker, method, args, 1, "b");
+        expect_numeric_or_none(checker, method, "rcond", args.get(2));
+        return Some(Ty::Tuple(vec![
+            Ty::Unknown,
+            Ty::Unknown,
+            Ty::Int64,
+            Ty::Unknown,
+        ]));
+    }
+    // `pinv(a, rcond=1e-15, rtol=None, hermitian=False)` (#2137).
+    if method == "pinv" {
+        super::expect_argc_range(checker, "linalg", method, args, 1, 4, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        expect_numeric_or_none(checker, method, "rcond", args.get(1));
+        expect_numeric_or_none(checker, method, "rtol", args.get(2));
+        if let Some(a) = args.get(3) {
+            let t = checker.infer(&a.value);
+            if !matches!(t, Ty::Unknown | Ty::Bool) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "linalg.pinv() expects a bool 'hermitian', found {}",
+                        t.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        }
+        return Some(Ty::Unknown);
+    }
     let (argc, result) = match method {
         "solve" => (2, Ty::Unknown),
         "inv" => (1, Ty::Unknown),
@@ -117,21 +185,16 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "eig" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown])),
         "eigh" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown])),
         "eigvalsh" => (1, Ty::Unknown),
-        // `lstsq(a, b)` returns (solution, residuals, rank, singular_values);
-        // rank is an int, the rest are arrays.
-        "lstsq" => (
-            2,
-            Ty::Tuple(vec![Ty::Unknown, Ty::Unknown, Ty::Int64, Ty::Unknown]),
-        ),
-        "pinv" => (1, Ty::Unknown),
+        // `lstsq` / `pinv` are handled above (they take optional kwargs, #2137).
         // `matrix_power(a, p)` — a square matrix raised to an integer power.
         "matrix_power" => (2, Ty::Unknown),
         _ => return None,
     };
     super::expect_argc(checker, "linalg", method, args, argc, span);
-    // The matrix operand(s) (#2133). `solve` / `lstsq` take (a, b) — both arrays.
+    // The matrix operand(s) (#2133). `solve` takes (a, b) — both arrays.
+    // (`lstsq`, also (a, b), is handled above with its optional `rcond`.)
     expect_array_operand(checker, method, args, 0, "a");
-    if matches!(method, "solve" | "lstsq") {
+    if method == "solve" {
         expect_array_operand(checker, method, args, 1, "b");
     }
     // `matrix_power`'s exponent must be a fixed-width integer (#2133): not a

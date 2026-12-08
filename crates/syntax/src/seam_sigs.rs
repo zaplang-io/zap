@@ -725,8 +725,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "eig", &["a"]),
     ("linalg", "eigh", &["a"]),
     ("linalg", "eigvalsh", &["a"]),
-    ("linalg", "lstsq", &["a", "b"]),
-    ("linalg", "pinv", &["a"]),
+    ("linalg", "lstsq", &["a", "b", "rcond"]),
+    ("linalg", "pinv", &["a", "rcond", "rtol", "hermitian"]),
     ("linalg", "matrix_power", &["a", "n"]),
     ("linalg", "norm", &["x", "ord"]),
     // ---- tls (tickets #147/#488/#560): client/server TLS; ctx/capath/keyfile ----
@@ -872,6 +872,13 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("uuid", "uuid6", "node", SeamDefault::Omitted),
     ("uuid", "uuid8", "a", SeamDefault::Omitted),
     ("uuid", "uuid8", "b", SeamDefault::Omitted),
+    // linalg.pinv (#2137): `rcond` (NumPy default 1e-15) and `rtol` (the
+    // Array-API name) precede the trailing `hermitian`, so each fills when a
+    // caller supplies only a following keyword (e.g. `pinv(a, hermitian=True)`
+    // or `pinv(a, rtol=1e-10)`). `rtol` defaults to None (cutoff falls back to
+    // `rcond`); the trailing `hermitian` is left absent when omitted.
+    ("linalg", "pinv", "rcond", SeamDefault::Float("1e-15")),
+    ("linalg", "pinv", "rtol", SeamDefault::None),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),

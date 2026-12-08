@@ -4028,18 +4028,28 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_linalg_eig_v", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_eigh_w", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_eigh_v", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_lstsq_x", &[p.into(), p.into()], Some(p.into()));
+        // lstsq entry points take (a, b, rcond, has_rcond): has_rcond == 0 uses
+        // NumPy 2.0's default cutoff eps*max(M,N) (#2137).
+        self.declare_rt(
+            "zap_linalg_lstsq_x",
+            &[p.into(), p.into(), f.into(), i.into()],
+            Some(p.into()),
+        );
         self.declare_rt(
             "zap_linalg_lstsq_resid",
-            &[p.into(), p.into()],
+            &[p.into(), p.into(), f.into(), i.into()],
             Some(p.into()),
         );
         self.declare_rt(
             "zap_linalg_lstsq_rank",
-            &[p.into(), p.into()],
+            &[p.into(), p.into(), f.into(), i.into()],
             Some(i.into()),
         );
-        self.declare_rt("zap_linalg_lstsq_s", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_lstsq_s",
+            &[p.into(), p.into(), f.into(), i.into()],
+            Some(p.into()),
+        );
         // norm(a, ord, has_ord): `has_ord == 0` selects the default norm (so the
         // signal can't collide with an explicit `ord` value such as NaN, #2136).
         self.declare_rt(
@@ -4047,7 +4057,14 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), f.into(), i.into()],
             Some(f.into()),
         );
-        self.declare_rt("zap_linalg_pinv", &[p.into()], Some(p.into()));
+        // pinv(a, rcond, rtol, has_rtol, hermitian): cutoff is rtol when given
+        // (has_rtol != 0) else rcond; hermitian uses the eigendecomposition
+        // fast path (#2137).
+        self.declare_rt(
+            "zap_linalg_pinv",
+            &[p.into(), f.into(), f.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
         self.declare_rt(
             "zap_linalg_matrix_power",
             &[p.into(), i.into()],
