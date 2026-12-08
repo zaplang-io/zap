@@ -364,10 +364,18 @@ few deliberate departures:
   no ellipsis / broadcasting / rank above 2 (decisions/stdlib/2150-linalg-products.md).
   The top-level NumPy products (`vdot`, `inner`, `kron`, `einsum`, …) live under
   `linalg`, not as global builtins.
-- **Stacked support is partial**: `@`/`dot`/`matmul` over equal-rank N-D stacks
-  and `det`/`inv` over a stack are implemented; general matmul broadcasting and
-  the other stacked solvers are a tracked follow-up
-  (decisions/stdlib/2140-linalg-stacked.md).
+- **Stacked (N-D) support matches NumPy, except `lstsq`.** `@`/`dot`/`matmul`
+  broadcast their leading ("batch") dims per NumPy's rules (unequal leading dims,
+  a 2-D operand against a stack, and 1-D promotion); `solve` broadcasts its `a`/`b`
+  batch dims; and `cholesky`, `qr`, `svd`, `eigvals`, `eig`, `eigh`, `eigvalsh`,
+  `pinv`, `det`, `inv` and `matrix_power` apply per matrix over a `(…, M, M)` /
+  `(…, M, N)` input, one result (or result tuple) per matrix with NumPy's output
+  shapes (#2140, #2358, decisions/stdlib/2140-linalg-stacked.md,
+  decisions/stdlib/2358-linalg-stacked-rest.md). `solve` follows NumPy 2.0's rule
+  that `b` is a stack of vectors iff `b.ndim == a.ndim - 1`. **`lstsq` is the one
+  exception**: like NumPy it takes a 2-D matrix only (its `rank`/`residuals` vary
+  per matrix and cannot form a rectangular stack), and a rank > 2 operand is a
+  clear compile-time error.
 
 ### `bigint` ↔ fixed-width integer conversion (#2283, #552)
 

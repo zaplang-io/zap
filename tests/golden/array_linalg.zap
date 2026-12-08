@@ -11,6 +11,12 @@
 import linalg
 import math
 
+# #2358: a tolerance check for the stacked decompositions whose exact last bits
+# are provider-dependent (QR reconstruction, SVD values, pinv); prints a bool so
+# the golden is deterministic across BLAS/LAPACK providers.
+def approx(f64 x, f64 y) -> bool:
+    return abs(x - y) < 1e-9
+
 def cond_diag():
     print("== case: cond_diag ==")
     # 2-norm condition number of diag(4, 1) is 4.0.
@@ -379,6 +385,207 @@ def batched_matmul():
     auto r = a @ a
     print(r.ndim, str(r[0, 0, 0]), str(r[0, 1, 1]), str(r[1, 0, 0]), str(r[1, 1, 1]))
 
+# --- #2358: general matmul broadcasting + the remaining stacked solvers -------
+
+def stacked_cholesky():
+    print("== case: stacked_cholesky ==")
+    # A stack of diagonal SPD matrices -> per-matrix lower factors (exact sqrts).
+    auto a = array[f64]([[[4.0, 0.0], [0.0, 9.0]], [[16.0, 0.0], [0.0, 25.0]]])
+    auto l = linalg.cholesky(a)
+    print(l.ndim, str(l[0, 0, 0]), str(l[0, 1, 1]), str(l[1, 0, 0]), str(l[1, 1, 1]))
+
+def stacked_eig_shape():
+    print("== case: stacked_eig_shape ==")
+    # eig over a (2,3,3) stack: w is (2,3) complex, v is (2,3,3) complex.
+    auto a = array[f64](
+        [
+            [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+            [[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]],
+        ],
+    )
+    auto w, v = linalg.eig(a)
+    print(w.ndim, w.shape[0], w.shape[1], v.ndim, v.shape[0], v.shape[1], v.shape[2])
+
+def stacked_eigh():
+    print("== case: stacked_eigh ==")
+    # Symmetric stack -> ascending eigenvalues per matrix (deterministic).
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 5.0]], [[7.0, 0.0], [0.0, 1.0]]])
+    auto w, v = linalg.eigh(a)
+    print(w.ndim, v.ndim, str(w[0, 0]), str(w[0, 1]), str(w[1, 0]), str(w[1, 1]))
+
+def stacked_eigvals_shape():
+    print("== case: stacked_eigvals_shape ==")
+    auto a = array[f64](
+        [
+            [[1.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 3.0]],
+            [[2.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 4.0]],
+        ],
+    )
+    auto w = linalg.eigvals(a)
+    print(w.ndim, w.shape[0], w.shape[1])
+
+def stacked_eigvalsh():
+    print("== case: stacked_eigvalsh ==")
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 5.0]], [[7.0, 0.0], [0.0, 1.0]]])
+    auto w = linalg.eigvalsh(a)
+    print(w.ndim, str(w[0, 0]), str(w[0, 1]), str(w[1, 0]), str(w[1, 1]))
+
+def stacked_err_chol_notpd():
+    print("== case: stacked_err_chol_notpd ==")
+    # The second slice is not positive definite -> LinAlgError.
+    try:
+        auto a = array[f64]([[[1.0, 0.0], [0.0, 1.0]], [[1.0, 2.0], [2.0, 1.0]]])
+        auto l = linalg.cholesky(a)
+        print(str(l[0, 0, 0]))
+    except linalg.LinAlgError:
+        print("chol-notpd")
+
+def stacked_err_matmul_bcast():
+    print("== case: stacked_err_matmul_bcast ==")
+    # Leading dims 2 and 3 are not broadcastable -> ValueError.
+    try:
+        auto a = array[f64]([[[1.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [0.0, 1.0]]])
+        auto b = array[f64](
+            [
+                [[1.0, 0.0], [0.0, 1.0]],
+                [[1.0, 0.0], [0.0, 1.0]],
+                [[1.0, 0.0], [0.0, 1.0]],
+            ],
+        )
+        auto r = a @ b
+        print(str(r[0, 0, 0]))
+    except ValueError:
+        print("matmul-bcast-raises")
+
+def stacked_err_solve_mismatch():
+    print("== case: stacked_err_solve_mismatch ==")
+    # b's last axis (3) does not match a's M (2) -> ValueError.
+    try:
+        auto a = array[f64]([[[2.0, 0.0], [0.0, 4.0]], [[1.0, 0.0], [0.0, 5.0]]])
+        auto b = array[f64]([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+        auto x = linalg.solve(a, b)
+        print(str(x[0, 0]))
+    except ValueError:
+        print("solve-mismatch")
+
+def stacked_err_solve_singular():
+    print("== case: stacked_err_solve_singular ==")
+    # The second slice is singular -> LinAlgError.
+    try:
+        auto a = array[f64]([[[2.0, 0.0], [0.0, 4.0]], [[1.0, 2.0], [2.0, 4.0]]])
+        auto b = array[f64]([[2.0, 8.0], [1.0, 1.0]])
+        auto x = linalg.solve(a, b)
+        print(str(x[0, 0]))
+    except linalg.LinAlgError:
+        print("solve-singular")
+
+def stacked_matmul_bcast2d():
+    print("== case: stacked_matmul_bcast2d ==")
+    # A (2,2,2) stack times a single 2-D matrix (2*I) broadcast against it.
+    auto a = array[f64]([[[1.0, 0.0], [0.0, 2.0]], [[3.0, 0.0], [0.0, 4.0]]])
+    auto b = array[f64]([[2.0, 0.0], [0.0, 2.0]])
+    auto r = a @ b
+    print(r.ndim, str(r[0, 0, 0]), str(r[0, 1, 1]), str(r[1, 0, 0]), str(r[1, 1, 1]))
+
+def stacked_matmul_leaddim():
+    print("== case: stacked_matmul_leaddim ==")
+    # Leading dim 1 broadcasts against 3.
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 3.0]]])
+    auto b = array[f64](
+        [[[1.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [0.0, 1.0]]],
+    )
+    auto r = a @ b
+    print(r.ndim, r.shape[0], str(r[0, 0, 0]), str(r[2, 1, 1]))
+
+def stacked_matmul_vec():
+    print("== case: stacked_matmul_vec ==")
+    # A (2,2,2) stack times a 1-D vector -> (2,2) (the column axis is dropped).
+    auto a = array[f64]([[[1.0, 0.0], [0.0, 2.0]], [[3.0, 0.0], [0.0, 4.0]]])
+    auto v = array[f64]([1.0, 1.0])
+    auto r = a @ v
+    print(r.ndim, str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def stacked_matrix_power_f64():
+    print("== case: stacked_matrix_power_f64 ==")
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [0.0, 3.0]]])
+    auto p = linalg.matrix_power(a, 3)
+    print(p.ndim, str(p[0, 0, 0]), str(p[0, 1, 1]), str(p[1, 0, 0]), str(p[1, 1, 1]))
+
+def stacked_matrix_power_int():
+    print("== case: stacked_matrix_power_int ==")
+    # Integer stack stays exact (dtype preserved through the slice).
+    auto a = array[i64]([[[3, 0], [0, 1]], [[2, 0], [0, 1]]])
+    auto p = linalg.matrix_power(a, 4)
+    print(str(p[0, 0, 0]), str(p[0, 1, 1]), str(p[1, 0, 0]), str(p[1, 1, 1]))
+
+def stacked_pinv():
+    print("== case: stacked_pinv ==")
+    # pinv of a stack of diagonals -> reciprocals per matrix.
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 4.0]], [[1.0, 0.0], [0.0, 5.0]]])
+    auto p = linalg.pinv(a)
+    print(
+        p.ndim,
+        approx(p[0, 0, 0], 0.5),
+        approx(p[0, 1, 1], 0.25),
+        approx(p[1, 0, 0], 1.0),
+        approx(p[1, 1, 1], 0.2),
+    )
+
+def stacked_qr_recon():
+    print("== case: stacked_qr_recon ==")
+    # QR per matrix, then Q @ R reconstructs the input (gauge-invariant check,
+    # and it exercises the broadcast matmul over the stacked Q and R).
+    auto a = array[f64]([[[1.0, 2.0], [3.0, 4.0]], [[2.0, 0.0], [1.0, 3.0]]])
+    auto q, r = linalg.qr(a)
+    auto recon = q @ r
+    print(
+        recon.ndim,
+        approx(recon[0, 0, 0], 1.0),
+        approx(recon[0, 0, 1], 2.0),
+        approx(recon[0, 1, 0], 3.0),
+        approx(recon[0, 1, 1], 4.0),
+        approx(recon[1, 0, 0], 2.0),
+        approx(recon[1, 1, 1], 3.0),
+    )
+
+def stacked_solve_bcast_a():
+    print("== case: stacked_solve_bcast_a ==")
+    # A single 2-D `a` broadcast against a stack of RHS matrices.
+    auto a = array[f64]([[2.0, 0.0], [0.0, 4.0]])
+    auto b = array[f64]([[[2.0], [4.0]], [[4.0], [8.0]], [[6.0], [12.0]]])
+    auto x = linalg.solve(a, b)
+    print(x.ndim, x.shape[0], str(x[0, 0, 0]), str(x[1, 1, 0]), str(x[2, 0, 0]))
+
+def stacked_solve_matrix():
+    print("== case: stacked_solve_matrix ==")
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 4.0]], [[1.0, 0.0], [0.0, 5.0]]])
+    auto b = array[f64]([[[2.0], [8.0]], [[3.0], [10.0]]])
+    auto x = linalg.solve(a, b)
+    print(x.ndim, str(x[0, 0, 0]), str(x[0, 1, 0]), str(x[1, 0, 0]), str(x[1, 1, 0]))
+
+def stacked_solve_vectors():
+    print("== case: stacked_solve_vectors ==")
+    # b is a stack of vectors (b.ndim == a.ndim - 1) -> x is (2,2).
+    auto a = array[f64]([[[2.0, 0.0], [0.0, 4.0]], [[1.0, 0.0], [0.0, 5.0]]])
+    auto b = array[f64]([[2.0, 8.0], [1.0, 10.0]])
+    auto x = linalg.solve(a, b)
+    print(x.ndim, str(x[0, 0]), str(x[0, 1]), str(x[1, 0]), str(x[1, 1]))
+
+def stacked_svd_vals():
+    print("== case: stacked_svd_vals ==")
+    # Singular values are gauge-invariant (descending) -> pin them per matrix.
+    auto a = array[f64]([[[3.0, 0.0], [0.0, 2.0]], [[5.0, 0.0], [0.0, 1.0]]])
+    auto u, s, vt = linalg.svd(a)
+    print(
+        u.ndim,
+        s.ndim,
+        vt.ndim,
+        approx(s[0, 0], 3.0),
+        approx(s[0, 1], 2.0),
+        approx(s[1, 0], 5.0),
+        approx(s[1, 1], 1.0),
+    )
+
 def main():
     batched_det()
     batched_inv()
@@ -428,6 +635,26 @@ def main():
     rank_deficient()
     rank_full()
     slogdet_basic()
+    stacked_cholesky()
+    stacked_eig_shape()
+    stacked_eigh()
+    stacked_eigvals_shape()
+    stacked_eigvalsh()
+    stacked_err_chol_notpd()
+    stacked_err_matmul_bcast()
+    stacked_err_solve_mismatch()
+    stacked_err_solve_singular()
+    stacked_matmul_bcast2d()
+    stacked_matmul_leaddim()
+    stacked_matmul_vec()
+    stacked_matrix_power_f64()
+    stacked_matrix_power_int()
+    stacked_pinv()
+    stacked_qr_recon()
+    stacked_solve_bcast_a()
+    stacked_solve_matrix()
+    stacked_solve_vectors()
+    stacked_svd_vals()
     svd_full_rect()
     svd_reduced_rect()
     svdvals_basic()

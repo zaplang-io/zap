@@ -38,11 +38,36 @@ fn lower(
             reject_complex(method, &bt)?;
             // Result has b's rank (x matches b: a vector for 1-D b, a matrix for
             // 2-D b), always f64. Require a statically-ranked array, as matmul does.
-            let nd = match bt {
+            let b_nd = match bt {
                 Ty::Array(_, nd) => nd,
                 _ => return Err(err("linalg.solve: b must be a 1-D or 2-D array")),
             };
-            let out = Ty::Array(Dtype::F64, nd);
+            let a_nd = match at {
+                Ty::Array(_, nd) => nd,
+                _ => return Err(err("linalg.solve: a must be a 2-D array or a stack")),
+            };
+            // Stacked solve (#2358): a (…,M,M) and/or b with rank > 2 broadcast
+            // their leading dims. b is a stack of vectors iff b.ndim == a.ndim-1
+            // (result …,M), else a stack of RHS matrices (result …,M,K); the
+            // runtime raises on a lone 1-D b against a stack (NumPy 2.0 rule).
+            if a_nd > 2 || b_nd > 2 {
+                let out_nd = if b_nd + 1 == a_nd {
+                    a_nd - 1
+                } else if b_nd >= 2 {
+                    a_nd.max(b_nd)
+                } else {
+                    return Err(err(
+                        "linalg.solve: a 1-D b cannot be broadcast against a stack of \
+                         matrices (give b as a stack of vectors, b.ndim == a.ndim - 1, \
+                         or a stack of RHS matrices)",
+                    ));
+                };
+                let out = Ty::Array(Dtype::F64, out_nd);
+                let d = lowerer.new_value(out);
+                lowerer.throwing_call(Some(d), "zap_linalg_solve_batched", vec![a, b]);
+                return Ok(Some((d, out)));
+            }
+            let out = Ty::Array(Dtype::F64, b_nd);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_solve", vec![a, b]);
             Ok(Some((d, out)))
@@ -101,6 +126,15 @@ fn lower(
                 }
                 None => lowerer.iconst(Ty::I64, 0),
             };
+            // Stacked (#2358): a (…,M,M) stack -> one factor per matrix, same shape.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(Dtype::F64, nd);
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(Some(d), "zap_linalg_cholesky_batched", vec![a, upper]);
+                    return Ok(Some((d, out)));
+                }
+            }
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_cholesky", vec![a, upper]);
@@ -114,6 +148,15 @@ fn lower(
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // Stacked (#2358): Q is (…,M,K), R is (…,K,N), K=min(M,N) — both keep
+            // the input rank.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let elems = vec![Ty::Array(Dtype::F64, nd), Ty::Array(Dtype::F64, nd)];
+                    let fns = ["zap_linalg_qr_q_batched", "zap_linalg_qr_r_batched"];
+                    return Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)));
+                }
+            }
             let elems = vec![Ty::Array(Dtype::F64, 2), Ty::Array(Dtype::F64, 2)];
             let fns = ["zap_linalg_qr_q", "zap_linalg_qr_r"];
             Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
@@ -139,6 +182,22 @@ fn lower(
                 }
                 _ => lowerer.iconst(Ty::I64, 1),
             };
+            // Stacked (#2358): U/Vt keep the input rank, S drops the last axis.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let elems = vec![
+                        Ty::Array(Dtype::F64, nd),     // U  (…,M,{M|K})
+                        Ty::Array(Dtype::F64, nd - 1), // S  (…,K)
+                        Ty::Array(Dtype::F64, nd),     // Vt (…,{N|K},N)
+                    ];
+                    let fns = [
+                        "zap_linalg_svd_u_batched",
+                        "zap_linalg_svd_s_batched",
+                        "zap_linalg_svd_vt_batched",
+                    ];
+                    return Ok(Some(tuple_of_outputs(lowerer, &[a, full], &elems, &fns)));
+                }
+            }
             let elems = vec![
                 Ty::Array(Dtype::F64, 2), // U
                 Ty::Array(Dtype::F64, 1), // S
@@ -155,6 +214,15 @@ fn lower(
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // Stacked (#2358): a (…,M,M) stack -> (…,M) complex eigenvalues.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(Dtype::Complex, nd - 1);
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(Some(d), "zap_linalg_eigvals_batched", vec![a]);
+                    return Ok(Some((d, out)));
+                }
+            }
             let out = Ty::Array(Dtype::Complex, 1);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_eigvals", vec![a]);
@@ -168,6 +236,17 @@ fn lower(
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // Stacked (#2358): w is (…,M), v is (…,M,M), both complex.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let elems = vec![
+                        Ty::Array(Dtype::Complex, nd - 1),
+                        Ty::Array(Dtype::Complex, nd),
+                    ];
+                    let fns = ["zap_linalg_eig_w_batched", "zap_linalg_eig_v_batched"];
+                    return Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)));
+                }
+            }
             let elems = vec![Ty::Array(Dtype::Complex, 1), Ty::Array(Dtype::Complex, 2)];
             let fns = ["zap_linalg_eig_w", "zap_linalg_eig_v"];
             Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
@@ -180,6 +259,14 @@ fn lower(
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
             let uplo = uplo_str(lowerer, args.get(1))?; // #2144
+                                                        // Stacked (#2358): w is (…,M) ascending, v is (…,M,M), both real.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let elems = vec![Ty::Array(Dtype::F64, nd - 1), Ty::Array(Dtype::F64, nd)];
+                    let fns = ["zap_linalg_eigh_w_batched", "zap_linalg_eigh_v_batched"];
+                    return Ok(Some(tuple_of_outputs(lowerer, &[a, uplo], &elems, &fns)));
+                }
+            }
             let elems = vec![Ty::Array(Dtype::F64, 1), Ty::Array(Dtype::F64, 2)];
             let fns = ["zap_linalg_eigh_w", "zap_linalg_eigh_v"];
             Ok(Some(tuple_of_outputs(lowerer, &[a, uplo], &elems, &fns)))
@@ -191,6 +278,15 @@ fn lower(
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
             let uplo = uplo_str(lowerer, args.get(1))?; // #2144
+                                                        // Stacked (#2358): a (…,M,M) stack -> (…,M) ascending real eigenvalues.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(Dtype::F64, nd - 1);
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(Some(d), "zap_linalg_eigh_w_batched", vec![a, uplo]);
+                    return Ok(Some((d, out)));
+                }
+            }
             let out = Ty::Array(Dtype::F64, 1);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_eigh_w", vec![a, uplo]);
@@ -206,6 +302,18 @@ fn lower(
             reject_complex(method, &at)?;
             let (b, bt) = lowerer.expr(&args[1].value)?;
             reject_complex(method, &bt)?;
+            // lstsq is NOT stacked (#2358, decisions/stdlib/2358-linalg-stacked-rest.md):
+            // NumPy's lstsq requires a 2-D `a`, and its `rank`/`residuals` outputs
+            // vary per matrix (so they cannot form a rectangular stack). Reject a
+            // rank > 2 operand with a clear message rather than mis-looping it.
+            if matches!(at, Ty::Array(_, nd) if nd > 2) || matches!(bt, Ty::Array(_, nd) if nd > 2)
+            {
+                return Err(err(
+                    "linalg.lstsq: stacked (N-D) least squares is not supported — NumPy's \
+                     lstsq takes a 2-D matrix only (its rank/residuals are per-matrix and \
+                     cannot be stacked); solve a single 2-D system, or use a batched solve",
+                ));
+            }
             // rcond (#2137): omitted / None uses NumPy 2.0's default rank cutoff
             // (eps * max(M, N) * σ_max); a given value (including a negative one
             // for LAPACK's legacy machine-eps) is passed through to dgelsd. The
@@ -351,6 +459,19 @@ fn lower(
                 None => lowerer.iconst(Ty::I64, 0),
             };
             let has = lowerer.iconst(Ty::I64, has_rtol);
+            // Stacked (#2358): a (…,M,N) stack -> (…,N,M) pseudo-inverses.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(Dtype::F64, nd);
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(
+                        Some(d),
+                        "zap_linalg_pinv_batched",
+                        vec![a, rcond, rtol, has, hermitian],
+                    );
+                    return Ok(Some((d, out)));
+                }
+            }
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(
@@ -387,6 +508,21 @@ fn lower(
             } else {
                 base_dtype
             };
+            // Stacked (#2358): a (…,M,M) stack -> same-shape powers (per matrix),
+            // preserving the base dtype policy above.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(out_dtype, nd);
+                    let code = lowerer.iconst(Ty::I64, out_dtype.code());
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(
+                        Some(d),
+                        "zap_linalg_matrix_power_batched",
+                        vec![a, p, code],
+                    );
+                    return Ok(Some((d, out)));
+                }
+            }
             let out = Ty::Array(out_dtype, 2);
             let code = lowerer.iconst(Ty::I64, out_dtype.code());
             let d = lowerer.new_value(out);
