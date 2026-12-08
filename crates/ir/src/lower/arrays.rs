@@ -2259,16 +2259,6 @@ impl<'a> FnLower<'a> {
                 "'@' (matrix multiply) requires two arrays; a scalar does not define '@'",
             ));
         };
-        // Batched matmul (#2140): two equal-rank stacks (N>2) multiply on their
-        // last two axes with the same leading dims. Broadcasting unequal leading
-        // dims, or a 2-D operand against a stack, is a recorded follow-up
-        // (decisions/stdlib/2140-linalg-stacked.md).
-        if (lnd > 2 || rnd > 2) && !(lnd == rnd && lnd > 2) {
-            return Err(err(
-                "'@' (matrix multiply) supports 1-D/2-D and equal-rank stacked (N-D) \
-                 arrays; broadcasting a 2-D against a stack is a follow-up (#2140)",
-            ));
-        }
         let out = Dtype::promote(ld, rd);
         // Complex `@` / `dot` has no kernel yet (#938): the integer matmul path
         // (`zap_array_doti` / `zap_array_matmul`'s `zap_matmul_i`) reads/writes a
@@ -2299,10 +2289,21 @@ impl<'a> FnLower<'a> {
             let res = self.coerce(raw, raw_ty, out.ty());
             return Ok((res, out.ty()));
         }
-        // Batched (#2140): equal-rank N-D stacks -> the same rank, matmul on the
-        // last two axes.
-        if lnd > 2 {
-            let out_ty = Ty::Array(out, lnd);
+        // Batched / broadcast matmul (#2140 equal-rank, #2358 general): any
+        // operand with rank > 2 goes through the broadcasting kernel. NumPy's
+        // matmul result rank: a 1-D operand contributes no row/col axis, so a
+        // 1-D against a stack drops one rank; otherwise the result takes the
+        // higher operand rank (batch dims broadcast). The 1-D·1-D scalar and
+        // pure 1-D/2-D cases are handled above/below by the plain kernel.
+        if lnd > 2 || rnd > 2 {
+            let out_rank = if lnd == 1 {
+                rnd - 1
+            } else if rnd == 1 {
+                lnd - 1
+            } else {
+                lnd.max(rnd)
+            };
+            let out_ty = Ty::Array(out, out_rank);
             let dest = self.new_value(out_ty);
             let code = self.iconst(Ty::I64, out.code());
             self.throwing_call(Some(dest), "zap_array_matmul_batched", vec![l, r, code]);

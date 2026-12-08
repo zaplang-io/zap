@@ -96,6 +96,46 @@ nan
 2
 == case: slogdet_basic ==
 1.0 0.6931471805599455
+== case: stacked_cholesky ==
+3 2.0 3.0 4.0 5.0
+== case: stacked_eig_shape ==
+2 2 3 3 2 3 3
+== case: stacked_eigh ==
+2 3 2.0 5.0 1.0 7.0
+== case: stacked_eigvals_shape ==
+2 2 3
+== case: stacked_eigvalsh ==
+2 2.0 5.0 1.0 7.0
+== case: stacked_err_chol_notpd ==
+chol-notpd
+== case: stacked_err_matmul_bcast ==
+matmul-bcast-raises
+== case: stacked_err_solve_mismatch ==
+solve-mismatch
+== case: stacked_err_solve_singular ==
+solve-singular
+== case: stacked_matmul_bcast2d ==
+3 2.0 4.0 6.0 8.0
+== case: stacked_matmul_leaddim ==
+3 3 2.0 3.0
+== case: stacked_matmul_vec ==
+2 1.0 2.0 3.0 4.0
+== case: stacked_matrix_power_f64 ==
+3 8.0 1.0 1.0 27.0
+== case: stacked_matrix_power_int ==
+81 1 16 1
+== case: stacked_pinv ==
+3 True True True True
+== case: stacked_qr_recon ==
+3 True True True True True True
+== case: stacked_solve_bcast_a ==
+3 3 1.0 2.0 3.0
+== case: stacked_solve_matrix ==
+3 1.0 2.0 3.0 2.0
+== case: stacked_solve_vectors ==
+2 1.0 2.0 1.0 2.0
+== case: stacked_svd_vals ==
+3 2 3 True True True True
 == case: svd_full_rect ==
 3 3 2 2 2
 == case: svd_reduced_rect ==

@@ -4025,6 +4025,60 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // stacked inverses.
         self.declare_rt("zap_linalg_det_batched", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_inv_batched", &[p.into()], Some(p.into()));
+        // Stacked solvers / decompositions (#2358): each loops the verified 2-D
+        // kernel over the trailing (M, N) axes, one result per matrix. solve
+        // broadcasts a/b batch dims; the multi-output ops (qr/svd/eig/eigh) have
+        // one `_batched` entry per tuple member, like their 2-D counterparts.
+        self.declare_rt(
+            "zap_linalg_solve_batched",
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_cholesky_batched",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt("zap_linalg_qr_q_batched", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_qr_r_batched", &[p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_svd_u_batched",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_svd_s_batched",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_svd_vt_batched",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt("zap_linalg_eigvals_batched", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_eig_w_batched", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_eig_v_batched", &[p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_eigh_w_batched",
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_eigh_v_batched",
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_pinv_batched",
+            &[p.into(), f.into(), f.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_matrix_power_batched",
+            &[p.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
         // Decompositions (#927): cholesky -> L; qr -> (Q, R); svd -> (U, S, Vt).
         // Each output has its own entry point (the lowering assembles the tuple).
         // cholesky(a, upper); svd U/Vt take a full_matrices flag (#2144).

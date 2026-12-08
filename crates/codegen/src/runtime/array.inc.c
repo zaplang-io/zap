@@ -2447,47 +2447,100 @@ void *zap_array_matmul(void *ap, void *bp, int64_t out_dtype) {
     return res;
 }
 
-/* Batched matmul (#2140): two equal-rank stacks (ndim>=3) with matching leading
- * dims multiply on their last two axes, giving one (m x n) product per batch
- * entry stacked into a (leading..., m, n) result. `out_dtype` is the NEP-50
- * promotion (integer -> exact int64 accumulator, float -> double). General
- * broadcasting of unequal leading dims / a 2-D operand against a stack is a
- * recorded follow-up (decisions/stdlib/2140-linalg-stacked.md). */
+/* Batched / broadcast matmul (#2140 equal-rank; #2358 general broadcasting). Two
+ * operands of rank >= 1 (at least one a stack, rank > 2) multiply on their last
+ * two axes with NumPy's matmul rules:
+ *   - a 1-D `a` is promoted to a row (1, k), a 1-D `b` to a column (k, 1); the
+ *     promoted singleton axis is dropped from the result (as the 2-D kernel does);
+ *   - the remaining leading ("batch") axes broadcast per NumPy — a missing or
+ *     size-1 axis is stretched, an incompatible pair raises ValueError.
+ * The result shape is `broadcast(batch_a, batch_b) + [m if !a1d] + [n if !b1d]`.
+ * `out_dtype` is the NEP-50 promotion (integer -> exact int64 accumulator, float
+ * -> double). Always compiled (own kernels only; needs no BLAS provider). */
+#define ZAP_MM_MAXBATCH 32
 void *zap_array_matmul_batched(void *ap, void *bp, int64_t out_dtype) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t na = a->ndim, nb = b->ndim;
-    if (na != nb || na < 3)
-        zap_array_matmul_mismatch();
-    int64_t batch = 1;
-    for (int64_t d = 0; d < na - 2; d++) {
-        if (a->dims[d] != b->dims[d])
-            zap_array_matmul_mismatch();
-        batch *= a->dims[d];
-    }
-    int64_t m = a->dims[na - 2], ka = a->dims[na - 1];
-    int64_t kb = b->dims[nb - 2], n = b->dims[nb - 1];
+    int a1d = (na == 1), b1d = (nb == 1);
+    /* Effective trailing matrix dims, with 1-D promotion. */
+    int64_t m = a1d ? 1 : a->dims[na - 2];
+    int64_t ka = a1d ? a->dims[0] : a->dims[na - 1];
+    int64_t kb = b1d ? b->dims[0] : b->dims[nb - 2];
+    int64_t n = b1d ? 1 : b->dims[nb - 1];
     if (ka != kb)
         zap_array_matmul_mismatch();
-    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, na, batch * m * n);
-    for (int64_t d = 0; d < na - 2; d++)
-        zap_array_set_dim(res, d, a->dims[d]);
-    zap_array_set_dim(res, na - 2, m);
-    zap_array_set_dim(res, na - 1, n);
+    int64_t k = ka;
+    int64_t anb = a1d ? 0 : na - 2; /* batch-axis counts */
+    int64_t bnb = b1d ? 0 : nb - 2;
+    int64_t obatch = anb > bnb ? anb : bnb;
+    if (obatch > ZAP_MM_MAXBATCH)
+        zap_linalg_err("matmul: too many batch dimensions");
+    int64_t bshape[ZAP_MM_MAXBATCH], batch = 1;
+    for (int64_t oi = 0; oi < obatch; oi++) {
+        int64_t ai = oi - (obatch - anb); /* right-aligned operand axes */
+        int64_t bi = oi - (obatch - bnb);
+        int64_t ad = (ai >= 0) ? a->dims[ai] : 1;
+        int64_t bd = (bi >= 0) ? b->dims[bi] : 1;
+        int64_t od;
+        if (ad == bd || bd == 1)
+            od = ad;
+        else if (ad == 1)
+            od = bd;
+        else {
+            zap_array_matmul_mismatch();
+            od = 0; /* unreachable (matmul_mismatch raises) */
+        }
+        bshape[oi] = od;
+        batch *= od;
+    }
+    int keep_row = !a1d, keep_col = !b1d;
+    int64_t out_ndim = obatch + keep_row + keep_col;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, out_ndim, batch * m * n);
+    for (int64_t oi = 0; oi < obatch; oi++)
+        zap_array_set_dim(res, oi, bshape[oi]);
+    int64_t axc = obatch;
+    if (keep_row)
+        zap_array_set_dim(res, axc++, m);
+    if (keep_col)
+        zap_array_set_dim(res, axc++, n);
+    /* Suffix products give each operand's per-axis batch-block stride (in whole
+     * (rows x cols) matrix blocks); a broadcast (size-1) axis contributes 0. */
+    int64_t osuf[ZAP_MM_MAXBATCH + 1], asuf[ZAP_MM_MAXBATCH + 1], bsuf[ZAP_MM_MAXBATCH + 1];
+    osuf[obatch] = 1;
+    for (int64_t oi = obatch - 1; oi >= 0; oi--)
+        osuf[oi] = osuf[oi + 1] * bshape[oi];
+    asuf[anb] = 1;
+    for (int64_t ai = anb - 1; ai >= 0; ai--)
+        asuf[ai] = asuf[ai + 1] * a->dims[ai];
+    bsuf[bnb] = 1;
+    for (int64_t bi = bnb - 1; bi >= 0; bi--)
+        bsuf[bi] = bsuf[bi + 1] * b->dims[bi];
     int is_float = (out_dtype == DTYPE_F32 || out_dtype == DTYPE_F64);
-    for (int64_t bi = 0; bi < batch; bi++) {
-        int64_t ao = bi * m * ka, bo = bi * kb * n, ro = bi * m * n;
+    int64_t ablk = m * k, bblk = k * n, rblk = m * n;
+    for (int64_t lin = 0; lin < batch; lin++) {
+        int64_t a_lin = 0, b_lin = 0;
+        for (int64_t oi = 0; oi < obatch; oi++) {
+            int64_t idx = (lin / osuf[oi + 1]) % bshape[oi];
+            int64_t ai = oi - (obatch - anb);
+            int64_t bi = oi - (obatch - bnb);
+            if (ai >= 0 && a->dims[ai] != 1)
+                a_lin += idx * asuf[ai + 1];
+            if (bi >= 0 && b->dims[bi] != 1)
+                b_lin += idx * bsuf[bi + 1];
+        }
+        int64_t ao = a_lin * ablk, bo = b_lin * bblk, ro = lin * rblk;
         for (int64_t i = 0; i < m; i++)
             for (int64_t j = 0; j < n; j++) {
                 if (is_float) {
                     double s = 0.0;
-                    for (int64_t t = 0; t < ka; t++)
-                        s += mm_load_f(a, ao + i * ka + t) * mm_load_f(b, bo + t * n + j);
+                    for (int64_t t = 0; t < k; t++)
+                        s += mm_load_f(a, ao + i * k + t) * mm_load_f(b, bo + t * n + j);
                     arr_store_f(res, ro + i * n + j, s);
                 } else {
                     int64_t s = 0;
-                    for (int64_t t = 0; t < ka; t++)
-                        s += mm_load_i(a, ao + i * ka + t) * mm_load_i(b, bo + t * n + j);
+                    for (int64_t t = 0; t < k; t++)
+                        s += mm_load_i(a, ao + i * k + t) * mm_load_i(b, bo + t * n + j);
                     arr_store_i(res, ro + i * n + j, s);
                 }
             }
@@ -2651,6 +2704,415 @@ void *zap_linalg_inv_batched(void *ap) {
     return res;
 #else
     (void)n;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+
+/* --- #2358 stacked solvers / decompositions --------------------------------
+ * Each stacks the verified 2-D `*_impl` over the trailing two axes of a
+ * `(..., M, N)` input, one result (or result-tuple member) per matrix. The
+ * mechanism mirrors det/inv above: slice each sub-matrix, call the 2-D impl,
+ * copy the result block into the stacked output. */
+
+/* Copy the (rows x cols) block starting at element `base` of a contiguous stack
+ * into a fresh 2-D array, PRESERVING the source dtype (so an integer
+ * matrix_power stack stays exact; the LAPACK impls read any dtype via mm_load_f).
+ * A raw memcpy of `rows*cols` elements is safe because `a` is contiguous. */
+static ZapArray *zap_linalg_slice_block(ZapArray *a, int64_t base, int64_t rows, int64_t cols) {
+    size_t esz = zap_array_elem_size(a->dtype);
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(a->dtype, 2, rows * cols);
+    zap_array_set_dim(mat, 0, rows);
+    zap_array_set_dim(mat, 1, cols);
+    memcpy(mat->data, (const char *)a->data + (size_t)(a->off + base) * esz,
+           (size_t)(rows * cols) * esz);
+    return mat;
+}
+
+#if defined(ZAP_HAVE_BLAS)
+/* Per-matrix options threaded into the batched callbacks. */
+typedef struct {
+    int64_t full;     /* svd full_matrices */
+    int upper;        /* cholesky upper / eigh UPLO-is-upper */
+    double rcond;     /* pinv */
+    double rtol;      /* pinv */
+    int64_t has_rtol; /* pinv */
+    int64_t hermitian;/* pinv */
+} zap_lin_bctx;
+typedef ZapArray *(*zap_lin_matfn)(ZapArray *mat, int64_t m, int64_t n, const zap_lin_bctx *c);
+
+/* Build a stacked result: for each of the `batch` trailing sub-matrices, call
+ * `fn` and copy its `block`-element result (whose per-matrix shape the caller
+ * supplies as `rout`/`outdims`, identical across the stack) into the output. */
+static void *zap_linalg_batched_build(ZapArray *a, int64_t out_dtype, int64_t rout,
+                                      const int64_t *outdims, zap_lin_matfn fn,
+                                      const zap_lin_bctx *c) {
+    int64_t na = a->ndim;
+    int64_t rows = a->dims[na - 2], cols = a->dims[na - 1];
+    int64_t lead = na - 2, batch = 1;
+    for (int64_t d = 0; d < lead; d++)
+        batch *= a->dims[d];
+    int64_t block = 1;
+    for (int64_t k = 0; k < rout; k++)
+        block *= outdims[k];
+    int64_t out_ndim = lead + rout;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, out_ndim, batch * block);
+    for (int64_t d = 0; d < lead; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+    for (int64_t k = 0; k < rout; k++)
+        zap_array_set_dim(res, lead + k, outdims[k]);
+    if (batch == 0)
+        return res; /* an empty leading dim -> correctly-shaped empty result */
+    size_t esz = zap_array_elem_size(out_dtype);
+    for (int64_t bi = 0; bi < batch; bi++) {
+        ZapArray *mat = zap_linalg_slice_block(a, bi * rows * cols, rows, cols);
+        ZapArray *r = fn(mat, rows, cols, c);
+        memcpy((char *)res->data + (size_t)(bi * block) * esz,
+               (const char *)r->data + (size_t)r->off * esz, (size_t)block * esz);
+    }
+    return res;
+}
+
+static ZapArray *zlb_cholesky(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)cols;
+    return (ZapArray *)zap_linalg_cholesky_impl(m, rows, c->upper);
+}
+static ZapArray *zlb_qr_q(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)c;
+    return (ZapArray *)zap_linalg_qr_q_impl(m, rows, cols);
+}
+static ZapArray *zlb_qr_r(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)c;
+    return (ZapArray *)zap_linalg_qr_r_impl(m, rows, cols);
+}
+static ZapArray *zlb_svd_u(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    return (ZapArray *)zap_linalg_svd_u_impl(m, rows, cols, (int)c->full);
+}
+static ZapArray *zlb_svd_s(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)c;
+    return (ZapArray *)zap_linalg_svd_s_impl(m, rows, cols);
+}
+static ZapArray *zlb_svd_vt(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    return (ZapArray *)zap_linalg_svd_vt_impl(m, rows, cols, (int)c->full);
+}
+static ZapArray *zlb_eigvals(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)cols;
+    (void)c;
+    zap_linalg_assert_finite(m, rows * rows);
+    return (ZapArray *)zap_linalg_eigvals_impl(m, rows);
+}
+static ZapArray *zlb_eig_v(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)cols;
+    (void)c;
+    zap_linalg_assert_finite(m, rows * rows);
+    return (ZapArray *)zap_linalg_eig_v_impl(m, rows);
+}
+static ZapArray *zlb_eigh_w(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)cols;
+    zap_linalg_assert_finite(m, rows * rows);
+    return (ZapArray *)zap_linalg_eigh_w_impl(m, rows, c->upper);
+}
+static ZapArray *zlb_eigh_v(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    (void)cols;
+    zap_linalg_assert_finite(m, rows * rows);
+    return (ZapArray *)zap_linalg_eigh_v_impl(m, rows, c->upper);
+}
+static ZapArray *zlb_pinv(ZapArray *m, int64_t rows, int64_t cols, const zap_lin_bctx *c) {
+    double rel = c->has_rtol ? c->rtol : c->rcond;
+    if (c->hermitian)
+        return (ZapArray *)zap_linalg_pinv_herm_impl(m, rows, rel);
+    return (ZapArray *)zap_linalg_pinv_impl(m, rows, cols, rel);
+}
+#endif /* ZAP_HAVE_BLAS */
+
+/* Forward declaration: `zap_linalg_uplo_upper` (the UPLO string reader) is
+ * defined later with the 2-D eigh entry points, but the batched eigh entries
+ * below need it. */
+static int zap_linalg_uplo_upper(void *uplo);
+
+/* Shared entry-point validation: a stack of rank >= 3; for the square ops the
+ * trailing two axes must be equal. Returns M (rows) via `*rows`, N via `*cols`. */
+static void zap_linalg_batched_dims(ZapArray *a, const char *op, int square, int64_t *rows,
+                                    int64_t *cols) {
+    int64_t na = a->ndim;
+    if (na < 3) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "linalg.%s: expected a stack of matrices (rank >= 3)", op);
+        zap_linalg_err(msg);
+    }
+    *rows = a->dims[na - 2];
+    *cols = a->dims[na - 1];
+    if (square && *rows != *cols) {
+        char msg[96];
+        snprintf(msg, sizeof msg, "linalg.%s: expected a stack of square matrices", op);
+        zap_linalg_err(msg);
+    }
+}
+
+void *zap_linalg_cholesky_batched(void *ap, int64_t upper) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "cholesky", 1, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, (int)upper, 0, 0, 0, 0};
+    int64_t od[2] = {n, n};
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_cholesky, &c);
+#else
+    (void)upper;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_qr_q_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "qr", 0, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, 0, 0, 0, 0, 0};
+    int64_t k = m < n ? m : n, od[2] = {m, k};
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_qr_q, &c);
+#else
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_qr_r_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "qr", 0, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, 0, 0, 0, 0, 0};
+    int64_t k = m < n ? m : n, od[2] = {k, n};
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_qr_r, &c);
+#else
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_svd_u_batched(void *ap, int64_t full) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "svd", 0, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {full, 0, 0, 0, 0, 0};
+    int64_t k = m < n ? m : n, uc = full ? m : k, od[2] = {m, uc};
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_svd_u, &c);
+#else
+    (void)full;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_svd_s_batched(void *ap, int64_t full) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "svd", 0, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {full, 0, 0, 0, 0, 0};
+    int64_t k = m < n ? m : n, od[1] = {k};
+    return zap_linalg_batched_build(a, DTYPE_F64, 1, od, zlb_svd_s, &c);
+#else
+    (void)full;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_svd_vt_batched(void *ap, int64_t full) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "svd", 0, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {full, 0, 0, 0, 0, 0};
+    int64_t k = m < n ? m : n, vr = full ? n : k, od[2] = {vr, n};
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_svd_vt, &c);
+#else
+    (void)full;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_eigvals_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "eigvals", 1, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, 0, 0, 0, 0, 0};
+    int64_t od[1] = {n};
+    return zap_linalg_batched_build(a, DTYPE_COMPLEX, 1, od, zlb_eigvals, &c);
+#else
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_eig_w_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "eig", 1, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, 0, 0, 0, 0, 0};
+    int64_t od[1] = {n};
+    return zap_linalg_batched_build(a, DTYPE_COMPLEX, 1, od, zlb_eigvals, &c);
+#else
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_eig_v_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "eig", 1, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, 0, 0, 0, 0, 0};
+    int64_t od[2] = {n, n};
+    return zap_linalg_batched_build(a, DTYPE_COMPLEX, 2, od, zlb_eig_v, &c);
+#else
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_eigh_w_batched(void *ap, void *uplo) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "eigh", 1, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, zap_linalg_uplo_upper(uplo), 0, 0, 0, 0};
+    int64_t od[1] = {n};
+    return zap_linalg_batched_build(a, DTYPE_F64, 1, od, zlb_eigh_w, &c);
+#else
+    (void)uplo;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_eigh_v_batched(void *ap, void *uplo) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_batched_dims(a, "eigh", 1, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, zap_linalg_uplo_upper(uplo), 0, 0, 0, 0};
+    int64_t od[2] = {n, n};
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_eigh_v, &c);
+#else
+    (void)uplo;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+void *zap_linalg_pinv_batched(void *ap, double rcond, double rtol, int64_t has_rtol,
+                              int64_t hermitian) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    /* Hermitian pinv is square; the general pinv accepts any (M, N). */
+    zap_linalg_batched_dims(a, "pinv", hermitian ? 1 : 0, &m, &n);
+#if defined(ZAP_HAVE_BLAS)
+    zap_lin_bctx c = {0, 0, rcond, rtol, has_rtol, hermitian};
+    int64_t od[2] = {n, m}; /* pinv of (M, N) is (N, M) */
+    return zap_linalg_batched_build(a, DTYPE_F64, 2, od, zlb_pinv, &c);
+#else
+    (void)rcond;
+    (void)rtol;
+    (void)has_rtol;
+    (void)hermitian;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+
+/* Stacked solve (#2358): a is (..., M, M); b is a stack of vectors (..., M) when
+ * `b.ndim == a.ndim - 1` (the Array-API / NumPy 2.0 rule), else a stack of RHS
+ * matrices (..., M, K). The leading ("batch") axes of a and b broadcast per
+ * NumPy; the result is `broadcast(batch_a, batch_b) + (M,)` (vector) or
+ * `+ (M, K)` (matrix). A lone 1-D b against a stack is rejected (NumPy 2.0
+ * removed that implicit broadcast). */
+void *zap_linalg_solve_batched(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t na = a->ndim, nb = b->ndim;
+    /* `a` is the (…, M, M) coefficient stack (rank >= 2; it may be a single 2-D
+     * matrix broadcast against a stacked `b`). */
+    if (na < 2 || a->dims[na - 1] != a->dims[na - 2])
+        zap_linalg_err("linalg.solve: 'a' must be a square matrix or a stack of them");
+    int64_t M = a->dims[na - 1];
+    int vector = (nb == na - 1);
+    if (!vector && nb < 2)
+        zap_linalg_err("linalg.solve: 'b' has too few dimensions for a stacked solve "
+                       "(a stack of vectors needs b.ndim == a.ndim - 1)");
+    int64_t Mb = vector ? b->dims[nb - 1] : b->dims[nb - 2];
+    int64_t K = vector ? 1 : b->dims[nb - 1];
+    if (Mb != M)
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("linalg.solve: a and b shapes are not aligned", 44));
+    int64_t anb = na - 2;
+    int64_t bnb = vector ? nb - 1 : nb - 2;
+    int64_t obatch = anb > bnb ? anb : bnb;
+    if (obatch > ZAP_MM_MAXBATCH)
+        zap_linalg_err("linalg.solve: too many batch dimensions");
+    int64_t bshape[ZAP_MM_MAXBATCH], batch = 1;
+    for (int64_t oi = 0; oi < obatch; oi++) {
+        int64_t ai = oi - (obatch - anb);
+        int64_t bi = oi - (obatch - bnb);
+        int64_t ad = (ai >= 0) ? a->dims[ai] : 1;
+        int64_t bd = (bi >= 0) ? b->dims[bi] : 1;
+        int64_t od;
+        if (ad == bd || bd == 1)
+            od = ad;
+        else if (ad == 1)
+            od = bd;
+        else {
+            zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                            zap_str_new("linalg.solve: a and b shapes are not aligned", 44));
+            od = 0;
+        }
+        bshape[oi] = od;
+        batch *= od;
+    }
+    int64_t out_ndim = obatch + (vector ? 1 : 2);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, out_ndim, batch * M * K);
+    for (int64_t oi = 0; oi < obatch; oi++)
+        zap_array_set_dim(res, oi, bshape[oi]);
+    zap_array_set_dim(res, obatch, M);
+    if (!vector)
+        zap_array_set_dim(res, obatch + 1, K);
+    if (batch == 0)
+        return res;
+#if defined(ZAP_HAVE_BLAS)
+    int64_t osuf[ZAP_MM_MAXBATCH + 1], asuf[ZAP_MM_MAXBATCH + 1], bsuf[ZAP_MM_MAXBATCH + 1];
+    osuf[obatch] = 1;
+    for (int64_t oi = obatch - 1; oi >= 0; oi--)
+        osuf[oi] = osuf[oi + 1] * bshape[oi];
+    asuf[anb] = 1;
+    for (int64_t ai = anb - 1; ai >= 0; ai--)
+        asuf[ai] = asuf[ai + 1] * a->dims[ai];
+    bsuf[bnb] = 1;
+    for (int64_t bi = bnb - 1; bi >= 0; bi--)
+        bsuf[bi] = bsuf[bi + 1] * b->dims[bi];
+    int64_t ablk = M * M, bblk = M * K, rblk = M * K;
+    for (int64_t lin = 0; lin < batch; lin++) {
+        int64_t a_lin = 0, b_lin = 0;
+        for (int64_t oi = 0; oi < obatch; oi++) {
+            int64_t idx = (lin / osuf[oi + 1]) % bshape[oi];
+            int64_t ai = oi - (obatch - anb);
+            int64_t bi = oi - (obatch - bnb);
+            if (ai >= 0 && a->dims[ai] != 1)
+                a_lin += idx * asuf[ai + 1];
+            if (bi >= 0 && b->dims[bi] != 1)
+                b_lin += idx * bsuf[bi + 1];
+        }
+        ZapArray *aMat = zap_linalg_slice_block(a, a_lin * ablk, M, M);
+        ZapArray *bMat = vector ? (ZapArray *)zap_array_new(DTYPE_F64, M)
+                                : (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, M * K);
+        if (!vector) {
+            zap_array_set_dim(bMat, 0, M);
+            zap_array_set_dim(bMat, 1, K);
+        }
+        for (int64_t i = 0; i < M * K; i++)
+            arr_store_f(bMat, i, mm_load_f(b, b_lin * bblk + i));
+        ZapArray *x = (ZapArray *)zap_linalg_solve_impl(aMat, bMat, M, K, vector);
+        for (int64_t i = 0; i < M * K; i++)
+            arr_store_f(res, lin * rblk + i, mm_load_f(x, i));
+    }
+    return res;
+#else
     zap_linalg_need_provider();
     return NULL;
 #endif
@@ -3107,6 +3569,33 @@ void *zap_linalg_matrix_power(void *ap, int64_t p, int64_t out_dtype) {
             base = zap_array_matmul(base, base, out_dtype);
     }
     return result;
+}
+/* matrix_power over a stack (..., M, M) -> same-shape stack (#2358). Always
+ * compiled: a non-negative power is pure matmul (no provider); a negative power
+ * raises through `zap_linalg_inv` on a provider-less build. The slice preserves
+ * the source dtype so an integer stack stays exact (as the 2-D path does). */
+void *zap_linalg_matrix_power_batched(void *ap, int64_t p, int64_t out_dtype) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t na = a->ndim;
+    if (na < 3 || a->dims[na - 1] != a->dims[na - 2])
+        zap_linalg_err("linalg.matrix_power: expected a stack of square matrices");
+    int64_t n = a->dims[na - 1], lead = na - 2, batch = 1;
+    for (int64_t d = 0; d < lead; d++)
+        batch *= a->dims[d];
+    int64_t block = n * n;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, na, batch * block);
+    for (int64_t d = 0; d < na; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+    if (batch == 0)
+        return res;
+    size_t esz = zap_array_elem_size(out_dtype);
+    for (int64_t bi = 0; bi < batch; bi++) {
+        ZapArray *mat = zap_linalg_slice_block(a, bi * block, n, n);
+        ZapArray *r = (ZapArray *)zap_linalg_matrix_power(mat, p, out_dtype);
+        memcpy((char *)res->data + (size_t)(bi * block) * esz,
+               (const char *)r->data + (size_t)r->off * esz, (size_t)block * esz);
+    }
+    return res;
 }
 
 /* --- #2148 public entry points: slogdet / svdvals / matrix_rank / cond, and
