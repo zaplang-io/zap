@@ -21,16 +21,12 @@ use zapc_syntax::span::Span;
 /// [`Ty::List`]). Downstream names it as `zapc_sema_types::Dtype`.
 pub use zapc_ir_core::Dtype;
 
-/// Which streaming-crypto context family an opaque [`Ty::CryptoCtx`] handle
-/// belongs to (#1942). Two handles of different kinds are distinct types (an
-/// HMAC context cannot stand in for a hash context and vice versa), which is
-/// what lets a single opaque-handle mechanism cover both without letting one be
-/// mistaken for the other. `Hmac` is the HMAC streaming context
-/// (`crypto.hmac_new`); the streaming-hash context (`crypto.sha256_new`, #1934)
-/// is a separate kind, to be added when that sibling bug is fixed.
+/// The distinct families of opaque streaming-crypto contexts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CryptoCtxKind {
-    /// A streaming HMAC context (`crypto.hmac_new(hash_name, key)`).
+    /// A streaming message digest.
+    Hash,
+    /// A streaming HMAC context.
     Hmac,
 }
 
@@ -257,24 +253,8 @@ pub enum Ty {
     /// reflection over a `Type` are deliberately out of v1 scope (later #1383
     /// follow-ups); the descriptor substrate leaves a clean seam for them.
     TypeHandle,
-    /// An **opaque streaming-crypto context handle** (#1942): the value
-    /// `crypto.hmac_new` returns, consumed only by `crypto.hmac_update` /
-    /// `hmac_digest` / `hmac_hexdigest`. Previously these handles were typed as
-    /// plain [`Ty::Bytes`], so (a) any `bytes`/`str`/`int`/other value was
-    /// silently accepted where a context was expected — the runtime then cast
-    /// the raw payload straight to its C context struct and read out of bounds —
-    /// and (b) the handle *was* the raw context buffer, which stores the key
-    /// (`key XOR opad`) inline, so ordinary `bytes` operations (`h[a:b]`,
-    /// `bytes(h)`, `print(h)`, …) read the key back out.
-    ///
-    /// Modeling the handle as a **distinct, non-forgeable reference type** closes
-    /// both: no other type is [`assignable`] to it (only `Unknown`/`Py` wildcards
-    /// and an identical handle), so a forged value is a compile error, and it
-    /// exposes **no** `bytes`/`str` operations and does not bridge to any AST
-    /// annotation ([`Ty::to_ast_type`] returns `None`), so the key material can
-    /// never be sliced, decoded, or printed out. The [`CryptoCtxKind`] keeps the
-    /// handle families distinct (an HMAC context is not a hash context), so the
-    /// one mechanism also covers the streaming-hash handle (#1934).
+    /// A GC-managed streaming-crypto context. Its family is checked at each
+    /// seam call. There is no source annotation or byte-buffer interface.
     CryptoCtx(CryptoCtxKind),
     /// A **raw, non-GC C pointer** `cptr[T]` (C FFI, FFI-2 / #542,
     /// `docs/design/c-ffi.md` §4): the Zap spelling of a C `T*`. Unlike every Zap
@@ -563,6 +543,7 @@ impl Ty {
             // The opaque HMAC handle (#1942) names the surface it comes from, so
             // a rejection diagnostic reads "found HMAC context handle" rather
             // than an internal spelling.
+            Ty::CryptoCtx(CryptoCtxKind::Hash) => "hash context handle".into(),
             Ty::CryptoCtx(CryptoCtxKind::Hmac) => "HMAC context handle".into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
@@ -990,6 +971,11 @@ fn cptr_pointee_compatible(a: &Ty, b: &Ty) -> bool {
 pub fn assignable(from: &Ty, to: &Ty) -> bool {
     if from == to {
         return true;
+    }
+    // Preserve the context family even through assignment to an inferred
+    // binding. Dynamic and erased values cannot acquire a context type.
+    if matches!(from, Ty::CryptoCtx(_)) || matches!(to, Ty::CryptoCtx(_)) {
+        return false;
     }
     // Numeric arrays (#2291, RFC #2290). This is the ONLY place #2291 adds a new
     // diagnostic, and it fires in exactly ONE shape: two arrays whose dtypes are

@@ -22,7 +22,7 @@ mod argparse;
 mod base64;
 mod bisect;
 mod concurrent;
-mod crypto;
+pub(super) mod crypto;
 mod datetime;
 mod decimal;
 mod ffi;
@@ -144,6 +144,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     threading::MODULE_CONST,
     os::MODULE_CONST,
     uuid::MODULE_CONST,
+    crypto::MODULE_CONST,
     zlib::MODULE_CONST,
 ];
 

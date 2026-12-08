@@ -16,8 +16,8 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::ModuleCheck;
-use crate::{assignable, expr_span, Checker, Ty};
+use super::{crypto::expect_digest_data, ModuleCheck};
+use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "hash",
@@ -37,17 +37,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     checker.infer(&a.value);
                 }
             } else {
-                let t = checker.infer(&args[0].value);
-                if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
-                    checker.error(
-                        ErrorCode::ZAP4024,
-                        format!(
-                            "hash.crc32c() expects a str or bytes argument, found {}",
-                            t.display()
-                        ),
-                        expr_span(&args[0].value),
-                    );
-                }
+                expect_digest_data(checker, "hash.crc32c", &args[0]);
             }
             Some(Ty::Uint32)
         }

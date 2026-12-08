@@ -3871,3 +3871,136 @@ def f():
         assert_code(&format!("{source}    {call}\n"), "ZAP4024");
     }
 }
+
+#[test]
+fn crypto_digest_keywords_bind_by_name() {
+    for algo in [
+        "md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_512", "blake2b",
+        "blake2s",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{algo}(data=b\"abc\")\n"
+        )));
+        assert_code(
+            &prog(&format!("    auto d = crypto.{algo}(input=b\"abc\")\n")),
+            "ZAP4023",
+        );
+        assert_code(
+            &prog(&format!(
+                "    auto d = crypto.{algo}(b\"abc\", data=b\"x\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+    let h = "    auto h = crypto.sha256_new()\n";
+    assert_ok(&prog(&format!(
+        "{h}    crypto.update(data=b\"abc\", h=h)\n    auto d = crypto.digest(h=h)\n    auto s = crypto.hexdigest(h=h)\n"
+    )));
+    for call in [
+        "update(handle=h, data=b\"x\")",
+        "digest(handle=h)",
+        "hexdigest(handle=h)",
+    ] {
+        assert_code(&prog(&format!("{h}    crypto.{call}\n")), "ZAP4023");
+    }
+}
+
+#[test]
+fn digest_input_accepts_only_text_and_byte_buffers() {
+    for function in [
+        "crypto.md5",
+        "crypto.sha1",
+        "crypto.sha224",
+        "crypto.sha256",
+        "crypto.sha384",
+        "crypto.sha512",
+        "crypto.sha3_256",
+        "crypto.sha3_512",
+        "crypto.blake2b",
+        "crypto.blake2s",
+        "hash.crc32c",
+    ] {
+        for value in ["a", "b.view()", "b", "\"abc\""] {
+            assert_ok(&prog(&format!(
+                "    bytes b = b\"abc\"\n    auto a = bytearray(b)\n    auto s = {function}(data={value})\n"
+            )));
+        }
+        for value in ["12", "True", "\"abc\".view()"] {
+            let src = prog(&format!(
+                "    bytes b = b\"abc\"\n    {function}(data={value})\n"
+            ));
+            assert_code(&src, "ZAP4024");
+        }
+    }
+    assert_ok(&prog(
+        "    bytes b = b\"abc\"\n    auto h = crypto.sha256_new()\n    crypto.update(data=bytearray(b), h=h)\n    crypto.update(h, b.view())\n",
+    ));
+    assert_code(&prog("    hash.crc32c(input=b\"abc\")\n"), "ZAP4023");
+}
+
+#[test]
+fn crypto_hash_object_keywords() {
+    for algo in ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"] {
+        assert_ok(&prog(&format!(
+            "    auto h = crypto.{algo}_new(data=b\"ab\")\n    h.update(data=b\"c\")\n"
+        )));
+        assert_code(
+            &prog(&format!("    auto h = crypto.{algo}_new(input=b\"ab\")\n")),
+            "ZAP4023",
+        );
+        assert_code(
+            &prog(&format!(
+                "    auto h = crypto.{algo}_new(usedforsecurity=False)\n"
+            )),
+            "ZAP4023",
+        );
+    }
+}
+
+#[test]
+fn sha3_and_shake_keywords_and_input_types() {
+    for name in ["sha3_224", "sha3_384"] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{name}(data=bytearray())\n"
+        )));
+        assert_code(
+            &prog(&format!("    crypto.{name}(input=b\"abc\")\n")),
+            "ZAP4023",
+        );
+    }
+    for name in ["shake_128", "shake_256"] {
+        assert_ok(&prog(&format!(
+            "    bytes b = b\"abc\"\n    str s = crypto.{name}(length=16, data=b.view())\n"
+        )));
+        for (args, code) in [
+            ("b\"abc\"", "ZAP4025"),
+            ("b\"abc\", 2, 3", "ZAP4025"),
+            ("b\"abc\", len=16", "ZAP4023"),
+            ("b\"abc\", length=\"16\"", "ZAP4024"),
+            ("data=42, length=16", "ZAP4024"),
+        ] {
+            assert_code(&prog(&format!("    crypto.{name}({args})\n")), code);
+        }
+    }
+}
+
+#[test]
+fn crypto_named_and_file_digests_validate_arguments() {
+    assert_ok(&prog(
+        "    auto h = crypto.new(data=bytearray(b\"hi\"), name=\"Sha256\")\n    auto f = crypto.file_digest(digest=\"sha256\", path=\"file\")\n    auto d = f.digest()\n    auto n = h.name\n    set[str] g = crypto.algorithms_guaranteed\n    set[str] a = crypto.algorithms_available\n",
+    ));
+    for (call, code) in [
+        ("new()", "ZAP4025"),
+        ("new(data=b\"x\")", "ZAP4025"),
+        ("new(hash_name=\"sha256\")", "ZAP4023"),
+        ("new(123)", "ZAP4024"),
+        ("new(\"sha256\", None)", "ZAP4024"),
+        ("new(\"sha256\", b\"x\", b\"y\")", "ZAP4025"),
+        ("file_digest(path=\"f\")", "ZAP4025"),
+        ("file_digest(file=\"f\", digest=\"sha256\")", "ZAP4023"),
+        ("file_digest(b\"f\", \"sha256\")", "ZAP4024"),
+        ("file_digest(\"f\", 123)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    crypto.{call}\n")), code);
+    }
+}

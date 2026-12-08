@@ -8007,7 +8007,7 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else if !self.check_thread_property_store(target, value, &vt) {
+                } else if !self.check_builtin_property_store(target, value, &vt) {
                     self.infer(target);
                 }
             }
@@ -8058,7 +8058,7 @@ impl Checker {
                             }
                         }
                         Expr::Index { .. } | Expr::Attr { .. } => {
-                            if !self.check_thread_property_store(target, value, &vt) {
+                            if !self.check_builtin_property_store(target, value, &vt) {
                                 self.infer(target);
                             }
                         }
@@ -8155,7 +8155,7 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else {
+                } else if !self.reject_hash_property_store(target) {
                     self.infer(target);
                 }
             }
@@ -9017,7 +9017,27 @@ impl Checker {
         }
     }
 
-    fn check_thread_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
+    fn reject_hash_property_store(&mut self, target: &Expr) -> bool {
+        let Expr::Attr { base, name, span } = target else {
+            return false;
+        };
+        if modules::crypto::hash_attr(name).is_some()
+            && self.infer(base) == Ty::CryptoCtx(CryptoCtxKind::Hash)
+        {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!("Hash.{name} is read-only"),
+                *span,
+            );
+            return true;
+        }
+        false
+    }
+
+    fn check_builtin_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
+        if self.reject_hash_property_store(target) {
+            return true;
+        }
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
@@ -10043,6 +10063,17 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
+                if b == Ty::CryptoCtx(CryptoCtxKind::Hash) {
+                    if let Some(ty) = modules::crypto::hash_attr(name) {
+                        return ty;
+                    }
+                    self.error(
+                        ErrorCode::ZAP4065,
+                        format!("Hash has no attribute '{name}'"),
+                        *span,
+                    );
+                    return Ty::Unknown;
+                }
                 // `.name` on an enum value yields its member name (D-0018).
                 if matches!(&b, Ty::Named(n) if self.enums.contains_key(n)) && name == "name" {
                     return Ty::Str;
@@ -15855,6 +15886,9 @@ impl Checker {
         // is modeled loosely for now.
         if let Expr::Attr { base, name, span } = callee {
             let bt = self.infer(base);
+            if bt == Ty::CryptoCtx(CryptoCtxKind::Hash) {
+                return modules::crypto::check_hash_method(self, name, args, *span);
+            }
             // Built-in `arena` methods (#553, D-0158): `a.alloc(bytes, n) -> bytes`
             // and `a.new(T, ...) -> T` for a leaf `T`. Typed precisely here, before
             // the generic struct-method path, because the first argument is a *type*

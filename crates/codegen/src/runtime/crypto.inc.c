@@ -13,24 +13,25 @@
  *
  * str/bytes cross as ZapStr* (len-prefixed, binary-safe). Hex digests and raw
  * digests are returned as freshly built ZapStr objects (zap_str_new / a hex
- * helper). A streaming handle is a `bytes` value whose ZapStr `data` buffer
- * holds the hash context; hexdigest/digest finalize a COPY, so a handle may be
- * digested more than once and keeps accepting updates afterwards.
+ * helper). An opaque streaming handle contains a tagged, pointer-free context.
+ * Finalizing digests a copy, so the handle remains usable for later updates.
  * ========================================================================== */
 #include <fcntl.h> /* open, O_RDONLY (CSPRNG fallback) */
 #if defined(ZAP_PLATFORM_POSIX)
 #include <sys/random.h> /* getentropy (Windows uses BCryptGenRandom, see below)  */
 #endif
 
-#define ZAP_CRY_SHA256 0
-#define ZAP_CRY_SHA512 1
-#define ZAP_CRY_SHA1 2
-#define ZAP_CRY_MD5 3
-/* SHA-384 / SHA-224 (ticket #765): truncated SHA-512 / SHA-256 with distinct IVs
- * (FIPS 180-4 §5.3.3/§5.3.2). They reuse the SHA-512 / SHA-256 block machinery
- * verbatim — only the initial hash value and the output length differ. */
-#define ZAP_CRY_SHA384 4
-#define ZAP_CRY_SHA224 5
+/* Internal tags for the context union. SHA-384 and SHA-224 use the
+ * SHA-512 and SHA-256 block machinery with distinct initial values. */
+enum {
+    ZAP_CRY_SHA256,
+    ZAP_CRY_SHA512,
+    ZAP_CRY_SHA1,
+    ZAP_CRY_MD5,
+    ZAP_CRY_SHA384,
+    ZAP_CRY_SHA224,
+    ZAP_CRY_ALGORITHM_COUNT,
+};
 
 #define ZAP_ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 #define ZAP_ROL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
@@ -522,27 +523,29 @@ typedef struct {
     } u;
 } zap_hash_ctx;
 
+static const struct {
+    const char *name;
+    size_t digest_size;
+    size_t block_size;
+} zap_crypto_algorithms[] = {
+    [ZAP_CRY_SHA256] = {"sha256", 32, 64},
+    [ZAP_CRY_SHA512] = {"sha512", 64, 128},
+    [ZAP_CRY_SHA1] = {"sha1", 20, 64},
+    [ZAP_CRY_MD5] = {"md5", 16, 64},
+    [ZAP_CRY_SHA384] = {"sha384", 48, 128},
+    [ZAP_CRY_SHA224] = {"sha224", 28, 64},
+};
+
+_Static_assert(sizeof(zap_crypto_algorithms) / sizeof(zap_crypto_algorithms[0])
+                   == ZAP_CRY_ALGORITHM_COUNT,
+               "hash metadata must cover every algorithm");
+
 static size_t zap_crypto_digest_len(int algo) {
-    switch (algo) {
-    case ZAP_CRY_SHA256:
-        return 32;
-    case ZAP_CRY_SHA512:
-        return 64;
-    case ZAP_CRY_SHA1:
-        return 20;
-    case ZAP_CRY_MD5:
-        return 16;
-    case ZAP_CRY_SHA384:
-        return 48;
-    case ZAP_CRY_SHA224:
-        return 28;
-    default:
-        return 0;
-    }
+    return zap_crypto_algorithms[algo].digest_size;
 }
 
 static size_t zap_crypto_block_len(int algo) {
-    return (algo == ZAP_CRY_SHA512 || algo == ZAP_CRY_SHA384) ? 128 : 64;
+    return zap_crypto_algorithms[algo].block_size;
 }
 
 static void zap_hash_ctx_init(zap_hash_ctx *c, int algo) {
@@ -626,12 +629,40 @@ static void *zap_crypto_hex_str(const uint8_t *d, size_t n) {
     return s;
 }
 
-/* The hash context behind a streaming handle (#837: a `bytes` ZapStr whose inline
- * byte payload IS the pointer-free context). Re-read on each call, so a moving GC
- * relocation of the handle is observed (no allocation happens between calls to a
- * streaming op, so the raw pointer is stable within each call). */
+/* Opaque handles use the collector's inline atomic allocation. Validate the
+ * family and size before interpreting its payload as a context. */
+#define ZAP_CRYPTO_HASH_TAG UINT64_C(0x5a41504841534801)
+#define ZAP_CRYPTO_HMAC_TAG UINT64_C(0x5a4150484d414301)
+
+typedef struct {
+    uint64_t tag;
+    zap_hash_ctx state;
+} ZapHashHandle;
+
+static _Noreturn void zap_crypto_invalid_context(void) {
+    const char msg[] = "invalid streaming crypto context";
+    zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    abort();
+}
+
+static void *zap_crypto_context_payload(void *handle, size_t size, uint64_t tag) {
+    ZapStr *h = handle;
+    uint64_t actual = 0;
+    if (h && h->len == (int64_t)size) {
+        memcpy(&actual, h->data, sizeof(actual));
+        if (actual == tag) {
+            return h->data;
+        }
+    }
+    zap_crypto_invalid_context();
+}
+
 static zap_hash_ctx *zap_crypto_handle_ctx(void *h) {
-    return (zap_hash_ctx *)(void *)((ZapStr *)h)->data;
+    ZapHashHandle *handle = zap_crypto_context_payload(h, sizeof(*handle), ZAP_CRYPTO_HASH_TAG);
+    if (handle->state.algo < 0 || handle->state.algo >= ZAP_CRY_ALGORITHM_COUNT) {
+        zap_crypto_invalid_context();
+    }
+    return &handle->state;
 }
 
 static void *zap_crypto_oneshot_hex(int algo, void *data) {
@@ -664,12 +695,11 @@ void *zap_crypto_sha224(void *data) {
     return zap_crypto_oneshot_hex(ZAP_CRY_SHA224, data);
 }
 
-/* Streaming: a `bytes` handle whose inline payload IS the pointer-free context
- * (#837 one-object layout; `->data` is 8-byte aligned, which suffices for the
- * uint64-based hash state). */
-void *zap_crypto_new(int64_t algo) {
-    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_hash_ctx));
-    zap_hash_ctx_init((zap_hash_ctx *)(void *)h->data, (int)algo);
+static void *zap_crypto_wrap_hash(const zap_hash_ctx *state) {
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(ZapHashHandle));
+    ZapHashHandle *handle = (ZapHashHandle *)(void *)h->data;
+    handle->tag = ZAP_CRYPTO_HASH_TAG;
+    handle->state = *state;
     return h;
 }
 
@@ -692,6 +722,95 @@ void *zap_crypto_digest(void *handle) {
     size_t n = zap_crypto_digest_len(c->algo);
     zap_hash_ctx_final(c, out);
     return zap_str_new((const char *)out, (int64_t)n);
+}
+
+static int zap_crypto_find_digest(const ZapStr *name, int fold_ascii) {
+    for (int i = 0; i < ZAP_CRY_ALGORITHM_COUNT; ++i) {
+        const char *candidate = zap_crypto_algorithms[i].name;
+        size_t len = strlen(candidate);
+        if (name->len != (int64_t)len) {
+            continue;
+        }
+        size_t j = 0;
+        for (; j < len; ++j) {
+            unsigned char c = (unsigned char)name->data[j];
+            if (fold_ascii && c >= 'A' && c <= 'Z') {
+                c = (unsigned char)(c - 'A' + 'a');
+            }
+            if (c != (unsigned char)candidate[j]) {
+                break;
+            }
+        }
+        if (j == len) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int zap_crypto_named_digest(const ZapStr *name) {
+    int algo = zap_crypto_find_digest(name, 1);
+    if (algo >= 0) {
+        return algo;
+    }
+    const char msg[] = "crypto: unsupported hash algorithm";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    abort();
+}
+
+void *zap_crypto_new_named(void *name) {
+    zap_hash_ctx state = {0};
+    zap_hash_ctx_init(&state, zap_crypto_named_digest(name));
+    return zap_crypto_wrap_hash(&state);
+}
+
+void *zap_crypto_file_digest(void *path_value, void *name) {
+    zap_hash_ctx state = {0};
+    zap_hash_ctx_init(&state, zap_crypto_named_digest(name));
+    const char *path = zap_sys_cstr(path_value, "crypto.file_digest");
+    int fd = open(path, O_RDONLY | ZAP_O_BINARY);
+    if (fd < 0) {
+        zap_sys_fail_path("crypto.file_digest", errno, path);
+    }
+
+    uint8_t chunk[16 * 1024];
+    int read_error = 0;
+    for (;;) {
+        ssize_t count = read(fd, chunk, sizeof(chunk));
+        if (count > 0) {
+            zap_hash_ctx_update(&state, chunk, (size_t)count);
+        } else if (count == 0) {
+            break;
+        } else if (errno != EINTR) {
+            read_error = errno;
+            break;
+        }
+    }
+    if (close(fd) < 0 && !read_error) {
+        read_error = errno;
+    }
+    if (read_error) {
+        zap_sys_fail_path("crypto.file_digest", read_error, path);
+    }
+    return zap_crypto_wrap_hash(&state);
+}
+
+void *zap_crypto_hash_copy(void *handle) {
+    zap_hash_ctx state = *zap_crypto_handle_ctx(handle);
+    return zap_crypto_wrap_hash(&state);
+}
+
+void *zap_crypto_hash_name(void *handle) {
+    const char *name = zap_crypto_algorithms[zap_crypto_handle_ctx(handle)->algo].name;
+    return zap_str_new(name, (int64_t)strlen(name));
+}
+
+int64_t zap_crypto_hash_digest_size(void *handle) {
+    return (int64_t)zap_crypto_digest_len(zap_crypto_handle_ctx(handle)->algo);
+}
+
+int64_t zap_crypto_hash_block_size(void *handle) {
+    return (int64_t)zap_crypto_block_len(zap_crypto_handle_ctx(handle)->algo);
 }
 
 /* ---- HMAC (RFC 2104) ---- */
@@ -910,43 +1029,30 @@ void *zap_crypto_token_urlsafe(int64_t nbytes) {
 
 /* ---- Streaming HMAC (ticket #766) ----
  * Incremental HMAC over the self-contained hash core, mirroring the streaming
- * hash handle (`zap_crypto_new`): the handle is a `bytes` value whose buffer is
- * a pointer-free `zap_hmac_ctx`, so the precise collector traces and frees it.
+ * hash handle: the opaque handle contains a tagged, pointer-free context.
  * The inner hash context is kept fed with `ipad || data-so-far`; finalize copies
  * it (non-destructive) and applies the outer `opad` pass. Supports the SHA family
  * the hash core implements (sha1/sha224/sha256/sha384/sha512); an unknown name
  * raises a catchable ValueError (md5 is excluded, as for the KDFs). */
 typedef struct {
+    uint64_t tag;
     int32_t algo;
     size_t blk;            /* block length for this algo */
     zap_hash_ctx inner;    /* initialized with ipad, then fed input */
     uint8_t opad[128];     /* key ^ 0x5c, block-padded */
 } zap_hmac_ctx;
 
-/* Map a hash name to a self-contained hash-core algo tag, or -1 if unsupported. */
-static int zap_crypto_hash_algo_by_name(const ZapStr *name) {
-    size_t n = (size_t)name->len;
-    const char *s = name->data;
-    if (n == 6 && memcmp(s, "sha256", 6) == 0)
-        return ZAP_CRY_SHA256;
-    if (n == 6 && memcmp(s, "sha512", 6) == 0)
-        return ZAP_CRY_SHA512;
-    if (n == 6 && memcmp(s, "sha384", 6) == 0)
-        return ZAP_CRY_SHA384;
-    if (n == 6 && memcmp(s, "sha224", 6) == 0)
-        return ZAP_CRY_SHA224;
-    if (n == 4 && memcmp(s, "sha1", 4) == 0)
-        return ZAP_CRY_SHA1;
-    return -1;
-}
-
 static zap_hmac_ctx *zap_crypto_hmac_handle_ctx(void *h) {
-    return (zap_hmac_ctx *)(void *)((ZapStr *)h)->data;
+    zap_hmac_ctx *ctx = zap_crypto_context_payload(h, sizeof(*ctx), ZAP_CRYPTO_HMAC_TAG);
+    if (ctx->algo < 0 || ctx->algo >= ZAP_CRY_ALGORITHM_COUNT) {
+        zap_crypto_invalid_context();
+    }
+    return ctx;
 }
 
 void *zap_crypto_hmac_new(void *hash_name, void *key) {
-    int algo = zap_crypto_hash_algo_by_name((const ZapStr *)hash_name);
-    if (algo < 0) {
+    int algo = zap_crypto_find_digest(hash_name, 0);
+    if (algo < 0 || algo == ZAP_CRY_MD5) {
         zap_panic_typed(
             ZAP_EXC_VALUE_ERROR,
             zap_str_new("crypto.hmac_new: unsupported hash_name (use "
@@ -956,10 +1062,10 @@ void *zap_crypto_hmac_new(void *hash_name, void *key) {
                             1));
     }
     const ZapStr *k = (const ZapStr *)key;
-    /* One-object handle (#837): the pointer-free HMAC ctx lives inline in the
-     * `bytes` payload. No allocation happens below, so `k` stays put. */
+    /* The pointer-free context lives inline in the allocation. */
     ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_hmac_ctx));
     zap_hmac_ctx *c = (zap_hmac_ctx *)(void *)h->data;
+    c->tag = ZAP_CRYPTO_HMAC_TAG;
     c->algo = algo;
     size_t blk = zap_crypto_block_len(algo);
     c->blk = blk;

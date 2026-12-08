@@ -1661,11 +1661,11 @@ def c21_main():
 # and after another "d" must equal sha256("abcd").
 def c22_main():
     auto h = crypto.sha256_new()
-    crypto.update(h, "ab")
+    crypto.update(data="ab", h=h)
     crypto.update(h, "c")
+    print(crypto.hexdigest(h=h))
     print(crypto.hexdigest(h))
-    print(crypto.hexdigest(h))
-    print(len(crypto.digest(h)))
+    print(len(crypto.digest(h=h)))
     crypto.update(h, "d")
     print(crypto.hexdigest(h))
 
@@ -1719,6 +1719,235 @@ def c23_main():
 
     print("crypto.token_urlsafe: PASS")
 
+def check_digest_buffers():
+    bytes data = b"abc"
+    bytes padded = b"ZabcY"
+    auto view = padded.view(1, 4)
+    auto buf = bytearray(data)
+    assert crypto.md5(buf) == crypto.md5(data)
+    assert crypto.md5(view) == crypto.md5(data)
+    assert crypto.sha1(buf) == crypto.sha1(data)
+    assert crypto.sha1(view) == crypto.sha1(data)
+    assert crypto.sha224(buf) == crypto.sha224(data)
+    assert crypto.sha224(view) == crypto.sha224(data)
+    assert crypto.sha256(buf) == crypto.sha256(data)
+    assert crypto.sha256(view) == crypto.sha256(data)
+    assert crypto.sha384(buf) == crypto.sha384(data)
+    assert crypto.sha384(view) == crypto.sha384(data)
+    assert crypto.sha512(buf) == crypto.sha512(data)
+    assert crypto.sha512(view) == crypto.sha512(data)
+    assert crypto.sha3_256(buf) == crypto.sha3_256(data)
+    assert crypto.sha3_256(view) == crypto.sha3_256(data)
+    assert crypto.sha3_512(buf) == crypto.sha3_512(data)
+    assert crypto.sha3_512(view) == crypto.sha3_512(data)
+    assert crypto.blake2b(buf) == crypto.blake2b(data)
+    assert crypto.blake2b(view) == crypto.blake2b(data)
+    assert crypto.blake2s(buf) == crypto.blake2s(data)
+    assert crypto.blake2s(view) == crypto.blake2s(data)
+    auto h = crypto.sha256_new()
+    crypto.update(h, view)
+    crypto.update(h, buf)
+    buf[0] = 0
+    assert crypto.hexdigest(h) == crypto.sha256(b"abcabc")
+    assert crypto.sha256(buf) == crypto.sha256(b"\x00bc")
+    assert crypto.sha256(bytearray()) == crypto.sha256(b"")
+    assert crypto.sha256(padded.view(1, 1)) == crypto.sha256(b"")
+    assert hash.crc32c(view) == hash.crc32c(data)
+    assert hash.crc32c(buf) == hash.crc32c(b"\x00bc")
+    assert hash.crc32c(bytearray()) == 0
+    assert hash.crc32c(padded.view(1, 1)) == 0
+
+# CPython hashlib known answers for independently updated copies.
+def check_hash_objects():
+    bytes initial = b"ab"
+
+    auto md5 = crypto.md5_new(data=initial.view())
+    auto md5_copy = md5.copy()
+    assert md5 is not md5_copy
+    assert md5.name == "md5"
+    assert md5.digest_size == 16
+    assert md5.block_size == 64
+    assert md5.hexdigest() == "187ef4436122d1cc2f40dc2b92f0eba0"
+    md5.update(data=b"c")
+    assert md5_copy.hexdigest() == "187ef4436122d1cc2f40dc2b92f0eba0"
+    md5_copy.update(bytearray(b"d"))
+    assert md5.digest().hex() == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_copy.hexdigest() == "4911e516e5aa21d327512e0c8b197616"
+    assert md5.hexdigest() == crypto.hexdigest(md5)
+
+    auto sha1 = crypto.sha1_new(data=initial.view())
+    auto sha1_copy = sha1.copy()
+    assert sha1 is not sha1_copy
+    assert sha1.name == "sha1"
+    assert sha1.digest_size == 20
+    assert sha1.block_size == 64
+    assert sha1.hexdigest() == "da23614e02469a0d7c7bd1bdab5c9c474b1904dc"
+    sha1.update(data=b"c")
+    assert sha1_copy.hexdigest() == "da23614e02469a0d7c7bd1bdab5c9c474b1904dc"
+    sha1_copy.update(bytearray(b"d"))
+    assert sha1.digest().hex() == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_copy.hexdigest() == "cb4cc28df0fdbe0ecf9d9662e294b118092a5735"
+    assert sha1.hexdigest() == crypto.hexdigest(sha1)
+
+    auto sha224 = crypto.sha224_new(data=initial.view())
+    auto sha224_copy = sha224.copy()
+    assert sha224 is not sha224_copy
+    assert sha224.name == "sha224"
+    assert sha224.digest_size == 28
+    assert sha224.block_size == 64
+    assert sha224.hexdigest() == "db3cda86d4429a1d39c148989566b38f7bda0156296bd364ba2f878b"
+    sha224.update(data=b"c")
+    assert sha224_copy.hexdigest() == "db3cda86d4429a1d39c148989566b38f7bda0156296bd364ba2f878b"
+    sha224_copy.update(bytearray(b"d"))
+    assert sha224.digest().hex() == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    assert sha224_copy.hexdigest() == "9a7b7e67edba75ffa6c9f139c319ca3b5e9cf99cb36979d3c33bf2c8"
+    assert sha224.hexdigest() == crypto.hexdigest(sha224)
+
+    auto sha256 = crypto.sha256_new(data=initial.view())
+    auto sha256_copy = sha256.copy()
+    assert sha256 is not sha256_copy
+    assert sha256.name == "sha256"
+    assert sha256.digest_size == 32
+    assert sha256.block_size == 64
+    assert sha256.hexdigest() == "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+    sha256.update(data=b"c")
+    assert sha256_copy.hexdigest() == "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+    sha256_copy.update(bytearray(b"d"))
+    assert sha256.digest().hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_copy.hexdigest() == "a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9"
+    assert sha256.hexdigest() == crypto.hexdigest(sha256)
+
+    auto sha384 = crypto.sha384_new(data=initial.view())
+    auto sha384_copy = sha384.copy()
+    assert sha384 is not sha384_copy
+    assert sha384.name == "sha384"
+    assert sha384.digest_size == 48
+    assert sha384.block_size == 128
+    assert sha384.hexdigest() == "c7be03ba5bcaa384727076db0018e99248e1a6e8bd1b9ef58a9ec9dd4eeebb3f48b836201221175befa74ddc3d35afdd"
+    sha384.update(data=b"c")
+    assert sha384_copy.hexdigest() == "c7be03ba5bcaa384727076db0018e99248e1a6e8bd1b9ef58a9ec9dd4eeebb3f48b836201221175befa74ddc3d35afdd"
+    sha384_copy.update(bytearray(b"d"))
+    assert sha384.digest().hex() == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    assert sha384_copy.hexdigest() == "5d15bcebb965fa77926c23471c96e3a326b363f5f105c3ef17cfd033b9734fa46556f81a26bb3044d2dda50481325ef7"
+    assert sha384.hexdigest() == crypto.hexdigest(sha384)
+
+    auto sha512 = crypto.sha512_new(data=initial.view())
+    auto sha512_copy = sha512.copy()
+    assert sha512 is not sha512_copy
+    assert sha512.name == "sha512"
+    assert sha512.digest_size == 64
+    assert sha512.block_size == 128
+    assert sha512.hexdigest() == "2d408a0717ec188158278a796c689044361dc6fdde28d6f04973b80896e1823975cdbf12eb63f9e0591328ee235d80e9b5bf1aa6a44f4617ff3caf6400eb172d"
+    sha512.update(data=b"c")
+    assert sha512_copy.hexdigest() == "2d408a0717ec188158278a796c689044361dc6fdde28d6f04973b80896e1823975cdbf12eb63f9e0591328ee235d80e9b5bf1aa6a44f4617ff3caf6400eb172d"
+    sha512_copy.update(bytearray(b"d"))
+    assert sha512.digest().hex() == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    assert sha512_copy.hexdigest() == "1a9840c27a5cf22dab060cdd8a83da2b0fbcb1aeb52d4f9d3894b639083e205a5ab3f6afaeeb21b8e99b5e0fe93daafaabeef274da5d6eadcc9db36e5b6f64c4"
+    assert sha512.hexdigest() == crypto.hexdigest(sha512)
+
+# NIST SHA-3 / SHAKE vectors, also checked against CPython hashlib.
+def check_sha3_and_shake():
+    bytes padded = b"xabcx"
+    assert crypto.sha3_224(data=bytearray()) == "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7"
+    assert crypto.sha3_224(data=padded.view(1, 4)) == "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"
+    assert crypto.sha3_384(data=bytearray()) == "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
+    assert crypto.sha3_384(data=padded.view(1, 4)) == "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+
+    str shake_128_empty = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdefaee7eef47cb0fca976"
+    for n in [0, 1, 168, 169]:
+        assert crypto.shake_128(length=n, data=bytearray()) == shake_128_empty[:2 * n]
+    str shake_128_abc = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2cdd066568706f509bc1bdde58295dae3f891a9a0fca5783789a41f8611214ce612394df286a62d1a2252aa94db9c538956c717dc2bed4f232a0294c857c730aa16067ac1062f1201fb0d377cfb9cde4c63599b27f3462bba4a0ed296c801f9ff7f57302bb3076ee145f97a32ae68e76ab66c48d51675bd49acc29082f5647584e6a"
+    for n in [0, 1, 168, 169]:
+        assert crypto.shake_128(length=n, data=padded.view(1, 4)) == shake_128_abc[:2 * n]
+    auto shake_128_negative = False
+    try:
+        crypto.shake_128(b"abc", -1)
+    except ValueError:
+        shake_128_negative = True
+    assert shake_128_negative
+    for length in [16 * 1024 * 1024 + 1, 9223372036854775807]:
+        auto overflow = False
+        try:
+            crypto.shake_128(b"abc", length)
+        except OverflowError:
+            overflow = True
+        assert overflow
+
+    str shake_256_empty = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be141e96616fb13957692cc7edd0b45ae3dc07223c8e92937bef84bc0eab862853349ec75546f58fb7c2775c38462c5010d846c185c15111e595522a6bcd16cf86f3d122109e3b1fdd94"
+    for n in [0, 1, 136, 137]:
+        assert crypto.shake_256(length=n, data=bytearray()) == shake_256_empty[:2 * n]
+    str shake_256_abc = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e41385141204f329979fd3047a13c5657724ada64d2470157b3cdc288620944d78dbcddbd912993f0913f164fb2ce95131a2d09a3e6d51cbfc622720d7a75c6334e8a2d7ec71a7cc29cf"
+    for n in [0, 1, 136, 137]:
+        assert crypto.shake_256(length=n, data=padded.view(1, 4)) == shake_256_abc[:2 * n]
+    auto shake_256_negative = False
+    try:
+        crypto.shake_256(b"abc", -1)
+    except ValueError:
+        shake_256_negative = True
+    assert shake_256_negative
+    for length in [16 * 1024 * 1024 + 1, 9223372036854775807]:
+        auto overflow = False
+        try:
+            crypto.shake_256(b"abc", length)
+        except OverflowError:
+            overflow = True
+        assert overflow
+
+def check_named_and_file_digests():
+    set[str] expected = {"md5", "sha1", "sha224", "sha256", "sha384", "sha512"}
+    assert crypto.algorithms_available == expected
+    assert crypto.algorithms_guaranteed == expected
+    auto copy = crypto.algorithms_available
+    copy.add("test-only")
+    assert not "test-only" in crypto.algorithms_available
+    for name in crypto.algorithms_guaranteed:
+        auto h = crypto.new(name.upper(), b"abc")
+        assert h.name == name
+        assert h.hexdigest() == crypto.new(data=b"abc", name=name).hexdigest()
+        assert crypto.new(name).digest_size == h.digest_size
+    for name in ["", "nope", "sha3_256", "sha256\x00", "sha-256", " Sha256"]:
+        auto bad = False
+        try:
+            crypto.new(name)
+        except ValueError:
+            bad = True
+        assert bad
+
+    auto dir = fs.mkdtemp()
+    auto path = os.path_join(dir, "digest.bin")
+    try:
+        fs.write_bytes(path, b"")
+        assert crypto.file_digest(digest="SHA256", path=path).hexdigest() == crypto.sha256(b"")
+        bytes payload = b"\x00\r\n\xff" + bytes(65537) + b"end"
+        fs.write_bytes(path, payload)
+        auto digest = crypto.file_digest(path, "sha256")
+        assert digest.digest() == crypto.sha256_new(payload).digest()
+        digest.update(b"tail")
+        assert digest.hexdigest() == crypto.sha256(payload + b"tail")
+        for name in crypto.algorithms_available:
+            assert crypto.file_digest(path, name).hexdigest() == crypto.new(name, payload).hexdigest()
+
+        auto unknown = False
+        try:
+            crypto.file_digest(path, "nope")
+        except ValueError:
+            unknown = True
+        assert unknown
+        auto missing = False
+        try:
+            crypto.file_digest(os.path_join(dir, "missing"), "sha256")
+        except FileNotFoundError:
+            missing = True
+        assert missing
+        auto nul_path = False
+        try:
+            crypto.file_digest(path + "\x00", "sha256")
+        except ValueError:
+            nul_path = True
+        assert nul_path
+    finally:
+        fs.rmtree(dir)
+
 def main():
     print("== case: crypto_aead ==")
     c0_main()
@@ -1768,3 +1997,7 @@ def main():
     c22_main()
     print("== case: crypto_token_urlsafe ==")
     c23_main()
+    check_digest_buffers()
+    check_hash_objects()
+    check_sha3_and_shake()
+    check_named_and_file_digests()
