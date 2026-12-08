@@ -1,13 +1,7 @@
-//! `bisect` module — lowering facet (ticket #102, generalized #983).
-//!
-//! Emits the element-typed `zap_bisect_*_{i64,ptr,f64}` runtime calls over a
-//! sorted `ZapList[T]` handle. The list argument is a `Ptr`; the element kind
-//! (read off the list's `Ty::List(elem)`) selects the typed entry point and the
-//! runtime comparator (integer / byte-wise `str` / IEEE-float total order),
-//! mirroring `heap`'s `_i64` / `_ptr` / `_f64` suffixing. `insort_*` mutate the
-//! list in place (no result). Sema has checked the element is `Comparable`.
+//! Lower binary search and sorted insertion.
 
 use zapc_syntax::ast;
+use zapc_syntax::span::Span;
 
 use super::support::{call_ret, call_void};
 use super::ModuleLower;
@@ -41,6 +35,29 @@ fn lower(
             "bisect.{method}() expects a list argument, found {list_ty:?}"
         )));
     };
+    let (v, vt) = lowerer.expr(&args[1].value)?;
+    let lo = lower_bound(lowerer, args.get(2), 0)?;
+    let hi = lower_bound(lowerer, args.get(3), -1)?;
+    let comparison = match elem {
+        Elem::Enum(id) => enum_comparator(lowerer, id),
+        _ => None,
+    };
+    if comparison.is_some()
+        || matches!(elem, Elem::Struct(sid) if lowerer.plain_tuple_fields(sid).is_some())
+    {
+        return lower_list_search(
+            lowerer,
+            method,
+            list_val,
+            elem,
+            (v, vt),
+            lo,
+            hi,
+            args[0].span,
+        )
+        .map(Some);
+    }
+
     // `str` compares byte-wise (a `ptr` word), `f64` by total order, integer
     // widths/`bool`/`char`/enum as plain `i64` words. An **ordered value struct**
     // (one with `@derive(Ord)` or a hand-written `__cmp__`, D-0047) orders by that
@@ -82,11 +99,8 @@ fn lower(
             ))
         }
     };
-    let (v, vt) = lowerer.expr(&args[1].value)?;
     let v = lowerer.coerce(v, vt, elem.ty());
     // Bounds checks and user comparators can raise into a surrounding try.
-    let lo = lower_bound(lowerer, args.get(2), 0)?;
-    let hi = lower_bound(lowerer, args.get(3), -1)?;
     let mut cargs = vec![list_val, v, lo, hi];
     if let Some(cmpfn) = cmpfn {
         cargs.push(cmpfn);
@@ -135,4 +149,158 @@ fn lower_bound(
             Ok(lowerer.coerce(value, ty, Ty::I64))
         }
     }
+}
+
+fn enum_comparator(lowerer: &FnLower, id: u32) -> Option<String> {
+    let en = lowerer
+        .ctx
+        .enums
+        .values()
+        .find(|en| !en.is_sum && en.enum_id == id)?;
+    let symbol = format!("{}____cmp__", en.enum_name);
+    lowerer.sigs.contains_key(&symbol).then_some(symbol)
+}
+
+/// Tuple and enum comparisons use typed operations rather than decoding words
+/// in C. Keeping the probe in ZIR also keeps aggregates visible to the GC.
+#[allow(clippy::too_many_arguments)]
+fn lower_list_search(
+    lowerer: &mut FnLower,
+    method: &str,
+    list: Value,
+    elem: Elem,
+    (x, xty): (Value, Ty),
+    lo: Value,
+    hi: Value,
+    span: Span,
+) -> Result<(Value, Ty), LowerError> {
+    let left = method.ends_with("_left");
+    let element = match elem {
+        Elem::Bool => Ty::I1,
+        Elem::Char => Ty::Char,
+        _ => lowerer.elem_ty(elem),
+    };
+    if !lowerer.arg_repr_compatible(xty, element) {
+        return Err(err(format!(
+            "bisect.{method}() value does not match the sequence element type"
+        )));
+    }
+    let x = lowerer.coerce(x, xty, element);
+    call_void(lowerer, "zap_bisect_validate_lo", vec![lo], true);
+
+    let low_slot = lowerer.entry_alloca(Ty::I64);
+    let high_slot = lowerer.entry_alloca(Ty::I64);
+    lowerer.store(low_slot, lo);
+    lowerer.store(high_slot, hi);
+    let length = lowerer.new_block();
+    let test = lowerer.new_block();
+    let probe = lowerer.new_block();
+    let move_low = lowerer.new_block();
+    let move_high = lowerer.new_block();
+    let done = lowerer.new_block();
+    let minus_one = lowerer.iconst(Ty::I64, -1);
+    let omitted = compare(lowerer, CmpPred::Eq, hi, minus_one);
+    lowerer.set_term(Term::BrIf {
+        cond: omitted,
+        then_bb: length,
+        else_bb: test,
+    });
+
+    lowerer.position(length);
+    let (len, _) = call_ret(lowerer, "zap_list_len", vec![list], Ty::I64, false);
+    lowerer.store(high_slot, len);
+    lowerer.set_term(Term::Br(test));
+
+    lowerer.position(test);
+    let lo = lowerer.load(low_slot, Ty::I64);
+    let hi = lowerer.load(high_slot, Ty::I64);
+    let active = compare(lowerer, CmpPred::Lt, lo, hi);
+    lowerer.set_term(Term::BrIf {
+        cond: active,
+        then_bb: probe,
+        else_bb: done,
+    });
+
+    lowerer.position(probe);
+    // lo is non-negative and hi > lo, so neither subtraction nor addition can overflow.
+    let width = arithmetic(lowerer, BinOp::Sub, hi, lo);
+    let two = lowerer.iconst(Ty::I64, 2);
+    let half = arithmetic(lowerer, BinOp::Div, width, two);
+    let mid = arithmetic(lowerer, BinOp::Add, lo, half);
+    lowerer.emit_race_elem(list, mid, "list element", false, span);
+    let (value, _) = call_ret(
+        lowerer,
+        &format!("zap_list_get_{}", elem.val_suffix()),
+        vec![list, mid],
+        lowerer.elem_ty(elem),
+        true,
+    );
+    let (value, _) = lowerer.narrow_read_elem(value, elem);
+    let (a, b) = if left { (value, x) } else { (x, value) };
+    let less = ordered_less(lowerer, a, b, element)?;
+    let (then_bb, else_bb) = if left {
+        (move_low, move_high)
+    } else {
+        (move_high, move_low)
+    };
+    lowerer.set_term(Term::BrIf {
+        cond: less,
+        then_bb,
+        else_bb,
+    });
+
+    lowerer.position(move_low);
+    let one = lowerer.iconst(Ty::I64, 1);
+    let next = arithmetic(lowerer, BinOp::Add, mid, one);
+    lowerer.store(low_slot, next);
+    lowerer.set_term(Term::Br(test));
+
+    lowerer.position(move_high);
+    lowerer.store(high_slot, mid);
+    lowerer.set_term(Term::Br(test));
+
+    lowerer.position(done);
+    if method.starts_with("insort") {
+        let x = lowerer.coerce(x, element, elem.ty());
+        let x = lowerer.box_elem_for_store(x, elem.ty());
+        Ok(call_void(
+            lowerer,
+            &format!("zap_list_insert_{}", elem.val_suffix()),
+            vec![list, lo, x],
+            false,
+        ))
+    } else {
+        Ok((lo, Ty::I64))
+    }
+}
+
+fn ordered_less(lowerer: &mut FnLower, a: Value, b: Value, ty: Ty) -> Result<Value, LowerError> {
+    if let Ty::Enum(id) = ty {
+        if let Some(symbol) = enum_comparator(lowerer, id) {
+            let cmp = lowerer.new_value(Ty::I64);
+            lowerer.throwing_call(Some(cmp), &symbol, vec![a, b]);
+            let zero = lowerer.iconst(Ty::I64, 0);
+            return Ok(compare(lowerer, CmpPred::Lt, cmp, zero));
+        }
+    }
+    lowerer
+        .binop(ast::BinOp::Lt, a, ty, b, ty)
+        .map(|(bit, _)| bit)
+}
+
+fn arithmetic(lowerer: &mut FnLower, op: BinOp, lhs: Value, rhs: Value) -> Value {
+    let dest = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Bin { dest, op, lhs, rhs });
+    dest
+}
+
+fn compare(lowerer: &mut FnLower, pred: CmpPred, lhs: Value, rhs: Value) -> Value {
+    let dest = lowerer.new_value(Ty::I1);
+    lowerer.emit(Inst::ICmp {
+        dest,
+        pred,
+        lhs,
+        rhs,
+    });
+    dest
 }

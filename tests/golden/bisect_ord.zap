@@ -88,8 +88,56 @@ def bounds():
     assert empty[0] == 1
 
 
+enum Plain:
+    Low
+    High
+
+
+enum Reverse:
+    Low
+    High
+
+    def __cmp__(self, Reverse other) -> int64:
+        if self == other:
+            return 0
+        if self == Reverse.High:
+            return -1
+        return 1
+
+
+def check_equal[T: Comparable](list[T] xs, T x, int64 left, int64 right):
+    assert bisect.bisect_left(xs, x) == left
+    assert bisect.bisect_right(xs, x) == right
+    bisect.insort_left(xs, x)
+    bisect.insort_right(xs, x)
+    assert bisect.bisect_left(xs, x) == left
+    assert bisect.bisect_right(xs, x) == right + 2
+
+
+def ordered_elements():
+    auto bs = [b"a", b"a\x00b", b"a\x00c"]
+    assert bisect.bisect_left(bs, b"a\x00b") == 1
+    assert bisect.bisect_right(bs, b"a\x00b") == 2
+    check_equal(bs, b"a\x00b", 1, 2)
+    auto flags = [False, True, True]
+    assert bisect.bisect_right(flags, True) == 3
+    check_equal(flags, True, 1, 3)
+    auto discriminants = [Plain.Low, Plain.High]
+    assert bisect.bisect_left(discriminants, Plain.High) == 1
+    check_equal(discriminants, Plain.High, 1, 2)
+    auto overrides = [Reverse.High, Reverse.High, Reverse.Low]
+    assert bisect.bisect_right(overrides, Reverse.High) == 2
+    check_equal(overrides, Reverse.High, 0, 2)
+    auto pairs = [(1, ("a", 2)), (1, ("a", 3)), (1, ("b", 0))]
+    assert bisect.bisect_left(pairs, (1, ("a", 3))) == 1
+    assert bisect.bisect_right(pairs, (1, ("a", 3))) == 2
+    check_equal(pairs, (1, ("a", 3)), 1, 2)
+    assert (1, ("a", 2)) < (1, ("a", 3))
+
+
 def main():
     bounds()
+    ordered_elements()
     # bisect_left / bisect_right over a sorted @derive(Ord) struct list. Ordered
     # lexicographically by (x, y), so the second key matters when x ties.
     list[Pt] xs = [Pt(x=1, y=0), Pt(x=3, y=2), Pt(x=5, y=0)]

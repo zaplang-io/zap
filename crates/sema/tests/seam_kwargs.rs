@@ -3727,3 +3727,31 @@ fn bisect_bounds_and_aliases_bind_positionally_and_by_name() {
         }
     }
 }
+
+#[test]
+fn bisect_ordered_element_types_and_generic_calls() {
+    let source = r#"enum Color:
+    Red
+    Green
+
+def find[T: Comparable](list[T] a, T x) -> int64:
+    bisect.insort_left(a, x)
+    bisect.insort_right(a, x)
+    return bisect.bisect_left(a, x) + bisect.bisect_right(a, x)
+
+def main():
+    auto b = [b"a", b"b"]
+    auto t = [False, True]
+    auto e = [Color.Red, Color.Green]
+    auto p = [(1, "a"), (2, "b")]
+    print(find(b, b"b"), find(t, True), find(e, Color.Green), find(p, (1, "a")))
+    print(bisect.bisect_left(b, b"b"), bisect.bisect_right(t, True))
+    bisect.insort_left(e, Color.Red)
+    bisect.insort_right(p, (1, "b"))
+"#;
+    assert_ok(source);
+    assert_code(
+        "struct Unordered:\n    int64 id\n\ndef main():\n    list[(int64, Unordered)] xs = [(1, Unordered(id=1))]\n    bisect.bisect(xs, (1, Unordered(id=1)))\n",
+        "ZAP4024",
+    );
+}

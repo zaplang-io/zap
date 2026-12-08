@@ -20,3 +20,11 @@ length, matching CPython's built-in. The range is half-open. A negative
 `IndexError`. An empty search window returns `lo`, and list insertion
 past the end appends. `bisect` aliases `bisect_right` and `insort` aliases
 `insort_right`.
+
+## Ordered element types (#1871)
+
+Search and insertion use lexical order for bytes, including embedded zero
+bytes, and `False < True` for bools. A payload-free enum uses its backing
+order or its declared `__cmp__`. Fixed tuples of comparable fields compare
+lexicographically. These tuples also satisfy a `Comparable` generic bound
+when each field satisfies it.

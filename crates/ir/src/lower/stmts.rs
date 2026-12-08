@@ -1391,17 +1391,24 @@ impl<'a> FnLower<'a> {
                 d
             }
             Ty::Struct(sid) => {
-                // Use the struct's own `__str__`/`__repr__` when it has one;
-                // otherwise fall back to a type-name placeholder (never fail).
+                if self.plain_tuple_fields(sid).is_some() {
+                    return self
+                        .render_repr(v, t)
+                        .unwrap_or_else(|_| self.strconst("<tuple>"));
+                }
+                // Preserve best-effort diagnostics for other anonymous layouts.
+                let Some(name) = self.ctx.names.get(sid as usize) else {
+                    return self.strconst("<value>");
+                };
                 for dunder in ["__str__", "__repr__"] {
-                    let mangled = format!("{}__{}", self.ctx.names[sid as usize], dunder);
+                    let mangled = format!("{name}__{dunder}");
                     if self.sigs.contains_key(&mangled) {
                         let d = self.new_value(Ty::Ptr);
                         self.throwing_call(Some(d), &mangled, vec![v]);
                         return d;
                     }
                 }
-                self.strconst(&format!("<{}>", self.ctx.names[sid as usize]))
+                self.strconst(&format!("<{name}>"))
             }
             _ => self.strconst("<value>"),
         }

@@ -20,15 +20,20 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
     check,
 };
 
-/// Whether `t` is an element type `bisect` can order at runtime (the orderable
-/// primitives: any integer width, `float64`, `str`, `char`). `Unknown` is
-/// permissive so inference gaps do not cascade.
-fn is_bisect_comparable(t: &Ty) -> bool {
-    t.is_int()
-        || matches!(
-            t,
-            Ty::Float64 | Ty::UntypedFloat | Ty::Str | Ty::Char | Ty::Unknown
-        )
+/// Admit the scalar and lexicographic orders available to bisect.
+fn is_bisect_comparable(checker: &Checker, ty: &Ty) -> bool {
+    match ty {
+        Ty::Unknown => true,
+        Ty::Tuple(fields) => fields
+            .iter()
+            .all(|field| is_bisect_comparable(checker, field)),
+        Ty::Named(name) => {
+            checker.enums.get(name).is_some_and(|en| !en.is_sum)
+                || checker.forward_dunder_ret(ty, "__cmp__", ty) == Some(Ty::Int64)
+                || checker.bound_dunder_sig(ty, ty, "__cmp__").is_some()
+        }
+        _ => checker.primitive_satisfies_capability(ty, "Comparable"),
+    }
 }
 
 /// Check the shared `(xs: list[T], x: T)` signature: arg0 is a `list` whose
@@ -75,12 +80,12 @@ fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span:
             // (#2329), using the same `lookup_dunder` the operators use
             // (zaplang-io/zap#2339). Only an element that is neither an orderable
             // scalar nor `__cmp__`-comparable is rejected.
-            if !is_bisect_comparable(elem) && checker.lookup_dunder(elem, "__cmp__").is_none() {
+            if !is_bisect_comparable(checker, elem) {
                 checker.error(
                     ErrorCode::ZAP4024,
                     format!(
                         "bisect.{method}() needs a list of a comparable element \
-                         (integer, float64, str, char, or a value struct with \
+                         (an ordered scalar, tuple, or a value struct with \
                          @derive(Ord) / __cmp__), found list[{}]",
                         elem.display()
                     ),

@@ -1962,17 +1962,8 @@ impl Mono<'_> {
                 cap.name()
             )]),
             Type::Tuple { elems, .. } => {
-                // A tuple is `Equatable`/`Hashable` iff every element is (CPython
-                // parity, #680). It has no derived *ordering* yet, so a tuple does
-                // not satisfy `Comparable`.
-                if cap == Capability::Comparable {
-                    return Err(vec![
-                        "a tuple has no derived ordering, so it does not implement \
-                         'Comparable' (a Comparable bound needs a scalar, a tier-1 enum, \
-                         or a type providing '__cmp__' / '@derive(Ord)')"
-                            .to_string(),
-                    ]);
-                }
+                // Tuple capabilities are structural. Ordering compares the
+                // fields lexicographically (#1870).
                 for e in elems {
                     if let Err(rs) = self.type_has_capability(e, cap, visited) {
                         return Err(rs

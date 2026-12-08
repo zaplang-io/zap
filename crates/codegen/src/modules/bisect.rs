@@ -7,6 +7,7 @@ use super::Cg;
 pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let f = cg.ctx.f64_type();
+    cg.declare_rt("zap_bisect_validate_lo", &[i.into()], None);
     let p = cg.ctx.ptr_type(AddressSpace::default());
     for (suffix, value) in [
         ("i64", i.into()),
