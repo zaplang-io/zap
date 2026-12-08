@@ -9098,8 +9098,58 @@ impl Parser {
         }
     }
 
+    /// Speculatively parse a type-switch arm `case <type> <binding>:` (#2158).
+    /// The head must look like a type (a type keyword such as `int64`/`list`, or
+    /// an identifier); a type is then parsed and must be followed by a binding
+    /// identifier (`_` to discard the value). On any other shape — a bare
+    /// capture, a struct/variant pattern, an `as`-capture, a literal — the parser
+    /// is rolled back (position and any speculative errors) and `None` is
+    /// returned so the ordinary pattern grammar runs. Mirrors the
+    /// checkpoint/rollback of `try_declaration`.
+    fn try_type_pattern(&mut self, start: u32) -> Option<Pattern> {
+        let head_is_type = match self.peek() {
+            TokenKind::Keyword(k) => k.is_type(),
+            TokenKind::Ident(_) => true,
+            _ => false,
+        };
+        if !head_is_type {
+            return None;
+        }
+        let cp = (self.pos, self.errors.len());
+        let ty = self.parse_type();
+        // A type pattern iff a binding identifier follows the type.
+        if self.errors.len() == cp.1 {
+            if let TokenKind::Ident(_) = self.peek() {
+                let (bind, _) = self.ident_opt().expect("peeked an identifier");
+                let binding = if bind == "_" { None } else { Some(bind) };
+                return Some(Pattern::Type {
+                    ty,
+                    binding,
+                    span: self.span_from(start),
+                });
+            }
+        }
+        // Not a type pattern — roll back for the ordinary grammar.
+        self.pos = cp.0;
+        self.errors.truncate(cp.1);
+        None
+    }
+
     fn parse_closed_pattern(&mut self) -> Pattern {
         let start = self.peek_span().start;
+        // #2158: a type-switch arm `case <type> <binding>:` — a type followed by
+        // a binding identifier (`_` to discard). Try it speculatively, since the
+        // ordinary pattern grammar also starts with an identifier: parse a type
+        // and require a trailing binding ident; on anything else roll the parser
+        // back to the position below. This lets the type be any type the `as`
+        // cast admits (`Circle c`, `int64 n`, `str _`, `list[int64] xs`,
+        // `mod.Widget w`) while a bare name (`case Circle:` → capture), a struct
+        // pattern (`case Circle(r):`) and an enum variant (`case Day.Mon:`) still
+        // reach the grammar below, because none of them is followed by a bare
+        // binding identifier.
+        if let Some(p) = self.try_type_pattern(start) {
+            return p;
+        }
         let span = self.peek_span();
         match self.peek().clone() {
             TokenKind::Ident(name) if name == "_" => {

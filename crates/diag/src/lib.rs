@@ -808,6 +808,26 @@ define_codes! {
     ZAP5082 = 5082 : "wrong field count in pattern",
         "A variant pattern binds a different number of fields than the variant \
          has.";
+    ZAP5083 = 5083 : "type-switch over a non-`Any` scrutinee",
+        "A type pattern `case T binding:` is a type-switch over an `Any` value \
+         (#2158, ADR `decisions/lang/2158-any-type-switch.md`): it dispatches on \
+         the value's RUNTIME type descriptor. The matched value's type is already \
+         known at compile time, so the test is not a runtime decision — it is \
+         dead code or a mistake, the same reasoning as the statically-decidable \
+         `isinstance` lint (ZAP5142). Match on an `Any` value for a genuine \
+         runtime type-switch, or branch on the known type directly. (An \
+         `Unknown`/dynamic scrutinee is accepted leniently.)";
+    ZAP5084 = 5084 : "`Any` type-switch without a `_` arm",
+        "A `match` type-switch over an `Any` value has no `_` (wildcard) arm \
+         (#2158, ADR `decisions/lang/2158-any-type-switch.md`). The set of types \
+         an `Any` can hold is open (every scalar, every module's structs), so — \
+         unlike an enum `match` (ZAP5080) — the compiler cannot check it for \
+         exhaustiveness: a value whose type matches no arm silently falls through \
+         doing nothing. Add a `case _:` arm to handle the residual explicitly \
+         (even `case _: pass`). This is a non-fatal advisory warning; the program \
+         stays legal. Suppress the site with a `# noqa` (optionally `# noqa: \
+         ZAP5084`) pragma, or make it fatal in CI with `--warnings-as-errors`. \
+         Mirrors the `Any`-overuse (ZAP5141) advisory.";
     ZAP5090 = 5090 : "invalid declaration target",
         "A declaration target must be a name (or a tuple of names).";
     ZAP5091 = 5091 : "misplaced `*rest`",

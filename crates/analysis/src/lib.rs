@@ -1255,6 +1255,13 @@ impl Walk {
                 self.bind_pattern(pattern);
                 self.bind(name.clone(), *span, SymbolKind::Local);
             }
+            // #2158: a type-switch arm `case T binding:` binds `binding` (unless
+            // it is `_`, which has `binding: None`).
+            Pattern::Type {
+                binding: Some(name),
+                span,
+                ..
+            } => self.bind(name.clone(), *span, SymbolKind::Local),
             _ => {}
         }
     }

@@ -6345,6 +6345,19 @@ impl Mono<'_> {
                     span: *span,
                 })
             }
+            Pattern::Type { ty, binding, span } => {
+                // #2158: a type-switch arm. Declare the binding with the concrete
+                // (substituted) type so the arm body type-checks, and instantiate
+                // the arm type — mirroring `Stmt::Let`'s annotation handling.
+                if let Some(name) = binding {
+                    env.declare(name, CTy::Ty(self.apply_subst(ty)));
+                }
+                Ok(Pattern::Type {
+                    ty: self.rewrite_type(ty),
+                    binding: binding.clone(),
+                    span: *span,
+                })
+            }
             other => Ok(other.clone()),
         }
     }
