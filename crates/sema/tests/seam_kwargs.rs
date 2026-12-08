@@ -3755,3 +3755,49 @@ def main():
         "ZAP4024",
     );
 }
+
+#[test]
+fn bisect_key_is_keyword_only_and_checks_the_projection() {
+    let header = r#"def size(str s) -> int64:
+    return len(s)
+
+def wrong(int64 s) -> int64:
+    return s
+
+def unordered(str s) -> list[str]:
+    return [s]
+
+def two(str s, str t) -> int64:
+    return len(s) + len(t)
+
+def f():
+    auto xs = ["a", "bbb"]
+    fn(str) -> int64 closure = lambda s: len(s)
+"#;
+    for call in [
+        "bisect.bisect_left(xs, 3, key=size)",
+        "bisect.bisect_right(key=lambda s: len(s), x=3, a=xs)",
+        "bisect.bisect(xs, 3, hi=1, key=len)",
+        "bisect.insort(xs, \"cc\", key=closure)",
+        "bisect.insort_left(xs, \"cc\", lo=1, key=size)",
+        "bisect.insort_right(xs, \"cc\", key=None)",
+    ] {
+        assert_ok(&format!("{header}    {call}\n"));
+    }
+    for call in [
+        "bisect.bisect_left(xs, \"bbb\", key=size)",
+        "bisect.insort_right(xs, 3, key=size)",
+        "bisect.bisect_right(xs, 3, key=wrong)",
+        "bisect.bisect_right(xs, 3, key=unordered)",
+        "bisect.bisect_right(xs, 3, key=two)",
+        "bisect.bisect_right(xs, 3, key=123)",
+        "bisect.bisect_right(xs, 3, key=lambda s: [s])",
+        "bisect.bisect_right(xs, 3, key=lambda a, b: len(a))",
+    ] {
+        assert_code(&format!("{header}    {call}\n"), "ZAP4024");
+    }
+    assert_code(
+        &format!("{header}    bisect.bisect(xs, 3, 0, 2, size)\n"),
+        "ZAP4025",
+    );
+}

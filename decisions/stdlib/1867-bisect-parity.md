@@ -28,3 +28,11 @@ bytes, and `False < True` for bools. A payload-free enum uses its backing
 order or its declared `__cmp__`. Fixed tuples of comparable fields compare
 lexicographically. These tuples also satisfy a `Comparable` generic bound
 when each field satisfies it.
+
+## Key projection (#1869)
+
+`key` is keyword-only. It accepts a unary function, including a lambda or
+closure, or `None` to use the element ordering. A search takes an already
+projected `x`; insertion projects `x` once and inserts the original value.
+Each probe projects just the element it reads. A callback failure propagates
+before bisect performs an insertion.

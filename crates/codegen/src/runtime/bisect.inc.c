@@ -33,6 +33,10 @@ static int64_t zap_bisect_cmp(int64_t a, int64_t b, int64_t kind, void *cmpfn) {
  * through `l->data`, may still relocate, so every element access RE-READS
  * `l->data[mid]` fresh (as the loops already do). `cmpfn` is a code pointer
  * (relocation-immune). */
+int64_t zap_bisect_float_cmp(double a, double b) {
+    return zap_f64_total_cmp(a, b);
+}
+
 void zap_bisect_validate_lo(int64_t lo) {
     if (lo < 0) {
         const char msg[] = "lo must be non-negative";

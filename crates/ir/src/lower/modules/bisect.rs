@@ -1,10 +1,10 @@
 //! Lower binary search and sorted insertion.
 
-use zapc_syntax::ast;
+use zapc_syntax::ast::{self, Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::support::{call_ret, call_void};
-use super::ModuleLower;
+use super::{reorder_seam_args, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
@@ -18,15 +18,44 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    let Some(params) = zapc_syntax::seam_sigs::seam_method_params("bisect", method) else {
+        return Ok(None);
+    };
+    let mut materialized = Vec::with_capacity(args.len());
+    let mut captures = None;
+    for arg in args {
+        if arg.name.as_deref() == Some("key") {
+            let expr = match &arg.value {
+                Expr::Name(name, span)
+                    if name == "len"
+                        && lowerer.lookup(name).is_none()
+                        && !lowerer.sigs.contains_key(name) =>
+                {
+                    len_lambda(*span)
+                }
+                expr => expr.clone(),
+            };
+            if let Expr::Lambda { params, body, .. } = &expr {
+                captures = Some(lowerer.capture_lambda(params, body));
+                materialized.push(Arg {
+                    value: expr,
+                    ..arg.clone()
+                });
+                continue;
+            }
+        }
+        materialized.extend(lowerer.materialize_seam_args(std::slice::from_ref(arg), None)?);
+    }
+    let args = reorder_seam_args("bisect", method, params, &materialized);
     let method = match method {
         "bisect" => "bisect_right",
         "insort" => "insort_right",
         "bisect_left" | "bisect_right" | "insort_left" | "insort_right" => method,
         _ => return Ok(None),
     };
-    if !(2..=4).contains(&args.len()) {
+    if !(2..=5).contains(&args.len()) {
         return Err(err(format!(
-            "bisect.{method}(a, x, lo=0, hi=None) takes 2 to 4 arguments"
+            "bisect.{method}(a, x, lo=0, hi=None, *, key=None) takes 2 to 5 arguments"
         )));
     }
     let (list_val, list_ty) = lowerer.expr(&args[0].value)?;
@@ -38,11 +67,38 @@ fn lower(
     let (v, vt) = lowerer.expr(&args[1].value)?;
     let lo = lower_bound(lowerer, args.get(2), 0)?;
     let hi = lower_bound(lowerer, args.get(3), -1)?;
+    let element = lowerer.elem_read_ty(elem);
+    let key = match args.get(4).map(|arg| &arg.value) {
+        None | Some(Expr::None(_)) => None,
+        Some(expr) => {
+            let (value, ty) = if let Expr::Lambda { params, body, .. } = expr {
+                if params.len() != 1 {
+                    return Err(err("bisect key must be a unary function"));
+                }
+                let captures = captures.ok_or_else(|| err("bisect key is keyword-only"))?;
+                lowerer.finish_lambda(params, body, &[element], None, captures)?
+            } else {
+                lowerer.expr(expr)?
+            };
+            let Ty::Func(signature) = ty else {
+                return Err(err("bisect key must be a unary function"));
+            };
+            let sig = lowerer.ctx.fn_sigs.borrow().get(signature).clone();
+            if sig.params.len() != 1 || !lowerer.arg_repr_compatible(element, sig.params[0]) {
+                return Err(err(format!(
+                    "bisect key must take one {} argument",
+                    lowerer.render_ty(&element)
+                )));
+            }
+            Some((value, sig))
+        }
+    };
     let comparison = match elem {
         Elem::Enum(id) => enum_comparator(lowerer, id),
         _ => None,
     };
-    if comparison.is_some()
+    if key.is_some()
+        || comparison.is_some()
         || matches!(elem, Elem::Struct(sid) if lowerer.plain_tuple_fields(sid).is_some())
     {
         return lower_list_search(
@@ -51,6 +107,7 @@ fn lower(
             list_val,
             elem,
             (v, vt),
+            key,
             lo,
             hi,
             args[0].span,
@@ -84,7 +141,7 @@ fn lower(
                 return Err(err(format!(
                     "bisect cannot order value struct '{name}': add @derive(Ord) \
                      (or define __cmp__); bisect orders by the element's own \
-                     ordering (there is no key= on bisect)"
+                     ordering, or pass key="
                 )));
             }
             return Err(err(
@@ -170,23 +227,29 @@ fn lower_list_search(
     list: Value,
     elem: Elem,
     (x, xty): (Value, Ty),
+    key: Option<(Value, FnSig)>,
     lo: Value,
     hi: Value,
     span: Span,
 ) -> Result<(Value, Ty), LowerError> {
     let left = method.ends_with("_left");
-    let element = match elem {
-        Elem::Bool => Ty::I1,
-        Elem::Char => Ty::Char,
-        _ => lowerer.elem_ty(elem),
-    };
-    if !lowerer.arg_repr_compatible(xty, element) {
+    let insert = method.starts_with("insort");
+    let element = lowerer.elem_read_ty(elem);
+    let order = key.as_ref().map_or(element, |(_, sig)| sig.ret);
+    let target = if insert { element } else { order };
+    if !lowerer.arg_repr_compatible(xty, target) {
         return Err(err(format!(
-            "bisect.{method}() value does not match the sequence element type"
+            "bisect.{method}() value has type {}, expected {}",
+            lowerer.render_ty(&xty),
+            lowerer.render_ty(&target)
         )));
     }
-    let x = lowerer.coerce(x, xty, element);
+    let x = lowerer.coerce(x, xty, target);
     call_void(lowerer, "zap_bisect_validate_lo", vec![lo], true);
+    let needle = match (&key, insert) {
+        (Some((f, sig)), true) => project(lowerer, *f, sig, x, element),
+        _ => x,
+    };
 
     let low_slot = lowerer.entry_alloca(Ty::I64);
     let high_slot = lowerer.entry_alloca(Ty::I64);
@@ -236,8 +299,16 @@ fn lower_list_search(
         true,
     );
     let (value, _) = lowerer.narrow_read_elem(value, elem);
-    let (a, b) = if left { (value, x) } else { (x, value) };
-    let less = ordered_less(lowerer, a, b, element)?;
+    let value = match &key {
+        Some((f, sig)) => project(lowerer, *f, sig, value, element),
+        None => value,
+    };
+    let (a, b) = if left {
+        (value, needle)
+    } else {
+        (needle, value)
+    };
+    let less = ordered_less(lowerer, a, b, order)?;
     let (then_bb, else_bb) = if left {
         (move_low, move_high)
     } else {
@@ -260,7 +331,7 @@ fn lower_list_search(
     lowerer.set_term(Term::Br(test));
 
     lowerer.position(done);
-    if method.starts_with("insort") {
+    if insert {
         let x = lowerer.coerce(x, element, elem.ty());
         let x = lowerer.box_elem_for_store(x, elem.ty());
         Ok(call_void(
@@ -274,6 +345,42 @@ fn lower_list_search(
     }
 }
 
+fn len_lambda(span: Span) -> Expr {
+    let name = "$bisect_element".to_string();
+    Expr::Lambda {
+        params: vec![name.clone()],
+        body: Box::new(Expr::Call {
+            callee: Box::new(Expr::Name("len".into(), span)),
+            args: vec![Arg {
+                name: None,
+                value: Expr::Name(name, span),
+                spread: ast::ArgSpread::None,
+                span,
+            }],
+            span,
+        }),
+        span,
+    }
+}
+
+fn project(lowerer: &mut FnLower, f: Value, sig: &FnSig, value: Value, ty: Ty) -> Value {
+    let value = lowerer.coerce(value, ty, sig.params[0]);
+    let dest = lowerer.new_value(sig.ret);
+    let unwind = lowerer.landing_pads.last().copied();
+    if let Some(lp) = unwind {
+        lowerer.used_lps.insert(lp);
+    }
+    lowerer.emit(Inst::CallClosure {
+        dest: Some(dest),
+        callee: f,
+        args: vec![value],
+        params: sig.params.clone(),
+        ret: sig.ret,
+        unwind,
+    });
+    dest
+}
+
 fn ordered_less(lowerer: &mut FnLower, a: Value, b: Value, ty: Ty) -> Result<Value, LowerError> {
     if let Ty::Enum(id) = ty {
         if let Some(symbol) = enum_comparator(lowerer, id) {
@@ -282,6 +389,18 @@ fn ordered_less(lowerer: &mut FnLower, a: Value, b: Value, ty: Ty) -> Result<Val
             let zero = lowerer.iconst(Ty::I64, 0);
             return Ok(compare(lowerer, CmpPred::Lt, cmp, zero));
         }
+    }
+    if matches!(ty, Ty::F32 | Ty::F64) {
+        let a = lowerer.coerce(a, ty, Ty::F64);
+        let b = lowerer.coerce(b, ty, Ty::F64);
+        let (cmp, _) = call_ret(lowerer, "zap_bisect_float_cmp", vec![a, b], Ty::I64, false);
+        let zero = lowerer.iconst(Ty::I64, 0);
+        return Ok(compare(lowerer, CmpPred::Lt, cmp, zero));
+    }
+    if ty == Ty::I1 {
+        let a = lowerer.coerce(a, ty, Ty::I64);
+        let b = lowerer.coerce(b, ty, Ty::I64);
+        return Ok(compare(lowerer, CmpPred::Lt, a, b));
     }
     lowerer
         .binop(ast::BinOp::Lt, a, ty, b, ty)

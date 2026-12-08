@@ -9,7 +9,7 @@
 //! responsible for the list being sorted.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
@@ -40,11 +40,12 @@ fn is_bisect_comparable(checker: &Checker, ty: &Ty) -> bool {
 /// element is `Comparable`, arg1 a value assignable to that element. Both
 /// argument expressions are inferred so they are still checked.
 fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
-    if !(2..=4).contains(&args.len()) {
+    let insert = method.starts_with("insort");
+    if !(2..=5).contains(&args.len()) {
         checker.error(
             ErrorCode::ZAP4025,
             format!(
-                "bisect.{method}(a, x, lo=0, hi=None) takes 2 to 4 arguments, found {}",
+                "bisect.{method}(a, x, lo=0, hi=None, *, key=None) takes 2 to 5 arguments, found {}",
                 args.len()
             ),
             span,
@@ -80,24 +81,33 @@ fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span:
             // (#2329), using the same `lookup_dunder` the operators use
             // (zaplang-io/zap#2339). Only an element that is neither an orderable
             // scalar nor `__cmp__`-comparable is rejected.
-            if !is_bisect_comparable(checker, elem) {
+            let projection = args
+                .get(4)
+                .filter(|arg| !matches!(arg.value, Expr::None(_)));
+            let order_ty = match projection {
+                Some(arg) => check_key(checker, method, &arg.value, elem),
+                None => {
+                    if !is_bisect_comparable(checker, elem) {
+                        checker.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "bisect.{method}() needs comparable elements or key=; {} has no ordering (use @derive(Ord) / __cmp__ on a value struct)",
+                                elem.display()
+                            ),
+                            expr_span(&args[0].value),
+                        );
+                    }
+                    (**elem).clone()
+                }
+            };
+            let expected = if insert { elem } else { &order_ty };
+            if !checker.coercible(&vt, expected) {
                 checker.error(
                     ErrorCode::ZAP4024,
                     format!(
-                        "bisect.{method}() needs a list of a comparable element \
-                         (an ordered scalar, tuple, or a value struct with \
-                         @derive(Ord) / __cmp__), found list[{}]",
-                        elem.display()
-                    ),
-                    expr_span(&args[0].value),
-                );
-            } else if !assignable(&vt, elem) && !matches!(vt, Ty::Unknown) {
-                checker.error(
-                    ErrorCode::ZAP4024,
-                    format!(
-                        "bisect.{method}() value has type {} but the list holds {}",
+                        "bisect.{method}() value has type {}, expected {}",
                         vt.display(),
-                        elem.display()
+                        expected.display()
                     ),
                     expr_span(&args[1].value),
                 );
@@ -128,5 +138,57 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Unit)
         }
         _ => None,
+    }
+}
+
+fn check_key(checker: &mut Checker, method: &str, key: &Expr, elem: &Ty) -> Ty {
+    let span = expr_span(key);
+    let ret = match key {
+        Expr::Lambda { params, body, .. } if params.len() == 1 => {
+            checker.push_scope();
+            checker.declare_param(&params[0], elem.clone(), span);
+            let ret = checker.infer(body);
+            checker.pop_scope();
+            ret
+        }
+        Expr::Name(name, _)
+            if name == "len"
+                && checker.lookup(name).is_none()
+                && !checker.sigs.contains_key(name) =>
+        {
+            Ty::Int64
+        }
+        _ => match checker.infer(key) {
+            Ty::Func(sig)
+                if sig.params.len() == 1 && checker.coercible(elem, &sig.params[0].ty) =>
+            {
+                sig.ret
+            }
+            other => {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "bisect.{method}() key must be a unary function accepting {}, found {}",
+                        elem.display(),
+                        other.display()
+                    ),
+                    span,
+                );
+                return Ty::Unknown;
+            }
+        },
+    };
+    if !is_bisect_comparable(checker, &ret) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!(
+                "bisect.{method}() key must return an orderable type, found {}",
+                ret.display()
+            ),
+            span,
+        );
+        Ty::Unknown
+    } else {
+        ret
     }
 }

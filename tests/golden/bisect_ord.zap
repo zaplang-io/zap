@@ -135,7 +135,50 @@ def ordered_elements():
     assert (1, ("a", 2)) < (1, ("a", 3))
 
 
+value struct Word:
+    str text
+
+
+def word_length(Word word) -> int64:
+    return len(word.text)
+
+
+def checked_length(Word word) -> int64:
+    if word.text == "broken":
+        raise ValueError("bad word")
+    return len(word.text)
+
+
+def projections():
+    list[Word] words = [Word(text="a"), Word(text="bbb"), Word(text="ccc")]
+    assert bisect.bisect_left(words, 3, key=word_length) == 1
+    assert bisect.bisect_right(key=lambda item: len(item.text), a=words, x=3) == 3
+    auto offset = 2
+    fn(Word) -> int64 closure = lambda item: len(item.text) + offset
+    assert bisect.bisect(words, 5, key=closure) == 3
+    bisect.insort_left(words, Word(text="ddd"), key=word_length)
+    bisect.insort_right(words, Word(text="eee"), key=closure)
+    assert words[1].text == "ddd"
+    assert words[4].text == "eee"
+    assert bisect.bisect(["a", "bbb"], 3, key=len) == 2
+    try:
+        bisect.insort(words, Word(text="broken"), key=checked_length)
+        assert False
+    except ValueError:
+        assert len(words) == 5
+    words[2] = Word(text="broken")
+    try:
+        bisect.insort(words, Word(text="zzz"), key=checked_length)
+        assert False
+    except ValueError:
+        assert len(words) == 5
+        assert words[2].text == "broken"
+    list[Word] empty = []
+    assert bisect.bisect(empty, 1, key=checked_length) == 0
+
+
 def main():
+    projections()
     bounds()
     ordered_elements()
     # bisect_left / bisect_right over a sorted @derive(Ord) struct list. Ordered
