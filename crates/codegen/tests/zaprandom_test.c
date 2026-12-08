@@ -15,7 +15,7 @@ typedef struct { int64_t len; char data[]; } ZapStr;
 typedef struct { int32_t sign; uint32_t n; uint32_t limb[]; } ZapBigInt;
 typedef struct { int64_t len; int64_t *data; int64_t cap; } ZapList;
 
-enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_OVERFLOW_ERROR = 25 };
+enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_ZERO_DIVISION_ERROR = 9, ZAP_EXC_OVERFLOW_ERROR = 25 };
 static jmp_buf caught;
 static int64_t exception;
 static void *allocations[1024];
@@ -257,12 +257,58 @@ static void test_sampling(void) {
     assert(exception == ZAP_EXC_VALUE_ERROR);
 }
 
+static void test_distributions(void) {
+    zap_random_seed(NULL, 123);
+    double normal = 0.0, normal_sq = 0.0, expo = 0.0, gamma = 0.0, beta = 0.0;
+    double binomial = 0.0, sparse = 0.0, circular = 0.0;
+    enum { draws = 16000 };
+    for (int i = 0; i < draws; i++) {
+        double x = zap_random_normalvariate(NULL, 0.0, 1.0);
+        double y = zap_random_vonmisesvariate(NULL, 1.0, 2.0);
+        double t = zap_random_triangular(NULL, 3.0, -1.0, 0.0, 1);
+        assert(t >= -1.0 && t <= 3.0);
+        assert(y >= 0.0 && y < zap_random_tau);
+        normal += x;
+        normal_sq += x * x;
+        expo += zap_random_expovariate(NULL, 2.0);
+        gamma += zap_random_gammavariate(NULL, 1.5, 2.0);
+        beta += zap_random_betavariate(NULL, 0.5, 2.0);
+        binomial += (double)zap_random_binomialvariate(NULL, 1000, 0.3);
+        sparse += (double)zap_random_binomialvariate(NULL, 10000, 0.0001);
+        circular += cos(y - 1.0);
+    }
+    assert(fabs(normal / draws) < 0.04);
+    assert(fabs(normal_sq / draws - 1.0) < 0.06);
+    assert(fabs(expo / draws - 0.5) < 0.03);
+    assert(fabs(gamma / draws - 3.0) < 0.08);
+    assert(fabs(beta / draws - 0.2) < 0.02);
+    assert(fabs(binomial / draws - 300.0) < 0.8);
+    assert(fabs(sparse / draws - 1.0) < 0.05);
+    assert(circular / draws > 0.65 && circular / draws < 0.75);
+    assert(zap_random_binomialvariate(NULL, INT64_MAX, 1.0) == INT64_MAX);
+    assert(zap_random_binomialvariate(NULL, INT64_MAX, 0.0) == 0);
+    int64_t wide = zap_random_binomialvariate(NULL, INT64_MAX, 0.75);
+    assert(wide > INT64_MAX / 2 && wide < INT64_MAX);
+    assert(zap_random_vonmisesvariate(NULL, 1.0, INFINITY) == 1.0);
+    if (setjmp(caught) == 0) {
+        zap_random_paretovariate(NULL, -0.0);
+        abort();
+    }
+    assert(exception == ZAP_EXC_ZERO_DIVISION_ERROR);
+    if (setjmp(caught) == 0) {
+        zap_random_binomialvariate(NULL, 1, NAN);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+}
+
 int main(void) {
     test_randint_bounds();
     test_seed_and_snapshot();
     test_integer_draws();
     test_sequence_index();
     test_sampling();
+    test_distributions();
     for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
     return 0;
 }

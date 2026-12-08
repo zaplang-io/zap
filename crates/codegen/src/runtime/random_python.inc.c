@@ -426,3 +426,218 @@ void *zap_random_choices_indices(void *handle, int64_t len, int64_t k, void *wei
     }
     return out;
 }
+
+/* Python-style scalar distributions. Every uniform variate comes from the
+ * same source as random(), so snapshots reproduce transformed draws as well. */
+static const double zap_random_pi = 3.14159265358979323846264338327950288;
+static const double zap_random_tau = 6.28318530717958647692528676655900577;
+
+static double zap_rng_exponential(void *handle) {
+    return -log1p(-zap_random_f64(handle));
+}
+
+static double zap_rng_normal(void *handle) {
+    double angle = zap_random_tau * zap_random_f64(handle);
+    double radius = sqrt(2.0 * zap_rng_exponential(handle));
+    return radius * cos(angle);
+}
+
+double zap_random_triangular(void *handle, double low, double high, double mode, int64_t explicit_mode) {
+    double u = zap_random_f64(handle);
+    if (low == high) {
+        return low;
+    }
+    double split = explicit_mode ? (mode - low) / (high - low) : 0.5;
+    if (u > split) {
+        return high + (low - high) * sqrt((1.0 - u) * (1.0 - split));
+    }
+    return low + (high - low) * sqrt(u * split);
+}
+
+double zap_random_normalvariate(void *handle, double mu, double sigma) {
+    return mu + sigma * zap_rng_normal(handle);
+}
+
+static double zap_rng_exp_checked(double value) {
+    double result = exp(value);
+    if (isinf(result) && isfinite(value)) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random distribution exceeds float64 range");
+    }
+    return result;
+}
+
+double zap_random_lognormvariate(void *handle, double mu, double sigma) {
+    return zap_rng_exp_checked(zap_random_normalvariate(handle, mu, sigma));
+}
+
+double zap_random_expovariate(void *handle, double lambd) {
+    if (lambd == 0.0) {
+        zap_rng_error(ZAP_EXC_ZERO_DIVISION_ERROR, "random.expovariate rate must not be zero");
+    }
+    return zap_rng_exponential(handle) / lambd;
+}
+
+double zap_random_paretovariate(void *handle, double alpha) {
+    if (alpha == 0.0) {
+        zap_rng_error(ZAP_EXC_ZERO_DIVISION_ERROR, "random.paretovariate shape must not be zero");
+    }
+    return zap_rng_exp_checked(zap_rng_exponential(handle) / alpha);
+}
+
+double zap_random_weibullvariate(void *handle, double alpha, double beta) {
+    if (beta == 0.0) {
+        zap_rng_error(ZAP_EXC_ZERO_DIVISION_ERROR, "random.weibullvariate shape must not be zero");
+    }
+    double x = zap_rng_exponential(handle);
+    if (x == 0.0 && beta < 0.0) {
+        zap_rng_error(ZAP_EXC_ZERO_DIVISION_ERROR, "random.weibullvariate drew zero with a negative shape");
+    }
+    return alpha * pow(x, 1.0 / beta);
+}
+
+/* Marsaglia and Tsang's acceptance test for the unit-scale gamma law. Keeping
+ * the sample in log space gives useful beta draws even when both gamma values
+ * would underflow. Raise a shape below 1 by one, then apply the power transform. */
+static double zap_rng_loggamma(void *handle, double alpha) {
+    if (isinf(alpha)) {
+        return INFINITY;
+    }
+    double boost = 0.0;
+    if (alpha < 1.0) {
+        boost = -zap_rng_exponential(handle) / alpha;
+        alpha += 1.0;
+    }
+    double d = alpha - 1.0 / 3.0;
+    double c = (1.0 / 3.0) / sqrt(d);
+    for (;;) {
+        double x = zap_rng_normal(handle);
+        double shifted = c * x;
+        if (shifted <= -1.0) {
+            continue;
+        }
+        double log_v = 3.0 * log1p(shifted);
+        double u = zap_random_f64(handle);
+        double square = x * x;
+        if (u < 1.0 - 0.0331 * square * square ||
+            log(u) < 0.5 * square + d * (log_v - expm1(log_v))) {
+            return log(d) + log_v + boost;
+        }
+    }
+}
+
+double zap_random_gammavariate(void *handle, double alpha, double beta) {
+    if (!(alpha > 0.0 && beta > 0.0)) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.gammavariate shape and scale must be positive");
+    }
+    if (isinf(beta)) {
+        return INFINITY;
+    }
+    return exp(zap_rng_loggamma(handle, alpha) + log(beta));
+}
+
+static double zap_rng_beta(void *handle, double alpha, double beta) {
+    double a = zap_rng_loggamma(handle, alpha);
+    double b = zap_rng_loggamma(handle, beta);
+    if (isinf(a) && a == b) {
+        if (a > 0.0) {
+            return 0.5;
+        }
+        /* Both tiny shapes underflowed in the log transform. To float64
+         * precision the beta law is concentrated at its two endpoints. */
+        double ratio = alpha >= beta ? 1.0 / (1.0 + beta / alpha)
+                                     : (alpha / beta) / (1.0 + alpha / beta);
+        return zap_random_f64(handle) < ratio ? 1.0 : 0.0;
+    }
+    return 1.0 / (1.0 + exp(b - a));
+}
+
+double zap_random_betavariate(void *handle, double alpha, double beta) {
+    if (!(alpha > 0.0 && beta > 0.0)) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.betavariate shapes must be positive");
+    }
+    return zap_rng_beta(handle, alpha, beta);
+}
+
+double zap_random_vonmisesvariate(void *handle, double mu, double kappa) {
+    if (kappa <= 1e-6) {
+        return zap_random_tau * zap_random_f64(handle);
+    }
+    if (isnan(kappa) || !isfinite(mu)) {
+        return NAN;
+    }
+    double angle = 0.0;
+    if (!isinf(kappa)) {
+        /* Fisher's circular rejection method. Compute r-1 and 1-cos(theta)
+         * directly to avoid cancellation for large concentration. */
+        double s = 0.5 / kappa;
+        double delta = s + s * s / (hypot(1.0, s) + 1.0);
+        for (;;) {
+            double z = cos(zap_random_pi * zap_random_f64(handle));
+            double denom = delta + (1.0 + z);
+            double d = z / denom;
+            double u = zap_random_f64(handle);
+            if (u < 1.0 - d * d || (d > -700.0 && u <= (1.0 - d) * exp(d))) {
+                angle = 2.0 * asin(sqrt(fmin(1.0, 0.5 * delta * (1.0 - z) / denom)));
+                break;
+            }
+        }
+        if (zap_random_f64(handle) < 0.5) {
+            angle = -angle;
+        }
+    }
+    double result = fmod(mu + angle, zap_random_tau);
+    if (result < 0.0) {
+        result += zap_random_tau;
+    }
+    return result == zap_random_tau ? 0.0 : result;
+}
+
+int64_t zap_random_binomialvariate(void *handle, int64_t n, double p) {
+    if (n < 0 || !(p >= 0.0 && p <= 1.0)) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.binomialvariate needs n >= 0 and 0 <= p <= 1");
+    }
+    int64_t trials = n;
+    int64_t hits = 0;
+    int complement = p > 0.5;
+    if (complement) {
+        p = 1.0 - p;
+    }
+
+    /* Split the trials around the median order statistic of n uniforms. Its
+     * beta law lets us discard about half the trials at each step. Conditional
+     * on the split point, the rest are still uniform in the selected interval. */
+    while (n > 64 && (double)n * p >= 16.0) {
+        int64_t middle = n / 2 + 1;
+        double pivot = zap_rng_beta(handle, (double)middle, (double)(n - middle + 1));
+        if (pivot <= p) {
+            hits += middle;
+            n -= middle;
+            p = (p - pivot) / (1.0 - pivot);
+        } else {
+            n = middle - 1;
+            p /= pivot;
+        }
+    }
+    if (p >= 1.0) {
+        hits += n;
+    } else if (p > 0.0) {
+        if (n <= 64) {
+            for (int64_t i = 0; i < n; i++) {
+                hits += zap_random_f64(handle) < p;
+            }
+        } else {
+            /* Sparse successes: jump over a geometrically distributed number
+             * of failures. The comparison before the cast also covers overflow. */
+            double rate = -log1p(-p);
+            while (n > 0) {
+                double gap = floor(zap_rng_exponential(handle) / rate);
+                if (gap >= (double)n) {
+                    break;
+                }
+                n -= (int64_t)gap + 1;
+                hits++;
+            }
+        }
+    }
+    return complement ? trials - hits : hits;
+}

@@ -141,8 +141,36 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             require_list(checker, "shuffle", args, span);
             Some(Ty::Unit)
         }
-        _ => None,
+        _ => check_distribution(checker, method, args, span),
     }
+}
+
+fn check_distribution(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    let (min, max) = match method {
+        "triangular" => (0, 3),
+        "gauss" | "normalvariate" | "binomialvariate" => (0, 2),
+        "expovariate" => (0, 1),
+        "paretovariate" => (1, 1),
+        "lognormvariate" | "gammavariate" | "betavariate" | "weibullvariate"
+        | "vonmisesvariate" => (2, 2),
+        _ => return None,
+    };
+    check_seam_arity(checker, "random", method, args.len(), min, max, span);
+    for (i, arg) in args.iter().enumerate() {
+        if method == "binomialvariate" && i == 0 {
+            require_type(checker, method, arg, fits_i64, "an integer trial count");
+        } else if !(method == "triangular"
+            && i == 2
+            && matches!(arg.value, zapc_syntax::ast::Expr::None(_)))
+        {
+            require_type(checker, method, arg, is_real, "a real number");
+        }
+    }
+    Some(if method == "binomialvariate" {
+        Ty::Int64
+    } else {
+        Ty::Float64
+    })
 }
 
 fn check_sampling(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Ty {

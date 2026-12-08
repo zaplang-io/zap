@@ -4127,3 +4127,35 @@ fn random_sampling_enforces_keyword_only_options_and_weight_types() {
         assert_code(&prog(&format!("    {call}")), code);
     }
 }
+
+#[test]
+fn random_distributions_bind_python_parameter_names_and_defaults() {
+    assert_ok(&prog(
+        r#"    float64 a = random.triangular()
+    float64 b = random.triangular(mode=None, high=2)
+    float64 c = random.gauss(sigma=2)
+    float64 d = random.normalvariate(mu=1)
+    float64 e = random.lognormvariate(sigma=2, mu=1)
+    float64 f = random.expovariate(lambd=5)
+    float64 g = random.gammavariate(beta=4, alpha=3)
+    float64 h = random.betavariate(beta=4, alpha=3)
+    float64 i = random.paretovariate(alpha=3)
+    float64 j = random.weibullvariate(beta=4, alpha=3)
+    float64 l = random.vonmisesvariate(kappa=1, mu=2)
+    int64 first = random.binomialvariate()
+    int64 second = random.binomialvariate(p=0.2)
+"#,
+    ));
+    for (call, code) in [
+        ("random.gauss(scale=1)", "ZAP4023"),
+        ("random.normalvariate(1, mu=2)", "ZAP4023"),
+        ("random.gammavariate(alpha=1)", "ZAP4025"),
+        ("random.lognormvariate()", "ZAP4025"),
+        ("random.paretovariate(None)", "ZAP4024"),
+        ("random.triangular(high=\"10\")", "ZAP4024"),
+        ("random.binomialvariate(n=2.5)", "ZAP4024"),
+        ("random.binomialvariate(p=b\"x\")", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}

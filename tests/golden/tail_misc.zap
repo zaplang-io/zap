@@ -781,6 +781,65 @@ def check_random_sampling():
     except ValueError:
         pass
 
+def check_random_distributions():
+    assert random.triangular(high=7, low=7, mode=None) == 7.0
+    assert random.gauss(mu=6, sigma=0) == 6.0
+    assert random.normalvariate(sigma=0) == 0.0
+    assert random.lognormvariate(0, 0) == 1.0
+    assert random.expovariate(lambd=-2) <= 0.0
+    assert random.paretovariate(3) >= 1.0
+    assert random.weibullvariate(2, 3) >= 0.0
+    assert random.binomialvariate(n=7, p=1) == 7
+    assert random.binomialvariate(7, 0) == 0
+    random.seed(3)
+    auto saved = random.getstate()
+    float64 g = random.gauss()
+    float64 b = random.betavariate(0.5, 2)
+    random.setstate(saved)
+    assert random.gauss() == g
+    assert random.betavariate(0.5, 2) == b
+    for _ in range(20):
+        float64 t = random.triangular(3, -1, mode=0)
+        float64 v = random.vonmisesvariate(-1, 0.9)
+        assert -1.0 <= t and t <= 3.0
+        assert 0.0 <= v and v < 6.283185307179587
+        assert random.gammavariate(2, 0.5) > 0.0
+    try:
+        random.expovariate(0)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        random.paretovariate(0)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        random.weibullvariate(1, 0)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        random.gammavariate(0, 2)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.betavariate(2, -1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.binomialvariate(n=-1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.binomialvariate(p=1.1)
+        assert False
+    except ValueError:
+        pass
+
 def c13_main():
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
@@ -884,6 +943,7 @@ def c13_main():
     check_random_integers()
     check_random_sequences()
     check_random_sampling()
+    check_random_distributions()
 
     int64 lo = -9223372036854775807 - 1
     int64 hi = 9223372036854775807

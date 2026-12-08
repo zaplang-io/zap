@@ -559,7 +559,7 @@ fn lower_python(
             call_ret(lowerer, symbol, vec![rng, count], ty, true)
         }
         "sample" | "choices" => lower_sampling(lowerer, method, args, rng)?,
-        _ => return Ok(None),
+        _ => return lower_distribution(lowerer, method, args, rng),
     };
     Ok(Some(result))
 }
@@ -737,4 +737,70 @@ fn lower_sampling(
         Ok(())
     })?;
     Ok((out, ty))
+}
+
+fn lower_distribution(
+    lowerer: &mut FnLower,
+    method: &str,
+    args: &[ast::Arg],
+    rng: Value,
+) -> Result<Option<(Value, Ty)>, LowerError> {
+    let pos = positional(args);
+    let mut params = vec![rng];
+    let ty = match method {
+        "triangular" => {
+            params.push(f64_opt(lowerer, &pos, 0, 0.0)?);
+            params.push(f64_opt(lowerer, &pos, 1, 1.0)?);
+            let mode = pos.get(2).filter(|e| !matches!(e, ast::Expr::None(_)));
+            let (mode, explicit) = if mode.is_some() {
+                (f64_req(lowerer, &pos, 2)?, 1)
+            } else {
+                (lowerer.fconst(Ty::F64, 0.0), 0)
+            };
+            params.push(mode);
+            params.push(lowerer.iconst(Ty::I64, explicit));
+            Ty::F64
+        }
+        "gauss" | "normalvariate" => {
+            params.push(f64_opt(lowerer, &pos, 0, 0.0)?);
+            params.push(f64_opt(lowerer, &pos, 1, 1.0)?);
+            Ty::F64
+        }
+        "expovariate" => {
+            params.push(f64_opt(lowerer, &pos, 0, 1.0)?);
+            Ty::F64
+        }
+        "paretovariate" => {
+            params.push(f64_req(lowerer, &pos, 0)?);
+            Ty::F64
+        }
+        "lognormvariate" | "gammavariate" | "betavariate" | "weibullvariate"
+        | "vonmisesvariate" => {
+            params.push(f64_req(lowerer, &pos, 0)?);
+            params.push(f64_req(lowerer, &pos, 1)?);
+            Ty::F64
+        }
+        "binomialvariate" => {
+            params.push(if pos.is_empty() {
+                lowerer.iconst(Ty::I64, 1)
+            } else {
+                i64_req(lowerer, &pos, 0)?
+            });
+            params.push(f64_opt(lowerer, &pos, 1, 0.5)?);
+            Ty::I64
+        }
+        _ => return Ok(None),
+    };
+    let function = if method == "gauss" {
+        "normalvariate"
+    } else {
+        method
+    };
+    Ok(Some(call_ret(
+        lowerer,
+        &format!("zap_random_{function}"),
+        params,
+        ty,
+        true,
+    )))
 }

@@ -72,6 +72,38 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         Some(p.into()),
     );
 
+    cg.declare_rt(
+        "zap_random_triangular",
+        &[p.into(), f.into(), f.into(), f.into(), i.into()],
+        Some(f.into()),
+    );
+    for method in [
+        "normalvariate",
+        "lognormvariate",
+        "gammavariate",
+        "betavariate",
+        "weibullvariate",
+        "vonmisesvariate",
+    ] {
+        cg.declare_rt(
+            &format!("zap_random_{method}"),
+            &[p.into(), f.into(), f.into()],
+            Some(f.into()),
+        );
+    }
+    for method in ["expovariate", "paretovariate"] {
+        cg.declare_rt(
+            &format!("zap_random_{method}"),
+            &[p.into(), f.into()],
+            Some(f.into()),
+        );
+    }
+    cg.declare_rt(
+        "zap_random_binomialvariate",
+        &[p.into(), i.into(), f.into()],
+        Some(i.into()),
+    );
+
     // --- NumPy PCG64 Generator (D-0189) ---
     // Construct a generator handle (opaque GC pointer).
     cg.declare_rt("zap_random_default_rng", &[i.into()], Some(p.into()));
