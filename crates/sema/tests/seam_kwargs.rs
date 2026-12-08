@@ -3801,3 +3801,73 @@ def f():
         "ZAP4025",
     );
 }
+
+#[test]
+fn bisect_accepts_indexable_sequences_and_requires_insert_for_insort() {
+    let source = r#"struct Sequence:
+    list[int64] items
+
+    def __len__(self) -> int64:
+        return len(self.items)
+
+    def __getitem__(self, int64 i) -> int64:
+        return self.items[i]
+
+    def insert(self, int64 i, int64 x):
+        self.items.insert(i, x)
+
+struct ReadOnly:
+    def __len__(self) -> int64:
+        return 1
+
+    def __getitem__(self, int64 i) -> int64:
+        return i
+
+struct WrongIndex:
+    def __len__(self) -> int64:
+        return 1
+
+    def __getitem__(self, str i) -> int64:
+        return len(i)
+
+def f():
+    auto d = deque[int64]()
+    tuple[int64] t = tuple([1, 3, 5])
+    auto a = array[int64]([1, 3, 5])
+    auto m = array[int64]([[1, 3], [4, 5]])
+    auto s = Sequence(items=[1, 3, 5])
+    auto r = ReadOnly()
+    auto w = WrongIndex()
+"#;
+    for call in [
+        "bisect.bisect_left(d, 3)",
+        "bisect.bisect_right(t, 3)",
+        "bisect.bisect_left((1, 3, 5), 3)",
+        "bisect.bisect_left(\"αβγ\", chr(946))",
+        "bisect.bisect_left(b\"ace\", 98)",
+        "bisect.bisect_left(range(10), 3)",
+        "bisect.bisect_left(a, 3)",
+        "bisect.bisect_left(s, 3)",
+        "bisect.bisect_left(r, 0)",
+        "bisect.insort_left(d, 3)",
+        "bisect.insort_right(s, 3)",
+        "d.insert(0, 1)",
+    ] {
+        assert_ok(&format!("{source}    {call}\n"));
+    }
+    for call in [
+        "bisect.insort(t, 3)",
+        "bisect.insort(a, 3)",
+        "bisect.insort(\"ace\", chr(98))",
+        "bisect.insort(b\"ace\", 98)",
+        "bisect.insort(range(10), 3)",
+        "bisect.insort(r, 0)",
+        "bisect.bisect_left((1, \"b\"), 3)",
+        "bisect.bisect_left(\"ace\", \"b\")",
+        "bisect.bisect_left(b\"ace\", b\"b\")",
+        "bisect.bisect_left(w, 0)",
+        "bisect.bisect_left(m, 3)",
+    ] {
+        assert_code(&format!("{source}    {call}\n"), "ZAP4024");
+    }
+}

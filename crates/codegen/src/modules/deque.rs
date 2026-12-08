@@ -25,6 +25,22 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_deque_appendleft_ptr", &[p.into(), p.into()], None);
     cg.declare_rt("zap_deque_appendleft_f64", &[p.into(), f.into()], None);
     // pop / popleft, per element kind.
+    cg.declare_rt(
+        "zap_deque_insert_i64",
+        &[p.into(), i.into(), i.into()],
+        None,
+    );
+    cg.declare_rt(
+        "zap_deque_insert_ptr",
+        &[p.into(), i.into(), p.into()],
+        None,
+    );
+    cg.declare_rt(
+        "zap_deque_insert_f64",
+        &[p.into(), i.into(), f.into()],
+        None,
+    );
+
     cg.declare_rt("zap_deque_pop_i64", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_deque_pop_ptr", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_deque_pop_f64", &[p.into()], Some(f.into()));

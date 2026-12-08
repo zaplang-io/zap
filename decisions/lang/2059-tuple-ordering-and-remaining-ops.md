@@ -36,6 +36,11 @@ A fixed (statically-sized, heterogeneous) tuple `(a, b, c)`:
   specifies a variadic `tuple[T]` orders "like a fixed tuple". An element type
   with no ordering is a clean error naming that element type, never a panic.
 
+- **Satisfies the `Comparable` generic bound** when every field satisfies it,
+  recursively for nested fixed tuples. Generic comparisons use the same
+  lexicographic order. This extension is recorded in
+  [the bisect decision](../stdlib/1867-bisect-parity.md) (#1871).
+
 - **Has no methods.** `t.count(x)` / `t.index(x)` / `t.__len__()` — and any other
   method — are a located `ZAP4065` ("value of type '…' has no method '…'"), the
   same family as the #1837 attribute-read rejection. CPython exposes `.count` and

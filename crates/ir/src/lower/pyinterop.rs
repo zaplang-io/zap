@@ -118,7 +118,7 @@ impl<'a> FnLower<'a> {
     /// conversions `coerce` performs without falling through to a bitwise
     /// reinterpret — the one scalar->pointer case it *does* handle, a numeric
     /// widened into a boxed `bigint`/`complex`, is admitted explicitly.
-    fn arg_repr_compatible(&self, from: Ty, to: Ty) -> bool {
+    pub(super) fn arg_repr_compatible(&self, from: Ty, to: Ty) -> bool {
         if from == to {
             return true;
         }

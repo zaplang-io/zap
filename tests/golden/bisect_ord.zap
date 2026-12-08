@@ -16,6 +16,7 @@
 # the `zapc_sema` lib tests.
 
 import bisect
+import gc
 
 
 @derive(Ord)
@@ -63,6 +64,8 @@ def bounds():
     assert bisect.bisect_left(a, 100, hi=3) == 3
     assert bisect.bisect_left(a, 1, lo=4, hi=2) == 4
     assert bisect.bisect(a=a, x=3, hi=None) == 3
+    assert bisect.bisect_right(a, 3, lo=1, hi=-1) == 3
+    assert bisect.bisect_right(a, 3, lo=1, hi=-2) == 1
     assert bisect.bisect_right(a, 0, hi=6) == 0
     assert bisect.bisect_left(a, 7, hi=0) == 0
     try:
@@ -143,6 +146,11 @@ def word_length(Word word) -> int64:
     return len(word.text)
 
 
+def track_length(Word word, list[str] calls) -> int64:
+    calls.append(word.text)
+    return len(word.text)
+
+
 def checked_length(Word word) -> int64:
     if word.text == "broken":
         raise ValueError("bad word")
@@ -175,9 +183,137 @@ def projections():
         assert words[2].text == "broken"
     list[Word] empty = []
     assert bisect.bisect(empty, 1, key=checked_length) == 0
+    list[str] calls = []
+    fn(Word) -> int64 track = lambda item: track_length(item, calls)
+    bisect.insort(empty, Word(text="once"), key=track)
+    assert len(calls) == 1 and calls[0] == "once"
+    assert bisect.bisect(empty, 4, key=track) == 1
+    assert len(calls) == 2 and calls[1] == "once"
+
+
+struct SearchSequence:
+    list[int64] items
+    int64 reads
+    int64 lengths
+
+    def __len__(self) -> int64:
+        self.lengths += 1
+        return len(self.items)
+
+    def __getitem__(self, int64 i) -> int64:
+        self.reads += 1
+        return self.items[i]
+
+    def insert(self, int64 i, int64 value):
+        self.items.insert(i, value)
+
+
+def sequences():
+    tuple[int64] immutable = tuple([1, 3, 3, 5])
+    assert bisect.bisect_left(immutable, 3) == 1
+    assert bisect.bisect_right((1, 3, 3, 5), 3) == 3
+    assert bisect.bisect_right((1, 3, 3, 5), 3, hi=2) == 2
+    assert bisect.bisect_right(immutable, 3, lo=1, hi=-1) == 3
+    assert bisect.bisect_right(immutable, 3, lo=1, hi=-2) == 1
+    assert bisect.bisect_left("αββδ", chr(946)) == 1
+    assert bisect.bisect_right("αββδ", chr(946)) == 3
+    assert bisect.bisect(b"aacc", 98) == 2
+    assert bisect.bisect(b"aacc", 97, key=lambda byte: byte) == 2
+    auto evens = range(0, 1000000000000, 2)
+    assert bisect.bisect_left(evens, 100) == 50
+    assert bisect.bisect_right(evens, 100) == 51
+    assert bisect.bisect(range(0), 1) == 0
+    auto small = range(0, 7, 2)
+    assert len(small) == 4
+    assert small[-1] == 6
+    int64 total = 0
+    for item in small:
+        total += item
+    assert total == 12
+    assert bisect.bisect(array[int64]([1, 3, 3, 5]), 3) == 3
+    assert bisect.bisect_left(array[float64]([1.0, 2.0, 3.0]), 2.0) == 1
+    auto ring = deque[int64](maxlen=4)
+    ring.append(0)
+    ring.append(1)
+    ring.append(3)
+    ring.append(5)
+    ring.popleft()
+    assert bisect.bisect_left(ring, 3) == 1
+    bisect.insort_right(ring, 4)
+    assert ring[2] == 4 and ring[3] == 5
+    try:
+        bisect.insort_left(ring, 2)
+        assert False
+    except IndexError:
+        assert ring[0] == 1 and ring[1] == 3
+    auto open_ring = deque[str]()
+    open_ring.appendleft("z")
+    open_ring.insert(-1, "a")
+    bisect.insort(open_ring, "zz")
+    assert open_ring[0] == "a" and open_ring[2] == "zz"
+    auto custom = SearchSequence(items=[1, 3, 3, 5], reads=0, lengths=0)
+    assert bisect.bisect_left(custom, 3) == 1
+    assert custom.reads <= 3 and custom.lengths == 1
+    assert bisect.bisect_right(custom, 3, hi=3) == 3
+    assert custom.lengths == 1
+    bisect.insort_right(custom, 4)
+    assert custom.items[3] == 4 and custom.items[4] == 5
+    try:
+        bisect.bisect_right((1, 2), 9, hi=99)
+        assert False
+    except IndexError:
+        pass
+    try:
+        bisect.bisect_left(array[int64]([1, 2]), 9, hi=99)
+        assert False
+    except IndexError:
+        pass
+    try:
+        bisect.bisect_left(range(0, 10, 0), 9)
+        assert False
+    except ValueError:
+        pass
+
+
+@derive(Ord)
+value struct GcWord:
+    str text
+
+
+def fresh_label(int64 n) -> str:
+    return "held-" + str(n)
+
+
+def fresh_word(int64 n) -> GcWord:
+    return GcWord(text=fresh_label(n))
+
+
+def inserted_words() -> list[GcWord]:
+    list[GcWord] objects = []
+    bisect.insort_right(objects, fresh_word(33))
+    return objects
+
+
+def pointer_insert_survives_collection():
+    list[str] strings = []
+    list[bytes] octets = []
+    bisect.insort_left(strings, fresh_label(11))
+    bisect.insort_right(octets, bytes(fresh_label(22).encode()))
+    auto objects = inserted_words()
+
+    for round in range(3):
+        auto batch = [fresh_label(round * 2048 + i) for i in range(2048)]
+        gc.collect()
+        assert len(batch) == 2048
+
+    assert strings[0] == "held-11"
+    assert octets[0] == b"held-22"
+    assert objects[0].text == "held-33"
 
 
 def main():
+    pointer_insert_survives_collection()
+    sequences()
     projections()
     bounds()
     ordered_elements()

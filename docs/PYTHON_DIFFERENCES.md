@@ -310,6 +310,14 @@ Beyond the language itself, a few standard-library functions deviate from their
 closest CPython equivalent. This section is new and deliberately partial — a
 fuller stdlib-parity triage is planned, which may move or prune smaller entries.
 
+### `bisect` (#1867)
+
+Passing `hi=-1` selects the sequence length in Zap and in CPython's
+[`_bisect` accelerator](https://github.com/python/cpython/blob/main/Modules/_bisectmodule.c).
+CPython's [pure-Python fallback](https://github.com/python/cpython/blob/main/Lib/bisect.py)
+uses `-1` as a literal upper bound, which makes the window empty for any valid
+`lo`. Pass `hi=None` or omit `hi` to select the length in either implementation.
+
 ### `math` (epic #1769; D-0234, decisions/stdlib/1773-math-domain-range.md, 1775-math-variadic-surface.md)
 
 Zap's `math` tracks CPython's `math` closely after the #1769 parity pass, with a

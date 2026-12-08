@@ -192,7 +192,9 @@ unknown entries fail lowering. Count coercion precedes the shared emitter.
 `yaml`, `zlib`. (`deque` and `oset` were re-skinned from seam modules into
 built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 `list`/`set`/`heap` — in #983/D-0208, so they are no longer module facets;
-`bisect` stays a module, now generic over any `Comparable` list element.)
+`bisect` stays a module.) Its lowering uses typed runtime calls for unkeyed
+scalar and ordered value-struct lists. Keyed and indexed sequence searches
+emit the probe loop as ZIR so they can call user methods and closures.
 
 The `threading` wrappers live in the syntax prelude. Their seam facets share
 the C mutex, condition, event and semaphore implementations with `sync`.

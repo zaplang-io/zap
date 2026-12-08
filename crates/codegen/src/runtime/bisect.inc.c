@@ -44,8 +44,15 @@ void zap_bisect_validate_lo(int64_t lo) {
     }
 }
 
+void zap_bisect_validate_length(int64_t len) {
+    if (len < 0) {
+        const char msg[] = "__len__() must return a non-negative value";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+}
+
 void zap_bisect_check_probe(int64_t index, int64_t len) {
-    if (index >= len) {
+    if (index < 0 || index >= len) {
         const char msg[] = "bisect index out of range";
         zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(msg, sizeof(msg) - 1));
     }
@@ -84,7 +91,10 @@ static int64_t zap_bisect_right_impl(ZapList *l, int64_t x, int64_t lo, int64_t 
 }
 
 /* Insert word `v` at `idx`, shifting the tail right by one (growing if full). */
-static void zap_list_insert_at(ZapList *l, int64_t idx, int64_t v) {
+static void zap_list_insert_at(ZapList *l, int64_t idx, int64_t v, uint8_t elem_is_ptr) {
+    // An empty list starts with elem_ptr clear. Tag the pointer slots before
+    // publishing the new element so Immix traces and forwards the reference.
+    if (elem_is_ptr) l->elem_ptr = 1;
     // An empty search window can return a lo beyond the end.
     if (idx > l->len) idx = l->len;
     if (l->len == l->cap) {
@@ -122,31 +132,31 @@ int64_t zap_bisect_right_f64(void *l, double x, int64_t lo, int64_t hi) {
 
 void zap_bisect_insort_left_i64(void *l, int64_t x, int64_t lo, int64_t hi) {
     ZapList *list = (ZapList *)l;
-    zap_list_insert_at(list, zap_bisect_left_impl(list, x, lo, hi, BISECT_ELEM_I64, NULL), x);
+    zap_list_insert_at(list, zap_bisect_left_impl(list, x, lo, hi, BISECT_ELEM_I64, NULL), x, 0);
 }
 void zap_bisect_insort_left_ptr(void *l, void *x, int64_t lo, int64_t hi) {
     ZapList *list = (ZapList *)l;
     int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_left_impl(list, w, lo, hi, BISECT_ELEM_STR, NULL), w);
+    zap_list_insert_at(list, zap_bisect_left_impl(list, w, lo, hi, BISECT_ELEM_STR, NULL), w, 1);
 }
 void zap_bisect_insort_left_f64(void *l, double x, int64_t lo, int64_t hi) {
     ZapList *list = (ZapList *)l;
     int64_t w = zap_f64_bits(x);
-    zap_list_insert_at(list, zap_bisect_left_impl(list, w, lo, hi, BISECT_ELEM_F64, NULL), w);
+    zap_list_insert_at(list, zap_bisect_left_impl(list, w, lo, hi, BISECT_ELEM_F64, NULL), w, 0);
 }
 void zap_bisect_insort_right_i64(void *l, int64_t x, int64_t lo, int64_t hi) {
     ZapList *list = (ZapList *)l;
-    zap_list_insert_at(list, zap_bisect_right_impl(list, x, lo, hi, BISECT_ELEM_I64, NULL), x);
+    zap_list_insert_at(list, zap_bisect_right_impl(list, x, lo, hi, BISECT_ELEM_I64, NULL), x, 0);
 }
 void zap_bisect_insort_right_ptr(void *l, void *x, int64_t lo, int64_t hi) {
     ZapList *list = (ZapList *)l;
     int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_right_impl(list, w, lo, hi, BISECT_ELEM_STR, NULL), w);
+    zap_list_insert_at(list, zap_bisect_right_impl(list, w, lo, hi, BISECT_ELEM_STR, NULL), w, 1);
 }
 void zap_bisect_insort_right_f64(void *l, double x, int64_t lo, int64_t hi) {
     ZapList *list = (ZapList *)l;
     int64_t w = zap_f64_bits(x);
-    zap_list_insert_at(list, zap_bisect_right_impl(list, w, lo, hi, BISECT_ELEM_F64, NULL), w);
+    zap_list_insert_at(list, zap_bisect_right_impl(list, w, lo, hi, BISECT_ELEM_F64, NULL), w, 0);
 }
 
 /* Ordered-value-struct bisect (zaplang-io/zap#2339): `x` is a struct pointer and
@@ -165,11 +175,56 @@ int64_t zap_bisect_right_fn(void *l, void *x, int64_t lo, int64_t hi, void *cmpf
 void zap_bisect_insort_left_fn(void *l, void *x, int64_t lo, int64_t hi, void *cmpfn) {
     ZapList *list = (ZapList *)l;
     int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_left_impl(list, w, lo, hi, BISECT_ELEM_FN, cmpfn), w);
+    zap_list_insert_at(list, zap_bisect_left_impl(list, w, lo, hi, BISECT_ELEM_FN, cmpfn), w, 1);
 }
 void zap_bisect_insort_right_fn(void *l, void *x, int64_t lo, int64_t hi, void *cmpfn) {
     ZapList *list = (ZapList *)l;
     int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_right_impl(list, w, lo, hi, BISECT_ELEM_FN, cmpfn), w);
+    zap_list_insert_at(list, zap_bisect_right_impl(list, w, lo, hi, BISECT_ELEM_FN, cmpfn), w, 1);
 }
 
+/* First-class ranges store arithmetic metadata only. Unsigned distance and
+ * step magnitude cover the full int64 domain without overflow or __int128. */
+typedef struct {
+    int64_t start;
+    int64_t step;
+    uint64_t len;
+} ZapRange;
+
+void *zap_range_new(int64_t start, int64_t stop, int64_t step) {
+    if (step == 0) {
+        const char msg[] = "range() arg 3 must not be zero";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+    uint64_t len = 0;
+    if (step > 0 && start < stop) {
+        len = 1 + ((uint64_t)stop - (uint64_t)start - 1) / (uint64_t)step;
+    } else if (step < 0 && start > stop) {
+        len = 1 + ((uint64_t)start - (uint64_t)stop - 1) / (0 - (uint64_t)step);
+    }
+    ZapRange *r = zap_buf(sizeof(*r));
+    *r = (ZapRange){start, step, len};
+    return r;
+}
+
+int64_t zap_range_len(void *range) {
+    const ZapRange *r = range;
+    if (r->len > INT64_MAX) {
+        const char msg[] = "range length does not fit in int64";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+    return (int64_t)r->len;
+}
+
+int64_t zap_range_get(void *range, int64_t index) {
+    const ZapRange *r = range;
+    uint64_t i = index < 0 ? r->len + (uint64_t)index : (uint64_t)index;
+    if (i >= r->len) {
+        const char msg[] = "range index out of range";
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+    uint64_t bits = (uint64_t)r->start + i * (uint64_t)r->step;
+    int64_t result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}

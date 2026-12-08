@@ -1,19 +1,11 @@
-//! `bisect` module — sema facet (ticket #102, generalized #983).
-//!
-//! Binary search and sorted insertion over an existing sorted `list[T]` (Python
-//! `bisect`). `bisect_left`/`bisect_right` return the insertion point;
-//! `insort_left`/`insort_right` insert in place keeping the list sorted. The
-//! list argument must be a `list[T]` whose element type `T` is `Comparable`
-//! (integer, float64, str, or char — the orderable primitives the runtime
-//! compares); the value argument must be assignable to `T`. The caller is
-//! responsible for the list being sorted.
+//! Type checking for binary search and sorted insertion on sequences.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
-use crate::{assignable, expr_span, Checker, Ty};
+use crate::{assignable, dtype_scalar_ty, expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "bisect",
@@ -36,10 +28,45 @@ fn is_bisect_comparable(checker: &Checker, ty: &Ty) -> bool {
     }
 }
 
-/// Check the shared `(xs: list[T], x: T)` signature: arg0 is a `list` whose
-/// element is `Comparable`, arg1 a value assignable to that element. Both
-/// argument expressions are inferred so they are still checked.
-fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+fn sequence_element(checker: &Checker, ty: &Ty, insert: bool) -> Option<Ty> {
+    match ty {
+        Ty::List(elem) | Ty::Deque(elem) => Some((**elem).clone()),
+        Ty::VarTuple(elem) if !insert => Some((**elem).clone()),
+        Ty::Tuple(fields) if !insert => fields
+            .first()
+            .filter(|first| fields.iter().all(|field| field == *first))
+            .cloned(),
+        Ty::Str if !insert => Some(Ty::Char),
+        Ty::Bytes | Ty::ByteArray | Ty::Range if !insert => Some(Ty::Int64),
+        Ty::Array(Some(dtype), Some(1)) if !insert => Some(dtype_scalar_ty(*dtype)),
+        Ty::Unknown => Some(Ty::Unknown),
+        _ => {
+            let info = checker.struct_info(ty)?;
+            let len = info.methods.get("__len__")?;
+            let get = info.methods.get("__getitem__")?;
+            if len.params.len() != 1
+                || len.ret != Ty::Int64
+                || get.params.len() != 2
+                || !checker.coercible(&Ty::Int64, &get.params[1].ty)
+                || get.ret == Ty::Unit
+            {
+                return None;
+            }
+            if insert {
+                let put = info.methods.get("insert")?;
+                if put.params.len() != 3
+                    || !checker.coercible(&Ty::Int64, &put.params[1].ty)
+                    || !checker.coercible(&get.ret, &put.params[2].ty)
+                {
+                    return None;
+                }
+            }
+            Some(get.ret.clone())
+        }
+    }
+}
+
+fn check_sequence_and_value(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
     let insert = method.starts_with("insort");
     if !(2..=5).contains(&args.len()) {
         checker.error(
@@ -73,55 +100,52 @@ fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span:
     }
     let t = checker.infer(&args[0].value);
     let vt = checker.infer(&args[1].value);
-    match &t {
-        Ty::List(elem) => {
-            // An ordered value struct — one that provides `__cmp__` via
-            // `@derive(Ord)` or hand-written (D-0047) — is ordered by that
-            // `__cmp__`, matching the `< <= > >=` operators and `sort`/`min`/`max`
-            // (#2329), using the same `lookup_dunder` the operators use
-            // (zaplang-io/zap#2339). Only an element that is neither an orderable
-            // scalar nor `__cmp__`-comparable is rejected.
-            let projection = args
-                .get(4)
-                .filter(|arg| !matches!(arg.value, Expr::None(_)));
-            let order_ty = match projection {
-                Some(arg) => check_key(checker, method, &arg.value, elem),
-                None => {
-                    if !is_bisect_comparable(checker, elem) {
-                        checker.error(
-                            ErrorCode::ZAP4024,
-                            format!(
-                                "bisect.{method}() needs comparable elements or key=; {} has no ordering (use @derive(Ord) / __cmp__ on a value struct)",
-                                elem.display()
-                            ),
-                            expr_span(&args[0].value),
-                        );
-                    }
-                    (**elem).clone()
-                }
-            };
-            let expected = if insert { elem } else { &order_ty };
-            if !checker.coercible(&vt, expected) {
-                checker.error(
-                    ErrorCode::ZAP4024,
-                    format!(
-                        "bisect.{method}() value has type {}, expected {}",
-                        vt.display(),
-                        expected.display()
-                    ),
-                    expr_span(&args[1].value),
-                );
-            }
-        }
-        Ty::Unknown => {}
-        _ => checker.error(
+    let Some(elem) = sequence_element(checker, &t, insert) else {
+        let expected = if insert {
+            "an insertable sequence"
+        } else {
+            "an indexable sequence with one element type"
+        };
+        checker.error(
             ErrorCode::ZAP4024,
             format!(
-                "bisect.{method}() expects a list argument, found {}",
+                "bisect.{method}() expects {expected}, found {}",
                 t.display()
             ),
             expr_span(&args[0].value),
-        ),
+        );
+        return;
+    };
+    let projection = args
+        .get(4)
+        .filter(|arg| !matches!(arg.value, Expr::None(_)));
+    let order_ty = match projection {
+        Some(arg) => check_key(checker, method, &arg.value, &elem),
+        None => {
+            if !is_bisect_comparable(checker, &elem) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "bisect.{method}() needs comparable elements or key=; {} has no ordering (use @derive(Ord) / __cmp__ on a value struct)",
+                        elem.display()
+                    ),
+                    expr_span(&args[0].value),
+                );
+            }
+            elem.clone()
+        }
+    };
+    let expected = if insert { &elem } else { &order_ty };
+    if !checker.coercible(&vt, expected) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!(
+                "bisect.{method}() value has type {}, expected {}",
+                vt.display(),
+                expected.display()
+            ),
+            expr_span(&args[1].value),
+        );
     }
 }
 
@@ -129,12 +153,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     match method {
         // bisect.bisect_left(xs, x) / bisect_right(xs, x) -> int64 (insertion point).
         "bisect_left" | "bisect_right" | "bisect" => {
-            check_list_and_value(checker, method, args, span);
+            check_sequence_and_value(checker, method, args, span);
             Some(Ty::Int64)
         }
         // bisect.insort_left(xs, x) / insort_right(xs, x): insert in place, no result.
         "insort_left" | "insort_right" | "insort" => {
-            check_list_and_value(checker, method, args, span);
+            check_sequence_and_value(checker, method, args, span);
             Some(Ty::Unit)
         }
         _ => None,

@@ -14,6 +14,15 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_bisect_validate_lo", &[i.into()], None);
     let p = cg.ctx.ptr_type(AddressSpace::default());
+    cg.declare_rt("zap_bisect_validate_length", &[i.into()], None);
+    cg.declare_rt("zap_bisect_check_probe", &[i.into(), i.into()], None);
+    cg.declare_rt(
+        "zap_range_new",
+        &[i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_range_len", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_range_get", &[p.into(), i.into()], Some(i.into()));
     for (suffix, value) in [
         ("i64", i.into()),
         ("ptr", p.into()),

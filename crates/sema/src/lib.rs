@@ -5619,6 +5619,7 @@ impl Checker {
                 "bytes" => Ty::Bytes,
                 // Mutable growable byte buffer (#1385), the mutable sibling of `bytes`.
                 "bytearray" => Ty::ByteArray,
+                "range" => Ty::Range,
                 // A borrowed, non-owning view of a `str`'s bytes (#1082).
                 "strview" => Ty::StrView,
                 "bytesview" => Ty::BytesView,
@@ -6103,6 +6104,7 @@ impl Checker {
                 "str" => Ty::Str,
                 "bytes" => Ty::Bytes,
                 "bytearray" => Ty::ByteArray,
+                "range" => Ty::Range,
                 "strview" => Ty::StrView,
                 "bytesview" => Ty::BytesView,
                 "char" => Ty::Char,
@@ -13729,6 +13731,13 @@ impl Checker {
                     return Ty::Unit;
                 }
                 "range" => {
+                    if !(1..=3).contains(&args.len()) || args.iter().any(|arg| arg.name.is_some()) {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            "range() takes one to three positional arguments".to_string(),
+                            span,
+                        );
+                    }
                     for a in args {
                         let t = self.infer(&a.value);
                         if !t.is_int() && !matches!(t, Ty::Unknown) {
@@ -17219,6 +17228,19 @@ impl Checker {
                 }
                 Ty::Unit
             }
+            "insert" => {
+                if let [index, value] = args {
+                    check_index(self, index);
+                    check_val(self, value);
+                } else {
+                    self.error(
+                        ErrorCode::ZAP4025,
+                        "deque.insert(i, x) takes two arguments".to_string(),
+                        span,
+                    );
+                }
+                Ty::Unit
+            }
             "pop" | "popleft" => {
                 if !args.is_empty() {
                     self.error(
@@ -17256,7 +17278,7 @@ impl Checker {
                     ErrorCode::ZAP4080,
                     format!(
                         "deque has no method '{other}' (supported: append, appendleft, \
-                         pop, popleft, get, clear)"
+                         pop, popleft, get, insert, clear)"
                     ),
                     span,
                 );

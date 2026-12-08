@@ -5,7 +5,7 @@
  * crates/codegen/FOLDER_ARCHITECTURE.md for the add-a-fragment checklist.
  */
 /* ===========================================================================
- * stdlib: collections extras — deque / bisect / oset (ticket #102, D-0056)
+ * stdlib: collections extras — deque / oset (ticket #102, D-0056)
  * ---------------------------------------------------------------------------
  * These build on the existing collection machinery (#21/#38). Elements are i64
  * words (ptr/str element kinds deferred to a follow-up). The module surface is
@@ -18,8 +18,6 @@
  *   PRECISE GC object whose single traced field is a pointer-free i64 leaf
  *   buffer (zap_buf) — so the precise collector keeps the buffer alive
  *   generically via `ptr_offsets`, with no zapgc.inc.c change.
- * bisect: pure binary search / sorted-insert over the existing ZapList (i64).
- *   No new GC type.
  * oset (insertion-ordered set): composed from an existing list (insertion
  *   order) + set (O(1) membership); a PRECISE 2-pointer header. Both pointees
  *   are ordinary GC objects that trace themselves.
@@ -138,6 +136,36 @@ static int64_t zap_deque_get_word(ZapDeque *d, int64_t i) {
 }
 
 /* --- kind-typed entry points --------------------------------------------- */
+static void zap_deque_insert_word(ZapDeque *d, int64_t i, int64_t word) {
+    if (d->maxlen >= 0 && d->len == d->maxlen) {
+        const char msg[] = "deque already at its maximum size";
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+    if (i < 0) {
+        i += d->len;
+        if (i < 0) i = 0;
+    }
+    if (i > d->len) i = d->len;
+    if (d->len == d->cap) zap_deque_grow(d);
+    for (int64_t j = d->len; j > i; --j) {
+        d->data[(d->head + j) % d->cap] = d->data[(d->head + j - 1) % d->cap];
+    }
+    d->data[(d->head + i) % d->cap] = word;
+    ++d->len;
+}
+
+void zap_deque_insert_i64(void *d, int64_t i, int64_t v) {
+    zap_deque_insert_word(d, i, v);
+}
+
+void zap_deque_insert_ptr(void *d, int64_t i, void *v) {
+    zap_deque_insert_word(d, i, (int64_t)(intptr_t)v);
+}
+
+void zap_deque_insert_f64(void *d, int64_t i, double v) {
+    zap_deque_insert_word(d, i, zap_f64_bits(v));
+}
+
 void zap_deque_append_i64(void *dp, int64_t v) { zap_deque_append_word((ZapDeque *)dp, v); }
 void zap_deque_append_ptr(void *dp, void *v) {
     zap_deque_append_word((ZapDeque *)dp, (int64_t)(intptr_t)v);
@@ -198,8 +226,6 @@ void *zap_deque_items(void *dp) {
     }
     return out;
 }
-
-#include "bisect.inc.c"
 
 /* ---- oset: insertion-ordered set = list (order) + set (membership) -------
  * Generic over any `Hashable` element (#983): i64 or pointer/string (floats are
