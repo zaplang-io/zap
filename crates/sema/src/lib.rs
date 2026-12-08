@@ -1250,6 +1250,10 @@ fn is_exception_type(name: &str) -> bool {
             // #2102: `zlib.error` (CPython spelling) — a module-qualified
             // built-in exception, flat ⊂ Exception, raised by zlib/gzip faults.
             | "zlib.error"
+            // #2139: `linalg.LinAlgError` (⊂ ValueError) — a module-qualified
+            // built-in exception for linear-algebra failures, mirroring
+            // numpy.linalg.LinAlgError.
+            | "linalg.LinAlgError"
     )
 }
 

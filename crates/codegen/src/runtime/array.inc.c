@@ -1560,8 +1560,11 @@ extern void dgelsd_(const int *m, const int *n, const int *nrhs, double *a,
                     const int *lwork, int *iwork, int *info);
 #endif
 
+/* #2139: a `linalg` numerical failure raises `LinAlgError` (⊂ ValueError), the
+ * dedicated type mirroring numpy.linalg.LinAlgError. Every `except ValueError`
+ * handler written against the #926 bare ValueError keeps working. */
 static void zap_linalg_err(const char *m) {
-    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    zap_panic_typed(ZAP_EXC_LINALG_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
 /* Transpose a's row-major n*n into a fresh column-major double buffer (a's
  * elements read dtype-generically, so integer / f32 inputs promote to f64). */
@@ -2265,9 +2268,19 @@ static void zap_linalg_need_provider(void) {
 static int64_t zap_linalg_square(void *ap) {
     ZapArray *a = (ZapArray *)ap;
     if (a->ndim != 2 || a->dims[0] != a->dims[1])
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
                         zap_str_new("linalg: expected a square 2-D matrix", 36));
     return a->dims[0];
+}
+/* #2139: reject non-finite (inf/NaN) input to the eigensolvers up front with a
+ * LinAlgError, as NumPy does — LAPACK's dgeev returns info==0 with a NaN
+ * eigenvalue on some providers (Apple Accelerate), so the call would otherwise
+ * succeed silently with garbage. Always compiled (scans via mm_load_f). */
+static void zap_linalg_assert_finite(ZapArray *a, int64_t count) {
+    static const char *msg = "linalg: array must not contain infs or NaNs";
+    for (int64_t i = 0; i < count; i++)
+        if (!isfinite(mm_load_f(a, i)))
+            zap_panic_typed(ZAP_EXC_LINALG_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
 }
 
 /* NumPy treats a zero-size matrix as valid (#2138): det(0x0) = 1.0 and the
@@ -2340,7 +2353,7 @@ double zap_linalg_det(void *ap) {
 static void zap_linalg_rect(void *ap, int64_t *m, int64_t *n) {
     ZapArray *a = (ZapArray *)ap;
     if (a->ndim != 2)
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
                         zap_str_new("linalg: expected a 2-D matrix", 29));
     *m = a->dims[0];
     *n = a->dims[1];
@@ -2442,6 +2455,7 @@ void *zap_linalg_eigvals(void *ap) {
     int64_t n = zap_linalg_square(a);
     if (n == 0)
         return zap_linalg_empty_1d(DTYPE_COMPLEX);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigvals_impl(a, n);
 #else
@@ -2457,6 +2471,7 @@ void *zap_linalg_eig_w(void *ap) {
     int64_t n = zap_linalg_square(a);
     if (n == 0)
         return zap_linalg_empty_1d(DTYPE_COMPLEX);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigvals_impl(a, n);
 #else
@@ -2470,6 +2485,7 @@ void *zap_linalg_eig_v(void *ap) {
     int64_t n = zap_linalg_square(a);
     if (n == 0)
         return zap_linalg_empty_2d(DTYPE_COMPLEX, 0, 0);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eig_v_impl(a, n);
 #else
@@ -2483,6 +2499,7 @@ void *zap_linalg_eigh_w(void *ap) {
     int64_t n = zap_linalg_square(a);
     if (n == 0)
         return zap_linalg_empty_1d(DTYPE_F64);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigh_w_impl(a, n);
 #else
@@ -2496,6 +2513,7 @@ void *zap_linalg_eigh_v(void *ap) {
     int64_t n = zap_linalg_square(a);
     if (n == 0)
         return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigh_v_impl(a, n);
 #else

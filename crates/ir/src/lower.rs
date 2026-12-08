@@ -22697,6 +22697,8 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "AttributeError" => 24,
         // #2102: `zlib.error` (CPython spelling), flat ⊂ Exception.
         "zlib.error" => 31,
+        // #2139: `linalg.LinAlgError` ⊂ ValueError (numpy.linalg.LinAlgError).
+        "linalg.LinAlgError" => 32,
         _ => return None,
     })
 }
