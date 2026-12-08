@@ -527,17 +527,7 @@ fn lower_python_overloaded(
                 Ty::List(elem) => elem,
                 _ => return Err(err("random.choice expects a list")),
             };
-            let idx = lowerer.new_value(Ty::I64);
-            // `random.choice` of an empty sequence raises a catchable
-            // `IndexError` (#1566).
-            lowerer.throwing_call(Some(idx), "zap_random_list_index", vec![a0]);
-            let d = lowerer.new_value(elem.ty());
-            lowerer.emit(Inst::Call {
-                dest: Some(d),
-                func: format!("zap_list_get_{}", elem.val_suffix()),
-                args: vec![a0, idx],
-            });
-            (d, elem.ty())
+            super::support::choose_list_element(lowerer, "zap_random_list_index", a0, elem)
         }
         "shuffle" => {
             lowerer.emit(Inst::Call {

@@ -2,6 +2,7 @@
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
+import crypto
 import fractions
 import random
 
@@ -594,7 +595,45 @@ def c12_main():
 # structural invariants (ranges, choice membership, shuffle preserves the
 # multiset, same seed -> same draw).
 
+value struct RandomLeaf:
+    int64 n
+
+value struct RandomValue:
+    RandomLeaf leaf
+
+struct RandomRef:
+    int64 n
+
+def check_choice_value_semantics():
+    list[RandomValue] values = [RandomValue(RandomLeaf(1))]
+    auto a = random.choice(values)
+    auto b = crypto.choice(values)
+    a.leaf.n = 2
+    b.leaf.n = 3
+    assert a.leaf.n == 2
+    assert b.leaf.n == 3
+    assert values[0].leaf.n == 1
+
+    list[RandomRef] refs = [RandomRef(4)]
+    auto x = random.choice(refs)
+    auto y = crypto.choice(refs)
+    x.n = 5
+    assert y.n == 5
+    y.n = 6
+    assert refs[0].n == 6
+
+    list[bool] flags = [True]
+    bool f = random.choice(flags)
+    bool g = crypto.choice(flags)
+    assert f and g
+
+    list[list[int64]] nested = [[8]]
+    auto row = random.choice(nested)
+    row.append(9)
+    assert len(crypto.choice(nested)) == 2
+
 def c13_main():
+    check_choice_value_semantics()
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
     int64 total = 0
