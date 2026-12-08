@@ -53,6 +53,15 @@ fn lower(
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // Batched (#2140): a stack (rank>2) inverts each matrix, same shape.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(Dtype::F64, nd);
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(Some(d), "zap_linalg_inv_batched", vec![a]);
+                    return Ok(Some((d, out)));
+                }
+            }
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_inv", vec![a]);
@@ -64,6 +73,16 @@ fn lower(
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // Batched (#2140): det of a stack (rank>2) -> an array of
+            // determinants shaped like the leading dims.
+            if let Ty::Array(_, nd) = at {
+                if nd > 2 {
+                    let out = Ty::Array(Dtype::F64, nd - 2);
+                    let d = lowerer.new_value(out);
+                    lowerer.throwing_call(Some(d), "zap_linalg_det_batched", vec![a]);
+                    return Ok(Some((d, out)));
+                }
+            }
             let d = lowerer.new_value(Ty::F64);
             lowerer.throwing_call(Some(d), "zap_linalg_det", vec![a]);
             Ok(Some((d, Ty::F64)))

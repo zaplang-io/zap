@@ -1,3 +1,9 @@
+== case: batched_det ==
+2 2.0 8.0
+== case: batched_inv ==
+3 1.0 0.5 0.5 0.25
+== case: batched_matmul ==
+3 1.0 4.0 4.0 16.0
 == case: cholesky_upper ==
 2.0 1.0 0.0 2.0
 == case: cond_diag ==

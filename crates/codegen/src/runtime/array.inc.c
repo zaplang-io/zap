@@ -2443,6 +2443,54 @@ void *zap_array_matmul(void *ap, void *bp, int64_t out_dtype) {
     return res;
 }
 
+/* Batched matmul (#2140): two equal-rank stacks (ndim>=3) with matching leading
+ * dims multiply on their last two axes, giving one (m x n) product per batch
+ * entry stacked into a (leading..., m, n) result. `out_dtype` is the NEP-50
+ * promotion (integer -> exact int64 accumulator, float -> double). General
+ * broadcasting of unequal leading dims / a 2-D operand against a stack is a
+ * recorded follow-up (decisions/stdlib/2140-linalg-stacked.md). */
+void *zap_array_matmul_batched(void *ap, void *bp, int64_t out_dtype) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t na = a->ndim, nb = b->ndim;
+    if (na != nb || na < 3)
+        zap_array_matmul_mismatch();
+    int64_t batch = 1;
+    for (int64_t d = 0; d < na - 2; d++) {
+        if (a->dims[d] != b->dims[d])
+            zap_array_matmul_mismatch();
+        batch *= a->dims[d];
+    }
+    int64_t m = a->dims[na - 2], ka = a->dims[na - 1];
+    int64_t kb = b->dims[nb - 2], n = b->dims[nb - 1];
+    if (ka != kb)
+        zap_array_matmul_mismatch();
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, na, batch * m * n);
+    for (int64_t d = 0; d < na - 2; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+    zap_array_set_dim(res, na - 2, m);
+    zap_array_set_dim(res, na - 1, n);
+    int is_float = (out_dtype == DTYPE_F32 || out_dtype == DTYPE_F64);
+    for (int64_t bi = 0; bi < batch; bi++) {
+        int64_t ao = bi * m * ka, bo = bi * kb * n, ro = bi * m * n;
+        for (int64_t i = 0; i < m; i++)
+            for (int64_t j = 0; j < n; j++) {
+                if (is_float) {
+                    double s = 0.0;
+                    for (int64_t t = 0; t < ka; t++)
+                        s += mm_load_f(a, ao + i * ka + t) * mm_load_f(b, bo + t * n + j);
+                    arr_store_f(res, ro + i * n + j, s);
+                } else {
+                    int64_t s = 0;
+                    for (int64_t t = 0; t < ka; t++)
+                        s += mm_load_i(a, ao + i * ka + t) * mm_load_i(b, bo + t * n + j);
+                    arr_store_i(res, ro + i * n + j, s);
+                }
+            }
+    }
+    return res;
+}
+
 /* Public `import linalg` entry points (#926, D-0183). ALWAYS compiled so a
  * program that uses linalg links; the LAPACK impls above need a provider, so a
  * build with none raises a catchable ValueError (the rare exotic host — normal
@@ -2537,6 +2585,70 @@ double zap_linalg_det(void *ap) {
     (void)n;
     zap_linalg_need_provider();
     return 0.0;
+#endif
+}
+
+/* Copy the bi-th (n x n) sub-matrix of a contiguous (..., n, n) stack into a
+ * fresh 2-D array, for the batched linalg ops (#2140). */
+static ZapArray *zap_linalg_slice_nn(ZapArray *a, int64_t base, int64_t n) {
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+    zap_array_set_dim(mat, 0, n);
+    zap_array_set_dim(mat, 1, n);
+    for (int64_t i = 0; i < n * n; i++)
+        arr_store_f(mat, i, mm_load_f(a, base + i));
+    return mat;
+}
+/* det over a stack (..., n, n) -> an array of determinants shaped like the
+ * leading dims (#2140). */
+void *zap_linalg_det_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t na = a->ndim;
+    if (na < 3 || a->dims[na - 1] != a->dims[na - 2])
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg.det: expected a stack of square matrices", 47));
+    int64_t n = a->dims[na - 1], batch = 1;
+    for (int64_t d = 0; d < na - 2; d++)
+        batch *= a->dims[d];
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, na - 2, batch);
+    for (int64_t d = 0; d < na - 2; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+#if defined(ZAP_HAVE_BLAS)
+    for (int64_t bi = 0; bi < batch; bi++) {
+        ZapArray *mat = zap_linalg_slice_nn(a, bi * n * n, n);
+        arr_store_f(res, bi, (n == 0) ? 1.0 : zap_linalg_det_impl(mat, n));
+    }
+    return res;
+#else
+    (void)n;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+/* inv over a stack (..., n, n) -> stacked inverses of the same shape (#2140). */
+void *zap_linalg_inv_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t na = a->ndim;
+    if (na < 3 || a->dims[na - 1] != a->dims[na - 2])
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg.inv: expected a stack of square matrices", 47));
+    int64_t n = a->dims[na - 1], batch = 1;
+    for (int64_t d = 0; d < na - 2; d++)
+        batch *= a->dims[d];
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, na, batch * n * n);
+    for (int64_t d = 0; d < na; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+#if defined(ZAP_HAVE_BLAS)
+    for (int64_t bi = 0; bi < batch; bi++) {
+        ZapArray *mat = zap_linalg_slice_nn(a, bi * n * n, n);
+        ZapArray *iv = (n == 0) ? mat : (ZapArray *)zap_linalg_inv_impl(mat, n);
+        for (int64_t i = 0; i < n * n; i++)
+            arr_store_f(res, bi * n * n + i, mm_load_f(iv, i));
+    }
+    return res;
+#else
+    (void)n;
+    zap_linalg_need_provider();
+    return NULL;
 #endif
 }
 

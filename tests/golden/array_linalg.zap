@@ -355,7 +355,34 @@ def vecdot_2d():
     )
     print(len(r), str(r[0]), str(r[1]))
 
+def batched_det():
+    print("== case: batched_det ==")
+    auto a = array[f64]([[[1.0, 0.0], [0.0, 2.0]], [[2.0, 0.0], [0.0, 4.0]]])
+    auto d = linalg.det(a)
+    print(len(d), str(d[0]), str(d[1]))
+
+def batched_inv():
+    print("== case: batched_inv ==")
+    auto a = array[f64]([[[1.0, 0.0], [0.0, 2.0]], [[2.0, 0.0], [0.0, 4.0]]])
+    auto iv = linalg.inv(a)
+    print(
+        iv.ndim,
+        str(iv[0, 0, 0]),
+        str(iv[0, 1, 1]),
+        str(iv[1, 0, 0]),
+        str(iv[1, 1, 1]),
+    )
+
+def batched_matmul():
+    print("== case: batched_matmul ==")
+    auto a = array[f64]([[[1.0, 0.0], [0.0, 2.0]], [[2.0, 0.0], [0.0, 4.0]]])
+    auto r = a @ a
+    print(r.ndim, str(r[0, 0, 0]), str(r[0, 1, 1]), str(r[1, 0, 0]), str(r[1, 1, 1]))
+
 def main():
+    batched_det()
+    batched_inv()
+    batched_matmul()
     cholesky_upper()
     cond_diag()
     cross_basis()

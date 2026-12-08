@@ -359,6 +359,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         return Some(Ty::Unknown);
     }
+    // det (#2140): a 2-D matrix -> scalar f64; a stack (rank>2) -> an array of
+    // determinants (the leading dims).
+    if method == "det" {
+        super::expect_argc(checker, "linalg", method, args, 1, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        if let Some(a) = args.first() {
+            if let Ty::Array(_, Some(nd)) = checker.infer(&a.value) {
+                if nd > 2 {
+                    return Some(Ty::Unknown);
+                }
+            }
+        }
+        return Some(Ty::Float64);
+    }
     // #2150 products / tensor ops. Most return an array (typed `Unknown`); vdot
     // is a scalar. Operands must be arrays (shared #2133 machinery).
     match method {
@@ -447,7 +461,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     let (argc, result) = match method {
         "solve" => (2, Ty::Unknown),
         "inv" => (1, Ty::Unknown),
-        "det" => (1, Ty::Float64),
+        // `det` is handled above (its result is a scalar for a 2-D matrix, an
+        // array for a stack — #2140).
         // `qr` returns (Q, R). (`cholesky` / `svd` are handled above — they take
         // optional kwargs, #2144.)
         "qr" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown])),

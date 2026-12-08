@@ -4003,6 +4003,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), i.into()],
             Some(p.into()),
         );
+        // Batched matmul over equal-rank N-D stacks (#2140).
+        self.declare_rt(
+            "zap_array_matmul_batched",
+            &[p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
         // linalg (#926, D-0183): `import linalg` solve/inv/det, LAPACK-backed.
         // solve(a, b) -> x array; inv(a) -> array; det(a) -> f64. Each raises a
         // catchable ValueError on a bad shape / singular matrix, so the lowering
@@ -4010,6 +4016,10 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_linalg_solve", &[p.into(), p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_inv", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_det", &[p.into()], Some(f.into()));
+        // Batched (#2140): det over a stack -> array of dets; inv over a stack ->
+        // stacked inverses.
+        self.declare_rt("zap_linalg_det_batched", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_inv_batched", &[p.into()], Some(p.into()));
         // Decompositions (#927): cholesky -> L; qr -> (Q, R); svd -> (U, S, Vt).
         // Each output has its own entry point (the lowering assembles the tuple).
         // cholesky(a, upper); svd U/Vt take a full_matrices flag (#2144).
