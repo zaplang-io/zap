@@ -740,6 +740,20 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "cond", &["x", "p"]),
     ("linalg", "trace", &["x", "offset"]),
     ("linalg", "diagonal", &["x", "offset"]),
+    // #2150 products / tensor ops (NumPy names). `einsum` is variadic and stays
+    // positional (no row).
+    ("linalg", "matmul", &["x1", "x2"]),
+    ("linalg", "outer", &["x1", "x2"]),
+    ("linalg", "cross", &["x1", "x2", "axis"]),
+    ("linalg", "kron", &["a", "b"]),
+    ("linalg", "vdot", &["a", "b"]),
+    ("linalg", "inner", &["a", "b"]),
+    ("linalg", "vecdot", &["x1", "x2", "axis"]),
+    ("linalg", "tensordot", &["a", "b", "axes"]),
+    ("linalg", "multi_dot", &["arrays"]),
+    ("linalg", "matrix_transpose", &["x"]),
+    ("linalg", "tensorsolve", &["a", "b"]),
+    ("linalg", "tensorinv", &["a", "ind"]),
     ("linalg", "matrix_power", &["a", "n"]),
     // norm(x, ord, axis, keepdims); vector_norm(x, axis, keepdims, ord);
     // matrix_norm(x, ord, keepdims) (#2146).

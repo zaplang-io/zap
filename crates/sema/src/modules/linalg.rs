@@ -359,6 +359,91 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         return Some(Ty::Unknown);
     }
+    // #2150 products / tensor ops. Most return an array (typed `Unknown`); vdot
+    // is a scalar. Operands must be arrays (shared #2133 machinery).
+    match method {
+        "matmul" | "outer" | "cross" | "kron" | "inner" | "vecdot" | "tensordot"
+        | "tensorsolve" => {
+            super::expect_argc_range(checker, "linalg", method, args, 2, 3, span);
+            expect_array_operand(checker, method, args, 0, "a");
+            expect_array_operand(checker, method, args, 1, "b");
+            // tensordot's optional `axes` and vecdot's/cross's `axis` are ints.
+            if matches!(method, "tensordot" | "vecdot" | "cross") {
+                if let Some(a) = args.get(2) {
+                    let t = checker.infer(&a.value);
+                    if !matches!(t, Ty::Unknown | Ty::Bool | Ty::UntypedInt) && !t.is_int() {
+                        checker.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "linalg.{method}() expects an integer axis/axes, found {}",
+                                t.display()
+                            ),
+                            expr_span(&a.value),
+                        );
+                    }
+                }
+            }
+            return Some(Ty::Unknown);
+        }
+        "vdot" => {
+            super::expect_argc(checker, "linalg", method, args, 2, span);
+            expect_array_operand(checker, method, args, 0, "a");
+            expect_array_operand(checker, method, args, 1, "b");
+            return Some(Ty::Float64);
+        }
+        "matrix_transpose" => {
+            super::expect_argc(checker, "linalg", method, args, 1, span);
+            expect_array_operand(checker, method, args, 0, "x");
+            return Some(Ty::Unknown);
+        }
+        "multi_dot" => {
+            super::expect_argc(checker, "linalg", method, args, 1, span);
+            // The single argument is a sequence of matrices; inferred loosely.
+            checker.infer(&args[0].value);
+            return Some(Ty::Unknown);
+        }
+        "tensorinv" => {
+            super::expect_argc_range(checker, "linalg", method, args, 1, 2, span);
+            expect_array_operand(checker, method, args, 0, "a");
+            if let Some(a) = args.get(1) {
+                let t = checker.infer(&a.value);
+                if !matches!(t, Ty::Unknown | Ty::Bool | Ty::UntypedInt) && !t.is_int() {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "linalg.tensorinv() expects an integer 'ind', found {}",
+                            t.display()
+                        ),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            return Some(Ty::Unknown);
+        }
+        "einsum" => {
+            // einsum(subscripts, *operands): a string spec then 1-2 arrays.
+            super::expect_argc_range(checker, "linalg", method, args, 2, 3, span);
+            if let Some(a) = args.first() {
+                let t = checker.infer(&a.value);
+                if !matches!(t, Ty::Unknown | Ty::Str) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "linalg.einsum() expects a string subscripts spec, found {}",
+                            t.display()
+                        ),
+                        expr_span(&a.value),
+                    );
+                }
+            }
+            expect_array_operand(checker, method, args, 1, "a");
+            if args.len() == 3 {
+                expect_array_operand(checker, method, args, 2, "b");
+            }
+            return Some(Ty::Unknown);
+        }
+        _ => {}
+    }
     let (argc, result) = match method {
         "solve" => (2, Ty::Unknown),
         "inv" => (1, Ty::Unknown),

@@ -4057,3 +4057,22 @@ fn linalg_2146_rejects_unknown_keyword() {
         "ZAP4023",
     );
 }
+
+// ---------------------------------------------------------------------------
+// linalg #2150 products keyword binding (fixed-arity ones have seam rows).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2150_product_keywords() {
+    let m = "    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])\n";
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.matmul(x1=m, x2=m)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.tensordot(m, m, axes=1)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.tensorinv(m, ind=1)\n"
+    )));
+    assert_ok(&prog(&format!("{m}    auto r = linalg.kron(a=m, b=m)\n")));
+}

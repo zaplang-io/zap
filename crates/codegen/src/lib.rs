@@ -4079,6 +4079,40 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), f.into(), i.into()],
             Some(f.into()),
         );
+        // #2150 products: matrix_transpose(x, dtype); outer/cross/kron/inner/
+        // vecdot(a, b); vdot(a, b) -> f64; tensorinv(a, ind); tensorsolve(a, b);
+        // einsum(spec, a, b_or_null, nops) -> array or f64.
+        self.declare_rt(
+            "zap_linalg_matrix_transpose",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt("zap_linalg_outer", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_cross", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_kron", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_vdot", &[p.into(), p.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_inner", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_vecdot", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_tensorinv",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_tensorsolve",
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_einsum",
+            &[p.into(), p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_einsum_scalar",
+            &[p.into(), p.into(), p.into(), i.into()],
+            Some(f.into()),
+        );
         // pinv(a, rcond, rtol, has_rtol, hermitian): cutoff is rtol when given
         // (has_rtol != 0) else rcond; hermitian uses the eigendecomposition
         // fast path (#2137).

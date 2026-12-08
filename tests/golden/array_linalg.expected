@@ -2,6 +2,8 @@
 2.0 1.0 0.0 2.0
 == case: cond_diag ==
 4.0
+== case: cross_basis ==
+0.0 0.0 1.0
 == case: det_basic ==
 -2.0
 8.0
@@ -16,6 +18,14 @@
 2.0 3.0
 == case: eigh_uplo_upper ==
 -6.513878188659974 11.513878188659973
+== case: einsum_matmul ==
+7.0 10.0 15.0 22.0
+== case: einsum_sum ==
+10.0
+== case: einsum_trace ==
+5.0
+== case: einsum_transpose ==
+1.0 3.0 2.0 4.0
 == case: empty_det ==
 1.0
 == case: empty_eigvalsh ==
@@ -32,16 +42,26 @@ rejected-nan
 singular-la
 == case: err_singular_val ==
 singular-val
+== case: inner_2d ==
+1.0 2.0 3.0 4.0
+== case: kron_2d ==
+4 4 1.0 1.0 0.0
 == case: lstsq_default ==
 1 1.0 0.0
+== case: matmul_2d ==
+7.0 10.0 15.0 22.0
 == case: matrix_norm_fro ==
 11.180339887498949
+== case: matrix_transpose_2d ==
+1.0 3.0 2.0 4.0
 == case: mpow_f64 ==
 8.0 1.0
 == case: mpow_int_exact ==
 16677181699666569 1
 == case: mpow_int_neg_raises ==
 int-neg-raises
+== case: multi_dot_chain ==
+1.0 2.0 3.0 4.0
 == case: norm_axis_cols ==
 2 6.708203932499369 8.94427190999916
 == case: norm_axis_rows ==
@@ -60,6 +80,8 @@ nan
 empty-inf-raises
 == case: norm_vec_nan ==
 nan
+== case: outer_vec ==
+3.0 4.0 6.0 8.0
 == case: pinv_hermitian ==
 0.5 0.25
 == case: rank_deficient ==
@@ -74,9 +96,21 @@ nan
 3 2 2 2 2
 == case: svdvals_basic ==
 2 2.9999999999999996 2.0000000000000004
+== case: tensordot_axes1 ==
+7.0 22.0
+== case: tensordot_axes2 ==
+10.0
+== case: tensorinv_mat ==
+0.5 0.25
+== case: tensorsolve_mat ==
+2 3.0 2.0
 == case: trace_int ==
 5
 == case: trace_offset ==
 2.0
+== case: vdot_flat ==
+10.0
+== case: vecdot_2d ==
+2 3.0 7.0
 == case: vector_norm_flat ==
 11.180339887498949

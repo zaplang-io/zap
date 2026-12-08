@@ -488,6 +488,269 @@ fn lower(
             lowerer.throwing_call(Some(d), "zap_linalg_diagonal", vec![a, offset, code]);
             Ok(Some((d, out)))
         }
+        // #2150 products / tensor ops.
+        "matmul" => {
+            if args.len() != 2 {
+                return Err(err("linalg.matmul expects (x1, x2)"));
+            }
+            let span = args[0].span;
+            let r =
+                lower_matmul_exprs(lowerer, args[0].value.clone(), args[1].value.clone(), span)?;
+            Ok(Some(r))
+        }
+        "multi_dot" => {
+            if args.len() != 1 {
+                return Err(err("linalg.multi_dot expects a list of matrices"));
+            }
+            let elems = match &args[0].value {
+                ast::Expr::List(xs, _) if xs.len() >= 2 => xs.clone(),
+                _ => {
+                    return Err(err(
+                        "linalg.multi_dot expects a list literal of at least two matrices",
+                    ))
+                }
+            };
+            let span = args[0].span;
+            let mut acc = elems[0].clone();
+            for e in &elems[1..] {
+                // Fold left: (((A @ B) @ C) ...). Re-synthesize each step as an
+                // expression so the result carries a type for the next matmul.
+                let next = ast::Expr::Binary {
+                    op: ast::BinOp::MatMul,
+                    lhs: Box::new(acc),
+                    rhs: Box::new(e.clone()),
+                    span,
+                };
+                acc = next;
+            }
+            let r = lowerer.expr(&acc)?;
+            Ok(Some(r))
+        }
+        "tensordot" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(err("linalg.tensordot expects (a, b[, axes])"));
+            }
+            // axes default 2; axes==1 -> matmul/dot; axes==2 -> full contraction
+            // (flattened dot). Other axes values are not yet supported (recorded).
+            let axes = match args.get(2) {
+                None => 2,
+                Some(x) => crate::lower::const_int_value(&x.value).ok_or_else(|| {
+                    err("linalg.tensordot: axes must be an integer literal (1 or 2)")
+                })?,
+            };
+            let span = args[0].span;
+            match axes {
+                1 => {
+                    let r = lower_matmul_exprs(
+                        lowerer,
+                        args[0].value.clone(),
+                        args[1].value.clone(),
+                        span,
+                    )?;
+                    Ok(Some(r))
+                }
+                2 => {
+                    let (a, at) = lowerer.expr(&args[0].value)?;
+                    reject_complex(method, &at)?;
+                    let (b, bt) = lowerer.expr(&args[1].value)?;
+                    reject_complex(method, &bt)?;
+                    let d = lowerer.new_value(Ty::F64);
+                    lowerer.throwing_call(Some(d), "zap_linalg_vdot", vec![a, b]);
+                    Ok(Some((d, Ty::F64)))
+                }
+                _ => Err(err(
+                    "linalg.tensordot: only axes=1 or axes=2 are supported (see \
+                     decisions/stdlib/2150-linalg-products.md)",
+                )),
+            }
+        }
+        "outer" => {
+            if args.len() != 2 {
+                return Err(err("linalg.outer expects (a, b)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
+            let out = Ty::Array(Dtype::F64, 2);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_outer", vec![a, b]);
+            Ok(Some((d, out)))
+        }
+        "cross" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(err("linalg.cross expects (x1, x2[, axis])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
+            let out = Ty::Array(Dtype::F64, 1);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_cross", vec![a, b]);
+            Ok(Some((d, out)))
+        }
+        "kron" => {
+            if args.len() != 2 {
+                return Err(err("linalg.kron expects (a, b)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
+            // Result rank follows the operand rank (both 1-D -> 1-D, both 2-D -> 2-D).
+            let nd = match at {
+                Ty::Array(_, nd) => nd,
+                _ => 2,
+            };
+            let out = Ty::Array(Dtype::F64, nd);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_kron", vec![a, b]);
+            Ok(Some((d, out)))
+        }
+        "matrix_transpose" => {
+            if args.len() != 1 {
+                return Err(err("linalg.matrix_transpose expects (x)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let out_dtype = match at {
+                Ty::Array(d, _) => d,
+                _ => Dtype::F64,
+            };
+            let out = Ty::Array(out_dtype, 2);
+            let code = lowerer.iconst(Ty::I64, out_dtype.code());
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_matrix_transpose", vec![a, code]);
+            Ok(Some((d, out)))
+        }
+        "vdot" => {
+            if args.len() != 2 {
+                return Err(err("linalg.vdot expects (a, b)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
+            let d = lowerer.new_value(Ty::F64);
+            lowerer.throwing_call(Some(d), "zap_linalg_vdot", vec![a, b]);
+            Ok(Some((d, Ty::F64)))
+        }
+        "inner" | "vecdot" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(err("linalg.inner/vecdot expects (a, b[, axis])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
+            let nd = match at {
+                Ty::Array(_, nd) => nd,
+                _ => 1,
+            };
+            if nd == 1 {
+                // 1-D: both reduce to a scalar dot.
+                let d = lowerer.new_value(Ty::F64);
+                lowerer.throwing_call(Some(d), "zap_linalg_vdot", vec![a, b]);
+                Ok(Some((d, Ty::F64)))
+            } else {
+                // inner -> (ma, mb) matrix; vecdot -> (m,) row-wise.
+                let (sym, out) = if method == "inner" {
+                    ("zap_linalg_inner", Ty::Array(Dtype::F64, 2))
+                } else {
+                    ("zap_linalg_vecdot", Ty::Array(Dtype::F64, 1))
+                };
+                let d = lowerer.new_value(out);
+                lowerer.throwing_call(Some(d), sym, vec![a, b]);
+                Ok(Some((d, out)))
+            }
+        }
+        "tensorinv" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.tensorinv expects (a[, ind])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let ind = match args.get(1) {
+                None => lowerer.iconst(Ty::I64, 2),
+                Some(x) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+            };
+            let nd = match at {
+                Ty::Array(_, nd) => nd,
+                _ => 2,
+            };
+            let out = Ty::Array(Dtype::F64, nd);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_tensorinv", vec![a, ind]);
+            Ok(Some((d, out)))
+        }
+        "tensorsolve" => {
+            if args.len() != 2 {
+                return Err(err("linalg.tensorsolve expects (a, b)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
+            let a_nd = match at {
+                Ty::Array(_, nd) => nd as i64,
+                _ => 2,
+            };
+            let b_nd = match bt {
+                Ty::Array(_, nd) => nd as i64,
+                _ => 1,
+            };
+            let xrank = (a_nd - b_nd).max(1) as u8;
+            let out = Ty::Array(Dtype::F64, xrank);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_tensorsolve", vec![a, b]);
+            Ok(Some((d, out)))
+        }
+        "einsum" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(err("linalg.einsum expects (subscripts, a[, b])"));
+            }
+            let spec = match &args[0].value {
+                ast::Expr::Str { value, .. } => value.clone(),
+                _ => {
+                    return Err(err(
+                        "linalg.einsum: the subscripts spec must be a string literal",
+                    ))
+                }
+            };
+            let out_rank = einsum_out_rank(&spec);
+            let (spec_v, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &at)?;
+            let nops = (args.len() - 1) as i64;
+            let b_v = if nops == 2 {
+                let (bv, bt) = lowerer.expr(&args[2].value)?;
+                reject_complex(method, &bt)?;
+                bv
+            } else {
+                let d = lowerer.new_value(Ty::Ptr);
+                lowerer.emit(Inst::NullConst { dest: d });
+                d
+            };
+            let nops_v = lowerer.iconst(Ty::I64, nops);
+            if out_rank == 0 {
+                let d = lowerer.new_value(Ty::F64);
+                lowerer.throwing_call(
+                    Some(d),
+                    "zap_linalg_einsum_scalar",
+                    vec![spec_v, a, b_v, nops_v],
+                );
+                Ok(Some((d, Ty::F64)))
+            } else {
+                let out = Ty::Array(Dtype::F64, out_rank as u8);
+                let d = lowerer.new_value(out);
+                lowerer.throwing_call(Some(d), "zap_linalg_einsum", vec![spec_v, a, b_v, nops_v]);
+                Ok(Some((d, out)))
+            }
+        }
         _ => Ok(None),
     }
 }
@@ -663,6 +926,45 @@ fn norm_input_rank(t: &Ty) -> Result<i64, LowerError> {
     match t {
         Ty::Array(_, nd) => Ok(i64::from(*nd)),
         _ => Ok(0),
+    }
+}
+
+/// Lower `lhs @ rhs` by synthesizing the `@` operator expression, reusing the
+/// full matmul lowering (NEP-50 dtype promotion, the #1719 complex guard, shape
+/// handling). Used by `linalg.matmul`, `tensordot(axes=1)` and `multi_dot` (#2150).
+fn lower_matmul_exprs(
+    lowerer: &mut FnLower,
+    lhs: ast::Expr,
+    rhs: ast::Expr,
+    span: zapc_syntax::span::Span,
+) -> Result<(Value, Ty), LowerError> {
+    let e = ast::Expr::Binary {
+        op: ast::BinOp::MatMul,
+        lhs: Box::new(lhs),
+        rhs: Box::new(rhs),
+        span,
+    };
+    lowerer.expr(&e)
+}
+
+/// Output rank of an einsum subscripts spec (#2150): the number of index letters
+/// after `->`, or — with no `->` — the indices that appear exactly once on the
+/// left (NumPy's implicit output). Spaces are ignored.
+fn einsum_out_rank(spec: &str) -> usize {
+    let spec: String = spec.chars().filter(|c| *c != ' ').collect();
+    if let Some(pos) = spec.find("->") {
+        spec[pos + 2..]
+            .chars()
+            .filter(|c| c.is_ascii_lowercase())
+            .count()
+    } else {
+        let mut counts = [0u32; 26];
+        for c in spec.chars() {
+            if c.is_ascii_lowercase() {
+                counts[(c as u8 - b'a') as usize] += 1;
+            }
+        }
+        counts.iter().filter(|&&n| n == 1).count()
     }
 }
 

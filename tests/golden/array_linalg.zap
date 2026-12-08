@@ -248,15 +248,127 @@ def vector_norm_flat():
     print("== case: vector_norm_flat ==")
     print(str(linalg.vector_norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]))))
 
+def cross_basis():
+    print("== case: cross_basis ==")
+    auto r = linalg.cross(array[f64]([1.0, 0.0, 0.0]), array[f64]([0.0, 1.0, 0.0]))
+    print(str(r[0]), str(r[1]), str(r[2]))
+
+def einsum_matmul():
+    print("== case: einsum_matmul ==")
+    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])
+    auto r = linalg.einsum("ij,jk->ik", m, m)
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def einsum_sum():
+    print("== case: einsum_sum ==")
+    print(str(linalg.einsum("ij->", array[f64]([[1.0, 2.0], [3.0, 4.0]]))))
+
+def einsum_trace():
+    print("== case: einsum_trace ==")
+    print(str(linalg.einsum("ii->", array[f64]([[1.0, 2.0], [3.0, 4.0]]))))
+
+def einsum_transpose():
+    print("== case: einsum_transpose ==")
+    auto r = linalg.einsum("ij->ji", array[f64]([[1.0, 2.0], [3.0, 4.0]]))
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def inner_2d():
+    print("== case: inner_2d ==")
+    auto r = linalg.inner(
+        array[f64]([[1.0, 2.0], [3.0, 4.0]]),
+        array[f64]([[1.0, 0.0], [0.0, 1.0]]),
+    )
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def kron_2d():
+    print("== case: kron_2d ==")
+    auto r = linalg.kron(
+        array[f64]([[1.0, 0.0], [0.0, 1.0]]),
+        array[f64]([[1.0, 2.0], [3.0, 4.0]]),
+    )
+    print(r.shape[0], r.shape[1], str(r[0, 0]), str(r[2, 2]), str(r[0, 2]))
+
+def matmul_2d():
+    print("== case: matmul_2d ==")
+    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])
+    auto r = linalg.matmul(m, m)
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def matrix_transpose_2d():
+    print("== case: matrix_transpose_2d ==")
+    auto r = linalg.matrix_transpose(array[f64]([[1.0, 2.0], [3.0, 4.0]]))
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def multi_dot_chain():
+    print("== case: multi_dot_chain ==")
+    auto i2 = array[f64]([[1.0, 0.0], [0.0, 1.0]])
+    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])
+    auto r = linalg.multi_dot([i2, i2, m])
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def outer_vec():
+    print("== case: outer_vec ==")
+    auto r = linalg.outer(array[f64]([1.0, 2.0]), array[f64]([3.0, 4.0]))
+    print(str(r[0, 0]), str(r[0, 1]), str(r[1, 0]), str(r[1, 1]))
+
+def tensordot_axes1():
+    print("== case: tensordot_axes1 ==")
+    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])
+    auto r = linalg.tensordot(m, m, 1)
+    print(str(r[0, 0]), str(r[1, 1]))
+
+def tensordot_axes2():
+    print("== case: tensordot_axes2 ==")
+    auto a = array[f64]([[1.0, 2.0], [3.0, 4.0]])
+    auto b = array[f64]([[1.0, 1.0], [1.0, 1.0]])
+    print(str(linalg.tensordot(a, b, 2)))
+
+def tensorinv_mat():
+    print("== case: tensorinv_mat ==")
+    auto r = linalg.tensorinv(array[f64]([[2.0, 0.0], [0.0, 4.0]]), 1)
+    print(str(r[0, 0]), str(r[1, 1]))
+
+def tensorsolve_mat():
+    print("== case: tensorsolve_mat ==")
+    auto r = linalg.tensorsolve(
+        array[f64]([[2.0, 0.0], [0.0, 4.0]]),
+        array[f64]([6.0, 8.0]),
+    )
+    print(len(r), str(r[0]), str(r[1]))
+
+def vdot_flat():
+    print("== case: vdot_flat ==")
+    print(
+        str(
+            linalg.vdot(
+                array[f64]([[1.0, 2.0], [3.0, 4.0]]),
+                array[f64]([[1.0, 1.0], [1.0, 1.0]]),
+            ),
+        ),
+    )
+
+def vecdot_2d():
+    print("== case: vecdot_2d ==")
+    auto r = linalg.vecdot(
+        array[f64]([[1.0, 2.0], [3.0, 4.0]]),
+        array[f64]([[1.0, 1.0], [1.0, 1.0]]),
+    )
+    print(len(r), str(r[0]), str(r[1]))
+
 def main():
     cholesky_upper()
     cond_diag()
+    cross_basis()
     det_basic()
     det_stable_big()
     det_stable_small()
     diagonal_main()
     eigh_uplo_lower()
     eigh_uplo_upper()
+    einsum_matmul()
+    einsum_sum()
+    einsum_trace()
+    einsum_transpose()
     empty_det()
     empty_eigvalsh()
     empty_inv()
@@ -265,11 +377,16 @@ def main():
     err_nonfinite_eig()
     err_singular_la()
     err_singular_val()
+    inner_2d()
+    kron_2d()
     lstsq_default()
+    matmul_2d()
     matrix_norm_fro()
+    matrix_transpose_2d()
     mpow_f64()
     mpow_int_exact()
     mpow_int_neg_raises()
+    multi_dot_chain()
     norm_axis_cols()
     norm_axis_rows()
     norm_fro_str()
@@ -279,6 +396,7 @@ def main():
     norm_ord0()
     norm_vec_empty_inf()
     norm_vec_nan()
+    outer_vec()
     pinv_hermitian()
     rank_deficient()
     rank_full()
@@ -286,6 +404,12 @@ def main():
     svd_full_rect()
     svd_reduced_rect()
     svdvals_basic()
+    tensordot_axes1()
+    tensordot_axes2()
+    tensorinv_mat()
+    tensorsolve_mat()
     trace_int()
     trace_offset()
+    vdot_flat()
+    vecdot_2d()
     vector_norm_flat()

@@ -3134,6 +3134,393 @@ void *zap_linalg_diagonal(void *xp, int64_t offset, int64_t out_dtype) {
     return res;
 }
 
+/* --- #2150 matrix / tensor products ------------------------------------- */
+
+/* matrix_transpose(x): swap the two axes of a 2-D array, preserving dtype. */
+void *zap_linalg_matrix_transpose(void *xp, int64_t out_dtype) {
+    ZapArray *x = (ZapArray *)zap_array_contig(xp);
+    int64_t m = 0, n = 0;
+    zap_linalg_mat2d(x, &m, &n);
+    int is_f = (out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, 2, m * n);
+    zap_array_set_dim(res, 0, n);
+    zap_array_set_dim(res, 1, m);
+    for (int64_t i = 0; i < m; i++)
+        for (int64_t j = 0; j < n; j++) {
+            if (is_f)
+                arr_store_f(res, j * m + i, mm_load_f(x, i * n + j));
+            else
+                arr_store_i(res, j * m + i, mm_load_i(x, i * n + j));
+        }
+    return res;
+}
+
+/* outer(a, b): flatten both to vectors and form the (len_a, len_b) outer product
+ * a_i * b_j (NumPy flattens non-1-D input). f64. */
+void *zap_linalg_outer(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t la = zap_array_count_of(a), lb = zap_array_count_of(b);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, la * lb);
+    zap_array_set_dim(res, 0, la);
+    zap_array_set_dim(res, 1, lb);
+    for (int64_t i = 0; i < la; i++) {
+        double ai = mm_load_f(a, i);
+        for (int64_t j = 0; j < lb; j++)
+            arr_store_f(res, i * lb + j, ai * mm_load_f(b, j));
+    }
+    return res;
+}
+
+/* cross(a, b): the 3-element vector cross product (numpy.linalg.cross requires
+ * 3-vectors). f64. */
+void *zap_linalg_cross(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (zap_array_count_of(a) != 3 || zap_array_count_of(b) != 3)
+        zap_linalg_err("linalg.cross: requires 3-element vectors");
+    double a0 = mm_load_f(a, 0), a1 = mm_load_f(a, 1), a2 = mm_load_f(a, 2);
+    double b0 = mm_load_f(b, 0), b1 = mm_load_f(b, 1), b2 = mm_load_f(b, 2);
+    ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, 3);
+    arr_store_f(res, 0, a1 * b2 - a2 * b1);
+    arr_store_f(res, 1, a2 * b0 - a0 * b2);
+    arr_store_f(res, 2, a0 * b1 - a1 * b0);
+    return res;
+}
+
+/* kron(a, b): the Kronecker product of two 1-D or two 2-D arrays. f64. */
+void *zap_linalg_kron(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (a->ndim == 1 && b->ndim == 1) {
+        int64_t la = a->dims[0], lb = b->dims[0];
+        ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, la * lb);
+        for (int64_t i = 0; i < la; i++)
+            for (int64_t j = 0; j < lb; j++)
+                arr_store_f(res, i * lb + j, mm_load_f(a, i) * mm_load_f(b, j));
+        return res;
+    }
+    if (a->ndim == 2 && b->ndim == 2) {
+        int64_t ma = a->dims[0], na = a->dims[1], mb = b->dims[0], nb = b->dims[1];
+        int64_t rr = ma * mb, cc = na * nb;
+        ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, rr * cc);
+        zap_array_set_dim(res, 0, rr);
+        zap_array_set_dim(res, 1, cc);
+        for (int64_t i = 0; i < ma; i++)
+            for (int64_t j = 0; j < na; j++) {
+                double av = mm_load_f(a, i * na + j);
+                for (int64_t p = 0; p < mb; p++)
+                    for (int64_t q = 0; q < nb; q++)
+                        arr_store_f(res, (i * mb + p) * cc + (j * nb + q),
+                                    av * mm_load_f(b, p * nb + q));
+            }
+        return res;
+    }
+    zap_linalg_err("linalg.kron: both operands must be 1-D, or both 2-D");
+    return NULL;
+}
+
+/* vdot(a, b): flatten both and take the dot product (NumPy conjugates the first
+ * operand; real arrays only here, #938). f64 scalar. */
+double zap_linalg_vdot(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t na = zap_array_count_of(a), nb = zap_array_count_of(b);
+    if (na != nb)
+        zap_linalg_err("linalg.vdot: operands must have the same number of elements");
+    double s = 0.0;
+    for (int64_t i = 0; i < na; i++)
+        s += mm_load_f(a, i) * mm_load_f(b, i);
+    return s;
+}
+
+/* inner(a, b): sum product over the last axis. 1-D·1-D -> scalar; 2-D·2-D ->
+ * (ma, mb) with res[i,j] = Σ_k a[i,k] b[j,k] (NumPy inner). f64. The scalar case
+ * is returned as a 1-element array marked rank 0 via a (1,) array is avoided;
+ * lowering calls zap_linalg_vdot for the 1-D case, so this handles 2-D. */
+void *zap_linalg_inner(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (a->ndim != 2 || b->ndim != 2)
+        zap_linalg_err("linalg.inner: 2-D operands here (1-D uses the scalar path)");
+    int64_t ma = a->dims[0], ka = a->dims[1], mb = b->dims[0], kb = b->dims[1];
+    if (ka != kb)
+        zap_linalg_err("linalg.inner: last dimensions must match");
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, ma * mb);
+    zap_array_set_dim(res, 0, ma);
+    zap_array_set_dim(res, 1, mb);
+    for (int64_t i = 0; i < ma; i++)
+        for (int64_t j = 0; j < mb; j++) {
+            double s = 0.0;
+            for (int64_t k = 0; k < ka; k++)
+                s += mm_load_f(a, i * ka + k) * mm_load_f(b, j * kb + k);
+            arr_store_f(res, i * mb + j, s);
+        }
+    return res;
+}
+
+/* vecdot(a, b): dot product along the last axis. 2-D·2-D (same shape) ->
+ * row-wise dots, a 1-D array of length m. The 1-D case is the scalar path. f64. */
+void *zap_linalg_vecdot(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (a->ndim != 2 || b->ndim != 2 || a->dims[0] != b->dims[0] || a->dims[1] != b->dims[1])
+        zap_linalg_err("linalg.vecdot: 2-D operands of equal shape here (1-D uses the scalar path)");
+    int64_t m = a->dims[0], n = a->dims[1];
+    ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, m);
+    for (int64_t i = 0; i < m; i++) {
+        double s = 0.0;
+        for (int64_t k = 0; k < n; k++)
+            s += mm_load_f(a, i * n + k) * mm_load_f(b, i * n + k);
+        arr_store_f(res, i, s);
+    }
+    return res;
+}
+
+/* tensorinv(a, ind): reshape `a` so its first `ind` axes form the rows and the
+ * rest the columns of a square matrix, invert it, and reshape the result to
+ * `a.shape[ind:] + a.shape[:ind]` (NumPy). f64. */
+void *zap_linalg_tensorinv(void *ap, int64_t ind) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    if (ind < 1 || ind >= a->ndim)
+        zap_linalg_err("linalg.tensorinv: ind must be in 1..a.ndim");
+    int64_t prod0 = 1, prod1 = 1;
+    for (int64_t d = 0; d < ind; d++)
+        prod0 *= a->dims[d];
+    for (int64_t d = ind; d < a->ndim; d++)
+        prod1 *= a->dims[d];
+    if (prod0 != prod1)
+        zap_linalg_err("linalg.tensorinv: the reshaped array must be square");
+    int64_t n = prod0, total = n * n;
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, total);
+    zap_array_set_dim(mat, 0, n);
+    zap_array_set_dim(mat, 1, n);
+    for (int64_t i = 0; i < total; i++)
+        arr_store_f(mat, i, mm_load_f(a, i));
+    ZapArray *iv = (ZapArray *)zap_linalg_inv(mat); /* (n, n), same flat order */
+    int64_t ond = a->ndim;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, (int64_t)ond, total);
+    int64_t axis = 0;
+    for (int64_t d = ind; d < a->ndim; d++)
+        zap_array_set_dim(res, axis++, a->dims[d]);
+    for (int64_t d = 0; d < ind; d++)
+        zap_array_set_dim(res, axis++, a->dims[d]);
+    for (int64_t i = 0; i < total; i++)
+        arr_store_f(res, i, mm_load_f(iv, i));
+    return res;
+}
+
+/* tensorsolve(a, b): solve a x = b for x, with a.shape == b.shape + x.shape.
+ * Reshape a to (prod(b.shape), prod(x.shape)) — must be square — and b to a
+ * vector, solve, and reshape x to a.shape[b.ndim:]. f64. */
+void *zap_linalg_tensorsolve(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t nb = zap_array_count_of(b);
+    int64_t ta = zap_array_count_of(a);
+    if (nb == 0 || ta != nb * nb)
+        zap_linalg_err("linalg.tensorsolve: a must reshape to a square (prod(b) x prod(b))");
+    int64_t n = nb;
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+    zap_array_set_dim(mat, 0, n);
+    zap_array_set_dim(mat, 1, n);
+    for (int64_t i = 0; i < n * n; i++)
+        arr_store_f(mat, i, mm_load_f(a, i));
+    ZapArray *bv = (ZapArray *)zap_array_new(DTYPE_F64, n);
+    for (int64_t i = 0; i < n; i++)
+        arr_store_f(bv, i, mm_load_f(b, i));
+    ZapArray *x = (ZapArray *)zap_linalg_solve(mat, bv); /* (n,) */
+    /* x.shape = a.shape[b.ndim:] */
+    int64_t xnd = a->ndim - b->ndim;
+    if (xnd <= 0) /* a is (prod(b), prod(b)) flat as 2-D: x is 1-D of length n */
+        return x;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, xnd, n);
+    for (int64_t d = 0; d < xnd; d++)
+        zap_array_set_dim(res, d, a->dims[b->ndim + d]);
+    for (int64_t i = 0; i < n; i++)
+        arr_store_f(res, i, mm_load_f(x, i));
+    return res;
+}
+
+/* einsum (#2150), bounded: 1 or 2 operands, index letters a-z, no ellipsis and
+ * no broadcasting. Parses the spec string, assigns each index its size from the
+ * operands, and contracts with an odometer over every distinct index, summing
+ * the operand-element products into the output cell addressed by the output
+ * indices. The output subscript is explicit (after "->") or inferred (indices
+ * that appear exactly once, in alphabetical order). Fills a fresh f64 buffer and
+ * the output dims; returns the output element count (or raises on a bad spec). */
+static int64_t zap_linalg_einsum_core(void *spec_p, ZapArray *a, ZapArray *b, int nops,
+                                      double **out_data, int64_t *out_ndim,
+                                      int64_t *out_dims) {
+    ZapStr *spec = (ZapStr *)spec_p;
+    const char *s = spec->data;
+    int64_t slen = spec->len;
+    /* split at "->" */
+    int64_t arrow = -1;
+    for (int64_t i = 0; i + 1 < slen; i++)
+        if (s[i] == '-' && s[i + 1] == '>') {
+            arrow = i;
+            break;
+        }
+    int64_t lhs_end = (arrow >= 0) ? arrow : slen;
+    /* input subscripts (split the lhs on ',') */
+    char insub[2][16];
+    int inlen[2] = {0, 0};
+    int op = 0;
+    for (int64_t i = 0; i < lhs_end; i++) {
+        char c = s[i];
+        if (c == ' ')
+            continue;
+        if (c == ',') {
+            op++;
+            if (op >= 2)
+                zap_linalg_err("linalg.einsum: at most two operands are supported");
+            continue;
+        }
+        if (c < 'a' || c > 'z')
+            zap_linalg_err("linalg.einsum: index letters must be a-z (no ellipsis)");
+        if (inlen[op] >= 16)
+            zap_linalg_err("linalg.einsum: subscript too long");
+        insub[op][inlen[op]++] = c;
+    }
+    if (op + 1 != nops)
+        zap_linalg_err("linalg.einsum: operand count does not match the spec");
+    if (inlen[0] != a->ndim || (nops == 2 && inlen[1] != b->ndim))
+        zap_linalg_err("linalg.einsum: a subscript does not match its operand rank");
+    /* index sizes + counts */
+    int64_t size[26];
+    int64_t count[26];
+    for (int i = 0; i < 26; i++) {
+        size[i] = 0;
+        count[i] = 0;
+    }
+    for (int k = 0; k < nops; k++) {
+        ZapArray *arr = (k == 0) ? a : b;
+        for (int d = 0; d < inlen[k]; d++) {
+            int idx = insub[k][d] - 'a';
+            int64_t dim = arr->dims[d];
+            if (size[idx] != 0 && size[idx] != dim)
+                zap_linalg_err("linalg.einsum: inconsistent index sizes");
+            size[idx] = dim;
+            count[idx]++;
+        }
+    }
+    /* output subscript */
+    char outsub[16];
+    int outlen = 0;
+    if (arrow >= 0) {
+        for (int64_t i = arrow + 2; i < slen; i++) {
+            char c = s[i];
+            if (c == ' ')
+                continue;
+            if (c < 'a' || c > 'z')
+                zap_linalg_err("linalg.einsum: output index letters must be a-z");
+            outsub[outlen++] = c;
+        }
+    } else {
+        for (int c = 0; c < 26; c++)
+            if (count[c] == 1)
+                outsub[outlen++] = (char)('a' + c);
+    }
+    /* distinct indices, their sizes, and operand/output strides over them */
+    int all[26];
+    int nall = 0;
+    for (int c = 0; c < 26; c++)
+        if (count[c] > 0)
+            all[nall++] = c;
+    int64_t astr[26], bstr[26], ostr[26];
+    for (int i = 0; i < 26; i++) {
+        astr[i] = 0;
+        bstr[i] = 0;
+        ostr[i] = 0;
+    }
+    /* row-major strides for each operand keyed by index letter */
+    for (int k = 0; k < nops; k++) {
+        ZapArray *arr = (k == 0) ? a : b;
+        int64_t st = 1;
+        for (int d = inlen[k] - 1; d >= 0; d--) {
+            int idx = insub[k][d] - 'a';
+            if (k == 0)
+                astr[idx] += st;
+            else
+                bstr[idx] += st;
+            st *= arr->dims[d];
+        }
+    }
+    int64_t out_total = 1;
+    {
+        int64_t st = 1;
+        for (int d = outlen - 1; d >= 0; d--) {
+            int idx = outsub[d] - 'a';
+            ostr[idx] = st;
+            st *= size[idx];
+        }
+        for (int d = 0; d < outlen; d++)
+            out_total *= size[outsub[d] - 'a'];
+    }
+    double *buf = (double *)zap_buf((size_t)(out_total > 0 ? out_total : 1) * sizeof(double));
+    for (int64_t i = 0; i < out_total; i++)
+        buf[i] = 0.0;
+    /* odometer over all distinct indices */
+    int64_t cur[26];
+    for (int i = 0; i < nall; i++)
+        cur[all[i]] = 0;
+    for (;;) {
+        int64_t ao = 0, bo = 0, oo = 0;
+        for (int i = 0; i < nall; i++) {
+            int idx = all[i];
+            ao += cur[idx] * astr[idx];
+            bo += cur[idx] * bstr[idx];
+            oo += cur[idx] * ostr[idx];
+        }
+        double prod = mm_load_f(a, ao);
+        if (nops == 2)
+            prod *= mm_load_f(b, bo);
+        buf[oo] += prod;
+        /* increment */
+        int d = nall - 1;
+        while (d >= 0) {
+            int idx = all[d];
+            if (++cur[idx] < size[idx])
+                break;
+            cur[idx] = 0;
+            d--;
+        }
+        if (d < 0)
+            break;
+    }
+    *out_ndim = outlen;
+    for (int d = 0; d < outlen; d++)
+        out_dims[d] = size[outsub[d] - 'a'];
+    *out_data = buf;
+    return out_total;
+}
+void *zap_linalg_einsum(void *spec_p, void *ap, void *bp, int64_t nops) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (nops == 2) ? (ZapArray *)zap_array_contig(bp) : NULL;
+    double *buf = NULL;
+    int64_t ond = 0, odims[16];
+    int64_t total = zap_linalg_einsum_core(spec_p, a, b, (int)nops, &buf, &ond, odims);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, ond > 0 ? ond : 1, total);
+    if (ond == 0) {
+        zap_array_set_dim(res, 0, total); /* defensive; lowering uses the scalar entry */
+    } else {
+        for (int64_t d = 0; d < ond; d++)
+            zap_array_set_dim(res, d, odims[d]);
+    }
+    for (int64_t i = 0; i < total; i++)
+        arr_store_f(res, i, buf[i]);
+    return res;
+}
+double zap_linalg_einsum_scalar(void *spec_p, void *ap, void *bp, int64_t nops) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (nops == 2) ? (ZapArray *)zap_array_contig(bp) : NULL;
+    double *buf = NULL;
+    int64_t ond = 0, odims[16];
+    zap_linalg_einsum_core(spec_p, a, b, (int)nops, &buf, &ond, odims);
+    return buf[0];
+}
+
 /* --- element-wise comparison & mask combination (#510, D-0175) -----------
  * `a > 3`, `a == b`, ... produce a fresh `array[bool]` (NumPy); `&`/`|`/`^`
  * combine bool masks and `~` inverts one. These are the mask *source* for
