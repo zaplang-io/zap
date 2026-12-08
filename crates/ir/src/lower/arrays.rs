@@ -2263,13 +2263,11 @@ impl<'a> FnLower<'a> {
         // last two axes with the same leading dims. Broadcasting unequal leading
         // dims, or a 2-D operand against a stack, is a recorded follow-up
         // (decisions/stdlib/2140-linalg-stacked.md).
-        if lnd > 2 || rnd > 2 {
-            if !(lnd == rnd && lnd > 2) {
-                return Err(err(
-                    "'@' (matrix multiply) supports 1-D/2-D and equal-rank stacked (N-D) \
-                     arrays; broadcasting a 2-D against a stack is a follow-up (#2140)",
-                ));
-            }
+        if (lnd > 2 || rnd > 2) && !(lnd == rnd && lnd > 2) {
+            return Err(err(
+                "'@' (matrix multiply) supports 1-D/2-D and equal-rank stacked (N-D) \
+                 arrays; broadcasting a 2-D against a stack is a follow-up (#2140)",
+            ));
         }
         let out = Dtype::promote(ld, rd);
         // Complex `@` / `dot` has no kernel yet (#938): the integer matmul path

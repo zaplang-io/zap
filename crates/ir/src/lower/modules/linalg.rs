@@ -889,6 +889,7 @@ fn parse_keepdims(arg: Option<&ast::Arg>) -> Result<bool, LowerError> {
 /// the input rank; `default_ord` is the ord used when omitted; `flatten_scalar`
 /// (vector_norm) sends the no-axis case to the flattened vector norm rather than
 /// the rank-aware scalar norm.
+#[allow(clippy::too_many_arguments)]
 fn lower_norm_family(
     lowerer: &mut FnLower,
     a: Value,
