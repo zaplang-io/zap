@@ -174,7 +174,10 @@ fn lower(
                 return Err(err("linalg.norm expects (a) or (a, ord)"));
             }
             let (a, _) = lowerer.expr(&args[0].value)?;
-            let ord = if args.len() == 2 {
+            // `ord` omitted, or an explicit `None` (#2133, matching NumPy's
+            // `ord=None` default), lowers to the "default" sentinel. A supplied
+            // numeric `ord` is coerced to f64.
+            let ord = if args.len() == 2 && !matches!(args[1].value, ast::Expr::None(_)) {
                 let (o, ot) = lowerer.expr(&args[1].value)?;
                 lowerer.coerce(o, ot, Ty::F64)
             } else {
