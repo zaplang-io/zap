@@ -164,16 +164,18 @@ fn matrix_power_accepts_integer_exponent() {
     )));
 }
 
-// --- norm ord: numeric or None; a string order rejected until #2146 --------
+// --- norm ord: numeric, None, or a valid string order ("fro"/"nuc", #2146);
+// an INVALID string order is rejected. ("fro"/"nuc" acceptance is pinned by the
+// #2146 norm tests.)
 
 #[test]
-fn norm_rejects_string_ord() {
+fn norm_rejects_invalid_string_ord() {
     assert_code(
-        &prog(&format!("    auto r = linalg.norm({MAT}, \"fro\")\n")),
+        &prog(&format!("    auto r = linalg.norm({MAT}, \"bogus\")\n")),
         "ZAP4024",
     );
     assert_code(
-        &prog(&format!("    auto r = linalg.norm({MAT}, \"nuc\")\n")),
+        &prog(&format!("    auto r = linalg.norm({MAT}, \"xyz\")\n")),
         "ZAP4024",
     );
 }
