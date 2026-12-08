@@ -12175,8 +12175,32 @@ impl Checker {
                             }
                         }
                     } else {
-                        self.infer(&a.value);
-                        self.error(ErrorCode::ZAP4028, "array construction supports only a (possibly nested) list literal, not a list variable or iterable".to_string(), expr_span(&a.value));
+                        let at = self.infer(&a.value);
+                        // A complex→real dtype array cast
+                        // (`array[f64](complex_array)`) is rejected and steered to
+                        // `a.real` (decisions/lang/2352-complex-to-real.md): there
+                        // is no array→array dtype-cast constructor surface at all
+                        // (`array[dtype](...)` takes a list literal only), and
+                        // `.real` (#2153) already yields the real lanes as a fresh
+                        // `array[f64]` — exactly NumPy's `astype(float)` result —
+                        // without a silent lossy cast. A real target dtype against a
+                        // known complex-array argument gets that specific steer; any
+                        // other non-list argument keeps the generic message.
+                        if valid_dtype
+                            && !is_complex_dtype
+                            && matches!(at, Ty::Array(Some(Dtype::Complex), _))
+                        {
+                            self.error(
+                                ErrorCode::ZAP4028,
+                                "cannot cast a complex array to a real dtype; read the real \
+                                 part with `a.real` (a fresh `array[f64]` copy that drops the \
+                                 imaginary part)"
+                                    .to_string(),
+                                expr_span(&a.value),
+                            );
+                        } else {
+                            self.error(ErrorCode::ZAP4028, "array construction supports only a (possibly nested) list literal, not a list variable or iterable".to_string(), expr_span(&a.value));
+                        }
                     }
                 }
                 // An `array[dtype]([...])` literal is a LEAF (#2291): its dtype is
@@ -15497,9 +15521,18 @@ impl Checker {
                                 expr_span(&a.value),
                             );
                         } else if matches!(at, Ty::Complex) {
+                            // Lossy complex→real scalar conversion is rejected to
+                            // match Python's `float(z)` / `int(z)` `TypeError`
+                            // (decisions/lang/2352-complex-to-real.md). The
+                            // explicit path is `z.real` (read the real lane as
+                            // `float64`, #2153), which the message names.
                             self.error(
                                 ErrorCode::ZAP4024,
-                                format!("{}() cannot convert a complex value", fname),
+                                format!(
+                                    "{}() cannot convert a complex value; read the real \
+                                     part with `z.real` (Python forbids `float(z)`)",
+                                    fname
+                                ),
                                 expr_span(&a.value),
                             );
                         }
