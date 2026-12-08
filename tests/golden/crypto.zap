@@ -1845,6 +1845,54 @@ def check_hash_objects():
     assert sha512_copy.hexdigest() == "1a9840c27a5cf22dab060cdd8a83da2b0fbcb1aeb52d4f9d3894b639083e205a5ab3f6afaeeb21b8e99b5e0fe93daafaabeef274da5d6eadcc9db36e5b6f64c4"
     assert sha512.hexdigest() == crypto.hexdigest(sha512)
 
+# NIST SHA-3 / SHAKE vectors, also checked against CPython hashlib.
+def check_sha3_and_shake():
+    bytes padded = b"xabcx"
+    assert crypto.sha3_224(data=bytearray()) == "6b4e03423667dbb73b6e15454f0eb1abd4597f9a1b078e3f5b5a6bc7"
+    assert crypto.sha3_224(data=padded.view(1, 4)) == "e642824c3f8cf24ad09234ee7d3c766fc9a3a5168d0c94ad73b46fdf"
+    assert crypto.sha3_384(data=bytearray()) == "0c63a75b845e4f7d01107d852e4c2485c51a50aaaa94fc61995e71bbee983a2ac3713831264adb47fb6bd1e058d5f004"
+    assert crypto.sha3_384(data=padded.view(1, 4)) == "ec01498288516fc926459f58e2c6ad8df9b473cb0fc08c2596da7cf0e49be4b298d88cea927ac7f539f1edf228376d25"
+
+    str shake_128_empty = "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef263cb1eea988004b93103cfb0aeefd2a686e01fa4a58e8a3639ca8a1e3f9ae57e235b8cc873c23dc62b8d260169afa2f75ab916a58d974918835d25e6a435085b2badfd6dfaac359a5efbb7bcc4b59d538df9a04302e10c8bc1cbf1a0b3a5120ea17cda7cfad765f5623474d368ccca8af0007cd9f5e4c849f167a580b14aabdefaee7eef47cb0fca976"
+    for n in [0, 1, 168, 169]:
+        assert crypto.shake_128(length=n, data=bytearray()) == shake_128_empty[:2 * n]
+    str shake_128_abc = "5881092dd818bf5cf8a3ddb793fbcba74097d5c526a6d35f97b83351940f2cc844c50af32acd3f2cdd066568706f509bc1bdde58295dae3f891a9a0fca5783789a41f8611214ce612394df286a62d1a2252aa94db9c538956c717dc2bed4f232a0294c857c730aa16067ac1062f1201fb0d377cfb9cde4c63599b27f3462bba4a0ed296c801f9ff7f57302bb3076ee145f97a32ae68e76ab66c48d51675bd49acc29082f5647584e6a"
+    for n in [0, 1, 168, 169]:
+        assert crypto.shake_128(length=n, data=padded.view(1, 4)) == shake_128_abc[:2 * n]
+    auto shake_128_negative = False
+    try:
+        crypto.shake_128(b"abc", -1)
+    except ValueError:
+        shake_128_negative = True
+    assert shake_128_negative
+    for length in [16 * 1024 * 1024 + 1, 9223372036854775807]:
+        auto overflow = False
+        try:
+            crypto.shake_128(b"abc", length)
+        except OverflowError:
+            overflow = True
+        assert overflow
+
+    str shake_256_empty = "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762fd75dc4ddd8c0f200cb05019d67b592f6fc821c49479ab48640292eacb3b7c4be141e96616fb13957692cc7edd0b45ae3dc07223c8e92937bef84bc0eab862853349ec75546f58fb7c2775c38462c5010d846c185c15111e595522a6bcd16cf86f3d122109e3b1fdd94"
+    for n in [0, 1, 136, 137]:
+        assert crypto.shake_256(length=n, data=bytearray()) == shake_256_empty[:2 * n]
+    str shake_256_abc = "483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739d5a15bef186a5386c75744c0527e1faa9f8726e462a12a4feb06bd8801e751e41385141204f329979fd3047a13c5657724ada64d2470157b3cdc288620944d78dbcddbd912993f0913f164fb2ce95131a2d09a3e6d51cbfc622720d7a75c6334e8a2d7ec71a7cc29cf"
+    for n in [0, 1, 136, 137]:
+        assert crypto.shake_256(length=n, data=padded.view(1, 4)) == shake_256_abc[:2 * n]
+    auto shake_256_negative = False
+    try:
+        crypto.shake_256(b"abc", -1)
+    except ValueError:
+        shake_256_negative = True
+    assert shake_256_negative
+    for length in [16 * 1024 * 1024 + 1, 9223372036854775807]:
+        auto overflow = False
+        try:
+            crypto.shake_256(b"abc", length)
+        except OverflowError:
+            overflow = True
+        assert overflow
+
 def main():
     print("== case: crypto_aead ==")
     c0_main()
@@ -1896,3 +1944,4 @@ def main():
     c23_main()
     check_digest_buffers()
     check_hash_objects()
+    check_sha3_and_shake()

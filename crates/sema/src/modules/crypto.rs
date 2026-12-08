@@ -186,7 +186,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // sha3_256/sha3_512/blake2b/blake2s (#770) are the OpenSSL-backed SHA-3
         // and BLAKE2 families.
         "sha256" | "sha512" | "sha1" | "md5" | "sha384" | "sha224" | "sha3_256" | "sha3_512"
-        | "blake2b" | "blake2s" => {
+        | "sha3_224" | "sha3_384" | "blake2b" | "blake2s" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -198,6 +198,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
             } else {
                 expect_digest_data(checker, method, &args[0]);
+            }
+            Some(Ty::Str)
+        }
+        "shake_128" | "shake_256" => {
+            if let [data, length] = args {
+                expect_digest_data(checker, method, data);
+                expect_int(checker, method, length);
+            } else {
+                expect_argc(checker, "crypto", method, args, 2, span);
             }
             Some(Ty::Str)
         }

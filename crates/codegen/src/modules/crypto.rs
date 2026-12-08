@@ -203,6 +203,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_crypto_hmac_hexdigest", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_hmac_digest", &[p.into()], Some(p.into()));
     // SHA-3 / BLAKE2 one-shot hex (#770), OpenSSL-backed: data -> hex str.
+    cg.declare_rt("zap_crypto_sha3_224", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_sha3_384", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_shake_128",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_shake_256",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt("zap_crypto_sha3_256", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_sha3_512", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_blake2b", &[p.into()], Some(p.into()));

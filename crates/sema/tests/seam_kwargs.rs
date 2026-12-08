@@ -3956,3 +3956,30 @@ fn crypto_hash_object_keywords() {
         );
     }
 }
+
+#[test]
+fn sha3_and_shake_keywords_and_input_types() {
+    for name in ["sha3_224", "sha3_384"] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{name}(data=bytearray())\n"
+        )));
+        assert_code(
+            &prog(&format!("    crypto.{name}(input=b\"abc\")\n")),
+            "ZAP4023",
+        );
+    }
+    for name in ["shake_128", "shake_256"] {
+        assert_ok(&prog(&format!(
+            "    bytes b = b\"abc\"\n    str s = crypto.{name}(length=16, data=b.view())\n"
+        )));
+        for (args, code) in [
+            ("b\"abc\"", "ZAP4025"),
+            ("b\"abc\", 2, 3", "ZAP4025"),
+            ("b\"abc\", len=16", "ZAP4023"),
+            ("b\"abc\", length=\"16\"", "ZAP4024"),
+            ("data=42, length=16", "ZAP4024"),
+        ] {
+            assert_code(&prog(&format!("    crypto.{name}({args})\n")), code);
+        }
+    }
+}

@@ -71,6 +71,10 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_md5"
         | "zap_crypto_sha384"
         | "zap_crypto_sha224"
+        | "zap_crypto_sha3_224"
+        | "zap_crypto_sha3_384"
+        | "zap_crypto_shake_128"
+        | "zap_crypto_shake_256"
         | "zap_crypto_sha3_256"
         | "zap_crypto_sha3_512"
         | "zap_crypto_blake2b"
@@ -142,6 +146,14 @@ fn call_crypto(
             // CSPRNG-backed; they were already throwing for their ValueError paths.)
             | "zap_crypto_random_bytes"
             | "zap_crypto_token_hex"
+            | "zap_crypto_sha3_224"
+            | "zap_crypto_sha3_256"
+            | "zap_crypto_sha3_384"
+            | "zap_crypto_sha3_512"
+            | "zap_crypto_blake2b"
+            | "zap_crypto_blake2s"
+            | "zap_crypto_shake_128"
+            | "zap_crypto_shake_256"
             | "zap_crypto_hash_copy"
             | "zap_crypto_hash_name"
             | "zap_crypto_hash_digest_size"
@@ -661,6 +673,22 @@ fn lower(
             )?))
         }
         // SHA-3 / BLAKE2 one-shot hex (#770), OpenSSL-backed.
+        "sha3_224" => one_shot(lowerer, "zap_crypto_sha3_224"),
+        "sha3_384" => one_shot(lowerer, "zap_crypto_sha3_384"),
+        "shake_128" | "shake_256" => {
+            let [data, length] = args else {
+                return Err(err("SHAKE takes data and length"));
+            };
+            let data = lower_digest_data(lowerer, data)?;
+            let (length, ty) = lowerer.expr(&length.value)?;
+            let length = lowerer.coerce(length, ty, Ty::I64);
+            let symbol = if method == "shake_128" {
+                "zap_crypto_shake_128"
+            } else {
+                "zap_crypto_shake_256"
+            };
+            Ok(Some(call_crypto(lowerer, symbol, vec![data, length])?))
+        }
         "sha3_256" => one_shot(lowerer, "zap_crypto_sha3_256"),
         "sha3_512" => one_shot(lowerer, "zap_crypto_sha3_512"),
         "blake2b" => one_shot(lowerer, "zap_crypto_blake2b"),
