@@ -1488,7 +1488,9 @@ fn net_multicast_keyword_and_positional() {
 // exercise the central binder, not linalg's own typing.
 // ---------------------------------------------------------------------------
 
-const MAT: &str = "    auto m = [[1.0, 2.0], [3.0, 4.0]]\n";
+// A real 2-D array operand: #2133 now rejects a non-array (e.g. a nested list)
+// at check time, so these binder tests use `array[f64]` rather than a raw list.
+const MAT: &str = "    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])\n";
 
 #[test]
 fn linalg_keyword_and_reorder() {
@@ -3871,6 +3873,211 @@ def f():
         assert_code(&format!("{source}    {call}\n"), "ZAP4024");
     }
 }
+
+// ---------------------------------------------------------------------------
+// linalg lstsq/pinv keyword arguments (zaplang-io/zap#2137).
+// ---------------------------------------------------------------------------
+
+const MAT_SRC: &str =
+    "    auto m = array[f64]([[1.0, 0.0], [0.0, 1.0]])\n    auto v = array[f64]([1.0, 1.0])\n";
+
+#[test]
+fn lstsq_rcond_keyword_binds_and_reorders() {
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcond=1e-10)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcond=None)\n"
+    )));
+    // Reordered keywords still bind to the right slots.
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(rcond=1e-10, b=v, a=m)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto t = linalg.lstsq(m, v)\n"
+    )));
+}
+
+#[test]
+fn lstsq_rejects_unknown_keyword_and_bad_rcond() {
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcnod=1e-10)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto t = linalg.lstsq(m, v, rcond=\"x\")\n"
+        )),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn pinv_option_keywords_bind() {
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, rcond=1e-10)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, rtol=1e-10)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, hermitian=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{MAT_SRC}    auto p = linalg.pinv(m, rcond=1e-10, hermitian=True)\n"
+    )));
+    assert_ok(&prog(&format!("{MAT_SRC}    auto p = linalg.pinv(m)\n")));
+}
+
+#[test]
+fn pinv_rejects_unknown_keyword_and_bad_types() {
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto p = linalg.pinv(m, rcnod=1e-10)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto p = linalg.pinv(m, rcond=\"x\")\n"
+        )),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog(&format!(
+            "{MAT_SRC}    auto p = linalg.pinv(m, hermitian=1.5)\n"
+        )),
+        "ZAP4024",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// linalg #2148 surface keyword arguments (matrix_rank / cond / trace / diagonal).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2148_keywords_bind_and_reorder() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [1.0, 2.0]])\n";
+    assert_ok(&prog(&format!(
+        "{m}    int r = linalg.matrix_rank(m, hermitian=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    int r = linalg.matrix_rank(m, rtol=1e-9)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    int r = linalg.matrix_rank(A=m, tol=1e-9)\n"
+    )));
+    assert_ok(&prog(&format!("{m}    float c = linalg.cond(m, p=1.0)\n")));
+    assert_ok(&prog(&format!(
+        "{m}    auto t = linalg.trace(m, offset=1)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto d = linalg.diagonal(x=m, offset=-1)\n"
+    )));
+}
+
+#[test]
+fn linalg_2148_rejects_unknown_keyword() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [1.0, 2.0]])\n";
+    assert_code(
+        &prog(&format!(
+            "{m}    int r = linalg.matrix_rank(m, hermitean=True)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!("{m}    auto t = linalg.trace(m, offest=1)\n")),
+        "ZAP4023",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// linalg #2144 decomposition-option keywords (svd/cholesky/eigh/eigvalsh).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2144_decomp_option_keywords() {
+    let m = "    auto m = array[f64]([[4.0, 2.0], [2.0, 5.0]])\n";
+    let r = "    auto r = array[f64]([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])\n";
+    assert_ok(&prog(&format!(
+        "{m}    auto l = linalg.cholesky(m, upper=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto w, v = linalg.eigh(m, UPLO=\"U\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto w = linalg.eigvalsh(a=m, UPLO=\"L\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{r}    auto u, s, vt = linalg.svd(r, full_matrices=False)\n"
+    )));
+}
+
+#[test]
+fn linalg_2144_rejects_unknown_keyword() {
+    let m = "    auto m = array[f64]([[4.0, 2.0], [2.0, 5.0]])\n";
+    assert_code(
+        &prog(&format!("{m}    auto l = linalg.cholesky(m, uper=True)\n")),
+        "ZAP4023",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// linalg #2146 norm family keywords (norm/vector_norm/matrix_norm).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2146_norm_family_keywords() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [6.0, 8.0]])\n";
+    assert_ok(&prog(&format!("{m}    auto r = linalg.norm(m, axis=1)\n")));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.norm(m, axis=0, keepdims=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.norm(m, ord=\"fro\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.vector_norm(m, ord=1.0)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.vector_norm(x=m, axis=0)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.matrix_norm(m, keepdims=True)\n"
+    )));
+}
+
+#[test]
+fn linalg_2146_rejects_unknown_keyword() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [6.0, 8.0]])\n";
+    assert_code(
+        &prog(&format!("{m}    auto r = linalg.norm(m, axes=1)\n")),
+        "ZAP4023",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// linalg #2150 products keyword binding (fixed-arity ones have seam rows).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2150_product_keywords() {
+    let m = "    auto m = array[f64]([[1.0, 2.0], [3.0, 4.0]])\n";
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.matmul(x1=m, x2=m)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.tensordot(m, m, axes=1)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.tensorinv(m, ind=1)\n"
+    )));
+    assert_ok(&prog(&format!("{m}    auto r = linalg.kron(a=m, b=m)\n")));
+}
+
+// --- random / crypto keyword tests merged from origin/main (#1814/#2356) ---
 
 #[test]
 fn crypto_digest_keywords_bind_by_name() {

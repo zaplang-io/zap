@@ -9078,7 +9078,16 @@ impl<'a> FnLower<'a> {
     ) -> Result<Vec<ast::Arg>, LowerError> {
         let mut out = Vec::with_capacity(args.len());
         for (index, a) in args.iter().enumerate() {
-            if matches!(&a.value, Expr::None(_)) {
+            // Pure literals have no side effects, so keeping them in place does
+            // not change source evaluation order (#1922) — and it preserves the
+            // literal so a per-method lowering can still read it (e.g. a `linalg`
+            // UPLO / norm-axis / einsum-spec literal passed by keyword, #2146).
+            // Everything else is materialized into an alloca so reordering keeps
+            // the written evaluation order.
+            if matches!(
+                &a.value,
+                Expr::None(_) | Expr::Bool(..) | Expr::Int(..) | Expr::Float(..) | Expr::Str { .. }
+            ) {
                 out.push(a.clone());
                 continue;
             }
@@ -22730,6 +22739,8 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "AttributeError" => 24,
         // #2102: `zlib.error` (CPython spelling), flat ⊂ Exception.
         "zlib.error" => 31,
+        // #2139: `linalg.LinAlgError` ⊂ ValueError (numpy.linalg.LinAlgError).
+        "linalg.LinAlgError" => 32,
         _ => return None,
     })
 }

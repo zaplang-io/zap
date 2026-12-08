@@ -2212,43 +2212,72 @@ product via BLAS matches the own kernel only within floating-point tolerance
 (BLAS reassociates), as NumPy's BLAS-backed `@` does.
 
 `import linalg` provides LAPACK-backed linear algebra over numeric arrays
-(#926): `linalg.solve(a, b)` (solve `a @ x == b`), `linalg.inv(a)`, and
-`linalg.det(a)`, matching `numpy.linalg`. `a` must be a square 2-D matrix;
-integer input promotes to `f64` and the result is `f64`; a singular matrix or a
-misaligned/non-square shape raises a catchable `ValueError`.
+(#926), compared against `numpy.linalg` (Python-parity epic #2132):
+`linalg.solve(a, b)` (solve `a @ x == b`), `linalg.inv(a)`, and `linalg.det(a)`.
+A matrix operand must be a numeric **array** — a non-array argument (`int`,
+`str`, a nested `list`, a `complex` scalar) is rejected at check time with a
+spanned `ZAP4024` (#2133), and a complex array is rejected at lowering (real
+kernels only; #2134/#938). Integer input promotes to `f64`; results are `f64`,
+except integer `matrix_power` (kept exact in its integer dtype) and the dtype of
+`matrix_transpose`/`diagonal` (preserved) — `f32` input is widened to `f64`, a
+recorded decision (decisions/stdlib/2142-linalg-dtype.md). `det` is computed from
+the LU pivots in split (mantissa, exponent) form, so it does not overflow or
+underflow when the true value is representable (#2135). A zero-size (`0×0` etc.)
+matrix returns NumPy's result without calling LAPACK (`det` is `1.0`; the rest
+return empty arrays, #2138).
 
-It also provides the matrix decompositions (#927), reduced form (NumPy
-`mode='reduced'` / `full_matrices=False`), f64: `linalg.cholesky(a)` returns the
-lower-triangular factor `L` with `a = L @ L.T` (`a` symmetric positive-definite);
-`linalg.qr(a)` returns a tuple `(Q, R)` — for `a` an (m×n) matrix, `Q` is (m×k)
-with orthonormal columns and `R` is (k×n) upper-triangular, k=min(m,n) — unpacked
-`auto q, r = linalg.qr(a)`; `linalg.svd(a)` returns `(U, S, Vt)` — `U` (m×k), the
-singular values `S` (k, descending) and `Vt` (k×n). The factor **signs** of
-`qr`/`svd` are gauge-ambiguous (a reflection or per-vector sign flip is an equally
-valid factorization) and provider-dependent, while the singular values and the
-result shapes are well-defined. A non-positive-definite `cholesky`, a
-non-convergent `svd`, or a bad shape raises a catchable `ValueError`.
+A numerical failure — a singular matrix, a non-positive-definite `cholesky`, a
+non-square/wrong-rank operand, a non-convergent iteration, or non-finite (inf/NaN)
+input to an eigensolver — raises **`linalg.LinAlgError`**, a subclass of
+`ValueError` mirroring `numpy.linalg.LinAlgError` (#2139,
+decisions/stdlib/2139-linalg-error.md); `except ValueError` still catches it.
+Operand *alignment* mismatches (`solve`/`lstsq` a-b shapes) stay a plain
+`ValueError`, as in NumPy.
 
-It also provides the eigensolvers, least squares, norms, pseudo-inverse, and
-matrix power (#928), f64: `linalg.eigvals(a)` returns the eigenvalues of a general
-square matrix as a 1-D `array[complex]` (a real matrix has real or conjugate-pair
-eigenvalues, LAPACK-ordered with the +imaginary member of a pair first), and
-`linalg.eig(a)` returns `(w, v)` — the eigenvalues `w` and the complex eigenvector
-matrix `v` (2-D `array[complex]`, columns = eigenvectors), matching
-`numpy.linalg.eig`. For a symmetric matrix, `linalg.eigh(a)` returns `(w, v)` with
-real eigenvalues `w` **ascending** and orthonormal eigenvector columns `v`, and
-`linalg.eigvalsh(a)` returns just `w`. `linalg.lstsq(a, b)` returns the
-minimum-norm least-squares tuple `(x, residuals, rank, singular_values)` (residuals
-present only for an over-determined full-rank system, else empty). `linalg.norm(a)`
-is the vector 2-norm / matrix Frobenius norm; `linalg.norm(a, ord)` takes an
-order — vector `1`/`2`/`±math.inf`/`p`, matrix `1`/`-1` (max/min column absolute
-sum), `±math.inf` (max/min row absolute sum), `2`/`-2` (largest/smallest singular
-value). `linalg.pinv(a)` is the Moore–Penrose pseudo-inverse (via the SVD), and
-`linalg.matrix_power(a, p)` raises a square matrix to an integer power (`p < 0`
-inverts). Eigenvector signs and the SVD-computed least-squares solution are
-gauge-ambiguous / provider-dependent, while eigenvalues, singular values, rank, and
-shapes are well-defined; a bad shape raises a catchable `ValueError`. (The string
-norm orders `'fro'`/`'nuc'` and the complex-matrix `eig` are later increments.)
+**Decompositions** (#927, #2144): `linalg.cholesky(a, upper=False)` returns the
+lower factor `L` (`a = L @ L.T`), or the upper `U = Lᵀ` with `upper=True`.
+`linalg.qr(a)` returns `(Q, R)` in NumPy's reduced mode. `linalg.svd(a,
+full_matrices=True, compute_uv=True)` returns `(U, S, Vt)`; the default is
+**full** `U` (m×m) / `Vt` (n×n) (NumPy's default, reversing the earlier reduced
+default — recorded in STABILITY), with `full_matrices=False` for the reduced
+form. `compute_uv=False` is redirected to `linalg.svdvals(x)` and
+`hermitian=True` to `linalg.eigh` (recorded,
+decisions/stdlib/2144-linalg-decomp-options.md). `linalg.eigvals`/`eig` are the
+general eigensolvers (`array[complex]` output); `linalg.eigh(a, UPLO="L")` /
+`eigvalsh(a, UPLO="L")` are the symmetric ones (real, ascending), reading the
+lower triangle by default or the upper with `UPLO="U"`. Factor/eigenvector signs
+are gauge-ambiguous; eigenvalues, singular values and shapes are well-defined.
+
+**Least squares / pseudo-inverse** (#928, #2137): `linalg.lstsq(a, b,
+rcond=None)` uses NumPy 2.0's default cutoff `eps·max(M, N)`; `linalg.pinv(a,
+rcond=1e-15, rtol=None, hermitian=False)`.
+
+**Norms** (#928, #2136, #2146): `linalg.norm(x, ord=None, axis=None,
+keepdims=False)` — vector orders `0` (non-zero count), `1`, `2`, `±math.inf`,
+`p`; matrix orders `1`/`-1`, `±math.inf`, `2`/`-2`, and the strings `"fro"` /
+`"nuc"`; a NaN propagates, an empty vector with `±inf` order raises. An integer
+or 2-tuple `axis` makes the result an array of per-slice norms. Also
+`linalg.vector_norm(x, axis=None, keepdims=False, ord=2)` and `matrix_norm(x,
+ord="fro", keepdims=False)`.
+
+**Inspection** (#2148): `slogdet(a)` → `(sign, logabsdet)`; `matrix_rank(A,
+tol=None, hermitian=False, rtol=None)`; `cond(x, p=None)`; `trace(x, offset=0)`
+(exact `i64` for an integer matrix); `diagonal(x, offset=0)`; `svdvals(x)`.
+
+**Products / tensor ops** (#2150, decisions/stdlib/2150-linalg-products.md):
+`matmul`, `outer`, `vecdot`, `tensordot` (axes 1/2), `multi_dot`, `cross`,
+`matrix_transpose`, `vdot`, `inner`, `kron`, `tensorsolve`, `tensorinv`, and a
+bounded `einsum(subscripts, a[, b])` (one or two 1-D/2-D operands, no ellipsis /
+broadcasting / N-D).
+
+**Stacked** (#2140, decisions/stdlib/2140-linalg-stacked.md): `@`/`dot`/`matmul`
+over equal-rank N-D stacks, and `det`/`inv` over a stack of matrices (`det` of a
+stack is an array). General matmul broadcasting and the remaining stacked solvers
+are a tracked follow-up.
+
+`matrix_power(a, p)` raises a square matrix to an integer power; a negative power
+of an *integer* matrix raises `LinAlgError`. `linalg` requires a BLAS/LAPACK
+provider (normal builds ship one); a provider-less build raises a catchable error.
 
 Shape ops reshape the N-D view. `a.reshape(d0, d1, …)` takes positional dims
 (one may be `-1`, inferred) and is a view when the source is contiguous, else a

@@ -1171,6 +1171,19 @@ enum {
      * and `strm.msg` detail. A zlib `Z_MEM_ERROR` / failed scratch allocation
      * raises `MemoryError` instead. Raised by `zap_z_fault` / `zap_z_rc_fault`. */
     ZAP_EXC_ZLIB_ERROR = 31,
+    /* Raised by a `linalg` numerical failure — a singular matrix, a
+     * non-positive-definite `cholesky`, a non-square / wrong-rank operand, a
+     * non-convergent eigen/SVD iteration, or non-finite (inf/NaN) input to an
+     * eigensolver (zaplang-io/zap#2139, decisions/stdlib/2139-linalg-error.md).
+     * A subtype of `ValueError` (`LinAlgError` ⊂ `ValueError` ⊂ `Exception`),
+     * mirroring NumPy's `numpy.linalg.LinAlgError` (a `ValueError` subclass) and
+     * the `RegexError` ⊂ `ValueError` precedent (#1582): `except LinAlgError`
+     * selects just the linear-algebra failures while `except ValueError` and
+     * `except Exception` keep catching them, so the dedicated type is a
+     * non-breaking refinement of the bare `ValueError` that #926 raised. Raised
+     * by `zap_linalg_err`. Operand *alignment* mismatches (`solve`/`lstsq` a-b
+     * shapes) stay plain `ValueError`, as in NumPy. */
+    ZAP_EXC_LINALG_ERROR = 32,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1308,7 +1321,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_FILE_EXISTS_ERROR: case ZAP_EXC_PERMISSION_ERROR:
     case ZAP_EXC_IS_A_DIRECTORY_ERROR: case ZAP_EXC_NOT_A_DIRECTORY_ERROR:
         return ZAP_EXC_OS_ERROR;
-    case ZAP_EXC_REGEX_ERROR: return ZAP_EXC_VALUE_ERROR;
+    case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR: return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
         return ZAP_EXC_ARITHMETIC_ERROR;

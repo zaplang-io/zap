@@ -784,17 +784,48 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "solve", &["a", "b"]),
     ("linalg", "inv", &["a"]),
     ("linalg", "det", &["a"]),
-    ("linalg", "cholesky", &["a"]),
+    // Decomposition options (#2144): cholesky upper; svd full_matrices/compute_uv/
+    // hermitian; eigh/eigvalsh UPLO.
+    ("linalg", "cholesky", &["a", "upper"]),
     ("linalg", "qr", &["a"]),
-    ("linalg", "svd", &["a"]),
+    (
+        "linalg",
+        "svd",
+        &["a", "full_matrices", "compute_uv", "hermitian"],
+    ),
     ("linalg", "eigvals", &["a"]),
     ("linalg", "eig", &["a"]),
-    ("linalg", "eigh", &["a"]),
-    ("linalg", "eigvalsh", &["a"]),
-    ("linalg", "lstsq", &["a", "b"]),
-    ("linalg", "pinv", &["a"]),
+    ("linalg", "eigh", &["a", "UPLO"]),
+    ("linalg", "eigvalsh", &["a", "UPLO"]),
+    ("linalg", "lstsq", &["a", "b", "rcond"]),
+    ("linalg", "pinv", &["a", "rcond", "rtol", "hermitian"]),
+    // #2148: slogdet / svdvals / matrix_rank / cond / trace / diagonal.
+    ("linalg", "slogdet", &["a"]),
+    ("linalg", "svdvals", &["x"]),
+    ("linalg", "matrix_rank", &["A", "tol", "hermitian", "rtol"]),
+    ("linalg", "cond", &["x", "p"]),
+    ("linalg", "trace", &["x", "offset"]),
+    ("linalg", "diagonal", &["x", "offset"]),
+    // #2150 products / tensor ops (NumPy names). `einsum` is variadic and stays
+    // positional (no row).
+    ("linalg", "matmul", &["x1", "x2"]),
+    ("linalg", "outer", &["x1", "x2"]),
+    ("linalg", "cross", &["x1", "x2", "axis"]),
+    ("linalg", "kron", &["a", "b"]),
+    ("linalg", "vdot", &["a", "b"]),
+    ("linalg", "inner", &["a", "b"]),
+    ("linalg", "vecdot", &["x1", "x2", "axis"]),
+    ("linalg", "tensordot", &["a", "b", "axes"]),
+    ("linalg", "multi_dot", &["arrays"]),
+    ("linalg", "matrix_transpose", &["x"]),
+    ("linalg", "tensorsolve", &["a", "b"]),
+    ("linalg", "tensorinv", &["a", "ind"]),
     ("linalg", "matrix_power", &["a", "n"]),
-    ("linalg", "norm", &["x", "ord"]),
+    // norm(x, ord, axis, keepdims); vector_norm(x, axis, keepdims, ord);
+    // matrix_norm(x, ord, keepdims) (#2146).
+    ("linalg", "norm", &["x", "ord", "axis", "keepdims"]),
+    ("linalg", "vector_norm", &["x", "axis", "keepdims", "ord"]),
+    ("linalg", "matrix_norm", &["x", "ord", "keepdims"]),
     // ---- tls (tickets #147/#488/#560): client/server TLS; ctx/capath/keyfile ----
     // optional trailing (Python `ssl` names; host/port/conn/n/data as in `net`).
     ("tls", "connect", &["host", "port", "ctx"]),
@@ -938,6 +969,38 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("uuid", "uuid6", "node", SeamDefault::Omitted),
     ("uuid", "uuid8", "a", SeamDefault::Omitted),
     ("uuid", "uuid8", "b", SeamDefault::Omitted),
+    // linalg.pinv (#2137): `rcond` (NumPy default 1e-15) and `rtol` (the
+    // Array-API name) precede the trailing `hermitian`, so each fills when a
+    // caller supplies only a following keyword (e.g. `pinv(a, hermitian=True)`
+    // or `pinv(a, rtol=1e-10)`). `rtol` defaults to None (cutoff falls back to
+    // `rcond`); the trailing `hermitian` is left absent when omitted.
+    ("linalg", "pinv", "rcond", SeamDefault::Float("1e-15")),
+    ("linalg", "pinv", "rtol", SeamDefault::None),
+    // linalg.matrix_rank (#2148): `tol` / `hermitian` precede the trailing
+    // `rtol`, so each fills when a caller supplies only a following keyword.
+    ("linalg", "matrix_rank", "tol", SeamDefault::None),
+    (
+        "linalg",
+        "matrix_rank",
+        "hermitian",
+        SeamDefault::Bool(false),
+    ),
+    // linalg.svd (#2144): `full_matrices` / `compute_uv` precede the trailing
+    // `hermitian`, so each fills when a caller supplies only a later keyword.
+    ("linalg", "svd", "full_matrices", SeamDefault::Bool(true)),
+    ("linalg", "svd", "compute_uv", SeamDefault::Bool(true)),
+    // linalg norm family (#2146): interior optionals default so a later keyword
+    // (e.g. `norm(a, axis=1)`, `vector_norm(a, ord=1)`) binds past them.
+    ("linalg", "norm", "ord", SeamDefault::None),
+    ("linalg", "norm", "axis", SeamDefault::None),
+    ("linalg", "vector_norm", "axis", SeamDefault::None),
+    (
+        "linalg",
+        "vector_norm",
+        "keepdims",
+        SeamDefault::Bool(false),
+    ),
+    ("linalg", "matrix_norm", "ord", SeamDefault::None),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),

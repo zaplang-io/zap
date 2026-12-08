@@ -4008,6 +4008,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), i.into()],
             Some(p.into()),
         );
+        // Batched matmul over equal-rank N-D stacks (#2140).
+        self.declare_rt(
+            "zap_array_matmul_batched",
+            &[p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
         // linalg (#926, D-0183): `import linalg` solve/inv/det, LAPACK-backed.
         // solve(a, b) -> x array; inv(a) -> array; det(a) -> f64. Each raises a
         // catchable ValueError on a bad shape / singular matrix, so the lowering
@@ -4015,14 +4021,19 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_linalg_solve", &[p.into(), p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_inv", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_det", &[p.into()], Some(f.into()));
+        // Batched (#2140): det over a stack -> array of dets; inv over a stack ->
+        // stacked inverses.
+        self.declare_rt("zap_linalg_det_batched", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_inv_batched", &[p.into()], Some(p.into()));
         // Decompositions (#927): cholesky -> L; qr -> (Q, R); svd -> (U, S, Vt).
         // Each output has its own entry point (the lowering assembles the tuple).
-        self.declare_rt("zap_linalg_cholesky", &[p.into()], Some(p.into()));
+        // cholesky(a, upper); svd U/Vt take a full_matrices flag (#2144).
+        self.declare_rt("zap_linalg_cholesky", &[p.into(), i.into()], Some(p.into()));
         self.declare_rt("zap_linalg_qr_q", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_qr_r", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_svd_u", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_svd_s", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_svd_vt", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_svd_u", &[p.into(), i.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_svd_s", &[p.into(), i.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_svd_vt", &[p.into(), i.into()], Some(p.into()));
         // Eigensolvers / least squares / norm / pinv / matrix_power (#928).
         // eigvals -> list[complex]; eigh -> (w, v); eigvalsh reuses eigh_w; lstsq
         // -> (x, residuals, rank:i64, s); norm(a, ord) -> f64; matrix_power(a, p).
@@ -4031,25 +4042,129 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // matrix, via dgeev JOBVR='V' (#928-eig).
         self.declare_rt("zap_linalg_eig_w", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_eig_v", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_eigh_w", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_eigh_v", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_lstsq_x", &[p.into(), p.into()], Some(p.into()));
+        // eigh/eigvalsh take a UPLO string ("L"/"U"), read by the runtime (#2144).
+        self.declare_rt("zap_linalg_eigh_w", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_eigh_v", &[p.into(), p.into()], Some(p.into()));
+        // lstsq entry points take (a, b, rcond, has_rcond): has_rcond == 0 uses
+        // NumPy 2.0's default cutoff eps*max(M,N) (#2137).
+        self.declare_rt(
+            "zap_linalg_lstsq_x",
+            &[p.into(), p.into(), f.into(), i.into()],
+            Some(p.into()),
+        );
         self.declare_rt(
             "zap_linalg_lstsq_resid",
-            &[p.into(), p.into()],
+            &[p.into(), p.into(), f.into(), i.into()],
             Some(p.into()),
         );
         self.declare_rt(
             "zap_linalg_lstsq_rank",
-            &[p.into(), p.into()],
+            &[p.into(), p.into(), f.into(), i.into()],
             Some(i.into()),
         );
-        self.declare_rt("zap_linalg_lstsq_s", &[p.into(), p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_norm", &[p.into(), f.into()], Some(f.into()));
-        self.declare_rt("zap_linalg_pinv", &[p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_lstsq_s",
+            &[p.into(), p.into(), f.into(), i.into()],
+            Some(p.into()),
+        );
+        // norm(a, ord, has_ord, ord_str): `has_ord == 0` is the default norm;
+        // `ord_str` (a string ptr or null) carries "fro"/"nuc" (#2136/#2146).
+        self.declare_rt(
+            "zap_linalg_norm",
+            &[p.into(), f.into(), i.into(), p.into()],
+            Some(f.into()),
+        );
+        // norm_axis(a, ord, has_ord, axis0, axis1, naxis, keepdims) -> array (#2146).
+        self.declare_rt(
+            "zap_linalg_norm_axis",
+            &[
+                p.into(),
+                f.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+            ],
+            Some(p.into()),
+        );
+        // vector_norm(x, ord, has_ord) -> f64: flattened vector norm (#2146).
+        self.declare_rt(
+            "zap_linalg_vector_norm",
+            &[p.into(), f.into(), i.into()],
+            Some(f.into()),
+        );
+        // #2150 products: matrix_transpose(x, dtype); outer/cross/kron/inner/
+        // vecdot(a, b); vdot(a, b) -> f64; tensorinv(a, ind); tensorsolve(a, b);
+        // einsum(spec, a, b_or_null, nops) -> array or f64.
+        self.declare_rt(
+            "zap_linalg_matrix_transpose",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt("zap_linalg_outer", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_cross", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_kron", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_vdot", &[p.into(), p.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_inner", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_vecdot", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_tensorinv",
+            &[p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_tensorsolve",
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_einsum",
+            &[p.into(), p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_einsum_scalar",
+            &[p.into(), p.into(), p.into(), i.into()],
+            Some(f.into()),
+        );
+        // pinv(a, rcond, rtol, has_rtol, hermitian): cutoff is rtol when given
+        // (has_rtol != 0) else rcond; hermitian uses the eigendecomposition
+        // fast path (#2137).
+        self.declare_rt(
+            "zap_linalg_pinv",
+            &[p.into(), f.into(), f.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
+        // matrix_power(a, p, out_dtype): out_dtype keeps an integer base's exact
+        // dtype (NumPy integer result for p >= 0); a float base is f64 (#2142).
         self.declare_rt(
             "zap_linalg_matrix_power",
-            &[p.into(), i.into()],
+            &[p.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
+        // #2148: slogdet -> (sign, logabsdet) two entry points; svdvals -> array;
+        // matrix_rank(a, tol, has_tol, rtol, has_rtol, hermitian) -> i64;
+        // cond(x, p, has_p) -> f64; trace -> dtype-aware scalar (two entry
+        // points); diagonal(x, offset, out_dtype) -> array.
+        self.declare_rt("zap_linalg_slogdet_sign", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_slogdet_logabs", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_svdvals", &[p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_matrix_rank",
+            &[p.into(), f.into(), i.into(), f.into(), i.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_cond",
+            &[p.into(), f.into(), i.into()],
+            Some(f.into()),
+        );
+        self.declare_rt("zap_linalg_trace_f", &[p.into(), i.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_trace_i", &[p.into(), i.into()], Some(i.into()));
+        self.declare_rt(
+            "zap_linalg_diagonal",
+            &[p.into(), i.into(), i.into()],
             Some(p.into()),
         );
         // FFT (#929), PocketFFT-backed. The c2c transforms and rfft take

@@ -1454,6 +1454,16 @@ void zap_accel_ensure_threads(void);
  * 1/4/32-core ±container benchmarking in #904 (not an API promise). */
 #define ZAP_MATMUL_BLAS_FLOOR (64 * 64 * 64) /* ~n>=64 square; tunable (#904) */
 
+/* #2139: a `linalg` numerical failure raises `LinAlgError` (⊂ ValueError), the
+ * dedicated type mirroring numpy.linalg.LinAlgError. Every `except ValueError`
+ * handler written against the #926 bare ValueError keeps working. Defined
+ * unconditionally (outside the ZAP_HAVE_BLAS guard below) because the pure-C
+ * fallback paths — norm string orders, einsum, cross/kron/vdot and friends —
+ * call it in non-BLAS builds too. */
+static void zap_linalg_err(const char *m) {
+    zap_panic_typed(ZAP_EXC_LINALG_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
 #if defined(ZAP_HAVE_BLAS)
 #if defined(ZAP_BLAS_ACCELERATE)
 /* Use Accelerate's modern CBLAS (LP64, `int` dims) — the classic `cblas_dgemm`
@@ -1560,9 +1570,6 @@ extern void dgelsd_(const int *m, const int *n, const int *nrhs, double *a,
                     const int *lwork, int *iwork, int *info);
 #endif
 
-static void zap_linalg_err(const char *m) {
-    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
-}
 /* Transpose a's row-major n*n into a fresh column-major double buffer (a's
  * elements read dtype-generically, so integer / f32 inputs promote to f64). */
 static double *zap_linalg_colmajor(ZapArray *a, int64_t n) {
@@ -1631,13 +1638,43 @@ static double zap_linalg_det_impl(ZapArray *a, int64_t n) {
         return 0.0; /* singular -> exactly-0 determinant (NumPy returns 0.0) */
     if (info < 0)
         zap_linalg_err("linalg.det: invalid matrix");
-    double d = 1.0;
+    /* #2135: accumulate the determinant from the LU pivots in split
+     * (mantissa, exponent) form so an intermediate product cannot overflow to
+     * +/-inf or underflow to 0 when the true value is representable. frexp/ldexp
+     * scale by exact powers of two, so for a well-scaled matrix the result is
+     * bit-identical to the naive running product (round(m1*m2) * 2^(e1+e2) ==
+     * round(m1*m2 * 2^(e1+e2)) == naive d1*d2); a huge/tiny pivot mix that would
+     * otherwise reach inf or 0 reconstructs correctly. NumPy computes det from
+     * sign + log-magnitude for the same reason. */
+    double mant = 1.0; /* running mantissa, renormalized into [0.5, 1) */
+    int64_t exp2 = 0;  /* running power-of-two exponent */
+    int sign = 1;
     for (int64_t i = 0; i < n; i++) {
-        d *= A[i + i * n];
+        double p = A[i + i * n];
+        if (p == 0.0)
+            return 0.0; /* exactly-zero pivot -> zero determinant */
+        if (p < 0.0) {
+            sign = -sign;
+            p = -p;
+        }
+        int e = 0;
+        double m = frexp(p, &e); /* p = m * 2^e, m in [0.5, 1) */
+        mant *= m;
+        exp2 += e;
+        int e2 = 0;
+        mant = frexp(mant, &e2); /* keep mant in [0.5, 1): never over/underflows */
+        exp2 += e2;
         if (ipiv[i] != (int)(i + 1))
-            d = -d; /* each row swap flips the sign */
+            sign = -sign; /* each row swap flips the sign */
     }
-    return d;
+    /* Reconstruct. If the true determinant genuinely overflows double we return
+     * +/-inf; if it genuinely underflows, a signed zero (both are NumPy's
+     * result). The +/-1100000 guards keep the ldexp exponent inside `int`. */
+    if (exp2 > 1100000)
+        return sign > 0 ? HUGE_VAL : -HUGE_VAL;
+    if (exp2 < -1100000)
+        return sign * 0.0;
+    return sign * ldexp(mant, (int)exp2);
 }
 
 /* Transpose a's row-major m*n into a fresh column-major double buffer (#927). */
@@ -1652,18 +1689,22 @@ static double *zap_linalg_colmajor_mn(ZapArray *a, int64_t m, int64_t n) {
 
 /* cholesky (#927): a row-major n*n symmetric positive-definite -> lower L (with
  * A = L Lᵀ), strict upper zeroed. dpotrf is in-place on the lower triangle. */
-static void *zap_linalg_cholesky_impl(ZapArray *a, int64_t n) {
+static void *zap_linalg_cholesky_impl(ZapArray *a, int64_t n, int upper) {
     double *A = zap_linalg_colmajor(a, n);
     int ni = (int)n, info = 0;
-    dpotrf_("L", &ni, A, &ni, &info);
+    /* #2144: upper=False (default) -> lower factor L (A = L Lᵀ); upper=True ->
+     * upper factor U = Lᵀ (A = Uᵀ U), matching NumPy's cholesky(upper=). */
+    dpotrf_(upper ? "U" : "L", &ni, A, &ni, &info);
     if (info != 0)
         zap_linalg_err("linalg.cholesky: matrix is not positive definite");
     ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
     zap_array_set_dim(res, 0, n);
     zap_array_set_dim(res, 1, n);
     for (int64_t i = 0; i < n; i++)
-        for (int64_t j = 0; j < n; j++)
-            arr_store_f(res, i * n + j, (i >= j) ? A[i + j * n] : 0.0);
+        for (int64_t j = 0; j < n; j++) {
+            int keep = upper ? (i <= j) : (i >= j);
+            arr_store_f(res, i * n + j, keep ? A[i + j * n] : 0.0);
+        }
     return res;
 }
 
@@ -1715,34 +1756,42 @@ static void *zap_linalg_qr_q_impl(ZapArray *a, int64_t m, int64_t n) {
     return Q;
 }
 
-/* svd reduced (#927), NumPy full_matrices=False: a (m*n) -> U (m*k), S (k), Vt
- * (k*n), k=min(m,n), via `dgesdd`. U/S/Vt get their own entry points (each
- * re-runs gesdd — a shared-factorization form is a follow-up). */
-static void zap_linalg_svd_run(ZapArray *a, int64_t m, int64_t n, int64_t k,
+/* svd (#927, full-matrices control #2144): a (m*n) -> U, S, Vt via `dgesdd`.
+ * `full` selects NumPy's default full_matrices=True (jobz "A": U m*m, Vt n*n) or
+ * reduced (jobz "S": U m*k, Vt k*n, k=min(m,n)). S is always the k singular
+ * values. U/S/Vt get their own entry points (each re-runs gesdd). */
+static void zap_linalg_svd_run(ZapArray *a, int64_t m, int64_t n, int64_t k, int full,
                                double *S, double *Uc, double *Vc) {
     double *cm = zap_linalg_colmajor_mn(a, m, n);
-    int im = (int)m, in = (int)n, ik = (int)k, info = 0, lw = -1;
+    int im = (int)m, in = (int)n, info = 0, lw = -1;
+    int ldu = im > 0 ? im : 1;
+    int ldvt = (full ? in : (int)k);
+    if (ldvt < 1)
+        ldvt = 1;
+    const char *jobz = full ? "A" : "S";
     double wq = 0;
     int *iw = (int *)zap_buf((size_t)(8 * (k > 0 ? k : 1)) * sizeof(int));
-    dgesdd_("S", &im, &in, cm, &im, S, Uc, &im, Vc, &ik, &wq, &lw, iw, &info);
+    dgesdd_(jobz, &im, &in, cm, &im, S, Uc, &ldu, Vc, &ldvt, &wq, &lw, iw, &info);
     lw = (int)wq;
     double *work = (double *)zap_buf((size_t)(lw > 0 ? lw : 1) * sizeof(double));
-    dgesdd_("S", &im, &in, cm, &im, S, Uc, &im, Vc, &ik, work, &lw, iw, &info);
+    dgesdd_(jobz, &im, &in, cm, &im, S, Uc, &ldu, Vc, &ldvt, work, &lw, iw, &info);
     if (info != 0)
         zap_linalg_err("linalg.svd: did not converge");
 }
-static void *zap_linalg_svd_u_impl(ZapArray *a, int64_t m, int64_t n) {
+static void *zap_linalg_svd_u_impl(ZapArray *a, int64_t m, int64_t n, int full) {
     int64_t k = m < n ? m : n;
+    int64_t uc = full ? m : k; /* number of U columns */
     double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
-    double *Uc = (double *)zap_buf((size_t)(m * k > 0 ? m * k : 1) * sizeof(double));
-    double *Vc = (double *)zap_buf((size_t)(k * n > 0 ? k * n : 1) * sizeof(double));
-    zap_linalg_svd_run(a, m, n, k, S, Uc, Vc);
-    ZapArray *U = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, m * k);
+    double *Uc = (double *)zap_buf((size_t)(m * uc > 0 ? m * uc : 1) * sizeof(double));
+    int64_t vsz = full ? n * n : k * n;
+    double *Vc = (double *)zap_buf((size_t)(vsz > 0 ? vsz : 1) * sizeof(double));
+    zap_linalg_svd_run(a, m, n, k, full, S, Uc, Vc);
+    ZapArray *U = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, m * uc);
     zap_array_set_dim(U, 0, m);
-    zap_array_set_dim(U, 1, k);
+    zap_array_set_dim(U, 1, uc);
     for (int64_t i = 0; i < m; i++)
-        for (int64_t j = 0; j < k; j++)
-            arr_store_f(U, i * k + j, Uc[i + j * m]);
+        for (int64_t j = 0; j < uc; j++)
+            arr_store_f(U, i * uc + j, Uc[i + j * m]);
     return U;
 }
 static void *zap_linalg_svd_s_impl(ZapArray *a, int64_t m, int64_t n) {
@@ -1750,24 +1799,26 @@ static void *zap_linalg_svd_s_impl(ZapArray *a, int64_t m, int64_t n) {
     double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
     double *Uc = (double *)zap_buf((size_t)(m * k > 0 ? m * k : 1) * sizeof(double));
     double *Vc = (double *)zap_buf((size_t)(k * n > 0 ? k * n : 1) * sizeof(double));
-    zap_linalg_svd_run(a, m, n, k, S, Uc, Vc);
+    zap_linalg_svd_run(a, m, n, k, 0, S, Uc, Vc); /* reduced: S is the same */
     ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, k);
     for (int64_t i = 0; i < k; i++)
         arr_store_f(res, i, S[i]);
     return res;
 }
-static void *zap_linalg_svd_vt_impl(ZapArray *a, int64_t m, int64_t n) {
+static void *zap_linalg_svd_vt_impl(ZapArray *a, int64_t m, int64_t n, int full) {
     int64_t k = m < n ? m : n;
+    int64_t vr = full ? n : k; /* number of Vt rows */
     double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
-    double *Uc = (double *)zap_buf((size_t)(m * k > 0 ? m * k : 1) * sizeof(double));
-    double *Vc = (double *)zap_buf((size_t)(k * n > 0 ? k * n : 1) * sizeof(double));
-    zap_linalg_svd_run(a, m, n, k, S, Uc, Vc);
-    ZapArray *Vt = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, k * n);
-    zap_array_set_dim(Vt, 0, k);
+    int64_t usz = full ? m * m : m * k;
+    double *Uc = (double *)zap_buf((size_t)(usz > 0 ? usz : 1) * sizeof(double));
+    double *Vc = (double *)zap_buf((size_t)(vr * n > 0 ? vr * n : 1) * sizeof(double));
+    zap_linalg_svd_run(a, m, n, k, full, S, Uc, Vc);
+    ZapArray *Vt = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, vr * n);
+    zap_array_set_dim(Vt, 0, vr);
     zap_array_set_dim(Vt, 1, n);
-    for (int64_t i = 0; i < k; i++)
+    for (int64_t i = 0; i < vr; i++)
         for (int64_t j = 0; j < n; j++)
-            arr_store_f(Vt, i * n + j, Vc[i + j * k]);
+            arr_store_f(Vt, i * n + j, Vc[i + j * vr]);
     return Vt;
 }
 
@@ -1839,35 +1890,41 @@ static void *zap_linalg_eig_v_impl(ZapArray *a, int64_t n) {
  * triangle is correct). Eigenvalues `w` come back in ASCENDING order (NumPy's
  * eigh/eigvalsh convention); with `want_vec`, `A` is overwritten with the
  * orthonormal eigenvectors as columns (column i pairs with w[i]). */
-static void zap_linalg_syevd(ZapArray *a, int64_t n, double *w, double *A_out, int want_vec) {
+static void zap_linalg_syevd(ZapArray *a, int64_t n, double *w, double *A_out, int want_vec,
+                             int upper) {
     double *A = zap_linalg_colmajor(a, n);
     const char *jobz = want_vec ? "V" : "N";
+    /* #2144: UPLO selects which triangle is read. The col-major buffer's lower
+     * triangle is the original row-major matrix's lower triangle, so "L"
+     * (default) reads the lower triangle and "U" the upper, matching NumPy's
+     * eigh/eigvalsh(UPLO=). For a truly symmetric input both agree. */
+    const char *uplo = upper ? "U" : "L";
     int ni = (int)n, info = 0, lw = -1, liw = -1;
     double wq = 0;
     int iwq = 0;
-    dsyevd_(jobz, "L", &ni, A, &ni, w, &wq, &lw, &iwq, &liw, &info);
+    dsyevd_(jobz, uplo, &ni, A, &ni, w, &wq, &lw, &iwq, &liw, &info);
     lw = (int)wq;
     liw = iwq;
     double *work = (double *)zap_buf((size_t)(lw > 0 ? lw : 1) * sizeof(double));
     int *iwork = (int *)zap_buf((size_t)(liw > 0 ? liw : 1) * sizeof(int));
-    dsyevd_(jobz, "L", &ni, A, &ni, w, work, &lw, iwork, &liw, &info);
+    dsyevd_(jobz, uplo, &ni, A, &ni, w, work, &lw, iwork, &liw, &info);
     if (info != 0)
         zap_linalg_err("linalg.eigh: eigenvalue computation did not converge");
     if (want_vec && A_out)
         memcpy(A_out, A, (size_t)(n * n) * sizeof(double));
 }
-static void *zap_linalg_eigh_w_impl(ZapArray *a, int64_t n) {
+static void *zap_linalg_eigh_w_impl(ZapArray *a, int64_t n, int upper) {
     double *w = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
-    zap_linalg_syevd(a, n, w, NULL, 0);
+    zap_linalg_syevd(a, n, w, NULL, 0, upper);
     ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, n);
     for (int64_t i = 0; i < n; i++)
         arr_store_f(res, i, w[i]);
     return res;
 }
-static void *zap_linalg_eigh_v_impl(ZapArray *a, int64_t n) {
+static void *zap_linalg_eigh_v_impl(ZapArray *a, int64_t n, int upper) {
     double *w = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
     double *A = (double *)zap_buf((size_t)(n * n > 0 ? n * n : 1) * sizeof(double));
-    zap_linalg_syevd(a, n, w, A, 1);
+    zap_linalg_syevd(a, n, w, A, 1, upper);
     ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
     zap_array_set_dim(res, 0, n);
     zap_array_set_dim(res, 1, n);
@@ -1885,7 +1942,7 @@ static void *zap_linalg_eigh_v_impl(ZapArray *a, int64_t n) {
  * otherwise). rcond=-1 uses machine precision (NumPy's default cutoff). */
 static int zap_linalg_gelsd_run(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
                                 int64_t nrhs, int b_is_1d, double *Bout, double *Sout,
-                                int64_t *rank_out, int64_t ldb) {
+                                int64_t *rank_out, int64_t ldb, double rcond_in, int has_rcond) {
     double *A = zap_linalg_colmajor_mn(a, m, n);
     double *B = (double *)zap_buf((size_t)(ldb * nrhs > 0 ? ldb * nrhs : 1) * sizeof(double));
     memset(B, 0, (size_t)(ldb * nrhs) * sizeof(double));
@@ -1894,7 +1951,14 @@ static int zap_linalg_gelsd_run(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
             B[i + r * ldb] = b_is_1d ? mm_load_f(b, i) : mm_load_f(b, i * nrhs + r);
     int64_t minmn = m < n ? m : n;
     int im = (int)m, in = (int)n, inr = (int)nrhs, ild = (int)ldb, rank = 0, info = 0, lw = -1;
-    double rcond = -1.0, wq = 0;
+    /* #2137: NumPy 2.0's default cutoff is `eps * max(M, N)` (relative to the
+     * largest singular value), not LAPACK's legacy `rcond < 0` (machine eps with
+     * no max(M, N) factor), which over-counted the rank on near-rank-deficient
+     * input. A user-supplied `rcond` — including a negative value to select the
+     * legacy machine-eps cutoff — is passed straight through to dgelsd. */
+    double rcond = has_rcond ? rcond_in
+                             : (2.220446049250313e-16 * (double)(m > n ? m : n));
+    double wq = 0;
     int iwq = 0;
     dgelsd_(&im, &in, &inr, A, &im, B, &ild, Sout, &rcond, &rank, &wq, &lw, &iwq, &info);
     lw = (int)wq;
@@ -1909,12 +1973,12 @@ static int zap_linalg_gelsd_run(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
     return rank;
 }
 static void *zap_linalg_lstsq_x_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                     int64_t nrhs, int b_is_1d) {
+                                     int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)((m < n ? m : n) > 0 ? (m < n ? m : n) : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     ZapArray *res;
     if (b_is_1d) {
         res = (ZapArray *)zap_array_new(DTYPE_F64, n);
@@ -1931,12 +1995,12 @@ static void *zap_linalg_lstsq_x_impl(ZapArray *a, ZapArray *b, int64_t m, int64_
     return res;
 }
 static void *zap_linalg_lstsq_resid_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                         int64_t nrhs, int b_is_1d) {
+                                         int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)((m < n ? m : n) > 0 ? (m < n ? m : n) : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     /* NumPy: residuals present only when m>n and rank==n (full column rank, an
      * over-determined system); otherwise an empty (0,) array. */
     if (m > n && rank == n) {
@@ -1954,22 +2018,22 @@ static void *zap_linalg_lstsq_resid_impl(ZapArray *a, ZapArray *b, int64_t m, in
     return zap_array_new(DTYPE_F64, 0);
 }
 static int64_t zap_linalg_lstsq_rank_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                          int64_t nrhs, int b_is_1d) {
+                                          int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)((m < n ? m : n) > 0 ? (m < n ? m : n) : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     return rank;
 }
 static void *zap_linalg_lstsq_s_impl(ZapArray *a, ZapArray *b, int64_t m, int64_t n,
-                                     int64_t nrhs, int b_is_1d) {
+                                     int64_t nrhs, int b_is_1d, double rcond, int has_rcond) {
     int64_t ldb = m > n ? m : n;
     int64_t minmn = m < n ? m : n;
     double *B = (double *)zap_buf((size_t)(ldb * nrhs) * sizeof(double));
     double *S = (double *)zap_buf((size_t)(minmn > 0 ? minmn : 1) * sizeof(double));
     int64_t rank = 0;
-    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb);
+    zap_linalg_gelsd_run(a, b, m, n, nrhs, b_is_1d, B, S, &rank, ldb, rcond, has_rcond);
     ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, minmn);
     for (int64_t i = 0; i < minmn; i++)
         arr_store_f(res, i, S[i]);
@@ -1995,17 +2059,19 @@ static void zap_linalg_singvals(ZapArray *a, int64_t m, int64_t n, double *S) {
 /* pinv (#928), Moore-Penrose pseudo-inverse of an (m x n) matrix via the reduced
  * SVD: pinv = V Σ⁺ Uᵀ, reciprocating singular values above rcond·σ_max (NumPy's
  * default rcond = 1e-15). Result is (n x m). */
-static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n) {
+static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n, double rel) {
     int64_t k = m < n ? m : n;
     double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
     double *Uc = (double *)zap_buf((size_t)(m * k > 0 ? m * k : 1) * sizeof(double));
     double *Vc = (double *)zap_buf((size_t)(k * n > 0 ? k * n : 1) * sizeof(double));
-    zap_linalg_svd_run(a, m, n, k, S, Uc, Vc);
+    zap_linalg_svd_run(a, m, n, k, 0, S, Uc, Vc); /* pinv uses the reduced SVD */
     double smax = 0.0;
     for (int64_t i = 0; i < k; i++)
         if (S[i] > smax)
             smax = S[i];
-    double cut = smax * 1e-15;
+    /* #2137: relative cutoff is `rtol` when supplied, else `rcond` (NumPy
+     * default 1e-15), threaded in by the caller. */
+    double cut = smax * rel;
     ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * m);
     zap_array_set_dim(res, 0, n);
     zap_array_set_dim(res, 1, m);
@@ -2020,43 +2086,94 @@ static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n) {
     return res;
 }
 
+/* pinv hermitian fast path (#2137): for a symmetric (`hermitian=True`) n x n
+ * matrix, pinv = V Λ⁺ Vᵀ from the eigendecomposition (reciprocate each
+ * eigenvalue whose magnitude exceeds `rel * max|λ|`, else 0). Reuses `dsyevd`
+ * (lower triangle, UPLO=L); V's columns are the orthonormal eigenvectors in the
+ * column-major buffer. Result is the symmetric n x n pseudo-inverse. */
+static void *zap_linalg_pinv_herm_impl(ZapArray *a, int64_t n, double rel) {
+    double *w = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
+    double *V = (double *)zap_buf((size_t)(n * n > 0 ? n * n : 1) * sizeof(double));
+    zap_linalg_syevd(a, n, w, V, 1, 0); /* w ascending; V[i + j*n] = row i of eigvec j */
+    double amax = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double av = fabs(w[i]);
+        if (av > amax)
+            amax = av;
+    }
+    double cut = amax * rel;
+    double *recip = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
+    for (int64_t j = 0; j < n; j++)
+        recip[j] = (fabs(w[j]) > cut) ? (1.0 / w[j]) : 0.0;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+    zap_array_set_dim(res, 0, n);
+    zap_array_set_dim(res, 1, n);
+    for (int64_t r = 0; r < n; r++)
+        for (int64_t c = 0; c < n; c++) {
+            double acc = 0.0;
+            for (int64_t j = 0; j < n; j++)
+                acc += V[r + j * n] * recip[j] * V[c + j * n];
+            arr_store_f(res, r * n + c, acc);
+        }
+    return res;
+}
+
 /* norm (#928). Vector (1-D) ords: none/2 -> Euclidean, 1 -> Σ|x|, +inf -> max|x|,
  * -inf -> min|x|, p -> (Σ|x|^p)^(1/p). Matrix (2-D) ords: none -> Frobenius,
  * 1/-1 -> max/min column Σ|·|, +inf/-inf -> max/min row Σ|·|, 2/-2 -> largest /
  * smallest singular value. `ord` is NaN when omitted. ('fro'/'nuc' string ords are
  * a follow-up; the default already gives Frobenius.) */
-static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
-                                   int64_t m, int64_t n) {
-    int none = isnan(ord);
-    if (ndim == 1) {
-        int64_t len = m;
-        if (none || ord == 2.0) {
-            double s = 0.0;
-            for (int64_t i = 0; i < len; i++) {
-                double v = mm_load_f(a, i);
-                s += v * v;
-            }
-            return sqrt(s);
+/* Vector p-norm over `len` elements of `a` starting at `base` with step
+ * `stride` (#2146): the shared 1-D kernel, used both for a 1-D norm and for the
+ * per-slice reductions of an `axis` norm. ord: none/2 -> Euclidean, 0 -> count
+ * of non-zeros, 1 -> Σ|x|, ±inf -> max/min|x| (NaN propagates), p -> (Σ|x|^p)^(1/p). */
+static double zap_linalg_vnorm(ZapArray *a, int64_t base, int64_t stride, int64_t len,
+                               double ord, int none) {
+    if (none || ord == 2.0) {
+        double s = 0.0;
+        for (int64_t i = 0; i < len; i++) {
+            double v = mm_load_f(a, base + i * stride);
+            s += v * v;
         }
-        if (ord == 1.0) {
-            double s = 0.0;
-            for (int64_t i = 0; i < len; i++)
-                s += fabs(mm_load_f(a, i));
-            return s;
-        }
-        if (isinf(ord)) {
-            double best = (ord > 0) ? 0.0 : HUGE_VAL;
-            for (int64_t i = 0; i < len; i++) {
-                double v = fabs(mm_load_f(a, i));
-                if (ord > 0 ? (v > best) : (v < best))
-                    best = v;
-            }
-            return best;
-        }
+        return sqrt(s);
+    }
+    if (ord == 0.0) {
+        double cnt = 0.0;
+        for (int64_t i = 0; i < len; i++)
+            if (mm_load_f(a, base + i * stride) != 0.0)
+                cnt += 1.0;
+        return cnt;
+    }
+    if (ord == 1.0) {
         double s = 0.0;
         for (int64_t i = 0; i < len; i++)
-            s += pow(fabs(mm_load_f(a, i)), ord);
-        return pow(s, 1.0 / ord);
+            s += fabs(mm_load_f(a, base + i * stride));
+        return s;
+    }
+    if (isinf(ord)) {
+        if (len == 0)
+            zap_linalg_err("linalg.norm: zero-size array has no max/min for an "
+                           "inf-order norm");
+        double best = (ord > 0) ? 0.0 : HUGE_VAL;
+        for (int64_t i = 0; i < len; i++) {
+            double v = fabs(mm_load_f(a, base + i * stride));
+            if (isnan(v))
+                return v;
+            if (ord > 0 ? (v > best) : (v < best))
+                best = v;
+        }
+        return best;
+    }
+    double s = 0.0;
+    for (int64_t i = 0; i < len; i++)
+        s += pow(fabs(mm_load_f(a, base + i * stride)), ord);
+    return pow(s, 1.0 / ord);
+}
+
+static double zap_linalg_norm_impl(ZapArray *a, double ord, int none, int64_t ndim,
+                                   int64_t m, int64_t n) {
+    if (ndim == 1) {
+        return zap_linalg_vnorm(a, 0, 1, m, ord, none);
     }
     /* matrix */
     if (none) {
@@ -2065,7 +2182,7 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
             double v = mm_load_f(a, i);
             s += v * v;
         }
-        return sqrt(s);
+        return sqrt(s); /* NaN propagates */
     }
     if (ord == 2.0 || ord == -2.0) {
         int64_t k = m < n ? m : n;
@@ -2082,6 +2199,8 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
             double c = 0.0;
             for (int64_t i = 0; i < m; i++)
                 c += fabs(mm_load_f(a, i * n + j));
+            if (isnan(c))
+                return c; /* a NaN column sum propagates (NumPy nan), was skipped */
             if (ord > 0 ? (c > best) : (c < best))
                 best = c;
         }
@@ -2093,6 +2212,8 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
             double r = 0.0;
             for (int64_t j = 0; j < n; j++)
                 r += fabs(mm_load_f(a, i * n + j));
+            if (isnan(r))
+                return r; /* a NaN row sum propagates (NumPy nan), was skipped */
             if (ord > 0 ? (r > best) : (r < best))
                 best = r;
         }
@@ -2100,6 +2221,171 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
     }
     zap_linalg_err("linalg.norm: unsupported matrix ord (use 1, -1, 2, -2, inf, -inf, or none)");
     return 0.0;
+}
+
+/* norm along an axis (#2146), 1-D / 2-D. A single axis on a 2-D array reduces
+ * that axis with the vector `ord`, giving the per-column (axis=0) or per-row
+ * (axis=1) norms (1-D, or 2-D with keepdims). A pair axis reduces the whole
+ * matrix with the matrix `ord`, a (1,1) keepdims array. A 1-D axis with keepdims
+ * is (1,). The rank-0 (scalar) cases are routed to the scalar norm by lowering. */
+static void *zap_linalg_norm_axis_impl(ZapArray *a, double ord, int none, int64_t ndim,
+                                       int64_t m, int64_t n, int64_t axis0, int64_t naxis,
+                                       int keepdims) {
+    if (ndim == 1) {
+        double v = zap_linalg_vnorm(a, 0, 1, m, ord, none);
+        ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, 1);
+        arr_store_f(res, 0, v);
+        return res;
+    }
+    if (naxis == 2) {
+        double v = zap_linalg_norm_impl(a, ord, none, 2, m, n);
+        ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, 1);
+        zap_array_set_dim(res, 0, 1);
+        zap_array_set_dim(res, 1, 1);
+        arr_store_f(res, 0, v);
+        return res;
+    }
+    if (axis0 < 0)
+        axis0 += 2;
+    int64_t outlen = (axis0 == 0) ? n : m;
+    ZapArray *res;
+    if (keepdims) {
+        int64_t r = (axis0 == 0) ? 1 : m;
+        int64_t c = (axis0 == 0) ? n : 1;
+        res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, r * c);
+        zap_array_set_dim(res, 0, r);
+        zap_array_set_dim(res, 1, c);
+    } else {
+        res = (ZapArray *)zap_array_new(DTYPE_F64, outlen);
+    }
+    for (int64_t k = 0; k < outlen; k++) {
+        /* axis=0: reduce down column k (stride n); axis=1: across row k (stride 1). */
+        double v = (axis0 == 0) ? zap_linalg_vnorm(a, k, n, m, ord, none)
+                                : zap_linalg_vnorm(a, k * n, 1, n, ord, none);
+        arr_store_f(res, k, v);
+    }
+    return res;
+}
+
+/* --- #2148: slogdet / svdvals / matrix_rank / cond (LAPACK-backed) --------- */
+
+/* slogdet(a) -> (sign, logabsdet): the sign of the determinant (-1, 0, +1) and
+ * ln|det|, accumulated from the LU pivots in log space — finite and usable even
+ * when det itself overflows. A singular matrix yields (0.0, -inf), as NumPy. */
+static void zap_linalg_slogdet_run(ZapArray *a, int64_t n, double *sign_out,
+                                   double *logabs_out) {
+    double *A = zap_linalg_colmajor(a, n);
+    int *ipiv = (int *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(int));
+    int ni = (int)n, info = 0;
+    dgetrf_(&ni, &ni, A, &ni, ipiv, &info);
+    if (info < 0)
+        zap_linalg_err("linalg.slogdet: invalid matrix");
+    if (info > 0) {
+        *sign_out = 0.0;
+        *logabs_out = -HUGE_VAL;
+        return;
+    }
+    int sign = 1;
+    double logabs = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double p = A[i + i * n];
+        if (p == 0.0) {
+            *sign_out = 0.0;
+            *logabs_out = -HUGE_VAL;
+            return;
+        }
+        if (p < 0.0) {
+            sign = -sign;
+            p = -p;
+        }
+        logabs += log(p);
+        if (ipiv[i] != (int)(i + 1))
+            sign = -sign;
+    }
+    *sign_out = (double)sign;
+    *logabs_out = logabs;
+}
+static double zap_linalg_slogdet_sign_impl(ZapArray *a, int64_t n) {
+    double s = 0.0, l = 0.0;
+    zap_linalg_slogdet_run(a, n, &s, &l);
+    return s;
+}
+static double zap_linalg_slogdet_logabs_impl(ZapArray *a, int64_t n) {
+    double s = 0.0, l = 0.0;
+    zap_linalg_slogdet_run(a, n, &s, &l);
+    return l;
+}
+
+/* svdvals(x) -> 1-D array of the singular values (descending). */
+static void *zap_linalg_svdvals_impl(ZapArray *a, int64_t m, int64_t n) {
+    int64_t k = m < n ? m : n;
+    double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
+    zap_linalg_singvals(a, m, n, S);
+    ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, k);
+    for (int64_t i = 0; i < k; i++)
+        arr_store_f(res, i, S[i]);
+    return res;
+}
+
+/* matrix_rank(a) -> number of singular values above the cutoff. `hermitian`
+ * uses |eigenvalues| (dsyevd) instead of the SVD. Default cutoff is
+ * σ_max * max(M, N) * eps (NumPy); `tol` (absolute) or `rtol` (relative, of
+ * σ_max) override it. */
+static int64_t zap_linalg_matrix_rank_impl(ZapArray *a, int64_t m, int64_t n, double tol,
+                                           int has_tol, double rtol, int has_rtol,
+                                           int hermitian) {
+    int64_t k = m < n ? m : n;
+    double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
+    if (hermitian) {
+        double *w = (double *)zap_buf((size_t)(n > 0 ? n : 1) * sizeof(double));
+        zap_linalg_syevd(a, n, w, NULL, 0, 0);
+        for (int64_t i = 0; i < k; i++)
+            S[i] = fabs(w[i]);
+    } else {
+        zap_linalg_singvals(a, m, n, S);
+    }
+    double smax = 0.0;
+    for (int64_t i = 0; i < k; i++)
+        if (S[i] > smax)
+            smax = S[i];
+    double cut;
+    if (has_tol)
+        cut = tol;
+    else if (has_rtol)
+        cut = smax * rtol;
+    else
+        cut = smax * (double)(m > n ? m : n) * 2.220446049250313e-16;
+    int64_t rank = 0;
+    for (int64_t i = 0; i < k; i++)
+        if (S[i] > cut)
+            rank++;
+    return rank;
+}
+
+/* cond(x, p) -> condition number. Default / p == ±2 use the singular-value
+ * ratio; any other p is `norm(x, p) * norm(inv(x), p)` (square only, as NumPy). */
+static double zap_linalg_cond_impl(ZapArray *a, int64_t m, int64_t n, double p, int has_p) {
+    if (!has_p || p == 2.0 || p == -2.0) {
+        int64_t k = m < n ? m : n;
+        double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
+        zap_linalg_singvals(a, m, n, S);
+        double smax = S[0], smin = S[0];
+        for (int64_t i = 1; i < k; i++) {
+            if (S[i] > smax)
+                smax = S[i];
+            if (S[i] < smin)
+                smin = S[i];
+        }
+        if (!has_p || p == 2.0)
+            return smin == 0.0 ? HUGE_VAL : smax / smin;
+        return smax == 0.0 ? HUGE_VAL : smin / smax; /* p == -2 */
+    }
+    if (m != n)
+        zap_linalg_err("linalg.cond: p other than None / 2 / -2 requires a square matrix");
+    void *inv = zap_linalg_inv_impl(a, n);
+    double na = zap_linalg_norm_impl(a, p, 0, 2, m, n);
+    double ninv = zap_linalg_norm_impl((ZapArray *)inv, p, 0, 2, n, n);
+    return na * ninv;
 }
 #endif
 
@@ -2161,6 +2447,54 @@ void *zap_array_matmul(void *ap, void *bp, int64_t out_dtype) {
     return res;
 }
 
+/* Batched matmul (#2140): two equal-rank stacks (ndim>=3) with matching leading
+ * dims multiply on their last two axes, giving one (m x n) product per batch
+ * entry stacked into a (leading..., m, n) result. `out_dtype` is the NEP-50
+ * promotion (integer -> exact int64 accumulator, float -> double). General
+ * broadcasting of unequal leading dims / a 2-D operand against a stack is a
+ * recorded follow-up (decisions/stdlib/2140-linalg-stacked.md). */
+void *zap_array_matmul_batched(void *ap, void *bp, int64_t out_dtype) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t na = a->ndim, nb = b->ndim;
+    if (na != nb || na < 3)
+        zap_array_matmul_mismatch();
+    int64_t batch = 1;
+    for (int64_t d = 0; d < na - 2; d++) {
+        if (a->dims[d] != b->dims[d])
+            zap_array_matmul_mismatch();
+        batch *= a->dims[d];
+    }
+    int64_t m = a->dims[na - 2], ka = a->dims[na - 1];
+    int64_t kb = b->dims[nb - 2], n = b->dims[nb - 1];
+    if (ka != kb)
+        zap_array_matmul_mismatch();
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, na, batch * m * n);
+    for (int64_t d = 0; d < na - 2; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+    zap_array_set_dim(res, na - 2, m);
+    zap_array_set_dim(res, na - 1, n);
+    int is_float = (out_dtype == DTYPE_F32 || out_dtype == DTYPE_F64);
+    for (int64_t bi = 0; bi < batch; bi++) {
+        int64_t ao = bi * m * ka, bo = bi * kb * n, ro = bi * m * n;
+        for (int64_t i = 0; i < m; i++)
+            for (int64_t j = 0; j < n; j++) {
+                if (is_float) {
+                    double s = 0.0;
+                    for (int64_t t = 0; t < ka; t++)
+                        s += mm_load_f(a, ao + i * ka + t) * mm_load_f(b, bo + t * n + j);
+                    arr_store_f(res, ro + i * n + j, s);
+                } else {
+                    int64_t s = 0;
+                    for (int64_t t = 0; t < ka; t++)
+                        s += mm_load_i(a, ao + i * ka + t) * mm_load_i(b, bo + t * n + j);
+                    arr_store_i(res, ro + i * n + j, s);
+                }
+            }
+    }
+    return res;
+}
+
 /* Public `import linalg` entry points (#926, D-0183). ALWAYS compiled so a
  * program that uses linalg links; the LAPACK impls above need a provider, so a
  * build with none raises a catchable ValueError (the rare exotic host — normal
@@ -2175,10 +2509,36 @@ static void zap_linalg_need_provider(void) {
 static int64_t zap_linalg_square(void *ap) {
     ZapArray *a = (ZapArray *)ap;
     if (a->ndim != 2 || a->dims[0] != a->dims[1])
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
                         zap_str_new("linalg: expected a square 2-D matrix", 36));
     return a->dims[0];
 }
+/* #2139: reject non-finite (inf/NaN) input to the eigensolvers up front with a
+ * LinAlgError, as NumPy does — LAPACK's dgeev returns info==0 with a NaN
+ * eigenvalue on some providers (Apple Accelerate), so the call would otherwise
+ * succeed silently with garbage. Always compiled (scans via mm_load_f). */
+static void zap_linalg_assert_finite(ZapArray *a, int64_t count) {
+    static const char *msg = "linalg: array must not contain infs or NaNs";
+    for (int64_t i = 0; i < count; i++)
+        if (!isfinite(mm_load_f(a, i)))
+            zap_panic_typed(ZAP_EXC_LINALG_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
+/* NumPy treats a zero-size matrix as valid (#2138): det(0x0) = 1.0 and the
+ * array-returning functions return empty arrays, WITHOUT handing LAPACK a zero
+ * leading dimension (an illegal argument that prints `parameter number 4 had an
+ * illegal value` and that Zap then mis-reported as singular / non-convergent).
+ * These builders are always compiled — an empty result needs no provider. */
+static void *zap_linalg_empty_1d(int64_t dtype) { return zap_array_new(dtype, 0); }
+static void *zap_linalg_empty_2d(int64_t dtype, int64_t r, int64_t c) {
+    ZapArray *mm = (ZapArray *)zap_array_new_nd(dtype, 2, r * c);
+    zap_array_set_dim(mm, 0, r);
+    zap_array_set_dim(mm, 1, c);
+    return mm;
+}
+/* Forward declaration: the full-matrices svd of an empty matrix returns an
+ * identity (#2144), and `zap_linalg_identity` is defined later with matrix_power. */
+static void *zap_linalg_identity(int64_t n, int64_t out_dtype);
 
 void *zap_linalg_solve(void *ap, void *bp) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
@@ -2192,6 +2552,9 @@ void *zap_linalg_solve(void *ap, void *bp) {
         zap_panic_typed(ZAP_EXC_VALUE_ERROR,
                         zap_str_new("linalg.solve: a and b shapes are not aligned", 44));
     int64_t nrhs = b_is_1d ? 1 : b->dims[1];
+    if (n == 0)
+        return b_is_1d ? zap_linalg_empty_1d(DTYPE_F64)
+                      : zap_linalg_empty_2d(DTYPE_F64, 0, nrhs);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_solve_impl(a, b, n, nrhs, b_is_1d);
 #else
@@ -2204,6 +2567,8 @@ void *zap_linalg_solve(void *ap, void *bp) {
 void *zap_linalg_inv(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_inv_impl(a, n);
 #else
@@ -2216,6 +2581,8 @@ void *zap_linalg_inv(void *ap) {
 double zap_linalg_det(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return 1.0;
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_det_impl(a, n);
 #else
@@ -2225,24 +2592,91 @@ double zap_linalg_det(void *ap) {
 #endif
 }
 
+/* Copy the bi-th (n x n) sub-matrix of a contiguous (..., n, n) stack into a
+ * fresh 2-D array, for the batched linalg ops (#2140). */
+static ZapArray *zap_linalg_slice_nn(ZapArray *a, int64_t base, int64_t n) {
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+    zap_array_set_dim(mat, 0, n);
+    zap_array_set_dim(mat, 1, n);
+    for (int64_t i = 0; i < n * n; i++)
+        arr_store_f(mat, i, mm_load_f(a, base + i));
+    return mat;
+}
+/* det over a stack (..., n, n) -> an array of determinants shaped like the
+ * leading dims (#2140). */
+void *zap_linalg_det_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t na = a->ndim;
+    if (na < 3 || a->dims[na - 1] != a->dims[na - 2])
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg.det: expected a stack of square matrices", 47));
+    int64_t n = a->dims[na - 1], batch = 1;
+    for (int64_t d = 0; d < na - 2; d++)
+        batch *= a->dims[d];
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, na - 2, batch);
+    for (int64_t d = 0; d < na - 2; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+#if defined(ZAP_HAVE_BLAS)
+    for (int64_t bi = 0; bi < batch; bi++) {
+        ZapArray *mat = zap_linalg_slice_nn(a, bi * n * n, n);
+        arr_store_f(res, bi, (n == 0) ? 1.0 : zap_linalg_det_impl(mat, n));
+    }
+    return res;
+#else
+    (void)n;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+/* inv over a stack (..., n, n) -> stacked inverses of the same shape (#2140). */
+void *zap_linalg_inv_batched(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t na = a->ndim;
+    if (na < 3 || a->dims[na - 1] != a->dims[na - 2])
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg.inv: expected a stack of square matrices", 47));
+    int64_t n = a->dims[na - 1], batch = 1;
+    for (int64_t d = 0; d < na - 2; d++)
+        batch *= a->dims[d];
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, na, batch * n * n);
+    for (int64_t d = 0; d < na; d++)
+        zap_array_set_dim(res, d, a->dims[d]);
+#if defined(ZAP_HAVE_BLAS)
+    for (int64_t bi = 0; bi < batch; bi++) {
+        ZapArray *mat = zap_linalg_slice_nn(a, bi * n * n, n);
+        ZapArray *iv = (n == 0) ? mat : (ZapArray *)zap_linalg_inv_impl(mat, n);
+        for (int64_t i = 0; i < n * n; i++)
+            arr_store_f(res, bi * n * n + i, mm_load_f(iv, i));
+    }
+    return res;
+#else
+    (void)n;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+
 /* Validate a 2-D matrix (qr/svd accept any m*n, not just square), returning the
  * dims via out-params. */
 static void zap_linalg_rect(void *ap, int64_t *m, int64_t *n) {
     ZapArray *a = (ZapArray *)ap;
     if (a->ndim != 2)
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
                         zap_str_new("linalg: expected a 2-D matrix", 29));
     *m = a->dims[0];
     *n = a->dims[1];
 }
 
-void *zap_linalg_cholesky(void *ap) {
+void *zap_linalg_cholesky(void *ap, int64_t upper) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_cholesky_impl(a, n);
+    return zap_linalg_cholesky_impl(a, n, (int)upper);
 #else
     (void)n;
+    (void)upper;
     zap_linalg_need_provider();
     return NULL;
 #endif
@@ -2251,6 +2685,8 @@ void *zap_linalg_qr_q(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, m, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_qr_q_impl(a, m, n);
 #else
@@ -2264,6 +2700,8 @@ void *zap_linalg_qr_r(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, n);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_qr_r_impl(a, m, n);
 #else
@@ -2273,23 +2711,29 @@ void *zap_linalg_qr_r(void *ap) {
     return NULL;
 #endif
 }
-void *zap_linalg_svd_u(void *ap) {
+void *zap_linalg_svd_u(void *ap, int64_t full) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0) /* full U of an empty is the m x m identity (#2138/#2144) */
+        return full ? zap_linalg_identity(m, DTYPE_F64) : zap_linalg_empty_2d(DTYPE_F64, m, 0);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_svd_u_impl(a, m, n);
+    return zap_linalg_svd_u_impl(a, m, n, (int)full);
 #else
     (void)m;
     (void)n;
+    (void)full;
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-void *zap_linalg_svd_s(void *ap) {
+void *zap_linalg_svd_s(void *ap, int64_t full) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    (void)full; /* S (the k singular values) is the same for full or reduced */
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_1d(DTYPE_F64);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_svd_s_impl(a, m, n);
 #else
@@ -2299,15 +2743,18 @@ void *zap_linalg_svd_s(void *ap) {
     return NULL;
 #endif
 }
-void *zap_linalg_svd_vt(void *ap) {
+void *zap_linalg_svd_vt(void *ap, int64_t full) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0) /* full Vt of an empty is the n x n identity (#2138/#2144) */
+        return full ? zap_linalg_identity(n, DTYPE_F64) : zap_linalg_empty_2d(DTYPE_F64, 0, n);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_svd_vt_impl(a, m, n);
+    return zap_linalg_svd_vt_impl(a, m, n, (int)full);
 #else
     (void)m;
     (void)n;
+    (void)full;
     zap_linalg_need_provider();
     return NULL;
 #endif
@@ -2318,6 +2765,9 @@ void *zap_linalg_svd_vt(void *ap) {
 void *zap_linalg_eigvals(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_1d(DTYPE_COMPLEX);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigvals_impl(a, n);
 #else
@@ -2331,6 +2781,9 @@ void *zap_linalg_eigvals(void *ap) {
 void *zap_linalg_eig_w(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_1d(DTYPE_COMPLEX);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigvals_impl(a, n);
 #else
@@ -2342,6 +2795,9 @@ void *zap_linalg_eig_w(void *ap) {
 void *zap_linalg_eig_v(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_COMPLEX, 0, 0);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eig_v_impl(a, n);
 #else
@@ -2350,24 +2806,42 @@ void *zap_linalg_eig_v(void *ap) {
     return NULL;
 #endif
 }
-void *zap_linalg_eigh_w(void *ap) {
+/* Read a UPLO string argument (#2144): 'U'/'u' first byte -> upper triangle,
+ * else lower. A NULL pointer (defaulted) is lower. */
+static int zap_linalg_uplo_upper(void *uplo) {
+    if (!uplo)
+        return 0;
+    ZapStr *s = (ZapStr *)uplo;
+    return (s->len > 0 && (s->data[0] == 'U' || s->data[0] == 'u')) ? 1 : 0;
+}
+void *zap_linalg_eigh_w(void *ap, void *uplo) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_1d(DTYPE_F64);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
+    int upper = zap_linalg_uplo_upper(uplo);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_eigh_w_impl(a, n);
+    return zap_linalg_eigh_w_impl(a, n, upper);
 #else
     (void)n;
+    (void)upper;
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-void *zap_linalg_eigh_v(void *ap) {
+void *zap_linalg_eigh_v(void *ap, void *uplo) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
+    zap_linalg_assert_finite(a, n * n); /* #2139: reject inf/NaN input */
+    int upper = zap_linalg_uplo_upper(uplo);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_eigh_v_impl(a, n);
+    return zap_linalg_eigh_v_impl(a, n, upper);
 #else
     (void)n;
+    (void)upper;
     zap_linalg_need_provider();
     return NULL;
 #endif
@@ -2390,84 +2864,196 @@ static void zap_linalg_lstsq_shapes(ZapArray *a, ZapArray *b, int64_t *m, int64_
                         zap_str_new("linalg.lstsq: a and b shapes are not aligned", 44));
     *nrhs = *b_is_1d ? 1 : b->dims[1];
 }
-void *zap_linalg_lstsq_x(void *ap, void *bp) {
+void *zap_linalg_lstsq_x(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_x_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_x_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-void *zap_linalg_lstsq_resid(void *ap, void *bp) {
+void *zap_linalg_lstsq_resid(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_resid_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_resid_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-int64_t zap_linalg_lstsq_rank(void *ap, void *bp) {
+int64_t zap_linalg_lstsq_rank(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_rank_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_rank_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return 0;
 #endif
 }
-void *zap_linalg_lstsq_s(void *ap, void *bp) {
+void *zap_linalg_lstsq_s(void *ap, void *bp, double rcond, int64_t has_rcond) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
     int64_t m = 0, n = 0, nrhs = 0;
     int b1 = 0;
     zap_linalg_lstsq_shapes(a, b, &m, &n, &nrhs, &b1);
+    (void)rcond;
+    (void)has_rcond;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_lstsq_s_impl(a, b, m, n, nrhs, b1);
+    return zap_linalg_lstsq_s_impl(a, b, m, n, nrhs, b1, rcond, (int)has_rcond);
 #else
     zap_linalg_need_provider();
     return NULL;
 #endif
 }
-double zap_linalg_norm(void *ap, double ord) {
+/* Frobenius norm over every element (row-major contiguous): sqrt(Σ x²). Used for
+ * the default/`"fro"` matrix norm and NumPy's rank>2 flatten (#2146). */
+static double zap_linalg_frobenius_all(ZapArray *a) {
+    int64_t total = zap_array_count_of(a);
+    double s = 0.0;
+    for (int64_t i = 0; i < total; i++) {
+        double v = mm_load_f(a, i);
+        s += v * v;
+    }
+    return sqrt(s);
+}
+double zap_linalg_norm(void *ap, double ord, int64_t has_ord, void *ord_str) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
-    if (a->ndim != 1 && a->ndim != 2)
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
-                        zap_str_new("linalg.norm: a must be a 1-D or 2-D array", 41));
-    int64_t m = a->dims[0];
-    int64_t n = (a->ndim == 2) ? a->dims[1] : 1;
+    int64_t ndim = a->ndim;
+    /* String orders (#2146): "fro" (Frobenius, any rank) and "nuc" (nuclear =
+     * Σ singular values, 2-D). */
+    if (ord_str) {
+        ZapStr *os = (ZapStr *)ord_str;
+        if (os->len == 3 && memcmp(os->data, "fro", 3) == 0)
+            return zap_linalg_frobenius_all(a);
+        if (os->len == 3 && memcmp(os->data, "nuc", 3) == 0) {
+            if (ndim != 2)
+                zap_linalg_err("linalg.norm: 'nuc' order requires a 2-D matrix");
+            int64_t m = a->dims[0], n = a->dims[1], k = m < n ? m : n;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_norm_impl(a, ord, a->ndim, m, n);
+            double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
+            zap_linalg_singvals(a, m, n, S);
+            double s = 0.0;
+            for (int64_t i = 0; i < k; i++)
+                s += S[i];
+            return s;
+#else
+            zap_linalg_need_provider();
+            return 0.0;
+#endif
+        }
+        zap_linalg_err("linalg.norm: unsupported string order (use \"fro\" or \"nuc\")");
+    }
+    /* rank > 2 with the default order flattens to the Frobenius norm (NumPy). */
+    if (ndim != 1 && ndim != 2) {
+        if (has_ord == 0)
+            return zap_linalg_frobenius_all(a);
+        zap_linalg_err("linalg.norm: an explicit ord requires a 1-D or 2-D array "
+                       "(use axis= for a stacked norm)");
+    }
+    int64_t m = a->dims[0];
+    int64_t n = (ndim == 2) ? a->dims[1] : 1;
+    /* `has_ord == 0` is the default norm (2-norm / Frobenius); passed explicitly
+     * by the lowering so it cannot collide with a user `ord` of NaN (#2136). */
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_norm_impl(a, ord, has_ord == 0, ndim, m, n);
 #else
     (void)m;
     (void)n;
     (void)ord;
+    (void)has_ord;
     zap_linalg_need_provider();
     return 0.0;
 #endif
 }
-void *zap_linalg_pinv(void *ap) {
+void *zap_linalg_norm_axis(void *ap, double ord, int64_t has_ord, int64_t axis0,
+                           int64_t axis1, int64_t naxis, int64_t keepdims) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    (void)axis1; /* 2-D pair axis reduces both; the axis values are 0,1 */
+    if (a->ndim != 1 && a->ndim != 2)
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg.norm: axis norms support 1-D / 2-D arrays "
+                                    "(stacked N-D is #2140)",
+                                    54));
+    int64_t m = a->dims[0];
+    int64_t n = (a->ndim == 2) ? a->dims[1] : 1;
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_norm_axis_impl(a, ord, has_ord == 0, a->ndim, m, n, axis0, naxis,
+                                     (int)keepdims);
+#else
+    (void)ord;
+    (void)has_ord;
+    (void)axis0;
+    (void)naxis;
+    (void)keepdims;
+    (void)m;
+    (void)n;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+/* vector_norm(x, ord=2): flatten the whole array to one vector and take its
+ * p-norm (#2146). (The axis form goes through zap_linalg_norm_axis.) */
+double zap_linalg_vector_norm(void *ap, double ord, int64_t has_ord) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t total = zap_array_count_of(a);
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_vnorm(a, 0, 1, total, ord, has_ord == 0);
+#else
+    (void)total;
+    (void)ord;
+    (void)has_ord;
+    zap_linalg_need_provider();
+    return 0.0;
+#endif
+}
+void *zap_linalg_pinv(void *ap, double rcond, double rtol, int64_t has_rtol,
+                      int64_t hermitian) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    /* Relative cutoff: `rtol` when supplied, else `rcond` (NumPy default 1e-15).
+     * `hermitian` uses the symmetric eigendecomposition path (square only). */
+    double rel = has_rtol ? rtol : rcond;
+    if (hermitian) {
+        int64_t n = zap_linalg_square(a);
+        if (n == 0) /* pinv of an empty symmetric matrix is empty (#2138) */
+            return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
+#if defined(ZAP_HAVE_BLAS)
+        return zap_linalg_pinv_herm_impl(a, n, rel);
+#else
+        (void)n;
+        (void)rel;
+        zap_linalg_need_provider();
+        return NULL;
+#endif
+    }
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0) /* pinv of an (m x n) empty is the (n x m) empty (#2138) */
+        return zap_linalg_empty_2d(DTYPE_F64, n, m);
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_pinv_impl(a, m, n);
+    return zap_linalg_pinv_impl(a, m, n, rel);
 #else
     (void)m;
     (void)n;
+    (void)rel;
     zap_linalg_need_provider();
     return NULL;
 #endif
@@ -2475,35 +3061,580 @@ void *zap_linalg_pinv(void *ap) {
 /* matrix_power (#928): a**p for an integer p, by binary exponentiation over the
  * array matmul (own floor or BLAS, #904). p==0 -> identity; p<0 -> (a⁻¹)**|p|
  * (the inverse needs a provider, so a negative power on a provider-less build
- * raises through `zap_linalg_inv`). Computed in f64. Always compiled: a
- * non-negative power is pure matmul and needs no provider. */
-static void *zap_linalg_identity(int64_t n) {
-    ZapArray *id = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+ * raises through `zap_linalg_inv`). Always compiled: a non-negative power is
+ * pure matmul and needs no provider.
+ *
+ * Dtype policy (#2142, decisions/stdlib/2142-linalg-dtype.md): the identity and
+ * the matmul accumulation use `out_dtype`, which the lowering sets to the base's
+ * exact integer dtype for an integer matrix (so `matrix_power(array[i64], 34)`
+ * is exact, not an f64 intermediate that loses the low bits) and to f64 for a
+ * float matrix (f32 widens — recorded). A negative power of an integer matrix is
+ * not an integer, so it raises LinAlgError. */
+static void *zap_linalg_identity(int64_t n, int64_t out_dtype) {
+    ZapArray *id = (ZapArray *)zap_array_new_nd(out_dtype, 2, n * n);
     zap_array_set_dim(id, 0, n);
     zap_array_set_dim(id, 1, n);
+    int is_f = (out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32);
     for (int64_t i = 0; i < n; i++)
-        for (int64_t j = 0; j < n; j++)
-            arr_store_f(id, i * n + j, i == j ? 1.0 : 0.0);
+        for (int64_t j = 0; j < n; j++) {
+            if (is_f)
+                arr_store_f(id, i * n + j, i == j ? 1.0 : 0.0);
+            else
+                arr_store_i(id, i * n + j, i == j ? 1 : 0);
+        }
     return id;
 }
-void *zap_linalg_matrix_power(void *ap, int64_t p) {
+void *zap_linalg_matrix_power(void *ap, int64_t p, int64_t out_dtype) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    int is_int = !(out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32 || out_dtype == DTYPE_COMPLEX);
     void *base = a;
     int64_t e = p;
     if (p < 0) {
-        base = zap_linalg_inv(ap); /* raises if no provider */
+        if (is_int)
+            zap_linalg_err("linalg.matrix_power: a negative power of an integer matrix "
+                           "is not an integer (cast to a float matrix first)");
+        base = zap_linalg_inv(ap); /* raises if no provider; result is f64 */
         e = -p;
+        out_dtype = DTYPE_F64;
     }
-    void *result = zap_linalg_identity(n);
+    void *result = zap_linalg_identity(n, out_dtype);
     while (e > 0) {
         if (e & 1)
-            result = zap_array_matmul(result, base, DTYPE_F64);
+            result = zap_array_matmul(result, base, out_dtype);
         e >>= 1;
         if (e > 0)
-            base = zap_array_matmul(base, base, DTYPE_F64);
+            base = zap_array_matmul(base, base, out_dtype);
     }
     return result;
+}
+
+/* --- #2148 public entry points: slogdet / svdvals / matrix_rank / cond, and
+ * the provider-free trace / diagonal. --------------------------------------- */
+
+double zap_linalg_slogdet_sign(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return 1.0; /* slogdet of an empty matrix is (1.0, 0.0) (#2138) */
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_slogdet_sign_impl(a, n);
+#else
+    zap_linalg_need_provider();
+    return 0.0;
+#endif
+}
+double zap_linalg_slogdet_logabs(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return 0.0;
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_slogdet_logabs_impl(a, n);
+#else
+    zap_linalg_need_provider();
+    return 0.0;
+#endif
+}
+void *zap_linalg_svdvals(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_1d(DTYPE_F64);
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_svdvals_impl(a, m, n);
+#else
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+int64_t zap_linalg_matrix_rank(void *ap, double tol, int64_t has_tol, double rtol,
+                               int64_t has_rtol, int64_t hermitian) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    if (hermitian) {
+        n = zap_linalg_square(a);
+        m = n;
+    } else {
+        zap_linalg_rect(a, &m, &n);
+    }
+    if (m == 0 || n == 0)
+        return 0; /* rank of an empty matrix is 0 (NumPy) */
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_matrix_rank_impl(a, m, n, tol, (int)has_tol, rtol, (int)has_rtol,
+                                       (int)hermitian);
+#else
+    (void)tol;
+    (void)has_tol;
+    (void)rtol;
+    (void)has_rtol;
+    zap_linalg_need_provider();
+    return 0;
+#endif
+}
+double zap_linalg_cond(void *ap, double p, int64_t has_p) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t m = 0, n = 0;
+    zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return 0.0; /* cond of an empty matrix is 0.0 (NumPy) */
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_cond_impl(a, m, n, p, (int)has_p);
+#else
+    (void)p;
+    (void)has_p;
+    zap_linalg_need_provider();
+    return 0.0;
+#endif
+}
+
+/* trace / diagonal are pure (no LAPACK): the sum of, and the elements of, the
+ * k-th diagonal of a 2-D matrix (offset>0 above, <0 below the main diagonal).
+ * Valid indices are i in [max(0,-offset), min(m, n-offset)); trace is dtype-aware
+ * (#2142: exact i64 for an integer matrix), diagonal preserves the input dtype. */
+static void zap_linalg_mat2d(void *xp, int64_t *m, int64_t *n) {
+    ZapArray *x = (ZapArray *)xp;
+    if (x->ndim != 2)
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg: expected a 2-D matrix", 29));
+    *m = x->dims[0];
+    *n = x->dims[1];
+}
+static void zap_linalg_diag_bounds(int64_t m, int64_t n, int64_t offset, int64_t *start,
+                                   int64_t *end) {
+    *start = offset < 0 ? -offset : 0;
+    int64_t e = (n - offset < m) ? (n - offset) : m;
+    *end = e > *start ? e : *start;
+}
+double zap_linalg_trace_f(void *xp, int64_t offset) {
+    ZapArray *x = (ZapArray *)zap_array_contig(xp);
+    int64_t m = 0, n = 0;
+    zap_linalg_mat2d(x, &m, &n);
+    int64_t start = 0, end = 0;
+    zap_linalg_diag_bounds(m, n, offset, &start, &end);
+    double acc = 0.0;
+    for (int64_t i = start; i < end; i++)
+        acc += mm_load_f(x, i * n + (i + offset));
+    return acc;
+}
+int64_t zap_linalg_trace_i(void *xp, int64_t offset) {
+    ZapArray *x = (ZapArray *)zap_array_contig(xp);
+    int64_t m = 0, n = 0;
+    zap_linalg_mat2d(x, &m, &n);
+    int64_t start = 0, end = 0;
+    zap_linalg_diag_bounds(m, n, offset, &start, &end);
+    int64_t acc = 0;
+    for (int64_t i = start; i < end; i++)
+        acc += mm_load_i(x, i * n + (i + offset));
+    return acc;
+}
+void *zap_linalg_diagonal(void *xp, int64_t offset, int64_t out_dtype) {
+    ZapArray *x = (ZapArray *)zap_array_contig(xp);
+    int64_t m = 0, n = 0;
+    zap_linalg_mat2d(x, &m, &n);
+    int64_t start = 0, end = 0;
+    zap_linalg_diag_bounds(m, n, offset, &start, &end);
+    int64_t len = end - start;
+    int is_f = (out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32);
+    ZapArray *res = (ZapArray *)zap_array_new(out_dtype, len);
+    int64_t idx = 0;
+    for (int64_t i = start; i < end; i++) {
+        int64_t off = i * n + (i + offset);
+        if (is_f)
+            arr_store_f(res, idx, mm_load_f(x, off));
+        else
+            arr_store_i(res, idx, mm_load_i(x, off));
+        idx++;
+    }
+    return res;
+}
+
+/* --- #2150 matrix / tensor products ------------------------------------- */
+
+/* matrix_transpose(x): swap the two axes of a 2-D array, preserving dtype. */
+void *zap_linalg_matrix_transpose(void *xp, int64_t out_dtype) {
+    ZapArray *x = (ZapArray *)zap_array_contig(xp);
+    int64_t m = 0, n = 0;
+    zap_linalg_mat2d(x, &m, &n);
+    int is_f = (out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(out_dtype, 2, m * n);
+    zap_array_set_dim(res, 0, n);
+    zap_array_set_dim(res, 1, m);
+    for (int64_t i = 0; i < m; i++)
+        for (int64_t j = 0; j < n; j++) {
+            if (is_f)
+                arr_store_f(res, j * m + i, mm_load_f(x, i * n + j));
+            else
+                arr_store_i(res, j * m + i, mm_load_i(x, i * n + j));
+        }
+    return res;
+}
+
+/* outer(a, b): flatten both to vectors and form the (len_a, len_b) outer product
+ * a_i * b_j (NumPy flattens non-1-D input). f64. */
+void *zap_linalg_outer(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t la = zap_array_count_of(a), lb = zap_array_count_of(b);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, la * lb);
+    zap_array_set_dim(res, 0, la);
+    zap_array_set_dim(res, 1, lb);
+    for (int64_t i = 0; i < la; i++) {
+        double ai = mm_load_f(a, i);
+        for (int64_t j = 0; j < lb; j++)
+            arr_store_f(res, i * lb + j, ai * mm_load_f(b, j));
+    }
+    return res;
+}
+
+/* cross(a, b): the 3-element vector cross product (numpy.linalg.cross requires
+ * 3-vectors). f64. */
+void *zap_linalg_cross(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (zap_array_count_of(a) != 3 || zap_array_count_of(b) != 3)
+        zap_linalg_err("linalg.cross: requires 3-element vectors");
+    double a0 = mm_load_f(a, 0), a1 = mm_load_f(a, 1), a2 = mm_load_f(a, 2);
+    double b0 = mm_load_f(b, 0), b1 = mm_load_f(b, 1), b2 = mm_load_f(b, 2);
+    ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, 3);
+    arr_store_f(res, 0, a1 * b2 - a2 * b1);
+    arr_store_f(res, 1, a2 * b0 - a0 * b2);
+    arr_store_f(res, 2, a0 * b1 - a1 * b0);
+    return res;
+}
+
+/* kron(a, b): the Kronecker product of two 1-D or two 2-D arrays. f64. */
+void *zap_linalg_kron(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (a->ndim == 1 && b->ndim == 1) {
+        int64_t la = a->dims[0], lb = b->dims[0];
+        ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, la * lb);
+        for (int64_t i = 0; i < la; i++)
+            for (int64_t j = 0; j < lb; j++)
+                arr_store_f(res, i * lb + j, mm_load_f(a, i) * mm_load_f(b, j));
+        return res;
+    }
+    if (a->ndim == 2 && b->ndim == 2) {
+        int64_t ma = a->dims[0], na = a->dims[1], mb = b->dims[0], nb = b->dims[1];
+        int64_t rr = ma * mb, cc = na * nb;
+        ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, rr * cc);
+        zap_array_set_dim(res, 0, rr);
+        zap_array_set_dim(res, 1, cc);
+        for (int64_t i = 0; i < ma; i++)
+            for (int64_t j = 0; j < na; j++) {
+                double av = mm_load_f(a, i * na + j);
+                for (int64_t p = 0; p < mb; p++)
+                    for (int64_t q = 0; q < nb; q++)
+                        arr_store_f(res, (i * mb + p) * cc + (j * nb + q),
+                                    av * mm_load_f(b, p * nb + q));
+            }
+        return res;
+    }
+    zap_linalg_err("linalg.kron: both operands must be 1-D, or both 2-D");
+    return NULL;
+}
+
+/* vdot(a, b): flatten both and take the dot product (NumPy conjugates the first
+ * operand; real arrays only here, #938). f64 scalar. */
+double zap_linalg_vdot(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t na = zap_array_count_of(a), nb = zap_array_count_of(b);
+    if (na != nb)
+        zap_linalg_err("linalg.vdot: operands must have the same number of elements");
+    double s = 0.0;
+    for (int64_t i = 0; i < na; i++)
+        s += mm_load_f(a, i) * mm_load_f(b, i);
+    return s;
+}
+
+/* inner(a, b): sum product over the last axis. 1-D·1-D -> scalar; 2-D·2-D ->
+ * (ma, mb) with res[i,j] = Σ_k a[i,k] b[j,k] (NumPy inner). f64. The scalar case
+ * is returned as a 1-element array marked rank 0 via a (1,) array is avoided;
+ * lowering calls zap_linalg_vdot for the 1-D case, so this handles 2-D. */
+void *zap_linalg_inner(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (a->ndim != 2 || b->ndim != 2)
+        zap_linalg_err("linalg.inner: 2-D operands here (1-D uses the scalar path)");
+    int64_t ma = a->dims[0], ka = a->dims[1], mb = b->dims[0], kb = b->dims[1];
+    if (ka != kb)
+        zap_linalg_err("linalg.inner: last dimensions must match");
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, ma * mb);
+    zap_array_set_dim(res, 0, ma);
+    zap_array_set_dim(res, 1, mb);
+    for (int64_t i = 0; i < ma; i++)
+        for (int64_t j = 0; j < mb; j++) {
+            double s = 0.0;
+            for (int64_t k = 0; k < ka; k++)
+                s += mm_load_f(a, i * ka + k) * mm_load_f(b, j * kb + k);
+            arr_store_f(res, i * mb + j, s);
+        }
+    return res;
+}
+
+/* vecdot(a, b): dot product along the last axis. 2-D·2-D (same shape) ->
+ * row-wise dots, a 1-D array of length m. The 1-D case is the scalar path. f64. */
+void *zap_linalg_vecdot(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (a->ndim != 2 || b->ndim != 2 || a->dims[0] != b->dims[0] || a->dims[1] != b->dims[1])
+        zap_linalg_err("linalg.vecdot: 2-D operands of equal shape here (1-D uses the scalar path)");
+    int64_t m = a->dims[0], n = a->dims[1];
+    ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, m);
+    for (int64_t i = 0; i < m; i++) {
+        double s = 0.0;
+        for (int64_t k = 0; k < n; k++)
+            s += mm_load_f(a, i * n + k) * mm_load_f(b, i * n + k);
+        arr_store_f(res, i, s);
+    }
+    return res;
+}
+
+/* tensorinv(a, ind): reshape `a` so its first `ind` axes form the rows and the
+ * rest the columns of a square matrix, invert it, and reshape the result to
+ * `a.shape[ind:] + a.shape[:ind]` (NumPy). f64. */
+void *zap_linalg_tensorinv(void *ap, int64_t ind) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    if (ind < 1 || ind >= a->ndim)
+        zap_linalg_err("linalg.tensorinv: ind must be in 1..a.ndim");
+    int64_t prod0 = 1, prod1 = 1;
+    for (int64_t d = 0; d < ind; d++)
+        prod0 *= a->dims[d];
+    for (int64_t d = ind; d < a->ndim; d++)
+        prod1 *= a->dims[d];
+    if (prod0 != prod1)
+        zap_linalg_err("linalg.tensorinv: the reshaped array must be square");
+    int64_t n = prod0, total = n * n;
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, total);
+    zap_array_set_dim(mat, 0, n);
+    zap_array_set_dim(mat, 1, n);
+    for (int64_t i = 0; i < total; i++)
+        arr_store_f(mat, i, mm_load_f(a, i));
+    ZapArray *iv = (ZapArray *)zap_linalg_inv(mat); /* (n, n), same flat order */
+    int64_t ond = a->ndim;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, (int64_t)ond, total);
+    int64_t axis = 0;
+    for (int64_t d = ind; d < a->ndim; d++)
+        zap_array_set_dim(res, axis++, a->dims[d]);
+    for (int64_t d = 0; d < ind; d++)
+        zap_array_set_dim(res, axis++, a->dims[d]);
+    for (int64_t i = 0; i < total; i++)
+        arr_store_f(res, i, mm_load_f(iv, i));
+    return res;
+}
+
+/* tensorsolve(a, b): solve a x = b for x, with a.shape == b.shape + x.shape.
+ * Reshape a to (prod(b.shape), prod(x.shape)) — must be square — and b to a
+ * vector, solve, and reshape x to a.shape[b.ndim:]. f64. */
+void *zap_linalg_tensorsolve(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t nb = zap_array_count_of(b);
+    int64_t ta = zap_array_count_of(a);
+    if (nb == 0 || ta != nb * nb)
+        zap_linalg_err("linalg.tensorsolve: a must reshape to a square (prod(b) x prod(b))");
+    int64_t n = nb;
+    ZapArray *mat = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+    zap_array_set_dim(mat, 0, n);
+    zap_array_set_dim(mat, 1, n);
+    for (int64_t i = 0; i < n * n; i++)
+        arr_store_f(mat, i, mm_load_f(a, i));
+    ZapArray *bv = (ZapArray *)zap_array_new(DTYPE_F64, n);
+    for (int64_t i = 0; i < n; i++)
+        arr_store_f(bv, i, mm_load_f(b, i));
+    ZapArray *x = (ZapArray *)zap_linalg_solve(mat, bv); /* (n,) */
+    /* x.shape = a.shape[b.ndim:] */
+    int64_t xnd = a->ndim - b->ndim;
+    if (xnd <= 0) /* a is (prod(b), prod(b)) flat as 2-D: x is 1-D of length n */
+        return x;
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, xnd, n);
+    for (int64_t d = 0; d < xnd; d++)
+        zap_array_set_dim(res, d, a->dims[b->ndim + d]);
+    for (int64_t i = 0; i < n; i++)
+        arr_store_f(res, i, mm_load_f(x, i));
+    return res;
+}
+
+/* einsum (#2150), bounded: 1 or 2 operands, index letters a-z, no ellipsis and
+ * no broadcasting. Parses the spec string, assigns each index its size from the
+ * operands, and contracts with an odometer over every distinct index, summing
+ * the operand-element products into the output cell addressed by the output
+ * indices. The output subscript is explicit (after "->") or inferred (indices
+ * that appear exactly once, in alphabetical order). Fills a fresh f64 buffer and
+ * the output dims; returns the output element count (or raises on a bad spec). */
+static int64_t zap_linalg_einsum_core(void *spec_p, ZapArray *a, ZapArray *b, int nops,
+                                      double **out_data, int64_t *out_ndim,
+                                      int64_t *out_dims) {
+    ZapStr *spec = (ZapStr *)spec_p;
+    const char *s = spec->data;
+    int64_t slen = spec->len;
+    /* split at "->" */
+    int64_t arrow = -1;
+    for (int64_t i = 0; i + 1 < slen; i++)
+        if (s[i] == '-' && s[i + 1] == '>') {
+            arrow = i;
+            break;
+        }
+    int64_t lhs_end = (arrow >= 0) ? arrow : slen;
+    /* input subscripts (split the lhs on ',') */
+    char insub[2][16];
+    int inlen[2] = {0, 0};
+    int op = 0;
+    for (int64_t i = 0; i < lhs_end; i++) {
+        char c = s[i];
+        if (c == ' ')
+            continue;
+        if (c == ',') {
+            op++;
+            if (op >= 2)
+                zap_linalg_err("linalg.einsum: at most two operands are supported");
+            continue;
+        }
+        if (c < 'a' || c > 'z')
+            zap_linalg_err("linalg.einsum: index letters must be a-z (no ellipsis)");
+        if (inlen[op] >= 16)
+            zap_linalg_err("linalg.einsum: subscript too long");
+        insub[op][inlen[op]++] = c;
+    }
+    if (op + 1 != nops)
+        zap_linalg_err("linalg.einsum: operand count does not match the spec");
+    if (inlen[0] != a->ndim || (nops == 2 && inlen[1] != b->ndim))
+        zap_linalg_err("linalg.einsum: a subscript does not match its operand rank");
+    /* index sizes + counts */
+    int64_t size[26];
+    int64_t count[26];
+    for (int i = 0; i < 26; i++) {
+        size[i] = 0;
+        count[i] = 0;
+    }
+    for (int k = 0; k < nops; k++) {
+        ZapArray *arr = (k == 0) ? a : b;
+        for (int d = 0; d < inlen[k]; d++) {
+            int idx = insub[k][d] - 'a';
+            int64_t dim = arr->dims[d];
+            if (size[idx] != 0 && size[idx] != dim)
+                zap_linalg_err("linalg.einsum: inconsistent index sizes");
+            size[idx] = dim;
+            count[idx]++;
+        }
+    }
+    /* output subscript */
+    char outsub[16];
+    int outlen = 0;
+    if (arrow >= 0) {
+        for (int64_t i = arrow + 2; i < slen; i++) {
+            char c = s[i];
+            if (c == ' ')
+                continue;
+            if (c < 'a' || c > 'z')
+                zap_linalg_err("linalg.einsum: output index letters must be a-z");
+            outsub[outlen++] = c;
+        }
+    } else {
+        for (int c = 0; c < 26; c++)
+            if (count[c] == 1)
+                outsub[outlen++] = (char)('a' + c);
+    }
+    /* distinct indices, their sizes, and operand/output strides over them */
+    int all[26];
+    int nall = 0;
+    for (int c = 0; c < 26; c++)
+        if (count[c] > 0)
+            all[nall++] = c;
+    int64_t astr[26], bstr[26], ostr[26];
+    for (int i = 0; i < 26; i++) {
+        astr[i] = 0;
+        bstr[i] = 0;
+        ostr[i] = 0;
+    }
+    /* row-major strides for each operand keyed by index letter */
+    for (int k = 0; k < nops; k++) {
+        ZapArray *arr = (k == 0) ? a : b;
+        int64_t st = 1;
+        for (int d = inlen[k] - 1; d >= 0; d--) {
+            int idx = insub[k][d] - 'a';
+            if (k == 0)
+                astr[idx] += st;
+            else
+                bstr[idx] += st;
+            st *= arr->dims[d];
+        }
+    }
+    int64_t out_total = 1;
+    {
+        int64_t st = 1;
+        for (int d = outlen - 1; d >= 0; d--) {
+            int idx = outsub[d] - 'a';
+            ostr[idx] = st;
+            st *= size[idx];
+        }
+        for (int d = 0; d < outlen; d++)
+            out_total *= size[outsub[d] - 'a'];
+    }
+    double *buf = (double *)zap_buf((size_t)(out_total > 0 ? out_total : 1) * sizeof(double));
+    for (int64_t i = 0; i < out_total; i++)
+        buf[i] = 0.0;
+    /* odometer over all distinct indices */
+    int64_t cur[26];
+    for (int i = 0; i < nall; i++)
+        cur[all[i]] = 0;
+    for (;;) {
+        int64_t ao = 0, bo = 0, oo = 0;
+        for (int i = 0; i < nall; i++) {
+            int idx = all[i];
+            ao += cur[idx] * astr[idx];
+            bo += cur[idx] * bstr[idx];
+            oo += cur[idx] * ostr[idx];
+        }
+        double prod = mm_load_f(a, ao);
+        if (nops == 2)
+            prod *= mm_load_f(b, bo);
+        buf[oo] += prod;
+        /* increment */
+        int d = nall - 1;
+        while (d >= 0) {
+            int idx = all[d];
+            if (++cur[idx] < size[idx])
+                break;
+            cur[idx] = 0;
+            d--;
+        }
+        if (d < 0)
+            break;
+    }
+    *out_ndim = outlen;
+    for (int d = 0; d < outlen; d++)
+        out_dims[d] = size[outsub[d] - 'a'];
+    *out_data = buf;
+    return out_total;
+}
+void *zap_linalg_einsum(void *spec_p, void *ap, void *bp, int64_t nops) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (nops == 2) ? (ZapArray *)zap_array_contig(bp) : NULL;
+    double *buf = NULL;
+    int64_t ond = 0, odims[16];
+    int64_t total = zap_linalg_einsum_core(spec_p, a, b, (int)nops, &buf, &ond, odims);
+    ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, ond > 0 ? ond : 1, total);
+    if (ond == 0) {
+        zap_array_set_dim(res, 0, total); /* defensive; lowering uses the scalar entry */
+    } else {
+        for (int64_t d = 0; d < ond; d++)
+            zap_array_set_dim(res, d, odims[d]);
+    }
+    for (int64_t i = 0; i < total; i++)
+        arr_store_f(res, i, buf[i]);
+    return res;
+}
+double zap_linalg_einsum_scalar(void *spec_p, void *ap, void *bp, int64_t nops) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (nops == 2) ? (ZapArray *)zap_array_contig(bp) : NULL;
+    double *buf = NULL;
+    int64_t ond = 0, odims[16];
+    zap_linalg_einsum_core(spec_p, a, b, (int)nops, &buf, &ond, odims);
+    return buf[0];
 }
 
 /* --- element-wise comparison & mask combination (#510, D-0175) -----------

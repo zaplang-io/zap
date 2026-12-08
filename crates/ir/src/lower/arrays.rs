@@ -2259,9 +2259,14 @@ impl<'a> FnLower<'a> {
                 "'@' (matrix multiply) requires two arrays; a scalar does not define '@'",
             ));
         };
-        if lnd > 2 || rnd > 2 {
+        // Batched matmul (#2140): two equal-rank stacks (N>2) multiply on their
+        // last two axes with the same leading dims. Broadcasting unequal leading
+        // dims, or a 2-D operand against a stack, is a recorded follow-up
+        // (decisions/stdlib/2140-linalg-stacked.md).
+        if (lnd > 2 || rnd > 2) && !(lnd == rnd && lnd > 2) {
             return Err(err(
-                "'@' (matrix multiply) supports only 1-D and 2-D arrays (batched matmul is a follow-up)",
+                "'@' (matrix multiply) supports 1-D/2-D and equal-rank stacked (N-D) \
+                 arrays; broadcasting a 2-D against a stack is a follow-up (#2140)",
             ));
         }
         let out = Dtype::promote(ld, rd);
@@ -2293,6 +2298,15 @@ impl<'a> FnLower<'a> {
             self.throwing_call(Some(raw), func, vec![l, r]);
             let res = self.coerce(raw, raw_ty, out.ty());
             return Ok((res, out.ty()));
+        }
+        // Batched (#2140): equal-rank N-D stacks -> the same rank, matmul on the
+        // last two axes.
+        if lnd > 2 {
+            let out_ty = Ty::Array(out, lnd);
+            let dest = self.new_value(out_ty);
+            let code = self.iconst(Ty::I64, out.code());
+            self.throwing_call(Some(dest), "zap_array_matmul_batched", vec![l, r, code]);
+            return Ok((dest, out_ty));
         }
         // An array result: rank 2 only when both operands are 2-D, else rank 1.
         let rank = if lnd == 2 && rnd == 2 { 2u8 } else { 1u8 };
