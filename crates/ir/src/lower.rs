@@ -417,6 +417,7 @@ struct StructCtx {
     /// Nominal reference type for opaque C-owned hash contexts. Its payload
     /// layout is defined and accessed only in the runtime.
     hash_ctx_sid: u32,
+    random_generator_sid: u32,
     /// The synthetic `$hashbox` struct id (#2300): the uniform heap box that
     /// carries a bare hashable **primitive** (`int*`/`bool`/`char`/tier-1 enum /
     /// `float*`/`str`/`bytes`) behind a `Hashable`/`Equatable`/`Comparable`
@@ -1460,6 +1461,8 @@ pub fn lower_module_opts_with_types_located(
     names.push("$type".to_string());
     let hash_ctx_sid = names.len() as u32;
     names.push("$crypto_hash".to_string());
+    let random_generator_sid = names.len() as u32;
+    names.push("$random_generator".to_string());
 
     // The built-in capability interfaces as existential collection KEYS (#2300,
     // ADR `decisions/lang/2300-hashable-existential-key.md`). `Hashable` /
@@ -2127,6 +2130,7 @@ pub fn lower_module_opts_with_types_located(
         any_sid,
         type_sid,
         hash_ctx_sid,
+        random_generator_sid,
         hashbox_sid,
         interfaces,
         fat_to_iid,

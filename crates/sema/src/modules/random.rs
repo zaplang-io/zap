@@ -11,20 +11,14 @@
 //!     stream value-for-value. A trailing `size=` keyword turns a scalar draw
 //!     into an array (int or shape-tuple); without it the draw is a scalar.
 //!
-//! The handle is an opaque, pointer-free value typed as `bytes` (the deque /
-//! crypto handle convention). The four method names shared with the Python
-//! surface (`random` / `uniform` / `choice` / `shuffle`) dispatch to the NumPy
-//! path when the first argument is a `Generator` handle; the NumPy-only names
-//! always do. Arrays type loosely (`Ty::Unknown`) in sema, like the rest of the
-//! array surface, so params/sizes are inferred (type-checked), not shape- or
-//! dtype-constrained here; the runtime validates and the lowering emits the
-//! concrete result.
+//! The NumPy overloads dispatch only on their opaque Generator handle. Arrays
+//! use the existing loosely typed array surface; lowering supplies the dtype.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{check_seam_arity, expect_argc, ModuleCheck};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -32,8 +26,9 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
     check,
 };
 
-/// A `Generator` handle is an opaque, pointer-free value typed as `bytes`.
-const GENERATOR_TY: Ty = Ty::Bytes;
+fn generator_ty() -> Ty {
+    Ty::Struct("$random_generator".into())
+}
 
 /// NumPy-only method names (always route to the `Generator` surface).
 fn is_numpy_only(method: &str) -> bool {
@@ -64,8 +59,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     // overloaded name whose first argument is a `Generator` handle.
     let numpy = is_numpy_only(method)
         || (is_overloaded(method)
-            && !args.is_empty()
-            && matches!(checker.infer(&args[0].value), GENERATOR_TY));
+            && args.first().is_some_and(|arg| {
+                arg.name.is_none() && checker.infer(&arg.value) == generator_ty()
+            }));
     if numpy {
         return check_numpy(checker, method, args, span);
     }
@@ -73,7 +69,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     match method {
         // random.seed(n): reseed the module generator from an integer.
         "seed" => {
-            expect_argc(checker, "random", "seed", args, 1, span);
+            check_seam_arity(checker, "random", "seed", args.len(), 1, 1, span);
+            for arg in args {
+                require_type(checker, "seed", arg, fits_i64, "an integer that fits int64");
+            }
             Some(Ty::Unit)
         }
         // random.random() -> float64 in [0, 1).
@@ -83,12 +82,24 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // random.uniform(a, b) -> float64 in [a, b].
         "uniform" => {
-            expect_argc(checker, "random", "uniform", args, 2, span);
+            check_seam_arity(checker, "random", "uniform", args.len(), 2, 2, span);
+            for arg in args {
+                require_type(checker, "uniform", arg, is_real, "a real number");
+            }
             Some(Ty::Float64)
         }
         // random.randint(a, b) -> int64 in [a, b] (both endpoints inclusive).
         "randint" => {
-            expect_argc(checker, "random", "randint", args, 2, span);
+            check_seam_arity(checker, "random", "randint", args.len(), 2, 2, span);
+            for arg in args {
+                require_type(
+                    checker,
+                    "randint",
+                    arg,
+                    fits_i64,
+                    "an integer that fits int64",
+                );
+            }
             Some(Ty::Int64)
         }
         // random.choice(seq) -> element of the list.
@@ -117,7 +128,7 @@ fn check_numpy(checker: &mut Checker, method: &str, args: &[Arg], span: Span) ->
     let positional = args.iter().filter(|a| a.name.is_none()).count();
     // (min, max) positional arity; `size=`/`replace=`/`p=`/`endpoint=` are kw.
     let (min, max, scalar): (usize, usize, Ty) = match method {
-        "default_rng" => (0, 1, GENERATOR_TY),
+        "default_rng" => (0, 1, generator_ty()),
         "random" => (1, 1, Ty::Float64),
         "standard_normal" => (1, 1, Ty::Float64),
         "standard_exponential" => (1, 1, Ty::Float64),
@@ -150,19 +161,93 @@ fn check_numpy(checker: &mut Checker, method: &str, args: &[Arg], span: Span) ->
             span,
         );
     }
-    for a in args {
-        checker.infer(&a.value);
-    }
+    check_numpy_types(checker, method, args);
     // default_rng / shuffle / permutation have a fixed result; the draws return
     // their scalar element type, or a (loosely-typed) array when `size=` is set.
     let result = match method {
-        "default_rng" => GENERATOR_TY,
+        "default_rng" => generator_ty(),
         "shuffle" => Ty::Unit,
         "permutation" => Ty::Unknown,
         _ if has_size(args) => Ty::Unknown,
         _ => scalar,
     };
     Some(result)
+}
+
+/// The signed machine ABI can accept signed integers, booleans, and unsigned
+/// widths whose complete range fits int64. Wider bounds need an explicit cast.
+fn fits_i64(ty: &Ty) -> bool {
+    ty.is_signed_int()
+        || matches!(
+            ty,
+            Ty::UntypedInt | Ty::Bool | Ty::Uint8 | Ty::Uint16 | Ty::Uint32
+        )
+}
+
+fn is_real(ty: &Ty) -> bool {
+    matches!(ty, Ty::Bool) || (ty.is_numeric() && !matches!(ty, Ty::Complex))
+}
+
+fn require_type(
+    checker: &mut Checker,
+    method: &str,
+    arg: &Arg,
+    accepts: impl FnOnce(&Ty) -> bool,
+    expected: &str,
+) {
+    let ty = checker.infer(&arg.value);
+    if ty != Ty::Unknown && !accepts(&ty) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("random.{method} expects {expected}, found {}", ty.display()),
+            expr_span(&arg.value),
+        );
+    }
+}
+
+fn check_numpy_types(checker: &mut Checker, method: &str, args: &[Arg]) {
+    for (i, arg) in args.iter().filter(|a| a.name.is_none()).enumerate() {
+        match (method, i) {
+            ("default_rng", 0) | ("integers" | "binomial" | "choice", 1) | ("integers", 2) => {
+                require_type(checker, method, arg, fits_i64, "an integer that fits int64");
+            }
+            (_, 0) => require_type(
+                checker,
+                method,
+                arg,
+                |t| *t == generator_ty(),
+                "a Generator",
+            ),
+            (
+                "uniform" | "normal" | "exponential" | "standard_gamma" | "gamma" | "beta"
+                | "poisson",
+                1..=2,
+            )
+            | ("binomial", 2) => require_type(checker, method, arg, is_real, "a real number"),
+            ("permutation", 1) => require_type(
+                checker,
+                method,
+                arg,
+                |t| fits_i64(t) || matches!(t, Ty::Array(..)),
+                "an integer or array",
+            ),
+            ("shuffle", 1) => {
+                require_type(
+                    checker,
+                    method,
+                    arg,
+                    |t| matches!(t, Ty::Array(..)),
+                    "an array",
+                );
+            }
+            _ => {
+                checker.infer(&arg.value);
+            }
+        }
+    }
+    for arg in args.iter().filter(|a| a.name.is_some()) {
+        checker.infer(&arg.value);
+    }
 }
 
 /// Require a single `list[T]` argument, returning its element type `T` (or

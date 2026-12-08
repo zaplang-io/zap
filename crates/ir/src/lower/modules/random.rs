@@ -13,7 +13,7 @@
 //!
 //! Dispatch: the NumPy-only method names always take the handle path; the four
 //! names shared with the Python surface (`random`/`uniform`/`choice`/`shuffle`)
-//! take it when their first argument lowers to a `Ptr` (the handle).
+//! take it when their first positional argument is the opaque Generator.
 
 use zapc_syntax::ast;
 
@@ -68,7 +68,8 @@ fn lower(
     // default_rng: construct a handle (no generator argument).
     if method == "default_rng" {
         let pos = positional(args);
-        let d = lowerer.new_value(Ty::Ptr);
+        let ty = Ty::Struct(lowerer.ctx.random_generator_sid);
+        let d = lowerer.new_value(ty);
         if pos.is_empty() {
             lowerer.emit(Inst::Call {
                 dest: Some(d),
@@ -84,7 +85,7 @@ fn lower(
                 args: vec![seed],
             });
         }
-        return Ok(Some((d, Ty::Ptr)));
+        return Ok(Some((d, ty)));
     }
     // Python-only names (no NumPy overload): handled by the legacy path.
     if matches!(method, "seed" | "randint") {
@@ -111,9 +112,9 @@ fn lower(
         }
         return Err(err(format!("random.{method}: missing arguments")));
     }
-    // Lower the first positional ONCE; a Ptr means the NumPy `Generator` path.
+    // Lower the first positional once before selecting the overload.
     let (a0, t0) = lowerer.expr(pos[0])?;
-    if matches!(t0, Ty::Ptr) {
+    if t0 == Ty::Struct(lowerer.ctx.random_generator_sid) {
         return lower_numpy(lowerer, method, args, a0);
     }
     lower_python_overloaded(lowerer, method, args, a0, t0)
