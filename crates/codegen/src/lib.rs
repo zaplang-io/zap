@@ -6075,6 +6075,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             | Ty::CtxToken
             | Ty::Bytes
             | Ty::ByteArray
+            | Ty::Range
             | Ty::Match
             | Ty::Func(_)
             | Ty::Py

@@ -5,7 +5,7 @@
  * crates/codegen/FOLDER_ARCHITECTURE.md for the add-a-fragment checklist.
  */
 /* ===========================================================================
- * stdlib: collections extras — deque / bisect / oset (ticket #102, D-0056)
+ * stdlib: collections extras — deque / oset (ticket #102, D-0056)
  * ---------------------------------------------------------------------------
  * These build on the existing collection machinery (#21/#38). Elements are i64
  * words (ptr/str element kinds deferred to a follow-up). The module surface is
@@ -18,8 +18,6 @@
  *   PRECISE GC object whose single traced field is a pointer-free i64 leaf
  *   buffer (zap_buf) — so the precise collector keeps the buffer alive
  *   generically via `ptr_offsets`, with no zapgc.inc.c change.
- * bisect: pure binary search / sorted-insert over the existing ZapList (i64).
- *   No new GC type.
  * oset (insertion-ordered set): composed from an existing list (insertion
  *   order) + set (O(1) membership); a PRECISE 2-pointer header. Both pointees
  *   are ordinary GC objects that trace themselves.
@@ -138,6 +136,36 @@ static int64_t zap_deque_get_word(ZapDeque *d, int64_t i) {
 }
 
 /* --- kind-typed entry points --------------------------------------------- */
+static void zap_deque_insert_word(ZapDeque *d, int64_t i, int64_t word) {
+    if (d->maxlen >= 0 && d->len == d->maxlen) {
+        const char msg[] = "deque already at its maximum size";
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    }
+    if (i < 0) {
+        i += d->len;
+        if (i < 0) i = 0;
+    }
+    if (i > d->len) i = d->len;
+    if (d->len == d->cap) zap_deque_grow(d);
+    for (int64_t j = d->len; j > i; --j) {
+        d->data[(d->head + j) % d->cap] = d->data[(d->head + j - 1) % d->cap];
+    }
+    d->data[(d->head + i) % d->cap] = word;
+    ++d->len;
+}
+
+void zap_deque_insert_i64(void *d, int64_t i, int64_t v) {
+    zap_deque_insert_word(d, i, v);
+}
+
+void zap_deque_insert_ptr(void *d, int64_t i, void *v) {
+    zap_deque_insert_word(d, i, (int64_t)(intptr_t)v);
+}
+
+void zap_deque_insert_f64(void *d, int64_t i, double v) {
+    zap_deque_insert_word(d, i, zap_f64_bits(v));
+}
+
 void zap_deque_append_i64(void *dp, int64_t v) { zap_deque_append_word((ZapDeque *)dp, v); }
 void zap_deque_append_ptr(void *dp, void *v) {
     zap_deque_append_word((ZapDeque *)dp, (int64_t)(intptr_t)v);
@@ -197,155 +225,6 @@ void *zap_deque_items(void *dp) {
         }
     }
     return out;
-}
-
-/* ---- bisect: binary search / sorted insert over a sorted ZapList[T] ------
- * Generic over any `Comparable` element (#983): the list stores element words
- * and `kind` (BISECT_ELEM_*) selects the ordering — integer, lexical string, or
- * IEEE float total order — reusing the same comparators as `heap`. */
-enum { BISECT_ELEM_I64 = 0, BISECT_ELEM_STR = 1, BISECT_ELEM_F64 = 2, BISECT_ELEM_FN = 3 };
-
-/* An ordered-value-struct comparator (zaplang-io/zap#2339): the element type's
- * three-way `__cmp__` (D-0047), `int64 __cmp__(void *a, void *b)` → -1/0/+1. */
-typedef int64_t (*ZapBisectCmpFn)(void *, void *);
-
-/* Three-way compare of two element words under the bisect ordering. For
- * BISECT_ELEM_FN (an ordered value struct) `a`/`b` are struct pointer words
- * handed straight to the element `__cmp__` (`cmpfn`), matching `< <= > >=`,
- * `sort`/`min`/`max` (#2329), and CPython's `bisect` over comparable objects;
- * `cmpfn` is NULL for the word-compare kinds. */
-static int64_t zap_bisect_cmp(int64_t a, int64_t b, int64_t kind, void *cmpfn) {
-    if (kind == BISECT_ELEM_STR) {
-        return zap_str_cmp((void *)(intptr_t)a, (void *)(intptr_t)b);
-    } else if (kind == BISECT_ELEM_F64) {
-        return zap_f64_total_cmp(zap_f64_from_bits(a), zap_f64_from_bits(b));
-    } else if (kind == BISECT_ELEM_FN) {
-        return ((ZapBisectCmpFn)cmpfn)((void *)(intptr_t)a, (void *)(intptr_t)b);
-    }
-    return (a < b) ? -1 : (a > b ? 1 : 0);
-}
-
-/* The BISECT_ELEM_FN path calls BACK into compiled Zap (`__cmp__`), unlike the
- * word-compare kinds (GC leaves). A moving collector may therefore run at the
- * callback's safepoint. The search value `x` and the list header `l` are held as
- * plain C locals across the callbacks, which conservatively pins the structs
- * they reference (the same guarantee a struct-keyed dict relies on when a KEY_FN
- * `__eq__` probe holds the incoming key); the backing buffer, reached only
- * through `l->data`, may still relocate, so every element access RE-READS
- * `l->data[mid]` fresh (as the loops already do). `cmpfn` is a code pointer
- * (relocation-immune). */
-static int64_t zap_bisect_left_impl(ZapList *l, int64_t x, int64_t kind, void *cmpfn) {
-    int64_t lo = 0, hi = l->len;
-    while (lo < hi) {
-        int64_t mid = lo + (hi - lo) / 2;
-        if (zap_bisect_cmp(l->data[mid], x, kind, cmpfn) < 0) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-static int64_t zap_bisect_right_impl(ZapList *l, int64_t x, int64_t kind, void *cmpfn) {
-    int64_t lo = 0, hi = l->len;
-    while (lo < hi) {
-        int64_t mid = lo + (hi - lo) / 2;
-        if (zap_bisect_cmp(x, l->data[mid], kind, cmpfn) < 0) {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    return lo;
-}
-
-/* Insert word `v` at `idx`, shifting the tail right by one (growing if full). */
-static void zap_list_insert_at(ZapList *l, int64_t idx, int64_t v) {
-    if (l->len == l->cap) {
-        zap_list_grow(l);
-    }
-    if (idx < l->len) {
-        memmove(&l->data[idx + 1], &l->data[idx], (size_t)(l->len - idx) * sizeof(int64_t));
-    }
-    l->data[idx] = v;
-    l->len++;
-}
-
-/* Element-typed entry points (#983). Each reinterprets the search value to the
- * element word and selects the matching comparator kind, mirroring `heap`'s
- * `_i64` / `_ptr` / `_f64` suffixing (a `str` element is a `ptr` word compared by
- * bytes; an `f64` element is a reinterpreted double ordered by total order). */
-int64_t zap_bisect_left_i64(void *l, int64_t x) {
-    return zap_bisect_left_impl((ZapList *)l, x, BISECT_ELEM_I64, NULL);
-}
-int64_t zap_bisect_left_ptr(void *l, void *x) {
-    return zap_bisect_left_impl((ZapList *)l, (int64_t)(intptr_t)x, BISECT_ELEM_STR, NULL);
-}
-int64_t zap_bisect_left_f64(void *l, double x) {
-    return zap_bisect_left_impl((ZapList *)l, zap_f64_bits(x), BISECT_ELEM_F64, NULL);
-}
-int64_t zap_bisect_right_i64(void *l, int64_t x) {
-    return zap_bisect_right_impl((ZapList *)l, x, BISECT_ELEM_I64, NULL);
-}
-int64_t zap_bisect_right_ptr(void *l, void *x) {
-    return zap_bisect_right_impl((ZapList *)l, (int64_t)(intptr_t)x, BISECT_ELEM_STR, NULL);
-}
-int64_t zap_bisect_right_f64(void *l, double x) {
-    return zap_bisect_right_impl((ZapList *)l, zap_f64_bits(x), BISECT_ELEM_F64, NULL);
-}
-
-void zap_bisect_insort_left_i64(void *l, int64_t x) {
-    ZapList *list = (ZapList *)l;
-    zap_list_insert_at(list, zap_bisect_left_impl(list, x, BISECT_ELEM_I64, NULL), x);
-}
-void zap_bisect_insort_left_ptr(void *l, void *x) {
-    ZapList *list = (ZapList *)l;
-    int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_left_impl(list, w, BISECT_ELEM_STR, NULL), w);
-}
-void zap_bisect_insort_left_f64(void *l, double x) {
-    ZapList *list = (ZapList *)l;
-    int64_t w = zap_f64_bits(x);
-    zap_list_insert_at(list, zap_bisect_left_impl(list, w, BISECT_ELEM_F64, NULL), w);
-}
-void zap_bisect_insort_right_i64(void *l, int64_t x) {
-    ZapList *list = (ZapList *)l;
-    zap_list_insert_at(list, zap_bisect_right_impl(list, x, BISECT_ELEM_I64, NULL), x);
-}
-void zap_bisect_insort_right_ptr(void *l, void *x) {
-    ZapList *list = (ZapList *)l;
-    int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_right_impl(list, w, BISECT_ELEM_STR, NULL), w);
-}
-void zap_bisect_insort_right_f64(void *l, double x) {
-    ZapList *list = (ZapList *)l;
-    int64_t w = zap_f64_bits(x);
-    zap_list_insert_at(list, zap_bisect_right_impl(list, w, BISECT_ELEM_F64, NULL), w);
-}
-
-/* Ordered-value-struct bisect (zaplang-io/zap#2339): `x` is a struct pointer and
- * `cmpfn` the element type's `__cmp__` comparator. These order by `__cmp__`
- * instead of a raw word, so `list[Pt @derive(Ord)]` is searchable/insertable
- * like `list[int64]`. A hand-written `__cmp__` may raise; the caller `invoke`s
- * these so a surrounding `try` catches (the runtime is built -fexceptions, #841).
- * The insort forms do the insert AFTER the search's last callback, so caching
- * `list->data` inside `zap_list_insert_at` is safe (no callback runs there). */
-int64_t zap_bisect_left_fn(void *l, void *x, void *cmpfn) {
-    return zap_bisect_left_impl((ZapList *)l, (int64_t)(intptr_t)x, BISECT_ELEM_FN, cmpfn);
-}
-int64_t zap_bisect_right_fn(void *l, void *x, void *cmpfn) {
-    return zap_bisect_right_impl((ZapList *)l, (int64_t)(intptr_t)x, BISECT_ELEM_FN, cmpfn);
-}
-void zap_bisect_insort_left_fn(void *l, void *x, void *cmpfn) {
-    ZapList *list = (ZapList *)l;
-    int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_left_impl(list, w, BISECT_ELEM_FN, cmpfn), w);
-}
-void zap_bisect_insort_right_fn(void *l, void *x, void *cmpfn) {
-    ZapList *list = (ZapList *)l;
-    int64_t w = (int64_t)(intptr_t)x;
-    zap_list_insert_at(list, zap_bisect_right_impl(list, w, BISECT_ELEM_FN, cmpfn), w);
 }
 
 /* ---- oset: insertion-ordered set = list (order) + set (membership) -------

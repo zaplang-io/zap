@@ -3691,3 +3691,183 @@ fn time_format_parse_shapes_and_positional_arguments() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn bisect_bounds_and_aliases_bind_positionally_and_by_name() {
+    for method in [
+        "bisect_left",
+        "bisect_right",
+        "bisect",
+        "insort_left",
+        "insort_right",
+        "insort",
+    ] {
+        for arguments in [
+            "xs, 3",
+            "xs, 3, 1",
+            "xs, 3, 1, 3",
+            "xs, 3, hi=3",
+            "hi=None, lo=1, x=3, a=xs",
+        ] {
+            assert_ok(&prog(&format!(
+                "{SORTED}    bisect.{method}({arguments})\n"
+            )));
+        }
+        for (arguments, code) in [
+            ("xs, 3, lo=1.5", "ZAP4024"),
+            ("xs, 3, hi=\"3\"", "ZAP4024"),
+            ("xs, 3, 1, lo=2", "ZAP4023"),
+            ("a=xs, hi=2", "ZAP4025"),
+            ("xs, 3, upper=2", "ZAP4023"),
+        ] {
+            assert_code(
+                &prog(&format!("{SORTED}    bisect.{method}({arguments})\n")),
+                code,
+            );
+        }
+    }
+}
+
+#[test]
+fn bisect_ordered_element_types_and_generic_calls() {
+    let source = r#"enum Color:
+    Red
+    Green
+
+def find[T: Comparable](list[T] a, T x) -> int64:
+    bisect.insort_left(a, x)
+    bisect.insort_right(a, x)
+    return bisect.bisect_left(a, x) + bisect.bisect_right(a, x)
+
+def main():
+    auto b = [b"a", b"b"]
+    auto t = [False, True]
+    auto e = [Color.Red, Color.Green]
+    auto p = [(1, "a"), (2, "b")]
+    print(find(b, b"b"), find(t, True), find(e, Color.Green), find(p, (1, "a")))
+    print(bisect.bisect_left(b, b"b"), bisect.bisect_right(t, True))
+    bisect.insort_left(e, Color.Red)
+    bisect.insort_right(p, (1, "b"))
+"#;
+    assert_ok(source);
+    assert_code(
+        "struct Unordered:\n    int64 id\n\ndef main():\n    list[(int64, Unordered)] xs = [(1, Unordered(id=1))]\n    bisect.bisect(xs, (1, Unordered(id=1)))\n",
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn bisect_key_is_keyword_only_and_checks_the_projection() {
+    let header = r#"def size(str s) -> int64:
+    return len(s)
+
+def wrong(int64 s) -> int64:
+    return s
+
+def unordered(str s) -> list[str]:
+    return [s]
+
+def two(str s, str t) -> int64:
+    return len(s) + len(t)
+
+def f():
+    auto xs = ["a", "bbb"]
+    fn(str) -> int64 closure = lambda s: len(s)
+"#;
+    for call in [
+        "bisect.bisect_left(xs, 3, key=size)",
+        "bisect.bisect_right(key=lambda s: len(s), x=3, a=xs)",
+        "bisect.bisect(xs, 3, hi=1, key=len)",
+        "bisect.insort(xs, \"cc\", key=closure)",
+        "bisect.insort_left(xs, \"cc\", lo=1, key=size)",
+        "bisect.insort_right(xs, \"cc\", key=None)",
+    ] {
+        assert_ok(&format!("{header}    {call}\n"));
+    }
+    for call in [
+        "bisect.bisect_left(xs, \"bbb\", key=size)",
+        "bisect.insort_right(xs, 3, key=size)",
+        "bisect.bisect_right(xs, 3, key=wrong)",
+        "bisect.bisect_right(xs, 3, key=unordered)",
+        "bisect.bisect_right(xs, 3, key=two)",
+        "bisect.bisect_right(xs, 3, key=123)",
+        "bisect.bisect_right(xs, 3, key=lambda s: [s])",
+        "bisect.bisect_right(xs, 3, key=lambda a, b: len(a))",
+    ] {
+        assert_code(&format!("{header}    {call}\n"), "ZAP4024");
+    }
+    assert_code(
+        &format!("{header}    bisect.bisect(xs, 3, 0, 2, size)\n"),
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn bisect_accepts_indexable_sequences_and_requires_insert_for_insort() {
+    let source = r#"struct Sequence:
+    list[int64] items
+
+    def __len__(self) -> int64:
+        return len(self.items)
+
+    def __getitem__(self, int64 i) -> int64:
+        return self.items[i]
+
+    def insert(self, int64 i, int64 x):
+        self.items.insert(i, x)
+
+struct ReadOnly:
+    def __len__(self) -> int64:
+        return 1
+
+    def __getitem__(self, int64 i) -> int64:
+        return i
+
+struct WrongIndex:
+    def __len__(self) -> int64:
+        return 1
+
+    def __getitem__(self, str i) -> int64:
+        return len(i)
+
+def f():
+    auto d = deque[int64]()
+    tuple[int64] t = tuple([1, 3, 5])
+    auto a = array[int64]([1, 3, 5])
+    auto m = array[int64]([[1, 3], [4, 5]])
+    auto s = Sequence(items=[1, 3, 5])
+    auto r = ReadOnly()
+    auto w = WrongIndex()
+"#;
+    for call in [
+        "bisect.bisect_left(d, 3)",
+        "bisect.bisect_right(t, 3)",
+        "bisect.bisect_left((1, 3, 5), 3)",
+        "bisect.bisect_left(\"αβγ\", chr(946))",
+        "bisect.bisect_left(b\"ace\", 98)",
+        "bisect.bisect_left(range(10), 3)",
+        "bisect.bisect_left(a, 3)",
+        "bisect.bisect_left(s, 3)",
+        "bisect.bisect_left(r, 0)",
+        "bisect.insort_left(d, 3)",
+        "bisect.insort_right(s, 3)",
+        "d.insert(0, 1)",
+    ] {
+        assert_ok(&format!("{source}    {call}\n"));
+    }
+    for call in [
+        "bisect.insort(t, 3)",
+        "bisect.insort(a, 3)",
+        "bisect.insort(\"ace\", chr(98))",
+        "bisect.insort(b\"ace\", 98)",
+        "bisect.insort(range(10), 3)",
+        "bisect.insort(r, 0)",
+        "bisect.bisect_left((1, \"b\"), 3)",
+        "bisect.bisect_left(\"ace\", \"b\")",
+        "bisect.bisect_left(b\"ace\", b\"b\")",
+        "bisect.bisect_left(w, 0)",
+        "bisect.bisect_left(m, 3)",
+    ] {
+        assert_code(&format!("{source}    {call}\n"), "ZAP4024");
+    }
+}

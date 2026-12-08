@@ -483,6 +483,10 @@ auto (q, r) = divmod(17, 5)
 Compared element-wise by `==`; `v, ok = <-ch` (D-0031) is this same
 destructuring. Not a reference type; no heap header unless boxed.
 
+A fixed tuple satisfies a `Comparable` generic bound when all its fields
+satisfy it, recursively for nested tuples. Ordered comparisons are
+lexicographic over equal layouts. See the [fixed tuple ordering decision](decisions/lang/2059-tuple-ordering-and-remaining-ops.md).
+
 A tuple of hashable elements is itself **hashable** (D-0122): it may be used as a
 dict key or a set element — `{(1, 2): 7}`, `dict[(int64, str), int64]`, the set
 literal `{(1, 2)}`, and nested tuples — with structural hash/equality over its
@@ -651,6 +655,14 @@ for i in range(0, 10):
 for item in xs:
     print(item)
 ```
+
+**Range values (#1872).** A `range` expression can be saved as an immutable
+arithmetic sequence. For example, `auto evens = range(0, 10, 2)` supports
+`len(evens)`, `evens[-1]`, and `for x in evens` without materializing a list.
+Subscripts yield `int64`. An out-of-range subscript raises `IndexError`, a
+zero step raises `ValueError`, and a length exceeding `int64` raises
+`OverflowError` when an operation needs the length. See the
+[range value decision](decisions/lang/1872-range-values.md).
 
 **Iteration protocol (D-0048):** `for x in obj` desugars to `it = obj.__iter__();
 while (v, ok) = it.__next__(); ok: ...`. A user type is iterable by defining

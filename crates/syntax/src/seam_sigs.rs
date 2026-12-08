@@ -786,10 +786,12 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("threading", "_set_daemon", &["thread", "daemon"]),
     ("threading", "_install_main", &["handle", "thread"]),
     // ---- bisect (ticket #102): binary search over a sorted list (Python names) ----
-    ("bisect", "bisect_left", &["a", "x"]),
-    ("bisect", "bisect_right", &["a", "x"]),
-    ("bisect", "insort_left", &["a", "x"]),
-    ("bisect", "insort_right", &["a", "x"]),
+    ("bisect", "bisect_left", &["a", "x", "lo", "hi", "key"]),
+    ("bisect", "bisect_right", &["a", "x", "lo", "hi", "key"]),
+    ("bisect", "insort_left", &["a", "x", "lo", "hi", "key"]),
+    ("bisect", "insort_right", &["a", "x", "lo", "hi", "key"]),
+    ("bisect", "bisect", &["a", "x", "lo", "hi", "key"]),
+    ("bisect", "insort", &["a", "x", "lo", "hi", "key"]),
     // ---- heap (ticket #978): top-K helpers (Python heapq.nlargest/nsmallest) ----
     // `n` and `iterable` are naturally positional (count then sequence, the
     // Python order); `key` is the trailing optional selector, usually passed as
@@ -974,6 +976,18 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
         "capture_output",
         SeamDefault::Bool(true),
     ),
+    ("bisect", "bisect_left", "lo", SeamDefault::Int("0")),
+    ("bisect", "bisect_left", "hi", SeamDefault::None),
+    ("bisect", "bisect_right", "lo", SeamDefault::Int("0")),
+    ("bisect", "bisect_right", "hi", SeamDefault::None),
+    ("bisect", "bisect", "lo", SeamDefault::Int("0")),
+    ("bisect", "bisect", "hi", SeamDefault::None),
+    ("bisect", "insort_left", "lo", SeamDefault::Int("0")),
+    ("bisect", "insort_left", "hi", SeamDefault::None),
+    ("bisect", "insort_right", "lo", SeamDefault::Int("0")),
+    ("bisect", "insort_right", "hi", SeamDefault::None),
+    ("bisect", "insort", "lo", SeamDefault::Int("0")),
+    ("bisect", "insort", "hi", SeamDefault::None),
 ];
 
 /// The [`SeamDefault`] for `(module, method, param)`, or `None` when the
@@ -989,6 +1003,10 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
+        (
+            "bisect",
+            "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",
+        ) => Some(4),
         _ => None,
     }
 }

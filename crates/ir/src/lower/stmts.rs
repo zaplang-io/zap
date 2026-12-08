@@ -1391,17 +1391,24 @@ impl<'a> FnLower<'a> {
                 d
             }
             Ty::Struct(sid) => {
-                // Use the struct's own `__str__`/`__repr__` when it has one;
-                // otherwise fall back to a type-name placeholder (never fail).
+                if self.plain_tuple_fields(sid).is_some() {
+                    return self
+                        .render_repr(v, t)
+                        .unwrap_or_else(|_| self.strconst("<tuple>"));
+                }
+                // Preserve best-effort diagnostics for other anonymous layouts.
+                let Some(name) = self.ctx.names.get(sid as usize) else {
+                    return self.strconst("<value>");
+                };
                 for dunder in ["__str__", "__repr__"] {
-                    let mangled = format!("{}__{}", self.ctx.names[sid as usize], dunder);
+                    let mangled = format!("{name}__{dunder}");
                     if self.sigs.contains_key(&mangled) {
                         let d = self.new_value(Ty::Ptr);
                         self.throwing_call(Some(d), &mangled, vec![v]);
                         return d;
                     }
                 }
-                self.strconst(&format!("<{}>", self.ctx.names[sid as usize]))
+                self.strconst(&format!("<{name}>"))
             }
             _ => self.strconst("<value>"),
         }
@@ -3048,6 +3055,7 @@ impl<'a> FnLower<'a> {
             Ty::List(e) => self.iterate_list(v, e, add)?,
             Ty::Bytes => self.iterate_bytes(v, add)?,
             Ty::ByteArray => self.iterate_bytearray(v, add)?,
+            Ty::Range => self.iterate_i64_indexed(v, Ty::Range, add)?,
             _ => unreachable!("element type already classified above"),
         }
         let result = self.load(acc, elem_ty);
@@ -3456,6 +3464,7 @@ impl<'a> FnLower<'a> {
             // `bytearray` iterates its bytes as unsigned `int64`s (#1385), byte-
             // wise like `bytes`.
             Ty::ByteArray => self.iterate_bytearray(val, body),
+            Ty::Range => self.iterate_i64_indexed(val, Ty::Range, body),
             // A fixed tuple `(a, b, c)` iterates its fields in order with CPython
             // semantics (#2172), when homogeneous: materialize the fields into a
             // `list[T]` and walk it with the list iterator (break/continue/else,
@@ -3551,8 +3560,22 @@ impl<'a> FnLower<'a> {
     pub(super) fn iterate_bytes(
         &mut self,
         data: Value,
+        body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
+    ) -> Result<(), LowerError> {
+        self.iterate_i64_indexed(data, Ty::Bytes, body)
+    }
+
+    fn iterate_i64_indexed(
+        &mut self,
+        data: Value,
+        ty: Ty,
         mut body: impl FnMut(&mut FnLower<'a>, Value, Ty) -> Result<(), LowerError>,
     ) -> Result<(), LowerError> {
+        let index_fn = if ty == Ty::Range {
+            "zap_range_get"
+        } else {
+            "zap_bytes_index"
+        };
         self.push_scope();
         let idx = self.alloca(Ty::I64);
         let zero = self.iconst(Ty::I64, 0);
@@ -3564,18 +3587,22 @@ impl<'a> FnLower<'a> {
         self.set_term(Term::Br(cond_bb));
         self.position(cond_bb);
         let cur = self.load(idx, Ty::I64);
-        let nbytes = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(nbytes),
-            func: "zap_str_len".to_string(),
-            args: vec![data],
-        });
+        let len = self.new_value(Ty::I64);
+        if ty == Ty::Range {
+            self.throwing_call(Some(len), "zap_range_len", vec![data]);
+        } else {
+            self.emit(Inst::Call {
+                dest: Some(len),
+                func: "zap_str_len".to_string(),
+                args: vec![data],
+            });
+        }
         let c = self.new_value(Ty::I1);
         self.emit(Inst::ICmp {
             dest: c,
             pred: CmpPred::Lt,
             lhs: cur,
-            rhs: nbytes,
+            rhs: len,
         });
         self.set_term(Term::BrIf {
             cond: c,
@@ -3584,14 +3611,14 @@ impl<'a> FnLower<'a> {
         });
         self.position(body_bb);
         let i = self.load(idx, Ty::I64);
-        let byte = self.new_value(Ty::I64);
+        let value = self.new_value(Ty::I64);
         self.emit(Inst::Call {
-            dest: Some(byte),
-            func: "zap_bytes_index".to_string(),
+            dest: Some(value),
+            func: index_fn.to_string(),
             args: vec![data, i],
         });
         self.push_loop(incr_bb, end_bb);
-        body(self, byte, Ty::I64)?;
+        body(self, value, Ty::I64)?;
         self.loops.pop();
         self.ensure_br(incr_bb);
         self.position(incr_bb);
@@ -4262,6 +4289,16 @@ impl<'a> FnLower<'a> {
                 }
                 // `for b in a` where `a : bytearray` — byte-wise, binding each
                 // byte as an unsigned `int64` in 0..=255 (#1385).
+                if lty == Ty::Range {
+                    return self.lower_for_i64_indexed(
+                        target,
+                        lst,
+                        body,
+                        "zap_range_len",
+                        "zap_range_get",
+                        Ty::Range,
+                    );
+                }
                 if lty == Ty::ByteArray {
                     return self.lower_for_bytearray(target, lst, body);
                 }
@@ -5180,7 +5217,7 @@ impl<'a> FnLower<'a> {
     ) -> Result<(), LowerError> {
         // `bytes` lowers to `Ty::Bytes` over the `ZapStr` buffer: byte count via
         // `zap_str_len`, element via `zap_bytes_index`.
-        self.lower_for_byteseq(
+        self.lower_for_i64_indexed(
             target,
             data,
             body,
@@ -5199,7 +5236,7 @@ impl<'a> FnLower<'a> {
         data: Value,
         body: &ast::Block,
     ) -> Result<(), LowerError> {
-        self.lower_for_byteseq(
+        self.lower_for_i64_indexed(
             target,
             data,
             body,
@@ -5209,10 +5246,10 @@ impl<'a> FnLower<'a> {
         )
     }
 
-    /// Shared byte-wise `for` loop for `bytes` / `bytearray`: length via `len_fn`,
+    /// Shared indexed `for` loop for bytes, bytearrays and ranges: length via `len_fn`,
     /// each element via `index_fn`, with the handle spilled/reloaded as `buf_ty`
     /// so it survives a `yield` in a generator body (I#453).
-    fn lower_for_byteseq(
+    fn lower_for_i64_indexed(
         &mut self,
         target: &Expr,
         data: Value,
@@ -5240,11 +5277,15 @@ impl<'a> FnLower<'a> {
         let zero = self.iconst(Ty::I64, 0);
         self.store(idx, zero);
         let nbytes = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(nbytes),
-            func: len_fn.to_string(),
-            args: vec![data],
-        });
+        if buf_ty == Ty::Range {
+            self.throwing_call(Some(nbytes), len_fn, vec![data]);
+        } else {
+            self.emit(Inst::Call {
+                dest: Some(nbytes),
+                func: len_fn.to_string(),
+                args: vec![data],
+            });
+        }
         let nbytes_slot = self.spill_invariant(nbytes, Ty::I64);
         let data_slot = self.spill_invariant(data, buf_ty);
         // Each byte binds as an unsigned `int64` in 0..=255 (#1349).

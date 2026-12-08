@@ -229,6 +229,13 @@ that every feature is complete on every target. The authoritative per-feature
 status is in [`docs/STABILITY.md`](docs/STABILITY.md); documented behavior is in
 [`SPEC.md`](SPEC.md).
 
+The `bisect` module searches sorted sequences with `bisect_left` and
+`bisect_right` and inserts into mutable sequences with `insort_left` and
+`insort_right`. The aliases `bisect` and `insort` use the right edge.
+All six accept `lo`, `hi`, and a keyword-only `key=` projection.
+See the [bisect signatures and sequence rules](decisions/stdlib/1867-bisect-parity.md).
+
+
 The experimental `threading` module helps migrate Python code that needs
 dedicated OS threads. It includes `Thread`, locks, events, conditions,
 semaphores, barriers, timers, and typed `threading.local[T]()`. Capture worker

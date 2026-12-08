@@ -1488,6 +1488,27 @@ mod tests {
     }
 
     #[test]
+    fn lower_assert_orders_and_renders_fixed_tuples() {
+        let module = lower_ok("def main():\n    assert (1, (\"a\", 2)) < (1, (\"a\", 3))\n");
+        let text = format!("{module}");
+        assert!(
+            text.contains("$tuple$"),
+            "expected tuple diagnostic rendering:\n{text}"
+        );
+    }
+
+    #[test]
+    fn len_diagnostic_lists_range() {
+        let errors = lower_errs("def main():\n    print(len(42))\n");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.contains("or range")),
+            "expected range in the len diagnostic: {errors:?}"
+        );
+    }
+
+    #[test]
     fn lower_assert_with_message() {
         let m = lower_ok("def main():\n    assert False, \"nope\"\n");
         let text = format!("{m}");

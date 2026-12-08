@@ -36,6 +36,13 @@
    base64.a85encode(b, adobe=True) introduce no grammar productions.
    Ascii85 options are keyword-only, enforced by seam argument binding.
 
+   bisect parity (#1867) uses qualified calls and existing positional and
+   keyword arguments: bisect.bisect(a, x, lo=0, hi=None, key=project). The
+   seam binder enforces keyword-only key=.
+
+   Range values (#1872) use the existing call, declaration and subscript
+   forms: auto evens = range(0, 10, 2) followed by evens[-1].
+
    Time parity (#1881) uses the existing qualified call and attribute forms.
    time.gmtime([secs]), time.strftime(fmt [, struct_time]), time.strptime(text
    [, fmt]), time.clock_gettime(clock_id), and the other new time APIs are

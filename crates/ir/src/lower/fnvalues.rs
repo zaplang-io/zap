@@ -9,6 +9,12 @@
 
 use super::*;
 
+pub(super) struct LambdaCaptures {
+    names: Vec<String>,
+    values: Vec<Value>,
+    types: Vec<Ty>,
+}
+
 impl<'a> FnLower<'a> {
     /// The shared `{code_ptr}` closure-record struct id for a captureless
     /// function value, interned once and reused.
@@ -514,41 +520,63 @@ impl<'a> FnLower<'a> {
                 sig.params.len()
             )));
         }
-        // Capture the free variables that are bound in the current scope; names
-        // resolved elsewhere (top-level functions, imports, builtins) are left
-        // to resolve directly inside the lifted body.
-        let free = free_names_of(lam_params, body);
-        let mut names = Vec::new();
-        let mut cap_vals = Vec::new();
-        let mut cap_tys = Vec::new();
-        for name in &free {
-            if let Some((slot, ty)) = self.lookup(name) {
-                names.push(name.clone());
-                cap_vals.push(self.load(slot, ty));
-                cap_tys.push(ty);
+        let captures = self.capture_lambda(lam_params, body);
+        self.finish_lambda(lam_params, body, &sig.params, Some(sig.ret), captures)
+    }
+
+    pub(super) fn capture_lambda(&mut self, params: &[String], body: &Expr) -> LambdaCaptures {
+        let mut captures = LambdaCaptures {
+            names: Vec::new(),
+            values: Vec::new(),
+            types: Vec::new(),
+        };
+        for name in free_names_of(params, body) {
+            if let Some((slot, ty)) = self.lookup(&name) {
+                captures.names.push(name);
+                captures.values.push(self.load(slot, ty));
+                captures.types.push(ty);
             }
         }
-        let env_sid = self.env_sid_for(&cap_tys);
-        let fname = self.fresh_closure_name();
+        captures
+    }
+
+    /// Complete a lambda given its parameter types, inferring its result when
+    /// the caller supplies no return context (for example, a bisect key).
+    pub(super) fn finish_lambda(
+        &mut self,
+        params: &[String],
+        body: &Expr,
+        param_tys: &[Ty],
+        ret: Option<Ty>,
+        captures: LambdaCaptures,
+    ) -> Result<(Value, Ty), LowerError> {
+        let env_sid = self.env_sid_for(&captures.types);
+        let name = self.fresh_closure_name();
         let lifted = self.build_lifted_lambda(
-            &fname,
+            &name,
             env_sid,
-            &names,
-            &cap_tys,
-            lam_params,
-            &sig.params,
-            sig.ret,
+            &captures.names,
+            &captures.types,
+            params,
+            param_tys,
+            ret,
             body,
         )?;
+        let sig = self
+            .ctx
+            .fn_sigs
+            .borrow_mut()
+            .intern(param_tys.to_vec(), lifted.ret);
         self.ctx.generated.borrow_mut().push(lifted);
-        let dest = self.new_value(Ty::Func(sig_idx));
+        let ty = Ty::Func(sig);
+        let dest = self.new_value(ty);
         self.emit(Inst::ClosureMake {
             dest,
-            func: fname,
+            func: name,
             env_sid,
-            captures: cap_vals,
+            captures: captures.values,
         });
-        Ok((dest, Ty::Func(sig_idx)))
+        Ok((dest, ty))
     }
 
     /// Build the lifted top-level function for a lambda body (I#163): its ZIR
@@ -564,7 +592,7 @@ impl<'a> FnLower<'a> {
         cap_tys: &[Ty],
         lam_params: &[String],
         param_tys: &[Ty],
-        ret: Ty,
+        ret: Option<Ty>,
         body: &Expr,
     ) -> Result<Func, LowerError> {
         let mut params_z = Vec::with_capacity(param_tys.len() + 1);
@@ -573,7 +601,7 @@ impl<'a> FnLower<'a> {
         let mut lf = FnLower::new(
             name.to_string(),
             params_z,
-            ret,
+            ret.unwrap_or(Ty::Void),
             false,
             false,
             self.sigs,
@@ -602,6 +630,8 @@ impl<'a> FnLower<'a> {
             lf.declare(pname, slot, pty);
         }
         let (v, vt) = lf.expr(body)?;
+        let ret = ret.unwrap_or(vt);
+        lf.func.ret = ret;
         if ret == Ty::Void {
             lf.set_term(Term::Ret(None));
         } else {

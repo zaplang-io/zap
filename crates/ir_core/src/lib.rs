@@ -577,6 +577,8 @@ pub enum Ty {
     /// bytearray), `bytes(a)`, byte-wise iteration, and content `==` — that the
     /// immutable `Bytes` and the codepoint-based `str` do not share.
     ByteArray,
+    /// An immutable arithmetic sequence of signed int64 values.
+    Range,
     /// A pointer to a regex match object (ticket #23, D-0010). Null means no
     /// match (falsy); owns its captured groups. Distinct from `Ptr`/`Str` so
     /// lowering can route `.group(...)` method dispatch.
@@ -1673,6 +1675,7 @@ impl fmt::Display for Ty {
             Ty::CPtr => "cptr",
             Ty::Bytes => "bytes",
             Ty::ByteArray => "bytearray",
+            Ty::Range => "range",
             Ty::Match => "match",
             Ty::Py => "py",
             Ty::Bigint => "bigint",

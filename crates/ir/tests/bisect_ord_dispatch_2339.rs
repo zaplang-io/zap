@@ -158,6 +158,30 @@ fn insort_right_dispatches_to_cmp_comparator() {
 }
 
 #[test]
+fn insort_boxes_a_returned_value_struct_before_inserting() {
+    let module = lower_ok(&format!(
+        "import bisect\n\n{PT}def make() -> Pt:\n    return Pt(x=2, y=0)\n\n\
+         def main():\n    list[Pt] xs = []\n    bisect.insort(xs, make())\n"
+    ));
+    let main = module.funcs.iter().find(|func| func.is_main).unwrap();
+    let insts = || main.blocks.iter().flat_map(|block| &block.insts);
+    let inserted = insts()
+        .find_map(|inst| match inst {
+            Inst::Call { func, args, .. } | Inst::Invoke { func, args, .. }
+                if func == "zap_bisect_insort_right_fn" =>
+            {
+                Some(args[1])
+            }
+            _ => None,
+        })
+        .expect("insort must take the comparator path");
+    assert!(
+        insts().any(|inst| matches!(inst, Inst::StructNew { dest, .. } if *dest == inserted)),
+        "the inserted value must outlive the caller's return spill"
+    );
+}
+
+#[test]
 fn hand_written_cmp_struct_dispatches_to_comparator() {
     // A hand-written `__cmp__` (no @derive(Ord)) is equally accepted — bisect
     // uses the same `lookup_dunder`/`struct_has_dunder` test the operators use.

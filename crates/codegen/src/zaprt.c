@@ -14901,6 +14901,7 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/json.inc.c"
 #include "runtime/xml.inc.c"
 #include "runtime/url.inc.c"
+#include "runtime/bisect.inc.c"
 #include "runtime/collections.inc.c"
 #include "runtime/logging_argparse.inc.c"
 #include "runtime/csv.inc.c"

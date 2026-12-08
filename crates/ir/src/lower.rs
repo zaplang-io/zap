@@ -3182,6 +3182,7 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             "str" => Ok(Ty::Ptr),
             "bytes" => Ok(Ty::Bytes),
             "bytearray" => Ok(Ty::ByteArray),
+            "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the
             // tuple/value-aggregate machinery means the `backing` pointer is
@@ -3758,6 +3759,7 @@ fn elem_kind(t: Ty, nested: &RefCell<NestedInterner>) -> Result<Elem, LowerError
         // — `a[i]`, iteration, `len`, and the mutation methods then dispatch
         // correctly instead of defaulting the bare pointer to `str`.
         | Ty::ByteArray
+        | Ty::Range
         | Ty::OSet(_) => Ok(Elem::Nested(nested.borrow_mut().intern(t))),
         // A variadic `tuple[T]` element/key is hashable (#1474): its own kind,
         // carrying the interned `Ty::VarTuple(...)` for read-back (like `Nested`)
@@ -8311,6 +8313,7 @@ impl<'a> FnLower<'a> {
             Ty::Ptr => Some("str"),
             Ty::Bytes => Some("bytes"),
             Ty::ByteArray => Some("bytearray"),
+            Ty::Range => Some("range"),
             Ty::List(_) => Some("list"),
             Ty::VarTuple(_) => Some("tuple"),
             Ty::Dict(..) => Some("dict"),
@@ -12155,7 +12158,26 @@ impl<'a> FnLower<'a> {
                 return Ok((self.iconst(Ty::I32, 0), Ty::I32));
             }
             if fname == "range" {
-                return Err(err("range() can only be used in a for-loop (Phase 1)"));
+                let [first, tail @ ..] = args else {
+                    return Err(err("range() takes one to three positional arguments"));
+                };
+                let (a, at) = self.expr(&first.value)?;
+                let a = self.coerce(a, at, Ty::I64);
+                let (start, stop) = if let Some(stop) = tail.first() {
+                    let (b, bt) = self.expr(&stop.value)?;
+                    (a, self.coerce(b, bt, Ty::I64))
+                } else {
+                    (self.iconst(Ty::I64, 0), a)
+                };
+                let step = if let Some(step) = tail.get(1) {
+                    let (v, ty) = self.expr(&step.value)?;
+                    self.coerce(v, ty, Ty::I64)
+                } else {
+                    self.iconst(Ty::I64, 1)
+                };
+                let dest = self.new_value(Ty::Range);
+                self.throwing_call(Some(dest), "zap_range_new", vec![start, stop, step]);
+                return Ok((dest, Ty::Range));
             }
             // `close(ch)` (ticket #25, D-0031): mark a channel closed. After this,
             // a send raises and a receive drains then reports not-ok.
@@ -12270,91 +12292,7 @@ impl<'a> FnLower<'a> {
                     return Err(err("len() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                // `len(n)` on a null built-in reference (a non-`Optional`
-                // `str`/`list`/`dict`/… field left unset) raises a located
-                // `NullReferenceError` instead of a SIGSEGV (#1489/#1493): `len`
-                // dereferences the object header to read its length. The strview
-                // / user-`__len__` (`Ty::Struct`) cases below are not built-in
-                // references, so `builtin_ref_owner` returns `None` for them.
-                if let Some(owner) = Self::builtin_ref_owner(&vt) {
-                    self.null_deref_guard(
-                        v,
-                        NullDerefSite::BuiltinLen,
-                        None,
-                        Some(owner),
-                        expr_span(&args[0].value),
-                    );
-                }
-                // `len(v)` on a borrowed `strview` (#1082): the codepoint count of
-                // the borrowed range, with no owned allocation. Intercepted before
-                // the struct `__len__` path (a strview has no user dunders).
-                if let Ty::Struct(sid) = vt {
-                    if self.is_strview_sid(sid) {
-                        // `len(strview)` = codepoint count of the borrowed range.
-                        let (base, off, len) = self.strview_fields(v);
-                        let d = self.new_value(Ty::I64);
-                        self.emit(Inst::Call {
-                            dest: Some(d),
-                            func: "zap_strview_cp_count".to_string(),
-                            args: vec![base, off, len],
-                        });
-                        return Ok((d, Ty::I64));
-                    }
-                    if self.is_bytesview_sid(sid) {
-                        // `len(bytesview)` = byte count = the length field (I#337).
-                        let (_base, _off, len) = self.view_fields(v, sid);
-                        return Ok((len, Ty::I64));
-                    }
-                }
-                // `len((a, b, c))` is the tuple's static arity (#2172): a fixed
-                // tuple is a statically-sized aggregate, so its length is a
-                // compile-time constant. Recognized before the generic struct
-                // `__len__` dispatch below — a tuple has no `__len__` and no
-                // `ctx.names` entry, so that path would panic.
-                if let Ty::Struct(sid) = vt {
-                    if let Some(fields) = self.plain_tuple_fields(sid) {
-                        return Ok((self.iconst(Ty::I64, fields.len() as i64), Ty::I64));
-                    }
-                }
-                // Size overloading (D-0047): `len(a)` -> `a.__len__()`.
-                if let Ty::Struct(sid) = vt {
-                    return self.call_dunder(sid, "__len__", vec![(v, vt)]);
-                }
-                let func = match vt {
-                    Ty::List(_) => "zap_list_len",
-                    // A variadic `tuple[T]` (#1461) is a frozen list buffer.
-                    Ty::VarTuple(_) => "zap_list_len",
-                    Ty::Dict(..) => "zap_dict_len",
-                    Ty::Set(_) => "zap_set_len",
-                    Ty::Heap(_) => "zap_heap_len",
-                    Ty::Deque(_) => "zap_deque_len",
-                    Ty::OSet(_) => "zap_oset_len",
-                    Ty::Array(..) => "zap_array_len",
-                    // `len(str)` is the Unicode **codepoint** count (D-0025,
-                    // #284/#374/B6), consistent with codepoint indexing/slicing/
-                    // iteration — so `len("héllo") == 5`, not the byte length.
-                    // `str` is the sema-level `Ty::Ptr` here; `bytes` is the
-                    // distinct `Ty::Bytes` arm below and stays a byte count.
-                    Ty::Ptr => "zap_str_len_cp",
-                    // `bytes`: byte count (I#337). `zap_str_len` returns the
-                    // ZapStr length, which is the byte count for a `bytes`.
-                    Ty::Bytes => "zap_str_len",
-                    // `bytearray`: byte count (#1385).
-                    Ty::ByteArray => "zap_bytearray_len",
-                    _ => {
-                        return Err(err(
-                            "len() expects a list, dict, set, heap, deque, oset, array, str, \
-                             bytes, or bytearray",
-                        ))
-                    }
-                };
-                let d = self.new_value(Ty::I64);
-                self.emit(Inst::Call {
-                    dest: Some(d),
-                    func: func.to_string(),
-                    args: vec![v],
-                });
-                return Ok((d, Ty::I64));
+                return self.lower_len(v, vt, expr_span(&args[0].value));
             }
             // hash_combine(acc, h) -> int (#1064): fold one field hash into an
             // accumulator for a hand-written `__hash__`, via the same
@@ -18032,6 +17970,22 @@ impl<'a> FnLower<'a> {
                 });
                 Ok((self.iconst(Ty::I32, 0), Ty::I32))
             }
+            "insert" => {
+                let [index, value] = args else {
+                    return Err(err("deque.insert(i, x) takes exactly two arguments"));
+                };
+                let (i, it) = self.expr(&index.value)?;
+                let i = self.coerce(i, it, Ty::I64);
+                let expected = self.elem_read_ty(elem);
+                let v = self.expr_coerced(&value.value, expected, zapc_diag::ErrorCode::ZAP4021)?;
+                let v = self.coerce(v, expected, elem.ty());
+                self.throwing_call(
+                    None,
+                    &format!("zap_deque_insert_{suffix}"),
+                    vec![recv, i, v],
+                );
+                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+            }
             "pop" | "popleft" => {
                 if !args.is_empty() {
                     return Err(err(format!("{name}() takes no arguments")));
@@ -18066,7 +18020,7 @@ impl<'a> FnLower<'a> {
             }
             other => Err(err(format!(
                 "deque has no method '{other}' (supported: append, appendleft, pop, \
-                 popleft, get, clear)"
+                 popleft, get, insert, clear)"
             ))),
         }
     }
@@ -19866,6 +19820,94 @@ impl<'a> FnLower<'a> {
         (self.coerce(v, phys, read), read)
     }
 
+    fn lower_len(&mut self, v: Value, vt: Ty, span: Span) -> Result<(Value, Ty), LowerError> {
+        // `len(n)` on a null built-in reference (a non-`Optional`
+        // `str`/`list`/`dict`/… field left unset) raises a located
+        // `NullReferenceError` instead of a SIGSEGV (#1489/#1493): `len`
+        // dereferences the object header to read its length. The strview
+        // / user-`__len__` (`Ty::Struct`) cases below are not built-in
+        // references, so `builtin_ref_owner` returns `None` for them.
+        if let Some(owner) = Self::builtin_ref_owner(&vt) {
+            self.null_deref_guard(v, NullDerefSite::BuiltinLen, None, Some(owner), span);
+        }
+        // `len(v)` on a borrowed `strview` (#1082): the codepoint count of
+        // the borrowed range, with no owned allocation. Intercepted before
+        // the struct `__len__` path (a strview has no user dunders).
+        if let Ty::Struct(sid) = vt {
+            if self.is_strview_sid(sid) {
+                // `len(strview)` = codepoint count of the borrowed range.
+                let (base, off, len) = self.strview_fields(v);
+                let d = self.new_value(Ty::I64);
+                self.emit(Inst::Call {
+                    dest: Some(d),
+                    func: "zap_strview_cp_count".to_string(),
+                    args: vec![base, off, len],
+                });
+                return Ok((d, Ty::I64));
+            }
+            if self.is_bytesview_sid(sid) {
+                // `len(bytesview)` = byte count = the length field (I#337).
+                let (_base, _off, len) = self.view_fields(v, sid);
+                return Ok((len, Ty::I64));
+            }
+        }
+        // `len((a, b, c))` is the tuple's static arity (#2172): a fixed
+        // tuple is a statically-sized aggregate, so its length is a
+        // compile-time constant. Recognized before the generic struct
+        // `__len__` dispatch below — a tuple has no `__len__` and no
+        // `ctx.names` entry, so that path would panic.
+        if let Ty::Struct(sid) = vt {
+            if let Some(fields) = self.plain_tuple_fields(sid) {
+                return Ok((self.iconst(Ty::I64, fields.len() as i64), Ty::I64));
+            }
+        }
+        // Size overloading (D-0047): `len(a)` -> `a.__len__()`.
+        if let Ty::Struct(sid) = vt {
+            return self.call_dunder(sid, "__len__", vec![(v, vt)]);
+        }
+        let func = match vt {
+            Ty::List(_) => "zap_list_len",
+            // A variadic `tuple[T]` (#1461) is a frozen list buffer.
+            Ty::VarTuple(_) => "zap_list_len",
+            Ty::Dict(..) => "zap_dict_len",
+            Ty::Set(_) => "zap_set_len",
+            Ty::Heap(_) => "zap_heap_len",
+            Ty::Deque(_) => "zap_deque_len",
+            Ty::OSet(_) => "zap_oset_len",
+            Ty::Array(..) => "zap_array_len",
+            // `len(str)` is the Unicode **codepoint** count (D-0025,
+            // #284/#374/B6), consistent with codepoint indexing/slicing/
+            // iteration — so `len("héllo") == 5`, not the byte length.
+            // `str` is the sema-level `Ty::Ptr` here; `bytes` is the
+            // distinct `Ty::Bytes` arm below and stays a byte count.
+            Ty::Ptr => "zap_str_len_cp",
+            // `bytes`: byte count (I#337). `zap_str_len` returns the
+            // ZapStr length, which is the byte count for a `bytes`.
+            Ty::Bytes => "zap_str_len",
+            // `bytearray`: byte count (#1385).
+            Ty::ByteArray => "zap_bytearray_len",
+            Ty::Range => "zap_range_len",
+            _ => {
+                return Err(err(
+                    "len() expects a list, dict, set, heap, deque, oset, array, str, \
+                     bytes, bytearray, or range",
+                ))
+            }
+        };
+        if vt == Ty::Range {
+            let d = self.new_value(Ty::I64);
+            self.throwing_call(Some(d), func, vec![v]);
+            return Ok((d, Ty::I64));
+        }
+        let d = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(d),
+            func: func.to_string(),
+            args: vec![v],
+        });
+        Ok((d, Ty::I64))
+    }
+
     fn lower_index_get(
         &mut self,
         base: &Expr,
@@ -20017,6 +20059,13 @@ impl<'a> FnLower<'a> {
             }
             // `bytearray` indexing (#1385): `a[i]` yields the byte at index `i` as
             // an `int64` in 0..=255. Out-of-range raises a catchable `IndexError`.
+            Ty::Range => {
+                let (iv, it) = self.expr(index)?;
+                let iv = self.coerce_index(iv, it);
+                let dest = self.new_value(Ty::I64);
+                self.throwing_call(Some(dest), "zap_range_get", vec![bv, iv]);
+                Ok((dest, Ty::I64))
+            }
             Ty::ByteArray => {
                 let (iv, it) = self.expr(index)?;
                 let iv = self.coerce_index(iv, it);
