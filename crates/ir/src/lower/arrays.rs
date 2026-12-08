@@ -1103,9 +1103,51 @@ impl<'a> FnLower<'a> {
                 }
                 Ok((dest, Ty::Struct(sid)))
             }
+            // Complex part accessors (#2153,
+            // decisions/lang/2153-complex-parts.md). `.real`/`.imag` return a
+            // fresh `array[f64]` COPY of the same shape (not a writable view —
+            // the ADR's decision). On a REAL-dtype array `.real` is the array
+            // itself (NumPy returns the array/a view; dtype preserved, no copy)
+            // and `.imag` is a zeros array of the same dtype and shape.
+            "real" => {
+                if matches!(d, Dtype::Complex) {
+                    let out = Ty::Array(Dtype::F64, ndim);
+                    let dest = self.new_value(out);
+                    self.emit(Inst::Call {
+                        dest: Some(dest),
+                        func: "zap_array_real".to_string(),
+                        args: vec![arr],
+                    });
+                    Ok((dest, out))
+                } else {
+                    Ok((arr, Ty::Array(d, ndim)))
+                }
+            }
+            "imag" => {
+                if matches!(d, Dtype::Complex) {
+                    let out = Ty::Array(Dtype::F64, ndim);
+                    let dest = self.new_value(out);
+                    self.emit(Inst::Call {
+                        dest: Some(dest),
+                        func: "zap_array_imag".to_string(),
+                        args: vec![arr],
+                    });
+                    Ok((dest, out))
+                } else {
+                    let out = Ty::Array(d, ndim);
+                    let dest = self.new_value(out);
+                    self.emit(Inst::Call {
+                        dest: Some(dest),
+                        func: "zap_array_zeros_like".to_string(),
+                        args: vec![arr],
+                    });
+                    Ok((dest, out))
+                }
+            }
             other => Err(err(format!(
                 "array attribute '{other}' is unsupported; arrays expose '.shape', \
-                 '.ndim', '.size', '.T' (transpose), and len(a) for the first axis"
+                 '.ndim', '.size', '.T' (transpose), '.real'/'.imag', and len(a) \
+                 for the first axis"
             ))),
         }
     }
@@ -1165,7 +1207,8 @@ impl<'a> FnLower<'a> {
             // Complex support (#938): `a.conj()` -> complex array (conjugate; a
             // real receiver lifts to complex with imag 0), `a.abs()` -> f64 array
             // of magnitudes (|z| for complex, |x| for a real dtype).
-            "conj" => {
+            // `.conjugate()` is the NumPy/Python-spelled alias of `.conj()`.
+            "conj" | "conjugate" => {
                 if !args.is_empty() {
                     return Err(err("conj() takes no arguments"));
                 }
@@ -1175,6 +1218,20 @@ impl<'a> FnLower<'a> {
                     dest: Some(dest),
                     func: "zap_array_conj".to_string(),
                     args: vec![recv],
+                });
+                return Ok((dest, out));
+            }
+            // `.angle(deg=False)` → an `f64` array of per-element phase angles
+            // (#2153): `atan2(im, re)` in radians, or degrees when `deg=True`.
+            // Works on a real dtype too (`atan2(0, x)`: 0 for x ≥ 0, π for x < 0).
+            "angle" => {
+                let deg = self.parse_angle_deg_flag(args, "array.angle()")?;
+                let out = Ty::Array(Dtype::F64, ndim);
+                let dest = self.new_value(out);
+                self.emit(Inst::Call {
+                    dest: Some(dest),
+                    func: "zap_array_angle".to_string(),
+                    args: vec![recv, deg],
                 });
                 return Ok((dest, out));
             }
@@ -1219,7 +1276,8 @@ impl<'a> FnLower<'a> {
                 return Err(err(format!(
                     "'{other}' is not an array method; the array methods are \
                      reductions sum/min/max/mean/prod (optional axis=), shape \
-                     ops reshape/transpose/flatten, and conj/abs"
+                     ops reshape/transpose/flatten, and conj/conjugate/abs/angle \
+                     (read parts with .real / .imag)"
                 )))
             }
         };

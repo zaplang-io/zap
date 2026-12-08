@@ -137,6 +137,47 @@ def c2_main():
     # real array ⊗ complex array promotes to complex.
     print("mix", str((r + a)[0]))  # (8+4j)
 
+    # part accessors (#2153): .real / .imag are fresh f64-array COPIES of the
+    # same shape (not writable views), .conjugate() aliases .conj(), and
+    # .angle(deg=False) is the per-element phase.
+    auto re = a.real
+    auto im = a.imag
+    print("re", str(re[0]), str(re[1]))  # 3.0 0.0
+    print("im", str(im[0]), str(im[1]))  # 4.0 -5.0
+    print("recopy", str(a[0]))  # (3+4j)  (source unchanged; .real is a copy)
+    print("cj", str(a.conjugate()[0]))  # (3-4j)
+
+    # angle in radians, axis-aligned so the atan2 values are exact.
+    auto ph = array[complex]([complex(1.0, 0.0), complex(0.0, 1.0), complex(-1.0, 0.0), complex(0.0, -1.0)]).angle()
+    print("ang", str(ph[0]), str(ph[1]), str(ph[2]), str(ph[3]))  # 0.0 1.5707963267948966 3.141592653589793 -1.5707963267948966
+    # angle(deg=True) of a positive real is an exact 0.0 (transcendental
+    # degree products are not asserted; radians above pin the values).
+    print("angdeg0", str(array[complex]([complex(2.0, 0.0)]).angle(deg=True)[0]))  # 0.0
+
+    # N-D: shape preserved, row-major element order.
+    auto m = array[complex](
+        [
+            [complex(1.0, 2.0), complex(3.0, 4.0)],
+            [complex(5.0, 6.0), complex(7.0, 8.0)],
+        ],
+    )
+    auto mre = m.real
+    print("ndre", mre.ndim, mre.shape[0], mre.shape[1], str(mre[0, 0]), str(mre[1, 1]))  # 2 2 2 1.0 7.0
+    print("ndim2", str(m.imag[0, 1]), str(m.imag[1, 0]))  # 4.0 6.0
+
+    # strided input (a transposed view) is contiguated first; parts track the view.
+    auto mt = m.T
+    print("stre", str(mt.real[0, 1]), str(mt.imag[1, 0]))  # 5.0 4.0
+
+    # real-dtype array: .real is the array itself, .imag is zeros (NumPy).
+    auto rr = array[f64]([1.5, -2.5, 3.5])
+    print("realre", str(rr.real[0]), str(rr.real[2]))  # 1.5 3.5
+    print("realim", str(rr.imag[0]), str(rr.imag[1]), str(rr.imag[2]))  # 0.0 0.0 0.0
+
+    # edge components: signed zero, inf and nan read back verbatim.
+    auto ez = array[complex]([complex(math.inf, math.nan), complex(-0.0, 0.0)])
+    print("edge", str(ez.real[0]), str(ez.imag[0]), str(ez.real[1]), str(ez.imag[1]))  # inf nan -0.0 0.0
+
 # === case: array_constructors ===
 # Golden fixture: array constructors zeros / ones / full / arange / linspace
 # (#504, D-0167). Shape is an int (1-D) or a tuple literal (N-D); arange/linspace

@@ -1,0 +1,13 @@
+parts 3.0 4.0
+conj (3-4j) (3-4j)
+abs 5.0
+ang0 0.0
+ang90 1.5707963267948966
+ang180 3.141592653589793
+angm90 -1.5707963267948966
+angdeg0 0.0
+conjzero (3-0j)
+sz -0.0 -0.0
+infnan inf nan
+absinf inf
+flow 7.0
