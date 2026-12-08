@@ -45,7 +45,9 @@ fn rejects(src: &str) {
         called_symbols(&module)
     );
     assert!(
-        !called_symbols(&module).iter().any(|s| s.starts_with("zap_linalg_")),
+        !called_symbols(&module)
+            .iter()
+            .any(|s| s.starts_with("zap_linalg_")),
         "a complex operand must emit no zap_linalg_* call; got {:?}",
         called_symbols(&module)
     );
@@ -71,7 +73,9 @@ const F_MAT: &str = "array[f64]([[1.0, 2.0], [3.0, 4.0]])";
 const F_VEC: &str = "array[f64]([1.0, 2.0])";
 
 fn call1(method: &str) -> String {
-    format!("def main():\n    auto m = {CX_MAT}\n    auto r = linalg.{method}(m)\n    print(\"x\")\n")
+    format!(
+        "def main():\n    auto m = {CX_MAT}\n    auto r = linalg.{method}(m)\n    print(\"x\")\n"
+    )
 }
 
 #[test]
@@ -129,21 +133,33 @@ fn real_operands_still_lower() {
     let m = lower_ok(&format!(
         "def main():\n    auto a = {F_MAT}\n    auto d = linalg.det(a)\n    print(str(d))\n"
     ));
-    assert!(has(&m, "zap_linalg_det"), "real det must still emit zap_linalg_det");
+    assert!(
+        has(&m, "zap_linalg_det"),
+        "real det must still emit zap_linalg_det"
+    );
 
     let m = lower_ok(&format!(
         "def main():\n    auto a = {F_MAT}\n    auto iv = linalg.inv(a)\n    print(str(iv[0, 0]))\n"
     ));
-    assert!(has(&m, "zap_linalg_inv"), "real inv must still emit zap_linalg_inv");
+    assert!(
+        has(&m, "zap_linalg_inv"),
+        "real inv must still emit zap_linalg_inv"
+    );
 
     let m = lower_ok(&format!(
         "def main():\n    auto v = {F_VEC}\n    auto nr = linalg.norm(v)\n    print(str(nr))\n"
     ));
-    assert!(has(&m, "zap_linalg_norm"), "real norm must still emit zap_linalg_norm");
+    assert!(
+        has(&m, "zap_linalg_norm"),
+        "real norm must still emit zap_linalg_norm"
+    );
 
     // Integer input promotes to f64 and must still lower (not caught by the guard).
     let m = lower_ok(
         "def main():\n    auto a = array[int64]([[1, 2], [3, 4]])\n    auto d = linalg.det(a)\n    print(str(d))\n",
     );
-    assert!(has(&m, "zap_linalg_det"), "int det must still emit zap_linalg_det");
+    assert!(
+        has(&m, "zap_linalg_det"),
+        "int det must still emit zap_linalg_det"
+    );
 }

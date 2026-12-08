@@ -273,9 +273,27 @@ fn lower(
             reject_complex(method, &at)?;
             let (p, pt) = lowerer.expr(&args[1].value)?;
             let p = lowerer.coerce(p, pt, Ty::I64);
-            let out = Ty::Array(Dtype::F64, 2);
+            // Dtype policy (#2142, decisions/stdlib/2142-linalg-dtype.md): an
+            // integer base keeps its exact integer dtype — matrix_power of an
+            // integer matrix is computed with exact integer matmul (NumPy returns
+            // an integer array for p >= 0), so `matrix_power(array[i64](...), 34)`
+            // no longer loses precision to an f64 intermediate. A negative power
+            // of an integer matrix raises LinAlgError at runtime (not an integer).
+            // A float base computes in f64 (f32 widens to f64 — a recorded
+            // decision). The result dtype is threaded to the runtime.
+            let base_dtype = match at {
+                Ty::Array(d, _) => d,
+                _ => Dtype::F64,
+            };
+            let out_dtype = if base_dtype.is_float() || matches!(base_dtype, Dtype::Complex) {
+                Dtype::F64
+            } else {
+                base_dtype
+            };
+            let out = Ty::Array(out_dtype, 2);
+            let code = lowerer.iconst(Ty::I64, out_dtype.code());
             let d = lowerer.new_value(out);
-            lowerer.throwing_call(Some(d), "zap_linalg_matrix_power", vec![a, p]);
+            lowerer.throwing_call(Some(d), "zap_linalg_matrix_power", vec![a, p, code]);
             Ok(Some((d, out)))
         }
         _ => Ok(None),

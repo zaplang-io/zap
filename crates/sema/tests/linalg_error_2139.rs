@@ -33,19 +33,25 @@ const TRY: &str = "import linalg\ndef f():\n    auto a = array[f64]([[1.0, 2.0],
 
 #[test]
 fn linalg_error_except_by_name() {
-    assert_ok(&format!("{TRY}    except linalg.LinAlgError:\n        print(\"singular\")\n"));
+    assert_ok(&format!(
+        "{TRY}    except linalg.LinAlgError:\n        print(\"singular\")\n"
+    ));
 }
 
 #[test]
 fn linalg_error_catchable_as_value_error() {
     // The point of #2139: LinAlgError ⊂ ValueError, so an `except ValueError`
     // keeps catching linalg failures — no migration from the #926 behaviour.
-    assert_ok(&format!("{TRY}    except ValueError:\n        print(\"val\")\n"));
+    assert_ok(&format!(
+        "{TRY}    except ValueError:\n        print(\"val\")\n"
+    ));
 }
 
 #[test]
 fn linalg_error_catchable_as_exception() {
-    assert_ok(&format!("{TRY}    except Exception:\n        print(\"exc\")\n"));
+    assert_ok(&format!(
+        "{TRY}    except Exception:\n        print(\"exc\")\n"
+    ));
 }
 
 #[test]

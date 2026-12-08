@@ -2657,33 +2657,50 @@ void *zap_linalg_pinv(void *ap, double rcond, double rtol, int64_t has_rtol,
 /* matrix_power (#928): a**p for an integer p, by binary exponentiation over the
  * array matmul (own floor or BLAS, #904). p==0 -> identity; p<0 -> (a⁻¹)**|p|
  * (the inverse needs a provider, so a negative power on a provider-less build
- * raises through `zap_linalg_inv`). Computed in f64. Always compiled: a
- * non-negative power is pure matmul and needs no provider. */
-static void *zap_linalg_identity(int64_t n) {
-    ZapArray *id = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, n * n);
+ * raises through `zap_linalg_inv`). Always compiled: a non-negative power is
+ * pure matmul and needs no provider.
+ *
+ * Dtype policy (#2142, decisions/stdlib/2142-linalg-dtype.md): the identity and
+ * the matmul accumulation use `out_dtype`, which the lowering sets to the base's
+ * exact integer dtype for an integer matrix (so `matrix_power(array[i64], 34)`
+ * is exact, not an f64 intermediate that loses the low bits) and to f64 for a
+ * float matrix (f32 widens — recorded). A negative power of an integer matrix is
+ * not an integer, so it raises LinAlgError. */
+static void *zap_linalg_identity(int64_t n, int64_t out_dtype) {
+    ZapArray *id = (ZapArray *)zap_array_new_nd(out_dtype, 2, n * n);
     zap_array_set_dim(id, 0, n);
     zap_array_set_dim(id, 1, n);
+    int is_f = (out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32);
     for (int64_t i = 0; i < n; i++)
-        for (int64_t j = 0; j < n; j++)
-            arr_store_f(id, i * n + j, i == j ? 1.0 : 0.0);
+        for (int64_t j = 0; j < n; j++) {
+            if (is_f)
+                arr_store_f(id, i * n + j, i == j ? 1.0 : 0.0);
+            else
+                arr_store_i(id, i * n + j, i == j ? 1 : 0);
+        }
     return id;
 }
-void *zap_linalg_matrix_power(void *ap, int64_t p) {
+void *zap_linalg_matrix_power(void *ap, int64_t p, int64_t out_dtype) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    int is_int = !(out_dtype == DTYPE_F64 || out_dtype == DTYPE_F32 || out_dtype == DTYPE_COMPLEX);
     void *base = a;
     int64_t e = p;
     if (p < 0) {
-        base = zap_linalg_inv(ap); /* raises if no provider */
+        if (is_int)
+            zap_linalg_err("linalg.matrix_power: a negative power of an integer matrix "
+                           "is not an integer (cast to a float matrix first)");
+        base = zap_linalg_inv(ap); /* raises if no provider; result is f64 */
         e = -p;
+        out_dtype = DTYPE_F64;
     }
-    void *result = zap_linalg_identity(n);
+    void *result = zap_linalg_identity(n, out_dtype);
     while (e > 0) {
         if (e & 1)
-            result = zap_array_matmul(result, base, DTYPE_F64);
+            result = zap_array_matmul(result, base, out_dtype);
         e >>= 1;
         if (e > 0)
-            base = zap_array_matmul(base, base, DTYPE_F64);
+            base = zap_array_matmul(base, base, out_dtype);
     }
     return result;
 }

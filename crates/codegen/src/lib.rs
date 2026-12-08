@@ -4065,9 +4065,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), f.into(), f.into(), i.into(), i.into()],
             Some(p.into()),
         );
+        // matrix_power(a, p, out_dtype): out_dtype keeps an integer base's exact
+        // dtype (NumPy integer result for p >= 0); a float base is f64 (#2142).
         self.declare_rt(
             "zap_linalg_matrix_power",
-            &[p.into(), i.into()],
+            &[p.into(), i.into(), i.into()],
             Some(p.into()),
         );
         // FFT (#929), PocketFFT-backed. The c2c transforms and rfft take
