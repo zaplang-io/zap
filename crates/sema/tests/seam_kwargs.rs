@@ -4072,3 +4072,28 @@ fn random_seed_and_state_keywords() {
     );
     assert_code(&prog("    random.seed(random.getstate())"), "ZAP4024");
 }
+
+#[test]
+fn random_integer_draws_use_python_signatures() {
+    assert_ok(&prog(
+        r#"    int64 a = random.randrange(5)
+    int64 b = random.randrange(step=-2, stop=1, start=9)
+    int64 c = random.randrange(start=4, stop=None)
+    bigint bits = random.getrandbits(200)
+    bytes data = random.randbytes(n=16)
+"#,
+    ));
+    for call in [
+        "random.randrange(1.5)",
+        "random.randrange(0, \"5\")",
+        "random.randrange(0, 5, 0.5)",
+        "random.getrandbits(1.5)",
+        "random.randbytes(None)",
+        "random.randbytes(b\"5\")",
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4024");
+    }
+    assert_code(&prog("    random.randrange(stop=5)"), "ZAP4025");
+    assert_code(&prog("    random.getrandbits(k=5)"), "ZAP4023");
+    assert_code(&prog("    random.randbytes(count=5)"), "ZAP4023");
+}

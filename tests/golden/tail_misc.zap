@@ -632,6 +632,51 @@ def check_choice_value_semantics():
     row.append(9)
     assert len(crypto.choice(nested)) == 2
 
+def check_random_integers():
+    assert random.randrange(1) == 0
+    assert random.randrange(start=6, stop=8, step=4) == 6
+    assert random.randrange(step=-7, stop=0, start=5) == 5
+    int64 lo = -9223372036854775807 - 1
+    int64 hi = 9223372036854775807
+    assert random.randrange(lo, hi) < hi
+    int64 spaced = random.randrange(hi, lo, lo)
+    assert spaced == hi or spaced == -1
+    assert random.getrandbits(0) == bigint(0)
+    assert random.getrandbits(1) <= bigint(1)
+    bigint many = random.getrandbits(130)
+    assert many >= bigint(0) and many < bigint(1361129467683753853853498429727072845824)
+    assert len(random.randbytes(0)) == 0
+    random.seed(5)
+    bytes buf = random.randbytes(n=17)
+    random.seed(5)
+    assert len(buf) == 17
+    assert random.randbytes(17) == buf
+    try:
+        random.randrange(0)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.randrange(0, 3, 0)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.randrange(0, None, 2)
+        assert False
+    except TypeError:
+        pass
+    try:
+        random.getrandbits(-1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.randbytes(-1)
+        assert False
+    except ValueError:
+        pass
+
 def c13_main():
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
@@ -732,6 +777,7 @@ def c13_main():
     random.seed(None)
 
     check_choice_value_semantics()
+    check_random_integers()
 
     int64 lo = -9223372036854775807 - 1
     int64 hi = 9223372036854775807

@@ -110,6 +110,24 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Int64)
         }
+        "randrange" | "getrandbits" | "randbytes" => {
+            let max = if method == "randrange" { 3 } else { 1 };
+            check_seam_arity(checker, "random", method, args.len(), 1, max, span);
+            for (i, arg) in args.iter().enumerate() {
+                if method == "randrange"
+                    && i == 1
+                    && matches!(arg.value, zapc_syntax::ast::Expr::None(_))
+                {
+                    continue;
+                }
+                require_type(checker, method, arg, fits_i64, "an integer that fits int64");
+            }
+            Some(match method {
+                "getrandbits" => Ty::Bigint,
+                "randbytes" => Ty::Bytes,
+                _ => Ty::Int64,
+            })
+        }
         // random.choice(seq) -> element of the list.
         "choice" => {
             let ty = require_list(checker, "choice", args, span);

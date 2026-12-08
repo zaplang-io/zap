@@ -173,6 +173,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("random", "setstate", &["state"]),
     ("random", "random", &[]),
     ("random", "uniform", &["a", "b"]),
+    ("random", "randrange", &["start", "stop", "step"]),
+    // Python exposes getrandbits(k) as positional-only.
+    ("random", "getrandbits", &[]),
+    ("random", "randbytes", &["n"]),
     ("random", "randint", &["a", "b"]),
     ("random", "choice", &["seq"]),
     ("random", "shuffle", &["x"]),
@@ -1025,6 +1029,7 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
         "loc",
         SeamDefault::Float("0.0"),
     ),
+    ("random", "randrange", "stop", SeamDefault::None),
     ("bisect", "bisect_left", "lo", SeamDefault::Int("0")),
     ("bisect", "bisect_left", "hi", SeamDefault::None),
     ("bisect", "bisect_right", "lo", SeamDefault::Int("0")),

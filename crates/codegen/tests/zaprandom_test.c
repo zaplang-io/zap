@@ -15,7 +15,7 @@ typedef struct { int64_t len; char data[]; } ZapStr;
 typedef struct { int32_t sign; uint32_t n; uint32_t limb[]; } ZapBigInt;
 typedef struct { int64_t len; int64_t *data; } ZapList;
 
-enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_INDEX_ERROR = 6 };
+enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_OVERFLOW_ERROR = 25 };
 static jmp_buf caught;
 static int64_t exception;
 static void *allocations[1024];
@@ -122,9 +122,72 @@ static void test_seed_and_snapshot(void) {
     assert(zap_random_f64(NULL) < 1.0);
 }
 
+static void test_integer_draws(void) {
+    for (int i = 0; i < 25; i++) {
+        int64_t positive = zap_random_randrange(NULL, 3, 12, 2, 1);
+        int64_t negative = zap_random_randrange(NULL, 12, -5, -3, 1);
+        int64_t extreme = zap_random_randrange(NULL, INT64_MAX, INT64_MIN, INT64_MIN, 1);
+        assert(positive >= 3 && positive < 12 && positive % 2 == 1);
+        assert(negative > -5 && negative <= 12 && negative % 3 == 0);
+        assert(extreme == INT64_MAX || extreme == -1);
+        assert(zap_random_randrange(NULL, INT64_MIN, INT64_MAX, 1, 1) < INT64_MAX);
+    }
+    if (setjmp(caught) == 0) {
+        zap_random_randrange(NULL, 1, 8, -1, 1);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+    if (setjmp(caught) == 0) {
+        zap_random_randrange(NULL, 1, 8, 0, 1);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+    if (setjmp(caught) == 0) {
+        zap_random_randrange(NULL, 1, 0, -1, 0);
+        abort();
+    }
+    assert(exception == ZAP_EXC_TYPE_ERROR);
+
+    zap_random_seed(NULL, 40);
+    assert(((ZapBigInt *)zap_random_getrandbits(NULL, 0))->n == 0);
+    assert(((ZapStr *)zap_random_randbytes(NULL, 0))->len == 0);
+    double fresh = zap_random_f64(NULL);
+    zap_random_seed(NULL, 40);
+    assert(zap_random_f64(NULL) == fresh);
+    const int sizes[] = {1, 31, 32, 33, 63, 64, 65, 130};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        int n = sizes[i];
+        ZapBigInt *bits = zap_random_getrandbits(NULL, n);
+        assert(bits->n <= (uint32_t)(n + 31) / 32);
+        if (n % 32 && bits->n == (uint32_t)(n + 31) / 32) {
+            assert((bits->limb[bits->n - 1] >> (n % 32)) == 0);
+        }
+    }
+    zap_random_seed(NULL, 13);
+    ZapBigInt *bits = zap_random_getrandbits(NULL, 96);
+    zap_random_seed(NULL, 13);
+    ZapStr *buf = zap_random_randbytes(NULL, 12);
+    assert(buf->len == 12);
+    assert(bits->n == 3);
+    for (int i = 0; i < 12; i++) {
+        assert((uint8_t)buf->data[i] == (uint8_t)(bits->limb[i / 4] >> ((i % 4) * 8)));
+    }
+    if (setjmp(caught) == 0) {
+        zap_random_getrandbits(NULL, INT64_MAX);
+        abort();
+    }
+    assert(exception == ZAP_EXC_OVERFLOW_ERROR);
+    if (setjmp(caught) == 0) {
+        zap_random_randbytes(NULL, INT64_MAX);
+        abort();
+    }
+    assert(exception == ZAP_EXC_OVERFLOW_ERROR);
+}
+
 int main(void) {
     test_randint_bounds();
     test_seed_and_snapshot();
+    test_integer_draws();
     for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
     return 0;
 }

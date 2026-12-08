@@ -528,6 +528,36 @@ fn lower_python(
                 true,
             )
         }
+        "randrange" => {
+            let pos = positional(args);
+            let start = i64_req(lowerer, &pos, 0)?;
+            let (stop, has_stop) = match args.get(1).map(|arg| &arg.value) {
+                None | Some(ast::Expr::None(_)) => (lowerer.iconst(Ty::I64, 0), 0),
+                Some(_) => (i64_req(lowerer, &pos, 1)?, 1),
+            };
+            let step = if pos.len() > 2 {
+                i64_req(lowerer, &pos, 2)?
+            } else {
+                lowerer.iconst(Ty::I64, 1)
+            };
+            let has_stop = lowerer.iconst(Ty::I64, has_stop);
+            call_ret(
+                lowerer,
+                "zap_random_randrange",
+                vec![rng, start, stop, step, has_stop],
+                Ty::I64,
+                true,
+            )
+        }
+        "getrandbits" | "randbytes" => {
+            let count = i64_req(lowerer, &positional(args), 0)?;
+            let (symbol, ty) = if method == "getrandbits" {
+                ("zap_random_getrandbits", Ty::Bigint)
+            } else {
+                ("zap_random_randbytes", Ty::Bytes)
+            };
+            call_ret(lowerer, symbol, vec![rng, count], ty, true)
+        }
         _ => return Ok(None),
     };
     Ok(Some(result))

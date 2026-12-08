@@ -165,13 +165,32 @@ void zap_random_setstate(void *handle, void *state) {
     zap_np_unlock(&zap_rng_mu);
 }
 
-/* A double in [0, 1): the top 53 bits scaled by 2^-53. */
-double zap_random_f64(void *handle) {
+static _Noreturn void zap_rng_error(int64_t code, const char *message) {
+    zap_panic_typed(code, zap_str_new(message, (int64_t)strlen(message)));
+    abort(); /* zap_panic_typed unwinds */
+}
+
+/* Recover the signed value from its modulo-2^64 representation portably. */
+static int64_t zap_rng_signed(uint64_t bits) {
+    if (bits <= (uint64_t)INT64_MAX) {
+        return (int64_t)bits;
+    }
+    return INT64_MIN + (int64_t)(bits - (UINT64_C(1) << 63));
+}
+
+/* n == 0 denotes the entire uint64_t domain. */
+static uint64_t zap_rng_below(void *handle, uint64_t n) {
     ZapPyRng *rng = zap_rng_resolve(handle);
     zap_np_lock(&zap_rng_mu);
     zap_rng_ensure_locked(rng);
-    uint64_t x = zap_rng_next_locked(rng);
+    uint64_t offset = n ? zap_rng_bounded_locked(rng, n) : zap_rng_next_locked(rng);
     zap_np_unlock(&zap_rng_mu);
+    return offset;
+}
+
+/* A double in [0, 1): the top 53 bits scaled by 2^-53. */
+double zap_random_f64(void *handle) {
+    uint64_t x = zap_rng_below(handle, 0);
     return (double)(x >> 11) * (1.0 / 9007199254740992.0); /* 2^53 */
 }
 
@@ -180,23 +199,81 @@ double zap_random_uniform(void *handle, double a, double b) {
 }
 
 int64_t zap_random_randint(void *handle, int64_t a, int64_t b) {
-    ZapPyRng *rng = zap_rng_resolve(handle);
     if (b < a) {
-        const char *m = "random.randint(a, b) requires a <= b";
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.randint(a, b) requires a <= b");
     }
-    uint64_t span = (uint64_t)b - (uint64_t)a + 1ULL; /* inclusive, wrap-safe */
-    zap_np_lock(&zap_rng_mu);
-    zap_rng_ensure_locked(rng);
-    uint64_t off = (span == 0ULL) /* a..b spans the full int64 width */
-                       ? zap_rng_next_locked(rng)
-                       : zap_rng_bounded_locked(rng, span);
-    zap_np_unlock(&zap_rng_mu);
-    uint64_t bits = (uint64_t)a + off;
-    if (bits <= (uint64_t)INT64_MAX) {
-        return (int64_t)bits;
+    uint64_t span = (uint64_t)b - (uint64_t)a + UINT64_C(1);
+    return zap_rng_signed((uint64_t)a + zap_rng_below(handle, span));
+}
+
+int64_t zap_random_randrange(void *handle, int64_t start, int64_t stop,
+                             int64_t step, int64_t has_stop) {
+    if (!has_stop) {
+        if (step != 1) {
+            zap_rng_error(ZAP_EXC_TYPE_ERROR, "random.randrange step requires a stop");
+        }
+        stop = start;
+        start = 0;
     }
-    return INT64_MIN + (int64_t)(bits - (UINT64_C(1) << 63));
+    if (step == 0) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.randrange step must not be zero");
+    }
+    if ((step > 0 && stop <= start) || (step < 0 && stop >= start)) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.randrange from an empty range");
+    }
+    uint64_t distance = step > 0 ? (uint64_t)stop - (uint64_t)start
+                                 : (uint64_t)start - (uint64_t)stop;
+    uint64_t stride = step > 0 ? (uint64_t)step : UINT64_C(0) - (uint64_t)step;
+    uint64_t count = UINT64_C(1) + (distance - UINT64_C(1)) / stride;
+    uint64_t off = zap_rng_below(handle, count) * (uint64_t)step;
+    return zap_rng_signed((uint64_t)start + off);
+}
+
+void *zap_random_getrandbits(void *handle, int64_t k) {
+    if (k < 0) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.getrandbits count must be nonnegative");
+    }
+    if (k == 0) {
+        return zap_big_make(0, NULL, 0);
+    }
+    uint64_t n = UINT64_C(1) + ((uint64_t)k - UINT64_C(1)) / 32;
+    if (n > UINT32_MAX || n > (SIZE_MAX - sizeof(ZapBigInt)) / sizeof(uint32_t)) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.getrandbits count is too large");
+    }
+    uint32_t *limbs = zap_buf((int64_t)(n * sizeof(*limbs)));
+    for (uint64_t i = 0; i < n; i += 2) {
+        uint64_t word = zap_rng_below(handle, 0);
+        int64_t remaining = k - (int64_t)(i * 32);
+        if (remaining < 64) {
+            word >>= 64 - remaining;
+        }
+        limbs[i] = (uint32_t)word;
+        if (i + 1 < n) {
+            limbs[i + 1] = (uint32_t)(word >> 32);
+        }
+    }
+    return zap_big_make(1, limbs, (uint32_t)n);
+}
+
+void *zap_random_randbytes(void *handle, int64_t n) {
+    if (n < 0) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.randbytes count must be nonnegative");
+    }
+    if (n > INT64_MAX - (int64_t)sizeof(ZapStr) ||
+        (uint64_t)n > SIZE_MAX - sizeof(ZapStr)) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.randbytes count is too large");
+    }
+    ZapStr *result = zap_str_alloc(n);
+    uint8_t *data = (uint8_t *)result->data;
+    for (int64_t i = 0; i < n;) {
+        int block = n - i < 8 ? (int)(n - i) : 8;
+        uint64_t word = zap_rng_below(handle, 0) >> (64 - 8 * block);
+        for (int j = 0; j < block; j++) {
+            data[i++] = (uint8_t)word;
+            word >>= 8;
+        }
+    }
+    return result;
 }
 
 /* A random valid index into a non-empty list (backs `random.choice`). */

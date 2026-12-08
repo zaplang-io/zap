@@ -49,6 +49,22 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_random_shuffle", &[p.into(), p.into()], None);
 
+    cg.declare_rt(
+        "zap_random_randrange",
+        &[p.into(), i.into(), i.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_random_getrandbits",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_random_randbytes",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+
     // --- NumPy PCG64 Generator (D-0189) ---
     // Construct a generator handle (opaque GC pointer).
     cg.declare_rt("zap_random_default_rng", &[i.into()], Some(p.into()));
