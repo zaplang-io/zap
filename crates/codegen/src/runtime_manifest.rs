@@ -182,6 +182,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/random_python.inc.c",
+        text: include_str!("runtime/random_python.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/statistics.inc.c",
         text: include_str!("runtime/statistics.inc.c"),
         in_tu: true,

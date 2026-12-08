@@ -1,0 +1,130 @@
+/* Test the Python-style runtime with the production fragment and a small
+ * arena and exception harness. The LLVM goldens exercise the real GC/ABI. */
+#define _DEFAULT_SOURCE
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct { int64_t len; char data[]; } ZapStr;
+typedef struct { int32_t sign; uint32_t n; uint32_t limb[]; } ZapBigInt;
+typedef struct { int64_t len; int64_t *data; } ZapList;
+
+enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_INDEX_ERROR = 6 };
+static jmp_buf caught;
+static int64_t exception;
+static void *allocations[1024];
+static size_t allocation_count;
+
+static void *zap_buf(size_t size) {
+    assert(allocation_count < sizeof allocations / sizeof *allocations);
+    void *ptr = calloc(1, size);
+    assert(ptr);
+    allocations[allocation_count++] = ptr;
+    return ptr;
+}
+
+static ZapStr *zap_str_alloc(int64_t len) {
+    ZapStr *s = zap_buf(sizeof(*s) + (size_t)len);
+    s->len = len;
+    return s;
+}
+
+static void *zap_str_new(const char *data, int64_t len) {
+    ZapStr *s = zap_str_alloc(len);
+    memcpy(s->data, data, (size_t)len);
+    return s;
+}
+
+static _Noreturn void zap_panic_typed(int64_t code, void *message) {
+    assert(message);
+    exception = code;
+    longjmp(caught, 1);
+}
+
+static ZapBigInt *zap_big_make(int sign, const uint32_t *limb, uint32_t n) {
+    while (n && limb[n - 1] == 0) n--;
+    ZapBigInt *b = zap_buf(sizeof(*b) + n * sizeof(*limb));
+    b->sign = n ? sign : 0;
+    b->n = n;
+    if (n) memcpy(b->limb, limb, n * sizeof(*limb));
+    return b;
+}
+
+static void *zap_bigint_from_f64(double n) {
+    /* This test double only needs the 2^64 integral-float seed. */
+    assert(n == 0x1p64);
+    const uint32_t limb[] = {0, 0, 1};
+    return zap_big_make(1, limb, 3);
+}
+
+static void zap_np_lock(pthread_mutex_t *mu) { pthread_mutex_lock(mu); }
+static void zap_np_unlock(pthread_mutex_t *mu) { pthread_mutex_unlock(mu); }
+
+#include "../src/runtime/random_python.inc.c"
+
+static void test_randint_bounds(void) {
+    zap_random_seed(NULL, 42);
+    assert(zap_random_randint(NULL, INT64_MIN, INT64_MIN) == INT64_MIN);
+    assert(zap_random_randint(NULL, INT64_MAX, INT64_MAX) == INT64_MAX);
+    for (int i = 0; i < 100; i++) {
+        assert(zap_random_randint(NULL, INT64_MIN, INT64_MAX - 1) < INT64_MAX);
+        assert(zap_random_randint(NULL, -1, INT64_MAX) >= -1);
+    }
+    zap_random_seed(NULL, 42);
+    assert(zap_random_randint(NULL, INT64_MIN, INT64_MAX) == -7676373272452217066LL);
+    if (setjmp(caught) == 0) {
+        zap_random_randint(NULL, 1, -1);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+}
+
+static void test_seed_and_snapshot(void) {
+    zap_random_seed(NULL, 12);
+    void *saved = zap_random_getstate(NULL);
+    double x = zap_random_f64(NULL);
+    int64_t y = zap_random_randint(NULL, 1, 20);
+    for (int i = 0; i < 3; i++) {
+        zap_random_setstate(NULL, saved);
+        assert(zap_random_f64(NULL) == x);
+        assert(zap_random_randint(NULL, 1, 20) == y);
+    }
+    zap_random_seed(NULL, -12);
+    assert(zap_random_f64(NULL) == x);
+    zap_random_seed_f64(NULL, 12.0);
+    assert(zap_random_f64(NULL) == x);
+
+    zap_random_seed(NULL, INT64_MIN);
+    x = zap_random_f64(NULL);
+    zap_random_seed_u64(NULL, UINT64_C(1) << 63);
+    assert(zap_random_f64(NULL) == x);
+
+    const uint32_t limbs[] = {0, 0, 1};
+    zap_random_seed_bigint(NULL, zap_big_make(-1, limbs, 3));
+    x = zap_random_f64(NULL);
+    zap_random_seed_f64(NULL, 0x1p64);
+    assert(zap_random_f64(NULL) == x);
+
+    void *text = zap_str_new("a\0b", 3);
+    zap_random_seed_buffer(NULL, text);
+    x = zap_random_f64(NULL);
+    zap_random_seed_buffer(NULL, zap_str_new("a\0b", 3));
+    assert(zap_random_f64(NULL) == x);
+    zap_random_seed_buffer(NULL, zap_str_new("a\0c", 3));
+    assert(zap_random_f64(NULL) != x);
+    zap_random_seed_entropy(NULL);
+    assert(zap_random_f64(NULL) < 1.0);
+}
+
+int main(void) {
+    test_randint_bounds();
+    test_seed_and_snapshot();
+    for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
+    return 0;
+}

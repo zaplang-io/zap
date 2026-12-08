@@ -4045,3 +4045,30 @@ fn random_module_keywords_bind_without_interfering_with_numpy_overloads() {
         assert_code(&prog(&format!("    {call}")), "ZAP4025");
     }
 }
+
+#[test]
+fn random_seed_and_state_keywords() {
+    assert_ok(&prog(
+        r#"    random.seed()
+    random.seed(None)
+    random.seed(a=None)
+    random.seed(a=-1)
+    random.seed(a=uint64(1))
+    random.seed(a=100000000000000000000)
+    random.seed(a=1.5)
+    random.seed(a="hello")
+    random.seed(a=b"hello")
+    random.seed(a=bytearray(b"hello"))
+    auto saved = random.getstate()
+    random.setstate(state=saved)
+"#,
+    ));
+    assert_code(&prog("    random.seed(1, version=2)"), "ZAP4023");
+    assert_code(&prog("    random.setstate()"), "ZAP4025");
+    assert_code(&prog("    random.setstate(b\"state\")"), "ZAP4024");
+    assert_code(
+        &prog("    random.setstate(random.default_rng(1))"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    random.seed(random.getstate())"), "ZAP4024");
+}

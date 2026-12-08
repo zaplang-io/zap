@@ -30,7 +30,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 };
 
 fn generator_ty() -> Ty {
-    Ty::Struct("$random_generator".into())
+    Ty::Named("$random_generator".into())
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
@@ -62,11 +62,24 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(generator_ty())
         }
-        // random.seed(n): reseed the module generator from an integer.
         "seed" => {
-            check_seam_arity(checker, "random", "seed", args.len(), 1, 1, span);
+            check_seed(checker, method, args, span);
+            Some(Ty::Unit)
+        }
+        "getstate" => {
+            expect_argc(checker, "random", method, args, 0, span);
+            Some(state_ty())
+        }
+        "setstate" => {
+            check_seam_arity(checker, "random", method, args.len(), 1, 1, span);
             for arg in args {
-                require_type(checker, "seed", arg, fits_i64, "an integer that fits int64");
+                require_type(
+                    checker,
+                    method,
+                    arg,
+                    |ty| *ty == state_ty(),
+                    "a random state snapshot",
+                );
             }
             Some(Ty::Unit)
         }
@@ -108,6 +121,38 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Unit)
         }
         _ => None,
+    }
+}
+
+fn state_ty() -> Ty {
+    Ty::Named("$random_state".into())
+}
+
+fn check_seed(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+    check_seam_arity(checker, "random", method, args.len(), 0, 1, span);
+    for arg in args {
+        if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) {
+            continue;
+        }
+        require_type(
+            checker,
+            method,
+            arg,
+            |ty| {
+                ty.is_int()
+                    || matches!(
+                        ty,
+                        Ty::Bool
+                            | Ty::Str
+                            | Ty::Bytes
+                            | Ty::ByteArray
+                            | Ty::Float64
+                            | Ty::Float32
+                            | Ty::UntypedFloat
+                    )
+            },
+            "None, an integer, float, str, bytes, or bytearray",
+        );
     }
 }
 
@@ -248,7 +293,8 @@ fn require_type(
     expected: &str,
 ) {
     let ty = checker.infer(&arg.value);
-    if ty != Ty::Unknown && !accepts(&ty) {
+    if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) || (ty != Ty::Unknown && !accepts(&ty))
+    {
         checker.error(
             ErrorCode::ZAP4024,
             format!("random.{method} expects {expected}, found {}", ty.display()),

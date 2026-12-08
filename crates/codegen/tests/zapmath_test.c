@@ -425,20 +425,6 @@ static void test_new_classify(void) {
     EQ_I(zap_math_signbit(-3.0), 1);
 }
 
-static void test_randint_bounds(void) {
-    zap_random_seed(42);
-    EQ_I(zap_random_randint(INT64_MIN, INT64_MIN), INT64_MIN);
-    EQ_I(zap_random_randint(INT64_MAX, INT64_MAX), INT64_MAX);
-    for (int i = 0; i < 100; i++) {
-        int64_t x = zap_random_randint(INT64_MIN, INT64_MAX - 1);
-        int64_t y = zap_random_randint(-1, INT64_MAX);
-        EQ_I(x < INT64_MAX, 1);
-        EQ_I(y >= -1, 1);
-    }
-    zap_random_seed(42);
-    EQ_I(zap_random_randint(INT64_MIN, INT64_MAX), -7676373272452217066LL);
-}
-
 int main(void) {
     test_fsum();
     test_dist();
@@ -447,7 +433,6 @@ int main(void) {
     test_domain_range();
     test_integer_math();
     test_new_classify();
-    test_randint_bounds();
     printf("zapmath_test: %d passed, %d failed\n", zm_pass, zm_fail);
     return zm_fail == 0 ? 0 : 1;
 }

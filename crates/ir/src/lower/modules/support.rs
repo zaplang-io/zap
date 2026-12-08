@@ -11,15 +11,13 @@ use zapc_syntax::ast;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
-/// Return an independently owned selection from a list. The index function
-/// supplies each module's entropy source and empty-list error.
+/// Return an independently owned selection from a list.
 pub(super) fn choose_list_element(
     lowerer: &mut FnLower,
-    index_fn: &str,
     list: Value,
     elem: Elem,
+    index: Value,
 ) -> (Value, Ty) {
-    let (index, _) = call_ret(lowerer, index_fn, vec![list], Ty::I64, true);
     let (value, _) = call_ret(
         lowerer,
         &format!("zap_list_get_{}", elem.val_suffix()),

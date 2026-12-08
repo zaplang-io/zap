@@ -21,13 +21,33 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
 
-    // --- pre-existing xoshiro surface (D-0056) ---
-    cg.declare_rt("zap_random_seed", &[i.into()], None);
-    cg.declare_rt("zap_random_f64", &[], Some(f.into()));
-    cg.declare_rt("zap_random_uniform", &[f.into(), f.into()], Some(f.into()));
-    cg.declare_rt("zap_random_randint", &[i.into(), i.into()], Some(i.into()));
-    cg.declare_rt("zap_random_list_index", &[p.into()], Some(i.into()));
-    cg.declare_rt("zap_random_shuffle", &[p.into()], None);
+    // Python-style operations use a null handle for the module generator.
+    for symbol in ["zap_random_seed", "zap_random_seed_u64"] {
+        cg.declare_rt(symbol, &[p.into(), i.into()], None);
+    }
+    cg.declare_rt("zap_random_seed_f64", &[p.into(), f.into()], None);
+    cg.declare_rt("zap_random_seed_entropy", &[p.into()], None);
+    cg.declare_rt("zap_random_seed_bigint", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_random_seed_buffer", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_random_getstate", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_random_setstate", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_random_f64", &[p.into()], Some(f.into()));
+    cg.declare_rt(
+        "zap_random_uniform",
+        &[p.into(), f.into(), f.into()],
+        Some(f.into()),
+    );
+    cg.declare_rt(
+        "zap_random_randint",
+        &[p.into(), i.into(), i.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_random_list_index",
+        &[p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_random_shuffle", &[p.into(), p.into()], None);
 
     // --- NumPy PCG64 Generator (D-0189) ---
     // Construct a generator handle (opaque GC pointer).

@@ -693,6 +693,44 @@ def c13_main():
     auto fills = random.normal(np, size=shape, scale=0.0, loc=7.0)
     assert fills[1, 2] == 7.0
 
+    random.seed(95)
+    auto saved = random.getstate()
+    float64 before = random.random()
+    int64 after = random.randint(0, 99)
+    random.setstate(state=saved)
+    assert random.random() == before
+    assert random.randint(0, 99) == after
+    random.setstate(saved)
+    assert random.random() == before
+
+    random.seed(-95)
+    assert random.random() == before
+    random.seed(95.0)
+    assert random.random() == before
+    random.seed(-9223372036854775807 - 1)
+    float64 min_seed = random.random()
+    random.seed(9223372036854775808)
+    assert random.random() == min_seed
+
+    random.seed(100000000000000000000)
+    float64 big_seed = random.random()
+    random.seed(-100000000000000000000)
+    assert random.random() == big_seed
+
+    random.seed("é")
+    float64 buf_seed = random.random()
+    random.seed(b"\xc3\xa9")
+    assert random.random() == buf_seed
+    random.seed(bytearray(b"\xc3\xa9"))
+    assert random.random() == buf_seed
+
+    random.seed(1.25)
+    float64 frac_seed = random.random()
+    random.seed(1.25)
+    assert random.random() == frac_seed
+    random.seed()
+    random.seed(None)
+
     check_choice_value_semantics()
 
     int64 lo = -9223372036854775807 - 1

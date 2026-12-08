@@ -20,6 +20,7 @@ use zapc_syntax::seam_sigs::{
     random_generator_option, random_has_generator_overload, seam_method_params,
 };
 
+use super::support::{call_ret, call_void};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -73,7 +74,8 @@ fn lower(
     }
     let numpy_params = seam_method_params("random.Generator", method);
     if numpy_params.is_none() {
-        return lower_python(lowerer, method, args);
+        let rng = module_generator(lowerer);
+        return lower_python(lowerer, method, args, rng);
     }
     let materialized;
     let args = if args.iter().any(|arg| arg.name.is_some()) {
@@ -107,14 +109,9 @@ fn lower(
     }
     let params = seam_method_params("random", method).expect("registered overload");
     let ordered = super::reorder_seam_args("random", method, params, args);
+    let rng = module_generator(lowerer);
     match method {
-        "random" => Ok(Some(super::support::call_ret(
-            lowerer,
-            "zap_random_f64",
-            vec![],
-            Ty::F64,
-            false,
-        ))),
+        "random" => lower_python(lowerer, method, &ordered, rng),
         _ => {
             let (a0, t0) = match first {
                 Some(value) => value,
@@ -125,9 +122,15 @@ fn lower(
                     lowerer.expr(&arg.value)?
                 }
             };
-            lower_python_overloaded(lowerer, method, &ordered, a0, t0)
+            lower_python_overloaded(lowerer, method, &ordered, rng, a0, t0)
         }
     }
+}
+
+fn module_generator(lowerer: &mut FnLower) -> Value {
+    let v = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::NullConst { dest: v });
+    v
 }
 
 // ---- NumPy `Generator` surface ----
@@ -494,28 +497,68 @@ fn lower_python(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
+    rng: Value,
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    match method {
+    let result = match method {
         "seed" => {
-            let (v, t) = lowerer.expr(&args[0].value)?;
-            let n = lowerer.coerce(v, t, Ty::I64);
-            lowerer.emit(Inst::Call {
-                dest: None,
-                func: "zap_random_seed".to_string(),
-                args: vec![n],
-            });
-            Ok(Some((lowerer.iconst(Ty::I32, 0), Ty::I32)))
+            lower_seed(lowerer, rng, args.first())?;
+            (lowerer.iconst(Ty::I32, 0), Ty::I32)
+        }
+        "random" => call_ret(lowerer, "zap_random_f64", vec![rng], Ty::F64, true),
+        "getstate" => call_ret(
+            lowerer,
+            "zap_random_getstate",
+            vec![rng],
+            Ty::Struct(lowerer.ctx.random_state_sid),
+            true,
+        ),
+        "setstate" => {
+            let (state, _) = lowerer.expr(&args[0].value)?;
+            call_void(lowerer, "zap_random_setstate", vec![rng, state], true)
         }
         "randint" => {
-            let a = i64_req(lowerer, &positional(args), 0)?;
-            let b = i64_req(lowerer, &positional(args), 1)?;
-            let d = lowerer.new_value(Ty::I64);
-            // Reversed bounds (b < a) raise a catchable `ValueError` (#1566).
-            lowerer.throwing_call(Some(d), "zap_random_randint", vec![a, b]);
-            Ok(Some((d, Ty::I64)))
+            let pos = positional(args);
+            let a = i64_req(lowerer, &pos, 0)?;
+            let b = i64_req(lowerer, &pos, 1)?;
+            call_ret(
+                lowerer,
+                "zap_random_randint",
+                vec![rng, a, b],
+                Ty::I64,
+                true,
+            )
         }
-        _ => Ok(None),
-    }
+        _ => return Ok(None),
+    };
+    Ok(Some(result))
+}
+
+fn lower_seed(lowerer: &mut FnLower, rng: Value, arg: Option<&ast::Arg>) -> Result<(), LowerError> {
+    let Some(arg) = arg.filter(|a| !matches!(a.value, ast::Expr::None(_))) else {
+        call_void(lowerer, "zap_random_seed_entropy", vec![rng], false);
+        return Ok(());
+    };
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    let (symbol, seed) = match ty {
+        Ty::Ptr | Ty::Bytes => ("zap_random_seed_buffer", value),
+        Ty::ByteArray => {
+            let bytes = call_ret(
+                lowerer,
+                "zap_bytearray_to_bytes",
+                vec![value],
+                Ty::Bytes,
+                false,
+            )
+            .0;
+            ("zap_random_seed_buffer", bytes)
+        }
+        Ty::Bigint => ("zap_random_seed_bigint", value),
+        ty if ty.is_float() => ("zap_random_seed_f64", lowerer.coerce(value, ty, Ty::F64)),
+        ty if ty.is_unsigned() => ("zap_random_seed_u64", lowerer.coerce(value, ty, Ty::U64)),
+        _ => ("zap_random_seed", lowerer.coerce(value, ty, Ty::I64)),
+    };
+    call_void(lowerer, symbol, vec![rng, seed], false);
+    Ok(())
 }
 
 /// The Python overloaded forms, with the first argument already lowered as
@@ -524,6 +567,7 @@ fn lower_python_overloaded(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
+    rng: Value,
     a0: Value,
     t0: Ty,
 ) -> Result<Option<(Value, Ty)>, LowerError> {
@@ -536,7 +580,7 @@ fn lower_python_overloaded(
             lowerer.emit(Inst::Call {
                 dest: Some(d),
                 func: "zap_random_uniform".to_string(),
-                args: vec![a, b],
+                args: vec![rng, a, b],
             });
             (d, Ty::F64)
         }
@@ -545,13 +589,20 @@ fn lower_python_overloaded(
                 Ty::List(elem) => elem,
                 _ => return Err(err("random.choice expects a list")),
             };
-            super::support::choose_list_element(lowerer, "zap_random_list_index", a0, elem)
+            let (index, _) = call_ret(
+                lowerer,
+                "zap_random_list_index",
+                vec![rng, a0],
+                Ty::I64,
+                true,
+            );
+            super::support::choose_list_element(lowerer, a0, elem, index)
         }
         "shuffle" => {
             lowerer.emit(Inst::Call {
                 dest: None,
                 func: "zap_random_shuffle".to_string(),
-                args: vec![a0],
+                args: vec![rng, a0],
             });
             (lowerer.iconst(Ty::I32, 0), Ty::I32)
         }

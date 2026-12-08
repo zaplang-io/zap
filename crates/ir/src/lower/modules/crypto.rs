@@ -779,11 +779,9 @@ fn lower(
                 Ty::List(elem) => elem,
                 _ => return Err(err("crypto.choice expects a list")),
             };
+            let (index, _) = call_ret(lowerer, "zap_crypto_list_index", vec![lst], Ty::I64, true);
             Ok(Some(super::support::choose_list_element(
-                lowerer,
-                "zap_crypto_list_index",
-                lst,
-                elem,
+                lowerer, lst, elem, index,
             )))
         }
         // RSA PKCS#1 v1.5 SHA-384/512 and RSA-PSS (PS256/384/512) sign/verify
