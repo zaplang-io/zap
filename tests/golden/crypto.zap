@@ -1661,11 +1661,11 @@ def c21_main():
 # and after another "d" must equal sha256("abcd").
 def c22_main():
     auto h = crypto.sha256_new()
-    crypto.update(h, "ab")
+    crypto.update(data="ab", h=h)
     crypto.update(h, "c")
+    print(crypto.hexdigest(h=h))
     print(crypto.hexdigest(h))
-    print(crypto.hexdigest(h))
-    print(len(crypto.digest(h)))
+    print(len(crypto.digest(h=h)))
     crypto.update(h, "d")
     print(crypto.hexdigest(h))
 

@@ -238,6 +238,19 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("logging", "set_level", &["level"]),
     ("logging", "set_stream", &["stream"]),
     ("logging", "set_format", &["fmt"]),
+    ("crypto", "md5", &["data"]),
+    ("crypto", "sha1", &["data"]),
+    ("crypto", "sha224", &["data"]),
+    ("crypto", "sha256", &["data"]),
+    ("crypto", "sha384", &["data"]),
+    ("crypto", "sha512", &["data"]),
+    ("crypto", "sha3_256", &["data"]),
+    ("crypto", "sha3_512", &["data"]),
+    ("crypto", "blake2b", &["data"]),
+    ("crypto", "blake2s", &["data"]),
+    ("crypto", "update", &["h", "data"]),
+    ("crypto", "digest", &["h"]),
+    ("crypto", "hexdigest", &["h"]),
     // ---- crypto (tickets #105/#762): KDFs + AEAD + constant-time compare ----
     // Parameter names and the trailing optionals are taken verbatim from each
     // function's own signature (its arity-error message), so they match the

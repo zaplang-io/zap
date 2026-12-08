@@ -3871,3 +3871,36 @@ def f():
         assert_code(&format!("{source}    {call}\n"), "ZAP4024");
     }
 }
+
+#[test]
+fn crypto_digest_keywords_bind_by_name() {
+    for algo in [
+        "md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_512", "blake2b",
+        "blake2s",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{algo}(data=b\"abc\")\n"
+        )));
+        assert_code(
+            &prog(&format!("    auto d = crypto.{algo}(input=b\"abc\")\n")),
+            "ZAP4023",
+        );
+        assert_code(
+            &prog(&format!(
+                "    auto d = crypto.{algo}(b\"abc\", data=b\"x\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+    let h = "    auto h = crypto.sha256_new()\n";
+    assert_ok(&prog(&format!(
+        "{h}    crypto.update(data=b\"abc\", h=h)\n    auto d = crypto.digest(h=h)\n    auto s = crypto.hexdigest(h=h)\n"
+    )));
+    for call in [
+        "update(handle=h, data=b\"x\")",
+        "digest(handle=h)",
+        "hexdigest(handle=h)",
+    ] {
+        assert_code(&prog(&format!("{h}    crypto.{call}\n")), "ZAP4023");
+    }
+}
