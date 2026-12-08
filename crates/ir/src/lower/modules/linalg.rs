@@ -224,28 +224,81 @@ fn lower(
         }
         // norm (#928): scalar f64. `ord` is optional; when omitted it lowers to a
         // NaN sentinel the runtime reads as "default" (2-norm / Frobenius).
+        // norm(x, ord=None, axis=None, keepdims=False) (#2133/#2136/#2146):
+        // numeric or string ("fro"/"nuc") ord; an int/tuple `axis` makes the
+        // result an array; `keepdims` is literal (it changes the rank).
         "norm" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err(err("linalg.norm expects (a) or (a, ord)"));
+            if args.is_empty() || args.len() > 4 {
+                return Err(err("linalg.norm expects (x[, ord, axis, keepdims])"));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
-            // `ord` omitted, or an explicit `None` (#2133, matching NumPy's
-            // `ord=None` default), lowers with `has_ord = 0` (the default norm).
-            // A supplied numeric `ord` (even an explicit `math.nan`) lowers with
-            // `has_ord = 1`, so the "default" signal can no longer collide with a
-            // user value (#2136 — the old NaN sentinel did).
-            let (ord, has_ord) = if args.len() == 2 && !matches!(args[1].value, ast::Expr::None(_))
-            {
-                let (o, ot) = lowerer.expr(&args[1].value)?;
-                (lowerer.coerce(o, ot, Ty::F64), 1i64)
-            } else {
-                (lowerer.fconst(Ty::F64, 0.0), 0i64)
-            };
+            let ndim = norm_input_rank(&at)?;
+            let r = lower_norm_family(
+                lowerer,
+                a,
+                ndim,
+                args.get(1),
+                args.get(2),
+                args.get(3),
+                f64::NAN, // default ord: the "no ord" sentinel (has_ord=0)
+                false,
+            )?;
+            Ok(Some(r))
+        }
+        // vector_norm(x, axis=None, keepdims=False, ord=2): a flattened vector
+        // norm (default ord 2) when no axis, else per-slice (#2146).
+        "vector_norm" => {
+            if args.is_empty() || args.len() > 4 {
+                return Err(err("linalg.vector_norm expects (x[, axis, keepdims, ord])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let ndim = norm_input_rank(&at)?;
+            let r = lower_norm_family(
+                lowerer,
+                a,
+                ndim,
+                args.get(3), // ord
+                args.get(1), // axis
+                args.get(2), // keepdims
+                2.0,         // default ord = 2
+                true,        // flatten the whole array when no axis
+            )?;
+            Ok(Some(r))
+        }
+        // matrix_norm(x, ord="fro", keepdims=False): a 2-D matrix norm (#2146).
+        "matrix_norm" => {
+            if args.is_empty() || args.len() > 3 {
+                return Err(err("linalg.matrix_norm expects (x[, ord, keepdims])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let ndim = norm_input_rank(&at)?;
+            // matrix_norm reduces the last two axes; a plain 2-D input with
+            // keepdims=False is the scalar matrix norm. Default ord "fro" is
+            // passed as the string so the runtime takes the Frobenius path.
+            let keepdims = parse_keepdims(args.get(2))?;
+            let (ord, has_ord, ord_str) = resolve_ord(lowerer, args.get(1), f64::NAN)?;
             let has = lowerer.iconst(Ty::I64, has_ord);
-            let d = lowerer.new_value(Ty::F64);
-            lowerer.throwing_call(Some(d), "zap_linalg_norm", vec![a, ord, has]);
-            Ok(Some((d, Ty::F64)))
+            if !keepdims {
+                let d = lowerer.new_value(Ty::F64);
+                lowerer.throwing_call(Some(d), "zap_linalg_norm", vec![a, ord, has, ord_str]);
+                return Ok(Some((d, Ty::F64)));
+            }
+            // keepdims on a 2-D -> (1,1) via the pair-axis reduction.
+            let a0 = lowerer.iconst(Ty::I64, ndim - 2);
+            let a1 = lowerer.iconst(Ty::I64, ndim - 1);
+            let na = lowerer.iconst(Ty::I64, 2);
+            let kd = lowerer.iconst(Ty::I64, 1);
+            let out = Ty::Array(Dtype::F64, ndim as u8);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(
+                Some(d),
+                "zap_linalg_norm_axis",
+                vec![a, ord, has, a0, a1, na, kd],
+            );
+            Ok(Some((d, out)))
         }
         "pinv" => {
             if args.is_empty() || args.len() > 4 {
@@ -476,6 +529,140 @@ fn uplo_str(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<Value, Lowe
             });
             Ok(d)
         }
+    }
+}
+
+/// Resolve a `norm`/`vector_norm`/`matrix_norm` `ord` argument into
+/// `(ord_f64, has_ord, ord_str_ptr)` for the runtime (#2146): a numeric ord ->
+/// `(value, 1, null)`; a string literal `"fro"`/`"nuc"` -> `(0, 0, <string>)`;
+/// absent / `None` -> `(default_f64, 0, null)`. The string literal survives the
+/// seam keyword-materialization path (pure literals are kept in place).
+fn resolve_ord(
+    lowerer: &mut FnLower,
+    arg: Option<&ast::Arg>,
+    default_f64: f64,
+) -> Result<(Value, i64, Value), LowerError> {
+    let null_str = {
+        let d = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::NullConst { dest: d });
+        d
+    };
+    match arg {
+        None => Ok((lowerer.fconst(Ty::F64, default_f64), 0, null_str)),
+        Some(x) => match &x.value {
+            ast::Expr::None(_) => Ok((lowerer.fconst(Ty::F64, default_f64), 0, null_str)),
+            ast::Expr::Str { .. } => {
+                let (s, _) = lowerer.expr(&x.value)?;
+                Ok((lowerer.fconst(Ty::F64, 0.0), 0, s))
+            }
+            _ => {
+                let (v, vt) = lowerer.expr(&x.value)?;
+                Ok((lowerer.coerce(v, vt, Ty::F64), 1, null_str))
+            }
+        },
+    }
+}
+
+/// Parse a literal `axis=` argument into `(axis0, axis1, naxis)` (#2146): an
+/// integer literal -> a single axis; a 2-tuple of integer literals -> a pair;
+/// absent / `None` -> `naxis = 0` (no axis). A non-literal axis is rejected (the
+/// result rank must be known at compile time).
+fn parse_axis(arg: Option<&ast::Arg>) -> Result<(i64, i64, i64), LowerError> {
+    match arg {
+        None => Ok((0, 0, 0)),
+        Some(x) => match &x.value {
+            ast::Expr::None(_) => Ok((0, 0, 0)),
+            ast::Expr::Tuple(elems, _) if elems.len() == 2 => {
+                let a0 = crate::lower::const_int_value(&elems[0]);
+                let a1 = crate::lower::const_int_value(&elems[1]);
+                match (a0, a1) {
+                    (Some(a0), Some(a1)) => Ok((a0, a1, 2)),
+                    _ => Err(err("linalg.norm: axis tuple must be integer literals")),
+                }
+            }
+            other => match crate::lower::const_int_value(other) {
+                Some(v) => Ok((v, 0, 1)),
+                None => Err(err(
+                    "linalg.norm: axis must be an integer or 2-tuple literal",
+                )),
+            },
+        },
+    }
+}
+
+/// Parse a literal `keepdims=` bool (#2146); non-literal is rejected (it changes
+/// the result rank). Absent / `None` -> false.
+fn parse_keepdims(arg: Option<&ast::Arg>) -> Result<bool, LowerError> {
+    match arg {
+        None => Ok(false),
+        Some(x) => match &x.value {
+            ast::Expr::Bool(b, _) => Ok(*b),
+            ast::Expr::None(_) => Ok(false),
+            _ => Err(err("linalg.norm: keepdims must be a literal True or False")),
+        },
+    }
+}
+
+/// Shared lowering for `norm` / `vector_norm` / `matrix_norm` (#2146). `ndim` is
+/// the input rank; `default_ord` is the ord used when omitted; `flatten_scalar`
+/// (vector_norm) sends the no-axis case to the flattened vector norm rather than
+/// the rank-aware scalar norm.
+fn lower_norm_family(
+    lowerer: &mut FnLower,
+    a: Value,
+    ndim: i64,
+    ord_arg: Option<&ast::Arg>,
+    axis_arg: Option<&ast::Arg>,
+    keepdims_arg: Option<&ast::Arg>,
+    default_ord: f64,
+    flatten_scalar: bool,
+) -> Result<(Value, Ty), LowerError> {
+    let (ord, has_ord, ord_str) = resolve_ord(lowerer, ord_arg, default_ord)?;
+    let (axis0, axis1, naxis) = parse_axis(axis_arg)?;
+    let keepdims = parse_keepdims(keepdims_arg)?;
+    let has = lowerer.iconst(Ty::I64, has_ord);
+    if naxis == 0 {
+        // Whole-array norm -> scalar f64.
+        let d = lowerer.new_value(Ty::F64);
+        if flatten_scalar {
+            lowerer.throwing_call(Some(d), "zap_linalg_vector_norm", vec![a, ord, has]);
+        } else {
+            lowerer.throwing_call(Some(d), "zap_linalg_norm", vec![a, ord, has, ord_str]);
+        }
+        return Ok((d, Ty::F64));
+    }
+    if ndim <= 0 {
+        return Err(err(
+            "linalg.norm: axis= requires a statically-ranked array operand",
+        ));
+    }
+    let result_rank = ndim - naxis + if keepdims { naxis } else { 0 };
+    if result_rank <= 0 {
+        // All axes reduced, no keepdims -> scalar.
+        let d = lowerer.new_value(Ty::F64);
+        lowerer.throwing_call(Some(d), "zap_linalg_norm", vec![a, ord, has, ord_str]);
+        return Ok((d, Ty::F64));
+    }
+    let a0 = lowerer.iconst(Ty::I64, axis0);
+    let a1 = lowerer.iconst(Ty::I64, axis1);
+    let na = lowerer.iconst(Ty::I64, naxis);
+    let kd = lowerer.iconst(Ty::I64, i64::from(keepdims));
+    let out = Ty::Array(Dtype::F64, result_rank as u8);
+    let d = lowerer.new_value(out);
+    lowerer.throwing_call(
+        Some(d),
+        "zap_linalg_norm_axis",
+        vec![a, ord, has, a0, a1, na, kd],
+    );
+    Ok((d, out))
+}
+
+/// The statically-known rank of a `norm`-family operand, or `0` if it is not a
+/// ranked array (an `axis` reduction then has no known result rank, #2146).
+fn norm_input_rank(t: &Ty) -> Result<i64, LowerError> {
+    match t {
+        Ty::Array(_, nd) => Ok(i64::from(*nd)),
+        _ => Ok(0),
     }
 }
 

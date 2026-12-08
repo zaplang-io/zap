@@ -2119,53 +2119,57 @@ static void *zap_linalg_pinv_herm_impl(ZapArray *a, int64_t n, double rel) {
  * 1/-1 -> max/min column Σ|·|, +inf/-inf -> max/min row Σ|·|, 2/-2 -> largest /
  * smallest singular value. `ord` is NaN when omitted. ('fro'/'nuc' string ords are
  * a follow-up; the default already gives Frobenius.) */
+/* Vector p-norm over `len` elements of `a` starting at `base` with step
+ * `stride` (#2146): the shared 1-D kernel, used both for a 1-D norm and for the
+ * per-slice reductions of an `axis` norm. ord: none/2 -> Euclidean, 0 -> count
+ * of non-zeros, 1 -> Σ|x|, ±inf -> max/min|x| (NaN propagates), p -> (Σ|x|^p)^(1/p). */
+static double zap_linalg_vnorm(ZapArray *a, int64_t base, int64_t stride, int64_t len,
+                               double ord, int none) {
+    if (none || ord == 2.0) {
+        double s = 0.0;
+        for (int64_t i = 0; i < len; i++) {
+            double v = mm_load_f(a, base + i * stride);
+            s += v * v;
+        }
+        return sqrt(s);
+    }
+    if (ord == 0.0) {
+        double cnt = 0.0;
+        for (int64_t i = 0; i < len; i++)
+            if (mm_load_f(a, base + i * stride) != 0.0)
+                cnt += 1.0;
+        return cnt;
+    }
+    if (ord == 1.0) {
+        double s = 0.0;
+        for (int64_t i = 0; i < len; i++)
+            s += fabs(mm_load_f(a, base + i * stride));
+        return s;
+    }
+    if (isinf(ord)) {
+        if (len == 0)
+            zap_linalg_err("linalg.norm: zero-size array has no max/min for an "
+                           "inf-order norm");
+        double best = (ord > 0) ? 0.0 : HUGE_VAL;
+        for (int64_t i = 0; i < len; i++) {
+            double v = fabs(mm_load_f(a, base + i * stride));
+            if (isnan(v))
+                return v;
+            if (ord > 0 ? (v > best) : (v < best))
+                best = v;
+        }
+        return best;
+    }
+    double s = 0.0;
+    for (int64_t i = 0; i < len; i++)
+        s += pow(fabs(mm_load_f(a, base + i * stride)), ord);
+    return pow(s, 1.0 / ord);
+}
+
 static double zap_linalg_norm_impl(ZapArray *a, double ord, int none, int64_t ndim,
                                    int64_t m, int64_t n) {
     if (ndim == 1) {
-        int64_t len = m;
-        if (none || ord == 2.0) {
-            double s = 0.0;
-            for (int64_t i = 0; i < len; i++) {
-                double v = mm_load_f(a, i);
-                s += v * v;
-            }
-            return sqrt(s); /* NaN input propagates through the sum */
-        }
-        /* ord == 0: number of non-zero elements (#2136; was pow(len, 1/0) == inf
-         * for 2+ elements). A NaN element counts as non-zero, as in NumPy. */
-        if (ord == 0.0) {
-            double cnt = 0.0;
-            for (int64_t i = 0; i < len; i++)
-                if (mm_load_f(a, i) != 0.0)
-                    cnt += 1.0;
-            return cnt;
-        }
-        if (ord == 1.0) {
-            double s = 0.0;
-            for (int64_t i = 0; i < len; i++)
-                s += fabs(mm_load_f(a, i)); /* NaN propagates */
-            return s;
-        }
-        if (isinf(ord)) {
-            /* Empty vector with +/-inf ord raises (NumPy: ValueError); the
-             * finite ords return 0 over an empty sum, handled above (#2136). */
-            if (len == 0)
-                zap_linalg_err("linalg.norm: zero-size array has no max/min for an "
-                               "inf-order norm");
-            double best = (ord > 0) ? 0.0 : HUGE_VAL;
-            for (int64_t i = 0; i < len; i++) {
-                double v = fabs(mm_load_f(a, i));
-                if (isnan(v))
-                    return v; /* NaN propagates (NumPy returns nan), was skipped */
-                if (ord > 0 ? (v > best) : (v < best))
-                    best = v;
-            }
-            return best;
-        }
-        double s = 0.0;
-        for (int64_t i = 0; i < len; i++)
-            s += pow(fabs(mm_load_f(a, i)), ord);
-        return pow(s, 1.0 / ord);
+        return zap_linalg_vnorm(a, 0, 1, m, ord, none);
     }
     /* matrix */
     if (none) {
@@ -2213,6 +2217,50 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int none, int64_t nd
     }
     zap_linalg_err("linalg.norm: unsupported matrix ord (use 1, -1, 2, -2, inf, -inf, or none)");
     return 0.0;
+}
+
+/* norm along an axis (#2146), 1-D / 2-D. A single axis on a 2-D array reduces
+ * that axis with the vector `ord`, giving the per-column (axis=0) or per-row
+ * (axis=1) norms (1-D, or 2-D with keepdims). A pair axis reduces the whole
+ * matrix with the matrix `ord`, a (1,1) keepdims array. A 1-D axis with keepdims
+ * is (1,). The rank-0 (scalar) cases are routed to the scalar norm by lowering. */
+static void *zap_linalg_norm_axis_impl(ZapArray *a, double ord, int none, int64_t ndim,
+                                       int64_t m, int64_t n, int64_t axis0, int64_t naxis,
+                                       int keepdims) {
+    if (ndim == 1) {
+        double v = zap_linalg_vnorm(a, 0, 1, m, ord, none);
+        ZapArray *res = (ZapArray *)zap_array_new(DTYPE_F64, 1);
+        arr_store_f(res, 0, v);
+        return res;
+    }
+    if (naxis == 2) {
+        double v = zap_linalg_norm_impl(a, ord, none, 2, m, n);
+        ZapArray *res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, 1);
+        zap_array_set_dim(res, 0, 1);
+        zap_array_set_dim(res, 1, 1);
+        arr_store_f(res, 0, v);
+        return res;
+    }
+    if (axis0 < 0)
+        axis0 += 2;
+    int64_t outlen = (axis0 == 0) ? n : m;
+    ZapArray *res;
+    if (keepdims) {
+        int64_t r = (axis0 == 0) ? 1 : m;
+        int64_t c = (axis0 == 0) ? n : 1;
+        res = (ZapArray *)zap_array_new_nd(DTYPE_F64, 2, r * c);
+        zap_array_set_dim(res, 0, r);
+        zap_array_set_dim(res, 1, c);
+    } else {
+        res = (ZapArray *)zap_array_new(DTYPE_F64, outlen);
+    }
+    for (int64_t k = 0; k < outlen; k++) {
+        /* axis=0: reduce down column k (stride n); axis=1: across row k (stride 1). */
+        double v = (axis0 == 0) ? zap_linalg_vnorm(a, k, n, m, ord, none)
+                                : zap_linalg_vnorm(a, k * n, 1, n, ord, none);
+        arr_store_f(res, k, v);
+    }
+    return res;
 }
 
 /* --- #2148: slogdet / svdvals / matrix_rank / cond (LAPACK-backed) --------- */
@@ -2760,21 +2808,101 @@ void *zap_linalg_lstsq_s(void *ap, void *bp, double rcond, int64_t has_rcond) {
     return NULL;
 #endif
 }
-double zap_linalg_norm(void *ap, double ord, int64_t has_ord) {
+/* Frobenius norm over every element (row-major contiguous): sqrt(Σ x²). Used for
+ * the default/`"fro"` matrix norm and NumPy's rank>2 flatten (#2146). */
+static double zap_linalg_frobenius_all(ZapArray *a) {
+    int64_t total = zap_array_count_of(a);
+    double s = 0.0;
+    for (int64_t i = 0; i < total; i++) {
+        double v = mm_load_f(a, i);
+        s += v * v;
+    }
+    return sqrt(s);
+}
+double zap_linalg_norm(void *ap, double ord, int64_t has_ord, void *ord_str) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
-    if (a->ndim != 1 && a->ndim != 2)
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
-                        zap_str_new("linalg.norm: a must be a 1-D or 2-D array", 41));
-    int64_t m = a->dims[0];
-    int64_t n = (a->ndim == 2) ? a->dims[1] : 1;
-    /* `has_ord == 0` is the default norm (2-norm / Frobenius); it is passed
-     * explicitly by the lowering so it cannot collide with a user `ord` of NaN
-     * (#2136). The matrix 2-norm needs a provider; the rest are provider-free. */
+    int64_t ndim = a->ndim;
+    /* String orders (#2146): "fro" (Frobenius, any rank) and "nuc" (nuclear =
+     * Σ singular values, 2-D). */
+    if (ord_str) {
+        ZapStr *os = (ZapStr *)ord_str;
+        if (os->len == 3 && memcmp(os->data, "fro", 3) == 0)
+            return zap_linalg_frobenius_all(a);
+        if (os->len == 3 && memcmp(os->data, "nuc", 3) == 0) {
+            if (ndim != 2)
+                zap_linalg_err("linalg.norm: 'nuc' order requires a 2-D matrix");
+            int64_t m = a->dims[0], n = a->dims[1], k = m < n ? m : n;
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_norm_impl(a, ord, has_ord == 0, a->ndim, m, n);
+            double *S = (double *)zap_buf((size_t)(k > 0 ? k : 1) * sizeof(double));
+            zap_linalg_singvals(a, m, n, S);
+            double s = 0.0;
+            for (int64_t i = 0; i < k; i++)
+                s += S[i];
+            return s;
+#else
+            zap_linalg_need_provider();
+            return 0.0;
+#endif
+        }
+        zap_linalg_err("linalg.norm: unsupported string order (use \"fro\" or \"nuc\")");
+    }
+    /* rank > 2 with the default order flattens to the Frobenius norm (NumPy). */
+    if (ndim != 1 && ndim != 2) {
+        if (has_ord == 0)
+            return zap_linalg_frobenius_all(a);
+        zap_linalg_err("linalg.norm: an explicit ord requires a 1-D or 2-D array "
+                       "(use axis= for a stacked norm)");
+    }
+    int64_t m = a->dims[0];
+    int64_t n = (ndim == 2) ? a->dims[1] : 1;
+    /* `has_ord == 0` is the default norm (2-norm / Frobenius); passed explicitly
+     * by the lowering so it cannot collide with a user `ord` of NaN (#2136). */
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_norm_impl(a, ord, has_ord == 0, ndim, m, n);
 #else
     (void)m;
     (void)n;
+    (void)ord;
+    (void)has_ord;
+    zap_linalg_need_provider();
+    return 0.0;
+#endif
+}
+void *zap_linalg_norm_axis(void *ap, double ord, int64_t has_ord, int64_t axis0,
+                           int64_t axis1, int64_t naxis, int64_t keepdims) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    (void)axis1; /* 2-D pair axis reduces both; the axis values are 0,1 */
+    if (a->ndim != 1 && a->ndim != 2)
+        zap_panic_typed(ZAP_EXC_LINALG_ERROR,
+                        zap_str_new("linalg.norm: axis norms support 1-D / 2-D arrays "
+                                    "(stacked N-D is #2140)",
+                                    54));
+    int64_t m = a->dims[0];
+    int64_t n = (a->ndim == 2) ? a->dims[1] : 1;
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_norm_axis_impl(a, ord, has_ord == 0, a->ndim, m, n, axis0, naxis,
+                                     (int)keepdims);
+#else
+    (void)ord;
+    (void)has_ord;
+    (void)axis0;
+    (void)naxis;
+    (void)keepdims;
+    (void)m;
+    (void)n;
+    zap_linalg_need_provider();
+    return NULL;
+#endif
+}
+/* vector_norm(x, ord=2): flatten the whole array to one vector and take its
+ * p-norm (#2146). (The axis form goes through zap_linalg_norm_axis.) */
+double zap_linalg_vector_norm(void *ap, double ord, int64_t has_ord) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t total = zap_array_count_of(a);
+#if defined(ZAP_HAVE_BLAS)
+    return zap_linalg_vnorm(a, 0, 1, total, ord, has_ord == 0);
+#else
+    (void)total;
     (void)ord;
     (void)has_ord;
     zap_linalg_need_provider();

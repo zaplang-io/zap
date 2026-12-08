@@ -79,6 +79,35 @@ fn is_numeric_scalar(t: &Ty) -> bool {
     ) || t.is_int()
 }
 
+/// Type-check a `norm` `ord`: numeric, `None`, or a string order (#2146). A
+/// string *literal* must be `"fro"` or `"nuc"`; a runtime string is accepted
+/// (the runtime validates it). A non-numeric, non-string value is rejected.
+fn expect_norm_ord(checker: &mut Checker, method: &str, arg: Option<&Arg>) {
+    if let Some(a) = arg {
+        if let zapc_syntax::ast::Expr::Str { value, .. } = &a.value {
+            if !matches!(value.as_str(), "fro" | "nuc") {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!("linalg.{method}(): a string ord must be \"fro\" or \"nuc\""),
+                    expr_span(&a.value),
+                );
+            }
+            return;
+        }
+        let t = checker.infer(&a.value);
+        if !is_numeric_scalar(&t) && !matches!(t, Ty::Str) && !is_none_literal(&a.value) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "linalg.{method}() expects a numeric ord, \"fro\"/\"nuc\", or None, found {}",
+                    t.display()
+                ),
+                expr_span(&a.value),
+            );
+        }
+    }
+}
+
 /// Type-check an optional numeric-or-`None` keyword argument (`rcond`/`rtol`),
 /// rejecting a concretely non-numeric, non-`None` value with `ZAP4024` (#2137).
 fn expect_numeric_or_none(checker: &mut Checker, method: &str, name: &str, arg: Option<&Arg>) {
@@ -117,36 +146,37 @@ fn expect_bool_arg(checker: &mut Checker, method: &str, name: &str, arg: Option<
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     // `norm` has an optional trailing `ord`: `norm(a)` or `norm(a, ord)` (#928).
-    if method == "norm" {
-        super::expect_argc_range(checker, "linalg", method, args, 1, 2, span);
+    // norm(x, ord=None, axis=None, keepdims=False) (#2133/#2146); vector_norm
+    // and matrix_norm share the ord/axis typing.
+    if matches!(method, "norm" | "vector_norm" | "matrix_norm") {
+        let max = if method == "matrix_norm" { 3 } else { 4 };
+        super::expect_argc_range(checker, "linalg", method, args, 1, max, span);
         expect_array_operand(checker, method, args, 0, "x");
-        // `ord` (#2133): numeric scalar or `None` (the default). A string order
-        // (`"fro"`/`"nuc"`) arrives with #2146 and is rejected until then.
-        if let Some(a) = args.get(1) {
-            let t = checker.infer(&a.value);
-            let ok = matches!(
-                t,
-                Ty::Unknown
-                    | Ty::Optional(_)
-                    | Ty::Bool
-                    | Ty::UntypedInt
-                    | Ty::UntypedFloat
-                    | Ty::Float64
-                    | Ty::Float32
-            ) || t.is_int()
-                || is_none_literal(&a.value);
-            if !ok {
-                checker.error(
-                    ErrorCode::ZAP4024,
-                    format!(
-                        "linalg.norm() expects a numeric 'ord' or None, found {}",
-                        t.display()
-                    ),
-                    expr_span(&a.value),
-                );
-            }
+        // ord position differs per function: norm/matrix_norm -> arg 1;
+        // vector_norm -> arg 3 (after axis, keepdims). axis/keepdims positions:
+        // norm (2,3); vector_norm (1,2); matrix_norm (-, 2).
+        let (ord_i, axis_i, keep_i): (usize, Option<usize>, Option<usize>) = match method {
+            "norm" => (1, Some(2), Some(3)),
+            "vector_norm" => (3, Some(1), Some(2)),
+            _ => (1, None, Some(2)), // matrix_norm
+        };
+        expect_norm_ord(checker, method, args.get(ord_i));
+        if let Some(ki) = keep_i {
+            expect_bool_arg(checker, method, "keepdims", args.get(ki));
         }
-        return Some(Ty::Float64);
+        // Result is `f64` with no axis, an array when `axis` is given (#2146).
+        // matrix_norm keeps its matrix result (f64, or an array with keepdims).
+        let has_axis = axis_i
+            .and_then(|i| args.get(i))
+            .is_some_and(|a| !is_none_literal(&a.value));
+        let has_keep = keep_i
+            .and_then(|i| args.get(i))
+            .is_some_and(|a| matches!(&a.value, zapc_syntax::ast::Expr::Bool(true, _)));
+        return Some(if has_axis || has_keep {
+            Ty::Unknown
+        } else {
+            Ty::Float64
+        });
     }
     // `lstsq(a, b, rcond=None)` (#2137): optional rank cutoff. Default (None)
     // uses NumPy 2.0's `eps * max(M, N) * σ_max`.

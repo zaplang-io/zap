@@ -217,6 +217,37 @@ def svd_reduced_rect():
     )
     print(u.shape[0], u.shape[1], len(s), vt.shape[0], vt.shape[1])
 
+def matrix_norm_fro():
+    print("== case: matrix_norm_fro ==")
+    print(str(linalg.matrix_norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]))))
+
+def norm_axis_cols():
+    print("== case: norm_axis_cols ==")
+    auto r = linalg.norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]), axis=0)
+    print(len(r), str(r[0]), str(r[1]))
+
+def norm_axis_rows():
+    print("== case: norm_axis_rows ==")
+    auto r = linalg.norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]), axis=1)
+    print(len(r), str(r[0]), str(r[1]))
+
+def norm_fro_str():
+    print("== case: norm_fro_str ==")
+    print(str(linalg.norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]), "fro")))
+
+def norm_keepdims():
+    print("== case: norm_keepdims ==")
+    auto r = linalg.norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]), axis=1, keepdims=True)
+    print(r.shape[0], r.shape[1], str(r[0, 0]), str(r[1, 0]))
+
+def norm_nuc_str():
+    print("== case: norm_nuc_str ==")
+    print(str(linalg.norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]), "nuc")))
+
+def vector_norm_flat():
+    print("== case: vector_norm_flat ==")
+    print(str(linalg.vector_norm(array[f64]([[3.0, 4.0], [6.0, 8.0]]))))
+
 def main():
     cholesky_upper()
     cond_diag()
@@ -235,10 +266,16 @@ def main():
     err_singular_la()
     err_singular_val()
     lstsq_default()
+    matrix_norm_fro()
     mpow_f64()
     mpow_int_exact()
     mpow_int_neg_raises()
+    norm_axis_cols()
+    norm_axis_rows()
+    norm_fro_str()
+    norm_keepdims()
     norm_matrix_nan()
+    norm_nuc_str()
     norm_ord0()
     norm_vec_empty_inf()
     norm_vec_nan()
@@ -251,3 +288,4 @@ def main():
     svdvals_basic()
     trace_int()
     trace_offset()
+    vector_norm_flat()

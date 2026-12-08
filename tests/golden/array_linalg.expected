@@ -34,14 +34,26 @@ singular-la
 singular-val
 == case: lstsq_default ==
 1 1.0 0.0
+== case: matrix_norm_fro ==
+11.180339887498949
 == case: mpow_f64 ==
 8.0 1.0
 == case: mpow_int_exact ==
 16677181699666569 1
 == case: mpow_int_neg_raises ==
 int-neg-raises
+== case: norm_axis_cols ==
+2 6.708203932499369 8.94427190999916
+== case: norm_axis_rows ==
+2 5.0 10.0
+== case: norm_fro_str ==
+11.180339887498949
+== case: norm_keepdims ==
+2 1 5.0 10.0
 == case: norm_matrix_nan ==
 nan
+== case: norm_nuc_str ==
+11.180339887498949
 == case: norm_ord0 ==
 2.0
 == case: norm_vec_empty_inf ==
@@ -66,3 +78,5 @@ nan
 5
 == case: trace_offset ==
 2.0
+== case: vector_norm_flat ==
+11.180339887498949

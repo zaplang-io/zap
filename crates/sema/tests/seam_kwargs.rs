@@ -4023,3 +4023,37 @@ fn linalg_2144_rejects_unknown_keyword() {
         "ZAP4023",
     );
 }
+
+// ---------------------------------------------------------------------------
+// linalg #2146 norm family keywords (norm/vector_norm/matrix_norm).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2146_norm_family_keywords() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [6.0, 8.0]])\n";
+    assert_ok(&prog(&format!("{m}    auto r = linalg.norm(m, axis=1)\n")));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.norm(m, axis=0, keepdims=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.norm(m, ord=\"fro\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.vector_norm(m, ord=1.0)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.vector_norm(x=m, axis=0)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto r = linalg.matrix_norm(m, keepdims=True)\n"
+    )));
+}
+
+#[test]
+fn linalg_2146_rejects_unknown_keyword() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [6.0, 8.0]])\n";
+    assert_code(
+        &prog(&format!("{m}    auto r = linalg.norm(m, axes=1)\n")),
+        "ZAP4023",
+    );
+}

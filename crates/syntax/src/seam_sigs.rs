@@ -741,7 +741,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "trace", &["x", "offset"]),
     ("linalg", "diagonal", &["x", "offset"]),
     ("linalg", "matrix_power", &["a", "n"]),
-    ("linalg", "norm", &["x", "ord"]),
+    // norm(x, ord, axis, keepdims); vector_norm(x, axis, keepdims, ord);
+    // matrix_norm(x, ord, keepdims) (#2146).
+    ("linalg", "norm", &["x", "ord", "axis", "keepdims"]),
+    ("linalg", "vector_norm", &["x", "axis", "keepdims", "ord"]),
+    ("linalg", "matrix_norm", &["x", "ord", "keepdims"]),
     // ---- tls (tickets #147/#488/#560): client/server TLS; ctx/capath/keyfile ----
     // optional trailing (Python `ssl` names; host/port/conn/n/data as in `net`).
     ("tls", "connect", &["host", "port", "ctx"]),
@@ -905,6 +909,18 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // `hermitian`, so each fills when a caller supplies only a later keyword.
     ("linalg", "svd", "full_matrices", SeamDefault::Bool(true)),
     ("linalg", "svd", "compute_uv", SeamDefault::Bool(true)),
+    // linalg norm family (#2146): interior optionals default so a later keyword
+    // (e.g. `norm(a, axis=1)`, `vector_norm(a, ord=1)`) binds past them.
+    ("linalg", "norm", "ord", SeamDefault::None),
+    ("linalg", "norm", "axis", SeamDefault::None),
+    ("linalg", "vector_norm", "axis", SeamDefault::None),
+    (
+        "linalg",
+        "vector_norm",
+        "keepdims",
+        SeamDefault::Bool(false),
+    ),
+    ("linalg", "matrix_norm", "ord", SeamDefault::None),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),

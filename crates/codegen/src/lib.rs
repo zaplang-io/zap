@@ -4052,10 +4052,30 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), f.into(), i.into()],
             Some(p.into()),
         );
-        // norm(a, ord, has_ord): `has_ord == 0` selects the default norm (so the
-        // signal can't collide with an explicit `ord` value such as NaN, #2136).
+        // norm(a, ord, has_ord, ord_str): `has_ord == 0` is the default norm;
+        // `ord_str` (a string ptr or null) carries "fro"/"nuc" (#2136/#2146).
         self.declare_rt(
             "zap_linalg_norm",
+            &[p.into(), f.into(), i.into(), p.into()],
+            Some(f.into()),
+        );
+        // norm_axis(a, ord, has_ord, axis0, axis1, naxis, keepdims) -> array (#2146).
+        self.declare_rt(
+            "zap_linalg_norm_axis",
+            &[
+                p.into(),
+                f.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+                i.into(),
+            ],
+            Some(p.into()),
+        );
+        // vector_norm(x, ord, has_ord) -> f64: flattened vector norm (#2146).
+        self.declare_rt(
+            "zap_linalg_vector_norm",
             &[p.into(), f.into(), i.into()],
             Some(f.into()),
         );
