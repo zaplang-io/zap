@@ -50,6 +50,20 @@ fn expect_one(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // The underscore-prefixed primitives (`_lex_new`, `_lex_next`, `_lex_name`,
+    // `_lex_value`, `_esc_text`, `_esc_attr`, `_join`) are the internal
+    // tokenizer/serializer seam the prelude DOM builders (`__xml_parse` /
+    // `__xml_build`) and the dumps walk drive. They take a raw, unchecked cursor
+    // handle and sidestep the public API's invariants: a hand-made "cursor" would
+    // make the C tokenizer read memory it does not own (the retained-interior-
+    // pointer hazard — #2115/#2166, the xml sibling of the json seam #1799). User
+    // code must not reach them. Outside a compiler-internal (prelude-origin) body,
+    // fall through to `None` so the registry raises the uniform "module 'xml' has
+    // no function '…'" error (ZAP3003), exactly as if the primitive did not exist
+    // (it does not, for user code).
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
     match method {
         // xml.parse(s: str|bytes) -> XmlElement (the DOM root).
         "parse" => {
