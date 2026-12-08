@@ -136,6 +136,49 @@ fn expect_context(checker: &mut Checker, func: &str, arg: &Arg, expected: &Ty) {
     }
 }
 
+pub(crate) fn hash_attr(name: &str) -> Option<Ty> {
+    match name {
+        "name" => Some(Ty::Str),
+        "digest_size" | "block_size" => Some(Ty::Int64),
+        _ => None,
+    }
+}
+
+pub(crate) fn check_hash_method(checker: &mut Checker, name: &str, args: &[Arg], span: Span) -> Ty {
+    match name {
+        "update" => {
+            let params = zapc_syntax::seam_sigs::seam_method_params("Hash", name)
+                .expect("Hash.update signature");
+            let args = super::bind_seam_args(checker, "Hash", name, params, args, span, false);
+            if let [data] = args.as_slice() {
+                expect_digest_data(checker, "Hash.update", data);
+            } else {
+                expect_argc(checker, "Hash", name, &args, 1, span);
+            }
+            Ty::Unit
+        }
+        "digest" | "hexdigest" | "copy" => {
+            expect_argc(checker, "Hash", name, args, 0, span);
+            match name {
+                "digest" => Ty::Bytes,
+                "hexdigest" => Ty::Str,
+                _ => HASH_CTX,
+            }
+        }
+        _ => {
+            for arg in args {
+                checker.infer(&arg.value);
+            }
+            checker.error(
+                ErrorCode::ZAP4080,
+                format!("Hash has no method '{name}'"),
+                span,
+            );
+            Ty::Unknown
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         // One-shot hashing: crypto.<algo>(data: str|bytes) -> str (hex digest).
@@ -160,7 +203,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // Streaming: crypto.<algo>_new() -> an opaque hash context.
         "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new" => {
-            expect_argc(checker, "crypto", method, args, 0, span);
+            if let [data] = args {
+                expect_digest_data(checker, method, data);
+            } else {
+                super::expect_argc_range(checker, "crypto", method, args, 0, 1, span);
+            }
             Some(HASH_CTX)
         }
         // crypto.update(handle, data): feed more input into a streaming handle.

@@ -622,7 +622,16 @@ mod tests {
         );
         let main = module.funcs.iter().find(|f| f.name == "main").unwrap();
         for (symbol, expected) in [
-            ("zap_crypto_new", Ty::Ptr),
+            (
+                "zap_crypto_new",
+                Ty::Struct(
+                    module
+                        .structs
+                        .iter()
+                        .position(|s| s.name == "$crypto_hash")
+                        .unwrap() as u32,
+                ),
+            ),
             ("zap_crypto_sha256", Ty::Ptr),
             ("zap_crypto_sha512", Ty::Ptr),
             ("zap_crypto_sha1", Ty::Ptr),
@@ -677,7 +686,8 @@ mod tests {
         }
         assert!(
             main.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
-                i, Inst::Call { dest: None, func, .. } if func == "zap_crypto_update"
+                i, Inst::Call { dest: None, func, .. } | Inst::Invoke { dest: None, func, .. }
+                    if func == "zap_crypto_update"
             )),
             "streaming update must remain void"
         );

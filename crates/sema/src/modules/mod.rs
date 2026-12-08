@@ -60,7 +60,7 @@ mod base64;
 mod bisect;
 mod collections;
 mod concurrent;
-mod crypto;
+pub(super) mod crypto;
 mod datetime;
 mod decimal;
 mod ffi;

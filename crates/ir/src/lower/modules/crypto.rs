@@ -31,8 +31,9 @@ const ALGO_SHA224: i64 = 5;
 /// Central result classification for every crypto runtime entry point. Missing
 /// registrations fail lowering instead of silently defaulting a byte buffer to
 /// Ptr. Opaque hash handles deliberately differ from actual bytes buffers.
-fn result_type(func: &str) -> Result<Ty, LowerError> {
+fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
     Ok(match func {
+        "zap_crypto_new" | "zap_crypto_hash_copy" => Ty::Struct(lowerer.ctx.hash_ctx_sid),
         "zap_crypto_digest"
         | "zap_crypto_hmac_sha256_raw"
         | "zap_crypto_rsa_sha1_sign"
@@ -84,7 +85,7 @@ fn result_type(func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_key_kind"
         | "zap_crypto_key_curve"
         | "zap_base64_encode"
-        | "zap_crypto_new" => Ty::Ptr,
+        | "zap_crypto_hash_name" => Ty::Ptr,
         "zap_crypto_rsa_sha256_verify"
         | "zap_crypto_rsa_sha384_verify"
         | "zap_crypto_rsa_sha512_verify"
@@ -96,7 +97,11 @@ fn result_type(func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_p521_sha512_verify"
         | "zap_crypto_ed25519_verify"
         | "zap_crypto_constant_time_eq" => Ty::I1,
-        "zap_crypto_key_bits" | "zap_crypto_key_is_private" | "zap_crypto_randbelow" => Ty::I64,
+        "zap_crypto_hash_digest_size"
+        | "zap_crypto_hash_block_size"
+        | "zap_crypto_key_bits"
+        | "zap_crypto_key_is_private"
+        | "zap_crypto_randbelow" => Ty::I64,
         "zap_crypto_update" | "zap_crypto_hmac_update" => Ty::Void,
         _ => return Err(err("unknown crypto runtime symbol in result-type table")),
     })
@@ -137,6 +142,10 @@ fn call_crypto(
             // CSPRNG-backed; they were already throwing for their ValueError paths.)
             | "zap_crypto_random_bytes"
             | "zap_crypto_token_hex"
+            | "zap_crypto_hash_copy"
+            | "zap_crypto_hash_name"
+            | "zap_crypto_hash_digest_size"
+            | "zap_crypto_hash_block_size"
             | "zap_crypto_update"
             | "zap_crypto_hexdigest"
             | "zap_crypto_digest"
@@ -159,11 +168,53 @@ fn call_crypto(
             | "zap_crypto_ed25519_private_key_pem"
             | "zap_base64_decode"
     );
-    Ok(match result_type(func)? {
+    Ok(match result_type(lowerer, func)? {
         Ty::I1 => call_bool(lowerer, func, args),
         Ty::Void => call_void(lowerer, func, args, throwing),
         ty => call_ret(lowerer, func, args, ty, throwing),
     })
+}
+
+pub(in crate::lower) fn lower_hash_attr(
+    lowerer: &mut FnLower,
+    handle: Value,
+    name: &str,
+) -> Result<(Value, Ty), LowerError> {
+    let symbol = match name {
+        "name" => "zap_crypto_hash_name",
+        "digest_size" => "zap_crypto_hash_digest_size",
+        "block_size" => "zap_crypto_hash_block_size",
+        _ => return Err(err("unknown hash attribute")),
+    };
+    call_crypto(lowerer, symbol, vec![handle])
+}
+
+pub(in crate::lower) fn lower_hash_method(
+    lowerer: &mut FnLower,
+    handle: Value,
+    name: &str,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    if name == "update" {
+        let params = zapc_syntax::seam_sigs::seam_method_params("Hash", name)
+            .expect("Hash.update signature");
+        let args = super::lower_seam_args(lowerer, "Hash", name, params, args)?;
+        let [data] = args.as_slice() else {
+            return Err(err("Hash.update requires data"));
+        };
+        let data = lower_digest_data(lowerer, data)?;
+        return call_crypto(lowerer, "zap_crypto_update", vec![handle, data]);
+    }
+    if !args.is_empty() {
+        return Err(err("hash method takes no arguments"));
+    }
+    let symbol = match name {
+        "digest" => "zap_crypto_digest",
+        "hexdigest" => "zap_crypto_hexdigest",
+        "copy" => "zap_crypto_hash_copy",
+        _ => return Err(err("unknown hash method")),
+    };
+    call_crypto(lowerer, symbol, vec![handle])
 }
 
 fn call_result1(
@@ -283,7 +334,15 @@ fn lower(
                 _ => ALGO_MD5,
             };
             let a = lowerer.iconst(Ty::I64, algo);
-            Ok(Some(call_crypto(lowerer, "zap_crypto_new", vec![a])?))
+            let data = args
+                .first()
+                .map(|arg| lower_digest_data(lowerer, arg))
+                .transpose()?;
+            let (handle, ty) = call_crypto(lowerer, "zap_crypto_new", vec![a])?;
+            if let Some(data) = data {
+                call_crypto(lowerer, "zap_crypto_update", vec![handle, data])?;
+            }
+            Ok(Some((handle, ty)))
         }
         // crypto.update(handle, data): mutate the handle in place (no result).
         "update" => {

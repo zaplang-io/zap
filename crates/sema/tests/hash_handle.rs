@@ -90,3 +90,39 @@ def check():
 "#;
     assert_eq!(diagnostics(src), ["ZAP3001"]);
 }
+
+#[test]
+fn hash_object_types_and_read_only_metadata() {
+    let src = r#"import crypto
+def check():
+    auto h = crypto.sha256_new(data=b"ab")
+    auto c = h.copy()
+    c.update(data=bytearray(b"c"))
+    bytes raw = c.digest()
+    str text = h.hexdigest()
+    str name = c.name
+    int64 d = h.digest_size
+    int64 b = h.block_size
+    assert h is not c
+"#;
+    assert_eq!(diagnostics(src), Vec::<String>::new());
+
+    for stmt in [
+        "h.update()",
+        "h.update(data=1)",
+        "h.update(input=b\"\")",
+        "h.digest(1)",
+        "h.hexdigest(1)",
+        "h.copy(1)",
+        "h.other()",
+        "auto x = h.other",
+        "h.name = \"md5\"",
+        "h.digest_size = 1",
+        "h.block_size = 1",
+        "h.digest_size += 1",
+    ] {
+        let src =
+            format!("import crypto\ndef check():\n    auto h = crypto.sha256_new()\n    {stmt}\n");
+        assert!(!diagnostics(&src).is_empty(), "{stmt}");
+    }
+}

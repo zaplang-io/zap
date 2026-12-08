@@ -713,6 +713,37 @@ void *zap_crypto_digest(void *handle) {
     return zap_str_new((const char *)out, (int64_t)n);
 }
 
+static const char *const zap_crypto_hash_names[] = {
+    [ZAP_CRY_SHA256] = "sha256",
+    [ZAP_CRY_SHA512] = "sha512",
+    [ZAP_CRY_SHA1] = "sha1",
+    [ZAP_CRY_MD5] = "md5",
+    [ZAP_CRY_SHA384] = "sha384",
+    [ZAP_CRY_SHA224] = "sha224",
+};
+
+void *zap_crypto_hash_copy(void *handle) {
+    zap_hash_ctx state = *zap_crypto_handle_ctx(handle);
+    ZapStr *result = zap_str_alloc((int64_t)sizeof(ZapHashHandle));
+    ZapHashHandle *copy = (ZapHashHandle *)(void *)result->data;
+    copy->tag = ZAP_CRYPTO_HASH_TAG;
+    copy->state = state;
+    return result;
+}
+
+void *zap_crypto_hash_name(void *handle) {
+    const char *name = zap_crypto_hash_names[zap_crypto_handle_ctx(handle)->algo];
+    return zap_str_new(name, (int64_t)strlen(name));
+}
+
+int64_t zap_crypto_hash_digest_size(void *handle) {
+    return (int64_t)zap_crypto_digest_len(zap_crypto_handle_ctx(handle)->algo);
+}
+
+int64_t zap_crypto_hash_block_size(void *handle) {
+    return (int64_t)zap_crypto_block_len(zap_crypto_handle_ctx(handle)->algo);
+}
+
 /* ---- HMAC (RFC 2104) ---- */
 static void zap_crypto_hmac(int algo, const uint8_t *key, size_t keylen,
                             const uint8_t *msg, size_t msglen, uint8_t *out) {

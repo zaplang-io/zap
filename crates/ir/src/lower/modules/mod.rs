@@ -22,7 +22,7 @@ mod argparse;
 mod base64;
 mod bisect;
 mod concurrent;
-mod crypto;
+pub(super) mod crypto;
 mod datetime;
 mod decimal;
 mod ffi;

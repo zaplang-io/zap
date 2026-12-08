@@ -1757,6 +1757,94 @@ def check_digest_buffers():
     assert hash.crc32c(bytearray()) == 0
     assert hash.crc32c(padded.view(1, 1)) == 0
 
+# CPython hashlib known answers for independently updated copies.
+def check_hash_objects():
+    bytes initial = b"ab"
+
+    auto md5 = crypto.md5_new(data=initial.view())
+    auto md5_copy = md5.copy()
+    assert md5 is not md5_copy
+    assert md5.name == "md5"
+    assert md5.digest_size == 16
+    assert md5.block_size == 64
+    assert md5.hexdigest() == "187ef4436122d1cc2f40dc2b92f0eba0"
+    md5.update(data=b"c")
+    assert md5_copy.hexdigest() == "187ef4436122d1cc2f40dc2b92f0eba0"
+    md5_copy.update(bytearray(b"d"))
+    assert md5.digest().hex() == "900150983cd24fb0d6963f7d28e17f72"
+    assert md5_copy.hexdigest() == "4911e516e5aa21d327512e0c8b197616"
+    assert md5.hexdigest() == crypto.hexdigest(md5)
+
+    auto sha1 = crypto.sha1_new(data=initial.view())
+    auto sha1_copy = sha1.copy()
+    assert sha1 is not sha1_copy
+    assert sha1.name == "sha1"
+    assert sha1.digest_size == 20
+    assert sha1.block_size == 64
+    assert sha1.hexdigest() == "da23614e02469a0d7c7bd1bdab5c9c474b1904dc"
+    sha1.update(data=b"c")
+    assert sha1_copy.hexdigest() == "da23614e02469a0d7c7bd1bdab5c9c474b1904dc"
+    sha1_copy.update(bytearray(b"d"))
+    assert sha1.digest().hex() == "a9993e364706816aba3e25717850c26c9cd0d89d"
+    assert sha1_copy.hexdigest() == "cb4cc28df0fdbe0ecf9d9662e294b118092a5735"
+    assert sha1.hexdigest() == crypto.hexdigest(sha1)
+
+    auto sha224 = crypto.sha224_new(data=initial.view())
+    auto sha224_copy = sha224.copy()
+    assert sha224 is not sha224_copy
+    assert sha224.name == "sha224"
+    assert sha224.digest_size == 28
+    assert sha224.block_size == 64
+    assert sha224.hexdigest() == "db3cda86d4429a1d39c148989566b38f7bda0156296bd364ba2f878b"
+    sha224.update(data=b"c")
+    assert sha224_copy.hexdigest() == "db3cda86d4429a1d39c148989566b38f7bda0156296bd364ba2f878b"
+    sha224_copy.update(bytearray(b"d"))
+    assert sha224.digest().hex() == "23097d223405d8228642a477bda255b32aadbce4bda0b3f7e36c9da7"
+    assert sha224_copy.hexdigest() == "9a7b7e67edba75ffa6c9f139c319ca3b5e9cf99cb36979d3c33bf2c8"
+    assert sha224.hexdigest() == crypto.hexdigest(sha224)
+
+    auto sha256 = crypto.sha256_new(data=initial.view())
+    auto sha256_copy = sha256.copy()
+    assert sha256 is not sha256_copy
+    assert sha256.name == "sha256"
+    assert sha256.digest_size == 32
+    assert sha256.block_size == 64
+    assert sha256.hexdigest() == "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+    sha256.update(data=b"c")
+    assert sha256_copy.hexdigest() == "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603"
+    sha256_copy.update(bytearray(b"d"))
+    assert sha256.digest().hex() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_copy.hexdigest() == "a52d159f262b2c6ddb724a61840befc36eb30c88877a4030b65cbe86298449c9"
+    assert sha256.hexdigest() == crypto.hexdigest(sha256)
+
+    auto sha384 = crypto.sha384_new(data=initial.view())
+    auto sha384_copy = sha384.copy()
+    assert sha384 is not sha384_copy
+    assert sha384.name == "sha384"
+    assert sha384.digest_size == 48
+    assert sha384.block_size == 128
+    assert sha384.hexdigest() == "c7be03ba5bcaa384727076db0018e99248e1a6e8bd1b9ef58a9ec9dd4eeebb3f48b836201221175befa74ddc3d35afdd"
+    sha384.update(data=b"c")
+    assert sha384_copy.hexdigest() == "c7be03ba5bcaa384727076db0018e99248e1a6e8bd1b9ef58a9ec9dd4eeebb3f48b836201221175befa74ddc3d35afdd"
+    sha384_copy.update(bytearray(b"d"))
+    assert sha384.digest().hex() == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    assert sha384_copy.hexdigest() == "5d15bcebb965fa77926c23471c96e3a326b363f5f105c3ef17cfd033b9734fa46556f81a26bb3044d2dda50481325ef7"
+    assert sha384.hexdigest() == crypto.hexdigest(sha384)
+
+    auto sha512 = crypto.sha512_new(data=initial.view())
+    auto sha512_copy = sha512.copy()
+    assert sha512 is not sha512_copy
+    assert sha512.name == "sha512"
+    assert sha512.digest_size == 64
+    assert sha512.block_size == 128
+    assert sha512.hexdigest() == "2d408a0717ec188158278a796c689044361dc6fdde28d6f04973b80896e1823975cdbf12eb63f9e0591328ee235d80e9b5bf1aa6a44f4617ff3caf6400eb172d"
+    sha512.update(data=b"c")
+    assert sha512_copy.hexdigest() == "2d408a0717ec188158278a796c689044361dc6fdde28d6f04973b80896e1823975cdbf12eb63f9e0591328ee235d80e9b5bf1aa6a44f4617ff3caf6400eb172d"
+    sha512_copy.update(bytearray(b"d"))
+    assert sha512.digest().hex() == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    assert sha512_copy.hexdigest() == "1a9840c27a5cf22dab060cdd8a83da2b0fbcb1aeb52d4f9d3894b639083e205a5ab3f6afaeeb21b8e99b5e0fe93daafaabeef274da5d6eadcc9db36e5b6f64c4"
+    assert sha512.hexdigest() == crypto.hexdigest(sha512)
+
 def main():
     print("== case: crypto_aead ==")
     c0_main()
@@ -1807,3 +1895,4 @@ def main():
     print("== case: crypto_token_urlsafe ==")
     c23_main()
     check_digest_buffers()
+    check_hash_objects()

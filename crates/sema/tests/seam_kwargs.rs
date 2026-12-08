@@ -3937,3 +3937,22 @@ fn digest_input_accepts_only_text_and_byte_buffers() {
     ));
     assert_code(&prog("    hash.crc32c(input=b\"abc\")\n"), "ZAP4023");
 }
+
+#[test]
+fn crypto_hash_object_keywords() {
+    for algo in ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"] {
+        assert_ok(&prog(&format!(
+            "    auto h = crypto.{algo}_new(data=b\"ab\")\n    h.update(data=b\"c\")\n"
+        )));
+        assert_code(
+            &prog(&format!("    auto h = crypto.{algo}_new(input=b\"ab\")\n")),
+            "ZAP4023",
+        );
+        assert_code(
+            &prog(&format!(
+                "    auto h = crypto.{algo}_new(usedforsecurity=False)\n"
+            )),
+            "ZAP4023",
+        );
+    }
+}
