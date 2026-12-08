@@ -1,0 +1,58 @@
+== case: cond_diag ==
+4.0
+== case: det_basic ==
+-2.0
+8.0
+== case: det_stable_big ==
+1.0
+== case: det_stable_small ==
+0.9999999999999998
+== case: diagonal_main ==
+2 1 4
+2 2.0 6.0
+== case: empty_det ==
+1.0
+== case: empty_eigvalsh ==
+0
+== case: empty_inv ==
+0 0
+== case: empty_pinv ==
+3 0
+== case: empty_svd ==
+0 0 0 0 0
+== case: err_nonfinite_eig ==
+rejected-nan
+== case: err_singular_la ==
+singular-la
+== case: err_singular_val ==
+singular-val
+== case: lstsq_default ==
+1 1.0 0.0
+== case: mpow_f64 ==
+8.0 1.0
+== case: mpow_int_exact ==
+16677181699666569 1
+== case: mpow_int_neg_raises ==
+int-neg-raises
+== case: norm_matrix_nan ==
+nan
+== case: norm_ord0 ==
+2.0
+== case: norm_vec_empty_inf ==
+empty-inf-raises
+== case: norm_vec_nan ==
+nan
+== case: pinv_hermitian ==
+0.5 0.25
+== case: rank_deficient ==
+1
+== case: rank_full ==
+2
+== case: slogdet_basic ==
+1.0 0.6931471805599455
+== case: svdvals_basic ==
+2 2.9999999999999996 2.0000000000000004
+== case: trace_int ==
+5
+== case: trace_offset ==
+2.0
