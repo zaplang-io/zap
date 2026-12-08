@@ -738,6 +738,22 @@ closed_pattern ::= "_"
                                                     single undotted name is the capture
                                                     above, not a value pattern. *)
                 | dotted_name "(" [ pat_arg { "," pat_arg } ] ")"
+                | type IDENT                     (* type-switch arm over an `Any`
+                                                    scrutinee (#2158, ADR
+                                                    decisions/lang/2158-any-type-switch.md):
+                                                    `case T b:` matches when the
+                                                    `Any` holds a `T` and binds
+                                                    `b : T` (the unboxed value);
+                                                    `b` is `_` to discard it. `type`
+                                                    is any type the `as` cast admits
+                                                    (`int64`, `str`, `Circle`,
+                                                    `list[int64]`, `mod.Widget`). The
+                                                    parser (parse_closed_pattern ->
+                                                    try_type_pattern) commits to this
+                                                    only when a bare binding IDENT
+                                                    follows the type, so a bare
+                                                    capture / dotted value pattern /
+                                                    struct pattern above still win. *)
                 | "[" [ seq_pat { "," seq_pat } ] "]"
                 | "(" [ pattern { "," pattern } ] ")"
                 | "comptime" IDENT "in" expr [ "as" IDENT ] ;

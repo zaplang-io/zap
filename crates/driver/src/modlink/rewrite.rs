@@ -798,6 +798,10 @@ impl Rewriter<'_> {
                 }
             }
             Pattern::As { pattern, .. } => self.pattern(pattern, locals),
+            // #2158: rewrite the type-switch arm's type reference (an imported
+            // type `alias.T` or an own type gets prefixed); the binding is a
+            // local, not rewritten.
+            Pattern::Type { ty, .. } => self.ty(ty, locals),
             // #1374: rewrite imported names in the comptime iterator expression;
             // the loop var and payload binding are locals, not rewritten.
             Pattern::ComptimeVariants { iter, .. } => self.expr(iter, locals),
@@ -1087,6 +1091,14 @@ fn collect_pattern_bindings(p: &Pattern, s: &mut HashSet<String>) {
             collect_pattern_bindings(pattern, s);
             s.insert(name.clone());
         }
+        // #2158: a type-switch arm binds its (non-`_`) binding name.
+        Pattern::Type {
+            binding: Some(name),
+            ..
+        } => {
+            s.insert(name.clone());
+        }
+        Pattern::Type { binding: None, .. } => {}
         // #1374: the comptime loop variable and the optional payload handle are
         // locals introduced by the arm.
         Pattern::ComptimeVariants { loop_var, bind, .. } => {

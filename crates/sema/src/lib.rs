@@ -8361,6 +8361,26 @@ impl Checker {
                         }
                     }
                 }
+                // #2158: an `Any` type-switch is not statically exhaustive-
+                // checkable (the set of boxable runtime types is open), so a
+                // missing case falls through as a no-op rather than erroring. But
+                // dropping to a silent no-op is a footgun, so a type-switch with
+                // no `_` arm earns a default-on advisory warning (ZAP5084),
+                // suppressible with `# noqa` — the ADR's explicit footgun-triage
+                // decision (teeth without a wall, like ZAP5141/ZAP5142).
+                if matches!(scrut, Ty::Any)
+                    && !has_catch_all
+                    && arms.iter().any(|a| arm_has_type_pattern(&a.pattern))
+                {
+                    self.warn(
+                        ErrorCode::ZAP5084,
+                        "this `Any` type-switch has no `case _:` arm; a value whose type \
+                         matches no case silently falls through (add `case _:`, \
+                         ADR 2158)"
+                            .to_string(),
+                        *span,
+                    );
+                }
             }
             Stmt::Select { cases, span } => {
                 // D-0031: at least one case, at most one `default`; each case is a
@@ -18712,6 +18732,63 @@ impl Checker {
                 self.declare(name, scrut.clone(), *span);
                 (covered, catch_all)
             }
+            Pattern::Type { ty, binding, span } => {
+                // A type-switch arm `case T b:` over an `Any` scrutinee (#2158,
+                // ADR decisions/lang/2158-any-type-switch.md). It dispatches on
+                // the `Any`'s runtime descriptor and binds `b : T` (the unboxed
+                // value); it is sugar over `isinstance(x, T)` + `x as T` (#1727).
+                let target = self.resolve_type(ty);
+                match &scrut {
+                    Ty::Any => {
+                        // `case T b:` is admissible iff `b = x as T` is — the same
+                        // `any_boxable` rule and ZAP4093 code as the checked
+                        // downcast (#1727). A non-boxable `T` (tier-1 enum,
+                        // interface, …) can never be the runtime type of a boxed
+                        // `Any`, so it is a hard error, not a lint.
+                        if !self.any_boxable(&target) {
+                            let msg = if self.is_tier1_enum(&target) {
+                                format!(
+                                    "a type-switch `case {}:` can never match: a tier-1 enum \
+                                     is not a type an `Any` can hold yet (#2158/#1727)",
+                                    target.display()
+                                )
+                            } else {
+                                format!(
+                                    "a type-switch `case {}:` can never match: it is not a \
+                                     type an `Any` can hold (#2158/#1727)",
+                                    target.display()
+                                )
+                            };
+                            self.error(ErrorCode::ZAP4093, msg, type_span(ty));
+                        }
+                    }
+                    // An `Unknown`/`Py` (unchecked/dynamic) scrutinee: no static
+                    // descriptor, typed loosely like every other pattern over
+                    // `Unknown`. No diagnostic.
+                    Ty::Unknown | Ty::Py => {}
+                    other => {
+                        // A concrete, statically-known scrutinee: a type-switch is
+                        // dead code or a mistake (ZAP5083), the statically-
+                        // decidable reasoning of ZAP5142.
+                        self.error(
+                            ErrorCode::ZAP5083,
+                            format!(
+                                "a type-switch `case {}:` needs an `Any` scrutinee, but the \
+                                 matched value has type {} (#2158)",
+                                target.display(),
+                                other.display()
+                            ),
+                            *span,
+                        );
+                    }
+                }
+                // Declare the binding (unless `_`) with the target type, so the
+                // arm body type-checks even on the error paths above (no cascade).
+                if let Some(name) = binding {
+                    self.declare(name, target, *span);
+                }
+                (Vec::new(), false)
+            }
             Pattern::ComptimeVariants {
                 loop_var,
                 bind,
@@ -18857,6 +18934,18 @@ impl Checker {
             };
             self.check_pattern(&a.pattern, &fty);
         }
+    }
+}
+
+// Does this arm pattern contain a type-switch arm (`case T b:`, #2158),
+// looking through `as`/`|` wrappers? Used to scope the ZAP5084 no-`_`-arm
+// advisory to genuine type-switches.
+fn arm_has_type_pattern(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Type { .. } => true,
+        Pattern::As { pattern, .. } => arm_has_type_pattern(pattern),
+        Pattern::Or(ps, _) => ps.iter().any(arm_has_type_pattern),
+        _ => false,
     }
 }
 

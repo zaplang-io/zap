@@ -943,6 +943,19 @@ pub enum Pattern {
         name: String,
         span: Span,
     },
+    /// `case T binding:` — a **type-switch** arm over an `Any` scrutinee (#2158,
+    /// ADR `decisions/lang/2158-any-type-switch.md`). Matches when the `Any`'s
+    /// runtime type descriptor is `ty`'s, binding `binding` to the unboxed `ty`
+    /// value in the arm body and guard. `binding` is `None` for `case T _:`
+    /// (match the type, discard the value). It is sugar over an `isinstance(x,
+    /// T)` plus `x as T`, reusing the #1727 descriptor-compare and unbox — no new
+    /// runtime. The two-identifier spelling (`Circle c`) is what distinguishes it
+    /// from a bare capture (`Circle`) or a struct/variant pattern (`Circle(r)`).
+    Type {
+        ty: Type,
+        binding: Option<String>,
+        span: Span,
+    },
     /// `case comptime <loop_var> in <iter> [as <bind>]:` — a **comptime-generated
     /// set of variant arms** (#1374, epic #1371, decision #1372). Used inside a
     /// `@derivable` generator's `match value:` over an enum: `iter` is a comptime

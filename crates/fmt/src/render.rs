@@ -509,6 +509,10 @@ pub fn pattern_str(p: &Pattern) -> String {
             None => "*".to_string(),
         },
         Pattern::As { pattern, name, .. } => format!("{} as {name}", pattern_str(pattern)),
+        // #2158: a type-switch arm `case T binding:` (binding `_` when absent).
+        Pattern::Type { ty, binding, .. } => {
+            format!("{} {}", type_str(ty), binding.as_deref().unwrap_or("_"))
+        }
         Pattern::ComptimeVariants {
             loop_var,
             iter,

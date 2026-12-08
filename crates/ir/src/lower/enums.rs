@@ -450,6 +450,12 @@ impl<'a> FnLower<'a> {
             }
             // A sequence pattern matches only a list value.
             Pattern::Sequence(..) => !matches!(sty, Ty::List(_)),
+            // #2158: a type-switch arm `case T b:` dispatches on an `Any`'s
+            // runtime descriptor, so it is dead against any non-`Any` scrutinee
+            // (sema rejects that with ZAP5083, but dropping the arm here keeps a
+            // stray `AnyGetDesc` off a non-`Any` value out of the IR on the host
+            // path too).
+            Pattern::Type { .. } => sty != Ty::Struct(self.ctx.any_sid),
             _ => false,
         }
     }
@@ -617,6 +623,44 @@ impl<'a> FnLower<'a> {
                 args,
                 span: _,
             } => self.variant_cond(sv, sty, path, args.as_deref()),
+            Pattern::Type { ty, .. } => {
+                // #2158: a type-switch arm over an `Any`. Compare the boxed
+                // value's runtime descriptor against the arm type's canonical
+                // descriptor — pointer identity *is* type identity within the AOT
+                // binary (ADR #7) — reusing the #1727 unbox primitives. Never a
+                // catch-all. A mis-scrutineed arm (sema rejects a non-`Any`
+                // scrutinee) can never match; `pattern_statically_dead` normally
+                // drops it before we get here.
+                let any_ty = Ty::Struct(self.ctx.any_sid);
+                if sty != any_ty {
+                    return Ok((self.bconst(false), false));
+                }
+                let target = resolve_ty(ty, &self.ctx.tyenv())?;
+                let desc = any_desc_for_ty(&target).ok_or_else(|| {
+                    err(format!(
+                        "type-switch `case {target:?}` is not a type an `Any` can hold \
+                         (sema should have rejected this) (#2158)"
+                    ))
+                })?;
+                let actual = self.new_value(Ty::Ptr);
+                self.emit(Inst::AnyGetDesc {
+                    dest: actual,
+                    any: sv,
+                });
+                let expected = self.new_value(Ty::Ptr);
+                self.emit(Inst::AnyDescOf {
+                    dest: expected,
+                    desc,
+                });
+                let out = self.new_value(Ty::I1);
+                self.emit(Inst::ICmp {
+                    dest: out,
+                    pred: CmpPred::Eq,
+                    lhs: actual,
+                    rhs: expected,
+                });
+                Ok((out, false))
+            }
             Pattern::Tuple(patterns, _) => {
                 let Ty::Struct(sid) = sty else {
                     return Ok((self.bconst(false), false));
@@ -946,6 +990,34 @@ impl<'a> FnLower<'a> {
                 "internal error: a comptime-variants match arm reached lowering; \
                  monomorphization should have expanded it (#1374)",
             )),
+            Pattern::Type { ty, binding, .. } => {
+                // #2158: bind `binding` to the unboxed `T` value. `pattern_cond`
+                // has already proven the descriptor matches on this arm, so
+                // `AnyGetData` reads the payload word as `T` (an inline-scalar
+                // load or a heap-pointer read, mirroring the box, #1725). `_`
+                // (binding `None`) matches the type and discards the value.
+                let Some(name) = binding else { return Ok(()) };
+                if sty != Ty::Struct(self.ctx.any_sid) {
+                    return Ok(());
+                }
+                let target = resolve_ty(ty, &self.ctx.tyenv())?;
+                let desc = any_desc_for_ty(&target).ok_or_else(|| {
+                    err(format!(
+                        "type-switch `case {target:?}` is not a type an `Any` can hold \
+                         (sema should have rejected this) (#2158)"
+                    ))
+                })?;
+                let out = self.new_value(target);
+                self.emit(Inst::AnyGetData {
+                    dest: out,
+                    any: sv,
+                    desc,
+                });
+                let slot = self.alloca(target);
+                self.store(slot, out);
+                self.declare(name, slot, target);
+                Ok(())
+            }
             Pattern::Tuple(patterns, _) => {
                 let Ty::Struct(sid) = sty else {
                     return Ok(());
