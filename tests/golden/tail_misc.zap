@@ -633,7 +633,6 @@ def check_choice_value_semantics():
     assert len(crypto.choice(nested)) == 2
 
 def c13_main():
-    check_choice_value_semantics()
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
     int64 total = 0
@@ -676,6 +675,18 @@ def c13_main():
         print(1)
     else:
         print(0)
+
+    check_choice_value_semantics()
+
+    int64 lo = -9223372036854775807 - 1
+    int64 hi = 9223372036854775807
+    assert random.randint(lo, lo) == lo
+    assert random.randint(hi, hi) == hi
+    assert random.randint(-1, hi) >= -1
+    random.seed(42)
+    int64 whole = random.randint(lo, hi)
+    random.seed(42)
+    assert random.randint(lo, hi) == whole
 
 # === case: regex_global ===
 # Golden fixture: global regex match `=~ m/.../g` yields an *iterable* of match

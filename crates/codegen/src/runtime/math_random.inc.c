@@ -931,14 +931,18 @@ int64_t zap_random_randint(int64_t a, int64_t b) {
         const char *m = "random.randint(a, b) requires a <= b";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
-    uint64_t span = (uint64_t)(b - a) + 1ULL; /* inclusive, wrap-safe */
+    uint64_t span = (uint64_t)b - (uint64_t)a + 1ULL; /* inclusive, wrap-safe */
     zap_np_lock(&zap_rng_mu);
     zap_rng_ensure_locked();
     uint64_t off = (span == 0ULL) /* a..b spans the full int64 width */
                        ? zap_rng_next_locked()
                        : zap_rng_bounded_locked(span);
     zap_np_unlock(&zap_rng_mu);
-    return (int64_t)((uint64_t)a + off);
+    uint64_t bits = (uint64_t)a + off;
+    if (bits <= (uint64_t)INT64_MAX) {
+        return (int64_t)bits;
+    }
+    return INT64_MIN + (int64_t)(bits - (UINT64_C(1) << 63));
 }
 
 /* A random valid index into a non-empty list (backs `random.choice`). */
