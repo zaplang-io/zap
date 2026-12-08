@@ -49,6 +49,12 @@ typedef struct {
 
 /* Public runtime ABI (subset) — defined in zaprt.c. */
 extern void *zap_str_new(const char *data, int64_t len);
+extern int64_t zap_str_len(void *s);
+/* random (#1814) */
+extern void *zap_random_new(int64_t system);
+extern void zap_random_seed(void *handle, int64_t n);
+extern double zap_random_f64(void *handle);
+extern void *zap_random_randbytes(void *handle, int64_t n);
 /* os / env */
 extern void *zap_os_getcwd(void);
 extern void zap_os_setenv(void *name, void *val);
