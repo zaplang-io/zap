@@ -13,10 +13,14 @@
 //!
 //! Dispatch: the NumPy-only method names always take the handle path; the four
 //! names shared with the Python surface (`random`/`uniform`/`choice`/`shuffle`)
-//! take it when their first argument lowers to a `Ptr` (the handle).
+//! take it when their first positional argument is the opaque Generator.
 
 use zapc_syntax::ast;
+use zapc_syntax::seam_sigs::{
+    random_generator_option, random_has_generator_overload, seam_method_params,
+};
 
+use super::support::{call_ret, call_void};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -25,25 +29,6 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "random",
     lower,
 };
-
-/// NumPy-only method names (always the `Generator` surface).
-fn is_numpy_only(method: &str) -> bool {
-    matches!(
-        method,
-        "default_rng"
-            | "integers"
-            | "standard_normal"
-            | "normal"
-            | "standard_exponential"
-            | "exponential"
-            | "standard_gamma"
-            | "gamma"
-            | "beta"
-            | "poisson"
-            | "binomial"
-            | "permutation"
-    )
-}
 
 /// The positional (unnamed) argument expressions, in order.
 fn positional(args: &[ast::Arg]) -> Vec<&ast::Expr> {
@@ -68,7 +53,8 @@ fn lower(
     // default_rng: construct a handle (no generator argument).
     if method == "default_rng" {
         let pos = positional(args);
-        let d = lowerer.new_value(Ty::Ptr);
+        let ty = Ty::Struct(lowerer.ctx.random_generator_sid);
+        let d = lowerer.new_value(ty);
         if pos.is_empty() {
             lowerer.emit(Inst::Call {
                 dest: Some(d),
@@ -84,39 +70,86 @@ fn lower(
                 args: vec![seed],
             });
         }
-        return Ok(Some((d, Ty::Ptr)));
+        return Ok(Some((d, ty)));
     }
-    // Python-only names (no NumPy overload): handled by the legacy path.
-    if matches!(method, "seed" | "randint") {
-        return lower_python(lowerer, method, args);
-    }
-    // Other NumPy-only draws: the generator is positional[0].
-    if is_numpy_only(method) {
-        let pos = positional(args);
-        let g = lowerer.expr(pos[0])?.0;
-        return lower_numpy(lowerer, method, args, g);
-    }
-    // Overloaded names: random / uniform / choice / shuffle.
-    let pos = positional(args);
-    if pos.is_empty() {
-        // random() — the Python 0-arg module generator.
-        if method == "random" {
-            let d = lowerer.new_value(Ty::F64);
-            lowerer.emit(Inst::Call {
-                dest: Some(d),
-                func: "zap_random_f64".to_string(),
-                args: vec![],
-            });
-            return Ok(Some((d, Ty::F64)));
+    if matches!(method, "Random" | "SystemRandom") {
+        let system = method == "SystemRandom";
+        let sid = if system {
+            lowerer.ctx.random_system_sid
+        } else {
+            lowerer.ctx.random_instance_sid
+        };
+        let mode = lowerer.iconst(Ty::I64, i64::from(system));
+        let (rng, ty) = call_ret(
+            lowerer,
+            "zap_random_new",
+            vec![mode],
+            Ty::Struct(sid),
+            false,
+        );
+        if !system {
+            lower_seed(lowerer, rng, args.first())?;
         }
-        return Err(err(format!("random.{method}: missing arguments")));
+        return Ok(Some((rng, ty)));
     }
-    // Lower the first positional ONCE; a Ptr means the NumPy `Generator` path.
-    let (a0, t0) = lowerer.expr(pos[0])?;
-    if matches!(t0, Ty::Ptr) {
-        return lower_numpy(lowerer, method, args, a0);
+    let numpy_params = seam_method_params("random.Generator", method);
+    if numpy_params.is_none() {
+        let rng = module_generator(lowerer);
+        return lower_python(lowerer, method, args, rng);
     }
-    lower_python_overloaded(lowerer, method, args, a0, t0)
+    let materialized;
+    let args = if random_has_generator_overload(method) || args.iter().any(|arg| arg.name.is_some())
+    {
+        materialized = lowerer.materialize_seam_args(args, None)?;
+        &materialized
+    } else {
+        args
+    };
+    let first = args
+        .first()
+        .filter(|arg| arg.name.is_none())
+        .map(|arg| lowerer.expr(&arg.value))
+        .transpose()?;
+    if !random_has_generator_overload(method)
+        || first.is_some_and(|(_, ty)| ty == Ty::Struct(lowerer.ctx.random_generator_sid))
+    {
+        let (g, _) = first.ok_or_else(|| err("random: missing Generator"))?;
+        let (options, operands): (Vec<_>, Vec<_>) = args.iter().cloned().partition(|arg| {
+            arg.name
+                .as_deref()
+                .is_some_and(|name| random_generator_option(method, name))
+        });
+        let mut ordered = super::reorder_seam_args(
+            "random.Generator",
+            method,
+            numpy_params.expect("registered Generator method"),
+            &operands,
+        );
+        ordered.extend(options);
+        return lower_numpy(lowerer, method, &ordered, g);
+    }
+    let params = seam_method_params("random", method).expect("registered overload");
+    let ordered = super::reorder_seam_args("random", method, params, args);
+    let rng = module_generator(lowerer);
+    lower_python(lowerer, method, &ordered, rng)
+}
+
+pub(in crate::lower) fn lower_random_method(
+    lowerer: &mut FnLower,
+    rng: Value,
+    method: &str,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    let params =
+        seam_method_params("random", method).ok_or_else(|| err("unknown random method"))?;
+    let ordered = super::lower_seam_args(lowerer, "random", method, params, args)?;
+    lower_python(lowerer, method, &ordered, rng)?.ok_or_else(|| err("unknown random method"))
+}
+
+fn module_generator(lowerer: &mut FnLower) -> Value {
+    let v = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::NullConst { dest: v });
+    v
 }
 
 // ---- NumPy `Generator` surface ----
@@ -132,21 +165,28 @@ fn size_array(
     let Some(e) = kw(args, "size") else {
         return Ok(None);
     };
-    if let ast::Expr::Tuple(elems, _) = e {
-        let mut dims = Vec::with_capacity(elems.len());
-        for el in elems {
-            let (v, t) = lowerer.expr(el)?;
-            dims.push(lowerer.coerce(v, t, Ty::I64));
+    let (value, ty) = lowerer.expr(e)?;
+    let dims = match ty {
+        Ty::Struct(sid) => {
+            let fields = lowerer
+                .plain_tuple_fields(sid)
+                .ok_or_else(|| err("random size expects a shape tuple"))?;
+            fields
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    let dimension = lowerer.field_get(value, sid, i as u32, *ty);
+                    lowerer.coerce(dimension, *ty, Ty::I64)
+                })
+                .collect::<Vec<_>>()
         }
-        let nd = dims.len() as u8;
-        let arr = lowerer.array_alloc_shaped(dtype, &dims);
-        Ok(Some((arr, nd.max(1))))
-    } else {
-        let (v, t) = lowerer.expr(e)?;
-        let len = lowerer.coerce(v, t, Ty::I64);
-        let arr = lowerer.array_alloc_shaped(dtype, &[len]);
-        Ok(Some((arr, 1)))
-    }
+        _ => vec![lowerer.coerce(value, ty, Ty::I64)],
+    };
+    let rank = dims.len() as u8;
+    Ok(Some((
+        lowerer.array_alloc_shaped(dtype, &dims),
+        rank.max(1),
+    )))
 }
 
 /// A required positional parameter lowered to `f64`.
@@ -476,78 +516,355 @@ fn lower_python(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
+    rng: Value,
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    match method {
+    let result = match method {
         "seed" => {
-            let (v, t) = lowerer.expr(&args[0].value)?;
-            let n = lowerer.coerce(v, t, Ty::I64);
-            lowerer.emit(Inst::Call {
-                dest: None,
-                func: "zap_random_seed".to_string(),
-                args: vec![n],
-            });
-            Ok(Some((lowerer.iconst(Ty::I32, 0), Ty::I32)))
+            lower_seed(lowerer, rng, args.first())?;
+            (lowerer.iconst(Ty::I32, 0), Ty::I32)
+        }
+        "random" => call_ret(lowerer, "zap_random_f64", vec![rng], Ty::F64, true),
+        "getstate" => call_ret(
+            lowerer,
+            "zap_random_getstate",
+            vec![rng],
+            Ty::Struct(lowerer.ctx.random_state_sid),
+            true,
+        ),
+        "setstate" => {
+            let (state, _) = lowerer.expr(&args[0].value)?;
+            call_void(lowerer, "zap_random_setstate", vec![rng, state], true)
+        }
+        "uniform" => {
+            let pos = positional(args);
+            let a = f64_req(lowerer, &pos, 0)?;
+            let b = f64_req(lowerer, &pos, 1)?;
+            call_ret(
+                lowerer,
+                "zap_random_uniform",
+                vec![rng, a, b],
+                Ty::F64,
+                true,
+            )
+        }
+        "choice" => {
+            let seq = Population::lower(lowerer, &args[0])?;
+            let len = seq.len(lowerer)?;
+            let index = call_ret(lowerer, "zap_random_index", vec![rng, len], Ty::I64, true).0;
+            if seq.is_empty_tuple() {
+                // zap_random_index(0) raises IndexError, including inside a try.
+                (index, Ty::I64)
+            } else {
+                let value = seq.get(lowerer, index)?;
+                (lowerer.box_if_value(value, seq.element), seq.element)
+            }
+        }
+        "shuffle" => {
+            let (list, ty) = lowerer.expr(&args[0].value)?;
+            if let Some(owner) = FnLower::builtin_ref_owner(&ty) {
+                lowerer.null_deref_guard(
+                    list,
+                    super::super::NullDerefSite::BuiltinLen,
+                    None,
+                    Some(owner),
+                    args[0].span,
+                );
+            }
+            call_void(lowerer, "zap_random_shuffle", vec![rng, list], true)
         }
         "randint" => {
-            let a = i64_req(lowerer, &positional(args), 0)?;
-            let b = i64_req(lowerer, &positional(args), 1)?;
-            let d = lowerer.new_value(Ty::I64);
-            // Reversed bounds (b < a) raise a catchable `ValueError` (#1566).
-            lowerer.throwing_call(Some(d), "zap_random_randint", vec![a, b]);
-            Ok(Some((d, Ty::I64)))
+            let pos = positional(args);
+            let a = i64_req(lowerer, &pos, 0)?;
+            let b = i64_req(lowerer, &pos, 1)?;
+            call_ret(
+                lowerer,
+                "zap_random_randint",
+                vec![rng, a, b],
+                Ty::I64,
+                true,
+            )
         }
-        _ => Ok(None),
+        "randrange" => {
+            let pos = positional(args);
+            let start = i64_req(lowerer, &pos, 0)?;
+            let (stop, has_stop) = match args.get(1).map(|arg| &arg.value) {
+                None | Some(ast::Expr::None(_)) => (lowerer.iconst(Ty::I64, 0), 0),
+                Some(_) => (i64_req(lowerer, &pos, 1)?, 1),
+            };
+            let step = if pos.len() > 2 {
+                i64_req(lowerer, &pos, 2)?
+            } else {
+                lowerer.iconst(Ty::I64, 1)
+            };
+            let has_stop = lowerer.iconst(Ty::I64, has_stop);
+            call_ret(
+                lowerer,
+                "zap_random_randrange",
+                vec![rng, start, stop, step, has_stop],
+                Ty::I64,
+                true,
+            )
+        }
+        "getrandbits" | "randbytes" => {
+            let count = i64_req(lowerer, &positional(args), 0)?;
+            let (symbol, ty) = if method == "getrandbits" {
+                ("zap_random_getrandbits", Ty::Bigint)
+            } else {
+                ("zap_random_randbytes", Ty::Bytes)
+            };
+            call_ret(lowerer, symbol, vec![rng, count], ty, true)
+        }
+        "sample" | "choices" => lower_sampling(lowerer, method, args, rng)?,
+        _ => return lower_distribution(lowerer, method, args, rng),
+    };
+    Ok(Some(result))
+}
+
+fn lower_seed(lowerer: &mut FnLower, rng: Value, arg: Option<&ast::Arg>) -> Result<(), LowerError> {
+    let Some(arg) = arg.filter(|a| !matches!(a.value, ast::Expr::None(_))) else {
+        call_void(lowerer, "zap_random_seed_entropy", vec![rng], false);
+        return Ok(());
+    };
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    let (symbol, seed) = match ty {
+        Ty::Ptr | Ty::Bytes => ("zap_random_seed_buffer", value),
+        Ty::ByteArray => {
+            let bytes = call_ret(
+                lowerer,
+                "zap_bytearray_to_bytes",
+                vec![value],
+                Ty::Bytes,
+                false,
+            )
+            .0;
+            ("zap_random_seed_buffer", bytes)
+        }
+        Ty::Bigint => ("zap_random_seed_bigint", value),
+        ty if ty.is_float() => ("zap_random_seed_f64", lowerer.coerce(value, ty, Ty::F64)),
+        ty if ty.is_unsigned() => ("zap_random_seed_u64", lowerer.coerce(value, ty, Ty::U64)),
+        _ => ("zap_random_seed", lowerer.coerce(value, ty, Ty::I64)),
+    };
+    call_void(lowerer, symbol, vec![rng, seed], false);
+    Ok(())
+}
+
+struct Population {
+    value: Value,
+    ty: Ty,
+    element: Ty,
+    fixed_tuple: Option<(u32, usize)>,
+    span: zapc_syntax::span::Span,
+}
+
+impl Population {
+    fn lower(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<Self, LowerError> {
+        let (value, ty) = lowerer.expr(&arg.value)?;
+        let mut fixed_tuple = None;
+        let element = match ty {
+            Ty::List(elem) | Ty::VarTuple(elem) | Ty::Deque(elem) => lowerer.elem_read_ty(elem),
+            Ty::Bytes | Ty::ByteArray | Ty::Range => Ty::I64,
+            Ty::Ptr => Ty::Ptr, // String draws return a one-code-point string.
+            Ty::Array(dtype, 1) => super::support::array_scalar_ty(dtype),
+            Ty::Struct(sid) => {
+                if let Some(fields) = lowerer.plain_tuple_fields(sid) {
+                    fixed_tuple = Some((sid, fields.len()));
+                    fields.first().copied().unwrap_or(Ty::I64)
+                } else {
+                    lowerer
+                        .ctx
+                        .names
+                        .get(sid as usize)
+                        .and_then(|name| lowerer.sigs.get(&format!("{name}____getitem__")))
+                        .map(|(_, ret)| *ret)
+                        .ok_or_else(|| err("random expects an indexed sequence"))?
+                }
+            }
+            _ => return Err(err("random expects an indexed sequence")),
+        };
+        Ok(Self {
+            value,
+            ty,
+            element,
+            fixed_tuple,
+            span: arg.span,
+        })
+    }
+
+    fn is_empty_tuple(&self) -> bool {
+        matches!(self.fixed_tuple, Some((_, 0)))
+    }
+
+    fn len(&self, lowerer: &mut FnLower) -> Result<Value, LowerError> {
+        Ok(lowerer.lower_len(self.value, self.ty, self.span)?.0)
+    }
+
+    fn get(&self, lowerer: &mut FnLower, index: Value) -> Result<Value, LowerError> {
+        if let Some((sid, len)) = self.fixed_tuple {
+            return Ok(super::support::fixed_tuple_element(
+                lowerer,
+                self.value,
+                sid,
+                self.element,
+                index,
+                len,
+            ));
+        }
+        let base_slot = lowerer.entry_alloca(self.ty);
+        lowerer.store(base_slot, self.value);
+        let base = format!("$random_population{base_slot}");
+        lowerer.declare(&base, base_slot, self.ty);
+        let index_slot = lowerer.entry_alloca(Ty::I64);
+        lowerer.store(index_slot, index);
+        let index = format!("$random_index{index_slot}");
+        lowerer.declare(&index, index_slot, Ty::I64);
+        let (value, ty) = lowerer.lower_index_get(
+            &ast::Expr::Name(base, self.span),
+            &ast::Expr::Name(index, self.span),
+            self.span,
+        )?;
+        if self.ty == Ty::Ptr {
+            return Ok(call_ret(lowerer, "zap_char_to_str", vec![value], Ty::Ptr, false).0);
+        }
+        Ok(lowerer.coerce(value, ty, self.element))
     }
 }
 
-/// The Python overloaded forms, with the first argument already lowered as
-/// `(a0, t0)` (used to disambiguate from the NumPy `Generator` path).
-fn lower_python_overloaded(
+fn lower_sampling(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
-    a0: Value,
-    t0: Ty,
+    rng: Value,
+) -> Result<(Value, Ty), LowerError> {
+    let population = Population::lower(lowerer, &args[0])?;
+    let elem = match population.ty {
+        Ty::List(elem) | Ty::VarTuple(elem) | Ty::Deque(elem) => elem,
+        _ => super::super::list_elem_kind(population.element, &lowerer.ctx.nested)?,
+    };
+    let ty = Ty::List(elem);
+    let pos = positional(args);
+    let indices_ty = Ty::List(Elem::I64);
+    let (indices, _) = if method == "sample" {
+        let k = i64_req(lowerer, &pos, 1)?;
+        let counts = match args.get(2).map(|a| &a.value) {
+            None | Some(ast::Expr::None(_)) => module_generator(lowerer),
+            Some(value) => lowerer.expr(value)?.0,
+        };
+        let len = population.len(lowerer)?;
+        call_ret(
+            lowerer,
+            "zap_random_sample_indices",
+            vec![rng, len, k, counts],
+            indices_ty,
+            true,
+        )
+    } else {
+        let weights = args
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(2)
+            .find(|(_, arg)| !matches!(arg.value, ast::Expr::None(_)));
+        let (weights, cumulative, float) = match weights {
+            Some((i, arg)) => {
+                let (v, ty) = lowerer.expr(&arg.value)?;
+                (v, i == 2, matches!(ty, Ty::List(Elem::F64)))
+            }
+            None => (module_generator(lowerer), false, false),
+        };
+        let k = if args.len() > 3 {
+            i64_req(lowerer, &pos, 3)?
+        } else {
+            lowerer.iconst(Ty::I64, 1)
+        };
+        let cumulative = lowerer.iconst(Ty::I64, i64::from(cumulative));
+        let float = lowerer.iconst(Ty::I64, i64::from(float));
+        let len = population.len(lowerer)?;
+        call_ret(
+            lowerer,
+            "zap_random_choices_indices",
+            vec![rng, len, k, weights, cumulative, float],
+            indices_ty,
+            true,
+        )
+    };
+    let (out, _) = call_ret(lowerer, "zap_list_new", vec![], ty, false);
+    // A fixed empty tuple has no field to load. The runtime still validates
+    // the requested sample size and any weights before we return an empty list.
+    if !population.is_empty_tuple() {
+        let push = format!("zap_list_push_{}", elem.val_suffix());
+        lowerer.iterate_value(indices, indices_ty, |lowerer, index, _| {
+            let selected = population.get(lowerer, index)?;
+            let word = lowerer.coerce(selected, population.element, lowerer.elem_ty(elem));
+            let word = lowerer.box_elem_for_store(word, lowerer.elem_ty(elem));
+            call_void(lowerer, &push, vec![out, word], false);
+            Ok(())
+        })?;
+    }
+    Ok((out, ty))
+}
+
+fn lower_distribution(
+    lowerer: &mut FnLower,
+    method: &str,
+    args: &[ast::Arg],
+    rng: Value,
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     let pos = positional(args);
-    let r = match method {
-        "uniform" => {
-            let a = lowerer.coerce(a0, t0, Ty::F64);
-            let b = f64_req(lowerer, &pos, 1)?;
-            let d = lowerer.new_value(Ty::F64);
-            lowerer.emit(Inst::Call {
-                dest: Some(d),
-                func: "zap_random_uniform".to_string(),
-                args: vec![a, b],
-            });
-            (d, Ty::F64)
-        }
-        "choice" => {
-            let elem = match t0 {
-                Ty::List(elem) => elem,
-                _ => return Err(err("random.choice expects a list")),
+    let mut params = vec![rng];
+    let ty = match method {
+        "triangular" => {
+            params.push(f64_opt(lowerer, &pos, 0, 0.0)?);
+            params.push(f64_opt(lowerer, &pos, 1, 1.0)?);
+            let mode = pos.get(2).filter(|e| !matches!(e, ast::Expr::None(_)));
+            let (mode, explicit) = if mode.is_some() {
+                (f64_req(lowerer, &pos, 2)?, 1)
+            } else {
+                (lowerer.fconst(Ty::F64, 0.0), 0)
             };
-            let idx = lowerer.new_value(Ty::I64);
-            // `random.choice` of an empty sequence raises a catchable
-            // `IndexError` (#1566).
-            lowerer.throwing_call(Some(idx), "zap_random_list_index", vec![a0]);
-            let d = lowerer.new_value(elem.ty());
-            lowerer.emit(Inst::Call {
-                dest: Some(d),
-                func: format!("zap_list_get_{}", elem.val_suffix()),
-                args: vec![a0, idx],
-            });
-            (d, elem.ty())
+            params.push(mode);
+            params.push(lowerer.iconst(Ty::I64, explicit));
+            Ty::F64
         }
-        "shuffle" => {
-            lowerer.emit(Inst::Call {
-                dest: None,
-                func: "zap_random_shuffle".to_string(),
-                args: vec![a0],
+        "gauss" | "normalvariate" => {
+            params.push(f64_opt(lowerer, &pos, 0, 0.0)?);
+            params.push(f64_opt(lowerer, &pos, 1, 1.0)?);
+            Ty::F64
+        }
+        "expovariate" => {
+            params.push(f64_opt(lowerer, &pos, 0, 1.0)?);
+            Ty::F64
+        }
+        "paretovariate" => {
+            params.push(f64_req(lowerer, &pos, 0)?);
+            Ty::F64
+        }
+        "lognormvariate" | "gammavariate" | "betavariate" | "weibullvariate"
+        | "vonmisesvariate" => {
+            params.push(f64_req(lowerer, &pos, 0)?);
+            params.push(f64_req(lowerer, &pos, 1)?);
+            Ty::F64
+        }
+        "binomialvariate" => {
+            params.push(if pos.is_empty() {
+                lowerer.iconst(Ty::I64, 1)
+            } else {
+                i64_req(lowerer, &pos, 0)?
             });
-            (lowerer.iconst(Ty::I32, 0), Ty::I32)
+            params.push(f64_opt(lowerer, &pos, 1, 0.5)?);
+            Ty::I64
         }
         _ => return Ok(None),
     };
-    Ok(Some(r))
+    let function = if method == "gauss" {
+        "normalvariate"
+    } else {
+        method
+    };
+    Ok(Some(call_ret(
+        lowerer,
+        &format!("zap_random_{function}"),
+        params,
+        ty,
+        true,
+    )))
 }

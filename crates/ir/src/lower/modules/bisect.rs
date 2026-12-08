@@ -237,7 +237,7 @@ impl Sequence<'_> {
             Ty::List(elem) | Ty::Deque(elem) | Ty::VarTuple(elem) => Ok(lowerer.elem_read_ty(elem)),
             Ty::Ptr => Ok(Ty::Char),
             Ty::Bytes | Ty::ByteArray | Ty::Range => Ok(Ty::I64),
-            Ty::Array(dtype, 1) => Ok(array_element(dtype)),
+            Ty::Array(dtype, 1) => Ok(super::support::array_scalar_ty(dtype)),
             Ty::Struct(sid) => {
                 if let Some(fields) = lowerer.plain_tuple_fields(sid) {
                     return fields
@@ -265,20 +265,17 @@ impl Sequence<'_> {
                 let ty = fields[0];
                 let len = lowerer.iconst(Ty::I64, fields.len() as i64);
                 call_void(lowerer, "zap_bisect_check_probe", vec![index, len], true);
-                let dest = lowerer.entry_alloca(ty);
-                let done = lowerer.new_block();
-                tuple_probe(
-                    lowerer,
-                    self.value,
-                    sid,
+                return Ok((
+                    super::support::fixed_tuple_element(
+                        lowerer,
+                        self.value,
+                        sid,
+                        ty,
+                        index,
+                        fields.len(),
+                    ),
                     ty,
-                    index,
-                    0..fields.len(),
-                    dest,
-                    done,
-                );
-                lowerer.position(done);
-                return Ok((lowerer.load(dest, ty), ty));
+                ));
             }
         }
         let span = self.arg.span;
@@ -289,7 +286,7 @@ impl Sequence<'_> {
         let (value, ty) =
             lowerer.lower_index_get(&self.arg.value, &Expr::Name(name, span), span)?;
         if let Ty::Array(dtype, 1) = self.ty {
-            let scalar = array_element(dtype);
+            let scalar = super::support::array_scalar_ty(dtype);
             return Ok((lowerer.coerce(value, ty, scalar), scalar));
         }
         if let Ty::Deque(elem) = self.ty {
@@ -327,71 +324,6 @@ impl Sequence<'_> {
             throwing,
         ))
     }
-}
-
-fn array_element(dtype: Dtype) -> Ty {
-    match dtype {
-        Dtype::Bool => Ty::I1,
-        Dtype::Uint8 => Ty::U8,
-        Dtype::U16 => Ty::U16,
-        Dtype::U32 => Ty::U32,
-        Dtype::U64 => Ty::U64,
-        Dtype::Complex => Ty::Complex,
-        _ => dtype.storage_ty(),
-    }
-}
-
-// A fixed tuple has no dynamic field instruction. Select a field directly from
-// the original aggregate using a balanced decision tree.
-#[allow(clippy::too_many_arguments)]
-fn tuple_probe(
-    lowerer: &mut FnLower,
-    tuple: Value,
-    sid: u32,
-    ty: Ty,
-    index: Value,
-    fields: std::ops::Range<usize>,
-    dest: Value,
-    done: BlockId,
-) {
-    if fields.len() == 1 {
-        let value = lowerer.field_get(tuple, sid, fields.start as u32, ty);
-        lowerer.store(dest, value);
-        lowerer.set_term(Term::Br(done));
-        return;
-    }
-    let split = fields.start + fields.len() / 2;
-    let midpoint = lowerer.iconst(Ty::I64, split as i64);
-    let left = compare(lowerer, CmpPred::Lt, index, midpoint);
-    let earlier = lowerer.new_block();
-    let later = lowerer.new_block();
-    lowerer.set_term(Term::BrIf {
-        cond: left,
-        then_bb: earlier,
-        else_bb: later,
-    });
-    lowerer.position(earlier);
-    tuple_probe(
-        lowerer,
-        tuple,
-        sid,
-        ty,
-        index,
-        fields.start..split,
-        dest,
-        done,
-    );
-    lowerer.position(later);
-    tuple_probe(
-        lowerer,
-        tuple,
-        sid,
-        ty,
-        index,
-        split..fields.end,
-        dest,
-        done,
-    );
 }
 
 fn lower_search(

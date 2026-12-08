@@ -49,6 +49,12 @@ typedef struct {
 
 /* Public runtime ABI (subset) — defined in zaprt.c. */
 extern void *zap_str_new(const char *data, int64_t len);
+extern int64_t zap_str_len(void *s);
+/* random (#1814) */
+extern void *zap_random_new(int64_t system);
+extern void zap_random_seed(void *handle, int64_t n);
+extern double zap_random_f64(void *handle);
+extern void *zap_random_randbytes(void *handle, int64_t n);
 /* os / env */
 extern void *zap_os_getcwd(void);
 extern void zap_os_setenv(void *name, void *val);
@@ -339,6 +345,19 @@ int main(void) {
     zap_time_tzset();
     CHECK(zap_time_timezone_value(0) == 0 && zap_time_timezone_value(2) == 0,
           "T11 tzset reloads the CRT timezone");
+
+    /* T12 random: independent seeded handles and the Windows CNG source. */
+    void *rng_a = zap_random_new(0);
+    void *rng_b = zap_random_new(0);
+    zap_random_seed(rng_a, 17);
+    zap_random_seed(rng_b, -17);
+    CHECK(zap_random_f64(rng_a) == zap_random_f64(rng_b),
+          "T12 independent generators use the seed magnitude");
+    void *sysrng = zap_random_new(1);
+    double draw = zap_random_f64(sysrng);
+    CHECK(draw >= 0.0 && draw < 1.0 &&
+              zap_str_len(zap_random_randbytes(sysrng, 65537)) == 65537,
+          "T12 SystemRandom draws from BCrypt across multiple blocks");
 
     zap_rt_join_all();
 

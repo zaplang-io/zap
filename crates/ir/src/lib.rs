@@ -2723,8 +2723,61 @@ def main():\n    \
                      auto v = random.choice(xs)\n    \
                  except IndexError as e:\n        \
                      print(\"caught\")\n",
-            "zap_random_list_index",
+            "zap_random_index",
         );
+    }
+
+    #[test]
+    fn lower_random_calls_keep_runtime_errors_catchable() {
+        for (expr, exception, symbol) in [
+            ("random.choice(())", "IndexError", "zap_random_index"),
+            (
+                "random.choices(())",
+                "IndexError",
+                "zap_random_choices_indices",
+            ),
+            ("random.randrange(0)", "ValueError", "zap_random_randrange"),
+            (
+                "random.getrandbits(-1)",
+                "ValueError",
+                "zap_random_getrandbits",
+            ),
+            (
+                "random.randbytes(n=-1)",
+                "ValueError",
+                "zap_random_randbytes",
+            ),
+            (
+                "random.sample([1], 2)",
+                "ValueError",
+                "zap_random_sample_indices",
+            ),
+            (
+                "random.choices([1], weights=[0])",
+                "ValueError",
+                "zap_random_choices_indices",
+            ),
+            (
+                "random.expovariate(lambd=0)",
+                "ZeroDivisionError",
+                "zap_random_expovariate",
+            ),
+            (
+                "random.SystemRandom().random()",
+                "OSError",
+                "zap_random_f64",
+            ),
+            (
+                "random.SystemRandom().getstate()",
+                "RuntimeError",
+                "zap_random_getstate",
+            ),
+        ] {
+            let source = format!(
+                "import random\ndef main():\n    try:\n        {expr}\n    except {exception}:\n        pass\n"
+            );
+            assert_try_invoke(&source, symbol);
+        }
     }
 
     #[test]

@@ -167,14 +167,54 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "date_weekday", &["d"]),
     ("datetime", "date_isoweekday", &["d"]),
     ("datetime", "date_day_of_year", &["d"]),
-    // ---- random (ticket #98): only the non-numpy-overloaded verbs ----
-    // `random`/`uniform`/`choice`/`shuffle` are overloaded with the NumPy
-    // `Generator` surface (a distinct second signature keyed on an arg-0
-    // `Generator` handle); a single module-form row cannot represent both and
-    // would wrongly reject a NumPy keyword call, so they are deferred until the
-    // registry grows a per-overload model. `seed`/`randint` are unambiguous.
-    ("random", "seed", &["n"]),
+    // ---- random: the module forms and the distinct NumPy handle overloads ----
+    ("random", "Random", &["seed"]),
+    ("random", "SystemRandom", &[]),
+    ("random", "seed", &["a"]),
+    ("random", "getstate", &[]),
+    ("random", "setstate", &["state"]),
+    ("random", "random", &[]),
+    ("random", "uniform", &["a", "b"]),
+    ("random", "randrange", &["start", "stop", "step"]),
+    // Python exposes getrandbits(k) as positional-only.
+    ("random", "getrandbits", &[]),
+    ("random", "randbytes", &["n"]),
     ("random", "randint", &["a", "b"]),
+    ("random", "choice", &["seq"]),
+    ("random", "sample", &["population", "k", "counts"]),
+    (
+        "random",
+        "choices",
+        &["population", "weights", "cum_weights", "k"],
+    ),
+    ("random", "shuffle", &["x"]),
+    ("random", "default_rng", &["seed"]),
+    ("random", "triangular", &["low", "high", "mode"]),
+    ("random", "gauss", &["mu", "sigma"]),
+    ("random", "normalvariate", &["mu", "sigma"]),
+    ("random", "lognormvariate", &["mu", "sigma"]),
+    ("random", "expovariate", &["lambd"]),
+    ("random", "gammavariate", &["alpha", "beta"]),
+    ("random", "betavariate", &["alpha", "beta"]),
+    ("random", "paretovariate", &["alpha"]),
+    ("random", "weibullvariate", &["alpha", "beta"]),
+    ("random", "vonmisesvariate", &["mu", "kappa"]),
+    ("random", "binomialvariate", &["n", "p"]),
+    ("random.Generator", "random", &["g"]),
+    ("random.Generator", "uniform", &["g", "low", "high"]),
+    ("random.Generator", "standard_normal", &["g"]),
+    ("random.Generator", "normal", &["g", "loc", "scale"]),
+    ("random.Generator", "standard_exponential", &["g"]),
+    ("random.Generator", "exponential", &["g", "scale"]),
+    ("random.Generator", "standard_gamma", &["g", "shape"]),
+    ("random.Generator", "gamma", &["g", "shape", "scale"]),
+    ("random.Generator", "beta", &["g", "a", "b"]),
+    ("random.Generator", "integers", &["g", "low", "high"]),
+    ("random.Generator", "poisson", &["g", "lam"]),
+    ("random.Generator", "binomial", &["g", "n", "p"]),
+    ("random.Generator", "choice", &["g", "a"]),
+    ("random.Generator", "shuffle", &["g", "x"]),
+    ("random.Generator", "permutation", &["g", "x"]),
     // ---- base64 / hex / hash (tickets #337/#106): single data argument ----
     ("base64", "encode", &["data"]),
     ("base64", "encode_nopad", &["data"]),
@@ -1002,6 +1042,20 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
         "capture_output",
         SeamDefault::Bool(true),
     ),
+    (
+        "random.Generator",
+        "normal",
+        "loc",
+        SeamDefault::Float("0.0"),
+    ),
+    ("random", "randrange", "stop", SeamDefault::None),
+    ("random", "choices", "weights", SeamDefault::None),
+    ("random", "choices", "cum_weights", SeamDefault::None),
+    ("random", "triangular", "low", SeamDefault::Float("0.0")),
+    ("random", "triangular", "high", SeamDefault::Float("1.0")),
+    ("random", "gauss", "mu", SeamDefault::Float("0.0")),
+    ("random", "normalvariate", "mu", SeamDefault::Float("0.0")),
+    ("random", "binomialvariate", "n", SeamDefault::Int("1")),
     ("bisect", "bisect_left", "lo", SeamDefault::Int("0")),
     ("bisect", "bisect_left", "hi", SeamDefault::None),
     ("bisect", "bisect_right", "lo", SeamDefault::Int("0")),
@@ -1029,6 +1083,7 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
+        ("random", "sample" | "choices") => Some(2),
         (
             "bisect",
             "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",
@@ -1044,6 +1099,41 @@ pub fn seam_method_params(module: &str, method: &str) -> Option<&'static [&'stat
         .iter()
         .find(|(m, me, _)| *m == module && *me == method)
         .map(|(_, _, params)| *params)
+}
+
+/// Random module methods whose NumPy overload starts with a positional Generator.
+pub fn random_has_generator_overload(method: &str) -> bool {
+    matches!(method, "random" | "uniform" | "choice" | "shuffle")
+}
+
+/// A module signature the shared binder can select without checking types.
+pub fn unambiguous_seam_method_params(
+    module: &str,
+    method: &str,
+) -> Option<&'static [&'static str]> {
+    if module == "random" && random_has_generator_overload(method) {
+        return None;
+    }
+    seam_method_params(module, method)
+}
+
+/// NumPy options carried separately from the positional operands of the draw.
+pub fn random_generator_option(method: &str, name: &str) -> bool {
+    match name {
+        "size" => !matches!(method, "shuffle" | "permutation"),
+        "endpoint" => method == "integers",
+        "replace" | "p" | "shuffle" => method == "choice",
+        _ => false,
+    }
+}
+
+/// Look up a keyword, including stable compatibility aliases.
+pub fn seam_param_index(module: &str, method: &str, params: &[&str], name: &str) -> Option<usize> {
+    let name = match (module, method, name) {
+        ("random", "seed", "n") => "a",
+        _ => name,
+    };
+    params.iter().position(|p| *p == name)
 }
 
 /// Map a time clock constant to the selector used by the native runtime.
