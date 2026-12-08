@@ -10091,6 +10091,31 @@ impl Checker {
                         return f.ty.clone();
                     }
                 }
+                // Complex scalar part accessors (#2153,
+                // decisions/lang/2153-complex-parts.md): `.real`/`.imag` read a
+                // lane back as `float64`. Resolved before the generic
+                // `ty_has_no_attributes` rejection (which lists `Ty::Complex`)
+                // so the two supported attributes type precisely, and any other
+                // attribute on a complex gets a located message naming the real
+                // surface. The method forms `.conjugate()`/`.conj()`/`.angle()`
+                // are calls (resolved in `check_call`); `abs(z)` is a builtin.
+                if matches!(b, Ty::Complex) {
+                    return match name.as_str() {
+                        "real" | "imag" => Ty::Float64,
+                        other => {
+                            self.error(
+                                ErrorCode::ZAP4065,
+                                format!(
+                                    "complex has no attribute '{other}'; read parts with \
+                                     .real / .imag, the magnitude with abs(z), or call \
+                                     .conjugate() / .angle()"
+                                ),
+                                *span,
+                            );
+                            Ty::Unknown
+                        }
+                    };
+                }
                 // Attribute access on a type that exposes no named attribute
                 // (#1837): a tuple, scalar, or built-in collection has no
                 // readable fields, so `t.foo` is a type error (Python raises
@@ -13010,6 +13035,11 @@ impl Checker {
                     if matches!(t, Ty::Array(..)) {
                         return Ty::Array(None, array_rank(&t));
                     }
+                    // `abs(z)` on a complex is its `float64` magnitude (#2153),
+                    // matching Python/NumPy (where it returns `float`).
+                    if matches!(t, Ty::Complex) {
+                        return Ty::Float64;
+                    }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
                         || (t.is_int() && !matches!(t, Ty::Bigint));
@@ -13017,8 +13047,8 @@ impl Checker {
                         self.error(
                             ErrorCode::ZAP4024,
                             format!(
-                                "abs() takes a numeric scalar argument (int, uint, or \
-                                 float), got {} (bigint and complex are not supported yet)",
+                                "abs() takes a numeric scalar argument (int, uint, \
+                                 float, or complex), got {} (bigint is not supported yet)",
                                 t.display()
                             ),
                             span,
@@ -16220,6 +16250,16 @@ impl Checker {
                     };
                 }
             }
+            // Complex scalar methods (#2153,
+            // decisions/lang/2153-complex-parts.md): `.conjugate()` and its
+            // `.conj()` alias → `complex`, `.angle(deg=False)` → `float64`
+            // (radians, or degrees when `deg=True`). Any other method is a
+            // located ZAP4080. The capability dunders (`__eq__`/`__cmp__`) keep
+            // their existing loose fall-through (the intrinsic-dunder lowering
+            // path) exactly as before.
+            if matches!(bt, Ty::Complex) && !is_capability_dunder(name) {
+                return self.check_complex_method(name, args, *span);
+            }
             // A method call on an intrinsic scalar / float / bool / char value
             // is a located error (#2331 sibling-scan), the same walled-garden
             // class as `bytes` above and the tuple guard (#2059). These types
@@ -16272,6 +16312,81 @@ impl Checker {
     /// the result type is derived from it. Arena v1 is LEAF-ONLY: a pointer-holding
     /// element type is rejected here (ZAP5130). Typed numeric arena arrays are a
     /// tracked follow-up (#881), so v1 `alloc` supports only `bytes`.
+    /// Type-check a scalar `complex` method call (#2153,
+    /// decisions/lang/2153-complex-parts.md): `.conjugate()` / `.conj()` →
+    /// `complex`, `.angle(deg=False)` → `float64`. `deg=` is an inline boolean
+    /// keyword (a built-in intrinsic method, not a seam function, so it carries
+    /// no `seam_sigs.rs` row — see the ADR). Any other method is a located
+    /// ZAP4080 naming the supported surface.
+    fn check_complex_method(&mut self, name: &str, args: &[Arg], span: Span) -> Ty {
+        match name {
+            "conjugate" | "conj" => {
+                if !args.is_empty() {
+                    self.error(
+                        ErrorCode::ZAP4025,
+                        format!("complex.{name}() takes no arguments"),
+                        span,
+                    );
+                    for a in args {
+                        self.infer(&a.value);
+                    }
+                }
+                Ty::Complex
+            }
+            "angle" => {
+                // Optional `deg=` boolean keyword; no positional arguments.
+                for a in args {
+                    let at = self.infer(&a.value);
+                    match &a.name {
+                        Some(k) if k == "deg" => {
+                            if !assignable(&at, &Ty::Bool) && !matches!(at, Ty::Unknown) {
+                                self.error(
+                                    ErrorCode::ZAP4021,
+                                    format!(
+                                        "complex.angle() deg= must be a bool, found {}",
+                                        at.display()
+                                    ),
+                                    expr_span(&a.value),
+                                );
+                            }
+                        }
+                        Some(k) => self.error(
+                            ErrorCode::ZAP4023,
+                            format!(
+                                "complex.angle() got an unexpected keyword '{k}' \
+                                 (only deg= is supported)"
+                            ),
+                            span,
+                        ),
+                        None => self.error(
+                            ErrorCode::ZAP4025,
+                            "complex.angle() takes no positional arguments; pass deg= \
+                             as a keyword"
+                                .to_string(),
+                            span,
+                        ),
+                    }
+                }
+                Ty::Float64
+            }
+            other => {
+                for a in args {
+                    self.infer(&a.value);
+                }
+                self.error(
+                    ErrorCode::ZAP4080,
+                    format!(
+                        "value of type 'complex' has no method '{other}' (supported: \
+                         conjugate / conj, angle(deg=False); read parts with .real / \
+                         .imag and the magnitude with abs(z))"
+                    ),
+                    span,
+                );
+                Ty::Unknown
+            }
+        }
+    }
+
     fn check_arena_method(&mut self, name: &str, args: &[Arg], span: Span) -> Ty {
         match name {
             "alloc" => {
@@ -29239,10 +29354,8 @@ def main():
             "def main():\n    bigint a = bigint(5)\n    print(abs(a))\n",
             ErrorCode::ZAP4024
         ));
-        assert!(has_code(
-            "def main():\n    complex c = 1j\n    print(abs(c))\n",
-            ErrorCode::ZAP4024
-        ));
+        // `abs(complex)` is now its float64 magnitude (#2153), not an error.
+        ok("def main():\n    complex c = 1j\n    float64 m = abs(c)\n    print(str(m))\n");
     }
 
     #[test]

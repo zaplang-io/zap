@@ -1626,6 +1626,25 @@ void *zap_complex_neg(void *p) {
     const ZapComplex *z = (const ZapComplex *)p;
     return zap_complex_alloc(-z->re, -z->im);
 }
+/* Part accessors (#2153). `.real`/`.imag` read a lane back as f64; both lanes
+ * (signed zero, inf, nan) are returned verbatim. `conjugate` negates only the
+ * imaginary lane; `abs` is the magnitude; `angle` is the phase atan2(im, re),
+ * in radians (deg == 0) or degrees (deg != 0). */
+double zap_complex_real(void *p) { return ((const ZapComplex *)p)->re; }
+double zap_complex_imag(void *p) { return ((const ZapComplex *)p)->im; }
+void *zap_complex_conjugate(void *p) {
+    const ZapComplex *z = (const ZapComplex *)p;
+    return zap_complex_alloc(z->re, -z->im);
+}
+double zap_complex_abs(void *p) {
+    const ZapComplex *z = (const ZapComplex *)p;
+    return hypot(z->re, z->im);
+}
+double zap_complex_angle(void *p, int64_t deg) {
+    const ZapComplex *z = (const ZapComplex *)p;
+    double a = atan2(z->im, z->re);
+    return deg ? a * (180.0 / 3.14159265358979323846) : a;
+}
 void *zap_complex_to_str(void *p) {
     const ZapComplex *z = (const ZapComplex *)p;
     char buf[128];
@@ -6350,6 +6369,53 @@ void *zap_array_cabs(void *ap) {
         double re, im;
         zap_cx_load(a, i, &re, &im);
         arr_store_f(res, i, sqrt(re * re + im * im));
+    }
+    return res;
+}
+/* real(a) / imag(a) -> a fresh f64 array of the same shape (#2153). A COPY, not
+ * a writable view (decisions/lang/2153-complex-parts.md): the f64 lane of each
+ * complex element is extracted into a new contiguous buffer. A real-dtype input
+ * yields its own values for `real` and zeros for `imag` (zap_cx_load gives
+ * im == 0), though the lowering routes a real-dtype array elsewhere. Signed
+ * zero / inf / nan lanes are copied verbatim. `want_imag` selects the lane. */
+static void *zap_array_part(void *ap, int want_imag) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t n = zap_array_count_of(a);
+    ZapArray *res = zap_cx_alloc_like(a, DTYPE_F64);
+    for (int64_t i = 0; i < n; i++) {
+        double re, im;
+        zap_cx_load(a, i, &re, &im);
+        arr_store_f(res, i, want_imag ? im : re);
+    }
+    return res;
+}
+void *zap_array_real(void *ap) { return zap_array_part(ap, 0); }
+void *zap_array_imag(void *ap) { return zap_array_part(ap, 1); }
+/* zeros_like(a) -> a fresh array of the SAME dtype and shape, all elements 0
+ * (#2153): the real-dtype `.imag` result. zap_array_new_nd's buffer is a GC
+ * atomic allocation; zero it explicitly so the result is +0.0 / 0 regardless of
+ * collector. */
+void *zap_array_zeros_like(void *ap) {
+    /* Only the shape/dtype are needed, so a strided input is not contiguated. */
+    ZapArray *a = (ZapArray *)ap;
+    int64_t n = zap_array_count_of(a);
+    ZapArray *res = zap_cx_alloc_like(a, a->dtype);
+    size_t bytes = (size_t)n * zap_array_elem_size(a->dtype);
+    if (bytes) memset(res->data, 0, bytes);
+    return res;
+}
+/* angle(a, deg) -> f64 array of per-element phase atan2(im, re) (#2153), in
+ * radians (deg == 0) or degrees (deg != 0). A real-dtype element has im == 0,
+ * so the angle is 0 for x >= 0 and pi for x < 0, as np.angle gives. */
+void *zap_array_angle(void *ap, int64_t deg) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t n = zap_array_count_of(a);
+    ZapArray *res = zap_cx_alloc_like(a, DTYPE_F64);
+    double scale = deg ? (180.0 / 3.14159265358979323846) : 1.0;
+    for (int64_t i = 0; i < n; i++) {
+        double re, im;
+        zap_cx_load(a, i, &re, &im);
+        arr_store_f(res, i, atan2(im, re) * scale);
     }
     return res;
 }

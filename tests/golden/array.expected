@@ -28,6 +28,18 @@ conj (3-4j)
 abs 5.0 5.0
 sum (3-1j)
 mix (8+4j)
+re 3.0 0.0
+im 4.0 -5.0
+recopy (3+4j)
+cj (3-4j)
+ang 0.0 1.5707963267948966 3.141592653589793 -1.5707963267948966
+angdeg0 0.0
+ndre 2 2 2 1.0 7.0
+ndim2 4.0 6.0
+stre 5.0 4.0
+realre 1.5 3.5
+realim 0.0 0.0 0.0
+edge inf nan -0.0 0.0
 == case: array_constructors ==
 zeros 0.0 0
 ones 5 4.0

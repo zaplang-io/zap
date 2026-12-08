@@ -3962,6 +3962,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_array_conj", &[p.into()], Some(p.into()));
         self.declare_rt("zap_array_cabs", &[p.into()], Some(p.into()));
         self.declare_rt("zap_array_cneg", &[p.into()], Some(p.into()));
+        // Complex part accessors (#2153): `.real`/`.imag` -> f64 array copy,
+        // `.angle(deg)` -> f64 array (deg is a 0/1 flag), `zeros_like` -> a
+        // same-dtype zero array (the real-dtype `.imag`).
+        self.declare_rt("zap_array_real", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_array_imag", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_array_zeros_like", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_array_angle", &[p.into(), i.into()], Some(p.into()));
         // Reductions (#507, D-0170): min/max/prod keep the dtype (an int word
         // for integer/bool dtypes, an f64 word for float dtypes); mean always
         // returns an f64 word (the lowering narrows to f32 for an f32 source).
@@ -4281,6 +4288,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_complex_eq", &[p.into(), p.into()], Some(i.into()));
         self.declare_rt("zap_complex_truthy", &[p.into()], Some(i.into()));
         self.declare_rt("zap_complex_neg", &[p.into()], Some(p.into()));
+        // Part accessors (#2153): `.real`/`.imag`/`abs(z)`/`.angle(deg)` read
+        // lanes back as f64; `.conjugate()` returns a new complex.
+        self.declare_rt("zap_complex_real", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_complex_imag", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_complex_abs", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_complex_angle", &[p.into(), i.into()], Some(f.into()));
+        self.declare_rt("zap_complex_conjugate", &[p.into()], Some(p.into()));
         self.declare_rt("zap_complex_to_str", &[p.into()], Some(p.into()));
 
         self.declare_rt("zap_bigint_from_str", &[p.into()], Some(p.into()));

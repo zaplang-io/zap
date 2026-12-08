@@ -219,7 +219,12 @@ semantics (the remainder has the divisor's sign).
 `**` are supported. `==` and `!=` compare both components; ordering comparisons
 are invalid. `bool(z)` is false only when both components are zero. `str(z)` and
 `print(z)` use the form `(real±imagj)` with `%g`-style decimal component
-formatting, such as `(1+2j)`.
+formatting, such as `(1+2j)`. The components read back as `float64` through
+`z.real` and `z.imag`; `z.conjugate()` (alias `z.conj()`) negates the imaginary
+part, `abs(z)` is the `float64` magnitude, and `z.angle(deg=False)` is the
+`float64` phase in radians (degrees when `deg=True`) — matching Python
+(`z.real` / `z.imag` / `z.conjugate()` / `abs(z)`) and `cmath.phase` /
+`numpy.angle` (#2153).
 
 ### 4.2 Strings & bytes (D-0025)
 
@@ -2082,12 +2087,20 @@ strided operand transparently compacts it to a contiguous copy first.
 They are constructed from `complex` literals, or from real / integer literals
 promoted to complex (imaginary part 0, as `np.array([1, 2], dtype=complex)`).
 Element-wise `+`/`-`/`*`/`/` (array⊗array of equal shape, or array⊗scalar with a
-real or complex scalar), unary negation, `a.conj()` (→ a complex array) and
-`a.abs()` (→ an `f64` array of magnitudes), whole-array `sum(a)`, and real⊗complex
-promotion (a real operand against a complex one yields a complex result) all apply
-element-wise. In this first increment complex element-wise ops require equal
-shapes (dim-stretch broadcasting is a follow-up), and the per-axis reductions and
-`min`/`max`/`prod`/`mean` are real-only.
+real or complex scalar), unary negation, `a.conj()` / `a.conjugate()` (→ a
+complex array) and `a.abs()` (→ an `f64` array of magnitudes), whole-array
+`sum(a)`, and real⊗complex promotion (a real operand against a complex one yields
+a complex result) all apply element-wise. In this first increment complex
+element-wise ops require equal shapes (dim-stretch broadcasting is a follow-up),
+and the per-axis reductions and `min`/`max`/`prod`/`mean` are real-only.
+
+The real and imaginary parts read back as `array[f64]` of the same shape (N-D
+and strided inputs included) through `a.real` and `a.imag`, and `a.angle(deg=False)`
+gives the per-element phase (radians, or degrees when `deg=True`) — unblocking
+the common `fft.ifft(x).real` / `linalg.eig` consumption of complex results
+(#2153). These are **copies**, not NumPy's writable views: writing into the
+result does not change the source array. On a real-dtype array `.real` is the
+array itself and `.imag` is a zeros array of the same dtype, as NumPy does.
 
 `import fft` provides fast Fourier transforms over numeric arrays (#929), backed
 by vendored PocketFFT (the transform NumPy/SciPy use; arbitrary sizes), matching

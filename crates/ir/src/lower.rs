@@ -11217,6 +11217,24 @@ impl<'a> FnLower<'a> {
                 if let Ty::Array(d, ndim) = bty {
                     return self.lower_array_attr(bv, d, ndim, name);
                 }
+                // Complex scalar part accessors (#2153): `.real`/`.imag` read a
+                // lane back as `float64`. Sema admits only these two attributes
+                // on a complex, so any other name is unreachable here; the
+                // method forms (`.conjugate()`/`.angle()`) are calls.
+                if bty == Ty::Complex && matches!(name.as_str(), "real" | "imag") {
+                    let func = if name == "real" {
+                        "zap_complex_real"
+                    } else {
+                        "zap_complex_imag"
+                    };
+                    let d = self.new_value(Ty::F64);
+                    self.emit(Inst::Call {
+                        dest: Some(d),
+                        func: func.to_string(),
+                        args: vec![bv],
+                    });
+                    return Ok((d, Ty::F64));
+                }
                 // Attribute read on a Python handle, e.g. `np.pi` (ticket #27,
                 // D-0012). A call `np.foo(...)` is intercepted in `call` before
                 // reaching here, so this is a plain attribute access.
@@ -12468,6 +12486,17 @@ impl<'a> FnLower<'a> {
                         return self.call_dunder(sid, "__abs__", vec![(v, vt)]);
                     }
                 }
+                // `abs(z)` on a complex is its `float64` magnitude (#2153):
+                // `hypot(re, im)`, computed by the runtime.
+                if vt == Ty::Complex {
+                    let d = self.new_value(Ty::F64);
+                    self.emit(Inst::Call {
+                        dest: Some(d),
+                        func: "zap_complex_abs".to_string(),
+                        args: vec![v],
+                    });
+                    return Ok((d, Ty::F64));
+                }
                 if matches!(vt, Ty::F32 | Ty::F64) {
                     let f = self.as_f64(v, vt);
                     let d = self.new_value(Ty::F64);
@@ -13554,6 +13583,14 @@ impl<'a> FnLower<'a> {
             }
             if let Ty::Array(d, ndim) = bty {
                 return self.lower_array_method(recv, d, ndim, name, args);
+            }
+            // Complex scalar methods (#2153): `.conjugate()` / `.conj()` →
+            // `complex`, `.angle(deg=False)` → `float64`. Sema has already
+            // validated the name and the `deg=` keyword, so a capability dunder
+            // (`__eq__`/`__cmp__`) is the only other method that reaches here and
+            // it falls through to the intrinsic-dunder path below.
+            if bty == Ty::Complex && matches!(name.as_str(), "conjugate" | "conj" | "angle") {
+                return self.lower_complex_method(recv, name, args);
             }
             if bty == Ty::Match {
                 return self.lower_match_method(recv, name, args);
@@ -20803,6 +20840,76 @@ impl<'a> FnLower<'a> {
     /// `extend(bytes|bytearray|list[int])`, each returning a unit value. Both can
     /// raise a catchable `ValueError` (a byte outside 0..=255), so the runtime
     /// calls that validate go through `throwing_call`.
+    /// Scalar `complex` methods (#2153, decisions/lang/2153-complex-parts.md):
+    /// `.conjugate()` / `.conj()` → a new `complex` (negated imaginary lane),
+    /// `.angle(deg=False)` → `float64` (`atan2(im, re)`, scaled to degrees when
+    /// `deg=True`). Sema has validated the name/arity/keyword; the `deg=` flag
+    /// is parsed inline here (a built-in intrinsic method, not a seam function).
+    /// None of these runtime helpers can raise, so each is a plain `Inst::Call`.
+    fn lower_complex_method(
+        &mut self,
+        recv: Value,
+        name: &str,
+        args: &[ast::Arg],
+    ) -> Result<(Value, Ty), LowerError> {
+        match name {
+            "conjugate" | "conj" => {
+                if !args.is_empty() {
+                    return Err(err("complex.conjugate() takes no arguments"));
+                }
+                let d = self.new_value(Ty::Complex);
+                self.emit(Inst::Call {
+                    dest: Some(d),
+                    func: "zap_complex_conjugate".to_string(),
+                    args: vec![recv],
+                });
+                Ok((d, Ty::Complex))
+            }
+            "angle" => {
+                // Optional `deg=` boolean keyword (radians by default); no
+                // positional arguments. The runtime takes a 0/1 flag.
+                let deg = self.parse_angle_deg_flag(args, "complex.angle()")?;
+                let d = self.new_value(Ty::F64);
+                self.emit(Inst::Call {
+                    dest: Some(d),
+                    func: "zap_complex_angle".to_string(),
+                    args: vec![recv, deg],
+                });
+                Ok((d, Ty::F64))
+            }
+            other => Err(err(format!("complex has no method '{other}'"))),
+        }
+    }
+
+    /// Parse the single optional `deg=` boolean keyword shared by the complex
+    /// scalar and array `angle()` accessors (#2153), returning the 0/1 `int64`
+    /// flag value the runtime expects. No positional arguments are allowed.
+    fn parse_angle_deg_flag(&mut self, args: &[ast::Arg], what: &str) -> Result<Value, LowerError> {
+        let mut flag: Option<Value> = None;
+        for a in args {
+            match &a.name {
+                Some(k) if k == "deg" => {
+                    if flag.is_some() {
+                        return Err(err(format!("{what} got deg= more than once")));
+                    }
+                    let (v, vt) = self.expr(&a.value)?;
+                    flag = Some(self.coerce(v, vt, Ty::I64));
+                }
+                Some(k) => {
+                    return Err(err(format!(
+                        "{what} got an unexpected keyword '{k}' (only deg= is supported)"
+                    )))
+                }
+                None => {
+                    return Err(err(format!(
+                        "{what} takes no positional arguments; pass deg= as a keyword"
+                    )))
+                }
+            }
+        }
+        Ok(flag.unwrap_or_else(|| self.iconst(Ty::I64, 0)))
+    }
+
     fn lower_bytearray_method(
         &mut self,
         recv: Value,
