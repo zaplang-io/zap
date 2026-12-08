@@ -346,6 +346,29 @@ few deliberate departures:
 - `math.round` (half away from zero) and the element-wise array mapping of some
   functions (#505) are Zap-only extras.
 
+### `linalg` (epic #2132, compared against `numpy.linalg`)
+
+- **`linalg.LinAlgError` is parented under `ValueError`** (`LinAlgError` ⊂
+  `ValueError` ⊂ `Exception`), matching NumPy's own hierarchy, so `except
+  ValueError` keeps catching numerical failures (#2139). Operand *alignment*
+  mismatches stay a plain `ValueError`, as in NumPy.
+- **`f32` input is widened to `f64`** across the LAPACK-backed surface (NumPy
+  keeps `float32`), a permanent decision (decisions/stdlib/2142-linalg-dtype.md);
+  integer `matrix_power` instead stays exact in its integer dtype, and a negative
+  power of an integer matrix raises `LinAlgError` (NumPy returns a float array).
+- **`svd` defaults to `full_matrices=True`** (NumPy's default), reversing an
+  earlier reduced default. `svd(compute_uv=False)` and `svd(hermitian=True)` are
+  redirected to `linalg.svdvals` / `linalg.eigh` respectively (recorded,
+  decisions/stdlib/2144-linalg-decomp-options.md).
+- **`einsum` is bounded**: one or two 1-D/2-D operands, index letters `a`–`z`,
+  no ellipsis / broadcasting / rank above 2 (decisions/stdlib/2150-linalg-products.md).
+  The top-level NumPy products (`vdot`, `inner`, `kron`, `einsum`, …) live under
+  `linalg`, not as global builtins.
+- **Stacked support is partial**: `@`/`dot`/`matmul` over equal-rank N-D stacks
+  and `det`/`inv` over a stack are implemented; general matmul broadcasting and
+  the other stacked solvers are a tracked follow-up
+  (decisions/stdlib/2140-linalg-stacked.md).
+
 ### `bigint` ↔ fixed-width integer conversion (#2283, #552)
 
 CPython has a single arbitrary-precision `int` and no fixed-width unsigned types,
