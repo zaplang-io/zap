@@ -830,6 +830,16 @@ fn namespace_seam(t: &Option<Type>) -> Option<Option<Type>> {
 /// `int32(ns.get_int("n"))`, `float32 r` → `float32(ns.get_float("r"))`; a
 /// non-numeric scalar reads its dedicated getter directly (no wrap).
 ///
+/// List-valued destinations (#2279): a `nargs`-collected argument binds to a
+/// `list[str]`/`list[int64]`/`list[float64]` handler parameter through the
+/// Namespace list getters `get_list`/`get_int_list`/`get_float_list`, which
+/// return the final element type directly, so — like the non-numeric scalar
+/// getters — they take no conversion wrapper. Only those three element types
+/// have a list getter; any other `list[...]` element (e.g. `list[bool]`, a
+/// narrow-int list with no element converter, or a struct) is unbindable and
+/// falls through to the decoration-site diagnostic, exactly like an unsupported
+/// scalar.
+///
 /// `None` for any other type — a parameter that cannot be bound from the command
 /// line in v1 (no `Context`/struct binding), reported at synthesis. The narrow
 /// signed scalars `int8`/`int16` are first-class as of #1654, so they bind here
@@ -839,6 +849,28 @@ fn namespace_getter_for(t: &Option<Type>) -> Option<(&'static str, Option<&'stat
     let Some(Type::Named { name, args, .. }) = t else {
         return None;
     };
+    // `list[T]` is the one type-argument-bearing shape that binds (#2279): it
+    // reads a list getter whose result already has the element type, so no
+    // conversion wrapper is emitted. Every other generic type is unbindable.
+    if name == "list" {
+        let [Type::Named {
+            name: elem,
+            args: elem_args,
+            ..
+        }] = args.as_slice()
+        else {
+            return None;
+        };
+        if !elem_args.is_empty() {
+            return None;
+        }
+        return match elem.as_str() {
+            "str" => Some(("get_list", None)),
+            "int64" | "int" | "i64" => Some(("get_int_list", None)),
+            "float64" | "float" | "f64" => Some(("get_float_list", None)),
+            _ => None,
+        };
+    }
     if !args.is_empty() {
         return None;
     }
@@ -982,9 +1014,10 @@ fn synth_namespace_adapter(
                                 "handler parameter `{}` has a type that cannot be bound from the \
                                  command-line namespace; an argparse-backed handler takes scalar \
                                  parameters (bool, str, char, bytes, bigint, complex, the integer \
-                                 types int/int32/uint8..uint64/usize, and float/float32), an \
-                                 optional typed context as its first parameter, and injected \
-                                 `Depends(...)` parameters",
+                                 types int/int32/uint8..uint64/usize, and float/float32), the \
+                                 list types list[str]/list[int64]/list[float64] for \
+                                 `nargs`-collected arguments, an optional typed context as its \
+                                 first parameter, and injected `Depends(...)` parameters",
                                 p.name
                             ),
                             p.span,
@@ -2633,6 +2666,232 @@ mod tests {
         );
     }
 
+    // ---- #2279: typed list binding for `nargs`-collected destinations ---------
+
+    /// Build a `fn(Namespace) -> int64` command module whose single handler has
+    /// the given parameter list, run the desugar, and return the synthesized
+    /// adapter's handler-call argument expressions (the `greet$impl(...)` args).
+    fn list_adapter_args(params_src: &str) -> (Vec<Arg>, Vec<TypeError>) {
+        let src = format!(
+            "struct Command:\n    def run(self):\n        print(\"ran\")\n\
+             struct Cli:\n    def command(self, fn(Namespace) -> int64 handler) -> Command:\n        return Command()\n\
+             @cli.command\ndef greet({params_src}) -> int64:\n    return 0\n\
+             def main():\n    auto cli = Cli()\n    greet.run()\n"
+        );
+        let mut m = module(&src);
+        let diags = desugar_registering_decorators(&mut m, &HashMap::new());
+        let Some(adapter) = func(&m, "greet$adapter") else {
+            return (Vec::new(), diags);
+        };
+        let Stmt::Return {
+            value: Some(Expr::Call { args, .. }),
+            ..
+        } = &body(adapter)[0]
+        else {
+            panic!("expected `return greet$impl(...)`");
+        };
+        (args.clone(), diags)
+    }
+
+    #[test]
+    fn list_str_binds_via_get_list() {
+        // `list[str] paths` reads the raw string list getter by its normalized
+        // destination name, with no conversion wrapper.
+        let (args, diags) = list_adapter_args("list[str] paths");
+        assert!(diags.is_empty(), "no diagnostics expected: {diags:?}");
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            getter_call(&args[0].value),
+            Some(("get_list".into(), "paths".into())),
+            "list[str] must read get_list(\"paths\") directly"
+        );
+    }
+
+    #[test]
+    fn list_int64_binds_via_get_int_list() {
+        // `list[int64]` and its `int`/`i64` spellings all read the element-wise
+        // int list getter directly (the getter already yields `list[int64]`, so
+        // no per-element conversion is wrapped around it).
+        for spelling in ["list[int64]", "list[int]", "list[i64]"] {
+            let (args, diags) = list_adapter_args(&format!("{spelling} nums"));
+            assert!(diags.is_empty(), "{spelling}: no diagnostics: {diags:?}");
+            assert_eq!(
+                getter_call(&args[0].value),
+                Some(("get_int_list".into(), "nums".into())),
+                "{spelling} must read get_int_list(\"nums\")"
+            );
+        }
+    }
+
+    #[test]
+    fn list_float64_binds_via_get_float_list() {
+        for spelling in ["list[float64]", "list[float]", "list[f64]"] {
+            let (args, diags) = list_adapter_args(&format!("{spelling} rs"));
+            assert!(diags.is_empty(), "{spelling}: no diagnostics: {diags:?}");
+            assert_eq!(
+                getter_call(&args[0].value),
+                Some(("get_float_list".into(), "rs".into())),
+                "{spelling} must read get_float_list(\"rs\")"
+            );
+        }
+    }
+
+    #[test]
+    fn list_alongside_scalar_params_bind_by_name_in_order() {
+        // A list parameter interleaved with scalars: each reads its own getter by
+        // its normalized name, in the handler's signature order.
+        let (args, diags) = list_adapter_args("int64 n, list[str] paths, bool verbose");
+        assert!(diags.is_empty(), "no diagnostics expected: {diags:?}");
+        assert_eq!(args.len(), 3);
+        assert_eq!(
+            getter_call(&args[0].value),
+            Some(("get_int".into(), "n".into()))
+        );
+        assert_eq!(
+            getter_call(&args[1].value),
+            Some(("get_list".into(), "paths".into()))
+        );
+        assert_eq!(
+            getter_call(&args[2].value),
+            Some(("get_flag".into(), "verbose".into()))
+        );
+    }
+
+    #[test]
+    fn list_as_first_param_binds_from_namespace_not_context() {
+        // Under a `fn(Context, Namespace)` seam, a FIRST parameter that is a
+        // bindable list is an argv value, not the context: it reads its list
+        // getter and the supplied context argument is unused (#1621 × #2279).
+        let mut m = module(
+            "struct Context:\n    str command_name\n\
+             struct Command:\n    def run(self):\n        print(\"ran\")\n\
+             struct Cli:\n    def command(self, fn(Context, Namespace) -> int64 handler) -> Command:\n        return Command()\n\
+             @cli.command\ndef greet(list[str] paths) -> int64:\n    return 0\n\
+             def main():\n    auto cli = Cli()\n    greet.run()\n",
+        );
+        let diags = desugar_registering_decorators(&mut m, &HashMap::new());
+        assert!(diags.is_empty(), "no diagnostics expected: {diags:?}");
+        let adapter = func(&m, "greet$adapter").expect("adapter synthesized");
+        assert_eq!(adapter.params.len(), 2, "seam shape (Context, Namespace)");
+        let Stmt::Return {
+            value: Some(Expr::Call { args, .. }),
+            ..
+        } = &body(adapter)[0]
+        else {
+            panic!("expected return call");
+        };
+        assert_eq!(args.len(), 1);
+        assert_eq!(
+            getter_call(&args[0].value),
+            Some(("get_list".into(), "paths".into())),
+            "a bindable list as the first param binds from the namespace, not the context"
+        );
+    }
+
+    #[test]
+    fn explicit_leading_context_then_trailing_list() {
+        // The #1621 seam with a real context param followed by a trailing list:
+        // the context is passed through and the list binds from the namespace.
+        let mut m = module(
+            "struct Context:\n    str command_name\n\
+             struct Command:\n    def run(self):\n        print(\"ran\")\n\
+             struct Cli:\n    def command(self, fn(Context, Namespace) -> int64 handler) -> Command:\n        return Command()\n\
+             @cli.command\ndef greet(Context ctx, list[int64] nums) -> int64:\n    return 0\n\
+             def main():\n    auto cli = Cli()\n    greet.run()\n",
+        );
+        let diags = desugar_registering_decorators(&mut m, &HashMap::new());
+        assert!(diags.is_empty(), "no diagnostics expected: {diags:?}");
+        let adapter = func(&m, "greet$adapter").expect("adapter synthesized");
+        let ctx_name = adapter.params[0].name.clone();
+        let Stmt::Return {
+            value: Some(Expr::Call { args, .. }),
+            ..
+        } = &body(adapter)[0]
+        else {
+            panic!("expected return call");
+        };
+        assert_eq!(args.len(), 2);
+        assert!(
+            matches!(&args[0].value, Expr::Name(n, _) if n == &ctx_name),
+            "context parameter receives the adapter's context argument"
+        );
+        assert_eq!(
+            getter_call(&args[1].value),
+            Some(("get_int_list".into(), "nums".into())),
+            "the trailing list binds element-wise from the namespace"
+        );
+    }
+
+    #[test]
+    fn unsupported_list_element_type_errors_at_decoration_site() {
+        // A `list[T]` whose element type has no list getter (bool, a narrow int
+        // with no element converter, a struct) is unbindable: a precise
+        // decoration-site diagnostic, not a deep lowering failure.
+        for bad in [
+            "list[bool]",
+            "list[int32]",
+            "list[Widget]",
+            "list[list[str]]",
+        ] {
+            let src = format!(
+                "struct Widget:\n    int64 n\n\
+                 struct Command:\n    def run(self):\n        print(\"ran\")\n\
+                 struct Cli:\n    def command(self, fn(Namespace) -> int64 handler) -> Command:\n        return Command()\n\
+                 @cli.command\ndef greet({bad} xs) -> int64:\n    return 0\n\
+                 def main():\n    auto cli = Cli()\n    greet.run()\n"
+            );
+            let mut m = module(&src);
+            let diags = desugar_registering_decorators(&mut m, &HashMap::new());
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.code == ErrorCode::ZAP5048 && d.message.contains("`xs`")),
+                "{bad}: expected a ZAP5048 unsupported-parameter diagnostic for `xs`, got: {diags:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn list_getter_mapping_is_direct_no_conversion_wrap() {
+        // Guard the getter mapping at the unit level: the three supported element
+        // types map to their list getters with NO conversion wrapper, and every
+        // other `list[...]` shape is unbindable.
+        let named = |name: &str, args: Vec<Type>| {
+            Some(Type::Named {
+                name: name.to_string(),
+                args,
+                span: Span::default(),
+            })
+        };
+        let elem = |name: &str| Type::Named {
+            name: name.to_string(),
+            args: vec![],
+            span: Span::default(),
+        };
+        assert_eq!(
+            namespace_getter_for(&named("list", vec![elem("str")])),
+            Some(("get_list", None))
+        );
+        assert_eq!(
+            namespace_getter_for(&named("list", vec![elem("int64")])),
+            Some(("get_int_list", None))
+        );
+        assert_eq!(
+            namespace_getter_for(&named("list", vec![elem("float64")])),
+            Some(("get_float_list", None))
+        );
+        // Unsupported / malformed list shapes bind to nothing.
+        assert_eq!(
+            namespace_getter_for(&named("list", vec![elem("bool")])),
+            None
+        );
+        assert_eq!(namespace_getter_for(&named("list", vec![])), None);
+        assert_eq!(
+            namespace_getter_for(&named("list", vec![elem("int32"), elem("str")])),
+            None
+        );
+    }
+
     #[test]
     fn fixed_fn_handler_keeps_passing_raw_impl() {
         // Back-compat (#1527): a receiver method that declares the handler's own
@@ -3014,13 +3273,15 @@ mod tests {
     #[test]
     fn unbindable_param_type_errors() {
         // A parameter whose type cannot be read from the command line in v1 (here
-        // a `list[int64]`, not a namespace scalar / Context / struct) is still a
-        // precise decoration-site error — the `namespace_getter_for` fail-closed
-        // path, unchanged by the #1654 narrow-scalar additions.
+        // a `dict[str, int64]`, not a namespace scalar / bindable list / Context /
+        // struct) is still a precise decoration-site error — the
+        // `namespace_getter_for` fail-closed path, unchanged by the #1654
+        // narrow-scalar additions and the #2279 list bindings (which accept only
+        // `list[str]`/`list[int64]`/`list[float64]`, no other generic shape).
         let mut m = module(
             "struct Command:\n    def run(self):\n        print(\"ran\")\n\
              struct Cli:\n    def command(self, fn(Namespace) -> str handler) -> Command:\n        return Command()\n\
-             @cli.command\ndef greet(list[int64] xs) -> str:\n    return \"x\"\n\
+             @cli.command\ndef greet(dict[str, int64] xs) -> str:\n    return \"x\"\n\
              def main():\n    auto cli = Cli()\n    greet.run()\n",
         );
         let diags = desugar_registering_decorators(&mut m, &HashMap::new());
