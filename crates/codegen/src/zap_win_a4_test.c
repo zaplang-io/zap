@@ -73,6 +73,9 @@ extern int64_t zap_fs_exists(void *path);
 /* collections */
 extern int64_t zap_list_len(void *l);
 /* crypto */
+extern void *zap_crypto_file_digest(void *path, void *name);
+extern void *zap_crypto_hexdigest(void *handle);
+extern void *zap_crypto_shake_128(void *data, int64_t length);
 extern void *zap_crypto_random_bytes(int64_t n);
 /* net */
 extern void *zap_net_listen(void *host, int64_t port);
@@ -176,6 +179,12 @@ int main(void) {
     CHECK(((ZapStr *)back)->len == (int64_t)sizeof(payload) - 1 &&
               memcmp(((ZapStr *)back)->data, payload, sizeof(payload) - 1) == 0,
           "T1 read_file is byte-exact (O_BINARY, no CRLF/NUL mangling)");
+    void *digest = zap_crypto_file_digest(file, s("SHA256"));
+    CHECK(streq(zap_crypto_hexdigest(digest),
+                "dae7cd80a3c8b2e86af65e9126644dea8c5de9251b820ec364361dfdd031b9fd"),
+          "T1 file_digest reads binary data unchanged");
+    CHECK(streq(zap_crypto_shake_128(s("abc"), 16), "5881092dd818bf5cf8a3ddb793fbcba7"),
+          "T1 SHAKE128 uses the Windows OpenSSL backend");
     CHECK(zap_fs_size(file) == (int64_t)sizeof(payload) - 1, "T1 fs.size matches");
     CHECK(zap_fs_is_file(file) == 1 && zap_fs_exists(file) == 1, "T1 is_file/exists");
     void *bad_file = zap_os_path_join(dir, zap_str_new("data.bin\0.bak", 13));

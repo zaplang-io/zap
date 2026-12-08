@@ -1893,6 +1893,61 @@ def check_sha3_and_shake():
             overflow = True
         assert overflow
 
+def check_named_and_file_digests():
+    set[str] expected = {"md5", "sha1", "sha224", "sha256", "sha384", "sha512"}
+    assert crypto.algorithms_available == expected
+    assert crypto.algorithms_guaranteed == expected
+    auto copy = crypto.algorithms_available
+    copy.add("test-only")
+    assert not "test-only" in crypto.algorithms_available
+    for name in crypto.algorithms_guaranteed:
+        auto h = crypto.new(name.upper(), b"abc")
+        assert h.name == name
+        assert h.hexdigest() == crypto.new(data=b"abc", name=name).hexdigest()
+        assert crypto.new(name).digest_size == h.digest_size
+    for name in ["", "nope", "sha3_256", "sha256\x00", "sha-256", " Sha256"]:
+        auto bad = False
+        try:
+            crypto.new(name)
+        except ValueError:
+            bad = True
+        assert bad
+
+    auto dir = fs.mkdtemp()
+    auto path = os.path_join(dir, "digest.bin")
+    try:
+        fs.write_bytes(path, b"")
+        assert crypto.file_digest(digest="SHA256", path=path).hexdigest() == crypto.sha256(b"")
+        bytes payload = b"\x00\r\n\xff" + bytes(65537) + b"end"
+        fs.write_bytes(path, payload)
+        auto digest = crypto.file_digest(path, "sha256")
+        assert digest.digest() == crypto.sha256_new(payload).digest()
+        digest.update(b"tail")
+        assert digest.hexdigest() == crypto.sha256(payload + b"tail")
+        for name in crypto.algorithms_available:
+            assert crypto.file_digest(path, name).hexdigest() == crypto.new(name, payload).hexdigest()
+
+        auto unknown = False
+        try:
+            crypto.file_digest(path, "nope")
+        except ValueError:
+            unknown = True
+        assert unknown
+        auto missing = False
+        try:
+            crypto.file_digest(os.path_join(dir, "missing"), "sha256")
+        except FileNotFoundError:
+            missing = True
+        assert missing
+        auto nul_path = False
+        try:
+            crypto.file_digest(path + "\x00", "sha256")
+        except ValueError:
+            nul_path = True
+        assert nul_path
+    finally:
+        fs.rmtree(dir)
+
 def main():
     print("== case: crypto_aead ==")
     c0_main()
@@ -1945,3 +2000,4 @@ def main():
     check_digest_buffers()
     check_hash_objects()
     check_sha3_and_shake()
+    check_named_and_file_digests()

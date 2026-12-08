@@ -58,7 +58,7 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::{expect_argc, ModuleCheck, ModuleConst};
 use crate::{assignable, expr_span, Checker, CryptoCtxKind, Ty};
 
 const HASH_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::Hash);
@@ -71,6 +71,25 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "crypto",
     check,
 };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "crypto",
+    const_ty: |name| match name {
+        "algorithms_guaranteed" | "algorithms_available" => Some(Ty::Set(Box::new(Ty::Str))),
+        _ => None,
+    },
+};
+
+fn expect_text(checker: &mut Checker, func: &str, arg: &Arg) {
+    let t = checker.infer(&arg.value);
+    if t != Ty::Str {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("crypto.{func}() expects str, found {}", t.display()),
+            expr_span(&arg.value),
+        );
+    }
+}
 
 /// A `str`/`bytes` value is required for data/key/message arguments (both share
 /// the `ZapStr` runtime layout). Infers the argument so it is still type-checked.
@@ -209,6 +228,27 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_argc(checker, "crypto", method, args, 2, span);
             }
             Some(Ty::Str)
+        }
+        "new" => {
+            match args {
+                [name] | [name, _] => {
+                    expect_text(checker, method, name);
+                    if let Some(data) = args.get(1) {
+                        expect_digest_data(checker, method, data);
+                    }
+                }
+                _ => super::expect_argc_range(checker, "crypto", method, args, 1, 2, span),
+            }
+            Some(HASH_CTX)
+        }
+        "file_digest" => {
+            if let [path, digest] = args {
+                expect_text(checker, method, path);
+                expect_text(checker, method, digest);
+            } else {
+                expect_argc(checker, "crypto", method, args, 2, span);
+            }
+            Some(HASH_CTX)
         }
         // Streaming: crypto.<algo>_new() -> an opaque hash context.
         "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new" => {

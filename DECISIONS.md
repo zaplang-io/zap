@@ -43,6 +43,7 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 | [#1923](decisions/stdlib/1923-base64-parity.md) | Base-N codecs, decoder validation, and typed input errors | D-0056, D-0133 |
 | [#1931](decisions/lang/1931-binary-hex-methods.md) | hex methods and whitespace-aware binary constructors | D-0056 |
 | [#1932](decisions/stdlib/1932-hex-separators-and-buffers.md) | grouped hex encoding and bytes-like inputs for the hex codecs and crypto aliases | D-0056, D-0133 |
+| [#1933](decisions/stdlib/1933-hash-parity.md) | Opaque hash objects, digest inputs and keywords, SHA-3/SHAKE, and named and file digests | D-0056, D-0133, D-0199 |
 | D-0188 ★ | `eigvals` returns `array[complex]` (was `list[complex]`, a stopgap); general-matrix `eig` implemented (was deferred) | D-0185 |
 | D-0182 | drops the `ZAP_NO_BLAS` build opt-out | D-0179 |
 | D-0181 | implements the matmul own-vs-BLAS auto-dispatch policy | D-0173 |

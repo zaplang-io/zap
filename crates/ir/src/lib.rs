@@ -623,7 +623,7 @@ mod tests {
         let main = module.funcs.iter().find(|f| f.name == "main").unwrap();
         for (symbol, expected) in [
             (
-                "zap_crypto_new",
+                "zap_crypto_new_named",
                 Ty::Struct(
                     module
                         .structs

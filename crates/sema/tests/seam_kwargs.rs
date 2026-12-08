@@ -3983,3 +3983,24 @@ fn sha3_and_shake_keywords_and_input_types() {
         }
     }
 }
+
+#[test]
+fn crypto_named_and_file_digests_validate_arguments() {
+    assert_ok(&prog(
+        "    auto h = crypto.new(data=bytearray(b\"hi\"), name=\"Sha256\")\n    auto f = crypto.file_digest(digest=\"sha256\", path=\"file\")\n    auto d = f.digest()\n    auto n = h.name\n    set[str] g = crypto.algorithms_guaranteed\n    set[str] a = crypto.algorithms_available\n",
+    ));
+    for (call, code) in [
+        ("new()", "ZAP4025"),
+        ("new(data=b\"x\")", "ZAP4025"),
+        ("new(hash_name=\"sha256\")", "ZAP4023"),
+        ("new(123)", "ZAP4024"),
+        ("new(\"sha256\", None)", "ZAP4024"),
+        ("new(\"sha256\", b\"x\", b\"y\")", "ZAP4025"),
+        ("file_digest(path=\"f\")", "ZAP4025"),
+        ("file_digest(file=\"f\", digest=\"sha256\")", "ZAP4023"),
+        ("file_digest(b\"f\", \"sha256\")", "ZAP4024"),
+        ("file_digest(\"f\", 123)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    crypto.{call}\n")), code);
+    }
+}

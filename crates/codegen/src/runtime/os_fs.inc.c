@@ -3625,7 +3625,7 @@ void zap_popen_signal(int64_t h_, int64_t sig) {
 /* --- Line-oriented input (#969, D-0212) ------------------------------------
  *
  * `input([prompt])` plus a buffered reader over an fd. The reader is an opaque
- * handle built with the crypto-streaming pattern (`zap_crypto_new`): the handle
+ * handle built with the streaming crypto pattern: the handle
  * is a `bytes` value (ZapStr) whose buffer is a POINTER-FREE `zap_io_reader`
  * struct, so the precise/moving collector traces and frees it with no special
  * finalizer. Line/chunk accumulators use plain `malloc`/`realloc` and are copied

@@ -686,6 +686,12 @@ decoders still accept completely unpadded input. They raise `ValueError` for
 short explicit padding, misplaced padding and trailing data. JSON-derived
 bytes fields keep the padded standard Base64 wire format.
 
+The experimental hash objects (#1933) provide digest methods, independent
+copies, and read-only metadata. The digest inputs are text or byte buffers,
+including bytearray and bytesview. Named and file hashing support the six
+portable streaming algorithms advertised by the crypto algorithm sets.
+[Digest parity decision](../decisions/stdlib/1933-hash-parity.md).
+
 The experimental asymmetric-key surface (#643, D-0126) adds `crypto.key_info`
 (returning the built-in `KeyInfo` value struct `kind`/`bits`/`curve`/
 `is_private`), validated public-key import from JWK components

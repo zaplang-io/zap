@@ -10,7 +10,7 @@
 use zapc_syntax::ast;
 
 use super::support::{call_bool, call_ret, call_void, lower_digest_data};
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
@@ -19,21 +19,42 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     lower,
 };
 
-/// Algorithm selector shared with `zaprt.c`'s crypto section.
-const ALGO_SHA256: i64 = 0;
-const ALGO_SHA512: i64 = 1;
-const ALGO_SHA1: i64 = 2;
-const ALGO_MD5: i64 = 3;
-/// SHA-384 / SHA-224 (#765): truncated SHA-512 / SHA-256 streaming handles.
-const ALGO_SHA384: i64 = 4;
-const ALGO_SHA224: i64 = 5;
+/// Public streaming constructor names. Runtime dispatch uses the spelling.
+const STREAM_HASH_NAMES: &[&str] = &["md5", "sha1", "sha224", "sha256", "sha384", "sha512"];
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "crypto",
+    lower: |lowerer, name| {
+        if !matches!(name, "algorithms_guaranteed" | "algorithms_available") {
+            return None;
+        }
+        let names: Vec<_> = STREAM_HASH_NAMES
+            .iter()
+            .map(|name| ast::Expr::Str {
+                value: name.to_string(),
+                raw: false,
+                bytes: false,
+                fstring: false,
+                span: Default::default(),
+                fstring_fields: Vec::new(),
+            })
+            .collect();
+        Some(
+            lowerer
+                .lower_set_lit(&names, Some(Elem::Ptr))
+                .expect("literal hash name set"),
+        )
+    },
+};
 
 /// Central result classification for every crypto runtime entry point. Missing
 /// registrations fail lowering instead of silently defaulting a byte buffer to
 /// Ptr. Opaque hash handles deliberately differ from actual bytes buffers.
 fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
     Ok(match func {
-        "zap_crypto_new" | "zap_crypto_hash_copy" => Ty::Struct(lowerer.ctx.hash_ctx_sid),
+        "zap_crypto_hash_copy" | "zap_crypto_new_named" | "zap_crypto_file_digest" => {
+            Ty::Struct(lowerer.ctx.hash_ctx_sid)
+        }
         "zap_crypto_digest"
         | "zap_crypto_hmac_sha256_raw"
         | "zap_crypto_rsa_sha1_sign"
@@ -154,6 +175,8 @@ fn call_crypto(
             | "zap_crypto_blake2s"
             | "zap_crypto_shake_128"
             | "zap_crypto_shake_256"
+            | "zap_crypto_new_named"
+            | "zap_crypto_file_digest"
             | "zap_crypto_hash_copy"
             | "zap_crypto_hash_name"
             | "zap_crypto_hash_digest_size"
@@ -227,6 +250,21 @@ pub(in crate::lower) fn lower_hash_method(
         _ => return Err(err("unknown hash method")),
     };
     call_crypto(lowerer, symbol, vec![handle])
+}
+
+fn make_hash(
+    lowerer: &mut FnLower,
+    name: Value,
+    initial: Option<&ast::Arg>,
+) -> Result<(Value, Ty), LowerError> {
+    let data = initial
+        .map(|arg| lower_digest_data(lowerer, arg))
+        .transpose()?;
+    let hash = call_crypto(lowerer, "zap_crypto_new_named", vec![name])?;
+    if let Some(data) = data {
+        call_crypto(lowerer, "zap_crypto_update", vec![hash.0, data])?;
+    }
+    Ok(hash)
 }
 
 fn call_result1(
@@ -335,26 +373,18 @@ fn lower(
         // SHA-384 / SHA-224 one-shot hex (#765): same shape as sha256/sha512.
         "sha384" => one_shot(lowerer, "zap_crypto_sha384"),
         "sha224" => one_shot(lowerer, "zap_crypto_sha224"),
-        // crypto.<algo>_new() -> opaque hash handle: zap_crypto_new(algo).
+        "new" => {
+            let name = lowerer.expr(&args[0].value)?.0;
+            Ok(Some(make_hash(lowerer, name, args.get(1))?))
+        }
+        "file_digest" => refs(lowerer, "zap_crypto_file_digest", 2),
         "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new" => {
-            let algo = match method {
-                "sha256_new" => ALGO_SHA256,
-                "sha512_new" => ALGO_SHA512,
-                "sha1_new" => ALGO_SHA1,
-                "sha384_new" => ALGO_SHA384,
-                "sha224_new" => ALGO_SHA224,
-                _ => ALGO_MD5,
-            };
-            let a = lowerer.iconst(Ty::I64, algo);
-            let data = args
-                .first()
-                .map(|arg| lower_digest_data(lowerer, arg))
-                .transpose()?;
-            let (handle, ty) = call_crypto(lowerer, "zap_crypto_new", vec![a])?;
-            if let Some(data) = data {
-                call_crypto(lowerer, "zap_crypto_update", vec![handle, data])?;
-            }
-            Ok(Some((handle, ty)))
+            let name = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::StrConst {
+                dest: name,
+                bytes: method.trim_end_matches("_new").as_bytes().to_vec(),
+            });
+            Ok(Some(make_hash(lowerer, name, args.first())?))
         }
         // crypto.update(handle, data): mutate the handle in place (no result).
         "update" => {

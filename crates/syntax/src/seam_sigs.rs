@@ -259,6 +259,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "sha384_new", &["data"]),
     ("crypto", "sha512_new", &["data"]),
     ("Hash", "update", &["data"]),
+    ("crypto", "new", &["name", "data"]),
+    ("crypto", "file_digest", &["path", "digest"]),
     ("crypto", "update", &["h", "data"]),
     ("crypto", "digest", &["h"]),
     ("crypto", "hexdigest", &["h"]),

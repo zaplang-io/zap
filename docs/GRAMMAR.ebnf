@@ -25,6 +25,12 @@
    Raw crypto buffer result typing (#647) uses the existing bytes type and
    call grammar; there are no new syntax productions.
 
+   Digest calls (#1933) use the existing qualified calls and keyword arguments,
+   e.g. crypto.sha256_new(data=b"ab"), h.update(data=b"c"), and
+   crypto.shake_128(data=b"abc", length=16). Hash metadata (h.digest_size,
+   h.block_size, h.name) and crypto.algorithms_available / algorithms_guaranteed
+   use ordinary attribute access. No new productions are needed.
+
    OS seam signatures use the existing call and attribute productions.
    os.getenv(key [, default]), os.mkdir(path [, mode]), os.listdir([path]),
    os.makedirs(name [, mode, exist_ok]), and os.walk(top [, topdown, followlinks])

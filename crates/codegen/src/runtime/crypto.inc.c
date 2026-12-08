@@ -21,15 +21,17 @@
 #include <sys/random.h> /* getentropy (Windows uses BCryptGenRandom, see below)  */
 #endif
 
-#define ZAP_CRY_SHA256 0
-#define ZAP_CRY_SHA512 1
-#define ZAP_CRY_SHA1 2
-#define ZAP_CRY_MD5 3
-/* SHA-384 / SHA-224 (ticket #765): truncated SHA-512 / SHA-256 with distinct IVs
- * (FIPS 180-4 §5.3.3/§5.3.2). They reuse the SHA-512 / SHA-256 block machinery
- * verbatim — only the initial hash value and the output length differ. */
-#define ZAP_CRY_SHA384 4
-#define ZAP_CRY_SHA224 5
+/* Internal tags for the context union. SHA-384 and SHA-224 use the
+ * SHA-512 and SHA-256 block machinery with distinct initial values. */
+enum {
+    ZAP_CRY_SHA256,
+    ZAP_CRY_SHA512,
+    ZAP_CRY_SHA1,
+    ZAP_CRY_MD5,
+    ZAP_CRY_SHA384,
+    ZAP_CRY_SHA224,
+    ZAP_CRY_ALGORITHM_COUNT,
+};
 
 #define ZAP_ROR32(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
 #define ZAP_ROL32(x, n) (((x) << (n)) | ((x) >> (32 - (n))))
@@ -521,27 +523,29 @@ typedef struct {
     } u;
 } zap_hash_ctx;
 
+static const struct {
+    const char *name;
+    size_t digest_size;
+    size_t block_size;
+} zap_crypto_algorithms[] = {
+    [ZAP_CRY_SHA256] = {"sha256", 32, 64},
+    [ZAP_CRY_SHA512] = {"sha512", 64, 128},
+    [ZAP_CRY_SHA1] = {"sha1", 20, 64},
+    [ZAP_CRY_MD5] = {"md5", 16, 64},
+    [ZAP_CRY_SHA384] = {"sha384", 48, 128},
+    [ZAP_CRY_SHA224] = {"sha224", 28, 64},
+};
+
+_Static_assert(sizeof(zap_crypto_algorithms) / sizeof(zap_crypto_algorithms[0])
+                   == ZAP_CRY_ALGORITHM_COUNT,
+               "hash metadata must cover every algorithm");
+
 static size_t zap_crypto_digest_len(int algo) {
-    switch (algo) {
-    case ZAP_CRY_SHA256:
-        return 32;
-    case ZAP_CRY_SHA512:
-        return 64;
-    case ZAP_CRY_SHA1:
-        return 20;
-    case ZAP_CRY_MD5:
-        return 16;
-    case ZAP_CRY_SHA384:
-        return 48;
-    case ZAP_CRY_SHA224:
-        return 28;
-    default:
-        return 0;
-    }
+    return zap_crypto_algorithms[algo].digest_size;
 }
 
 static size_t zap_crypto_block_len(int algo) {
-    return (algo == ZAP_CRY_SHA512 || algo == ZAP_CRY_SHA384) ? 128 : 64;
+    return zap_crypto_algorithms[algo].block_size;
 }
 
 static void zap_hash_ctx_init(zap_hash_ctx *c, int algo) {
@@ -635,6 +639,12 @@ typedef struct {
     zap_hash_ctx state;
 } ZapHashHandle;
 
+static _Noreturn void zap_crypto_invalid_context(void) {
+    const char msg[] = "invalid streaming crypto context";
+    zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    abort();
+}
+
 static void *zap_crypto_context_payload(void *handle, size_t size, uint64_t tag) {
     ZapStr *h = handle;
     uint64_t actual = 0;
@@ -644,13 +654,14 @@ static void *zap_crypto_context_payload(void *handle, size_t size, uint64_t tag)
             return h->data;
         }
     }
-    const char msg[] = "invalid streaming crypto context";
-    zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
-    abort();
+    zap_crypto_invalid_context();
 }
 
 static zap_hash_ctx *zap_crypto_handle_ctx(void *h) {
     ZapHashHandle *handle = zap_crypto_context_payload(h, sizeof(*handle), ZAP_CRYPTO_HASH_TAG);
+    if (handle->state.algo < 0 || handle->state.algo >= ZAP_CRY_ALGORITHM_COUNT) {
+        zap_crypto_invalid_context();
+    }
     return &handle->state;
 }
 
@@ -684,11 +695,11 @@ void *zap_crypto_sha224(void *data) {
     return zap_crypto_oneshot_hex(ZAP_CRY_SHA224, data);
 }
 
-void *zap_crypto_new(int64_t algo) {
+static void *zap_crypto_wrap_hash(const zap_hash_ctx *state) {
     ZapStr *h = zap_str_alloc((int64_t)sizeof(ZapHashHandle));
     ZapHashHandle *handle = (ZapHashHandle *)(void *)h->data;
     handle->tag = ZAP_CRYPTO_HASH_TAG;
-    zap_hash_ctx_init(&handle->state, (int)algo);
+    handle->state = *state;
     return h;
 }
 
@@ -713,26 +724,84 @@ void *zap_crypto_digest(void *handle) {
     return zap_str_new((const char *)out, (int64_t)n);
 }
 
-static const char *const zap_crypto_hash_names[] = {
-    [ZAP_CRY_SHA256] = "sha256",
-    [ZAP_CRY_SHA512] = "sha512",
-    [ZAP_CRY_SHA1] = "sha1",
-    [ZAP_CRY_MD5] = "md5",
-    [ZAP_CRY_SHA384] = "sha384",
-    [ZAP_CRY_SHA224] = "sha224",
-};
+static int zap_crypto_find_digest(const ZapStr *name, int fold_ascii) {
+    for (int i = 0; i < ZAP_CRY_ALGORITHM_COUNT; ++i) {
+        const char *candidate = zap_crypto_algorithms[i].name;
+        size_t len = strlen(candidate);
+        if (name->len != (int64_t)len) {
+            continue;
+        }
+        size_t j = 0;
+        for (; j < len; ++j) {
+            unsigned char c = (unsigned char)name->data[j];
+            if (fold_ascii && c >= 'A' && c <= 'Z') {
+                c = (unsigned char)(c - 'A' + 'a');
+            }
+            if (c != (unsigned char)candidate[j]) {
+                break;
+            }
+        }
+        if (j == len) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int zap_crypto_named_digest(const ZapStr *name) {
+    int algo = zap_crypto_find_digest(name, 1);
+    if (algo >= 0) {
+        return algo;
+    }
+    const char msg[] = "crypto: unsupported hash algorithm";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    abort();
+}
+
+void *zap_crypto_new_named(void *name) {
+    zap_hash_ctx state = {0};
+    zap_hash_ctx_init(&state, zap_crypto_named_digest(name));
+    return zap_crypto_wrap_hash(&state);
+}
+
+void *zap_crypto_file_digest(void *path_value, void *name) {
+    zap_hash_ctx state = {0};
+    zap_hash_ctx_init(&state, zap_crypto_named_digest(name));
+    const char *path = zap_sys_cstr(path_value, "crypto.file_digest");
+    int fd = open(path, O_RDONLY | ZAP_O_BINARY);
+    if (fd < 0) {
+        zap_sys_fail_path("crypto.file_digest", errno, path);
+    }
+
+    uint8_t chunk[16 * 1024];
+    int read_error = 0;
+    for (;;) {
+        ssize_t count = read(fd, chunk, sizeof(chunk));
+        if (count > 0) {
+            zap_hash_ctx_update(&state, chunk, (size_t)count);
+        } else if (count == 0) {
+            break;
+        } else if (errno != EINTR) {
+            read_error = errno;
+            break;
+        }
+    }
+    if (close(fd) < 0 && !read_error) {
+        read_error = errno;
+    }
+    if (read_error) {
+        zap_sys_fail_path("crypto.file_digest", read_error, path);
+    }
+    return zap_crypto_wrap_hash(&state);
+}
 
 void *zap_crypto_hash_copy(void *handle) {
     zap_hash_ctx state = *zap_crypto_handle_ctx(handle);
-    ZapStr *result = zap_str_alloc((int64_t)sizeof(ZapHashHandle));
-    ZapHashHandle *copy = (ZapHashHandle *)(void *)result->data;
-    copy->tag = ZAP_CRYPTO_HASH_TAG;
-    copy->state = state;
-    return result;
+    return zap_crypto_wrap_hash(&state);
 }
 
 void *zap_crypto_hash_name(void *handle) {
-    const char *name = zap_crypto_hash_names[zap_crypto_handle_ctx(handle)->algo];
+    const char *name = zap_crypto_algorithms[zap_crypto_handle_ctx(handle)->algo].name;
     return zap_str_new(name, (int64_t)strlen(name));
 }
 
@@ -973,30 +1042,17 @@ typedef struct {
     uint8_t opad[128];     /* key ^ 0x5c, block-padded */
 } zap_hmac_ctx;
 
-/* Map a hash name to a self-contained hash-core algo tag, or -1 if unsupported. */
-static int zap_crypto_hash_algo_by_name(const ZapStr *name) {
-    size_t n = (size_t)name->len;
-    const char *s = name->data;
-    if (n == 6 && memcmp(s, "sha256", 6) == 0)
-        return ZAP_CRY_SHA256;
-    if (n == 6 && memcmp(s, "sha512", 6) == 0)
-        return ZAP_CRY_SHA512;
-    if (n == 6 && memcmp(s, "sha384", 6) == 0)
-        return ZAP_CRY_SHA384;
-    if (n == 6 && memcmp(s, "sha224", 6) == 0)
-        return ZAP_CRY_SHA224;
-    if (n == 4 && memcmp(s, "sha1", 4) == 0)
-        return ZAP_CRY_SHA1;
-    return -1;
-}
-
 static zap_hmac_ctx *zap_crypto_hmac_handle_ctx(void *h) {
-    return zap_crypto_context_payload(h, sizeof(zap_hmac_ctx), ZAP_CRYPTO_HMAC_TAG);
+    zap_hmac_ctx *ctx = zap_crypto_context_payload(h, sizeof(*ctx), ZAP_CRYPTO_HMAC_TAG);
+    if (ctx->algo < 0 || ctx->algo >= ZAP_CRY_ALGORITHM_COUNT) {
+        zap_crypto_invalid_context();
+    }
+    return ctx;
 }
 
 void *zap_crypto_hmac_new(void *hash_name, void *key) {
-    int algo = zap_crypto_hash_algo_by_name((const ZapStr *)hash_name);
-    if (algo < 0) {
+    int algo = zap_crypto_find_digest(hash_name, 0);
+    if (algo < 0 || algo == ZAP_CRY_MD5) {
         zap_panic_typed(
             ZAP_EXC_VALUE_ERROR,
             zap_str_new("crypto.hmac_new: unsupported hash_name (use "
