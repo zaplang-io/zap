@@ -185,12 +185,47 @@ def trace_offset():
     print("== case: trace_offset ==")
     print(str(linalg.trace(array[f64]([[1.0, 2.0], [3.0, 4.0]]), 1)))
 
+def cholesky_upper():
+    print("== case: cholesky_upper ==")
+    # cholesky(upper=True) is the upper factor U = Lᵀ (#2144).
+    auto u = linalg.cholesky(array[f64]([[4.0, 2.0], [2.0, 5.0]]), upper=True)
+    print(str(u[0, 0]), str(u[0, 1]), str(u[1, 0]), str(u[1, 1]))
+
+def eigh_uplo_lower():
+    print("== case: eigh_uplo_lower ==")
+    # Non-symmetric input: UPLO="L" mirrors the lower triangle -> diag(2, 3).
+    auto w = linalg.eigvalsh(array[f64]([[2.0, 9.0], [0.0, 3.0]]), UPLO="L")
+    print(str(w[0]), str(w[1]))
+
+def eigh_uplo_upper():
+    print("== case: eigh_uplo_upper ==")
+    # UPLO="U" mirrors the upper triangle -> [[2, 9], [9, 3]].
+    auto w = linalg.eigvalsh(array[f64]([[2.0, 9.0], [0.0, 3.0]]), UPLO="U")
+    print(str(w[0]), str(w[1]))
+
+def svd_full_rect():
+    print("== case: svd_full_rect ==")
+    # Default full_matrices=True (#2144): U (3,3), S (2,), Vt (2,2).
+    auto u, s, vt = linalg.svd(array[f64]([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]))
+    print(u.shape[0], u.shape[1], len(s), vt.shape[0], vt.shape[1])
+
+def svd_reduced_rect():
+    print("== case: svd_reduced_rect ==")
+    auto u, s, vt = linalg.svd(
+        array[f64]([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]]),
+        full_matrices=False,
+    )
+    print(u.shape[0], u.shape[1], len(s), vt.shape[0], vt.shape[1])
+
 def main():
+    cholesky_upper()
     cond_diag()
     det_basic()
     det_stable_big()
     det_stable_small()
     diagonal_main()
+    eigh_uplo_lower()
+    eigh_uplo_upper()
     empty_det()
     empty_eigvalsh()
     empty_inv()
@@ -211,6 +246,8 @@ def main():
     rank_deficient()
     rank_full()
     slogdet_basic()
+    svd_full_rect()
+    svd_reduced_rect()
     svdvals_basic()
     trace_int()
     trace_offset()

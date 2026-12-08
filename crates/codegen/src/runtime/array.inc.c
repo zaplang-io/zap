@@ -2436,6 +2436,9 @@ static void *zap_linalg_empty_2d(int64_t dtype, int64_t r, int64_t c) {
     zap_array_set_dim(mm, 1, c);
     return mm;
 }
+/* Forward declaration: the full-matrices svd of an empty matrix returns an
+ * identity (#2144), and `zap_linalg_identity` is defined later with matrix_power. */
+static void *zap_linalg_identity(int64_t n, int64_t out_dtype);
 
 void *zap_linalg_solve(void *ap, void *bp) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);

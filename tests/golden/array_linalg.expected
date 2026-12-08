@@ -1,3 +1,5 @@
+== case: cholesky_upper ==
+2.0 1.0 0.0 2.0
 == case: cond_diag ==
 4.0
 == case: det_basic ==
@@ -10,6 +12,10 @@
 == case: diagonal_main ==
 2 1 4
 2 2.0 6.0
+== case: eigh_uplo_lower ==
+2.0 3.0
+== case: eigh_uplo_upper ==
+-6.513878188659974 11.513878188659973
 == case: empty_det ==
 1.0
 == case: empty_eigvalsh ==
@@ -50,6 +56,10 @@ nan
 2
 == case: slogdet_basic ==
 1.0 0.6931471805599455
+== case: svd_full_rect ==
+3 3 2 2 2
+== case: svd_reduced_rect ==
+3 2 2 2 2
 == case: svdvals_basic ==
 2 2.9999999999999996 2.0000000000000004
 == case: trace_int ==
