@@ -165,6 +165,63 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         return Some(Ty::Unknown);
     }
+    // #2148: slogdet / svdvals / matrix_rank / cond / trace / diagonal.
+    if method == "slogdet" {
+        super::expect_argc(checker, "linalg", method, args, 1, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        return Some(Ty::Tuple(vec![Ty::Float64, Ty::Float64]));
+    }
+    if method == "svdvals" {
+        super::expect_argc(checker, "linalg", method, args, 1, span);
+        expect_array_operand(checker, method, args, 0, "x");
+        return Some(Ty::Unknown); // 1-D array[f64]
+    }
+    if method == "matrix_rank" {
+        super::expect_argc_range(checker, "linalg", method, args, 1, 4, span);
+        expect_array_operand(checker, method, args, 0, "A");
+        expect_numeric_or_none(checker, method, "tol", args.get(1));
+        if let Some(a) = args.get(2) {
+            let t = checker.infer(&a.value);
+            if !matches!(t, Ty::Unknown | Ty::Bool) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "linalg.matrix_rank() expects a bool 'hermitian', found {}",
+                        t.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        }
+        expect_numeric_or_none(checker, method, "rtol", args.get(3));
+        return Some(Ty::Int64);
+    }
+    if method == "cond" {
+        super::expect_argc_range(checker, "linalg", method, args, 1, 2, span);
+        expect_array_operand(checker, method, args, 0, "x");
+        expect_numeric_or_none(checker, method, "p", args.get(1));
+        return Some(Ty::Float64);
+    }
+    if matches!(method, "trace" | "diagonal") {
+        super::expect_argc_range(checker, "linalg", method, args, 1, 2, span);
+        expect_array_operand(checker, method, args, 0, "x");
+        if let Some(a) = args.get(1) {
+            let t = checker.infer(&a.value);
+            let ok = matches!(t, Ty::Unknown | Ty::Bool | Ty::UntypedInt) || t.is_int();
+            if !ok {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "linalg.{method}() expects an integer 'offset', found {}",
+                        t.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        }
+        // `trace` is a scalar (dtype refined in lowering); `diagonal` a 1-D array.
+        return Some(Ty::Unknown);
+    }
     let (argc, result) = match method {
         "solve" => (2, Ty::Unknown),
         "inv" => (1, Ty::Unknown),

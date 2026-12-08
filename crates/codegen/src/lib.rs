@@ -4072,6 +4072,30 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), i.into(), i.into()],
             Some(p.into()),
         );
+        // #2148: slogdet -> (sign, logabsdet) two entry points; svdvals -> array;
+        // matrix_rank(a, tol, has_tol, rtol, has_rtol, hermitian) -> i64;
+        // cond(x, p, has_p) -> f64; trace -> dtype-aware scalar (two entry
+        // points); diagonal(x, offset, out_dtype) -> array.
+        self.declare_rt("zap_linalg_slogdet_sign", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_slogdet_logabs", &[p.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_svdvals", &[p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_linalg_matrix_rank",
+            &[p.into(), f.into(), i.into(), f.into(), i.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_linalg_cond",
+            &[p.into(), f.into(), i.into()],
+            Some(f.into()),
+        );
+        self.declare_rt("zap_linalg_trace_f", &[p.into(), i.into()], Some(f.into()));
+        self.declare_rt("zap_linalg_trace_i", &[p.into(), i.into()], Some(i.into()));
+        self.declare_rt(
+            "zap_linalg_diagonal",
+            &[p.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
         // FFT (#929), PocketFFT-backed. The c2c transforms and rfft take
         // (array, norm); irfft takes (array, n, norm); the freq helpers take
         // (n, d). All return an array pointer (complex, except irfft/freq -> f64).

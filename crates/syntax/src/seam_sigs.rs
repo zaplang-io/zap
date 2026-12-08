@@ -727,6 +727,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "eigvalsh", &["a"]),
     ("linalg", "lstsq", &["a", "b", "rcond"]),
     ("linalg", "pinv", &["a", "rcond", "rtol", "hermitian"]),
+    // #2148: slogdet / svdvals / matrix_rank / cond / trace / diagonal.
+    ("linalg", "slogdet", &["a"]),
+    ("linalg", "svdvals", &["x"]),
+    ("linalg", "matrix_rank", &["A", "tol", "hermitian", "rtol"]),
+    ("linalg", "cond", &["x", "p"]),
+    ("linalg", "trace", &["x", "offset"]),
+    ("linalg", "diagonal", &["x", "offset"]),
     ("linalg", "matrix_power", &["a", "n"]),
     ("linalg", "norm", &["x", "ord"]),
     // ---- tls (tickets #147/#488/#560): client/server TLS; ctx/capath/keyfile ----
@@ -879,6 +886,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // `rcond`); the trailing `hermitian` is left absent when omitted.
     ("linalg", "pinv", "rcond", SeamDefault::Float("1e-15")),
     ("linalg", "pinv", "rtol", SeamDefault::None),
+    // linalg.matrix_rank (#2148): `tol` / `hermitian` precede the trailing
+    // `rtol`, so each fills when a caller supplies only a following keyword.
+    ("linalg", "matrix_rank", "tol", SeamDefault::None),
+    (
+        "linalg",
+        "matrix_rank",
+        "hermitian",
+        SeamDefault::Bool(false),
+    ),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),

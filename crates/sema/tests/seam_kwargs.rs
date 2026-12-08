@@ -3952,3 +3952,43 @@ fn pinv_rejects_unknown_keyword_and_bad_types() {
         "ZAP4024",
     );
 }
+
+// ---------------------------------------------------------------------------
+// linalg #2148 surface keyword arguments (matrix_rank / cond / trace / diagonal).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2148_keywords_bind_and_reorder() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [1.0, 2.0]])\n";
+    assert_ok(&prog(&format!(
+        "{m}    int r = linalg.matrix_rank(m, hermitian=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    int r = linalg.matrix_rank(m, rtol=1e-9)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    int r = linalg.matrix_rank(A=m, tol=1e-9)\n"
+    )));
+    assert_ok(&prog(&format!("{m}    float c = linalg.cond(m, p=1.0)\n")));
+    assert_ok(&prog(&format!(
+        "{m}    auto t = linalg.trace(m, offset=1)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto d = linalg.diagonal(x=m, offset=-1)\n"
+    )));
+}
+
+#[test]
+fn linalg_2148_rejects_unknown_keyword() {
+    let m = "    auto m = array[f64]([[3.0, 4.0], [1.0, 2.0]])\n";
+    assert_code(
+        &prog(&format!(
+            "{m}    int r = linalg.matrix_rank(m, hermitean=True)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!("{m}    auto t = linalg.trace(m, offest=1)\n")),
+        "ZAP4023",
+    );
+}

@@ -296,6 +296,120 @@ fn lower(
             lowerer.throwing_call(Some(d), "zap_linalg_matrix_power", vec![a, p, code]);
             Ok(Some((d, out)))
         }
+        // #2148: slogdet -> (sign, logabsdet); svdvals; matrix_rank; cond;
+        // trace (dtype-aware scalar); diagonal (dtype-preserving 1-D array).
+        "slogdet" => {
+            if args.len() != 1 {
+                return Err(err("linalg.slogdet expects (a)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let elems = vec![Ty::F64, Ty::F64];
+            let fns = ["zap_linalg_slogdet_sign", "zap_linalg_slogdet_logabs"];
+            Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
+        }
+        "svdvals" => {
+            if args.len() != 1 {
+                return Err(err("linalg.svdvals expects (x)"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let out = Ty::Array(Dtype::F64, 1);
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_svdvals", vec![a]);
+            Ok(Some((d, out)))
+        }
+        "matrix_rank" => {
+            if args.is_empty() || args.len() > 4 {
+                return Err(err(
+                    "linalg.matrix_rank expects (A[, tol, hermitian, rtol])",
+                ));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (tol, has_tol) = optional_f64(lowerer, args.get(1))?;
+            let hermitian = match args.get(2) {
+                Some(x) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                None => lowerer.iconst(Ty::I64, 0),
+            };
+            let (rtol, has_rtol) = optional_f64(lowerer, args.get(3))?;
+            let ht = lowerer.iconst(Ty::I64, has_tol);
+            let hr = lowerer.iconst(Ty::I64, has_rtol);
+            let d = lowerer.new_value(Ty::I64);
+            lowerer.throwing_call(
+                Some(d),
+                "zap_linalg_matrix_rank",
+                vec![a, tol, ht, rtol, hr, hermitian],
+            );
+            Ok(Some((d, Ty::I64)))
+        }
+        "cond" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.cond expects (x[, p])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let (p, has_p) = optional_f64(lowerer, args.get(1))?;
+            let hp = lowerer.iconst(Ty::I64, has_p);
+            let d = lowerer.new_value(Ty::F64);
+            lowerer.throwing_call(Some(d), "zap_linalg_cond", vec![a, p, hp]);
+            Ok(Some((d, Ty::F64)))
+        }
+        "trace" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.trace expects (x[, offset])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let offset = match args.get(1) {
+                Some(x) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                None => lowerer.iconst(Ty::I64, 0),
+            };
+            // Dtype-aware (#2142): integer matrix -> exact i64 sum; float -> f64.
+            let is_int = match &at {
+                Ty::Array(d, _) => !d.is_float() && !matches!(d, Dtype::Complex),
+                _ => false,
+            };
+            if is_int {
+                let d = lowerer.new_value(Ty::I64);
+                lowerer.throwing_call(Some(d), "zap_linalg_trace_i", vec![a, offset]);
+                Ok(Some((d, Ty::I64)))
+            } else {
+                let d = lowerer.new_value(Ty::F64);
+                lowerer.throwing_call(Some(d), "zap_linalg_trace_f", vec![a, offset]);
+                Ok(Some((d, Ty::F64)))
+            }
+        }
+        "diagonal" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.diagonal expects (x[, offset])"));
+            }
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
+            let offset = match args.get(1) {
+                Some(x) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                None => lowerer.iconst(Ty::I64, 0),
+            };
+            // diagonal preserves the input dtype (it selects elements, #2148).
+            let out_dtype = match &at {
+                Ty::Array(d, _) => *d,
+                _ => Dtype::F64,
+            };
+            let out = Ty::Array(out_dtype, 1);
+            let code = lowerer.iconst(Ty::I64, out_dtype.code());
+            let d = lowerer.new_value(out);
+            lowerer.throwing_call(Some(d), "zap_linalg_diagonal", vec![a, offset, code]);
+            Ok(Some((d, out)))
+        }
         _ => Ok(None),
     }
 }
@@ -307,6 +421,20 @@ fn lower(
 /// guard, reject it at lowering with a clean compile-time error, not a
 /// corrupting run; the real complex kernels (LAPACK `z*` routines) are deferred
 /// to the complex-array epic #938, which removes this guard.
+/// Lower an optional numeric scalar argument that may be absent or `None`: it
+/// coerces a supplied value to f64 and returns `(value, 1)`; an absent / `None`
+/// argument returns `(0.0, 0)` so the runtime uses its default (`rcond`/`rtol`/
+/// `tol`/`p`). The `has_*` int is iconst'd by the caller.
+fn optional_f64(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<(Value, i64), LowerError> {
+    match arg {
+        Some(x) if !matches!(x.value, ast::Expr::None(_)) => {
+            let (v, vt) = lowerer.expr(&x.value)?;
+            Ok((lowerer.coerce(v, vt, Ty::F64), 1))
+        }
+        _ => Ok((lowerer.fconst(Ty::F64, 0.0), 0)),
+    }
+}
+
 fn reject_complex(method: &str, t: &Ty) -> Result<(), LowerError> {
     if matches!(t, Ty::Array(Dtype::Complex, _)) {
         return Err(err(format!(
