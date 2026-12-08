@@ -2270,6 +2270,19 @@ static int64_t zap_linalg_square(void *ap) {
     return a->dims[0];
 }
 
+/* NumPy treats a zero-size matrix as valid (#2138): det(0x0) = 1.0 and the
+ * array-returning functions return empty arrays, WITHOUT handing LAPACK a zero
+ * leading dimension (an illegal argument that prints `parameter number 4 had an
+ * illegal value` and that Zap then mis-reported as singular / non-convergent).
+ * These builders are always compiled — an empty result needs no provider. */
+static void *zap_linalg_empty_1d(int64_t dtype) { return zap_array_new(dtype, 0); }
+static void *zap_linalg_empty_2d(int64_t dtype, int64_t r, int64_t c) {
+    ZapArray *mm = (ZapArray *)zap_array_new_nd(dtype, 2, r * c);
+    zap_array_set_dim(mm, 0, r);
+    zap_array_set_dim(mm, 1, c);
+    return mm;
+}
+
 void *zap_linalg_solve(void *ap, void *bp) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     ZapArray *b = (ZapArray *)zap_array_contig(bp);
@@ -2282,6 +2295,9 @@ void *zap_linalg_solve(void *ap, void *bp) {
         zap_panic_typed(ZAP_EXC_VALUE_ERROR,
                         zap_str_new("linalg.solve: a and b shapes are not aligned", 44));
     int64_t nrhs = b_is_1d ? 1 : b->dims[1];
+    if (n == 0)
+        return b_is_1d ? zap_linalg_empty_1d(DTYPE_F64)
+                      : zap_linalg_empty_2d(DTYPE_F64, 0, nrhs);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_solve_impl(a, b, n, nrhs, b_is_1d);
 #else
@@ -2294,6 +2310,8 @@ void *zap_linalg_solve(void *ap, void *bp) {
 void *zap_linalg_inv(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_inv_impl(a, n);
 #else
@@ -2306,6 +2324,8 @@ void *zap_linalg_inv(void *ap) {
 double zap_linalg_det(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return 1.0;
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_det_impl(a, n);
 #else
@@ -2329,6 +2349,8 @@ static void zap_linalg_rect(void *ap, int64_t *m, int64_t *n) {
 void *zap_linalg_cholesky(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_cholesky_impl(a, n);
 #else
@@ -2341,6 +2363,8 @@ void *zap_linalg_qr_q(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, m, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_qr_q_impl(a, m, n);
 #else
@@ -2354,6 +2378,8 @@ void *zap_linalg_qr_r(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, n);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_qr_r_impl(a, m, n);
 #else
@@ -2367,6 +2393,8 @@ void *zap_linalg_svd_u(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, m, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_svd_u_impl(a, m, n);
 #else
@@ -2380,6 +2408,8 @@ void *zap_linalg_svd_s(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_1d(DTYPE_F64);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_svd_s_impl(a, m, n);
 #else
@@ -2393,6 +2423,8 @@ void *zap_linalg_svd_vt(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, n);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_svd_vt_impl(a, m, n);
 #else
@@ -2408,6 +2440,8 @@ void *zap_linalg_svd_vt(void *ap) {
 void *zap_linalg_eigvals(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_1d(DTYPE_COMPLEX);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigvals_impl(a, n);
 #else
@@ -2421,6 +2455,8 @@ void *zap_linalg_eigvals(void *ap) {
 void *zap_linalg_eig_w(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_1d(DTYPE_COMPLEX);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigvals_impl(a, n);
 #else
@@ -2432,6 +2468,8 @@ void *zap_linalg_eig_w(void *ap) {
 void *zap_linalg_eig_v(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_COMPLEX, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eig_v_impl(a, n);
 #else
@@ -2443,6 +2481,8 @@ void *zap_linalg_eig_v(void *ap) {
 void *zap_linalg_eigh_w(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_1d(DTYPE_F64);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigh_w_impl(a, n);
 #else
@@ -2454,6 +2494,8 @@ void *zap_linalg_eigh_w(void *ap) {
 void *zap_linalg_eigh_v(void *ap) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     int64_t n = zap_linalg_square(a);
+    if (n == 0)
+        return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_eigh_v_impl(a, n);
 #else
@@ -2569,6 +2611,8 @@ void *zap_linalg_pinv(void *ap, double rcond, double rtol, int64_t has_rtol,
     double rel = has_rtol ? rtol : rcond;
     if (hermitian) {
         int64_t n = zap_linalg_square(a);
+        if (n == 0) /* pinv of an empty symmetric matrix is empty (#2138) */
+            return zap_linalg_empty_2d(DTYPE_F64, 0, 0);
 #if defined(ZAP_HAVE_BLAS)
         return zap_linalg_pinv_herm_impl(a, n, rel);
 #else
@@ -2580,6 +2624,8 @@ void *zap_linalg_pinv(void *ap, double rcond, double rtol, int64_t has_rtol,
     }
     int64_t m = 0, n = 0;
     zap_linalg_rect(a, &m, &n);
+    if (m == 0 || n == 0) /* pinv of an (m x n) empty is the (n x m) empty (#2138) */
+        return zap_linalg_empty_2d(DTYPE_F64, n, m);
 #if defined(ZAP_HAVE_BLAS)
     return zap_linalg_pinv_impl(a, m, n, rel);
 #else
