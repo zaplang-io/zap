@@ -97,6 +97,24 @@ fn expect_numeric_or_none(checker: &mut Checker, method: &str, name: &str, arg: 
     }
 }
 
+/// Type-check an optional bool keyword argument (`upper`/`full_matrices`/
+/// `compute_uv`/`hermitian`), rejecting a concretely non-bool value (#2144).
+fn expect_bool_arg(checker: &mut Checker, method: &str, name: &str, arg: Option<&Arg>) {
+    if let Some(a) = arg {
+        let t = checker.infer(&a.value);
+        if !matches!(t, Ty::Unknown | Ty::Bool) && !is_none_literal(&a.value) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "linalg.{method}() expects a bool '{name}', found {}",
+                    t.display()
+                ),
+                expr_span(&a.value),
+            );
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     // `norm` has an optional trailing `ord`: `norm(a)` or `norm(a, ord)` (#928).
     if method == "norm" {
@@ -222,26 +240,107 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `trace` is a scalar (dtype refined in lowering); `diagonal` a 1-D array.
         return Some(Ty::Unknown);
     }
+    // #2144: cholesky(upper=), svd(full_matrices=, compute_uv=, hermitian=),
+    // eigh/eigvalsh(UPLO=).
+    if method == "cholesky" {
+        super::expect_argc_range(checker, "linalg", method, args, 1, 2, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        expect_bool_arg(checker, method, "upper", args.get(1));
+        return Some(Ty::Unknown);
+    }
+    if method == "svd" {
+        use zapc_syntax::ast::Expr;
+        super::expect_argc_range(checker, "linalg", method, args, 1, 4, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        expect_bool_arg(checker, method, "full_matrices", args.get(1));
+        // compute_uv changes the number of outputs, which a static result type
+        // cannot do from a runtime value; and values-only SVD already has a
+        // function. So `compute_uv=False` is a recorded rejection pointing at
+        // `linalg.svdvals` (#2144). `compute_uv=True` / absent is the normal
+        // (U, S, Vt) tuple.
+        if let Some(a) = args.get(2) {
+            match &a.value {
+                Expr::Bool(true, _) | Expr::None(_) => {}
+                Expr::Bool(false, _) => checker.error(
+                    ErrorCode::ZAP4024,
+                    "linalg.svd(compute_uv=False) is not supported; use linalg.svdvals(x) for the \
+                     singular values only"
+                        .to_string(),
+                    expr_span(&a.value),
+                ),
+                _ => checker.error(
+                    ErrorCode::ZAP4024,
+                    "linalg.svd: compute_uv must be a literal True or False".to_string(),
+                    expr_span(&a.value),
+                ),
+            }
+        }
+        // hermitian=True (the symmetric fast path) is deferred — use eigh-based
+        // decomposition; recorded in the ADR (#2144).
+        if let Some(a) = args.get(3) {
+            match &a.value {
+                Expr::Bool(false, _) | Expr::None(_) => {}
+                Expr::Bool(true, _) => checker.error(
+                    ErrorCode::ZAP4024,
+                    "linalg.svd(hermitian=True) is not yet supported; use linalg.eigh for a \
+                     symmetric matrix"
+                        .to_string(),
+                    expr_span(&a.value),
+                ),
+                _ => checker.error(
+                    ErrorCode::ZAP4024,
+                    "linalg.svd: hermitian must be a literal True or False".to_string(),
+                    expr_span(&a.value),
+                ),
+            }
+        }
+        return Some(Ty::Tuple(vec![Ty::Unknown, Ty::Unknown, Ty::Unknown]));
+    }
+    if matches!(method, "eigh" | "eigvalsh") {
+        super::expect_argc_range(checker, "linalg", method, args, 1, 2, span);
+        expect_array_operand(checker, method, args, 0, "a");
+        // UPLO is a string ("L"/"U"); accept a string or None, reject otherwise.
+        // A string *literal* is additionally checked to be "L"/"U" (#2144).
+        if let Some(a) = args.get(1) {
+            let t = checker.infer(&a.value);
+            if let zapc_syntax::ast::Expr::Str { value, .. } = &a.value {
+                if !matches!(value.as_str(), "L" | "l" | "U" | "u") {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!("linalg.{method}(): UPLO must be \"L\" or \"U\""),
+                        expr_span(&a.value),
+                    );
+                }
+            } else if !matches!(t, Ty::Unknown | Ty::Optional(_) | Ty::Str)
+                && !is_none_literal(&a.value)
+            {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "linalg.{method}() expects a string 'UPLO' (\"L\"/\"U\"), found {}",
+                        t.display()
+                    ),
+                    expr_span(&a.value),
+                );
+            }
+        }
+        if method == "eigh" {
+            return Some(Ty::Tuple(vec![Ty::Unknown, Ty::Unknown]));
+        }
+        return Some(Ty::Unknown);
+    }
     let (argc, result) = match method {
         "solve" => (2, Ty::Unknown),
         "inv" => (1, Ty::Unknown),
         "det" => (1, Ty::Float64),
-        // Decompositions (#927). Arrays type loosely as `Unknown`; qr/svd return a
-        // tuple of arrays (`q, r = linalg.qr(a)` / `u, s, vt = linalg.svd(a)`).
-        "cholesky" => (1, Ty::Unknown),
+        // `qr` returns (Q, R). (`cholesky` / `svd` are handled above — they take
+        // optional kwargs, #2144.)
         "qr" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown])),
-        "svd" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown, Ty::Unknown])),
-        // Eigensolvers / least squares / pinv / matrix_power (#928).
-        // `eigvals` (general) returns the eigenvalues as a `list[complex]` (real
-        // matrices have real or conjugate-pair eigenvalues); `eig` itself is
-        // deferred until a complex array dtype can hold the eigenvectors.
+        // Eigensolvers (#928). `eigvals` (general) returns the eigenvalues as a
+        // `list[complex]`; `eig` returns (w, v), both `array[complex]`. (`eigh` /
+        // `eigvalsh` are handled above — they take an optional UPLO, #2144.)
         "eigvals" => (1, Ty::Unknown),
-        // `eig` (general) returns (w, v): eigenvalues and the eigenvector matrix,
-        // both `array[complex]` (#928-eig). `eigh` (symmetric) returns (w, v):
-        // real eigenvalues ascending + real eigenvector matrix; `eigvalsh` just w.
         "eig" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown])),
-        "eigh" => (1, Ty::Tuple(vec![Ty::Unknown, Ty::Unknown])),
-        "eigvalsh" => (1, Ty::Unknown),
         // `lstsq` / `pinv` are handled above (they take optional kwargs, #2137).
         // `matrix_power(a, p)` — a square matrix raised to an integer power.
         "matrix_power" => (2, Ty::Unknown),

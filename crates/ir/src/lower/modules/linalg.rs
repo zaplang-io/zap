@@ -69,14 +69,22 @@ fn lower(
             Ok(Some((d, Ty::F64)))
         }
         "cholesky" => {
-            if args.len() != 1 {
-                return Err(err("linalg.cholesky expects (a)"));
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.cholesky expects (a[, upper])"));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // upper (#2144): default lower L; True -> upper U = Lᵀ.
+            let upper = match args.get(1) {
+                Some(x) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                None => lowerer.iconst(Ty::I64, 0),
+            };
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
-            lowerer.throwing_call(Some(d), "zap_linalg_cholesky", vec![a]);
+            lowerer.throwing_call(Some(d), "zap_linalg_cholesky", vec![a, upper]);
             Ok(Some((d, out)))
         }
         // qr / svd return a tuple of arrays — one runtime call per output, then
@@ -92,18 +100,33 @@ fn lower(
             Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
         }
         "svd" => {
-            if args.len() != 1 {
-                return Err(err("linalg.svd expects (a)"));
+            if args.is_empty() || args.len() > 4 {
+                return Err(err(
+                    "linalg.svd expects (a[, full_matrices, compute_uv, hermitian])",
+                ));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            // `compute_uv` (output arity) and `hermitian` are validated/rejected
+            // in sema (#2144, decisions/stdlib/2144-linalg-decomp-options.md:
+            // values-only -> linalg.svdvals, symmetric -> linalg.eigh). Here svd
+            // always returns the (U, S, Vt) tuple; `full_matrices` (NumPy default
+            // True) is a runtime flag — only the U/Vt dims differ, rank 2 either
+            // way. `args[1]` is full_matrices after the seam reorder.
+            let full = match args.get(1) {
+                Some(x) if !matches!(x.value, ast::Expr::None(_)) => {
+                    let (v, vt) = lowerer.expr(&x.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                _ => lowerer.iconst(Ty::I64, 1),
+            };
             let elems = vec![
                 Ty::Array(Dtype::F64, 2), // U
                 Ty::Array(Dtype::F64, 1), // S
                 Ty::Array(Dtype::F64, 2), // Vt
             ];
             let fns = ["zap_linalg_svd_u", "zap_linalg_svd_s", "zap_linalg_svd_vt"];
-            Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
+            Ok(Some(tuple_of_outputs(lowerer, &[a, full], &elems, &fns)))
         }
         // eigvals (#928, migrated #928-eig): general matrix -> eigenvalues as a
         // 1-D `array[complex]` (the complex array dtype, #938).
@@ -132,24 +155,26 @@ fn lower(
         }
         // eigh (#928): symmetric matrix -> (w ascending real, v real eigenvectors).
         "eigh" => {
-            if args.len() != 1 {
-                return Err(err("linalg.eigh expects (a)"));
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.eigh expects (a[, UPLO])"));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            let uplo = uplo_str(lowerer, args.get(1))?; // #2144
             let elems = vec![Ty::Array(Dtype::F64, 1), Ty::Array(Dtype::F64, 2)];
             let fns = ["zap_linalg_eigh_w", "zap_linalg_eigh_v"];
-            Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
+            Ok(Some(tuple_of_outputs(lowerer, &[a, uplo], &elems, &fns)))
         }
         "eigvalsh" => {
-            if args.len() != 1 {
-                return Err(err("linalg.eigvalsh expects (a)"));
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("linalg.eigvalsh expects (a[, UPLO])"));
             }
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
+            let uplo = uplo_str(lowerer, args.get(1))?; // #2144
             let out = Ty::Array(Dtype::F64, 1);
             let d = lowerer.new_value(out);
-            lowerer.throwing_call(Some(d), "zap_linalg_eigh_w", vec![a]);
+            lowerer.throwing_call(Some(d), "zap_linalg_eigh_w", vec![a, uplo]);
             Ok(Some((d, out)))
         }
         // lstsq (#928): (a, b) -> (solution, residuals, rank, singular_values) —
@@ -432,6 +457,25 @@ fn optional_f64(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<(Value,
             Ok((lowerer.coerce(v, vt, Ty::F64), 1))
         }
         _ => Ok((lowerer.fconst(Ty::F64, 0.0), 0)),
+    }
+}
+
+/// Lower a `UPLO=` argument to the string the runtime reads (#2144): the given
+/// string value, or the default `"L"` (lower) when absent / `None`. The runtime
+/// wrapper reads the first byte ('U'/'u' -> upper), so this works whether UPLO
+/// is a positional literal or a materialized keyword value (sema already checked
+/// it is a string).
+fn uplo_str(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<Value, LowerError> {
+    match arg {
+        Some(x) if !matches!(x.value, ast::Expr::None(_)) => Ok(lowerer.expr(&x.value)?.0),
+        _ => {
+            let d = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::StrConst {
+                dest: d,
+                bytes: b"L".to_vec(),
+            });
+            Ok(d)
+        }
     }
 }
 

@@ -718,13 +718,19 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "solve", &["a", "b"]),
     ("linalg", "inv", &["a"]),
     ("linalg", "det", &["a"]),
-    ("linalg", "cholesky", &["a"]),
+    // Decomposition options (#2144): cholesky upper; svd full_matrices/compute_uv/
+    // hermitian; eigh/eigvalsh UPLO.
+    ("linalg", "cholesky", &["a", "upper"]),
     ("linalg", "qr", &["a"]),
-    ("linalg", "svd", &["a"]),
+    (
+        "linalg",
+        "svd",
+        &["a", "full_matrices", "compute_uv", "hermitian"],
+    ),
     ("linalg", "eigvals", &["a"]),
     ("linalg", "eig", &["a"]),
-    ("linalg", "eigh", &["a"]),
-    ("linalg", "eigvalsh", &["a"]),
+    ("linalg", "eigh", &["a", "UPLO"]),
+    ("linalg", "eigvalsh", &["a", "UPLO"]),
     ("linalg", "lstsq", &["a", "b", "rcond"]),
     ("linalg", "pinv", &["a", "rcond", "rtol", "hermitian"]),
     // #2148: slogdet / svdvals / matrix_rank / cond / trace / diagonal.
@@ -895,6 +901,10 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
         "hermitian",
         SeamDefault::Bool(false),
     ),
+    // linalg.svd (#2144): `full_matrices` / `compute_uv` precede the trailing
+    // `hermitian`, so each fills when a caller supplies only a later keyword.
+    ("linalg", "svd", "full_matrices", SeamDefault::Bool(true)),
+    ("linalg", "svd", "compute_uv", SeamDefault::Bool(true)),
     ("os", "walk", "topdown", SeamDefault::Bool(true)),
     ("os", "makedirs", "mode", SeamDefault::Int("511")),
     ("os", "open", "mode", SeamDefault::Int("511")),

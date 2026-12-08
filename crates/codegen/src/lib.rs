@@ -4012,12 +4012,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_linalg_det", &[p.into()], Some(f.into()));
         // Decompositions (#927): cholesky -> L; qr -> (Q, R); svd -> (U, S, Vt).
         // Each output has its own entry point (the lowering assembles the tuple).
-        self.declare_rt("zap_linalg_cholesky", &[p.into()], Some(p.into()));
+        // cholesky(a, upper); svd U/Vt take a full_matrices flag (#2144).
+        self.declare_rt("zap_linalg_cholesky", &[p.into(), i.into()], Some(p.into()));
         self.declare_rt("zap_linalg_qr_q", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_qr_r", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_svd_u", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_svd_s", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_svd_vt", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_svd_u", &[p.into(), i.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_svd_s", &[p.into(), i.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_svd_vt", &[p.into(), i.into()], Some(p.into()));
         // Eigensolvers / least squares / norm / pinv / matrix_power (#928).
         // eigvals -> list[complex]; eigh -> (w, v); eigvalsh reuses eigh_w; lstsq
         // -> (x, residuals, rank:i64, s); norm(a, ord) -> f64; matrix_power(a, p).
@@ -4026,8 +4027,9 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // matrix, via dgeev JOBVR='V' (#928-eig).
         self.declare_rt("zap_linalg_eig_w", &[p.into()], Some(p.into()));
         self.declare_rt("zap_linalg_eig_v", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_eigh_w", &[p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_eigh_v", &[p.into()], Some(p.into()));
+        // eigh/eigvalsh take a UPLO string ("L"/"U"), read by the runtime (#2144).
+        self.declare_rt("zap_linalg_eigh_w", &[p.into(), p.into()], Some(p.into()));
+        self.declare_rt("zap_linalg_eigh_v", &[p.into(), p.into()], Some(p.into()));
         // lstsq entry points take (a, b, rcond, has_rcond): has_rcond == 0 uses
         // NumPy 2.0's default cutoff eps*max(M,N) (#2137).
         self.declare_rt(

@@ -3992,3 +3992,34 @@ fn linalg_2148_rejects_unknown_keyword() {
         "ZAP4023",
     );
 }
+
+// ---------------------------------------------------------------------------
+// linalg #2144 decomposition-option keywords (svd/cholesky/eigh/eigvalsh).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn linalg_2144_decomp_option_keywords() {
+    let m = "    auto m = array[f64]([[4.0, 2.0], [2.0, 5.0]])\n";
+    let r = "    auto r = array[f64]([[1.0, 0.0], [0.0, 1.0], [0.0, 0.0]])\n";
+    assert_ok(&prog(&format!(
+        "{m}    auto l = linalg.cholesky(m, upper=True)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto w, v = linalg.eigh(m, UPLO=\"U\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto w = linalg.eigvalsh(a=m, UPLO=\"L\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{r}    auto u, s, vt = linalg.svd(r, full_matrices=False)\n"
+    )));
+}
+
+#[test]
+fn linalg_2144_rejects_unknown_keyword() {
+    let m = "    auto m = array[f64]([[4.0, 2.0], [2.0, 5.0]])\n";
+    assert_code(
+        &prog(&format!("{m}    auto l = linalg.cholesky(m, uper=True)\n")),
+        "ZAP4023",
+    );
+}
