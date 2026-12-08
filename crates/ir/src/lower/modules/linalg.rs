@@ -189,16 +189,19 @@ fn lower(
             let (a, at) = lowerer.expr(&args[0].value)?;
             reject_complex(method, &at)?;
             // `ord` omitted, or an explicit `None` (#2133, matching NumPy's
-            // `ord=None` default), lowers to the "default" sentinel. A supplied
-            // numeric `ord` is coerced to f64.
-            let ord = if args.len() == 2 && !matches!(args[1].value, ast::Expr::None(_)) {
+            // `ord=None` default), lowers with `has_ord = 0` (the default norm).
+            // A supplied numeric `ord` (even an explicit `math.nan`) lowers with
+            // `has_ord = 1`, so the "default" signal can no longer collide with a
+            // user value (#2136 — the old NaN sentinel did).
+            let (ord, has_ord) = if args.len() == 2 && !matches!(args[1].value, ast::Expr::None(_)) {
                 let (o, ot) = lowerer.expr(&args[1].value)?;
-                lowerer.coerce(o, ot, Ty::F64)
+                (lowerer.coerce(o, ot, Ty::F64), 1i64)
             } else {
-                lowerer.fconst(Ty::F64, f64::NAN)
+                (lowerer.fconst(Ty::F64, 0.0), 0i64)
             };
+            let has = lowerer.iconst(Ty::I64, has_ord);
             let d = lowerer.new_value(Ty::F64);
-            lowerer.throwing_call(Some(d), "zap_linalg_norm", vec![a, ord]);
+            lowerer.throwing_call(Some(d), "zap_linalg_norm", vec![a, ord, has]);
             Ok(Some((d, Ty::F64)))
         }
         "pinv" => {

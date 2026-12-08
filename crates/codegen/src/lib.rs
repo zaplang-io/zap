@@ -4040,7 +4040,13 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             Some(i.into()),
         );
         self.declare_rt("zap_linalg_lstsq_s", &[p.into(), p.into()], Some(p.into()));
-        self.declare_rt("zap_linalg_norm", &[p.into(), f.into()], Some(f.into()));
+        // norm(a, ord, has_ord): `has_ord == 0` selects the default norm (so the
+        // signal can't collide with an explicit `ord` value such as NaN, #2136).
+        self.declare_rt(
+            "zap_linalg_norm",
+            &[p.into(), f.into(), i.into()],
+            Some(f.into()),
+        );
         self.declare_rt("zap_linalg_pinv", &[p.into()], Some(p.into()));
         self.declare_rt(
             "zap_linalg_matrix_power",

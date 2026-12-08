@@ -2055,9 +2055,8 @@ static void *zap_linalg_pinv_impl(ZapArray *a, int64_t m, int64_t n) {
  * 1/-1 -> max/min column Σ|·|, +inf/-inf -> max/min row Σ|·|, 2/-2 -> largest /
  * smallest singular value. `ord` is NaN when omitted. ('fro'/'nuc' string ords are
  * a follow-up; the default already gives Frobenius.) */
-static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
+static double zap_linalg_norm_impl(ZapArray *a, double ord, int none, int64_t ndim,
                                    int64_t m, int64_t n) {
-    int none = isnan(ord);
     if (ndim == 1) {
         int64_t len = m;
         if (none || ord == 2.0) {
@@ -2066,18 +2065,34 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
                 double v = mm_load_f(a, i);
                 s += v * v;
             }
-            return sqrt(s);
+            return sqrt(s); /* NaN input propagates through the sum */
+        }
+        /* ord == 0: number of non-zero elements (#2136; was pow(len, 1/0) == inf
+         * for 2+ elements). A NaN element counts as non-zero, as in NumPy. */
+        if (ord == 0.0) {
+            double cnt = 0.0;
+            for (int64_t i = 0; i < len; i++)
+                if (mm_load_f(a, i) != 0.0)
+                    cnt += 1.0;
+            return cnt;
         }
         if (ord == 1.0) {
             double s = 0.0;
             for (int64_t i = 0; i < len; i++)
-                s += fabs(mm_load_f(a, i));
+                s += fabs(mm_load_f(a, i)); /* NaN propagates */
             return s;
         }
         if (isinf(ord)) {
+            /* Empty vector with +/-inf ord raises (NumPy: ValueError); the
+             * finite ords return 0 over an empty sum, handled above (#2136). */
+            if (len == 0)
+                zap_linalg_err("linalg.norm: zero-size array has no max/min for an "
+                               "inf-order norm");
             double best = (ord > 0) ? 0.0 : HUGE_VAL;
             for (int64_t i = 0; i < len; i++) {
                 double v = fabs(mm_load_f(a, i));
+                if (isnan(v))
+                    return v; /* NaN propagates (NumPy returns nan), was skipped */
                 if (ord > 0 ? (v > best) : (v < best))
                     best = v;
             }
@@ -2095,7 +2110,7 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
             double v = mm_load_f(a, i);
             s += v * v;
         }
-        return sqrt(s);
+        return sqrt(s); /* NaN propagates */
     }
     if (ord == 2.0 || ord == -2.0) {
         int64_t k = m < n ? m : n;
@@ -2112,6 +2127,8 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
             double c = 0.0;
             for (int64_t i = 0; i < m; i++)
                 c += fabs(mm_load_f(a, i * n + j));
+            if (isnan(c))
+                return c; /* a NaN column sum propagates (NumPy nan), was skipped */
             if (ord > 0 ? (c > best) : (c < best))
                 best = c;
         }
@@ -2123,6 +2140,8 @@ static double zap_linalg_norm_impl(ZapArray *a, double ord, int64_t ndim,
             double r = 0.0;
             for (int64_t j = 0; j < n; j++)
                 r += fabs(mm_load_f(a, i * n + j));
+            if (isnan(r))
+                return r; /* a NaN row sum propagates (NumPy nan), was skipped */
             if (ord > 0 ? (r > best) : (r < best))
                 best = r;
         }
@@ -2472,19 +2491,23 @@ void *zap_linalg_lstsq_s(void *ap, void *bp) {
     return NULL;
 #endif
 }
-double zap_linalg_norm(void *ap, double ord) {
+double zap_linalg_norm(void *ap, double ord, int64_t has_ord) {
     ZapArray *a = (ZapArray *)zap_array_contig(ap);
     if (a->ndim != 1 && a->ndim != 2)
         zap_panic_typed(ZAP_EXC_VALUE_ERROR,
                         zap_str_new("linalg.norm: a must be a 1-D or 2-D array", 41));
     int64_t m = a->dims[0];
     int64_t n = (a->ndim == 2) ? a->dims[1] : 1;
+    /* `has_ord == 0` is the default norm (2-norm / Frobenius); it is passed
+     * explicitly by the lowering so it cannot collide with a user `ord` of NaN
+     * (#2136). The matrix 2-norm needs a provider; the rest are provider-free. */
 #if defined(ZAP_HAVE_BLAS)
-    return zap_linalg_norm_impl(a, ord, a->ndim, m, n);
+    return zap_linalg_norm_impl(a, ord, has_ord == 0, a->ndim, m, n);
 #else
     (void)m;
     (void)n;
     (void)ord;
+    (void)has_ord;
     zap_linalg_need_provider();
     return 0.0;
 #endif
