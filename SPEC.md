@@ -224,7 +224,10 @@ formatting, such as `(1+2j)`. The components read back as `float64` through
 part, `abs(z)` is the `float64` magnitude, and `z.angle(deg=False)` is the
 `float64` phase in radians (degrees when `deg=True`) — matching Python
 (`z.real` / `z.imag` / `z.conjugate()` / `abs(z)`) and `cmath.phase` /
-`numpy.angle` (#2153).
+`numpy.angle` (#2153). A lossy numeric conversion of a complex value —
+`float64(z)`, `int64(z)`, and the other `intN`/`floatN`/`uintN` casts — is a
+**type error** (`ZAP4024`), matching Python's `float(z)` `TypeError`; read the
+real part explicitly with `z.real` instead (#2352).
 
 ### 4.2 Strings & bytes (D-0025)
 
@@ -2113,6 +2116,14 @@ the common `fft.ifft(x).real` / `linalg.eig` consumption of complex results
 (#2153). These are **copies**, not NumPy's writable views: writing into the
 result does not change the source array. On a real-dtype array `.real` is the
 array itself and `.imag` is a zeros array of the same dtype, as NumPy does.
+
+A lossy complex→real dtype **cast** is rejected, not performed: `array[f64](a)`
+on an `array[complex]` is a type error (`ZAP4028`) that steers to `a.real`
+(which is exactly the real-lane `array[f64]` NumPy's `astype(float)` yields).
+This diverges from NumPy, which performs the cast and emits a `ComplexWarning`;
+Zap requires the explicit `.real` so the dropped imaginary part is unambiguous
+at the source. There is no `a.astype(dtype)` method (a general per-array
+dtype-conversion feature is a separate follow-up) (#2352).
 
 `import fft` provides fast Fourier transforms over numeric arrays (#929), backed
 by vendored PocketFFT (the transform NumPy/SciPy use; arbitrary sizes), matching
