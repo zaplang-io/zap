@@ -340,6 +340,19 @@ int main(void) {
     CHECK(zap_time_timezone_value(0) == 0 && zap_time_timezone_value(2) == 0,
           "T11 tzset reloads the CRT timezone");
 
+    /* T12 random: independent seeded handles and the Windows CNG source. */
+    void *rng_a = zap_random_new(0);
+    void *rng_b = zap_random_new(0);
+    zap_random_seed(rng_a, 17);
+    zap_random_seed(rng_b, -17);
+    CHECK(zap_random_f64(rng_a) == zap_random_f64(rng_b),
+          "T12 independent generators use the seed magnitude");
+    void *sysrng = zap_random_new(1);
+    double draw = zap_random_f64(sysrng);
+    CHECK(draw >= 0.0 && draw < 1.0 &&
+              zap_str_len(zap_random_randbytes(sysrng, 65537)) == 65537,
+          "T12 SystemRandom draws from BCrypt across multiple blocks");
+
     zap_rt_join_all();
 
     if (g_failures == 0) {

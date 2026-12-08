@@ -34,6 +34,9 @@ and raises catchable `ValueError` for malformed Base64 or hex, out-of-range
 elements in `bytes([...])`, and invalid UTF-8 in the runtime's direct byte
 conversion. The short Zap Base64 decoders continue to accept unpadded input.
 
+The random parity changes are tracked in the [added](changelog.d/1814.added.md)
+and [fixed](changelog.d/1814.fixed.md) fragments for #1814.
+
 The time parity update (#1881) adds CPU and performance clocks, target clock
 IDs and metadata, and Python-style calendar conversion and formatting. Invalid
 sleep lengths and overflowing duration conversions now raise typed errors.

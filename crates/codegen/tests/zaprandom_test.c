@@ -15,7 +15,7 @@ typedef struct { int64_t len; char data[]; } ZapStr;
 typedef struct { int32_t sign; uint32_t n; uint32_t limb[]; } ZapBigInt;
 typedef struct { int64_t len; int64_t *data; int64_t cap; } ZapList;
 
-enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_ZERO_DIVISION_ERROR = 9, ZAP_EXC_OVERFLOW_ERROR = 25 };
+enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_ZERO_DIVISION_ERROR = 9, ZAP_EXC_RUNTIME_ERROR = 10, ZAP_EXC_OS_ERROR = 19, ZAP_EXC_OVERFLOW_ERROR = 25 };
 static jmp_buf caught;
 static int64_t exception;
 static void *allocations[1024];
@@ -63,7 +63,11 @@ static void *zap_bigint_from_f64(double n) {
     return zap_big_make(1, limb, 3);
 }
 
-static void zap_np_lock(pthread_mutex_t *mu) { pthread_mutex_lock(mu); }
+static _Thread_local int rng_lock_calls;
+static void zap_np_lock(pthread_mutex_t *mu) {
+    rng_lock_calls++;
+    pthread_mutex_lock(mu);
+}
 static void zap_np_unlock(pthread_mutex_t *mu) { pthread_mutex_unlock(mu); }
 
 static void *zap_list_new(void) {
@@ -80,6 +84,28 @@ static void zap_list_push_i64(void *value, int64_t element) {
         list->cap = capacity;
     }
     list->data[list->len++] = element;
+}
+
+/* Small linear set for the isolated test. The production runtime uses a
+ * hash set and the test also exercises population sizes beyond RAM capacity. */
+static void *zap_set_new(void) { return zap_list_new(); }
+static void zap_set_add_i64(void *set, int64_t value) { zap_list_push_i64(set, value); }
+static int64_t zap_set_contains_i64(void *set, int64_t value) {
+    ZapList *seen = set;
+    for (int64_t i = 0; i < seen->len; i++) {
+        if (seen->data[i] == value) return 1;
+    }
+    return 0;
+}
+
+static int entropy_fails;
+static int entropy_calls;
+static void zap_crypto_fill_random(uint8_t *data, size_t len) {
+    entropy_calls++;
+    if (entropy_fails) {
+        zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new("entropy failure", 15));
+    }
+    memset(data, 0x7b, len);
 }
 
 #include "../src/runtime/random_python.inc.c"
@@ -214,6 +240,18 @@ static void test_sequence_index(void) {
 }
 
 static void test_sampling(void) {
+    ZapList *sparse = zap_random_sample_indices(NULL, INT64_MAX, 8, NULL);
+    assert(sparse->len == 8);
+    for (int i = 0; i < 8; i++) {
+        assert(sparse->data[i] >= 0 && sparse->data[i] < INT64_MAX);
+        for (int j = 0; j < i; j++) assert(sparse->data[i] != sparse->data[j]);
+    }
+    assert(((ZapList *)zap_random_sample_indices(NULL, 0, 0, NULL))->len == 0);
+    if (setjmp(caught) == 0) {
+        zap_random_choices_indices(NULL, -1, 1, NULL, 0, 0);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
     int64_t copies[] = {2, 0, 3};
     ZapList counts = {.len = 3, .data = copies};
     ZapList *sample = zap_random_sample_indices(NULL, 3, 5, &counts);
@@ -302,6 +340,79 @@ static void test_distributions(void) {
     assert(exception == ZAP_EXC_VALUE_ERROR);
 }
 
+typedef struct {
+    void *rng;
+    uint64_t sum;
+} DrawThread;
+
+static void *draw_thread(void *data) {
+    DrawThread *thread = data;
+    for (int i = 0; i < 1000; i++) thread->sum += zap_rng_below(thread->rng, 0);
+    return NULL;
+}
+
+static void test_instances(void) {
+    void *a = zap_random_new(0);
+    void *b = zap_random_new(0);
+    zap_random_seed(a, 47);
+    zap_random_seed(b, 47);
+    zap_random_seed(NULL, 9);
+    assert(zap_random_f64(a) == zap_random_f64(b));
+    assert(zap_random_randint(a, 0, 300) == zap_random_randint(b, 0, 300));
+    assert(zap_random_f64(NULL) != zap_random_f64(a));
+
+    void *saved = zap_random_getstate(b);
+    zap_random_setstate(a, saved);
+    DrawThread expected = {b, 0};
+    draw_thread(&expected);
+    draw_thread(&expected);
+    DrawThread first = {a, 0}, second = {a, 0};
+    pthread_t t1, t2;
+    assert(pthread_create(&t1, NULL, draw_thread, &first) == 0);
+    assert(pthread_create(&t2, NULL, draw_thread, &second) == 0);
+    assert(pthread_join(t1, NULL) == 0);
+    assert(pthread_join(t2, NULL) == 0);
+    assert(first.sum + second.sum == expected.sum);
+    assert(zap_random_f64(a) == zap_random_f64(b));
+
+    void *system = zap_random_new(1);
+    zap_random_seed(system, 90);
+    zap_random_seed_entropy(system);
+    assert(entropy_calls == 0);
+    ZapStr *bytes = zap_random_randbytes(system, 65537);
+    assert(entropy_calls == 2);
+    assert(bytes->len == 65537 && bytes->data[65536] == 0x7b);
+    assert(zap_random_f64(system) >= 0.0 && entropy_calls == 3);
+    if (setjmp(caught) == 0) {
+        zap_random_getstate(system);
+        abort();
+    }
+    assert(exception == ZAP_EXC_RUNTIME_ERROR);
+    if (setjmp(caught) == 0) {
+        zap_random_setstate(system, saved);
+        abort();
+    }
+    assert(exception == ZAP_EXC_RUNTIME_ERROR);
+    int64_t values[] = {1, 2, 3, 4};
+    ZapList list = {.len = 4, .data = values};
+    int before_locks = rng_lock_calls;
+    zap_random_shuffle(system, &list);
+    assert(rng_lock_calls == before_locks);
+    int mask = 0;
+    for (int i = 0; i < 4; i++) {
+        assert(values[i] >= 1 && values[i] <= 4);
+        mask |= 1 << (int)values[i];
+    }
+    assert(mask == 30);
+    entropy_fails = 1;
+    if (setjmp(caught) == 0) {
+        zap_random_randint(system, 1, 8);
+        abort();
+    }
+    assert(exception == ZAP_EXC_OS_ERROR);
+    assert(zap_random_randint(a, 2, 2) == 2);
+}
+
 int main(void) {
     test_randint_bounds();
     test_seed_and_snapshot();
@@ -309,6 +420,7 @@ int main(void) {
     test_sequence_index();
     test_sampling();
     test_distributions();
+    test_instances();
     for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
     return 0;
 }

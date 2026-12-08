@@ -4107,6 +4107,12 @@ fn random_sampling_enforces_keyword_only_options_and_weight_types() {
     list[int64] d = random.choices(k=2, population=[7])
     list[int64] e = random.choices([7], None, cum_weights=None)
     list[int64] f = random.sample([7], 1, counts=None)
+    list[str] g = random.sample("ab", 1)
+    list[int64] h = random.choices(population=(1, 2), weights=[1, 2])
+    list[int64] i = random.sample(b"ab", 1)
+    list[int64] j = random.sample(range(3), k=2)
+    list[int64] m = random.sample((), k=0)
+    list[int64] n = random.choices(array[int64]([1, 2]), k=1)
 "#,
     ));
     for (call, code) in [
@@ -4116,6 +4122,10 @@ fn random_sampling_enforces_keyword_only_options_and_weight_types() {
         ("random.sample([1], 1, counts=[1.0])", "ZAP4024"),
         ("random.sample([1], 1.5)", "ZAP4024"),
         ("random.sample({1, 2}, 1)", "ZAP4024"),
+        ("random.sample((1, \"a\"), 1)", "ZAP4024"),
+        ("random.sample(None, 0)", "ZAP4024"),
+        ("random.choices({1: 2})", "ZAP4024"),
+        ("random.sample(array[uint8]([1, 2]), 1)", "ZAP4024"),
         ("random.choices([1], weights=[\"x\"])", "ZAP4024"),
         (
             "random.choices([1], cum_weights=[2], weights=[1])",
@@ -4157,5 +4167,44 @@ fn random_distributions_bind_python_parameter_names_and_defaults() {
         ("random.binomialvariate(p=b\"x\")", "ZAP4024"),
     ] {
         assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn random_instance_methods_share_module_signatures() {
+    assert_ok(&prog(
+        r#"    auto r = random.Random(seed="fixed")
+    auto s = random.SystemRandom()
+    r.seed(a=4)
+    s.seed(None)
+    auto saved = r.getstate()
+    r.setstate(state=saved)
+    auto x = r.uniform(b=2, a=1)
+    int64 y = s.randint(b=3, a=2)
+    str z = s.choice(seq="🦎")
+    r.shuffle(x=[1, 2])
+    auto a = r.sample(population=[1, 2], k=1)
+    auto b = s.choices([1, 2], k=2)
+    auto c = r.randrange(start=10)
+    bigint d = s.getrandbits(90)
+    bytes e = r.randbytes(n=4)
+    auto f = s.normalvariate(sigma=2)
+"#,
+    ));
+    for (stmt, code) in [
+        ("random.Random(nope=1)", "ZAP4023"),
+        ("random.Random([1])", "ZAP4024"),
+        ("random.SystemRandom(1)", "ZAP4025"),
+        ("r.choice(x=[1])", "ZAP4023"),
+        ("r.getrandbits(k=1)", "ZAP4023"),
+        ("r.setstate(b\"state\")", "ZAP4024"),
+        ("r.integers(1, 2)", "ZAP4080"),
+        ("random.random(r)", "ZAP4025"),
+        ("random.normal(r)", "ZAP4024"),
+    ] {
+        assert_code(
+            &prog(&format!("    auto r = random.Random(1)\n    {stmt}")),
+            code,
+        );
     }
 }

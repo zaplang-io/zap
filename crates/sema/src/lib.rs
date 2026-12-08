@@ -9871,6 +9871,14 @@ impl Checker {
                         );
                         Ty::Unknown
                     }
+                    ref ty if modules::random::is_opaque_handle(ty) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "an opaque random handle cannot be indexed".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     _ => Ty::Unknown,
                 }
             }
@@ -9913,6 +9921,14 @@ impl Checker {
                         self.error(
                             ErrorCode::ZAP4024,
                             "an opaque crypto context handle cannot be sliced".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
+                    ref ty if modules::random::is_opaque_handle(ty) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "an opaque random handle cannot be sliced".to_string(),
                             *span,
                         );
                         Ty::Unknown
@@ -10070,6 +10086,14 @@ impl Checker {
                     self.error(
                         ErrorCode::ZAP4065,
                         format!("Hash has no attribute '{name}'"),
+                        *span,
+                    );
+                    return Ty::Unknown;
+                }
+                if modules::random::is_opaque_handle(&b) {
+                    self.error(
+                        ErrorCode::ZAP4065,
+                        format!("random handle has no attribute '{name}'"),
                         *span,
                     );
                     return Ty::Unknown;
@@ -11658,6 +11682,7 @@ impl Checker {
             // An opaque streaming-crypto handle (#1942) is a GC-managed
             // reference (identity semantics), so `h is h2` is well-formed.
             Ty::CryptoCtx(_) => true,
+            _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
             Ty::Named(n) => self.structs.get(n).is_some_and(|s| !s.is_value),
             _ => false,
@@ -15888,6 +15913,9 @@ impl Checker {
             let bt = self.infer(base);
             if bt == Ty::CryptoCtx(CryptoCtxKind::Hash) {
                 return modules::crypto::check_hash_method(self, name, args, *span);
+            }
+            if modules::random::is_random_instance(&bt) {
+                return modules::random::check_random_method(self, name, args, *span);
             }
             // Built-in `arena` methods (#553, D-0158): `a.alloc(bytes, n) -> bytes`
             // and `a.new(T, ...) -> T` for a leaf `T`. Typed precisely here, before

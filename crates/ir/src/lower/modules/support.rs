@@ -29,6 +29,19 @@ pub(super) fn choose_list_element(
     (lowerer.box_if_value(value, ty), ty)
 }
 
+/// Logical element type for a scalar array read through the runtime ABI.
+pub(super) fn array_scalar_ty(dtype: Dtype) -> Ty {
+    match dtype {
+        Dtype::Bool => Ty::I1,
+        Dtype::Uint8 => Ty::U8,
+        Dtype::U16 => Ty::U16,
+        Dtype::U32 => Ty::U32,
+        Dtype::U64 => Ty::U64,
+        Dtype::Complex => Ty::Complex,
+        _ => dtype.storage_ty(),
+    }
+}
+
 /// Select one field of a homogeneous fixed tuple, after checking the index.
 pub(super) fn fixed_tuple_element(
     lowerer: &mut FnLower,

@@ -203,6 +203,12 @@ built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 scalar and ordered value-struct lists. Keyed and indexed sequence searches
 emit the probe loop as ZIR so they can call user methods and closures.
 
+The random seam selects its Python-style or NumPy signature before binding
+keywords. Its nominal handles carry GC-owned, pointer-free runtime state.
+`runtime/random_python.inc.c` implements xoshiro256** and OS-backed draws,
+and `runtime/accel/random.inc.c` implements PCG64 array draws.
+[Random parity decision](../decisions/stdlib/1814-random-parity.md).
+
 The `threading` wrappers live in the syntax prelude. Their seam facets share
 the C mutex, condition, event and semaphore implementations with `sync`.
 The timed-wait service arbitrates timeout and handoff without owning a

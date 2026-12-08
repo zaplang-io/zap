@@ -81,7 +81,7 @@ mod math;
 mod net;
 mod os;
 mod process;
-mod random;
+pub(super) mod random;
 mod runtime;
 mod signal;
 mod statistics;
@@ -417,6 +417,23 @@ pub(super) fn bind_seam_args(
 pub(crate) fn check_builtin_module_const(module: &str, name: &str) -> Option<Ty> {
     let desc = CONST_MODULES.iter().find(|m| m.name == module)?;
     (desc.const_ty)(name)
+}
+
+/// Element returned by a user-defined sized, integer-indexed sequence.
+fn indexed_struct_element(checker: &Checker, ty: &Ty) -> Option<Ty> {
+    let info = checker.struct_info(ty)?;
+    let len = info.methods.get("__len__")?;
+    let get = info.methods.get("__getitem__")?;
+    if len.params.len() == 1
+        && len.ret == Ty::Int64
+        && get.params.len() == 2
+        && checker.coercible(&Ty::Int64, &get.params[1].ty)
+        && get.ret != Ty::Unit
+    {
+        Some(get.ret.clone())
+    } else {
+        None
+    }
 }
 
 /// Shared helper: require exactly `n` arguments for `module.method`, emitting the

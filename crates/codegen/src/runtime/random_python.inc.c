@@ -4,6 +4,7 @@
 typedef struct {
     uint64_t words[4];
     int seeded;
+    int system;
 } ZapPyRng;
 
 static ZapPyRng zap_rng_global;
@@ -42,6 +43,21 @@ static uint64_t zap_os_entropy_u64(void) {
 
 static ZapPyRng *zap_rng_resolve(void *handle) {
     return handle ? (ZapPyRng *)handle : &zap_rng_global;
+}
+
+static _Noreturn void zap_rng_error(int64_t code, const char *message) {
+    zap_panic_typed(code, zap_str_new(message, (int64_t)strlen(message)));
+    abort(); /* zap_panic_typed unwinds */
+}
+
+static int zap_rng_is_system(void *handle) {
+    return handle && ((const ZapPyRng *)handle)->system;
+}
+
+void *zap_random_new(int64_t system) {
+    ZapPyRng *rng = zap_buf(sizeof(*rng));
+    *rng = (ZapPyRng){.system = system != 0};
+    return rng;
 }
 
 /* Reseed from a 64-bit value. Caller holds zap_rng_mu. */
@@ -88,6 +104,9 @@ static uint64_t zap_rng_bounded_locked(ZapPyRng *rng, uint64_t n) {
 }
 
 void zap_random_seed_u64(void *handle, uint64_t n) {
+    if (zap_rng_is_system(handle)) {
+        return;
+    }
     zap_np_lock(&zap_rng_mu);
     zap_rng_seed_locked(zap_rng_resolve(handle), n);
     zap_np_unlock(&zap_rng_mu);
@@ -99,6 +118,9 @@ void zap_random_seed(void *handle, int64_t n) {
 }
 
 void zap_random_seed_entropy(void *handle) {
+    if (zap_rng_is_system(handle)) {
+        return;
+    }
     zap_random_seed_u64(handle, zap_os_entropy_u64());
 }
 
@@ -107,6 +129,9 @@ static uint64_t zap_rng_hash_byte(uint64_t hash, uint8_t byte) {
 }
 
 void zap_random_seed_bigint(void *handle, void *value) {
+    if (zap_rng_is_system(handle)) {
+        return;
+    }
     const ZapBigInt *big = value;
     if (big->n <= 2) {
         uint64_t magnitude = big->n ? big->limb[0] : 0;
@@ -126,6 +151,9 @@ void zap_random_seed_bigint(void *handle, void *value) {
 }
 
 void zap_random_seed_f64(void *handle, double n) {
+    if (zap_rng_is_system(handle)) {
+        return;
+    }
     if (isfinite(n) && trunc(n) == n) {
         double magnitude = fabs(n);
         if (magnitude < 0x1p64) {
@@ -141,6 +169,9 @@ void zap_random_seed_f64(void *handle, double n) {
 }
 
 void zap_random_seed_buffer(void *handle, void *value) {
+    if (zap_rng_is_system(handle)) {
+        return;
+    }
     const ZapStr *bytes = value;
     uint64_t hash = UINT64_C(14695981039346656037);
     for (int64_t i = 0; i < bytes->len; i++) {
@@ -150,6 +181,9 @@ void zap_random_seed_buffer(void *handle, void *value) {
 }
 
 void *zap_random_getstate(void *handle) {
+    if (zap_rng_is_system(handle)) {
+        zap_rng_error(ZAP_EXC_RUNTIME_ERROR, "SystemRandom does not expose state");
+    }
     ZapPyRng *rng = zap_rng_resolve(handle);
     ZapPyRng *snapshot = zap_buf(sizeof(*snapshot));
     zap_np_lock(&zap_rng_mu);
@@ -160,14 +194,12 @@ void *zap_random_getstate(void *handle) {
 }
 
 void zap_random_setstate(void *handle, void *state) {
+    if (zap_rng_is_system(handle)) {
+        zap_rng_error(ZAP_EXC_RUNTIME_ERROR, "SystemRandom does not expose state");
+    }
     zap_np_lock(&zap_rng_mu);
     *zap_rng_resolve(handle) = *(const ZapPyRng *)state;
     zap_np_unlock(&zap_rng_mu);
-}
-
-static _Noreturn void zap_rng_error(int64_t code, const char *message) {
-    zap_panic_typed(code, zap_str_new(message, (int64_t)strlen(message)));
-    abort(); /* zap_panic_typed unwinds */
 }
 
 /* Recover the signed value from its modulo-2^64 representation portably. */
@@ -178,8 +210,20 @@ static int64_t zap_rng_signed(uint64_t bits) {
     return INT64_MIN + (int64_t)(bits - (UINT64_C(1) << 63));
 }
 
+static uint64_t zap_rng_system_below(uint64_t n) {
+    uint64_t limit = n ? (UINT64_C(0) - n) % n : 0;
+    uint64_t word;
+    do {
+        zap_crypto_fill_random((uint8_t *)&word, sizeof word);
+    } while (word < limit);
+    return n ? word % n : word;
+}
+
 /* n == 0 denotes the entire uint64_t domain. */
 static uint64_t zap_rng_below(void *handle, uint64_t n) {
+    if (zap_rng_is_system(handle)) {
+        return zap_rng_system_below(n);
+    }
     ZapPyRng *rng = zap_rng_resolve(handle);
     zap_np_lock(&zap_rng_mu);
     zap_rng_ensure_locked(rng);
@@ -265,6 +309,15 @@ void *zap_random_randbytes(void *handle, int64_t n) {
     }
     ZapStr *result = zap_str_alloc(n);
     uint8_t *data = (uint8_t *)result->data;
+    if (zap_rng_is_system(handle)) {
+        // Keep each request representable by the Windows ULONG byte count.
+        for (int64_t offset = 0; offset < n;) {
+            size_t chunk = n - offset > 65536 ? 65536 : (size_t)(n - offset);
+            zap_crypto_fill_random(data + offset, chunk);
+            offset += (int64_t)chunk;
+        }
+        return result;
+    }
     for (int64_t i = 0; i < n;) {
         int block = n - i < 8 ? (int)(n - i) : 8;
         uint64_t word = zap_rng_below(handle, 0) >> (64 - 8 * block);
@@ -278,38 +331,87 @@ void *zap_random_randbytes(void *handle, int64_t n) {
 
 /* A random valid index into a non-empty sequence (backs random.choice). */
 int64_t zap_random_index(void *handle, int64_t len) {
-    if (len <= 0) {
+    if (len < 0) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random sequence length must be nonnegative");
+    }
+    if (len == 0) {
         zap_rng_error(ZAP_EXC_INDEX_ERROR, "random.choice from an empty sequence");
     }
     return (int64_t)zap_rng_below(handle, (uint64_t)len);
 }
 
-/* Fisher-Yates in place over the element words (works for any element kind;
- * pointer words keep their GC identity, only their positions change). */
+static void zap_rng_swap(ZapList *list, int64_t i, uint64_t j) {
+    int64_t tmp = list->data[i];
+    list->data[i] = list->data[(int64_t)j];
+    list->data[(int64_t)j] = tmp;
+}
+
+/* Fisher-Yates in place. Swapping pointer words preserves their GC identity. */
 void zap_random_shuffle(void *handle, void *l) {
+    ZapList *list = l;
+    if (zap_rng_is_system(handle)) {
+        /* This path has no generator state. Callers synchronize writes to a
+         * shared list as they do for other in-place list operations. */
+        for (int64_t i = list->len - 1; i > 0; i--) {
+            uint64_t j = zap_rng_system_below((uint64_t)i + 1);
+            zap_rng_swap(list, i, j);
+        }
+        return;
+    }
     ZapPyRng *rng = zap_rng_resolve(handle);
-    ZapList *list = (ZapList *)l;
     zap_np_lock(&zap_rng_mu);
     zap_rng_ensure_locked(rng);
     for (int64_t i = list->len - 1; i > 0; i--) {
-        uint64_t j = zap_rng_bounded_locked(rng, (uint64_t)(i + 1));
-        int64_t tmp = list->data[i];
-        list->data[i] = list->data[(int64_t)j];
-        list->data[(int64_t)j] = tmp;
+        uint64_t j = zap_rng_bounded_locked(rng, (uint64_t)i + 1);
+        zap_rng_swap(list, i, j);
     }
     zap_np_unlock(&zap_rng_mu);
 }
 
+static void zap_rng_check_sample_capacity(int64_t k) {
+    /* The result buffer grows by doubling, so allow room for its capacity. */
+    if (k > INT64_MAX / (2 * (int64_t)sizeof(int64_t)) ||
+        (k > 0 && (uint64_t)k > SIZE_MAX / (2 * sizeof(int64_t)))) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random sample size is too large");
+    }
+}
+
+/* Rejection against a set of sampled indices gives a uniformly ordered
+ * sample. For k <= len/3 each next draw succeeds with probability >= 2/3,
+ * and the set needs O(k) space even for a huge range population. */
+static void *zap_rng_sample_sparse(void *handle, int64_t len, int64_t k) {
+    void *out = zap_list_new();
+    if (k == 0) {
+        return out;
+    }
+    void *seen = zap_set_new();
+    for (int64_t draw = 0; draw < k; draw++) {
+        int64_t i;
+        do {
+            i = (int64_t)zap_rng_below(handle, (uint64_t)len);
+        } while (zap_set_contains_i64(seen, i));
+        zap_set_add_i64(seen, i);
+        zap_list_push_i64(out, i);
+    }
+    return out;
+}
 
 /* A Fenwick tree represents remaining copies of each population member.
  * Space is proportional to population length, even with very large counts. */
 void *zap_random_sample_indices(void *handle, int64_t len, int64_t k, void *counts_arg) {
     const ZapList *counts = counts_arg;
+    if (len < 0) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random sequence length must be nonnegative");
+    }
     if (counts && counts->len != len) {
         zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample counts must match the population");
     }
     if (k < 0 || (!counts && k > len)) {
         zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample size is outside the population");
+    }
+    if (!counts && k <= len / 3) {
+        zap_rng_check_sample_capacity(k);
+        return zap_rng_sample_sparse(handle, len, k);
     }
     if ((uint64_t)len >= SIZE_MAX / sizeof(uint64_t) ||
         len >= INT64_MAX / (int64_t)sizeof(uint64_t)) {
@@ -337,6 +439,7 @@ void *zap_random_sample_indices(void *handle, int64_t len, int64_t k, void *coun
     if ((uint64_t)k > total || (counts && total == 0)) {
         zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample size is outside the population");
     }
+    zap_rng_check_sample_capacity(k);
     void *out = zap_list_new();
     size_t top = 1;
     while (top <= n / 2) {
@@ -362,6 +465,9 @@ void *zap_random_sample_indices(void *handle, int64_t len, int64_t k, void *coun
 
 void *zap_random_choices_indices(void *handle, int64_t len, int64_t k, void *weights_arg,
                                 int64_t cumulative, int64_t float_weights) {
+    if (len < 0) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random sequence length must be nonnegative");
+    }
     const ZapList *weights = weights_arg;
     double total = 0.0;
     double *prefix = NULL;
@@ -398,10 +504,7 @@ void *zap_random_choices_indices(void *handle, int64_t len, int64_t k, void *wei
     } else if (k > 0 && len == 0) {
         zap_rng_error(ZAP_EXC_INDEX_ERROR, "random.choices from an empty population");
     }
-    if (k > INT64_MAX / (2 * (int64_t)sizeof(int64_t)) ||
-        (k > 0 && (uint64_t)k > SIZE_MAX / (2 * sizeof(int64_t)))) {
-        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.choices size is too large");
-    }
+    zap_rng_check_sample_capacity(k);
     void *out = zap_list_new();
     for (int64_t draw = 0; draw < k; draw++) {
         if (!prefix) {

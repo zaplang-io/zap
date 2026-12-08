@@ -692,6 +692,11 @@ including bytearray and bytesview. Named and file hashing support the six
 portable streaming algorithms advertised by the crypto algorithm sets.
 [Digest parity decision](../decisions/stdlib/1933-hash-parity.md).
 
+[Random parity decision](../decisions/stdlib/1814-random-parity.md) records the
+stable scalar API, independent instances, and typed NumPy handle. Seed
+reproducibility applies within the same Zap version. Opaque state snapshots
+are in-process values.
+
 The experimental asymmetric-key surface (#643, D-0126) adds `crypto.key_info`
 (returning the built-in `KeyInfo` value struct `kind`/`bits`/`curve`/
 `is_private`), validated public-key import from JWK components

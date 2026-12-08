@@ -360,6 +360,28 @@ objects. Raw digest results are
 `crypto.random_bytes`.
 [Digest parity decision](decisions/stdlib/1933-hash-parity.md).
 
+The `random` module supports reproducible simulation, weighted sampling,
+integer and byte draws, and scalar distributions. Use `random.Random(seed=42)`
+for an independent stream and `random.SystemRandom()` for OS-backed draws.
+
+```zap
+import random
+
+def main():
+    auto rng = random.Random(seed=42)
+    auto state = rng.getstate()
+    auto draws = rng.choices(["red", "blue"], weights=[1, 3], k=4)
+    rng.setstate(state=state)
+    assert rng.choices(["red", "blue"], weights=[1, 3], k=4) == draws
+```
+
+`random.choice`, `sample`, and `choices` take indexed sequences with one
+element type. Examples include homogeneous tuples, strings, byte buffers,
+and ranges. `getrandbits(k)`
+returns a `bigint`. `random.default_rng(seed)` is the separate
+NumPy-compatible generator for scalar and array draws.
+[Random parity decision](decisions/stdlib/1814-random-parity.md).
+
 The `base64` module offers Python-named codecs for Base64, Base16, Base32,
 Base32hex, Ascii85, Git Base85, and Z85. The Python-named encoders return
 `bytes`. Use `base64.b64decode(s, validate=True)` to check standard Base64 and

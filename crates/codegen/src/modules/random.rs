@@ -1,16 +1,10 @@
 //! `random` module — runtime-symbol declarations (ticket #98, D-0056; NumPy
 //! `Generator` #930/#931, D-0189).
 //!
-//! The pre-existing module-level xoshiro256** generator: `zap_random_seed(n)`
-//! reseeds; `zap_random_f64()` -> `[0, 1)`; `zap_random_uniform(a, b)`;
-//! `zap_random_randint(a, b)`; `zap_random_index(list)` / `zap_random_shuffle
-//! (list)` back Python `random.choice`/`shuffle`.
-//!
-//! The NumPy-compatible bit-exact PCG64 `Generator` surface (D-0189) adds an
-//! opaque handle (`zap_random_default_rng*` -> a `Ptr`) and, per distribution, a
-//! scalar entry point plus an array-fill entry point (the fill writes into a
-//! pre-shaped result array). `choice`/`shuffle`/`permutation` round out the
-//! sampling surface. See `zaprandom.inc.c`.
+//! Python-style calls take a generator handle, with null selecting the module
+//! generator. See runtime/random_python.inc.c for the xoshiro256** and OS paths.
+//! NumPy-style calls take a separate PCG64 Generator and supply either a scalar
+//! result or an array fill (runtime/accel/random.inc.c).
 
 use inkwell::AddressSpace;
 
@@ -22,6 +16,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
 
     // Python-style operations use a null handle for the module generator.
+    cg.declare_rt("zap_random_new", &[i.into()], Some(p.into()));
     for symbol in ["zap_random_seed", "zap_random_seed_u64"] {
         cg.declare_rt(symbol, &[p.into(), i.into()], None);
     }
@@ -42,7 +37,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), i.into()],
         Some(i.into()),
     );
-    cg.declare_rt("zap_random_index", &[p.into(), p.into()], Some(i.into()));
+    cg.declare_rt("zap_random_index", &[p.into(), i.into()], Some(i.into()));
     cg.declare_rt("zap_random_shuffle", &[p.into(), p.into()], None);
 
     cg.declare_rt(

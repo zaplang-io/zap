@@ -41,27 +41,17 @@ fn sequence_element(checker: &Checker, ty: &Ty, insert: bool) -> Option<Ty> {
         Ty::Array(Some(dtype), Some(1)) if !insert => Some(dtype_scalar_ty(*dtype)),
         Ty::Unknown => Some(Ty::Unknown),
         _ => {
-            let info = checker.struct_info(ty)?;
-            let len = info.methods.get("__len__")?;
-            let get = info.methods.get("__getitem__")?;
-            if len.params.len() != 1
-                || len.ret != Ty::Int64
-                || get.params.len() != 2
-                || !checker.coercible(&Ty::Int64, &get.params[1].ty)
-                || get.ret == Ty::Unit
-            {
-                return None;
-            }
+            let element = super::indexed_struct_element(checker, ty)?;
             if insert {
-                let put = info.methods.get("insert")?;
+                let put = checker.struct_info(ty)?.methods.get("insert")?;
                 if put.params.len() != 3
                     || !checker.coercible(&Ty::Int64, &put.params[1].ty)
-                    || !checker.coercible(&get.ret, &put.params[2].ty)
+                    || !checker.coercible(&element, &put.params[2].ty)
                 {
                     return None;
                 }
             }
-            Some(get.ret.clone())
+            Some(element)
         }
     }
 }

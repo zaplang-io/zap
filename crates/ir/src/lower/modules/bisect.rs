@@ -237,7 +237,7 @@ impl Sequence<'_> {
             Ty::List(elem) | Ty::Deque(elem) | Ty::VarTuple(elem) => Ok(lowerer.elem_read_ty(elem)),
             Ty::Ptr => Ok(Ty::Char),
             Ty::Bytes | Ty::ByteArray | Ty::Range => Ok(Ty::I64),
-            Ty::Array(dtype, 1) => Ok(array_element(dtype)),
+            Ty::Array(dtype, 1) => Ok(super::support::array_scalar_ty(dtype)),
             Ty::Struct(sid) => {
                 if let Some(fields) = lowerer.plain_tuple_fields(sid) {
                     return fields
@@ -286,7 +286,7 @@ impl Sequence<'_> {
         let (value, ty) =
             lowerer.lower_index_get(&self.arg.value, &Expr::Name(name, span), span)?;
         if let Ty::Array(dtype, 1) = self.ty {
-            let scalar = array_element(dtype);
+            let scalar = super::support::array_scalar_ty(dtype);
             return Ok((lowerer.coerce(value, ty, scalar), scalar));
         }
         if let Ty::Deque(elem) = self.ty {
@@ -323,18 +323,6 @@ impl Sequence<'_> {
             vec![self.value, i, x],
             throwing,
         ))
-    }
-}
-
-fn array_element(dtype: Dtype) -> Ty {
-    match dtype {
-        Dtype::Bool => Ty::I1,
-        Dtype::Uint8 => Ty::U8,
-        Dtype::U16 => Ty::U16,
-        Dtype::U32 => Ty::U32,
-        Dtype::U64 => Ty::U64,
-        Dtype::Complex => Ty::Complex,
-        _ => dtype.storage_ty(),
     }
 }
 

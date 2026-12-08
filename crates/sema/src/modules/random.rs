@@ -34,6 +34,24 @@ fn generator_ty() -> Ty {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    match method {
+        "Random" => {
+            check_seed(checker, method, args, span);
+            return Some(Ty::Named("$random_instance".into()));
+        }
+        "SystemRandom" => {
+            expect_argc(checker, "random", method, args, 0, span);
+            return Some(Ty::Named("$random_system".into()));
+        }
+        "default_rng" => {
+            check_seam_arity(checker, "random", method, args.len(), 0, 1, span);
+            for arg in args {
+                require_type(checker, method, arg, fits_i64, "an integer that fits int64");
+            }
+            return Some(generator_ty());
+        }
+        _ => {}
+    }
     // Route to the NumPy `Generator` surface for its own method names, or for an
     // overloaded name whose first argument is a `Generator` handle.
     let overloaded = random_has_generator_overload(method);
@@ -54,14 +72,45 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     } else {
         args
     };
-    match method {
-        "default_rng" => {
-            check_seam_arity(checker, "random", method, args.len(), 0, 1, span);
-            for arg in args {
-                require_type(checker, method, arg, fits_i64, "an integer that fits int64");
+    check_python(checker, method, args, span)
+}
+
+pub(crate) fn is_random_instance(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named(name) if matches!(name.as_str(), "$random_instance" | "$random_system"))
+}
+
+pub(crate) fn is_opaque_handle(ty: &Ty) -> bool {
+    is_random_instance(ty)
+        || matches!(ty, Ty::Named(name) if matches!(name.as_str(), "$random_generator" | "$random_state"))
+}
+
+pub(crate) fn check_random_method(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+) -> Ty {
+    if let Some(params) = seam_method_params("random", method) {
+        if !matches!(method, "default_rng" | "Random" | "SystemRandom") {
+            let args = super::bind_seam_args(checker, "random", method, params, args, span, false);
+            if let Some(ty) = check_python(checker, method, &args, span) {
+                return ty;
             }
-            Some(generator_ty())
         }
+    }
+    for arg in args {
+        checker.infer(&arg.value);
+    }
+    checker.error(
+        ErrorCode::ZAP4080,
+        format!("random generator has no method '{method}'"),
+        span,
+    );
+    Ty::Unknown
+}
+
+fn check_python(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    match method {
         "seed" => {
             check_seed(checker, method, args, span);
             Some(Ty::Unit)
@@ -178,29 +227,33 @@ fn check_sampling(checker: &mut Checker, method: &str, args: &[Arg], span: Span)
     let sample = method == "sample";
     let (min, max) = if sample { (2, 3) } else { (1, 4) };
     check_seam_arity(checker, "random", method, args.len(), min, max, span);
-    let population = args
-        .first()
-        .map_or(Ty::Unknown, |arg| checker.infer(&arg.value));
-    let result = match population {
-        Ty::List(_) => population,
-        Ty::Unknown
-            if args
-                .first()
-                .map_or(true, |arg| !matches!(arg.value, Expr::None(_))) =>
-        {
-            Ty::Unknown
-        }
-        other => {
+    let result = if let Some(population) = args.first() {
+        let element = sequence_element(checker, method, population);
+        if matches!(
+            element,
+            Ty::Uint8
+                | Ty::Uint16
+                | Ty::Uint32
+                | Ty::Uint64
+                | Ty::Usize
+                | Ty::Float32
+                | Ty::CPtr(_)
+                | Ty::CStr
+        ) {
             checker.error(
                 ErrorCode::ZAP4024,
                 format!(
-                    "random.{method} expects a list population, found {}",
-                    other.display()
+                    "random.{method} cannot return a list of {}",
+                    element.display()
                 ),
-                args[0].span,
+                population.span,
             );
-            Ty::Unknown
         }
+        let list = Ty::List(Box::new(element));
+        checker.check_numeric_container_value(&list, population.span);
+        list
+    } else {
+        Ty::Unknown
     };
     let k_slot = if sample { 1 } else { 3 };
     for (i, arg) in args.iter().enumerate().skip(1) {
@@ -463,37 +516,36 @@ fn check_numpy_types(checker: &mut Checker, method: &str, args: &[Arg]) {
 
 fn sequence_element(checker: &mut Checker, method: &str, arg: &Arg) -> Ty {
     let ty = checker.infer(&arg.value);
-    match ty {
-        Ty::List(elem) | Ty::VarTuple(elem) => return *elem,
-        Ty::Str => return Ty::Str,
-        Ty::Bytes | Ty::ByteArray | Ty::Range => return Ty::Int64,
-        Ty::Unknown if !matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => return Ty::Unknown,
-        Ty::Tuple(ref fields) => {
-            if let Some(first) = fields.first() {
-                if fields.iter().all(|field| field == first) {
-                    return first.clone();
-                }
-            } else {
-                // The empty tuple always raises. Give its unreachable value a scalar type.
-                return Ty::Int64;
-            }
-        }
-        Ty::Unit if matches!(&arg.value, zapc_syntax::ast::Expr::Tuple(fields, _) if fields.is_empty()) => {
-            return Ty::Int64
-        }
-        _ => {}
+    let element = match &ty {
+        Ty::List(elem) | Ty::VarTuple(elem) | Ty::Deque(elem) => Some((**elem).clone()),
+        Ty::Str => Some(Ty::Str),
+        Ty::Bytes | Ty::ByteArray | Ty::Range => Some(Ty::Int64),
+        Ty::Array(Some(dtype), Some(1)) => Some(crate::dtype_scalar_ty(*dtype)),
+        Ty::Unknown if !matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => Some(Ty::Unknown),
+        // Give an empty fixed tuple a stable element type for empty results.
+        Ty::Tuple(fields) if fields.is_empty() => Some(Ty::Int64),
+        Ty::Tuple(fields) => fields
+            .first()
+            .filter(|first| fields.iter().all(|field| field == *first))
+            .cloned(),
+        _ => super::indexed_struct_element(checker, &ty),
+    };
+    if let Some(element) = element {
+        return element;
     }
     checker.error(
         ErrorCode::ZAP4024,
-        format!("random.{method} expects a list, str, bytes, bytearray, range, or homogeneous tuple, found {}", ty.display()),
+        format!(
+            "random.{method} expects an indexed sequence with one element type, found {}",
+            ty.display()
+        ),
         expr_span(&arg.value),
     );
     Ty::Unknown
 }
 
 /// Require a single `list[T]` argument, returning its element type `T` (or
-/// `Unknown` on error). Shared by Python `choice` (which yields `T`) and
-/// `shuffle`.
+/// `Unknown` on error). Used by the in-place Python shuffle.
 fn require_list(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Ty {
     if args.len() != 1 {
         checker.error(

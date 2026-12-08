@@ -419,6 +419,8 @@ struct StructCtx {
     hash_ctx_sid: u32,
     random_generator_sid: u32,
     random_state_sid: u32,
+    random_instance_sid: u32,
+    random_system_sid: u32,
     /// The synthetic `$hashbox` struct id (#2300): the uniform heap box that
     /// carries a bare hashable **primitive** (`int*`/`bool`/`char`/tier-1 enum /
     /// `float*`/`str`/`bytes`) behind a `Hashable`/`Equatable`/`Comparable`
@@ -1466,6 +1468,10 @@ pub fn lower_module_opts_with_types_located(
     names.push("$random_generator".to_string());
     let random_state_sid = names.len() as u32;
     names.push("$random_state".to_string());
+    let random_instance_sid = names.len() as u32;
+    names.push("$random_instance".to_string());
+    let random_system_sid = names.len() as u32;
+    names.push("$random_system".to_string());
 
     // The built-in capability interfaces as existential collection KEYS (#2300,
     // ADR `decisions/lang/2300-hashable-existential-key.md`). `Hashable` /
@@ -2135,6 +2141,8 @@ pub fn lower_module_opts_with_types_located(
         hash_ctx_sid,
         random_generator_sid,
         random_state_sid,
+        random_instance_sid,
+        random_system_sid,
         hashbox_sid,
         interfaces,
         fat_to_iid,
@@ -13549,6 +13557,11 @@ impl<'a> FnLower<'a> {
             }
             if bty == Ty::Struct(self.ctx.hash_ctx_sid) {
                 return modules::crypto::lower_hash_method(self, recv, name, args);
+            }
+            if bty == Ty::Struct(self.ctx.random_instance_sid)
+                || bty == Ty::Struct(self.ctx.random_system_sid)
+            {
+                return modules::random::lower_random_method(self, recv, name, args);
             }
             if bty == Ty::Match {
                 return self.lower_match_method(recv, name, args);

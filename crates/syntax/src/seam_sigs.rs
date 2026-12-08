@@ -168,6 +168,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("datetime", "date_isoweekday", &["d"]),
     ("datetime", "date_day_of_year", &["d"]),
     // ---- random: the module forms and the distinct NumPy handle overloads ----
+    ("random", "Random", &["seed"]),
+    ("random", "SystemRandom", &[]),
     ("random", "seed", &["a"]),
     ("random", "getstate", &[]),
     ("random", "setstate", &["state"]),

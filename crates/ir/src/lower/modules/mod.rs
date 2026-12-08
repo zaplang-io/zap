@@ -43,7 +43,7 @@ mod math;
 mod net;
 mod os;
 mod process;
-mod random;
+pub(super) mod random;
 mod runtime;
 mod signal;
 mod statistics;
