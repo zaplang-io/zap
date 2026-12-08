@@ -228,7 +228,7 @@ pub(crate) fn check_builtin_module_call(
     // hand the per-method checker the arguments normalized to positional order.
     // A method with no row keeps the legacy positional-only behavior.
     let bound;
-    let args = match zapc_syntax::seam_sigs::seam_method_params(module, method) {
+    let args = match zapc_syntax::seam_sigs::unambiguous_seam_method_params(module, method) {
         Some(params) => {
             bound = bind_seam_args(
                 checker,
@@ -338,7 +338,7 @@ pub(super) fn bind_seam_args(
             }
             Some(name) => {
                 seen_keyword = true;
-                match params.iter().position(|p| p == name) {
+                match zapc_syntax::seam_sigs::seam_param_index(module, method, params, name) {
                     None => {
                         checker.error(
                             ErrorCode::ZAP4023,

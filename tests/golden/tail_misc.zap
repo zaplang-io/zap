@@ -676,6 +676,23 @@ def c13_main():
     else:
         print(0)
 
+    assert random.uniform(b=7, a=7) == 7.0
+    assert random.uniform(7, b=7) == 7.0
+    assert random.randint(b=8, a=8) == 8
+    assert random.choice(seq=[8]) == 8
+    auto one = [8]
+    random.shuffle(x=one)
+    assert one[0] == 8
+    random.seed(a=43)
+    float64 alias_seed = random.random()
+    random.seed(n=43)
+    assert random.random() == alias_seed
+    auto np = random.default_rng(seed=42)
+    assert random.normal(np, scale=0.0, loc=9.0) == 9.0
+    auto shape = (2, 3)
+    auto fills = random.normal(np, size=shape, scale=0.0, loc=7.0)
+    assert fills[1, 2] == 7.0
+
     check_choice_value_semantics()
 
     int64 lo = -9223372036854775807 - 1

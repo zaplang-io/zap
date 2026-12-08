@@ -16,6 +16,9 @@
 //! take it when their first positional argument is the opaque Generator.
 
 use zapc_syntax::ast;
+use zapc_syntax::seam_sigs::{
+    random_generator_option, random_has_generator_overload, seam_method_params,
+};
 
 use super::ModuleLower;
 use crate::ir::*;
@@ -25,25 +28,6 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "random",
     lower,
 };
-
-/// NumPy-only method names (always the `Generator` surface).
-fn is_numpy_only(method: &str) -> bool {
-    matches!(
-        method,
-        "default_rng"
-            | "integers"
-            | "standard_normal"
-            | "normal"
-            | "standard_exponential"
-            | "exponential"
-            | "standard_gamma"
-            | "gamma"
-            | "beta"
-            | "poisson"
-            | "binomial"
-            | "permutation"
-    )
-}
 
 /// The positional (unnamed) argument expressions, in order.
 fn positional(args: &[ast::Arg]) -> Vec<&ast::Expr> {
@@ -87,37 +71,63 @@ fn lower(
         }
         return Ok(Some((d, ty)));
     }
-    // Python-only names (no NumPy overload): handled by the legacy path.
-    if matches!(method, "seed" | "randint") {
+    let numpy_params = seam_method_params("random.Generator", method);
+    if numpy_params.is_none() {
         return lower_python(lowerer, method, args);
     }
-    // Other NumPy-only draws: the generator is positional[0].
-    if is_numpy_only(method) {
-        let pos = positional(args);
-        let g = lowerer.expr(pos[0])?.0;
-        return lower_numpy(lowerer, method, args, g);
+    let materialized;
+    let args = if args.iter().any(|arg| arg.name.is_some()) {
+        materialized = lowerer.materialize_seam_args(args, None)?;
+        &materialized
+    } else {
+        args
+    };
+    let first = args
+        .first()
+        .filter(|arg| arg.name.is_none())
+        .map(|arg| lowerer.expr(&arg.value))
+        .transpose()?;
+    if !random_has_generator_overload(method)
+        || first.is_some_and(|(_, ty)| ty == Ty::Struct(lowerer.ctx.random_generator_sid))
+    {
+        let (g, _) = first.ok_or_else(|| err("random: missing Generator"))?;
+        let (options, operands): (Vec<_>, Vec<_>) = args.iter().cloned().partition(|arg| {
+            arg.name
+                .as_deref()
+                .is_some_and(|name| random_generator_option(method, name))
+        });
+        let mut ordered = super::reorder_seam_args(
+            "random.Generator",
+            method,
+            numpy_params.expect("registered Generator method"),
+            &operands,
+        );
+        ordered.extend(options);
+        return lower_numpy(lowerer, method, &ordered, g);
     }
-    // Overloaded names: random / uniform / choice / shuffle.
-    let pos = positional(args);
-    if pos.is_empty() {
-        // random() — the Python 0-arg module generator.
-        if method == "random" {
-            let d = lowerer.new_value(Ty::F64);
-            lowerer.emit(Inst::Call {
-                dest: Some(d),
-                func: "zap_random_f64".to_string(),
-                args: vec![],
-            });
-            return Ok(Some((d, Ty::F64)));
+    let params = seam_method_params("random", method).expect("registered overload");
+    let ordered = super::reorder_seam_args("random", method, params, args);
+    match method {
+        "random" => Ok(Some(super::support::call_ret(
+            lowerer,
+            "zap_random_f64",
+            vec![],
+            Ty::F64,
+            false,
+        ))),
+        _ => {
+            let (a0, t0) = match first {
+                Some(value) => value,
+                None => {
+                    let arg = ordered
+                        .first()
+                        .ok_or_else(|| err(format!("random.{method}: missing arguments")))?;
+                    lowerer.expr(&arg.value)?
+                }
+            };
+            lower_python_overloaded(lowerer, method, &ordered, a0, t0)
         }
-        return Err(err(format!("random.{method}: missing arguments")));
     }
-    // Lower the first positional once before selecting the overload.
-    let (a0, t0) = lowerer.expr(pos[0])?;
-    if t0 == Ty::Struct(lowerer.ctx.random_generator_sid) {
-        return lower_numpy(lowerer, method, args, a0);
-    }
-    lower_python_overloaded(lowerer, method, args, a0, t0)
 }
 
 // ---- NumPy `Generator` surface ----
@@ -133,21 +143,28 @@ fn size_array(
     let Some(e) = kw(args, "size") else {
         return Ok(None);
     };
-    if let ast::Expr::Tuple(elems, _) = e {
-        let mut dims = Vec::with_capacity(elems.len());
-        for el in elems {
-            let (v, t) = lowerer.expr(el)?;
-            dims.push(lowerer.coerce(v, t, Ty::I64));
+    let (value, ty) = lowerer.expr(e)?;
+    let dims = match ty {
+        Ty::Struct(sid) => {
+            let fields = lowerer
+                .plain_tuple_fields(sid)
+                .ok_or_else(|| err("random size expects a shape tuple"))?;
+            fields
+                .iter()
+                .enumerate()
+                .map(|(i, ty)| {
+                    let dimension = lowerer.field_get(value, sid, i as u32, *ty);
+                    lowerer.coerce(dimension, *ty, Ty::I64)
+                })
+                .collect::<Vec<_>>()
         }
-        let nd = dims.len() as u8;
-        let arr = lowerer.array_alloc_shaped(dtype, &dims);
-        Ok(Some((arr, nd.max(1))))
-    } else {
-        let (v, t) = lowerer.expr(e)?;
-        let len = lowerer.coerce(v, t, Ty::I64);
-        let arr = lowerer.array_alloc_shaped(dtype, &[len]);
-        Ok(Some((arr, 1)))
-    }
+        _ => vec![lowerer.coerce(value, ty, Ty::I64)],
+    };
+    let rank = dims.len() as u8;
+    Ok(Some((
+        lowerer.array_alloc_shaped(dtype, &dims),
+        rank.max(1),
+    )))
 }
 
 /// A required positional parameter lowered to `f64`.

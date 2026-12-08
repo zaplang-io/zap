@@ -16,6 +16,9 @@
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
+use zapc_syntax::seam_sigs::{
+    random_generator_option, random_has_generator_overload, seam_method_params,
+};
 use zapc_syntax::span::Span;
 
 use super::{check_seam_arity, expect_argc, ModuleCheck};
@@ -30,43 +33,35 @@ fn generator_ty() -> Ty {
     Ty::Struct("$random_generator".into())
 }
 
-/// NumPy-only method names (always route to the `Generator` surface).
-fn is_numpy_only(method: &str) -> bool {
-    matches!(
-        method,
-        "default_rng"
-            | "integers"
-            | "standard_normal"
-            | "normal"
-            | "standard_exponential"
-            | "exponential"
-            | "standard_gamma"
-            | "gamma"
-            | "beta"
-            | "poisson"
-            | "binomial"
-            | "permutation"
-    )
-}
-
-/// Names shared with the Python surface — NumPy iff the first arg is a handle.
-fn is_overloaded(method: &str) -> bool {
-    matches!(method, "random" | "uniform" | "choice" | "shuffle")
-}
-
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     // Route to the NumPy `Generator` surface for its own method names, or for an
     // overloaded name whose first argument is a `Generator` handle.
-    let numpy = is_numpy_only(method)
-        || (is_overloaded(method)
-            && args.first().is_some_and(|arg| {
+    let overloaded = random_has_generator_overload(method);
+    if let Some(params) = seam_method_params("random.Generator", method) {
+        if !overloaded
+            || args.first().is_some_and(|arg| {
                 arg.name.is_none() && checker.infer(&arg.value) == generator_ty()
-            }));
-    if numpy {
-        return check_numpy(checker, method, args, span);
+            })
+        {
+            return check_numpy(checker, method, params, args, span);
+        }
     }
-
+    let bound;
+    let args = if overloaded {
+        let params = seam_method_params("random", method).expect("registered overload");
+        bound = super::bind_seam_args(checker, "random", method, params, args, span, false);
+        &bound
+    } else {
+        args
+    };
     match method {
+        "default_rng" => {
+            check_seam_arity(checker, "random", method, args.len(), 0, 1, span);
+            for arg in args {
+                require_type(checker, method, arg, fits_i64, "an integer that fits int64");
+            }
+            Some(generator_ty())
+        }
         // random.seed(n): reseed the module generator from an integer.
         "seed" => {
             check_seam_arity(checker, "random", "seed", args.len(), 1, 1, span);
@@ -124,11 +119,69 @@ fn has_size(args: &[Arg]) -> bool {
 /// The NumPy `Generator` surface. Infers every argument (type-checking them),
 /// enforces the positional arity, and returns the scalar element type for a
 /// scalar draw or `Ty::Unknown` (a loosely-typed array) when `size=` is present.
-fn check_numpy(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    let positional = args.iter().filter(|a| a.name.is_none()).count();
+fn check_numpy(
+    checker: &mut Checker,
+    method: &str,
+    params: &[&str],
+    args: &[Arg],
+    span: Span,
+) -> Option<Ty> {
+    let mut operands = Vec::new();
+    let mut options = std::collections::HashSet::new();
+    for arg in args {
+        match arg.name.as_deref() {
+            Some(name) if random_generator_option(method, name) => {
+                if !options.insert(name) {
+                    checker.error(
+                        ErrorCode::ZAP4023,
+                        format!("random.{method} got multiple values for '{name}'"),
+                        arg.span,
+                    );
+                }
+                match name {
+                    "size" => require_type(
+                        checker,
+                        method,
+                        arg,
+                        |t| {
+                            fits_i64(t)
+                                || matches!(t, Ty::Tuple(items) if items.iter().all(fits_i64))
+                        },
+                        "an integer or a shape tuple",
+                    ),
+                    "p" => require_type(
+                        checker,
+                        method,
+                        arg,
+                        |t| matches!(t, Ty::Array(..)),
+                        "an array",
+                    ),
+                    _ => require_type(checker, method, arg, fits_i64, "a boolean or integer"),
+                }
+            }
+            Some("g") => {
+                checker.error(
+                    ErrorCode::ZAP4023,
+                    "pass the Generator positionally",
+                    arg.span,
+                );
+                checker.infer(&arg.value);
+            }
+            _ => operands.push(arg.clone()),
+        }
+    }
+    let operands = super::bind_seam_args(
+        checker,
+        "random.Generator",
+        method,
+        params,
+        &operands,
+        span,
+        false,
+    );
+    let positional = operands.len();
     // (min, max) positional arity; `size=`/`replace=`/`p=`/`endpoint=` are kw.
     let (min, max, scalar): (usize, usize, Ty) = match method {
-        "default_rng" => (0, 1, generator_ty()),
         "random" => (1, 1, Ty::Float64),
         "standard_normal" => (1, 1, Ty::Float64),
         "standard_exponential" => (1, 1, Ty::Float64),
@@ -161,11 +214,10 @@ fn check_numpy(checker: &mut Checker, method: &str, args: &[Arg], span: Span) ->
             span,
         );
     }
-    check_numpy_types(checker, method, args);
+    check_numpy_types(checker, method, &operands);
     // default_rng / shuffle / permutation have a fixed result; the draws return
     // their scalar element type, or a (loosely-typed) array when `size=` is set.
     let result = match method {
-        "default_rng" => generator_ty(),
         "shuffle" => Ty::Unit,
         "permutation" => Ty::Unknown,
         _ if has_size(args) => Ty::Unknown,
@@ -208,7 +260,7 @@ fn require_type(
 fn check_numpy_types(checker: &mut Checker, method: &str, args: &[Arg]) {
     for (i, arg) in args.iter().filter(|a| a.name.is_none()).enumerate() {
         match (method, i) {
-            ("default_rng", 0) | ("integers" | "binomial" | "choice", 1) | ("integers", 2) => {
+            ("integers" | "binomial" | "choice", 1) | ("integers", 2) => {
                 require_type(checker, method, arg, fits_i64, "an integer that fits int64");
             }
             (_, 0) => require_type(

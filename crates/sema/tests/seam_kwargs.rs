@@ -4004,3 +4004,44 @@ fn crypto_named_and_file_digests_validate_arguments() {
         assert_code(&prog(&format!("    crypto.{call}\n")), code);
     }
 }
+
+#[test]
+fn random_module_keywords_bind_without_interfering_with_numpy_overloads() {
+    assert_ok(&prog(
+        r#"    random.seed(a=1)
+    random.seed(n=1)
+    auto u = random.uniform(b=2.0, a=1)
+    auto v = random.uniform(1.0, b=2)
+    auto n = random.randint(b=3, a=2)
+    auto selected = random.choice(seq=[7])
+    random.shuffle(x=[7])
+    auto g = random.default_rng(seed=42)
+    auto xs = random.uniform(g, -3.0, 7.0, size=5)
+    auto ys = random.normal(g, size=(2, 3), scale=2.0, loc=1.0)
+    auto zs = random.integers(g, 0, 3, size=5, endpoint=True)
+    auto picked = random.choice(g, 3, size=2, replace=False)
+"#,
+    ));
+    for call in [
+        "random.uniform(1.0, bogus=2)",
+        "random.uniform(1.0, a=2)",
+        "random.choice(x=[1])",
+        "random.shuffle(seq=[1])",
+        "random.random(size=2)",
+        "random.seed(1, n=2)",
+        "random.seed(a=1, n=2)",
+        "random.normal(random.default_rng(42), nope=0)",
+        "random.normal(random.default_rng(42), 1, loc=2)",
+        "random.shuffle(random.default_rng(42), array[int64]([1]), size=3)",
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4023");
+    }
+    for call in [
+        "random.uniform(b=2)",
+        "random.randint(b=2)",
+        "random.choice()",
+        "random.shuffle()",
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4025");
+    }
+}
