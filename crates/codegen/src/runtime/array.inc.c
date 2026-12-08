@@ -1454,6 +1454,16 @@ void zap_accel_ensure_threads(void);
  * 1/4/32-core ±container benchmarking in #904 (not an API promise). */
 #define ZAP_MATMUL_BLAS_FLOOR (64 * 64 * 64) /* ~n>=64 square; tunable (#904) */
 
+/* #2139: a `linalg` numerical failure raises `LinAlgError` (⊂ ValueError), the
+ * dedicated type mirroring numpy.linalg.LinAlgError. Every `except ValueError`
+ * handler written against the #926 bare ValueError keeps working. Defined
+ * unconditionally (outside the ZAP_HAVE_BLAS guard below) because the pure-C
+ * fallback paths — norm string orders, einsum, cross/kron/vdot and friends —
+ * call it in non-BLAS builds too. */
+static void zap_linalg_err(const char *m) {
+    zap_panic_typed(ZAP_EXC_LINALG_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
 #if defined(ZAP_HAVE_BLAS)
 #if defined(ZAP_BLAS_ACCELERATE)
 /* Use Accelerate's modern CBLAS (LP64, `int` dims) — the classic `cblas_dgemm`
@@ -1560,12 +1570,6 @@ extern void dgelsd_(const int *m, const int *n, const int *nrhs, double *a,
                     const int *lwork, int *iwork, int *info);
 #endif
 
-/* #2139: a `linalg` numerical failure raises `LinAlgError` (⊂ ValueError), the
- * dedicated type mirroring numpy.linalg.LinAlgError. Every `except ValueError`
- * handler written against the #926 bare ValueError keeps working. */
-static void zap_linalg_err(const char *m) {
-    zap_panic_typed(ZAP_EXC_LINALG_ERROR, zap_str_new(m, (int64_t)strlen(m)));
-}
 /* Transpose a's row-major n*n into a fresh column-major double buffer (a's
  * elements read dtype-generically, so integer / f32 inputs promote to f64). */
 static double *zap_linalg_colmajor(ZapArray *a, int64_t n) {
