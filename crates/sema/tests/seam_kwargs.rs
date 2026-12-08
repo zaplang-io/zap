@@ -4097,3 +4097,33 @@ fn random_integer_draws_use_python_signatures() {
     assert_code(&prog("    random.getrandbits(k=5)"), "ZAP4023");
     assert_code(&prog("    random.randbytes(count=5)"), "ZAP4023");
 }
+
+#[test]
+fn random_sampling_enforces_keyword_only_options_and_weight_types() {
+    assert_ok(&prog(
+        r#"    list[int64] a = random.sample(population=[1], k=1, counts=[4])
+    list[str] b = random.choices(["x"], [1], k=3)
+    list[str] c = random.choices(["x"], cum_weights=[1.0], k=0)
+    list[int64] d = random.choices(k=2, population=[7])
+    list[int64] e = random.choices([7], None, cum_weights=None)
+    list[int64] f = random.sample([7], 1, counts=None)
+"#,
+    ));
+    for (call, code) in [
+        ("random.sample([1], 1, [1])", "ZAP4025"),
+        ("random.choices([1], [1], None, 1)", "ZAP4025"),
+        ("random.sample([1], counts=[1])", "ZAP4025"),
+        ("random.sample([1], 1, counts=[1.0])", "ZAP4024"),
+        ("random.sample([1], 1.5)", "ZAP4024"),
+        ("random.sample({1, 2}, 1)", "ZAP4024"),
+        ("random.choices([1], weights=[\"x\"])", "ZAP4024"),
+        (
+            "random.choices([1], cum_weights=[2], weights=[1])",
+            "ZAP4024",
+        ),
+        ("random.choices([1], k=None)", "ZAP4024"),
+        ("random.choices([1], nope=1)", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}

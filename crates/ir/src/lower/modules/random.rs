@@ -558,6 +558,7 @@ fn lower_python(
             };
             call_ret(lowerer, symbol, vec![rng, count], ty, true)
         }
+        "sample" | "choices" => lower_sampling(lowerer, method, args, rng)?,
         _ => return Ok(None),
     };
     Ok(Some(result))
@@ -669,4 +670,71 @@ fn lower_python_choice(
         Ty::Range => call_ret(lowerer, "zap_range_get", vec![seq, index], Ty::I64, true),
         _ => return Err(err("random.choice expects a sequence")),
     })
+}
+
+fn lower_sampling(
+    lowerer: &mut FnLower,
+    method: &str,
+    args: &[ast::Arg],
+    rng: Value,
+) -> Result<(Value, Ty), LowerError> {
+    let (population, ty) = lowerer.expr(&args[0].value)?;
+    let Ty::List(elem) = ty else {
+        return Err(err("random sampling expects a list"));
+    };
+    let (len, _) = lowerer.lower_len(population, ty, args[0].span)?;
+    let pos = positional(args);
+    let indices_ty = Ty::List(Elem::I64);
+    let (indices, _) = if method == "sample" {
+        let k = i64_req(lowerer, &pos, 1)?;
+        let counts = match args.get(2).map(|a| &a.value) {
+            None | Some(ast::Expr::None(_)) => module_generator(lowerer),
+            Some(value) => lowerer.expr(value)?.0,
+        };
+        call_ret(
+            lowerer,
+            "zap_random_sample_indices",
+            vec![rng, len, k, counts],
+            indices_ty,
+            true,
+        )
+    } else {
+        let weights = args
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(2)
+            .find(|(_, arg)| !matches!(arg.value, ast::Expr::None(_)));
+        let (weights, cumulative, float) = match weights {
+            Some((i, arg)) => {
+                let (v, ty) = lowerer.expr(&arg.value)?;
+                (v, i == 2, matches!(ty, Ty::List(Elem::F64)))
+            }
+            None => (module_generator(lowerer), false, false),
+        };
+        let k = if args.len() > 3 {
+            i64_req(lowerer, &pos, 3)?
+        } else {
+            lowerer.iconst(Ty::I64, 1)
+        };
+        let cumulative = lowerer.iconst(Ty::I64, i64::from(cumulative));
+        let float = lowerer.iconst(Ty::I64, i64::from(float));
+        call_ret(
+            lowerer,
+            "zap_random_choices_indices",
+            vec![rng, len, k, weights, cumulative, float],
+            indices_ty,
+            true,
+        )
+    };
+    let (out, _) = call_ret(lowerer, "zap_list_new", vec![], ty, false);
+    let push = format!("zap_list_push_{}", elem.val_suffix());
+    lowerer.iterate_value(indices, indices_ty, |lowerer, index, _| {
+        let (selected, selected_ty) =
+            super::support::choose_list_element(lowerer, population, elem, index);
+        let word = lowerer.coerce(selected, selected_ty, lowerer.elem_ty(elem));
+        call_void(lowerer, &push, vec![out, word], false);
+        Ok(())
+    })?;
+    Ok((out, ty))
 }

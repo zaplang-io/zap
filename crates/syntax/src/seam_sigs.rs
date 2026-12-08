@@ -179,6 +179,12 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("random", "randbytes", &["n"]),
     ("random", "randint", &["a", "b"]),
     ("random", "choice", &["seq"]),
+    ("random", "sample", &["population", "k", "counts"]),
+    (
+        "random",
+        "choices",
+        &["population", "weights", "cum_weights", "k"],
+    ),
     ("random", "shuffle", &["x"]),
     ("random", "default_rng", &["seed"]),
     ("random.Generator", "random", &["g"]),
@@ -1030,6 +1036,8 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
         SeamDefault::Float("0.0"),
     ),
     ("random", "randrange", "stop", SeamDefault::None),
+    ("random", "choices", "weights", SeamDefault::None),
+    ("random", "choices", "cum_weights", SeamDefault::None),
     ("bisect", "bisect_left", "lo", SeamDefault::Int("0")),
     ("bisect", "bisect_left", "hi", SeamDefault::None),
     ("bisect", "bisect_right", "lo", SeamDefault::Int("0")),
@@ -1057,6 +1065,7 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
+        ("random", "sample" | "choices") => Some(2),
         (
             "bisect",
             "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",

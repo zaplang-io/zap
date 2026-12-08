@@ -300,3 +300,129 @@ void zap_random_shuffle(void *handle, void *l) {
     zap_np_unlock(&zap_rng_mu);
 }
 
+
+/* A Fenwick tree represents remaining copies of each population member.
+ * Space is proportional to population length, even with very large counts. */
+void *zap_random_sample_indices(void *handle, int64_t len, int64_t k, void *counts_arg) {
+    const ZapList *counts = counts_arg;
+    if (counts && counts->len != len) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample counts must match the population");
+    }
+    if (k < 0 || (!counts && k > len)) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample size is outside the population");
+    }
+    if ((uint64_t)len >= SIZE_MAX / sizeof(uint64_t) ||
+        len >= INT64_MAX / (int64_t)sizeof(uint64_t)) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.sample population is too large");
+    }
+    size_t n = (size_t)len;
+    uint64_t *tree = zap_buf((int64_t)((n + 1) * sizeof(*tree)));
+    memset(tree, 0, (n + 1) * sizeof(*tree));
+    uint64_t total = 0;
+    for (size_t i = 1; i <= n; i++) {
+        int64_t count = counts ? counts->data[i - 1] : 1;
+        if (count < 0) {
+            zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample counts must be nonnegative");
+        }
+        if ((uint64_t)count > (uint64_t)INT64_MAX - total) {
+            zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.sample total count is too large");
+        }
+        total += (uint64_t)count;
+        tree[i] += (uint64_t)count;
+        size_t parent = i + (i & (0 - i));
+        if (parent <= n) {
+            tree[parent] += tree[i];
+        }
+    }
+    if ((uint64_t)k > total || (counts && total == 0)) {
+        zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.sample size is outside the population");
+    }
+    void *out = zap_list_new();
+    size_t top = 1;
+    while (top <= n / 2) {
+        top *= 2;
+    }
+    for (int64_t draw = 0; draw < k; draw++) {
+        uint64_t pick = zap_rng_below(handle, total--);
+        size_t i = 0;
+        for (size_t bit = top; bit; bit >>= 1) {
+            size_t probe = i + bit;
+            if (probe <= n && tree[probe] <= pick) {
+                i = probe;
+                pick -= tree[probe];
+            }
+        }
+        zap_list_push_i64(out, (int64_t)i);
+        for (size_t j = i + 1; j <= n; j += j & (0 - j)) {
+            tree[j]--;
+        }
+    }
+    return out;
+}
+
+void *zap_random_choices_indices(void *handle, int64_t len, int64_t k, void *weights_arg,
+                                int64_t cumulative, int64_t float_weights) {
+    const ZapList *weights = weights_arg;
+    double total = 0.0;
+    double *prefix = NULL;
+    if (weights) {
+        if (weights->len != len) {
+            zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.choices weights must match the population");
+        }
+        if (len == 0) {
+            zap_rng_error(ZAP_EXC_INDEX_ERROR, "random.choices from an empty population");
+        }
+        if ((uint64_t)len > SIZE_MAX / sizeof(*prefix) ||
+            len > INT64_MAX / (int64_t)sizeof(*prefix)) {
+            zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.choices population is too large");
+        }
+        prefix = zap_buf(len * (int64_t)sizeof(*prefix));
+        for (int64_t i = 0; i < len; i++) {
+            int64_t word = weights->data[i];
+            double weight;
+            if (float_weights) {
+                memcpy(&weight, &word, sizeof weight);
+            } else {
+                weight = (double)word;
+            }
+            if (!isfinite(weight) || weight < (cumulative ? total : 0.0)) {
+                zap_rng_error(ZAP_EXC_VALUE_ERROR,
+                              "random.choices weights must be finite and nonnegative");
+            }
+            total = cumulative ? weight : total + weight;
+            prefix[i] = total;
+        }
+        if (!isfinite(total) || total <= 0.0) {
+            zap_rng_error(ZAP_EXC_VALUE_ERROR, "random.choices total weight must be positive and finite");
+        }
+    } else if (k > 0 && len == 0) {
+        zap_rng_error(ZAP_EXC_INDEX_ERROR, "random.choices from an empty population");
+    }
+    if (k > INT64_MAX / (2 * (int64_t)sizeof(int64_t)) ||
+        (k > 0 && (uint64_t)k > SIZE_MAX / (2 * sizeof(int64_t)))) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.choices size is too large");
+    }
+    void *out = zap_list_new();
+    for (int64_t draw = 0; draw < k; draw++) {
+        if (!prefix) {
+            zap_list_push_i64(out, (int64_t)zap_rng_below(handle, (uint64_t)len));
+            continue;
+        }
+        double pick = zap_random_f64(handle) * total;
+        if (pick >= total) {
+            pick = nextafter(total, 0.0);
+        }
+        int64_t lo = 0;
+        int64_t hi = len - 1;
+        while (lo < hi) {
+            int64_t mid = lo + (hi - lo) / 2;
+            if (prefix[mid] <= pick) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        zap_list_push_i64(out, lo);
+    }
+    return out;
+}

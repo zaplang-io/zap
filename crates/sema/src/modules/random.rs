@@ -135,6 +135,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     .map_or(Ty::Unknown, |arg| sequence_element(checker, method, arg)),
             )
         }
+        "sample" | "choices" => Some(check_sampling(checker, method, args, span)),
         // random.shuffle(seq): permute the list in place.
         "shuffle" => {
             require_list(checker, "shuffle", args, span);
@@ -142,6 +143,70 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         _ => None,
     }
+}
+
+fn check_sampling(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Ty {
+    use zapc_syntax::ast::Expr;
+    let sample = method == "sample";
+    let (min, max) = if sample { (2, 3) } else { (1, 4) };
+    check_seam_arity(checker, "random", method, args.len(), min, max, span);
+    let population = args
+        .first()
+        .map_or(Ty::Unknown, |arg| checker.infer(&arg.value));
+    let result = match population {
+        Ty::List(_) => population,
+        Ty::Unknown
+            if args
+                .first()
+                .map_or(true, |arg| !matches!(arg.value, Expr::None(_))) =>
+        {
+            Ty::Unknown
+        }
+        other => {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "random.{method} expects a list population, found {}",
+                    other.display()
+                ),
+                args[0].span,
+            );
+            Ty::Unknown
+        }
+    };
+    let k_slot = if sample { 1 } else { 3 };
+    for (i, arg) in args.iter().enumerate().skip(1) {
+        if i == k_slot {
+            require_type(checker, method, arg, fits_i64, "an integer sample size");
+        } else if !matches!(arg.value, Expr::None(_)) {
+            require_type(
+                checker,
+                method,
+                arg,
+                |ty| {
+                    matches!(ty, Ty::List(elem) if fits_i64(elem) ||
+                    (!sample && matches!(**elem, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)))
+                },
+                if sample {
+                    "a list of integer counts"
+                } else {
+                    "a list of real weights"
+                },
+            );
+        }
+    }
+    if !sample
+        && args
+            .get(1..=2)
+            .is_some_and(|pair| pair.iter().all(|a| !matches!(a.value, Expr::None(_))))
+    {
+        checker.error(
+            ErrorCode::ZAP4024,
+            "random.choices accepts either weights or cum_weights",
+            args[2].span,
+        );
+    }
+    result
 }
 
 fn state_ty() -> Ty {

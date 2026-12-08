@@ -713,6 +713,74 @@ def check_random_sequences():
     except IndexError:
         pass
 
+def check_random_sampling():
+    list[int64] xs = [2, 5, 11]
+    list[int64] picked = random.sample(xs, 3)
+    assert len(picked) == 3
+    assert picked[0] + picked[1] + picked[2] == 18
+    assert picked[0] != picked[1] and picked[1] != picked[2] and picked[0] != picked[2]
+    assert xs[0] == 2 and xs[1] == 5 and xs[2] == 11
+    list[str] votes = random.sample(population=["a", "b", "c"], k=5, counts=[2, 0, 3])
+    int64 count = 0
+    for vote in votes:
+        assert vote != "b"
+        if vote == "a":
+            count += 1
+    assert count == 2
+    list[int64] weighted = random.choices(xs, [0.0, 1.0, 0.0], k=12)
+    for choice in weighted:
+        assert choice == 5
+    list[int64] cumulative = random.choices(xs, cum_weights=[0, 0, 5])
+    assert cumulative[0] == 11
+    list[int64] empty = []
+    assert len(random.choices(empty, k=-3)) == 0
+    assert len(random.sample(empty, 0)) == 0
+
+    list[RandomValue] values = [RandomValue(RandomLeaf(1))]
+    auto copies = random.choices(values, k=2)
+    auto first = copies[0]
+    first.leaf.n = 5
+    assert values[0].leaf.n == 1 and copies[1].leaf.n == 1
+    auto ref = RandomRef(9)
+    auto refs = random.sample([ref], 1)
+    assert refs[0] is ref
+
+    try:
+        random.sample(xs, 4)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.sample(xs, -1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.sample(xs, 1, counts=[1, -1, 1])
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.choices(empty)
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choices(xs, weights=[1.0])
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.choices(xs, weights=[0, 0, 0])
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.choices(xs, cum_weights=[1, 0, 2])
+        assert False
+    except ValueError:
+        pass
+
 def c13_main():
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
@@ -815,6 +883,7 @@ def c13_main():
     check_choice_value_semantics()
     check_random_integers()
     check_random_sequences()
+    check_random_sampling()
 
     int64 lo = -9223372036854775807 - 1
     int64 hi = 9223372036854775807

@@ -13,7 +13,7 @@
 
 typedef struct { int64_t len; char data[]; } ZapStr;
 typedef struct { int32_t sign; uint32_t n; uint32_t limb[]; } ZapBigInt;
-typedef struct { int64_t len; int64_t *data; } ZapList;
+typedef struct { int64_t len; int64_t *data; int64_t cap; } ZapList;
 
 enum { ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_OVERFLOW_ERROR = 25 };
 static jmp_buf caught;
@@ -65,6 +65,22 @@ static void *zap_bigint_from_f64(double n) {
 
 static void zap_np_lock(pthread_mutex_t *mu) { pthread_mutex_lock(mu); }
 static void zap_np_unlock(pthread_mutex_t *mu) { pthread_mutex_unlock(mu); }
+
+static void *zap_list_new(void) {
+    return zap_buf(sizeof(ZapList));
+}
+
+static void zap_list_push_i64(void *value, int64_t element) {
+    ZapList *list = value;
+    if (list->len == list->cap) {
+        int64_t capacity = list->cap ? 2 * list->cap : 4;
+        int64_t *data = zap_buf((size_t)capacity * sizeof(*data));
+        if (list->len) memcpy(data, list->data, (size_t)list->len * sizeof(*data));
+        list->data = data;
+        list->cap = capacity;
+    }
+    list->data[list->len++] = element;
+}
 
 #include "../src/runtime/random_python.inc.c"
 
@@ -197,11 +213,56 @@ static void test_sequence_index(void) {
     assert(exception == ZAP_EXC_INDEX_ERROR);
 }
 
+static void test_sampling(void) {
+    int64_t copies[] = {2, 0, 3};
+    ZapList counts = {.len = 3, .data = copies};
+    ZapList *sample = zap_random_sample_indices(NULL, 3, 5, &counts);
+    assert(sample->len == 5);
+    int first = 0;
+    for (int i = 0; i < 5; i++) {
+        assert(sample->data[i] == 0 || sample->data[i] == 2);
+        first += sample->data[i] == 0;
+    }
+    assert(first == 2);
+    sample = zap_random_sample_indices(NULL, 3, 3, NULL);
+    assert(sample->len == 3);
+    assert(sample->data[0] != sample->data[1] && sample->data[1] != sample->data[2]);
+    assert(sample->data[0] != sample->data[2]);
+    int64_t weights_data[] = {0, 5, 0};
+    ZapList weights = {.len = 3, .data = weights_data};
+    ZapList *choices = zap_random_choices_indices(NULL, 3, 25, &weights, 0, 0);
+    assert(choices->len == 25);
+    for (int i = 0; i < 25; i++) assert(choices->data[i] == 1);
+    weights_data[2] = 5;
+    choices = zap_random_choices_indices(NULL, 3, 5, &weights, 1, 0);
+    for (int i = 0; i < 5; i++) assert(choices->data[i] == 1);
+    assert(((ZapList *)zap_random_choices_indices(NULL, 0, -1, NULL, 0, 0))->len == 0);
+    if (setjmp(caught) == 0) {
+        zap_random_sample_indices(NULL, 3, 6, &counts);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+    copies[0] = INT64_MAX;
+    if (setjmp(caught) == 0) {
+        zap_random_sample_indices(NULL, 3, 0, &counts);
+        abort();
+    }
+    assert(exception == ZAP_EXC_OVERFLOW_ERROR);
+    double inf = INFINITY;
+    memcpy(&weights_data[1], &inf, sizeof inf);
+    if (setjmp(caught) == 0) {
+        zap_random_choices_indices(NULL, 3, 1, &weights, 0, 1);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+}
+
 int main(void) {
     test_randint_bounds();
     test_seed_and_snapshot();
     test_integer_draws();
     test_sequence_index();
+    test_sampling();
     for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
     return 0;
 }
