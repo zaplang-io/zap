@@ -9,7 +9,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_bool, call_ret, call_void};
+use super::support::{call_bool, call_ret, call_void, lower_digest_data};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -250,7 +250,8 @@ fn lower(
         if args.len() != 1 {
             return Err(err("crypto hash one-shot takes exactly one argument"));
         }
-        Ok(Some(call_result1(m, func, &args[0])?))
+        let data = lower_digest_data(m, &args[0])?;
+        Ok(Some(call_crypto(m, func, vec![data])?))
     };
     // Lower exactly `n` reference (str/bytes/handle) arguments and call `func`.
     let refs = |m: &mut FnLower, func: &str, n: usize| -> Result<Option<(Value, Ty)>, LowerError> {
@@ -290,7 +291,7 @@ fn lower(
                 return Err(err("crypto.update takes exactly two arguments"));
             }
             let (h, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
+            let data = lower_digest_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(
                 lowerer,
                 "zap_crypto_update",

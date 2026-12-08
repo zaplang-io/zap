@@ -1719,6 +1719,44 @@ def c23_main():
 
     print("crypto.token_urlsafe: PASS")
 
+def check_digest_buffers():
+    bytes data = b"abc"
+    bytes padded = b"ZabcY"
+    auto view = padded.view(1, 4)
+    auto buf = bytearray(data)
+    assert crypto.md5(buf) == crypto.md5(data)
+    assert crypto.md5(view) == crypto.md5(data)
+    assert crypto.sha1(buf) == crypto.sha1(data)
+    assert crypto.sha1(view) == crypto.sha1(data)
+    assert crypto.sha224(buf) == crypto.sha224(data)
+    assert crypto.sha224(view) == crypto.sha224(data)
+    assert crypto.sha256(buf) == crypto.sha256(data)
+    assert crypto.sha256(view) == crypto.sha256(data)
+    assert crypto.sha384(buf) == crypto.sha384(data)
+    assert crypto.sha384(view) == crypto.sha384(data)
+    assert crypto.sha512(buf) == crypto.sha512(data)
+    assert crypto.sha512(view) == crypto.sha512(data)
+    assert crypto.sha3_256(buf) == crypto.sha3_256(data)
+    assert crypto.sha3_256(view) == crypto.sha3_256(data)
+    assert crypto.sha3_512(buf) == crypto.sha3_512(data)
+    assert crypto.sha3_512(view) == crypto.sha3_512(data)
+    assert crypto.blake2b(buf) == crypto.blake2b(data)
+    assert crypto.blake2b(view) == crypto.blake2b(data)
+    assert crypto.blake2s(buf) == crypto.blake2s(data)
+    assert crypto.blake2s(view) == crypto.blake2s(data)
+    auto h = crypto.sha256_new()
+    crypto.update(h, view)
+    crypto.update(h, buf)
+    buf[0] = 0
+    assert crypto.hexdigest(h) == crypto.sha256(b"abcabc")
+    assert crypto.sha256(buf) == crypto.sha256(b"\x00bc")
+    assert crypto.sha256(bytearray()) == crypto.sha256(b"")
+    assert crypto.sha256(padded.view(1, 1)) == crypto.sha256(b"")
+    assert hash.crc32c(view) == hash.crc32c(data)
+    assert hash.crc32c(buf) == hash.crc32c(b"\x00bc")
+    assert hash.crc32c(bytearray()) == 0
+    assert hash.crc32c(padded.view(1, 1)) == 0
+
 def main():
     print("== case: crypto_aead ==")
     c0_main()
@@ -1768,3 +1806,4 @@ def main():
     c22_main()
     print("== case: crypto_token_urlsafe ==")
     c23_main()
+    check_digest_buffers()

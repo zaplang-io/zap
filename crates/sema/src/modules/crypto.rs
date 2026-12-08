@@ -88,6 +88,21 @@ fn expect_data(checker: &mut Checker, func: &str, arg: &Arg) {
     }
 }
 
+/// Hash inputs include mutable buffers and borrowed byte windows.
+pub(super) fn expect_digest_data(checker: &mut Checker, func: &str, arg: &Arg) {
+    let t = checker.infer(&arg.value);
+    if !matches!(t, Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::BytesView) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!(
+                "{func}() expects str, bytes, bytearray or bytesview, found {}",
+                t.display()
+            ),
+            expr_span(&arg.value),
+        );
+    }
+}
+
 /// An integer-valued argument (counts: iterations / dklen / length / nbytes).
 /// Infers the argument so it is still type-checked, and lowering coerces to i64.
 fn expect_int(checker: &mut Checker, func: &str, arg: &Arg) {
@@ -139,7 +154,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     span,
                 );
             } else {
-                expect_data(checker, method, &args[0]);
+                expect_digest_data(checker, method, &args[0]);
             }
             Some(Ty::Str)
         }
@@ -164,7 +179,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 }
             } else {
                 expect_context(checker, method, &args[0], &HASH_CTX);
-                expect_data(checker, "update", &args[1]);
+                expect_digest_data(checker, method, &args[1]);
             }
             Some(Ty::Unit)
         }

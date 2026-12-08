@@ -181,3 +181,22 @@ pub(super) fn call_void(
     }
     (lowerer.iconst(Ty::I32, 0), Ty::I32)
 }
+
+/// Present a digest input in the existing ZapStr ABI. A bytesview is a
+/// (base, offset, length) aggregate and a bytearray owns a separate buffer.
+pub(super) fn lower_digest_data(
+    lowerer: &mut FnLower,
+    arg: &ast::Arg,
+) -> Result<Value, LowerError> {
+    let (data, ty) = lowerer.expr(&arg.value)?;
+    let (func, args) = match ty {
+        Ty::Struct(sid) if lowerer.is_bytesview_sid(sid) => {
+            let (base, off, len) = lowerer.view_fields(data, sid);
+            ("zap_strview_to_str", vec![base, off, len])
+        }
+        Ty::ByteArray => ("zap_bytearray_to_bytes", vec![data]),
+        Ty::Ptr | Ty::Bytes => return Ok(data),
+        _ => return Err(err("invalid digest input representation")),
+    };
+    Ok(call_ret(lowerer, func, args, Ty::Bytes, false).0)
+}

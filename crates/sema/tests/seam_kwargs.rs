@@ -3904,3 +3904,36 @@ fn crypto_digest_keywords_bind_by_name() {
         assert_code(&prog(&format!("{h}    crypto.{call}\n")), "ZAP4023");
     }
 }
+
+#[test]
+fn digest_input_accepts_only_text_and_byte_buffers() {
+    for function in [
+        "crypto.md5",
+        "crypto.sha1",
+        "crypto.sha224",
+        "crypto.sha256",
+        "crypto.sha384",
+        "crypto.sha512",
+        "crypto.sha3_256",
+        "crypto.sha3_512",
+        "crypto.blake2b",
+        "crypto.blake2s",
+        "hash.crc32c",
+    ] {
+        for value in ["a", "b.view()", "b", "\"abc\""] {
+            assert_ok(&prog(&format!(
+                "    bytes b = b\"abc\"\n    auto a = bytearray(b)\n    auto s = {function}(data={value})\n"
+            )));
+        }
+        for value in ["12", "True", "\"abc\".view()"] {
+            let src = prog(&format!(
+                "    bytes b = b\"abc\"\n    {function}(data={value})\n"
+            ));
+            assert_code(&src, "ZAP4024");
+        }
+    }
+    assert_ok(&prog(
+        "    bytes b = b\"abc\"\n    auto h = crypto.sha256_new()\n    crypto.update(data=bytearray(b), h=h)\n    crypto.update(h, b.view())\n",
+    ));
+    assert_code(&prog("    hash.crc32c(input=b\"abc\")\n"), "ZAP4023");
+}
