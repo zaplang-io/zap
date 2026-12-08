@@ -24,14 +24,16 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    if !matches!(
-        method,
-        "bisect_left" | "bisect_right" | "insort_left" | "insort_right"
-    ) {
-        return Ok(None);
-    }
-    if args.len() != 2 {
-        return Err(err(format!("bisect.{method}(xs, x) takes 2 arguments")));
+    let method = match method {
+        "bisect" => "bisect_right",
+        "insort" => "insort_right",
+        "bisect_left" | "bisect_right" | "insort_left" | "insort_right" => method,
+        _ => return Ok(None),
+    };
+    if !(2..=4).contains(&args.len()) {
+        return Err(err(format!(
+            "bisect.{method}(a, x, lo=0, hi=None) takes 2 to 4 arguments"
+        )));
     }
     let (list_val, list_ty) = lowerer.expr(&args[0].value)?;
     let Ty::List(elem) = list_ty else {
@@ -82,15 +84,14 @@ fn lower(
     };
     let (v, vt) = lowerer.expr(&args[1].value)?;
     let v = lowerer.coerce(v, vt, elem.ty());
-    // The comparator form appends the `__cmp__` function pointer and is throwing:
-    // a hand-written `__cmp__` may raise (a scratch failure cannot here, but the
-    // callback can), so it lowers to an `Invoke` that reaches a surrounding `try`.
-    // The word-compare forms are GC-leaf and non-throwing.
-    let mut cargs = vec![list_val, v];
+    // Bounds checks and user comparators can raise into a surrounding try.
+    let lo = lower_bound(lowerer, args.get(2), 0)?;
+    let hi = lower_bound(lowerer, args.get(3), -1)?;
+    let mut cargs = vec![list_val, v, lo, hi];
     if let Some(cmpfn) = cmpfn {
         cargs.push(cmpfn);
     }
-    let throwing = cmpfn.is_some();
+    let throwing = true;
     Ok(Some(match method {
         "bisect_left" => call_ret(
             lowerer,
@@ -120,4 +121,18 @@ fn lower(
             throwing,
         ),
     }))
+}
+
+fn lower_bound(
+    lowerer: &mut FnLower,
+    arg: Option<&ast::Arg>,
+    default: i64,
+) -> Result<Value, LowerError> {
+    match arg.map(|arg| &arg.value) {
+        None | Some(ast::Expr::None(_)) => Ok(lowerer.iconst(Ty::I64, default)),
+        Some(expr) => {
+            let (value, ty) = lowerer.expr(expr)?;
+            Ok(lowerer.coerce(value, ty, Ty::I64))
+        }
+    }
 }

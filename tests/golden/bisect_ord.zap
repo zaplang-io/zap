@@ -56,7 +56,40 @@ def cents(list[Money] xs) -> str:
     return out
 
 
+def bounds():
+    auto a = [1, 3, 3, 5, 7]
+    assert bisect.bisect_left(a, 3, 2) == 2
+    assert bisect.bisect_right(a, 3, 0, 2) == 2
+    assert bisect.bisect_left(a, 100, hi=3) == 3
+    assert bisect.bisect_left(a, 1, lo=4, hi=2) == 4
+    assert bisect.bisect(a=a, x=3, hi=None) == 3
+    assert bisect.bisect_right(a, 0, hi=6) == 0
+    assert bisect.bisect_left(a, 7, hi=0) == 0
+    try:
+        bisect.bisect_left(a, 3, lo=-1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        bisect.insort(a, 3, hi=99)
+        assert False
+    except IndexError:
+        assert len(a) == 5
+    auto b = [1, 3, 5, 7]
+    bisect.insort(b, 0, 2)
+    assert b[2] == 0
+    bisect.insort_right(b, 9, 0, 2)
+    assert b[2] == 9
+    bisect.insort_left(b, 10, lo=9223372036854775807, hi=2)
+    assert b[6] == 10
+    list[int64] empty = []
+    assert bisect.bisect(empty, 1) == 0
+    bisect.insort(empty, 1, lo=10)
+    assert empty[0] == 1
+
+
 def main():
+    bounds()
     # bisect_left / bisect_right over a sorted @derive(Ord) struct list. Ordered
     # lexicographically by (x, y), so the second key matters when x ties.
     list[Pt] xs = [Pt(x=1, y=0), Pt(x=3, y=2), Pt(x=5, y=0)]

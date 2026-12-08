@@ -35,11 +35,11 @@ fn is_bisect_comparable(t: &Ty) -> bool {
 /// element is `Comparable`, arg1 a value assignable to that element. Both
 /// argument expressions are inferred so they are still checked.
 fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
-    if args.len() != 2 {
+    if !(2..=4).contains(&args.len()) {
         checker.error(
             ErrorCode::ZAP4025,
             format!(
-                "bisect.{method}(xs, x) takes 2 arguments, found {}",
+                "bisect.{method}(a, x, lo=0, hi=None) takes 2 to 4 arguments, found {}",
                 args.len()
             ),
             span,
@@ -48,6 +48,22 @@ fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span:
             checker.infer(&a.value);
         }
         return;
+    }
+    for (arg, name) in args.iter().skip(2).zip(["lo", "hi"]) {
+        if name == "hi" && matches!(arg.value, zapc_syntax::ast::Expr::None(_)) {
+            continue;
+        }
+        let ty = checker.infer(&arg.value);
+        if !assignable(&ty, &Ty::Int64) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "bisect.{method}() {name} must be an int64, found {}",
+                    ty.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
     }
     let t = checker.infer(&args[0].value);
     let vt = checker.infer(&args[1].value);
@@ -97,12 +113,12 @@ fn check_list_and_value(checker: &mut Checker, method: &str, args: &[Arg], span:
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         // bisect.bisect_left(xs, x) / bisect_right(xs, x) -> int64 (insertion point).
-        "bisect_left" | "bisect_right" => {
+        "bisect_left" | "bisect_right" | "bisect" => {
             check_list_and_value(checker, method, args, span);
             Some(Ty::Int64)
         }
         // bisect.insort_left(xs, x) / insort_right(xs, x): insert in place, no result.
-        "insort_left" | "insort_right" => {
+        "insort_left" | "insort_right" | "insort" => {
             check_list_and_value(checker, method, args, span);
             Some(Ty::Unit)
         }

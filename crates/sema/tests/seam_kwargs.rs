@@ -3691,3 +3691,39 @@ fn time_format_parse_shapes_and_positional_arguments() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn bisect_bounds_and_aliases_bind_positionally_and_by_name() {
+    for method in [
+        "bisect_left",
+        "bisect_right",
+        "bisect",
+        "insort_left",
+        "insort_right",
+        "insort",
+    ] {
+        for arguments in [
+            "xs, 3",
+            "xs, 3, 1",
+            "xs, 3, 1, 3",
+            "xs, 3, hi=3",
+            "hi=None, lo=1, x=3, a=xs",
+        ] {
+            assert_ok(&prog(&format!(
+                "{SORTED}    bisect.{method}({arguments})\n"
+            )));
+        }
+        for (arguments, code) in [
+            ("xs, 3, lo=1.5", "ZAP4024"),
+            ("xs, 3, hi=\"3\"", "ZAP4024"),
+            ("xs, 3, 1, lo=2", "ZAP4023"),
+            ("a=xs, hi=2", "ZAP4025"),
+            ("xs, 3, upper=2", "ZAP4023"),
+        ] {
+            assert_code(
+                &prog(&format!("{SORTED}    bisect.{method}({arguments})\n")),
+                code,
+            );
+        }
+    }
+}

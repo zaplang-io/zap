@@ -10485,6 +10485,9 @@ Discussion #965. Extends [[D-0139]] (the capability/bounds model for collection
 elements); supersedes, for these three, the stale clause in [[D-0064]]'s I#170
 update that declined a built-in-collection re-skin.
 
+> The [bisect parity decision](decisions/stdlib/1867-bisect-parity.md)
+> extends the signatures and bounds from this original design.
+
 **Problem.** `deque`, `oset`, and `bisect` were **`int64`-only**. They shipped
 (#102, D-0056) as hand-written opaque C handles (`ZapDeque`/`ZapOset` in
 `zaprt.c`) exposed through flat seam-module functions (`deque.new()`,
