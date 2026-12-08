@@ -137,6 +137,12 @@ fn call_crypto(
             // CSPRNG-backed; they were already throwing for their ValueError paths.)
             | "zap_crypto_random_bytes"
             | "zap_crypto_token_hex"
+            | "zap_crypto_update"
+            | "zap_crypto_hexdigest"
+            | "zap_crypto_digest"
+            | "zap_crypto_hmac_update"
+            | "zap_crypto_hmac_hexdigest"
+            | "zap_crypto_hmac_digest"
             | "zap_crypto_hmac_new"
             | "zap_crypto_randbelow"
             | "zap_crypto_rsa_sha384_sign"
@@ -265,7 +271,7 @@ fn lower(
         // SHA-384 / SHA-224 one-shot hex (#765): same shape as sha256/sha512.
         "sha384" => one_shot(lowerer, "zap_crypto_sha384"),
         "sha224" => one_shot(lowerer, "zap_crypto_sha224"),
-        // crypto.<algo>_new() -> bytes handle: zap_crypto_new(algo).
+        // crypto.<algo>_new() -> opaque hash handle: zap_crypto_new(algo).
         "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new" => {
             let algo = match method {
                 "sha256_new" => ALGO_SHA256,

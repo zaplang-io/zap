@@ -6,11 +6,8 @@
 //! One-shot hashing over `str`/`bytes`, returning the lowercase hex digest:
 //!   `crypto.sha256(data) -> str`, and `sha512`/`sha1`/`md5` likewise.
 //!
-//! Streaming hashing — a `_new` returns an opaque `bytes` handle whose buffer
-//! holds the hash context; feed it incrementally and finalize (non-destructive,
-//! so a handle may be digested more than once):
-//!   `crypto.sha256_new() -> bytes` (and `sha512`/`sha1`/`md5`)
-//!   `crypto.update(h, data)` ; `crypto.hexdigest(h) -> str` ; `crypto.digest(h) -> bytes`
+//! Streaming constructors return opaque hash handles. Updates feed more data;
+//! digest and hexdigest finalize a copy of the current state.
 //!
 //! HMAC over (key, message), returning the lowercase hex digest:
 //!   `crypto.hmac_sha256(key, msg) -> str` ; `crypto.hmac_sha512(key, msg) -> str`
@@ -64,6 +61,8 @@ use zapc_syntax::span::Span;
 use super::{expect_argc, ModuleCheck};
 use crate::{assignable, expr_span, Checker, CryptoCtxKind, Ty};
 
+const HASH_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::Hash);
+
 /// The opaque streaming-HMAC context handle type `crypto.hmac_new` returns and
 /// `hmac_update` / `hmac_digest` / `hmac_hexdigest` consume (#1942).
 const HMAC_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::Hmac);
@@ -105,19 +104,16 @@ fn expect_int(checker: &mut Checker, func: &str, arg: &Arg) {
     }
 }
 
-/// The HMAC-context-handle argument of `hmac_update` / `hmac_digest` /
-/// `hmac_hexdigest` (#1942). Only the opaque handle `crypto.hmac_new` returns is
-/// accepted — no `bytes`/`str`/`int`/hash handle (nor any other value) stands in
-/// for a context, closing the "any value is read as a context" memory-safety
-/// hole. Infers the argument so it is still type-checked (and `Unknown`/`Py`
-/// stay permissive, avoiding a cascade after an earlier error).
-fn expect_hmac_ctx(checker: &mut Checker, func: &str, arg: &Arg) {
+/// Require the exact context family. Suppress a follow-up error for an unknown
+/// argument only when an earlier error already prevents compilation.
+fn expect_context(checker: &mut Checker, func: &str, arg: &Arg, expected: &Ty) {
     let t = checker.infer(&arg.value);
-    if !assignable(&t, &HMAC_CTX) {
+    if &t != expected && (t != Ty::Unknown || checker.errors.is_empty()) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
-                "{func}() expects an HMAC context handle from crypto.hmac_new(), found {}",
+                "{func}() expects a {}, found {}",
+                expected.display(),
                 t.display()
             ),
             expr_span(&arg.value),
@@ -147,10 +143,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Str)
         }
-        // Streaming: crypto.<algo>_new() -> bytes (an opaque context handle).
+        // Streaming: crypto.<algo>_new() -> an opaque hash context.
         "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new" => {
             expect_argc(checker, "crypto", method, args, 0, span);
-            Some(Ty::Bytes)
+            Some(HASH_CTX)
         }
         // crypto.update(handle, data): feed more input into a streaming handle.
         "update" => {
@@ -167,20 +163,22 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     checker.infer(&a.value);
                 }
             } else {
-                checker.infer(&args[0].value);
+                expect_context(checker, method, &args[0], &HASH_CTX);
                 expect_data(checker, "update", &args[1]);
             }
             Some(Ty::Unit)
         }
-        // crypto.hexdigest(handle) -> str: finalize to a lowercase hex digest.
-        "hexdigest" => {
-            expect_argc(checker, "crypto", "hexdigest", args, 1, span);
-            Some(Ty::Str)
-        }
-        // crypto.digest(handle) -> bytes: finalize to the raw digest bytes.
-        "digest" => {
-            expect_argc(checker, "crypto", "digest", args, 1, span);
-            Some(Ty::Bytes)
+        "hexdigest" | "digest" => {
+            if let [handle] = args {
+                expect_context(checker, method, handle, &HASH_CTX);
+            } else {
+                expect_argc(checker, "crypto", method, args, 1, span);
+            }
+            Some(if method == "digest" {
+                Ty::Bytes
+            } else {
+                Ty::Str
+            })
         }
         // HMAC: crypto.hmac_<algo>(key, msg) -> str (hex digest).
         "hmac_sha256" | "hmac_sha512" => {
@@ -673,7 +671,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     checker.infer(&a.value);
                 }
             } else {
-                expect_hmac_ctx(checker, "hmac_update", &args[0]);
+                expect_context(checker, method, &args[0], &HMAC_CTX);
                 expect_data(checker, "hmac_update", &args[1]);
             }
             Some(Ty::Unit)
@@ -693,7 +691,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     checker.infer(&a.value);
                 }
             } else {
-                expect_hmac_ctx(checker, method, &args[0]);
+                expect_context(checker, method, &args[0], &HMAC_CTX);
             }
             Some(if method == "hmac_hexdigest" {
                 Ty::Str

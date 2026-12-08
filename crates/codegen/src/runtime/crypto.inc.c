@@ -13,9 +13,8 @@
  *
  * str/bytes cross as ZapStr* (len-prefixed, binary-safe). Hex digests and raw
  * digests are returned as freshly built ZapStr objects (zap_str_new / a hex
- * helper). A streaming handle is a `bytes` value whose ZapStr `data` buffer
- * holds the hash context; hexdigest/digest finalize a COPY, so a handle may be
- * digested more than once and keeps accepting updates afterwards.
+ * helper). An opaque streaming handle contains a tagged, pointer-free context.
+ * Finalizing digests a copy, so the handle remains usable for later updates.
  * ========================================================================== */
 #include <fcntl.h> /* open, O_RDONLY (CSPRNG fallback) */
 #if defined(ZAP_PLATFORM_POSIX)
@@ -626,12 +625,33 @@ static void *zap_crypto_hex_str(const uint8_t *d, size_t n) {
     return s;
 }
 
-/* The hash context behind a streaming handle (#837: a `bytes` ZapStr whose inline
- * byte payload IS the pointer-free context). Re-read on each call, so a moving GC
- * relocation of the handle is observed (no allocation happens between calls to a
- * streaming op, so the raw pointer is stable within each call). */
+/* Opaque handles use the collector's inline atomic allocation. Validate the
+ * family and size before interpreting its payload as a context. */
+#define ZAP_CRYPTO_HASH_TAG UINT64_C(0x5a41504841534801)
+#define ZAP_CRYPTO_HMAC_TAG UINT64_C(0x5a4150484d414301)
+
+typedef struct {
+    uint64_t tag;
+    zap_hash_ctx state;
+} ZapHashHandle;
+
+static void *zap_crypto_context_payload(void *handle, size_t size, uint64_t tag) {
+    ZapStr *h = handle;
+    uint64_t actual = 0;
+    if (h && h->len == (int64_t)size) {
+        memcpy(&actual, h->data, sizeof(actual));
+        if (actual == tag) {
+            return h->data;
+        }
+    }
+    const char msg[] = "invalid streaming crypto context";
+    zap_panic_typed(ZAP_EXC_TYPE_ERROR, zap_str_new(msg, sizeof(msg) - 1));
+    abort();
+}
+
 static zap_hash_ctx *zap_crypto_handle_ctx(void *h) {
-    return (zap_hash_ctx *)(void *)((ZapStr *)h)->data;
+    ZapHashHandle *handle = zap_crypto_context_payload(h, sizeof(*handle), ZAP_CRYPTO_HASH_TAG);
+    return &handle->state;
 }
 
 static void *zap_crypto_oneshot_hex(int algo, void *data) {
@@ -664,12 +684,11 @@ void *zap_crypto_sha224(void *data) {
     return zap_crypto_oneshot_hex(ZAP_CRY_SHA224, data);
 }
 
-/* Streaming: a `bytes` handle whose inline payload IS the pointer-free context
- * (#837 one-object layout; `->data` is 8-byte aligned, which suffices for the
- * uint64-based hash state). */
 void *zap_crypto_new(int64_t algo) {
-    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_hash_ctx));
-    zap_hash_ctx_init((zap_hash_ctx *)(void *)h->data, (int)algo);
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(ZapHashHandle));
+    ZapHashHandle *handle = (ZapHashHandle *)(void *)h->data;
+    handle->tag = ZAP_CRYPTO_HASH_TAG;
+    zap_hash_ctx_init(&handle->state, (int)algo);
     return h;
 }
 
@@ -910,13 +929,13 @@ void *zap_crypto_token_urlsafe(int64_t nbytes) {
 
 /* ---- Streaming HMAC (ticket #766) ----
  * Incremental HMAC over the self-contained hash core, mirroring the streaming
- * hash handle (`zap_crypto_new`): the handle is a `bytes` value whose buffer is
- * a pointer-free `zap_hmac_ctx`, so the precise collector traces and frees it.
+ * hash handle: the opaque handle contains a tagged, pointer-free context.
  * The inner hash context is kept fed with `ipad || data-so-far`; finalize copies
  * it (non-destructive) and applies the outer `opad` pass. Supports the SHA family
  * the hash core implements (sha1/sha224/sha256/sha384/sha512); an unknown name
  * raises a catchable ValueError (md5 is excluded, as for the KDFs). */
 typedef struct {
+    uint64_t tag;
     int32_t algo;
     size_t blk;            /* block length for this algo */
     zap_hash_ctx inner;    /* initialized with ipad, then fed input */
@@ -941,7 +960,7 @@ static int zap_crypto_hash_algo_by_name(const ZapStr *name) {
 }
 
 static zap_hmac_ctx *zap_crypto_hmac_handle_ctx(void *h) {
-    return (zap_hmac_ctx *)(void *)((ZapStr *)h)->data;
+    return zap_crypto_context_payload(h, sizeof(zap_hmac_ctx), ZAP_CRYPTO_HMAC_TAG);
 }
 
 void *zap_crypto_hmac_new(void *hash_name, void *key) {
@@ -956,10 +975,10 @@ void *zap_crypto_hmac_new(void *hash_name, void *key) {
                             1));
     }
     const ZapStr *k = (const ZapStr *)key;
-    /* One-object handle (#837): the pointer-free HMAC ctx lives inline in the
-     * `bytes` payload. No allocation happens below, so `k` stays put. */
+    /* The pointer-free context lives inline in the allocation. */
     ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_hmac_ctx));
     zap_hmac_ctx *c = (zap_hmac_ctx *)(void *)h->data;
+    c->tag = ZAP_CRYPTO_HMAC_TAG;
     c->algo = algo;
     size_t blk = zap_crypto_block_len(algo);
     c->blk = blk;
