@@ -614,20 +614,7 @@ fn lower_python_overloaded(
             });
             (d, Ty::F64)
         }
-        "choice" => {
-            let elem = match t0 {
-                Ty::List(elem) => elem,
-                _ => return Err(err("random.choice expects a list")),
-            };
-            let (index, _) = call_ret(
-                lowerer,
-                "zap_random_list_index",
-                vec![rng, a0],
-                Ty::I64,
-                true,
-            );
-            super::support::choose_list_element(lowerer, a0, elem, index)
-        }
+        "choice" => lower_python_choice(lowerer, rng, a0, t0, args[0].span)?,
         "shuffle" => {
             lowerer.emit(Inst::Call {
                 dest: None,
@@ -639,4 +626,47 @@ fn lower_python_overloaded(
         _ => return Ok(None),
     };
     Ok(Some(r))
+}
+
+fn lower_python_choice(
+    lowerer: &mut FnLower,
+    rng: Value,
+    seq: Value,
+    ty: Ty,
+    span: zapc_syntax::span::Span,
+) -> Result<(Value, Ty), LowerError> {
+    if let Ty::Struct(sid) = ty {
+        let fields = lowerer
+            .plain_tuple_fields(sid)
+            .ok_or_else(|| err("random.choice expects a sequence"))?;
+        let len = lowerer.iconst(Ty::I64, fields.len() as i64);
+        let (index, _) = call_ret(lowerer, "zap_random_index", vec![rng, len], Ty::I64, true);
+        if let Some(&elem) = fields.first() {
+            let value =
+                super::support::fixed_tuple_element(lowerer, seq, sid, elem, index, fields.len());
+            return Ok((lowerer.box_if_value(value, elem), elem));
+        }
+        return Ok((lowerer.iconst(Ty::I64, 0), Ty::I64));
+    }
+    let (len, _) = lowerer.lower_len(seq, ty, span)?;
+    let (index, _) = call_ret(lowerer, "zap_random_index", vec![rng, len], Ty::I64, true);
+    Ok(match ty {
+        Ty::List(elem) | Ty::VarTuple(elem) => {
+            super::support::choose_list_element(lowerer, seq, elem, index)
+        }
+        Ty::Ptr => {
+            let (cp, _) = call_ret(lowerer, "zap_str_index", vec![seq, index], Ty::Char, true);
+            call_ret(lowerer, "zap_char_to_str", vec![cp], Ty::Ptr, false)
+        }
+        Ty::Bytes => call_ret(lowerer, "zap_bytes_index", vec![seq, index], Ty::I64, true),
+        Ty::ByteArray => call_ret(
+            lowerer,
+            "zap_bytearray_get",
+            vec![seq, index],
+            Ty::I64,
+            true,
+        ),
+        Ty::Range => call_ret(lowerer, "zap_range_get", vec![seq, index], Ty::I64, true),
+        _ => return Err(err("random.choice expects a sequence")),
+    })
 }

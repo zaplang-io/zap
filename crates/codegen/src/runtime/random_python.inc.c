@@ -276,19 +276,12 @@ void *zap_random_randbytes(void *handle, int64_t n) {
     return result;
 }
 
-/* A random valid index into a non-empty list (backs `random.choice`). */
-int64_t zap_random_list_index(void *handle, void *l) {
-    ZapPyRng *rng = zap_rng_resolve(handle);
-    ZapList *list = (ZapList *)l;
-    if (list->len <= 0) {
-        const char *m = "random.choice from an empty sequence";
-        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+/* A random valid index into a non-empty sequence (backs random.choice). */
+int64_t zap_random_index(void *handle, int64_t len) {
+    if (len <= 0) {
+        zap_rng_error(ZAP_EXC_INDEX_ERROR, "random.choice from an empty sequence");
     }
-    zap_np_lock(&zap_rng_mu);
-    zap_rng_ensure_locked(rng);
-    uint64_t idx = zap_rng_bounded_locked(rng, (uint64_t)list->len);
-    zap_np_unlock(&zap_rng_mu);
-    return (int64_t)idx;
+    return (int64_t)zap_rng_below(handle, (uint64_t)len);
 }
 
 /* Fisher-Yates in place over the element words (works for any element kind;

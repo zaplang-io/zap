@@ -3,7 +3,7 @@
 //!
 //! The pre-existing module-level xoshiro256** generator: `zap_random_seed(n)`
 //! reseeds; `zap_random_f64()` -> `[0, 1)`; `zap_random_uniform(a, b)`;
-//! `zap_random_randint(a, b)`; `zap_random_list_index(list)` / `zap_random_shuffle
+//! `zap_random_randint(a, b)`; `zap_random_index(list)` / `zap_random_shuffle
 //! (list)` back Python `random.choice`/`shuffle`.
 //!
 //! The NumPy-compatible bit-exact PCG64 `Generator` surface (D-0189) adds an
@@ -42,11 +42,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), i.into()],
         Some(i.into()),
     );
-    cg.declare_rt(
-        "zap_random_list_index",
-        &[p.into(), p.into()],
-        Some(i.into()),
-    );
+    cg.declare_rt("zap_random_index", &[p.into(), p.into()], Some(i.into()));
     cg.declare_rt("zap_random_shuffle", &[p.into(), p.into()], None);
 
     cg.declare_rt(

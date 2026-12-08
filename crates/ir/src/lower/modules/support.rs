@@ -29,6 +29,81 @@ pub(super) fn choose_list_element(
     (lowerer.box_if_value(value, ty), ty)
 }
 
+/// Select one field of a homogeneous fixed tuple, after checking the index.
+pub(super) fn fixed_tuple_element(
+    lowerer: &mut FnLower,
+    tuple: Value,
+    sid: u32,
+    ty: Ty,
+    index: Value,
+    len: usize,
+) -> Value {
+    let dest = lowerer.entry_alloca(ty);
+    let done = lowerer.new_block();
+    tuple_probe(lowerer, tuple, sid, ty, index, 0..len, dest, done);
+    lowerer.position(done);
+    lowerer.load(dest, ty)
+}
+
+// A fixed tuple has no dynamic field instruction. Select a field directly from
+// the original aggregate using a balanced decision tree.
+#[allow(clippy::too_many_arguments)]
+fn tuple_probe(
+    lowerer: &mut FnLower,
+    tuple: Value,
+    sid: u32,
+    ty: Ty,
+    index: Value,
+    fields: std::ops::Range<usize>,
+    dest: Value,
+    done: BlockId,
+) {
+    if fields.len() == 1 {
+        let value = lowerer.field_get(tuple, sid, fields.start as u32, ty);
+        lowerer.store(dest, value);
+        lowerer.set_term(Term::Br(done));
+        return;
+    }
+    let split = fields.start + fields.len() / 2;
+    let midpoint = lowerer.iconst(Ty::I64, split as i64);
+    let left = lowerer.new_value(Ty::I1);
+    lowerer.emit(Inst::ICmp {
+        dest: left,
+        pred: CmpPred::Lt,
+        lhs: index,
+        rhs: midpoint,
+    });
+    let earlier = lowerer.new_block();
+    let later = lowerer.new_block();
+    lowerer.set_term(Term::BrIf {
+        cond: left,
+        then_bb: earlier,
+        else_bb: later,
+    });
+    lowerer.position(earlier);
+    tuple_probe(
+        lowerer,
+        tuple,
+        sid,
+        ty,
+        index,
+        fields.start..split,
+        dest,
+        done,
+    );
+    lowerer.position(later);
+    tuple_probe(
+        lowerer,
+        tuple,
+        sid,
+        ty,
+        index,
+        split..fields.end,
+        dest,
+        done,
+    );
+}
+
 /// Resolve the prelude `LineReader` struct id (injected by the parser's prelude
 /// whenever the surface is used). Shared by `io.lines` / `fs.open_reader`.
 fn line_reader_sid(lowerer: &FnLower) -> Result<u32, LowerError> {

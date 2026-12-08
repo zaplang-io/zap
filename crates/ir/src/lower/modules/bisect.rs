@@ -265,20 +265,17 @@ impl Sequence<'_> {
                 let ty = fields[0];
                 let len = lowerer.iconst(Ty::I64, fields.len() as i64);
                 call_void(lowerer, "zap_bisect_check_probe", vec![index, len], true);
-                let dest = lowerer.entry_alloca(ty);
-                let done = lowerer.new_block();
-                tuple_probe(
-                    lowerer,
-                    self.value,
-                    sid,
+                return Ok((
+                    super::support::fixed_tuple_element(
+                        lowerer,
+                        self.value,
+                        sid,
+                        ty,
+                        index,
+                        fields.len(),
+                    ),
                     ty,
-                    index,
-                    0..fields.len(),
-                    dest,
-                    done,
-                );
-                lowerer.position(done);
-                return Ok((lowerer.load(dest, ty), ty));
+                ));
             }
         }
         let span = self.arg.span;
@@ -339,59 +336,6 @@ fn array_element(dtype: Dtype) -> Ty {
         Dtype::Complex => Ty::Complex,
         _ => dtype.storage_ty(),
     }
-}
-
-// A fixed tuple has no dynamic field instruction. Select a field directly from
-// the original aggregate using a balanced decision tree.
-#[allow(clippy::too_many_arguments)]
-fn tuple_probe(
-    lowerer: &mut FnLower,
-    tuple: Value,
-    sid: u32,
-    ty: Ty,
-    index: Value,
-    fields: std::ops::Range<usize>,
-    dest: Value,
-    done: BlockId,
-) {
-    if fields.len() == 1 {
-        let value = lowerer.field_get(tuple, sid, fields.start as u32, ty);
-        lowerer.store(dest, value);
-        lowerer.set_term(Term::Br(done));
-        return;
-    }
-    let split = fields.start + fields.len() / 2;
-    let midpoint = lowerer.iconst(Ty::I64, split as i64);
-    let left = compare(lowerer, CmpPred::Lt, index, midpoint);
-    let earlier = lowerer.new_block();
-    let later = lowerer.new_block();
-    lowerer.set_term(Term::BrIf {
-        cond: left,
-        then_bb: earlier,
-        else_bb: later,
-    });
-    lowerer.position(earlier);
-    tuple_probe(
-        lowerer,
-        tuple,
-        sid,
-        ty,
-        index,
-        fields.start..split,
-        dest,
-        done,
-    );
-    lowerer.position(later);
-    tuple_probe(
-        lowerer,
-        tuple,
-        sid,
-        ty,
-        index,
-        split..fields.end,
-        dest,
-        done,
-    );
 }
 
 fn lower_search(

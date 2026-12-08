@@ -184,10 +184,24 @@ static void test_integer_draws(void) {
     assert(exception == ZAP_EXC_OVERFLOW_ERROR);
 }
 
+static void test_sequence_index(void) {
+    assert(zap_random_index(NULL, 1) == 0);
+    for (int i = 0; i < 20; i++) {
+        int64_t index = zap_random_index(NULL, 3);
+        assert(index >= 0 && index < 3);
+    }
+    if (setjmp(caught) == 0) {
+        zap_random_index(NULL, 0);
+        abort();
+    }
+    assert(exception == ZAP_EXC_INDEX_ERROR);
+}
+
 int main(void) {
     test_randint_bounds();
     test_seed_and_snapshot();
     test_integer_draws();
+    test_sequence_index();
     for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
     return 0;
 }

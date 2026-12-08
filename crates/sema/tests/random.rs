@@ -64,3 +64,32 @@ fn generator_and_bytes_cannot_be_interchanged() {
         assert!(!diagnostics(&body).is_empty(), "{statement}");
     }
 }
+
+#[test]
+fn choice_returns_the_type_of_an_indexed_sequence() {
+    let body = r#"    str a = random.choice("hé")
+    int64 b = random.choice(b"\xff")
+    int64 c = random.choice(bytearray(b"\xff"))
+    int64 d = random.choice((1, 2))
+    int64 e = random.choice(range(10))
+    tuple[int64] items = tuple([1, 2])
+    int64 f = random.choice(items)
+    random.choice(())
+"#;
+    assert_eq!(diagnostics(body), Vec::<String>::new());
+    for call in [
+        "random.choice((1, \"x\"))",
+        "random.choice({1, 2})",
+        "random.choice(None)",
+        "random.choice(1)",
+        "random.shuffle(\"hi\")",
+        "random.shuffle((1, 2))",
+        "random.shuffle(range(1))",
+        "random.shuffle(None)",
+    ] {
+        assert!(
+            diagnostics(&format!("    {call}")).contains(&"ZAP4024".into()),
+            "{call}"
+        );
+    }
+}

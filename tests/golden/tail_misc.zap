@@ -677,6 +677,42 @@ def check_random_integers():
     except ValueError:
         pass
 
+def check_random_sequences():
+    str bmp = random.choice(seq="é")
+    assert bmp == "é"
+    assert random.choice("🦎") == "🦎"
+    assert random.choice(b"\xff") == 255
+    assert random.choice(bytearray(b"\x00")) == 0
+    assert random.choice((23,)) == 23
+    int64 selected = random.choice((3, 6, 9))
+    assert selected == 3 or selected == 6 or selected == 9
+    tuple[int64] xs = tuple([4])
+    assert random.choice(xs) == 4
+    assert random.choice(range(8, 3, -5)) == 8
+    auto p = random.choice((RandomValue(RandomLeaf(2)),))
+    p.leaf.n = 3
+    assert p.leaf.n == 3
+    try:
+        random.choice("")
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choice(b"")
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choice(range(0))
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choice(())
+        assert False
+    except IndexError:
+        pass
+
 def c13_main():
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
@@ -778,6 +814,7 @@ def c13_main():
 
     check_choice_value_semantics()
     check_random_integers()
+    check_random_sequences()
 
     int64 lo = -9223372036854775807 - 1
     int64 hi = 9223372036854775807

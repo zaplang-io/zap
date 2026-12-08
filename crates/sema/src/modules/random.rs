@@ -128,10 +128,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 _ => Ty::Int64,
             })
         }
-        // random.choice(seq) -> element of the list.
         "choice" => {
-            let ty = require_list(checker, "choice", args, span);
-            Some(ty)
+            expect_argc(checker, "random", method, args, 1, span);
+            Some(
+                args.first()
+                    .map_or(Ty::Unknown, |arg| sequence_element(checker, method, arg)),
+            )
         }
         // random.shuffle(seq): permute the list in place.
         "shuffle" => {
@@ -366,6 +368,36 @@ fn check_numpy_types(checker: &mut Checker, method: &str, args: &[Arg]) {
     }
 }
 
+fn sequence_element(checker: &mut Checker, method: &str, arg: &Arg) -> Ty {
+    let ty = checker.infer(&arg.value);
+    match ty {
+        Ty::List(elem) | Ty::VarTuple(elem) => return *elem,
+        Ty::Str => return Ty::Str,
+        Ty::Bytes | Ty::ByteArray | Ty::Range => return Ty::Int64,
+        Ty::Unknown if !matches!(arg.value, zapc_syntax::ast::Expr::None(_)) => return Ty::Unknown,
+        Ty::Tuple(ref fields) => {
+            if let Some(first) = fields.first() {
+                if fields.iter().all(|field| field == first) {
+                    return first.clone();
+                }
+            } else {
+                // The empty tuple always raises. Give its unreachable value a scalar type.
+                return Ty::Int64;
+            }
+        }
+        Ty::Unit if matches!(&arg.value, zapc_syntax::ast::Expr::Tuple(fields, _) if fields.is_empty()) => {
+            return Ty::Int64
+        }
+        _ => {}
+    }
+    checker.error(
+        ErrorCode::ZAP4024,
+        format!("random.{method} expects a list, str, bytes, bytearray, range, or homogeneous tuple, found {}", ty.display()),
+        expr_span(&arg.value),
+    );
+    Ty::Unknown
+}
+
 /// Require a single `list[T]` argument, returning its element type `T` (or
 /// `Unknown` on error). Shared by Python `choice` (which yields `T`) and
 /// `shuffle`.
@@ -386,7 +418,7 @@ fn require_list(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -
     }
     match checker.infer(&args[0].value) {
         Ty::List(elem) => *elem,
-        Ty::Unknown => Ty::Unknown,
+        Ty::Unknown if !matches!(args[0].value, zapc_syntax::ast::Expr::None(_)) => Ty::Unknown,
         other => {
             checker.error(
                 ErrorCode::ZAP4024,

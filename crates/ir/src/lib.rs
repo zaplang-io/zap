@@ -2723,7 +2723,7 @@ def main():\n    \
                      auto v = random.choice(xs)\n    \
                  except IndexError as e:\n        \
                      print(\"caught\")\n",
-            "zap_random_list_index",
+            "zap_random_index",
         );
     }
 

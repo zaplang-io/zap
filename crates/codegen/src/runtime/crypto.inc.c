@@ -1152,7 +1152,7 @@ int64_t zap_crypto_randbelow(int64_t n) {
 
 /* A uniformly random valid index into a non-empty list, drawn from the OS
  * CSPRNG (backs crypto.choice, ticket #767). Reuses zap_crypto_randbelow's
- * unbiased rejection sampling. Unlike random.choice's zap_random_list_index,
+ * unbiased rejection sampling. Unlike random.choice's zap_random_index,
  * which aborts on an empty sequence, this raises a catchable ValueError so a
  * caller can guard an empty list with try/except (mirrors Python
  * secrets.choice raising IndexError on an empty sequence). */
