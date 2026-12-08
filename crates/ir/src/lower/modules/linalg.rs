@@ -32,8 +32,10 @@ fn lower(
             if args.len() != 2 {
                 return Err(err("linalg.solve expects (a, b)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
             // Result has b's rank (x matches b: a vector for 1-D b, a matrix for
             // 2-D b), always f64. Require a statically-ranked array, as matmul does.
             let nd = match bt {
@@ -49,7 +51,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.inv expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_inv", vec![a]);
@@ -59,7 +62,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.det expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let d = lowerer.new_value(Ty::F64);
             lowerer.throwing_call(Some(d), "zap_linalg_det", vec![a]);
             Ok(Some((d, Ty::F64)))
@@ -68,7 +72,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.cholesky expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_cholesky", vec![a]);
@@ -80,7 +85,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.qr expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let elems = vec![Ty::Array(Dtype::F64, 2), Ty::Array(Dtype::F64, 2)];
             let fns = ["zap_linalg_qr_q", "zap_linalg_qr_r"];
             Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
@@ -89,7 +95,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.svd expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let elems = vec![
                 Ty::Array(Dtype::F64, 2), // U
                 Ty::Array(Dtype::F64, 1), // S
@@ -104,7 +111,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.eigvals expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let out = Ty::Array(Dtype::Complex, 1);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_eigvals", vec![a]);
@@ -116,7 +124,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.eig expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let elems = vec![Ty::Array(Dtype::Complex, 1), Ty::Array(Dtype::Complex, 2)];
             let fns = ["zap_linalg_eig_w", "zap_linalg_eig_v"];
             Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
@@ -126,7 +135,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.eigh expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let elems = vec![Ty::Array(Dtype::F64, 1), Ty::Array(Dtype::F64, 2)];
             let fns = ["zap_linalg_eigh_w", "zap_linalg_eigh_v"];
             Ok(Some(tuple_of_outputs(lowerer, &[a], &elems, &fns)))
@@ -135,7 +145,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.eigvalsh expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let out = Ty::Array(Dtype::F64, 1);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_eigh_w", vec![a]);
@@ -147,8 +158,10 @@ fn lower(
             if args.len() != 2 {
                 return Err(err("linalg.lstsq expects (a, b)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let (b, bt) = lowerer.expr(&args[1].value)?;
+            reject_complex(method, &bt)?;
             let x_nd = match bt {
                 Ty::Array(_, nd) => nd,
                 _ => return Err(err("linalg.lstsq: b must be a 1-D or 2-D array")),
@@ -173,7 +186,8 @@ fn lower(
             if args.is_empty() || args.len() > 2 {
                 return Err(err("linalg.norm expects (a) or (a, ord)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             // `ord` omitted, or an explicit `None` (#2133, matching NumPy's
             // `ord=None` default), lowers to the "default" sentinel. A supplied
             // numeric `ord` is coerced to f64.
@@ -191,7 +205,8 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("linalg.pinv expects (a)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let out = Ty::Array(Dtype::F64, 2);
             let d = lowerer.new_value(out);
             lowerer.throwing_call(Some(d), "zap_linalg_pinv", vec![a]);
@@ -203,7 +218,8 @@ fn lower(
             if args.len() != 2 {
                 return Err(err("linalg.matrix_power expects (a, p)"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
+            let (a, at) = lowerer.expr(&args[0].value)?;
+            reject_complex(method, &at)?;
             let (p, pt) = lowerer.expr(&args[1].value)?;
             let p = lowerer.coerce(p, pt, Ty::I64);
             let out = Ty::Array(Dtype::F64, 2);
@@ -213,6 +229,22 @@ fn lower(
         }
         _ => Ok(None),
     }
+}
+
+/// Reject a complex array operand (#2134). linalg's LAPACK kernels read real
+/// (f64) lanes via `mm_load_f`, which has no complex case and falls through to
+/// the `int64` default — a complex input would be read as the raw bits of its
+/// f64 lanes and return garbage (about `4.6e18`). As in the #1719 `@`/`dot`
+/// guard, reject it at lowering with a clean compile-time error, not a
+/// corrupting run; the real complex kernels (LAPACK `z*` routines) are deferred
+/// to the complex-array epic #938, which removes this guard.
+fn reject_complex(method: &str, t: &Ty) -> Result<(), LowerError> {
+    if matches!(t, Ty::Array(Dtype::Complex, _)) {
+        return Err(err(format!(
+            "linalg.{method}: complex arrays are not yet supported (real kernels only; see #938)"
+        )));
+    }
+    Ok(())
 }
 
 /// Build a tuple whose fields are the results of calling each `fns[i]` with the
