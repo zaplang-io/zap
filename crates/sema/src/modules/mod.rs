@@ -60,7 +60,7 @@ mod base64;
 mod bisect;
 mod collections;
 mod concurrent;
-mod crypto;
+pub(super) mod crypto;
 mod datetime;
 mod decimal;
 mod ffi;
@@ -81,7 +81,7 @@ mod math;
 mod net;
 mod os;
 mod process;
-mod random;
+pub(super) mod random;
 mod runtime;
 mod signal;
 mod statistics;
@@ -181,6 +181,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     threading::MODULE_CONST,
     os::MODULE_CONST,
     uuid::MODULE_CONST,
+    crypto::MODULE_CONST,
     zlib::MODULE_CONST,
 ];
 
@@ -227,7 +228,7 @@ pub(crate) fn check_builtin_module_call(
     // hand the per-method checker the arguments normalized to positional order.
     // A method with no row keeps the legacy positional-only behavior.
     let bound;
-    let args = match zapc_syntax::seam_sigs::seam_method_params(module, method) {
+    let args = match zapc_syntax::seam_sigs::unambiguous_seam_method_params(module, method) {
         Some(params) => {
             bound = bind_seam_args(
                 checker,
@@ -337,7 +338,7 @@ pub(super) fn bind_seam_args(
             }
             Some(name) => {
                 seen_keyword = true;
-                match params.iter().position(|p| p == name) {
+                match zapc_syntax::seam_sigs::seam_param_index(module, method, params, name) {
                     None => {
                         checker.error(
                             ErrorCode::ZAP4023,
@@ -416,6 +417,23 @@ pub(super) fn bind_seam_args(
 pub(crate) fn check_builtin_module_const(module: &str, name: &str) -> Option<Ty> {
     let desc = CONST_MODULES.iter().find(|m| m.name == module)?;
     (desc.const_ty)(name)
+}
+
+/// Element returned by a user-defined sized, integer-indexed sequence.
+fn indexed_struct_element(checker: &Checker, ty: &Ty) -> Option<Ty> {
+    let info = checker.struct_info(ty)?;
+    let len = info.methods.get("__len__")?;
+    let get = info.methods.get("__getitem__")?;
+    if len.params.len() == 1
+        && len.ret == Ty::Int64
+        && get.params.len() == 2
+        && checker.coercible(&Ty::Int64, &get.params[1].ty)
+        && get.ret != Ty::Unit
+    {
+        Some(get.ret.clone())
+    } else {
+        None
+    }
 }
 
 /// Shared helper: require exactly `n` arguments for `module.method`, emitting the

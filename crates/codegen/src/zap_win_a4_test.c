@@ -49,6 +49,12 @@ typedef struct {
 
 /* Public runtime ABI (subset) — defined in zaprt.c. */
 extern void *zap_str_new(const char *data, int64_t len);
+extern int64_t zap_str_len(void *s);
+/* random (#1814) */
+extern void *zap_random_new(int64_t system);
+extern void zap_random_seed(void *handle, int64_t n);
+extern double zap_random_f64(void *handle);
+extern void *zap_random_randbytes(void *handle, int64_t n);
 /* os / env */
 extern void *zap_os_getcwd(void);
 extern void zap_os_setenv(void *name, void *val);
@@ -73,6 +79,9 @@ extern int64_t zap_fs_exists(void *path);
 /* collections */
 extern int64_t zap_list_len(void *l);
 /* crypto */
+extern void *zap_crypto_file_digest(void *path, void *name);
+extern void *zap_crypto_hexdigest(void *handle);
+extern void *zap_crypto_shake_128(void *data, int64_t length);
 extern void *zap_crypto_random_bytes(int64_t n);
 /* net */
 extern void *zap_net_listen(void *host, int64_t port);
@@ -176,6 +185,12 @@ int main(void) {
     CHECK(((ZapStr *)back)->len == (int64_t)sizeof(payload) - 1 &&
               memcmp(((ZapStr *)back)->data, payload, sizeof(payload) - 1) == 0,
           "T1 read_file is byte-exact (O_BINARY, no CRLF/NUL mangling)");
+    void *digest = zap_crypto_file_digest(file, s("SHA256"));
+    CHECK(streq(zap_crypto_hexdigest(digest),
+                "dae7cd80a3c8b2e86af65e9126644dea8c5de9251b820ec364361dfdd031b9fd"),
+          "T1 file_digest reads binary data unchanged");
+    CHECK(streq(zap_crypto_shake_128(s("abc"), 16), "5881092dd818bf5cf8a3ddb793fbcba7"),
+          "T1 SHAKE128 uses the Windows OpenSSL backend");
     CHECK(zap_fs_size(file) == (int64_t)sizeof(payload) - 1, "T1 fs.size matches");
     CHECK(zap_fs_is_file(file) == 1 && zap_fs_exists(file) == 1, "T1 is_file/exists");
     void *bad_file = zap_os_path_join(dir, zap_str_new("data.bin\0.bak", 13));
@@ -330,6 +345,19 @@ int main(void) {
     zap_time_tzset();
     CHECK(zap_time_timezone_value(0) == 0 && zap_time_timezone_value(2) == 0,
           "T11 tzset reloads the CRT timezone");
+
+    /* T12 random: independent seeded handles and the Windows CNG source. */
+    void *rng_a = zap_random_new(0);
+    void *rng_b = zap_random_new(0);
+    zap_random_seed(rng_a, 17);
+    zap_random_seed(rng_b, -17);
+    CHECK(zap_random_f64(rng_a) == zap_random_f64(rng_b),
+          "T12 independent generators use the seed magnitude");
+    void *sysrng = zap_random_new(1);
+    double draw = zap_random_f64(sysrng);
+    CHECK(draw >= 0.0 && draw < 1.0 &&
+              zap_str_len(zap_random_randbytes(sysrng, 65537)) == 65537,
+          "T12 SystemRandom draws from BCrypt across multiple blocks");
 
     zap_rt_join_all();
 

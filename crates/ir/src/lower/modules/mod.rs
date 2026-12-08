@@ -22,7 +22,7 @@ mod argparse;
 mod base64;
 mod bisect;
 mod concurrent;
-mod crypto;
+pub(super) mod crypto;
 mod datetime;
 mod decimal;
 mod ffi;
@@ -43,7 +43,7 @@ mod math;
 mod net;
 mod os;
 mod process;
-mod random;
+pub(super) mod random;
 mod runtime;
 mod signal;
 mod statistics;
@@ -144,6 +144,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     threading::MODULE_CONST,
     os::MODULE_CONST,
     uuid::MODULE_CONST,
+    crypto::MODULE_CONST,
     zlib::MODULE_CONST,
 ];
 
@@ -165,7 +166,7 @@ pub(super) fn lower_builtin_module_call(
             // emits the runtime call with arguments in the right slots. Sema has
             // already validated the binding; this is a pure reorder. A method
             // with no registry row keeps legacy positional behavior.
-            match zapc_syntax::seam_sigs::seam_method_params(module, method) {
+            match zapc_syntax::seam_sigs::unambiguous_seam_method_params(module, method) {
                 Some(params) => {
                     let ordered = lower_seam_args(lowerer, module, method, params, args)?;
                     (desc.lower)(lowerer, method, &ordered)
@@ -264,16 +265,18 @@ pub(super) fn reorder_seam_args(
                 }
                 next_pos += 1;
             }
-            Some(name) => match params.iter().position(|p| p == name) {
-                Some(idx) if slots[idx].is_none() => {
-                    let mut bound = a.clone();
-                    bound.name = None;
-                    slots[idx] = Some(bound);
+            Some(name) => {
+                match zapc_syntax::seam_sigs::seam_param_index(module, method, params, name) {
+                    Some(idx) if slots[idx].is_none() => {
+                        let mut bound = a.clone();
+                        bound.name = None;
+                        slots[idx] = Some(bound);
+                    }
+                    // Unknown keyword or duplicate — sema already rejected it, so we
+                    // should never get here; stay faithful to the source order.
+                    _ => return args.to_vec(),
                 }
-                // Unknown keyword or duplicate — sema already rejected it, so we
-                // should never get here; stay faithful to the source order.
-                _ => return args.to_vec(),
-            },
+            }
         }
     }
     // Fill interior-optional holes with their declared default, exactly as the

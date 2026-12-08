@@ -329,10 +329,58 @@ P-521/ES512 (`crypto.p384_sha384_*`, `crypto.p521_sha512_*`, with
 `crypto.hex`/`unhex` and `crypto.b64url_encode`/`b64url_decode`. See
 [D-0133](DECISIONS.md#d-0133--stdlib-crypto-streaming-hmac-randbelow-sha-3blake2-rsa-pss--rs384512-ecdsa-p-384p-521-and-hexbase64url-helpers-i766i771).
 
-`crypto.digest`, `crypto.hmac_sha256_raw`, and `crypto.random_bytes` return
-binary `bytes`, supporting indexing, slicing, concatenation, and equality on
-inferred variables. Streaming hash constructors return opaque handles for
-`crypto.update`/`digest`/`hexdigest`. Hex encoders return text.
+`crypto` one-shot digests return lowercase hex and accept `str` (UTF-8),
+`bytes`, `bytearray`, and `bytesview`. The SHA-3 family includes
+`sha3_224`, `sha3_256`, `sha3_384`, and `sha3_512`. The SHAKE functions
+`shake_128(data, length)` and `shake_256(data, length)` take the output length
+in bytes. Zap caps each SHAKE request at 16 MiB of digest output to bound
+one-shot allocations. Larger requests raise `OverflowError`.
+
+```zap
+import crypto
+
+def main():
+    auto h = crypto.sha256_new(data=b"ab")
+    auto prefix = h.copy()
+    h.update(data=b"c")
+    print(h.hexdigest())
+    print(prefix.digest().hex())
+    print(h.name, h.digest_size, h.block_size)
+```
+
+Streaming constructors cover MD5, SHA-1, and SHA-224/256/384/512. Choose one
+at runtime with `crypto.new(name, data=b"")` or hash a binary file in chunks
+with `crypto.file_digest(path, digest)`. Both functions accept those six
+streaming names. SHA-3, SHAKE, and BLAKE2 are available as one-shot digests.
+The two algorithm sets, `crypto.algorithms_guaranteed` and
+`crypto.algorithms_available`, list the streaming names. The free functions
+`crypto.update`, `crypto.digest`, and `crypto.hexdigest` also accept these hash
+objects. Raw digest results are
+`bytes`, as are the results of `crypto.hmac_sha256_raw` and
+`crypto.random_bytes`.
+[Digest parity decision](decisions/stdlib/1933-hash-parity.md).
+
+The `random` module supports reproducible simulation, weighted sampling,
+integer and byte draws, and scalar distributions. Use `random.Random(seed=42)`
+for an independent stream and `random.SystemRandom()` for OS-backed draws.
+
+```zap
+import random
+
+def main():
+    auto rng = random.Random(seed=42)
+    auto state = rng.getstate()
+    auto draws = rng.choices(["red", "blue"], weights=[1, 3], k=4)
+    rng.setstate(state=state)
+    assert rng.choices(["red", "blue"], weights=[1, 3], k=4) == draws
+```
+
+`random.choice`, `sample`, and `choices` take indexed sequences with one
+element type. Examples include homogeneous tuples, strings, byte buffers,
+and ranges. `getrandbits(k)`
+returns a `bigint`. `random.default_rng(seed)` is the separate
+NumPy-compatible generator for scalar and array draws.
+[Random parity decision](decisions/stdlib/1814-random-parity.md).
 
 The `base64` module offers Python-named codecs for Base64, Base16, Base32,
 Base32hex, Ascii85, Git Base85, and Z85. The Python-named encoders return
@@ -373,7 +421,7 @@ compile error on a non-x86 build (and `arch.aarch64` off aarch64), so a portable
 program guards the import with `when target.arch == .x86_64: … elif
 target.arch == .aarch64: … else: …`. For the common case the portable wrapper
 `hash.crc32c(data)` computes the same CRC32C checksum on any target with no
-`arch.*` import. See
+`arch.*` import. It accepts `str`, `bytes`, `bytearray`, and `bytesview`. See
 [D-0199](DECISIONS.md#d-0199--archx86_64--archaarch64-curated-intrinsics-module--hashcrc32c-isa-acceleration-epic-139--962).
 
 The matching user-facing dispatch surface (#963, D-0200) lets a power user write

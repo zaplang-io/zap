@@ -461,6 +461,16 @@ read-only byte window corresponding to a Python `memoryview`).
 `crypto.token_hex` and `crypto.token_urlsafe` match
 `secrets.token_hex` and `secrets.token_urlsafe`.
 
+### `random` (#1814)
+
+Zap uses xoshiro256** for the module and `Random()`. Its snapshots are
+opaque in-process values and `seed` accepts the legacy Zap `n=` alias
+alongside `a=`. `randint` and `randrange` return signed `int64` and
+`getrandbits` returns `bigint`. Sampling requires a single static element type.
+`gauss` uses the same Box–Muller sampler as `normalvariate` and draws a fresh
+variate on every call. `SystemRandom` uses the OS CSPRNG and raises `RuntimeError` for state operations.
+[Random parity decision](../decisions/stdlib/1814-random-parity.md).
+
 ### `decimal.Decimal` (#981, #981)
 
 Zap's exact base-10 `Decimal` matches CPython's `decimal` for parsing,

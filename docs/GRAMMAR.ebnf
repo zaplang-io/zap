@@ -25,6 +25,12 @@
    Raw crypto buffer result typing (#647) uses the existing bytes type and
    call grammar; there are no new syntax productions.
 
+   Digest calls (#1933) use the existing qualified calls and keyword arguments,
+   e.g. crypto.sha256_new(data=b"ab"), h.update(data=b"c"), and
+   crypto.shake_128(data=b"abc", length=16). Hash metadata (h.digest_size,
+   h.block_size, h.name) and crypto.algorithms_available / algorithms_guaranteed
+   use ordinary attribute access. No new productions are needed.
+
    OS seam signatures use the existing call and attribute productions.
    os.getenv(key [, default]), os.mkdir(path [, mode]), os.listdir([path]),
    os.makedirs(name [, mode, exist_ok]), and os.walk(top [, topdown, followlinks])
@@ -39,6 +45,13 @@
    bisect parity (#1867) uses qualified calls and existing positional and
    keyword arguments: bisect.bisect(a, x, lo=0, hi=None, key=project). The
    seam binder enforces keyword-only key=.
+
+   Random parity (#1814) uses ordinary qualified calls such as
+   random.Random(seed=42) and method calls such as rng.getrandbits(80).
+   choice, sample, and choices accept indexed sequences with a single element
+   type. Argument binding enforces keyword-only counts in sample, and
+   cum_weights and k in choices. getrandbits takes a positional argument. The NumPy
+   overloads take a positional Generator handle. Existing productions apply.
 
    Range values (#1872) use the existing call, declaration and subscript
    forms: auto evens = range(0, 10, 2) followed by evens[-1].

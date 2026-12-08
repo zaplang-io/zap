@@ -414,6 +414,13 @@ struct StructCtx {
     /// after `$any`; its single `$desc` field holds the descriptor pointer the
     /// handle wraps.
     type_sid: u32,
+    /// Nominal reference type for opaque C-owned hash contexts. Its payload
+    /// layout is defined and accessed only in the runtime.
+    hash_ctx_sid: u32,
+    random_generator_sid: u32,
+    random_state_sid: u32,
+    random_instance_sid: u32,
+    random_system_sid: u32,
     /// The synthetic `$hashbox` struct id (#2300): the uniform heap box that
     /// carries a bare hashable **primitive** (`int*`/`bool`/`char`/tier-1 enum /
     /// `float*`/`str`/`bytes`) behind a `Hashable`/`Equatable`/`Comparable`
@@ -1455,6 +1462,16 @@ pub fn lower_module_opts_with_types_located(
     // collector's out-of-heap guard skips.
     let type_sid = names.len() as u32;
     names.push("$type".to_string());
+    let hash_ctx_sid = names.len() as u32;
+    names.push("$crypto_hash".to_string());
+    let random_generator_sid = names.len() as u32;
+    names.push("$random_generator".to_string());
+    let random_state_sid = names.len() as u32;
+    names.push("$random_state".to_string());
+    let random_instance_sid = names.len() as u32;
+    names.push("$random_instance".to_string());
+    let random_system_sid = names.len() as u32;
+    names.push("$random_system".to_string());
 
     // The built-in capability interfaces as existential collection KEYS (#2300,
     // ADR `decisions/lang/2300-hashable-existential-key.md`). `Hashable` /
@@ -2121,6 +2138,11 @@ pub fn lower_module_opts_with_types_located(
         ifaces,
         any_sid,
         type_sid,
+        hash_ctx_sid,
+        random_generator_sid,
+        random_state_sid,
+        random_instance_sid,
+        random_system_sid,
         hashbox_sid,
         interfaces,
         fat_to_iid,
@@ -11216,6 +11238,9 @@ impl<'a> FnLower<'a> {
                 // the `$type` layout has no user-visible `name` field. Sema admits
                 // only `.name` on a handle, so any other attribute is unreachable
                 // here; guard on the name regardless.
+                if bty == Ty::Struct(self.ctx.hash_ctx_sid) {
+                    return modules::crypto::lower_hash_attr(self, bv, name);
+                }
                 if bty == Ty::Struct(self.ctx.type_sid) && name == "name" {
                     let desc = self.type_handle_desc(bv);
                     let d = self.new_value(Ty::Ptr);
@@ -13538,6 +13563,14 @@ impl<'a> FnLower<'a> {
             // it falls through to the intrinsic-dunder path below.
             if bty == Ty::Complex && matches!(name.as_str(), "conjugate" | "conj" | "angle") {
                 return self.lower_complex_method(recv, name, args);
+            }
+            if bty == Ty::Struct(self.ctx.hash_ctx_sid) {
+                return modules::crypto::lower_hash_method(self, recv, name, args);
+            }
+            if bty == Ty::Struct(self.ctx.random_instance_sid)
+                || bty == Ty::Struct(self.ctx.random_system_sid)
+            {
+                return modules::random::lower_random_method(self, recv, name, args);
             }
             if bty == Ty::Match {
                 return self.lower_match_method(recv, name, args);

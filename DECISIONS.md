@@ -39,10 +39,12 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 
 | Governing (newer) | What it changes | Affected (older) |
 |---|---|---|
+| [#1814](decisions/stdlib/1814-random-parity.md) | Python-style random calls and instances, typed PCG64 overloads, and value-safe selection | D-0056, D-0133, D-0189 |
 | [#1881](decisions/stdlib/1881-time-parity.md) | Time clocks, sleep validation, durations, and calendar parity | D-0056 |
 | [#1923](decisions/stdlib/1923-base64-parity.md) | Base-N codecs, decoder validation, and typed input errors | D-0056, D-0133 |
 | [#1931](decisions/lang/1931-binary-hex-methods.md) | hex methods and whitespace-aware binary constructors | D-0056 |
 | [#1932](decisions/stdlib/1932-hex-separators-and-buffers.md) | grouped hex encoding and bytes-like inputs for the hex codecs and crypto aliases | D-0056, D-0133 |
+| [#1933](decisions/stdlib/1933-hash-parity.md) | Opaque hash objects, digest inputs and keywords, SHA-3/SHAKE, and named and file digests | D-0056, D-0133, D-0199 |
 | D-0188 ★ | `eigvals` returns `array[complex]` (was `list[complex]`, a stopgap); general-matrix `eig` implemented (was deferred) | D-0185 |
 | D-0182 | drops the `ZAP_NO_BLAS` build opt-out | D-0179 |
 | D-0181 | implements the matmul own-vs-BLAS auto-dispatch policy | D-0173 |
@@ -6082,12 +6084,11 @@ random element of a list, element-generic over `T` (mirrors `secrets.choice`).
 a CSPRNG index (`zap_crypto_list_index`, which reuses `randbelow`'s unbiased
 sampling) and then reads it with the list's typed element getter
 (`zap_list_get_*`), the same lowering as `l[i]` — so no new generic machinery is
-introduced. It differs from `random.choice` in one way: an empty list raises a
-**catchable** `ValueError` rather than aborting, matching `secrets.choice`
-raising on an empty sequence and keeping the whole `crypto` surface non-fatal on
-bad input. Like `random.choice`, the argument must be a concrete `list[T]` (not
-an arbitrary iterable, set, deque, or `range` — a general sequence protocol is a
-separate, future concern).
+introduced. An empty list raises a catchable `ValueError`.
+[The #1814 update](decisions/stdlib/1814-random-parity.md) gives both choice
+functions value-copy semantics. The crypto form accepts a concrete `list[T]`.
+The random form also accepts other indexed sequences and raises `IndexError`
+when they are empty.
 
 **SHA-3 and BLAKE2 (#770).** `crypto.sha3_256`/`sha3_512`/`blake2b`/`blake2s`,
 one-shot hex. **Decision (the issue's open question):** these come from OpenSSL
@@ -9419,15 +9420,11 @@ so this is a durable contract.
   constants, `generate_state(4, uint64)`). The 32-bit draw buffer that NumPy keeps
   in the PCG64 state (consumed by narrow integer draws, bypassed by 64-bit draws)
   is part of the handle, so interleaved calls match.
-- **Surface (free functions on the handle, not methods).** NumPy's surface is
-  `rng.method(...)`; Zap's stdlib stateful handles are uniformly free functions on
-  an opaque handle (`deque`/`datetime`), and there is no method dispatch on a
-  module handle type — adding one is core work (filed as a follow-up, not done
-  here per the core-defect rule). So the surface is `random.random(g)`,
-  `random.normal(g, …)`, etc. The handle is an opaque, pointer-free value typed
-  `bytes` (the deque/crypto convention). The four names shared with the Python
-  surface (`random`/`uniform`/`choice`/`shuffle`) dispatch to the `Generator` path
-  when their first argument is a handle; the NumPy-only names always do.
+- **Surface.** Use `random.random(g)`, `random.normal(g, …)`, and the
+  other free functions on the opaque PCG64 Generator.
+  [The #1814 update](decisions/stdlib/1814-random-parity.md) gives it its own
+  nominal type and binds options by overload. The four shared names select
+  the NumPy signature when the first positional argument is a Generator.
 - **Scalar vs array.** A draw is a scalar unless a `size=` keyword is given, which
   turns it into an array — an int (1-D) or a shape tuple (N-D, row-major
   sequential draws then reshape). `size` is a keyword (not positional) so it never

@@ -180,12 +180,19 @@ stream, and format with fixed DEBUG text; no cryptographic inputs are logged.
 
 The crypto lowering facet explicitly distinguishes real byte-buffer results
 (`digest`, `hmac_sha256_raw`, `random_bytes`: `Ty::Bytes`) from text and opaque
-streaming handles (`Ty::Ptr`), despite their shared pointer ABI (#647). A single
+streaming handles, despite their shared pointer ABI (#647). A single
 runtime-symbol result table feeds shared call emission for all crypto methods;
 unknown entries fail lowering. Count coercion precedes the shared emitter.
 `tests/golden/crypto_byte_results.zap` checks binary operations and known answers.
 
+Streaming hash contexts (#1933) have a nominal reference type in ZIR. Their
+tagged, pointer-free state lives in the runtime's GC-managed atomic allocation.
+The hash and CRC32C seams share lowering for bytearray snapshots and bytesview
+windows. File hashing uses the platform's binary file mode and a bounded
+scratch buffer.
+
 **Current modules** (file is `<name>.rs` in each facet above):
+
 `argparse`, `bisect`, `concurrent`, `crypto`, `datetime`, `fs`, `gc`,
 `gzip`, `http`, `io`, `json`, `logging`, `math`, `net`, `os`, `process`,
 `random`, `runtime`, `signal`, `sync`, `sys`, `threading`, `time`, `tls`,
@@ -195,6 +202,12 @@ built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 `bisect` stays a module.) Its lowering uses typed runtime calls for unkeyed
 scalar and ordered value-struct lists. Keyed and indexed sequence searches
 emit the probe loop as ZIR so they can call user methods and closures.
+
+The random seam selects its Python-style or NumPy signature before binding
+keywords. Its nominal handles carry GC-owned, pointer-free runtime state.
+`runtime/random_python.inc.c` implements xoshiro256** and OS-backed draws,
+and `runtime/accel/random.inc.c` implements PCG64 array draws.
+[Random parity decision](../decisions/stdlib/1814-random-parity.md).
 
 The `threading` wrappers live in the syntax prelude. Their seam facets share
 the C mutex, condition, event and semaphore implementations with `sync`.

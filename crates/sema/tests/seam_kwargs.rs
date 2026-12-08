@@ -4076,3 +4076,342 @@ fn linalg_2150_product_keywords() {
     )));
     assert_ok(&prog(&format!("{m}    auto r = linalg.kron(a=m, b=m)\n")));
 }
+
+// --- random / crypto keyword tests merged from origin/main (#1814/#2356) ---
+
+#[test]
+fn crypto_digest_keywords_bind_by_name() {
+    for algo in [
+        "md5", "sha1", "sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_512", "blake2b",
+        "blake2s",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{algo}(data=b\"abc\")\n"
+        )));
+        assert_code(
+            &prog(&format!("    auto d = crypto.{algo}(input=b\"abc\")\n")),
+            "ZAP4023",
+        );
+        assert_code(
+            &prog(&format!(
+                "    auto d = crypto.{algo}(b\"abc\", data=b\"x\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+    let h = "    auto h = crypto.sha256_new()\n";
+    assert_ok(&prog(&format!(
+        "{h}    crypto.update(data=b\"abc\", h=h)\n    auto d = crypto.digest(h=h)\n    auto s = crypto.hexdigest(h=h)\n"
+    )));
+    for call in [
+        "update(handle=h, data=b\"x\")",
+        "digest(handle=h)",
+        "hexdigest(handle=h)",
+    ] {
+        assert_code(&prog(&format!("{h}    crypto.{call}\n")), "ZAP4023");
+    }
+}
+
+#[test]
+fn digest_input_accepts_only_text_and_byte_buffers() {
+    for function in [
+        "crypto.md5",
+        "crypto.sha1",
+        "crypto.sha224",
+        "crypto.sha256",
+        "crypto.sha384",
+        "crypto.sha512",
+        "crypto.sha3_256",
+        "crypto.sha3_512",
+        "crypto.blake2b",
+        "crypto.blake2s",
+        "hash.crc32c",
+    ] {
+        for value in ["a", "b.view()", "b", "\"abc\""] {
+            assert_ok(&prog(&format!(
+                "    bytes b = b\"abc\"\n    auto a = bytearray(b)\n    auto s = {function}(data={value})\n"
+            )));
+        }
+        for value in ["12", "True", "\"abc\".view()"] {
+            let src = prog(&format!(
+                "    bytes b = b\"abc\"\n    {function}(data={value})\n"
+            ));
+            assert_code(&src, "ZAP4024");
+        }
+    }
+    assert_ok(&prog(
+        "    bytes b = b\"abc\"\n    auto h = crypto.sha256_new()\n    crypto.update(data=bytearray(b), h=h)\n    crypto.update(h, b.view())\n",
+    ));
+    assert_code(&prog("    hash.crc32c(input=b\"abc\")\n"), "ZAP4023");
+}
+
+#[test]
+fn crypto_hash_object_keywords() {
+    for algo in ["md5", "sha1", "sha224", "sha256", "sha384", "sha512"] {
+        assert_ok(&prog(&format!(
+            "    auto h = crypto.{algo}_new(data=b\"ab\")\n    h.update(data=b\"c\")\n"
+        )));
+        assert_code(
+            &prog(&format!("    auto h = crypto.{algo}_new(input=b\"ab\")\n")),
+            "ZAP4023",
+        );
+        assert_code(
+            &prog(&format!(
+                "    auto h = crypto.{algo}_new(usedforsecurity=False)\n"
+            )),
+            "ZAP4023",
+        );
+    }
+}
+
+#[test]
+fn sha3_and_shake_keywords_and_input_types() {
+    for name in ["sha3_224", "sha3_384"] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{name}(data=bytearray())\n"
+        )));
+        assert_code(
+            &prog(&format!("    crypto.{name}(input=b\"abc\")\n")),
+            "ZAP4023",
+        );
+    }
+    for name in ["shake_128", "shake_256"] {
+        assert_ok(&prog(&format!(
+            "    bytes b = b\"abc\"\n    str s = crypto.{name}(length=16, data=b.view())\n"
+        )));
+        for (args, code) in [
+            ("b\"abc\"", "ZAP4025"),
+            ("b\"abc\", 2, 3", "ZAP4025"),
+            ("b\"abc\", len=16", "ZAP4023"),
+            ("b\"abc\", length=\"16\"", "ZAP4024"),
+            ("data=42, length=16", "ZAP4024"),
+        ] {
+            assert_code(&prog(&format!("    crypto.{name}({args})\n")), code);
+        }
+    }
+}
+
+#[test]
+fn crypto_named_and_file_digests_validate_arguments() {
+    assert_ok(&prog(
+        "    auto h = crypto.new(data=bytearray(b\"hi\"), name=\"Sha256\")\n    auto f = crypto.file_digest(digest=\"sha256\", path=\"file\")\n    auto d = f.digest()\n    auto n = h.name\n    set[str] g = crypto.algorithms_guaranteed\n    set[str] a = crypto.algorithms_available\n",
+    ));
+    for (call, code) in [
+        ("new()", "ZAP4025"),
+        ("new(data=b\"x\")", "ZAP4025"),
+        ("new(hash_name=\"sha256\")", "ZAP4023"),
+        ("new(123)", "ZAP4024"),
+        ("new(\"sha256\", None)", "ZAP4024"),
+        ("new(\"sha256\", b\"x\", b\"y\")", "ZAP4025"),
+        ("file_digest(path=\"f\")", "ZAP4025"),
+        ("file_digest(file=\"f\", digest=\"sha256\")", "ZAP4023"),
+        ("file_digest(b\"f\", \"sha256\")", "ZAP4024"),
+        ("file_digest(\"f\", 123)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    crypto.{call}\n")), code);
+    }
+}
+
+#[test]
+fn random_module_keywords_bind_without_interfering_with_numpy_overloads() {
+    assert_ok(&prog(
+        r#"    random.seed(a=1)
+    random.seed(n=1)
+    auto u = random.uniform(b=2.0, a=1)
+    auto v = random.uniform(1.0, b=2)
+    auto n = random.randint(b=3, a=2)
+    auto selected = random.choice(seq=[7])
+    random.shuffle(x=[7])
+    auto g = random.default_rng(seed=42)
+    auto xs = random.uniform(g, -3.0, 7.0, size=5)
+    auto ys = random.normal(g, size=(2, 3), scale=2.0, loc=1.0)
+    auto zs = random.integers(g, 0, 3, size=5, endpoint=True)
+    auto picked = random.choice(g, 3, size=2, replace=False)
+"#,
+    ));
+    for call in [
+        "random.uniform(1.0, bogus=2)",
+        "random.uniform(1.0, a=2)",
+        "random.choice(x=[1])",
+        "random.shuffle(seq=[1])",
+        "random.random(size=2)",
+        "random.seed(1, n=2)",
+        "random.seed(a=1, n=2)",
+        "random.normal(random.default_rng(42), nope=0)",
+        "random.normal(random.default_rng(42), 1, loc=2)",
+        "random.shuffle(random.default_rng(42), array[int64]([1]), size=3)",
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4023");
+    }
+    for call in [
+        "random.uniform(b=2)",
+        "random.randint(b=2)",
+        "random.choice()",
+        "random.shuffle()",
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4025");
+    }
+}
+
+#[test]
+fn random_seed_and_state_keywords() {
+    assert_ok(&prog(
+        r#"    random.seed()
+    random.seed(None)
+    random.seed(a=None)
+    random.seed(a=-1)
+    random.seed(a=uint64(1))
+    random.seed(a=100000000000000000000)
+    random.seed(a=1.5)
+    random.seed(a="hello")
+    random.seed(a=b"hello")
+    random.seed(a=bytearray(b"hello"))
+    auto saved = random.getstate()
+    random.setstate(state=saved)
+"#,
+    ));
+    assert_code(&prog("    random.seed(1, version=2)"), "ZAP4023");
+    assert_code(&prog("    random.setstate()"), "ZAP4025");
+    assert_code(&prog("    random.setstate(b\"state\")"), "ZAP4024");
+    assert_code(
+        &prog("    random.setstate(random.default_rng(1))"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    random.seed(random.getstate())"), "ZAP4024");
+}
+
+#[test]
+fn random_integer_draws_use_python_signatures() {
+    assert_ok(&prog(
+        r#"    int64 a = random.randrange(5)
+    int64 b = random.randrange(step=-2, stop=1, start=9)
+    int64 c = random.randrange(start=4, stop=None)
+    bigint bits = random.getrandbits(200)
+    bytes data = random.randbytes(n=16)
+"#,
+    ));
+    for call in [
+        "random.randrange(1.5)",
+        "random.randrange(0, \"5\")",
+        "random.randrange(0, 5, 0.5)",
+        "random.getrandbits(1.5)",
+        "random.randbytes(None)",
+        "random.randbytes(b\"5\")",
+    ] {
+        assert_code(&prog(&format!("    {call}")), "ZAP4024");
+    }
+    assert_code(&prog("    random.randrange(stop=5)"), "ZAP4025");
+    assert_code(&prog("    random.getrandbits(k=5)"), "ZAP4023");
+    assert_code(&prog("    random.randbytes(count=5)"), "ZAP4023");
+}
+
+#[test]
+fn random_sampling_enforces_keyword_only_options_and_weight_types() {
+    assert_ok(&prog(
+        r#"    list[int64] a = random.sample(population=[1], k=1, counts=[4])
+    list[str] b = random.choices(["x"], [1], k=3)
+    list[str] c = random.choices(["x"], cum_weights=[1.0], k=0)
+    list[int64] d = random.choices(k=2, population=[7])
+    list[int64] e = random.choices([7], None, cum_weights=None)
+    list[int64] f = random.sample([7], 1, counts=None)
+    list[str] g = random.sample("ab", 1)
+    list[int64] h = random.choices(population=(1, 2), weights=[1, 2])
+    list[int64] i = random.sample(b"ab", 1)
+    list[int64] j = random.sample(range(3), k=2)
+    list[int64] m = random.sample((), k=0)
+    list[int64] n = random.choices(array[int64]([1, 2]), k=1)
+"#,
+    ));
+    for (call, code) in [
+        ("random.sample([1], 1, [1])", "ZAP4025"),
+        ("random.choices([1], [1], None, 1)", "ZAP4025"),
+        ("random.sample([1], counts=[1])", "ZAP4025"),
+        ("random.sample([1], 1, counts=[1.0])", "ZAP4024"),
+        ("random.sample([1], 1.5)", "ZAP4024"),
+        ("random.sample({1, 2}, 1)", "ZAP4024"),
+        ("random.sample((1, \"a\"), 1)", "ZAP4024"),
+        ("random.sample(None, 0)", "ZAP4024"),
+        ("random.choices({1: 2})", "ZAP4024"),
+        ("random.sample(array[uint8]([1, 2]), 1)", "ZAP4024"),
+        ("random.choices([1], weights=[\"x\"])", "ZAP4024"),
+        (
+            "random.choices([1], cum_weights=[2], weights=[1])",
+            "ZAP4024",
+        ),
+        ("random.choices([1], k=None)", "ZAP4024"),
+        ("random.choices([1], nope=1)", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn random_distributions_bind_python_parameter_names_and_defaults() {
+    assert_ok(&prog(
+        r#"    float64 a = random.triangular()
+    float64 b = random.triangular(mode=None, high=2)
+    float64 c = random.gauss(sigma=2)
+    float64 d = random.normalvariate(mu=1)
+    float64 e = random.lognormvariate(sigma=2, mu=1)
+    float64 f = random.expovariate(lambd=5)
+    float64 g = random.gammavariate(beta=4, alpha=3)
+    float64 h = random.betavariate(beta=4, alpha=3)
+    float64 i = random.paretovariate(alpha=3)
+    float64 j = random.weibullvariate(beta=4, alpha=3)
+    float64 l = random.vonmisesvariate(kappa=1, mu=2)
+    int64 first = random.binomialvariate()
+    int64 second = random.binomialvariate(p=0.2)
+"#,
+    ));
+    for (call, code) in [
+        ("random.gauss(scale=1)", "ZAP4023"),
+        ("random.normalvariate(1, mu=2)", "ZAP4023"),
+        ("random.gammavariate(alpha=1)", "ZAP4025"),
+        ("random.lognormvariate()", "ZAP4025"),
+        ("random.paretovariate(None)", "ZAP4024"),
+        ("random.triangular(high=\"10\")", "ZAP4024"),
+        ("random.binomialvariate(n=2.5)", "ZAP4024"),
+        ("random.binomialvariate(p=b\"x\")", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+#[test]
+fn random_instance_methods_share_module_signatures() {
+    assert_ok(&prog(
+        r#"    auto r = random.Random(seed="fixed")
+    auto s = random.SystemRandom()
+    r.seed(a=4)
+    s.seed(None)
+    auto saved = r.getstate()
+    r.setstate(state=saved)
+    auto x = r.uniform(b=2, a=1)
+    int64 y = s.randint(b=3, a=2)
+    str z = s.choice(seq="🦎")
+    r.shuffle(x=[1, 2])
+    auto a = r.sample(population=[1, 2], k=1)
+    auto b = s.choices([1, 2], k=2)
+    auto c = r.randrange(start=10)
+    bigint d = s.getrandbits(90)
+    bytes e = r.randbytes(n=4)
+    auto f = s.normalvariate(sigma=2)
+"#,
+    ));
+    for (stmt, code) in [
+        ("random.Random(nope=1)", "ZAP4023"),
+        ("random.Random([1])", "ZAP4024"),
+        ("random.SystemRandom(1)", "ZAP4025"),
+        ("r.choice(x=[1])", "ZAP4023"),
+        ("r.getrandbits(k=1)", "ZAP4023"),
+        ("r.setstate(b\"state\")", "ZAP4024"),
+        ("r.integers(1, 2)", "ZAP4080"),
+        ("random.random(r)", "ZAP4025"),
+        ("random.normal(r)", "ZAP4024"),
+    ] {
+        assert_code(
+            &prog(&format!("    auto r = random.Random(1)\n    {stmt}")),
+            code,
+        );
+    }
+}

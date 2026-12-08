@@ -7,10 +7,10 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_ret, lower_args};
+use super::support::{call_ret, lower_digest_data};
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{FnLower, LowerError};
+use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "hash",
@@ -22,9 +22,14 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "crc32c" => call_ret(lowerer, "zap_hash_crc32c", a, Ty::U32, false),
+        "crc32c" => {
+            let [arg] = args else {
+                return Err(err("hash.crc32c takes one argument"));
+            };
+            let data = lower_digest_data(lowerer, arg)?;
+            call_ret(lowerer, "zap_hash_crc32c", vec![data], Ty::U32, false)
+        }
         _ => return Ok(None),
     }))
 }

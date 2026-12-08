@@ -2,6 +2,7 @@
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
+import crypto
 import fractions
 import random
 
@@ -594,6 +595,362 @@ def c12_main():
 # structural invariants (ranges, choice membership, shuffle preserves the
 # multiset, same seed -> same draw).
 
+value struct RandomLeaf:
+    int64 n
+
+value struct RandomValue:
+    RandomLeaf leaf
+
+struct RandomRef:
+    int64 n
+
+def check_choice_value_semantics():
+    list[RandomValue] values = [RandomValue(RandomLeaf(1))]
+    auto a = random.choice(values)
+    auto b = crypto.choice(values)
+    a.leaf.n = 2
+    b.leaf.n = 3
+    assert a.leaf.n == 2
+    assert b.leaf.n == 3
+    assert values[0].leaf.n == 1
+
+    list[RandomRef] refs = [RandomRef(4)]
+    auto x = random.choice(refs)
+    auto y = crypto.choice(refs)
+    x.n = 5
+    assert y.n == 5
+    y.n = 6
+    assert refs[0].n == 6
+
+    list[bool] flags = [True]
+    bool f = random.choice(flags)
+    bool g = crypto.choice(flags)
+    assert f and g
+
+    list[list[int64]] nested = [[8]]
+    auto row = random.choice(nested)
+    row.append(9)
+    assert len(crypto.choice(nested)) == 2
+
+def check_random_integers():
+    assert random.randrange(1) == 0
+    assert random.randrange(start=6, stop=8, step=4) == 6
+    assert random.randrange(step=-7, stop=0, start=5) == 5
+    int64 lo = -9223372036854775807 - 1
+    int64 hi = 9223372036854775807
+    assert random.randrange(lo, hi) < hi
+    int64 spaced = random.randrange(hi, lo, lo)
+    assert spaced == hi or spaced == -1
+    assert random.getrandbits(0) == bigint(0)
+    assert random.getrandbits(1) <= bigint(1)
+    bigint many = random.getrandbits(130)
+    assert many >= bigint(0) and many < bigint(1361129467683753853853498429727072845824)
+    assert len(random.randbytes(0)) == 0
+    random.seed(5)
+    bytes buf = random.randbytes(n=17)
+    random.seed(5)
+    assert len(buf) == 17
+    assert random.randbytes(17) == buf
+    try:
+        random.randrange(0)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.randrange(0, 3, 0)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.randrange(0, None, 2)
+        assert False
+    except TypeError:
+        pass
+    try:
+        random.getrandbits(-1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.randbytes(-1)
+        assert False
+    except ValueError:
+        pass
+
+def check_random_sequences():
+    str bmp = random.choice(seq="é")
+    assert bmp == "é"
+    assert random.choice("🦎") == "🦎"
+    assert random.choice(b"\xff") == 255
+    assert random.choice(bytearray(b"\x00")) == 0
+    assert random.choice((23,)) == 23
+    int64 selected = random.choice((3, 6, 9))
+    assert selected == 3 or selected == 6 or selected == 9
+    tuple[int64] xs = tuple([4])
+    assert random.choice(xs) == 4
+    assert random.choice(range(8, 3, -5)) == 8
+    auto p = random.choice((RandomValue(RandomLeaf(2)),))
+    p.leaf.n = 3
+    assert p.leaf.n == 3
+    try:
+        random.choice("")
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choice(b"")
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choice(range(0))
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choice(())
+        assert False
+    except IndexError:
+        pass
+
+struct RandomPopulation:
+    list[int64] items
+    int64 lengths
+    int64 reads
+
+    def __len__(self) -> int64:
+        self.lengths += 1
+        return len(self.items)
+
+    def __getitem__(self, int64 index) -> int64:
+        self.reads += 1
+        return self.items[index]
+
+def check_random_sequence_sampling():
+    list[str] text = random.sample("é🦎", 2)
+    assert len(text) == 2 and text[0] != text[1]
+    assert (text[0] == "é" or text[0] == "🦎") and (text[1] == "é" or text[1] == "🦎")
+    assert random.choices("é🦎", weights=[0, 2], k=2) == ["🦎", "🦎"]
+    assert random.sample(b"\xff", 1, counts=[2]) == [255]
+    assert random.choices(bytearray(b"\x00"), k=2) == [0, 0]
+    assert random.choices((4, 7), cum_weights=[0, 5], k=2) == [7, 7]
+    tuple[int64] fixed = tuple([9])
+    assert random.sample(fixed, 1) == [9]
+    auto queue = deque[int64]()
+    queue.append(13)
+    assert random.sample(queue, 1) == [13]
+    assert random.choices(array[int64]([15]), k=2) == [15, 15]
+    assert random.sample(range(10, 0, -10), 1) == [10]
+    auto huge = random.sample(range(0, 1000000000000, 2), k=4)
+    for item in huge:
+        assert 0 <= item and item < 1000000000000 and item % 2 == 0
+    assert len(set(huge)) == 4
+    auto seq = RandomPopulation([17], 0, 0)
+    assert random.sample(seq, 1) == [17]
+    assert random.Random(4).choices(seq, k=2) == [17, 17]
+    assert seq.lengths == 2 and seq.reads == 3
+
+    auto empty = ()
+    assert len(random.sample(empty, 0)) == 0
+    assert len(random.choices(empty, k=0)) == 0
+    try:
+        random.choice(empty)
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choices(empty)
+        assert False
+    except IndexError:
+        pass
+
+def check_random_sampling():
+    list[int64] xs = [2, 5, 11]
+    list[int64] picked = random.sample(xs, 3)
+    assert len(picked) == 3
+    assert picked[0] + picked[1] + picked[2] == 18
+    assert picked[0] != picked[1] and picked[1] != picked[2] and picked[0] != picked[2]
+    assert xs[0] == 2 and xs[1] == 5 and xs[2] == 11
+    list[str] votes = random.sample(population=["a", "b", "c"], k=5, counts=[2, 0, 3])
+    int64 count = 0
+    for vote in votes:
+        assert vote != "b"
+        if vote == "a":
+            count += 1
+    assert count == 2
+    list[int64] weighted = random.choices(xs, [0.0, 1.0, 0.0], k=12)
+    for choice in weighted:
+        assert choice == 5
+    list[int64] cumulative = random.choices(xs, cum_weights=[0, 0, 5])
+    assert cumulative[0] == 11
+    list[int64] empty = []
+    assert len(random.choices(empty, k=-3)) == 0
+    assert len(random.sample(empty, 0)) == 0
+
+    list[RandomValue] values = [RandomValue(RandomLeaf(1))]
+    auto copies = random.choices(values, k=2)
+    copies[0].leaf.n = 5
+    assert copies[0].leaf.n == 5
+    assert values[0].leaf.n == 1 and copies[1].leaf.n == 1
+    auto value_sample = random.sample(values, 2, counts=[2])
+    value_sample[0].leaf.n = 9
+    assert value_sample[0].leaf.n == 9
+    assert values[0].leaf.n == 1 and value_sample[1].leaf.n == 1
+    auto ref = RandomRef(9)
+    auto refs = random.sample([ref], 1)
+    assert refs[0] is ref
+
+    try:
+        random.sample(xs, 4)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.sample(xs, -1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.sample(xs, 1, counts=[1, -1, 1])
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.choices(empty)
+        assert False
+    except IndexError:
+        pass
+    try:
+        random.choices(xs, weights=[1.0])
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.choices(xs, weights=[0, 0, 0])
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.choices(xs, cum_weights=[1, 0, 2])
+        assert False
+    except ValueError:
+        pass
+
+def check_random_distributions():
+    assert random.triangular(high=7, low=7, mode=None) == 7.0
+    assert random.gauss(mu=6, sigma=0) == 6.0
+    assert random.normalvariate(sigma=0) == 0.0
+    assert random.lognormvariate(0, 0) == 1.0
+    assert random.expovariate(lambd=-2) <= 0.0
+    assert random.paretovariate(3) >= 1.0
+    assert random.weibullvariate(2, 3) >= 0.0
+    assert random.binomialvariate(n=7, p=1) == 7
+    assert random.binomialvariate(7, 0) == 0
+    random.seed(3)
+    auto saved = random.getstate()
+    float64 g = random.gauss()
+    float64 b = random.betavariate(0.5, 2)
+    random.setstate(saved)
+    assert random.gauss() == g
+    assert random.betavariate(0.5, 2) == b
+    for _ in range(20):
+        float64 t = random.triangular(3, -1, mode=0)
+        float64 v = random.vonmisesvariate(-1, 0.9)
+        assert -1.0 <= t and t <= 3.0
+        assert 0.0 <= v and v < 6.283185307179587
+        assert random.gammavariate(2, 0.5) > 0.0
+    try:
+        random.expovariate(0)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        random.paretovariate(0)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        random.weibullvariate(1, 0)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        random.gammavariate(0, 2)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.betavariate(2, -1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.binomialvariate(n=-1)
+        assert False
+    except ValueError:
+        pass
+    try:
+        random.binomialvariate(p=1.1)
+        assert False
+    except ValueError:
+        pass
+
+def check_random_instances():
+    random.seed(16)
+    float64 module_first = random.random()
+    random.seed(16)
+    auto a = random.Random(seed=78)
+    auto b = random.Random(78)
+    assert a is not b
+    assert a.randint(a=0, b=99) == b.randint(0, 99)
+    assert a.gauss(sigma=2) == b.gauss(sigma=2)
+    assert a.choice(seq="x") == "x"
+    assert len(a.sample(population=[1, 2], k=2)) == 2
+    assert b.choices([8], k=2)[1] == 8
+    assert b.randrange(1) == 0
+    assert len(a.randbytes(n=9)) == 9
+    assert random.random() == module_first
+
+    auto snapshot = a.getstate()
+    bigint expected = a.getrandbits(100)
+    b.setstate(state=snapshot)
+    assert b.getrandbits(100) == expected
+    a.setstate(snapshot)
+    assert a.getrandbits(100) == expected
+    a.seed(-77)
+    b.seed(77)
+    assert a.random() == b.random()
+    assert random.Random(9).uniform(b=4, a=4) == 4.0
+
+    auto os_rng = random.SystemRandom()
+    os_rng.seed()
+    os_rng.seed(a="ignored")
+    assert os_rng.choice(seq=(9,)) == 9
+    assert os_rng.choice(b"\xff") == 255
+    assert len(os_rng.randbytes(n=40)) == 40
+    assert os_rng.randint(a=10, b=10) == 10
+    assert os_rng.getrandbits(0) == bigint(0)
+    float64 draw = os_rng.random()
+    assert draw >= 0.0 and draw < 1.0
+    assert os_rng.binomialvariate(6, 1.0) == 6
+    auto values = [4, 5, 6]
+    os_rng.shuffle(x=values)
+    assert values[0] + values[1] + values[2] == 15
+    try:
+        os_rng.getstate()
+        assert False
+    except RuntimeError:
+        pass
+    try:
+        os_rng.setstate(state=snapshot)
+        assert False
+    except RuntimeError:
+        pass
+
+def random_keyword_operand(list[int64] calls, int64 id) -> float64:
+    calls.append(id)
+    return 6.0
+
 def c13_main():
     # Exact generator output: sum of five randint(1, 6) draws from seed 12345.
     random.seed(12345)
@@ -637,6 +994,82 @@ def c13_main():
         print(1)
     else:
         print(0)
+
+    list[int64] call_order = []
+    assert random.uniform(b=random_keyword_operand(call_order, 2), a=random_keyword_operand(call_order, 1)) == 6.0
+    assert call_order[0] == 2 and call_order[1] == 1
+    assert random.uniform(b=7, a=7) == 7.0
+    assert random.uniform(7, b=7) == 7.0
+    assert random.randint(b=8, a=8) == 8
+    assert random.choice(seq=[8]) == 8
+    auto one = [8]
+    random.shuffle(x=one)
+    assert one[0] == 8
+    random.seed(a=43)
+    float64 alias_seed = random.random()
+    random.seed(n=43)
+    assert random.random() == alias_seed
+    auto np = random.default_rng(seed=42)
+    assert random.normal(np, scale=0.0, loc=9.0) == 9.0
+    auto shape = (2, 3)
+    auto fills = random.normal(np, size=shape, scale=0.0, loc=7.0)
+    assert fills[1, 2] == 7.0
+
+    random.seed(95)
+    auto saved = random.getstate()
+    float64 before = random.random()
+    int64 after = random.randint(0, 99)
+    random.setstate(state=saved)
+    assert random.random() == before
+    assert random.randint(0, 99) == after
+    random.setstate(saved)
+    assert random.random() == before
+
+    random.seed(-95)
+    assert random.random() == before
+    random.seed(95.0)
+    assert random.random() == before
+    random.seed(-9223372036854775807 - 1)
+    float64 min_seed = random.random()
+    random.seed(9223372036854775808)
+    assert random.random() == min_seed
+
+    random.seed(100000000000000000000)
+    float64 big_seed = random.random()
+    random.seed(-100000000000000000000)
+    assert random.random() == big_seed
+
+    random.seed("é")
+    float64 buf_seed = random.random()
+    random.seed(b"\xc3\xa9")
+    assert random.random() == buf_seed
+    random.seed(bytearray(b"\xc3\xa9"))
+    assert random.random() == buf_seed
+
+    random.seed(1.25)
+    float64 frac_seed = random.random()
+    random.seed(1.25)
+    assert random.random() == frac_seed
+    random.seed()
+    random.seed(None)
+
+    check_choice_value_semantics()
+    check_random_integers()
+    check_random_sequences()
+    check_random_sampling()
+    check_random_sequence_sampling()
+    check_random_distributions()
+    check_random_instances()
+
+    int64 lo = -9223372036854775807 - 1
+    int64 hi = 9223372036854775807
+    assert random.randint(lo, lo) == lo
+    assert random.randint(hi, hi) == hi
+    assert random.randint(-1, hi) >= -1
+    random.seed(42)
+    int64 whole = random.randint(lo, hi)
+    random.seed(42)
+    assert random.randint(lo, hi) == whole
 
 # === case: regex_global ===
 # Golden fixture: global regex match `=~ m/.../g` yields an *iterable* of match

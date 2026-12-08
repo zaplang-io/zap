@@ -1197,6 +1197,12 @@ static void *zap_crypto_evp_oneshot_hex(const EVP_MD *md, void *data) {
     }
     return zap_crypto_hex_str(out, (size_t)outlen);
 }
+void *zap_crypto_sha3_224(void *data) {
+    return zap_crypto_evp_oneshot_hex(EVP_sha3_224(), data);
+}
+void *zap_crypto_sha3_384(void *data) {
+    return zap_crypto_evp_oneshot_hex(EVP_sha3_384(), data);
+}
 void *zap_crypto_sha3_256(void *data) {
     return zap_crypto_evp_oneshot_hex(EVP_sha3_256(), data);
 }
@@ -1208,6 +1214,48 @@ void *zap_crypto_blake2b(void *data) {
 }
 void *zap_crypto_blake2s(void *data) {
     return zap_crypto_evp_oneshot_hex(EVP_blake2s256(), data);
+}
+
+/* SHAKE lengths are counted in bytes before hex encoding. Bound the one-shot
+ * allocation so very large requests fail before allocating or entering EVP. */
+enum { ZAP_CRYPTO_SHAKE_MAX_OUTPUT = 16 * 1024 * 1024 };
+
+static void *zap_crypto_shake(const EVP_MD *md, const ZapStr *data, int64_t length) {
+    if (length < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr("crypto: negative SHAKE length"));
+    }
+    if (length > ZAP_CRYPTO_SHAKE_MAX_OUTPUT) {
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_crypto_cstr("crypto: SHAKE length exceeds 16 MiB"));
+    }
+    if (length == 0) {
+        return zap_str_alloc(0);
+    }
+    size_t n = (size_t)length;
+    unsigned char *digest = malloc(n);
+    if (!digest) {
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_crypto_cstr("crypto: cannot allocate SHAKE output"));
+    }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int ok = ctx
+        && EVP_DigestInit_ex(ctx, md, NULL) == 1
+        && EVP_DigestUpdate(ctx, data->data, (size_t)data->len) == 1
+        && EVP_DigestFinalXOF(ctx, digest, n) == 1;
+    EVP_MD_CTX_free(ctx);
+    if (!ok) {
+        free(digest);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr("crypto: SHAKE computation failed"));
+    }
+    void *hex = zap_crypto_hex_str(digest, n);
+    free(digest);
+    return hex;
+}
+
+void *zap_crypto_shake_128(void *data, int64_t length) {
+    return zap_crypto_shake(EVP_shake128(), data, length);
+}
+
+void *zap_crypto_shake_256(void *data, int64_t length) {
+    return zap_crypto_shake(EVP_shake256(), data, length);
 }
 
 /* ==========================================================================

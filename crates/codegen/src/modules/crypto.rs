@@ -5,7 +5,7 @@
 //! a getentropy/`/dev/urandom` CSPRNG) live in the crypto section of `zaprt.c`.
 //! All `str`/`bytes` values are `ZapStr*` pointers:
 //!   - one-shot `zap_crypto_<algo>(data) -> str` (hex)
-//!   - streaming `zap_crypto_new(algo) -> handle`, `zap_crypto_update(handle,
+//!   - streaming `zap_crypto_new_named(name) -> handle`, `zap_crypto_update(handle,
 //!     data)`, `zap_crypto_hexdigest(handle) -> str`, `zap_crypto_digest(handle)
 //!     -> bytes`
 //!   - `zap_crypto_hmac_sha256/512(key, msg) -> str` (hex)
@@ -33,10 +33,19 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_crypto_sha384", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_sha224", &[p.into()], Some(p.into()));
     // Streaming context handle.
-    cg.declare_rt("zap_crypto_new", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_update", &[p.into(), p.into()], None);
     cg.declare_rt("zap_crypto_hexdigest", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_digest", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_new_named", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_file_digest",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_crypto_hash_copy", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_hash_name", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_hash_digest_size", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_crypto_hash_block_size", &[p.into()], Some(i.into()));
     // HMAC: (key, msg) -> hex digest.
     cg.declare_rt(
         "zap_crypto_hmac_sha256",
@@ -199,6 +208,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_crypto_hmac_hexdigest", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_hmac_digest", &[p.into()], Some(p.into()));
     // SHA-3 / BLAKE2 one-shot hex (#770), OpenSSL-backed: data -> hex str.
+    cg.declare_rt("zap_crypto_sha3_224", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_sha3_384", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_shake_128",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_shake_256",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt("zap_crypto_sha3_256", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_sha3_512", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_blake2b", &[p.into()], Some(p.into()));

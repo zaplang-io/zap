@@ -11,6 +11,112 @@ use zapc_syntax::ast;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
+/// Return an independently owned selection from a list.
+pub(super) fn choose_list_element(
+    lowerer: &mut FnLower,
+    list: Value,
+    elem: Elem,
+    index: Value,
+) -> (Value, Ty) {
+    let (value, _) = call_ret(
+        lowerer,
+        &format!("zap_list_get_{}", elem.val_suffix()),
+        vec![list, index],
+        lowerer.elem_ty(elem),
+        true,
+    );
+    let (value, ty) = lowerer.narrow_read_elem(value, elem);
+    (lowerer.box_if_value(value, ty), ty)
+}
+
+/// Logical element type for a scalar array read through the runtime ABI.
+pub(super) fn array_scalar_ty(dtype: Dtype) -> Ty {
+    match dtype {
+        Dtype::Bool => Ty::I1,
+        Dtype::Uint8 => Ty::U8,
+        Dtype::U16 => Ty::U16,
+        Dtype::U32 => Ty::U32,
+        Dtype::U64 => Ty::U64,
+        Dtype::Complex => Ty::Complex,
+        _ => dtype.storage_ty(),
+    }
+}
+
+/// Select one field of a homogeneous fixed tuple, after checking the index.
+pub(super) fn fixed_tuple_element(
+    lowerer: &mut FnLower,
+    tuple: Value,
+    sid: u32,
+    ty: Ty,
+    index: Value,
+    len: usize,
+) -> Value {
+    let dest = lowerer.entry_alloca(ty);
+    let done = lowerer.new_block();
+    tuple_probe(lowerer, tuple, sid, ty, index, 0..len, dest, done);
+    lowerer.position(done);
+    lowerer.load(dest, ty)
+}
+
+// A fixed tuple has no dynamic field instruction. Select a field directly from
+// the original aggregate using a balanced decision tree.
+#[allow(clippy::too_many_arguments)]
+fn tuple_probe(
+    lowerer: &mut FnLower,
+    tuple: Value,
+    sid: u32,
+    ty: Ty,
+    index: Value,
+    fields: std::ops::Range<usize>,
+    dest: Value,
+    done: BlockId,
+) {
+    if fields.len() == 1 {
+        let value = lowerer.field_get(tuple, sid, fields.start as u32, ty);
+        lowerer.store(dest, value);
+        lowerer.set_term(Term::Br(done));
+        return;
+    }
+    let split = fields.start + fields.len() / 2;
+    let midpoint = lowerer.iconst(Ty::I64, split as i64);
+    let left = lowerer.new_value(Ty::I1);
+    lowerer.emit(Inst::ICmp {
+        dest: left,
+        pred: CmpPred::Lt,
+        lhs: index,
+        rhs: midpoint,
+    });
+    let earlier = lowerer.new_block();
+    let later = lowerer.new_block();
+    lowerer.set_term(Term::BrIf {
+        cond: left,
+        then_bb: earlier,
+        else_bb: later,
+    });
+    lowerer.position(earlier);
+    tuple_probe(
+        lowerer,
+        tuple,
+        sid,
+        ty,
+        index,
+        fields.start..split,
+        dest,
+        done,
+    );
+    lowerer.position(later);
+    tuple_probe(
+        lowerer,
+        tuple,
+        sid,
+        ty,
+        index,
+        split..fields.end,
+        dest,
+        done,
+    );
+}
+
 /// Resolve the prelude `LineReader` struct id (injected by the parser's prelude
 /// whenever the surface is used). Shared by `io.lines` / `fs.open_reader`.
 fn line_reader_sid(lowerer: &FnLower) -> Result<u32, LowerError> {
@@ -180,4 +286,23 @@ pub(super) fn call_void(
         });
     }
     (lowerer.iconst(Ty::I32, 0), Ty::I32)
+}
+
+/// Present a digest input in the existing ZapStr ABI. A bytesview is a
+/// (base, offset, length) aggregate and a bytearray owns a separate buffer.
+pub(super) fn lower_digest_data(
+    lowerer: &mut FnLower,
+    arg: &ast::Arg,
+) -> Result<Value, LowerError> {
+    let (data, ty) = lowerer.expr(&arg.value)?;
+    let (func, args) = match ty {
+        Ty::Struct(sid) if lowerer.is_bytesview_sid(sid) => {
+            let (base, off, len) = lowerer.view_fields(data, sid);
+            ("zap_strview_to_str", vec![base, off, len])
+        }
+        Ty::ByteArray => ("zap_bytearray_to_bytes", vec![data]),
+        Ty::Ptr | Ty::Bytes => return Ok(data),
+        _ => return Err(err("invalid digest input representation")),
+    };
+    Ok(call_ret(lowerer, func, args, Ty::Bytes, false).0)
 }

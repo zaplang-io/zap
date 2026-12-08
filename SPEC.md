@@ -2155,6 +2155,13 @@ operations are free functions on the handle rather than methods: `random.random
 for poisson/binomial, Floyd sampling for `choice`), with the ziggurat tables
 vendored from NumPy (BSD-3).
 
+The module-level scalar generator and `random.Random(seed=None)` share the
+same operation signatures. Each instance owns its state.
+`random.SystemRandom()` selects the OS entropy source for these operations.
+`default_rng` returns a distinct nominal NumPy Generator. The
+[scalar random contract](decisions/stdlib/1814-random-parity.md) specifies the
+seed forms, state snapshots, distributions, and argument types.
+
 Numeric arrays sort with `a.sort()` / `sort(a)` and `a.argsort()` / `argsort(a)`
 (#932), matching `numpy.sort` / `numpy.argsort` (this is the array sort, not
 `list.sort`). `a.sort()` sorts in place (returning nothing); `sort(a)` returns a

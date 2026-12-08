@@ -39,6 +39,9 @@ Compiler pipeline (mirrors Go): **lex/parse → type-check → typed IR →
 - Hex parity for binary types and codecs (#1931, #1932). Binary methods
   share the grouped encoder, and `fromhex` constructors accept ASCII
   whitespace between pairs. [Hex parity epic](https://github.com/zaplang-io/zap/issues/1930).
+- Digest parity (#1933) adds opaque streaming hash objects, named and file
+  digests, portable buffer inputs, and the remaining one-shot SHA-3 and SHAKE
+  algorithms. SHA-3 and BLAKE2 streaming are tracked by #795.
 - Exceptions: `raise`, unwinding, `try`/`except`/`finally` + `with` (D-0007,
   D-0027, D-0029).
 - `list[T]`, `dict[K,V]`, tuples (runtime library behind the frozen ABI).
@@ -84,6 +87,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   `D-0008`, `D-0031`–`D-0034`. The experimental Python migration surface
   includes `threading` identity and lifecycle, barriers, timers, and typed
   thread-local storage ([#2037](decisions/stdlib/2037-threading-parity.md)).
+- **Standard library random parity** — independent generators, state snapshots,
+  scalar distributions, typed draws, and weighted sampling
+  ([#1814](decisions/stdlib/1814-random-parity.md)).
 - **Standard library bisect parity** — bounded searches, key projections,
   ordered tuple and enum elements, and direct searches over indexable
   sequences ([#1867](decisions/stdlib/1867-bisect-parity.md)).
