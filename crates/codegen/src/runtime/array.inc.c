@@ -1631,13 +1631,43 @@ static double zap_linalg_det_impl(ZapArray *a, int64_t n) {
         return 0.0; /* singular -> exactly-0 determinant (NumPy returns 0.0) */
     if (info < 0)
         zap_linalg_err("linalg.det: invalid matrix");
-    double d = 1.0;
+    /* #2135: accumulate the determinant from the LU pivots in split
+     * (mantissa, exponent) form so an intermediate product cannot overflow to
+     * +/-inf or underflow to 0 when the true value is representable. frexp/ldexp
+     * scale by exact powers of two, so for a well-scaled matrix the result is
+     * bit-identical to the naive running product (round(m1*m2) * 2^(e1+e2) ==
+     * round(m1*m2 * 2^(e1+e2)) == naive d1*d2); a huge/tiny pivot mix that would
+     * otherwise reach inf or 0 reconstructs correctly. NumPy computes det from
+     * sign + log-magnitude for the same reason. */
+    double mant = 1.0; /* running mantissa, renormalized into [0.5, 1) */
+    int64_t exp2 = 0;  /* running power-of-two exponent */
+    int sign = 1;
     for (int64_t i = 0; i < n; i++) {
-        d *= A[i + i * n];
+        double p = A[i + i * n];
+        if (p == 0.0)
+            return 0.0; /* exactly-zero pivot -> zero determinant */
+        if (p < 0.0) {
+            sign = -sign;
+            p = -p;
+        }
+        int e = 0;
+        double m = frexp(p, &e); /* p = m * 2^e, m in [0.5, 1) */
+        mant *= m;
+        exp2 += e;
+        int e2 = 0;
+        mant = frexp(mant, &e2); /* keep mant in [0.5, 1): never over/underflows */
+        exp2 += e2;
         if (ipiv[i] != (int)(i + 1))
-            d = -d; /* each row swap flips the sign */
+            sign = -sign; /* each row swap flips the sign */
     }
-    return d;
+    /* Reconstruct. If the true determinant genuinely overflows double we return
+     * +/-inf; if it genuinely underflows, a signed zero (both are NumPy's
+     * result). The +/-1100000 guards keep the ldexp exponent inside `int`. */
+    if (exp2 > 1100000)
+        return sign > 0 ? HUGE_VAL : -HUGE_VAL;
+    if (exp2 < -1100000)
+        return sign * 0.0;
+    return sign * ldexp(mant, (int)exp2);
 }
 
 /* Transpose a's row-major m*n into a fresh column-major double buffer (#927). */
