@@ -2823,12 +2823,32 @@ typedef struct {
     size_t cap;
 } ZapDynBuf;
 
+/* Robustness bounds against a hostile peer (zaplang-io/zap#1974), mirroring
+ * CPython's http.client limits: the status/header section and any single
+ * chunk-size or trailer line are capped so one connection cannot drive unbounded
+ * allocation. */
+#define ZAP_HTTP_MAX_HEADER_BYTES (64 * 1024)
+#define ZAP_HTTP_MAX_LINE_BYTES (16 * 1024)
+
 static int zap_dyn_reserve(ZapDynBuf *b, size_t extra) {
-    if (b->len + extra + 1 <= b->cap) {
+    /* Overflow-safe (#1974): a hostile Content-Length / chunk size must fail
+     * allocation, never wrap `len + extra + 1` to a tiny value that then reports
+     * success and is followed by an out-of-bounds memcpy. The capacity doubling
+     * must not wrap to 0 either. A genuinely huge but non-wrapping request falls
+     * through to realloc, which returns NULL -> -1 (a graceful OOM). */
+    if (extra > SIZE_MAX - 1 - b->len) {
+        return -1;
+    }
+    size_t need = b->len + extra + 1;
+    if (need <= b->cap) {
         return 0;
     }
     size_t cap = b->cap ? b->cap : 256;
-    while (b->len + extra + 1 > cap) {
+    while (cap < need) {
+        if (cap > SIZE_MAX / 2) {
+            cap = need; /* doubling would wrap: use the exact need */
+            break;
+        }
         cap *= 2;
     }
     char *nb = (char *)realloc(b->buf, cap);
@@ -2844,6 +2864,45 @@ static void zap_dyn_free(ZapDynBuf *b) {
     free(b->buf);
     b->buf = NULL;
     b->len = b->cap = 0;
+}
+
+/* Parse a chunk-size line [p, p+line): a non-empty run of hex digits optionally
+ * followed by a chunk-extension (`;...`) or trailing whitespace. On success
+ * returns 1 and writes the overflow-checked 64-bit value to *out. Returns 0 for
+ * an empty, non-hex, or 64-bit-overflowing size — a malformed framing the caller
+ * must reject rather than silently treat as the terminating zero chunk, and
+ * never a wrapped size fed to memcpy (zaplang-io/zap#1974). A genuine final chunk
+ * is literally "0", which parses to 1 with *out == 0, distinct from junk. */
+static int zap_http_parse_chunk_size(const char *p, size_t line, uint64_t *out) {
+    uint64_t v = 0;
+    size_t i = 0;
+    int any = 0;
+    for (; i < line; i++) {
+        char c = p[i];
+        int d;
+        if (c >= '0' && c <= '9') {
+            d = c - '0';
+        } else if (c >= 'a' && c <= 'f') {
+            d = c - 'a' + 10;
+        } else if (c >= 'A' && c <= 'F') {
+            d = c - 'A' + 10;
+        } else {
+            break; /* end of the size token */
+        }
+        if (v > (UINT64_MAX >> 4)) {
+            return 0; /* a 17th+ significant hex digit would overflow 64 bits */
+        }
+        v = (v << 4) | (uint64_t)d;
+        any = 1;
+    }
+    if (!any) {
+        return 0; /* empty size line */
+    }
+    if (i < line && p[i] != ';' && p[i] != ' ' && p[i] != '\t') {
+        return 0; /* stray junk after the size (e.g. "zz", "3x") */
+    }
+    *out = v;
+    return 1;
 }
 
 /* Read one chunk from the socket into `b`. Returns bytes read (0 = EOF), -1 on
@@ -2931,24 +2990,45 @@ static void *zap_http_header_value(const char *hbuf, size_t hlen, const char *na
     return zap_str_new("", 0);
 }
 
-/* Content-Length from a header block, or -1 if absent/unparseable. */
+/* Content-Length from a header block. Returns the non-negative length, -1 if the
+ * header is absent, or -2 if present but invalid — a strict, overflow-checked
+ * decimal per RFC 9110 §8.6 (digits only, no sign, only trailing whitespace, must
+ * fit a `long`). A hostile `18446744073709551617` or `5abc` is -2, which the
+ * caller rejects, not a wrapped or prefix-truncated length (zaplang-io/zap#1974). */
 static long zap_http_content_length(const char *hbuf, size_t hlen) {
     void *v = zap_http_header_value(hbuf, hlen, "Content-Length");
     ZapStr *s = (ZapStr *)v;
     if (s->len <= 0) {
         return -1;
     }
-    long n = 0;
+    unsigned long long n = 0;
     int any = 0;
-    for (int64_t k = 0; k < s->len; k++) {
+    int64_t k = 0;
+    for (; k < s->len; k++) {
         char ch = s->data[k];
         if (ch < '0' || ch > '9') {
             break;
         }
-        n = n * 10 + (ch - '0');
+        unsigned d = (unsigned)(ch - '0');
+        if (n > (ULLONG_MAX - d) / 10ULL) {
+            return -2; /* decimal overflow */
+        }
+        n = n * 10ULL + d;
         any = 1;
     }
-    return any ? n : -1;
+    if (!any) {
+        return -2; /* no leading digit: sign, letter, or other junk */
+    }
+    for (; k < s->len; k++) {
+        char ch = s->data[k];
+        if (ch != ' ' && ch != '\t') {
+            return -2; /* trailing junk after the digits */
+        }
+    }
+    if (n > (unsigned long long)LONG_MAX) {
+        return -2; /* valid digits but too large to frame as a body length */
+    }
+    return (long)n;
 }
 
 /* ---- HTTP response handle (client) ---------------------------------------- */
@@ -4189,6 +4269,13 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
             have_headers = 1;
             break;
         }
+        if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
+            /* No end-of-headers within the bound: a hostile peer streaming an
+             * unbounded header section must not exhaust memory (#1974). */
+            zap_dyn_free(&b);
+            zap_io_panic(-1, "http: response header section too large");
+            return -1;
+        }
         ssize_t r = zap_httpconn_fill(hc, &b);
         if (r == -2 || r == -3) {
             zap_dyn_free(&b);
@@ -4240,6 +4327,14 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     int conn_close = zap_http_hdr_has_token(hblk, hblk_len, "Connection", "close");
     int conn_ka = zap_http_hdr_has_token(hblk, hblk_len, "Connection", "keep-alive");
     long clen = chunked ? -1 : zap_http_content_length(hblk, hblk_len);
+    if (clen == -2) {
+        /* Content-Length present but not a valid, in-range, non-negative decimal
+         * (sign, trailing junk, or overflow): reject rather than mis-frame the
+         * body off a wrapped or truncated length (#1974). */
+        zap_dyn_free(&b);
+        zap_io_panic(-1, "http: invalid Content-Length");
+        return -1;
+    }
 
     char *body = NULL;
     size_t blen = 0;
@@ -4252,6 +4347,14 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
         for (;;) {
             const char *crlf;
             while (!(crlf = zap_memfind(b.buf + pos, b.len - pos, "\r\n", 2))) {
+                if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
+                    /* no CRLF terminating the chunk-size line within the bound: a
+                     * slow-loris / unbounded size line must not exhaust memory. */
+                    zap_dyn_free(&out);
+                    zap_dyn_free(&b);
+                    zap_io_panic(-1, "http: chunk size line too large");
+                    return -1;
+                }
                 ssize_t r = zap_httpconn_fill(hc, &b);
                 if (r == -2 || r == -3) {
                     zap_dyn_free(&out);
@@ -4268,25 +4371,27 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                 break;
             }
             size_t line = (size_t)(crlf - (b.buf + pos));
-            long csize = 0;
-            for (size_t k = 0; k < line; k++) {
-                char c = b.buf[pos + k];
-                int d;
-                if (c >= '0' && c <= '9') {
-                    d = c - '0';
-                } else if (c >= 'a' && c <= 'f') {
-                    d = c - 'a' + 10;
-                } else if (c >= 'A' && c <= 'F') {
-                    d = c - 'A' + 10;
-                } else {
-                    break; /* ';' chunk-ext or stray char ends the size */
-                }
-                csize = csize * 16 + d;
+            uint64_t csize = 0;
+            if (!zap_http_parse_chunk_size(b.buf + pos, line, &csize)) {
+                /* empty, non-hex, or 64-bit-overflowing chunk size: malformed
+                 * framing — never the old parser's silent "0 == last chunk" (which
+                 * turned `zz` or an overflow into a truncated success) nor a
+                 * wrapped size handed to memcpy (#1974). */
+                zap_dyn_free(&out);
+                zap_dyn_free(&b);
+                zap_io_panic(-1, "http: malformed chunked response");
+                return -1;
             }
             if (csize == 0) {
                 /* final chunk: consume through the terminating blank line so the
                  * socket is left clean for reuse (handles optional trailers). */
                 while (!zap_memfind(b.buf + pos, b.len - pos, "\r\n\r\n", 4)) {
+                    if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
+                        zap_dyn_free(&out);
+                        zap_dyn_free(&b);
+                        zap_io_panic(-1, "http: chunk trailer too large");
+                        return -1;
+                    }
                     ssize_t r = zap_httpconn_fill(hc, &b);
                     if (r == -2 || r == -3) {
                         zap_dyn_free(&out);
@@ -4300,6 +4405,27 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                 }
                 framed = 1;
                 break;
+            }
+            if (csize > (uint64_t)(SIZE_MAX / 2)) {
+                /* absurd declared chunk: reject off the size line rather than let
+                 * the data-fill / position arithmetic below wrap (#1974). */
+                zap_dyn_free(&out);
+                zap_dyn_free(&b);
+                zap_httpconn_close(hc);
+                zap_io_panic(-1, "http: chunk size too large");
+                return -1;
+            }
+            if (max_response_bytes > 0 &&
+                (uint64_t)out.len + csize > (uint64_t)max_response_bytes) {
+                /* Reject a declared chunk that would carry the decoded body past
+                 * the cap BEFORE buffering a single byte of it — a server
+                 * declaring one huge chunk must not make the client buffer it
+                 * (#1974 repro 3). Evict the socket; never pool it. */
+                zap_dyn_free(&out);
+                zap_dyn_free(&b);
+                zap_httpconn_close(hc);
+                zap_http_too_large_panic();
+                return -1;
             }
             size_t data_start = pos + line + 2;
             while (b.len < data_start + (size_t)csize + 2) {
@@ -4326,15 +4452,6 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
             }
             memcpy(out.buf + out.len, b.buf + data_start, (size_t)csize);
             out.len += (size_t)csize;
-            if (max_response_bytes > 0 && out.len > (size_t)max_response_bytes) {
-                /* Over the cap mid-stream: evict the socket (never pool it) and
-                 * raise. Exactly the limit is fine; this fires only past it. */
-                zap_dyn_free(&out);
-                zap_dyn_free(&b);
-                zap_httpconn_close(hc);
-                zap_http_too_large_panic();
-                return -1;
-            }
             pos = data_start + (size_t)csize + 2; /* data + trailing CRLF */
         }
         if (!framed) {

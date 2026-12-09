@@ -1111,6 +1111,206 @@ def c21_main():
     print(http.status(resp))
     print(http.body(resp))
 
+# === case: http_frame_chunk_cap_single ===
+# Golden fixture (zaplang-io/zap#1974 repro 3): a server declaring ONE huge chunk
+# must be rejected off the chunk-size line, BEFORE the client buffers (or blocks
+# waiting for) the declared bytes. The server sends a `1000` (0x1000 = 4096) size
+# line and NO data, then holds the socket. With the cap at 4, the client must
+# raise ResponseTooLargeError (an OSError) immediately; were the cap enforced only
+# after buffering a whole chunk, the client would block forever on 4096 bytes the
+# server never sends and this fixture would hang.
+
+def c22_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1000\r\n",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c22_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c22_srv(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto client = http.Client(max_response_bytes=4)
+    try:
+        auto r = client.get(url)
+        print("unexpected: huge declared chunk accepted")
+    except OSError:
+        print("single-declared-chunk-rejected")
+    client.shutdown()
+    done <- 1
+    print("done")
+
+# === case: http_frame_chunk_hostile_size ===
+# Golden fixture (zaplang-io/zap#1974 repro 1, memory safety): a chunk size of
+# `ffffffffffffffff` must raise a catchable error, never crash. The old parser
+# accumulated the 16 hex digits into a signed `long` that wrapped to -1, reserved
+# `(size_t)-1` (which wrapped the growable buffer's capacity math and reported
+# success), then memcpy'd SIZE_MAX bytes — an AddressSanitizer abort. The fix
+# parses the size overflow-checked and rejects an absurd declared size off the
+# size line. Connection: close, so the socket is never pooled.
+
+def c23_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffff\r\nAAAA\r\n0\r\n\r\n",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c23_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c23_srv(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    try:
+        auto r = http.get(url)
+        print("unexpected: hostile chunk size accepted")
+    except Exception:
+        print("hostile-chunk-caught")
+    done <- 1
+    print("done")
+
+# === case: http_frame_chunk_nonhex ===
+# Golden fixture (zaplang-io/zap#1974 repro 2): a non-hex chunk size (`zz`) is
+# malformed framing and must raise. The old parser read any unparsable size as 0,
+# i.e. the terminating chunk, and returned an empty body as a silent success.
+
+def c24_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nzz\r\nfoo\r\n0\r\n\r\n",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c24_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c24_srv(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    try:
+        auto r = http.get(url)
+        print("unexpected: non-hex chunk size accepted")
+    except Exception:
+        print("nonhex-chunk-caught")
+    done <- 1
+    print("done")
+
+# === case: http_frame_content_length_junk ===
+# Golden fixture (zaplang-io/zap#1974): a Content-Length with trailing junk
+# (`5abc`) is invalid and must raise, not silently frame the body off the parsed
+# prefix `5`.
+
+def c25_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nContent-Length: 5abc\r\nConnection: close\r\n\r\nhello",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c25_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c25_srv(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    try:
+        auto r = http.get(url)
+        print("unexpected: junk Content-Length accepted")
+    except Exception:
+        print("clen-junk-caught")
+    done <- 1
+    print("done")
+
+# === case: http_frame_content_length_overflow ===
+# Golden fixture (zaplang-io/zap#1974): a Content-Length that overflows 64 bits
+# (`18446744073709551617` = 2^64 + 1) must raise, not wrap (the old parser wrapped
+# it to 1 and returned the first body byte as a 200 success).
+
+def c26_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nContent-Length: 18446744073709551617\r\nConnection: close\r\n\r\nX",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c26_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c26_srv(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    try:
+        auto r = http.get(url)
+        print("unexpected: overflow Content-Length accepted")
+    except Exception:
+        print("clen-overflow-caught")
+    done <- 1
+    print("done")
+
+# === case: http_frame_chunk_truncated ===
+# Golden fixture (zaplang-io/zap#1974 / #1979): a chunk that declares more bytes
+# than are delivered before the peer closes is a truncated (incomplete) response
+# and must raise, not return the partial bytes as a success. The server declares a
+# 3-byte chunk, sends 2 bytes, then closes.
+
+def c27_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nfo",
+    )
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c27_main():
+    auto portch = channel[int64]()
+    spawn c27_srv(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    try:
+        auto r = http.get(url)
+        print("unexpected: truncated chunk accepted")
+    except Exception:
+        print("truncated-chunk-caught")
+    print("done")
+
 def main():
     print("== case: http_bytes_body ==")
     c0_main()
@@ -1156,3 +1356,15 @@ def main():
     c20_main()
     print("== case: http_server_parse ==")
     c21_main()
+    print("== case: http_frame_chunk_cap_single ==")
+    c22_main()
+    print("== case: http_frame_chunk_hostile_size ==")
+    c23_main()
+    print("== case: http_frame_chunk_nonhex ==")
+    c24_main()
+    print("== case: http_frame_content_length_junk ==")
+    c25_main()
+    print("== case: http_frame_content_length_overflow ==")
+    c26_main()
+    print("== case: http_frame_chunk_truncated ==")
+    c27_main()

@@ -128,3 +128,21 @@ method=GET path=/hello
 == case: http_server_parse ==
 201
 POST /submit ct=text/plain; charset=utf-8 body=name=zap
+== case: http_frame_chunk_cap_single ==
+single-declared-chunk-rejected
+done
+== case: http_frame_chunk_hostile_size ==
+hostile-chunk-caught
+done
+== case: http_frame_chunk_nonhex ==
+nonhex-chunk-caught
+done
+== case: http_frame_content_length_junk ==
+clen-junk-caught
+done
+== case: http_frame_content_length_overflow ==
+clen-overflow-caught
+done
+== case: http_frame_chunk_truncated ==
+truncated-chunk-caught
+done
