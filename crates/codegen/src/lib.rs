@@ -4251,6 +4251,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), p.into(), i.into(), i.into(), i.into()],
             Some(p.into()),
         );
+        self.declare_rt(
+            "zap_fft_shift",
+            &[p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
         self.declare_rt("zap_fft_norm", &[p.into()], Some(i.into()));
         self.declare_rt("zap_fft_fftfreq", &[i.into(), f.into()], Some(p.into()));
         self.declare_rt("zap_fft_rfftfreq", &[i.into(), f.into()], Some(p.into()));

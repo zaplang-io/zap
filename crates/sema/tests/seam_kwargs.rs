@@ -4520,6 +4520,8 @@ fn fft_checks_array_length_and_spacing_types() {
         "ifftn(False)",
         "rfft(array[f64]([1.0]), norm=b\"ortho\")",
         "irfft(a, n=4.7)",
+        "irfft(a, n=uint64(4))",
+        "fftfreq(uint64(4))",
         "fftfreq(4.7)",
         "rfftfreq(n=\"4\")",
         "fftfreq(None)",
@@ -4556,11 +4558,42 @@ fn fft_binds_transform_shape_and_checks_axis_types() {
         "fft(a, n=1.5)",
         "ifft(a, axis=\"last\")",
         "rfft(a, axis=None)",
+        "rfft(a, axis=uint64(0))",
+        "fftn(a, s=(uint64(2),))",
+        "ifftn(a, axes=[uint64(0)])",
         "fftn(a, s=(2, 3.0))",
         "ifftn(a, axes=[0.0])",
         "fft2(a, axes=0)",
         "ifft2(a, s=\"2\")",
     ] {
         assert_code(&fft_program(call), "ZAP4024");
+    }
+}
+
+#[test]
+fn fft_binds_real_hermitian_and_shift_calls() {
+    for call in [
+        "rfft2(a, (2, 3), (0, 1), \"forward\")",
+        "irfft2(axes=(0, 1), a=a, s=(2, 3))",
+        "rfftn(a, axes=[0, 1])",
+        "irfftn(a, norm=None)",
+        "hfft(a, n=5, axis=-1)",
+        "ihfft(a, None, -1, \"ortho\")",
+        "fftshift(axes=(0, -1), x=a)",
+        "ifftshift(a, 0)",
+        "ifftshift(x=a, axes=None)",
+    ] {
+        assert_ok(&fft_program(call));
+    }
+    for (call, code) in [
+        ("rfftn(a, s=3)", "ZAP4024"),
+        ("irfftn(a, norm=\"forwards\")", "ZAP4024"),
+        ("hfft(a, axis=1.0)", "ZAP4024"),
+        ("ihfft(None)", "ZAP4024"),
+        ("fftshift(a, axes=[\"last\"])", "ZAP4024"),
+        ("ifftshift(a, axes=1.5)", "ZAP4024"),
+        ("ifftshift(a=a)", "ZAP4023"),
+    ] {
+        assert_code(&fft_program(call), code);
     }
 }

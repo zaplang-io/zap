@@ -9349,15 +9349,16 @@ dtype matrix this extends).
 
 ## D-0187 — `import fft`: FFTs over arrays, vendored PocketFFT (#929)
 **Status:** implemented
+
+Amended by [FFT argument contract and NumPy parity](decisions/stdlib/2141-fft-parity.md).
 `import fft` provides fast Fourier transforms over numeric arrays, matching
 `numpy.fft`, the second Phase 3 track (#512) after the linalg slices. Builds on
 the complex array dtype (#938/D-0186), which it returns.
-- **Surface** (f64): `fft`/`ifft` (transform the last axis), `fft2`/`ifft2` (the
-  last two), `fftn`/`ifftn` (all axes) → `array[complex]`; `rfft` → a complex
-  half spectrum and `irfft` → a real array (1-D); `fftfreq`/`rfftfreq` → f64
-  sample-frequency arrays. Optional `norm=` ("backward" default / "ortho" /
-  "forward") sets the normalization; `irfft` takes an optional output length
-  `n=` (default `2*(len-1)`); the freq helpers an optional spacing `d=`.
+- **Surface** (f64/complex128): `fft`/`ifft`, `rfft`/`irfft`,
+  `hfft`/`ihfft`, and the `fft2`/`fftn` and real N-D families with their
+  inverses. The transforms accept axis, length, and normalization options.
+  `fftfreq`/`rfftfreq` return f64 sample frequencies. `fftshift` and
+  `ifftshift` preserve the input dtype. See [SPEC §15](SPEC.md#15-numeric-arrays-d-0011).
 - **Backend: vendored PocketFFT** (`third_party/pocketfft/pocketfft_hdronly.h`,
   BSD-3, the transform NumPy/SciPy use — arbitrary sizes, not power-of-two-
   limited). This is the **first C++ in the shipping runtime**. A thin extern-"C"

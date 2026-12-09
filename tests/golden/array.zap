@@ -373,6 +373,15 @@ def c6_main():
         real_columns.shape[0] == 2,
         abs(inverse_columns[1, 2] - 6.0) < 1e-12,
     )
+    auto transposed = fft.fft(signal.T)
+    auto shifted_view = fft.fftshift(signal.T, axes=0)
+    print(
+        "fft strided views",
+        transposed[2, 0] == complex(9.0),
+        shifted_view[0, 1] == 6.0,
+    )
+    auto no_axes = fft.fftn(signal, axes=())
+    print("fft empty axes", no_axes.shape[1] == 3, str(no_axes[1, 2]))
     auto sizes = [4, 2]
     auto selected = fft.fftn(signal, s=sizes, axes=(1, 0))
     auto restored = fft.ifft2(selected, (4, 2), (-1, -2))
@@ -397,6 +406,51 @@ def c6_main():
         auto bad_size = fft.fftn(signal, s=(0,), axes=(0,))
     except ValueError:
         print("fft shape invalid size")
+
+    auto r2 = fft.rfft2(signal, norm="ortho")
+    auto i2 = fft.irfft2(r2, s=(2, 3), norm="ortho")
+    auto rn = fft.rfftn(signal, axes=(1, 0), s=(4, 2), norm="forward")
+    auto inn = fft.irfftn(rn, (4, 2), (1, 0), "forward")
+    print(
+        "fft real nd",
+        r2.shape[1] == 2,
+        (r2 - complex(8.573214099741124)).abs()[0, 0] < 1e-12,
+        abs(i2[1, 2] - 6.0) < 1e-12,
+        rn.shape[0] == 2,
+        abs(inn[1, 2] - 6.0) < 1e-12,
+    )
+    auto hermitian = array[complex]([complex(1.0), complex(2.0, 3.0), complex(4.0)])
+    auto h = fft.hfft(hermitian)
+    auto ho = fft.hfft(hermitian, n=5, norm="forward")
+    auto invh = fft.ihfft(ho, 5, -1, "forward")
+    print(
+        "fft Hermitian",
+        h[0] == 9.0,
+        h[1] == 3.0,
+        abs(ho[1] - 0.29405422405422627) < 1e-9,
+        (invh - hermitian).abs()[1] < 1e-12,
+    )
+    auto shifted = fft.fftshift(fft.fftfreq(4))
+    auto centered = fft.fftshift(signal, axes=(1,))
+    auto unshifted = fft.ifftshift(centered, 1)
+    auto shifted_complex = fft.fftshift(x=hermitian)
+    auto integers = fft.ifftshift(array[i64]([1, 2, 3, 4, 5]))
+    print(
+        "fft shifts",
+        shifted[0] == -0.5,
+        centered[1, 0] == 6.0,
+        unshifted[1, 2] == 6.0,
+        shifted_complex[0] == complex(4.0),
+        integers[0] == 3,
+    )
+    try:
+        auto bad_shift = fft.fftshift(signal, axes=(-3,))
+    except ValueError:
+        print("fft shift axis out of range")
+    try:
+        auto empty_axes = fft.rfftn(signal, axes=())
+    except ValueError:
+        print("fft real empty axes")
 
 # === case: array_linalg ===
 # Golden fixture: the `linalg` module — solve / inv / det (#926, D-0183),

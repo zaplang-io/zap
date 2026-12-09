@@ -27,3 +27,14 @@ two-axis entry points default an omitted `axes` to the last two axes. Repeated
 axes apply successive transforms in NumPy's order. An entry of `-1` in `s`
 uses the input length of that axis. Complex transforms preserve their declared
 complex result dtype even when the axis list is empty.
+
+`rfft2`/`rfftn` and `irfft2`/`irfftn` put the half spectrum on the last
+listed transform axis. The inverse infers an even length there. The existing
+PocketFFT real kernels can also run with the opposite sign for `hfft` and
+`ihfft`, using the scale of the public transform direction. Frequency shifts
+roll array elements by half the axis length and copy the dtype bytes exactly.
+
+Zap uses catchable `ValueError` for invalid runtime shapes, axes, lengths,
+computed normalization strings, and zero frequency spacing. Shape lengths
+are checked before allocating the corresponding buffers. Type and binding
+errors are reported at compile time.

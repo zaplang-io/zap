@@ -34,6 +34,11 @@ and raises catchable `ValueError` for malformed Base64 or hex, out-of-range
 elements in `bytes([...])`, and invalid UTF-8 in the runtime's direct byte
 conversion. The short Zap Base64 decoders continue to accept unpadded input.
 
+The FFT parity update (#2141) adds NumPy-style axis and length controls,
+multi-axis real and Hermitian transforms, frequency shifts, and checked
+arguments. Inverse-real transforms crop or zero-pad the input spectrum and
+reject invalid lengths with a catchable `ValueError`.
+
 The random parity changes are tracked in the [added](changelog.d/1814.added.md)
 and [fixed](changelog.d/1814.fixed.md) fragments for #1814.
 

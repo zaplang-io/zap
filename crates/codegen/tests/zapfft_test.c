@@ -23,6 +23,8 @@ typedef struct {
 
 static jmp_buf thrown;
 static int64_t exception;
+/* This fixed cap is deliberate. Each case releases all tracked allocations
+ * in reset_heap. Larger cases can reset between independent checks. */
 static void *allocations[512];
 static size_t allocated;
 
@@ -122,6 +124,14 @@ static void assert_lanes(const ZapArray *a, int64_t dtype, const double *want,
         assert(fabs(data[i] - want[i]) < 1e-12);
 }
 
+static void test_computed_norm(void) {
+    assert(zap_fft_norm(zap_str_new("backward", 8)) == 0);
+    assert(zap_fft_norm(zap_str_new("ortho", 5)) == 1);
+    assert(zap_fft_norm(zap_str_new("forward", 7)) == 2);
+    EXPECT_VALUE_ERROR(zap_fft_norm(zap_str_new("default", 7)));
+    reset_heap();
+}
+
 static void test_irfft_lengths(void) {
     double bins[] = {1, 0, 1, 0, 1, 0};
     int64_t size[] = {3};
@@ -201,6 +211,11 @@ static void test_axes_and_shapes(void) {
     ZapArray *twice = zap_fft_nd(&input, &repeat_lengths, &repeated, 0, 0, ZAP_FFT_FORWARD);
     assert_lanes(twice, DTYPE_COMPLEX, (double[]){4,-2,8,2,13,-5,17,5}, 8);
 
+    ZapList no_axes = ints(NULL, 0);
+    ZapArray *unchanged = zap_fft_nd(&input, NULL, &no_axes, 0, 0, ZAP_FFT_FORWARD);
+    assert(unchanged->dims[0] == 2 && unchanged->dims[1] == 3);
+    assert_lanes(unchanged, DTYPE_COMPLEX, (double[]){1,0,2,0,3,0,4,0,5,0,6,0}, 12);
+
     ZapList trailing = ints((int64_t[]){4}, 1);
     ZapArray *last = zap_fft_nd(&input, &trailing, NULL, 0, 0, ZAP_FFT_FORWARD);
     assert(last->dims[0] == 2 && last->dims[1] == 4);
@@ -216,9 +231,70 @@ static void test_axes_and_shapes(void) {
     reset_heap();
 }
 
+static void test_real_nd_and_hermitian(void) {
+    double values[] = {1, 2, 3, 4, 5, 6};
+    int64_t shape[] = {2, 3};
+    ZapArray input = {DTYPE_F64, 2, shape, NULL, values, 0};
+    ZapList odd_shape = ints((int64_t[]){2, 3}, 2);
+    ZapArray *half = zap_fft_nd(&input, NULL, NULL, 1, 1, ZAP_FFT_REAL_FORWARD);
+    const double scale = sqrt(6.0);
+    const double want[] = {21/scale,0,-3/scale,sqrt(3.0)/scale,-9/scale,0,0,0};
+    assert_lanes(half, DTYPE_COMPLEX, want, 8);
+    assert(half->dims[0] == 2 && half->dims[1] == 2);
+    assert_lanes(zap_fft_nd(half, &odd_shape, NULL, 1, 1, ZAP_FFT_REAL_INVERSE),
+                 DTYPE_F64, values, 6);
+    ZapArray *even = zap_fft_nd(half, NULL, NULL, 1, 1, ZAP_FFT_REAL_INVERSE);
+    assert(even->dims[0] == 2 && even->dims[1] == 2);
+    ZapList empty = ints(NULL, 0);
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, NULL, &empty, 0, 0, ZAP_FFT_REAL_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_nd(half, NULL, &empty, 0, 0, ZAP_FFT_REAL_INVERSE));
+
+    double bins[] = {1, 0, 2, 3, 4, 0};
+    int64_t bins_shape[] = {3};
+    ZapArray hermitian = {DTYPE_COMPLEX, 1, bins_shape, NULL, bins, 0};
+    ZapArray *h = zap_fft_1d(&hermitian, 0, 0, 0, 0, ZAP_FFT_HERMITIAN_FORWARD);
+    assert_lanes(h, DTYPE_F64, (double[]){9,3,1,-9}, 4);
+    assert_lanes(zap_fft_1d(h, 0, 0, -1, 0, ZAP_FFT_HERMITIAN_INVERSE),
+                 DTYPE_COMPLEX, bins, 6);
+    for (int64_t mode = 1; mode <= 2; ++mode) {
+        ZapArray *odd = zap_fft_1d(&hermitian, 5, 1, -1, mode, ZAP_FFT_HERMITIAN_FORWARD);
+        assert_lanes(zap_fft_1d(odd, 0, 0, -1, mode, ZAP_FFT_HERMITIAN_INVERSE),
+                     DTYPE_COMPLEX, bins, 6);
+    }
+    EXPECT_VALUE_ERROR(zap_fft_1d(&hermitian, 0, 1, -1, 0, ZAP_FFT_HERMITIAN_FORWARD));
+    reset_heap();
+}
+
+static void test_shift(void) {
+    double values[] = {1, 2, 3, 4, 5, 6};
+    int64_t shape[] = {2, 3};
+    ZapArray input = {DTYPE_F64, 2, shape, NULL, values, 0};
+    ZapArray *shifted = zap_fft_shift(&input, NULL, 0);
+    assert_lanes(shifted, DTYPE_F64, (double[]){6,4,5,3,1,2}, 6);
+    assert_lanes(zap_fft_shift(shifted, NULL, 1), DTYPE_F64, values, 6);
+    ZapList repeat = ints((int64_t[]){1, -1}, 2);
+    assert_lanes(zap_fft_shift(&input, &repeat, 0), DTYPE_F64, (double[]){2,3,1,5,6,4}, 6);
+    ZapList bad = ints((int64_t[]){-3}, 1);
+    EXPECT_VALUE_ERROR(zap_fft_shift(&input, &bad, 0));
+
+    int64_t integers[] = {5, INT64_MAX, 7, 8};
+    int64_t n[] = {3};
+    ZapArray view = {DTYPE_I64, 1, n, NULL, integers, 1};
+    ZapArray *exact = zap_fft_shift(&view, NULL, 1);
+    const int64_t expected[] = {7, 8, INT64_MAX};
+    assert(exact->dtype == DTYPE_I64 && exact->dims[0] == 3);
+    assert(memcmp(exact->data, expected, sizeof expected) == 0);
+    n[0] = 0;
+    assert(((ZapArray *)zap_fft_shift(&view, NULL, 0))->dims[0] == 0);
+    reset_heap();
+}
+
 int main(void) {
+    test_computed_norm();
     test_irfft_lengths();
     test_invalid_sizes();
     test_axes_and_shapes();
+    test_real_nd_and_hermitian();
+    test_shift();
     return 0;
 }

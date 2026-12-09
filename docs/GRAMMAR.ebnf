@@ -50,6 +50,12 @@
    keyword arguments: bisect.bisect(a, x, lo=0, hi=None, key=project). The
    seam binder enforces keyword-only key=.
 
+   FFT parity (#2141) uses ordinary qualified calls, integer and None
+   expressions, tuples, lists, and keyword arguments. Examples include
+   fft.fft(a, n=8, axis=-1, norm="ortho"), fft.rfft2(a, s=(4, 8)),
+   and fft.fftshift(x=a, axes=[0, 1]). The seam binder validates the names
+   and positional order of each signature.
+
    Random parity (#1814) uses ordinary qualified calls such as
    random.Random(seed=42) and method calls such as rng.getrandbits(80).
    choice, sample, and choices accept indexed sequences with a single element

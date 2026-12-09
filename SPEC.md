@@ -2146,7 +2146,21 @@ A requested length crops the axis or pads it with zeros. In `s`, `-1` uses
 the input length on that axis. `rfft` uses the real part of its input and returns
 `n//2 + 1` complex bins along the transform axis. `irfft` returns a real array
 and defaults to length `2 * (bins - 1)`. Specify `n` to recover an odd length.
-Complex transforms return `array[complex]`, including with an empty `axes`.
+Complex transforms always return `array[complex]`. With `axes=()`, Zap
+preserves the shape and values and promotes real inputs to complex. NumPy
+preserves the input dtype for an empty axis list.
+
+`rfft2`, `irfft2`, `rfftn`, and `irfftn` take the multi-axis parameters above.
+The last axis listed is the real-transform axis and the other selected axes
+receive complex transforms. `irfft2` and `irfftn` infer an even real length
+on that axis unless `s` specifies the length. The real N-D transforms require
+at least one axis. `hfft` and `ihfft` use the one-axis parameters for signals
+with Hermitian symmetry in the input or output, respectively. `hfft` returns
+a real array and defaults to `2 * (bins - 1)` points. `ihfft` returns
+`n//2 + 1` complex bins. `fftshift(x, axes=None)` shifts the zero-frequency
+bin to the center and `ifftshift` reverses the shift even on odd lengths.
+They accept one integer axis or a sequence of integer axes, default to all
+axes, and preserve the input shape and dtype.
 
 Normalization accepts `"backward"` (the default for `None`), `"forward"`,
 and `"ortho"`; it divides the inverse, the forward, or both directions by

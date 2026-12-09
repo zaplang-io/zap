@@ -821,6 +821,17 @@ jobs:
           cd crates/codegen/src
           ./a4test_immix.exe
 
+      - name: Run the PocketFFT runtime contract
+        shell: msys2 {0}
+        run: |
+          set -eux
+          gcc -std=c11 -O1 -Wall -Wextra -Werror -DZAP_HAVE_FFT \
+            -c crates/codegen/tests/zapfft_test.c -o fft_runtime.o
+          g++ -std=c++17 -O1 -fexceptions -Ithird_party/pocketfft \
+            -c crates/codegen/src/zapfft.cpp -o fft_backend.o
+          g++ fft_runtime.o fft_backend.o -o zapfft_test.exe
+          ./zapfft_test.exe
+
   # Windows front-end crates (ticket #199 / A5). BEST-EFFORT (`continue-on-error`):
   # the portable compiler crates (syntax/sema/ir/mono/pkg/driver; no LLVM, no C
   # runtime link) build and test on a native Windows host. The A4 Path::join

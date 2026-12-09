@@ -1,10 +1,7 @@
 # claim: ARR-21
 # SPEC §15 (#929): `import fft` — FFTs over numeric arrays, vendored PocketFFT.
-# fft/ifft (last axis), fft2/ifft2 (last two), fftn/ifftn (all axes) return
-# complex arrays; rfft -> complex half spectrum (1-D), irfft -> real array;
-# fftfreq/rfftfreq -> f64 sample frequencies. Optional norm= (backward default /
-# ortho / forward); irfft takes n=, the freq helpers d=. Transforms of a 4-point
-# impulse/constant are exact (±1/±i twiddles).
+# This case pins default axes, normalization, and exact 4-point values.
+# The combined array golden covers axis/shape selection and the extended API.
 import fft
 
 def main():

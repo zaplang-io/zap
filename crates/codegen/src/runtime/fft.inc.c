@@ -11,6 +11,8 @@ static _Noreturn void zap_fft_err(const char *m) {
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     abort();
 }
+/* Computed strings reach this parser. Keep its names and codes aligned with
+ * sema's check_norm and IR lowering's norm_code for literal strings. */
 int64_t zap_fft_norm(void *mode) {
     const ZapStr *s = (const ZapStr *)mode;
     if (s->len == 8 && memcmp(s->data, "backward", 8) == 0)
@@ -36,24 +38,9 @@ typedef enum {
     ZAP_FFT_INVERSE,
     ZAP_FFT_REAL_FORWARD,
     ZAP_FFT_REAL_INVERSE,
+    ZAP_FFT_HERMITIAN_FORWARD,
+    ZAP_FFT_HERMITIAN_INVERSE,
 } ZapFftKind;
-
-#if defined(ZAP_HAVE_FFT)
-extern int zapfft_c2c(const double *in, double *out, const size_t *shape,
-                      size_t ndim, const size_t *axes, size_t naxes, int forward,
-                      double fct);
-extern int zapfft_r2c(const double *in, double *out, const size_t *shape,
-                      size_t ndim, size_t axis, int forward, double fct);
-extern int zapfft_c2r(const double *in, double *out, const size_t *shape,
-                      size_t ndim, size_t axis, int forward, double fct);
-
-static double zap_fft_norm_fct(double length, int inverse, int64_t norm) {
-    if (norm == 1)
-        return 1.0 / sqrt(length);
-    if (norm == 2)
-        return inverse ? 1.0 : 1.0 / length;
-    return inverse ? 1.0 / length : 1.0;
-}
 
 static int64_t zap_fft_axis(int64_t axis, int64_t ndim) {
     if (axis < 0)
@@ -61,12 +48,6 @@ static int64_t zap_fft_axis(int64_t axis, int64_t ndim) {
     if (axis < 0 || axis >= ndim)
         zap_fft_err("fft: axis is out of range");
     return axis;
-}
-
-static int64_t zap_fft_default_real_length(int64_t bins) {
-    if (bins < 2 || bins - 1 > INT64_MAX / 2)
-        zap_fft_err("fft: invalid default inverse-real length");
-    return 2 * (bins - 1);
 }
 
 /* Check the positive-dimension product as well as the actual element count:
@@ -93,6 +74,29 @@ static ZapArray *zap_fft_array(const int64_t *dims, int64_t ndim, int64_t dtype)
     for (int64_t i = 0; i < ndim; ++i)
         zap_array_set_dim(result, i, dims[i]);
     return result;
+}
+
+#if defined(ZAP_HAVE_FFT)
+extern int zapfft_c2c(const double *in, double *out, const size_t *shape,
+                      size_t ndim, const size_t *axes, size_t naxes, int forward,
+                      double fct);
+extern int zapfft_r2c(const double *in, double *out, const size_t *shape,
+                      size_t ndim, size_t axis, int forward, double fct);
+extern int zapfft_c2r(const double *in, double *out, const size_t *shape,
+                      size_t ndim, size_t axis, int forward, double fct);
+
+static double zap_fft_norm_fct(double length, int inverse, int64_t norm) {
+    if (norm == 1)
+        return 1.0 / sqrt(length);
+    if (norm == 2)
+        return inverse ? 1.0 : 1.0 / length;
+    return inverse ? 1.0 / length : 1.0;
+}
+
+static int64_t zap_fft_default_real_length(int64_t bins) {
+    if (bins < 2 || bins - 1 > INT64_MAX / 2)
+        zap_fft_err("fft: invalid default inverse-real length");
+    return 2 * (bins - 1);
 }
 
 /* The backend consumes a contiguous array with exactly the requested input
@@ -135,9 +139,10 @@ static const double *zap_fft_input(const ZapArray *a, int64_t axis,
 
 static ZapArray *zap_fft_along(ZapArray *a, int64_t n, int64_t axis,
                                int64_t norm, ZapFftKind kind, int owns_input) {
-    const int r2c = kind == ZAP_FFT_REAL_FORWARD;
-    const int c2r = kind == ZAP_FFT_REAL_INVERSE;
-    const int inverse = kind == ZAP_FFT_INVERSE || c2r;
+    const int r2c = kind == ZAP_FFT_REAL_FORWARD || kind == ZAP_FFT_HERMITIAN_INVERSE;
+    const int c2r = kind == ZAP_FFT_REAL_INVERSE || kind == ZAP_FFT_HERMITIAN_FORWARD;
+    const int inverse = kind == ZAP_FFT_INVERSE || kind == ZAP_FFT_REAL_INVERSE ||
+                        kind == ZAP_FFT_HERMITIAN_INVERSE;
     const int64_t input_size = c2r ? n / 2 + 1 : n;
     const int64_t output_size = r2c ? n / 2 + 1 : n;
     const int64_t input_dtype = r2c ? DTYPE_F64 : DTYPE_COMPLEX;
@@ -180,7 +185,7 @@ void *zap_fft_1d(void *ap, int64_t n, int64_t has_n, int64_t axis,
     axis = zap_fft_axis(axis, a->ndim);
     if (!has_n) {
         n = a->dims[axis];
-        if (kind == ZAP_FFT_REAL_INVERSE)
+        if (kind == ZAP_FFT_REAL_INVERSE || kind == ZAP_FFT_HERMITIAN_FORWARD)
             n = zap_fft_default_real_length(n);
     }
     return zap_fft_along(a, n, axis, norm, (ZapFftKind)kind, 0);
@@ -200,6 +205,9 @@ void *zap_fft_nd(void *ap, const ZapList *sizes, const ZapList *axes,
 #if defined(ZAP_HAVE_FFT)
     ZapArray *a = zap_array_contig(ap);
     int64_t steps = axes ? axes->len : default_two ? 2 : sizes ? sizes->len : a->ndim;
+    int real = kind == ZAP_FFT_REAL_FORWARD || kind == ZAP_FFT_REAL_INVERSE;
+    if (real && !steps)
+        zap_fft_err("fft: a real N-D transform requires an axis");
     if (sizes && sizes->len != steps)
         zap_fft_err("fft: s and axes must have the same length");
     if (!axes && steps > a->ndim)
@@ -213,6 +221,8 @@ void *zap_fft_nd(void *ap, const ZapList *sizes, const ZapList *axes,
     for (int64_t i = 0; i < steps; ++i) {
         int64_t axis = zap_fft_axis(axes ? axes->data[i] : a->ndim - steps + i, a->ndim);
         int64_t n = sizes && sizes->data[i] != -1 ? sizes->data[i] : a->dims[axis];
+        if (!sizes && kind == ZAP_FFT_REAL_INVERSE && i == steps - 1)
+            n = zap_fft_default_real_length(n);
         zap_fft_check_length(n, 1);
         resolved_axes[i] = axis;
         lengths[i] = n;
@@ -227,6 +237,22 @@ void *zap_fft_nd(void *ap, const ZapList *sizes, const ZapList *axes,
             zap_cx_load(a, i, &data[2 * i], &data[2 * i + 1]);
         return result;
     }
+    if (real) {
+        /* NumPy treats the last listed axis as the real axis, even when
+         * repeated axes make the order observable. */
+        int64_t last = steps - 1;
+        if (kind == ZAP_FFT_REAL_FORWARD)
+            a = zap_fft_along(a, lengths[last], resolved_axes[last], norm,
+                              ZAP_FFT_REAL_FORWARD, 0);
+        ZapFftKind complex_kind = kind == ZAP_FFT_REAL_FORWARD ? ZAP_FFT_FORWARD : ZAP_FFT_INVERSE;
+        for (int64_t i = 0; i < last; ++i)
+            a = zap_fft_along(a, lengths[i], resolved_axes[i], norm, complex_kind,
+                              i > 0 || kind == ZAP_FFT_REAL_FORWARD);
+        if (kind == ZAP_FFT_REAL_INVERSE)
+            a = zap_fft_along(a, lengths[last], resolved_axes[last], norm,
+                              ZAP_FFT_REAL_INVERSE, 0);
+        return a;
+    }
     for (int64_t i = steps; i-- > 0;)
         a = zap_fft_along(a, lengths[i], resolved_axes[i], norm, (ZapFftKind)kind, i < steps - 1);
     return a;
@@ -239,6 +265,47 @@ void *zap_fft_nd(void *ap, const ZapList *sizes, const ZapList *axes,
     (void)kind;
     zap_fft_err("fft requires the FFT backend (this build has none)");
 #endif
+}
+
+/* Roll the selected axes by half their length. Work in element coordinates
+ * and copy raw bytes so every dtype (including integer and complex) is exact. */
+void *zap_fft_shift(void *ap, const ZapList *axes, int64_t inverse) {
+    ZapArray *a = zap_array_contig(ap);
+    int64_t ndim = a->ndim;
+    int64_t *offsets = zap_buf((size_t)ndim * sizeof(*offsets));
+    memset(offsets, 0, (size_t)ndim * sizeof(*offsets));
+    for (int64_t i = 0, n = axes ? axes->len : ndim; i < n; ++i) {
+        int64_t axis = axes ? zap_fft_axis(axes->data[i], ndim) : i;
+        int64_t size = a->dims[axis];
+        int64_t half = size / 2;
+        int64_t shift = inverse && half ? size - half : half;
+        int64_t room = size - offsets[axis];
+        offsets[axis] = shift < room ? offsets[axis] + shift : shift - room;
+    }
+
+    ZapArray *result = zap_fft_array(a->dims, ndim, a->dtype);
+    int64_t count = zap_array_count_of(result);
+    if (!count)
+        return result;
+    size_t elem = zap_array_elem_size(a->dtype);
+    const char *input = (const char *)a->data + (size_t)a->off * elem;
+    char *out = result->data;
+    for (int64_t dst = 0; dst < count; ++dst) {
+        int64_t position = dst;
+        int64_t stride = 1;
+        int64_t src = 0;
+        for (int64_t k = ndim; k-- > 0;) {
+            int64_t size = a->dims[k];
+            int64_t coord = position % size;
+            int64_t offset = offsets[k];
+            coord = coord >= offset ? coord - offset : size - (offset - coord);
+            src += coord * stride;
+            stride *= size;
+            position /= size;
+        }
+        memcpy(out + (size_t)dst * elem, input + (size_t)src * elem, elem);
+    }
+    return result;
 }
 
 /* Sample frequencies — pure arithmetic, no backend. fftfreq: n bins, the
@@ -268,4 +335,3 @@ void *zap_fft_rfftfreq(int64_t n, double d) {
         arr_store_f(res, i, (double)i * val);
     return res;
 }
-
