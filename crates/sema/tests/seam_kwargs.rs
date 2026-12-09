@@ -4508,3 +4508,32 @@ fn fft_rejects_invalid_bindings_at_the_call_site() {
         );
     }
 }
+
+#[test]
+fn fft_checks_array_length_and_spacing_types() {
+    for call in [
+        "fft([1.0, 2.0])",
+        "ifft(5)",
+        "fft2(\"abc\")",
+        "ifft2(None)",
+        "fftn((1.0, 2.0))",
+        "ifftn(False)",
+        "rfft(array[f64]([1.0]), norm=b\"ortho\")",
+        "irfft(a, n=4.7)",
+        "fftfreq(4.7)",
+        "rfftfreq(n=\"4\")",
+        "fftfreq(None)",
+        "rfftfreq(4, d=complex(1.0))",
+        "fftfreq(4, d=None)",
+    ] {
+        assert_code(&fft_program(call), "ZAP4024");
+    }
+    for dtype in [
+        "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "complex",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto a = array[{dtype}]([])\n    auto x = fft.fft(a)\n    auto y = fft.irfft(x, n=None)\n"
+        )));
+    }
+    assert_ok(&fft_program("fftfreq(n=uint32(4), d=int16(2))"));
+}

@@ -6,14 +6,15 @@ use zapc_syntax::seam_sigs::seam_method_params;
 use zapc_syntax::span::Span;
 
 use super::{check_seam_arity, ModuleCheck};
-use crate::{expr_span, Checker, Ty};
+use crate::{expr_span, Checker, Dtype, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "fft", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     let params = seam_method_params("fft", method)?;
     check_seam_arity(checker, "fft", method, args.len(), 1, params.len(), span);
-    for (index, arg) in args.iter().enumerate() {
+    let mut rank = None;
+    for (arg, param) in args.iter().zip(params) {
         if !matches!(arg.spread, ArgSpread::None) {
             checker.error(
                 ErrorCode::ZAP4023,
@@ -22,11 +23,64 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
         }
         let ty = checker.infer(&arg.value);
-        if params.get(index) == Some(&"norm") {
-            check_norm(checker, method, &arg.value, &ty);
+        let is_none = matches!(arg.value, Expr::None(_));
+        let (valid, expected) = match *param {
+            "a" => {
+                if let Ty::Array(_, nd) = ty {
+                    rank = nd;
+                }
+                (
+                    !is_none && matches!(ty, Ty::Array(..) | Ty::Unknown),
+                    "a numeric array",
+                )
+            }
+            "n" => {
+                let optional = method == "irfft";
+                let valid = if is_none {
+                    optional
+                } else {
+                    fits_i64(&ty) || ty == Ty::Unknown
+                };
+                (
+                    valid,
+                    if optional {
+                        "an int64-compatible integer or None"
+                    } else {
+                        "an int64-compatible integer"
+                    },
+                )
+            }
+            "d" => (
+                !is_none && (ty == Ty::Unknown || (ty.is_numeric() && ty != Ty::Complex)),
+                "a real number",
+            ),
+            "norm" => {
+                check_norm(checker, method, &arg.value, &ty);
+                continue;
+            }
+            _ => unreachable!("FFT signature parameter"),
+        };
+        if !valid {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!("fft.{method}() {param} expects {expected}"),
+                expr_span(&arg.value),
+            );
         }
     }
-    Some(Ty::Unknown)
+    for arg in args.iter().skip(params.len()) {
+        checker.infer(&arg.value);
+    }
+    let (dtype, rank) = match method {
+        "fftfreq" | "rfftfreq" | "irfft" => (Dtype::F64, Some(1)),
+        "rfft" => (Dtype::Complex, Some(1)),
+        _ => (Dtype::Complex, rank),
+    };
+    Some(Ty::Array(Some(dtype), rank))
+}
+
+fn fits_i64(ty: &Ty) -> bool {
+    ty.is_signed_int() || matches!(ty, Ty::UntypedInt | Ty::Uint8 | Ty::Uint16 | Ty::Uint32)
 }
 
 fn check_norm(checker: &mut Checker, method: &str, expr: &Expr, ty: &Ty) {

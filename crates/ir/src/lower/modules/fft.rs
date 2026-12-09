@@ -40,6 +40,16 @@ fn norm_code(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<Value, Low
     }
 }
 
+fn as_length(lowerer: &mut FnLower, value: Value, ty: Ty) -> Result<Value, LowerError> {
+    if !matches!(
+        ty,
+        Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32
+    ) {
+        return Err(err("fft length must lower to an int64-compatible integer"));
+    }
+    Ok(lowerer.coerce(value, ty, Ty::I64))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -52,10 +62,13 @@ fn lower(
     let (a, ty) = lowerer.expr(&first.value)?;
     let (operands, out) = match method {
         "fftfreq" | "rfftfreq" => {
-            let n = lowerer.coerce(a, ty, Ty::I64);
+            let n = as_length(lowerer, a, ty)?;
             let d = match optional(args.get(1)) {
                 Some(expr) => {
                     let (v, t) = lowerer.expr(expr)?;
+                    if !t.is_float() && t.int_width().is_none() && t != Ty::Bigint {
+                        return Err(err("fft spacing must lower to a real number"));
+                    }
                     lowerer.coerce(v, t, Ty::F64)
                 }
                 None => lowerer.fconst(Ty::F64, 1.0),
@@ -63,16 +76,15 @@ fn lower(
             (vec![n, d], Ty::Array(Dtype::F64, 1))
         }
         _ => {
-            let rank = match ty {
-                Ty::Array(_, rank) => rank,
-                _ => 1,
+            let Ty::Array(_, rank) = ty else {
+                return Err(err("fft operand must lower to an array"));
             };
             let mut operands = vec![a];
             if method == "irfft" {
                 let n = match optional(args.get(1)) {
                     Some(expr) => {
                         let (v, t) = lowerer.expr(expr)?;
-                        lowerer.coerce(v, t, Ty::I64)
+                        as_length(lowerer, v, t)?
                     }
                     None => lowerer.iconst(Ty::I64, 0),
                 };
