@@ -348,14 +348,25 @@ def main():
     print(h.name, h.digest_size, h.block_size)
 ```
 
-Streaming constructors cover MD5, SHA-1, and SHA-224/256/384/512. Choose one
-at runtime with `crypto.new(name, data=b"")` or hash a binary file in chunks
-with `crypto.file_digest(path, digest)`. Both functions accept those six
-streaming names. SHA-3, SHAKE, and BLAKE2 are available as one-shot digests.
-The two algorithm sets, `crypto.algorithms_guaranteed` and
-`crypto.algorithms_available`, list the streaming names. The free functions
-`crypto.update`, `crypto.digest`, and `crypto.hexdigest` also accept these hash
-objects. Raw digest results are
+Choose MD5, SHA-1, or SHA-224/256/384/512 at runtime with
+`crypto.new(name, data=b"")` or hash a binary file in chunks with
+`crypto.file_digest(path, digest)`. The `crypto.algorithms_guaranteed` and
+`crypto.algorithms_available` sets list those six names.
+
+`crypto.sha3_256_new`, `sha3_512_new`, `blake2b_new`, and `blake2s_new` accept
+optional initial `data` and open a streaming digest in a `with` statement.
+Finalization leaves the context usable. Use a nested `with` to open an
+independent copy.
+
+```zap
+with crypto.sha3_256_new(data=b"ab") as h:
+    with h.copy() as prefix:
+        h.update(data=b"c")
+        print(h.hexdigest(), prefix.digest().hex())
+```
+
+The free functions `crypto.update`, `crypto.digest`, and `crypto.hexdigest`
+accept both kinds of streaming hash object. Raw digest results are
 `bytes`, as are the results of `crypto.hmac_sha256_raw` and
 `crypto.random_bytes`.
 [Digest parity decision](decisions/stdlib/1933-hash-parity.md).

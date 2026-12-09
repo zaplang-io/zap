@@ -649,6 +649,8 @@ struct GenericFnInfo {
 
 struct Checker {
     sigs: HashMap<String, FnSig>,
+    /// A foreign digest can acquire an OpenSSL context only at this with head.
+    with_head: Option<Span>,
     /// Per free function, its generic surface for call-site type-parameter
     /// consistency (#1545). The stored `FnSig` (above) erases every type
     /// parameter to `Ty::Unknown`, which severs the connection between a
@@ -2137,6 +2139,7 @@ impl Checker {
     fn new() -> Checker {
         Checker {
             sigs: HashMap::new(),
+            with_head: None,
             generic_fns: HashMap::new(),
             user_types: HashSet::new(),
             enums: HashMap::new(),
@@ -8714,14 +8717,26 @@ impl Checker {
                     // head (`mt == Pin`) so a non-pin manager — even one whose
                     // argument contains a nested `pin(...)` — never mis-records.
                     self.pin_operand_dtype = None;
+                    let head = self.with_head.replace(expr_span(&it.expr));
                     let mt = self.infer(&it.expr);
+                    self.with_head = head;
                     let pinned_dtype = self.pin_operand_dtype.take();
+                    if mt == modules::crypto::SCOPED_HASH_CTX {
+                        self.error(
+                            ErrorCode::ZAP5128,
+                            "use h.copy() in a with statement to open a new scope for an existing hash",
+                            it.span,
+                        );
+                    }
                     if let Some(a) = &it.alias {
-                        let bind_ty = self
-                            .struct_info(&mt)
-                            .and_then(|si| si.methods.get("__enter__"))
-                            .map(|sig| sig.ret.clone())
-                            .unwrap_or(Ty::Unknown);
+                        let bind_ty = if mt == modules::crypto::HASH_SCOPE {
+                            modules::crypto::SCOPED_HASH_CTX
+                        } else {
+                            self.struct_info(&mt)
+                                .and_then(|si| si.methods.get("__enter__"))
+                                .map(|sig| sig.ret.clone())
+                                .unwrap_or(Ty::Unknown)
+                        };
                         let is_pin_alias =
                             is_pin_with_head(&it.expr) && matches!(&mt, Ty::Named(n) if n == "Pin");
                         self.declare(a, bind_ty, it.span);
@@ -9025,8 +9040,7 @@ impl Checker {
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
-        if modules::crypto::hash_attr(name).is_some()
-            && self.infer(base) == Ty::CryptoCtx(CryptoCtxKind::Hash)
+        if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&self.infer(base))
         {
             self.error(
                 ErrorCode::ZAP4001,
@@ -10083,7 +10097,7 @@ impl Checker {
                     }
                 }
                 let b = self.infer(base);
-                if b == Ty::CryptoCtx(CryptoCtxKind::Hash) {
+                if modules::crypto::is_hash(&b) {
                     if let Some(ty) = modules::crypto::hash_attr(name) {
                         return ty;
                     }
@@ -15913,11 +15927,17 @@ impl Checker {
         // are typed precisely (e.g. `s.split(",")` is `list[str]`); a call
         // through a Python handle yields a Python handle (D-0012); anything else
         // is modeled loosely for now.
-        if let Expr::Attr { base, name, span } = callee {
+        if let Expr::Attr {
+            base,
+            name,
+            span: attr_span,
+        } = callee
+        {
             let bt = self.infer(base);
-            if bt == Ty::CryptoCtx(CryptoCtxKind::Hash) {
-                return modules::crypto::check_hash_method(self, name, args, *span);
+            if modules::crypto::is_hash(&bt) {
+                return modules::crypto::check_hash_method(self, &bt, name, args, span);
             }
+            let span = attr_span;
             if modules::random::is_random_instance(&bt) {
                 return modules::random::check_random_method(self, name, args, *span);
             }

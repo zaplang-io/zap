@@ -8,6 +8,7 @@
 //! type-checked these calls.
 
 use zapc_syntax::ast;
+use zapc_syntax::seam_sigs::scoped_hash_evp_name;
 
 use super::support::{call_bool, call_ret, call_void, lower_digest_data};
 use super::{ModuleConst, ModuleLower};
@@ -55,7 +56,11 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         "zap_crypto_hash_copy" | "zap_crypto_new_named" | "zap_crypto_file_digest" => {
             Ty::Struct(lowerer.ctx.hash_ctx_sid)
         }
+        "zap_crypto_evp_hash_open" | "zap_crypto_evp_hash_copy" => {
+            Ty::Struct(lowerer.ctx.scoped_hash_ctx_sid)
+        }
         "zap_crypto_digest"
+        | "zap_crypto_evp_hash_digest"
         | "zap_crypto_hmac_sha256_raw"
         | "zap_crypto_rsa_sha1_sign"
         | "zap_crypto_rsa_sha256_sign"
@@ -110,7 +115,9 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_key_kind"
         | "zap_crypto_key_curve"
         | "zap_base64_encode"
-        | "zap_crypto_hash_name" => Ty::Ptr,
+        | "zap_crypto_hash_name"
+        | "zap_crypto_evp_hash_name"
+        | "zap_crypto_evp_hash_hexdigest" => Ty::Ptr,
         "zap_crypto_rsa_sha256_verify"
         | "zap_crypto_rsa_sha384_verify"
         | "zap_crypto_rsa_sha512_verify"
@@ -124,10 +131,12 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_constant_time_eq" => Ty::I1,
         "zap_crypto_hash_digest_size"
         | "zap_crypto_hash_block_size"
+        | "zap_crypto_evp_hash_digest_size"
+        | "zap_crypto_evp_hash_block_size"
         | "zap_crypto_key_bits"
         | "zap_crypto_key_is_private"
         | "zap_crypto_randbelow" => Ty::I64,
-        "zap_crypto_update" | "zap_crypto_hmac_update" => Ty::Void,
+        "zap_crypto_update" | "zap_crypto_evp_hash_update" | "zap_crypto_hmac_update" => Ty::Void,
         _ => return Err(err("unknown crypto runtime symbol in result-type table")),
     })
 }
@@ -181,6 +190,14 @@ fn call_crypto(
             | "zap_crypto_hash_name"
             | "zap_crypto_hash_digest_size"
             | "zap_crypto_hash_block_size"
+            | "zap_crypto_evp_hash_open"
+            | "zap_crypto_evp_hash_copy"
+            | "zap_crypto_evp_hash_update"
+            | "zap_crypto_evp_hash_digest"
+            | "zap_crypto_evp_hash_hexdigest"
+            | "zap_crypto_evp_hash_name"
+            | "zap_crypto_evp_hash_digest_size"
+            | "zap_crypto_evp_hash_block_size"
             | "zap_crypto_update"
             | "zap_crypto_hexdigest"
             | "zap_crypto_digest"
@@ -213,20 +230,16 @@ fn call_crypto(
 pub(in crate::lower) fn lower_hash_attr(
     lowerer: &mut FnLower,
     handle: Value,
+    ty: Ty,
     name: &str,
 ) -> Result<(Value, Ty), LowerError> {
-    let symbol = match name {
-        "name" => "zap_crypto_hash_name",
-        "digest_size" => "zap_crypto_hash_digest_size",
-        "block_size" => "zap_crypto_hash_block_size",
-        _ => return Err(err("unknown hash attribute")),
-    };
-    call_crypto(lowerer, symbol, vec![handle])
+    call_hash(lowerer, ty, name, vec![handle])
 }
 
 pub(in crate::lower) fn lower_hash_method(
     lowerer: &mut FnLower,
     handle: Value,
+    ty: Ty,
     name: &str,
     args: &[ast::Arg],
 ) -> Result<(Value, Ty), LowerError> {
@@ -238,18 +251,42 @@ pub(in crate::lower) fn lower_hash_method(
             return Err(err("Hash.update requires data"));
         };
         let data = lower_digest_data(lowerer, data)?;
-        return call_crypto(lowerer, "zap_crypto_update", vec![handle, data]);
+        return call_hash(lowerer, ty, name, vec![handle, data]);
     }
     if !args.is_empty() {
         return Err(err("hash method takes no arguments"));
     }
-    let symbol = match name {
-        "digest" => "zap_crypto_digest",
-        "hexdigest" => "zap_crypto_hexdigest",
-        "copy" => "zap_crypto_hash_copy",
-        _ => return Err(err("unknown hash method")),
+    call_hash(lowerer, ty, name, vec![handle])
+}
+
+fn call_hash(
+    lowerer: &mut FnLower,
+    ty: Ty,
+    name: &str,
+    args: Vec<Value>,
+) -> Result<(Value, Ty), LowerError> {
+    let (portable, scoped) = match name {
+        "update" => ("zap_crypto_update", "zap_crypto_evp_hash_update"),
+        "digest" => ("zap_crypto_digest", "zap_crypto_evp_hash_digest"),
+        "hexdigest" => ("zap_crypto_hexdigest", "zap_crypto_evp_hash_hexdigest"),
+        "copy" => ("zap_crypto_hash_copy", "zap_crypto_evp_hash_copy"),
+        "name" => ("zap_crypto_hash_name", "zap_crypto_evp_hash_name"),
+        "digest_size" => (
+            "zap_crypto_hash_digest_size",
+            "zap_crypto_evp_hash_digest_size",
+        ),
+        "block_size" => (
+            "zap_crypto_hash_block_size",
+            "zap_crypto_evp_hash_block_size",
+        ),
+        _ => return Err(err("unknown hash operation")),
     };
-    call_crypto(lowerer, symbol, vec![handle])
+    let symbol = if ty == Ty::Struct(lowerer.ctx.scoped_hash_ctx_sid) {
+        scoped
+    } else {
+        portable
+    };
+    call_crypto(lowerer, symbol, args)
 }
 
 fn make_hash(
@@ -347,6 +384,34 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if let Some(evp_name) = scoped_hash_evp_name(method) {
+        // The atomic runtime handle keeps the Zap name as a static literal.
+        let name = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: name,
+            bytes: method.trim_end_matches("_new").as_bytes().to_vec(),
+        });
+        let evp = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: evp,
+            bytes: evp_name.as_bytes().to_vec(),
+        });
+        let data = if let Some(initial) = args.first() {
+            lower_digest_data(lowerer, initial)?
+        } else {
+            let empty = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::StrConst {
+                dest: empty,
+                bytes: Vec::new(),
+            });
+            empty
+        };
+        return Ok(Some(call_crypto(
+            lowerer,
+            "zap_crypto_evp_hash_open",
+            vec![name, evp, data],
+        )?));
+    }
     let one_shot = |m: &mut FnLower, func: &str| -> Result<Option<(Value, Ty)>, LowerError> {
         if args.len() != 1 {
             return Err(err("crypto hash one-shot takes exactly one argument"));
@@ -391,29 +456,16 @@ fn lower(
             if args.len() != 2 {
                 return Err(err("crypto.update takes exactly two arguments"));
             }
-            let (h, _) = lowerer.expr(&args[0].value)?;
+            let (h, ty) = lowerer.expr(&args[0].value)?;
             let data = lower_digest_data(lowerer, &args[1])?;
-            Ok(Some(call_crypto(
-                lowerer,
-                "zap_crypto_update",
-                vec![h, data],
-            )?))
+            Ok(Some(call_hash(lowerer, ty, method, vec![h, data])?))
         }
-        "hexdigest" => {
-            if args.len() != 1 {
-                return Err(err("crypto.hexdigest takes exactly one argument"));
-            }
-            Ok(Some(call_result1(
-                lowerer,
-                "zap_crypto_hexdigest",
-                &args[0],
-            )?))
-        }
-        "digest" => {
-            if args.len() != 1 {
-                return Err(err("crypto.digest takes exactly one argument"));
-            }
-            Ok(Some(call_result1(lowerer, "zap_crypto_digest", &args[0])?))
+        "hexdigest" | "digest" => {
+            let [arg] = args else {
+                return Err(err("crypto digest result requires one hash object"));
+            };
+            let (h, ty) = lowerer.expr(&arg.value)?;
+            Ok(Some(call_hash(lowerer, ty, method, vec![h])?))
         }
         "hmac_sha256" | "hmac_sha512" => {
             if args.len() != 2 {

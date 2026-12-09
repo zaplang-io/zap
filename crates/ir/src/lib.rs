@@ -776,6 +776,54 @@ mod tests {
     }
 
     #[test]
+    fn scoped_hash_closes_when_an_early_exit_cleanup_raises() {
+        let module = lower_ok(
+            r#"struct FailingExit:
+    def __enter__(self) -> FailingExit:
+        return self
+    def __exit__(self):
+        raise ValueError("exit")
+
+def echo_fail():
+    raise ValueError("finally")
+
+def exit_manager():
+    with crypto.sha3_256_new() as h:
+        with FailingExit():
+            return
+
+def exit_finally():
+    with crypto.blake2b_new() as h:
+        try:
+            return
+        finally:
+            echo_fail()
+
+def main():
+    pass
+"#,
+        );
+        for (name, callee) in [
+            ("exit_manager", "FailingExit____exit__"),
+            ("exit_finally", "echo_fail"),
+        ] {
+            let f = module.funcs.iter().find(|f| f.name == name).unwrap();
+            let unwind = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find_map(|inst| match inst {
+                    Inst::Invoke { func, unwind, .. } if func == callee => Some(*unwind),
+                    _ => None,
+                })
+                .expect("early-exit cleanup should unwind to the digest scope");
+            assert!(f.blocks[unwind as usize].insts.iter().any(|inst| {
+                matches!(inst, Inst::Call { func, .. } if func == "zap_crypto_evp_hash_close")
+            }));
+        }
+    }
+
+    #[test]
     fn csprng_failure_caught_by_except_oserror() {
         // Inside `try: … except OSError`, a CSPRNG-backed call is an `invoke`
         // whose unwind edge reaches the handler, and the handler dispatch tests

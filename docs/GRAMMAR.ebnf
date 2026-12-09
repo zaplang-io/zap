@@ -31,6 +31,10 @@
    h.block_size, h.name) and crypto.algorithms_available / algorithms_guaranteed
    use ordinary attribute access. No new productions are needed.
 
+   Scoped digest constructors (#795) and copies use the existing with_item
+   production, for example with crypto.sha3_256_new(data=b"ab") as h: and
+   with h.copy() as branch:. Sema checks that each call opens a with item.
+
    OS seam signatures use the existing call and attribute productions.
    os.getenv(key [, default]), os.mkdir(path [, mode]), os.listdir([path]),
    os.makedirs(name [, mode, exist_ok]), and os.walk(top [, topdown, followlinks])

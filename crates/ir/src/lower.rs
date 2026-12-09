@@ -417,6 +417,7 @@ struct StructCtx {
     /// Nominal reference type for opaque C-owned hash contexts. Its payload
     /// layout is defined and accessed only in the runtime.
     hash_ctx_sid: u32,
+    scoped_hash_ctx_sid: u32,
     random_generator_sid: u32,
     random_state_sid: u32,
     random_instance_sid: u32,
@@ -1464,6 +1465,8 @@ pub fn lower_module_opts_with_types_located(
     names.push("$type".to_string());
     let hash_ctx_sid = names.len() as u32;
     names.push("$crypto_hash".to_string());
+    let scoped_hash_ctx_sid = names.len() as u32;
+    names.push("$crypto_scoped_hash".to_string());
     let random_generator_sid = names.len() as u32;
     names.push("$random_generator".to_string());
     let random_state_sid = names.len() as u32;
@@ -2139,6 +2142,7 @@ pub fn lower_module_opts_with_types_located(
         any_sid,
         type_sid,
         hash_ctx_sid,
+        scoped_hash_ctx_sid,
         random_generator_sid,
         random_state_sid,
         random_instance_sid,
@@ -8146,9 +8150,13 @@ enum Cleanup {
         mgr_sid: u32,
         exit_fn: String,
         field_exits: Vec<(u32, u32, String)>,
+        unwind_depth: usize,
     },
     /// A `try ... finally`: re-lower the `finally` block.
-    Finally(ast::Block),
+    Finally {
+        block: ast::Block,
+        unwind_depth: usize,
+    },
     /// Balance a landing-pad `__cxa_begin_catch` on a structured early exit.
     EndCatch,
     /// Leaving a structured concurrency region cancels and awaits its children.
@@ -8441,12 +8449,8 @@ impl<'a> FnLower<'a> {
     /// (I#185, D-0069). Run on the structured early-exit paths so `__exit__` /
     /// `finally` still execute before a `return`/`break`/`continue`.
     ///
-    /// `landing_pads` is cleared for the duration, so a cleanup call here is a
-    /// plain `Call` rather than an `Invoke` back into its own (or a sibling's)
-    /// landing pad — which would double-run the cleanup. v1 consequence: if a
-    /// cleanup *itself* raises on an early-exit path it propagates without
-    /// running the remaining pending cleanups (lock/file `__exit__` never raise,
-    /// so the motivating cases are unaffected; full chaining is a follow-up).
+    /// A throwing cleanup uses the landing pads surrounding its scope, so an
+    /// exception reaches an outer manager or handler and skips its own pad.
     /// While running entry `i` only the strictly-outer entries stay active, so a
     /// nested early exit inside a `finally` runs the outer cleanups correctly; if
     /// a cleanup diverts control (e.g. a `return` inside a `finally`) the walk
@@ -8461,19 +8465,30 @@ impl<'a> FnLower<'a> {
         while i > down_to {
             i -= 1;
             self.cleanups.truncate(i);
+            let unwind_depth = match &saved[i] {
+                Cleanup::WithExit { unwind_depth, .. } | Cleanup::Finally { unwind_depth, .. } => {
+                    *unwind_depth
+                }
+                _ => 0,
+            };
+            let outer_landing_pads = saved_lps
+                .get(..unwind_depth)
+                .ok_or_else(|| err("cleanup unwind depth exceeds the active landing-pad stack"))?;
+            self.landing_pads.clear();
+            self.landing_pads.extend_from_slice(outer_landing_pads);
             match &saved[i] {
                 Cleanup::WithExit {
                     mgr,
                     mgr_sid,
                     exit_fn,
                     field_exits,
+                    ..
                 } => {
                     let (mgr, mgr_sid, exit_fn, field_exits) =
                         (*mgr, *mgr_sid, exit_fn.clone(), field_exits.clone());
-                    self.throwing_call(None, &exit_fn, vec![mgr]);
-                    self.emit_scoped_field_teardown(mgr, mgr_sid, &field_exits);
+                    self.emit_with_exit(mgr, mgr_sid, &exit_fn, &field_exits);
                 }
-                Cleanup::Finally(block) => {
+                Cleanup::Finally { block, .. } => {
                     let block = block.clone();
                     self.lower_block(&block)?;
                 }
@@ -8507,6 +8522,25 @@ impl<'a> FnLower<'a> {
         self.cleanups = saved;
         self.landing_pads = saved_lps;
         Ok(())
+    }
+
+    fn emit_with_exit(
+        &mut self,
+        mgr: Value,
+        sid: u32,
+        exit_fn: &str,
+        field_exits: &[(u32, u32, String)],
+    ) {
+        if sid == self.ctx.scoped_hash_ctx_sid {
+            self.emit(Inst::Call {
+                dest: None,
+                func: exit_fn.to_string(),
+                args: vec![mgr],
+            });
+        } else {
+            self.throwing_call(None, exit_fn, vec![mgr]);
+            self.emit_scoped_field_teardown(mgr, sid, field_exits);
+        }
     }
 
     /// `@scoped` auto-teardown drop-glue (#876, D-0159): for a `with` manager that
@@ -11238,8 +11272,10 @@ impl<'a> FnLower<'a> {
                 // the `$type` layout has no user-visible `name` field. Sema admits
                 // only `.name` on a handle, so any other attribute is unreachable
                 // here; guard on the name regardless.
-                if bty == Ty::Struct(self.ctx.hash_ctx_sid) {
-                    return modules::crypto::lower_hash_attr(self, bv, name);
+                if bty == Ty::Struct(self.ctx.hash_ctx_sid)
+                    || bty == Ty::Struct(self.ctx.scoped_hash_ctx_sid)
+                {
+                    return modules::crypto::lower_hash_attr(self, bv, bty, name);
                 }
                 if bty == Ty::Struct(self.ctx.type_sid) && name == "name" {
                     let desc = self.type_handle_desc(bv);
@@ -13564,8 +13600,10 @@ impl<'a> FnLower<'a> {
             if bty == Ty::Complex && matches!(name.as_str(), "conjugate" | "conj" | "angle") {
                 return self.lower_complex_method(recv, name, args);
             }
-            if bty == Ty::Struct(self.ctx.hash_ctx_sid) {
-                return modules::crypto::lower_hash_method(self, recv, name, args);
+            if bty == Ty::Struct(self.ctx.hash_ctx_sid)
+                || bty == Ty::Struct(self.ctx.scoped_hash_ctx_sid)
+            {
+                return modules::crypto::lower_hash_method(self, recv, bty, name, args);
             }
             if bty == Ty::Struct(self.ctx.random_instance_sid)
                 || bty == Ty::Struct(self.ctx.random_system_sid)
