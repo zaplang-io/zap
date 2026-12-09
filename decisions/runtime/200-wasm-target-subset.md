@@ -34,21 +34,40 @@ Area B.
    clear "not supported on wasm v1" error** (compile-time diagnostic where
    statically detectable; never a silent miscompile). Signals, preemption,
    fault handlers, the M:N scheduler/monitor thread, and `--race` are compiled
-   out / N/A. The full ✅/🚫/⛔️ matrix is §5 of the RFC.
+   out / N/A. The full ✅/🚫/⛔️ matrix is §5 of the RFC. **Coroutines are
+   trapped in v1 but are a committed goal, not abandoned:** v1 ships the
+   collector port with coroutine entry points trapping; proper coroutines
+   (compiler/runtime stack machinery via the A1-style wasm context-switch seam —
+   Asyncify or the stack-switching proposal) land as the next milestone on top
+   of the already-shipped shadow-stack collector. Synchronous fork-only `spawn`
+   is explicitly **not** the plan (it would silently change concurrency
+   semantics); the goal is real coroutines.
 
-3. **GC model — ⚠️ PROPOSED, NEEDS MAINTAINER SIGN-OFF.** Neither native
-   collector ports: Boehm's conservative stack scan and precise Immix's
-   stack-map walk both need to enumerate roots on the native stack, but on wasm
-   the value stack and wasm *locals* are engine-private and unaddressable in
-   linear memory. Recommended path: **v1 = a bump-and-leak linear-memory
-   allocator** (no reclamation — trivially correct, requires zero codegen root
-   discipline, leaves native codegen byte-for-byte unaffected), with **v2 = a
-   precise shadow-stack collector** (roots spilled to a linear-memory root stack
-   at each safepoint/alloc, enabling moving/Immix-style reclamation). This is an
-   irreversible collector-model choice on par with the arena/collector PRs that
-   required sign-off; it is recorded Proposed until the maintainer confirms
-   bump-and-leak is acceptable for v1 (vs requiring a reclaiming collector from
-   the start).
+3. **GC model — ⚠️ PROPOSED, NEEDS MAINTAINER SIGN-OFF. Direction (updated after
+   reading the collector): port Zap's existing precise shadow-stack Immix to
+   wasm; do NOT ship bump-and-leak.** Boehm genuinely does not port (its
+   conservative scan needs the native C stack, which is engine-private on wasm).
+   But Zap's precise moving Immix does **not** scan the native stack: it finds
+   roots precisely via a **per-coroutine shadow-stack chain** — codegen emits a
+   `ZapShadowFrame` in every function holding live GC pointers and the collector
+   walks the `prev` chain from each coroutine's saved `shadow_head`
+   (`runtime/gc.inc.c:653–663`, `:1473`) — and it obtains heap blocks via
+   `posix_memalign`/`_aligned_malloc` through the existing `zap_os_aligned_alloc`
+   platform seam, with **no mmap** (`:40–62`). On wasm, address-taken locals (the
+   `ZapShadowFrame`s) land in LLVM's linear-memory shadow stack automatically, and
+   `aligned_alloc` is backed by wasi-libc malloc over linear memory + `memory.grow`
+   — so the collector's root model and block supply port essentially unchanged.
+   The real v1 porting work is (a) **single-threading** the collector (the
+   STW handshake, `pthread` mutexes, and atomics collapse to a trivial inline
+   collect-at-safepoint with one mutator and no `wasi-threads` in v1), and (b) the
+   A1-style **wasm context-switch seam** for coroutines (Asyncify or the wasm
+   stack-switching proposal) — the same thin seam Windows already re-implemented
+   for its fibers. Bump-and-leak is **rejected**: it never reclaims (fatal for the
+   long-running coroutine/server programs that are the point of coroutines) and
+   gives none of the root infrastructure coroutines need. This remains an
+   irreversible collector-model choice recorded Proposed until the maintainer
+   confirms the "port the existing shadow-stack Immix, single-threaded for v1"
+   direction.
 
 4. **Exceptions (sub-decision, also Proposed).** Target the wasm EH proposal
    (`-fwasm-exceptions`, engine-gated) for `try`/`except`/`raise` and the
@@ -67,22 +86,34 @@ Area B.
   pthreads, `epoll`, signals, or sockets, so the entire concurrency/signals/
   netpoller substrate is physically unavailable for v1. Trapping (loudly) rather
   than silently degrading preserves correctness and sets honest expectations.
-- **Bump-and-leak for v1:** it is the only option that ships a *working,
-  provably-correct* wasm target without inventing codegen root-spill machinery,
-  and it keeps the native collectors and codegen untouched (the hard
-  constraint). The shadow-stack precise collector is the real long-term answer
-  but is the bulk of the work and an irreversible memory-model commitment, so it
-  is deferred to a signed-off v2 rather than half-built now. LLVM
-  `gc.statepoint` on wasm is too immature to rely on.
+- **Port the existing shadow-stack Immix, not bump-and-leak:** the RFC's first
+  draft recommended bump-and-leak on the premise that "precise Immix assumes a
+  native stack." Reading `runtime/gc.inc.c` showed that premise is false for Zap:
+  the collector is already precise *and* shadow-stack-based *and* malloc-backed,
+  i.e. already in the shape wasm needs. Porting it reuses Zap's entire root
+  machinery (no new root-spill codegen to invent — codegen already emits the
+  shadow frames for the native precise build), gives real reclamation, and
+  produces exactly the root infrastructure coroutines require. Bump-and-leak
+  would discard reclamation (unusable for long-running coroutine/server programs)
+  and build toward nothing. Since the user has chosen proper coroutines
+  (compiler/runtime stack machinery) as the goal, the shadow-stack collector is
+  not a deferred luxury — it is the prerequisite, so v1 pays for the port up
+  front. LLVM `gc.statepoint` is not needed (Zap never used it; the shadow stack
+  is its root model).
 
 ## Consequences
 
 - **Gates B2 (#201) and B3 (#202).** B2 threads a `wasm32-*` triple through
   codegen additively (overlapping C1 #203's explicit `--target`/`TargetMachine`
-  plumbing — WASM is inherently a cross-compile), implements the signed-off v1
-  collector behind the triple, and must keep every native target byte-for-byte
-  unaffected. B3 is the single-threaded `zaprt` subset with the WASI shims and
-  the concurrency traps.
+  plumbing — WASM is inherently a cross-compile) and ports the precise
+  shadow-stack Immix behind the triple: back `zap_os_aligned_alloc` with the
+  wasm `aligned_alloc` arm, `#ifdef` the `pthread`/atomics/STW-handshake machinery
+  down to single-threaded inline collection, keep evacuation (it is already
+  precise). All of this is triple-/`cfg`-gated so every native target stays
+  byte-for-byte unaffected. B3 is the single-threaded `zaprt` subset with the
+  WASI shims; coroutine entry points trap in v1, with the A1-style wasm
+  context-switch seam (real coroutines) as the next milestone on top of the
+  shipped collector.
 - **ABI:** wasm32 is ILP32 (32-bit pointers); codegen already drives layout from
   `TargetData`, so the layout flows through once the triple is threaded in.
   Audit `zaprt.c` for 64-bit-pointer assumptions and the Unix `Signal`
@@ -91,9 +122,13 @@ Area B.
   `wasm-ld`/`wasmtime` in the current environment; standing up the toolchain and
   a `wasm32-wasi`-compile-and-run CI job is part of B2/B3, scaffolded
   failing-first. Until then, wasm execution is not end-to-end verified.
-- **Held pending sign-off:** B2's collector implementation and B3 do not land
-  until the §Decision GC model is confirmed. The decision does not touch any
-  native collector, scheduler, or codegen path.
+- **Held pending sign-off:** B2's collector port and B3 do not land until the
+  §Decision GC direction is confirmed. The port is additive and triple-gated: it
+  does not touch the native collector, scheduler, or codegen path.
+- **Coroutines are a committed goal.** The collector choice is driven by it: the
+  shadow-stack Immix is the GC that makes suspended-coroutine roots scannable in
+  linear memory, so real coroutines (via the wasm context-switch seam) are an
+  incremental addition on top of it rather than a GC rewrite.
 
 <!-- Related: design/0016 Area B; C1 #203 (target triples); #1489 null-deref,
 #1566 catchable errors (exception surface); ticket #48 (TargetData-driven
