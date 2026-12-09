@@ -2088,6 +2088,85 @@ static SSL *zap_tls_dial_raw(void *host_, int64_t port, int verify, SSL_CTX **ou
     return zap_tls_dial_raw_impl(host_, NULL, port, verify, 0, NULL, out_ctx, out_fd, out_pd);
 }
 
+/* Run a client TLS handshake over an ALREADY-CONNECTED fd/pd (#2367): the second
+ * half of zap_tls_dial_raw_impl, used after an HTTP proxy CONNECT tunnel is open
+ * to the target. `hz` is the target hostname (SNI + verification). On success
+ * returns the SSL* and sets *out_ctx; on failure it closes fd/pd and raises. */
+static SSL *zap_tls_handshake_over_fd(const char *hz, int fd, void *pd, int verify,
+                                      int64_t deadline_ns, SSL_CTX *ext_ctx, SSL_CTX **out_ctx) {
+    SSL_CTX *ctx;
+    if (ext_ctx) {
+        SSL_CTX_up_ref(ext_ctx); /* own ref; freed on failure or at conn close */
+        ctx = ext_ctx;
+    } else {
+        ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            zap_sock_shutdown(fd, pd);
+            zap_net_panic("tls: SSL_CTX_new failed");
+            return NULL;
+        }
+        (void)SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+        if (verify) {
+            SSL_CTX_set_default_verify_paths(ctx);
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        } else {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
+        }
+    }
+    SSL *ssl = SSL_new(ctx);
+    if (!ssl) {
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_net_panic("tls: SSL_new failed");
+        return NULL;
+    }
+    if (!zap_tls_set_fd(ssl, fd)) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_net_panic("tls: socket BIO initialization failed");
+        return NULL;
+    }
+    (void)SSL_set_tlsext_host_name(ssl, hz);
+    if (verify) {
+        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        (void)SSL_set1_host(ssl, hz);
+    }
+    SSL_set_connect_state(ssl);
+    for (;;) {
+        int status = zap_io_status(pd, deadline_ns);
+        if (status) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            zap_sock_shutdown(fd, pd);
+            zap_io_panic(status, "tls: handshake failed");
+            return NULL;
+        }
+        int r = SSL_connect(ssl);
+        if (r == 1) {
+            break;
+        }
+        int w = zap_tls_want2(ssl, r, fd, pd, deadline_ns);
+        if (w == 0) {
+            continue;
+        }
+        if (w == -4 || w == -5) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            zap_sock_shutdown(fd, pd);
+            zap_io_panic(w == -4 ? -3 : -2, "tls: handshake failed");
+            return NULL;
+        }
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_net_panic("tls: handshake failed over proxy tunnel");
+        return NULL;
+    }
+    *out_ctx = ctx;
+    return ssl;
+}
+
 /* Shared body of tls.connect / tls.connect_insecure: dial and wrap in a GC
  * handle built only after the handshake's last park. */
 static void *zap_tls_dial(void *host_, int64_t port, int verify) {
@@ -3254,6 +3333,13 @@ typedef struct {
     int64_t deadline_ns; /* absolute monotonic whole-request deadline (#986), 0 =
                           * unbounded (today's behavior). Bounds every read park
                           * on this connection via the fill seam below. */
+    int proxied_plain;   /* 1 when this is a PLAINTEXT connection to an HTTP proxy
+                          * (#2367): the request line then carries the absolute-form
+                          * target (http://host/path) instead of origin-form. An
+                          * https proxy uses a CONNECT tunnel and is NOT set here
+                          * (the request is origin-form inside the tunnel). 0 for a
+                          * direct connection — the default, so non-proxy dials and
+                          * every existing path are byte-for-byte unchanged. */
 } ZapHttpConn;
 
 /* Streaming body backend (zaplang-io/zap#2366); the io CB-reader composes over
@@ -4249,33 +4335,319 @@ static int zap_http_same_origin(const char *a, const char *b) {
     return same;
 }
 
-/* Dial a fresh transport for `u`, bounded by the absolute `deadline_ns`. Raises
- * (net/TLS) on failure, exactly like the one-shot client. */
+/* ---- HTTP proxy support (zaplang-io/zap#2367) ----------------------------- *
+ * A client honours HTTP_PROXY / HTTPS_PROXY (and the lowercase curl spellings)
+ * with a NO_PROXY exclusion list, matching CPython's urllib ProxyHandler. A
+ * plaintext target is reached by connecting to the proxy and sending an
+ * absolute-form request-target (`GET http://host/path`); an https target is
+ * reached by opening a CONNECT tunnel through the proxy and running TLS over it.
+ * All of this is gated on an env var being set: with none set, resolve_proxy
+ * reports "no proxy" and the dial path is byte-for-byte the pre-#2367 one. */
+
+/* ASCII case-insensitive compare of two byte ranges (no locale / header dep). */
+static int zap_http_ci_eqn(const char *a, const char *b, size_t n) {
+    for (size_t k = 0; k < n; k++) {
+        char x = a[k], y = b[k];
+        if (x >= 'A' && x <= 'Z') {
+            x = (char)(x - 'A' + 'a');
+        }
+        if (y >= 'A' && y <= 'Z') {
+            y = (char)(y - 'A' + 'a');
+        }
+        if (x != y) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Case-insensitive test whether `host` matches a single NO_PROXY entry. An entry
+ * matches the host itself or any sub-domain of it; a leading '.' on the entry is
+ * ignored; "*" matches everything. */
+static int zap_http_noproxy_entry(const char *host, const char *ent, size_t elen) {
+    while (elen > 0 && (*ent == ' ' || *ent == '\t')) {
+        ent++;
+        elen--;
+    }
+    while (elen > 0 && (ent[elen - 1] == ' ' || ent[elen - 1] == '\t')) {
+        elen--;
+    }
+    if (elen == 1 && ent[0] == '*') {
+        return 1;
+    }
+    if (elen > 0 && ent[0] == '.') {
+        ent++;
+        elen--;
+    }
+    if (elen == 0) {
+        return 0;
+    }
+    size_t hlen = strlen(host);
+    /* exact match */
+    if (hlen == elen && zap_http_ci_eqn(host, ent, elen)) {
+        return 1;
+    }
+    /* sub-domain: host ends with ".<entry>" */
+    if (hlen > elen + 1 && host[hlen - elen - 1] == '.' &&
+        zap_http_ci_eqn(host + hlen - elen, ent, elen)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Is `host` excluded from proxying by `list` (comma/space-separated)? */
+static int zap_http_noproxy_match(const char *list, const char *host) {
+    size_t i = 0, n = strlen(list);
+    while (i < n) {
+        while (i < n && (list[i] == ',' || list[i] == ' ' || list[i] == '\t')) {
+            i++;
+        }
+        size_t s = i;
+        while (i < n && list[i] != ',') {
+            i++;
+        }
+        if (i > s && zap_http_noproxy_entry(host, list + s, i - s)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Parse a proxy env value "[scheme://][user[:pass]@]host[:port][/...]" into a
+ * malloc'd host and a port (default 80). Returns 0 on success, -1 on a malformed
+ * or empty value (the caller then dials directly). */
+static int zap_http_parse_proxy(const char *var, char **host_out, long *port_out) {
+    const char *p = var;
+    const char *scheme = strstr(p, "://");
+    if (scheme) {
+        p = scheme + 3;
+    }
+    /* drop userinfo up to '@' within the authority (before the first '/'). */
+    const char *authend = p;
+    while (*authend && *authend != '/') {
+        authend++;
+    }
+    const char *at = NULL;
+    for (const char *q = p; q < authend; q++) {
+        if (*q == '@') {
+            at = q;
+        }
+    }
+    if (at) {
+        p = at + 1;
+    }
+    /* host[:port] */
+    const char *hstart = p;
+    size_t hlen;
+    long port = 80;
+    if (*p == '[') {
+        const char *close = strchr(p, ']');
+        if (!close || close >= authend) {
+            return -1;
+        }
+        hstart = p + 1;
+        hlen = (size_t)(close - hstart);
+        p = close + 1;
+    } else {
+        const char *colon = p;
+        while (colon < authend && *colon != ':') {
+            colon++;
+        }
+        hlen = (size_t)(colon - p);
+        p = colon;
+    }
+    if (hlen == 0) {
+        return -1;
+    }
+    if (p < authend && *p == ':') {
+        p++;
+        long pv = 0;
+        int any = 0;
+        while (p < authend && *p >= '0' && *p <= '9') {
+            pv = pv * 10 + (*p - '0');
+            if (pv > 65535) {
+                return -1;
+            }
+            p++;
+            any = 1;
+        }
+        if (!any || (p < authend && *p != '/')) {
+            return -1;
+        }
+        port = pv;
+    }
+    char *h = (char *)malloc(hlen + 1);
+    if (!h) {
+        return -1;
+    }
+    memcpy(h, hstart, hlen);
+    h[hlen] = '\0';
+    *host_out = h;
+    *port_out = port;
+    return 0;
+}
+
+/* Resolve the proxy for `u` from the environment. Sets *use_proxy and, when set,
+ * a malloc'd *proxy_host and *proxy_port. */
+static void zap_http_resolve_proxy(const ZapHttpUrl *u, int *use_proxy, char **proxy_host,
+                                   long *proxy_port) {
+    *use_proxy = 0;
+    *proxy_host = NULL;
+    *proxy_port = 0;
+    const char *var = getenv(u->tls ? "HTTPS_PROXY" : "HTTP_PROXY");
+    if (!var || !*var) {
+        var = getenv(u->tls ? "https_proxy" : "http_proxy");
+    }
+    if (!var || !*var) {
+        return;
+    }
+    const char *np = getenv("NO_PROXY");
+    if (!np) {
+        np = getenv("no_proxy");
+    }
+    if (np && *np && zap_http_noproxy_match(np, u->host)) {
+        return;
+    }
+    char *h = NULL;
+    long port = 80;
+    if (zap_http_parse_proxy(var, &h, &port) != 0) {
+        return; /* malformed proxy value: dial directly */
+    }
+    *use_proxy = 1;
+    *proxy_host = h;
+    *proxy_port = port;
+}
+
+/* Open a CONNECT tunnel through a plaintext proxy to `target_host:target_port`,
+ * returning the tunnelled fd/pd on success. Raises on a transport failure or a
+ * non-2xx CONNECT response (closing the socket first). */
+static void zap_http_connect_tunnel(const char *proxy_host, long proxy_port,
+                                    const char *target_host, long target_port,
+                                    int64_t deadline_ns, int *out_fd, void **out_pd) {
+    ZapStr *ph = (ZapStr *)zap_str_new(proxy_host, (int64_t)strlen(proxy_host));
+    ZapSock *conn = (ZapSock *)zap_net_connect_impl((void *)ph, proxy_port, deadline_ns, 0);
+    int fd = conn->fd;
+    void *pd = conn->pd;
+    char req[600];
+    int n = snprintf(req, sizeof req, "CONNECT %s:%ld HTTP/1.1\r\nHost: %s:%ld\r\n\r\n", target_host,
+                     target_port, target_host, target_port);
+    if (n <= 0 || (size_t)n >= sizeof req || zap_sock_send_all(fd, pd, req, (size_t)n) < 0) {
+        zap_sock_shutdown(fd, pd);
+        zap_net_panic("http: proxy CONNECT send failed");
+        return;
+    }
+    ZapDynBuf b = {NULL, 0, 0};
+    for (;;) {
+        if (b.len > 0 && zap_memfind(b.buf, b.len, "\r\n\r\n", 4)) {
+            break;
+        }
+        if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
+            zap_dyn_free(&b);
+            zap_sock_shutdown(fd, pd);
+            zap_http_proto_panic("http: proxy CONNECT response too large");
+            return;
+        }
+        ssize_t r = zap_dyn_fill(&b, fd, pd, 0, deadline_ns);
+        if (r == -2 || r == -3) {
+            zap_dyn_free(&b);
+            zap_sock_shutdown(fd, pd);
+            zap_io_panic((int)r, "http: proxy CONNECT timed out");
+            return;
+        }
+        if (r <= 0) {
+            zap_dyn_free(&b);
+            zap_sock_shutdown(fd, pd);
+            zap_http_proto_panic("http: proxy closed during CONNECT");
+            return;
+        }
+    }
+    /* status line: "HTTP/1.x SSS ..." — require a 2xx. */
+    long status = 0;
+    size_t sp = 0;
+    while (sp < b.len && b.buf[sp] != ' ') {
+        sp++;
+    }
+    sp++;
+    while (sp < b.len && b.buf[sp] >= '0' && b.buf[sp] <= '9') {
+        status = status * 10 + (b.buf[sp] - '0');
+        sp++;
+    }
+    zap_dyn_free(&b);
+    if (status < 200 || status > 299) {
+        zap_sock_shutdown(fd, pd);
+        zap_http_proto_panic("http: proxy refused CONNECT tunnel");
+        return;
+    }
+    *out_fd = fd;
+    *out_pd = pd;
+}
+
+/* Dial a fresh transport for `u`, bounded by the absolute `deadline_ns`. Honours
+ * an HTTP/HTTPS proxy from the environment (#2367); with none set this is the
+ * pre-#2367 direct dial. `ext_ctx`/`verify` (#2002) thread the client's TLS
+ * context and verify mode through to the TLS handshake (direct or over a CONNECT
+ * tunnel). Raises (net/TLS) on failure. */
 static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext_ctx, int verify,
                           ZapHttpConn *hc) {
     memset(hc, 0, sizeof *hc);
     hc->deadline_ns = deadline_ns;
-    ZapStr *hostz = (ZapStr *)zap_str_new(u->host, (int64_t)strlen(u->host));
-    if (u->tls) {
-        SSL_CTX *ctx = NULL;
-        int fd = -1;
-        void *pd = NULL;
-        /* #2002: dial over the client's TLS context (ext_ctx, may be NULL for a
-         * fresh per-dial default) with the chosen verify mode. When ext_ctx is
-         * set the dial takes its own up-ref on it (freed on any failure or at
-         * conn close). verify governs chain + hostname checking. */
-        SSL *ssl = zap_tls_dial_raw_impl(hostz, NULL, u->port, verify, deadline_ns, ext_ctx, &ctx,
-                                         &fd, &pd);
-        hc->tls = 1;
-        hc->ssl = ssl;
-        hc->ctx = ctx;
-        hc->fd = fd;
-        hc->pd = pd;
-    } else {
-        ZapSock *conn = (ZapSock *)zap_net_connect_impl((void *)hostz, u->port, deadline_ns, 0);
+    int use_proxy = 0;
+    char *px_host = NULL;
+    long px_port = 0;
+    zap_http_resolve_proxy(u, &use_proxy, &px_host, &px_port);
+    if (!use_proxy) {
+        ZapStr *hostz = (ZapStr *)zap_str_new(u->host, (int64_t)strlen(u->host));
+        if (u->tls) {
+            SSL_CTX *ctx = NULL;
+            int fd = -1;
+            void *pd = NULL;
+            SSL *ssl = zap_tls_dial_raw_impl(hostz, NULL, u->port, verify, deadline_ns, ext_ctx,
+                                             &ctx, &fd, &pd);
+            hc->tls = 1;
+            hc->ssl = ssl;
+            hc->ctx = ctx;
+            hc->fd = fd;
+            hc->pd = pd;
+        } else {
+            ZapSock *conn =
+                (ZapSock *)zap_net_connect_impl((void *)hostz, u->port, deadline_ns, 0);
+            hc->fd = conn->fd;
+            hc->pd = conn->pd;
+        }
+        return;
+    }
+    if (!u->tls) {
+        /* plaintext target via proxy: dial the proxy, use absolute-form target. */
+        ZapStr *ph = (ZapStr *)zap_str_new(px_host, (int64_t)strlen(px_host));
+        free(px_host);
+        ZapSock *conn = (ZapSock *)zap_net_connect_impl((void *)ph, px_port, deadline_ns, 0);
         hc->fd = conn->fd;
         hc->pd = conn->pd;
+        hc->proxied_plain = 1;
+        return;
     }
+    /* https target via proxy: CONNECT tunnel, then TLS over the tunnel (threading
+     * the client's ext_ctx / verify mode). */
+    int fd = -1;
+    void *pd = NULL;
+    zap_http_connect_tunnel(px_host, px_port, u->host, u->port, deadline_ns, &fd, &pd);
+    free(px_host);
+    char hz[256];
+    size_t hl = strlen(u->host);
+    if (hl >= sizeof hz) {
+        zap_sock_shutdown(fd, pd);
+        zap_http_value_error("http: host too long");
+        return;
+    }
+    memcpy(hz, u->host, hl);
+    hz[hl] = '\0';
+    SSL_CTX *ctx = NULL;
+    SSL *ssl = zap_tls_handshake_over_fd(hz, fd, pd, verify, deadline_ns, ext_ctx, &ctx);
+    hc->tls = 1;
+    hc->ssl = ssl;
+    hc->ctx = ctx;
+    hc->fd = fd;
+    hc->pd = pd;
 }
 
 /* Find header `name` (case-insensitive) in a header block, returning its value
@@ -4400,7 +4772,25 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
         zap_net_panic("http: out of memory");
         return -1;
     }
-    int hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\n", method, u->target);
+    int hdr;
+    if (hc->proxied_plain) {
+        /* absolute-form request-target through a plaintext proxy (#2367). */
+        if (u->is_ipv6) {
+            hdr = u->default_port
+                      ? snprintf(req, reqcap, "%s http://[%s]%s HTTP/1.1\r\n", method, u->host,
+                                 u->target)
+                      : snprintf(req, reqcap, "%s http://[%s]:%ld%s HTTP/1.1\r\n", method, u->host,
+                                 u->port, u->target);
+        } else {
+            hdr = u->default_port
+                      ? snprintf(req, reqcap, "%s http://%s%s HTTP/1.1\r\n", method, u->host,
+                                 u->target)
+                      : snprintf(req, reqcap, "%s http://%s:%ld%s HTTP/1.1\r\n", method, u->host,
+                                 u->port, u->target);
+        }
+    } else {
+        hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\n", method, u->target);
+    }
     /* Host: a caller-supplied Host wins; else derive host[:port], bracketing an
      * IPv6 literal and omitting a default port (#1987). */
     if (caller_host) {
@@ -7032,7 +7422,24 @@ static int zap_http_send_req_chunked_head(ZapHttpConn *hc, const char *method, c
         zap_net_panic("http: out of memory");
         return -1;
     }
-    int hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\n", method, u->target);
+    int hdr;
+    if (hc->proxied_plain) {
+        if (u->is_ipv6) {
+            hdr = u->default_port
+                      ? snprintf(req, reqcap, "%s http://[%s]%s HTTP/1.1\r\n", method, u->host,
+                                 u->target)
+                      : snprintf(req, reqcap, "%s http://[%s]:%ld%s HTTP/1.1\r\n", method, u->host,
+                                 u->port, u->target);
+        } else {
+            hdr = u->default_port
+                      ? snprintf(req, reqcap, "%s http://%s%s HTTP/1.1\r\n", method, u->host,
+                                 u->target)
+                      : snprintf(req, reqcap, "%s http://%s:%ld%s HTTP/1.1\r\n", method, u->host,
+                                 u->port, u->target);
+        }
+    } else {
+        hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\n", method, u->target);
+    }
     if (caller_host) {
         hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %.*s\r\n", (int)caller_host_len,
                         caller_host->data);
