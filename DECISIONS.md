@@ -6101,6 +6101,9 @@ SHA-3/BLAKE2 yet; streaming is deferred rather than introducing a leaking or
 finalizer-bearing handle. BLAKE2b defaults to 512-bit and BLAKE2s to 256-bit,
 matching Python `hashlib` defaults.
 
+**Streaming deferral superseded by [#795](decisions/stdlib/795-scoped-digests.md).**
+The streaming constructors use `with`-bound OpenSSL contexts.
+
 **RSA-PSS and larger PKCS#1 v1.5 (#768).** `crypto.rsa_pss_sha256_sign`/`_verify`
 (+ `_sha384_`/`_sha512_`) for RSASSA-PSS, and `crypto.rsa_sha384_sign`/`_verify`
 + `rsa_sha512_*` for PKCS#1 v1.5 RS384/RS512. OpenSSL `EVP_DigestSign`/`Verify`

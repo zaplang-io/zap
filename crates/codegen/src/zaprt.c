@@ -6469,6 +6469,82 @@ void *zap_array_sum_complex(void *ap) {
     }
     return zap_complex_new(sr, si);
 }
+/* Whole-array complex product -> a complex scalar (#938): the running product of
+ * every element, started at 1 + 0i (the empty product, matching NumPy's
+ * prod([]) == 1). Complex multiply with the usual (ar*br - ai*bi, ar*bi + ai*br). */
+void *zap_array_prod_complex(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t n = zap_array_count_of(a);
+    double pr = 1.0, pi = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double re, im, nr, ni;
+        zap_cx_load(a, i, &re, &im);
+        nr = pr * re - pi * im;
+        ni = pr * im + pi * re;
+        pr = nr;
+        pi = ni;
+    }
+    return zap_complex_new(pr, pi);
+}
+/* Whole-array complex mean -> a complex scalar (#938): the element sum divided by
+ * the count, per lane. An empty array divides 0 by 0, yielding nan lanes, matching
+ * NumPy's mean([]) == nan (no raise). */
+void *zap_array_mean_complex(void *ap) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    int64_t n = zap_array_count_of(a);
+    double sr = 0.0, si = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        double re, im;
+        zap_cx_load(a, i, &re, &im);
+        sr += re;
+        si += im;
+    }
+    double dn = (double)n;
+    return zap_complex_new(sr / dn, si / dn);
+}
+/* array == array -> array[bool] (#938): element-wise complex equality, true when
+ * both lanes match exactly (NumPy complex `==` compares real and imag with no
+ * tolerance; a nan lane compares unequal, as IEEE `==` gives). `ne` inverts the
+ * result for `!=`. Equal shapes only — the lowering's broadcast check has rejected
+ * rank/axis incompatibility, and this refuses an unequal (dim-stretch) shape rather
+ * than miscompute, exactly as the complex element-wise arithmetic kernels do. */
+void *zap_array_ceq(void *ap, void *bp, int64_t ne) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    if (!zap_cx_same_shape(a, b)) {
+        const char *msg = "complex array `==` / `!=` requires equal shapes "
+                          "(broadcasting is not supported yet)";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    }
+    int64_t n = zap_array_count_of(a);
+    ZapArray *res = zap_cx_alloc_like(a, DTYPE_BOOL);
+    uint8_t *out = (uint8_t *)res->data;
+    for (int64_t i = 0; i < n; i++) {
+        double ar, ai, br, bi;
+        zap_cx_load(a, i, &ar, &ai);
+        zap_cx_load(b, i, &br, &bi);
+        int eq = (ar == br && ai == bi);
+        out[i] = (uint8_t)(ne ? !eq : eq);
+    }
+    return res;
+}
+/* array == complex-scalar -> array[bool] (#938). A real scalar is boxed to a
+ * ZapComplex with a zero imaginary part by the lowering, so one helper covers
+ * both; `==` is commutative, so operand order does not matter. */
+void *zap_array_ceq_scalar(void *ap, void *zp, int64_t ne) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    const ZapComplex *z = (const ZapComplex *)zp;
+    int64_t n = zap_array_count_of(a);
+    ZapArray *res = zap_cx_alloc_like(a, DTYPE_BOOL);
+    uint8_t *out = (uint8_t *)res->data;
+    for (int64_t i = 0; i < n; i++) {
+        double ar, ai;
+        zap_cx_load(a, i, &ar, &ai);
+        int eq = (ar == z->re && ai == z->im);
+        out[i] = (uint8_t)(ne ? !eq : eq);
+    }
+    return res;
+}
 /* --- FFT (#929), vendored PocketFFT backend (crates/codegen/src/zapfft.cpp) --
  * The public `zap_fft_*` entry points are ALWAYS compiled (so a program that
  * imports `fft` links), but the PocketFFT-backed transforms need the C++ backend

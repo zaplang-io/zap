@@ -692,6 +692,12 @@ including bytearray and bytesview. Named and file hashing support the six
 portable streaming algorithms advertised by the crypto algorithm sets.
 [Digest parity decision](../decisions/stdlib/1933-hash-parity.md).
 
+The experimental SHA3-256/512 and BLAKE2b/s streaming objects (#795) use the
+same digest operations and metadata. Their constructors and copies open in
+a `with` statement, where OpenSSL state belongs to the opening coroutine and
+is released when the block exits.
+[Scoped digest decision](../decisions/stdlib/795-scoped-digests.md).
+
 [Random parity decision](../decisions/stdlib/1814-random-parity.md) records the
 stable scalar API, independent instances, and typed NumPy handle. Seed
 reproducibility applies within the same Zap version. Opaque state snapshots
@@ -766,9 +772,9 @@ HMAC (`hmac_new`/`hmac_update`/`hmac_hexdigest`/`hmac_digest`, over the
 self-contained HMAC core, non-destructive finalize); `crypto.randbelow(n) -> int`
 (unbiased `[0, n)`) and `crypto.choice(seq: list[T]) -> T` (element-generic
 uniform pick; empty list raises a catchable `ValueError`); the OpenSSL-backed
-`sha3_256`/`sha3_512`/`blake2b`/`blake2s` one-shot hashes (these specific hashes
-depend on OpenSSL, unlike the self-contained SHA-1/2 + MD5 core; streaming is
-deferred); RSA-PSS `rsa_pss_sha256`/`384`/`512_sign`/`_verify` and PKCS#1 v1.5
+`sha3_256`/`sha3_512`/`blake2b`/`blake2s` one-shot hashes. The same four
+algorithms have scope-bound streaming constructors (#795). The other
+families include RSA-PSS `rsa_pss_sha256`/`384`/`512_sign`/`_verify` and PKCS#1 v1.5
 `rsa_sha384`/`512_sign`/`_verify`; the JOSE ECDSA curves P-384 (ES384, 96-byte
 `r||s`) and P-521 (ES512, 132-byte) with `p384_public_key_pem`/`p521_public_key_pem`
 import; and the `crypto.hex`/`unhex`/`b64url_encode`/`b64url_decode` encoders

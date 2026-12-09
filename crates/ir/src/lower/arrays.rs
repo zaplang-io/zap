@@ -1281,31 +1281,18 @@ impl<'a> FnLower<'a> {
                 )))
             }
         };
-        // Complex reductions have no kernel (#1721, sibling of #1719): `min`/`max`/
-        // `prod`/`mean` on a complex array emit undefined `zap_array_{…}_complex`
-        // (a link error), and the axis forms route to `zap_array_reduce_axis` /
-        // `zap_array_mean_axis`, whose dtype switch has no `DTYPE_COMPLEX` case
-        // (`default: break`) → an unfilled result buffer (silently wrong). Reject
-        // at lowering: `min`/`max` have no ordering (permanent, as `sort` rejects);
-        // `prod`/`mean` are meaningful but their kernels are deferred to #938. Full
-        // `sum` is supported (`zap_array_sum_complex`); its axis form is guarded in
-        // the axis-reduction branch below.
-        if matches!(d, Dtype::Complex) {
-            match op_code {
-                1 | 2 => {
-                    return Err(err(format!(
-                        "{name}: complex arrays have no ordering \
-                         (operate on real/imag parts)"
-                    )))
-                }
-                3 | 4 => {
-                    return Err(err(format!(
-                        "{name}: not yet supported for complex arrays \
-                         (tracked under zaplang-io/zap#938)"
-                    )))
-                }
-                _ => {}
-            }
+        // Complex `min`/`max` have no meaning — Zap's complex type has no ordering
+        // (as `sort`/`argsort` already reject), a permanent rejection (#1721). The
+        // other complex reductions now have kernels (#938): full `sum`/`prod` ->
+        // `zap_array_{sum,prod}_complex` (scalar `complex`), full `mean` ->
+        // `zap_array_mean_complex`, and the axis forms route through
+        // `zap_array_reduce_axis` / `zap_array_mean_axis`, which gained
+        // `DTYPE_COMPLEX` cases.
+        if matches!(d, Dtype::Complex) && matches!(op_code, 1 | 2) {
+            return Err(err(format!(
+                "{name}: complex arrays have no ordering \
+                 (operate on real/imag parts)"
+            )));
         }
         let is_mean = op_code == 4;
         let raises = matches!(op_code, 1 | 2); // min/max raise on empty
@@ -1349,6 +1336,17 @@ impl<'a> FnLower<'a> {
                 let av = self.coerce(av, at, Ty::I64);
                 self.throwing_call(None, "zap_array_axis_check", vec![recv, av]);
             }
+            if is_mean && matches!(d, Dtype::Complex) {
+                // #938: a complex mean is a scalar `complex` (sum / count), not an
+                // f64 word — its own entry point, no coercion.
+                let dest = self.new_value(Ty::Complex);
+                self.emit(Inst::Call {
+                    dest: Some(dest),
+                    func: "zap_array_mean_complex".to_string(),
+                    args: vec![recv],
+                });
+                return Ok((dest, Ty::Complex));
+            }
             if is_mean {
                 let raw = self.new_value(Ty::F64);
                 self.emit(Inst::Call {
@@ -1373,22 +1371,22 @@ impl<'a> FnLower<'a> {
             return Ok((dest, d.ty()));
         }
 
-        // Axis reduction on a rank-(n>=2) array -> a rank-(n-1) array.
-        // Only `sum` reaches here for complex (min/max/prod/mean were rejected
-        // above); `zap_array_reduce_axis` has no `DTYPE_COMPLEX` case, so an axis
-        // sum over a complex array would leave the result buffer unfilled (#1721).
-        if matches!(d, Dtype::Complex) {
-            return Err(err(
-                "sum(axis=): axis reductions are not yet supported for complex \
-                 arrays (tracked under zaplang-io/zap#938)",
-            ));
-        }
+        // Axis reduction on a rank-(n>=2) array -> a rank-(n-1) array. For complex,
+        // only sum/prod/mean reach here (min/max rejected above). `zap_array_
+        // reduce_axis` / `zap_array_mean_axis` gained `DTYPE_COMPLEX` cases (#938);
+        // a complex mean(axis=) keeps the complex dtype (NumPy returns a complex
+        // array), not the f64 real-mean dtype.
         let ax = axis.unwrap();
         let (av, at) = self.expr(ax)?;
         let av = self.coerce(av, at, Ty::I64);
         let out_rank = ndim - 1;
         if is_mean {
-            let out_ty = Ty::Array(mean_dt, out_rank);
+            let md = if matches!(d, Dtype::Complex) {
+                Dtype::Complex
+            } else {
+                mean_dt
+            };
+            let out_ty = Ty::Array(md, out_rank);
             let dest = self.new_value(out_ty);
             // Raises ValueError on an out-of-range axis.
             self.throwing_call(Some(dest), "zap_array_mean_axis", vec![recv, av]);
@@ -1960,6 +1958,78 @@ impl<'a> FnLower<'a> {
         }
     }
 
+    /// Element-wise complex `==` / `!=` -> `array[bool]` (#938). `array == array`
+    /// (either operand real or complex) → `zap_array_ceq`; `array == scalar` (a
+    /// real or complex scalar, on either side — `==` is commutative) →
+    /// `zap_array_ceq_scalar`, the scalar boxed to a `complex` with a zero
+    /// imaginary part for a real operand. Equal shapes only (the runtime raises a
+    /// `ValueError` otherwise), matching the complex element-wise arithmetic path.
+    fn lower_complex_array_cmp(
+        &mut self,
+        op: AstBin,
+        l: Value,
+        lt: Ty,
+        r: Value,
+        rt: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        use AstBin::*;
+        let ne = self.iconst(Ty::I64, i64::from(matches!(op, Ne)));
+        let is_scalar = |t: Ty| t.is_float() || t.int_width().is_some() || matches!(t, Ty::Complex);
+        // Box a scalar operand into a `complex` value (a real scalar → imag 0).
+        let to_complex = |s: &mut FnLower, v: Value, t: Ty| -> Value {
+            if matches!(t, Ty::Complex) {
+                v
+            } else {
+                let f = s.coerce(v, t, Ty::F64);
+                let zc = s.new_value(Ty::Complex);
+                s.emit(Inst::Call {
+                    dest: Some(zc),
+                    func: "zap_complex_from_f64".to_string(),
+                    args: vec![f],
+                });
+                zc
+            }
+        };
+        match (lt, rt) {
+            (Ty::Array(_, lnd), Ty::Array(_, rnd)) => {
+                let rank = lnd.max(rnd);
+                // Rank/axis compatibility first (raises); the kernel then requires
+                // equal shapes (a dim-stretch raises, as complex arithmetic does).
+                self.throwing_call(None, "zap_array_broadcast_check", vec![l, r]);
+                let out = Ty::Array(Dtype::Bool, rank);
+                let d = self.new_value(out);
+                self.throwing_call(Some(d), "zap_array_ceq", vec![l, r, ne]);
+                Ok((d, out))
+            }
+            (Ty::Array(_, lnd), _) if is_scalar(rt) => {
+                let zc = to_complex(self, r, rt);
+                let out = Ty::Array(Dtype::Bool, lnd);
+                let d = self.new_value(out);
+                // array vs scalar never mismatches shape: a plain (non-throwing) call.
+                self.emit(Inst::Call {
+                    dest: Some(d),
+                    func: "zap_array_ceq_scalar".to_string(),
+                    args: vec![l, zc, ne],
+                });
+                Ok((d, out))
+            }
+            (_, Ty::Array(_, rnd)) if is_scalar(lt) => {
+                let zc = to_complex(self, l, lt);
+                let out = Ty::Array(Dtype::Bool, rnd);
+                let d = self.new_value(out);
+                self.emit(Inst::Call {
+                    dest: Some(d),
+                    func: "zap_array_ceq_scalar".to_string(),
+                    args: vec![r, zc, ne],
+                });
+                Ok((d, out))
+            }
+            _ => Err(err(
+                "complex array comparison takes two arrays or an array and a numeric scalar",
+            )),
+        }
+    }
+
     /// Split a numeric scalar operand into the `(si, sf, is_float)` ABI words the
     /// array comparison kernel expects: a float scalar crosses as `sf` (`f64`)
     /// with `is_float = 1`; an int scalar as `si` (`i64`) with `is_float = 0`.
@@ -2011,18 +2081,19 @@ impl<'a> FnLower<'a> {
         // rejects complex ordering, as `sort`/`argsort` do — a permanent rejection);
         // `==` / `!=` are meaningful but their kernel is deferred to the complex
         // epic #938.
+        // Complex arrays have no ordering (permanent, as `sort`/`argsort` reject),
+        // but `==`/`!=` are now supported (#938): element-wise complex equality to
+        // an `array[bool]` mask via `zap_array_ceq` / `zap_array_ceq_scalar`.
         let is_complex_array = |t: &Ty| matches!(t, Ty::Array(Dtype::Complex, _));
         if is_complex_array(&lt) || is_complex_array(&rt) {
-            return Err(err(match op {
+            match op {
                 Lt | Le | Gt | Ge => {
-                    "array comparison: complex arrays have no ordering \
-                     (compare the real/imag parts)"
+                    return Err(err("array comparison: complex arrays have no ordering \
+                         (compare the real/imag parts)"))
                 }
-                _ => {
-                    "array `==` / `!=` is not yet supported for complex arrays \
-                     (tracked under zaplang-io/zap#938)"
-                }
-            }));
+                Eq | Ne => return self.lower_complex_array_cmp(op, l, lt, r, rt),
+                _ => return Err(err("internal: non-comparison op in lower_array_cmp")),
+            }
         }
         let is_scalar = |t: &Ty| t.is_float() || t.int_width().is_some();
         match (lt, rt) {
@@ -2260,20 +2331,24 @@ impl<'a> FnLower<'a> {
             ));
         };
         let out = Dtype::promote(ld, rd);
-        // Complex `@` / `dot` has no kernel yet (#938): the integer matmul path
-        // (`zap_array_doti` / `zap_array_matmul`'s `zap_matmul_i`) reads/writes a
-        // complex array's 16-byte `(re, im)` pointer-word as a raw `int64`, silently
-        // corrupting the result. Reject it cleanly here — exactly as sort/argsort/
-        // unique/ordering reject complex — until the real complex kernel
-        // (`zap_matmul_c` / `zap_array_dotc`) lands under #938. `promote` makes
-        // either-operand-complex collapse to `Complex`, so this single check also
-        // covers complex@real and real@complex, for every rank pairing and for both
-        // the `a @ b` and `dot(a, b)` spellings (zaplang-io/zap#1719).
-        if matches!(out, Dtype::Complex) {
+        let is_complex = matches!(out, Dtype::Complex);
+        // Complex `@` / `dot` (#938): 1-D·1-D -> `zap_array_dotc` (a scalar
+        // `complex`); 2-D / mixed-rank (≤ 2) -> `zap_array_matmul` with the complex
+        // dtype code (own `zap_matmul_c` kernel, no zgemm). `promote` makes either
+        // operand being complex collapse to `Complex`, so complex@real and
+        // real@complex take this path too. Stacked (rank > 2) complex matmul has no
+        // kernel in the batched driver yet — reject cleanly (a follow-up under
+        // #938), never silently mis-route to the int/float batched path.
+        if is_complex && (lnd > 2 || rnd > 2) {
             return Err(err(
-                "'@'/dot (matrix multiply) is not yet supported for complex arrays \
-                 (tracked under zaplang-io/zap#938)",
+                "'@'/dot (matrix multiply) on stacked (rank > 2) complex arrays is \
+                 not yet supported (tracked under zaplang-io/zap#938)",
             ));
+        }
+        if is_complex && lnd == 1 && rnd == 1 {
+            let dest = self.new_value(Ty::Complex);
+            self.throwing_call(Some(dest), "zap_array_dotc", vec![l, r]);
+            return Ok((dest, Ty::Complex));
         }
         if lnd == 1 && rnd == 1 {
             // Dot product -> scalar. Accumulate in the wide word, then narrow to

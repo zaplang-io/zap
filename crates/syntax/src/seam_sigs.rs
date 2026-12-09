@@ -308,6 +308,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "sha256_new", &["data"]),
     ("crypto", "sha384_new", &["data"]),
     ("crypto", "sha512_new", &["data"]),
+    // Scoped constructors all take optional data. See scoped_hash_evp_name.
     ("Hash", "update", &["data"]),
     ("crypto", "new", &["name", "data"]),
     ("crypto", "file_digest", &["path", "digest"]),
@@ -1177,9 +1178,23 @@ pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     }
 }
 
+/// OpenSSL digest name for each scope-bound crypto constructor.
+pub fn scoped_hash_evp_name(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "sha3_256_new" => "SHA3-256",
+        "sha3_512_new" => "SHA3-512",
+        "blake2b_new" => "BLAKE2b512",
+        "blake2s_new" => "BLAKE2s256",
+        _ => return None,
+    })
+}
+
 /// The declared parameter names of a seam method, or `None` when the method
 /// has no registered signature and uses the legacy positional-only behavior.
 pub fn seam_method_params(module: &str, method: &str) -> Option<&'static [&'static str]> {
+    if module == "crypto" && scoped_hash_evp_name(method).is_some() {
+        return Some(&["data"]);
+    }
     SEAM_METHOD_SIGS
         .iter()
         .find(|(m, me, _)| *m == module && *me == method)

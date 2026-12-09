@@ -4290,6 +4290,47 @@ fn crypto_hash_object_keywords() {
 }
 
 #[test]
+fn crypto_scoped_hash_keywords_and_lifetime() {
+    for algo in ["sha3_256", "sha3_512", "blake2b", "blake2s"] {
+        assert_ok(&prog(&format!(
+            "    with crypto.{algo}_new(data=b\"ab\") as h:\n        h.update(data=b\"c\")\n        crypto.update(data=b\"d\", h=h)\n        bytes raw = crypto.digest(h=h)\n        str hex = h.hexdigest()\n        with h.copy() as copy:\n            str name = copy.name\n"
+        )));
+        for (args, code) in [
+            ("input=b\"x\"", "ZAP4023"),
+            ("42", "ZAP4024"),
+            ("b\"x\", b\"y\"", "ZAP4025"),
+        ] {
+            assert_code(
+                &prog(&format!(
+                    "    with crypto.{algo}_new({args}) as h:\n        pass\n"
+                )),
+                code,
+            );
+        }
+        assert_code(
+            &prog(&format!("    auto h = crypto.{algo}_new()\n")),
+            "ZAP5128",
+        );
+    }
+    assert_code(
+        &prog("    with crypto.sha3_256_new() as h:\n        auto clone = h.copy()\n"),
+        "ZAP5128",
+    );
+    assert_code(
+        &prog("    with crypto.sha3_256_new() as h:\n        with h as same:\n            pass\n"),
+        "ZAP5128",
+    );
+    assert_code(
+        &prog("    with crypto.sha3_256_new(crypto.blake2b_new()) as h:\n        pass\n"),
+        "ZAP5128",
+    );
+    assert_code(
+        "import crypto\n\ndef stream():\n    with crypto.sha3_256_new() as h:\n        yield h.digest()\n",
+        "ZAP5128",
+    );
+}
+
+#[test]
 fn sha3_and_shake_keywords_and_input_types() {
     for name in ["sha3_224", "sha3_384"] {
         assert_ok(&prog(&format!(

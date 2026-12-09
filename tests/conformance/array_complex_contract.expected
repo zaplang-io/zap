@@ -4,3 +4,13 @@ abs 5.0 5.0
 conj (3-4j)
 sum (3-1j)
 mix (5+4j)
+eq 2 0
+ne 2
+eqs 1
+prod (20-15j)
+mean (1.5-0.5j)
+dot (-4-2j) (-4-2j)
+mm (2+0j) (0+2j) (0-2j) (2+0j)
+sum0 (1-1j) (1+1j)
+prod0 (0-1j) (0+1j)
+mean0 (0.5-0.5j) (0.5+0.5j)

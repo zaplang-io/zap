@@ -26,6 +26,10 @@ pub use zapc_ir_core::Dtype;
 pub enum CryptoCtxKind {
     /// A streaming message digest.
     Hash,
+    /// A foreign-backed message digest borrowed from a with block.
+    ScopedHash,
+    /// The opening expression of a foreign-backed hash with block.
+    HashScope,
     /// A streaming HMAC context.
     Hmac,
 }
@@ -544,6 +548,8 @@ impl Ty {
             // a rejection diagnostic reads "found HMAC context handle" rather
             // than an internal spelling.
             Ty::CryptoCtx(CryptoCtxKind::Hash) => "hash context handle".into(),
+            Ty::CryptoCtx(CryptoCtxKind::ScopedHash) => "scoped hash context handle".into(),
+            Ty::CryptoCtx(CryptoCtxKind::HashScope) => "hash context manager".into(),
             Ty::CryptoCtx(CryptoCtxKind::Hmac) => "HMAC context handle".into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
