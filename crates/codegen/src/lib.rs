@@ -581,7 +581,7 @@ fn native_runtime_object(
     extra.hash(&mut h);
     // Bump when the runtime compile flags below change so a stale pre-change
     // cache entry is never reused.
-    "rt-obj-flags-v3-win-no-sibcall".hash(&mut h);
+    "rt-obj-flags-v4-revert-win-sibcall".hash(&mut h);
     // Different cc builds emit different objects — fold the version in.
     if let Ok(out) = Command::new(cc).arg("--version").output() {
         out.stdout.hash(&mut h);
@@ -609,20 +609,6 @@ fn native_runtime_object(
     ));
     let mut rc = Command::new(cc);
     rc.arg(opt_flag).arg("-c").arg(rt_path).arg("-o").arg(&tmp);
-    // Windows only: keep the runtime's exception-raise frames walkable by the
-    // SEH unwinder. GCC's sibling-call (tail-call) optimization elides the
-    // `_Noreturn` raise chain (e.g. `zap_fft_err` -> `zap_panic_typed` ->
-    // `zap_raise`), leaving `.pdata`/`.xdata` the Windows x64 unwinder
-    // (`RtlVirtualUnwind2`) intermittently cannot walk — so `__cxa_throw`
-    // unwinding a catchable error through optimized runtime frames can SIGSEGV
-    // instead of being caught. Disabling just this one optimization keeps the
-    // runtime optimized (`-O2`) while making the unwind reliable. It is a no-op
-    // on non-Windows targets (DWARF/Itanium unwind handles tail-called frames),
-    // so the flag is gated on the Windows target. See zaplang-io/zap#2387 and
-    // decisions/tooling/2383-windows-fft-unwind-sibling-calls.md.
-    if triple.contains("windows") {
-        rc.arg("-fno-optimize-sibling-calls");
-    }
     if immix {
         rc.arg("-DZAP_GC_IMMIX");
     }
