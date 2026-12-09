@@ -59,6 +59,15 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // prelude `http.Client`. The pool is a stable non-GC pointer passed as an
     // int64 handle.
     cg.declare_rt("zap_http_pool_new", &[i.into()], Some(i.into()));
+    // TLS-policy pool constructors (#2002): `verify=False` (no peer check) and a
+    // user `tls` client context (handle passed as a pointer). Both return the
+    // int64 pool handle, like `zap_http_pool_new`.
+    cg.declare_rt("zap_http_pool_new_insecure", &[i.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_http_pool_new_tls",
+        &[i.into(), p.into()],
+        Some(i.into()),
+    );
     cg.declare_rt(
         "zap_http_pool_do",
         &[

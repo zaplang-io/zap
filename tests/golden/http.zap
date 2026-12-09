@@ -2004,19 +2004,133 @@ def c54_main():
         print("oserror-catches-protocol")
     done <- 1
 
+# === case: http_body_bytes_high ===
+# Golden fixture: http.body_bytes / http.req_body_bytes carry a BINARY payload
+# with bytes >= 0x80 AND an embedded NUL intact, with a byte-accurate len()
+# (#2001). The str `body` accessor's len() counts code points, so a body with
+# high bytes reports fewer than its byte length; the `bytes` accessor reports the
+# true byte count. A one-shot server echoes the request body back through the
+# bytes accessor; the client POSTs b"\x80\x00\xff\xfe\x01" (5 bytes, one NUL, two
+# high bytes) and asserts both directions survived as 5 bytes.
+
+def c55_echo_bytes(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, http.req_body_bytes(req))
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c55_main():
+    auto portch = channel[int64]()
+    spawn c55_echo_bytes(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/bin")
+    auto resp = http.post(url, b"\x80\x00\xff\xfe\x01")
+    print(http.status(resp))
+    bytes got = http.body_bytes(resp)
+    if len(got) == 5:
+        print("body-bytes-len-5")
+    else:
+        print("body-bytes-bad")
+
+# === case: http_client_context_manager ===
+# Golden fixture: `with http.Client() as c:` is a context manager (#2002). The
+# with-block does one GET and the pool is drained and freed on scope exit via the
+# D-0069 protocol (no explicit shutdown). A one-shot server echoes the method.
+
+def c56_cm_serve(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, "cm-" + http.method(req))
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c56_main():
+    auto portch = channel[int64]()
+    spawn c56_cm_serve(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/")
+    with http.Client() as c:
+        auto r = c.get(url)
+        print(http.status(r))
+        print(http.body(r))
+
+# === case: http_client_per_request_redirect ===
+# Golden fixture: a per-request redirect policy (#2002). The client follows
+# redirects by default (follow=True, max_redirects=5), but a per-request
+# `max_redirects=0` disables following for one request, so a 302 is returned
+# as-is (status 302, empty redirect chain). Reuses `redir_server` (one 302 then
+# hold until acked), the http_client_redirect pattern — deterministic.
+
+def c57_main():
+    auto p1 = channel[int64]()
+    auto d1 = channel[int64]()
+    spawn redir_server(p1, d1)
+    auto port1 = <-p1
+    auto c = http.Client(follow=True, max_redirects=5)
+    auto r = c.get(http.url("127.0.0.1", port1, "/x"), max_redirects=0)
+    print(http.status(r))
+    if len(http.redirects(r)) == 0:
+        print("per-request-not-followed")
+    c.shutdown()
+    d1 <- 1
+    print("done")
+
+# === case: http_verbs ===
+# Golden fixture: the method verbs and body-optional request (#2002). The
+# top-level put/patch/delete/head/options verbs and a 2-argument
+# http.request("DELETE", url) each dial a one-shot server that echoes the method
+# it saw. put/patch carry a body; delete/options/request are bodiless; HEAD's
+# response body is dropped by the client (HTTP semantics), so its status is
+# checked instead. Six sequential one-shot requests, six accepts — deterministic.
+
+def c58_verb_serve(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    auto n = 0
+    portch <- net.port(l)
+    while n < 6:
+        auto c = net.accept(l)
+        auto req = http.read_request(c)
+        http.respond(c, 200, http.method(req))
+        net.close_conn(c)
+        n = n + 1
+    net.close_listener(l)
+
+def c58_main():
+    auto portch = channel[int64]()
+    spawn c58_verb_serve(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/")
+    print(http.body(http.put(url, "b")))
+    print(http.body(http.patch(url, "b")))
+    print(http.body(http.delete(url)))
+    print(http.status(http.head(url)))
+    print(http.body(http.options(url)))
+    print(http.body(http.request("DELETE", url)))
+
 def main():
+    print("== case: http_body_bytes_high ==")
+    c55_main()
     print("== case: http_bytes_body ==")
     c0_main()
     print("== case: http_client_204_bodiless ==")
     c47_main()
     print("== case: http_client_chunked ==")
     c1_main()
+    print("== case: http_client_context_manager ==")
+    c56_main()
     print("== case: http_client_double_shutdown ==")
     c37_main()
     print("== case: http_client_head_bodiless ==")
     c45_main()
     print("== case: http_client_keepalive ==")
     c2_main()
+    print("== case: http_client_per_request_redirect ==")
+    c57_main()
     print("== case: http_client_redirect ==")
     c3_main()
     print("== case: http_client_response_limit_chunked ==")
@@ -2111,6 +2225,8 @@ def main():
     c48_main()
     print("== case: http_url_rejects ==")
     c50_main()
+    print("== case: http_verbs ==")
+    c58_main()
     print("== case: http_wire_caller_host_and_empty_post ==")
     c52_main()
     print("== case: http_wire_host_port ==")

@@ -811,8 +811,22 @@ timeout=…)` then `c.get`/`c.post`/`c.request` reuse pooled connections per hos
 (`shutdown`, since `close` is a reserved word — note that as of #1782 a
 member/attribute name after `.` accepts any keyword, so `os.close(fd)` and a
 `.close()` method now parse; this is an additive parser change and `shutdown`
-stays the `http.Client` spelling for back-compat). The bare `http.get`/`post`/
-`request` verbs are unchanged (one-shot, unpooled). Cookie **primitives**
+stays the `http.Client` spelling for back-compat). #2002 extends the client:
+`put`/`patch`/`delete`/`head`/`options` verbs (top-level and on `http.Client`);
+a body-optional `http.request(method, url)`; `with http.Client() as c:` as a
+context manager (auto-`shutdown` on scope exit, even on unwind); per-request
+`c.get(url, timeout=…, max_redirects=…)` overrides (a negative value inherits
+the client policy; `max_redirects=0` returns the 3xx unfollowed for that one
+request); and TLS configuration shared with the `tls` module —
+`http.Client(tls_context=ctx)` dials https over a `tls` client context (custom CA
+via `tls.load_verify_locations`, a client certificate via `tls.load_cert_chain`,
+or an empty trust store via `tls.SSLContext`), with `http.Client(verify=False)`
+the loud opt-out that disables peer verification. HTTP proxy / CONNECT support, a
+local source address and a low-level connection API are a tracked follow-up. The
+bare `http.get`/`post`/`request` verbs are unchanged (one-shot, unpooled; a
+custom TLS context is a `Client` property). `http.body_bytes(resp)` /
+`http.req_body_bytes(req)` return bodies as `bytes` with a byte-accurate `len()`
+beside the `str` accessors (#2001). Cookie **primitives**
 (#989, D-0231) add **`http.headers(resp) -> list[(str, str)]`** (enumerate every
 response header in order, duplicates preserved — the client twin of
 `http.req_headers`, so multiple `Set-Cookie` lines are visible) and

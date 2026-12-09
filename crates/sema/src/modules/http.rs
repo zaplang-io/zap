@@ -176,16 +176,33 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 2, &[Str, Body, Headers, Int], span);
             Ty::Bytes
         }
-        // http.request(method, url, body[, headers], timeout=ms) -> response handle.
+        // http.request(method, url[, body][, headers], timeout=ms) -> response
+        // handle. The body is optional (#2002): `http.request("DELETE", url)` is
+        // a legal 2-argument call. `body` carries a `SeamDefault::Str("")` so a
+        // keyword-only `timeout`/`headers` still leaves a filled body slot, and
+        // the all-positional 2-argument form is completed in lowering.
         "request" => {
             check_http(
                 checker,
                 method,
                 args,
-                3,
+                2,
                 &[Str, Str, Body, Headers, Int],
                 span,
             );
+            Ty::Bytes
+        }
+        // http.put(url, body[, headers], timeout=ms) -> response handle (#2002).
+        // A body-bearing verb, like `post`; lowering routes it through the
+        // shared `request` runtime path with a constant method.
+        "put" | "patch" => {
+            check_http(checker, method, args, 2, &[Str, Body, Headers, Int], span);
+            Ty::Bytes
+        }
+        // http.delete/head/options(url[, headers], timeout=ms) -> response handle
+        // (#2002). Bodiless verbs, like `get`.
+        "delete" | "head" | "options" => {
+            check_http(checker, method, args, 1, &[Str, Headers, Int], span);
             Ty::Bytes
         }
         // http.status(resp) -> int64
@@ -193,10 +210,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 1, &[Handle], span);
             Ty::Int64
         }
-        // http.body(resp) -> str
+        // http.body(resp) -> str (raw response body as text; no UTF-8 validation).
         "body" => {
             check_http(checker, method, args, 1, &[Handle], span);
             Ty::Str
+        }
+        // http.body_bytes(resp) -> bytes (#2001): the response body as raw bytes,
+        // with a byte-accurate `len()` (the `str` accessor's `len()` counts code
+        // points, so a body with bytes >= 0x80 reports fewer). Same underlying
+        // buffer as `body`, retyped `bytes` — binary payloads (images, gzip,
+        // embedded NUL) survive intact.
+        "body_bytes" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Bytes
         }
         // http.header(resp, name) -> str ("" when absent)
         "header" => {
@@ -259,6 +285,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 1, &[Handle], span);
             Ty::Str
         }
+        // http.req_body_bytes(req) -> bytes (#2001): the request body as raw
+        // bytes, byte-accurate `len()`. The server twin of `body_bytes`.
+        "req_body_bytes" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Bytes
+        }
         // http.req_version(req) -> str
         "req_version" => {
             check_http(checker, method, args, 1, &[Handle], span);
@@ -281,6 +313,16 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `http.Client`; argument counts only (the prelude supplies the types).
         "_pool_new" => {
             expect_pool_argc(checker, method, args, 1, span);
+            Ty::Int64
+        }
+        // TLS-policy pool constructors (#2002): `_pool_new_insecure(max_idle)`
+        // and `_pool_new_tls(max_idle, ctx)`. Prelude-only, positional.
+        "_pool_new_insecure" => {
+            expect_pool_argc(checker, method, args, 1, span);
+            Ty::Int64
+        }
+        "_pool_new_tls" => {
+            expect_pool_argc(checker, method, args, 2, span);
             Ty::Int64
         }
         "_pool_do" => {

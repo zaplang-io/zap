@@ -446,6 +446,131 @@ fn http_parse_set_cookie_unknown_keyword_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Method verbs, body-optional request, bytes accessors, context manager and
+// per-request options (#2001 / #2002). Each verb carries the same keyword-
+// capable `headers` / `timeout` surface as the base verbs, and `put`/`patch`
+// carry a body while `delete`/`head`/`options` are bodiless.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http_put_patch_body_and_keywords() {
+    assert_ok(&prog("    auto r = http.put(\"http://x\", \"b\")\n"));
+    assert_ok(&prog(
+        "    auto h = {\"a\": \"b\"}\n    auto r = http.put(\"http://x\", \"b\", headers=h, timeout=5000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = http.patch(url=\"http://x\", body=\"b\", timeout=1000)\n",
+    ));
+}
+
+#[test]
+fn http_delete_head_options_bodiless_and_keywords() {
+    assert_ok(&prog("    auto r = http.delete(\"http://x\")\n"));
+    assert_ok(&prog(
+        "    auto r = http.head(\"http://x\", timeout=5000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto h = {\"a\": \"b\"}\n    auto r = http.options(\"http://x\", h, timeout=2500)\n",
+    ));
+    assert_ok(&prog("    auto r = http.delete(url=\"http://x\")\n"));
+}
+
+#[test]
+fn http_verb_body_type_rejected() {
+    // `put`/`patch` bodies accept str or bytes; a dict is a type error (#2002).
+    assert_code(
+        &prog("    auto r = http.put(\"http://x\", {\"k\": \"v\"})\n"),
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn http_verb_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto r = http.delete(\"http://x\", bogus=5)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn http_verb_too_many_args_rejected() {
+    // delete: url + headers + timeout is the max (3); a 4th positional errors.
+    assert_code(
+        &prog("    auto r = http.delete(\"http://x\", {}, 5000, 1)\n"),
+        "ZAP4025",
+    );
+    // put: url + body + headers + timeout is the max (4); a 5th positional errors.
+    assert_code(
+        &prog("    auto r = http.put(\"http://x\", \"b\", {}, 5000, 1)\n"),
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn http_request_body_optional() {
+    // Body-optional request (#2002): `http.request(method, url)` is now legal.
+    assert_ok(&prog(
+        "    auto r = http.request(\"DELETE\", \"http://x\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = http.request(\"DELETE\", \"http://x\", timeout=1000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = http.request(method=\"DELETE\", url=\"http://x\")\n",
+    ));
+}
+
+#[test]
+fn http_request_too_few_args_rejected() {
+    // Below the new minimum (method + url): a single argument is an arity error.
+    assert_code(&prog("    auto r = http.request(\"DELETE\")\n"), "ZAP4025");
+}
+
+#[test]
+fn http_body_bytes_accessor() {
+    // body_bytes(resp) -> bytes (#2001): assignable to a `bytes` binding, which
+    // the str `body` accessor is not.
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    bytes b = http.body_bytes(r)\n    auto n = len(b)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    bytes b = http.body_bytes(resp=r)\n",
+    ));
+}
+
+#[test]
+fn http_body_bytes_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto r = http.get(\"http://x\")\n    bytes b = http.body_bytes(response=r)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn http_client_tls_context_and_verify_keywords() {
+    // TLS config shared with the `tls` module (#2002): a client context handle
+    // and the verify opt-out, both keyword-bound on the Client factory.
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context()\n    auto c = http.Client(tls_context=ctx)\n    c.shutdown()\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = http.Client(verify=False)\n    c.shutdown()\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext()\n    auto c = http.Client(timeout=5000, tls_context=ctx, verify=True)\n    c.shutdown()\n",
+    ));
+}
+
+#[test]
+fn http_client_context_manager_and_per_request_options() {
+    // `with http.Client() as c:` plus per-request timeout / redirect policy and
+    // the new verbs on the Client (#2002).
+    assert_ok(&prog(
+        "    with http.Client() as c:\n        auto r = c.get(\"http://x\", timeout=1000)\n        auto d = c.delete(\"http://x\", max_redirects=0)\n        auto p = c.put(\"http://x\", \"b\")\n        auto q = c.request(\"DELETE\", \"http://x\")\n",
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // datetime — timestamp conversions + format/parse (#99/#338).
 // ---------------------------------------------------------------------------
 

@@ -1,3 +1,6 @@
+== case: http_body_bytes_high ==
+200
+body-bytes-len-5
 == case: http_bytes_body ==
 200
 bytes-roundtrip-ok
@@ -8,6 +11,9 @@ bytes-roundtrip-ok
 200
 foobar
 done
+== case: http_client_context_manager ==
+200
+cm-GET
 == case: http_client_double_shutdown ==
 double-shutdown-ok
 == case: http_client_head_bodiless ==
@@ -18,6 +24,10 @@ head-empty-body
 foo
 200
 foo
+done
+== case: http_client_per_request_redirect ==
+302
+per-request-not-followed
 done
 == case: http_client_redirect ==
 302
@@ -213,6 +223,13 @@ rejected
 /?q=1
 == case: http_url_rejects ==
 3
+== case: http_verbs ==
+PUT
+PATCH
+DELETE
+200
+OPTIONS
+DELETE
 == case: http_wire_caller_host_and_empty_post ==
 host=virtual.example cl=0
 == case: http_wire_host_port ==

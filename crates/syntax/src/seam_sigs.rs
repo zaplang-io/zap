@@ -86,8 +86,17 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         "request",
         &["method", "url", "body", "headers", "timeout"],
     ),
+    // Method verbs (#2002): `put`/`patch` mirror `post` (a body before the
+    // optional headers/timeout); `delete`/`head`/`options` mirror `get`
+    // (bodiless). All route through the shared `request` runtime path.
+    ("http", "put", &["url", "body", "headers", "timeout"]),
+    ("http", "patch", &["url", "body", "headers", "timeout"]),
+    ("http", "delete", &["url", "headers", "timeout"]),
+    ("http", "head", &["url", "headers", "timeout"]),
+    ("http", "options", &["url", "headers", "timeout"]),
     ("http", "status", &["resp"]),
     ("http", "body", &["resp"]),
+    ("http", "body_bytes", &["resp"]),
     ("http", "header", &["resp", "name"]),
     // redirect-following result accessors (#987). Single-argument, rowed for a
     // uniform keyword-capable surface (D-0213).
@@ -104,6 +113,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("http", "req_header", &["req", "name"]),
     ("http", "req_headers", &["req"]),
     ("http", "req_body", &["req"]),
+    ("http", "req_body_bytes", &["req"]),
     ("http", "req_version", &["req"]),
     ("http", "respond", &["conn", "status", "body", "headers"]),
     // ---- datetime (ticket #99/#338): timestamp conversions + format/parse ----
@@ -1059,6 +1069,18 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("http", "get", "headers", SeamDefault::EmptyDict),
     ("http", "post", "headers", SeamDefault::EmptyDict),
     ("http", "request", "headers", SeamDefault::EmptyDict),
+    // `http.request` body is optional (#2002): it sits before the trailing
+    // `headers`/`timeout`, so it carries an empty-string default so a
+    // keyword-only `timeout=`/`headers=` still leaves a filled body slot. A bare
+    // 2-argument `http.request(method, url)` is completed in lowering.
+    ("http", "request", "body", SeamDefault::Str("")),
+    // Method verbs (#2002): `headers` precedes the trailing `timeout`, exactly
+    // like the base verbs, so it must default when only `timeout` is supplied.
+    ("http", "put", "headers", SeamDefault::EmptyDict),
+    ("http", "patch", "headers", SeamDefault::EmptyDict),
+    ("http", "delete", "headers", SeamDefault::EmptyDict),
+    ("http", "head", "headers", SeamDefault::EmptyDict),
+    ("http", "options", "headers", SeamDefault::EmptyDict),
     // `math.isclose(a, b, rel_tol=1e-9, abs_tol=0.0)`: `rel_tol` sits before the
     // trailing `abs_tol`, so it must default when a caller supplies only
     // `abs_tol` (`isclose(a, b, abs_tol=0.1)`). `abs_tol` is trailing and is

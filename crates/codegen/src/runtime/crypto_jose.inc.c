@@ -3427,7 +3427,8 @@ typedef struct {
 static void zap_http_url_free(ZapHttpUrl *u);
 static int zap_http_url_parse(const char *url_cstr, ZapHttpUrl *u);
 static void zap_http_proto_panic(const char *msg);
-static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, ZapHttpConn *hc);
+static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext_ctx, int verify,
+                          ZapHttpConn *hc);
 static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
                              const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
                              int strip_sensitive, int add_close);
@@ -3476,7 +3477,10 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
      * skipped, and status-line / truncation validation. `add_close = 1` asks the
      * server to close after the one response (the one-shot verbs do not pool). */
     ZapHttpConn hc;
-    zap_http_dial(&u, deadline_ns, &hc); /* raises on connect / DNS failure */
+    /* The one-shot verbs use the default per-dial TLS context with verification
+     * on; a custom context / disabled verification is a property of http.Client
+     * (#2002), the connection-reusing path below. */
+    zap_http_dial(&u, deadline_ns, NULL, 1, &hc); /* raises on connect / DNS failure */
 
     int sent = zap_http_send_req(&hc, mz, &u, body, hdrs, suppress_ctype, strip_sensitive, 1);
     if (sent < 0) {
@@ -4080,7 +4084,8 @@ static int zap_http_same_origin(const char *a, const char *b) {
 
 /* Dial a fresh transport for `u`, bounded by the absolute `deadline_ns`. Raises
  * (net/TLS) on failure, exactly like the one-shot client. */
-static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, ZapHttpConn *hc) {
+static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext_ctx, int verify,
+                          ZapHttpConn *hc) {
     memset(hc, 0, sizeof *hc);
     hc->deadline_ns = deadline_ns;
     ZapStr *hostz = (ZapStr *)zap_str_new(u->host, (int64_t)strlen(u->host));
@@ -4088,8 +4093,12 @@ static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, ZapHttpConn 
         SSL_CTX *ctx = NULL;
         int fd = -1;
         void *pd = NULL;
-        SSL *ssl =
-            zap_tls_dial_raw_impl(hostz, NULL, u->port, 1, deadline_ns, NULL, &ctx, &fd, &pd);
+        /* #2002: dial over the client's TLS context (ext_ctx, may be NULL for a
+         * fresh per-dial default) with the chosen verify mode. When ext_ctx is
+         * set the dial takes its own up-ref on it (freed on any failure or at
+         * conn close). verify governs chain + hostname checking. */
+        SSL *ssl = zap_tls_dial_raw_impl(hostz, NULL, u->port, verify, deadline_ns, ext_ctx, &ctx,
+                                         &fd, &pd);
         hc->tls = 1;
         hc->ssl = ssl;
         hc->ctx = ctx;
@@ -4696,6 +4705,13 @@ typedef struct {
     int64_t max_idle;
     int closed; /* set by shutdown(); the struct is then kept alive so a second
                  * shutdown or a request after it is a clean check, not a UAF. */
+    SSL_CTX *user_ctx; /* #2002: the client's TLS context (shared with the `tls`
+                        * module), or NULL for the default per-dial context. The
+                        * pool holds one up-ref, released in pool_close; every
+                        * https dial takes its own ref on top. */
+    int verify;        /* #2002: 1 = verify the peer (chain + hostname), 0 =
+                        * disable verification (http.Client(verify=False)). When
+                        * user_ctx is set the context governs and this stays 1. */
     pthread_mutex_t mu;
 } ZapHttpPool;
 
@@ -4760,9 +4776,14 @@ static void zap_http_pool_release(ZapHttpPool *p, const char *key, const ZapHttp
 
 /* http.Client pool constructor. Returns the pool as an int64 handle (a stable
  * non-GC pointer), or raises on OOM. `max_idle <= 0` uses the default (8). */
-int64_t zap_http_pool_new(int64_t max_idle) {
+/* Allocate and initialize a pool with the given TLS policy. `user_ctx` (may be
+ * NULL) is stored as-is: the caller has already taken the pool's up-ref. */
+static int64_t zap_http_pool_new_impl(int64_t max_idle, SSL_CTX *user_ctx, int verify) {
     ZapHttpPool *p = (ZapHttpPool *)malloc(sizeof *p);
     if (!p) {
+        if (user_ctx) {
+            SSL_CTX_free(user_ctx);
+        }
         zap_net_panic("http: out of memory");
         return 0;
     }
@@ -4770,8 +4791,37 @@ int64_t zap_http_pool_new(int64_t max_idle) {
     p->n_idle = 0;
     p->max_idle = max_idle > 0 ? max_idle : 8;
     p->closed = 0;
+    p->user_ctx = user_ctx;
+    p->verify = verify;
     pthread_mutex_init(&p->mu, NULL);
     return (int64_t)(intptr_t)p;
+}
+
+int64_t zap_http_pool_new(int64_t max_idle) {
+    return zap_http_pool_new_impl(max_idle, NULL, 1);
+}
+
+/* http.Client(verify=False): a pool whose https dials skip peer verification
+ * (#2002). No TLS context; the default per-dial context is built with
+ * SSL_VERIFY_NONE. Loudly opt-in, like tls.connect_insecure. */
+int64_t zap_http_pool_new_insecure(int64_t max_idle) {
+    return zap_http_pool_new_impl(max_idle, NULL, 0);
+}
+
+/* http.Client(tls_context=ctx): a pool whose https dials run over the supplied
+ * `tls` client context (#2002) — its trust roots (custom CA via
+ * load_verify_locations), its client certificate (load_cert_chain) and its
+ * verify mode. `ctx_` is a `ZapTlsCtx` handle (opaque `bytes`). The pool takes
+ * one up-ref on the context's SSL_CTX, released in pool_close; each dial takes
+ * its own on top, so a live connection outlives both. */
+int64_t zap_http_pool_new_tls(int64_t max_idle, void *ctx_) {
+    ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
+    if (!c || !c->ctx) {
+        zap_net_panic("http: Client: TLS context is not initialized");
+        return 0;
+    }
+    SSL_CTX_up_ref(c->ctx);
+    return zap_http_pool_new_impl(max_idle, c->ctx, 1);
 }
 
 /* Drain and close every idle connection and mark the pool closed. Idempotent
@@ -4789,7 +4839,14 @@ void zap_http_pool_close(int64_t handle) {
     p->idle = NULL;
     p->n_idle = 0;
     p->closed = 1;
+    SSL_CTX *uc = p->user_ctx; /* #2002: release the pool's TLS-context ref once
+                                * (idempotent: NULL it so a second close is a
+                                * no-op). Live connections hold their own refs. */
+    p->user_ctx = NULL;
     pthread_mutex_unlock(&p->mu);
+    if (uc) {
+        SSL_CTX_free(uc);
+    }
     while (n) {
         ZapHttpIdle *next = n->next;
         zap_httpconn_close(&n->hc);
@@ -4911,7 +4968,8 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             if (from_pool) {
                 hc.deadline_ns = deadline_ns;
             } else {
-                zap_http_dial(&u, deadline_ns, &hc); /* raises on failure */
+                zap_http_dial(&u, deadline_ns, p->user_ctx, p->verify,
+                              &hc); /* raises on failure */
             }
             int sent =
                 zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype, strip_sensitive,
