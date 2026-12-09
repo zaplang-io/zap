@@ -22741,6 +22741,9 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "zlib.error" => 31,
         // #2139: `linalg.LinAlgError` ⊂ ValueError (numpy.linalg.LinAlgError).
         "linalg.LinAlgError" => 32,
+        // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
+        // line, malformed/truncated body, invalid framing), urllib URLError-style.
+        "HTTPError" => 33,
         _ => return None,
     })
 }

@@ -1203,6 +1203,7 @@ static int64_t zap_py_exception_type_id(const char *name) {
     if (strcmp(name, "NotADirectoryError") == 0) return ZAP_EXC_NOT_A_DIRECTORY_ERROR;
     if (strcmp(name, "OSError") == 0) return ZAP_EXC_OS_ERROR;
     if (strcmp(name, "IOError") == 0) return ZAP_EXC_OS_ERROR;
+    if (strcmp(name, "HTTPError") == 0) return ZAP_EXC_HTTP_ERROR;
     if (strcmp(name, "BaseException") == 0) return ZAP_EXC_BASE;
     return ZAP_EXC_EXCEPTION;
 }

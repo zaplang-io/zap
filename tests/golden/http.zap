@@ -1954,6 +1954,56 @@ def c52_main():
     )
     print(http.body(r))
 
+# === case: http_err_connection_refused ===
+# Golden fixture (zaplang-io/zap#1992): a connection failure is an OSError, so
+# `except OSError` catches it (it used to raise a bare Exception). Port 1 has no
+# listener on loopback, so the connect is refused at once.
+
+def c53_main():
+    try:
+        auto r = http.get("http://127.0.0.1:1/")
+        print("unexpected: connected")
+    except OSError:
+        print("os-error")
+
+# === case: http_err_protocol_hierarchy ===
+# Golden fixture (zaplang-io/zap#1992): an HTTP protocol fault (here a non-HTTP
+# status line) raises HTTPError, and HTTPError is a subtype of OSError, so both
+# `except HTTPError` and `except OSError` catch it. The server answers two
+# connections with the same bad reply.
+
+def c54_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c1 = net.accept(l)
+    http.read_request(c1)
+    auto n1 = net.send(c1, "SSH-2.0-x\r\n\r\n")
+    net.close_conn(c1)
+    auto c2 = net.accept(l)
+    http.read_request(c2)
+    auto n2 = net.send(c2, "SSH-2.0-x\r\n\r\n")
+    net.close_conn(c2)
+    auto ack = <-done
+    net.close_listener(l)
+
+def c54_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c54_srv(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    try:
+        auto a = http.get(url)
+        print("unexpected: bad status accepted (1)")
+    except HTTPError:
+        print("http-error")
+    try:
+        auto b = http.get(url)
+        print("unexpected: bad status accepted (2)")
+    except OSError:
+        print("oserror-catches-protocol")
+    done <- 1
+
 def main():
     print("== case: http_bytes_body ==")
     c0_main()
@@ -2061,3 +2111,7 @@ def main():
     c51_main()
     print("== case: http_wire_caller_host_and_empty_post ==")
     c52_main()
+    print("== case: http_err_connection_refused ==")
+    c53_main()
+    print("== case: http_err_protocol_hierarchy ==")
+    c54_main()

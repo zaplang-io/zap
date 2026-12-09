@@ -576,7 +576,10 @@ static void zap_io_panic(int status, const char *message) {
         zap_panic_typed(ZAP_EXC_TIMEOUT_ERROR, zap_str_new(timeout, (int64_t)strlen(timeout)));
         return;
     }
-    zap_net_panic(message);
+    /* A socket connect / DNS / send / recv failure is an OSError (#1992), so
+     * `except OSError` catches it — not the generic base Exception it used to be.
+     * (TimeoutError above is also ⊂ OSError now.) */
+    zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(message, (int64_t)strlen(message)));
 }
 
 /* ---- net.listen / connect / accept / recv / send / port / set_read_timeout /

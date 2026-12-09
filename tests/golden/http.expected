@@ -212,3 +212,8 @@ ok
 True
 == case: http_wire_caller_host_and_empty_post ==
 host=virtual.example cl=0
+== case: http_err_connection_refused ==
+os-error
+== case: http_err_protocol_hierarchy ==
+http-error
+oserror-catches-protocol

@@ -3426,6 +3426,7 @@ typedef struct {
 } ZapHttpUrl;
 static void zap_http_url_free(ZapHttpUrl *u);
 static int zap_http_url_parse(const char *url_cstr, ZapHttpUrl *u);
+static void zap_http_proto_panic(const char *msg);
 static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, ZapHttpConn *hc);
 static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
                              const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
@@ -3501,7 +3502,7 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
         /* peer closed before sending any byte: an empty reply (#1979). */
         free(rhdr);
         free(rbody);
-        zap_io_panic(-1, "http: remote closed before sending a response");
+        zap_http_proto_panic("http: remote closed before sending a response");
         return NULL;
     }
     if (g_is_cancelled()) {
@@ -4290,6 +4291,16 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
  * it is caught inside a `try` rather than aborting. The caller closes the
  * connection before this fires, so a partial over-limit response never returns
  * to the keep-alive pool. */
+/* Raise the catchable HTTP protocol error (#1992): a bad status line, empty
+ * reply, truncated body, malformed chunked body, or invalid/over-long framing
+ * header — a fault in the HTTP layer rather than the socket. `HTTPError` ⊂
+ * `OSError` ⊂ `Exception`, so `except HTTPError` selects just these while `except
+ * OSError` (which also catches the socket-level failures) and `except Exception`
+ * still catch them. */
+static void zap_http_proto_panic(const char *msg) {
+    zap_panic_typed(ZAP_EXC_HTTP_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
 static void zap_http_too_large_panic(void) {
     const char *m = "http: response body exceeds max_response_bytes";
     zap_panic_typed(ZAP_EXC_RESPONSE_TOO_LARGE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
@@ -4337,7 +4348,7 @@ restart:
         if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
             /* No end-of-headers within the bound: a hostile peer streaming an
              * unbounded header section must not exhaust memory (#1974). */
-            fail_kind = 1;
+            fail_kind = 4;
             fail_code = -1;
             fail_msg = "http: response header section too large";
             goto fail;
@@ -4354,7 +4365,7 @@ restart:
                 zap_dyn_free(&b);
                 return 1; /* stale: peer closed before any byte (caller closes hc) */
             }
-            fail_kind = 1;
+            fail_kind = 4;
             fail_code = -1;
             fail_msg = "http: incomplete response";
             goto fail;
@@ -4395,7 +4406,7 @@ restart:
     /* A valid status line is "HTTP/x.y SSS ...": reject a non-HTTP reply or a
      * missing/out-of-range code rather than returning status 0 (#1979). */
     if (!(hlen >= 5 && memcmp(b.buf, "HTTP/", 5) == 0) || status < 100 || status > 999) {
-        fail_kind = 1;
+        fail_kind = 4;
         fail_code = -1;
         fail_msg = "http: invalid status line";
         goto fail;
@@ -4425,7 +4436,7 @@ restart:
         /* Content-Length present but not a valid, in-range, non-negative decimal
          * (sign, trailing junk, or overflow): reject rather than mis-frame the
          * body off a wrapped or truncated length (#1974). */
-        fail_kind = 1;
+        fail_kind = 4;
         fail_code = -1;
         fail_msg = "http: invalid Content-Length";
         goto fail;
@@ -4454,7 +4465,7 @@ restart:
                 if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
                     /* no CRLF terminating the chunk-size line within the bound: a
                      * slow-loris / unbounded size line must not exhaust memory. */
-                    fail_kind = 1;
+                    fail_kind = 4;
                     fail_code = -1;
                     fail_msg = "http: chunk size line too large";
                     goto fail;
@@ -4481,7 +4492,7 @@ restart:
                  * framing — never the old parser's silent "0 == last chunk" (which
                  * turned `zz` or an overflow into a truncated success) nor a
                  * wrapped size handed to memcpy (#1974). */
-                fail_kind = 1;
+                fail_kind = 4;
                 fail_code = -1;
                 fail_msg = "http: malformed chunked response";
                 goto fail;
@@ -4491,7 +4502,7 @@ restart:
                  * socket is left clean for reuse (handles optional trailers). */
                 while (!zap_memfind(b.buf + pos, b.len - pos, "\r\n\r\n", 4)) {
                     if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
-                        fail_kind = 1;
+                        fail_kind = 4;
                         fail_code = -1;
                         fail_msg = "http: chunk trailer too large";
                         goto fail;
@@ -4513,7 +4524,7 @@ restart:
             if (csize > (uint64_t)(SIZE_MAX / 2)) {
                 /* absurd declared chunk: reject off the size line rather than let
                  * the data-fill / position arithmetic below wrap (#1974). */
-                fail_kind = 1;
+                fail_kind = 4;
                 fail_code = -1;
                 fail_msg = "http: chunk size too large";
                 goto fail;
@@ -4554,7 +4565,7 @@ restart:
             pos = data_start + (size_t)csize + 2; /* data + trailing CRLF */
         }
         if (!framed) {
-            fail_kind = 1;
+            fail_kind = 4;
             fail_code = -1;
             fail_msg = "http: malformed chunked response";
             goto fail;
@@ -4583,7 +4594,7 @@ restart:
                 goto fail;
             }
             if (r <= 0) {
-                fail_kind = 1;
+                fail_kind = 4;
                 fail_code = -1;
                 fail_msg = "http: truncated response body";
                 goto fail;
@@ -4664,6 +4675,8 @@ fail:
         zap_net_panic(fail_msg);
     } else if (fail_kind == 3) {
         zap_http_too_large_panic();
+    } else if (fail_kind == 4) {
+        zap_http_proto_panic(fail_msg);
     } else {
         zap_io_panic(fail_code, fail_msg);
     }
