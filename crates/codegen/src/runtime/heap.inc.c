@@ -56,6 +56,15 @@ typedef struct {
      * ignores it (it traces `data` and, for pointer-element heaps, each element
      * word). NULL for the word-compare kinds. */
     void *cmpfn;
+    /* A transient GC root for the one element pulled out of `data` by pop /
+     * replace / pushpop while `zap_heap_sift_down` runs. For a HEAP_ELEM_FN heap
+     * that sift calls back into compiled `__cmp__`, which may allocate and
+     * trigger a collection; the extracted element is no longer in the traced
+     * `data[0 .. len)` range and the caller does not hold it yet, so without this
+     * root a non-moving collector would sweep it (and a moving one relocate it)
+     * mid-sift — a use-after-free read once the value is returned. The tracer
+     * marks/forwards `pending` for the pointer-element kinds; it is 0 when idle. */
+    int64_t pending;
 } ZapHeap;
 
 /* Three-way compare of two element words under the heap's ordering. Returns < 0
@@ -141,13 +150,18 @@ static void zap_heap_push_word(ZapHeap *h, int64_t word) {
     zap_heap_sift_up(h, index);
 }
 
-/* Remove and return the root word. The caller guarantees the heap is non-empty. */
+/* Remove and return the root word. The caller guarantees the heap is non-empty.
+ * `top` is parked in `h->pending` across the sift so a collection triggered by a
+ * HEAP_ELEM_FN `__cmp__` callback cannot sweep/relocate it (see ZapHeap). */
 static int64_t zap_heap_pop_word(ZapHeap *h) {
     int64_t top = h->data[0];
     h->len--;
     if (h->len > 0) {
+        h->pending = top;
         h->data[0] = h->data[h->len];
         zap_heap_sift_down(h, 0);
+        top = h->pending;
+        h->pending = 0;
     }
     return top;
 }
@@ -177,6 +191,7 @@ void *zap_heap_new(int64_t kind, int64_t dir) {
     h->kind = kind;
     h->dir = dir;
     h->cmpfn = NULL;
+    h->pending = 0;
     return h;
 }
 
@@ -438,8 +453,14 @@ void *zap_heap_from_list_cmp(void *lp, int64_t dir, void *cmpfn) {
  * heapreplace, and what distinguishes it from heappushpop). */
 static int64_t zap_heap_replace_word(ZapHeap *h, int64_t x) {
     int64_t old = h->data[0];
+    /* Root the extracted old root across the sift (pop-then-push): its slot is
+     * overwritten by `x`, so without `pending` a HEAP_ELEM_FN `__cmp__`
+     * collection would sweep/relocate it before it is returned (see ZapHeap). */
+    h->pending = old;
     h->data[0] = x;
     zap_heap_sift_down(h, 0);
+    old = h->pending;
+    h->pending = 0;
     return old;
 }
 
@@ -455,8 +476,14 @@ static int64_t zap_heap_pushpop_word(ZapHeap *h, int64_t x) {
     }
     if (zap_heap_cmp(h, h->data[0], x) < 0) {
         int64_t old = h->data[0];
+        /* Same transient-root discipline as replace: `old` leaves `data` before
+         * the sift, so park it in `pending` across the callback (see ZapHeap).
+         * (`x` is held rooted by the compiled caller for the whole call.) */
+        h->pending = old;
         h->data[0] = x;
         zap_heap_sift_down(h, 0);
+        old = h->pending;
+        h->pending = 0;
         return old;
     }
     return x;
