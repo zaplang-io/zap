@@ -1630,6 +1630,330 @@ def c39_main():
     except Exception:
         print("copy-use-after-shutdown-caught")
 
+# === case: http_oneshot_chunked ===
+# Golden fixture (zaplang-io/zap#1979): the one-shot http.get now decodes a
+# chunked response body (previously it returned the raw chunk framing).
+
+def c40_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c40_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c40_srv(portch, done)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.body(r))
+    done <- 1
+
+# === case: http_oneshot_content_length_exact ===
+# Golden fixture (zaplang-io/zap#1979): the one-shot http.get stops at
+# Content-Length, so trailing bytes after the declared length are not returned.
+
+def c41_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nokEXTRA",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c41_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c41_srv(portch, done)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.body(r))
+    done <- 1
+
+# === case: http_oneshot_empty_reply ===
+# Golden fixture (zaplang-io/zap#1979): an empty reply (peer reads the request
+# then closes without responding) raises, not a status-0 success.
+
+def c42_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c42_main():
+    auto portch = channel[int64]()
+    spawn c42_srv(portch)
+    auto port = <-portch
+    try:
+        auto r = http.get(http.url("127.0.0.1", port, "/x"))
+        print("unexpected: empty reply accepted")
+    except Exception:
+        print("empty-reply-caught")
+
+# === case: http_oneshot_bad_status_line ===
+# Golden fixture (zaplang-io/zap#1979): a non-HTTP reply raises (BadStatusLine),
+# not a status-0 success.
+
+def c43_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(c, "SSH-2.0-x\r\n\r\n")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c43_main():
+    auto portch = channel[int64]()
+    spawn c43_srv(portch)
+    auto port = <-portch
+    try:
+        auto r = http.get(http.url("127.0.0.1", port, "/x"))
+        print("unexpected: non-HTTP reply accepted")
+    except Exception:
+        print("bad-status-line-caught")
+
+# === case: http_oneshot_truncated ===
+# Golden fixture (zaplang-io/zap#1979): a body shorter than Content-Length (peer
+# closes early) raises (IncompleteRead), not a truncated success.
+
+def c44_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+    )
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c44_main():
+    auto portch = channel[int64]()
+    spawn c44_srv(portch)
+    auto port = <-portch
+    try:
+        auto r = http.get(http.url("127.0.0.1", port, "/x"))
+        print("unexpected: truncated body accepted")
+    except Exception:
+        print("truncated-caught")
+
+# === case: http_client_head_bodiless ===
+# Golden fixture (zaplang-io/zap#1982): a HEAD response has no body even when it
+# carries Content-Length; the client returns at once with an empty body instead
+# of hanging or reporting a truncated body.
+
+def c45_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+    )
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c45_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c45_srv(portch, done)
+    auto port = <-portch
+    auto client = http.Client()
+    auto r = client.request("HEAD", http.url("127.0.0.1", port, "/x"), "")
+    print(http.status(r))
+    if len(http.body(r)) == 0:
+        print("head-empty-body")
+    else:
+        print("head-unexpected-body")
+    client.shutdown()
+    done <- 1
+
+# === case: http_oneshot_100_continue_skip ===
+# Golden fixture (zaplang-io/zap#1982): an interim 100 Continue is skipped and
+# the real 200 response (with its body) is returned.
+
+def c46_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(
+        c,
+        "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+    )
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c46_main():
+    auto portch = channel[int64]()
+    spawn c46_srv(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.body(r))
+
+# === case: http_client_204_bodiless ===
+# Golden fixture (zaplang-io/zap#1982): a 204 No Content has no body even without
+# a Content-Length; the client returns at once with status 204 and an empty body.
+
+def c47_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto n = net.send(c, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c47_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c47_srv(portch, done)
+    auto port = <-portch
+    auto client = http.Client()
+    auto r = client.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    if len(http.body(r)) == 0:
+        print("204-empty-body")
+    else:
+        print("204-unexpected-body")
+    client.shutdown()
+    done <- 1
+
+# === case: http_url_query_preserved ===
+# Golden fixture (zaplang-io/zap#1985): a query string is kept in the
+# request-target, so the server sees "GET /?q=1".
+
+def c48_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, http.path(req))
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c48_main():
+    auto portch = channel[int64]()
+    spawn c48_srv(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/?q=1"))
+    print(http.status(r))
+    print(http.body(r))
+
+# === case: http_url_fragment_stripped ===
+# Golden fixture (zaplang-io/zap#1985): a fragment is not sent on the wire, so the
+# server sees "GET /p".
+
+def c49_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, http.path(req))
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c49_main():
+    auto portch = channel[int64]()
+    spawn c49_srv(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/p#frag"))
+    print(http.status(r))
+    print(http.body(r))
+
+# === case: http_url_rejects ===
+# Golden fixture (zaplang-io/zap#1985): an unknown scheme, a missing scheme and a
+# bad port are each a ValueError raised before any dial.
+
+def c50_main():
+    auto n = 0
+    try:
+        auto a = http.get("ftp://127.0.0.1:1/")
+        print("unexpected: ftp accepted")
+    except ValueError:
+        n = n + 1
+    try:
+        auto b = http.get("127.0.0.1:1/p")
+        print("unexpected: schemeless accepted")
+    except ValueError:
+        n = n + 1
+    try:
+        auto d = http.get("http://127.0.0.1:99abc/")
+        print("unexpected: bad port accepted")
+    except ValueError:
+        n = n + 1
+    print(n)
+
+# === case: http_wire_host_port ===
+# Golden fixture (zaplang-io/zap#1987): the Host header includes a non-default
+# port; the server echoes the Host it received, which starts with "127.0.0.1:".
+
+def c51_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, "host=" + http.req_header(req, "Host"))
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c51_main():
+    auto portch = channel[int64]()
+    spawn c51_srv(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/"))
+    print(http.body(r).startswith("host=127.0.0.1:"))
+
+# === case: http_wire_caller_host_and_empty_post ===
+# Golden fixture (zaplang-io/zap#1987): a caller-supplied Host overrides the
+# derived one, and an empty POST still sends Content-Length: 0.
+
+def c52_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(
+        c,
+        200,
+        "host=" + http.req_header(req, "Host") + " cl=" + http.req_header(req, "Content-Length"),
+    )
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c52_main():
+    auto portch = channel[int64]()
+    spawn c52_srv(portch)
+    auto port = <-portch
+    auto r = http.post(
+        http.url("127.0.0.1", port, "/p"),
+        "",
+        {"Host": "virtual.example"},
+    )
+    print(http.body(r))
+
 def main():
     print("== case: http_bytes_body ==")
     c0_main()
@@ -1711,3 +2035,29 @@ def main():
     c38_main()
     print("== case: http_client_shutdown_through_copy ==")
     c39_main()
+    print("== case: http_oneshot_chunked ==")
+    c40_main()
+    print("== case: http_oneshot_content_length_exact ==")
+    c41_main()
+    print("== case: http_oneshot_empty_reply ==")
+    c42_main()
+    print("== case: http_oneshot_bad_status_line ==")
+    c43_main()
+    print("== case: http_oneshot_truncated ==")
+    c44_main()
+    print("== case: http_client_head_bodiless ==")
+    c45_main()
+    print("== case: http_oneshot_100_continue_skip ==")
+    c46_main()
+    print("== case: http_client_204_bodiless ==")
+    c47_main()
+    print("== case: http_url_query_preserved ==")
+    c48_main()
+    print("== case: http_url_fragment_stripped ==")
+    c49_main()
+    print("== case: http_url_rejects ==")
+    c50_main()
+    print("== case: http_wire_host_port ==")
+    c51_main()
+    print("== case: http_wire_caller_host_and_empty_post ==")
+    c52_main()

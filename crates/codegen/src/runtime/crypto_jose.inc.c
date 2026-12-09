@@ -3413,6 +3413,27 @@ static int zap_http_sensitive(const ZapStr *name) {
  * to parse (fail-closed: an unparseable target is treated as cross-origin). */
 static int zap_http_same_origin(const char *a, const char *b);
 
+/* The one-shot verbs (zap_http_do_once) share the pooled client's URL parser,
+ * dial, request builder and response framer (#1979/#1982/#1985/#1987), all
+ * defined further down; forward-declared here, with the URL struct they pass. */
+typedef struct {
+    int tls;
+    char *host;       /* malloc'd, NUL-terminated, no port, no brackets */
+    long port;
+    int is_ipv6;      /* host was an IPv6 literal ([..]) — bracket it in Host */
+    int default_port; /* port == the scheme default (omit it from Host) */
+    char *target;     /* malloc'd request-target: path[?query], no fragment, never empty */
+} ZapHttpUrl;
+static void zap_http_url_free(ZapHttpUrl *u);
+static int zap_http_url_parse(const char *url_cstr, ZapHttpUrl *u);
+static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, ZapHttpConn *hc);
+static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
+                             const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
+                             int strip_sensitive, int add_close);
+static int zap_http_read_one(ZapHttpConn *hc, const char *method, int64_t max_response_bytes,
+                             long *status_out, char **headers_out, size_t *headers_len_out,
+                             char **body_out, size_t *body_len_out, int *reusable_out);
+
 /* HTTP/1.1 client core (ticket #104; request headers #280). One request/response
  * round-trip: `zap_http_do` (below) layers redirect-following over this. `url_cstr`
  * is a NUL-terminated absolute URL owned by the caller (never freed here).
@@ -3432,205 +3453,69 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
         zap_net_panic("http: out of memory");
         return NULL;
     }
-    int is_tls = 0;
-    const char *rest = url_cstr;
-    if (strncmp(url_cstr, "https://", 8) == 0) {
-        is_tls = 1;
-        rest = url_cstr + 8;
-    } else if (strncmp(url_cstr, "http://", 7) == 0) {
-        rest = url_cstr + 7;
-    }
-    /* host[:port][/path] */
-    size_t hostend = 0;
-    while (rest[hostend] && rest[hostend] != '/' && rest[hostend] != ':') {
-        hostend++;
-    }
-    char *host = (char *)malloc(hostend + 1);
-    if (!host) {
+
+    /* Parse + validate the URL (#1985) before any dial: an invalid URL is a
+     * ValueError, out of memory is raised as such. */
+    ZapHttpUrl u;
+    int pr = zap_http_url_parse(url_cstr, &u);
+    if (pr != 0) {
         free(mz);
-        zap_net_panic("http: out of memory");
+        if (pr == -2) {
+            zap_http_value_error("http: invalid URL");
+        } else {
+            zap_net_panic("http: out of memory");
+        }
         return NULL;
     }
-    memcpy(host, rest, hostend);
-    host[hostend] = '\0';
-    long port = is_tls ? 443 : 80;
-    const char *after = rest + hostend;
-    if (*after == ':') {
-        after++;
-        port = 0;
-        while (*after >= '0' && *after <= '9') {
-            port = port * 10 + (*after - '0');
-            after++;
-        }
-    }
-    const char *path = (*after == '/') ? after : "/";
 
-    /* Dial the transport: plaintext via net, or TLS via tls (verification on).
-     * Both take a ZapStr* host; the raw transport (fd/pd, and the OpenSSL session
-     * for TLS) is held in C locals so nothing GC is carried across the parks.
-     * `hostz` is a one-object string (#837) consumed synchronously by the dial
-     * (the host bytes are copied into addrinfo / the SNI name before the first
-     * park), and `host` is freed right after — so it never lives across a park. */
-    ZapStr *hostz = (ZapStr *)zap_str_new(host, (int64_t)strlen(host));
+    /* Dial a fresh (non-pooled) connection, then send + read ONE response through
+     * the SAME request builder and response framer as the pooled client
+     * (zaplang-io/zap#1979/#1982/#1985/#1987): correct Host/Content-Length, proper
+     * chunked / Content-Length / EOF framing, bodiless HEAD/204/304, interim 1xx
+     * skipped, and status-line / truncation validation. `add_close = 1` asks the
+     * server to close after the one response (the one-shot verbs do not pool). */
     ZapHttpConn hc;
-    memset(&hc, 0, sizeof hc);
-    hc.deadline_ns = deadline_ns; /* bounds connect + every read (#986) */
-    if (is_tls) {
-        SSL_CTX *tctx = NULL;
-        int tfd = -1;
-        void *tpd = NULL;
-        /* Bound the TLS dial (TCP connect + handshake parks) by the same absolute
-         * deadline (#986); raises TimeoutError on expiry, as on plain connect. */
-        SSL *ssl = zap_tls_dial_raw_impl(hostz, NULL, port, 1, deadline_ns, NULL, &tctx, &tfd,
-                                         &tpd); /* raises on failure */
-        hc.tls = 1;
-        hc.ssl = ssl;
-        hc.ctx = tctx;
-        hc.fd = tfd;
-        hc.pd = tpd;
-    } else {
-        /* Bound the plaintext connect by the deadline (#986); `numeric = 0` keeps
-         * hostname resolution (getaddrinfo is not itself deadline-bounded, but the
-         * connect parks are). Raises TimeoutError on expiry. */
-        ZapSock *conn =
-            (ZapSock *)zap_net_connect_impl((void *)hostz, port, deadline_ns, 0); /* raises */
-        hc.fd = conn->fd;
-        hc.pd = conn->pd;
-    }
-    free(host);
+    zap_http_dial(&u, deadline_ns, &hc); /* raises on connect / DNS failure */
 
-    size_t blen = (size_t)(body->len < 0 ? 0 : body->len);
-    /* Size the request buffer: request/Host/Connection line + body + the
-     * caller's header map (name + ": " + value + CRLF for each live entry). */
-    size_t hdrbytes = 0;
-    int caller_content_type = 0;
-    if (hdrs) {
-        for (int64_t e = 0; e < hdrs->cap; e++) {
-            if (zap_d_tags(hdrs)[e] < 2) { /* skip empty / tombstone slots (#840) */
-                continue;
-            }
-            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
-            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
-            if (zap_http_hdr_managed(name)) {
-                continue;
-            }
-            if (strip_sensitive && zap_http_sensitive(name)) {
-                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
-            }
-            if (zap_http_name_eq(name, "Content-Type")) {
-                caller_content_type = 1;
-            }
-            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
-            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
-            hdrbytes += nl + vl + 4; /* ": " + "\r\n" */
-        }
-    }
-    size_t reqcap = strlen(mz) + strlen(path) + hostend + blen + hdrbytes + 256;
-    char *req = (char *)malloc(reqcap);
-    if (!req) {
-        free(mz);
-        zap_httpconn_close(&hc);
-        zap_net_panic("http: out of memory");
-        return NULL;
-    }
-    int hdr = snprintf(req, reqcap,
-                       "%s %s HTTP/1.1\r\nHost: %.*s\r\nConnection: close\r\n",
-                       mz, path, (int)hostend, rest);
-    if (blen > 0) {
-        hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Content-Length: %zu\r\n", blen);
-        if (!caller_content_type) {
-            hdr += snprintf(req + hdr, reqcap - (size_t)hdr,
-                            "Content-Type: text/plain; charset=utf-8\r\n");
-        }
-    }
-    /* Caller-supplied headers, copied out of the GC dict into the buffer. */
-    if (hdrs) {
-        for (int64_t e = 0; e < hdrs->cap; e++) {
-            if (zap_d_tags(hdrs)[e] < 2) { /* skip empty / tombstone slots (#840) */
-                continue;
-            }
-            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
-            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
-            if (zap_http_hdr_managed(name)) {
-                continue;
-            }
-            if (strip_sensitive && zap_http_sensitive(name)) {
-                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
-            }
-            if (suppress_ctype && zap_http_name_eq(name, "Content-Type")) {
-                /* a redirect downgraded the method and dropped the body — don't
-                 * carry the original Content-Type onto the bodyless follow-up. */
-                continue;
-            }
-            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
-            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
-            hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl,
-                            name->data, (int)vl, val->data);
-        }
-    }
-    hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "\r\n");
-    if (blen > 0) {
-        memcpy(req + hdr, body->data, blen);
-        hdr += (int)blen;
-    }
-    free(mz);
-
-    int sent = zap_httpconn_send_all(&hc, req, (size_t)hdr);
-    free(req);
+    int sent = zap_http_send_req(&hc, mz, &u, body, hdrs, suppress_ctype, strip_sensitive, 1);
     if (sent < 0) {
         zap_httpconn_close(&hc);
+        zap_http_url_free(&u);
+        free(mz);
         zap_io_panic(sent, "http: send failed");
         return NULL;
     }
 
-    /* Read the entire response (server closes after it, Connection: close). */
-    ZapDynBuf b = {NULL, 0, 0};
-    for (;;) {
-        ssize_t r = zap_httpconn_fill(&hc, &b);
-        if (r == -2 || r == -3) {
-            /* The whole-request deadline elapsed (#986, -2) or the coroutine was
-             * cancelled (-3): close the transport, free the buffer, and raise
-             * (TimeoutError / cancelled) rather than return a truncated response. */
-            zap_httpconn_close(&hc);
-            zap_dyn_free(&b);
-            zap_io_panic((int)r, "http: read timed out");
-            return NULL;
-        }
-        if (r <= 0) {
-            break;
-        }
-    }
-    zap_httpconn_close(&hc);
-    if (g_is_cancelled()) { zap_dyn_free(&b); zap_raise(cancelled_exc()); return NULL; }
-
-    size_t hlen = 0, body_off = b.len;
     long status = 0;
-    if (b.len > 0 && zap_http_split(&b, &hlen, &body_off) == 0) {
-        /* status line: "HTTP/1.1 200 ..." — find the first space, then 3 digits */
-        size_t sp = 0;
-        while (sp < hlen && b.buf[sp] != ' ') {
-            sp++;
-        }
-        sp++;
-        while (sp < hlen && b.buf[sp] >= '0' && b.buf[sp] <= '9') {
-            status = status * 10 + (b.buf[sp] - '0');
-            sp++;
-        }
+    char *rhdr = NULL, *rbody = NULL;
+    size_t rhdr_len = 0, rbody_len = 0;
+    int reusable = 0;
+    int rc = zap_http_read_one(&hc, mz, 0 /* no response cap on the one-shot verbs */, &status,
+                               &rhdr, &rhdr_len, &rbody, &rbody_len, &reusable);
+    /* read_one closes hc on every raising path; close it here on the success and
+     * stale paths (this connection is never pooled). */
+    zap_httpconn_close(&hc);
+    zap_http_url_free(&u);
+    free(mz);
+    if (rc == 1) {
+        /* peer closed before sending any byte: an empty reply (#1979). */
+        free(rhdr);
+        free(rbody);
+        zap_io_panic(-1, "http: remote closed before sending a response");
+        return NULL;
     }
-    /* status line occupies the first line of the header block; the header block
-     * for lookups starts after it. Find the end of the first line. */
-    size_t hstart = 0;
-    while (hstart < hlen && b.buf[hstart] != '\n') {
-        hstart++;
-    }
-    if (hstart < hlen) {
-        hstart++; /* past the '\n' */
+    if (g_is_cancelled()) {
+        free(rhdr);
+        free(rbody);
+        zap_raise(cancelled_exc());
+        return NULL;
     }
 
-    /* Build GC results at the end (no park after this point). */
-    void *headers = zap_str_new(b.buf + hstart, (int64_t)(hlen > hstart ? hlen - hstart : 0));
-    void *bodyobj = zap_str_new(b.buf + body_off, (int64_t)(b.len > body_off ? b.len - body_off : 0));
-    zap_dyn_free(&b);
+    /* Build the GC result at the end (no park after this point). */
+    void *headers = zap_str_new(rhdr ? rhdr : "", (int64_t)rhdr_len);
+    void *bodyobj = zap_str_new(rbody ? rbody : "", (int64_t)rbody_len);
+    free(rhdr);
+    free(rbody);
 
     ZapHttpResp *resp = (ZapHttpResp *)zap_obj(&zap_desc_httpresp);
     resp->status = (int64_t)status;
@@ -3696,6 +3581,13 @@ static int zap_http_method_idempotent(const char *m) {
     return zap_http_method_is(m, "GET") || zap_http_method_is(m, "HEAD") ||
            zap_http_method_is(m, "PUT") || zap_http_method_is(m, "DELETE") ||
            zap_http_method_is(m, "OPTIONS") || zap_http_method_is(m, "TRACE");
+}
+
+/* Methods that carry a body often enough that an empty one still sends
+ * Content-Length: 0 (so a server does not answer 411 Length Required) (#1987). */
+static int zap_http_body_method(const char *m) {
+    return zap_http_method_is(m, "POST") || zap_http_method_is(m, "PUT") ||
+           zap_http_method_is(m, "PATCH");
 }
 
 /* Is `status` a redirect this client follows? */
@@ -3980,49 +3872,168 @@ void *zap_http_post_ht(void *url_, void *body_, void *headers_, int64_t timeout_
  * connection the peer has since closed is detected (EOF before any response
  * byte) and retried once on a fresh dial. */
 
-typedef struct {
-    int tls;
-    char *host;      /* malloc'd, NUL-terminated, no port */
-    long port;
-    const char *path; /* into the url_cstr (or the literal "/") */
-    size_t hostend;   /* host length (for the Host header) */
-    const char *hoststart; /* host start within url_cstr */
-} ZapHttpUrl;
+static void zap_http_url_free(ZapHttpUrl *u) {
+    free(u->host);
+    free(u->target);
+    u->host = NULL;
+    u->target = NULL;
+}
 
-/* Parse an absolute URL into scheme/host/port/path. Returns 0, or -1 on OOM. */
+/* Case-insensitive compare of [s, s+len) to the whole of `lit`. */
+static int zap_http_ci_eq(const char *s, size_t len, const char *lit) {
+    if (strlen(lit) != len) {
+        return 0;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char a = s[i];
+        char b = lit[i];
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Parse an absolute http(s) URL into scheme/host/port/request-target, strictly
+ * (zaplang-io/zap#1985): the scheme is case-insensitive and must be http or
+ * https (a missing or unknown scheme is rejected); userinfo is accepted and
+ * dropped; an IPv6 literal host keeps its inner address and is bracketed in the
+ * Host header; the port is range-checked; the query is preserved in the target
+ * and the fragment is dropped; a query with no path yields "/?...". Returns 0 on
+ * success (host + target malloc'd, freed via zap_http_url_free), -1 on OOM, or -2
+ * on an invalid URL (the caller raises ValueError before any DNS lookup / dial). */
 static int zap_http_url_parse(const char *url_cstr, ZapHttpUrl *u) {
     u->tls = 0;
-    const char *rest = url_cstr;
-    if (strncmp(url_cstr, "https://", 8) == 0) {
+    u->host = NULL;
+    u->target = NULL;
+    u->is_ipv6 = 0;
+    u->default_port = 0;
+
+    /* scheme (case-insensitive), required, http or https only */
+    const char *sep = strstr(url_cstr, "://");
+    if (!sep) {
+        return -2; /* missing scheme */
+    }
+    size_t scheme_len = (size_t)(sep - url_cstr);
+    if (zap_http_ci_eq(url_cstr, scheme_len, "https")) {
         u->tls = 1;
-        rest = url_cstr + 8;
-    } else if (strncmp(url_cstr, "http://", 7) == 0) {
-        rest = url_cstr + 7;
+    } else if (zap_http_ci_eq(url_cstr, scheme_len, "http")) {
+        u->tls = 0;
+    } else {
+        return -2; /* unknown scheme */
     }
-    size_t he = 0;
-    while (rest[he] && rest[he] != '/' && rest[he] != ':') {
-        he++;
+    const char *rest = sep + 3;
+
+    /* authority ends at the first '/', '?' or '#' */
+    size_t ae = 0;
+    while (rest[ae] && rest[ae] != '/' && rest[ae] != '?' && rest[ae] != '#') {
+        ae++;
     }
-    u->host = (char *)malloc(he + 1);
+    const char *authority = rest;
+    size_t authlen = ae;
+
+    /* drop userinfo "user[:pass]@" */
+    for (size_t k = 0; k < authlen; k++) {
+        if (authority[k] == '@') {
+            authority += k + 1;
+            authlen -= k + 1;
+            break;
+        }
+    }
+
+    /* host: "[ipv6]" or reg-name/IPv4, then optional ":port" */
+    long port = u->tls ? 443 : 80;
+    u->default_port = 1;
+    size_t hstart = 0, hlen2 = 0, p = 0;
+    if (authlen > 0 && authority[0] == '[') {
+        size_t close = 1;
+        while (close < authlen && authority[close] != ']') {
+            close++;
+        }
+        if (close >= authlen) {
+            return -2; /* unterminated '[' */
+        }
+        u->is_ipv6 = 1;
+        hstart = 1;
+        hlen2 = close - 1;
+        p = close + 1; /* just past ']' */
+    } else {
+        size_t h = 0;
+        while (h < authlen && authority[h] != ':') {
+            h++;
+        }
+        hstart = 0;
+        hlen2 = h;
+        p = h;
+    }
+    if (hlen2 == 0) {
+        return -2; /* empty host */
+    }
+    if (p < authlen) {
+        if (authority[p] != ':') {
+            return -2; /* junk after host (e.g. "[::1]x") */
+        }
+        p++;
+        if (p >= authlen) {
+            return -2; /* ':' with no digits */
+        }
+        long pv = 0;
+        for (; p < authlen; p++) {
+            char c = authority[p];
+            if (c < '0' || c > '9') {
+                return -2; /* non-digit in port (e.g. "80abc") */
+            }
+            pv = pv * 10 + (c - '0');
+            if (pv > 65535) {
+                return -2; /* port out of range */
+            }
+        }
+        port = pv;
+        u->default_port = (port == (u->tls ? 443 : 80));
+    }
+    u->port = port;
+
+    u->host = (char *)malloc(hlen2 + 1);
     if (!u->host) {
         return -1;
     }
-    memcpy(u->host, rest, he);
-    u->host[he] = '\0';
-    u->hostend = he;
-    u->hoststart = rest;
-    long port = u->tls ? 443 : 80;
-    const char *after = rest + he;
-    if (*after == ':') {
-        after++;
-        port = 0;
-        while (*after >= '0' && *after <= '9') {
-            port = port * 10 + (*after - '0');
-            after++;
-        }
+    memcpy(u->host, authority + hstart, hlen2);
+    u->host[hlen2] = '\0';
+
+    /* request-target: path + query, fragment dropped. `rest + ae` is the first
+     * byte after the authority (a '/', '?', '#' or '\0'). */
+    const char *t = rest + ae;
+    size_t tlen = 0;
+    while (t[tlen] && t[tlen] != '#') {
+        tlen++;
     }
-    u->port = port;
-    u->path = (*after == '/') ? after : "/";
+    if (tlen == 0 || t[0] == '?') {
+        /* empty, or a query with no path: synthesize a leading '/'. */
+        u->target = (char *)malloc(tlen + 2);
+        if (!u->target) {
+            free(u->host);
+            u->host = NULL;
+            return -1;
+        }
+        u->target[0] = '/';
+        memcpy(u->target + 1, t, tlen);
+        u->target[tlen + 1] = '\0';
+    } else {
+        u->target = (char *)malloc(tlen + 1);
+        if (!u->target) {
+            free(u->host);
+            u->host = NULL;
+            return -1;
+        }
+        memcpy(u->target, t, tlen);
+        u->target[tlen] = '\0';
+    }
     return 0;
 }
 
@@ -4036,7 +4047,7 @@ static int zap_http_same_origin(const char *a, const char *b) {
         return 0;
     }
     if (zap_http_url_parse(b, &ub) != 0) {
-        free(ua.host);
+        zap_http_url_free(&ua);
         return 0;
     }
     int same = (ua.tls == ub.tls) && (ua.port == ub.port);
@@ -4061,8 +4072,8 @@ static int zap_http_same_origin(const char *a, const char *b) {
             }
         }
     }
-    free(ua.host);
-    free(ub.host);
+    zap_http_url_free(&ua);
+    zap_http_url_free(&ub);
     return same;
 }
 
@@ -4174,10 +4185,11 @@ static int zap_http_hdr_has_token(const char *hbuf, size_t hlen, const char *nam
  * or a negative transport status (caller maps to an exception). */
 static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
                              const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
-                             int strip_sensitive) {
+                             int strip_sensitive, int add_close) {
     size_t blen = (size_t)(body->len < 0 ? 0 : body->len);
     size_t hdrbytes = 0;
     int caller_content_type = 0;
+    const ZapStr *caller_host = NULL; /* #1987: a caller Host overrides the derived one */
     if (hdrs) {
         for (int64_t e = 0; e < hdrs->cap; e++) {
             if (zap_d_tags(hdrs)[e] < 2) {
@@ -4185,6 +4197,9 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
             }
             const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
             const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
+            if (zap_http_name_eq(name, "Host")) {
+                caller_host = val;
+            }
             if (zap_http_hdr_managed(name)) {
                 continue;
             }
@@ -4199,20 +4214,43 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
             hdrbytes += nl + vl + 4;
         }
     }
-    size_t reqcap = strlen(method) + strlen(u->path) + u->hostend + blen + hdrbytes + 256;
+    size_t caller_host_len =
+        caller_host ? (size_t)(caller_host->len < 0 ? 0 : caller_host->len) : 0;
+    size_t reqcap = strlen(method) + strlen(u->target) + strlen(u->host) + caller_host_len + blen +
+                    hdrbytes + 512;
     char *req = (char *)malloc(reqcap);
     if (!req) {
         zap_net_panic("http: out of memory");
         return -1;
     }
-    int hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\nHost: %.*s\r\n", method, u->path,
-                       (int)u->hostend, u->hoststart);
+    int hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\n", method, u->target);
+    /* Host: a caller-supplied Host wins; else derive host[:port], bracketing an
+     * IPv6 literal and omitting a default port (#1987). */
+    if (caller_host) {
+        hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %.*s\r\n", (int)caller_host_len,
+                        caller_host->data);
+    } else if (u->is_ipv6) {
+        hdr += u->default_port
+                   ? snprintf(req + hdr, reqcap - (size_t)hdr, "Host: [%s]\r\n", u->host)
+                   : snprintf(req + hdr, reqcap - (size_t)hdr, "Host: [%s]:%ld\r\n", u->host,
+                              u->port);
+    } else {
+        hdr += u->default_port
+                   ? snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %s\r\n", u->host)
+                   : snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %s:%ld\r\n", u->host,
+                              u->port);
+    }
+    if (add_close) {
+        hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Connection: close\r\n");
+    }
     if (blen > 0) {
         hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Content-Length: %zu\r\n", blen);
         if (!caller_content_type) {
             hdr += snprintf(req + hdr, reqcap - (size_t)hdr,
                             "Content-Type: text/plain; charset=utf-8\r\n");
         }
+    } else if (zap_http_body_method(method)) {
+        hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Content-Length: 0\r\n");
     }
     if (hdrs) {
         for (int64_t e = 0; e < hdrs->cap; e++) {
@@ -4273,9 +4311,9 @@ static void zap_http_too_large_panic(void) {
  * running decoded/buffered size crosses the cap. On an over-limit raise this
  * closes `hc` before unwinding, so the socket is neither released to the pool nor
  * reused. */
-static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *status_out,
-                             char **headers_out, size_t *headers_len_out, char **body_out,
-                             size_t *body_len_out, int *reusable_out) {
+static int zap_http_read_one(ZapHttpConn *hc, const char *method, int64_t max_response_bytes,
+                             long *status_out, char **headers_out, size_t *headers_len_out,
+                             char **body_out, size_t *body_len_out, int *reusable_out) {
     ZapDynBuf b = {NULL, 0, 0};
     ZapDynBuf out = {NULL, 0, 0}; /* decoded chunked body; freed by the fail epilogue */
     size_t hlen = 0, body_off = 0;
@@ -4287,6 +4325,10 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     int fail_kind = 0; /* 1 = io_panic(code,msg), 2 = net_panic(msg), 3 = too_large */
     int fail_code = 0;
     const char *fail_msg = NULL;
+restart:
+    hlen = 0;
+    body_off = 0;
+    have_headers = 0;
     for (;;) {
         if (b.len > 0 && zap_http_split(&b, &hlen, &body_off) == 0) {
             have_headers = 1;
@@ -4350,11 +4392,36 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     const char *hblk = b.buf + hstart;
     size_t hblk_len = hlen > hstart ? hlen - hstart : 0;
 
+    /* A valid status line is "HTTP/x.y SSS ...": reject a non-HTTP reply or a
+     * missing/out-of-range code rather than returning status 0 (#1979). */
+    if (!(hlen >= 5 && memcmp(b.buf, "HTTP/", 5) == 0) || status < 100 || status > 999) {
+        fail_kind = 1;
+        fail_code = -1;
+        fail_msg = "http: invalid status line";
+        goto fail;
+    }
+    /* Interim 1xx (except 101 Switching Protocols) carry no body: discard it and
+     * read the next response on the same connection (#1982); 100 Continue is the
+     * typical case. */
+    if (status >= 100 && status < 200 && status != 101) {
+        if (body_off > 0 && body_off <= b.len) {
+            memmove(b.buf, b.buf + body_off, b.len - body_off);
+            b.len -= body_off;
+            if (b.buf) {
+                b.buf[b.len] = '\0';
+            }
+        }
+        goto restart;
+    }
+    /* HEAD, 204 and 304 have no body regardless of any Content-Length / chunked
+     * header (#1982); read nothing and leave the connection reusable. */
+    int bodiless = zap_http_method_is(method, "HEAD") || status == 204 || status == 304;
+
     int chunked = zap_http_hdr_has_token(hblk, hblk_len, "Transfer-Encoding", "chunked");
     int conn_close = zap_http_hdr_has_token(hblk, hblk_len, "Connection", "close");
     int conn_ka = zap_http_hdr_has_token(hblk, hblk_len, "Connection", "keep-alive");
     long clen = chunked ? -1 : zap_http_content_length(hblk, hblk_len);
-    if (clen == -2) {
+    if (!bodiless && clen == -2) {
         /* Content-Length present but not a valid, in-range, non-negative decimal
          * (sign, trailing junk, or overflow): reject rather than mis-frame the
          * body off a wrapped or truncated length (#1974). */
@@ -4368,7 +4435,17 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     size_t blen = 0;
     int framed = 0;
 
-    if (chunked) {
+    if (bodiless) {
+        /* no body (HEAD / 204 / 304): return empty, connection stays reusable. */
+        body = (char *)malloc(1);
+        if (!body) {
+            fail_kind = 2;
+            fail_msg = "http: out of memory";
+            goto fail;
+        }
+        blen = 0;
+        framed = 1;
+    } else if (chunked) {
         size_t pos = body_off;
         int ok = 1;
         for (;;) {
@@ -4824,7 +4901,8 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
                 zap_http_dial(&u, deadline_ns, &hc); /* raises on failure */
             }
             int sent =
-                zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype, strip_sensitive);
+                zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype, strip_sensitive,
+                                  0 /* pooled keep-alive: no Connection: close */);
             if (sent < 0) {
                 zap_httpconn_close(&hc);
                 if (from_pool && attempt == 0 && idempotent) {
@@ -4849,7 +4927,7 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             free(resp_body);
             resp_headers = NULL;
             resp_body = NULL;
-            rc = zap_http_read_one(&hc, max_response_bytes, &status, &resp_headers,
+            rc = zap_http_read_one(&hc, curm, max_response_bytes, &status, &resp_headers,
                                    &resp_headers_len, &resp_body, &resp_body_len, &reusable);
             if (rc == 1) {
                 /* stale pooled connection (EOF before a byte). Retry on a fresh

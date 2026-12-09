@@ -179,3 +179,36 @@ use-after-shutdown-caught
 == case: http_client_shutdown_through_copy ==
 copy-double-shutdown-ok
 copy-use-after-shutdown-caught
+== case: http_oneshot_chunked ==
+200
+foobar
+== case: http_oneshot_content_length_exact ==
+200
+ok
+== case: http_oneshot_empty_reply ==
+empty-reply-caught
+== case: http_oneshot_bad_status_line ==
+bad-status-line-caught
+== case: http_oneshot_truncated ==
+truncated-caught
+== case: http_client_head_bodiless ==
+200
+head-empty-body
+== case: http_oneshot_100_continue_skip ==
+200
+ok
+== case: http_client_204_bodiless ==
+204
+204-empty-body
+== case: http_url_query_preserved ==
+200
+/?q=1
+== case: http_url_fragment_stripped ==
+200
+/p
+== case: http_url_rejects ==
+3
+== case: http_wire_host_port ==
+True
+== case: http_wire_caller_host_and_empty_post ==
+host=virtual.example cl=0
