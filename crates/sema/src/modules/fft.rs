@@ -2,7 +2,7 @@
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{Arg, ArgSpread, Expr};
-use zapc_syntax::seam_sigs::seam_method_params;
+use zapc_syntax::seam_sigs::{is_omitted_seam_expr, seam_method_params};
 use zapc_syntax::span::Span;
 
 use super::{check_seam_arity, ModuleCheck};
@@ -22,6 +22,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 arg.span,
             );
         }
+        if is_omitted_seam_expr(&arg.value) {
+            continue;
+        }
         let ty = checker.infer(&arg.value);
         let is_none = matches!(arg.value, Expr::None(_));
         let (valid, expected) = match *param {
@@ -35,7 +38,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 )
             }
             "n" => {
-                let optional = method == "irfft";
+                let optional = !method.ends_with("freq");
                 let valid = if is_none {
                     optional
                 } else {
@@ -49,6 +52,22 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                         "an int64-compatible integer"
                     },
                 )
+            }
+            "axis" => (
+                fits_i64(&ty) || (!is_none && ty == Ty::Unknown),
+                "an int64-compatible integer",
+            ),
+            "s" | "axes" => {
+                let valid = is_none
+                    || match &ty {
+                        Ty::Tuple(fields) => fields.iter().all(fits_i64),
+                        Ty::List(elem) | Ty::VarTuple(elem) => {
+                            fits_i64(elem) || **elem == Ty::Unknown
+                        }
+                        Ty::Unknown => true,
+                        _ => false,
+                    };
+                (valid, "an integer tuple, integer list, or None")
             }
             "d" => (
                 !is_none && (ty == Ty::Unknown || (ty.is_numeric() && ty != Ty::Complex)),
@@ -72,8 +91,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         checker.infer(&arg.value);
     }
     let (dtype, rank) = match method {
-        "fftfreq" | "rfftfreq" | "irfft" => (Dtype::F64, Some(1)),
-        "rfft" => (Dtype::Complex, Some(1)),
+        "fftfreq" | "rfftfreq" => (Dtype::F64, Some(1)),
+        "irfft" => (Dtype::F64, rank),
         _ => (Dtype::Complex, rank),
     };
     Some(Ty::Array(Some(dtype), rank))

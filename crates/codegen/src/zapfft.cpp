@@ -61,32 +61,33 @@ int zapfft_c2c(const double *in, double *out, const std::size_t *shape,
   }
 }
 
-// Real-to-complex 1-D transform (rfft): `n` real inputs -> `n/2 + 1` complex
-// outputs (the non-redundant half spectrum).
-int zapfft_r2c(const double *in, double *out, std::size_t n, int forward,
-               double fct) {
+// Real-to-complex along one axis of a row-major batch. The caller supplies
+// the real shape; the complex shape has n/2+1 entries along that axis.
+int zapfft_r2c(const double *in, double *out, const std::size_t *shape,
+               std::size_t ndim, std::size_t axis, int forward, double fct) {
   try {
-    shape_t shp{n};
-    stride_t sin{static_cast<std::ptrdiff_t>(sizeof(double))};
-    stride_t sout{static_cast<std::ptrdiff_t>(sizeof(cpx))};
-    pocketfft::r2c(shp, sin, sout, std::size_t(0), forward != 0, in,
-                   reinterpret_cast<cpx *>(out), fct);
+    shape_t real(shape, shape + ndim);
+    shape_t half(real);
+    half.at(axis) = real.at(axis) / 2 + 1;
+    pocketfft::r2c(real, row_major_strides(real, sizeof(double)),
+                   row_major_strides(half, sizeof(cpx)), axis, forward != 0,
+                   in, reinterpret_cast<cpx *>(out), fct);
     return 0;
   } catch (...) {
     return 1;
   }
 }
 
-// Complex-to-real 1-D transform (irfft): `n/2 + 1` complex inputs -> `n` real
-// outputs. `n` (the real length) is supplied by the caller (it is ambiguous
-// from the input alone).
-int zapfft_c2r(const double *in, double *out, std::size_t n, int forward,
-               double fct) {
+// Complex-to-real along one axis. The caller supplies the real output shape
+// because the original even/odd length is ambiguous from the half spectrum.
+int zapfft_c2r(const double *in, double *out, const std::size_t *shape,
+               std::size_t ndim, std::size_t axis, int forward, double fct) {
   try {
-    shape_t shp{n}; // the real (output) shape
-    stride_t sin{static_cast<std::ptrdiff_t>(sizeof(cpx))};
-    stride_t sout{static_cast<std::ptrdiff_t>(sizeof(double))};
-    pocketfft::c2r(shp, sin, sout, std::size_t(0), forward != 0,
+    shape_t real(shape, shape + ndim);
+    shape_t half(real);
+    half.at(axis) = real.at(axis) / 2 + 1;
+    pocketfft::c2r(real, row_major_strides(half, sizeof(cpx)),
+                   row_major_strides(real, sizeof(double)), axis, forward != 0,
                    reinterpret_cast<const cpx *>(in), out, fct);
     return 0;
   } catch (...) {

@@ -359,6 +359,45 @@ def c6_main():
     auto m = fft.fft2(array[f64]([[1.0, 0.0], [0.0, 0.0]]))
     print("fft2", str(m[0, 0]), str(m[1, 1]))  # (1+0j) (1+0j)
 
+    auto signal = array[f64]([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    int64 axis = -2
+    auto columns = fft.fft(signal, 4, axis, "forward")
+    auto rows = fft.ifft(signal, n=2)
+    auto real_columns = fft.rfft(signal, axis=0, n=3)
+    auto inverse_columns = fft.irfft(real_columns, 3, 0)
+    print(
+        "fft axis resize",
+        columns.shape[0] == 4,
+        columns[0, 2] == complex(2.25),
+        rows[0, 0] == complex(1.5),
+        real_columns.shape[0] == 2,
+        abs(inverse_columns[1, 2] - 6.0) < 1e-12,
+    )
+    auto sizes = [4, 2]
+    auto selected = fft.fftn(signal, s=sizes, axes=(1, 0))
+    auto restored = fft.ifft2(selected, (4, 2), (-1, -2))
+    auto trailing = fft.fftn(signal, s=(4,))
+    auto repeated = fft.fftn(array[f64]([1.0, 2.0, 3.0]), s=(2, 4), axes=(0, 0))
+    print(
+        "fft shape",
+        selected[0, 0] == complex(21.0),
+        restored[1, 2] == complex(6.0),
+        trailing.shape[1] == 4,
+        repeated[0] == complex(4.0, -2.0),
+    )
+    try:
+        auto bad_axis = fft.fft(signal, axis=2)
+    except ValueError:
+        print("fft axis out of range")
+    try:
+        auto bad_shape = fft.fftn(signal, s=(2,), axes=(0, 1))
+    except ValueError:
+        print("fft shape mismatch")
+    try:
+        auto bad_size = fft.fftn(signal, s=(0,), axes=(0,))
+    except ValueError:
+        print("fft shape invalid size")
+
 # === case: array_linalg ===
 # Golden fixture: the `linalg` module — solve / inv / det (#926, D-0183),
 # LAPACK-backed. The matrices here are diagonal (powers of two) or unit

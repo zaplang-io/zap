@@ -49,14 +49,14 @@
 /// the same `module` string the sema/lowering dispatch receives.
 pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // ---- fft (NumPy calling convention, #2141) ----
-    ("fft", "fft", &["a", "norm"]),
-    ("fft", "ifft", &["a", "norm"]),
-    ("fft", "rfft", &["a", "norm"]),
-    ("fft", "fft2", &["a", "norm"]),
-    ("fft", "ifft2", &["a", "norm"]),
-    ("fft", "fftn", &["a", "norm"]),
-    ("fft", "ifftn", &["a", "norm"]),
-    ("fft", "irfft", &["a", "n", "norm"]),
+    ("fft", "fft", &["a", "n", "axis", "norm"]),
+    ("fft", "ifft", &["a", "n", "axis", "norm"]),
+    ("fft", "rfft", &["a", "n", "axis", "norm"]),
+    ("fft", "fft2", &["a", "s", "axes", "norm"]),
+    ("fft", "ifft2", &["a", "s", "axes", "norm"]),
+    ("fft", "fftn", &["a", "s", "axes", "norm"]),
+    ("fft", "ifftn", &["a", "s", "axes", "norm"]),
+    ("fft", "irfft", &["a", "n", "axis", "norm"]),
     ("fft", "fftfreq", &["n", "d"]),
     ("fft", "rfftfreq", &["n", "d"]),
     // ---- zlib (tickets #106, #2100): CPython 3.15 compression surface ----
@@ -987,7 +987,22 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // or `pinv(a, rtol=1e-10)`). `rtol` defaults to None (cutoff falls back to
     // `rcond`); the trailing `hermitian` is left absent when omitted.
     ("linalg", "pinv", "rcond", SeamDefault::Float("1e-15")),
+    ("fft", "fft", "n", SeamDefault::None),
+    ("fft", "fft", "axis", SeamDefault::Int("-1")),
+    ("fft", "ifft", "n", SeamDefault::None),
+    ("fft", "ifft", "axis", SeamDefault::Int("-1")),
+    ("fft", "rfft", "n", SeamDefault::None),
+    ("fft", "rfft", "axis", SeamDefault::Int("-1")),
     ("fft", "irfft", "n", SeamDefault::None),
+    ("fft", "irfft", "axis", SeamDefault::Int("-1")),
+    ("fft", "fft2", "s", SeamDefault::None),
+    ("fft", "fft2", "axes", SeamDefault::Omitted),
+    ("fft", "ifft2", "s", SeamDefault::None),
+    ("fft", "ifft2", "axes", SeamDefault::Omitted),
+    ("fft", "fftn", "s", SeamDefault::None),
+    ("fft", "fftn", "axes", SeamDefault::Omitted),
+    ("fft", "ifftn", "s", SeamDefault::None),
+    ("fft", "ifftn", "axes", SeamDefault::Omitted),
     ("linalg", "pinv", "rtol", SeamDefault::None),
     // linalg.matrix_rank (#2148): `tol` / `hermitian` precede the trailing
     // `rtol`, so each fills when a caller supplies only a following keyword.

@@ -87,6 +87,11 @@ fft zero spacing
 freq 0.0 0.25 -0.5 -0.25
 rfreq 0.0 0.25 0.5 3
 fft2 (1+0j) (1+0j)
+fft axis resize True True True True True
+fft shape True True True True
+fft axis out of range
+fft shape mismatch
+fft shape invalid size
 == case: array_linalg ==
 det -2.0
 detd 8.0

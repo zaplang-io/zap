@@ -4472,9 +4472,9 @@ fn fft_binds_names_and_normalization() {
         "ifft2(a, norm=\"forward\")",
         "fftn(a=a)",
         "ifftn(norm=None, a=a)",
-        "rfft(a, \"ortho\")",
+        "rfft(a, norm=\"ortho\")",
         "irfft(norm=mode, a=a)",
-        "irfft(a, 2, \"ortho\")",
+        "irfft(a, 2, norm=\"ortho\")",
         "fftfreq(d=0.5, n=4)",
         "rfftfreq(4, 0.5)",
     ] {
@@ -4536,4 +4536,31 @@ fn fft_checks_array_length_and_spacing_types() {
         )));
     }
     assert_ok(&fft_program("fftfreq(n=uint32(4), d=int16(2))"));
+}
+
+#[test]
+fn fft_binds_transform_shape_and_checks_axis_types() {
+    for call in [
+        "fft(a, 4, -1, None)",
+        "ifft(axis=0, a=a)",
+        "rfft(a=a, n=4, axis=0)",
+        "irfft(a, None, 0, \"forward\")",
+        "fft2(a, (2, 4), (0, 1), \"ortho\")",
+        "ifftn(axes=[0, 0], a=a, s=[2, 4])",
+        "fftn(a, axes=(), s=())",
+        "ifft2(a, norm=None)",
+    ] {
+        assert_ok(&fft_program(call));
+    }
+    for call in [
+        "fft(a, n=1.5)",
+        "ifft(a, axis=\"last\")",
+        "rfft(a, axis=None)",
+        "fftn(a, s=(2, 3.0))",
+        "ifftn(a, axes=[0.0])",
+        "fft2(a, axes=0)",
+        "ifft2(a, s=\"2\")",
+    ] {
+        assert_code(&fft_program(call), "ZAP4024");
+    }
 }

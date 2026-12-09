@@ -13,6 +13,10 @@ typedef struct {
     int64_t off;
 } ZapArray;
 typedef struct {
+    int64_t len, cap, *data;
+    uint8_t elem_ptr;
+} ZapList;
+typedef struct {
     int64_t len;
     char data[];
 } ZapStr;
@@ -127,32 +131,32 @@ static void test_irfft_lengths(void) {
     const double odd[] = {1.0, 0.0, 0.0, 0.0, 0.0};
     const double padded[] = {0.625, 0.30177669529663687, -0.125, -0.05177669529663687,
                              0.125, -0.05177669529663687, -0.125, 0.30177669529663687};
-    assert_lanes(zap_fft_irfft(&input, 3, 1, 0), DTYPE_F64, cropped, 3);
-    assert_lanes(zap_fft_irfft(&input, 0, 0, 0), DTYPE_F64, original, 4);
-    assert_lanes(zap_fft_irfft(&input, 5, 1, 0), DTYPE_F64, odd, 5);
-    assert_lanes(zap_fft_irfft(&input, 8, 1, 0), DTYPE_F64, padded, 8);
+    assert_lanes(zap_fft_1d(&input, 3, 1, -1, 0, ZAP_FFT_REAL_INVERSE), DTYPE_F64, cropped, 3);
+    assert_lanes(zap_fft_1d(&input, 0, 0, -1, 0, ZAP_FFT_REAL_INVERSE), DTYPE_F64, original, 4);
+    assert_lanes(zap_fft_1d(&input, 5, 1, -1, 0, ZAP_FFT_REAL_INVERSE), DTYPE_F64, odd, 5);
+    assert_lanes(zap_fft_1d(&input, 8, 1, -1, 0, ZAP_FFT_REAL_INVERSE), DTYPE_F64, padded, 8);
 
-    EXPECT_VALUE_ERROR(zap_fft_irfft(&input, 0, 1, 0));
-    EXPECT_VALUE_ERROR(zap_fft_irfft(&input, -1, 1, 0));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 1, -1, 0, ZAP_FFT_REAL_INVERSE));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, -1, 1, -1, 0, ZAP_FFT_REAL_INVERSE));
     size[0] = 1;
-    EXPECT_VALUE_ERROR(zap_fft_irfft(&input, 0, 0, 0));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, -1, 0, ZAP_FFT_REAL_INVERSE));
     size[0] = 0;
-    EXPECT_VALUE_ERROR(zap_fft_irfft(&input, 0, 0, 0));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, -1, 0, ZAP_FFT_REAL_INVERSE));
     reset_heap();
 }
 
 static void test_invalid_sizes(void) {
     int64_t sizes[] = {2, 0};
     ZapArray input = {DTYPE_F64, 2, sizes, NULL, NULL, 0};
-    EXPECT_VALUE_ERROR(zap_fft_fft(&input, 0));
-    EXPECT_VALUE_ERROR(zap_fft_ifft(&input, 0));
-    EXPECT_VALUE_ERROR(zap_fft_fft2(&input, 0));
-    EXPECT_VALUE_ERROR(zap_fft_ifft2(&input, 0));
-    EXPECT_VALUE_ERROR(zap_fft_fftn(&input, 0));
-    EXPECT_VALUE_ERROR(zap_fft_ifftn(&input, 0));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, -1, 0, ZAP_FFT_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, -1, 0, ZAP_FFT_INVERSE));
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, NULL, NULL, 1, 0, ZAP_FFT_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, NULL, NULL, 1, 0, ZAP_FFT_INVERSE));
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, NULL, NULL, 0, 0, ZAP_FFT_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, NULL, NULL, 0, 0, ZAP_FFT_INVERSE));
     input.ndim = 1;
     sizes[0] = 0;
-    EXPECT_VALUE_ERROR(zap_fft_rfft(&input, 0));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, -1, 0, ZAP_FFT_REAL_FORWARD));
 
     EXPECT_VALUE_ERROR(zap_fft_fftfreq(4, 0.0));
     EXPECT_VALUE_ERROR(zap_fft_rfftfreq(4, -0.0));
@@ -164,8 +168,57 @@ static void test_invalid_sizes(void) {
     reset_heap();
 }
 
+static ZapList ints(int64_t *data, int64_t len) {
+    return (ZapList){len, len, data, 0};
+}
+
+static void test_axes_and_shapes(void) {
+    double values[] = {1, 2, 3, 4, 5, 6};
+    int64_t shape[] = {2, 3};
+    ZapArray input = {DTYPE_F64, 2, shape, NULL, values, 0};
+    const double column_spectrum[] = {5, 0, 7, 0, 9, 0, -3, 0, -3, 0, -3, 0};
+    ZapArray *columns = zap_fft_1d(&input, 0, 0, -2, 0, ZAP_FFT_FORWARD);
+    assert_lanes(columns, DTYPE_COMPLEX, column_spectrum, 12);
+    assert(columns->dims[0] == 2 && columns->dims[1] == 3);
+
+    ZapArray *half = zap_fft_1d(&input, 3, 1, 0, 2, ZAP_FFT_REAL_FORWARD);
+    const double root = sqrt(3.0);
+    const double half_want[] = {
+        5.0/3, 0, 7.0/3, 0, 3, 0, -1.0/3, -2*root/3, -1.0/6, -5*root/6, 0, -root,
+    };
+    assert_lanes(half, DTYPE_COMPLEX, half_want, 12);
+    ZapArray *inverse = zap_fft_1d(half, 3, 1, 0, 2, ZAP_FFT_REAL_INVERSE);
+    const double padded[] = {1, 2, 3, 4, 5, 6, 0, 0, 0};
+    assert_lanes(inverse, DTYPE_F64, padded, 9);
+
+    ZapList s = ints((int64_t[]){4, 2}, 2);
+    ZapList axes = ints((int64_t[]){1, 0}, 2);
+    ZapArray *selected = zap_fft_nd(&input, &s, &axes, 0, 0, ZAP_FFT_FORWARD);
+    assert(selected->dims[0] == 2 && selected->dims[1] == 4);
+    assert(((double *)selected->data)[0] == 21);
+    ZapList repeated = ints((int64_t[]){1, -1}, 2);
+    ZapList repeat_lengths = ints((int64_t[]){2, 4}, 2);
+    ZapArray *twice = zap_fft_nd(&input, &repeat_lengths, &repeated, 0, 0, ZAP_FFT_FORWARD);
+    assert_lanes(twice, DTYPE_COMPLEX, (double[]){4,-2,8,2,13,-5,17,5}, 8);
+
+    ZapList trailing = ints((int64_t[]){4}, 1);
+    ZapArray *last = zap_fft_nd(&input, &trailing, NULL, 0, 0, ZAP_FFT_FORWARD);
+    assert(last->dims[0] == 2 && last->dims[1] == 4);
+    ZapList full_length = ints((int64_t[]){-1}, 1);
+    ZapArray *full = zap_fft_nd(&input, &full_length, NULL, 0, 0, ZAP_FFT_FORWARD);
+    assert(full->dims[0] == 2 && full->dims[1] == 3);
+
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, INT64_MIN, 0, ZAP_FFT_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, 0, 0, 2, 0, ZAP_FFT_REAL_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_1d(&input, INT64_MAX, 1, 1, 0, ZAP_FFT_REAL_INVERSE));
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, &trailing, &axes, 0, 0, ZAP_FFT_FORWARD));
+    EXPECT_VALUE_ERROR(zap_fft_nd(&input, &trailing, NULL, 1, 0, ZAP_FFT_FORWARD));
+    reset_heap();
+}
+
 int main(void) {
     test_irfft_lengths();
     test_invalid_sizes();
+    test_axes_and_shapes();
     return 0;
 }

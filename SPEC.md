@@ -2133,16 +2133,29 @@ Zap requires the explicit `.real` so the dropped imaginary part is unambiguous
 at the source. There is no `a.astype(dtype)` method (a general per-array
 dtype-conversion feature is a separate follow-up) (#2352).
 
-`import fft` provides fast Fourier transforms over numeric arrays (#929), backed
-by vendored PocketFFT (the transform NumPy/SciPy use; arbitrary sizes), matching
-`numpy.fft`. `fft(a)`/`ifft(a)` transform the last axis, `fft2`/`ifft2` the last
-two, and `fftn`/`ifftn` all axes, each returning an `array[complex]`; `rfft(a)`
-returns the complex half spectrum of a real 1-D signal and `irfft(a, n=…)` the
-inverse real signal; `fftfreq(n, d=…)` / `rfftfreq(n, d=…)` return the `f64`
-sample frequencies. An optional `norm=` (`"backward"` default, `"ortho"`,
-`"forward"`) sets the normalization. Results match NumPy within floating-point
-tolerance; a bad shape, or a build without the FFT backend, raises a catchable
-`ValueError`.
+`import fft` computes fast Fourier transforms over numeric Zap arrays with
+vendored PocketFFT (#929, #2141). `fft`, `ifft`, `rfft`, and `irfft` take
+`(a, n=None, axis=-1, norm=None)` and work on arrays of any rank. `fft2`,
+`ifft2`, `fftn`, and `ifftn` take `(a, s=None, axes=…, norm=None)`. The
+two-axis forms default to the last two axes and the N-D forms to all axes.
+`s` and `axes` accept integer tuples or lists. With `axes=None` and a supplied
+`s`, the axes are the trailing `len(s)` dimensions. Negative axes count from
+the end. A repeated axis is transformed once per occurrence.
+
+A requested length crops the axis or pads it with zeros. In `s`, `-1` uses
+the input length on that axis. `rfft` uses the real part of its input and returns
+`n//2 + 1` complex bins along the transform axis. `irfft` returns a real array
+and defaults to length `2 * (bins - 1)`. Specify `n` to recover an odd length.
+Complex transforms return `array[complex]`, including with an empty `axes`.
+
+Normalization accepts `"backward"` (the default for `None`), `"forward"`,
+and `"ortho"`; it divides the inverse, the forward, or both directions by
+the length, length, or square root of the length, respectively, on each axis.
+`fftfreq(n, d=1.0)` and `rfftfreq(n, d=1.0)` return `f64` sample frequencies.
+Nonpositive transform lengths, out-of-range axes, mismatched lengths of
+`s` and `axes`, zero sample spacing, and invalid computed normalization
+strings raise `ValueError`. Invalid normalization literals are checked at
+compile time.
 
 `import random` also provides a NumPy-compatible array `Generator` (#930/#931)
 that is **bit-for-bit** with NumPy: `random.default_rng(seed)` returns a handle
