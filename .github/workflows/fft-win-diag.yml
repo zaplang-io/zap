@@ -88,7 +88,9 @@ jobs:
         env:
           ITERS: ${{ github.event.inputs.iterations || '300' }}
         run: |
-          set -u
+          # The msys2 shell wrapper enables `set -e`; turn it off so a child
+          # SIGSEGV (exit 139) is counted rather than aborting the step.
+          set +e
           echo "## FFT Windows diagnostic (#2383)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "Iterations per variant: \`$ITERS\`" >> "$GITHUB_STEP_SUMMARY"
@@ -118,7 +120,8 @@ jobs:
       - name: Capture a gdb backtrace
         shell: msys2 {0}
         run: |
-          set -u
+          # Tolerate non-zero exits (the child crash is the whole point).
+          set +e
           cat > gdb.cmds <<'EOF'
           set pagination off
           set confirm off
