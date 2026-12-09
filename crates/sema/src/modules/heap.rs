@@ -113,8 +113,88 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::List(Box::new(elem)))
         }
+        "merge" => Some(check_merge(checker, args)),
         _ => None,
     }
+}
+
+fn check_merge(checker: &mut Checker, args: &[Arg]) -> Ty {
+    let options =
+        zapc_syntax::seam_sigs::seam_method_params("heap", "merge").expect("merge signature");
+    let mut seen = std::collections::HashSet::new();
+    let mut elem = Ty::Unknown;
+    let mut key = None;
+    for arg in args {
+        if arg.spread != zapc_syntax::ast::ArgSpread::None {
+            checker.error(
+                ErrorCode::ZAP4023,
+                "heap.merge() takes explicit positional iterables".to_string(),
+                arg.span,
+            );
+            continue;
+        }
+        if let Some(name) = arg.name.as_deref() {
+            if !options.contains(&name) || !seen.insert(name) {
+                checker.error(
+                    ErrorCode::ZAP4023,
+                    format!("unknown or repeated keyword '{name}' in heap.merge()"),
+                    arg.span,
+                );
+            } else if name == "key" {
+                key = Some(&arg.value).filter(|e| !matches!(e, Expr::None(_)));
+            } else {
+                let ty = checker.infer(&arg.value);
+                if !matches!(ty, Ty::Bool | Ty::Unknown) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        "heap.merge() reverse= must be bool".to_string(),
+                        arg.span,
+                    );
+                }
+            }
+            continue;
+        }
+        let source = checker.infer(&arg.value);
+        let Some(item) = checker.iterable_elem(&source).map(crate::default_type) else {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "heap.merge() expects an iterable, found {}",
+                    source.display()
+                ),
+                arg.span,
+            );
+            continue;
+        };
+        if elem == Ty::Unknown {
+            elem = item;
+        } else if item != Ty::Unknown && elem != item {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "heap.merge() inputs must have a common element type, found {} and {}",
+                    elem.display(),
+                    item.display()
+                ),
+                arg.span,
+            );
+        }
+    }
+    if let Some(key) = key {
+        check_key(checker, "merge", &elem, key);
+    } else if !is_orderable(&elem) {
+        if let Some(arg) = args.iter().find(|a| a.name.is_none()) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "heap.merge() needs an orderable element or key=, found {}",
+                    elem.display()
+                ),
+                arg.span,
+            );
+        }
+    }
+    checker.reified_iter_type(&elem)
 }
 
 fn check_key(checker: &mut Checker, method: &str, elem: &Ty, expr: &Expr) {

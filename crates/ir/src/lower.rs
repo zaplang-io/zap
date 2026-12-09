@@ -41,6 +41,8 @@ mod pyinterop;
 /// Statement + control-flow + exception-handling lowering lives in lower/stmts.rs (#1125).
 mod stmts;
 
+mod heap_merge;
+
 /// Enum + match/pattern lowering lives in lower/enums.rs (#1126).
 mod enums;
 

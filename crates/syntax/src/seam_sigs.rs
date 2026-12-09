@@ -943,6 +943,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // `key=`. All three are keyword-capable (D-0213).
     ("heap", "nlargest", &["n", "iterable", "key"]),
     ("heap", "nsmallest", &["n", "iterable", "key"]),
+    ("heap", "merge", &["key", "reverse"]),
 ];
 
 /// A default value a seam parameter takes when it is an *interior* optional —
@@ -1238,6 +1239,7 @@ pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
         ("random", "sample" | "choices") => Some(2),
+        ("heap", "merge") => Some(0),
         (
             "bisect",
             "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",
@@ -1279,7 +1281,9 @@ pub fn unambiguous_seam_method_params(
     module: &str,
     method: &str,
 ) -> Option<&'static [&'static str]> {
-    if module == "random" && random_has_generator_overload(method) {
+    if (module == "random" && random_has_generator_overload(method))
+        || (module, method) == ("heap", "merge")
+    {
         return None;
     }
     seam_method_params(module, method)

@@ -3780,7 +3780,11 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), p.into(), i.into(), i.into(), p.into(), i.into()],
             Some(p.into()),
         );
-        self.declare_rt("zap_f64_total_cmp", &[f.into(), f.into()], Some(i.into()));
+        self.declare_rt(
+            "zap_f64_total_cmp",
+            &[f64t.into(), f64t.into()],
+            Some(i.into()),
+        );
         // Ordered-value-struct heap entry points (zaplang-io/zap#2338): a
         // HEAP_ELEM_FN heap whose element pointer words order through the element
         // type's `__cmp__` comparator, threaded in as the trailing `ptr` (like a

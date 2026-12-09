@@ -2629,7 +2629,7 @@ impl<'a> FnLower<'a> {
     /// comma-ok form `-> (T, bool)` (preferred) versus the Python/`StopIteration`
     /// form `-> T`. Returns the element type and, for comma-ok, the `(T, bool)`
     /// tuple's struct id.
-    fn next_form(&self, iter_sid: u32) -> Result<NextForm, LowerError> {
+    pub(super) fn next_form(&self, iter_sid: u32) -> Result<NextForm, LowerError> {
         // Generator expressions (#596) carry their `__next__` signature in the
         // side table rather than `sigs`/`ctx.names`; they are always the comma-ok
         // form `-> (T, bool)`.

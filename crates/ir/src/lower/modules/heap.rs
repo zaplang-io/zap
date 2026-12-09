@@ -25,6 +25,9 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if method == "merge" {
+        return lowerer.lower_heap_merge(args).map(Some);
+    }
     // `dir` selects the heap direction and thus the result order: nlargest uses
     // a max-heap (largest first), nsmallest a min-heap (smallest first).
     let dir = match method {

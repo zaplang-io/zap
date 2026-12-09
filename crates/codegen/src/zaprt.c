@@ -5143,43 +5143,32 @@ double zap_heap_pushpop_f64(void *hp, double x) {
         zap_heap_pushpop_word((ZapHeap *)hp, zap_f64_bits(x)));
 }
 
-/* A (key, element, original-index) triple for keyed top-K. Stored in a scanned
- * buffer so pointer-valued keys/elements stay live across any GC during the
- * selection. */
-typedef struct {
-    int64_t key;  /* key word (i64 / ZapStr bits / double bits) */
-    int64_t elem; /* element word, returned verbatim */
-    int64_t idx;  /* original position, for a stable tiebreak */
-} ZapHeapKV;
-
-/* Priority compare for the keyed heap: by key under (`key_kind`, `dir`), with a
- * secondary earlier-index-wins tiebreak that is deliberately NOT flipped by
- * `dir` — so equal keys always surface in input order (stable) whether the
- * caller asked for largest or smallest. Returns < 0 when `a` outranks `b`. */
-static int64_t zap_heap_kv_cmp(const ZapHeapKV *a, const ZapHeapKV *b,
-                               const ZapHeap *order) {
-    int64_t c = zap_heap_cmp(order, a->key, b->key);
-    return c != 0 ? c : (a->idx > b->idx) - (a->idx < b->idx);
+/* Keep only indices in scratch storage. Key and element lists own the words
+ * and their GC descriptors update pointers across comparator callbacks. */
+static int64_t zap_heap_index_cmp(int64_t a, int64_t b, const ZapList *keys,
+                                  const ZapHeap *order) {
+    int64_t c = zap_heap_cmp(order, keys->data[a], keys->data[b]);
+    return c != 0 ? c : (a > b) - (a < b);
 }
 
-static void zap_heap_kv_sift_down(ZapHeapKV *a, int64_t len, int64_t i,
-                                  const ZapHeap *order) {
+static void zap_heap_index_sift_down(int64_t *indices, int64_t len, int64_t i,
+                                     const ZapList *keys, const ZapHeap *order) {
     for (;;) {
         int64_t l = 2 * i + 1;
         int64_t r = 2 * i + 2;
         int64_t top = i;
-        if (l < len && zap_heap_kv_cmp(&a[l], &a[top], order) < 0) {
+        if (l < len && zap_heap_index_cmp(indices[l], indices[top], keys, order) < 0) {
             top = l;
         }
-        if (r < len && zap_heap_kv_cmp(&a[r], &a[top], order) < 0) {
+        if (r < len && zap_heap_index_cmp(indices[r], indices[top], keys, order) < 0) {
             top = r;
         }
         if (top == i) {
             break;
         }
-        ZapHeapKV t = a[i];
-        a[i] = a[top];
-        a[top] = t;
+        int64_t t = indices[i];
+        indices[i] = indices[top];
+        indices[top] = t;
         i = top;
     }
 }
@@ -5207,25 +5196,22 @@ static void *zap_heap_topk_select(void *ep, void *kp, int64_t n,
     if (n == 0) {
         return out;
     }
-    ZapHeapKV *a =
-        (ZapHeapKV *)zap_ptrbuf((int64_t)len * (int64_t)sizeof(ZapHeapKV));
+    int64_t *indices = (int64_t *)zap_ptrbuf(len * (int64_t)sizeof(int64_t));
     for (int64_t i = 0; i < len; i++) {
-        a[i].key = keys->data[i];
-        a[i].elem = elems->data[i];
-        a[i].idx = i;
+        indices[i] = i;
     }
     for (int64_t i = len / 2 - 1; i >= 0; i--) {
-        zap_heap_kv_sift_down(a, len, i, order);
+        zap_heap_index_sift_down(indices, len, i, keys, order);
     }
     int64_t heaplen = len;
     for (int64_t k = 0; k < n; k++) {
-        ZapHeapKV top = a[0];
+        int64_t top = indices[0];
         heaplen--;
         if (heaplen > 0) {
-            a[0] = a[heaplen];
-            zap_heap_kv_sift_down(a, heaplen, 0, order);
+            indices[0] = indices[heaplen];
+            zap_heap_index_sift_down(indices, heaplen, 0, keys, order);
         }
-        zap_list_push(out, top.elem);
+        zap_list_push(out, elems->data[top]);
     }
     return out;
 }

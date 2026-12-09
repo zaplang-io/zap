@@ -30,7 +30,7 @@ impl<'a> FnLower<'a> {
 
     /// The closure-record struct id `{code_ptr, cap_tys…}` for a value capturing
     /// `cap_tys` (the captureless one when empty).
-    fn env_sid_for(&self, cap_tys: &[Ty]) -> u32 {
+    pub(super) fn env_sid_for(&self, cap_tys: &[Ty]) -> u32 {
         if cap_tys.is_empty() {
             return self.captureless_env_sid();
         }

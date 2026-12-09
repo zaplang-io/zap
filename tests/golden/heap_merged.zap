@@ -448,6 +448,46 @@ def topk_iterables():
     assert heap.nlargest(0, heap_never_advance()) == []
 
 
+def merge_unbounded(int64 start, list[int64] pulls):
+    auto x = start
+    while True:
+        pulls.append(x)
+        yield x
+        x = x + 2
+
+def merge_stop_iterator() -> HeapStopIterator:
+    return HeapStopIterator(current=0)
+
+struct HeapStopIterator:
+    int64 current
+
+    def __next__(self) -> int64:
+        if self.current == 2:
+            raise StopIteration("")
+        self.current += 1
+        return self.current * 2
+
+def lazy_merge():
+    assert list(heap.merge()) == []
+    assert list(heap.merge([], [1, 3], (2, 4), range(5, 7))) == [1, 2, 3, 4, 5, 6]
+    assert list(heap.merge([4, 1], [3, 2], reverse=True)) == [4, 3, 2, 1]
+    assert list(heap.merge(["a", "AAA"], ["b", "BBB"], key=len)) == ["a", "b", "AAA", "BBB"]
+    assert list(heap.merge(["AAA", "a"], ["BBB", "b"], reverse=True, key=len)) == ["AAA", "BBB", "a", "b"]
+    assert list(heap.merge(merge_stop_iterator(), [1, 3], key=None)) == [1, 2, 3, 4]
+
+    list[int64] pulls = []
+    auto both = heap.merge(merge_unbounded(0, pulls), merge_unbounded(1, pulls))
+    assert len(pulls) == 0
+    assert next(both) == 0
+    assert pulls == [0, 1]
+    assert next(both) == 1
+    assert pulls == [0, 1, 2]
+    assert next(both) == 2
+    assert pulls == [0, 1, 2, 3]
+    auto nested = heap.merge(heap.merge([1, 4], [3]), [2])
+    assert list(nested) == [1, 2, 3, 4]
+
+
 def main():
     print("== case: heap_enum ==")
     c0_main()
@@ -467,3 +507,4 @@ def main():
     tuple_heaps()
     selector_forms()
     topk_iterables()
+    lazy_merge()
