@@ -659,8 +659,14 @@ void *zap_net_listen(void *host_, int64_t port) {
 
 /* net.connect(host, port) -> connection handle. Non-blocking connect: on
  * EINPROGRESS park for writability, then check SO_ERROR. Tries each resolved
- * address in turn. */
-static void *zap_net_connect_impl(void *host_, int64_t port, int64_t deadline_ns, int numeric) {
+ * address in turn. `bind_host` (when non-NULL) is a numeric local address the
+ * socket is bound to before connecting — the http.Client `source_address`
+ * capability (zaplang-io/zap#2378); `bind_port` 0 lets the OS choose the local
+ * port. This is an internal connect variant, NOT a new public `net` surface:
+ * `net.connect*` keep their signatures, binding `bind_host = NULL` (byte-for-byte
+ * the pre-#2378 dial). See decisions/stdlib/2378-http-source-address.md. */
+static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadline_ns, int numeric,
+                                       const char *bind_host, long bind_port) {
     zap_check_cancel();
     if (deadline_ns < 0 || (numeric && (port < 1 || port > 65535))) {
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new("net: invalid connect deadline or port", sizeof("net: invalid connect deadline or port") - 1));
@@ -693,6 +699,36 @@ static void *zap_net_connect_impl(void *host_, int64_t port, int64_t deadline_ns
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (!ZAP_FD_VALID(fd)) continue;
         zap_sock_make_nonblocking(fd);
+        if (bind_host) {
+            /* #2378: bind the chosen local address before connecting. Resolve the
+             * numeric bind host for THIS address's family (so an IPv4 source is
+             * bound only to an IPv4 target, and vice versa — a family mismatch
+             * fails the resolve and skips this address). SO_REUSEADDR keeps a
+             * reused local port out of a TIME_WAIT bind failure; bind_port 0 lets
+             * the OS pick. A bind failure fails this address (try the next). */
+            struct addrinfo bhints;
+            struct addrinfo *bres = NULL;
+            memset(&bhints, 0, sizeof bhints);
+            bhints.ai_family = ai->ai_family;
+            bhints.ai_socktype = SOCK_STREAM;
+            bhints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV | AI_PASSIVE;
+            char bportbuf[16];
+            snprintf(bportbuf, sizeof bportbuf, "%ld", bind_port);
+            int bound = 0;
+            if (getaddrinfo(bind_host, bportbuf, &bhints, &bres) == 0 && bres) {
+                int one = 1;
+                setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+                if (bind(fd, bres->ai_addr, (socklen_t)bres->ai_addrlen) == 0) {
+                    bound = 1;
+                }
+            }
+            if (bres) freeaddrinfo(bres);
+            if (!bound) {
+                zap_sock_close_fd(fd);
+                fd = ZAP_INVALID_FD;
+                continue;
+            }
+        }
         void *pd = zap_netpoll_open((int64_t)fd);
         int ok = 0;
         for (;;) {
@@ -739,6 +775,12 @@ static void *zap_net_connect_impl(void *host_, int64_t port, int64_t deadline_ns
     freeaddrinfo(res);
     zap_io_panic(outcome, "net: connect failed");
     return NULL;
+}
+
+/* The pre-#2378 connect (no source-address bind) — every existing caller routes
+ * through this so their behavior is byte-for-byte unchanged. */
+static void *zap_net_connect_impl(void *host_, int64_t port, int64_t deadline_ns, int numeric) {
+    return zap_net_connect_bind_impl(host_, port, deadline_ns, numeric, NULL, 0);
 }
 
 void *zap_net_connect(void *host_, int64_t port) {

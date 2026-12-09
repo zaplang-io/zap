@@ -1,3 +1,8 @@
+== case: http_begin_response ==
+200
+chunked-ok
+200
+cl-ok
 == case: http_body_bytes_high ==
 200
 body-bytes-len-5
@@ -136,6 +141,11 @@ a
 b
 empty:[]
 gone:none
+== case: http_keep_alive ==
+ka1=True
+ka2=False
+r1-chunked
+r2-cl
 == case: http_oneshot_100_continue_skip ==
 200
 ok
@@ -165,6 +175,10 @@ peer-ok
 == case: http_proxy_absolute ==
 200
 http://example.test/foo
+== case: http_proxy_explicit ==
+200
+proxy-body
+absolute-form
 == case: http_proxy_no_proxy ==
 200
 direct-/direct
@@ -185,6 +199,11 @@ second-hop auth=[Bearer SECRET] cookie=[sid=1]
 done2
 == case: http_req_header_multi ==
 joined=a, b count=2 [a] [b] sid:1 t:2 absent-none
+== case: http_req_header_repeat ==
+200
+n=2 v=12
+200
+n=2 v=ab
 == case: http_req_headers ==
 7 [Host=Example.com] [X-Custom-Thing=alpha] [X-Custom-Thing=beta] [Accept=text/plain] [X-Url=http://x:1/p] [X-Tight=tight] [Content-Length=0] byname=alpha, beta host=Example.com
 0 byname= host=
@@ -249,6 +268,9 @@ ok
 == case: http_roundtrip ==
 200
 method=GET path=/hello
+== case: http_send_error ==
+404
+body-ok
 == case: http_server_bad_reqline ==
 rejected
 == case: http_server_bad_version ==
@@ -267,6 +289,14 @@ rejected
 POST /submit ct=text/plain; charset=utf-8 body=name=zap
 == case: http_server_truncated_body ==
 rejected
+== case: http_set_cookie ==
+sid=abc; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax
+x=y
+d=e; Max-Age=0
+roundtrip-ok
+== case: http_source_address ==
+200
+src-bound
 == case: http_stream_chunked ==
 200
 foobar
@@ -279,6 +309,9 @@ foobar
 == case: http_stream_server_echo ==
 200
 streamed-upload-body
+== case: http_stream_tls ==
+200
+tls-stream-ok
 == case: http_stream_upload ==
 200
 chunked-upload-payload

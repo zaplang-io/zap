@@ -702,6 +702,91 @@ fn http_client_context_manager_and_per_request_options() {
 }
 
 // ---------------------------------------------------------------------------
+// set_cookie (#2376): the attribute keywords (path / max_age / secure /
+// http_only / same_site / domain / expires), interior-hole defaults, and
+// rejection of an unknown keyword or a mistyped attribute.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http_set_cookie_attribute_keywords() {
+    assert_ok(&prog(
+        "    auto s = http.set_cookie(\"sid\", \"abc\", path=\"/\", http_only=True, secure=True, max_age=3600, same_site=\"Lax\")\n",
+    ));
+}
+
+#[test]
+fn http_set_cookie_minimal_and_interior_holes() {
+    // Only name/value; and a later keyword with earlier attributes defaulted.
+    assert_ok(&prog("    auto s = http.set_cookie(\"x\", \"y\")\n"));
+    assert_ok(&prog(
+        "    auto s = http.set_cookie(\"x\", \"y\", secure=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = http.set_cookie(\"x\", \"y\", max_age=0)\n",
+    ));
+}
+
+#[test]
+fn http_set_cookie_reordered_keywords() {
+    assert_ok(&prog(
+        "    auto s = http.set_cookie(same_site=\"Strict\", value=\"v\", name=\"n\", path=\"/p\")\n",
+    ));
+}
+
+#[test]
+fn http_set_cookie_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto s = http.set_cookie(\"n\", \"v\", bogus=1)\n"),
+        "ZAP4023",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// send_error (#2373): the optional trailing `message`, and repeatable request
+// headers (#2375): a list[(str, str)] accepted for the client `headers` arg.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn http_send_error_message_optional_and_keyword() {
+    // 2-arg (no message), 3-arg positional, and the message by keyword.
+    assert_ok(&prog(
+        "    auto l = net.listen(\"127.0.0.1\", 0)\n    auto c = net.accept(l)\n    http.send_error(c, 404)\n    http.send_error(c, 500, \"db down\")\n    http.send_error(c, 503, message=\"busy\")\n",
+    ));
+}
+
+#[test]
+fn http_request_headers_list_of_pairs() {
+    // The repeatable request-header form: a list[(str, str)] where a dict was.
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\", [(\"Accept\", \"a\"), (\"Accept\", \"b\")])\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = http.post(\"http://x\", \"b\", [(\"X-T\", \"1\"), (\"X-T\", \"2\")])\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = http.request(\"PUT\", \"http://x\", \"b\", [(\"H\", \"1\")])\n",
+    ));
+    // The Client's repeatable path is the `header_pairs=` keyword.
+    assert_ok(&prog(
+        "    with http.Client() as c:\n        auto r = c.get(\"http://x\", header_pairs=[(\"X-T\", \"1\"), (\"X-T\", \"2\")])\n",
+    ));
+}
+
+#[test]
+fn http_client_source_address_and_proxy_keywords() {
+    // #2378 source_address (a (str, int) tuple) and #2379 proxy override.
+    assert_ok(&prog(
+        "    auto c = http.Client(source_address=(\"127.0.0.1\", 0))\n    c.shutdown()\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = http.Client(proxy=\"http://127.0.0.1:8080\")\n    c.shutdown()\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = http.Client(proxy=\"\", source_address=(\"127.0.0.1\", 0), verify=False)\n    c.shutdown()\n",
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // datetime — timestamp conversions + format/parse (#99/#338).
 // ---------------------------------------------------------------------------
 

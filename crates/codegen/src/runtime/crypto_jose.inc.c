@@ -1982,7 +1982,10 @@ static void zap_tls_handshake_panic(void) {
  * controls `SSL_set1_host`), never mutating the shared context. When `ext_ctx`
  * is NULL the legacy behavior holds: a fresh per-dial SSL_CTX is created and
  * configured for system-root (or no) verify. */
-static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int verify, int64_t deadline_ns, SSL_CTX *ext_ctx, SSL_CTX **out_ctx, int *out_fd, void **out_pd) {
+/* `bind_host`/`bind_port` (zaplang-io/zap#2378): an optional numeric local
+ * address bound before the TCP connect (the https `source_address` path);
+ * `bind_host == NULL` is the pre-#2378 dial, byte-for-byte unchanged. */
+static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int verify, int64_t deadline_ns, SSL_CTX *ext_ctx, SSL_CTX **out_ctx, int *out_fd, void **out_pd, const char *bind_host, long bind_port) {
     const ZapStr *hostname = host_;
     char hz[256];
     if (hostname->len <= 0 || hostname->len >= (int64_t)sizeof(hz) ||
@@ -1992,8 +1995,16 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
     }
     memcpy(hz, hostname->data, (size_t)hostname->len); hz[hostname->len] = '\0';
     /* The TCP connect can raise; do it BEFORE taking any ctx ref so an ext_ctx
-     * ref is never leaked by an unwinding connect failure. */
-    ZapSock *sock = ip_ ? zap_net_connect_impl(ip_, port, deadline_ns, 1) : zap_net_connect(host_, port);
+     * ref is never leaked by an unwinding connect failure. A `bind_host` routes
+     * through the bind-capable connect for both the numeric-IP and hostname forms
+     * (#2378); with none set the exact pre-#2378 calls are preserved. */
+    ZapSock *sock;
+    if (bind_host) {
+        sock = (ZapSock *)zap_net_connect_bind_impl(ip_ ? ip_ : host_, port, deadline_ns,
+                                                    ip_ ? 1 : 0, bind_host, bind_port);
+    } else {
+        sock = ip_ ? zap_net_connect_impl(ip_, port, deadline_ns, 1) : zap_net_connect(host_, port);
+    }
     int fd = sock->fd;
     void *pd = sock->pd;
 
@@ -2085,7 +2096,7 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
 }
 
 static SSL *zap_tls_dial_raw(void *host_, int64_t port, int verify, SSL_CTX **out_ctx, int *out_fd, void **out_pd) {
-    return zap_tls_dial_raw_impl(host_, NULL, port, verify, 0, NULL, out_ctx, out_fd, out_pd);
+    return zap_tls_dial_raw_impl(host_, NULL, port, verify, 0, NULL, out_ctx, out_fd, out_pd, NULL, 0);
 }
 
 /* Run a client TLS handshake over an ALREADY-CONNECTED fd/pd (#2367): the second
@@ -2191,7 +2202,7 @@ void *zap_tls_connect(void *host_, int64_t port) { return zap_tls_dial(host_, po
  * separate. The same absolute budget covers TCP connect and TLS handshake. */
 void *zap_tls_connect_resolved(void *host_, void *ip_, int64_t port, int64_t deadline_ns) {
     SSL_CTX *ctx = NULL; int fd = -1; void *pd = NULL;
-    SSL *ssl = zap_tls_dial_raw_impl(host_, ip_, port, 1, deadline_ns, NULL, &ctx, &fd, &pd);
+    SSL *ssl = zap_tls_dial_raw_impl(host_, ip_, port, 1, deadline_ns, NULL, &ctx, &fd, &pd, NULL, 0);
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS; t->fd = fd; t->pd = pd;
     t->read_timeout_ms = 0; t->read_deadline_ms = 0; t->ssl = ssl; t->ctx = ctx;
@@ -2410,7 +2421,7 @@ void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port) {
     /* verify=1 => SSL_set1_host(host) is applied; the context carries the trust
      * roots and verify mode. The dial takes exactly one up_ref on c->ctx after
      * the socket is up and frees it on any failure. */
-    SSL *ssl = zap_tls_dial_raw_impl(host_, NULL, port, 1, 0, c->ctx, &ectx, &fd, &pd);
+    SSL *ssl = zap_tls_dial_raw_impl(host_, NULL, port, 1, 0, c->ctx, &ectx, &fd, &pd, NULL, 0);
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS; /* ATOMIC objects are not zeroed; init explicitly. */
     t->fd = fd;
@@ -3342,6 +3353,22 @@ typedef struct {
                           * every existing path are byte-for-byte unchanged. */
 } ZapHttpConn;
 
+/* Per-dial options threaded from an `http.Client` through `zap_http_dial`
+ * (zaplang-io/zap#2378 source address, #2379 explicit proxy). A NULL `opts`
+ * pointer — the one-shot verbs and the streaming client — means every field at
+ * its default, so the dial is byte-for-byte the pre-#2378/#2379 behavior. */
+enum { ZAP_HTTP_PROXY_ENV = 0, ZAP_HTTP_PROXY_EXPLICIT = 1, ZAP_HTTP_PROXY_DIRECT = 2 };
+typedef struct {
+    const char *src_host; /* #2378: numeric local address to bind before connect,
+                           * or NULL for no bind (the default). */
+    long src_port;        /* local port for the bind (0 = OS-chosen). */
+    int proxy_mode;       /* #2379: ZAP_HTTP_PROXY_ENV (honour the environment, the
+                           * default), _EXPLICIT (use proxy_host/port, ignore env)
+                           * or _DIRECT (force a direct dial, ignore env). */
+    const char *proxy_host; /* explicit proxy host (proxy_mode == EXPLICIT). */
+    long proxy_port;        /* explicit proxy port. */
+} ZapHttpDialOpts;
+
 /* Streaming body backend (zaplang-io/zap#2366); the io CB-reader composes over
  * it. Defined here (ahead of the server streaming request reader that builds
  * one) but driven by the decoder/helpers near the end of this file. Carries no
@@ -3644,6 +3671,105 @@ static const char *zap_http_bad_headers(const ZapDict *hdrs) {
     return NULL;
 }
 
+/* One flat (name, value) header pair. The representation the client request
+ * builder (`zap_http_send_req`) and the server response writer
+ * (`zap_http_respond_core` / `zap_http_begin_response_core`) both work over,
+ * regardless of whether the caller passed a `dict[str, str]` or a
+ * `list[(str, str)]` of pairs — the pair form carries order + duplicates, so a
+ * repeated header (two `Set-Cookie`, two `Accept`) survives onto the wire
+ * (zaplang-io/zap#1998 responses, #2375 requests). */
+typedef struct {
+    const ZapStr *name;
+    const ZapStr *val;
+} ZapHdrKV;
+
+/* Validate every caller header pair (names + values) before a byte is written,
+ * so a CR/LF/NUL cannot inject a header or split the message (#1973). Returns
+ * NULL when clean, else a static message. */
+static const char *zap_http_bad_kv(const ZapHdrKV *kv, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const char *err = zap_http_bad_header_name(kv[i].name->data, kv[i].name->len);
+        if (err) {
+            return err;
+        }
+        err = zap_http_bad_header_value(kv[i].val->data, kv[i].val->len);
+        if (err) {
+            return err;
+        }
+    }
+    return NULL;
+}
+
+/* Flatten a caller headers object into a malloc'd flat (name, value) array:
+ * a `dict[str, str]` (is_list == 0) in slot order, or a `list[(str, str)]` of
+ * pairs (is_list != 0) in list order with duplicates preserved (#2375). *n_out
+ * is the entry count; returns NULL (and *n_out == 0) for an empty/absent map.
+ * The entries point at the live GC `ZapStr` key/value objects, so the result
+ * must be consumed before any safepoint that could move them (the caller builds
+ * the whole request/response buffer from it with no intervening park, the same
+ * discipline the dict path already used). Caller frees the array. */
+static ZapHdrKV *zap_http_kv_flatten(void *headers, int is_list, size_t *n_out) {
+    *n_out = 0;
+    if (!headers) {
+        return NULL;
+    }
+    if (is_list) {
+        size_t n = (size_t)zap_list_len(headers);
+        if (!n) {
+            return NULL;
+        }
+        ZapHdrKV *kv = (ZapHdrKV *)malloc(n * sizeof *kv);
+        if (!kv) {
+            zap_net_panic("http: out of memory");
+            return NULL;
+        }
+        for (size_t i = 0; i < n; i++) {
+            void *tup = zap_list_get_ptr(headers, (int64_t)i);
+            const ZapStr *const *f = (const ZapStr *const *)tup;
+            kv[i].name = f[0];
+            kv[i].val = f[1];
+        }
+        *n_out = n;
+        return kv;
+    }
+    const ZapDict *d = (const ZapDict *)headers;
+    size_t n = 0;
+    for (int64_t e = 0; e < d->cap; e++) {
+        if (zap_d_tags(d)[e] >= 2) {
+            n++;
+        }
+    }
+    if (!n) {
+        return NULL;
+    }
+    ZapHdrKV *kv = (ZapHdrKV *)malloc(n * sizeof *kv);
+    if (!kv) {
+        zap_net_panic("http: out of memory");
+        return NULL;
+    }
+    size_t k = 0;
+    for (int64_t e = 0; e < d->cap && k < n; e++) {
+        if (zap_d_tags(d)[e] < 2) {
+            continue;
+        }
+        kv[k].name = (const ZapStr *)(intptr_t)zap_d_keys(d)[e];
+        kv[k].val = (const ZapStr *)(intptr_t)zap_d_vals(d)[e];
+        k++;
+    }
+    *n_out = n;
+    return kv;
+}
+
+/* Validate a caller headers object (dict or list-of-pairs) for injection (#1973,
+ * #2375), the shared check for the client request builder's two header shapes. */
+static const char *zap_http_bad_headers_any(void *headers, int is_list) {
+    size_t n = 0;
+    ZapHdrKV *kv = zap_http_kv_flatten(headers, is_list, &n);
+    const char *err = zap_http_bad_kv(kv, n);
+    free(kv);
+    return err;
+}
+
 /* Raise a catchable ValueError carrying a static message (#1973). */
 static void zap_http_value_error(const char *m) {
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
@@ -3680,10 +3806,10 @@ static void zap_http_url_free(ZapHttpUrl *u);
 static int zap_http_url_parse(const char *url_cstr, ZapHttpUrl *u);
 static void zap_http_proto_panic(const char *msg);
 static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext_ctx, int verify,
-                          ZapHttpConn *hc);
+                          const ZapHttpDialOpts *opts, ZapHttpConn *hc);
 static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
-                             const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
-                             int strip_sensitive, int add_close);
+                             const ZapStr *body, void *headers, int headers_is_list,
+                             int suppress_ctype, int strip_sensitive, int add_close);
 static int zap_http_read_one(ZapHttpConn *hc, const char *method, int64_t max_response_bytes,
                              long *status_out, char **headers_out, size_t *headers_len_out,
                              char **body_out, size_t *body_len_out, int *reusable_out);
@@ -3700,7 +3826,7 @@ static int zap_http_read_one(ZapHttpConn *hc, const char *method, int64_t max_re
  * are copied into the malloc request buffer before any send, so the GC dict is
  * only touched while it is still rooted by the caller's frame. */
 static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
-                              const ZapStr *body, const ZapDict *hdrs,
+                              const ZapStr *body, void *hdrs, int hdrs_is_list,
                               int suppress_ctype, int strip_sensitive, int64_t deadline_ns) {
     char *mz = zap_net_dupz(method);
     if (!mz) {
@@ -3732,9 +3858,10 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
     /* The one-shot verbs use the default per-dial TLS context with verification
      * on; a custom context / disabled verification is a property of http.Client
      * (#2002), the connection-reusing path below. */
-    zap_http_dial(&u, deadline_ns, NULL, 1, &hc); /* raises on connect / DNS failure */
+    zap_http_dial(&u, deadline_ns, NULL, 1, NULL, &hc); /* raises on connect / DNS failure */
 
-    int sent = zap_http_send_req(&hc, mz, &u, body, hdrs, suppress_ctype, strip_sensitive, 1);
+    int sent =
+        zap_http_send_req(&hc, mz, &u, body, hdrs, hdrs_is_list, suppress_ctype, strip_sensitive, 1);
     if (sent < 0) {
         zap_httpconn_close(&hc);
         zap_http_url_free(&u);
@@ -3878,9 +4005,10 @@ static char *zap_http_resp_header_cstr(ZapHttpResp *resp, const char *name) {
  * redirect hops by one absolute monotonic deadline computed here once, and a
  * negative value is a ValueError (mirrors `net.set_read_timeout`). On expiry any
  * blocked connect/read raises a catchable TimeoutError. */
-void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_t timeout_ms) {
+void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int headers_is_list,
+                  int64_t timeout_ms) {
     const ZapStr *body = (const ZapStr *)body_;
-    const ZapDict *hdrs = (const ZapDict *)headers_;
+    void *hdrs = headers_; /* a dict[str,str] or (headers_is_list) a list[(str,str)] (#2375) */
 
     if (timeout_ms < 0) {
         zap_panic_typed(ZAP_EXC_VALUE_ERROR,
@@ -3899,7 +4027,7 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
             err = zap_http_bad_url(u0->data, u0->len);
         }
         if (!err) {
-            err = zap_http_bad_headers(hdrs);
+            err = zap_http_bad_headers_any(hdrs, headers_is_list);
         }
         if (err) {
             zap_http_value_error(err);
@@ -3934,8 +4062,8 @@ void *zap_http_do(void *method_, void *url_, void *body_, void *headers_, int64_
          * consumed into the malloc request buffer before do_once's first park. */
         ZapStr *mZ = (ZapStr *)zap_str_new(curm, (int64_t)strlen(curm));
         const ZapStr *bodyArg = drop_body ? (const ZapStr *)empty : body;
-        resp = (ZapHttpResp *)zap_http_do_once(mZ, cur, bodyArg, hdrs, suppress_ctype,
-                                               strip_sensitive, deadline_ns);
+        resp = (ZapHttpResp *)zap_http_do_once(mZ, cur, bodyArg, hdrs, headers_is_list,
+                                               suppress_ctype, strip_sensitive, deadline_ns);
         long st = resp->status; /* captured before any later allocation */
 
         if (!zap_http_is_redirect(st)) {
@@ -4062,12 +4190,12 @@ void *zap_http_redirects(void *resp_) { return ((ZapHttpResp *)resp_)->chain; }
 
 /* http.request(method, url, body) — no caller headers. */
 void *zap_http_request(void *method_, void *url_, void *body_) {
-    return zap_http_do(method_, url_, body_, NULL, 0);
+    return zap_http_do(method_, url_, body_, NULL, 0, 0);
 }
 
 /* http.request(method, url, body, headers) — with a `dict[str,str]` (#280). */
 void *zap_http_request_h(void *method_, void *url_, void *body_, void *headers_) {
-    return zap_http_do(method_, url_, body_, headers_, 0);
+    return zap_http_do(method_, url_, body_, headers_, 0, 0);
 }
 
 /* http.request(method, url, body, headers, timeout_ms) — with a total deadline
@@ -4075,42 +4203,75 @@ void *zap_http_request_h(void *method_, void *url_, void *body_, void *headers_)
  * caller supplies only `timeout`). */
 void *zap_http_request_ht(void *method_, void *url_, void *body_, void *headers_,
                           int64_t timeout_ms) {
-    return zap_http_do(method_, url_, body_, headers_, timeout_ms);
+    return zap_http_do(method_, url_, body_, headers_, 0, timeout_ms);
 }
 
 void *zap_http_get(void *url_) {
     ZAP_STACK_STR(g, "GET", 3);
     ZAP_STACK_STR(empty, "", 0);
-    return zap_http_do(g, url_, empty, NULL, 0);
+    return zap_http_do(g, url_, empty, NULL, 0, 0);
 }
 
 void *zap_http_get_h(void *url_, void *headers_) {
     ZAP_STACK_STR(g, "GET", 3);
     ZAP_STACK_STR(empty, "", 0);
-    return zap_http_do(g, url_, empty, headers_, 0);
+    return zap_http_do(g, url_, empty, headers_, 0, 0);
 }
 
 /* http.get(url[, headers], timeout_ms) — total deadline (#986). */
 void *zap_http_get_ht(void *url_, void *headers_, int64_t timeout_ms) {
     ZAP_STACK_STR(g, "GET", 3);
     ZAP_STACK_STR(empty, "", 0);
-    return zap_http_do(g, url_, empty, headers_, timeout_ms);
+    return zap_http_do(g, url_, empty, headers_, 0, timeout_ms);
 }
 
 void *zap_http_post(void *url_, void *body_) {
     ZAP_STACK_STR(p, "POST", 4);
-    return zap_http_do(p, url_, body_, NULL, 0);
+    return zap_http_do(p, url_, body_, NULL, 0, 0);
 }
 
 void *zap_http_post_h(void *url_, void *body_, void *headers_) {
     ZAP_STACK_STR(p, "POST", 4);
-    return zap_http_do(p, url_, body_, headers_, 0);
+    return zap_http_do(p, url_, body_, headers_, 0, 0);
 }
 
 /* http.post(url, body[, headers], timeout_ms) — total deadline (#986). */
 void *zap_http_post_ht(void *url_, void *body_, void *headers_, int64_t timeout_ms) {
     ZAP_STACK_STR(p, "POST", 4);
-    return zap_http_do(p, url_, body_, headers_, timeout_ms);
+    return zap_http_do(p, url_, body_, headers_, 0, timeout_ms);
+}
+
+/* ---- repeatable request headers (zaplang-io/zap#2375) -------------------- *
+ * The `_hl` / `_htl` entries take the `headers` argument as a `list[(str, str)]`
+ * of pairs (order + duplicates preserved on the wire) instead of a dict, so a
+ * client can send a repeated request header (two `Accept`). They route through
+ * the SAME `zap_http_do` with `headers_is_list = 1`; the request builder's flat
+ * (name, value) chokepoint (`zap_http_send_req`) emits either shape. The dict
+ * forms above are unchanged. */
+void *zap_http_request_hl(void *method_, void *url_, void *body_, void *pairs_) {
+    return zap_http_do(method_, url_, body_, pairs_, 1, 0);
+}
+void *zap_http_request_htl(void *method_, void *url_, void *body_, void *pairs_,
+                           int64_t timeout_ms) {
+    return zap_http_do(method_, url_, body_, pairs_, 1, timeout_ms);
+}
+void *zap_http_get_hl(void *url_, void *pairs_) {
+    ZAP_STACK_STR(g, "GET", 3);
+    ZAP_STACK_STR(empty, "", 0);
+    return zap_http_do(g, url_, empty, pairs_, 1, 0);
+}
+void *zap_http_get_htl(void *url_, void *pairs_, int64_t timeout_ms) {
+    ZAP_STACK_STR(g, "GET", 3);
+    ZAP_STACK_STR(empty, "", 0);
+    return zap_http_do(g, url_, empty, pairs_, 1, timeout_ms);
+}
+void *zap_http_post_hl(void *url_, void *body_, void *pairs_) {
+    ZAP_STACK_STR(p, "POST", 4);
+    return zap_http_do(p, url_, body_, pairs_, 1, 0);
+}
+void *zap_http_post_htl(void *url_, void *body_, void *pairs_, int64_t timeout_ms) {
+    ZAP_STACK_STR(p, "POST", 4);
+    return zap_http_do(p, url_, body_, pairs_, 1, timeout_ms);
 }
 
 /* ===== keep-alive connection pool + single-response framing (#990/#1049) =====
@@ -4487,13 +4648,40 @@ static int zap_http_parse_proxy(const char *var, char **host_out, long *port_out
     return 0;
 }
 
-/* Resolve the proxy for `u` from the environment. Sets *use_proxy and, when set,
- * a malloc'd *proxy_host and *proxy_port. */
-static void zap_http_resolve_proxy(const ZapHttpUrl *u, int *use_proxy, char **proxy_host,
-                                   long *proxy_port) {
+/* Resolve the proxy for `u`. Sets *use_proxy and, when set, a malloc'd
+ * *proxy_host and *proxy_port. `opts` (nullable) carries a per-Client override
+ * (#2379): ZAP_HTTP_PROXY_DIRECT forces a direct dial (ignore env);
+ * ZAP_HTTP_PROXY_EXPLICIT uses the Client's proxy host/port (ignore env);
+ * ZAP_HTTP_PROXY_ENV (and a NULL `opts`) falls back to the environment (#2367). */
+static void zap_http_resolve_proxy(const ZapHttpUrl *u, const ZapHttpDialOpts *opts, int *use_proxy,
+                                   char **proxy_host, long *proxy_port) {
     *use_proxy = 0;
     *proxy_host = NULL;
     *proxy_port = 0;
+    int mode = opts ? opts->proxy_mode : ZAP_HTTP_PROXY_ENV;
+    if (mode == ZAP_HTTP_PROXY_DIRECT) {
+        return; /* explicit force-direct: never consult the environment. */
+    }
+    if (mode == ZAP_HTTP_PROXY_EXPLICIT) {
+        /* Explicit per-Client proxy: still honour NO_PROXY so a direct host can
+         * be excluded, matching the env path and CPython's bypass handling. */
+        const char *np = getenv("NO_PROXY");
+        if (!np) {
+            np = getenv("no_proxy");
+        }
+        if (np && *np && zap_http_noproxy_match(np, u->host)) {
+            return;
+        }
+        char *h = (char *)malloc(strlen(opts->proxy_host) + 1);
+        if (!h) {
+            return; /* OOM: dial directly rather than fail the request on proxy setup */
+        }
+        memcpy(h, opts->proxy_host, strlen(opts->proxy_host) + 1);
+        *use_proxy = 1;
+        *proxy_host = h;
+        *proxy_port = opts->proxy_port;
+        return;
+    }
     const char *var = getenv(u->tls ? "HTTPS_PROXY" : "HTTP_PROXY");
     if (!var || !*var) {
         var = getenv(u->tls ? "https_proxy" : "http_proxy");
@@ -4523,9 +4711,12 @@ static void zap_http_resolve_proxy(const ZapHttpUrl *u, int *use_proxy, char **p
  * non-2xx CONNECT response (closing the socket first). */
 static void zap_http_connect_tunnel(const char *proxy_host, long proxy_port,
                                     const char *target_host, long target_port,
-                                    int64_t deadline_ns, int *out_fd, void **out_pd) {
+                                    int64_t deadline_ns, const char *bind_host, long bind_port,
+                                    int *out_fd, void **out_pd) {
     ZapStr *ph = (ZapStr *)zap_str_new(proxy_host, (int64_t)strlen(proxy_host));
-    ZapSock *conn = (ZapSock *)zap_net_connect_impl((void *)ph, proxy_port, deadline_ns, 0);
+    ZapSock *conn =
+        (ZapSock *)zap_net_connect_bind_impl((void *)ph, proxy_port, deadline_ns, 0, bind_host,
+                                             bind_port);
     int fd = conn->fd;
     void *pd = conn->pd;
     char req[600];
@@ -4583,18 +4774,22 @@ static void zap_http_connect_tunnel(const char *proxy_host, long proxy_port,
 }
 
 /* Dial a fresh transport for `u`, bounded by the absolute `deadline_ns`. Honours
- * an HTTP/HTTPS proxy from the environment (#2367); with none set this is the
- * pre-#2367 direct dial. `ext_ctx`/`verify` (#2002) thread the client's TLS
- * context and verify mode through to the TLS handshake (direct or over a CONNECT
- * tunnel). Raises (net/TLS) on failure. */
+ * an HTTP/HTTPS proxy from the environment (#2367) or a per-Client override
+ * (#2379) via `opts`; with neither this is the pre-#2367 direct dial.
+ * `ext_ctx`/`verify` (#2002) thread the client's TLS context and verify mode
+ * through to the TLS handshake (direct or over a CONNECT tunnel). `opts` (NULL
+ * for the one-shot verbs and the streaming client) also carries the
+ * source-address bind (#2378). Raises (net/TLS) on failure. */
 static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext_ctx, int verify,
-                          ZapHttpConn *hc) {
+                          const ZapHttpDialOpts *opts, ZapHttpConn *hc) {
     memset(hc, 0, sizeof *hc);
     hc->deadline_ns = deadline_ns;
+    const char *src_host = opts ? opts->src_host : NULL;
+    long src_port = opts ? opts->src_port : 0;
     int use_proxy = 0;
     char *px_host = NULL;
     long px_port = 0;
-    zap_http_resolve_proxy(u, &use_proxy, &px_host, &px_port);
+    zap_http_resolve_proxy(u, opts, &use_proxy, &px_host, &px_port);
     if (!use_proxy) {
         ZapStr *hostz = (ZapStr *)zap_str_new(u->host, (int64_t)strlen(u->host));
         if (u->tls) {
@@ -4602,15 +4797,15 @@ static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext
             int fd = -1;
             void *pd = NULL;
             SSL *ssl = zap_tls_dial_raw_impl(hostz, NULL, u->port, verify, deadline_ns, ext_ctx,
-                                             &ctx, &fd, &pd);
+                                             &ctx, &fd, &pd, src_host, src_port);
             hc->tls = 1;
             hc->ssl = ssl;
             hc->ctx = ctx;
             hc->fd = fd;
             hc->pd = pd;
         } else {
-            ZapSock *conn =
-                (ZapSock *)zap_net_connect_impl((void *)hostz, u->port, deadline_ns, 0);
+            ZapSock *conn = (ZapSock *)zap_net_connect_bind_impl((void *)hostz, u->port,
+                                                                 deadline_ns, 0, src_host, src_port);
             hc->fd = conn->fd;
             hc->pd = conn->pd;
         }
@@ -4620,7 +4815,8 @@ static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext
         /* plaintext target via proxy: dial the proxy, use absolute-form target. */
         ZapStr *ph = (ZapStr *)zap_str_new(px_host, (int64_t)strlen(px_host));
         free(px_host);
-        ZapSock *conn = (ZapSock *)zap_net_connect_impl((void *)ph, px_port, deadline_ns, 0);
+        ZapSock *conn = (ZapSock *)zap_net_connect_bind_impl((void *)ph, px_port, deadline_ns, 0,
+                                                             src_host, src_port);
         hc->fd = conn->fd;
         hc->pd = conn->pd;
         hc->proxied_plain = 1;
@@ -4630,7 +4826,8 @@ static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext
      * the client's ext_ctx / verify mode). */
     int fd = -1;
     void *pd = NULL;
-    zap_http_connect_tunnel(px_host, px_port, u->host, u->port, deadline_ns, &fd, &pd);
+    zap_http_connect_tunnel(px_host, px_port, u->host, u->port, deadline_ns, src_host, src_port, &fd,
+                            &pd);
     free(px_host);
     char hz[256];
     size_t hl = strlen(u->host);
@@ -4733,35 +4930,37 @@ static int zap_http_hdr_has_token(const char *hbuf, size_t hlen, const char *nam
  * buffer building mirrors `zap_http_do_once` minus the close header. Returns 0,
  * or a negative transport status (caller maps to an exception). */
 static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
-                             const ZapStr *body, const ZapDict *hdrs, int suppress_ctype,
-                             int strip_sensitive, int add_close) {
+                             const ZapStr *body, void *headers, int headers_is_list,
+                             int suppress_ctype, int strip_sensitive, int add_close) {
     size_t blen = (size_t)(body->len < 0 ? 0 : body->len);
     size_t hdrbytes = 0;
     int caller_content_type = 0;
     const ZapStr *caller_host = NULL; /* #1987: a caller Host overrides the derived one */
-    if (hdrs) {
-        for (int64_t e = 0; e < hdrs->cap; e++) {
-            if (zap_d_tags(hdrs)[e] < 2) {
-                continue;
-            }
-            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
-            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
-            if (zap_http_name_eq(name, "Host")) {
-                caller_host = val;
-            }
-            if (zap_http_hdr_managed(name)) {
-                continue;
-            }
-            if (strip_sensitive && zap_http_sensitive(name)) {
-                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
-            }
-            if (zap_http_name_eq(name, "Content-Type")) {
-                caller_content_type = 1;
-            }
-            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
-            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
-            hdrbytes += nl + vl + 4;
+    /* Flatten the caller headers (a dict OR a list[(str, str)] of pairs, #2375)
+     * to a single flat array, then emit from it — order + duplicates preserved,
+     * so a repeated request header (two `Accept`) reaches the wire. The whole
+     * request buffer is built below with no intervening park, so the array's
+     * live-ZapStr pointers stay valid (the discipline the dict path used). */
+    size_t nkv = 0;
+    ZapHdrKV *kv = zap_http_kv_flatten(headers, headers_is_list, &nkv);
+    for (size_t e = 0; e < nkv; e++) {
+        const ZapStr *name = kv[e].name;
+        const ZapStr *val = kv[e].val;
+        if (zap_http_name_eq(name, "Host")) {
+            caller_host = val;
         }
+        if (zap_http_hdr_managed(name)) {
+            continue;
+        }
+        if (strip_sensitive && zap_http_sensitive(name)) {
+            continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
+        }
+        if (zap_http_name_eq(name, "Content-Type")) {
+            caller_content_type = 1;
+        }
+        size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+        size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
+        hdrbytes += nl + vl + 4;
     }
     size_t caller_host_len =
         caller_host ? (size_t)(caller_host->len < 0 ? 0 : caller_host->len) : 0;
@@ -4769,6 +4968,7 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
                     hdrbytes + 512;
     char *req = (char *)malloc(reqcap);
     if (!req) {
+        free(kv);
         zap_net_panic("http: out of memory");
         return -1;
     }
@@ -4819,28 +5019,24 @@ static int zap_http_send_req(ZapHttpConn *hc, const char *method, const ZapHttpU
     } else if (zap_http_body_method(method)) {
         hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Content-Length: 0\r\n");
     }
-    if (hdrs) {
-        for (int64_t e = 0; e < hdrs->cap; e++) {
-            if (zap_d_tags(hdrs)[e] < 2) {
-                continue;
-            }
-            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
-            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
-            if (zap_http_hdr_managed(name)) {
-                continue;
-            }
-            if (strip_sensitive && zap_http_sensitive(name)) {
-                continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
-            }
-            if (suppress_ctype && zap_http_name_eq(name, "Content-Type")) {
-                continue;
-            }
-            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
-            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
-            hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl, name->data,
-                            (int)vl, val->data);
+    for (size_t e = 0; e < nkv; e++) {
+        const ZapStr *name = kv[e].name;
+        const ZapStr *val = kv[e].val;
+        if (zap_http_hdr_managed(name)) {
+            continue;
         }
+        if (strip_sensitive && zap_http_sensitive(name)) {
+            continue; /* dropped for the rest of a cross-origin redirect chain (#1976) */
+        }
+        if (suppress_ctype && zap_http_name_eq(name, "Content-Type")) {
+            continue;
+        }
+        size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+        size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
+        hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl, name->data,
+                        (int)vl, val->data);
     }
+    free(kv);
     hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "\r\n");
     if (blen > 0) {
         memcpy(req + hdr, body->data, blen);
@@ -5269,6 +5465,18 @@ typedef struct {
     int verify;        /* #2002: 1 = verify the peer (chain + hostname), 0 =
                         * disable verification (http.Client(verify=False)). When
                         * user_ctx is set the context governs and this stays 1. */
+    /* #2378: source address bound before each dial (http.Client(source_address=
+     * ...)). `src_host` is a malloc'd numeric string, or NULL for no bind (the
+     * default). Set once via `_pool_set_source`, freed in pool_close. */
+    char *src_host;
+    long src_port;
+    /* #2379: per-Client proxy override. `proxy_mode` is ZAP_HTTP_PROXY_ENV (the
+     * default — honour the environment, #2367), _EXPLICIT (use proxy_host/port)
+     * or _DIRECT (force a direct dial). `proxy_host` is malloc'd for _EXPLICIT,
+     * NULL otherwise. Set once via `_pool_set_proxy`, freed in pool_close. */
+    int proxy_mode;
+    char *proxy_host;
+    long proxy_port;
     pthread_mutex_t mu;
 } ZapHttpPool;
 
@@ -5350,6 +5558,11 @@ static int64_t zap_http_pool_new_impl(int64_t max_idle, SSL_CTX *user_ctx, int v
     p->closed = 0;
     p->user_ctx = user_ctx;
     p->verify = verify;
+    p->src_host = NULL; /* #2378: no source-address bind until _pool_set_source */
+    p->src_port = 0;
+    p->proxy_mode = ZAP_HTTP_PROXY_ENV; /* #2379: environment proxy until overridden */
+    p->proxy_host = NULL;
+    p->proxy_port = 0;
     pthread_mutex_init(&p->mu, NULL);
     return (int64_t)(intptr_t)p;
 }
@@ -5381,6 +5594,67 @@ int64_t zap_http_pool_new_tls(int64_t max_idle, void *ctx_) {
     return zap_http_pool_new_impl(max_idle, c->ctx, 1);
 }
 
+/* http.Client(source_address=(host, port)) (#2378): record the local address to
+ * bind before every dial on this pool. `host_` is a numeric-IP `str`; `port` 0
+ * lets the OS pick the local port. Prelude-only (`http._pool_set_source`), set
+ * once at construction before the pool is shared. */
+void zap_http_pool_set_source(int64_t handle, void *host_, int64_t port) {
+    ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
+    if (!p) {
+        return;
+    }
+    const ZapStr *h = (const ZapStr *)host_;
+    size_t n = (size_t)(h && h->len > 0 ? h->len : 0);
+    char *dup = (char *)malloc(n + 1);
+    if (!dup) {
+        zap_net_panic("http: out of memory");
+        return;
+    }
+    if (n) {
+        memcpy(dup, h->data, n);
+    }
+    dup[n] = '\0';
+    pthread_mutex_lock(&p->mu);
+    free(p->src_host);
+    p->src_host = dup;
+    p->src_port = (long)port;
+    pthread_mutex_unlock(&p->mu);
+}
+
+/* http.Client(proxy=...) (#2379): record a per-Client proxy override. `mode` is
+ * ZAP_HTTP_PROXY_EXPLICIT (use `url_`, ignore env) or ZAP_HTTP_PROXY_DIRECT
+ * (force a direct dial, ignore env); for _EXPLICIT the proxy URL is parsed into
+ * host/port (a malformed URL raises ValueError). Prelude-only
+ * (`http._pool_set_proxy`), set once at construction. */
+void zap_http_pool_set_proxy(int64_t handle, int64_t mode, void *url_) {
+    ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
+    if (!p) {
+        return;
+    }
+    char *h = NULL;
+    long port = 0;
+    if (mode == ZAP_HTTP_PROXY_EXPLICIT) {
+        const ZapStr *u = (const ZapStr *)url_;
+        char *z = zap_net_dupz(u);
+        if (!z) {
+            zap_net_panic("http: out of memory");
+            return;
+        }
+        int rc = zap_http_parse_proxy(z, &h, &port);
+        free(z);
+        if (rc != 0) {
+            zap_http_value_error("http: Client: malformed proxy URL");
+            return;
+        }
+    }
+    pthread_mutex_lock(&p->mu);
+    free(p->proxy_host);
+    p->proxy_host = h;
+    p->proxy_port = port;
+    p->proxy_mode = (int)mode;
+    pthread_mutex_unlock(&p->mu);
+}
+
 /* Drain and close every idle connection and mark the pool closed. Idempotent
  * (#1975): the pool struct and its mutex are deliberately NOT freed/destroyed, so
  * a second `shutdown()`, a request after shutdown, or a shutdown through a client
@@ -5400,10 +5674,17 @@ void zap_http_pool_close(int64_t handle) {
                                 * (idempotent: NULL it so a second close is a
                                 * no-op). Live connections hold their own refs. */
     p->user_ctx = NULL;
+    char *src = p->src_host; /* #2378/#2379: free the per-Client dial config once
+                              * (idempotent: NULL them so a second close is a no-op). */
+    p->src_host = NULL;
+    char *px = p->proxy_host;
+    p->proxy_host = NULL;
     pthread_mutex_unlock(&p->mu);
     if (uc) {
         SSL_CTX_free(uc);
     }
+    free(src);
+    free(px);
     while (n) {
         ZapHttpIdle *next = n->next;
         zap_httpconn_close(&n->hc);
@@ -5415,13 +5696,16 @@ void zap_http_pool_close(int64_t handle) {
 
 /* One request over the pool, with redirect following honoring `follow` /
  * `max_redirects` (#1049) and connection reuse (#990). `timeout_ms` is the #986
- * total deadline. Returns a `ZapHttpResp`. */
-void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, void *headers_,
-                       int64_t timeout_ms, int64_t follow, int64_t max_redirects,
-                       int64_t max_response_bytes) {
+ * total deadline. `headers_is_list` (#2375) selects the `headers_` shape — a
+ * `dict[str,str]` (0) or a `list[(str,str)]` of pairs (1). Returns a
+ * `ZapHttpResp`. */
+static void *zap_http_pool_do_impl(int64_t handle, void *method_, void *url_, void *body_,
+                                   void *headers_, int headers_is_list, int64_t timeout_ms,
+                                   int64_t follow, int64_t max_redirects,
+                                   int64_t max_response_bytes) {
     ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
     const ZapStr *body = (const ZapStr *)body_;
-    const ZapDict *hdrs = (const ZapDict *)headers_;
+    void *hdrs = headers_; /* dict[str,str] or (headers_is_list) list[(str,str)] (#2375) */
 
     /* Reject a request after shutdown() rather than dereferencing a closed pool
      * (#1975). close() keeps the struct + mutex alive, so this is a clean check,
@@ -5467,7 +5751,7 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             err = zap_http_bad_url(u0->data, u0->len);
         }
         if (!err) {
-            err = zap_http_bad_headers(hdrs);
+            err = zap_http_bad_headers_any(hdrs, headers_is_list);
         }
         if (err) {
             zap_http_value_error(err);
@@ -5525,12 +5809,17 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             if (from_pool) {
                 hc.deadline_ns = deadline_ns;
             } else {
-                zap_http_dial(&u, deadline_ns, p->user_ctx, p->verify,
+                /* #2378/#2379: thread this Client's source address + proxy
+                 * override into the dial. The fields are set once at construction
+                 * (before the pool is shared), so this read needs no lock. */
+                ZapHttpDialOpts opts = {p->src_host, p->src_port, p->proxy_mode, p->proxy_host,
+                                        p->proxy_port};
+                zap_http_dial(&u, deadline_ns, p->user_ctx, p->verify, &opts,
                               &hc); /* raises on failure */
             }
-            int sent =
-                zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype, strip_sensitive,
-                                  0 /* pooled keep-alive: no Connection: close */);
+            int sent = zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, headers_is_list,
+                                         suppress_ctype, strip_sensitive,
+                                         0 /* pooled keep-alive: no Connection: close */);
             if (sent < 0) {
                 zap_httpconn_close(&hc);
                 if (from_pool && attempt == 0 && idempotent) {
@@ -5736,6 +6025,23 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
     resp->chain = chainlist;
     resp->stream = 0; /* eager body (#2366) */
     return resp;
+}
+
+/* http.Client request with a dict[str,str] of headers (the common form). */
+void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, void *headers_,
+                       int64_t timeout_ms, int64_t follow, int64_t max_redirects,
+                       int64_t max_response_bytes) {
+    return zap_http_pool_do_impl(handle, method_, url_, body_, headers_, 0 /* dict */, timeout_ms,
+                                 follow, max_redirects, max_response_bytes);
+}
+
+/* http.Client request with a list[(str,str)] of repeatable request headers
+ * (#2375) — the `header_pairs=` keyword on the Client methods. */
+void *zap_http_pool_do_l(int64_t handle, void *method_, void *url_, void *body_, void *pairs_,
+                         int64_t timeout_ms, int64_t follow, int64_t max_redirects,
+                         int64_t max_response_bytes) {
+    return zap_http_pool_do_impl(handle, method_, url_, body_, pairs_, 1 /* list of pairs */,
+                                 timeout_ms, follow, max_redirects, max_response_bytes);
 }
 
 int64_t zap_http_status(void *resp_) { return ((ZapHttpResp *)resp_)->status; }
@@ -7166,33 +7472,9 @@ static const char *zap_http_reason(int64_t status) {
     }
 }
 
-/* ---- http.respond (zaplang-io/zap#1998) ---------------------------------- *
- * One flat (name, value) pair, the representation `zap_http_respond_core` works
- * over regardless of whether the caller passed a `dict[str, str]` or a
- * `list[(str, str)]` of pairs (the pair form carries order + duplicates, so
- * multiple `Set-Cookie` lines are expressible). See
- * decisions/stdlib/1998-http-server-responses.md. */
-typedef struct {
-    const ZapStr *name;
-    const ZapStr *val;
-} ZapHdrKV;
-
-/* Validate every caller header pair (names + values) before a byte is written,
- * so a CR/LF/NUL cannot inject a header or split the response (#1973). Returns
- * NULL when clean, else a static message. */
-static const char *zap_http_bad_kv(const ZapHdrKV *kv, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        const char *err = zap_http_bad_header_name(kv[i].name->data, kv[i].name->len);
-        if (err) {
-            return err;
-        }
-        err = zap_http_bad_header_value(kv[i].val->data, kv[i].val->len);
-        if (err) {
-            return err;
-        }
-    }
-    return NULL;
-}
+/* ---- http.respond (zaplang-io/zap#1998) uses the flat (name, value) pair array
+ * `ZapHdrKV` + `zap_http_bad_kv` defined earlier (ahead of the client request
+ * builder, which shares them for repeatable request headers, #2375). */
 
 /* RFC 7231 §7.1.1.1 IMF-fixdate for a given `t` (always GMT), e.g.
  * "Sun, 06 Nov 1994 08:49:37 GMT". Split from `zap_http_imfdate` so the
@@ -7398,6 +7680,469 @@ void zap_http_respond_hl(void *c_, int64_t status, void *body_, void *pairs_) {
     }
     zap_http_respond_core(c_, status, (const ZapStr *)body_, kv, nkv);
     free(kv);
+}
+
+/* ---- http.set_cookie builder (zaplang-io/zap#2376) ----------------------- *
+ * Format a single `Set-Cookie` value from a name/value pair and the optional
+ * attributes, e.g.
+ *   http.set_cookie("sid", "abc", path="/", http_only=True, secure=True,
+ *                   max_age=3600, same_site="Lax")
+ *     -> "sid=abc; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=Lax"
+ * The result drops straight into a Set-Cookie header pair for the list form of
+ * `http.respond` (so multiple cookies are several pairs). A pure formatter: it
+ * does no I/O. The emitted attributes round-trip through `http.parse_set_cookie`
+ * (#1524) — the canonical casing (`Path`, `Max-Age`, `Secure`, `HttpOnly`,
+ * `SameSite`) matches the parser's case-insensitive keys. CR/LF/NUL/';' in the
+ * name or any value is rejected (a catchable ValueError) before a byte is built,
+ * so a cookie cannot inject a second header or split the Set-Cookie line (#1973
+ * discipline). `max_age` carries the absent sentinel ZAP_HTTP_COOKIE_NO_MAXAGE
+ * when the caller omitted it (so a real `Max-Age=0` / negative — delete now, RFC
+ * 6265 §5.2.2, #1524 — is still expressible and distinct from "no Max-Age"). See
+ * decisions/stdlib/2376-http-set-cookie-builder.md. */
+
+/* The `max_age` value that means "no Max-Age attribute" (i64 min + 1; a caller
+ * would never set a cookie's Max-Age to this). The seam default is this exact
+ * lexeme, so an omitted `max_age` arrives here as the sentinel. */
+#define ZAP_HTTP_COOKIE_NO_MAXAGE (-9223372036854775807LL)
+
+/* Reject CR / LF / NUL / ';' anywhere in [d, d+n): any of them would let a
+ * cookie attribute terminate the line or inject a second header. Returns NULL
+ * when clean, else a static message naming `what`. */
+static const char *zap_http_bad_cookie_octet(const char *d, int64_t n, const char *what) {
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)d[i];
+        if (c == '\r' || c == '\n' || c == '\0' || c == ';') {
+            (void)what;
+            return "http: cookie name/value must not contain CR, LF, NUL or ';'";
+        }
+    }
+    return NULL;
+}
+
+/* http.set_cookie(name, value, domain, path, expires, max_age, secure,
+ * http_only, same_site) -> str. Argument order mirrors the seam signature; the
+ * string attributes are empty ("") when omitted and are skipped, `max_age`
+ * carries the absent sentinel when omitted, and `secure`/`http_only` are 0/1. */
+void *zap_http_set_cookie(void *name_, void *value_, void *domain_, void *path_, void *expires_,
+                          int64_t max_age, int64_t secure, int64_t http_only, void *same_site_) {
+    const ZapStr *name = (const ZapStr *)name_;
+    const ZapStr *value = (const ZapStr *)value_;
+    const ZapStr *domain = (const ZapStr *)domain_;
+    const ZapStr *path = (const ZapStr *)path_;
+    const ZapStr *expires = (const ZapStr *)expires_;
+    const ZapStr *same_site = (const ZapStr *)same_site_;
+
+    /* Validate the name and every value-bearing attribute before building. The
+     * name additionally must be non-empty and carry no '=' or whitespace (a
+     * cookie-name is a token; a space or '=' there would misframe name=value). */
+    if (!name || name->len <= 0) {
+        zap_http_value_error("http: cookie name must not be empty");
+        return NULL;
+    }
+    for (int64_t i = 0; i < name->len; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c == '\r' || c == '\n' || c == '\0' || c == ';' || c == '=' || c == ' ' || c == '\t') {
+            zap_http_value_error(
+                "http: cookie name must not contain CR, LF, NUL, ';', '=' or whitespace");
+            return NULL;
+        }
+    }
+    {
+        const char *err = zap_http_bad_cookie_octet(value->data, value->len, "value");
+        if (!err && domain->len > 0) {
+            err = zap_http_bad_cookie_octet(domain->data, domain->len, "Domain");
+        }
+        if (!err && path->len > 0) {
+            err = zap_http_bad_cookie_octet(path->data, path->len, "Path");
+        }
+        if (!err && expires->len > 0) {
+            err = zap_http_bad_cookie_octet(expires->data, expires->len, "Expires");
+        }
+        if (!err && same_site->len > 0) {
+            err = zap_http_bad_cookie_octet(same_site->data, same_site->len, "SameSite");
+        }
+        if (err) {
+            zap_http_value_error(err);
+            return NULL;
+        }
+    }
+
+    size_t nl = (size_t)name->len;
+    size_t vl = (size_t)(value->len < 0 ? 0 : value->len);
+    size_t dl = (size_t)(domain->len < 0 ? 0 : domain->len);
+    size_t pl = (size_t)(path->len < 0 ? 0 : path->len);
+    size_t el = (size_t)(expires->len < 0 ? 0 : expires->len);
+    size_t sl = (size_t)(same_site->len < 0 ? 0 : same_site->len);
+    /* name '=' value + each attribute ("; Name=" <= 16 + its value) + Max-Age
+     * digits + the two flags + a NUL. 64 bytes of slack covers the fixed labels. */
+    size_t cap = nl + vl + dl + pl + el + sl + 32 /*Max-Age digits*/ + 128;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        zap_net_panic("http: out of memory");
+        return NULL;
+    }
+    size_t k = 0;
+    memcpy(out + k, name->data, nl);
+    k += nl;
+    out[k++] = '=';
+    if (vl > 0) {
+        memcpy(out + k, value->data, vl);
+        k += vl;
+    }
+    if (dl > 0) {
+        k += (size_t)snprintf(out + k, cap - k, "; Domain=%.*s", (int)dl, domain->data);
+    }
+    if (pl > 0) {
+        k += (size_t)snprintf(out + k, cap - k, "; Path=%.*s", (int)pl, path->data);
+    }
+    if (el > 0) {
+        k += (size_t)snprintf(out + k, cap - k, "; Expires=%.*s", (int)el, expires->data);
+    }
+    if (max_age != ZAP_HTTP_COOKIE_NO_MAXAGE) {
+        k += (size_t)snprintf(out + k, cap - k, "; Max-Age=%lld", (long long)max_age);
+    }
+    if (secure) {
+        k += (size_t)snprintf(out + k, cap - k, "; Secure");
+    }
+    if (http_only) {
+        k += (size_t)snprintf(out + k, cap - k, "; HttpOnly");
+    }
+    if (sl > 0) {
+        k += (size_t)snprintf(out + k, cap - k, "; SameSite=%.*s", (int)sl, same_site->data);
+    }
+    void *s = zap_str_new(out, (int64_t)k);
+    free(out);
+    return s;
+}
+
+/* http.send_error(conn, status[, message]) (zaplang-io/zap#2373): write a
+ * correctly framed error reply over `conn` (plaintext or TLS) so a bare `net`
+ * accept loop can answer an error without a web framework (CPython
+ * BaseHTTPRequestHandler.send_error, minus the handler/logging coupling).
+ *
+ * The body is PLAIN TEXT, not HTML: lighter, and it has no markup-injection
+ * surface (decisions/stdlib/2373-http-send-error.md records the choice). Its
+ * shape is the status and IANA reason phrase, with the caller message appended
+ * when supplied:
+ *     send_error(c, 404)               -> body "404 Not Found\n"
+ *     send_error(c, 404, "no such id") -> body "404 Not Found: no such id\n"
+ * The message is length-framed in the body, so CR/LF in it cannot inject a
+ * header (unlike a header value), and it is passed through verbatim.
+ *
+ * It composes over `zap_http_respond_core`, so it inherits that path's
+ * invariants: the auto `Date`, the computed `Content-Length`, the default
+ * `Content-Type: text/plain; charset=utf-8`, and `Connection: close` (an error
+ * reply always closes — no caller Connection header is passed). A bodiless
+ * status (1xx/204/304) carries no body or length there, so `send_error` with
+ * such a status sends a bodiless reply (the reason-only framing still applies). */
+void zap_http_send_error(void *c_, int64_t status, void *message_) {
+    const ZapStr *msg = (const ZapStr *)message_;
+    const char *reason = zap_http_reason(status);
+    size_t mlen = (size_t)(msg && msg->len > 0 ? msg->len : 0);
+    /* "<status> <reason>" + optional ": <message>" + "\n". status is 3 digits
+     * for every real code; 32 bytes covers the number, spaces and separators. */
+    size_t cap = strlen(reason) + mlen + 32;
+    char *body = (char *)malloc(cap);
+    if (!body) {
+        zap_net_panic("http: out of memory");
+        return;
+    }
+    int n;
+    if (reason[0] != '\0') {
+        n = snprintf(body, cap, "%ld %s", (long)status, reason);
+    } else {
+        n = snprintf(body, cap, "%ld", (long)status);
+    }
+    if (mlen > 0) {
+        n += snprintf(body + n, cap - (size_t)n, ": %.*s", (int)mlen, msg->data);
+    }
+    n += snprintf(body + n, cap - (size_t)n, "\n");
+    ZapStr *b = (ZapStr *)zap_str_new(body, (int64_t)n);
+    free(body);
+    zap_http_respond_core(c_, status, b, NULL, 0);
+}
+
+/* ===== incremental / streaming server responses + keep-alive (zaplang-io/zap#2374)
+ *
+ * `http.begin_response(conn, status[, headers])` writes the status line + headers
+ * once and returns a writer handle; `http.write_chunk(w, piece)` streams body
+ * pieces (repeatable); `http.end_response(w)` finishes the body. The body is
+ * never buffered whole — the point of streaming (SSE, large files) — composing
+ * with the server transport seam (`zap_http_srv_send_all`) so it works over both
+ * plaintext and TLS. Framing is decided from the headers at `begin_response`:
+ *   - a caller `Transfer-Encoding: chunked`   -> chunked framing;
+ *   - a caller `Content-Length`               -> identity (the caller frames the
+ *                                                length; pieces pass through);
+ *   - neither                                 -> `Transfer-Encoding: chunked` is
+ *                                                added and chunked framing used.
+ * A caller `Connection` is honoured (default `close`), so a keep-alive accept
+ * loop opts in with `Connection: keep-alive` and reuses the connection across
+ * `http.read_request` calls, breaking when `http.keep_alive(req)` is false. The
+ * larger lifecycle (serve_forever / dispatch / shutdown / logging) stays in
+ * fastzap (D-0061). See decisions/stdlib/2374-http-streaming-server.md.
+ *
+ * GC discipline (the io-cbreader pattern, #2366): the writer's transport
+ * (fd/pd/ssl) lives in a malloc'd `ZapHttpRespWriter`; the GC handle's atomic
+ * data holds only a raw (non-GC) pointer to it, read once per call before any
+ * send park, so a WANT_WRITE park never leaves a stale GC-interior pointer. */
+typedef struct {
+    int tls;
+    int fd;
+    void *pd;    /* non-GC netpoller descriptor */
+    SSL *ssl;    /* non-GC OpenSSL session (TLS only; NULL for plaintext) */
+    int chunked; /* 1 = chunked framing; 0 = identity (caller frames via CL) */
+    int ended;   /* 1 once end_response has run (idempotent) */
+} ZapHttpRespWriter;
+
+/* Wrap a malloc'd writer backend in a GC handle (the io-cbreader discipline). */
+static void *zap_http_writer_wrap(ZapHttpRespWriter *w) {
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(void *));
+    *(ZapHttpRespWriter **)(void *)h->data = w;
+    return h;
+}
+static ZapHttpRespWriter *zap_http_writer_backend(void *h_) {
+    return *(ZapHttpRespWriter **)(void *)((ZapStr *)h_)->data;
+}
+
+/* Send all `len` bytes over the writer's transport. Raises on a transport fault
+ * (marking the writer ended so a later write/end is a clean closed-check). */
+static void zap_http_writer_send(ZapHttpRespWriter *w, const char *data, size_t len) {
+    int rc;
+    if (w->tls) {
+        int st = zap_tls_write_all(w->ssl, w->fd, w->pd, data, len);
+        rc = st == -4 ? -3 : st == -5 ? -2 : st < 0 ? -1 : 0;
+    } else {
+        ssize_t st = zap_sock_send_all(w->fd, w->pd, data, len);
+        rc = st < 0 ? (int)st : 0;
+    }
+    if (rc < 0) {
+        w->ended = 1;
+        zap_io_panic(rc, "http: response write failed");
+    }
+}
+
+/* Core of begin_response: emit the head from a flat header array and return the
+ * writer handle. Decides the framing (see the section comment) and, when
+ * defaulting, adds `Transfer-Encoding: chunked`. Shares respond's header
+ * validation + the auto Date / default Content-Type / default Connection: close
+ * rules, but writes NO body and NO auto Content-Length. */
+static void *zap_http_begin_response_core(void *c_, int64_t status, const ZapHdrKV *kv,
+                                          size_t nkv) {
+    if (status < 100 || status > 999) {
+        zap_http_value_error("http: response status code must be in 100..999");
+        return NULL;
+    }
+    {
+        const char *err = zap_http_bad_kv(kv, nkv);
+        if (err) {
+            zap_http_value_error(err);
+            return NULL;
+        }
+    }
+    int has_cl = 0, has_conn = 0, has_te = 0, has_date = 0, has_ct = 0;
+    size_t hdrbytes = 0;
+    for (size_t i = 0; i < nkv; i++) {
+        const ZapStr *name = kv[i].name;
+        if (zap_http_name_eq(name, "Content-Length")) {
+            has_cl = 1;
+        } else if (zap_http_name_eq(name, "Connection")) {
+            has_conn = 1;
+        } else if (zap_http_name_eq(name, "Transfer-Encoding")) {
+            has_te = 1;
+        } else if (zap_http_name_eq(name, "Date")) {
+            has_date = 1;
+        } else if (zap_http_name_eq(name, "Content-Type")) {
+            has_ct = 1;
+        }
+        size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+        size_t vl = (size_t)(kv[i].val->len < 0 ? 0 : kv[i].val->len);
+        hdrbytes += nl + vl + 4;
+    }
+    int bodiless = (status / 100 == 1) || status == 204 || status == 304;
+    if (has_te && has_cl) {
+        zap_http_value_error(
+            "http: response must not set both Transfer-Encoding and Content-Length");
+        return NULL;
+    }
+    /* chunked unless the status is bodiless, the caller framed with an explicit
+     * Content-Length (identity), or (no framing header at all) we add chunked. */
+    int add_te = !bodiless && !has_te && !has_cl;
+    int chunked = !bodiless && !has_cl; /* has_te or defaulted-to-chunked */
+
+    size_t cap = hdrbytes + 256;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        zap_net_panic("http: out of memory");
+        return NULL;
+    }
+    int hdr = snprintf(out, cap, "HTTP/1.1 %ld %s\r\n", (long)status, zap_http_reason(status));
+    if (!has_date) {
+        char datebuf[48];
+        zap_http_imfdate(datebuf, sizeof datebuf);
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Date: %s\r\n", datebuf);
+    }
+    if (!bodiless && !has_ct) {
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Content-Type: text/plain; charset=utf-8\r\n");
+    }
+    if (!has_conn) {
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Connection: close\r\n");
+    }
+    if (add_te) {
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Transfer-Encoding: chunked\r\n");
+    }
+    for (size_t i = 0; i < nkv; i++) {
+        const ZapStr *name = kv[i].name;
+        const ZapStr *val = kv[i].val;
+        size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+        size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl, name->data,
+                        (int)vl, val->data);
+    }
+    hdr += snprintf(out + hdr, cap - (size_t)hdr, "\r\n");
+
+    ZapHttpRespWriter *w = (ZapHttpRespWriter *)malloc(sizeof *w);
+    if (!w) {
+        free(out);
+        zap_net_panic("http: out of memory");
+        return NULL;
+    }
+    if (((ZapConnHdr *)c_)->kind == ZAP_CONN_TLS) {
+        ZapTls *t = (ZapTls *)c_;
+        w->tls = 1;
+        w->fd = t->fd;
+        w->pd = t->pd;
+        w->ssl = t->ssl;
+    } else {
+        ZapSock *s = (ZapSock *)c_;
+        w->tls = 0;
+        w->fd = s->fd;
+        w->pd = s->pd;
+        w->ssl = NULL;
+    }
+    w->chunked = chunked;
+    w->ended = 0;
+    /* Send the head. On a transport fault this raises and the writer backend is
+     * leaked (one small per-failed-response leak), never used again. */
+    zap_http_writer_send(w, out, (size_t)hdr);
+    free(out);
+    return zap_http_writer_wrap(w);
+}
+
+/* http.begin_response(conn, status) -> writer: no caller headers (chunked). */
+void *zap_http_begin_response(void *c_, int64_t status) {
+    return zap_http_begin_response_core(c_, status, NULL, 0);
+}
+
+/* http.begin_response(conn, status, headers) — dict form. */
+void *zap_http_begin_response_h(void *c_, int64_t status, void *headers_) {
+    const ZapDict *hdrs = (const ZapDict *)headers_;
+    size_t nkv = 0;
+    if (hdrs) {
+        for (int64_t e = 0; e < hdrs->cap; e++) {
+            if (zap_d_tags(hdrs)[e] >= 2) {
+                nkv++;
+            }
+        }
+    }
+    ZapHdrKV *kv = nkv ? (ZapHdrKV *)malloc(nkv * sizeof *kv) : NULL;
+    if (nkv && !kv) {
+        zap_net_panic("http: out of memory");
+        return NULL;
+    }
+    size_t k = 0;
+    if (hdrs) {
+        for (int64_t e = 0; e < hdrs->cap && k < nkv; e++) {
+            if (zap_d_tags(hdrs)[e] < 2) {
+                continue;
+            }
+            kv[k].name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
+            kv[k].val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
+            k++;
+        }
+    }
+    void *w = zap_http_begin_response_core(c_, status, kv, nkv);
+    free(kv);
+    return w;
+}
+
+/* http.begin_response(conn, status, headers) — list-of-pairs form (repeatable
+ * headers; the respond_hl twin). */
+void *zap_http_begin_response_hl(void *c_, int64_t status, void *pairs_) {
+    size_t nkv = pairs_ ? (size_t)zap_list_len(pairs_) : 0;
+    ZapHdrKV *kv = nkv ? (ZapHdrKV *)malloc(nkv * sizeof *kv) : NULL;
+    if (nkv && !kv) {
+        zap_net_panic("http: out of memory");
+        return NULL;
+    }
+    for (size_t i = 0; i < nkv; i++) {
+        void *tup = zap_list_get_ptr(pairs_, (int64_t)i);
+        const ZapStr *const *fields = (const ZapStr *const *)tup;
+        kv[i].name = fields[0];
+        kv[i].val = fields[1];
+    }
+    void *w = zap_http_begin_response_core(c_, status, kv, nkv);
+    free(kv);
+    return w;
+}
+
+/* http.write_chunk(writer, piece): stream one body piece. In chunked mode an
+ * empty piece is a no-op (an empty chunk would be the terminator); otherwise the
+ * piece is framed "<hex len>\r\n<bytes>\r\n". In identity mode the bytes pass
+ * through verbatim (the caller is responsible for not exceeding its declared
+ * Content-Length). Raises if the response has already ended. */
+void zap_http_write_chunk(void *w_, void *piece_) {
+    ZapHttpRespWriter *w = zap_http_writer_backend(w_);
+    if (w->ended) {
+        zap_http_value_error("http: write after end_response");
+        return;
+    }
+    const ZapStr *piece = (const ZapStr *)piece_;
+    size_t len = (size_t)(piece && piece->len > 0 ? piece->len : 0);
+    if (len == 0) {
+        return;
+    }
+    if (w->chunked) {
+        char hdr[32];
+        int hn = snprintf(hdr, sizeof hdr, "%zx\r\n", len);
+        zap_http_writer_send(w, hdr, (size_t)hn);
+        zap_http_writer_send(w, piece->data, len);
+        zap_http_writer_send(w, "\r\n", 2);
+    } else {
+        zap_http_writer_send(w, piece->data, len);
+    }
+}
+
+/* http.end_response(writer): finish the body. In chunked mode writes the
+ * terminating "0\r\n\r\n"; in identity mode nothing (sends are unbuffered).
+ * Idempotent. The writer backend is intentionally NOT freed (a tiny
+ * per-response leak, like the pool struct) so a double end is a clean no-op
+ * rather than a use-after-free. */
+void zap_http_end_response(void *w_) {
+    ZapHttpRespWriter *w = zap_http_writer_backend(w_);
+    if (w->ended) {
+        return;
+    }
+    w->ended = 1;
+    if (w->chunked) {
+        zap_http_writer_send(w, "0\r\n\r\n", 5);
+    }
+}
+
+/* http.keep_alive(req) -> bool: should this connection be kept alive after the
+ * request? HTTP/1.1 keeps alive by default unless `Connection: close`; HTTP/1.0
+ * only when `Connection: keep-alive` is present. Drives a keep-alive accept loop
+ * (read_request / respond / `if not keep_alive(req): break`). Returns 0/1. */
+int64_t zap_http_keep_alive(void *req_) {
+    const ZapHttpReq *req = (const ZapHttpReq *)req_;
+    const ZapStr *ver = req->version;
+    const ZapStr *hdrs = req->headers;
+    const char *hbuf = hdrs ? hdrs->data : "";
+    size_t hlen = (size_t)(hdrs && hdrs->len > 0 ? hdrs->len : 0);
+    int http11 = (ver && ver->len == 8 && memcmp(ver->data, "HTTP/1.1", 8) == 0);
+    if (http11) {
+        return zap_http_hdr_has_token(hbuf, hlen, "Connection", "close") ? 0 : 1;
+    }
+    return zap_http_hdr_has_token(hbuf, hlen, "Connection", "keep-alive") ? 1 : 0;
 }
 
 /* ===== pull-based streaming body reader / writer (zaplang-io/zap#2366) =======
@@ -7793,18 +8538,19 @@ restart:
  * as-is); `http.status`/`http.header`/`http.headers` work exactly as on an eager
  * response. */
 static void *zap_http_stream_do(const ZapStr *method, void *url_, void *body_, void *headers_,
+                                int headers_is_list, int verify, SSL_CTX *ext_ctx,
                                 int64_t timeout_ms) {
     const ZapStr *u0 = (const ZapStr *)url_;
     const ZapStr *m0 = method;
     const ZapStr *bodyArg = (const ZapStr *)body_;
-    const ZapDict *hdrs = (const ZapDict *)headers_;
+    void *hdrs = headers_; /* dict[str,str] or (headers_is_list) list[(str,str)] (#2375) */
     {
         const char *err = zap_http_bad_method(m0->data, m0->len);
         if (!err) {
             err = zap_http_bad_url(u0->data, u0->len);
         }
         if (!err) {
-            err = zap_http_bad_headers(hdrs);
+            err = zap_http_bad_headers_any(hdrs, headers_is_list);
         }
         if (err) {
             zap_http_value_error(err);
@@ -7829,9 +8575,13 @@ static void *zap_http_stream_do(const ZapStr *method, void *url_, void *body_, v
     }
     int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
     ZapHttpConn hc;
-    zap_http_dial(&u, deadline_ns, NULL, 1, &hc);
-    int sent =
-        zap_http_send_req(&hc, mz, &u, bodyArg, hdrs, 0 /*suppress_ctype*/, 0 /*strip*/, 1 /*close*/);
+    /* verify / ext_ctx thread a Client's TLS policy (#2380): the top-level
+     * `http.stream` passes (verify=1, NULL) — always verify, like the one-shot
+     * verbs — while `http.Client(...).stream(...)` passes the pool's policy, so a
+     * `verify=False` / custom-context streaming https request is possible. */
+    zap_http_dial(&u, deadline_ns, ext_ctx, verify, NULL, &hc);
+    int sent = zap_http_send_req(&hc, mz, &u, bodyArg, hdrs, headers_is_list, 0 /*suppress_ctype*/,
+                                 0 /*strip*/, 1 /*close*/);
     if (sent < 0) {
         zap_httpconn_close(&hc);
         zap_http_url_free(&u);
@@ -7869,13 +8619,37 @@ static void *zap_http_stream_do(const ZapStr *method, void *url_, void *body_, v
 }
 
 void *zap_http_stream(void *method_, void *url_, void *body_) {
-    return zap_http_stream_do((const ZapStr *)method_, url_, body_, NULL, 0);
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, NULL, 0, 1, NULL, 0);
 }
 void *zap_http_stream_h(void *method_, void *url_, void *body_, void *headers_) {
-    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, 0);
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, 0, 1, NULL, 0);
 }
 void *zap_http_stream_ht(void *method_, void *url_, void *body_, void *headers_, int64_t timeout_ms) {
-    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, timeout_ms);
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, 0, 1, NULL, timeout_ms);
+}
+/* Repeatable request headers (list of pairs) for the streaming client (#2375). */
+void *zap_http_stream_hl(void *method_, void *url_, void *body_, void *pairs_) {
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, pairs_, 1, 1, NULL, 0);
+}
+void *zap_http_stream_htl(void *method_, void *url_, void *body_, void *pairs_, int64_t timeout_ms) {
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, pairs_, 1, 1, NULL, timeout_ms);
+}
+
+/* http.Client(...).stream(method, url, body[, headers][, timeout]) (#2380): a
+ * streaming request that borrows the Client's TLS policy (verify / custom
+ * context) so a `verify=False` / shared-context streaming https request works
+ * against a self-signed server. Does NOT pool (streaming reads the body on
+ * demand); it only reads the pool's TLS policy. `headers` is a dict (the
+ * repeatable list form is the top-level `http.stream([pairs])`). */
+void *zap_http_stream_pool(int64_t handle, void *method_, void *url_, void *body_, void *headers_,
+                           int64_t timeout_ms) {
+    ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
+    if (!p) {
+        zap_http_value_error("http: client is closed");
+        return NULL;
+    }
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, 0, p->verify,
+                              p->user_ctx, timeout_ms);
 }
 
 /* Build and send the request head for a chunked upload (Transfer-Encoding:
@@ -8020,7 +8794,7 @@ static void *zap_http_request_from_do(const ZapStr *method, void *url_, void *re
     }
     int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
     ZapHttpConn hc;
-    zap_http_dial(&u, deadline_ns, NULL, 1, &hc);
+    zap_http_dial(&u, deadline_ns, NULL, 1, NULL, &hc);
     int sent = zap_http_send_req_chunked_head(&hc, mz, &u, hdrs);
     if (sent < 0) {
         zap_httpconn_close(&hc);

@@ -39,6 +39,7 @@ use crate::{expr_span, Checker, Ty};
 enum ArgKind {
     Str,
     Int,
+    Bool,
     Handle,
     Body,
     Headers,
@@ -82,6 +83,7 @@ fn kind_accepts(kind: ArgKind, t: &Ty) -> bool {
     match kind {
         ArgKind::Str => is_str_like(t),
         ArgKind::Int => is_int_like(t),
+        ArgKind::Bool => matches!(t, Ty::Bool | Ty::Unknown),
         ArgKind::Handle => matches!(t, Ty::Bytes | Ty::BytesView | Ty::Unknown),
         ArgKind::Body => {
             matches!(
@@ -111,6 +113,7 @@ fn kind_name(kind: ArgKind) -> &'static str {
     match kind {
         ArgKind::Str => "str",
         ArgKind::Int => "int64",
+        ArgKind::Bool => "bool",
         ArgKind::Handle => "a response/request/connection handle (bytes)",
         ArgKind::Body => "str or bytes",
         ArgKind::Headers => "dict[str, str]",
@@ -185,17 +188,31 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    use ArgKind::{Body, Handle, Headers, Int, RepeatableHeaders, Str};
+    use ArgKind::{Body, Bool, Handle, Headers, Int, RepeatableHeaders, Str};
     Some(match method {
         // --- client ---------------------------------------------------------
         // http.get(url[, headers], timeout=ms) -> response handle (#986/#280).
         "get" => {
-            check_http(checker, method, args, 1, &[Str, Headers, Int], span);
+            check_http(
+                checker,
+                method,
+                args,
+                1,
+                &[Str, RepeatableHeaders, Int],
+                span,
+            );
             Ty::Bytes
         }
         // http.post(url, body[, headers], timeout=ms) -> response handle.
         "post" => {
-            check_http(checker, method, args, 2, &[Str, Body, Headers, Int], span);
+            check_http(
+                checker,
+                method,
+                args,
+                2,
+                &[Str, Body, RepeatableHeaders, Int],
+                span,
+            );
             Ty::Bytes
         }
         // http.request(method, url[, body][, headers], timeout=ms) -> response
@@ -209,7 +226,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 method,
                 args,
                 2,
-                &[Str, Str, Body, Headers, Int],
+                &[Str, Str, Body, RepeatableHeaders, Int],
                 span,
             );
             Ty::Bytes
@@ -218,13 +235,27 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // A body-bearing verb, like `post`; lowering routes it through the
         // shared `request` runtime path with a constant method.
         "put" | "patch" => {
-            check_http(checker, method, args, 2, &[Str, Body, Headers, Int], span);
+            check_http(
+                checker,
+                method,
+                args,
+                2,
+                &[Str, Body, RepeatableHeaders, Int],
+                span,
+            );
             Ty::Bytes
         }
         // http.delete/head/options(url[, headers], timeout=ms) -> response handle
         // (#2002). Bodiless verbs, like `get`.
         "delete" | "head" | "options" => {
-            check_http(checker, method, args, 1, &[Str, Headers, Int], span);
+            check_http(
+                checker,
+                method,
+                args,
+                1,
+                &[Str, RepeatableHeaders, Int],
+                span,
+            );
             Ty::Bytes
         }
         // http.status(resp) -> int64
@@ -359,6 +390,62 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 1, &[Str], span);
             Ty::List(Box::new(Ty::Tuple(vec![Ty::Str, Ty::Str])))
         }
+        // Streaming / incremental server responses (#2374). begin_response writes
+        // the head and returns an opaque writer handle (sema-typed bytes, like the
+        // other handles); write_chunk streams a body piece; end_response finishes.
+        // http.begin_response(conn, status[, headers]) -> writer handle. The
+        // headers argument is a dict[str, str] or a list[(str, str)] of pairs
+        // (repeatable headers), like http.respond.
+        "begin_response" => {
+            check_http(
+                checker,
+                method,
+                args,
+                2,
+                &[Handle, Int, RepeatableHeaders],
+                span,
+            );
+            Ty::Bytes
+        }
+        // http.write_chunk(writer, piece) -> unit: stream one body piece.
+        "write_chunk" => {
+            check_http(checker, method, args, 2, &[Handle, Body], span);
+            Ty::Unit
+        }
+        // http.end_response(writer) -> unit: finish the streamed body.
+        "end_response" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Unit
+        }
+        // http.keep_alive(req) -> bool (#2374): should the connection be kept
+        // alive after this request (drives a keep-alive accept loop)?
+        "keep_alive" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Bool
+        }
+        // http.send_error(conn, status[, message]) -> unit (#2373): write a
+        // framed plain-text error reply over `conn`. `message` is an optional
+        // trailing explanatory string; the default body is the status + reason.
+        "send_error" => {
+            check_http(checker, method, args, 2, &[Handle, Int, Str], span);
+            Ty::Unit
+        }
+        // http.set_cookie(name, value, domain="", path="", expires="",
+        // max_age=<absent>, secure=False, http_only=False, same_site="") -> str
+        // (#2376): format one Set-Cookie value with attributes (a pure formatter,
+        // no I/O), to drop into a Set-Cookie pair of `http.respond`'s list form.
+        // name/value are required; the attributes are keyword-bound with defaults.
+        "set_cookie" => {
+            check_http(
+                checker,
+                method,
+                args,
+                2,
+                &[Str, Str, Str, Str, Str, Int, Bool, Bool, Str],
+                span,
+            );
+            Ty::Str
+        }
         // http.peer_address(conn) -> str (#2003): the peer as "ip:port".
         "peer_address" => {
             check_http(checker, method, args, 1, &[Handle], span);
@@ -373,7 +460,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 method,
                 args,
                 3,
-                &[Str, Str, Body, Headers, Int],
+                &[Str, Str, Body, RepeatableHeaders, Int],
                 span,
             );
             Ty::Bytes
@@ -432,8 +519,33 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_pool_argc(checker, method, args, 9, span);
             Ty::Bytes
         }
+        // _pool_do_l: the repeatable-request-headers twin of _pool_do (#2375),
+        // headers passed as a list[(str, str)] of pairs. Same 9-argument shape.
+        "_pool_do_l" => {
+            expect_pool_argc(checker, method, args, 9, span);
+            Ty::Bytes
+        }
         "_pool_close" => {
             expect_pool_argc(checker, method, args, 1, span);
+            Ty::Unit
+        }
+        // _stream_pool(pool, method, url, body, headers, timeout) -> streaming
+        // response handle (#2380): a streaming request over the Client's TLS
+        // policy (verify / context). Prelude-only, positional.
+        "_stream_pool" => {
+            expect_pool_argc(checker, method, args, 6, span);
+            Ty::Bytes
+        }
+        // Per-Client dial config (#2378/#2379): `_pool_set_source(pool, host,
+        // port)` binds a source address before each dial; `_pool_set_proxy(pool,
+        // mode, url)` sets an explicit proxy / force-direct. Prelude-only,
+        // positional (the prelude supplies the types).
+        "_pool_set_source" => {
+            expect_pool_argc(checker, method, args, 3, span);
+            Ty::Unit
+        }
+        "_pool_set_proxy" => {
+            expect_pool_argc(checker, method, args, 3, span);
             Ty::Unit
         }
         _ => return None,

@@ -148,6 +148,35 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("http", "parse_cookie", &["value"]),
     // peer / client address of a connection (#2003): "ip:port".
     ("http", "peer_address", &["conn"]),
+    // Streaming / incremental server responses (#2374): begin_response writes the
+    // head (headers optional: dict or list-of-pairs), write_chunk streams a piece,
+    // end_response finishes, keep_alive(req) drives a keep-alive accept loop.
+    ("http", "begin_response", &["conn", "status", "headers"]),
+    ("http", "write_chunk", &["writer", "piece"]),
+    ("http", "end_response", &["writer"]),
+    ("http", "keep_alive", &["req"]),
+    // send_error(conn, status, message) (#2373): a framed plain-text error reply.
+    // `message` is a trailing optional (left absent when omitted; lowering
+    // supplies an empty one), so no SEAM_METHOD_DEFAULTS row is needed.
+    ("http", "send_error", &["conn", "status", "message"]),
+    // Set-Cookie builder (#2376): `name`/`value` are the one required pair; the
+    // attributes are keyword-bound with defaults (SEAM_METHOD_DEFAULTS below), so
+    // `http.set_cookie("sid", "abc", path="/", max_age=3600, secure=True)` binds.
+    (
+        "http",
+        "set_cookie",
+        &[
+            "name",
+            "value",
+            "domain",
+            "path",
+            "expires",
+            "max_age",
+            "secure",
+            "http_only",
+            "same_site",
+        ],
+    ),
     // streaming body reader / writer + incremental server body read (#2366).
     // `stream` mirrors `request`'s shape (headers/timeout optional); the readers
     // are single-handle; `request_from` sends a chunked upload pulled from an io
@@ -1163,6 +1192,26 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // Streaming verbs (#2366): same interior-`headers` default as `request`.
     ("http", "stream", "headers", SeamDefault::EmptyDict),
     ("http", "request_from", "headers", SeamDefault::EmptyDict),
+    // Set-Cookie builder (#2376): every attribute after the required `name`/
+    // `value` pair is optional. Each must default when a LATER attribute is
+    // supplied by keyword (an interior hole), e.g. `set_cookie("s", "v",
+    // secure=True)` leaves `domain`/`path`/`expires`/`max_age` to default. The
+    // trailing `same_site` is filled in lowering when omitted; it is listed here
+    // for symmetry so any interior-hole case is covered. `max_age`'s default is
+    // the absent sentinel (i64::MIN + 1), matching the runtime's
+    // ZAP_HTTP_COOKIE_NO_MAXAGE, so a real `Max-Age=0`/negative stays expressible.
+    ("http", "set_cookie", "domain", SeamDefault::Str("")),
+    ("http", "set_cookie", "path", SeamDefault::Str("")),
+    ("http", "set_cookie", "expires", SeamDefault::Str("")),
+    (
+        "http",
+        "set_cookie",
+        "max_age",
+        SeamDefault::Int("-9223372036854775807"),
+    ),
+    ("http", "set_cookie", "secure", SeamDefault::Bool(false)),
+    ("http", "set_cookie", "http_only", SeamDefault::Bool(false)),
+    ("http", "set_cookie", "same_site", SeamDefault::Str("")),
     // `math.isclose(a, b, rel_tol=1e-9, abs_tol=0.0)`: `rel_tol` sits before the
     // trailing `abs_tol`, so it must default when a caller supplies only
     // `abs_tol` (`isclose(a, b, abs_tol=0.1)`). `abs_tol` is trailing and is

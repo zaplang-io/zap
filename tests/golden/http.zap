@@ -2621,7 +2621,329 @@ def c75_main():
     print(http.status(r))
     print(http.body(r))
 
+
+# === case: http_begin_response ===
+# Golden (#2374): incremental server responses. A server writes the head with
+# `http.begin_response`, streams the body in pieces with `http.write_chunk`, and
+# finishes with `http.end_response` — once with the default chunked framing and
+# once with a caller Content-Length (identity). A one-shot client decodes each.
+def c78_chunked_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto w = http.begin_response(c, 200)
+    http.write_chunk(w, "hello ")
+    http.write_chunk(w, "world")
+    http.end_response(w)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c78_cl_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto w = http.begin_response(c, 200, {"Content-Length": "6"})
+    http.write_chunk(w, "abcdef")
+    http.end_response(w)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c78_main():
+    auto pc1 = channel[int64]()
+    spawn c78_chunked_server(pc1)
+    auto p1 = <-pc1
+    auto r1 = http.get(http.url("127.0.0.1", p1, "/"))
+    print(http.status(r1))
+    if http.body(r1) == "hello world":
+        print("chunked-ok")
+    auto pc2 = channel[int64]()
+    spawn c78_cl_server(pc2)
+    auto p2 = <-pc2
+    auto r2 = http.get(http.url("127.0.0.1", p2, "/"))
+    print(http.status(r2))
+    if http.body(r2) == "abcdef":
+        print("cl-ok")
+
+# === case: http_keep_alive ===
+# Golden (#2374): a persistent connection carries two requests. The server reads
+# each with `http.read_request`, reports `http.keep_alive(req)` (True for the
+# HTTP/1.1 keep-alive request, False for the Connection: close one), and streams
+# a reply with `http.begin_response`/`write_chunk`/`end_response` over the SAME
+# accepted connection. A raw client sends both requests on one socket.
+def c79_server(channel[int64] portch, channel[str] resch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req1 = http.read_request(c)
+    resch <- "ka1=" + str(http.keep_alive(req1))
+    auto w1 = http.begin_response(c, 200, {"Connection": "keep-alive"})
+    http.write_chunk(w1, "A")
+    http.end_response(w1)
+    auto req2 = http.read_request(c)
+    resch <- "ka2=" + str(http.keep_alive(req2))
+    auto w2 = http.begin_response(c, 200, {"Content-Length": "1"})
+    http.write_chunk(w2, "B")
+    http.end_response(w2)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c79_main():
+    auto portch = channel[int64]()
+    auto resch = channel[str](2)
+    spawn c79_server(portch, resch)
+    auto port = <-portch
+    auto c = net.connect("127.0.0.1", port)
+    net.send(c, "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+    auto r1 = net.recv(c, 4096)
+    net.send(c, "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    auto r2 = net.recv(c, 4096)
+    net.close_conn(c)
+    print(<-resch)
+    print(<-resch)
+    if r1.find("1\r\nA\r\n0\r\n\r\n") >= 0:
+        print("r1-chunked")
+    if r2.find("B") >= 0:
+        print("r2-cl")
+
+# === case: http_proxy_explicit ===
+# Golden (#2379): an explicit per-Client proxy overrides the environment. The
+# client dials the in-process proxy and emits an absolute-form request-target for
+# a plaintext target; the proxy echoes back the request path it saw.
+def c80_server(channel[int64] portch, channel[str] resch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    resch <- http.path(req)
+    http.respond(c, 200, "via-proxy")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c80_main():
+    auto portch = channel[int64]()
+    auto resch = channel[str](1)
+    spawn c80_server(portch, resch)
+    auto port = <-portch
+    auto proxy = "http://127.0.0.1:" + str(port)
+    auto client = http.Client(proxy=proxy)
+    auto resp = client.get("http://example.invalid:9/path")
+    print(http.status(resp))
+    if http.body(resp) == "via-proxy":
+        print("proxy-body")
+    auto reqpath = <-resch
+    if reqpath.find("http://example.invalid") >= 0:
+        print("absolute-form")
+    client.shutdown()
+
+# === case: http_req_header_repeat ===
+# Golden (#2375): a client sends a repeated request header. The list-of-pairs
+# form on the top-level verb and the `header_pairs=` keyword on http.Client both
+# reach the wire with order and duplicates preserved; the server counts them.
+def c81_server(channel[int64] portch, channel[str] resch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto n = 0
+    auto vals = ""
+    for name, value in http.req_headers(req):
+        if name.lower() == "x-trace":
+            n = n + 1
+            vals = vals + value
+    resch <- "n=" + str(n) + " v=" + vals
+    http.respond(c, 200, "ok")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c81_main():
+    auto portch = channel[int64]()
+    auto resch = channel[str](1)
+    spawn c81_server(portch, resch)
+    auto port = <-portch
+    auto resp = http.get(
+        http.url("127.0.0.1", port, "/"),
+        [("X-Trace", "1"), ("X-Trace", "2")],
+    )
+    print(http.status(resp))
+    print(<-resch)
+    auto portch2 = channel[int64]()
+    auto resch2 = channel[str](1)
+    spawn c81_server(portch2, resch2)
+    auto port2 = <-portch2
+    auto client = http.Client()
+    auto r2 = client.get(
+        http.url("127.0.0.1", port2, "/"),
+        header_pairs=[("X-Trace", "a"), ("X-Trace", "b")],
+    )
+    print(http.status(r2))
+    print(<-resch2)
+    client.shutdown()
+
+# === case: http_send_error ===
+# Golden (#2373): `http.send_error` writes a framed plain-text error reply (the
+# status + IANA reason phrase, a computed Content-Length, Connection: close). A
+# one-shot client reads the status and the exact body.
+def c82_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    http.send_error(c, 404, "no such id")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c82_main():
+    auto portch = channel[int64]()
+    spawn c82_server(portch)
+    auto port = <-portch
+    auto resp = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(resp))
+    if http.body(resp) == "404 Not Found: no such id\n":
+        print("body-ok")
+
+# === case: http_set_cookie ===
+# Golden (#2376): `http.set_cookie` formats a Set-Cookie value with attributes
+# (fixed canonical order), omits unset attributes, keeps Max-Age=0, and
+# round-trips through `http.parse_set_cookie`.
+def c83_main():
+    print(
+        http.set_cookie(
+            "sid",
+            "abc",
+            path="/",
+            http_only=True,
+            secure=True,
+            max_age=3600,
+            same_site="Lax",
+        ),
+    )
+    print(http.set_cookie("x", "y"))
+    print(http.set_cookie("d", "e", max_age=0))
+    auto ck = http.parse_set_cookie(
+        http.set_cookie("sid", "abc", path="/", max_age=3600),
+    )
+    if ck.name == "sid" and ck.value == "abc" and ck.path == "/":
+        print("roundtrip-ok")
+
+# === case: http_source_address ===
+# Golden (#2378): `http.Client(source_address=("127.0.0.1", 0))` binds the local
+# address before connecting. The loopback port is OS-chosen (non-deterministic),
+# so the server asserts only that the peer bound the stated host.
+def c84_server(channel[int64] portch, channel[str] resch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    resch <- http.peer_address(c)
+    http.respond(c, 200, "ok")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c84_main():
+    auto portch = channel[int64]()
+    auto resch = channel[str](1)
+    spawn c84_server(portch, resch)
+    auto port = <-portch
+    auto client = http.Client(source_address=("127.0.0.1", 0))
+    auto resp = client.get(http.url("127.0.0.1", port, "/"))
+    print(http.status(resp))
+    auto peer = <-resch
+    if peer.find("127.0.0.1:") >= 0:
+        print("src-bound")
+    client.shutdown()
+
+# === case: http_stream_tls ===
+# Golden (#2380): a streaming response over TLS. A self-signed loopback TLS
+# server streams a chunked body with `http.begin_response`/`write_chunk`; a
+# `http.Client(verify=False).stream(...)` request reads it incrementally through
+# `http.body_reader`, exercising the streaming decoder over the TLS
+# transport-fill seam (zap_http_tls_fill) the plaintext stream goldens exercise
+# over plain sockets.
+def c85_server(channel[int64] portch):
+    auto cert = """-----BEGIN CERTIFICATE-----
+MIIDJzCCAg+gAwIBAgIUY0g00QCmIsdA4L4Ta31cDYVdzHwwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTEwMTAzNDgxMloYDzIxMjYx
+MDA4MDM0ODEyWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQCt3EjRT+LIPxRsxREWREWrx+lQFnqMzsxmqdOwJZRz
+IeOY7A4x5E69NddJJe3aHIAfR5S+c9A5CBF2aVklnV30BgFTNUaFOKWOl31IY9FQ
+v62FQF9ZAqQ4nopkMdjc4G4DIOSoz8xu+It1wTMfn8/HAbPozHQgy1gJuMzjz/O1
+TKa6XGq9L82mgtM36Bv8eVXQhEcZ74+4hvkp07pMEKD7r4kNhGVZEOcCSuOf4IEk
+AJ9SUWmB788JoQb5uy0rYTeiG+Ld0sE3kjNZDyThZ5ZN+GKVZ2DtK5T1Z2ZQxnmt
+7jJ7weLIb8xbqFEeyV8FHdcB43UV+NfngITjgBB6tqkrAgMBAAGjbzBtMB0GA1Ud
+DgQWBBTNlSfS/6wvgwhSKeyIEKooxBvYbTAfBgNVHSMEGDAWgBTNlSfS/6wvgwhS
+KeyIEKooxBvYbTAPBgNVHRMBAf8EBTADAQH/MBoGA1UdEQQTMBGCCWxvY2FsaG9z
+dIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEARMCaTNhSotNS7AgrzxFWj4T5/Oza
+QGJhRV8yHuv5qsjHlmOpZyFMGZot6r/PXXGA6q3w9DTemfoSjKGiPQIV0Evjp4Gu
+2i56XFuc1TwzgDPrgh05I8wn8+XLRsQlfKcqwlln/gzzkBqQt3ZSg2IbFEKw6WUC
+pIX15SF4onvok+2FBInEeWk+arxYpLvLR77HamKhi/hnNM/0QtXK4Fo0sadYTGjM
+IOJ03TtcB+eqqayLksNBGo2DLMrMnocAbwStMr0RmOSOh9Q7zxUTeRGBEqLxN6XQ
+yjHPFYgfB1TqGcHbD7LJKPOS3rjYmFFICkFgoPmYCQ4kVdudpEFDbU1yxA==
+-----END CERTIFICATE-----
+"""
+    auto key = """-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQCt3EjRT+LIPxRs
+xREWREWrx+lQFnqMzsxmqdOwJZRzIeOY7A4x5E69NddJJe3aHIAfR5S+c9A5CBF2
+aVklnV30BgFTNUaFOKWOl31IY9FQv62FQF9ZAqQ4nopkMdjc4G4DIOSoz8xu+It1
+wTMfn8/HAbPozHQgy1gJuMzjz/O1TKa6XGq9L82mgtM36Bv8eVXQhEcZ74+4hvkp
+07pMEKD7r4kNhGVZEOcCSuOf4IEkAJ9SUWmB788JoQb5uy0rYTeiG+Ld0sE3kjNZ
+DyThZ5ZN+GKVZ2DtK5T1Z2ZQxnmt7jJ7weLIb8xbqFEeyV8FHdcB43UV+NfngITj
+gBB6tqkrAgMBAAECggEAGMuCPQuyEZHhdVOziKPq9cE4dnoGNz+k6f1NWeE6JyNN
+pLkBmz7utdBQaDe3ELSg1xUr0u+MYh3S87q5goJLbGpQ1Q+Tg5tdDRVwwhquNuBn
+PEo+buDQD90YaoqrXXDKb7rIsYSVKLxck0oe4uM1TDHjeQ9zflvRre1DlzfIj3Hn
+OW8tat8ljlwjDXPHNKJccLcn9ScBkvqjCYSmkGh0viuBX2S37o2QGEo49o9E1IOk
+KCNZQAH/g9P8ThecCnqfeTn3A9514cRNqCYkNWVYY4CMzGbN/cCI05njx8Hdcfig
+C35HuJiFj0YCcuXIQxwCVaJLOnpkvqa75QSBGO0ZaQKBgQDjtkJ+4HqlHOxZyf+t
+Ng7QaU4exN0fnvnIsgiiwGgtjfQcpodD1ztNC3LJ3h3aVUMKSz6yY4SmZFwh8beN
+sYEoiTOBiN/ogkQ0EMu0SntwAjfYRgwwtjJrltlf2ShIu6qHXud0cwK0ZPuHIcQ9
+AS/sMTUUm2Dpyh98qJZI1B9WCQKBgQDDdW4Gs/MdyWaq6CPg1EKHnqHnoPv1T6eQ
+vUNDVyalV+VCqa5HserknplJ343jTd8oUrJRyy/+8vzwCjiscVo7qjMGXFg1tFrK
+Vr6aP6SZa4MtuDq79OT1mUJZofx2OE/pSNwmk1IcOnMPA3bL9YrO7aR6q36vKGPv
+KVTmFTaykwKBgC6lWk/FSjpih2QJRg/EYBp/R9pzt1xP45kiJzS3t1+FkbkAv/q8
+r1AkBTqm/nSIPLhyG4DNdBHlwx3M9y3Wa7/TAzMIx91IOhJ0UlY3X7vdKHVsO/kK
+iZ+SgirpQCBOGSur3Dv1h1tOyFuxJhLdGGUI23fCMIMTvYl6u3ZlxZmJAoGBAJ2F
+uSt7wRYjZzObrLaYOhn0dYUoT4bPMDtM3LWbuhCM+r4z47nyIF0pmF5Z5Y7oBk4H
+/6A9wauVhtWpVy1amR72tvKMX6bAeF8Tc776RZxDck/ZZrRt1Ew+vKNiEgXwsi5P
+QuVv2z/Wtz3FS+tqMvk7ulAGgC2HvqpTRBG9zPwzAoGBAJdB0F4awaT+0H+n80TR
+x29GIzLvicHaw/U/LYviOHA/sPgO4DF0/uujyBS/nKaQTig/+fQaphz5ckL5i1mu
+5TfkFJj1FcN9H4Ia/wa7eZtMeahhLvtweMe1J94BSTrql260aACmKe4IG7Hqn18I
+52bNmc+xpiHHtv4dxzIFEc6C
+-----END PRIVATE KEY-----
+"""
+    auto dir = fs.mkdtemp()
+    auto cert_path = os.path_join(dir, "cert.pem")
+    auto key_path = os.path_join(dir, "key.pem")
+    fs.write_file(cert_path, cert)
+    fs.write_file(key_path, key)
+    auto l = tls.listen("127.0.0.1", 0, cert_path, key_path)
+    portch <- tls.port(l)
+    auto c = tls.accept(l)
+    http.read_request(c)
+    auto w = http.begin_response(c, 200)
+    http.write_chunk(w, "tls ")
+    http.write_chunk(w, "stream")
+    http.end_response(w)
+    tls.close_conn(c)
+    tls.close_listener(l)
+
+def c85_main():
+    auto portch = channel[int64]()
+    spawn c85_server(portch)
+    auto port = <-portch
+    auto client = http.Client(verify=False)
+    auto url = "https://127.0.0.1:" + str(port) + "/x"
+    auto resp = client.stream("GET", url)
+    print(http.status(resp))
+    auto rd = http.body_reader(resp)
+    if io.readall(rd) == "tls stream":
+        print("tls-stream-ok")
+    client.shutdown()
+
+
 def main():
+    print("== case: http_begin_response ==")
+    c78_main()
     print("== case: http_body_bytes_high ==")
     c55_main()
     print("== case: http_body_reader_eager ==")
@@ -2684,6 +3006,8 @@ def main():
     c11_main()
     print("== case: http_header_join_multi ==")
     c77_main()
+    print("== case: http_keep_alive ==")
+    c79_main()
     print("== case: http_oneshot_100_continue_skip ==")
     c46_main()
     print("== case: http_oneshot_bad_status_line ==")
@@ -2704,6 +3028,8 @@ def main():
     c68_main()
     print("== case: http_proxy_absolute ==")
     c65_main()
+    print("== case: http_proxy_explicit ==")
+    c80_main()
     print("== case: http_proxy_no_proxy ==")
     c66_main()
     print("== case: http_redirect ==")
@@ -2712,6 +3038,8 @@ def main():
     c14_main()
     print("== case: http_req_header_multi ==")
     c69_main()
+    print("== case: http_req_header_repeat ==")
+    c81_main()
     print("== case: http_req_headers ==")
     c15_main()
     print("== case: http_req_version ==")
@@ -2740,6 +3068,8 @@ def main():
     c19_main()
     print("== case: http_roundtrip ==")
     c20_main()
+    print("== case: http_send_error ==")
+    c82_main()
     print("== case: http_server_bad_reqline ==")
     c30_main()
     print("== case: http_server_bad_version ==")
@@ -2756,6 +3086,10 @@ def main():
     c21_main()
     print("== case: http_server_truncated_body ==")
     c34_main()
+    print("== case: http_set_cookie ==")
+    c83_main()
+    print("== case: http_source_address ==")
+    c84_main()
     print("== case: http_stream_chunked ==")
     c60_main()
     print("== case: http_stream_cl_large ==")
@@ -2764,6 +3098,8 @@ def main():
     c62_main()
     print("== case: http_stream_server_echo ==")
     c63_main()
+    print("== case: http_stream_tls ==")
+    c85_main()
     print("== case: http_stream_upload ==")
     c64_main()
     print("== case: http_url_fragment_stripped ==")
