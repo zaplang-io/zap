@@ -81,7 +81,8 @@ fn lower(
             };
             let mut operands = vec![a];
             if method == "irfft" {
-                let n = match optional(args.get(1)) {
+                let length = optional(args.get(1));
+                let n = match length {
                     Some(expr) => {
                         let (v, t) = lowerer.expr(expr)?;
                         as_length(lowerer, v, t)?
@@ -89,6 +90,7 @@ fn lower(
                     None => lowerer.iconst(Ty::I64, 0),
                 };
                 operands.push(n);
+                operands.push(lowerer.iconst(Ty::I64, i64::from(length.is_some())));
             }
             operands.push(norm_code(lowerer, args.get(params.len() - 1))?);
             let (dtype, rank) = match method {

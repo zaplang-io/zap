@@ -4241,7 +4241,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             Some(p.into()),
         );
         // FFT (#929), PocketFFT-backed. The c2c transforms and rfft take
-        // (array, norm); irfft takes (array, n, norm); the freq helpers take
+        // (array, norm); irfft takes (array, n, has_n, norm); the freq helpers take
         // (n, d). All return an array pointer (complex, except irfft/freq -> f64).
         for name in [
             "zap_fft_fft",
@@ -4256,7 +4256,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         }
         self.declare_rt(
             "zap_fft_irfft",
-            &[p.into(), i.into(), i.into()],
+            &[p.into(), i.into(), i.into(), i.into()],
             Some(p.into()),
         );
         self.declare_rt("zap_fft_norm", &[p.into()], Some(i.into()));

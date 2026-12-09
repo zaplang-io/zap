@@ -308,7 +308,12 @@ def c6_main():
     auto named = fft.fft(norm=mode, a=array[f64]([1.0, 1.0]))
     auto defaulted = fft.ifft(fft.fft(a=array[f64]([1.0, 1.0]), norm=None))
     auto spacing = fft.fftfreq(d=0.5, n=4)
-    print("fft arguments", named[0] == complex(1.0), defaulted[1] == complex(1.0), spacing[1] == 0.5)
+    print(
+        "fft arguments",
+        named[0] == complex(1.0),
+        defaulted[1] == complex(1.0),
+        spacing[1] == 0.5,
+    )
     mode = "invalid"
     try:
         auto invalid = fft.fft(f, norm=mode)
@@ -320,6 +325,29 @@ def c6_main():
     print("rfft", len(r), str(r[0]), str(r[2]))  # 3 (1+0j) (1+0j)
     auto ir = fft.irfft(r, n=4)
     print("irfft", str(ir[0]), str(ir[1]), ir.ndim)  # 1.0 0.0 1
+
+    auto padded = fft.irfft(r, 8)
+    auto odd = fft.irfft(r, n=7)
+    auto cropped = fft.irfft(r, n=3)
+    print(
+        "irfft resize",
+        abs(padded[1] - 0.30177669529663687) < 1e-12,
+        abs(odd[2] + 0.1781399433882096) < 1e-12,
+        cropped[0] == 1.0,
+    )
+    for n in [0, -3]:
+        try:
+            auto bad = fft.irfft(r, n=n)
+        except ValueError:
+            print("irfft invalid length", n)
+    try:
+        auto empty = fft.rfft(array[f64]([]))
+    except ValueError:
+        print("rfft empty")
+    try:
+        auto zero_spacing = fft.rfftfreq(4, d=-0.0)
+    except ValueError:
+        print("fft zero spacing")
 
     # sample frequencies (exact rationals).
     auto fr = fft.fftfreq(4)
