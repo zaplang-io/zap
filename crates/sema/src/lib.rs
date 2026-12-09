@@ -6127,6 +6127,15 @@ impl Checker {
         }
     }
 
+    fn heap_type_operand(&self, e: &Expr) -> Ty {
+        match e {
+            Expr::Tuple(fields, _) => {
+                Ty::Tuple(fields.iter().map(|e| self.heap_type_operand(e)).collect())
+            }
+            _ => self.chan_elem_from_expr(e),
+        }
+    }
+
     // --- decorator / annotation validation (D-0036) ---
     //
     // Every `@name` application is validated here: the name must be a built-in
@@ -12479,7 +12488,7 @@ impl Checker {
             // keyword `cmp`, whose value is the string "min" (default) or "max"
             // selecting heap direction.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "heap") {
-                let elem = self.chan_elem_from_expr(index);
+                let elem = self.heap_type_operand(index);
                 for (i, a) in args.iter().enumerate() {
                     let at = self.infer(&a.value);
                     match a.name.as_deref() {

@@ -33,12 +33,14 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 /// ordered by its tier-1 discriminant; a non-orderable named type such as a
 /// struct is rejected by the lowering with the exact kind). `Unknown` is
 /// permissive so inference gaps do not cascade into spurious errors.
-fn is_orderable(t: &Ty) -> bool {
-    t.is_int()
+pub(crate) fn is_orderable(t: &Ty) -> bool {
+    matches!(t, Ty::Tuple(fields) if fields.iter().all(is_orderable))
+        || t.is_signed_int()
         || matches!(
             t,
             Ty::Float64
                 | Ty::UntypedFloat
+                | Ty::UntypedInt
                 | Ty::Str
                 | Ty::Bytes
                 | Ty::Char

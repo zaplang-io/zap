@@ -511,6 +511,8 @@ struct StructCtx {
     /// `Some`. Generated once per struct id and reused (tuple and Optional ids are
     /// distinct, so one map serves both), exactly like [`Self::spawn_thunks`].
     synth_keyfns: RefCell<HashMap<u32, (String, String)>>,
+    /// Tuple layouts with a generated lexicographic comparator for heaps.
+    heap_tuple_cmps: RefCell<HashSet<u32>>,
     /// Synthesized default value-rendering functions (#274, D-0124), keyed by the
     /// struct id: the symbol name of the `{sid}$repr(self) -> str` function that
     /// renders a user type with no hand-written `__str__`/`__repr__` and no
@@ -2165,6 +2167,7 @@ pub fn lower_module_opts_with_types_located(
         cfn_site_counter: RefCell::new(0),
         spawn_thunks: RefCell::new(HashMap::new()),
         synth_keyfns: RefCell::new(HashMap::new()),
+        heap_tuple_cmps: RefCell::new(HashSet::new()),
         synth_reprfns: RefCell::new(HashMap::new()),
         synth_container_reprfns: RefCell::new(HashMap::new()),
         synth_vartuple_keyfns: RefCell::new(HashMap::new()),
@@ -3604,18 +3607,10 @@ fn heap_elem_of(t: &ast::Type, env: &TyEnv) -> Result<Elem, LowerError> {
         Ty::F64 => Ok(Elem::F64),
         Ty::Enum(id) => Ok(Elem::Enum(id)),
         Ty::Ptr => Ok(Elem::Ptr),
-        // An **ordered value struct** heap element (zaplang-io/zap#2338): a NAMED
-        // user struct (`env.ids` holds its bare name) is ordered by its `__cmp__`
-        // comparator (D-0047), matching `< <= > >=`, `sort`/`min`/`max` (#2329),
-        // and CPython's `heapq` over comparable objects. The TYPE resolves here so
-        // sema and lowering agree; the `__cmp__` requirement is enforced at
-        // construction (`lower_heap_new`), where `self` can look the dunder up and
-        // raise an actionable message. An anonymous aggregate — a tuple
-        // (`Type::Tuple`) or a `strview`/`bytesview` keyword type — is NOT in
-        // `env.ids`, so it stays rejected with "not supported yet" (the
-        // heap_tuple_ctor_reject golden), never silently treated as a comparator
-        // element.
-        Ty::Struct(sid) if matches!(t, ast::Type::Named { name, .. } if env.ids.contains_key(name)) => {
+        Ty::Struct(sid)
+            if matches!(t, ast::Type::Tuple { .. })
+                || matches!(t, ast::Type::Named { name, .. } if env.ids.contains_key(name)) =>
+        {
             Ok(Elem::Struct(sid))
         }
         other => Err(err(format!(
@@ -14972,6 +14967,17 @@ impl<'a> FnLower<'a> {
     /// `fn(...) -> ...` form, and everything else to its ZIR spelling.
     fn render_ty(&self, t: &Ty) -> String {
         match t {
+            Ty::I64 => "int64".to_string(),
+            Ty::I1 => "bool".to_string(),
+            Ty::Ptr => "str".to_string(),
+            Ty::F64 => "float64".to_string(),
+            Ty::List(elem) => format!("list[{}]", self.render_ty(&self.elem_read_ty(*elem))),
+            Ty::Struct(sid) if self.plain_tuple_fields(*sid).is_some() => {
+                let fields = self.plain_tuple_fields(*sid).unwrap();
+                let parts = fields.iter().map(|t| self.render_ty(t)).collect::<Vec<_>>();
+                let comma = if parts.len() == 1 { "," } else { "" };
+                format!("({}{comma})", parts.join(", "))
+            }
             Ty::Struct(sid) => self
                 .ctx
                 .names
@@ -17504,13 +17510,6 @@ impl<'a> FnLower<'a> {
         elem_expr: &Expr,
         args: &[ast::Arg],
     ) -> Result<(Value, Ty), LowerError> {
-        // Accept any valid type expression and classify it exactly like the
-        // `heap[T]` type annotation (#703): `heap_elem_of` admits only the
-        // *ordered* element kinds (integers/bools/chars and `str`), so a tuple —
-        // which has no defined ordering — is rejected cleanly here, the same way
-        // the annotation rejects it, rather than with the misleading "expects an
-        // element type name". (Ordered tuple/struct heap elements are a separate
-        // follow-up.)
         let elem = heap_elem_of(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let mut dir = 0i64; // 0 = min-heap (default), 1 = max-heap
                             // A single leading positional argument is the initial items list to
@@ -17559,19 +17558,7 @@ impl<'a> FnLower<'a> {
         // rejected here with an actionable message (its TYPE already resolved via
         // `heap_elem_of`); `heap.push` would otherwise sift on a raw pointer word.
         if let Elem::Struct(sid) = elem {
-            if !self.struct_has_dunder(sid, "__cmp__") {
-                let name = self
-                    .ctx
-                    .names
-                    .get(sid as usize)
-                    .cloned()
-                    .unwrap_or_else(|| "this element".to_string());
-                return Err(err(format!(
-                    "heap[{name}] needs an ordered element: add @derive(Ord) to \
-                     '{name}' (or define __cmp__) so the heap can order it"
-                )));
-            }
-            let cmpfn = self.cmp_fn_addr(sid);
+            let cmpfn = self.heap_cmp_addr(sid)?;
             // Heapify form `heap[Pt](xs)` carries the comparator too.
             if let Some(items_expr) = items {
                 let (lst, lty) = self.expr(items_expr)?;
@@ -17661,6 +17648,7 @@ impl<'a> FnLower<'a> {
                     return Err(err("push() value has the wrong element type"));
                 }
                 let v = self.coerce(v, vt, elem.ty());
+                let v = self.box_elem_for_store(v, elem.ty());
                 // An ordered value struct heap (zaplang-io/zap#2338) sifts the
                 // pushed element through its `__cmp__`, which a hand-written one
                 // may make raise, so the struct push carries an unwind edge to a
@@ -17728,6 +17716,7 @@ impl<'a> FnLower<'a> {
                     return Err(err(format!("{name}() value has the wrong element type")));
                 }
                 let v = self.coerce(v, vt, elem.ty());
+                let v = self.box_elem_for_store(v, elem.ty());
                 let d = self.new_value(elem.ty());
                 if name == "replace" {
                     // Can raise `IndexError` on an empty heap -> invoke (#1579).
@@ -17812,19 +17801,7 @@ impl<'a> FnLower<'a> {
         // ordering — it needs a `key=` that maps it to an orderable key.
         if args.len() < 3 {
             if let Elem::Struct(sid) = elem {
-                if !self.struct_has_dunder(sid, "__cmp__") {
-                    let what = self
-                        .ctx
-                        .names
-                        .get(sid as usize)
-                        .map(|n| format!("value struct '{n}'"))
-                        .unwrap_or_else(|| "this element".to_string());
-                    return Err(err(format!(
-                        "heap.{name}() cannot order {what}: add @derive(Ord) (or \
-                         define __cmp__), or pass key= selecting an orderable key"
-                    )));
-                }
-                let cmpfn = self.cmp_fn_addr(sid);
+                let cmpfn = self.heap_cmp_addr(sid)?;
                 let out = self.new_value(Ty::List(elem));
                 // Orders by `__cmp__` (a hand-written one may raise), so the call
                 // carries an unwind edge to a surrounding `try`.
@@ -17858,13 +17835,16 @@ impl<'a> FnLower<'a> {
         let param0 = self.ordering_key_param(sig_idx, elem, &format!("heap.{name}()"))?;
         let kret = sig.ret;
         let key_elem = value_elem_kind(kret, &self.ctx.nested)?;
-        if !heap_orderable(key_elem) {
-            return Err(err(format!(
-                "heap.{name}() key= must return an orderable key \
-                 (integer, bool, char, enum, float64, or str), found {kret:?}"
-            )));
-        }
-        let key_tag = self.iconst(Ty::I64, deque_elem_tag(key_elem));
+        let key_cmp = match key_elem {
+            Elem::Struct(sid) => Some(self.heap_cmp_addr(sid)?),
+            _ if heap_orderable(key_elem) => None,
+            _ => {
+                return Err(err(format!(
+                    "heap.{name}() key= must return an orderable key, found {}",
+                    self.render_ty(&kret)
+                )));
+            }
+        };
 
         // The key can call user code that mutates the original list. Keep
         // the input words and keys paired by reading a private snapshot.
@@ -17877,11 +17857,20 @@ impl<'a> FnLower<'a> {
         let keys = self.build_key_list(snapshot, elem, keyfn, sig_idx, param0, kret)?;
 
         let out = self.new_value(Ty::List(elem));
-        self.emit(Inst::Call {
-            dest: Some(out),
-            func: "zap_heap_topk_keyed".to_string(),
-            args: vec![snapshot, keys, nv, d, key_tag, elem_tag],
-        });
+        if let Some(cmpfn) = key_cmp {
+            self.throwing_call(
+                Some(out),
+                "zap_heap_topk_keyed_cmp",
+                vec![snapshot, keys, nv, d, cmpfn, elem_tag],
+            );
+        } else {
+            let key_tag = self.iconst(Ty::I64, deque_elem_tag(key_elem));
+            self.emit(Inst::Call {
+                dest: Some(out),
+                func: "zap_heap_topk_keyed".to_string(),
+                args: vec![snapshot, keys, nv, d, key_tag, elem_tag],
+            });
+        }
         Ok((out, Ty::List(elem)))
     }
 
@@ -22497,6 +22486,142 @@ impl<'a> FnLower<'a> {
             func: sym,
         });
         cmpfn
+    }
+
+    /// The comparator callback for tuple or named heap elements.
+    fn heap_cmp_addr(&mut self, sid: u32) -> Result<Value, LowerError> {
+        if self.plain_tuple_fields(sid).is_none() {
+            if self.struct_has_dunder(sid, "__cmp__") {
+                return Ok(self.cmp_fn_addr(sid));
+            }
+            let name = self.render_ty(&Ty::Struct(sid));
+            return Err(err(format!(
+                "heap needs an ordered element: add @derive(Ord) to '{name}' (or define __cmp__)"
+            )));
+        }
+        let sym = format!("$heap_tuple_cmp${sid}");
+        if self.ctx.heap_tuple_cmps.borrow_mut().insert(sid) {
+            let ty = Ty::Struct(sid);
+            let mut b = FnLower::new(
+                sym.clone(),
+                vec![ty, ty],
+                Ty::I64,
+                false,
+                true,
+                self.sigs,
+                self.ctx,
+            );
+            let cmp = b.heap_compare(0, 1, ty)?;
+            b.set_term(Term::Ret(Some(cmp)));
+            self.ctx.generated.borrow_mut().push(b.func);
+        }
+        let dest = self.new_value(Ty::Ptr);
+        self.emit(Inst::FuncAddr { dest, func: sym });
+        Ok(dest)
+    }
+
+    /// Three-way heap ordering, including the heap's NaN-greatest policy in
+    /// nested tuples. Stop at the first field whose comparison is nonzero.
+    fn heap_compare(&mut self, a: Value, b: Value, ty: Ty) -> Result<Value, LowerError> {
+        let zero = self.iconst(Ty::I64, 0);
+        let cmp = match ty {
+            Ty::Struct(sid) => {
+                if let Some(fields) = self.plain_tuple_fields(sid) {
+                    let result = self.alloca(Ty::I64);
+                    self.store(result, zero);
+                    let done = self.new_block();
+                    for (index, field) in fields.into_iter().enumerate() {
+                        let x = self.field_get(a, sid, index as u32, field);
+                        let y = self.field_get(b, sid, index as u32, field);
+                        let cmp = self.heap_compare(x, y, field)?;
+                        self.store(result, cmp);
+                        let eq = self.new_value(Ty::I1);
+                        self.emit(Inst::ICmp {
+                            dest: eq,
+                            pred: CmpPred::Eq,
+                            lhs: cmp,
+                            rhs: zero,
+                        });
+                        let next = self.new_block();
+                        self.set_term(Term::BrIf {
+                            cond: eq,
+                            then_bb: next,
+                            else_bb: done,
+                        });
+                        self.position(next);
+                    }
+                    self.set_term(Term::Br(done));
+                    self.position(done);
+                    self.load(result, Ty::I64)
+                } else if self.struct_has_dunder(sid, "__cmp__") {
+                    let cmp = self.new_value(Ty::I64);
+                    let name = &self.ctx.names[sid as usize];
+                    self.throwing_call(Some(cmp), &format!("{name}____cmp__"), vec![a, b]);
+                    cmp
+                } else {
+                    return Err(err(format!(
+                        "heap cannot order tuple component {}",
+                        self.render_ty(&ty)
+                    )));
+                }
+            }
+            Ty::F64 | Ty::Ptr | Ty::Bytes => {
+                let func = if ty == Ty::F64 {
+                    "zap_f64_total_cmp"
+                } else {
+                    "zap_str_cmp"
+                };
+                let dest = self.new_value(Ty::I64);
+                self.emit(Inst::Call {
+                    dest: Some(dest),
+                    func: func.to_string(),
+                    args: vec![a, b],
+                });
+                dest
+            }
+            Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::Char | Ty::Enum(_) => {
+                let lhs = self.coerce(a, ty, Ty::I64);
+                let rhs = self.coerce(b, ty, Ty::I64);
+                let lt = self.new_value(Ty::I1);
+                let gt = self.new_value(Ty::I1);
+                self.emit(Inst::ICmp {
+                    dest: lt,
+                    pred: CmpPred::Lt,
+                    lhs,
+                    rhs,
+                });
+                self.emit(Inst::ICmp {
+                    dest: gt,
+                    pred: CmpPred::Gt,
+                    lhs,
+                    rhs,
+                });
+                let neg = self.iconst(Ty::I64, -1);
+                let pos = self.iconst(Ty::I64, 1);
+                let nonnegative = self.new_value(Ty::I64);
+                self.emit(Inst::Select {
+                    dest: nonnegative,
+                    cond: gt,
+                    a: pos,
+                    b: zero,
+                });
+                let cmp = self.new_value(Ty::I64);
+                self.emit(Inst::Select {
+                    dest: cmp,
+                    cond: lt,
+                    a: neg,
+                    b: nonnegative,
+                });
+                cmp
+            }
+            _ => {
+                return Err(err(format!(
+                    "heap cannot order tuple component {}",
+                    self.render_ty(&ty)
+                )))
+            }
+        };
+        Ok(cmp)
     }
 
     /// Whether struct `sid`'s forward operator dunder accepts an operand of type

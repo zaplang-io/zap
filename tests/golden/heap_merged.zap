@@ -366,6 +366,31 @@ def scalar_heap_types():
     assert heap.nlargest(2, [b"b", b"aa", b"a"]) == [b"b", b"aa"]
 
 
+def tuple_rank(str x) -> (int64, (bool, str)):
+    return (len(x), (x == "zz", x.lower()))
+
+def tuple_heaps():
+    auto tasks = heap[(int64, (bool, str))]()
+    tasks.push((3, (False, "late")))
+    tasks.push((1, (True, "B")))
+    tasks.push((1, (False, "A")))
+    assert tasks.peek()[1][1] == "A"
+    assert tasks.replace((2, (False, "middle")))[1][1] == "A"
+    assert tasks.pushpop((0, (False, "first")))[0] == 0
+    assert tasks.pop()[1][1] == "B"
+    auto copy = list(tasks)
+    assert copy[0][1][1] == "middle"
+    assert copy[1][1][1] == "late"
+
+    auto maximum = heap[(int64, str)]([(1, "a"), (1, "b"), (2, "a")], cmp="max")
+    assert maximum.pop()[0] == 2
+    assert maximum.pop()[1] == "b"
+    auto first = heap.nsmallest(1, [(2, "a"), (1, "b"), (1, "a")])
+    assert first[0][1] == "a"
+    assert heap.nsmallest(3, ["zz", "BB", "a", "bb"], key=tuple_rank) == ["a", "BB", "bb"]
+    assert heap.nlargest(3, ["zz", "BB", "a", "bb"], key=tuple_rank) == ["zz", "BB", "bb"]
+
+
 def main():
     print("== case: heap_enum ==")
     c0_main()
@@ -382,3 +407,4 @@ def main():
     print("== case: heap_topk_key ==")
     c6_main()
     scalar_heap_types()
+    tuple_heaps()

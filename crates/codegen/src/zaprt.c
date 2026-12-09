@@ -4785,7 +4785,7 @@ typedef int64_t (*ZapHeapCmpFn)(void *, void *);
  * invariant, so NaN is defined to sort as the GREATEST value (after +inf): in a
  * min-heap it drains last, in a max-heap first. `-0.0` and `+0.0` compare equal
  * (as `==` already gives), so they tie. Returns -1 / 0 / +1. */
-static int64_t zap_f64_total_cmp(double a, double b) {
+int64_t zap_f64_total_cmp(double a, double b) {
     if (a < b) {
         return -1;
     }
@@ -4840,7 +4840,7 @@ static int64_t zap_heap_cmp(const ZapHeap *h, int64_t a, int64_t b) {
     } else {
         c = (a < b) ? -1 : (a > b ? 1 : 0);
     }
-    return h->dir == HEAP_MAX ? -c : c;
+    return h->dir == HEAP_MAX ? (c < 0) - (c > 0) : c;
 }
 
 static void zap_heap_grow(ZapHeap *h) {
@@ -5212,35 +5212,21 @@ typedef struct {
  * `dir` — so equal keys always surface in input order (stable) whether the
  * caller asked for largest or smallest. Returns < 0 when `a` outranks `b`. */
 static int64_t zap_heap_kv_cmp(const ZapHeapKV *a, const ZapHeapKV *b,
-                               int64_t key_kind, int64_t dir) {
-    int64_t c;
-    if (key_kind == HEAP_ELEM_STR) {
-        c = zap_str_cmp((void *)(intptr_t)a->key, (void *)(intptr_t)b->key);
-    } else if (key_kind == HEAP_ELEM_F64) {
-        c = zap_f64_total_cmp(zap_f64_from_bits(a->key),
-                              zap_f64_from_bits(b->key));
-    } else {
-        c = (a->key < b->key) ? -1 : (a->key > b->key ? 1 : 0);
-    }
-    if (dir == HEAP_MAX) {
-        c = -c;
-    }
-    if (c != 0) {
-        return c;
-    }
-    return (a->idx < b->idx) ? -1 : (a->idx > b->idx ? 1 : 0);
+                               const ZapHeap *order) {
+    int64_t c = zap_heap_cmp(order, a->key, b->key);
+    return c != 0 ? c : (a->idx > b->idx) - (a->idx < b->idx);
 }
 
 static void zap_heap_kv_sift_down(ZapHeapKV *a, int64_t len, int64_t i,
-                                  int64_t key_kind, int64_t dir) {
+                                  const ZapHeap *order) {
     for (;;) {
         int64_t l = 2 * i + 1;
         int64_t r = 2 * i + 2;
         int64_t top = i;
-        if (l < len && zap_heap_kv_cmp(&a[l], &a[top], key_kind, dir) < 0) {
+        if (l < len && zap_heap_kv_cmp(&a[l], &a[top], order) < 0) {
             top = l;
         }
-        if (r < len && zap_heap_kv_cmp(&a[r], &a[top], key_kind, dir) < 0) {
+        if (r < len && zap_heap_kv_cmp(&a[r], &a[top], order) < 0) {
             top = r;
         }
         if (top == i) {
@@ -5258,11 +5244,11 @@ static void zap_heap_kv_sift_down(ZapHeapKV *a, int64_t len, int64_t i,
  * idx) triples by key under `dir`, stable on ties, pop `n` roots, and return a
  * list of the corresponding ELEMENTS (not keys) in priority order. `elem_kind`
  * tags the result list for GC. `n` is clamped to `[0, len]`. */
-void *zap_heap_topk_keyed(void *ep, void *kp, int64_t n, int64_t dir,
-                          int64_t key_kind, int64_t elem_kind) {
+static void *zap_heap_topk_select(void *ep, void *kp, int64_t n,
+                                  const ZapHeap *order, int64_t elem_kind) {
     ZapList *elems = (ZapList *)ep;
     ZapList *keys = (ZapList *)kp;
-    int64_t len = elems->len;
+    int64_t len = elems->len < keys->len ? elems->len : keys->len;
     if (n < 0) {
         n = 0;
     }
@@ -5284,7 +5270,7 @@ void *zap_heap_topk_keyed(void *ep, void *kp, int64_t n, int64_t dir,
         a[i].idx = i;
     }
     for (int64_t i = len / 2 - 1; i >= 0; i--) {
-        zap_heap_kv_sift_down(a, len, i, key_kind, dir);
+        zap_heap_kv_sift_down(a, len, i, order);
     }
     int64_t heaplen = len;
     for (int64_t k = 0; k < n; k++) {
@@ -5292,11 +5278,24 @@ void *zap_heap_topk_keyed(void *ep, void *kp, int64_t n, int64_t dir,
         heaplen--;
         if (heaplen > 0) {
             a[0] = a[heaplen];
-            zap_heap_kv_sift_down(a, heaplen, 0, key_kind, dir);
+            zap_heap_kv_sift_down(a, heaplen, 0, order);
         }
         zap_list_push(out, top.elem);
     }
     return out;
+}
+
+
+void *zap_heap_topk_keyed(void *ep, void *kp, int64_t n, int64_t dir,
+                          int64_t key_kind, int64_t elem_kind) {
+    ZapHeap order = {.kind = key_kind, .dir = dir};
+    return zap_heap_topk_select(ep, kp, n, &order, elem_kind);
+}
+
+void *zap_heap_topk_keyed_cmp(void *ep, void *kp, int64_t n, int64_t dir,
+                             void *cmpfn, int64_t elem_kind) {
+    ZapHeap order = {.kind = HEAP_ELEM_FN, .dir = dir, .cmpfn = cmpfn};
+    return zap_heap_topk_select(ep, kp, n, &order, elem_kind);
 }
 
 /* ---------------------------------------------------------------------------
