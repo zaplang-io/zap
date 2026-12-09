@@ -123,22 +123,49 @@ start immediately (it unblocks compiling anything at all on Windows).
 
 Ordering: **B1 (spike/design) → B2 + B3**.
 
-- **B1. WASM feasibility spike + subset definition.** Decide target
-  (`wasm32-wasi` for a CLI/playground backend vs `wasm32-unknown-unknown` for the
-  browser), and the v1 subset: almost certainly **single-threaded, no coroutines/
-  signals/netpoller initially** (no `ucontext`, no pthreads, no epoll in a stock
-  WASM sandbox). Output: a short feasibility doc + the explicit "what works / what
-  is stubbed" matrix. Size **M**.
+> **B1 outcome (settled, 2026-12-09).** The feasibility spike (#200) is
+> complete: RFC in Discussion
+> [#2368](https://github.com/zaplang-io/zap/discussions/2368), decision recorded
+> in [`decisions/runtime/200-wasm-target-subset.md`](../decisions/runtime/200-wasm-target-subset.md).
+> Recommendation: **v1 target `wasm32-wasi`** (WASI preview 1 — a stable syscall
+> ABI for stdout/clock/random/fs/args/env/exit, runnable under `wasmtime` /
+> Node's WASI and in-browser via a WASI shim, so one target serves CLI *and*
+> playground); **single-threaded**, with coroutines/`spawn`/channels/`select`/
+> threads/sockets/subprocess/CPython/FFI **trapped with a clear "not supported
+> on wasm v1" error** (never silently miscompiled; compile-time diagnostic where
+> statically detectable); signals/preemption/netpoller/`--race` compiled out.
+> `wasm32-unknown-unknown` is deferred (no system interface; strictly more work,
+> browser-only). **The GC model (B2 below) is flagged Proposed and needs
+> maintainer sign-off.**
+
+- **B1. WASM feasibility spike + subset definition.** ✅ Done — see the B1
+  outcome box above. Size **M**.
 - **B2. WASM codegen + GC strategy.** Thread a `wasm32-*` triple through codegen
-  (LLVM has a WASM backend) and solve GC: **Boehm does not work on WASM**, and
-  precise immix assumes a native stack to scan. Likely a linear-memory bump
-  allocator (leak-or-simple-collector) for v1, or an immix variant over linear
-  memory. This is the hard part and couples to the collector design. Size
-  **L–XL**. Depends on B1 and ideally on C1 (triple plumbing).
+  (LLVM has a WASM backend) and solve GC. **Neither native collector ports:**
+  Boehm scans the C stack/registers, and precise immix scans the native stack
+  with stack maps — but on wasm the value stack and wasm *locals* live in
+  engine-private storage that is unaddressable in linear memory, so roots cannot
+  be enumerated by any in-module scan. Roots must be found another way:
+  (1) a **shadow stack** of roots spilled to linear memory at each
+  safepoint/alloc (enables a moving/immix-style reclaiming collector — the real
+  v2 answer, but the bulk of the work); (2) **bump-and-leak** (no reclamation —
+  trivially correct, zero codegen root discipline, native codegen untouched);
+  (3) LLVM `gc.statepoint` stack maps (immature on wasm, risky).
+  **Recommended: v1 = bump-and-leak behind the wasm triple, v2 = shadow-stack
+  precise.** This is an irreversible collector-model decision **recorded Proposed
+  and awaiting maintainer sign-off** (see the ADR and Open issues). wasm32 is
+  ILP32 (32-bit pointers, `i32`); the data layout already flows from the
+  `TargetMachine`, so the triple must be threaded in rather than using
+  `get_default_triple()`. Exceptions: target the wasm EH proposal
+  (`-fwasm-exceptions`, engine-gated) with `raise` trapping as fallback (no
+  `-lstdc++` Itanium personality on wasm). Overlaps **C1** (explicit `--target`
+  plumbing); WASM is inherently a cross-compile. Size **L–XL**. Depends on B1 and
+  ideally on C1.
 - **B3. WASM runtime subset.** A single-threaded zaprt subset: synchronous
-  scheduler (no M:N), coroutines either stubbed, trapped, or compiled via
-  Asyncify/stack-switching (future). WASI shims for `io`/`fs`/`time`. Size **L**.
-  Depends on B2.
+  `main` (no M:N scheduler/monitor thread), coroutine/concurrency entry points
+  trap with the clear v1 error, WASI shims for `io`/`fs`/`time`/`env`/`random`/
+  `exit`. Size **L**. Depends on B2. (Asyncify / the wasm stack-switching
+  proposal is the future path to real coroutines.)
 
 ### Area C — Cross-compilation + ARM-Linux
 
@@ -249,8 +276,13 @@ B*, and E2 until A1's approach is chosen.
   exception machinery and the I#47 spawn landing pad must change?
 - **A5 deps:** acceptable Windows dependency-sourcing story for pcre2/zlib/
   OpenSSL/libgc/CPython — vcpkg, bundling, or making some modules optional?
-- **B2:** GC on WASM — bump-and-leak for v1, a real collector over linear memory,
-  or defer WASM until the collector story is settled?
+- **B2:** GC on WASM — B1 (#2368) recommends **bump-and-leak for v1** with a
+  **shadow-stack precise collector** as the v2 path. This is an irreversible
+  collector-model choice recorded Proposed in
+  [`decisions/runtime/200-wasm-target-subset.md`](../decisions/runtime/200-wasm-target-subset.md)
+  and **awaiting maintainer sign-off**: accept bump-and-leak for v1, or require a
+  reclaiming collector from the start? Also: commit to the wasm EH proposal for
+  `try`/`except`, or ship v1 with `raise` trapping?
 - **D1:** which currently-shipped surfaces are we willing to freeze as stable vs
   explicitly mark experimental for 1.0 (e.g. `threading` is already flagged
   migration-only; Python interop; SIMD/arrays)?
