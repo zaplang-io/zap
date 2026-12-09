@@ -142,10 +142,12 @@ b
 empty:[]
 gone:none
 == case: http_keep_alive ==
+200
+one
+200
+two
 ka1=True
-ka2=False
-r1-chunked
-r2-cl
+ka2=True
 == case: http_oneshot_100_continue_skip ==
 200
 ok

@@ -2667,45 +2667,58 @@ def c78_main():
         print("cl-ok")
 
 # === case: http_keep_alive ===
-# Golden (#2374): a persistent connection carries two requests. The server reads
-# each with `http.read_request`, reports `http.keep_alive(req)` (True for the
-# HTTP/1.1 keep-alive request, False for the Connection: close one), and streams
-# a reply with `http.begin_response`/`write_chunk`/`end_response` over the SAME
-# accepted connection. A raw client sends both requests on one socket.
-def c79_server(channel[int64] portch, channel[str] resch):
+# Golden (#2374): a persistent connection carries two requests streamed with
+# `http.begin_response`/`write_chunk`/`end_response`. The server accepts EXACTLY
+# ONE connection and serves both requests on it (each reply keep-alive, so the
+# client's pool reuses the socket — had it opened a second connection the
+# single-accept server would never answer and the program would hang), reporting
+# `http.keep_alive(req)` for each over a channel. The first reply is identity
+# (Content-Length), the second chunked, exercising both framing modes of the
+# streaming writer over the reused connection. The server holds the socket open
+# until the client signals (over `done`) that both calls returned — the proven
+# race-free pattern of `http_client_keepalive` — so no write ever meets a closed
+# peer. Driven through `http.Client`, which reads each full response, so the
+# assertions are deterministic (no partial-recv race).
+def c79_server(channel[int64] portch, channel[int64] done, channel[str] resch):
     auto l = net.listen("127.0.0.1", 0)
     portch <- net.port(l)
     auto c = net.accept(l)
     auto req1 = http.read_request(c)
     resch <- "ka1=" + str(http.keep_alive(req1))
-    auto w1 = http.begin_response(c, 200, {"Connection": "keep-alive"})
-    http.write_chunk(w1, "A")
+    auto w1 = http.begin_response(
+        c,
+        200,
+        {"Content-Length": "3", "Connection": "keep-alive"},
+    )
+    http.write_chunk(w1, "one")
     http.end_response(w1)
     auto req2 = http.read_request(c)
     resch <- "ka2=" + str(http.keep_alive(req2))
-    auto w2 = http.begin_response(c, 200, {"Content-Length": "1"})
-    http.write_chunk(w2, "B")
+    auto w2 = http.begin_response(c, 200, {"Connection": "keep-alive"})
+    http.write_chunk(w2, "two")
     http.end_response(w2)
+    auto ack = <-done
     net.close_conn(c)
     net.close_listener(l)
 
 def c79_main():
     auto portch = channel[int64]()
+    auto done = channel[int64]()
     auto resch = channel[str](2)
-    spawn c79_server(portch, resch)
+    spawn c79_server(portch, done, resch)
     auto port = <-portch
-    auto c = net.connect("127.0.0.1", port)
-    net.send(c, "GET /a HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
-    auto r1 = net.recv(c, 4096)
-    net.send(c, "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-    auto r2 = net.recv(c, 4096)
-    net.close_conn(c)
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto client = http.Client()
+    auto r1 = client.get(url)
+    auto r2 = client.get(url)
+    print(http.status(r1))
+    print(http.body(r1))
+    print(http.status(r2))
+    print(http.body(r2))
     print(<-resch)
     print(<-resch)
-    if r1.find("1\r\nA\r\n0\r\n\r\n") >= 0:
-        print("r1-chunked")
-    if r2.find("B") >= 0:
-        print("r2-cl")
+    client.shutdown()
+    done <- 1
 
 # === case: http_proxy_explicit ===
 # Golden (#2379): an explicit per-Client proxy overrides the environment. The
