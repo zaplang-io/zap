@@ -2112,9 +2112,225 @@ def c58_main():
     print(http.body(http.options(url)))
     print(http.body(http.request("DELETE", url)))
 
+# === case: http_body_reader_eager ===
+# Golden fixture: http.body_reader(resp) on an EAGER response (http.get) replays
+# the already-materialized body through the callback-backed io reader, so the
+# streaming accessor composes with io even when the body was read whole (#2366).
+def c59_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, "eager-body")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c59_main():
+    auto portch = channel[int64]()
+    spawn c59_server(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto resp = http.get(url)
+    auto rd = http.body_reader(resp)
+    print(io.readall(rd))
+
+# === case: http_proxy_absolute ===
+# Golden fixture: with HTTP_PROXY set, a plaintext request is dialed to the proxy
+# and carries an absolute-form request-target (#2367). The in-process "proxy"
+# echoes the request-target it received; the client asserts it is absolute-form.
+# HTTP_PROXY is unset immediately so it does not leak into later cases.
+def c65_proxy(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, http.path(req))
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c65_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c65_proxy(portch, done)
+    auto port = <-portch
+    os.setenv("HTTP_PROXY", "127.0.0.1:" + str(port))
+    auto resp = http.get("http://example.test/foo")
+    os.unsetenv("HTTP_PROXY")
+    print(http.status(resp))
+    print(http.body(resp))
+    done <- 1
+
+# === case: http_proxy_no_proxy ===
+# Golden fixture: NO_PROXY excludes a host from an otherwise-configured proxy
+# (#2367). HTTP_PROXY points at a closed port (so using it would fail), but
+# NO_PROXY lists 127.0.0.1, so the request must connect DIRECTLY (origin-form) to
+# the real server and succeed.
+def c66_server(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, "direct-" + http.path(req))
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c66_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c66_server(portch, done)
+    auto port = <-portch
+    os.setenv("HTTP_PROXY", "127.0.0.1:1")
+    os.setenv("NO_PROXY", "127.0.0.1")
+    auto url = http.url("127.0.0.1", port, "/direct")
+    auto resp = http.get(url)
+    os.unsetenv("HTTP_PROXY")
+    os.unsetenv("NO_PROXY")
+    print(http.status(resp))
+    print(http.body(resp))
+    done <- 1
+
+# === case: http_stream_chunked ===
+# Golden fixture: http.stream + http.body_reader pull-decode a Transfer-Encoding:
+# chunked response body incrementally (#2366). A raw-net server replies with a
+# two-chunk body ("foo"+"bar"); io.readall off the streaming reader yields
+# "foobar" without the body ever being held whole by the client.
+def c60_server(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n"
+    auto n = net.send(c, resp)
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c60_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c60_server(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto resp = http.stream("GET", url, "")
+    print(http.status(resp))
+    auto rd = http.body_reader(resp)
+    print(io.readall(rd))
+    done <- 1
+
+# === case: http_stream_cl_large ===
+# Golden fixture: a Content-Length response body larger than one 8 KiB reader
+# fill is streamed across multiple refills and reassembled whole (#2366).
+def c61_server(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto body = ""
+    auto k = 0
+    while k < 3000:
+        body = body + "abc"
+        k = k + 1
+    auto resp = "HTTP/1.1 200 OK\r\nContent-Length: 9000\r\nConnection: close\r\n\r\n" + body
+    auto n = net.send(c, resp)
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c61_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c61_server(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto resp = http.stream("GET", url, "")
+    auto rd = http.body_reader(resp)
+    print(len(io.readall(rd)))
+    done <- 1
+
+# === case: http_stream_readn ===
+# Golden fixture: io.readn pulls a bounded number of bytes at a time off a
+# streaming chunked response, draining to "" at end-of-body (#2366).
+def c62_server(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nfoo\r\n3\r\nbar\r\n0\r\n\r\n"
+    auto n = net.send(c, resp)
+    auto ack = <-done
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c62_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c62_server(portch, done)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto resp = http.stream("GET", url, "")
+    auto rd = http.body_reader(resp)
+    print("[" + io.readn(rd, 4) + "]")
+    print("[" + io.readn(rd, 4) + "]")
+    print("[" + io.readn(rd, 4) + "]")
+    done <- 1
+
+# === case: http_stream_server_echo ===
+# Golden fixture: a server reads the request body INCREMENTALLY via
+# http.read_request_stream + http.req_body_reader, rather than buffering it whole
+# in http.read_request, and echoes it back (#2366).
+def c63_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request_stream(c)
+    auto rd = http.req_body_reader(req)
+    auto body = io.readall(rd)
+    http.respond(c, 200, body)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c63_main():
+    auto portch = channel[int64]()
+    spawn c63_server(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto resp = http.post(url, "streamed-upload-body")
+    print(http.status(resp))
+    print(http.body(resp))
+
+# === case: http_stream_upload ===
+# Golden fixture: http.request_from streams a request body as chunked transfer
+# pulled from an io reader (a file), which the server reassembles with the
+# ordinary chunked request decoder and echoes (#2366).
+def c64_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    http.respond(c, 200, http.req_body(req))
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c64_main():
+    auto fd = io.open("c64_upload_src.txt", "w")
+    auto wrote = io.write(fd, "chunked-upload-payload")
+    io.close_fd(fd)
+    auto rd = io.reader(io.open("c64_upload_src.txt", "r"))
+    auto portch = channel[int64]()
+    spawn c64_server(portch)
+    auto port = <-portch
+    auto url = http.url("127.0.0.1", port, "/x")
+    auto resp = http.request_from("POST", url, rd)
+    print(http.status(resp))
+    print(http.body(resp))
+
 def main():
     print("== case: http_body_bytes_high ==")
     c55_main()
+    print("== case: http_body_reader_eager ==")
+    c59_main()
     print("== case: http_bytes_body ==")
     c0_main()
     print("== case: http_client_204_bodiless ==")
@@ -2183,6 +2399,10 @@ def main():
     c44_main()
     print("== case: http_over_tls ==")
     c12_main()
+    print("== case: http_proxy_absolute ==")
+    c65_main()
+    print("== case: http_proxy_no_proxy ==")
+    c66_main()
     print("== case: http_redirect ==")
     c13_main()
     print("== case: http_redirect_credential_scope ==")
@@ -2219,6 +2439,16 @@ def main():
     c21_main()
     print("== case: http_server_truncated_body ==")
     c34_main()
+    print("== case: http_stream_chunked ==")
+    c60_main()
+    print("== case: http_stream_cl_large ==")
+    c61_main()
+    print("== case: http_stream_readn ==")
+    c62_main()
+    print("== case: http_stream_server_echo ==")
+    c63_main()
+    print("== case: http_stream_upload ==")
+    c64_main()
     print("== case: http_url_fragment_stripped ==")
     c49_main()
     print("== case: http_url_query_preserved ==")

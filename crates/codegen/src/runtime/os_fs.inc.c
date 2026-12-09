@@ -3882,15 +3882,179 @@ void *zap_sys_getpass(void *prompt_) {
 #endif
 }
 
-/* Buffered reader over an fd. All fields are pointer-free, so the handle's
- * ZapStr buffer is traced safely by the precise collector. */
 #define ZAP_IO_RBUF 8192
+
+/* --- non-fd (callback) reader backend (zaplang-io/zap#2366) ----------------
+ *
+ * The fd reader below buffers INSIDE its GC handle and holds that raw pointer
+ * across read(); that is safe ONLY because a blocking file read() never reaches
+ * a moving-GC safepoint. A reader that parks on the netpoller (HTTP body framing
+ * over a socket, or a TLS session whose transport is an SSL*, not an fd) DOES
+ * cross safepoints, where the precise/moving collector may relocate the ZapStr
+ * handle and leave every raw C pointer derived from it stale. So the callback
+ * backend keeps ALL of its state in a malloc'd, stable, non-GC `zap_io_cbreader`
+ * (its own buffer + framing-transport ctx). The io read entry points read the
+ * cbreader's address out of the handle ONCE, before any park, and then touch
+ * only malloc memory until the single result allocation — exactly the discipline
+ * the one-shot HTTP client uses (fd/pd/ssl copied to a C struct, body read into a
+ * malloc'd buffer). The fill callback pulls bytes from the opaque ctx and MUST
+ * NOT allocate a GC object; fin frees the ctx. The handle only carries a raw
+ * (non-GC) pointer to the cbreader, which the atomically-traced ZapStr data
+ * never follows or moves. See decisions/runtime/2366-io-callback-reader.md. */
+typedef ssize_t (*zap_io_fill_fn)(void *ctx, char *dst, size_t cap);
+typedef void (*zap_io_fin_fn)(void *ctx);
+
+typedef struct {
+    zap_io_fill_fn fill_cb;
+    zap_io_fin_fn fin_cb; /* nullable; runs once at EOF or explicit close */
+    void *ctx;            /* opaque backend transport/framing state (non-GC) */
+    char *buf;            /* malloc'd window buffer (stable address) */
+    size_t cap;           /* allocated size of buf */
+    size_t pos;           /* index of next unread byte in buf */
+    size_t len;           /* bytes currently valid in buf */
+    int eof;              /* 1 once the callback has reported end-of-input */
+    int finalized;        /* 1 once fin_cb has run */
+} zap_io_cbreader;
+
+/* Run fin_cb exactly once (at EOF or on an early close of an abandoned stream). */
+static void zap_io_cbreader_finish(zap_io_cbreader *cr) {
+    if (cr->fin_cb && !cr->finalized) {
+        cr->fin_cb(cr->ctx);
+        cr->finalized = 1;
+    }
+}
+
+/* Ensure buffered bytes are available in the cbreader; returns the unread count
+ * (0 at EOF). May park. Holds no GC-interior pointer: `cr` is malloc'd. */
+static size_t zap_io_cbreader_fill(zap_io_cbreader *cr) {
+    if (cr->pos < cr->len) {
+        return cr->len - cr->pos;
+    }
+    if (cr->eof) {
+        return 0;
+    }
+    ssize_t got = cr->fill_cb(cr->ctx, cr->buf, cr->cap);
+    if (got < 0) {
+        /* The callback raises on its own fault paths; a bare negative with no
+         * raise is an unexpected backend error. */
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "io.reader", "read failed");
+    }
+    cr->pos = 0;
+    cr->len = (size_t)got;
+    if (got == 0) {
+        cr->eof = 1;
+        zap_io_cbreader_finish(cr);
+        return 0;
+    }
+    return cr->len;
+}
+
+static void *zap_io_cbreader_readline(zap_io_cbreader *cr) {
+    size_t cap = 128, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        zap_sys_oom("io.readline");
+    }
+    for (;;) {
+        if (zap_io_cbreader_fill(cr) == 0) {
+            break; /* EOF */
+        }
+        char *start = cr->buf + cr->pos;
+        size_t avail = cr->len - cr->pos;
+        char *nl = (char *)memchr(start, '\n', avail);
+        size_t take = nl ? (size_t)(nl - start) + 1 : avail;
+        if (len + take > cap) {
+            while (len + take > cap) {
+                cap *= 2;
+            }
+            char *nb = (char *)realloc(out, cap);
+            if (!nb) {
+                free(out);
+                zap_sys_oom("io.readline");
+            }
+            out = nb;
+        }
+        memcpy(out + len, start, take);
+        len += take;
+        cr->pos += take;
+        if (nl) {
+            break;
+        }
+    }
+    void *s = zap_str_new(out, (int64_t)len);
+    free(out);
+    return s;
+}
+
+static void *zap_io_cbreader_readall(zap_io_cbreader *cr) {
+    size_t cap = ZAP_IO_RBUF, len = 0;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        zap_sys_oom("io.readall");
+    }
+    for (;;) {
+        if (zap_io_cbreader_fill(cr) == 0) {
+            break; /* EOF */
+        }
+        size_t avail = cr->len - cr->pos;
+        if (len + avail > cap) {
+            while (len + avail > cap) {
+                cap *= 2;
+            }
+            char *nb = (char *)realloc(out, cap);
+            if (!nb) {
+                free(out);
+                zap_sys_oom("io.readall");
+            }
+            out = nb;
+        }
+        memcpy(out + len, cr->buf + cr->pos, avail);
+        len += avail;
+        cr->pos = cr->len;
+    }
+    void *s = zap_str_new(out, (int64_t)len);
+    free(out);
+    return s;
+}
+
+static void *zap_io_cbreader_readn(zap_io_cbreader *cr, int64_t n) {
+    if (n <= 0) {
+        return zap_str_new("", 0);
+    }
+    char *out = (char *)malloc((size_t)n);
+    if (!out) {
+        zap_sys_oom("io.readn");
+    }
+    size_t len = 0;
+    while (len < (size_t)n) {
+        if (zap_io_cbreader_fill(cr) == 0) {
+            break; /* EOF */
+        }
+        size_t avail = cr->len - cr->pos;
+        size_t take = avail < (size_t)n - len ? avail : (size_t)n - len;
+        memcpy(out + len, cr->buf + cr->pos, take);
+        len += take;
+        cr->pos += take;
+    }
+    void *s = zap_str_new(out, (int64_t)len);
+    free(out);
+    return s;
+}
+
+/* Buffered reader over an fd (`mode == ZAP_IO_MODE_FD`) OR a fill callback
+ * (`ZAP_IO_MODE_CB`, #2366). For the fd mode every field is pointer-free, so the
+ * handle's ZapStr buffer is traced safely by the precise collector; for the cb
+ * mode the only non-fd field is `cb`, a raw (non-GC) pointer the atomically
+ * traced ZapStr data never follows or moves. */
+#define ZAP_IO_MODE_FD 0
+#define ZAP_IO_MODE_CB 1
 typedef struct {
     int64_t fd;
     int32_t fill; /* bytes currently valid in buf */
     int32_t pos;  /* index of next unread byte in buf */
     int32_t eof;  /* 1 once read() has reported end-of-input */
-    int32_t _pad;
+    int32_t mode; /* ZAP_IO_MODE_FD / ZAP_IO_MODE_CB */
+    void *cb;     /* CB mode: the malloc'd zap_io_cbreader; NULL for FD */
     char buf[ZAP_IO_RBUF];
 } zap_io_reader;
 
@@ -3902,8 +4066,53 @@ void *zap_io_reader_new(int64_t fd) {
     r->fill = 0;
     r->pos = 0;
     r->eof = 0;
-    r->_pad = 0;
+    r->mode = ZAP_IO_MODE_FD;
+    r->cb = NULL;
     return h;
+}
+
+/* Build a buffered reader over a fill callback (#2366). `ctx` is opaque backend
+ * state (non-GC, stable address); `fill_cb` pulls bytes into dst (>0 bytes read,
+ * 0 at EOF, <0 a fault after its own raise); `fin_cb` (nullable) frees the
+ * backend once at EOF/close. The cbreader is malloc'd so no GC-interior pointer
+ * is held across the callback's parks. */
+void *zap_io_reader_new_cb(zap_io_fill_fn fill_cb, zap_io_fin_fn fin_cb, void *ctx) {
+    zap_io_cbreader *cr = (zap_io_cbreader *)malloc(sizeof *cr);
+    if (!cr) {
+        zap_sys_oom("io.reader");
+    }
+    cr->fill_cb = fill_cb;
+    cr->fin_cb = fin_cb;
+    cr->ctx = ctx;
+    cr->cap = ZAP_IO_RBUF;
+    cr->pos = 0;
+    cr->len = 0;
+    cr->eof = 0;
+    cr->finalized = 0;
+    cr->buf = (char *)malloc(cr->cap);
+    if (!cr->buf) {
+        free(cr);
+        zap_sys_oom("io.reader");
+    }
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_reader));
+    zap_io_reader *r = (zap_io_reader *)(void *)h->data;
+    r->fd = -1;
+    r->fill = 0;
+    r->pos = 0;
+    r->eof = 0;
+    r->mode = ZAP_IO_MODE_CB;
+    r->cb = cr;
+    return h;
+}
+
+/* Close a reader's backend early, for an abandoned partial stream. An fd reader
+ * does not own its fd (the caller opened it), so this is a no-op there; a cb
+ * reader runs its fin_cb once (freeing the transport). Safe to call repeatedly. */
+void zap_io_reader_close(void *h_) {
+    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    if (r->mode == ZAP_IO_MODE_CB && r->cb) {
+        zap_io_cbreader_finish((zap_io_cbreader *)r->cb);
+    }
 }
 
 /* Ensure buffered bytes are available; returns the count unread in buf (0 at
@@ -3936,6 +4145,9 @@ static int32_t zap_io_reader_fill(zap_io_reader *r) {
  * line from end-of-input. */
 void *zap_io_readline(void *h_) {
     zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    if (r->mode == ZAP_IO_MODE_CB) {
+        return zap_io_cbreader_readline((zap_io_cbreader *)r->cb);
+    }
     size_t cap = 128, len = 0;
     char *out = (char *)malloc(cap);
     if (!out) {
@@ -3975,6 +4187,9 @@ void *zap_io_readline(void *h_) {
 /* io.readall(reader) -> str: the remainder of the stream as one string. */
 void *zap_io_readall(void *h_) {
     zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    if (r->mode == ZAP_IO_MODE_CB) {
+        return zap_io_cbreader_readall((zap_io_cbreader *)r->cb);
+    }
     size_t cap = ZAP_IO_RBUF, len = 0;
     char *out = (char *)malloc(cap);
     if (!out) {
@@ -4011,6 +4226,9 @@ void *zap_io_readn(void *h_, int64_t n) {
         return zap_str_new("", 0);
     }
     zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    if (r->mode == ZAP_IO_MODE_CB) {
+        return zap_io_cbreader_readn((zap_io_cbreader *)r->cb, n);
+    }
     char *out = (char *)malloc((size_t)n);
     if (!out) {
         zap_sys_oom("io.readn");
@@ -4029,6 +4247,43 @@ void *zap_io_readn(void *h_, int64_t n) {
     void *s = zap_str_new(out, (int64_t)len);
     free(out);
     return s;
+}
+
+/* Read up to `cap` bytes from a reader into a raw caller buffer, returning the
+ * count (0 at EOF). Allocates NO Zap object, so the caller's GC handle `h_` is
+ * never moved across the read — the HTTP chunked uploader (#2366) relies on this
+ * to pump an io reader into the socket without the reader handle going stale. */
+int64_t zap_io_readn_into(void *h_, char *dst, int64_t cap) {
+    if (cap <= 0) {
+        return 0;
+    }
+    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    size_t len = 0;
+    if (r->mode == ZAP_IO_MODE_CB) {
+        zap_io_cbreader *cr = (zap_io_cbreader *)r->cb;
+        while (len < (size_t)cap) {
+            if (zap_io_cbreader_fill(cr) == 0) {
+                break;
+            }
+            size_t avail = cr->len - cr->pos;
+            size_t take = avail < (size_t)cap - len ? avail : (size_t)cap - len;
+            memcpy(dst + len, cr->buf + cr->pos, take);
+            len += take;
+            cr->pos += take;
+        }
+        return (int64_t)len;
+    }
+    while (len < (size_t)cap) {
+        if (zap_io_reader_fill(r) == 0) {
+            break;
+        }
+        size_t avail = (size_t)(r->fill - r->pos);
+        size_t take = avail < (size_t)cap - len ? avail : (size_t)cap - len;
+        memcpy(dst + len, r->buf + r->pos, take);
+        len += take;
+        r->pos += (int32_t)take;
+    }
+    return (int64_t)len;
 }
 
 /* Buffered writer over an fd — the write twin of zap_io_reader (#1071). All

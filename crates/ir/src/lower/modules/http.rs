@@ -152,6 +152,26 @@ fn lower(
         // #279) lowers to the `_h` entry point; sema fixes the arities.
         "respond" if a.len() == 4 => call_void(lowerer, "zap_http_respond_h", a, true),
         "respond" => call_void(lowerer, "zap_http_respond", a, true),
+        // streaming (#2366): the `stream` / `request_from` verbs mirror the
+        // `_h`/`_ht` arity selection of `request`; the readers and close are
+        // single-handle. The response/request/reader handles are sema-typed
+        // `bytes` (opaque GC pointer), same as the eager handles.
+        "stream" if a.len() == 5 => call_ret(lowerer, "zap_http_stream_ht", a, Ty::Bytes, true),
+        "stream" if a.len() == 4 => call_ret(lowerer, "zap_http_stream_h", a, Ty::Bytes, true),
+        "stream" => call_ret(lowerer, "zap_http_stream", a, Ty::Bytes, true),
+        "request_from" if a.len() == 5 => {
+            call_ret(lowerer, "zap_http_request_from_ht", a, Ty::Bytes, true)
+        }
+        "request_from" if a.len() == 4 => {
+            call_ret(lowerer, "zap_http_request_from_h", a, Ty::Bytes, true)
+        }
+        "request_from" => call_ret(lowerer, "zap_http_request_from", a, Ty::Bytes, true),
+        "body_reader" => call_ret(lowerer, "zap_http_body_reader", a, Ty::Bytes, true),
+        "read_request_stream" => {
+            call_ret(lowerer, "zap_http_read_request_stream", a, Ty::Bytes, true)
+        }
+        "req_body_reader" => call_ret(lowerer, "zap_http_req_body_reader", a, Ty::Bytes, true),
+        "close_reader" => call_void(lowerer, "zap_io_reader_close", a, false),
         // internal client-pool primitives (#990): keep-alive pool behind the
         // prelude `http.Client`. `_pool_new`/`_pool_do` can raise (OOM / network
         // / too-many-redirects), so they use throwing calls; `_pool_close` cannot.

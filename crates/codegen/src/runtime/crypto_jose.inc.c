@@ -3180,6 +3180,13 @@ typedef struct {
                               * (#987); the empty list when nothing was followed.
                               * A ZapList; typed void* so the GC desc tracks the
                               * slot as a plain pointer. */
+    int64_t stream;          /* streaming body backend (#2366): 0 for an eager
+                              * response (body fully read into `body`), else the
+                              * address of a malloc'd `ZapHttpStream` the
+                              * `http.body_reader` composes an io reader over. NOT
+                              * a GC pointer and deliberately absent from the
+                              * descriptor's offset list, so the precise collector
+                              * never traces it (the stream is non-GC malloc). */
 } ZapHttpResp;
 
 static const int32_t zap_off_httpresp[] = {
@@ -3198,6 +3205,11 @@ typedef struct {
     const ZapStr *headers; /* raw header block */
     const ZapStr *body;
     const ZapStr *version; /* request-line HTTP version token, e.g. "HTTP/1.1" */
+    int64_t stream;        /* streaming body backend (#2366): 0 for an eager
+                            * request (body fully read into `body`), else a
+                            * malloc'd `ZapHttpStream` address the
+                            * `http.req_body_reader` composes an io reader over.
+                            * Non-GC, absent from the descriptor's offset list. */
 } ZapHttpReq;
 
 static const int32_t zap_off_httpreq[] = {
@@ -3243,6 +3255,28 @@ typedef struct {
                           * unbounded (today's behavior). Bounds every read park
                           * on this connection via the fill seam below. */
 } ZapHttpConn;
+
+/* Streaming body backend (zaplang-io/zap#2366); the io CB-reader composes over
+ * it. Defined here (ahead of the server streaming request reader that builds
+ * one) but driven by the decoder/helpers near the end of this file. Carries no
+ * GC pointer, so parks inside its fill are safe (same discipline as the one-shot
+ * client: fd/pd/ssl in a C struct, bytes in a malloc'd buffer). */
+enum { ZAP_HSTREAM_CL = 0, ZAP_HSTREAM_CHUNKED = 1, ZAP_HSTREAM_EOF = 2, ZAP_HSTREAM_DONE = 3 };
+typedef struct {
+    ZapHttpConn hc;    /* transport, copied by value (fd/pd/ssl/ctx/deadline). For
+                        * an in-memory body hc.fd == -1 and hc.tls == 0. */
+    int owns_conn;     /* 1 = this stream owns the connection and closes it at EOF
+                        * (the client); 0 = it borrows a server/in-memory conn. */
+    int closed;        /* 1 once the transport has been closed (fin or a fault). */
+    ZapDynBuf raw;     /* raw transport bytes read but not yet framed out. */
+    size_t raw_pos;    /* consumed prefix of raw (compacted away on refill). */
+    int mode;          /* ZAP_HSTREAM_CL / _CHUNKED / _EOF / _DONE */
+    uint64_t cl_remain;    /* CL mode: decoded body bytes still owed. */
+    uint64_t chunk_remain; /* chunked mode: bytes left in the current chunk. */
+    int phase;             /* chunked sub-state: 0 size line, 1 data, 2 trailing CRLF */
+    int64_t read_timeout_ms;   /* per-park read timeout (server; 0 for the client). */
+    int64_t whole_deadline_ns; /* absolute whole-stream deadline (0 = none). */
+} ZapHttpStream;
 
 /* Read one chunk over an established SSL into `b`. Returns bytes read (0 = clean
  * EOF / closed), -1 on error, or -2 when a `timeout_ms > 0` read deadline elapses
@@ -3660,6 +3694,7 @@ static void *zap_http_do_once(const ZapStr *method, const char *url_cstr,
     resp->body = (const ZapStr *)bodyobj;
     resp->final_url = NULL; /* filled by the zap_http_do redirect wrapper */
     resp->chain = NULL;
+    resp->stream = 0; /* eager body: not a streaming response (#2366) */
     return resp;
 }
 
@@ -5309,6 +5344,7 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
     free(resp_headers);
     free(resp_body);
     resp->chain = chainlist;
+    resp->stream = 0; /* eager body (#2366) */
     return resp;
 }
 
@@ -5698,6 +5734,201 @@ void *zap_http_read_request(void *c_) {
     req->headers = (const ZapStr *)headers;
     req->body = (const ZapStr *)bodyobj;
     req->version = (const ZapStr *)version;
+    req->stream = 0; /* eager body (#2366) */
+    return req;
+}
+
+/* Copy a server connection handle's transport primitives into a `ZapHttpConn`
+ * (no GC handle held across a park). `read_timeout_ms` / `read_deadline_ms` are
+ * read from whichever of ZapSock / ZapTls it is. */
+static void zap_http_conn_from_handle(void *c_, ZapHttpConn *hc, int64_t *rt_ms, int64_t *rd_ms) {
+    memset(hc, 0, sizeof *hc);
+    if (((ZapConnHdr *)c_)->kind == ZAP_CONN_TLS) {
+        ZapTls *t = (ZapTls *)c_;
+        hc->tls = 1;
+        hc->fd = t->fd;
+        hc->pd = t->pd;
+        hc->ssl = t->ssl;
+        hc->ctx = NULL; /* owned by the ZapTls; the stream never frees it */
+        *rt_ms = t->read_timeout_ms;
+        *rd_ms = t->read_deadline_ms;
+    } else {
+        ZapSock *sk = (ZapSock *)c_;
+        hc->tls = 0;
+        hc->fd = sk->fd;
+        hc->pd = sk->pd;
+        *rt_ms = sk->read_timeout_ms;
+        *rd_ms = sk->read_deadline_ms;
+    }
+}
+
+/* http.read_request_stream(conn) -> request handle whose body is read on demand
+ * through `http.req_body_reader`, rather than buffered whole (#2366). Parses the
+ * request line + headers exactly like `http.read_request`, but hands the body
+ * (Content-Length or chunked) to a streaming backend borrowing the connection.
+ * The server still writes its response on the same connection, so the backend
+ * never closes it. */
+void *zap_http_read_request_stream(void *c_) {
+    ZapDynBuf b = {NULL, 0, 0};
+    size_t hlen = 0, body_off = 0;
+    int have_headers = 0;
+    int64_t rdl_ms = zap_conn_read_deadline_ms(c_);
+    int64_t whole_deadline_ns = (rdl_ms > 0) ? zap_deadline_after_ms(rdl_ms) : 0;
+    for (;;) {
+        if (zap_http_split(&b, &hlen, &body_off) == 0) {
+            have_headers = 1;
+            break;
+        }
+        if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
+            zap_dyn_free(&b);
+            zap_io_panic(-1, "http: request header section too large");
+        }
+        ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
+        if (r == -2 || r == -3) {
+            zap_dyn_free(&b);
+            zap_io_panic((int)r, "http: read failed");
+        }
+        if (r <= 0) {
+            break;
+        }
+    }
+    if (!have_headers) {
+        zap_dyn_free(&b);
+        zap_io_panic(-1, "http: incomplete request");
+    }
+
+    size_t rl_end = 0;
+    while (rl_end < hlen && b.buf[rl_end] != '\n') {
+        rl_end++;
+    }
+    size_t rl = rl_end;
+    if (rl > 0 && b.buf[rl - 1] == '\r') {
+        rl--;
+    }
+    size_t i = 0, mstart = 0;
+    while (i < rl && b.buf[i] != ' ') {
+        i++;
+    }
+    size_t mend = i;
+    while (i < rl && b.buf[i] == ' ') {
+        i++;
+    }
+    size_t pstart = i;
+    while (i < rl && b.buf[i] != ' ') {
+        i++;
+    }
+    size_t pend = i;
+    while (i < rl && b.buf[i] == ' ') {
+        i++;
+    }
+    size_t vstart = i;
+    while (i < rl && b.buf[i] != ' ') {
+        i++;
+    }
+    size_t vend = i;
+    while (i < rl && b.buf[i] == ' ') {
+        i++;
+    }
+    if (mend == mstart || pend == pstart || vend == vstart || i < rl) {
+        zap_dyn_free(&b);
+        zap_http_value_error("http: malformed request line");
+    }
+    {
+        const char *merr = zap_http_bad_method(b.buf + mstart, (int64_t)(mend - mstart));
+        if (merr) {
+            zap_dyn_free(&b);
+            zap_http_value_error(merr);
+        }
+        const char *uerr = zap_http_bad_url(b.buf + pstart, (int64_t)(pend - pstart));
+        if (uerr) {
+            zap_dyn_free(&b);
+            zap_http_value_error(uerr);
+        }
+    }
+    int http11 = 0;
+    {
+        const char *v = b.buf + vstart;
+        size_t vlen = vend - vstart;
+        int form_ok = (vlen == 8 && memcmp(v, "HTTP/", 5) == 0 && v[5] >= '0' && v[5] <= '9' &&
+                       v[6] == '.' && v[7] >= '0' && v[7] <= '9');
+        if (!form_ok) {
+            zap_dyn_free(&b);
+            zap_http_value_error("http: malformed request line");
+        }
+        if (v[5] != '0' && v[5] != '1') {
+            zap_dyn_free(&b);
+            zap_http_value_error("http: unsupported HTTP version");
+        }
+        http11 = (v[5] == '1' && v[7] == '1');
+    }
+    size_t hstart = (rl_end < hlen) ? rl_end + 1 : hlen;
+    size_t hblk_len = hlen > hstart ? hlen - hstart : 0;
+    int chunked = zap_http_hdr_has_token(b.buf + hstart, hblk_len, "Transfer-Encoding", "chunked");
+    int cl_count = zap_http_header_occurs(b.buf + hstart, hblk_len, "Content-Length");
+    if (cl_count > 1) {
+        zap_dyn_free(&b);
+        zap_http_value_error("http: multiple Content-Length headers");
+    }
+    if (chunked && cl_count > 0) {
+        zap_dyn_free(&b);
+        zap_http_value_error("http: Content-Length with Transfer-Encoding");
+    }
+    long clen = chunked ? -1 : zap_http_content_length(b.buf + hstart, hblk_len);
+    if (clen == -2) {
+        zap_dyn_free(&b);
+        zap_http_value_error("http: invalid Content-Length");
+    }
+    if (http11 && zap_http_hdr_has_token(b.buf + hstart, hblk_len, "Expect", "100-continue")) {
+        const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+        zap_http_srv_send_all(c_, cont, strlen(cont));
+    }
+
+    /* Build the streaming backend borrowing the server connection. */
+    ZapHttpStream *s = (ZapHttpStream *)calloc(1, sizeof *s);
+    if (!s) {
+        zap_dyn_free(&b);
+        zap_net_panic("http: out of memory");
+    }
+    int64_t rt_ms = 0, rd_ms = 0;
+    zap_http_conn_from_handle(c_, &s->hc, &rt_ms, &rd_ms);
+    s->owns_conn = 0;
+    s->read_timeout_ms = rt_ms;
+    s->whole_deadline_ns = whole_deadline_ns;
+    if (chunked) {
+        s->mode = ZAP_HSTREAM_CHUNKED;
+        s->phase = 0;
+    } else if (clen > 0) {
+        s->mode = ZAP_HSTREAM_CL;
+        s->cl_remain = (uint64_t)clen;
+    } else {
+        s->mode = ZAP_HSTREAM_DONE; /* no declared body */
+    }
+    size_t pre = (body_off < b.len) ? b.len - body_off : 0;
+    if (pre > 0 && s->mode != ZAP_HSTREAM_DONE) {
+        if (zap_dyn_reserve(&s->raw, pre) != 0) {
+            free(s);
+            zap_dyn_free(&b);
+            zap_net_panic("http: out of memory");
+        }
+        memcpy(s->raw.buf, b.buf + body_off, pre);
+        s->raw.len = pre;
+        s->raw.buf[pre] = '\0';
+    }
+
+    void *method = zap_str_new(b.buf + mstart, (int64_t)(mend - mstart));
+    void *path = zap_str_new(b.buf + pstart, (int64_t)(pend - pstart));
+    void *headers = zap_str_new(b.buf + hstart, (int64_t)hblk_len);
+    void *version = zap_str_new(b.buf + vstart, (int64_t)(vend - vstart));
+    zap_dyn_free(&b);
+    zap_check_cancel();
+
+    ZapHttpReq *req = (ZapHttpReq *)zap_obj(&zap_desc_httpreq);
+    req->method = (const ZapStr *)method;
+    req->path = (const ZapStr *)path;
+    req->headers = (const ZapStr *)headers;
+    req->body = (const ZapStr *)zap_str_new("", 0);
+    req->version = (const ZapStr *)version;
+    req->stream = (int64_t)(intptr_t)s;
     return req;
 }
 
@@ -6281,6 +6512,715 @@ void zap_http_respond(void *c_, int64_t status, void *body_) {
  * may override Content-Type, Content-Length and Connection stay server-owned. */
 void zap_http_respond_h(void *c_, int64_t status, void *body_, void *headers_) {
     zap_http_respond_do(c_, status, body_, headers_);
+}
+
+/* ===== pull-based streaming body reader / writer (zaplang-io/zap#2366) =======
+ *
+ * A `ZapHttpStream` is the non-GC backend behind an io CB-reader (os_fs.inc.c
+ * `zap_io_reader_new_cb`): it holds the transport (a `ZapHttpConn` copied by
+ * value, never a GC handle held across a park), a malloc'd `raw` window of
+ * transport bytes not yet de-framed, and an incremental Content-Length / chunked
+ * / read-to-EOF decoder. The io fill callback decodes the next body bytes on
+ * demand, so a large download is never held whole in memory — the whole point of
+ * #2366. The stream carries no GC pointer, matching the one-shot client's
+ * discipline, so parks inside the fill are safe. See
+ * decisions/stdlib/2366-http-streaming.md and
+ * decisions/runtime/2366-io-callback-reader.md. The `ZapHttpStream` struct itself
+ * is defined earlier (just after `ZapHttpConn`) so the server streaming request
+ * reader can build one. */
+
+/* Close the stream's transport exactly once (client-owned conns only). */
+static void zap_hstream_shutdown(ZapHttpStream *s) {
+    if (s->owns_conn && !s->closed && s->hc.fd >= 0) {
+        zap_httpconn_close(&s->hc);
+    }
+    s->closed = 1;
+}
+
+/* fin_cb: run once at EOF or explicit close. Frees the backend; closes the
+ * connection when the stream owns it. A borrowed server/in-memory conn is left
+ * open (the server still writes its response on it). */
+static void zap_hstream_fin(void *ctx_) {
+    ZapHttpStream *s = (ZapHttpStream *)ctx_;
+    zap_hstream_shutdown(s);
+    zap_dyn_free(&s->raw);
+    free(s);
+}
+
+/* Compact the consumed prefix and read one more block of raw transport bytes.
+ * Returns bytes read (0 = EOF), -1 error, -2/-3 a read-deadline timeout. */
+static ssize_t zap_hstream_raw_more(ZapHttpStream *s) {
+    if (s->raw_pos > 0) {
+        size_t rem = s->raw.len - s->raw_pos;
+        if (rem > 0) {
+            memmove(s->raw.buf, s->raw.buf + s->raw_pos, rem);
+        }
+        s->raw.len = rem;
+        s->raw_pos = 0;
+        if (s->raw.buf) {
+            s->raw.buf[s->raw.len] = '\0';
+        }
+    }
+    if (s->hc.fd < 0 && !s->hc.tls) {
+        return 0; /* in-memory body: no transport to refill from */
+    }
+    if (s->hc.tls) {
+        return zap_http_tls_fill(&s->raw, s->hc.ssl, s->hc.fd, s->hc.pd, s->read_timeout_ms,
+                                 s->whole_deadline_ns);
+    }
+    return zap_dyn_fill(&s->raw, s->hc.fd, s->hc.pd, s->read_timeout_ms, s->whole_deadline_ns);
+}
+
+/* Record a fault on the stream: mark it drained (so a later read returns EOF and
+ * the cbreader runs fin), close an owned transport, then raise. `kind`: 1 =
+ * io/timeout (code in `code`), 2 = HTTP protocol error. Never returns. */
+static void zap_hstream_fail(ZapHttpStream *s, int kind, int code, const char *msg) {
+    s->mode = ZAP_HSTREAM_DONE;
+    zap_hstream_shutdown(s);
+    if (kind == 2) {
+        zap_http_proto_panic(msg);
+    } else {
+        zap_io_panic(code, msg);
+    }
+}
+
+/* Read one CRLF-terminated line's length (bytes before the CRLF) at raw_pos,
+ * refilling as needed and bounding it to ZAP_HTTP_MAX_LINE_BYTES. On success
+ * returns the line length and the CRLF is known to sit at raw_pos+len. Raises on
+ * an over-long line or EOF before a CRLF. */
+static size_t zap_hstream_line(ZapHttpStream *s) {
+    for (;;) {
+        const char *crlf = zap_memfind(s->raw.buf + s->raw_pos, s->raw.len - s->raw_pos, "\r\n", 2);
+        if (crlf) {
+            return (size_t)(crlf - (s->raw.buf + s->raw_pos));
+        }
+        if (s->raw.len - s->raw_pos > ZAP_HTTP_MAX_LINE_BYTES) {
+            zap_hstream_fail(s, 2, -1, "http: chunk size line too large");
+        }
+        ssize_t r = zap_hstream_raw_more(s);
+        if (r == -2 || r == -3) {
+            zap_hstream_fail(s, 1, (int)r, "http: read timed out");
+        }
+        if (r <= 0) {
+            zap_hstream_fail(s, 2, -1, "http: malformed chunked body");
+        }
+    }
+}
+
+/* io fill callback: decode up to `cap` body bytes into `dst`, returning the
+ * count (0 at end-of-body). Pulls transport bytes on demand via raw_more; never
+ * allocates a GC object (os_fs.inc.c requires this of a cb reader). */
+static ssize_t zap_http_stream_fill(void *ctx_, char *dst, size_t cap) {
+    ZapHttpStream *s = (ZapHttpStream *)ctx_;
+    size_t produced = 0;
+    while (produced < cap && s->mode != ZAP_HSTREAM_DONE) {
+        if (s->mode == ZAP_HSTREAM_CL) {
+            if (s->cl_remain == 0) {
+                s->mode = ZAP_HSTREAM_DONE;
+                break;
+            }
+            size_t avail = s->raw.len - s->raw_pos;
+            if (avail == 0) {
+                ssize_t r = zap_hstream_raw_more(s);
+                if (r == -2 || r == -3) {
+                    zap_hstream_fail(s, 1, (int)r, "http: read timed out");
+                }
+                if (r == 0) {
+                    zap_hstream_fail(s, 2, -1, "http: truncated response body");
+                }
+                if (r < 0) {
+                    zap_hstream_fail(s, 1, -1, "http: read failed");
+                }
+                continue;
+            }
+            size_t take = avail;
+            if (take > cap - produced) {
+                take = cap - produced;
+            }
+            if ((uint64_t)take > s->cl_remain) {
+                take = (size_t)s->cl_remain;
+            }
+            memcpy(dst + produced, s->raw.buf + s->raw_pos, take);
+            produced += take;
+            s->raw_pos += take;
+            s->cl_remain -= take;
+        } else if (s->mode == ZAP_HSTREAM_EOF) {
+            size_t avail = s->raw.len - s->raw_pos;
+            if (avail == 0) {
+                ssize_t r = zap_hstream_raw_more(s);
+                if (r == -2 || r == -3) {
+                    zap_hstream_fail(s, 1, (int)r, "http: read timed out");
+                }
+                if (r == 0) {
+                    s->mode = ZAP_HSTREAM_DONE;
+                    break;
+                }
+                if (r < 0) {
+                    zap_hstream_fail(s, 1, -1, "http: read failed");
+                }
+                continue;
+            }
+            size_t take = avail;
+            if (take > cap - produced) {
+                take = cap - produced;
+            }
+            memcpy(dst + produced, s->raw.buf + s->raw_pos, take);
+            produced += take;
+            s->raw_pos += take;
+        } else { /* ZAP_HSTREAM_CHUNKED */
+            if (s->phase == 1) {
+                if (s->chunk_remain == 0) {
+                    s->phase = 2;
+                    continue;
+                }
+                size_t avail = s->raw.len - s->raw_pos;
+                if (avail == 0) {
+                    ssize_t r = zap_hstream_raw_more(s);
+                    if (r == -2 || r == -3) {
+                        zap_hstream_fail(s, 1, (int)r, "http: read timed out");
+                    }
+                    if (r <= 0) {
+                        zap_hstream_fail(s, 2, -1, "http: truncated chunked body");
+                    }
+                    continue;
+                }
+                size_t take = avail;
+                if (take > cap - produced) {
+                    take = cap - produced;
+                }
+                if ((uint64_t)take > s->chunk_remain) {
+                    take = (size_t)s->chunk_remain;
+                }
+                memcpy(dst + produced, s->raw.buf + s->raw_pos, take);
+                produced += take;
+                s->raw_pos += take;
+                s->chunk_remain -= take;
+            } else if (s->phase == 2) {
+                /* consume the CRLF that terminates a chunk's data */
+                while (s->raw.len - s->raw_pos < 2) {
+                    ssize_t r = zap_hstream_raw_more(s);
+                    if (r == -2 || r == -3) {
+                        zap_hstream_fail(s, 1, (int)r, "http: read timed out");
+                    }
+                    if (r <= 0) {
+                        zap_hstream_fail(s, 2, -1, "http: malformed chunked body");
+                    }
+                }
+                if (s->raw.buf[s->raw_pos] != '\r' || s->raw.buf[s->raw_pos + 1] != '\n') {
+                    zap_hstream_fail(s, 2, -1, "http: malformed chunked body");
+                }
+                s->raw_pos += 2;
+                s->phase = 0;
+            } else { /* phase 0: a chunk-size line */
+                size_t line = zap_hstream_line(s);
+                uint64_t csize = 0;
+                if (!zap_http_parse_chunk_size(s->raw.buf + s->raw_pos, line, &csize)) {
+                    zap_hstream_fail(s, 2, -1, "http: malformed chunked body");
+                }
+                s->raw_pos += line + 2; /* size line + CRLF */
+                if (csize == 0) {
+                    /* final chunk: drain optional trailer lines up to the blank
+                     * line, then finish. */
+                    for (;;) {
+                        size_t tl = zap_hstream_line(s);
+                        s->raw_pos += tl + 2;
+                        if (tl == 0) {
+                            break; /* blank line ends the trailer */
+                        }
+                    }
+                    s->mode = ZAP_HSTREAM_DONE;
+                    break;
+                }
+                if (csize > (uint64_t)(SIZE_MAX / 2)) {
+                    zap_hstream_fail(s, 2, -1, "http: chunk size too large");
+                }
+                s->chunk_remain = csize;
+                s->phase = 1;
+            }
+        }
+    }
+    return (ssize_t)produced;
+}
+
+/* Build an in-memory stream backend over an already-materialized body buffer, so
+ * `http.body_reader` / `http.req_body_reader` compose with io even on an eagerly
+ * read response/request (the body is simply replayed through the reader). */
+static ZapHttpStream *zap_hstream_new_memory(const ZapStr *body) {
+    ZapHttpStream *s = (ZapHttpStream *)calloc(1, sizeof *s);
+    if (!s) {
+        zap_sys_oom("http.body_reader");
+    }
+    s->hc.fd = -1;
+    s->owns_conn = 0;
+    s->mode = ZAP_HSTREAM_CL;
+    size_t n = (body && body->len > 0) ? (size_t)body->len : 0;
+    s->cl_remain = n;
+    if (n) {
+        if (zap_dyn_reserve(&s->raw, n) != 0) {
+            free(s);
+            zap_sys_oom("http.body_reader");
+        }
+        memcpy(s->raw.buf, body->data, n);
+        s->raw.len = n;
+        s->raw.buf[n] = '\0';
+    }
+    return s;
+}
+
+/* Read the response status line + header block off `hc` (leaving the body
+ * unread), decide the framing, and build the streaming backend. Follows the same
+ * robustness bounds and 1xx handling as `zap_http_read_one`. Raises (closing hc)
+ * on a protocol fault. On return *out_stream owns hc. */
+static void zap_http_stream_begin(ZapHttpConn *hc, const char *method, ZapHttpStream **out_stream,
+                                  long *out_status, char **out_headers, size_t *out_headers_len) {
+    ZapDynBuf b = {NULL, 0, 0};
+    size_t hlen = 0, body_off = 0;
+restart:
+    for (;;) {
+        if (b.len > 0 && zap_http_split(&b, &hlen, &body_off) == 0) {
+            break;
+        }
+        if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
+            zap_dyn_free(&b);
+            zap_httpconn_close(hc);
+            zap_http_proto_panic("http: response header section too large");
+        }
+        ssize_t r = zap_httpconn_fill(hc, &b);
+        if (r == -2 || r == -3) {
+            zap_dyn_free(&b);
+            zap_httpconn_close(hc);
+            zap_io_panic((int)r, "http: read timed out");
+        }
+        if (r == 0) {
+            zap_dyn_free(&b);
+            zap_httpconn_close(hc);
+            zap_http_proto_panic(b.len == 0 ? "http: remote closed before sending a response"
+                                            : "http: incomplete response");
+        }
+        if (r < 0) {
+            zap_dyn_free(&b);
+            zap_httpconn_close(hc);
+            zap_io_panic((int)r, "http: read failed");
+        }
+    }
+
+    long status = 0;
+    size_t sp = 0;
+    while (sp < hlen && b.buf[sp] != ' ') {
+        sp++;
+    }
+    sp++;
+    while (sp < hlen && b.buf[sp] >= '0' && b.buf[sp] <= '9') {
+        status = status * 10 + (b.buf[sp] - '0');
+        sp++;
+    }
+    size_t hstart = 0;
+    while (hstart < hlen && b.buf[hstart] != '\n') {
+        hstart++;
+    }
+    if (hstart < hlen) {
+        hstart++;
+    }
+    const char *hblk = b.buf + hstart;
+    size_t hblk_len = hlen > hstart ? hlen - hstart : 0;
+    if (!(hlen >= 5 && memcmp(b.buf, "HTTP/", 5) == 0) || status < 100 || status > 999) {
+        zap_dyn_free(&b);
+        zap_httpconn_close(hc);
+        zap_http_proto_panic("http: invalid status line");
+    }
+    /* interim 1xx (except 101): discard and read the next response. */
+    if (status >= 100 && status < 200 && status != 101) {
+        if (body_off > 0 && body_off <= b.len) {
+            memmove(b.buf, b.buf + body_off, b.len - body_off);
+            b.len -= body_off;
+            if (b.buf) {
+                b.buf[b.len] = '\0';
+            }
+        }
+        goto restart;
+    }
+    int bodiless = zap_http_method_is(method, "HEAD") || status == 204 || status == 304;
+    int chunked = zap_http_hdr_has_token(hblk, hblk_len, "Transfer-Encoding", "chunked");
+    long clen = chunked ? -1 : zap_http_content_length(hblk, hblk_len);
+    if (!bodiless && clen == -2) {
+        zap_dyn_free(&b);
+        zap_httpconn_close(hc);
+        zap_http_proto_panic("http: invalid Content-Length");
+    }
+
+    /* Copy the header block out before freeing b. */
+    char *headers = (char *)malloc(hblk_len ? hblk_len : 1);
+    if (!headers) {
+        zap_dyn_free(&b);
+        zap_httpconn_close(hc);
+        zap_net_panic("http: out of memory");
+    }
+    memcpy(headers, hblk, hblk_len);
+
+    ZapHttpStream *s = (ZapHttpStream *)calloc(1, sizeof *s);
+    if (!s) {
+        free(headers);
+        zap_dyn_free(&b);
+        zap_httpconn_close(hc);
+        zap_net_panic("http: out of memory");
+    }
+    s->hc = *hc;
+    s->owns_conn = 1;
+    s->whole_deadline_ns = hc->deadline_ns;
+    s->read_timeout_ms = 0;
+    if (bodiless) {
+        s->mode = ZAP_HSTREAM_DONE;
+    } else if (chunked) {
+        s->mode = ZAP_HSTREAM_CHUNKED;
+        s->phase = 0;
+    } else if (clen >= 0) {
+        s->mode = ZAP_HSTREAM_CL;
+        s->cl_remain = (uint64_t)clen;
+    } else {
+        s->mode = ZAP_HSTREAM_EOF;
+    }
+    /* Seed raw with the bytes already read past the headers (the body prefix). */
+    size_t pre = (body_off < b.len) ? b.len - body_off : 0;
+    if (pre > 0 && !bodiless) {
+        if (zap_dyn_reserve(&s->raw, pre) != 0) {
+            free(s);
+            free(headers);
+            zap_dyn_free(&b);
+            zap_httpconn_close(hc);
+            zap_net_panic("http: out of memory");
+        }
+        memcpy(s->raw.buf, b.buf + body_off, pre);
+        s->raw.len = pre;
+        s->raw.buf[pre] = '\0';
+    }
+    zap_dyn_free(&b);
+    *out_stream = s;
+    *out_status = status;
+    *out_headers = headers;
+    *out_headers_len = hblk_len;
+}
+
+/* http.stream(method, url, body, headers, timeout) -> streaming response handle.
+ * Sends the request (Connection: close — the streaming client does not pool),
+ * reads only the status + headers, and returns a response whose body is read on
+ * demand through `http.body_reader`. Does NOT follow redirects (a 3xx is returned
+ * as-is); `http.status`/`http.header`/`http.headers` work exactly as on an eager
+ * response. */
+static void *zap_http_stream_do(const ZapStr *method, void *url_, void *body_, void *headers_,
+                                int64_t timeout_ms) {
+    const ZapStr *u0 = (const ZapStr *)url_;
+    const ZapStr *m0 = method;
+    const ZapStr *bodyArg = (const ZapStr *)body_;
+    const ZapDict *hdrs = (const ZapDict *)headers_;
+    {
+        const char *err = zap_http_bad_method(m0->data, m0->len);
+        if (!err) {
+            err = zap_http_bad_url(u0->data, u0->len);
+        }
+        if (!err) {
+            err = zap_http_bad_headers(hdrs);
+        }
+        if (err) {
+            zap_http_value_error(err);
+        }
+    }
+    char *mz = zap_net_dupz(m0);
+    char *urlz = zap_net_dupz(u0);
+    if (!mz || !urlz) {
+        free(mz);
+        free(urlz);
+        zap_net_panic("http: out of memory");
+    }
+    ZapHttpUrl u;
+    int pr = zap_http_url_parse(urlz, &u);
+    if (pr != 0) {
+        free(mz);
+        free(urlz);
+        if (pr == -2) {
+            zap_http_value_error("http: invalid URL");
+        }
+        zap_net_panic("http: out of memory");
+    }
+    int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
+    ZapHttpConn hc;
+    zap_http_dial(&u, deadline_ns, NULL, 1, &hc);
+    int sent =
+        zap_http_send_req(&hc, mz, &u, bodyArg, hdrs, 0 /*suppress_ctype*/, 0 /*strip*/, 1 /*close*/);
+    if (sent < 0) {
+        zap_httpconn_close(&hc);
+        zap_http_url_free(&u);
+        free(mz);
+        free(urlz);
+        if (sent == -3) {
+            zap_io_panic(-3, "http: request send cancelled");
+        } else if (sent == -2) {
+            zap_io_panic(-2, "http: request send timed out");
+        }
+        zap_net_panic("http: send failed");
+    }
+    ZapHttpStream *s = NULL;
+    long status = 0;
+    char *hdr = NULL;
+    size_t hdr_len = 0;
+    zap_http_stream_begin(&hc, mz, &s, &status, &hdr, &hdr_len);
+    zap_http_url_free(&u);
+    free(mz);
+
+    void *headers = zap_str_new(hdr ? hdr : "", (int64_t)hdr_len);
+    free(hdr);
+    void *final_url = zap_str_new(urlz, (int64_t)strlen(urlz));
+    free(urlz);
+    void *chain = zap_list_new();
+
+    ZapHttpResp *resp = (ZapHttpResp *)zap_obj(&zap_desc_httpresp);
+    resp->status = (int64_t)status;
+    resp->headers = (const ZapStr *)headers;
+    resp->body = (const ZapStr *)zap_str_new("", 0);
+    resp->final_url = (const ZapStr *)final_url;
+    resp->chain = chain;
+    resp->stream = (int64_t)(intptr_t)s;
+    return resp;
+}
+
+void *zap_http_stream(void *method_, void *url_, void *body_) {
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, NULL, 0);
+}
+void *zap_http_stream_h(void *method_, void *url_, void *body_, void *headers_) {
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, 0);
+}
+void *zap_http_stream_ht(void *method_, void *url_, void *body_, void *headers_, int64_t timeout_ms) {
+    return zap_http_stream_do((const ZapStr *)method_, url_, body_, headers_, timeout_ms);
+}
+
+/* Build and send the request head for a chunked upload (Transfer-Encoding:
+ * chunked, Connection: close, no Content-Length). Mirrors zap_http_send_req's
+ * Host derivation and caller-header emission, but drops the body and any
+ * caller Content-Length / Transfer-Encoding. Returns 0 or a negative transport
+ * status. */
+static int zap_http_send_req_chunked_head(ZapHttpConn *hc, const char *method, const ZapHttpUrl *u,
+                                           const ZapDict *hdrs) {
+    size_t hdrbytes = 0;
+    int caller_content_type = 0;
+    const ZapStr *caller_host = NULL;
+    if (hdrs) {
+        for (int64_t e = 0; e < hdrs->cap; e++) {
+            if (zap_d_tags(hdrs)[e] < 2) {
+                continue;
+            }
+            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
+            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
+            if (zap_http_name_eq(name, "Host")) {
+                caller_host = val;
+            }
+            if (zap_http_hdr_managed(name) || zap_http_name_eq(name, "Transfer-Encoding")) {
+                continue;
+            }
+            if (zap_http_name_eq(name, "Content-Type")) {
+                caller_content_type = 1;
+            }
+            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
+            hdrbytes += nl + vl + 4;
+        }
+    }
+    size_t caller_host_len =
+        caller_host ? (size_t)(caller_host->len < 0 ? 0 : caller_host->len) : 0;
+    size_t reqcap =
+        strlen(method) + strlen(u->target) + strlen(u->host) + caller_host_len + hdrbytes + 512;
+    char *req = (char *)malloc(reqcap);
+    if (!req) {
+        zap_net_panic("http: out of memory");
+        return -1;
+    }
+    int hdr = snprintf(req, reqcap, "%s %s HTTP/1.1\r\n", method, u->target);
+    if (caller_host) {
+        hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %.*s\r\n", (int)caller_host_len,
+                        caller_host->data);
+    } else if (u->is_ipv6) {
+        hdr += u->default_port
+                   ? snprintf(req + hdr, reqcap - (size_t)hdr, "Host: [%s]\r\n", u->host)
+                   : snprintf(req + hdr, reqcap - (size_t)hdr, "Host: [%s]:%ld\r\n", u->host,
+                              u->port);
+    } else {
+        hdr += u->default_port
+                   ? snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %s\r\n", u->host)
+                   : snprintf(req + hdr, reqcap - (size_t)hdr, "Host: %s:%ld\r\n", u->host,
+                              u->port);
+    }
+    hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Connection: close\r\n");
+    hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "Transfer-Encoding: chunked\r\n");
+    if (!caller_content_type) {
+        hdr += snprintf(req + hdr, reqcap - (size_t)hdr,
+                        "Content-Type: application/octet-stream\r\n");
+    }
+    if (hdrs) {
+        for (int64_t e = 0; e < hdrs->cap; e++) {
+            if (zap_d_tags(hdrs)[e] < 2) {
+                continue;
+            }
+            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
+            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
+            if (zap_http_hdr_managed(name) || zap_http_name_eq(name, "Transfer-Encoding")) {
+                continue;
+            }
+            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
+            hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl, name->data,
+                            (int)vl, val->data);
+        }
+    }
+    hdr += snprintf(req + hdr, reqcap - (size_t)hdr, "\r\n");
+    int sent = zap_httpconn_send_all(hc, req, (size_t)hdr);
+    free(req);
+    return sent;
+}
+
+/* http.request_from(method, url, body_reader, headers, timeout) -> response.
+ * Streams the request body as HTTP/1.1 chunked transfer, pulling it from an io
+ * reader handle (e.g. a file opened with io.reader) so a large upload is never
+ * held whole in memory (#2366). Reads the single response eagerly (Connection:
+ * close). The pull uses zap_io_readn_into, which allocates no Zap object, so the
+ * reader handle is never moved across a send park. */
+static void *zap_http_request_from_do(const ZapStr *method, void *url_, void *reader_,
+                                      void *headers_, int64_t timeout_ms) {
+    const ZapStr *m0 = method;
+    const ZapStr *u0 = (const ZapStr *)url_;
+    const ZapDict *hdrs = (const ZapDict *)headers_;
+    {
+        const char *err = zap_http_bad_method(m0->data, m0->len);
+        if (!err) {
+            err = zap_http_bad_url(u0->data, u0->len);
+        }
+        if (!err) {
+            err = zap_http_bad_headers(hdrs);
+        }
+        if (err) {
+            zap_http_value_error(err);
+        }
+    }
+    char *mz = zap_net_dupz(m0);
+    char *urlz = zap_net_dupz(u0);
+    if (!mz || !urlz) {
+        free(mz);
+        free(urlz);
+        zap_net_panic("http: out of memory");
+    }
+    ZapHttpUrl u;
+    int pr = zap_http_url_parse(urlz, &u);
+    free(urlz);
+    if (pr != 0) {
+        free(mz);
+        if (pr == -2) {
+            zap_http_value_error("http: invalid URL");
+        }
+        zap_net_panic("http: out of memory");
+    }
+    int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
+    ZapHttpConn hc;
+    zap_http_dial(&u, deadline_ns, NULL, 1, &hc);
+    int sent = zap_http_send_req_chunked_head(&hc, mz, &u, hdrs);
+    if (sent < 0) {
+        zap_httpconn_close(&hc);
+        zap_http_url_free(&u);
+        free(mz);
+        zap_net_panic("http: send failed");
+    }
+    /* Pump the body as chunks. `buf` holds raw bytes pulled from the reader;
+     * `frame` holds one wire chunk "<hexsize>\r\n<data>\r\n". No GC object is
+     * allocated in the loop, so `reader_` never moves. */
+    char buf[8192];
+    char frame[8192 + 32];
+    for (;;) {
+        int64_t n = zap_io_readn_into(reader_, buf, (int64_t)sizeof buf);
+        if (n <= 0) {
+            break;
+        }
+        int h = snprintf(frame, sizeof frame, "%llx\r\n", (unsigned long long)n);
+        memcpy(frame + h, buf, (size_t)n);
+        h += (int)n;
+        frame[h++] = '\r';
+        frame[h++] = '\n';
+        if (zap_httpconn_send_all(&hc, frame, (size_t)h) < 0) {
+            zap_httpconn_close(&hc);
+            zap_http_url_free(&u);
+            free(mz);
+            zap_net_panic("http: send failed");
+        }
+    }
+    if (zap_httpconn_send_all(&hc, "0\r\n\r\n", 5) < 0) {
+        zap_httpconn_close(&hc);
+        zap_http_url_free(&u);
+        free(mz);
+        zap_net_panic("http: send failed");
+    }
+
+    long status = 0;
+    char *rhdr = NULL, *rbody = NULL;
+    size_t rhdr_len = 0, rbody_len = 0;
+    int reusable = 0;
+    int rc = zap_http_read_one(&hc, mz, 0, &status, &rhdr, &rhdr_len, &rbody, &rbody_len, &reusable);
+    zap_httpconn_close(&hc);
+    zap_http_url_free(&u);
+    free(mz);
+    if (rc == 1) {
+        zap_http_proto_panic("http: remote closed before sending a response");
+    }
+    void *headers = zap_str_new(rhdr ? rhdr : "", (int64_t)rhdr_len);
+    void *bodyobj = zap_str_new(rbody ? rbody : "", (int64_t)rbody_len);
+    free(rhdr);
+    free(rbody);
+    ZapHttpResp *resp = (ZapHttpResp *)zap_obj(&zap_desc_httpresp);
+    resp->status = (int64_t)status;
+    resp->headers = (const ZapStr *)headers;
+    resp->body = (const ZapStr *)bodyobj;
+    resp->final_url = (const ZapStr *)zap_str_new(u0->data, u0->len);
+    resp->chain = zap_list_new();
+    resp->stream = 0;
+    return resp;
+}
+
+void *zap_http_request_from(void *method_, void *url_, void *reader_) {
+    return zap_http_request_from_do((const ZapStr *)method_, url_, reader_, NULL, 0);
+}
+void *zap_http_request_from_h(void *method_, void *url_, void *reader_, void *headers_) {
+    return zap_http_request_from_do((const ZapStr *)method_, url_, reader_, headers_, 0);
+}
+void *zap_http_request_from_ht(void *method_, void *url_, void *reader_, void *headers_,
+                               int64_t timeout_ms) {
+    return zap_http_request_from_do((const ZapStr *)method_, url_, reader_, headers_, timeout_ms);
+}
+
+/* http.body_reader(resp) -> io reader over the response body. On a streaming
+ * response it hands over the deferred stream backend (consumed once); on an
+ * eager response it replays the already-read body through an in-memory backend,
+ * so the call always composes with io.readn / io.readall / io.readline /
+ * io.lines. */
+void *zap_http_body_reader(void *resp_) {
+    ZapHttpResp *resp = (ZapHttpResp *)resp_;
+    ZapHttpStream *s;
+    if (resp->stream != 0) {
+        s = (ZapHttpStream *)(intptr_t)resp->stream;
+        resp->stream = 0; /* transferred to the reader (one reader per response) */
+    } else {
+        s = zap_hstream_new_memory(resp->body);
+    }
+    return zap_io_reader_new_cb(zap_http_stream_fill, zap_hstream_fin, s);
+}
+
+/* http.req_body_reader(req) -> io reader over the request body (server side).
+ * Streaming requests (`http.read_request_stream`) defer the body; an eagerly
+ * read request replays its buffered body. The server borrows the connection, so
+ * the reader never closes it. */
+void *zap_http_req_body_reader(void *req_) {
+    ZapHttpReq *req = (ZapHttpReq *)req_;
+    ZapHttpStream *s;
+    if (req->stream != 0) {
+        s = (ZapHttpStream *)(intptr_t)req->stream;
+        req->stream = 0;
+    } else {
+        s = zap_hstream_new_memory(req->body);
+    }
+    return zap_io_reader_new_cb(zap_http_stream_fill, zap_hstream_fin, s);
 }
 #endif /* !ZAP_NO_OPENSSL — end TLS transport + http client/server (#853) */
 

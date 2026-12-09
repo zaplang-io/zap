@@ -154,4 +154,40 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), p.into(), p.into()],
         None,
     );
+    // streaming (#2366): `stream` / `request_from` mirror the `_h`/`_ht` arity
+    // forms of `request`; the readers and the server streaming request reader are
+    // single-handle. All handles flow as `ptr`.
+    cg.declare_rt(
+        "zap_http_stream",
+        &[p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_stream_h",
+        &[p.into(), p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_stream_ht",
+        &[p.into(), p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_request_from",
+        &[p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_request_from_h",
+        &[p.into(), p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_request_from_ht",
+        &[p.into(), p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_http_body_reader", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_http_read_request_stream", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_http_req_body_reader", &[p.into()], Some(p.into()));
 }

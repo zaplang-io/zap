@@ -331,6 +331,53 @@ fn http_request_headers_and_timeout() {
     ));
 }
 
+// Streaming verbs (#2366) mirror `request`'s keyword surface: `headers` is the
+// interior optional, `timeout` the trailing optional.
+#[test]
+fn http_stream_timeout_only() {
+    assert_ok(&prog(
+        "    auto r = http.stream(\"GET\", \"http://x\", \"\", timeout=1000)\n",
+    ));
+}
+
+#[test]
+fn http_stream_headers_and_timeout() {
+    assert_ok(&prog(
+        "    auto h = {\"a\": \"b\"}\n    auto r = http.stream(\"GET\", \"http://x\", \"\", h, timeout=1000)\n",
+    ));
+}
+
+#[test]
+fn http_stream_headers_by_keyword() {
+    assert_ok(&prog(
+        "    auto h = {\"a\": \"b\"}\n    auto r = http.stream(\"GET\", \"http://x\", \"\", headers=h)\n",
+    ));
+}
+
+#[test]
+fn http_request_from_timeout_only() {
+    // `body_reader` (a reader handle, bytes) is positional; `timeout` by keyword
+    // with the interior `headers` omitted.
+    assert_ok(&prog(
+        "    auto rd = io.reader(0)\n    auto r = http.request_from(\"POST\", \"http://x\", rd, timeout=1000)\n",
+    ));
+}
+
+#[test]
+fn http_request_from_headers_and_timeout() {
+    assert_ok(&prog(
+        "    auto rd = io.reader(0)\n    auto h = {\"a\": \"b\"}\n    auto r = http.request_from(\"POST\", \"http://x\", rd, h, timeout=1000)\n",
+    ));
+}
+
+#[test]
+fn http_stream_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto r = http.stream(\"GET\", \"http://x\", \"\", bogus=5)\n"),
+        "ZAP4023",
+    );
+}
+
 #[test]
 fn http_get_too_many_args_rejected() {
     // url + headers + timeout is the max (3); a 4th positional is an arity error.
