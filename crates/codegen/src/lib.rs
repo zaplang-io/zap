@@ -4240,25 +4240,23 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[p.into(), i.into(), i.into()],
             Some(p.into()),
         );
-        // FFT (#929), PocketFFT-backed. The c2c transforms and rfft take
-        // (array, norm); irfft takes (array, n, norm); the freq helpers take
-        // (n, d). All return an array pointer (complex, except irfft/freq -> f64).
-        for name in [
-            "zap_fft_fft",
-            "zap_fft_ifft",
-            "zap_fft_fft2",
-            "zap_fft_ifft2",
-            "zap_fft_fftn",
-            "zap_fft_ifftn",
-            "zap_fft_rfft",
-        ] {
-            self.declare_rt(name, &[p.into(), i.into()], Some(p.into()));
-        }
+        // FFT transform seams take an array, axis and length controls, and mode words.
         self.declare_rt(
-            "zap_fft_irfft",
-            &[p.into(), i.into(), i.into()],
+            "zap_fft_1d",
+            &[p.into(), i.into(), i.into(), i.into(), i.into(), i.into()],
             Some(p.into()),
         );
+        self.declare_rt(
+            "zap_fft_nd",
+            &[p.into(), p.into(), p.into(), i.into(), i.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_fft_shift",
+            &[p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt("zap_fft_norm", &[p.into()], Some(i.into()));
         self.declare_rt("zap_fft_fftfreq", &[i.into(), f.into()], Some(p.into()));
         self.declare_rt("zap_fft_rfftfreq", &[i.into(), f.into()], Some(p.into()));
         // Shape ops (#511, D-0174): transpose/flatten/reshape (views or copies)

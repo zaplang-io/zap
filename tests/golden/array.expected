@@ -75,11 +75,30 @@ fft (1+0j) (1+0j) (1+0j) (1+0j)
 fftc (4+0j) (0+0j)
 ifft (1+0j) (0+0j) (0+0j) (0+0j)
 ortho (0.5+0j) (0.5+0j)
+fft arguments True True True
+fft invalid norm
 rfft 3 (1+0j) (1+0j)
 irfft 1.0 0.0 1
+irfft resize True True True
+irfft invalid length 0
+irfft invalid length -3
+rfft empty
+fft zero spacing
 freq 0.0 0.25 -0.5 -0.25
 rfreq 0.0 0.25 0.5 3
 fft2 (1+0j) (1+0j)
+fft axis resize True True True True True
+fft strided views True True
+fft empty axes True (6+0j)
+fft shape True True True True
+fft axis out of range
+fft shape mismatch
+fft shape invalid size
+fft real nd True True True True True
+fft Hermitian True True True True
+fft shifts True True True True True
+fft shift axis out of range
+fft real empty axes
 == case: array_linalg ==
 det -2.0
 detd 8.0

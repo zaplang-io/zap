@@ -698,6 +698,11 @@ a `with` statement, where OpenSSL state belongs to the opening coroutine and
 is released when the block exits.
 [Scoped digest decision](../decisions/stdlib/795-scoped-digests.md).
 
+The experimental `fft` module follows the
+[FFT parity decision](../decisions/stdlib/2141-fft-parity.md). Its typed
+arrays, shape defaults, and catchable runtime errors are specified in
+[SPEC §15](../SPEC.md#15-numeric-arrays-d-0011).
+
 [Random parity decision](../decisions/stdlib/1814-random-parity.md) records the
 stable scalar API, independent instances, and typed NumPy handle. Seed
 reproducibility applies within the same Zap version. Opaque state snapshots

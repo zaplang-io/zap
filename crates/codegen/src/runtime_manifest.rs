@@ -207,6 +207,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/fft.inc.c",
+        text: include_str!("runtime/fft.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/bisect.inc.c",
         text: include_str!("runtime/bisect.inc.c"),
         in_tu: true,

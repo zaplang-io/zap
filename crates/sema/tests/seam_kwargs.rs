@@ -4581,3 +4581,170 @@ fn random_instance_methods_share_module_signatures() {
         );
     }
 }
+
+fn fft_program(call: &str) -> String {
+    prog(&format!(
+        "    auto a = array[f64]([1.0, 0.0])\n    str mode = \"ortho\"\n    auto result = fft.{call}\n"
+    ))
+}
+
+#[test]
+fn fft_binds_names_and_normalization() {
+    for call in [
+        "fft(norm=mode, a=a)",
+        "ifft(a, None)",
+        "fft2(a=a, norm=\"backward\")",
+        "ifft2(a, norm=\"forward\")",
+        "fftn(a=a)",
+        "ifftn(norm=None, a=a)",
+        "rfft(a, norm=\"ortho\")",
+        "irfft(norm=mode, a=a)",
+        "irfft(a, 2, norm=\"ortho\")",
+        "fftfreq(d=0.5, n=4)",
+        "rfftfreq(4, 0.5)",
+    ] {
+        assert_ok(&fft_program(call));
+    }
+}
+
+#[test]
+fn fft_rejects_invalid_bindings_at_the_call_site() {
+    for (call, code) in [
+        ("fft(a, nrom=\"ortho\")", "ZAP4023"),
+        ("rfftfreq(4, spacing=0.5)", "ZAP4023"),
+        ("fft(a, a=a)", "ZAP4023"),
+        ("fft(a, norm=None, norm=None)", "ZAP4023"),
+        ("fft(norm=\"ortho\")", "ZAP4025"),
+        ("fftfreq()", "ZAP4025"),
+        ("fftfreq(4, 1.0, 2)", "ZAP4025"),
+        ("fftn(a, norm=\"orto\")", "ZAP4024"),
+        ("rfft(a, norm=3)", "ZAP4024"),
+    ] {
+        let (errors, parse, lex) = check_str(&fft_program(call));
+        assert!(
+            parse.is_empty() && lex.is_empty(),
+            "{call}: {parse:?} {lex:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code.to_string() == code && e.span.end > e.span.start),
+            "{call}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn fft_checks_array_length_and_spacing_types() {
+    for call in [
+        "fft([1.0, 2.0])",
+        "ifft(5)",
+        "fft2(\"abc\")",
+        "ifft2(None)",
+        "fftn((1.0, 2.0))",
+        "ifftn(False)",
+        "rfft(array[f64]([1.0]), norm=b\"ortho\")",
+        "irfft(a, n=4.7)",
+        "irfft(a, n=uint64(4))",
+        "fftfreq(uint64(4))",
+        "fftfreq(4.7)",
+        "rfftfreq(n=\"4\")",
+        "fftfreq(None)",
+        "rfftfreq(4, d=complex(1.0))",
+        "fftfreq(4, d=None)",
+    ] {
+        assert_code(&fft_program(call), "ZAP4024");
+    }
+    for dtype in [
+        "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "complex",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto a = array[{dtype}]([])\n    auto x = fft.fft(a)\n    auto y = fft.irfft(x, n=None)\n"
+        )));
+    }
+    assert_ok(&fft_program("fftfreq(n=uint32(4), d=int16(2))"));
+}
+
+#[test]
+fn fft_binds_transform_shape_and_checks_axis_types() {
+    for call in [
+        "fft(a, 4, -1, None)",
+        "ifft(axis=0, a=a)",
+        "rfft(a=a, n=4, axis=0)",
+        "irfft(a, None, 0, \"forward\")",
+        "fft2(a, (2, 4), (0, 1), \"ortho\")",
+        "ifftn(axes=[0, 0], a=a, s=[2, 4])",
+        "fftn(a, axes=(), s=())",
+        "ifft2(a, norm=None)",
+    ] {
+        assert_ok(&fft_program(call));
+    }
+    for call in [
+        "fft(a, n=1.5)",
+        "ifft(a, axis=\"last\")",
+        "rfft(a, axis=None)",
+        "rfft(a, axis=uint64(0))",
+        "fftn(a, s=(uint64(2),))",
+        "ifftn(a, axes=[uint64(0)])",
+        "fftn(a, s=(2, 3.0))",
+        "ifftn(a, axes=[0.0])",
+        "fft2(a, axes=0)",
+        "ifft2(a, s=\"2\")",
+    ] {
+        assert_code(&fft_program(call), "ZAP4024");
+    }
+}
+
+#[test]
+fn fft_binds_real_hermitian_and_shift_calls() {
+    for call in [
+        "rfft2(a, (2, 3), (0, 1), \"forward\")",
+        "irfft2(axes=(0, 1), a=a, s=(2, 3))",
+        "rfftn(a, axes=[0, 1])",
+        "irfftn(a, norm=None)",
+        "hfft(a, n=5, axis=-1)",
+        "ihfft(a, None, -1, \"ortho\")",
+        "fftshift(axes=(0, -1), x=a)",
+        "ifftshift(a, 0)",
+        "ifftshift(x=a, axes=None)",
+    ] {
+        assert_ok(&fft_program(call));
+    }
+    for (call, code) in [
+        ("rfftn(a, s=3)", "ZAP4024"),
+        ("irfftn(a, norm=\"forwards\")", "ZAP4024"),
+        ("hfft(a, axis=1.0)", "ZAP4024"),
+        ("ihfft(None)", "ZAP4024"),
+        ("fftshift(a, axes=[\"last\"])", "ZAP4024"),
+        ("ifftshift(a, axes=1.5)", "ZAP4024"),
+        ("ifftshift(a=a)", "ZAP4023"),
+    ] {
+        assert_code(&fft_program(call), code);
+    }
+}
+
+#[test]
+fn random_generator_explicit_none_uses_optional_defaults() {
+    assert_ok(&prog(concat!(
+        "    auto g = random.default_rng(seed=None)\n",
+        "    float64 draw = random.normal(g, size=None)\n",
+        "    float64 uniform = random.random(g, size=None)\n",
+        "    int64 integer = random.integers(g, 0, 10, size=None)\n",
+        "    int64 pick = random.choice(g, 10, p=None, size=None)\n",
+        "    auto picks = random.choice(g, 10, size=(2, 3), p=None)\n",
+    )));
+    for (call, code) in [
+        ("random.normal(g, size=None, size=2)", "ZAP4023"),
+        ("random.choice(g, 10, p=None, p=None)", "ZAP4023"),
+        ("random.choice(g, 10, p=0.5)", "ZAP4024"),
+        ("random.normal(g, size=\"large\")", "ZAP4024"),
+        ("random.integers(g, 0, 10, endpoint=None)", "ZAP4024"),
+    ] {
+        assert_code(
+            &prog(&format!(
+                "    auto g = random.default_rng(42)\n    auto draw = {call}\n"
+            )),
+            code,
+        );
+    }
+}

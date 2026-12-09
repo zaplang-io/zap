@@ -28,6 +28,11 @@ metaprogramming system for keeping business logic free of boilerplate.
 - [`design/`](design/) — per-feature design docs.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) · [`SECURITY.md`](SECURITY.md) — contributing, conduct, and vulnerability reporting.
 
+Zap's `fft` module provides NumPy-style complex, real, and Hermitian Fourier
+transforms over numeric arrays with PocketFFT, along with frequency bins and
+frequency shifts. Axis selection, crop and zero padding, and normalization
+are described in [the numeric array specification](SPEC.md#15-numeric-arrays-d-0011).
+
 ## Repository layout
 
 ```

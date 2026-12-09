@@ -9120,7 +9120,11 @@ impl<'a> FnLower<'a> {
             // the written evaluation order.
             if matches!(
                 &a.value,
-                Expr::None(_) | Expr::Bool(..) | Expr::Int(..) | Expr::Float(..) | Expr::Str { .. }
+                Expr::None(_)
+                    | Expr::Bool(..)
+                    | Expr::Int(..)
+                    | Expr::Float(..)
+                    | Expr::Str { fstring: false, .. }
             ) {
                 out.push(a.clone());
                 continue;

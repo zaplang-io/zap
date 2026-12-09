@@ -103,13 +103,8 @@ row-by-row across #1009: `datetime`, `random`, `base64`, `hex`, `hash`, `json`,
 
 A few modules are intentionally left positional-only rather than rowed:
 
-- **`fft` and `threading` must never be rowed under this framework.** Their
-  *lowerings* already read argument names directly (`fft` interprets `norm=` /
-  `n=` / `d=`; `threading.Thread` reads `target=` / `daemon=` and folds the rest
-  into the closure). The central reorder *strips* a keyword's name when it binds
-  it to a slot (`bound.name = None`), so handing these methods a row would make
-  their own name lookups fail — they are self-interpreting and stay on the
-  legacy path by design.
+- The FFT facet now takes arguments in signature order through the shared
+  binder (#2143). Its former name-based lowering was removed.
 - **`sync`, `deque`, `oset`** are low-level opaque-handle primitives whose only
   arguments are a receiver handle plus a scalar; keyword names there would be
   freshly invented, not Python-mappable. `deque`/`oset` are additionally in flux
@@ -122,8 +117,7 @@ The end state flips the default so a method with no row **rejects** unknown
 keywords rather than ignoring them — killing the silent-accept footgun
 everywhere. That flip waits until every keyword-taking method has a row *or* is
 explicitly ratified as positional-only (the lists above being the proposed
-end-state): the self-interpreting `fft`/`threading` and the handle primitives
-stay no-row permanently, so the flip must treat "no row" as "reject unknown
+end-state): the handle primitives stay no-row, so the flip must treat "no row" as "reject unknown
 keywords" only for methods not on that positional-only list.
 
 ## Rationale
@@ -174,8 +168,7 @@ behavior to break.
 
 - Registry rows are now populated for every user-facing keyword-taking seam
   module (see "Opt-in and incremental"); the only remaining no-row methods are
-  the self-interpreting (`fft`/`threading`) and handle-primitive
-  (`sync`/`deque`/`oset`) ones held as positional-only.
+  the handle primitives (`sync`/`deque`/`oset`) held as positional-only.
 - Flip the no-row default to reject unknown keywords once the positional-only
   list is ratified (and `deque`/`oset` settle under #983).
 - A per-parameter `required`/interior-optional model if a future method needs a

@@ -55,7 +55,10 @@ fn lower(
         let pos = positional(args);
         let ty = Ty::Struct(lowerer.ctx.random_generator_sid);
         let d = lowerer.new_value(ty);
-        if pos.is_empty() {
+        if pos
+            .first()
+            .map_or(true, |expr| matches!(expr, ast::Expr::None(_)))
+        {
             lowerer.emit(Inst::Call {
                 dest: Some(d),
                 func: "zap_random_default_rng_entropy".to_string(),
@@ -155,14 +158,14 @@ fn module_generator(lowerer: &mut FnLower) -> Value {
 // ---- NumPy `Generator` surface ----
 
 /// Lower a `size=` keyword to a freshly allocated result array of `dtype`,
-/// returning `(array, ndim)`; `None` when there is no `size=` (a scalar draw).
+/// returning `(array, ndim)`; `None` when size is omitted or None (a scalar draw).
 /// `size` is an int (1-D) or a shape tuple (N-D).
 fn size_array(
     lowerer: &mut FnLower,
     args: &[ast::Arg],
     dtype: Dtype,
 ) -> Result<Option<(Value, u8)>, LowerError> {
-    let Some(e) = kw(args, "size") else {
+    let Some(e) = kw(args, "size").filter(|e| !matches!(e, ast::Expr::None(_))) else {
         return Ok(None);
     };
     let (value, ty) = lowerer.expr(e)?;
@@ -474,8 +477,8 @@ fn lower_choice(
     let replace = flag_kw(lowerer, args, "replace", 1)?;
     let shuffle = flag_kw(lowerer, args, "shuffle", 1)?;
     let p = match kw(args, "p") {
-        Some(e) => lowerer.expr(e)?.0,
-        None => {
+        Some(e) if !matches!(e, ast::Expr::None(_)) => lowerer.expr(e)?.0,
+        _ => {
             let n = lowerer.new_value(Ty::Ptr);
             lowerer.emit(Inst::NullConst { dest: n });
             n

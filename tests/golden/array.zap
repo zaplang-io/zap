@@ -304,11 +304,50 @@ def c6_main():
     auto o = fft.fft(array[f64]([1.0, 0.0, 0.0, 0.0]), norm="ortho")
     print("ortho", str(o[0]), str(o[1]))  # (0.5+0j) (0.5+0j)
 
+    str mode = "forward"
+    auto named = fft.fft(norm=mode, a=array[f64]([1.0, 1.0]))
+    auto defaulted = fft.ifft(fft.fft(a=array[f64]([1.0, 1.0]), norm=None))
+    auto spacing = fft.fftfreq(d=0.5, n=4)
+    print(
+        "fft arguments",
+        named[0] == complex(1.0),
+        defaulted[1] == complex(1.0),
+        spacing[1] == 0.5,
+    )
+    mode = "invalid"
+    try:
+        auto invalid = fft.fft(f, norm=mode)
+    except ValueError:
+        print("fft invalid norm")
+
     # rfft -> non-redundant half spectrum (3 complex); irfft back to the real signal.
     auto r = fft.rfft(array[f64]([1.0, 0.0, 0.0, 0.0]))
     print("rfft", len(r), str(r[0]), str(r[2]))  # 3 (1+0j) (1+0j)
     auto ir = fft.irfft(r, n=4)
     print("irfft", str(ir[0]), str(ir[1]), ir.ndim)  # 1.0 0.0 1
+
+    auto padded = fft.irfft(r, 8)
+    auto odd = fft.irfft(r, n=7)
+    auto cropped = fft.irfft(r, n=3)
+    print(
+        "irfft resize",
+        abs(padded[1] - 0.30177669529663687) < 1e-12,
+        abs(odd[2] + 0.1781399433882096) < 1e-12,
+        cropped[0] == 1.0,
+    )
+    for n in [0, -3]:
+        try:
+            auto bad = fft.irfft(r, n=n)
+        except ValueError:
+            print("irfft invalid length", n)
+    try:
+        auto empty = fft.rfft(array[f64]([]))
+    except ValueError:
+        print("rfft empty")
+    try:
+        auto zero_spacing = fft.rfftfreq(4, d=-0.0)
+    except ValueError:
+        print("fft zero spacing")
 
     # sample frequencies (exact rationals).
     auto fr = fft.fftfreq(4)
@@ -319,6 +358,99 @@ def c6_main():
     # 2-D fft of a 2-D impulse -> all ones.
     auto m = fft.fft2(array[f64]([[1.0, 0.0], [0.0, 0.0]]))
     print("fft2", str(m[0, 0]), str(m[1, 1]))  # (1+0j) (1+0j)
+
+    auto signal = array[f64]([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]])
+    int64 axis = -2
+    auto columns = fft.fft(signal, 4, axis, "forward")
+    auto rows = fft.ifft(signal, n=2)
+    auto real_columns = fft.rfft(signal, axis=0, n=3)
+    auto inverse_columns = fft.irfft(real_columns, 3, 0)
+    print(
+        "fft axis resize",
+        columns.shape[0] == 4,
+        columns[0, 2] == complex(2.25),
+        rows[0, 0] == complex(1.5),
+        real_columns.shape[0] == 2,
+        abs(inverse_columns[1, 2] - 6.0) < 1e-12,
+    )
+    auto transposed = fft.fft(signal.T)
+    auto shifted_view = fft.fftshift(signal.T, axes=0)
+    print(
+        "fft strided views",
+        transposed[2, 0] == complex(9.0),
+        shifted_view[0, 1] == 6.0,
+    )
+    auto no_axes = fft.fftn(signal, axes=())
+    print("fft empty axes", no_axes.shape[1] == 3, str(no_axes[1, 2]))
+    auto sizes = [4, 2]
+    auto selected = fft.fftn(signal, s=sizes, axes=(1, 0))
+    auto restored = fft.ifft2(selected, (4, 2), (-1, -2))
+    auto trailing = fft.fftn(signal, s=(4,))
+    auto repeated = fft.fftn(array[f64]([1.0, 2.0, 3.0]), s=(2, 4), axes=(0, 0))
+    print(
+        "fft shape",
+        selected[0, 0] == complex(21.0),
+        restored[1, 2] == complex(6.0),
+        trailing.shape[1] == 4,
+        repeated[0] == complex(4.0, -2.0),
+    )
+    try:
+        auto bad_axis = fft.fft(signal, axis=2)
+    except ValueError:
+        print("fft axis out of range")
+    try:
+        auto bad_shape = fft.fftn(signal, s=(2,), axes=(0, 1))
+    except ValueError:
+        print("fft shape mismatch")
+    try:
+        auto bad_size = fft.fftn(signal, s=(0,), axes=(0,))
+    except ValueError:
+        print("fft shape invalid size")
+
+    auto r2 = fft.rfft2(signal, norm="ortho")
+    auto i2 = fft.irfft2(r2, s=(2, 3), norm="ortho")
+    auto rn = fft.rfftn(signal, axes=(1, 0), s=(4, 2), norm="forward")
+    auto inn = fft.irfftn(rn, (4, 2), (1, 0), "forward")
+    print(
+        "fft real nd",
+        r2.shape[1] == 2,
+        (r2 - complex(8.573214099741124)).abs()[0, 0] < 1e-12,
+        abs(i2[1, 2] - 6.0) < 1e-12,
+        rn.shape[0] == 2,
+        abs(inn[1, 2] - 6.0) < 1e-12,
+    )
+    auto hermitian = array[complex]([complex(1.0), complex(2.0, 3.0), complex(4.0)])
+    auto h = fft.hfft(hermitian)
+    auto ho = fft.hfft(hermitian, n=5, norm="forward")
+    auto invh = fft.ihfft(ho, 5, -1, "forward")
+    print(
+        "fft Hermitian",
+        h[0] == 9.0,
+        h[1] == 3.0,
+        abs(ho[1] - 0.29405422405422627) < 1e-9,
+        (invh - hermitian).abs()[1] < 1e-12,
+    )
+    auto shifted = fft.fftshift(fft.fftfreq(4))
+    auto centered = fft.fftshift(signal, axes=(1,))
+    auto unshifted = fft.ifftshift(centered, 1)
+    auto shifted_complex = fft.fftshift(x=hermitian)
+    auto integers = fft.ifftshift(array[i64]([1, 2, 3, 4, 5]))
+    print(
+        "fft shifts",
+        shifted[0] == -0.5,
+        centered[1, 0] == 6.0,
+        unshifted[1, 2] == 6.0,
+        shifted_complex[0] == complex(4.0),
+        integers[0] == 3,
+    )
+    try:
+        auto bad_shift = fft.fftshift(signal, axes=(-3,))
+    except ValueError:
+        print("fft shift axis out of range")
+    try:
+        auto empty_axes = fft.rfftn(signal, axes=())
+    except ValueError:
+        print("fft real empty axes")
 
 # === case: array_linalg ===
 # Golden fixture: the `linalg` module — solve / inv / det (#926, D-0183),

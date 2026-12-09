@@ -195,7 +195,7 @@ scratch buffer.
 
 **Current modules** (file is `<name>.rs` in each facet above):
 
-`argparse`, `bisect`, `concurrent`, `crypto`, `datetime`, `fs`, `gc`,
+`argparse`, `bisect`, `concurrent`, `crypto`, `datetime`, `fft`, `fs`, `gc`,
 `gzip`, `http`, `io`, `json`, `logging`, `math`, `net`, `os`, `process`,
 `random`, `runtime`, `signal`, `sync`, `sys`, `threading`, `time`, `tls`,
 `yaml`, `zlib`. (`deque` and `oset` were re-skinned from seam modules into
@@ -204,6 +204,12 @@ built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 `bisect` stays a module.) Its lowering uses typed runtime calls for unkeyed
 scalar and ordered value-struct lists. Keyed and indexed sequence searches
 emit the probe loop as ZIR so they can call user methods and closures.
+
+The FFT seam shares parameter binding through `seam_sigs.rs`.
+`runtime/fft.inc.c` validates axes and shapes, marshals arrays, and handles
+frequency bins and shifts. `zapfft.cpp` links as an optional native object
+and passes the contiguous buffers to vendored PocketFFT.
+[FFT parity decision](../decisions/stdlib/2141-fft-parity.md).
 
 The random seam selects its Python-style or NumPy signature before binding
 keywords. Its nominal handles carry GC-owned, pointer-free runtime state.

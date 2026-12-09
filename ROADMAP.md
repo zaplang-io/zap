@@ -88,6 +88,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   `D-0008`, `D-0031`–`D-0034`. The experimental Python migration surface
   includes `threading` identity and lifecycle, barriers, timers, and typed
   thread-local storage ([#2037](decisions/stdlib/2037-threading-parity.md)).
+- **Standard library FFT parity** — selectable axes and lengths, batched
+  real and Hermitian transforms, and dtype-preserving frequency shifts
+  ([#2141](decisions/stdlib/2141-fft-parity.md)).
 - **Standard library random parity** — independent generators, state snapshots,
   scalar distributions, typed draws, and weighted sampling
   ([#1814](decisions/stdlib/1814-random-parity.md)).

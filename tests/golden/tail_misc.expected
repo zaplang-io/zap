@@ -152,6 +152,7 @@ choiceA 0 6 6
 choiceB 4 0 6
 choiceC 3 2 3
 choiceScalar 8
+rng None defaults True True True True
 shuffle 5 6 8
 perm 5 6 8
 ndsize 2 2 3 0.30471707975443135 -1.302179506862318
