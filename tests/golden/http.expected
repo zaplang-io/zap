@@ -186,7 +186,7 @@ done2
 == case: http_req_header_multi ==
 joined=a, b count=2 [a] [b] sid:1 t:2 absent-none
 == case: http_req_headers ==
-7 [Host=Example.com] [X-Custom-Thing=alpha] [X-Custom-Thing=beta] [Accept=text/plain] [X-Url=http://x:1/p] [X-Tight=tight] [Content-Length=0] byname=alpha host=Example.com
+7 [Host=Example.com] [X-Custom-Thing=alpha] [X-Custom-Thing=beta] [Accept=text/plain] [X-Url=http://x:1/p] [X-Tight=tight] [Content-Length=0] byname=alpha, beta host=Example.com
 0 byname= host=
 == case: http_req_version ==
 200

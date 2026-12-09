@@ -820,7 +820,8 @@ def c14_main():
 #     `x-custom-thing`);
 #   * multiple distinct headers enumerate in received order;
 #   * a duplicate header name is preserved as two separate pairs, and the
-#     case-insensitive by-name lookup returns the FIRST of the duplicates;
+#     case-insensitive by-name lookup JOINS the duplicates with ", " (getheader
+#     parity, #1999): `x-custom-thing` -> "alpha, beta";
 #   * the standard subset (`Host`, `Accept`, `Content-Length`) still parses and
 #     resolves by name (regression on `http.req_header`), with `HOST` proving the
 #     case-insensitive lookup against a `Host:` line;
