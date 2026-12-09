@@ -39,6 +39,7 @@ def main():
     assert read_and_return() == sha3_256_abc
 
     with digests.sha3_512_new(b"a") as h:
+        assert h.name == "sha3_512"
         h.update(b"")
         h.update(b"bc")
         str expected = "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0"
@@ -49,12 +50,14 @@ def main():
 
     # Reference BLAKE2 answers, including a binary message spanning digest blocks.
     with digests.blake2b_new(data=b"a") as h:
+        assert h.name == "blake2b"
         h.update(b"bc")
         str expected = "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
         assert h.hexdigest() == expected
         assert h.digest_size == 64
         assert h.block_size == 128
     with digests.blake2s_new() as h:
+        assert h.name == "blake2s"
         assert h.hexdigest() == "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9"
         h.update(b"a")
         h.update(b"bc")

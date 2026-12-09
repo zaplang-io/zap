@@ -8,6 +8,7 @@
 //! type-checked these calls.
 
 use zapc_syntax::ast;
+use zapc_syntax::seam_sigs::scoped_hash_evp_name;
 
 use super::support::{call_bool, call_ret, call_void, lower_digest_data};
 use super::{ModuleConst, ModuleLower};
@@ -383,6 +384,34 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if let Some(evp_name) = scoped_hash_evp_name(method) {
+        // The atomic runtime handle keeps the Zap name as a static literal.
+        let name = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: name,
+            bytes: method.trim_end_matches("_new").as_bytes().to_vec(),
+        });
+        let evp = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: evp,
+            bytes: evp_name.as_bytes().to_vec(),
+        });
+        let data = if let Some(initial) = args.first() {
+            lower_digest_data(lowerer, initial)?
+        } else {
+            let empty = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::StrConst {
+                dest: empty,
+                bytes: Vec::new(),
+            });
+            empty
+        };
+        return Ok(Some(call_crypto(
+            lowerer,
+            "zap_crypto_evp_hash_open",
+            vec![name, evp, data],
+        )?));
+    }
     let one_shot = |m: &mut FnLower, func: &str| -> Result<Option<(Value, Ty)>, LowerError> {
         if args.len() != 1 {
             return Err(err("crypto hash one-shot takes exactly one argument"));
@@ -421,28 +450,6 @@ fn lower(
                 bytes: method.trim_end_matches("_new").as_bytes().to_vec(),
             });
             Ok(Some(make_hash(lowerer, name, args.first())?))
-        }
-        "sha3_256_new" | "sha3_512_new" | "blake2b_new" | "blake2s_new" => {
-            let name = lowerer.new_value(Ty::Ptr);
-            lowerer.emit(Inst::StrConst {
-                dest: name,
-                bytes: method.trim_end_matches("_new").as_bytes().to_vec(),
-            });
-            let data = if let Some(initial) = args.first() {
-                lower_digest_data(lowerer, initial)?
-            } else {
-                let empty = lowerer.new_value(Ty::Ptr);
-                lowerer.emit(Inst::StrConst {
-                    dest: empty,
-                    bytes: Vec::new(),
-                });
-                empty
-            };
-            Ok(Some(call_crypto(
-                lowerer,
-                "zap_crypto_evp_hash_open",
-                vec![name, data],
-            )?))
         }
         // crypto.update(handle, data): mutate the handle in place (no result).
         "update" => {

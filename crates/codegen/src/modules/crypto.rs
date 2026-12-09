@@ -48,7 +48,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_crypto_hash_block_size", &[p.into()], Some(i.into()));
     cg.declare_rt(
         "zap_crypto_evp_hash_open",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), p.into()],
         Some(p.into()),
     );
     cg.declare_rt("zap_crypto_evp_hash_close", &[p.into()], None);

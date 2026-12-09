@@ -56,6 +56,7 @@
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
+use zapc_syntax::seam_sigs::scoped_hash_evp_name;
 use zapc_syntax::span::Span;
 
 use super::{expect_argc, ModuleCheck, ModuleConst};
@@ -233,6 +234,7 @@ pub(crate) fn check_hash_method(
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    let scoped_hash = scoped_hash_evp_name(method).is_some();
     match method {
         // One-shot hashing: crypto.<algo>(data: str|bytes) -> str (hex digest).
         // sha384/sha224 (#765) complete the SHA-2 family (truncated SHA-512/256);
@@ -285,18 +287,21 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(HASH_CTX)
         }
         // Streaming: crypto.<algo>_new() -> an opaque hash context.
-        "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new"
-        | "sha3_256_new" | "sha3_512_new" | "blake2b_new" | "blake2s_new" => {
+        name if scoped_hash
+            || matches!(
+                name,
+                "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new"
+            ) =>
+        {
             if let [data] = args {
                 expect_digest_data(checker, method, data);
             } else {
                 super::expect_argc_range(checker, "crypto", method, args, 0, 1, span);
             }
-            Some(match method {
-                "sha3_256_new" | "sha3_512_new" | "blake2b_new" | "blake2s_new" => {
-                    require_hash_scope(checker, span)
-                }
-                _ => HASH_CTX,
+            Some(if scoped_hash {
+                require_hash_scope(checker, span)
+            } else {
+                HASH_CTX
             })
         }
         // crypto.update(handle, data): feed more input into a streaming handle.

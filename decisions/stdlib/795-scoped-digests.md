@@ -2,7 +2,7 @@
 title: Scope-bound SHA-3 and BLAKE2 digests
 status: Locked
 issue: 795
-pr:
+pr: 2360
 date: 2026-12-09
 domain: stdlib
 supersedes: D-0133 (SHA-3/BLAKE2 streaming deferral), 1933 (streaming constructor scope)

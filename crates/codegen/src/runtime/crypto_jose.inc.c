@@ -1216,27 +1216,19 @@ void *zap_crypto_blake2s(void *data) {
 
 #define ZAP_CRYPTO_EVP_HASH_TAG UINT64_C(0x5a41504845565001)
 
-static const struct {
-    const char *name;
-    const EVP_MD *(*method)(void);
-} zap_crypto_evp_hash_algorithms[] = {
-    {"sha3_256", EVP_sha3_256},
-    {"sha3_512", EVP_sha3_512},
-    {"blake2b", EVP_blake2b512},
-    {"blake2s", EVP_blake2s256},
-};
-
-/* The GC moves this atomic wrapper as bytes. Its pointers refer only to C
- * objects. Close clears the context before releasing it so aliases cannot
- * access freed OpenSSL memory. Each live context belongs to one coroutine. */
+/* The GC moves this atomic wrapper as bytes. Its pointers refer to an OpenSSL
+ * context, scheduler storage, and a static compiler literal. Close clears
+ * the context before releasing it so aliases cannot access freed memory. */
 typedef struct {
     uint64_t tag;
     EVP_MD_CTX *ctx;
     const void *owner;
-    size_t algorithm;
+    const ZapStr *name;
 } ZapEvpHash;
 
 static const void *zap_crypto_evp_hash_owner(void) {
+    /* Scheduler storage can be reused, so this pointer check is advisory.
+     * The with cleanup clears ctx at the end of the resource's lifetime. */
     M **slot = zap_cur_m_slot();
     M *m = *slot;
     return (m && m->current) ? (const void *)m->current : (const void *)slot;
@@ -1255,13 +1247,13 @@ static ZapEvpHash *zap_crypto_evp_hash_live(void *handle) {
     return hash;
 }
 
-static ZapStr *zap_crypto_evp_hash_wrap(size_t algorithm) {
+static ZapStr *zap_crypto_evp_hash_wrap(const ZapStr *name) {
     ZapStr *handle = zap_str_alloc(sizeof(ZapEvpHash));
     ZapEvpHash *hash = (ZapEvpHash *)(void *)handle->data;
     *hash = (ZapEvpHash){
         .tag = ZAP_CRYPTO_EVP_HASH_TAG,
         .owner = zap_crypto_evp_hash_owner(),
-        .algorithm = algorithm,
+        .name = name,
     };
     return handle;
 }
@@ -1283,26 +1275,22 @@ static EVP_MD_CTX *zap_crypto_evp_hash_snapshot(const EVP_MD_CTX *source) {
     return copy;
 }
 
-void *zap_crypto_evp_hash_open(const ZapStr *name, const ZapStr *data) {
-    size_t count = sizeof(zap_crypto_evp_hash_algorithms) / sizeof(zap_crypto_evp_hash_algorithms[0]);
-    for (size_t i = 0; i < count; ++i) {
-        const char *candidate = zap_crypto_evp_hash_algorithms[i].name;
-        size_t len = strlen(candidate);
-        if (name->len != (int64_t)len || memcmp(name->data, candidate, len) != 0) {
-            continue;
-        }
-        ZapStr *handle = zap_crypto_evp_hash_wrap(i);
-        ZapEvpHash *hash = (ZapEvpHash *)(void *)handle->data;
-        EVP_MD_CTX *ctx = zap_crypto_evp_hash_alloc();
-        if (EVP_DigestInit_ex(ctx, zap_crypto_evp_hash_algorithms[i].method(), NULL) != 1 ||
-            EVP_DigestUpdate(ctx, data->data, (size_t)data->len) != 1) {
-            EVP_MD_CTX_free(ctx);
-            zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: cannot initialize hash");
-        }
-        hash->ctx = ctx;
-        return handle;
+/* Lowering supplies both names as compiler literals from the shared registry. */
+void *zap_crypto_evp_hash_open(const ZapStr *name, const ZapStr *evp_name, const ZapStr *data) {
+    const EVP_MD *method = EVP_get_digestbyname(zap_sys_cstr(evp_name, "crypto"));
+    if (!method) {
+        zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: unsupported scoped hash algorithm");
     }
-    zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: unsupported scoped hash algorithm");
+    ZapStr *handle = zap_crypto_evp_hash_wrap(name);
+    ZapEvpHash *hash = (ZapEvpHash *)(void *)handle->data;
+    EVP_MD_CTX *ctx = zap_crypto_evp_hash_alloc();
+    if (EVP_DigestInit_ex(ctx, method, NULL) != 1 ||
+        EVP_DigestUpdate(ctx, data->data, (size_t)data->len) != 1) {
+        EVP_MD_CTX_free(ctx);
+        zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: cannot initialize hash");
+    }
+    hash->ctx = ctx;
+    return handle;
 }
 
 void zap_crypto_evp_hash_close(ZapStr *handle) {
@@ -1314,7 +1302,7 @@ void zap_crypto_evp_hash_close(ZapStr *handle) {
 
 void *zap_crypto_evp_hash_copy(void *handle) {
     ZapEvpHash *source = zap_crypto_evp_hash_live(handle);
-    ZapStr *copy = zap_crypto_evp_hash_wrap(source->algorithm);
+    ZapStr *copy = zap_crypto_evp_hash_wrap(source->name);
     ZapEvpHash *hash = (ZapEvpHash *)(void *)copy->data;
     hash->ctx = zap_crypto_evp_hash_snapshot(source->ctx);
     return copy;
@@ -1348,8 +1336,8 @@ void *zap_crypto_evp_hash_hexdigest(void *handle) {
     return zap_crypto_evp_hash_result(handle, 1);
 }
 
-void *zap_crypto_evp_hash_name(void *handle) {
-    return zap_crypto_cstr(zap_crypto_evp_hash_algorithms[zap_crypto_evp_hash_live(handle)->algorithm].name);
+const ZapStr *zap_crypto_evp_hash_name(void *handle) {
+    return zap_crypto_evp_hash_live(handle)->name;
 }
 
 int64_t zap_crypto_evp_hash_digest_size(void *handle) {

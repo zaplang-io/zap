@@ -8471,9 +8471,11 @@ impl<'a> FnLower<'a> {
                 }
                 _ => 0,
             };
+            let outer_landing_pads = saved_lps
+                .get(..unwind_depth)
+                .ok_or_else(|| err("cleanup unwind depth exceeds the active landing-pad stack"))?;
             self.landing_pads.clear();
-            self.landing_pads
-                .extend_from_slice(&saved_lps[..unwind_depth]);
+            self.landing_pads.extend_from_slice(outer_landing_pads);
             match &saved[i] {
                 Cleanup::WithExit {
                     mgr,
