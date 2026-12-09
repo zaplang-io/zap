@@ -370,6 +370,90 @@ fn http_request_from_headers_and_timeout() {
     ));
 }
 
+// --- #1998 / #1999 / #2003 new surface -------------------------------------
+
+#[test]
+fn http_header_opt_by_keyword() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    auto v = http.header_opt(resp=r, name=\"Vary\")\n",
+    ));
+}
+
+#[test]
+fn http_header_all_positional() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    auto v = http.header_all(r, \"Set-Cookie\")\n",
+    ));
+}
+
+#[test]
+fn http_req_header_opt_by_keyword() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    auto v = http.req_header_opt(req=r, name=\"X-Multi\")\n",
+    ));
+}
+
+#[test]
+fn http_req_header_all_positional() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    auto v = http.req_header_all(r, \"X-Multi\")\n",
+    ));
+}
+
+#[test]
+fn http_header_opt_name_wrong_type_rejected() {
+    // The field name must be a str (#1990 argument-type checking).
+    assert_code(
+        &prog("    auto r = http.get(\"http://x\")\n    auto v = http.header_opt(r, 5)\n"),
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn http_parse_cookie_by_keyword() {
+    assert_ok(&prog(
+        "    auto cs = http.parse_cookie(value=\"k=1; k2=2\")\n",
+    ));
+}
+
+#[test]
+fn http_peer_address_by_keyword() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    auto a = http.peer_address(conn=r)\n",
+    ));
+}
+
+#[test]
+fn http_respond_dict_headers_ok() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    auto h = {\"X-A\": \"1\"}\n    http.respond(r, 200, \"ok\", h)\n",
+    ));
+}
+
+#[test]
+fn http_respond_list_of_pairs_headers_ok() {
+    // #1998: a list[(str, str)] of pairs repeats a header (multiple Set-Cookie).
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    http.respond(r, 200, \"\", [(\"Set-Cookie\", \"a=1\"), (\"Set-Cookie\", \"b=2\")])\n",
+    ));
+}
+
+#[test]
+fn http_respond_headers_by_keyword_list() {
+    assert_ok(&prog(
+        "    auto r = http.get(\"http://x\")\n    http.respond(conn=r, status=200, body=\"ok\", headers=[(\"A\", \"1\")])\n",
+    ));
+}
+
+#[test]
+fn http_respond_headers_wrong_type_rejected() {
+    // A bare str is neither a dict nor a list of pairs.
+    assert_code(
+        &prog("    auto r = http.get(\"http://x\")\n    http.respond(r, 200, \"ok\", \"nope\")\n"),
+        "ZAP4021",
+    );
+}
+
 #[test]
 fn http_stream_unknown_keyword_rejected() {
     assert_code(

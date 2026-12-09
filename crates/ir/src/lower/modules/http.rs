@@ -11,7 +11,7 @@ use zapc_syntax::ast;
 use super::support::{call_ret, call_void, lower_args};
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{FnLower, LowerError};
+use crate::lower::{err, gen_opt_some, optional_layout, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "http",
@@ -65,12 +65,53 @@ fn lower_http_verb(
     }
 }
 
+/// `http.header_opt` / `http.req_header_opt` (#1999): the runtime returns NULL
+/// when the header is absent and the joined value (a non-NULL `str`) when
+/// present, wrapped here as the niche `Optional[str]` (None <- NULL,
+/// Some <- pointer) — the same device as `os.getenv`.
+fn lower_http_header_opt(
+    lowerer: &mut FnLower,
+    func: &str,
+    a: Vec<Value>,
+) -> Result<(Value, Ty), LowerError> {
+    let (value, _) = call_ret(lowerer, func, a, Ty::Ptr, false);
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get("Optional$str")
+        .ok_or_else(|| err("http.header_opt requires the Optional[str] instance"))?;
+    let ty = Ty::Struct(sid);
+    let opt = optional_layout(lowerer.ctx, ty)
+        .filter(|opt| opt.niche)
+        .ok_or_else(|| err("http.header_opt requires the nullable Optional[str] layout"))?;
+    Ok((gen_opt_some(lowerer, &opt, value), ty))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     let a = lower_args(lowerer, args)?;
+    // Optional-returning accessors (#1999) need `?` for the layout lookup, so
+    // they are handled before the infallible-arm match.
+    match method {
+        "header_opt" => {
+            return Ok(Some(lower_http_header_opt(
+                lowerer,
+                "zap_http_header_opt",
+                a,
+            )?))
+        }
+        "req_header_opt" => {
+            return Ok(Some(lower_http_header_opt(
+                lowerer,
+                "zap_http_req_header_opt",
+                a,
+            )?))
+        }
+        _ => {}
+    }
     Ok(Some(match method {
         // client — the headers-bearing forms (one extra `dict[str,str]` arg,
         // #280) lower to the `_h` runtime entry points, and the timeout-bearing
@@ -121,6 +162,16 @@ fn lower(
         // `dict[.., bytes]` with the right element kind (#1074).
         "body_bytes" => call_ret(lowerer, "zap_http_body", a, Ty::Bytes, false),
         "header" => call_ret(lowerer, "zap_http_header", a, Ty::Ptr, false),
+        // header_all(resp, name) -> list[str] (#1999): the runtime builds the
+        // ZapList of values; typed list[str] (Elem::Ptr) so it iterates like any
+        // runtime-built str list (the `net.lookup_host` shape).
+        "header_all" => call_ret(
+            lowerer,
+            "zap_http_header_all",
+            a,
+            Ty::List(Elem::Ptr),
+            false,
+        ),
         // redirect-following accessors (#987): pure reads on the response handle.
         "final_url" => call_ret(lowerer, "zap_http_final_url", a, Ty::Ptr, false),
         "redirects" => call_ret(lowerer, "zap_http_redirects", a, Ty::Ptr, false),
@@ -133,6 +184,14 @@ fn lower(
         "method" => call_ret(lowerer, "zap_http_req_method", a, Ty::Ptr, false),
         "path" => call_ret(lowerer, "zap_http_req_path", a, Ty::Ptr, false),
         "req_header" => call_ret(lowerer, "zap_http_req_header", a, Ty::Ptr, false),
+        // req_header_all(req, name) -> list[str] (#1999), server twin of header_all.
+        "req_header_all" => call_ret(
+            lowerer,
+            "zap_http_req_header_all",
+            a,
+            Ty::List(Elem::Ptr),
+            false,
+        ),
         // req_headers(req) -> list[(str, str)]: enumerate the raw header block
         // (#960, D-0197). Assembled in lowering (a counted loop over the three
         // `zap_http_req_header_{count,name,val}` accessors + the compiler's own
@@ -148,10 +207,28 @@ fn lower(
         // req_body_bytes(req) -> bytes (#2001): server twin of body_bytes.
         "req_body_bytes" => call_ret(lowerer, "zap_http_req_body", a, Ty::Bytes, false),
         "req_version" => call_ret(lowerer, "zap_http_req_version", a, Ty::Ptr, false),
-        // respond — the headers-bearing form (one extra `dict[str,str]` arg,
-        // #279) lowers to the `_h` entry point; sema fixes the arities.
-        "respond" if a.len() == 4 => call_void(lowerer, "zap_http_respond_h", a, true),
+        // respond — the headers-bearing form (#279/#1998) lowers to the dict
+        // entry `_h` or, when the headers argument is a `list[(str, str)]` of
+        // pairs, the repeatable `_hl` entry; sema fixes the arities and admits
+        // both header shapes. Dispatch on the argument's static type.
+        "respond" if a.len() == 4 => {
+            if matches!(lowerer.func.value_types[a[3] as usize], Ty::List(_)) {
+                call_void(lowerer, "zap_http_respond_hl", a, true)
+            } else {
+                call_void(lowerer, "zap_http_respond_h", a, true)
+            }
+        }
         "respond" => call_void(lowerer, "zap_http_respond", a, true),
+        // parse_cookie(value) -> list[(str, str)] (#1998): assembled in lowering
+        // from the re-parsing count/name/val accessors (the req_headers pattern).
+        "parse_cookie" => lowerer.lower_http_header_pairs(
+            a[0],
+            "zap_http_cookie_pairs_count",
+            "zap_http_cookie_pairs_name",
+            "zap_http_cookie_pairs_val",
+        ),
+        // peer_address(conn) -> str (#2003): getpeername; may raise (no peer).
+        "peer_address" => call_ret(lowerer, "zap_http_peer_address", a, Ty::Ptr, true),
         // streaming (#2366): the `stream` / `request_from` verbs mirror the
         // `_h`/`_ht` arity selection of `request`; the readers and close are
         // single-handle. The response/request/reader handles are sema-typed

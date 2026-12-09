@@ -117,6 +117,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("http", "body", &["resp"]),
     ("http", "body_bytes", &["resp"]),
     ("http", "header", &["resp", "name"]),
+    // multi-value / Optional header access (#1999): `header_opt` returns
+    // Optional[str] (absent vs empty); `header_all` lists every value of a
+    // repeated field. Positional (a handle + the field name).
+    ("http", "header_opt", &["resp", "name"]),
+    ("http", "header_all", &["resp", "name"]),
     // redirect-following result accessors (#987). Single-argument, rowed for a
     // uniform keyword-capable surface (D-0213).
     ("http", "final_url", &["resp"]),
@@ -130,11 +135,19 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("http", "method", &["req"]),
     ("http", "path", &["req"]),
     ("http", "req_header", &["req", "name"]),
+    // server-side multi-value / Optional request header access (#1999), the
+    // twins of `header_opt` / `header_all`.
+    ("http", "req_header_opt", &["req", "name"]),
+    ("http", "req_header_all", &["req", "name"]),
     ("http", "req_headers", &["req"]),
     ("http", "req_body", &["req"]),
     ("http", "req_body_bytes", &["req"]),
     ("http", "req_version", &["req"]),
     ("http", "respond", &["conn", "status", "body", "headers"]),
+    // request Cookie-header parsing (#1998): "k=v; k2=v2" -> list[(str, str)].
+    ("http", "parse_cookie", &["value"]),
+    // peer / client address of a connection (#2003): "ip:port".
+    ("http", "peer_address", &["conn"]),
     // streaming body reader / writer + incremental server body read (#2366).
     // `stream` mirrors `request`'s shape (headers/timeout optional); the readers
     // are single-handle; `request_from` sends a chunked upload pulled from an io

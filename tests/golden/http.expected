@@ -105,6 +105,9 @@ done
 == case: http_frame_content_length_overflow ==
 clen-overflow-caught
 done
+== case: http_header_fold ==
+200
+part1 part2
 == case: http_header_injection ==
 hv-cr rejected
 hv-lf rejected
@@ -126,6 +129,13 @@ u-lf rejected
 u-crlf rejected
 u-nul rejected
 u-space rejected
+== case: http_header_join_multi ==
+a, b
+2
+a
+b
+empty:[]
+gone:none
 == case: http_oneshot_100_continue_skip ==
 200
 ok
@@ -144,6 +154,14 @@ truncated-caught
 == case: http_over_tls ==
 HTTP/1.1 200 OK
 POST /tls HTTP/1.1 ct=text/plain; charset=utf-8 body=name=zap
+== case: http_parse_cookie ==
+sid=abc
+theme=dark
+flag=
+3
+== case: http_peer_address ==
+200
+peer-ok
 == case: http_proxy_absolute ==
 200
 http://example.test/foo
@@ -165,8 +183,10 @@ first-hop auth=[Bearer SECRET] cookie=[sid=1]
 second-hop auth=[Bearer SECRET] cookie=[sid=1]
 200
 done2
+== case: http_req_header_multi ==
+joined=a, b count=2 [a] [b] sid:1 t:2 absent-none
 == case: http_req_headers ==
-7 [Host=Example.com] [X-Custom-Thing=alpha] [X-Custom-Thing=beta] [Accept=text/plain] [X-Url=http://x:1/p] [X-Tight=tight] [Content-Length=0] byname=alpha host=Example.com
+7 [Host=Example.com] [X-Custom-Thing=alpha] [X-Custom-Thing=beta] [Accept=text/plain] [X-Url=http://x:1/p] [X-Tight=tight] [Content-Length=0] byname=alpha, beta host=Example.com
 0 byname= host=
 == case: http_req_version ==
 200
@@ -177,12 +197,27 @@ GET trace=t-1 auth=Bearer tok ct=application/json body=
 text/plain; charset=utf-8
 POST trace=t-1 auth=Bearer tok ct=application/json body=name=zap
 PUT trace=t-1 auth=Bearer tok ct=application/json body=x=1
+== case: http_respond_bodiless ==
+204
+0
+cl:absent
+== case: http_respond_date ==
+True
+True
+True
+== case: http_respond_head ==
+True
+True
 == case: http_respond_injection ==
 200
 clean
 rejected=yes
 good=yes
 setcookie=[]
+== case: http_respond_keepalive ==
+200
+keep-alive
+ok
 == case: http_respond_reason_phrases ==
 True
 True
@@ -191,16 +226,25 @@ True
 True
 True
 done
+== case: http_respond_repeat_cookie ==
+200
+2
+a=1
+b=2
+z
 == case: http_respond_status_range ==
 200
 low=yes high=yes
+== case: http_respond_te_cl_conflict ==
+200
+rejected
 == case: http_response_headers ==
 200
 req-8badf00d
 arn:aws:lambda:us-east-1:0:function:zap
 application/json
 2
-close
+keep-alive
 ok
 == case: http_roundtrip ==
 200
