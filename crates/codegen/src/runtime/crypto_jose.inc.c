@@ -5741,13 +5741,234 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
 int64_t zap_http_status(void *resp_) { return ((ZapHttpResp *)resp_)->status; }
 void *zap_http_body(void *resp_) { return (void *)((ZapHttpResp *)resp_)->body; }
 
+/* ---- multi-value / absent-vs-empty header access (zaplang-io/zap#1999) ---- *
+ * `zap_http_header_value` above returns the FIRST value only and cannot tell an
+ * absent header from an empty one. CPython `getheader` joins repeated fields of
+ * one name with ", " and `get_all` lists them; absent is `None`, not "". These
+ * helpers add that, and fold obsolete obs-fold continuation lines (a line
+ * beginning with SP/HT) into the preceding field value as a single space (RFC
+ * 7230 §3.2.4's permitted "replace obs-fold with SP" interpretation, matching
+ * email.message). See decisions/stdlib/1999-http-header-access.md. All pointer
+ * arithmetic is done over the caller's `hbuf` before the single `zap_str_new` /
+ * list build, so no raw interior pointer is held across an allocation — safe
+ * under the moving collector, like `zap_http_header_value`. */
+
+/* If the field line [line,end) names `name` (case-insensitive, name then ':'),
+ * return the offset just past the ':' (the value region start); else 0. A field
+ * name is non-empty, so 0 is never a valid value start. A continuation line
+ * (begins with SP/HT) never matches — its first byte is not a name char. */
+static size_t zap_http_name_colon(const char *hbuf, size_t line, size_t end, const char *name) {
+    size_t nlen = strlen(name);
+    if (end - line <= nlen || hbuf[line + nlen] != ':') {
+        return 0;
+    }
+    for (size_t k = 0; k < nlen; k++) {
+        char a = hbuf[line + k], b = name[k];
+        if (a >= 'A' && a <= 'Z') {
+            a = (char)(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = (char)(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return 0;
+        }
+    }
+    return line + nlen + 1;
+}
+
+/* Join every value of `name` in [hbuf,hlen) with ", ", folding obs-fold
+ * continuation lines into the current value as a single space. Sets *found (when
+ * non-NULL) to 1 if at least one field line matched. Returns a GC str (possibly
+ * ""). The scratch buffer is 2*hlen+16 so the ", "/fold separators can never
+ * overrun; a pathological hlen that would overflow that falls back to "". */
+static void *zap_http_header_join(const char *hbuf, size_t hlen, const char *name, int *found) {
+    if (found) {
+        *found = 0;
+    }
+    if (hlen > (SIZE_MAX / 2) - 16) {
+        return zap_str_new("", 0);
+    }
+    size_t cap = hlen * 2 + 16;
+    char *buf = (char *)malloc(cap);
+    if (!buf) {
+        return zap_str_new("", 0);
+    }
+    size_t out = 0;
+    int any = 0, in_match = 0;
+    size_t i = 0;
+    while (i < hlen) {
+        size_t line = i;
+        while (i < hlen && hbuf[i] != '\n') {
+            i++;
+        }
+        size_t end = i;
+        if (end > line && hbuf[end - 1] == '\r') {
+            end--;
+        }
+        int cont = (end > line) && (hbuf[line] == ' ' || hbuf[line] == '\t');
+        if (cont) {
+            if (in_match) {
+                size_t v = line;
+                while (v < end && (hbuf[v] == ' ' || hbuf[v] == '\t')) {
+                    v++;
+                }
+                if (out < cap) {
+                    buf[out++] = ' ';
+                }
+                size_t n = end - v;
+                if (n > cap - out) {
+                    n = cap - out;
+                }
+                memcpy(buf + out, hbuf + v, n);
+                out += n;
+            }
+        } else {
+            size_t vstart = zap_http_name_colon(hbuf, line, end, name);
+            if (vstart) {
+                in_match = 1;
+                if (any && out + 2 <= cap) {
+                    buf[out++] = ',';
+                    buf[out++] = ' ';
+                }
+                any = 1;
+                size_t v = vstart;
+                while (v < end && (hbuf[v] == ' ' || hbuf[v] == '\t')) {
+                    v++;
+                }
+                size_t n = end - v;
+                if (n > cap - out) {
+                    n = cap - out;
+                }
+                memcpy(buf + out, hbuf + v, n);
+                out += n;
+            } else {
+                in_match = 0;
+            }
+        }
+        if (i < hlen) {
+            i++; /* step over '\n' */
+        }
+    }
+    if (found) {
+        *found = any;
+    }
+    void *s = zap_str_new(buf, (int64_t)out);
+    free(buf);
+    return s;
+}
+
+/* All values of `name` in [hbuf,hlen) as a `list[str]`, in wire order,
+ * duplicates preserved, obs-fold continuation lines folded into their value
+ * (get_all parity). The empty list when absent. */
+static void *zap_http_header_values(const char *hbuf, size_t hlen, const char *name) {
+    void *list = zap_list_new();
+    size_t cap = (hlen > (SIZE_MAX / 2) - 16) ? 0 : hlen * 2 + 16;
+    char *buf = cap ? (char *)malloc(cap) : NULL;
+    if (!buf) {
+        return list;
+    }
+    size_t blen = 0;
+    int open = 0; /* building a current value */
+    size_t i = 0;
+    while (i < hlen) {
+        size_t line = i;
+        while (i < hlen && hbuf[i] != '\n') {
+            i++;
+        }
+        size_t end = i;
+        if (end > line && hbuf[end - 1] == '\r') {
+            end--;
+        }
+        int cont = (end > line) && (hbuf[line] == ' ' || hbuf[line] == '\t');
+        if (cont) {
+            if (open) {
+                size_t v = line;
+                while (v < end && (hbuf[v] == ' ' || hbuf[v] == '\t')) {
+                    v++;
+                }
+                if (blen < cap) {
+                    buf[blen++] = ' ';
+                }
+                size_t n = end - v;
+                if (n > cap - blen) {
+                    n = cap - blen;
+                }
+                memcpy(buf + blen, hbuf + v, n);
+                blen += n;
+            }
+        } else {
+            size_t vstart = zap_http_name_colon(hbuf, line, end, name);
+            if (vstart) {
+                if (open) {
+                    zap_list_push_ptr(list, zap_str_new(buf, (int64_t)blen));
+                }
+                open = 1;
+                blen = 0;
+                size_t v = vstart;
+                while (v < end && (hbuf[v] == ' ' || hbuf[v] == '\t')) {
+                    v++;
+                }
+                size_t n = end - v;
+                if (n > cap - blen) {
+                    n = cap - blen;
+                }
+                memcpy(buf + blen, hbuf + v, n);
+                blen += n;
+            } else if (open) {
+                zap_list_push_ptr(list, zap_str_new(buf, (int64_t)blen));
+                open = 0;
+            }
+        }
+        if (i < hlen) {
+            i++;
+        }
+    }
+    if (open) {
+        zap_list_push_ptr(list, zap_str_new(buf, (int64_t)blen));
+    }
+    free(buf);
+    return list;
+}
+
+/* http.header(resp, name) -> str. Joins repeated fields with ", " and folds
+ * obs-fold lines (zaplang-io/zap#1999); "" when absent. */
 void *zap_http_header(void *resp_, void *name_) {
     ZapHttpResp *resp = (ZapHttpResp *)resp_;
     char *nz = zap_net_dupz((const ZapStr *)name_);
     if (!nz) {
         return zap_str_new("", 0);
     }
-    void *v = zap_http_header_value(resp->headers->data, (size_t)resp->headers->len, nz);
+    void *v = zap_http_header_join(resp->headers->data, (size_t)resp->headers->len, nz, NULL);
+    free(nz);
+    return v;
+}
+
+/* http.header_opt(resp, name) -> Optional[str] (#1999). Returns NULL when the
+ * header is absent and the joined value (a non-NULL ZapStr, possibly "") when
+ * present, so lowering wraps it as a niche `Optional[str]` (None <- NULL,
+ * Some <- pointer) exactly like `os.getenv`. This distinguishes an absent header
+ * (None) from an empty one (Some("")). */
+void *zap_http_header_opt(void *resp_, void *name_) {
+    ZapHttpResp *resp = (ZapHttpResp *)resp_;
+    char *nz = zap_net_dupz((const ZapStr *)name_);
+    if (!nz) {
+        return NULL;
+    }
+    int found = 0;
+    void *v = zap_http_header_join(resp->headers->data, (size_t)resp->headers->len, nz, &found);
+    free(nz);
+    return found ? v : NULL;
+}
+
+/* http.header_all(resp, name) -> list[str] (#1999, get_all parity). */
+void *zap_http_header_all(void *resp_, void *name_) {
+    ZapHttpResp *resp = (ZapHttpResp *)resp_;
+    char *nz = zap_net_dupz((const ZapStr *)name_);
+    if (!nz) {
+        return zap_list_new();
+    }
+    void *v = zap_http_header_values(resp->headers->data, (size_t)resp->headers->len, nz);
     free(nz);
     return v;
 }
@@ -6327,13 +6548,42 @@ void *zap_http_req_path(void *req_) { return (void *)((ZapHttpReq *)req_)->path;
 void *zap_http_req_body(void *req_) { return (void *)((ZapHttpReq *)req_)->body; }
 void *zap_http_req_version(void *req_) { return (void *)((ZapHttpReq *)req_)->version; }
 
+/* http.req_header(req, name) -> str. The server twin of `zap_http_header`:
+ * joins repeated request fields with ", " and folds obs-fold lines (#1999);
+ * "" when absent. */
 void *zap_http_req_header(void *req_, void *name_) {
     ZapHttpReq *req = (ZapHttpReq *)req_;
     char *nz = zap_net_dupz((const ZapStr *)name_);
     if (!nz) {
         return zap_str_new("", 0);
     }
-    void *v = zap_http_header_value(req->headers->data, (size_t)req->headers->len, nz);
+    void *v = zap_http_header_join(req->headers->data, (size_t)req->headers->len, nz, NULL);
+    free(nz);
+    return v;
+}
+
+/* http.req_header_opt(req, name) -> Optional[str] (#1999), the server twin of
+ * `zap_http_header_opt`: NULL when absent, the joined value when present. */
+void *zap_http_req_header_opt(void *req_, void *name_) {
+    ZapHttpReq *req = (ZapHttpReq *)req_;
+    char *nz = zap_net_dupz((const ZapStr *)name_);
+    if (!nz) {
+        return NULL;
+    }
+    int found = 0;
+    void *v = zap_http_header_join(req->headers->data, (size_t)req->headers->len, nz, &found);
+    free(nz);
+    return found ? v : NULL;
+}
+
+/* http.req_header_all(req, name) -> list[str] (#1999, get_all parity). */
+void *zap_http_req_header_all(void *req_, void *name_) {
+    ZapHttpReq *req = (ZapHttpReq *)req_;
+    char *nz = zap_net_dupz((const ZapStr *)name_);
+    if (!nz) {
+        return zap_list_new();
+    }
+    void *v = zap_http_header_values(req->headers->data, (size_t)req->headers->len, nz);
     free(nz);
     return v;
 }
@@ -6709,6 +6959,135 @@ int64_t zap_http_cookie_http_only(void *v) {
     return (int64_t)f.http_only;
 }
 
+/* ---- request Cookie-header parsing (zaplang-io/zap#1998) ------------------ *
+ * A request `Cookie` header is an RFC 6265 §4.2 cookie-string: `name=value`
+ * pairs separated by "; ". `http.parse_cookie(value) -> list[(str, str)]` splits
+ * it into its name/value pairs, order preserved, duplicates kept (unlike a dict;
+ * a site may send the same name twice). These three re-parsing accessors drive
+ * the `list[(str, str)]` the lowering assembles (the `req_headers` pattern); the
+ * `zap_cookie_trim` helper is shared with the Set-Cookie parser. A segment with
+ * no '=' becomes a name with an empty value; empty segments are skipped. */
+static int zap_http_cookie_pair_span(const ZapStr *s, int64_t idx, const char **np, size_t *nn,
+                                     const char **vp, size_t *vn) {
+    if (!s || s->len <= 0) {
+        return 0;
+    }
+    const char *data = s->data;
+    size_t len = (size_t)s->len;
+    size_t pos = 0;
+    int64_t k = 0;
+    while (pos < len) {
+        size_t semi = pos;
+        while (semi < len && data[semi] != ';') {
+            semi++;
+        }
+        const char *seg = data + pos;
+        size_t seglen = semi - pos;
+        zap_cookie_trim(&seg, &seglen);
+        if (seglen > 0) {
+            if (k == idx) {
+                size_t eq = 0;
+                while (eq < seglen && seg[eq] != '=') {
+                    eq++;
+                }
+                const char *key = seg;
+                size_t keylen = eq;
+                const char *val = (eq < seglen) ? seg + eq + 1 : seg + seglen;
+                size_t vallen = (eq < seglen) ? seglen - eq - 1 : 0;
+                zap_cookie_trim(&key, &keylen);
+                zap_cookie_trim(&val, &vallen);
+                *np = key;
+                *nn = keylen;
+                *vp = val;
+                *vn = vallen;
+                return 1;
+            }
+            k++;
+        }
+        pos = (semi < len) ? semi + 1 : len;
+    }
+    return 0;
+}
+
+int64_t zap_http_cookie_pairs_count(void *v) {
+    const ZapStr *s = (const ZapStr *)v;
+    if (!s || s->len <= 0) {
+        return 0;
+    }
+    const char *data = s->data;
+    size_t len = (size_t)s->len;
+    size_t pos = 0;
+    int64_t n = 0;
+    while (pos < len) {
+        size_t semi = pos;
+        while (semi < len && data[semi] != ';') {
+            semi++;
+        }
+        const char *seg = data + pos;
+        size_t seglen = semi - pos;
+        zap_cookie_trim(&seg, &seglen);
+        if (seglen > 0) {
+            n++;
+        }
+        pos = (semi < len) ? semi + 1 : len;
+    }
+    return n;
+}
+
+void *zap_http_cookie_pairs_name(void *v, int64_t idx) {
+    const char *np, *vp;
+    size_t nn, vn;
+    if (zap_http_cookie_pair_span((const ZapStr *)v, idx, &np, &nn, &vp, &vn)) {
+        return zap_str_new(np, (int64_t)nn);
+    }
+    return zap_str_new("", 0);
+}
+
+void *zap_http_cookie_pairs_val(void *v, int64_t idx) {
+    const char *np, *vp;
+    size_t nn, vn;
+    if (zap_http_cookie_pair_span((const ZapStr *)v, idx, &np, &nn, &vp, &vn)) {
+        return zap_str_new(vp, (int64_t)vn);
+    }
+    return zap_str_new("", 0);
+}
+
+/* http.peer_address(conn) -> "<ip>:<port>" (IPv6 as "[<ip>]:<port>"), over a
+ * plaintext or a TLS connection (zaplang-io/zap#2003, decisions/stdlib/
+ * 2003-http-server-abstraction.md). `getpeername` on the handle's fd (dispatched
+ * on the shared connection tag); raises on a socket with no connected peer. */
+void *zap_http_peer_address(void *c_) {
+    zap_fd_t fd;
+    if (((ZapConnHdr *)c_)->kind == ZAP_CONN_TLS) {
+        fd = ((ZapTls *)c_)->fd;
+    } else {
+        fd = ((ZapSock *)c_)->fd;
+    }
+    struct sockaddr_storage ss;
+    socklen_t sl = (socklen_t)sizeof ss;
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) {
+        zap_net_panic("http: peer address unavailable");
+        return NULL;
+    }
+    char ip[INET6_ADDRSTRLEN];
+    ip[0] = '\0';
+    char out[INET6_ADDRSTRLEN + 16];
+    int n = 0;
+    if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+        inet_ntop(AF_INET6, &a6->sin6_addr, ip, sizeof ip);
+        n = snprintf(out, sizeof out, "[%s]:%d", ip, (int)ntohs(a6->sin6_port));
+    } else if (ss.ss_family == AF_INET) {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &a4->sin_addr, ip, sizeof ip);
+        n = snprintf(out, sizeof out, "%s:%d", ip, (int)ntohs(a4->sin_port));
+    } else {
+        zap_net_panic("http: unsupported peer address family");
+        return NULL;
+    }
+    return zap_str_new(out, (int64_t)n);
+}
+
 /* Reason phrase for a status code (a small common set; "OK" otherwise). */
 /* IANA HTTP status reason phrases (RFC 9110 + the IANA registry), matching
  * CPython 3.13's `http.HTTPStatus` phrases. An unregistered code returns "" —
@@ -6787,121 +7166,238 @@ static const char *zap_http_reason(int64_t status) {
     }
 }
 
-/* Response headers always computed by the server and never taken from the
- * caller's map, so exactly one of each appears on the wire. Content-Type is
- * NOT reserved: a caller entry overrides the text/plain default (mirrors the
- * client's zap_http_hdr_managed, minus the request-only Host). */
-static int zap_http_resp_hdr_managed(const ZapStr *name) {
-    return zap_http_name_eq(name, "Content-Length") || zap_http_name_eq(name, "Connection");
+/* ---- http.respond (zaplang-io/zap#1998) ---------------------------------- *
+ * One flat (name, value) pair, the representation `zap_http_respond_core` works
+ * over regardless of whether the caller passed a `dict[str, str]` or a
+ * `list[(str, str)]` of pairs (the pair form carries order + duplicates, so
+ * multiple `Set-Cookie` lines are expressible). See
+ * decisions/stdlib/1998-http-server-responses.md. */
+typedef struct {
+    const ZapStr *name;
+    const ZapStr *val;
+} ZapHdrKV;
+
+/* Validate every caller header pair (names + values) before a byte is written,
+ * so a CR/LF/NUL cannot inject a header or split the response (#1973). Returns
+ * NULL when clean, else a static message. */
+static const char *zap_http_bad_kv(const ZapHdrKV *kv, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        const char *err = zap_http_bad_header_name(kv[i].name->data, kv[i].name->len);
+        if (err) {
+            return err;
+        }
+        err = zap_http_bad_header_value(kv[i].val->data, kv[i].val->len);
+        if (err) {
+            return err;
+        }
+    }
+    return NULL;
 }
 
-/* Core of http.respond. Writes an HTTP/1.1 response: the status line, a
- * server-managed Content-Length and Connection: close, a default
- * Content-Type: text/plain unless the caller overrides it, then every live
- * caller header (reserved names dropped). `headers_` is a ZapDict* (#279) or
- * NULL for the bare three-arg form. Header names/values are copied out of the
- * GC dict into the malloc buffer before any send, so the dict is only touched
- * while it is still rooted by the caller's frame. */
-static void zap_http_respond_do(void *c_, int64_t status, void *body_, void *headers_) {
-    const ZapStr *body = (const ZapStr *)body_;
-    const ZapDict *hdrs = (const ZapDict *)headers_;
-    size_t blen = (size_t)(body->len < 0 ? 0 : body->len);
+/* RFC 7231 §7.1.1.1 IMF-fixdate for a given `t` (always GMT), e.g.
+ * "Sun, 06 Nov 1994 08:49:37 GMT". Split from `zap_http_imfdate` so the
+ * formatting is unit-testable at a fixed instant. */
+static void zap_http_imfdate_at(char *buf, size_t cap, time_t t) {
+    static const char *const days[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static const char *const mons[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                       "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    struct tm tmv;
+#if defined(_WIN32)
+    gmtime_s(&tmv, &t);
+#else
+    gmtime_r(&t, &tmv);
+#endif
+    int wday = (tmv.tm_wday >= 0 && tmv.tm_wday <= 6) ? tmv.tm_wday : 0;
+    int mon = (tmv.tm_mon >= 0 && tmv.tm_mon <= 11) ? tmv.tm_mon : 0;
+    snprintf(buf, cap, "%s, %02d %s %04d %02d:%02d:%02d GMT", days[wday], tmv.tm_mday, mons[mon],
+             tmv.tm_year + 1900, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
 
-    /* A status code must be a real HTTP code (100..999); anything else is a
-     * caller error, raised before a byte is written (zaplang-io/zap#1997) rather
-     * than emitting a nonsensical `HTTP/1.1 -1 ...` / `HTTP/1.1 99999 ...` line. */
+/* The `Date` the server stamps on a response (RFC 7231): the current time. */
+static void zap_http_imfdate(char *buf, size_t cap) { zap_http_imfdate_at(buf, cap, time(NULL)); }
+
+/* Core of http.respond (#1998). Writes an HTTP/1.1 response from a flat header
+ * array:
+ *   - status line with the IANA reason phrase (#1997);
+ *   - an automatic `Date` (#1998.6) unless the caller supplied one;
+ *   - `Content-Length` computed from the body, UNLESS the status is bodiless
+ *     (1xx/204/304 — no body, no length, #1998.2), the caller framed the body
+ *     with `Transfer-Encoding` (#1998.5), or the body is empty and the caller
+ *     set its own `Content-Length` (answering HEAD with the resource length,
+ *     #1998.3). A caller `Content-Length` on a NON-empty body is dropped and the
+ *     real length recomputed;
+ *   - a default `Content-Type: text/plain` for a non-bodiless response unless
+ *     overridden;
+ *   - `Connection: close` unless the caller set `Connection` (keep-alive is
+ *     opt-in, #1998.4);
+ *   - then every caller header verbatim, order + duplicates preserved.
+ * Setting BOTH `Transfer-Encoding` and `Content-Length` is a framing error
+ * (#1998.5). Names/values are copied into the malloc buffer before any send, so
+ * the GC strings are only touched while still rooted by the caller's frame. */
+static void zap_http_respond_core(void *c_, int64_t status, const ZapStr *body, const ZapHdrKV *kv,
+                                  size_t nkv) {
+    size_t blen = (size_t)(body && body->len > 0 ? body->len : 0);
+
     if (status < 100 || status > 999) {
         zap_http_value_error("http: response status code must be in 100..999");
         return;
     }
-
-    /* Reject CR/LF/NUL (and non-token names) in caller response headers before
-     * writing a byte, so a header value cannot inject an extra response header
-     * or split the response (#1973). */
     {
-        const char *err = zap_http_bad_headers(hdrs);
+        const char *err = zap_http_bad_kv(kv, nkv);
         if (err) {
             zap_http_value_error(err);
             return;
         }
     }
 
-    /* Size the buffer: status/Content-Length/Content-Type/Connection lines +
-     * body + the caller's header map (name + ": " + value + CRLF per entry). */
+    /* Scan the caller headers once for the framing-managed names. */
+    int has_cl = 0, has_conn = 0, has_te = 0, has_date = 0, has_ct = 0;
     size_t hdrbytes = 0;
-    int caller_content_type = 0;
-    if (hdrs) {
-        for (int64_t e = 0; e < hdrs->cap; e++) {
-            if (zap_d_tags(hdrs)[e] < 2) { /* skip empty / tombstone slots (#840) */
-                continue;
-            }
-            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
-            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
-            if (zap_http_resp_hdr_managed(name)) {
-                continue;
-            }
-            if (zap_http_name_eq(name, "Content-Type")) {
-                caller_content_type = 1;
-            }
-            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
-            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
-            hdrbytes += nl + vl + 4; /* ": " + "\r\n" */
+    for (size_t i = 0; i < nkv; i++) {
+        const ZapStr *name = kv[i].name;
+        if (zap_http_name_eq(name, "Content-Length")) {
+            has_cl = 1;
+        } else if (zap_http_name_eq(name, "Connection")) {
+            has_conn = 1;
+        } else if (zap_http_name_eq(name, "Transfer-Encoding")) {
+            has_te = 1;
+        } else if (zap_http_name_eq(name, "Date")) {
+            has_date = 1;
+        } else if (zap_http_name_eq(name, "Content-Type")) {
+            has_ct = 1;
         }
+        size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+        size_t vl = (size_t)(kv[i].val->len < 0 ? 0 : kv[i].val->len);
+        hdrbytes += nl + vl + 4; /* ": " + "\r\n" */
     }
-    size_t cap = blen + hdrbytes + 256;
+
+    int bodiless = (status / 100 == 1) || status == 204 || status == 304;
+
+    if (has_te && has_cl) {
+        zap_http_value_error(
+            "http: response must not set both Transfer-Encoding and Content-Length");
+        return;
+    }
+
+    /* Auto Content-Length when the server owns framing: not bodiless, no caller
+     * Transfer-Encoding, and either a real body (recompute, dropping any caller
+     * CL) or an empty body with no caller CL (emit "0"). A caller CL on an empty
+     * body is left to pass through verbatim (the HEAD case). */
+    int emit_auto_cl = !bodiless && !has_te && (blen > 0 || !has_cl);
+    /* A caller Content-Length is dropped only when we recompute it from a real
+     * body; otherwise it is emitted verbatim (HEAD / 304). */
+    int drop_caller_cl = !bodiless && blen > 0;
+
+    size_t cap = (bodiless ? 0 : blen) + hdrbytes + 256;
     char *out = (char *)malloc(cap);
     if (!out) {
         zap_net_panic("http: out of memory");
         return;
     }
-    int hdr = snprintf(out, cap, "HTTP/1.1 %ld %s\r\nContent-Length: %zu\r\n", (long)status,
-                       zap_http_reason(status), blen);
-    if (!caller_content_type) {
+    int hdr = snprintf(out, cap, "HTTP/1.1 %ld %s\r\n", (long)status, zap_http_reason(status));
+    if (!has_date) {
+        char datebuf[48];
+        zap_http_imfdate(datebuf, sizeof datebuf);
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Date: %s\r\n", datebuf);
+    }
+    if (emit_auto_cl) {
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Content-Length: %zu\r\n", blen);
+    }
+    if (!bodiless && !has_ct) {
         hdr += snprintf(out + hdr, cap - (size_t)hdr,
                         "Content-Type: text/plain; charset=utf-8\r\n");
     }
-    hdr += snprintf(out + hdr, cap - (size_t)hdr, "Connection: close\r\n");
-    /* Caller-supplied headers, copied out of the GC dict into the buffer. */
-    if (hdrs) {
-        for (int64_t e = 0; e < hdrs->cap; e++) {
-            if (zap_d_tags(hdrs)[e] < 2) { /* skip empty / tombstone slots (#840) */
-                continue;
-            }
-            const ZapStr *name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
-            const ZapStr *val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
-            if (zap_http_resp_hdr_managed(name)) {
-                continue;
-            }
-            size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
-            size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
-            hdr += snprintf(out + hdr, cap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl, name->data,
-                            (int)vl, val->data);
+    if (!has_conn) {
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "Connection: close\r\n");
+    }
+    /* Caller headers verbatim (order + duplicates preserved), minus a caller
+     * Content-Length we have recomputed. */
+    for (size_t i = 0; i < nkv; i++) {
+        if (drop_caller_cl && zap_http_name_eq(kv[i].name, "Content-Length")) {
+            continue;
         }
+        const ZapStr *name = kv[i].name;
+        const ZapStr *val = kv[i].val;
+        size_t nl = (size_t)(name->len < 0 ? 0 : name->len);
+        size_t vl = (size_t)(val->len < 0 ? 0 : val->len);
+        hdr += snprintf(out + hdr, cap - (size_t)hdr, "%.*s: %.*s\r\n", (int)nl, name->data,
+                        (int)vl, val->data);
     }
     hdr += snprintf(out + hdr, cap - (size_t)hdr, "\r\n");
-    if (blen > 0) {
+    size_t sendlen = (size_t)hdr;
+    if (!bodiless && blen > 0) {
         memcpy(out + hdr, body->data, blen);
+        sendlen += blen;
     }
     /* I#556: dispatch the write over the transport seam so a response is emitted
      * over a TLS conn (SSL_write) just as over a plaintext one (send). */
-    int w = zap_http_srv_send_all(c_, out, (size_t)hdr + blen);
+    int w = zap_http_srv_send_all(c_, out, sendlen);
     free(out);
     if (w < 0) {
         zap_io_panic(w, "http: respond failed");
     }
 }
 
-/* http.respond(conn, status, body). Writes a minimal HTTP/1.1 response with
- * Content-Length, a text/plain content type, and Connection: close. */
+/* http.respond(conn, status, body). A minimal HTTP/1.1 response: Date, a
+ * computed Content-Length (bodiless statuses excepted), a text/plain
+ * Content-Type and Connection: close. */
 void zap_http_respond(void *c_, int64_t status, void *body_) {
-    zap_http_respond_do(c_, status, body_, NULL);
+    zap_http_respond_core(c_, status, (const ZapStr *)body_, NULL, 0);
 }
 
-/* http.respond(conn, status, body, headers) — the headers-bearing form (#279).
- * `headers` is a dict[str,str] merged with the server-managed set: the caller
- * may override Content-Type, Content-Length and Connection stay server-owned. */
+/* http.respond(conn, status, body, headers) — the dict form (#279). Builds the
+ * flat pair array from the live dict slots (order unspecified, but response
+ * headers are read back by name), then delegates to the core. */
 void zap_http_respond_h(void *c_, int64_t status, void *body_, void *headers_) {
-    zap_http_respond_do(c_, status, body_, headers_);
+    const ZapDict *hdrs = (const ZapDict *)headers_;
+    size_t nkv = 0;
+    if (hdrs) {
+        for (int64_t e = 0; e < hdrs->cap; e++) {
+            if (zap_d_tags(hdrs)[e] >= 2) {
+                nkv++;
+            }
+        }
+    }
+    ZapHdrKV *kv = nkv ? (ZapHdrKV *)malloc(nkv * sizeof *kv) : NULL;
+    if (nkv && !kv) {
+        zap_net_panic("http: out of memory");
+        return;
+    }
+    size_t k = 0;
+    if (hdrs) {
+        for (int64_t e = 0; e < hdrs->cap && k < nkv; e++) {
+            if (zap_d_tags(hdrs)[e] < 2) {
+                continue;
+            }
+            kv[k].name = (const ZapStr *)(intptr_t)zap_d_keys(hdrs)[e];
+            kv[k].val = (const ZapStr *)(intptr_t)zap_d_vals(hdrs)[e];
+            k++;
+        }
+    }
+    zap_http_respond_core(c_, status, (const ZapStr *)body_, kv, nkv);
+    free(kv);
+}
+
+/* http.respond(conn, status, body, headers) — the list-of-pairs form (#1998):
+ * `headers` is a `list[(str, str)]`, so a response can repeat a header (e.g. two
+ * `Set-Cookie` lines) in a defined order. Each element is a 2-field tuple whose
+ * first/second fields are the name/value `str` pointers (the compiler's
+ * `(str, str)` tuple = two contiguous pointer slots). */
+void zap_http_respond_hl(void *c_, int64_t status, void *body_, void *pairs_) {
+    size_t nkv = pairs_ ? (size_t)zap_list_len(pairs_) : 0;
+    ZapHdrKV *kv = nkv ? (ZapHdrKV *)malloc(nkv * sizeof *kv) : NULL;
+    if (nkv && !kv) {
+        zap_net_panic("http: out of memory");
+        return;
+    }
+    for (size_t i = 0; i < nkv; i++) {
+        void *tup = zap_list_get_ptr(pairs_, (int64_t)i);
+        const ZapStr *const *fields = (const ZapStr *const *)tup;
+        kv[i].name = fields[0];
+        kv[i].val = fields[1];
+    }
+    zap_http_respond_core(c_, status, (const ZapStr *)body_, kv, nkv);
+    free(kv);
 }
 
 /* ===== pull-based streaming body reader / writer (zaplang-io/zap#2366) =======

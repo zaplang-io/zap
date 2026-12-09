@@ -1010,12 +1010,13 @@ def c18_main():
 # Golden fixture: HTTP/1.1 server response headers (ticket #279). The server
 # handler sets a dict[str,str] of custom response headers on http.respond —
 # modeling the AWS Lambda Runtime API, which drives its client through
-# Lambda-Runtime-* response headers — plus a Content-Type override and two
-# reserved names (Content-Length / Connection) that the server must ignore and
-# recompute. The client reads them back with http.status / http.header /
-# http.body, proving the custom headers travelled and the reserved ones stayed
-# server-owned (exactly one of each on the wire). Deterministic: a one-shot
-# server on an ephemeral port, parked on the netpoller.
+# Lambda-Runtime-* response headers — plus a Content-Type override, a bogus
+# caller Content-Length (dropped and recomputed because the body is non-empty),
+# and a caller Connection: keep-alive (now honored, #1998). The client reads them
+# back with http.status / http.header / http.body, proving the custom headers
+# travelled, the real length was recomputed, and the caller's Connection reached
+# the wire. Deterministic: a one-shot server on an ephemeral port, parked on the
+# netpoller.
 
 def serve_invocation(channel[int64] portch):
     auto l = net.listen("127.0.0.1", 0)
@@ -1045,8 +1046,9 @@ def c19_main():
     print(http.header(r, "lambda-runtime-invoked-function-arn"))
     # Content-Type override replaces the default text/plain.
     print(http.header(r, "content-type"))
-    # Content-Length / Connection are server-managed: the caller's bogus values
-    # were dropped and the server recomputed the real length ("ok" = 2).
+    # Content-Length is recomputed for a non-empty body (the caller's bogus
+    # "999" is dropped -> "ok" = 2). Connection is now caller-overridable
+    # (#1998): the caller's keep-alive reaches the client.
     print(http.header(r, "content-length"))
     print(http.header(r, "connection"))
     print(http.body(r))
@@ -2326,6 +2328,298 @@ def c64_main():
     print(http.status(resp))
     print(http.body(resp))
 
+# === case: http_header_fold ===
+# Golden (#1999): an obsolete folded (obs-fold) continuation line in a received
+# response header is joined to the preceding value with a single space by
+# `http.header` (RFC 7230 §3.2.4 permitted interpretation). A raw-net server
+# sends `X-Fold: part1` continued by a ` part2` line; the client reads it and
+# the by-name lookup returns the joined `part1 part2`.
+def c76_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nX-Fold: part1\r\n part2\r\nConnection: close\r\n\r\nok"
+    http.read_request(c)
+    net.send(c, resp)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c76_main():
+    auto portch = channel[int64]()
+    spawn c76_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.header(r, "X-Fold"))
+
+# === case: http_header_join_multi ===
+# Golden (#1999): multi-value / absent-vs-empty response header access. A raw-net
+# server repeats `Vary` and sends an empty `X-Empty`. The client checks:
+#   * `http.header` joins the repeats with ", " (getheader parity);
+#   * `http.header_all` lists every value in order (get_all parity);
+#   * `http.header_opt` on an empty header is Some("") — present, not absent;
+#   * `http.header_opt` on a missing header is None — distinguishing absent.
+def c77_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nVary: a\r\nVary: b\r\nX-Empty:\r\nConnection: close\r\n\r\nok"
+    http.read_request(c)
+    net.send(c, resp)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c77_main():
+    auto portch = channel[int64]()
+    spawn c77_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.header(r, "Vary"))
+    auto all = http.header_all(r, "Vary")
+    print(str(len(all)))
+    for v in all:
+        print(v)
+    auto e = http.header_opt(r, "X-Empty")
+    if e is None:
+        print("empty:none")
+    else:
+        print("empty:[" + e + "]")
+    auto m = http.header_opt(r, "X-Gone")
+    if m is None:
+        print("gone:none")
+    else:
+        print("gone:present")
+
+# === case: http_parse_cookie ===
+# Golden (#1998): `http.parse_cookie` splits a request Cookie header
+# "k=v; k2=v2; flag" into its (name, value) pairs, order and duplicates
+# preserved; a segment with no '=' becomes a name with an empty value.
+def c67_main():
+    auto pairs = http.parse_cookie("sid=abc; theme=dark; flag")
+    for name, value in pairs:
+        print(name + "=" + value)
+    print(str(len(pairs)))
+
+# === case: http_peer_address ===
+# Golden (#2003): `http.peer_address(conn)` returns the connected peer as
+# "<ip>:<port>". The loopback client connects from 127.0.0.1 on an ephemeral
+# (non-deterministic) port, so the server asserts only the stable host prefix.
+def c68_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto addr = http.peer_address(c)
+    if addr.startswith("127.0.0.1:"):
+        http.respond(c, 200, "peer-ok")
+    else:
+        http.respond(c, 200, "peer-bad:" + addr)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c68_main():
+    auto portch = channel[int64]()
+    spawn c68_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.body(r))
+
+# === case: http_req_header_multi ===
+# Golden (#1998/#1999): server-side repeated request header access. A raw client
+# sends two `X-Multi` headers and a `Cookie`. The server joins the repeats
+# (`req_header`), lists them (`req_header_all`), parses the Cookie
+# (`parse_cookie`), and reports an absent header as None (`req_header_opt`); the
+# composed result travels back in the response body (deterministic).
+def c69_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    auto req = http.read_request(c)
+    auto joined = http.req_header(req, "X-Multi")
+    auto all = http.req_header_all(req, "X-Multi")
+    auto out = "joined=" + joined + " count=" + str(len(all))
+    for v in all:
+        out = out + " [" + v + "]"
+    auto cks = http.parse_cookie(http.req_header(req, "Cookie"))
+    for n, v in cks:
+        out = out + " " + n + ":" + v
+    auto opt = http.req_header_opt(req, "X-Absent")
+    if opt is None:
+        out = out + " absent-none"
+    http.respond(c, 200, out)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c69_main():
+    auto portch = channel[int64]()
+    spawn c69_server(portch)
+    auto port = <-portch
+    auto c = net.connect("127.0.0.1", port)
+    auto req = "GET / HTTP/1.1\r\nHost: x\r\nX-Multi: a\r\nX-Multi: b\r\nCookie: sid=1; t=2\r\n\r\n"
+    net.send(c, req)
+    auto resp = read_all(c)
+    net.close_conn(c)
+    print(body_of(resp))
+
+# === case: http_respond_bodiless ===
+# Golden (#1998): a 204 response sends NO body and NO Content-Length even when a
+# body argument is passed (RFC 9110 bodiless statuses). The client sees status
+# 204, an empty body, and an absent Content-Length.
+def c70_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    http.respond(c, 204, "should-be-ignored")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c70_main():
+    auto portch = channel[int64]()
+    spawn c70_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(str(len(http.body(r))))
+    auto cl = http.header_opt(r, "content-length")
+    if cl is None:
+        print("cl:absent")
+    else:
+        print("cl:" + cl)
+
+# === case: http_respond_date ===
+# Golden (#1998): the server stamps an automatic `Date` header in RFC 7231
+# IMF-fixdate form ("Wkd, DD Mon YYYY HH:MM:SS GMT", 29 chars). The value is a
+# wall-clock instant, so the test asserts only the stable shape: 29 characters,
+# a "<day>, " prefix (comma at index 3) and a trailing " GMT" (at index 25).
+def c71_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    http.respond(c, 200, "ok")
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c71_main():
+    auto portch = channel[int64]()
+    spawn c71_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    auto d = http.header(r, "date")
+    print(str(len(d) == 29))
+    print(str(d.find(", ") == 3))
+    print(str(d.find(" GMT") == 25))
+
+# === case: http_respond_head ===
+# Golden (#1998): HEAD answerability — a caller-supplied `Content-Length` with an
+# empty body produces a headers-only response carrying that length and no body.
+# A raw client reads the whole response: the body after the blank line is empty
+# and the stated Content-Length is present.
+def c72_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    http.respond(c, 200, "", [("Content-Length", "11")])
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c72_main():
+    auto portch = channel[int64]()
+    spawn c72_server(portch)
+    auto port = <-portch
+    auto c = net.connect("127.0.0.1", port)
+    net.send(c, "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n")
+    auto resp = read_all(c)
+    net.close_conn(c)
+    print(str(body_of(resp) == ""))
+    print(str(resp.find("Content-Length: 11") >= 0))
+
+# === case: http_respond_keepalive ===
+# Golden (#1998): `Connection` is caller-overridable — a caller
+# `Connection: keep-alive` reaches the wire instead of the forced
+# `Connection: close`, so an HTTP/1.1 keep-alive response is expressible.
+def c73_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    http.respond(c, 200, "ok", {"Connection": "keep-alive"})
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c73_main():
+    auto portch = channel[int64]()
+    spawn c73_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.header(r, "connection"))
+    print(http.body(r))
+
+# === case: http_respond_repeat_cookie ===
+# Golden (#1998): the list-of-pairs headers form repeats a response header — two
+# `Set-Cookie` lines in a defined order — which a dict could not express. The
+# client reads both back with `http.header_all`, order preserved.
+def c74_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    http.respond(
+        c,
+        200,
+        "ok",
+        [("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"), ("X-Other", "z")],
+    )
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c74_main():
+    auto portch = channel[int64]()
+    spawn c74_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    auto cks = http.header_all(r, "set-cookie")
+    print(str(len(cks)))
+    for ck in cks:
+        print(ck)
+    print(http.header(r, "x-other"))
+
+# === case: http_respond_te_cl_conflict ===
+# Golden (#1998): setting BOTH Transfer-Encoding and Content-Length is a framing
+# error, raised as ValueError before a byte is written (so the two can never
+# conflict on the wire). The server catches it and replies cleanly.
+def c75_server(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto outcome = "no"
+    try:
+        http.respond(
+            c,
+            200,
+            "x",
+            [("Transfer-Encoding", "chunked"), ("Content-Length", "1")],
+        )
+    except ValueError:
+        outcome = "rejected"
+    http.respond(c, 200, outcome)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c75_main():
+    auto portch = channel[int64]()
+    spawn c75_server(portch)
+    auto port = <-portch
+    auto r = http.get(http.url("127.0.0.1", port, "/x"))
+    print(http.status(r))
+    print(http.body(r))
+
 def main():
     print("== case: http_body_bytes_high ==")
     c55_main()
@@ -2383,8 +2677,12 @@ def main():
     c25_main()
     print("== case: http_frame_content_length_overflow ==")
     c26_main()
+    print("== case: http_header_fold ==")
+    c76_main()
     print("== case: http_header_injection ==")
     c11_main()
+    print("== case: http_header_join_multi ==")
+    c77_main()
     print("== case: http_oneshot_100_continue_skip ==")
     c46_main()
     print("== case: http_oneshot_bad_status_line ==")
@@ -2399,6 +2697,10 @@ def main():
     c44_main()
     print("== case: http_over_tls ==")
     c12_main()
+    print("== case: http_parse_cookie ==")
+    c67_main()
+    print("== case: http_peer_address ==")
+    c68_main()
     print("== case: http_proxy_absolute ==")
     c65_main()
     print("== case: http_proxy_no_proxy ==")
@@ -2407,18 +2709,32 @@ def main():
     c13_main()
     print("== case: http_redirect_credential_scope ==")
     c14_main()
+    print("== case: http_req_header_multi ==")
+    c69_main()
     print("== case: http_req_headers ==")
     c15_main()
     print("== case: http_req_version ==")
     c16_main()
     print("== case: http_request_headers ==")
     c17_main()
+    print("== case: http_respond_bodiless ==")
+    c70_main()
+    print("== case: http_respond_date ==")
+    c71_main()
+    print("== case: http_respond_head ==")
+    c72_main()
     print("== case: http_respond_injection ==")
     c18_main()
+    print("== case: http_respond_keepalive ==")
+    c73_main()
     print("== case: http_respond_reason_phrases ==")
     c28_main()
+    print("== case: http_respond_repeat_cookie ==")
+    c74_main()
     print("== case: http_respond_status_range ==")
     c29_main()
+    print("== case: http_respond_te_cl_conflict ==")
+    c75_main()
     print("== case: http_response_headers ==")
     c19_main()
     print("== case: http_roundtrip ==")

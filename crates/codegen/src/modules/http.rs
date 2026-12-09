@@ -120,6 +120,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_http_status", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_http_body", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_http_header", &[p.into(), p.into()], Some(p.into()));
+    // multi-value / Optional header access (#1999). `*_opt` returns a nullable
+    // `str` (NULL = absent) wrapped as a niche `Optional[str]` in lowering;
+    // `*_all` returns a `list[str]` ZapList.
+    cg.declare_rt("zap_http_header_opt", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_http_header_all", &[p.into(), p.into()], Some(p.into()));
     // redirect-following result accessors (#987)
     cg.declare_rt("zap_http_final_url", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_http_redirects", &[p.into()], Some(p.into()));
@@ -133,6 +138,17 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_http_req_method", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_http_req_path", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_http_req_header", &[p.into(), p.into()], Some(p.into()));
+    // server-side multi-value / Optional request header access (#1999).
+    cg.declare_rt(
+        "zap_http_req_header_opt",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_req_header_all",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
     // req_headers enumeration backing (#960): count + positional name/value, the
     // list[(str,str)] itself assembled in lowering.
     cg.declare_rt("zap_http_req_header_count", &[p.into()], Some(i.into()));
@@ -154,6 +170,28 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), p.into(), p.into()],
         None,
     );
+    // list-of-pairs response headers (#1998): repeatable headers (multiple
+    // Set-Cookie). `pairs` is a ZapList of (str, str) tuples.
+    cg.declare_rt(
+        "zap_http_respond_hl",
+        &[p.into(), i.into(), p.into(), p.into()],
+        None,
+    );
+    // request Cookie-header parsing (#1998): count + positional name/value, the
+    // list[(str, str)] assembled in lowering (the parse_set_cookie/req_headers
+    // pattern). Peer address (#2003) over either transport.
+    cg.declare_rt("zap_http_cookie_pairs_count", &[p.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_http_cookie_pairs_name",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_cookie_pairs_val",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_http_peer_address", &[p.into()], Some(p.into()));
     // streaming (#2366): `stream` / `request_from` mirror the `_h`/`_ht` arity
     // forms of `request`; the readers and the server streaming request reader are
     // single-handle. All handles flow as `ptr`.

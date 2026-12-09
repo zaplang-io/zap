@@ -42,6 +42,20 @@ enum ArgKind {
     Handle,
     Body,
     Headers,
+    /// `respond`'s headers argument (#1998): a `dict[str, str]` **or** a
+    /// `list[(str, str)]` of pairs — the list form carries order + duplicates so
+    /// a response can repeat a header (e.g. two `Set-Cookie`).
+    RepeatableHeaders,
+}
+
+/// A `(str, str)` tuple element — the shape of one entry of a repeatable
+/// `list[(str, str)]` headers argument. `{}`-ish unknowns are accepted.
+fn is_str_pair(t: &Ty) -> bool {
+    match t {
+        Ty::Unknown => true,
+        Ty::Tuple(fields) => fields.len() == 2 && fields.iter().all(is_str_like),
+        _ => false,
+    }
 }
 
 fn is_str_like(t: &Ty) -> bool {
@@ -83,6 +97,13 @@ fn kind_accepts(kind: ArgKind, t: &Ty) -> bool {
             Ty::Dict(_, v) => is_str_like(v),
             _ => false,
         },
+        // A dict[str, str] (as Headers) OR a list[(str, str)] of pairs (#1998).
+        ArgKind::RepeatableHeaders => match t {
+            Ty::Unknown => true,
+            Ty::Dict(_, v) => is_str_like(v),
+            Ty::List(elem) => is_str_pair(elem),
+            _ => false,
+        },
     }
 }
 
@@ -93,6 +114,7 @@ fn kind_name(kind: ArgKind) -> &'static str {
         ArgKind::Handle => "a response/request/connection handle (bytes)",
         ArgKind::Body => "str or bytes",
         ArgKind::Headers => "dict[str, str]",
+        ArgKind::RepeatableHeaders => "dict[str, str] or list[(str, str)]",
     }
 }
 
@@ -163,7 +185,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    use ArgKind::{Body, Handle, Headers, Int, Str};
+    use ArgKind::{Body, Handle, Headers, Int, RepeatableHeaders, Str};
     Some(match method {
         // --- client ---------------------------------------------------------
         // http.get(url[, headers], timeout=ms) -> response handle (#986/#280).
@@ -224,10 +246,21 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 1, &[Handle], span);
             Ty::Bytes
         }
-        // http.header(resp, name) -> str ("" when absent)
+        // http.header(resp, name) -> str (repeats joined with ", "; "" absent)
         "header" => {
             check_http(checker, method, args, 2, &[Handle, Str], span);
             Ty::Str
+        }
+        // http.header_opt(resp, name) -> str? (#1999): None absent, Some(joined)
+        // present — distinguishes an absent header from an empty one.
+        "header_opt" => {
+            check_http(checker, method, args, 2, &[Handle, Str], span);
+            Ty::Optional(Box::new(Ty::Str))
+        }
+        // http.header_all(resp, name) -> list[str] (#1999, get_all parity).
+        "header_all" => {
+            check_http(checker, method, args, 2, &[Handle, Str], span);
+            Ty::List(Box::new(Ty::Str))
         }
         // http.final_url(resp) -> str (#987)
         "final_url" => {
@@ -270,10 +303,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 1, &[Handle], span);
             Ty::Str
         }
-        // http.req_header(req, name) -> str ("" when absent)
+        // http.req_header(req, name) -> str (repeats joined with ", "; "" absent)
         "req_header" => {
             check_http(checker, method, args, 2, &[Handle, Str], span);
             Ty::Str
+        }
+        // http.req_header_opt(req, name) -> str? (#1999), server twin of header_opt.
+        "req_header_opt" => {
+            check_http(checker, method, args, 2, &[Handle, Str], span);
+            Ty::Optional(Box::new(Ty::Str))
+        }
+        // http.req_header_all(req, name) -> list[str] (#1999), server twin of header_all.
+        "req_header_all" => {
+            check_http(checker, method, args, 2, &[Handle, Str], span);
+            Ty::List(Box::new(Ty::Str))
         }
         // http.req_headers(req) -> list[(str, str)] (#960, D-0197)
         "req_headers" => {
@@ -296,17 +339,30 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_http(checker, method, args, 1, &[Handle], span);
             Ty::Str
         }
-        // http.respond(conn, status, body[, headers]) -> unit (#279)
+        // http.respond(conn, status, body[, headers]) -> unit (#279). The headers
+        // argument accepts a dict[str, str] or a list[(str, str)] of pairs
+        // (#1998): the list form repeats a header (e.g. multiple Set-Cookie).
         "respond" => {
             check_http(
                 checker,
                 method,
                 args,
                 3,
-                &[Handle, Int, Body, Headers],
+                &[Handle, Int, Body, RepeatableHeaders],
                 span,
             );
             Ty::Unit
+        }
+        // http.parse_cookie(value) -> list[(str, str)] (#1998): parse a request
+        // Cookie header "k=v; k2=v2" into its pairs (order + duplicates kept).
+        "parse_cookie" => {
+            check_http(checker, method, args, 1, &[Str], span);
+            Ty::List(Box::new(Ty::Tuple(vec![Ty::Str, Ty::Str])))
+        }
+        // http.peer_address(conn) -> str (#2003): the peer as "ip:port".
+        "peer_address" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Str
         }
         // --- streaming (#2366) ----------------------------------------------
         // http.stream(method, url, body[, headers][, timeout]) -> streaming
