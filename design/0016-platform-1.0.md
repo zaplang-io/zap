@@ -141,19 +141,24 @@ Ordering: **B1 (spike/design) → B2 + B3**.
 - **B1. WASM feasibility spike + subset definition.** ✅ Done — see the B1
   outcome box above. Size **M**.
 - **B2. WASM codegen + GC strategy.** Thread a `wasm32-*` triple through codegen
-  (LLVM has a WASM backend) and solve GC. **Neither native collector ports:**
-  Boehm scans the C stack/registers, and precise immix scans the native stack
-  with stack maps — but on wasm the value stack and wasm *locals* live in
-  engine-private storage that is unaddressable in linear memory, so roots cannot
-  be enumerated by any in-module scan. Roots must be found another way:
-  (1) a **shadow stack** of roots spilled to linear memory at each
-  safepoint/alloc (enables a moving/immix-style reclaiming collector — the real
-  v2 answer, but the bulk of the work); (2) **bump-and-leak** (no reclamation —
-  trivially correct, zero codegen root discipline, native codegen untouched);
-  (3) LLVM `gc.statepoint` stack maps (immature on wasm, risky).
-  **Recommended: v1 = bump-and-leak behind the wasm triple, v2 = shadow-stack
-  precise.** This is an irreversible collector-model decision **recorded Proposed
-  and awaiting maintainer sign-off** (see the ADR and Open issues). wasm32 is
+  (LLVM has a WASM backend) and solve GC. **Boehm does not port** (its
+  conservative scan needs the native C stack, engine-private on wasm). But
+  reading `runtime/gc.inc.c` corrected the initial premise: **Zap's precise
+  moving immix does *not* scan the native stack.** It finds roots precisely via a
+  **per-coroutine shadow-stack chain** (codegen emits a `ZapShadowFrame` per
+  function; the collector walks the `prev` chain from each coroutine's saved
+  `shadow_head`), and it obtains blocks via `posix_memalign` through the existing
+  `zap_os_aligned_alloc` seam with **no mmap**. On wasm, those address-taken
+  shadow frames land in LLVM's linear-memory shadow stack and `aligned_alloc` is
+  backed by wasi-libc malloc over linear memory — so the root model and block
+  supply port essentially unchanged. **Recommended: v1 = port the existing
+  shadow-stack immix** (back the alloc seam with the wasm `aligned_alloc` arm;
+  `#ifdef` the `pthread`/atomics/STW handshake down to single-threaded inline
+  collection; keep precise evacuation); **bump-and-leak is rejected** (no
+  reclamation, builds toward nothing, unusable for long-running coroutine/server
+  programs). This is still an irreversible collector-model decision **recorded
+  Proposed and awaiting maintainer sign-off** (see the ADR and Open issues), but
+  it reuses Zap's entire root machinery rather than inventing one. wasm32 is
   ILP32 (32-bit pointers, `i32`); the data layout already flows from the
   `TargetMachine`, so the triple must be threaded in rather than using
   `get_default_triple()`. Exceptions: target the wasm EH proposal
@@ -276,13 +281,17 @@ B*, and E2 until A1's approach is chosen.
   exception machinery and the I#47 spawn landing pad must change?
 - **A5 deps:** acceptable Windows dependency-sourcing story for pcre2/zlib/
   OpenSSL/libgc/CPython — vcpkg, bundling, or making some modules optional?
-- **B2:** GC on WASM — B1 (#2368) recommends **bump-and-leak for v1** with a
-  **shadow-stack precise collector** as the v2 path. This is an irreversible
-  collector-model choice recorded Proposed in
+- **B2:** GC on WASM — B1 (#2368) recommends **porting Zap's existing precise
+  shadow-stack immix** (it already finds roots via a per-coroutine shadow-stack
+  chain and uses `posix_memalign`, not native-stack scanning or mmap, so it is
+  already wasm-shaped); bump-and-leak is rejected. Irreversible collector-model
+  choice recorded Proposed in
   [`decisions/runtime/200-wasm-target-subset.md`](../decisions/runtime/200-wasm-target-subset.md)
-  and **awaiting maintainer sign-off**: accept bump-and-leak for v1, or require a
-  reclaiming collector from the start? Also: commit to the wasm EH proposal for
-  `try`/`except`, or ship v1 with `raise` trapping?
+  and **awaiting maintainer sign-off**: confirm the "port the shadow-stack immix,
+  single-threaded for v1" direction? Also: commit to the wasm EH proposal for
+  `try`/`except`, or ship v1 with `raise` trapping? And is real coroutine support
+  (via a wasm context-switch seam on top of this collector) the committed next
+  milestone?
 - **D1:** which currently-shipped surfaces are we willing to freeze as stable vs
   explicitly mark experimental for 1.0 (e.g. `threading` is already flagged
   migration-only; Python interop; SIMD/arrays)?
