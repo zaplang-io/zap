@@ -1,0 +1,158 @@
+# Diagnostic-only workflow for the intermittent Windows PocketFFT segfault (#2383).
+#
+# It does NOT change any shipping code or the required CI gate — it is never wired
+# into `ci-gate` and only runs on manual dispatch or on pushes to its own
+# investigation branch. Its job is to turn the ~50% flake observed on the
+# `windows-runtime` leg into (a) a per-variant crash RATE that isolates the cause
+# and (b) a captured gdb backtrace + faulting address, which the normal CI log
+# (the test prints nothing on success) never gives us.
+#
+# Remove this file once #2383 is root-caused and fixed.
+name: fft-win-diag
+
+on:
+  workflow_dispatch:
+    inputs:
+      iterations:
+        description: "Runs per variant"
+        required: false
+        default: "300"
+  push:
+    branches:
+      - "fix/fft-win-diag-2383"
+
+permissions:
+  contents: read
+
+jobs:
+  fft-win-diag:
+    name: "FFT Windows segfault diagnostic (#2383)"
+    runs-on: windows-latest
+    # Never let a captured crash fail the job — the point is to observe and report.
+    steps:
+      - uses: actions/checkout@v4
+
+      # Mirror the windows-runtime leg's toolchain exactly (UCRT64, same gcc), and
+      # add gdb so we can capture a backtrace from a faulting run.
+      - name: Set up MSYS2 / MinGW-w64 + gdb
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          release: false
+          update: false
+          cache: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gdb
+
+      - name: Record toolchain versions
+        shell: msys2 {0}
+        run: |
+          set -eux
+          gcc --version | head -1
+          g++ --version | head -1
+          gdb --version | head -1
+
+      # Build the exact CI binary plus variants that each isolate one hypothesis:
+      #   base  : -O1                      (reproduces the CI step verbatim)
+      #   O0    : -O0                      (is it compiler codegen / optimization?)
+      #   O2    : -O2                      (does more optimization change the rate?)
+      #   novec : -O1 -DPOCKETFFT_NO_VECTORS (is it the SIMD path / alignment?)
+      #   dbg   : -O1 -g                   (same as base, with symbols, for gdb)
+      - name: Build variants
+        shell: msys2 {0}
+        run: |
+          set -eux
+          build() {
+            local tag="$1"; shift
+            local cflags="$1"; shift
+            local cxxflags="$1"; shift
+            gcc  -std=c11  $cflags  -Wall -Wextra -DZAP_HAVE_FFT \
+              -c crates/codegen/tests/zapfft_test.c -o "fft_rt_$tag.o"
+            g++  -std=c++17 $cxxflags -fexceptions -Ithird_party/pocketfft \
+              -c crates/codegen/src/zapfft.cpp -o "fft_be_$tag.o"
+            g++ "fft_rt_$tag.o" "fft_be_$tag.o" -o "zapfft_$tag.exe"
+          }
+          build base  "-O1"                      "-O1"
+          build O0    "-O0"                      "-O0"
+          build O2    "-O2"                      "-O2"
+          build novec "-O1 -DPOCKETFFT_NO_VECTORS" "-O1 -DPOCKETFFT_NO_VECTORS"
+          build dbg   "-O1 -g"                   "-O1 -g"
+          ls -l zapfft_*.exe
+
+      # Loop each variant and tally crashes. A non-zero exit (139 = SIGSEGV) is the
+      # flake; a clean exit is 0. Records the crash count and the first failing
+      # iteration per variant. Never fails the job.
+      - name: Crash-rate sweep
+        shell: msys2 {0}
+        env:
+          ITERS: ${{ github.event.inputs.iterations || '300' }}
+        run: |
+          set -u
+          echo "## FFT Windows diagnostic (#2383)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Iterations per variant: \`$ITERS\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| variant | build flags | crashes / runs | first crash @ |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---------|-------------|----------------|---------------|" >> "$GITHUB_STEP_SUMMARY"
+          declare -A FLAGS=( [base]="-O1" [O0]="-O0" [O2]="-O2" [novec]="-O1 -DPOCKETFFT_NO_VECTORS" [dbg]="-O1 -g" )
+          for tag in base O0 O2 novec dbg; do
+            crashes=0
+            first=""
+            for i in $(seq 1 "$ITERS"); do
+              ./"zapfft_$tag.exe" >/dev/null 2>&1
+              rc=$?
+              if [ "$rc" -ne 0 ]; then
+                crashes=$((crashes+1))
+                if [ -z "$first" ]; then first="$i (rc=$rc)"; fi
+              fi
+            done
+            [ -z "$first" ] && first="-"
+            echo "variant=$tag flags='${FLAGS[$tag]}' crashes=$crashes/$ITERS first=$first"
+            echo "| \`$tag\` | \`${FLAGS[$tag]}\` | $crashes / $ITERS | $first |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      # Capture a backtrace: run the symbol build under gdb until a crash is caught
+      # (or we exhaust the budget). Each invocation is a fresh gdb so a clean exit
+      # just loops; a SIGSEGV prints the stack, registers and faulting instruction.
+      - name: Capture a gdb backtrace
+        shell: msys2 {0}
+        run: |
+          set -u
+          cat > gdb.cmds <<'EOF'
+          set pagination off
+          set confirm off
+          run
+          echo \n==== BACKTRACE ====\n
+          bt full
+          echo \n==== REGISTERS ====\n
+          info registers
+          echo \n==== FAULTING INSN ====\n
+          x/4i $pc
+          echo \n==== THREADS ====\n
+          info threads
+          quit
+          EOF
+          caught=0
+          for i in $(seq 1 200); do
+            out=$(gdb -batch -x gdb.cmds ./zapfft_dbg.exe 2>&1)
+            if echo "$out" | grep -qiE "received signal|SIGSEGV|EXCEPTION_ACCESS_VIOLATION"; then
+              echo "=== CRASH CAPTURED on gdb iteration $i ==="
+              echo "$out"
+              {
+                echo ""
+                echo "### Captured backtrace (gdb iteration $i)"
+                echo ""
+                echo '```'
+                echo "$out" | sed -n '/received signal/,$p' | head -120
+                echo '```'
+              } >> "$GITHUB_STEP_SUMMARY"
+              caught=1
+              break
+            fi
+          done
+          if [ "$caught" -eq 0 ]; then
+            echo "No crash captured under gdb in 200 iterations."
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "_No crash captured under gdb in 200 iterations._" >> "$GITHUB_STEP_SUMMARY"
+          fi
