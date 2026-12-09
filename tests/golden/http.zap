@@ -1311,6 +1311,82 @@ def c27_main():
         print("truncated-chunk-caught")
     print("done")
 
+# === case: http_respond_reason_phrases ===
+# Golden fixture (zaplang-io/zap#1997): http.respond writes the correct IANA
+# reason phrase for each status, not "OK" for everything. A raw-net client reads
+# the status line the server emits for a range of codes — including ones the old
+# 16-entry table got wrong (303/422/429/502) and an unregistered code (599), which
+# must get an EMPTY phrase, never a bogus "OK". The server answers one code per
+# connection; the client asserts the exact status line each time.
+
+def c28_srv(channel[int64] portch, channel[int64] done):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto codes = [303, 422, 429, 502, 404, 599]
+    for code in codes:
+        auto c = net.accept(l)
+        http.read_request(c)
+        http.respond(c, code, "x")
+        net.close_conn(c)
+    auto ack = <-done
+    net.close_listener(l)
+
+def c28_main():
+    auto portch = channel[int64]()
+    auto done = channel[int64]()
+    spawn c28_srv(portch, done)
+    auto port = <-portch
+    auto expected = [
+        "HTTP/1.1 303 See Other\r\n",
+        "HTTP/1.1 422 Unprocessable Content\r\n",
+        "HTTP/1.1 429 Too Many Requests\r\n",
+        "HTTP/1.1 502 Bad Gateway\r\n",
+        "HTTP/1.1 404 Not Found\r\n",
+        "HTTP/1.1 599 \r\n",
+    ]
+    for exp in expected:
+        auto s = net.connect("127.0.0.1", port)
+        auto sent = net.send(s, "GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        auto resp = net.recv(s, 4096)
+        print(resp.startswith(exp))
+        net.close_conn(s)
+    done <- 1
+    print("done")
+
+# === case: http_respond_status_range ===
+# Golden fixture (zaplang-io/zap#1997): http.respond rejects a status code outside
+# 100..999 with ValueError, BEFORE writing a byte, instead of emitting a
+# nonsensical status line like `HTTP/1.1 1 ...` or `HTTP/1.1 99999 ...`. The server
+# attempts a too-low and a too-high code inside try/except (nothing is written on
+# either), then responds cleanly with the two outcomes as the body.
+
+def c29_srv(channel[int64] portch):
+    auto l = net.listen("127.0.0.1", 0)
+    portch <- net.port(l)
+    auto c = net.accept(l)
+    http.read_request(c)
+    auto low = "no"
+    try:
+        http.respond(c, 1, "x")
+    except ValueError:
+        low = "yes"
+    auto high = "no"
+    try:
+        http.respond(c, 99999, "x")
+    except ValueError:
+        high = "yes"
+    http.respond(c, 200, "low=" + low + " high=" + high)
+    net.close_conn(c)
+    net.close_listener(l)
+
+def c29_main():
+    auto portch = channel[int64]()
+    spawn c29_srv(portch)
+    auto port = <-portch
+    auto resp = http.get(http.url("127.0.0.1", port, "/p"))
+    print(http.status(resp))
+    print(http.body(resp))
+
 def main():
     print("== case: http_bytes_body ==")
     c0_main()
@@ -1368,3 +1444,7 @@ def main():
     c26_main()
     print("== case: http_frame_chunk_truncated ==")
     c27_main()
+    print("== case: http_respond_reason_phrases ==")
+    c28_main()
+    print("== case: http_respond_status_range ==")
+    c29_main()

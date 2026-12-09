@@ -146,3 +146,14 @@ done
 == case: http_frame_chunk_truncated ==
 truncated-chunk-caught
 done
+== case: http_respond_reason_phrases ==
+True
+True
+True
+True
+True
+True
+done
+== case: http_respond_status_range ==
+200
+low=yes high=yes
