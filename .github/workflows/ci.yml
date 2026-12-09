@@ -821,13 +821,23 @@ jobs:
           cd crates/codegen/src
           ./a4test_immix.exe
 
+      # Compile with -fno-optimize-sibling-calls. The harness raises its expected
+      # errors via longjmp, which on Windows x64 performs a table-based SEH stack
+      # unwind (intrinsic_setjmpex -> RtlUnwindEx -> RtlVirtualUnwind2). GCC's
+      # sibling-call (tail-call) optimization elides the frames of the _Noreturn
+      # raise chain (zap_fft_err -> zap_panic_typed), leaving .pdata/.xdata the
+      # Windows unwinder intermittently cannot walk -> ~9% SIGSEGV at -O1 (and
+      # 100% at -O2). Disabling only that one optimization keeps the contract
+      # exercising optimized codegen while removing the flake. Keep this flag.
+      # See zaplang-io/zap#2383 and
+      # decisions/tooling/2383-windows-fft-unwind-sibling-calls.md.
       - name: Run the PocketFFT runtime contract
         shell: msys2 {0}
         run: |
           set -eux
-          gcc -std=c11 -O1 -Wall -Wextra -Werror -DZAP_HAVE_FFT \
+          gcc -std=c11 -O1 -fno-optimize-sibling-calls -Wall -Wextra -Werror -DZAP_HAVE_FFT \
             -c crates/codegen/tests/zapfft_test.c -o fft_runtime.o
-          g++ -std=c++17 -O1 -fexceptions -Ithird_party/pocketfft \
+          g++ -std=c++17 -O1 -fno-optimize-sibling-calls -fexceptions -Ithird_party/pocketfft \
             -c crates/codegen/src/zapfft.cpp -o fft_backend.o
           g++ fft_runtime.o fft_backend.o -o zapfft_test.exe
           ./zapfft_test.exe
