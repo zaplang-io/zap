@@ -304,6 +304,17 @@ def c6_main():
     auto o = fft.fft(array[f64]([1.0, 0.0, 0.0, 0.0]), norm="ortho")
     print("ortho", str(o[0]), str(o[1]))  # (0.5+0j) (0.5+0j)
 
+    str mode = "forward"
+    auto named = fft.fft(norm=mode, a=array[f64]([1.0, 1.0]))
+    auto defaulted = fft.ifft(fft.fft(a=array[f64]([1.0, 1.0]), norm=None))
+    auto spacing = fft.fftfreq(d=0.5, n=4)
+    print("fft arguments", named[0] == complex(1.0), defaulted[1] == complex(1.0), spacing[1] == 0.5)
+    mode = "invalid"
+    try:
+        auto invalid = fft.fft(f, norm=mode)
+    except ValueError:
+        print("fft invalid norm")
+
     # rfft -> non-redundant half spectrum (3 complex); irfft back to the real signal.
     auto r = fft.rfft(array[f64]([1.0, 0.0, 0.0, 0.0]))
     print("rfft", len(r), str(r[0]), str(r[2]))  # 3 (1+0j) (1+0j)

@@ -48,6 +48,17 @@
 /// the seam registry name as dispatched (`"zlib"`, `"gzip"`, `"http"`, …), i.e.
 /// the same `module` string the sema/lowering dispatch receives.
 pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
+    // ---- fft (NumPy calling convention, #2141) ----
+    ("fft", "fft", &["a", "norm"]),
+    ("fft", "ifft", &["a", "norm"]),
+    ("fft", "rfft", &["a", "norm"]),
+    ("fft", "fft2", &["a", "norm"]),
+    ("fft", "ifft2", &["a", "norm"]),
+    ("fft", "fftn", &["a", "norm"]),
+    ("fft", "ifftn", &["a", "norm"]),
+    ("fft", "irfft", &["a", "n", "norm"]),
+    ("fft", "fftfreq", &["n", "d"]),
+    ("fft", "rfftfreq", &["n", "d"]),
     // ---- zlib (tickets #106, #2100): CPython 3.15 compression surface ----
     // `compress(data, level=-1, wbits=MAX_WBITS)`,
     // `decompress(data, wbits=MAX_WBITS, bufsize=DEF_BUF_SIZE)`,
@@ -976,6 +987,7 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // or `pinv(a, rtol=1e-10)`). `rtol` defaults to None (cutoff falls back to
     // `rcond`); the trailing `hermitian` is left absent when omitted.
     ("linalg", "pinv", "rcond", SeamDefault::Float("1e-15")),
+    ("fft", "irfft", "n", SeamDefault::None),
     ("linalg", "pinv", "rtol", SeamDefault::None),
     // linalg.matrix_rank (#2148): `tol` / `hermitian` precede the trailing
     // `rtol`, so each fills when a caller supplies only a following keyword.

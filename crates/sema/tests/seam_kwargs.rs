@@ -4456,3 +4456,55 @@ fn random_instance_methods_share_module_signatures() {
         );
     }
 }
+
+fn fft_program(call: &str) -> String {
+    prog(&format!(
+        "    auto a = array[f64]([1.0, 0.0])\n    str mode = \"ortho\"\n    auto result = fft.{call}\n"
+    ))
+}
+
+#[test]
+fn fft_binds_names_and_normalization() {
+    for call in [
+        "fft(norm=mode, a=a)",
+        "ifft(a, None)",
+        "fft2(a=a, norm=\"backward\")",
+        "ifft2(a, norm=\"forward\")",
+        "fftn(a=a)",
+        "ifftn(norm=None, a=a)",
+        "rfft(a, \"ortho\")",
+        "irfft(norm=mode, a=a)",
+        "irfft(a, 2, \"ortho\")",
+        "fftfreq(d=0.5, n=4)",
+        "rfftfreq(4, 0.5)",
+    ] {
+        assert_ok(&fft_program(call));
+    }
+}
+
+#[test]
+fn fft_rejects_invalid_bindings_at_the_call_site() {
+    for (call, code) in [
+        ("fft(a, nrom=\"ortho\")", "ZAP4023"),
+        ("rfftfreq(4, spacing=0.5)", "ZAP4023"),
+        ("fft(a, a=a)", "ZAP4023"),
+        ("fft(a, norm=None, norm=None)", "ZAP4023"),
+        ("fft(norm=\"ortho\")", "ZAP4025"),
+        ("fftfreq()", "ZAP4025"),
+        ("fftfreq(4, 1.0, 2)", "ZAP4025"),
+        ("fftn(a, norm=\"orto\")", "ZAP4024"),
+        ("rfft(a, norm=3)", "ZAP4024"),
+    ] {
+        let (errors, parse, lex) = check_str(&fft_program(call));
+        assert!(
+            parse.is_empty() && lex.is_empty(),
+            "{call}: {parse:?} {lex:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.code.to_string() == code && e.span.end > e.span.start),
+            "{call}: {errors:?}"
+        );
+    }
+}

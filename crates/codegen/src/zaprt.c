@@ -6557,6 +6557,17 @@ void *zap_array_ceq_scalar(void *ap, void *zp, int64_t ne) {
 static void zap_fft_err(const char *m) {
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
+int64_t zap_fft_norm(void *mode) {
+    const ZapStr *s = (const ZapStr *)mode;
+    if (s->len == 8 && memcmp(s->data, "backward", 8) == 0)
+        return 0;
+    if (s->len == 5 && memcmp(s->data, "ortho", 5) == 0)
+        return 1;
+    if (s->len == 7 && memcmp(s->data, "forward", 7) == 0)
+        return 2;
+    zap_fft_err("fft: norm must be backward, ortho, or forward");
+    return 0;
+}
 #if defined(ZAP_HAVE_FFT)
 extern int zapfft_c2c(const double *in, double *out, const size_t *shape,
                       size_t ndim, const size_t *axes, size_t naxes, int forward,
