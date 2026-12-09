@@ -2711,7 +2711,15 @@ a catchable `ValueError` — so attacker-influenced input cannot inject an extra
 header line or split the request (and an embedded NUL cannot truncate the
 method/URL/host). The response is an opaque handle read back with
 `http.status(resp) -> int64`, `http.header(resp, name) -> str` (case-insensitive,
-`""` when absent) and `http.body(resp) -> str`. The server-side `http.respond`
+`""` when absent) and `http.body(resp) -> str`. `http.put` / `patch` (with a
+body) and `http.delete` / `head` / `options` (bodiless) are the remaining verbs
+(#2002), each with the same optional trailing `headers` / `timeout` surface; and
+`http.request(method, url)` may omit the body. `http.body_bytes(resp) -> bytes`
+returns the response body as `bytes` beside the `str` `http.body` (#2001): its
+`len()` is the true byte count, whereas the `str` accessor's `len()` counts code
+points, so a binary body (bytes `>= 0x80`, embedded NUL, an image or gzip stream)
+is measured and round-tripped correctly through the `bytes` accessor. The
+server-side `http.respond`
 (#104) likewise takes an **optional trailing `dict[str, str]` of response
 headers** — `http.respond(conn, status, body, headers)` (#279) — written on the
 wire; a caller-supplied `Content-Type` overrides the default `text/plain`, while
@@ -2729,7 +2737,8 @@ request off a connection into an opaque handle read back with
 `(name, value)` pair in received order, duplicate names preserved as separate
 pairs, names verbatim — the enumeration counterpart of the case-insensitive
 by-name `req_header`, #960) and
-`http.req_body(req) -> str`. Both `http.read_request` and `http.respond` accept
+`http.req_body(req) -> str` (with `http.req_body_bytes(req) -> bytes` the
+byte-accurate twin, #2001, for a binary request body). Both `http.read_request` and `http.respond` accept
 **either** a plaintext `net` connection **or** a TLS connection from
 `tls.accept` (both are the one opaque connection handle) — the request parser and
 response writer drive the connection through a transport seam, reading/writing
