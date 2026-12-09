@@ -84,6 +84,80 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         Some(p.into()),
     );
     cg.declare_rt("zap_http_pool_close", &[i.into()], None);
+    // Repeatable request headers on http.Client (#2375): the _pool_do twin taking
+    // `headers` as a list[(str, str)] of pairs (same 9-argument shape).
+    cg.declare_rt(
+        "zap_http_pool_do_l",
+        &[
+            i.into(),
+            p.into(),
+            p.into(),
+            p.into(),
+            p.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+        ],
+        Some(p.into()),
+    );
+    // Repeatable request headers on the top-level verbs + streaming client
+    // (#2375): the `_hl`/`_htl` twins take `headers` as a list[(str, str)] of
+    // pairs (order + duplicates preserved on the wire) instead of a dict.
+    cg.declare_rt("zap_http_get_hl", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_http_get_htl",
+        &[p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_post_hl",
+        &[p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_post_htl",
+        &[p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_request_hl",
+        &[p.into(), p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_request_htl",
+        &[p.into(), p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_stream_hl",
+        &[p.into(), p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_stream_htl",
+        &[p.into(), p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    // Streaming request over an http.Client's TLS policy (#2380): pool handle,
+    // method, url, body, headers (dict), timeout -> streaming response handle.
+    cg.declare_rt(
+        "zap_http_stream_pool",
+        &[i.into(), p.into(), p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    // Per-Client dial config (#2378/#2379): source address (host str + port) and
+    // an explicit proxy override (mode + url str). Prelude-only, positional.
+    // #2378: the source-address (str, int64) tuple is passed WHOLE (one pointer)
+    // and unpacked in the runtime, avoiding heterogeneous-tuple element access in
+    // the prelude (which would mis-lower the int64 field to a pointer).
+    cg.declare_rt("zap_http_pool_set_source", &[i.into(), p.into()], None);
+    cg.declare_rt(
+        "zap_http_pool_set_proxy",
+        &[i.into(), i.into(), p.into()],
+        None,
+    );
     // client response header enumeration (#989): count + positional name/value,
     // the list[(str,str)] assembled in lowering (the `req_headers` pattern).
     cg.declare_rt("zap_http_resp_header_count", &[p.into()], Some(i.into()));
@@ -192,6 +266,50 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         Some(p.into()),
     );
     cg.declare_rt("zap_http_peer_address", &[p.into()], Some(p.into()));
+    // send_error(conn, status, message) -> unit (#2373): a framed plain-text
+    // error reply over the connection. `message` is empty for the 2-arg form.
+    cg.declare_rt("zap_http_send_error", &[p.into(), i.into(), p.into()], None);
+    // Streaming / incremental server responses (#2374): begin_response (head +
+    // framing decision) returns an opaque writer handle (ptr); the `_h`/`_hl`
+    // forms take a dict / list-of-pairs of headers. write_chunk streams a piece,
+    // end_response finishes, keep_alive(req) -> i64 0/1.
+    cg.declare_rt(
+        "zap_http_begin_response",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_begin_response_h",
+        &[p.into(), i.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_http_begin_response_hl",
+        &[p.into(), i.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_http_write_chunk", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_http_end_response", &[p.into()], None);
+    cg.declare_rt("zap_http_keep_alive", &[p.into()], Some(i.into()));
+    // Set-Cookie builder (#2376): name, value, domain, path, expires (str),
+    // max_age (i64, the absent sentinel when omitted), secure, http_only (i64
+    // 0/1), same_site (str) -> the formatted Set-Cookie value (str). A pure
+    // formatter; raises ValueError on CR/LF/NUL/';' injection.
+    cg.declare_rt(
+        "zap_http_set_cookie",
+        &[
+            p.into(), // name
+            p.into(), // value
+            p.into(), // domain
+            p.into(), // path
+            p.into(), // expires
+            i.into(), // max_age
+            i.into(), // secure
+            i.into(), // http_only
+            p.into(), // same_site
+        ],
+        Some(p.into()),
+    );
     // streaming (#2366): `stream` / `request_from` mirror the `_h`/`_ht` arity
     // forms of `request`; the readers and the server streaming request reader are
     // single-handle. All handles flow as `ptr`.

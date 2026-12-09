@@ -2799,7 +2799,7 @@ struct HttpClient:
     # A per-request `max_redirects` of 0 disables redirect following for that one
     # request (a per-request redirect policy); a positive value follows with that
     # cap; a negative value inherits the client's `follow` + `max_redirects`.
-    def _do(self, str method, str url, str body, dict[str, str] headers, int64 timeout, int64 max_redirects) -> bytes:
+    def _do(self, str method, str url, str body, dict[str, str] headers, list[(str, str)] header_pairs, int64 timeout, int64 max_redirects) -> bytes:
         auto eff_timeout = timeout
         if eff_timeout < 0:
             eff_timeout = self._timeout
@@ -2812,32 +2812,45 @@ struct HttpClient:
             eff_max = max_redirects
             if max_redirects > 0:
                 eff_follow = 1
+        if len(header_pairs) > 0:
+            return http._pool_do_l(self._pool, method, url, body, header_pairs, eff_timeout, eff_follow, eff_max, self._max_response_bytes)
         return http._pool_do(self._pool, method, url, body, headers, eff_timeout, eff_follow, eff_max, self._max_response_bytes)
 
-    def get(self, str url, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"GET\", url, \"\", headers, timeout, max_redirects)
+    def get(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"GET\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
-    def post(self, str url, str body, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"POST\", url, body, headers, timeout, max_redirects)
+    def post(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"POST\", url, body, headers, header_pairs, timeout, max_redirects)
 
-    def put(self, str url, str body, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"PUT\", url, body, headers, timeout, max_redirects)
+    def put(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"PUT\", url, body, headers, header_pairs, timeout, max_redirects)
 
-    def patch(self, str url, str body, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"PATCH\", url, body, headers, timeout, max_redirects)
+    def patch(self, str url, str body, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"PATCH\", url, body, headers, header_pairs, timeout, max_redirects)
 
-    def delete(self, str url, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"DELETE\", url, \"\", headers, timeout, max_redirects)
+    def delete(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"DELETE\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
-    def head(self, str url, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"HEAD\", url, \"\", headers, timeout, max_redirects)
+    def head(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"HEAD\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
-    def options(self, str url, dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(\"OPTIONS\", url, \"\", headers, timeout, max_redirects)
+    def options(self, str url, dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(\"OPTIONS\", url, \"\", headers, header_pairs, timeout, max_redirects)
 
     # The body is optional (#2002): `c.request(\"DELETE\", url)` sends no body.
-    def request(self, str method, str url, str body = \"\", dict[str, str] headers = {}, int64 timeout = -1, int64 max_redirects = -1) -> bytes:
-        return self._do(method, url, body, headers, timeout, max_redirects)
+    def request(self, str method, str url, str body = \"\", dict[str, str] headers = {}, list[(str, str)] header_pairs = [], int64 timeout = -1, int64 max_redirects = -1) -> bytes:
+        return self._do(method, url, body, headers, header_pairs, timeout, max_redirects)
+
+    # Streaming request over this Client's TLS policy (#2380): the response body
+    # is read on demand through `http.body_reader`, and the Client's `verify` /
+    # TLS context governs the https handshake (so `http.Client(verify=False)` can
+    # stream from a self-signed server). Streaming does not pool; the per-request
+    # timeout is sentinel-encoded (negative inherits the Client's).
+    def stream(self, str method, str url, str body = \"\", dict[str, str] headers = {}, int64 timeout = -1) -> bytes:
+        auto eff_timeout = timeout
+        if eff_timeout < 0:
+            eff_timeout = self._timeout
+        return http._stream_pool(self._pool, method, url, body, headers, eff_timeout)
 
     # `close` is a reserved word in Zap (channel close), so the pool-draining
     # method is spelled `shutdown()`.
@@ -2862,7 +2875,16 @@ struct HttpClient:
 # (no context) disables peer verification for https dials — the loud opt-out,
 # like tls.connect_insecure. The one-shot verbs always verify; custom TLS is a
 # Client property, matching Python's HTTPSConnection(context=...).
-def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[bytes] tls_context=None, bool verify=True) -> HttpClient:
+#
+# `source_address` (#2378) binds a local address before each dial —
+# `http.Client(source_address=(\"127.0.0.1\", 0))`, a numeric IP and a local port
+# (0 lets the OS pick), CPython HTTPConnection(source_address=...). `proxy`
+# (#2379) overrides the environment proxy per Client: an omitted `proxy` uses the
+# environment (HTTP_PROXY/HTTPS_PROXY/NO_PROXY, #2367), a non-empty
+# `proxy=\"http://host:port\"` uses that explicit proxy (ignoring the environment),
+# and an empty `proxy=\"\"` forces a direct connection (ignoring the environment) —
+# the set_tunnel equivalent. Both are applied to the pool once at construction.
+def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int64 max_response_bytes=0, Optional[bytes] tls_context=None, bool verify=True, Optional[tuple[str, int64]] source_address=None, Optional[str] proxy=None) -> HttpClient:
     auto pool = 0
     if tls_context.is_some():
         pool = http._pool_new_tls(8, tls_context.unwrap())
@@ -2870,6 +2892,14 @@ def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int
         pool = http._pool_new_insecure(8)
     else:
         pool = http._pool_new(8)
+    if source_address.is_some():
+        http._pool_set_source(pool, source_address.unwrap())
+    if proxy.is_some():
+        auto pv = proxy.unwrap()
+        if len(pv) == 0:
+            http._pool_set_proxy(pool, 2, \"\")
+        else:
+            http._pool_set_proxy(pool, 1, pv)
     return HttpClient(_pool=pool, _max_redirects=max_redirects, _follow=follow, _timeout=timeout, _max_response_bytes=max_response_bytes)
 
 
