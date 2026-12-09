@@ -13,12 +13,8 @@
 //!
 //! Both return `list[T]` (the element type of the iterable). Without `key=`, the
 //! element type must itself be orderable at runtime; with `key=`, the element
-//! type is unconstrained and the key's result type carries the ordering. Fn
-//! values currently type as `Unknown` in sema (first-class-fn typing is loose,
-//! D-0067), so the `key=` argument is inferred but not shape-checked here — the
-//! lowering resolves its real `fn(T) -> K` signature and rejects a non-orderable
-//! key. `n` must be an integer; it is clamped to `[0, len]` at runtime (a
-//! negative or oversize `n` is not an error, matching Python).
+//! type is unconstrained and the key's result type carries the ordering.
+//! The count is a signed machine integer and is clamped to the input length.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
@@ -71,27 +67,26 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 return Some(Ty::List(Box::new(Ty::Unknown)));
             }
             let nt = checker.infer(&args[0].value);
-            if !nt.is_int() && !matches!(nt, Ty::Unknown) {
+            if !nt.is_signed_int() && !matches!(nt, Ty::UntypedInt | Ty::Unknown) {
                 checker.error(
                     ErrorCode::ZAP4024,
                     format!(
-                        "heap.{method}() count must be an integer, found {}",
+                        "heap.{method}() count must be a signed machine integer, found {}",
                         nt.display()
                     ),
                     expr_span(&args[0].value),
                 );
             }
             let it = checker.infer(&args[1].value);
-            // A `key=` selector is inferred (so it is still checked) but its
-            // precise `fn(T) -> K` shape is validated in lowering (fn values are
-            // loosely typed here).
-            let key_given = args.len() == 3;
-            if key_given {
-                checker.infer(&args[2].value);
-            }
+            let key = args
+                .get(2)
+                .map(|arg| (&arg.value, checker.infer(&arg.value)));
             match &it {
                 Ty::List(elem) => {
-                    if !key_given && !is_orderable(elem) {
+                    if let Some((expr, kt)) = &key {
+                        check_key_signature(checker, method, expr_span(expr), elem, kt);
+                    }
+                    if key.is_none() && !is_orderable(elem) {
                         checker.error(
                             ErrorCode::ZAP4024,
                             format!(
@@ -121,5 +116,46 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
         }
         _ => None,
+    }
+}
+
+fn check_key_signature(checker: &mut Checker, method: &str, span: Span, elem: &Ty, key: &Ty) {
+    let Ty::Func(sig) = key else {
+        if !matches!(key, Ty::Unknown) {
+            checker.error(
+                ErrorCode::ZAP4021,
+                format!(
+                    "heap.{method}() key= must be a function, found {}",
+                    key.display()
+                ),
+                span,
+            );
+        }
+        return;
+    };
+    let [param] = sig.params.as_slice() else {
+        checker.error(
+            ErrorCode::ZAP4021,
+            format!("heap.{method}() key= must take one argument"),
+            span,
+        );
+        return;
+    };
+    if param.variadic || param.kwargs || param.keyword_only {
+        checker.error(
+            ErrorCode::ZAP4021,
+            format!("heap.{method}() key= must take one argument positionally"),
+            span,
+        );
+    } else if !checker.coercible(elem, &param.ty) {
+        checker.error(
+            ErrorCode::ZAP4021,
+            format!(
+                "heap.{method}() key= must accept element type {}, found {}",
+                elem.display(),
+                param.ty.display()
+            ),
+            span,
+        );
     }
 }

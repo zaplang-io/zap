@@ -17818,6 +17818,11 @@ impl<'a> FnLower<'a> {
             )));
         }
         let (nv, nt) = self.expr(&args[0].value)?;
+        if !matches!(nt, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
+            return Err(err(format!(
+                "heap.{name}() count must be a signed machine integer"
+            )));
+        }
         let nv = self.coerce(nv, nt, Ty::I64);
         let (lst, lty) = self.expr(&args[1].value)?;
         let Ty::List(elem) = lty else {
@@ -17879,11 +17884,7 @@ impl<'a> FnLower<'a> {
             )));
         };
         let sig = self.ctx.fn_sigs.borrow().get(sig_idx).clone();
-        let param0 = sig.params.first().cloned().ok_or_else(|| {
-            err(format!(
-                "heap.{name}() key= function must take one argument"
-            ))
-        })?;
+        let param0 = self.ordering_key_param(sig_idx, elem, &format!("heap.{name}()"))?;
         let kret = sig.ret;
         let key_elem = value_elem_kind(kret, &self.ctx.nested)?;
         if !heap_orderable(key_elem) {
@@ -17894,84 +17895,21 @@ impl<'a> FnLower<'a> {
         }
         let key_tag = self.iconst(Ty::I64, deque_elem_tag(key_elem));
 
-        // keys = [] ; for i in 0..len(xs): keys.push(key(xs[i]))
-        let keys = self.new_value(Ty::List(key_elem));
+        // The key can call user code that mutates the original list. Keep
+        // the input words and keys paired by reading a private snapshot.
+        let snapshot = self.new_value(Ty::List(elem));
         self.emit(Inst::Call {
-            dest: Some(keys),
-            func: "zap_list_new".to_string(),
-            args: vec![],
-        });
-        let len = self.new_value(Ty::I64);
-        self.emit(Inst::Call {
-            dest: Some(len),
-            func: "zap_list_len".to_string(),
+            dest: Some(snapshot),
+            func: "zap_list_copy".to_string(),
             args: vec![lst],
         });
-        let idx = self.alloca(Ty::I64);
-        let zero = self.iconst(Ty::I64, 0);
-        self.store(idx, zero);
-        let cond_bb = self.new_block();
-        let body_bb = self.new_block();
-        let end_bb = self.new_block();
-        self.set_term(Term::Br(cond_bb));
-        self.position(cond_bb);
-        let cur = self.load(idx, Ty::I64);
-        let c = self.new_value(Ty::I1);
-        self.emit(Inst::ICmp {
-            dest: c,
-            pred: CmpPred::Lt,
-            lhs: cur,
-            rhs: len,
-        });
-        self.set_term(Term::BrIf {
-            cond: c,
-            then_bb: body_bb,
-            else_bb: end_bb,
-        });
-        self.position(body_bb);
-        let i = self.load(idx, Ty::I64);
-        let x = self.new_value(elem.ty());
-        self.emit(Inst::Call {
-            dest: Some(x),
-            func: format!("zap_list_get_{}", elem.val_suffix()),
-            args: vec![lst, i],
-        });
-        let xc = self.coerce(x, elem.ty(), param0);
-        let k = self.new_value(kret);
-        let unwind = self.landing_pads.last().copied();
-        if let Some(lp) = unwind {
-            self.used_lps.insert(lp);
-        }
-        self.emit(Inst::CallClosure {
-            dest: Some(k),
-            callee: keyfn,
-            args: vec![xc],
-            params: sig.params.clone(),
-            ret: kret,
-            unwind,
-        });
-        self.emit(Inst::Call {
-            dest: None,
-            func: format!("zap_list_push_{}", key_elem.val_suffix()),
-            args: vec![keys, k],
-        });
-        let next = self.new_value(Ty::I64);
-        let one = self.iconst(Ty::I64, 1);
-        self.emit(Inst::Bin {
-            dest: next,
-            op: BinOp::Add,
-            lhs: i,
-            rhs: one,
-        });
-        self.store(idx, next);
-        self.set_term(Term::Br(cond_bb));
-        self.position(end_bb);
+        let keys = self.build_key_list(snapshot, elem, keyfn, sig_idx, param0, kret)?;
 
         let out = self.new_value(Ty::List(elem));
         self.emit(Inst::Call {
             dest: Some(out),
             func: "zap_heap_topk_keyed".to_string(),
-            args: vec![lst, keys, nv, d, key_tag, elem_tag],
+            args: vec![snapshot, keys, nv, d, key_tag, elem_tag],
         });
         Ok((out, Ty::List(elem)))
     }
@@ -21719,7 +21657,8 @@ impl<'a> FnLower<'a> {
                     elem_kind(ret, &self.ctx.nested)?,
                     "the sort key's return value",
                 )?;
-                let keys = self.build_key_list(lst, elem, kv, sig_idx, ret)?;
+                let param = self.ordering_key_param(sig_idx, elem, fname)?;
+                let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
                 SortPlan::ByKeyWord {
                     keys,
                     kind: self.iconst(Ty::I64, kind),
@@ -21759,6 +21698,31 @@ impl<'a> FnLower<'a> {
         Ok((plan, reverse))
     }
 
+    /// The runtime list ABI uses words, but a key closure expects its declared
+    /// language type. Validate the signature before emitting an indirect call.
+    fn ordering_key_param(&self, sig_idx: u32, elem: Elem, name: &str) -> Result<Ty, LowerError> {
+        let sigs = self.ctx.fn_sigs.borrow();
+        let [param] = sigs.get(sig_idx).params.as_slice() else {
+            return Err(err(format!("{name} key= must take one argument")));
+        };
+        let actual = self.elem_read_ty(elem);
+        let signed = |ty| match ty {
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 => ty.int_width(),
+            _ => None,
+        };
+        let widens = signed(actual)
+            .zip(signed(*param))
+            .is_some_and(|(a, p)| a <= p);
+        if actual != *param && !widens {
+            return Err(err(format!(
+                "{name} key= must accept element type {}, found {}",
+                self.render_ty(&actual),
+                self.render_ty(param),
+            )));
+        }
+        Ok(*param)
+    }
+
     /// Emit a compiled loop that applies the `key` function to every element of
     /// `lst`, collecting the results into a fresh list returned for use as sort
     /// keys (ticket #336). Running in compiled code (not the C runtime) is what
@@ -21770,9 +21734,10 @@ impl<'a> FnLower<'a> {
         elem: Elem,
         keyfn: Value,
         sig_idx: u32,
+        param: Ty,
         ret: Ty,
     ) -> Result<Value, LowerError> {
-        let kkind = elem_kind(ret, &self.ctx.nested)?;
+        let kkind = list_elem_kind(ret, &self.ctx.nested)?;
         let keys = self.new_value(Ty::Ptr);
         self.emit(Inst::Call {
             dest: Some(keys),
@@ -21812,13 +21777,17 @@ impl<'a> FnLower<'a> {
 
         self.position(body_bb);
         let i = self.load(idx, Ty::I64);
-        let e = self.new_value(elem.ty());
+        let e = self.new_value(self.elem_ty(elem));
         self.emit(Inst::Call {
             dest: Some(e),
             func: format!("zap_list_get_{}", elem.val_suffix()),
             args: vec![lst, i],
         });
-        let (k, _kt) = self.emit_closure_call(keyfn, sig_idx, vec![e])?;
+        let (e, et) = self.narrow_read_elem(e, elem);
+        let e = self.coerce(e, et, param);
+        let (k, kt) = self.emit_closure_call(keyfn, sig_idx, vec![e])?;
+        let k = self.coerce(k, kt, kkind.ty());
+        let k = self.box_elem_for_store(k, kkind.ty());
         self.emit(Inst::Call {
             dest: None,
             func: format!("zap_list_push_{}", kkind.val_suffix()),
@@ -22195,7 +22164,7 @@ impl<'a> FnLower<'a> {
         let elem_word = elem.ty();
         // The comparison kind: the key function's return kind when `key=` is
         // given, else the element kind.
-        let (keyfn, cmp_kind): (Option<(Value, u32)>, Elem) = match key {
+        let (keyfn, cmp_kind): (Option<(Value, u32, Ty)>, Elem) = match key {
             Some(e) => {
                 let (kv, kt) = self.expr(e)?;
                 let Ty::Func(sig_idx) = kt else {
@@ -22204,15 +22173,19 @@ impl<'a> FnLower<'a> {
                          or a fn(T)->R binding",
                     ));
                 };
+                let param = self.ordering_key_param(sig_idx, elem, "min()/max()")?;
                 let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
-                (Some((kv, sig_idx)), elem_kind(ret, &self.ctx.nested)?)
+                (
+                    Some((kv, sig_idx, param)),
+                    elem_kind(ret, &self.ctx.nested)?,
+                )
             }
             None => (None, elem),
         };
 
         // best element slot (the result), and — with key= — its key slot.
         let best = self.alloca(elem_word);
-        let best_key = keyfn.map(|(_, sig_idx)| {
+        let best_key = keyfn.map(|(_, sig_idx, _)| {
             let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
             self.alloca(ret)
         });
@@ -22266,8 +22239,10 @@ impl<'a> FnLower<'a> {
             args: vec![xs, zero],
         });
         self.store(best, e0);
-        if let (Some((kv, sig_idx)), Some(bk)) = (keyfn, best_key) {
-            let (k0, _) = self.emit_closure_call(kv, sig_idx, vec![e0])?;
+        if let (Some((kv, sig_idx, param)), Some(bk)) = (keyfn, best_key) {
+            let (arg, at) = self.narrow_read_elem(e0, elem);
+            let arg = self.coerce(arg, at, param);
+            let (k0, _) = self.emit_closure_call(kv, sig_idx, vec![arg])?;
             self.store(bk, k0);
         }
         let idx = self.alloca(Ty::I64);
@@ -22302,8 +22277,10 @@ impl<'a> FnLower<'a> {
         });
         // Candidate key, and the current best key.
         let (cand_key, best_key_val) = match (keyfn, best_key) {
-            (Some((kv, sig_idx)), Some(bk)) => {
-                let (ck, kt) = self.emit_closure_call(kv, sig_idx, vec![e])?;
+            (Some((kv, sig_idx, param)), Some(bk)) => {
+                let (arg, at) = self.narrow_read_elem(e, elem);
+                let arg = self.coerce(arg, at, param);
+                let (ck, kt) = self.emit_closure_call(kv, sig_idx, vec![arg])?;
                 (ck, self.load(bk, kt))
             }
             _ => {

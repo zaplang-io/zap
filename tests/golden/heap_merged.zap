@@ -282,6 +282,10 @@ def by_age(Person p) -> int64:
 def neg(int64 x) -> int64:
     return -x
 
+def snapshot_key(list[int64] xs, int64 x) -> int64:
+    xs.append(x + 10)
+    return x
+
 def c6_main():
     auto xs = [5, 1, 3, 2, 4]
     # key=neg inverts the ordering, so "largest by -x" are the smallest x, and
@@ -311,6 +315,12 @@ def c6_main():
     print(len(all_by_age))  # 4
     print(all_by_age[0].name)  # bo  (youngest, stable)
     print(all_by_age[3].name)  # cy  (oldest)
+
+    auto source = [3, 1, 2]
+    fn(int64) -> int64 growing_key = lambda x: snapshot_key(source, x)
+    print(heap.nsmallest(9, source, key=growing_key))
+    print(source)
+
 
 def main():
     print("== case: heap_enum ==")

@@ -16124,6 +16124,9 @@ impl Checker {
                 let elem = (**elem).clone();
                 return self.check_ctxvar_method(name, args, &elem, *span);
             }
+            if let Ty::Heap(elem) = &bt {
+                return self.check_heap_method(name, args, elem, *span);
+            }
             // Built-in `deque[T]` methods (#983): append/appendleft/pop/popleft/
             // get/clear, typed precisely (pop/get yield `T`).
             if let Ty::Deque(elem) = &bt {
@@ -17438,6 +17441,52 @@ impl Checker {
                 Ty::Unknown
             }
         }
+    }
+
+    fn check_heap_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
+        let (argc, ret) = match name {
+            "push" => (1, Ty::Unit),
+            "replace" | "pushpop" => (1, elem.clone()),
+            "peek" | "pop" => (0, elem.clone()),
+            _ => {
+                self.error(
+                    ErrorCode::ZAP4080,
+                    format!("heap has no method '{name}'"),
+                    span,
+                );
+                for arg in args {
+                    self.infer(&arg.value);
+                }
+                return Ty::Unknown;
+            }
+        };
+        if args.len() != argc || args.iter().any(|arg| arg.name.is_some()) {
+            let expected = if argc == 0 {
+                "no arguments"
+            } else {
+                "exactly one argument (positional)"
+            };
+            self.error(
+                ErrorCode::ZAP4025,
+                format!("heap.{name}() takes {expected}"),
+                span,
+            );
+        }
+        for arg in args {
+            let actual = self.infer(&arg.value);
+            if argc == 1 && !self.coercible(&actual, elem) {
+                self.error(
+                    ErrorCode::ZAP4021,
+                    format!(
+                        "heap.{name}() expects {}, found {}",
+                        elem.display(),
+                        actual.display()
+                    ),
+                    expr_span(&arg.value),
+                );
+            }
+        }
+        ret
     }
 
     /// Built-in `deque[T]` methods (#983):
@@ -28048,6 +28097,42 @@ def main():
     fn heap_nlargest_nsmallest_type_check() {
         // The top-K helpers return list[T] of the iterable's element type.
         ok("def main():\n    auto xs = [5, 1, 3, 2, 4]\n    auto top = heap.nlargest(2, xs)\n    auto bot = heap.nsmallest(2, xs)\n    print(len(top) + len(bot))\n");
+    }
+
+    #[test]
+    fn heap_methods_check_results_and_arguments_at_the_call_site() {
+        for expression in ["h.pop()", "h.peek()", "h.replace(1)", "h.pushpop(1)"] {
+            let src = format!("def f(heap[int64] h):\n    str value = {expression}\n");
+            assert!(
+                errors(&src).iter().any(|e| e.code == ErrorCode::ZAP4001),
+                "{src}"
+            );
+        }
+        let src = "struct Queue:\n    heap[int64] items\n\ndef f(Queue q):\n    q.items.push(\"bad\")\n    q.items.peek(1)\n    q.items.frob()\n";
+        let diagnostics = errors(src);
+        for code in [ErrorCode::ZAP4021, ErrorCode::ZAP4025, ErrorCode::ZAP4080] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|e| e.code == code && e.span.start > 40),
+                "{diagnostics:?}"
+            );
+        }
+        ok("def f[T](heap[T] h, T x) -> T:\n    h.push(x)\n    return h.replace(x)\n");
+    }
+
+    #[test]
+    fn heap_topk_checks_the_count_and_key_signature() {
+        let src = "def wrong_type(str x) -> int64:\n    return len(x)\ndef wrong_arity(int64 a, int64 b) -> int64:\n    return a + b\ndef f(bigint n):\n    heap.nlargest(n, [1, 2])\n    heap.nlargest(1, [1, 2], key=wrong_type)\n    heap.nsmallest(1, [1, 2], key=wrong_arity)\n";
+        let diagnostics = errors(src);
+        for message in ["count", "element type", "one argument"] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|e| e.message.contains(message) && e.span.start > 130),
+                "{diagnostics:?}"
+            );
+        }
     }
 
     #[test]
