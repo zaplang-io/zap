@@ -149,11 +149,10 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     // Per-Client dial config (#2378/#2379): source address (host str + port) and
     // an explicit proxy override (mode + url str). Prelude-only, positional.
-    cg.declare_rt(
-        "zap_http_pool_set_source",
-        &[i.into(), p.into(), i.into()],
-        None,
-    );
+    // #2378: the source-address (str, int64) tuple is passed WHOLE (one pointer)
+    // and unpacked in the runtime, avoiding heterogeneous-tuple element access in
+    // the prelude (which would mis-lower the int64 field to a pointer).
+    cg.declare_rt("zap_http_pool_set_source", &[i.into(), p.into()], None);
     cg.declare_rt(
         "zap_http_pool_set_proxy",
         &[i.into(), i.into(), p.into()],

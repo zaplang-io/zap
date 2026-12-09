@@ -5595,15 +5595,20 @@ int64_t zap_http_pool_new_tls(int64_t max_idle, void *ctx_) {
 }
 
 /* http.Client(source_address=(host, port)) (#2378): record the local address to
- * bind before every dial on this pool. `host_` is a numeric-IP `str`; `port` 0
- * lets the OS pick the local port. Prelude-only (`http._pool_set_source`), set
- * once at construction before the pool is shared. */
-void zap_http_pool_set_source(int64_t handle, void *host_, int64_t port) {
+ * bind before every dial on this pool. `src_` is the `(str, int64)` source-address
+ * tuple passed whole (its two contiguous slots: a `str` host pointer then an
+ * `int64` port), unpacked here rather than at the Zap level — the same
+ * runtime-unpacks-a-tuple device `zap_http_respond_hl` uses for its `(str, str)`
+ * pairs, and avoiding heterogeneous-tuple element access in the prelude. The host
+ * is a numeric-IP `str`; port 0 lets the OS pick the local port. Prelude-only
+ * (`http._pool_set_source`), set once at construction before the pool is shared. */
+void zap_http_pool_set_source(int64_t handle, void *src_) {
     ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
-    if (!p) {
+    if (!p || !src_) {
         return;
     }
-    const ZapStr *h = (const ZapStr *)host_;
+    const ZapStr *h = ((const ZapStr *const *)src_)[0]; /* slot 0: host str */
+    int64_t port = ((const int64_t *)src_)[1];          /* slot 1: port int64 */
     size_t n = (size_t)(h && h->len > 0 ? h->len : 0);
     char *dup = (char *)malloc(n + 1);
     if (!dup) {

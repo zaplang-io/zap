@@ -536,12 +536,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_pool_argc(checker, method, args, 6, span);
             Ty::Bytes
         }
-        // Per-Client dial config (#2378/#2379): `_pool_set_source(pool, host,
-        // port)` binds a source address before each dial; `_pool_set_proxy(pool,
+        // Per-Client dial config (#2378/#2379): `_pool_set_source(pool, src)`
+        // binds a source address before each dial — `src` is the `(str, int64)`
+        // tuple passed whole and unpacked in the runtime; `_pool_set_proxy(pool,
         // mode, url)` sets an explicit proxy / force-direct. Prelude-only,
         // positional (the prelude supplies the types).
         "_pool_set_source" => {
-            expect_pool_argc(checker, method, args, 3, span);
+            expect_pool_argc(checker, method, args, 2, span);
             Ty::Unit
         }
         "_pool_set_proxy" => {

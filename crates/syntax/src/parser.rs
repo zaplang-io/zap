@@ -2893,8 +2893,7 @@ def __http_client(int64 max_redirects=10, bool follow=True, int64 timeout=0, int
     else:
         pool = http._pool_new(8)
     if source_address.is_some():
-        auto sa = source_address.unwrap()
-        http._pool_set_source(pool, sa[0], sa[1])
+        http._pool_set_source(pool, source_address.unwrap())
     if proxy.is_some():
         auto pv = proxy.unwrap()
         if len(pv) == 0:
