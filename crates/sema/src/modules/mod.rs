@@ -70,7 +70,7 @@ mod fs;
 mod gc;
 mod gzip;
 mod hash;
-mod heap;
+pub(super) mod heap;
 pub(super) mod hex;
 mod http;
 mod io;

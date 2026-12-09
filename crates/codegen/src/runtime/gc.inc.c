@@ -1353,6 +1353,12 @@ static void zap_trace_children(void *payload) {
                 }
             }
         }
+        /* `pending` transiently roots the element pulled out of `data` by
+         * pop/replace/pushpop while the sift's `__cmp__` callback runs; it is a
+         * live pointer word only for the pointer-element kinds, 0 when idle. */
+        if ((h->kind == HEAP_ELEM_STR || h->kind == HEAP_ELEM_FN) && h->pending) {
+            zap_process_word(&h->pending);
+        }
         return;
     }
     case ZAP_TD_CHAN: {

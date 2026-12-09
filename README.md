@@ -247,6 +247,26 @@ semaphores, barriers, timers, and typed `threading.local[T]()`. Capture worker
 arguments with `threading.Thread(target=lambda: worker(7))`.
 See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
+### Priority queues
+
+Use `heap[T]` for a min-heap, or pass `cmp="max"` for a max-heap. Tuples order
+lexicographically, so a queue can carry a priority and a payload together.
+Iteration, `list(h)`, and display show a snapshot in priority order.
+
+```zap
+def main():
+    auto jobs = heap[(int64, str)]([(2, "backup"), (1, "deploy")])
+    print(jobs.pop())  # (1, 'deploy')
+
+    print(heap.nlargest(2, ["a", "long", "mid"], key=len))
+    for value in heap.merge([1, 4], [2, 3]):
+        print(value)
+```
+
+`heap.nlargest` and `heap.nsmallest` take any iterable. `heap.merge` lazily
+merges already sorted inputs and accepts `key=` and `reverse=`.
+See the [heap parity decision](decisions/stdlib/1873-heap-parity.md).
+
 ### Time and clocks
 
 Use `time.perf_counter()` or `time.perf_counter_ns()` for elapsed time and

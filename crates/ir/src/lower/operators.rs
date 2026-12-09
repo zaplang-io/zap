@@ -1306,7 +1306,7 @@ impl<'a> FnLower<'a> {
         if matches!(op, Eq | Ne) && (matches!(lt, Ty::Heap(_)) || matches!(rt, Ty::Heap(_))) {
             return Err(err(
                 "a heap has no value equality: its internal order is implementation-defined, \
-                 so `==` / `!=` is undefined; compare a snapshot (e.g. `sorted(h.items())`) \
+                 so `==` / `!=` is undefined; compare a snapshot (e.g. `list(h)`) \
                  or use `is` / `is not` for identity",
             ));
         }
@@ -1332,7 +1332,7 @@ impl<'a> FnLower<'a> {
             if matches!(lt, Ty::Heap(_)) || matches!(rt, Ty::Heap(_)) {
                 return Err(err("a heap is not orderable: its internal order is \
                      implementation-defined, so `< <= > >=` are undefined; compare \
-                     a snapshot (e.g. `sorted(h.items())`)"));
+                     a snapshot (e.g. `list(h)`)"));
             }
             if matches!(lt, Ty::OSet(_)) || matches!(rt, Ty::OSet(_)) {
                 return Err(err(
@@ -1803,6 +1803,10 @@ impl<'a> FnLower<'a> {
             self.position(end_bb);
             let d = self.load(result, Ty::I1);
             return Ok((d, Ty::I1));
+        }
+
+        if let (In, Ty::Heap(elem)) = (op, rt) {
+            return Ok((self.heap_probe(r, elem, l, lt, false)?, Ty::I1));
         }
 
         // Membership: `x in <set>` -> `zap_set_contains_*`, normalized to a bool.

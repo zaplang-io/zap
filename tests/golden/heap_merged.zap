@@ -282,6 +282,10 @@ def by_age(Person p) -> int64:
 def neg(int64 x) -> int64:
     return -x
 
+def snapshot_key(list[int64] xs, int64 x) -> int64:
+    xs.append(x + 10)
+    return x
+
 def c6_main():
     auto xs = [5, 1, 3, 2, 4]
     # key=neg inverts the ordering, so "largest by -x" are the smallest x, and
@@ -312,6 +316,255 @@ def c6_main():
     print(all_by_age[0].name)  # bo  (youngest, stable)
     print(all_by_age[3].name)  # cy  (oldest)
 
+    auto source = [3, 1, 2]
+    fn(int64) -> int64 growing_key = lambda x: snapshot_key(source, x)
+    print(heap.nsmallest(9, source, key=growing_key))
+    print(source)
+
+
+def scalar_heap_types():
+    auto flags = heap[bool]([True, False])
+    flags.push(True)
+    bool first = flags.peek()
+    assert not first
+    assert not flags.replace(True)
+    assert not flags.pushpop(False)
+    assert flags.pop()
+    for flag in flags:
+        assert flag
+    assert list(flags) == [True, True]
+    auto maxflags = heap[bool](cmp="max")
+    maxflags.push(False)
+    maxflags.push(True)
+    assert maxflags.pop()
+
+    list[char] letters = list("cáb")
+    auto chars = heap[char](letters, cmp="max")
+    chars.push(letters[0])
+    char highest = chars.peek()
+    assert highest == letters[1]
+    assert chars.replace(letters[2]) == letters[1]
+    assert chars.pushpop(letters[1]) == letters[1]
+    assert chars.pop() == letters[0]
+    for letter in chars:
+        assert letter == letters[0] or letter == letters[2]
+    assert list(chars) == list("cbb")
+
+    auto binary = heap[bytes]([b"b", b"a"])
+    binary.push(b"c")
+    bytes smallest = binary.peek()
+    assert smallest == b"a"
+    assert binary.replace(b"d") == b"a"
+    assert binary.pushpop(b"a") == b"a"
+    assert binary.pop() == b"b"
+    for word in binary:
+        assert word == b"c" or word == b"d"
+    assert list(binary) == [b"c", b"d"]
+    auto maxbinary = heap[bytes]([b"a", b"aa", b"b"], cmp="max")
+    assert maxbinary.pop() == b"b"
+    assert heap.nsmallest(2, [b"b", b"aa", b"a"]) == [b"a", b"aa"]
+    assert heap.nlargest(2, [b"b", b"aa", b"a"]) == [b"b", b"aa"]
+
+
+def tuple_rank(str x) -> (int64, (bool, str)):
+    return (len(x), (x == "zz", x.lower()))
+
+def tuple_heaps():
+    auto tasks = heap[int64, (bool, str)]()
+    tasks.push((3, (False, "late")))
+    tasks.push((1, (True, "B")))
+    tasks.push((1, (False, "A")))
+    assert tasks.peek()[1][1] == "A"
+    assert tasks.replace((2, (False, "middle")))[1][1] == "A"
+    assert tasks.pushpop((0, (False, "first")))[0] == 0
+    assert tasks.pop()[1][1] == "B"
+    auto copy = list(tasks)
+    gc.collect()
+    assert copy[0][1][1] == "middle"
+    assert copy[1][1][1] == "late"
+
+    auto maximum = heap[int64, str]([(1, "a"), (1, "b"), (2, "a")], cmp="max")
+    assert maximum.pop()[0] == 2
+    assert maximum.pop()[1] == "b"
+    auto first = heap.nsmallest(1, [(2, "a"), (1, "b"), (1, "a")])
+    assert first[0][1] == "a"
+    assert heap.nsmallest(3, ["zz", "BB", "a", "bb"], key=tuple_rank) == ["a", "BB", "bb"]
+    assert heap.nlargest(3, ["zz", "BB", "a", "bb"], key=tuple_rank) == ["zz", "BB", "bb"]
+
+
+struct KeyOffset:
+    int64 pivot
+
+    def distance(self, int64 x) -> int64:
+        return abs(self.pivot - x)
+
+def narrow_key(int32 x) -> int32:
+    return -x
+
+def selector_forms():
+    auto numbers = [5, 1, 3, -2]
+    auto sign = -1
+    assert heap.nlargest(2, numbers, key=lambda x: x * sign) == [-2, 1]
+    assert heap.nsmallest(2, numbers, key=None) == [-2, 1]
+    assert heap.nsmallest(2, numbers, key=abs) == [1, -2]
+    assert heap.nlargest(2, ["a", "abc", "bc"], key=len) == ["abc", "bc"]
+    assert heap.nsmallest(2, ["z", "A", "a"], key=str.lower) == ["A", "a"]
+    list[int32] narrow = [4, 2, 3]
+    assert heap.nlargest(2, narrow, key=narrow_key) == [2, 3]
+    auto target = KeyOffset(pivot=3)
+    assert heap.nsmallest(3, numbers, key=target.distance) == [3, 5, 1]
+
+
+def heap_countdown(int64 start):
+    for i in range(start, 0, -1):
+        yield i
+
+def heap_never_advance():
+    raise ValueError("consumed a zero-count input")
+    yield 0
+
+struct HeapIter:
+    int64 current
+
+    def __next__(self) -> (int64, bool):
+        if self.current == 0:
+            return (0, False)
+        self.current = self.current - 1
+        return (self.current, True)
+
+def topk_iterables():
+    assert heap.nlargest(2, {5, 1, 3}) == [5, 3]
+    assert heap.nsmallest(2, (5, 1, 3)) == [1, 3]
+    assert heap.nlargest(2, "cab") == list("cb")
+    assert heap.nlargest(2, range(5)) == [4, 3]
+    assert heap.nlargest(2, (x * x for x in range(5))) == [16, 9]
+    assert heap.nsmallest(2, heap_countdown(4)) == [1, 2]
+    assert heap.nlargest(2, HeapIter(current=4)) == [3, 2]
+    auto counts = {"a": 1, "b": 5, "c": 3}
+    assert heap.nlargest(2, counts, key=lambda k: counts[k]) == ["b", "c"]
+    assert heap.nlargest(2, heap[int64]([3, 1, 5])) == [5, 3]
+    assert heap.nlargest(2, b"az") == [122, 97]
+    assert heap.nsmallest(2, deque[int64]()) == []
+    assert heap.nsmallest(2, set[int64]()) == []
+    assert heap.nsmallest(2, heap[int64]()) == []
+    assert heap.nsmallest(2, heap_countdown(0)) == []
+    assert heap.nsmallest(2, range(0)) == []
+    assert len(heap.nsmallest(2, "")) == 0
+    assert len(heap.nsmallest(2, ())) == 0
+    assert heap.nlargest(0, heap_never_advance()) == []
+    uint64 huge = uint64(1) << uint64(63)
+    assert heap.nlargest(huge, [1, 2]) == [2, 1]
+
+
+def merge_unbounded(int64 start, list[int64] pulls):
+    auto x = start
+    while True:
+        pulls.append(x)
+        yield x
+        x = x + 2
+
+def merge_stop_iterator() -> HeapStopIterator:
+    return HeapStopIterator(current=0)
+
+struct HeapStopIterator:
+    int64 current
+
+    def __next__(self) -> int64:
+        if self.current == 2:
+            raise StopIteration("")
+        self.current += 1
+        return self.current * 2
+
+def lazy_merge():
+    assert list(heap.merge()) == []
+    assert list(heap.merge([], [1, 3], (2, 4), range(5, 7))) == [1, 2, 3, 4, 5, 6]
+    assert list(heap.merge([4, 1], [3, 2], reverse=True)) == [4, 3, 2, 1]
+    assert list(heap.merge(["a", "AAA"], ["b", "BBB"], key=len)) == ["a", "b", "AAA", "BBB"]
+    assert list(heap.merge(["AAA", "a"], ["BBB", "b"], reverse=True, key=len)) == ["AAA", "BBB", "a", "b"]
+    assert list(heap.merge(merge_stop_iterator(), [1, 3], key=None)) == [1, 2, 3, 4]
+
+    list[int64] pulls = []
+    auto both = heap.merge(merge_unbounded(0, pulls), merge_unbounded(1, pulls))
+    assert len(pulls) == 0
+    assert next(both) == 0
+    assert pulls == [0, 1]
+    gc.collect()
+    assert next(both) == 1
+    assert pulls == [0, 1, 2]
+    assert next(both) == 2
+    assert pulls == [0, 1, 2, 3]
+    auto nested = heap.merge(heap.merge([1, 4], [3]), [2])
+    assert list(nested) == [1, 2, 3, 4]
+
+
+def heap_is_large(int64 x) -> bool:
+    return x > 1
+
+def heap_list_protocol():
+    auto original = heap[int64]([3, 1, 2, 2], cmp="max")
+    assert str(original) == "[3, 2, 2, 1]"
+    assert repr(original) == "[3, 2, 2, 1]"
+    assert f"{original}" == "[3, 2, 2, 1]"
+    print(original)
+    assert 2 in original
+    assert 4 not in original
+    assert bool(original)
+    auto independent = original.copy()
+    independent.remove(2)
+    assert list(independent) == [3, 2, 1]
+    independent.remove(3)
+    assert independent.peek() == 2
+    independent.remove(1)
+    assert list(independent) == [2]
+    try:
+        independent.remove(6)
+        assert False
+    except ValueError:
+        assert list(independent) == [2]
+    independent.extend(range(5, 8))
+    independent.extend(independent)
+    assert list(independent) == [7, 7, 6, 6, 5, 5, 2, 2]
+    assert list(original) == [3, 2, 2, 1]
+    assert sorted(original) == [1, 2, 2, 3]
+    assert min(original) == 1
+    assert max(original) == 3
+    assert sum(original) == 8
+    assert reversed(original) == [1, 2, 2, 3]
+    assert map(neg, original) == [-3, -2, -2, -1]
+    assert filter(heap_is_large, original) == [3, 2, 2]
+    for left, right in zip(original, [3, 2, 2, 1]):
+        assert left == right
+    auto i = 0
+    for index, x in enumerate(original, 10):
+        assert index == i + 10
+        assert x == list(original)[i]
+        i += 1
+    assert i == len(original)
+    assert any(original)
+    assert all(original)
+    independent.clear()
+    independent.clear()
+    assert not bool(independent)
+    assert str(independent) == "[]"
+    independent.push(4)
+    assert independent.pop() == 4
+
+    auto words = heap[str](["é", "a", "b"])
+    assert ",".join(words) == "a,b,é"
+    assert "b" in words
+    words.remove("a")
+    assert "a" not in words
+    auto pairs = heap[int64, str]([(1, "a"), (1, "b")])
+    pairs.remove((1, "a"))
+    assert (1, "b") in pairs
+    assert (1, "a") not in pairs
+    assert min(pairs)[1] == "b"
+    assert sorted(pairs)[0][1] == "b"
+    auto floats = heap[float64]([1.5, -2.0, 0.0], cmp="max")
+    assert sorted(floats) == [-2.0, 0.0, 1.5]
+    assert sorted(floats, reverse=True) == [1.5, 0.0, -2.0]
+
+
 def main():
     print("== case: heap_enum ==")
     c0_main()
@@ -327,3 +580,9 @@ def main():
     c5_main()
     print("== case: heap_topk_key ==")
     c6_main()
+    scalar_heap_types()
+    tuple_heaps()
+    selector_forms()
+    topk_iterables()
+    lazy_merge()
+    heap_list_protocol()

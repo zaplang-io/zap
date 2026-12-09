@@ -217,12 +217,27 @@ fn unordered_value_struct_heap_errors_with_an_actionable_message() {
 }
 
 #[test]
-fn tuple_heap_element_is_still_rejected() {
-    // An anonymous aggregate (a tuple) has no ordering and no `__cmp__`; it stays
-    // rejected (the heap_tuple_ctor_reject golden), NOT silently accepted as a
-    // struct comparator element.
+fn tuple_heap_element_uses_a_generated_comparator() {
+    let m = lower_ok("def main():\n    auto h = heap[(int64, int64)]()\n    h.push((1, 2))\n");
+    assert!(calls(&m, "zap_heap_new_cmp"));
+    let comparator = m
+        .funcs
+        .iter()
+        .find(|f| f.name.starts_with("$heap_tuple_cmp"))
+        .unwrap();
+    assert!(takes_addr_of(&m, &comparator.name));
     lower_err_contains(
-        "def main():\n    auto h = heap[int64, int64]()\n    print(0)\n",
-        "not supported yet",
+        "def main():\n    auto h = heap[(int64, list[int64])]()\n",
+        "heap cannot order tuple component list[int64]",
+    );
+}
+
+#[test]
+fn unordered_named_tuple_component_reports_its_type() {
+    let plain = "value struct Unordered:\n    str label\n\n";
+    let body = "def main():\n    auto h = heap[(int64, (str, Unordered))]()\n";
+    lower_err_contains(
+        &format!("{plain}{body}"),
+        "heap cannot order tuple component Unordered",
     );
 }

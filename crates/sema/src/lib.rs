@@ -6127,6 +6127,15 @@ impl Checker {
         }
     }
 
+    fn heap_type_operand(&self, e: &Expr) -> Ty {
+        match e {
+            Expr::Tuple(fields, _) => {
+                Ty::Tuple(fields.iter().map(|e| self.heap_type_operand(e)).collect())
+            }
+            _ => self.chan_elem_from_expr(e),
+        }
+    }
+
     // --- decorator / annotation validation (D-0036) ---
     //
     // Every `@name` application is validated here: the name must be a built-in
@@ -9226,6 +9235,7 @@ impl Checker {
                 | Ty::Named(_)
                 | Ty::Tuple(_)
                 | Ty::List(_)
+                    | Ty::Heap(_)
                 | Ty::Dict(_, _)
                 | Ty::Set(_)
                 // A numeric array renders through the Display protocol, exactly
@@ -9237,7 +9247,7 @@ impl Checker {
                 ErrorCode::ZAP4024,
                 format!(
                     "cannot render {} in an f-string: scalars, char, bool, str, bytes, and \
-                     user struct/enum/tuple and list/dict/set values are supported",
+                     user struct/enum/tuple and list/dict/set/heap values are supported",
                     ty.display()
                 ),
                 span,
@@ -10609,7 +10619,7 @@ impl Checker {
                         ErrorCode::ZAP4012,
                         "a heap has no value equality: its internal order is \
                          implementation-defined, so `==` / `!=` is undefined; compare \
-                         a snapshot (e.g. `sorted(h.items())`) or use `is` / `is not` \
+                         a snapshot (e.g. `list(h)`) or use `is` / `is not` \
                          for identity"
                             .to_string(),
                         span,
@@ -10656,7 +10666,22 @@ impl Checker {
                     Ty::Bool
                 }
             }
-            In | NotIn => Ty::Bool,
+            In | NotIn => {
+                if let Ty::Heap(elem) = r {
+                    if !self.coercible(l, elem) {
+                        self.error(
+                            ErrorCode::ZAP4021,
+                            format!(
+                                "heap membership expects {}, found {}",
+                                elem.display(),
+                                l.display()
+                            ),
+                            span,
+                        );
+                    }
+                }
+                Ty::Bool
+            }
             // `is` / `is not` (#611, D18): the operand rules are enforced by
             // `check_identity` (which has the operand expressions, so it can see
             // a literal `None`); reaching here the result is simply `bool`.
@@ -12479,7 +12504,7 @@ impl Checker {
             // keyword `cmp`, whose value is the string "min" (default) or "max"
             // selecting heap direction.
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "heap") {
-                let elem = self.chan_elem_from_expr(index);
+                let elem = self.heap_type_operand(index);
                 for (i, a) in args.iter().enumerate() {
                     let at = self.infer(&a.value);
                     match a.name.as_deref() {
@@ -13037,7 +13062,7 @@ impl Checker {
                     }
                     let seq_ty = self.infer(&positionals[0].value);
                     let elem_ty = match &seq_ty {
-                        Ty::List(e) => (**e).clone(),
+                        Ty::List(e) | Ty::Heap(e) => (**e).clone(),
                         // A numeric array is an iterable (#2291); `min(a)`/`max(a)`
                         // reduce it to a loose scalar, exactly as the pre-#2291
                         // `Unknown` array did (the ZIR computes the real scalar).
@@ -13076,7 +13101,8 @@ impl Checker {
                         // inferred (so it is checked); its precise fn(T)->K shape
                         // is validated in lowering.
                         self.infer(&ka.value);
-                    } else if !orderable(&elem_ty)
+                    } else if !(orderable(&elem_ty)
+                        || matches!(seq_ty, Ty::Heap(_)) && modules::heap::is_orderable(&elem_ty))
                         && self.lookup_dunder(&elem_ty, "__cmp__").is_none()
                     {
                         // An ordered value struct — one that provides `__cmp__`
@@ -13537,6 +13563,7 @@ impl Checker {
                     match &t {
                         Ty::Unknown => {}
                         Ty::List(e) if matches!(**e, Ty::Bool | Ty::Unknown) => {}
+                        Ty::Heap(_) => {}
                         _ => self.error(
                             ErrorCode::ZAP4024,
                             format!(
@@ -13576,7 +13603,7 @@ impl Checker {
                     }
                     let t = self.infer(&args[0].value);
                     match t {
-                        Ty::List(e) => return Ty::List(e),
+                        Ty::List(e) | Ty::Heap(e) => return Ty::List(e),
                         Ty::Unknown => return Ty::Unknown,
                         other => {
                             self.error(
@@ -13720,6 +13747,7 @@ impl Checker {
                         if a.name.is_none() {
                             match &at {
                                 Ty::List(_) => result = at.clone(),
+                                Ty::Heap(elem) => result = Ty::List(elem.clone()),
                                 // `sorted(bytes)` sorts the byte values ascending
                                 // into a fresh `list[int64]` (#1355).
                                 Ty::Bytes => result = Ty::List(Box::new(Ty::Int64)),
@@ -13931,7 +13959,7 @@ impl Checker {
                         }
                     }
                     let elem = match &t {
-                        Ty::List(e) => (**e).clone(),
+                        Ty::List(e) | Ty::Heap(e) => (**e).clone(),
                         Ty::Unknown => Ty::Unknown,
                         other => {
                             self.error(
@@ -13967,7 +13995,7 @@ impl Checker {
                     for a in args {
                         let t = self.infer(&a.value);
                         let e = match &t {
-                            Ty::List(e) => (**e).clone(),
+                            Ty::List(e) | Ty::Heap(e) => (**e).clone(),
                             Ty::Unknown => Ty::Unknown,
                             other => {
                                 self.error(
@@ -14021,7 +14049,7 @@ impl Checker {
                     self.infer(&args[0].value);
                     for a in &args[1..] {
                         let t = self.infer(&a.value);
-                        if !matches!(t, Ty::List(_) | Ty::Unknown) {
+                        if !matches!(t, Ty::List(_) | Ty::Heap(_) | Ty::Unknown) {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
@@ -14056,7 +14084,7 @@ impl Checker {
                     }
                     let t = self.infer(&args[1].value);
                     let elem = match &t {
-                        Ty::List(e) => (**e).clone(),
+                        Ty::List(e) | Ty::Heap(e) => (**e).clone(),
                         Ty::Unknown => Ty::Unknown,
                         other => {
                             self.error(
@@ -14232,6 +14260,7 @@ impl Checker {
                                 | Ty::Named(_)
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
+                                | Ty::Heap(_)
                                 | Ty::Dict(_, _)
                                 | Ty::Set(_)
                                 // A numeric array renders via the Display protocol
@@ -14276,6 +14305,7 @@ impl Checker {
                                 | Ty::Named(_)
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
+                                | Ty::Heap(_)
                                 | Ty::Dict(_, _)
                                 | Ty::Set(_)
                                 // A numeric array renders via the Display protocol
@@ -14625,13 +14655,15 @@ impl Checker {
                     }
                     for a in args {
                         let at = self.infer(&a.value);
-                        if !matches!(at, Ty::Str | Ty::Char | Ty::Bool | Ty::Unknown | Ty::Py)
-                            && !at.is_numeric()
+                        if !matches!(
+                            at,
+                            Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
+                        ) && !at.is_numeric()
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
-                                    "bool() expects a str, char, number or bool, found {}",
+                                    "bool() expects a str, char, number, bool or heap, found {}",
                                     at.display()
                                 ),
                                 expr_span(&a.value),
@@ -16124,6 +16156,9 @@ impl Checker {
                 let elem = (**elem).clone();
                 return self.check_ctxvar_method(name, args, &elem, *span);
             }
+            if let Ty::Heap(elem) = &bt {
+                return self.check_heap_method(name, args, elem, *span);
+            }
             // Built-in `deque[T]` methods (#983): append/appendleft/pop/popleft/
             // get/clear, typed precisely (pop/get yield `T`).
             if let Ty::Deque(elem) = &bt {
@@ -16952,7 +16987,8 @@ impl Checker {
                 }
                 for a in args {
                     let at = self.infer(&a.value);
-                    if !assignable(&at, &Ty::List(Box::new(Ty::Str))) && !matches!(at, Ty::Unknown)
+                    if !matches!(&at, Ty::List(elem) | Ty::Heap(elem) if assignable(elem, &Ty::Str))
+                        && !matches!(at, Ty::Unknown)
                     {
                         self.error(
                             ErrorCode::ZAP4024,
@@ -17438,6 +17474,65 @@ impl Checker {
                 Ty::Unknown
             }
         }
+    }
+
+    fn check_heap_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
+        let (argc, ret) = match name {
+            "push" | "remove" | "extend" => (1, Ty::Unit),
+            "clear" => (0, Ty::Unit),
+            "copy" => (0, Ty::Heap(Box::new(elem.clone()))),
+            "replace" | "pushpop" => (1, elem.clone()),
+            "peek" | "pop" => (0, elem.clone()),
+            _ => {
+                self.error(
+                    ErrorCode::ZAP4080,
+                    format!("heap has no method '{name}'"),
+                    span,
+                );
+                for arg in args {
+                    self.infer(&arg.value);
+                }
+                return Ty::Unknown;
+            }
+        };
+        if args.len() != argc || args.iter().any(|arg| arg.name.is_some()) {
+            let expected = if argc == 0 {
+                "no arguments"
+            } else {
+                "exactly one argument (positional)"
+            };
+            self.error(
+                ErrorCode::ZAP4025,
+                format!("heap.{name}() takes {expected}"),
+                span,
+            );
+        }
+        for arg in args {
+            let actual = self.infer(&arg.value);
+            let compatible = if name == "extend" {
+                self.iterable_elem(&actual)
+                    .is_some_and(|item| self.coercible(&item, elem))
+            } else {
+                self.coercible(&actual, elem)
+            };
+            if argc == 1 && !compatible {
+                self.error(
+                    ErrorCode::ZAP4021,
+                    format!(
+                        "heap.{name}() expects {}{}, found {}",
+                        if name == "extend" {
+                            "an iterable of "
+                        } else {
+                            ""
+                        },
+                        elem.display(),
+                        actual.display()
+                    ),
+                    expr_span(&arg.value),
+                );
+            }
+        }
+        ret
     }
 
     /// Built-in `deque[T]` methods (#983):
@@ -28048,6 +28143,73 @@ def main():
     fn heap_nlargest_nsmallest_type_check() {
         // The top-K helpers return list[T] of the iterable's element type.
         ok("def main():\n    auto xs = [5, 1, 3, 2, 4]\n    auto top = heap.nlargest(2, xs)\n    auto bot = heap.nsmallest(2, xs)\n    print(len(top) + len(bot))\n");
+    }
+
+    #[test]
+    fn heap_methods_check_results_and_arguments_at_the_call_site() {
+        for expression in ["h.pop()", "h.peek()", "h.replace(1)", "h.pushpop(1)"] {
+            let src = format!("def f(heap[int64] h):\n    str value = {expression}\n");
+            assert!(
+                errors(&src).iter().any(|e| e.code == ErrorCode::ZAP4001),
+                "{src}"
+            );
+        }
+        let src = "struct Queue:\n    heap[int64] items\n\ndef f(Queue q):\n    q.items.push(\"bad\")\n    q.items.peek(1)\n    q.items.frob()\n";
+        let diagnostics = errors(src);
+        for code in [ErrorCode::ZAP4021, ErrorCode::ZAP4025, ErrorCode::ZAP4080] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|e| e.code == code && e.span.start > 40),
+                "{diagnostics:?}"
+            );
+        }
+        ok("def f[T](heap[T] h, T x) -> T:\n    h.push(x)\n    return h.replace(x)\n");
+    }
+
+    #[test]
+    fn heap_topk_checks_the_count_and_key_signature() {
+        let src = "def wrong_type(str x) -> int64:\n    return len(x)\ndef wrong_arity(int64 a, int64 b) -> int64:\n    return a + b\ndef f(bigint n):\n    heap.nlargest(n, [1, 2])\n    heap.nlargest(1, [1, 2], key=wrong_type)\n    heap.nsmallest(1, [1, 2], key=wrong_arity)\n";
+        let diagnostics = errors(src);
+        for message in ["count", "element type", "one argument"] {
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|e| e.message.contains(message) && e.span.start > 130),
+                "{diagnostics:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heap_list_protocol_reports_bad_arguments_and_selector_shapes() {
+        for (call, code) in [
+            ("h.extend(\"bad\")", ErrorCode::ZAP4021),
+            ("h.extend(4)", ErrorCode::ZAP4021),
+            ("h.remove(\"bad\")", ErrorCode::ZAP4021),
+            ("h.copy(3)", ErrorCode::ZAP4025),
+            ("h.clear(3)", ErrorCode::ZAP4025),
+            ("\"bad\" in h", ErrorCode::ZAP4021),
+            ("h == h", ErrorCode::ZAP4012),
+            ("heap.nlargest(2, 42)", ErrorCode::ZAP4024),
+            (
+                "heap.nlargest(2, h, key=lambda x, y: x)",
+                ErrorCode::ZAP4021,
+            ),
+            ("heap.nlargest(2, h, key=lambda x: [x])", ErrorCode::ZAP4024),
+            ("heap.nsmallest(1, h, key=print)", ErrorCode::ZAP4021),
+            ("heap.nsmallest(1, h, key=str.lower)", ErrorCode::ZAP4021),
+        ] {
+            let src =
+                format!("def main():\n    auto h = heap[int64]()\n    auto result = {call}\n");
+            assert!(errors(&src).iter().any(|e| e.code == code), "{call}");
+        }
+        let e = errors("def f[T](heap[T] h):\n    h.peek(1)\n");
+        assert!(
+            e.iter()
+                .any(|e| e.code == ErrorCode::ZAP4025 && e.span.start > 20),
+            "{e:?}"
+        );
     }
 
     #[test]

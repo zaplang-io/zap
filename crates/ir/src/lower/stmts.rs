@@ -2629,7 +2629,7 @@ impl<'a> FnLower<'a> {
     /// comma-ok form `-> (T, bool)` (preferred) versus the Python/`StopIteration`
     /// form `-> T`. Returns the element type and, for comma-ok, the `(T, bool)`
     /// tuple's struct id.
-    fn next_form(&self, iter_sid: u32) -> Result<NextForm, LowerError> {
+    pub(super) fn next_form(&self, iter_sid: u32) -> Result<NextForm, LowerError> {
         // Generator expressions (#596) carry their `__next__` signature in the
         // side table rather than `sigs`/`ctx.names`; they are always the comma-ok
         // form `-> (T, bool)`.
@@ -3004,6 +3004,7 @@ impl<'a> FnLower<'a> {
         // the homogeneous tuple into a `list[T]` and reduce that, reusing the
         // list element-type classification and reduction loop below — rather than
         // the struct iterator protocol (a tuple has no `__next__`).
+        let (v, vt) = self.snapshot_heap_operand(v, vt);
         let (v, vt) = match vt {
             Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
                 let (list, elem) = self.tuple_to_iter_list(v, sid)?;
@@ -3426,15 +3427,7 @@ impl<'a> FnLower<'a> {
                 self.iterate_list_logical(items, elem, body)
             }
             Ty::Heap(elem) => {
-                // Iteration yields elements in priority (min-first) order without
-                // draining the heap: `zap_heap_items` returns a sorted snapshot
-                // list, which the list iterator then walks (D-0057).
-                let items = self.new_value(Ty::List(elem));
-                self.emit(Inst::Call {
-                    dest: Some(items),
-                    func: "zap_heap_items".to_string(),
-                    args: vec![val],
-                });
+                let items = self.heap_snapshot(val, elem);
                 self.iterate_list_logical(items, elem, body)
             }
             // `deque`/`oset` (#983): iterate a left-to-right / insertion-order
@@ -4759,6 +4752,7 @@ impl<'a> FnLower<'a> {
             ));
         }
         let (lst, lty) = self.expr(&args[0].value)?;
+        let (lst, lty) = self.snapshot_heap_operand(lst, lty);
         let Ty::List(elem) = lty else {
             return Err(err("enumerate() expects a list"));
         };
@@ -4977,6 +4971,7 @@ impl<'a> FnLower<'a> {
         let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len());
         for a in args {
             let (v, t) = self.expr(&a.value)?;
+            let (v, t) = self.snapshot_heap_operand(v, t);
             let Ty::List(e) = t else {
                 return Err(err("zip() expects list arguments"));
             };
@@ -5424,12 +5419,7 @@ impl<'a> FnLower<'a> {
         elem: Elem,
         body: &ast::Block,
     ) -> Result<(), LowerError> {
-        let items = self.new_value(Ty::List(elem));
-        self.emit(Inst::Call {
-            dest: Some(items),
-            func: "zap_heap_items".to_string(),
-            args: vec![heap_val],
-        });
+        let items = self.heap_snapshot(heap_val, elem);
         self.lower_for_list(target, items, elem, body)
     }
 
@@ -5474,7 +5464,7 @@ impl<'a> FnLower<'a> {
 /// `zip(...)` cannot be lowered to a standalone value (they error "can only be
 /// used in a for-loop"), so `iter()` builds their reified iterator from the
 /// original call expression rather than pre-lowering it.
-fn is_for_header_only_iterable(e: &Expr) -> bool {
+pub(super) fn is_for_header_only_iterable(e: &Expr) -> bool {
     matches!(
         e,
         Expr::Call { callee, .. }

@@ -2944,8 +2944,12 @@ sorted by encoded key then value and joined with `&`. `url` is **Experimental**
 The concurrency model replaces Python threading/multiprocessing; the
 `threading` compat module and `import python` (interop) are rare relief valves.
 
-**`heap[T]` (D-0057)** — built-in min-heap priority queue (comparator optional):
-`push`/`pop`/`peek`/`len`.
+**`heap[T]` (D-0057)** is a min-heap by default. `cmp="max"` selects
+max-heap ordering. It supports `push`, `pop`, `peek`, `replace`, `pushpop`,
+`copy`, `clear`, `extend`, `remove`, membership, and priority-order
+snapshots. Elements include orderable fixed tuples. The `heap` namespace
+provides stable `nlargest` and `nsmallest` over iterables and lazy `merge`
+over sorted inputs. See the [heap parity contract](decisions/stdlib/1873-heap-parity.md).
 
 **Signals & runtime diagnostics (D-0058).** `signal.notify(SIG…) -> channel[Signal]`
 delivers signals over a channel (async, coalesced, fan-out, `notify` takes over

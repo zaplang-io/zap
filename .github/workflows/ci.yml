@@ -844,6 +844,14 @@ jobs:
           g++ fft_runtime.o fft_backend.o -o zapfft_test.exe
           ./zapfft_test.exe
 
+      - name: Run the heap runtime contract
+        shell: msys2 {0}
+        run: |
+          set -eux
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            crates/codegen/tests/zapheap_test.c -o zapheap_test.exe
+          ./zapheap_test.exe
+
   # Windows front-end crates (ticket #199 / A5). BEST-EFFORT (`continue-on-error`):
   # the portable compiler crates (syntax/sema/ir/mono/pkg/driver; no LLVM, no C
   # runtime link) build and test on a native Windows host. The A4 Path::join

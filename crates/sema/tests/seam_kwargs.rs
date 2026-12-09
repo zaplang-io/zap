@@ -4964,3 +4964,30 @@ fn random_generator_explicit_none_uses_optional_defaults() {
         );
     }
 }
+
+#[test]
+fn heap_merge_binds_only_its_options_by_keyword() {
+    assert_ok(&prog("    auto it = heap.merge()\n"));
+    assert_ok(&prog(
+        "    auto it = heap.merge([1], [2], [3], [4], reverse=True, key=None)\n",
+    ));
+    assert_ok(&prog(
+        "    auto it = heap.merge([1], [2], key=lambda x: -x, reverse=True)\n",
+    ));
+    for call in [
+        "heap.merge(iterables=[1])",
+        "heap.merge(key=None, [1])",
+        "heap.merge([1], ascending=True)",
+        "heap.merge([1], reverse=True, reverse=False)",
+        "heap.merge([1], key=None, key=None)",
+    ] {
+        assert_code(&prog(&format!("    auto it = {call}\n")), "ZAP4023");
+    }
+    for call in [
+        "heap.merge([1], reverse=1)",
+        "heap.merge([1], True)",
+        "heap.merge([1], [\"x\"])",
+    ] {
+        assert_code(&prog(&format!("    auto it = {call}\n")), "ZAP4024");
+    }
+}
