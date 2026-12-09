@@ -3967,6 +3967,25 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_array_conj", &[p.into()], Some(p.into()));
         self.declare_rt("zap_array_cabs", &[p.into()], Some(p.into()));
         self.declare_rt("zap_array_cneg", &[p.into()], Some(p.into()));
+        // Complex reductions and comparisons (#938): full `prod`/`mean` -> a
+        // scalar `complex`; `==`/`!=` -> `array[bool]` (array⊗array and
+        // array⊗complex-scalar); 1-D·1-D `dot`/`@` -> a scalar `complex`. The
+        // axis forms (sum/prod/mean) reuse `zap_array_reduce_axis` /
+        // `zap_array_mean_axis` (complex cases added), and the 2-D matmul reuses
+        // `zap_array_matmul` with the complex dtype code.
+        self.declare_rt("zap_array_prod_complex", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_array_mean_complex", &[p.into()], Some(p.into()));
+        self.declare_rt(
+            "zap_array_ceq",
+            &[p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt(
+            "zap_array_ceq_scalar",
+            &[p.into(), p.into(), i.into()],
+            Some(p.into()),
+        );
+        self.declare_rt("zap_array_dotc", &[p.into(), p.into()], Some(p.into()));
         // Complex part accessors (#2153): `.real`/`.imag` -> f64 array copy,
         // `.angle(deg)` -> f64 array (deg is a 0/1 flag), `zeros_like` -> a
         // same-dtype zero array (the real-dtype `.imag`).

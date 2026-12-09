@@ -1,35 +1,26 @@
-//! Complex array comparisons and reductions must be rejected at lowering, not
-//! silently mis-routed to int/float kernels (zaplang-io/zap#1721) — the sibling
-//! cluster of #1719 (complex `@`/`dot`).
+//! Complex array comparisons and reductions (zaplang-io/zap#938, completing the
+//! #1721 stopgap). A `complex` array element is a 16-byte `(re, im)` pair; several
+//! array ops dispatch on `is_float()` / dtype. #1721 rejected the whole family at
+//! lowering until the complex kernels existed; #938 adds those kernels, so this
+//! walled garden now pins the DIVIDED contract:
 //!
-//! A `complex` array element (#938) is a 16-byte `(re, im)` pair carried at runtime
-//! as a pointer-word. Several array ops dispatch on `is_float()` / dtype and have no
-//! `DTYPE_COMPLEX` case, so a complex operand used to fall through:
+//!   - ordering `< <= > >=` and `min`/`max`: complex has **no ordering** (Zap's
+//!     choice, same as `sort`/`argsort` reject) — a **permanent** rejection.
+//!   - `==` / `!=`: lower to `zap_array_ceq` (array⊗array) / `zap_array_ceq_scalar`
+//!     (array⊗scalar), an `array[bool]` mask.
+//!   - full `sum`/`prod`/`mean`: lower to `zap_array_{sum,prod,mean}_complex`
+//!     (a scalar `complex`).
+//!   - axis `sum`/`prod`: `zap_array_reduce_axis`; axis `mean`: `zap_array_mean_axis`.
 //!
-//! - **Comparisons** `== != < <= > >=` (`lower_array_cmp` → `zap_array_cmp` /
-//!   `zap_array_cmp_scalar`) `mm_load_i` the complex word as a raw `int64` → silent
-//!   garbage (even `==`).
-//! - **Reductions** `min`/`max`/`prod`/`mean` and axis-`sum` (`lower_array_method`):
-//!   `min`/`max`/`prod`/`mean` on complex emit undefined `zap_array_{…}_complex`
-//!   (link error), and `sum(axis=)` routes to `zap_array_reduce_axis`, whose switch
-//!   has no `DTYPE_COMPLEX` case (`default: break`) → an unfilled result buffer
-//!   (silently wrong).
-//!
-//! The stopgap (mirroring #1719 and the sort/unique complex guards) rejects these at
-//! lowering — a compile-time error, never a corrupting run or a link error:
-//!   - ordering `< <= > >=` and `min`/`max`: complex has **no ordering** (Zap's choice,
-//!     same as `sort`/`argsort` reject), a permanent rejection.
-//!   - `==`/`!=`, `prod`/`mean`, and axis reductions: **not yet supported** for complex
-//!     (real kernels deferred to the complex-array epic #938).
-//!   - full `sum(a)` over a complex array stays supported (`zap_array_sum_complex`).
-//!
-//! Host-only lowering checks (no LLVM), the analog of `collection_order_lower.rs`.
+//! The rejected (ordering) cases must STILL emit no comparison/reduction kernel, and
+//! the supported cases must emit exactly the complex entry point — never the
+//! int/float kernel (the #1721 mis-route). Host-only lowering checks (no LLVM).
 
 use zapc_ir::{lower_module, Inst, Module};
 use zapc_syntax::parser::parse_str;
 
 /// Runtime symbols that must NOT be emitted for a rejected complex op (emitting one
-/// means the mis-route is back).
+/// means a mis-route is back).
 const CMP: &[&str] = &["zap_array_cmp", "zap_array_cmp_scalar"];
 const REDUCE_AXIS: &[&str] = &["zap_array_reduce_axis", "zap_array_mean_axis"];
 
@@ -75,8 +66,8 @@ fn rejects(src: &str, needle: &str, forbidden: &[&str]) {
     }
 }
 
-/// Assert `src` lowers with no errors and emits `expect`.
-fn lowers_with(src: &str, expect: &str) {
+/// Assert `src` lowers with no errors and emits `expect` (and never `forbidden`).
+fn lowers_with(src: &str, expect: &str, forbidden: &[&str]) {
     let (m, errs) = lower(src);
     assert!(errs.is_empty(), "unexpected lower errors: {errs:?}");
     let syms = called_symbols(&m);
@@ -84,6 +75,12 @@ fn lowers_with(src: &str, expect: &str) {
         syms.iter().any(|s| s == expect),
         "expected {expect:?} to be emitted; got {syms:?}"
     );
+    for bad in forbidden {
+        assert!(
+            !syms.iter().any(|s| s == bad),
+            "a complex op must not emit the real-kernel {bad:?}; got {syms:?}"
+        );
+    }
 }
 
 // Source helpers.
@@ -98,18 +95,7 @@ fn prog(body: &str) -> String {
     format!("def main():\n{body}")
 }
 
-// ---- comparisons: ordering has no complex ordering (permanent) -------------
-
-#[test]
-fn complex_array_ordering_lt_rejects() {
-    rejects(
-        &prog(&format!(
-            "    auto a = {CA}\n    auto b = {CB}\n    print(str((a < b).ndim))\n"
-        )),
-        "no ordering",
-        CMP,
-    );
-}
+// ---- comparisons: ordering has no complex ordering (PERMANENT) -------------
 
 #[test]
 fn complex_array_ordering_all_preds_reject() {
@@ -126,7 +112,6 @@ fn complex_array_ordering_all_preds_reject() {
 
 #[test]
 fn complex_array_ordering_vs_real_scalar_rejects() {
-    // array-vs-scalar path (`zap_array_cmp_scalar`) must also reject.
     rejects(
         &prog(&format!(
             "    auto a = {CA}\n    print(str((a > 1.0).ndim))\n"
@@ -136,43 +121,55 @@ fn complex_array_ordering_vs_real_scalar_rejects() {
     );
 }
 
-// ---- comparisons: equality is meaningful but kernel deferred (#938) --------
+// ---- comparisons: equality now lowers to the complex mask kernels (#938) ---
 
 #[test]
-fn complex_array_eq_rejects_not_yet_supported() {
-    rejects(
+fn complex_array_eq_lowers_to_ceq() {
+    lowers_with(
         &prog(&format!(
             "    auto a = {CA}\n    auto b = {CB}\n    print(str((a == b).ndim))\n"
         )),
-        "not yet supported",
+        "zap_array_ceq",
         CMP,
     );
 }
 
 #[test]
-fn complex_array_ne_rejects_not_yet_supported() {
-    rejects(
+fn complex_array_ne_lowers_to_ceq() {
+    lowers_with(
         &prog(&format!(
             "    auto a = {CA}\n    auto b = {CB}\n    print(str((a != b).ndim))\n"
         )),
-        "not yet supported",
+        "zap_array_ceq",
         CMP,
     );
 }
 
 #[test]
-fn real_scalar_lhs_vs_complex_array_eq_rejects() {
-    // scalar-vs-array path with the complex array on the right.
-    rejects(
+fn complex_array_eq_complex_scalar_lowers_to_ceq_scalar() {
+    lowers_with(
         &prog(&format!(
-            "    auto b = {CB}\n    print(str((1.0 == b).ndim))\n"
+            "    auto a = {CA}\n    print(str((a == complex(2.0, 0.0)).ndim))\n"
         )),
-        "not yet supported",
+        "zap_array_ceq_scalar",
         CMP,
     );
 }
 
-// ---- reductions: min/max have no ordering (permanent) ----------------------
+#[test]
+fn real_scalar_lhs_vs_complex_array_eq_lowers_to_ceq_scalar() {
+    // scalar-vs-array path with the complex array on the right; the real scalar is
+    // boxed to a complex (zap_complex_from_f64) then compared.
+    lowers_with(
+        &prog(&format!(
+            "    auto b = {CB}\n    print(str((1.0 == b).ndim))\n"
+        )),
+        "zap_array_ceq_scalar",
+        CMP,
+    );
+}
+
+// ---- reductions: min/max have no ordering (PERMANENT) ----------------------
 
 #[test]
 fn complex_min_max_method_reject_no_ordering() {
@@ -198,67 +195,81 @@ fn complex_min_max_axis_reject_no_ordering() {
     }
 }
 
-// ---- reductions: prod/mean meaningful but kernel deferred (#938) -----------
+// ---- reductions: prod/mean now lower to the complex kernels (#938) ---------
 
 #[test]
-fn complex_prod_method_rejects_not_yet_supported() {
-    rejects(
+fn complex_prod_method_lowers() {
+    lowers_with(
         &prog(&format!("    auto a = {CA}\n    print(str(a.prod()))\n")),
-        "not yet supported",
-        REDUCE_AXIS,
+        "zap_array_prod_complex",
+        &[],
     );
 }
 
 #[test]
-fn complex_mean_method_rejects_not_yet_supported() {
-    rejects(
+fn complex_mean_method_lowers() {
+    lowers_with(
         &prog(&format!("    auto a = {CA}\n    print(str(a.mean()))\n")),
-        "not yet supported",
-        REDUCE_AXIS,
+        "zap_array_mean_complex",
+        // never the real f64 mean kernel.
+        &["zap_array_mean_f64"],
     );
 }
 
 #[test]
-fn complex_mean_axis_rejects_not_yet_supported() {
-    rejects(
+fn complex_mean_axis_lowers() {
+    lowers_with(
         &prog(&format!(
             "    auto a = {CM}\n    print(str(a.mean(axis=0).ndim))\n"
         )),
-        "not yet supported",
-        REDUCE_AXIS,
+        "zap_array_mean_axis",
+        &[],
     );
 }
 
-// ---- reductions: full sum stays supported; axis sum is deferred ------------
+#[test]
+fn complex_prod_axis_lowers() {
+    lowers_with(
+        &prog(&format!(
+            "    auto a = {CM}\n    print(str(a.prod(axis=0).ndim))\n"
+        )),
+        "zap_array_reduce_axis",
+        &[],
+    );
+}
+
+// ---- reductions: full and axis sum both lower (#938) -----------------------
 
 #[test]
-fn complex_sum_full_method_still_lowers() {
+fn complex_sum_full_method_lowers() {
     lowers_with(
         &prog(&format!("    auto a = {CA}\n    print(str(a.sum()))\n")),
         "zap_array_sum_complex",
+        &[],
     );
 }
 
 #[test]
-fn complex_sum_builtin_still_lowers() {
+fn complex_sum_builtin_lowers() {
     lowers_with(
         &prog(&format!("    auto a = {CA}\n    print(str(sum(a)))\n")),
         "zap_array_sum_complex",
+        &[],
     );
 }
 
 #[test]
-fn complex_sum_axis_rejects_not_yet_supported() {
-    rejects(
+fn complex_sum_axis_lowers() {
+    lowers_with(
         &prog(&format!(
             "    auto a = {CM}\n    print(str(a.sum(axis=0).ndim))\n"
         )),
-        "not yet supported",
-        REDUCE_AXIS,
+        "zap_array_reduce_axis",
+        &[],
     );
 }
 
-// ---- positive controls: real/int ops are untouched (guards are narrow) -----
+// ---- positive controls: real/int ops are untouched (guards stay narrow) ----
 
 #[test]
 fn real_array_eq_still_lowers() {
@@ -267,6 +278,7 @@ fn real_array_eq_still_lowers() {
             "    auto a = {FA}\n    auto b = {FA}\n    print(str((a == b).ndim))\n"
         )),
         "zap_array_cmp",
+        &["zap_array_ceq"],
     );
 }
 
@@ -277,6 +289,7 @@ fn real_array_ordering_still_lowers() {
             "    auto a = {FA}\n    auto b = {FA}\n    print(str((a < b).ndim))\n"
         )),
         "zap_array_cmp",
+        &[],
     );
 }
 
@@ -285,6 +298,7 @@ fn real_min_method_still_lowers() {
     lowers_with(
         &prog(&format!("    auto a = {FA}\n    print(str(a.min()))\n")),
         "zap_array_min_f64",
+        &[],
     );
 }
 
@@ -293,6 +307,7 @@ fn real_prod_method_still_lowers() {
     lowers_with(
         &prog(&format!("    auto a = {FA}\n    print(str(a.prod()))\n")),
         "zap_array_prod_f64",
+        &["zap_array_prod_complex"],
     );
 }
 
@@ -303,6 +318,7 @@ fn real_sum_axis_still_lowers() {
             "    auto a = {FM}\n    print(str(a.sum(axis=0).ndim))\n"
         )),
         "zap_array_reduce_axis",
+        &[],
     );
 }
 
@@ -313,5 +329,6 @@ fn real_mean_axis_still_lowers() {
             "    auto a = {FM}\n    print(str(a.mean(axis=0).ndim))\n"
         )),
         "zap_array_mean_axis",
+        &[],
     );
 }
