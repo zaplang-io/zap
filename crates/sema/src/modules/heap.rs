@@ -40,6 +40,7 @@ fn is_orderable(t: &Ty) -> bool {
             Ty::Float64
                 | Ty::UntypedFloat
                 | Ty::Str
+                | Ty::Bytes
                 | Ty::Char
                 | Ty::Bool
                 | Ty::Named(_)
@@ -91,7 +92,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                             ErrorCode::ZAP4024,
                             format!(
                                 "heap.{method}() needs a list of an orderable element \
-                                 (integer, bool, char, enum, float64, or str), or a \
+                                 (integer, bool, char, enum, float64, str, or bytes), or a \
                                  key= selecting an orderable key, found list[{}]",
                                 elem.display()
                             ),

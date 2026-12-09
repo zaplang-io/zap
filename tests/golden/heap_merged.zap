@@ -322,6 +322,50 @@ def c6_main():
     print(source)
 
 
+def scalar_heap_types():
+    auto flags = heap[bool]([True, False])
+    flags.push(True)
+    bool first = flags.peek()
+    assert not first
+    assert not flags.replace(True)
+    assert not flags.pushpop(False)
+    assert flags.pop()
+    for flag in flags:
+        assert flag
+    assert list(flags) == [True, True]
+    auto maxflags = heap[bool](cmp="max")
+    maxflags.push(False)
+    maxflags.push(True)
+    assert maxflags.pop()
+
+    list[char] letters = list("cáb")
+    auto chars = heap[char](letters, cmp="max")
+    chars.push(letters[0])
+    char highest = chars.peek()
+    assert highest == letters[1]
+    assert chars.replace(letters[2]) == letters[1]
+    assert chars.pushpop(letters[1]) == letters[1]
+    assert chars.pop() == letters[0]
+    for letter in chars:
+        assert letter == letters[0] or letter == letters[2]
+    assert list(chars) == list("cbb")
+
+    auto binary = heap[bytes]([b"b", b"a"])
+    binary.push(b"c")
+    bytes smallest = binary.peek()
+    assert smallest == b"a"
+    assert binary.replace(b"d") == b"a"
+    assert binary.pushpop(b"a") == b"a"
+    assert binary.pop() == b"b"
+    for word in binary:
+        assert word == b"c" or word == b"d"
+    assert list(binary) == [b"c", b"d"]
+    auto maxbinary = heap[bytes]([b"a", b"aa", b"b"], cmp="max")
+    assert maxbinary.pop() == b"b"
+    assert heap.nsmallest(2, [b"b", b"aa", b"a"]) == [b"a", b"aa"]
+    assert heap.nlargest(2, [b"b", b"aa", b"a"]) == [b"b", b"aa"]
+
+
 def main():
     print("== case: heap_enum ==")
     c0_main()
@@ -337,3 +381,4 @@ def main():
     c5_main()
     print("== case: heap_topk_key ==")
     c6_main()
+    scalar_heap_types()

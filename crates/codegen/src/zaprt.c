@@ -5002,6 +5002,7 @@ double zap_heap_peek_f64(void *hp) {
 void *zap_heap_items(void *hp) {
     ZapHeap *h = (ZapHeap *)hp;
     ZapList *out = (ZapList *)zap_list_new();
+    out->elem_ptr = h->kind == HEAP_ELEM_STR || h->kind == HEAP_ELEM_FN;
     int64_t n = h->len;
     if (n == 0) {
         return out;

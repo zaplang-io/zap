@@ -3591,17 +3591,13 @@ fn value_elem_of(t: &ast::Type, env: &TyEnv) -> Result<Elem, LowerError> {
     value_elem_kind(resolve_ty(t, env)?, env.nested)
 }
 
-/// The element kind of a `heap[T]` element type (D-0057). A heap orders its
-/// elements, so — unlike a general collection — only the *comparable* element
-/// kinds are supported in this increment: integers/bools/chars (compared as
-/// signed `i64`) and strings (compared by `ZapStr` bytes). User-struct elements
-/// (ordered via a comparator / `__cmp__`) and floats are a clean follow-up.
+/// Classify a heap element by its storage kind while retaining its logical type.
 fn heap_elem_of(t: &ast::Type, env: &TyEnv) -> Result<Elem, LowerError> {
     match resolve_ty(t, env)? {
-        // `char` is ordered/compared as its `i64` codepoint word, exactly like an
-        // integer heap element (#709); it was accepted here as `Ty::I32` before
-        // the IR split, so keep it accepted.
-        Ty::I1 | Ty::I8 | Ty::I16 | Ty::I32 | Ty::Char | Ty::I64 => Ok(Elem::I64),
+        Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 => Ok(Elem::I64),
+        Ty::I1 => Ok(Elem::Bool),
+        Ty::Char => Ok(Elem::Char),
+        Ty::Bytes => Ok(Elem::Bytes),
         // A `heap[float64]` orders its elements by IEEE value through a dedicated
         // `f64` heap kind (#800); NaN sorts as greatest under a documented total
         // order, so the heap invariant holds. `f32` heaps stay deferred (#49).
@@ -17552,15 +17548,6 @@ impl<'a> FnLower<'a> {
                 }
             }
         }
-        // 0 = i64 word (integers/bools/chars, and a tier-1 enum carried as its
-        // backing `i64` discriminant), 1 = str (pointer bytes), 2 = f64 (IEEE value
-        // via a total-order comparator, #800). A tier-1 enum element MUST select
-        // the `i64` comparator, not the pointer/`str` one: it is an `i64` word
-        // (`Elem::Enum.val_suffix() == "i64"`, so `push`/`pop`/`peek` already route
-        // to `zap_heap_push_i64` &c.) and ordering it by backing value is D-0018 /
-        // D-0057. Before, `Elem::Enum` fell into the `_` arm and picked `str`, so
-        // `zap_heap_new` built a pointer-comparator heap and the first `push`
-        // reached `zap_str_cmp` on the enum word and aborted (I#818).
         let d = self.iconst(Ty::I64, dir);
         // An **ordered value struct** heap (zaplang-io/zap#2338): order the
         // elements by the type's `__cmp__` comparator (D-0047), matching `< <= >
@@ -17615,23 +17602,7 @@ impl<'a> FnLower<'a> {
             });
             return Ok((h, Ty::Heap(elem)));
         }
-        // 0 = i64 word (integers/bools/chars, and a tier-1 enum carried as its
-        // backing `i64` discriminant), 1 = str (pointer bytes), 2 = f64 (IEEE value
-        // via a total-order comparator, #800). A tier-1 enum element MUST select
-        // the `i64` comparator, not the pointer/`str` one: it is an `i64` word
-        // (`Elem::Enum.val_suffix() == "i64"`, so `push`/`pop`/`peek` already route
-        // to `zap_heap_push_i64` &c.) and ordering it by backing value is D-0018 /
-        // D-0057. Before, `Elem::Enum` fell into the `_` arm and picked `str`, so
-        // `zap_heap_new` built a pointer-comparator heap and the first `push`
-        // reached `zap_str_cmp` on the enum word and aborted (I#818).
-        let kind = self.iconst(
-            Ty::I64,
-            match elem {
-                Elem::I64 | Elem::Enum(_) => 0,
-                Elem::F64 => 2,
-                _ => 1,
-            },
-        );
+        let kind = self.iconst(Ty::I64, deque_elem_tag(elem));
         // Heapify form `heap[T](xs)`: build the heap from the list's element
         // words in O(n) via `zap_heap_from_list` (Floyd), instead of an empty
         // `zap_heap_new` + N sift-up pushes. The element word representation must
@@ -17719,7 +17690,7 @@ impl<'a> FnLower<'a> {
                     &format!("zap_heap_pop_{}", elem.val_suffix()),
                     vec![recv],
                 );
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
             }
             "peek" => {
                 if !args.is_empty() {
@@ -17732,7 +17703,7 @@ impl<'a> FnLower<'a> {
                     &format!("zap_heap_peek_{}", elem.val_suffix()),
                     vec![recv],
                 );
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
             }
             // `replace(x)` (heapreplace) and `pushpop(x)` (heappushpop): both pop
             // one item and push one, differing in ORDER (#978, D-0236). replace
@@ -17784,7 +17755,7 @@ impl<'a> FnLower<'a> {
                         args: vec![recv, v],
                     });
                 }
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
             }
             other => Err(err(format!(
                 "heap has no method '{other}' \
