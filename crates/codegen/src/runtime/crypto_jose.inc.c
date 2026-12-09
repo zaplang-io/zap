@@ -3688,6 +3688,16 @@ static int zap_http_method_is(const char *m, const char *lit) {
     }
 }
 
+/* RFC 9110 §9.2.2 idempotent methods — safe to transparently re-send on a stale
+ * pooled connection. POST/PATCH are not, so a stale pooled connection is NOT
+ * silently retried for them (#1975), which would risk a double-processed request
+ * when the server acted on the first send before dropping the connection. */
+static int zap_http_method_idempotent(const char *m) {
+    return zap_http_method_is(m, "GET") || zap_http_method_is(m, "HEAD") ||
+           zap_http_method_is(m, "PUT") || zap_http_method_is(m, "DELETE") ||
+           zap_http_method_is(m, "OPTIONS") || zap_http_method_is(m, "TRACE");
+}
+
 /* Is `status` a redirect this client follows? */
 static int zap_http_is_redirect(long status) {
     return status == 301 || status == 302 || status == 303 || status == 307 ||
@@ -4267,8 +4277,16 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                              char **headers_out, size_t *headers_len_out, char **body_out,
                              size_t *body_len_out, int *reusable_out) {
     ZapDynBuf b = {NULL, 0, 0};
+    ZapDynBuf out = {NULL, 0, 0}; /* decoded chunked body; freed by the fail epilogue */
     size_t hlen = 0, body_off = 0;
     int have_headers = 0;
+    /* A raising read path must close `hc` before unwinding or the socket leaks
+     * (zaplang-io/zap#1975): every error below jumps to `fail:`, which frees both
+     * buffers and closes the connection. The "stale" early return (peer closed
+     * before any byte) is NOT a failure — the caller retries and closes hc. */
+    int fail_kind = 0; /* 1 = io_panic(code,msg), 2 = net_panic(msg), 3 = too_large */
+    int fail_code = 0;
+    const char *fail_msg = NULL;
     for (;;) {
         if (b.len > 0 && zap_http_split(&b, &hlen, &body_off) == 0) {
             have_headers = 1;
@@ -4277,29 +4295,33 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
         if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
             /* No end-of-headers within the bound: a hostile peer streaming an
              * unbounded header section must not exhaust memory (#1974). */
-            zap_dyn_free(&b);
-            zap_io_panic(-1, "http: response header section too large");
-            return -1;
+            fail_kind = 1;
+            fail_code = -1;
+            fail_msg = "http: response header section too large";
+            goto fail;
         }
         ssize_t r = zap_httpconn_fill(hc, &b);
         if (r == -2 || r == -3) {
-            zap_dyn_free(&b);
-            zap_io_panic((int)r, "http: read timed out");
-            return -1;
+            fail_kind = 1;
+            fail_code = (int)r;
+            fail_msg = "http: read timed out";
+            goto fail;
         }
         if (r == 0) {
-            int empty = (b.len == 0);
-            zap_dyn_free(&b);
-            if (empty) {
-                return 1; /* stale: peer closed before any byte */
+            if (b.len == 0) {
+                zap_dyn_free(&b);
+                return 1; /* stale: peer closed before any byte (caller closes hc) */
             }
-            zap_io_panic(-1, "http: incomplete response");
-            return -1;
+            fail_kind = 1;
+            fail_code = -1;
+            fail_msg = "http: incomplete response";
+            goto fail;
         }
         if (r < 0) {
-            zap_dyn_free(&b);
-            zap_io_panic((int)r, "http: read failed");
-            return -1;
+            fail_kind = 1;
+            fail_code = (int)r;
+            fail_msg = "http: read failed";
+            goto fail;
         }
     }
     (void)have_headers;
@@ -4336,9 +4358,10 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
         /* Content-Length present but not a valid, in-range, non-negative decimal
          * (sign, trailing junk, or overflow): reject rather than mis-frame the
          * body off a wrapped or truncated length (#1974). */
-        zap_dyn_free(&b);
-        zap_io_panic(-1, "http: invalid Content-Length");
-        return -1;
+        fail_kind = 1;
+        fail_code = -1;
+        fail_msg = "http: invalid Content-Length";
+        goto fail;
     }
 
     char *body = NULL;
@@ -4346,7 +4369,6 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     int framed = 0;
 
     if (chunked) {
-        ZapDynBuf out = {NULL, 0, 0};
         size_t pos = body_off;
         int ok = 1;
         for (;;) {
@@ -4355,17 +4377,17 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                 if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
                     /* no CRLF terminating the chunk-size line within the bound: a
                      * slow-loris / unbounded size line must not exhaust memory. */
-                    zap_dyn_free(&out);
-                    zap_dyn_free(&b);
-                    zap_io_panic(-1, "http: chunk size line too large");
-                    return -1;
+                    fail_kind = 1;
+                    fail_code = -1;
+                    fail_msg = "http: chunk size line too large";
+                    goto fail;
                 }
                 ssize_t r = zap_httpconn_fill(hc, &b);
                 if (r == -2 || r == -3) {
-                    zap_dyn_free(&out);
-                    zap_dyn_free(&b);
-                    zap_io_panic((int)r, "http: read timed out");
-                    return -1;
+                    fail_kind = 1;
+                    fail_code = (int)r;
+                    fail_msg = "http: read timed out";
+                    goto fail;
                 }
                 if (r <= 0) {
                     ok = 0;
@@ -4382,27 +4404,27 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                  * framing — never the old parser's silent "0 == last chunk" (which
                  * turned `zz` or an overflow into a truncated success) nor a
                  * wrapped size handed to memcpy (#1974). */
-                zap_dyn_free(&out);
-                zap_dyn_free(&b);
-                zap_io_panic(-1, "http: malformed chunked response");
-                return -1;
+                fail_kind = 1;
+                fail_code = -1;
+                fail_msg = "http: malformed chunked response";
+                goto fail;
             }
             if (csize == 0) {
                 /* final chunk: consume through the terminating blank line so the
                  * socket is left clean for reuse (handles optional trailers). */
                 while (!zap_memfind(b.buf + pos, b.len - pos, "\r\n\r\n", 4)) {
                     if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
-                        zap_dyn_free(&out);
-                        zap_dyn_free(&b);
-                        zap_io_panic(-1, "http: chunk trailer too large");
-                        return -1;
+                        fail_kind = 1;
+                        fail_code = -1;
+                        fail_msg = "http: chunk trailer too large";
+                        goto fail;
                     }
                     ssize_t r = zap_httpconn_fill(hc, &b);
                     if (r == -2 || r == -3) {
-                        zap_dyn_free(&out);
-                        zap_dyn_free(&b);
-                        zap_io_panic((int)r, "http: read timed out");
-                        return -1;
+                        fail_kind = 1;
+                        fail_code = (int)r;
+                        fail_msg = "http: read timed out";
+                        goto fail;
                     }
                     if (r <= 0) {
                         break; /* tolerate a missing final CRLF at EOF */
@@ -4414,11 +4436,10 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
             if (csize > (uint64_t)(SIZE_MAX / 2)) {
                 /* absurd declared chunk: reject off the size line rather than let
                  * the data-fill / position arithmetic below wrap (#1974). */
-                zap_dyn_free(&out);
-                zap_dyn_free(&b);
-                zap_httpconn_close(hc);
-                zap_io_panic(-1, "http: chunk size too large");
-                return -1;
+                fail_kind = 1;
+                fail_code = -1;
+                fail_msg = "http: chunk size too large";
+                goto fail;
             }
             if (max_response_bytes > 0 &&
                 (uint64_t)out.len + csize > (uint64_t)max_response_bytes) {
@@ -4426,20 +4447,17 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                  * the cap BEFORE buffering a single byte of it — a server
                  * declaring one huge chunk must not make the client buffer it
                  * (#1974 repro 3). Evict the socket; never pool it. */
-                zap_dyn_free(&out);
-                zap_dyn_free(&b);
-                zap_httpconn_close(hc);
-                zap_http_too_large_panic();
-                return -1;
+                fail_kind = 3;
+                goto fail;
             }
             size_t data_start = pos + line + 2;
             while (b.len < data_start + (size_t)csize + 2) {
                 ssize_t r = zap_httpconn_fill(hc, &b);
                 if (r == -2 || r == -3) {
-                    zap_dyn_free(&out);
-                    zap_dyn_free(&b);
-                    zap_io_panic((int)r, "http: read timed out");
-                    return -1;
+                    fail_kind = 1;
+                    fail_code = (int)r;
+                    fail_msg = "http: read timed out";
+                    goto fail;
                 }
                 if (r <= 0) {
                     ok = 0;
@@ -4450,52 +4468,56 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
                 break;
             }
             if (zap_dyn_reserve(&out, (size_t)csize) != 0) {
-                zap_dyn_free(&out);
-                zap_dyn_free(&b);
-                zap_net_panic("http: out of memory");
-                return -1;
+                fail_kind = 2;
+                fail_msg = "http: out of memory";
+                goto fail;
             }
             memcpy(out.buf + out.len, b.buf + data_start, (size_t)csize);
             out.len += (size_t)csize;
             pos = data_start + (size_t)csize + 2; /* data + trailing CRLF */
         }
         if (!framed) {
-            zap_dyn_free(&out);
-            zap_dyn_free(&b);
-            zap_io_panic(-1, "http: malformed chunked response");
-            return -1;
+            fail_kind = 1;
+            fail_code = -1;
+            fail_msg = "http: malformed chunked response";
+            goto fail;
         }
         blen = out.len;
-        body = out.buf ? out.buf : (char *)malloc(1);
-        /* ownership of out.buf transferred to `body` */
+        if (out.buf) {
+            body = out.buf; /* transfer ownership; detach so `fail` cannot double-free */
+            out.buf = NULL;
+            out.len = out.cap = 0;
+        } else {
+            body = (char *)malloc(1);
+        }
     } else if (clen >= 0) {
         if (max_response_bytes > 0 && clen > max_response_bytes) {
             /* Declared length already over the cap: reject off the header alone,
              * before reading a single body byte. Evict the socket. */
-            zap_dyn_free(&b);
-            zap_httpconn_close(hc);
-            zap_http_too_large_panic();
-            return -1;
+            fail_kind = 3;
+            goto fail;
         }
         while ((long)(b.len - body_off) < clen) {
             ssize_t r = zap_httpconn_fill(hc, &b);
             if (r == -2 || r == -3) {
-                zap_dyn_free(&b);
-                zap_io_panic((int)r, "http: read timed out");
-                return -1;
+                fail_kind = 1;
+                fail_code = (int)r;
+                fail_msg = "http: read timed out";
+                goto fail;
             }
             if (r <= 0) {
-                zap_dyn_free(&b);
-                zap_io_panic(-1, "http: truncated response body");
-                return -1;
+                fail_kind = 1;
+                fail_code = -1;
+                fail_msg = "http: truncated response body";
+                goto fail;
             }
         }
         blen = (size_t)clen;
         body = (char *)malloc(blen ? blen : 1);
         if (!body) {
-            zap_dyn_free(&b);
-            zap_net_panic("http: out of memory");
-            return -1;
+            fail_kind = 2;
+            fail_msg = "http: out of memory";
+            goto fail;
         }
         memcpy(body, b.buf + body_off, blen);
         framed = 1;
@@ -4508,16 +4530,15 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
              * immediate EOF) as well as one that streams in over several fills.
              * Exactly the limit is fine; this fires only past it. */
             if (max_response_bytes > 0 && (b.len - body_off) > (size_t)max_response_bytes) {
-                zap_dyn_free(&b);
-                zap_httpconn_close(hc);
-                zap_http_too_large_panic();
-                return -1;
+                fail_kind = 3;
+                goto fail;
             }
             ssize_t r = zap_httpconn_fill(hc, &b);
             if (r == -2 || r == -3) {
-                zap_dyn_free(&b);
-                zap_io_panic((int)r, "http: read timed out");
-                return -1;
+                fail_kind = 1;
+                fail_code = (int)r;
+                fail_msg = "http: read timed out";
+                goto fail;
             }
             if (r <= 0) {
                 break;
@@ -4526,9 +4547,9 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
         blen = b.len > body_off ? b.len - body_off : 0;
         body = (char *)malloc(blen ? blen : 1);
         if (!body) {
-            zap_dyn_free(&b);
-            zap_net_panic("http: out of memory");
-            return -1;
+            fail_kind = 2;
+            fail_msg = "http: out of memory";
+            goto fail;
         }
         memcpy(body, b.buf + body_off, blen);
         framed = 0;
@@ -4537,11 +4558,14 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     char *headers = (char *)malloc(hblk_len ? hblk_len : 1);
     if (!headers) {
         free(body);
-        zap_dyn_free(&b);
-        zap_net_panic("http: out of memory");
-        return -1;
+        fail_kind = 2;
+        fail_msg = "http: out of memory";
+        goto fail;
     }
-    memcpy(headers, hblk, hblk_len);
+    /* Read the header bytes by OFFSET, not a pointer cached before the body
+     * read: a multi-fill body `realloc`s b.buf, so a cached `b.buf + hstart`
+     * would be stale (a latent use-after-realloc). */
+    memcpy(headers, b.buf + hstart, hblk_len);
 
     *status_out = status;
     *headers_out = headers;
@@ -4551,6 +4575,22 @@ static int zap_http_read_one(ZapHttpConn *hc, int64_t max_response_bytes, long *
     *reusable_out = framed && !conn_close && (http11 || conn_ka);
     zap_dyn_free(&b);
     return 0;
+
+fail:
+    /* Close hc so a raising read path never leaks the socket (#1975), free both
+     * buffers, then raise the recorded fault. `out` is NULL on the non-chunked
+     * paths and detached on the chunked success path, so this never double-frees. */
+    zap_dyn_free(&out);
+    zap_dyn_free(&b);
+    zap_httpconn_close(hc);
+    if (fail_kind == 2) {
+        zap_net_panic(fail_msg);
+    } else if (fail_kind == 3) {
+        zap_http_too_large_panic();
+    } else {
+        zap_io_panic(fail_code, fail_msg);
+    }
+    return -1;
 }
 
 /* ---- the pool ------------------------------------------------------------- */
@@ -4564,6 +4604,8 @@ typedef struct {
     ZapHttpIdle *idle; /* LIFO */
     int64_t n_idle;
     int64_t max_idle;
+    int closed; /* set by shutdown(); the struct is then kept alive so a second
+                 * shutdown or a request after it is a clean check, not a UAF. */
     pthread_mutex_t mu;
 } ZapHttpPool;
 
@@ -4637,13 +4679,16 @@ int64_t zap_http_pool_new(int64_t max_idle) {
     p->idle = NULL;
     p->n_idle = 0;
     p->max_idle = max_idle > 0 ? max_idle : 8;
+    p->closed = 0;
     pthread_mutex_init(&p->mu, NULL);
     return (int64_t)(intptr_t)p;
 }
 
-/* Drain and close every idle connection, then free the pool. After this the
- * handle is dangling; the prelude `Client.close()` is the only caller and does
- * not reuse it. */
+/* Drain and close every idle connection and mark the pool closed. Idempotent
+ * (#1975): the pool struct and its mutex are deliberately NOT freed/destroyed, so
+ * a second `shutdown()`, a request after shutdown, or a shutdown through a client
+ * copy that shares the handle is a clean no-op / closed-check rather than a
+ * use-after-free. The struct is a tiny per-client leak (clients are few). */
 void zap_http_pool_close(int64_t handle) {
     ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
     if (!p) {
@@ -4653,6 +4698,7 @@ void zap_http_pool_close(int64_t handle) {
     ZapHttpIdle *n = p->idle;
     p->idle = NULL;
     p->n_idle = 0;
+    p->closed = 1;
     pthread_mutex_unlock(&p->mu);
     while (n) {
         ZapHttpIdle *next = n->next;
@@ -4661,8 +4707,6 @@ void zap_http_pool_close(int64_t handle) {
         free(n);
         n = next;
     }
-    pthread_mutex_destroy(&p->mu);
-    free(p);
 }
 
 /* One request over the pool, with redirect following honoring `follow` /
@@ -4674,6 +4718,21 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
     ZapHttpPool *p = (ZapHttpPool *)(intptr_t)handle;
     const ZapStr *body = (const ZapStr *)body_;
     const ZapDict *hdrs = (const ZapDict *)headers_;
+
+    /* Reject a request after shutdown() rather than dereferencing a closed pool
+     * (#1975). close() keeps the struct + mutex alive, so this is a clean check,
+     * never a use-after-free — including through a client copy sharing the handle. */
+    if (!p) {
+        zap_http_value_error("http: client is closed");
+        return NULL;
+    }
+    pthread_mutex_lock(&p->mu);
+    int pool_closed = p->closed;
+    pthread_mutex_unlock(&p->mu);
+    if (pool_closed) {
+        zap_http_value_error("http: client is closed");
+        return NULL;
+    }
 
     if (timeout_ms < 0) {
         zap_panic_typed(ZAP_EXC_VALUE_ERROR,
@@ -4734,8 +4793,15 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
     char *resp_body = NULL;
     size_t resp_body_len = 0;
 
+    /* ONE absolute deadline across connect + every read + all redirect hops
+     * (D-0229, #1975): computing it per hop gave each hop the full timeout, so N
+     * redirects took up to N*timeout instead of one bounded total. */
+    int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
+
     for (int hop = 0;; hop++) {
-        int64_t deadline_ns = (timeout_ms > 0) ? zap_deadline_after_ms(timeout_ms) : 0;
+        /* `curm` is this hop's method (a redirect may downgrade it, e.g. 303 ->
+         * GET), so idempotency is judged per hop. */
+        int idempotent = zap_http_method_idempotent(curm);
         ZapHttpUrl u;
         if (zap_http_url_parse(cur, &u) != 0) {
             free(cur);
@@ -4761,8 +4827,8 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
                 zap_http_send_req(&hc, curm, &u, bodyArg, hdrs, suppress_ctype, strip_sensitive);
             if (sent < 0) {
                 zap_httpconn_close(&hc);
-                if (from_pool && attempt == 0) {
-                    rc = 1; /* stale: retry with a fresh dial */
+                if (from_pool && attempt == 0 && idempotent) {
+                    rc = 1; /* stale pooled conn: retry once on a fresh dial */
                     continue;
                 }
                 free(key);
@@ -4786,9 +4852,12 @@ void *zap_http_pool_do(int64_t handle, void *method_, void *url_, void *body_, v
             rc = zap_http_read_one(&hc, max_response_bytes, &status, &resp_headers,
                                    &resp_headers_len, &resp_body, &resp_body_len, &reusable);
             if (rc == 1) {
-                /* stale pooled connection (EOF before a byte) */
+                /* stale pooled connection (EOF before a byte). Retry on a fresh
+                 * dial only for an idempotent method (#1975): re-sending a POST /
+                 * PATCH could double-process it if the server acted on the first
+                 * send before dropping the connection. */
                 zap_httpconn_close(&hc);
-                if (from_pool && attempt == 0) {
+                if (from_pool && attempt == 0 && idempotent) {
                     continue; /* retry fresh */
                 }
                 free(key);

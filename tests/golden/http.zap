@@ -1587,6 +1587,49 @@ def c36_main():
     print(acc.find("body=hello") >= 0)
     net.close_conn(s)
 
+# === case: http_client_double_shutdown ===
+# Golden fixture (zaplang-io/zap#1975): shutdown() is idempotent. The old pool
+# close freed the pool but left the handle live, so a second shutdown()
+# dereferenced freed memory (AddressSanitizer heap-use-after-free). It must now be
+# a clean no-op.
+
+def c37_main():
+    auto client = http.Client()
+    client.shutdown()
+    client.shutdown()
+    print("double-shutdown-ok")
+
+# === case: http_client_use_after_shutdown ===
+# Golden fixture (zaplang-io/zap#1975): a request after shutdown() raises a
+# catchable error instead of a use-after-free in the pool. The closed check fires
+# before any dial, so the unroutable URL is never contacted.
+
+def c38_main():
+    auto client = http.Client()
+    client.shutdown()
+    try:
+        auto r = client.get("http://127.0.0.1:1/")
+        print("unexpected: request after shutdown accepted")
+    except Exception:
+        print("use-after-shutdown-caught")
+
+# === case: http_client_shutdown_through_copy ===
+# Golden fixture (zaplang-io/zap#1975): a client copy shares the pool handle, so
+# shutting one down closes the shared pool; shutting down the copy is a no-op and
+# a request through the copy raises, not a use-after-free.
+
+def c39_main():
+    auto client = http.Client()
+    auto copy = client
+    client.shutdown()
+    copy.shutdown()
+    print("copy-double-shutdown-ok")
+    try:
+        auto r = copy.get("http://127.0.0.1:1/")
+        print("unexpected: request through shut-down copy accepted")
+    except Exception:
+        print("copy-use-after-shutdown-caught")
+
 def main():
     print("== case: http_bytes_body ==")
     c0_main()
@@ -1662,3 +1705,9 @@ def main():
     c35_main()
     print("== case: http_server_expect_continue ==")
     c36_main()
+    print("== case: http_client_double_shutdown ==")
+    c37_main()
+    print("== case: http_client_use_after_shutdown ==")
+    c38_main()
+    print("== case: http_client_shutdown_through_copy ==")
+    c39_main()

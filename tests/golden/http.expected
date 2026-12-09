@@ -172,3 +172,10 @@ accepted:hello
 == case: http_server_expect_continue ==
 True
 True
+== case: http_client_double_shutdown ==
+double-shutdown-ok
+== case: http_client_use_after_shutdown ==
+use-after-shutdown-caught
+== case: http_client_shutdown_through_copy ==
+copy-double-shutdown-ok
+copy-use-after-shutdown-caught
