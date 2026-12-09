@@ -1,6 +1,8 @@
 == case: http_body_bytes_high ==
 200
 body-bytes-len-5
+== case: http_body_reader_eager ==
+eager-body
 == case: http_bytes_body ==
 200
 bytes-roundtrip-ok
@@ -142,6 +144,12 @@ truncated-caught
 == case: http_over_tls ==
 HTTP/1.1 200 OK
 POST /tls HTTP/1.1 ct=text/plain; charset=utf-8 body=name=zap
+== case: http_proxy_absolute ==
+200
+http://example.test/foo
+== case: http_proxy_no_proxy ==
+200
+direct-/direct
 == case: http_redirect ==
 200
 arrived
@@ -215,6 +223,21 @@ rejected
 POST /submit ct=text/plain; charset=utf-8 body=name=zap
 == case: http_server_truncated_body ==
 rejected
+== case: http_stream_chunked ==
+200
+foobar
+== case: http_stream_cl_large ==
+9000
+== case: http_stream_readn ==
+[foob]
+[ar]
+[]
+== case: http_stream_server_echo ==
+200
+streamed-upload-body
+== case: http_stream_upload ==
+200
+chunked-upload-payload
 == case: http_url_fragment_stripped ==
 200
 /p

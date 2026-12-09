@@ -308,6 +308,53 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Ty::Unit
         }
+        // --- streaming (#2366) ----------------------------------------------
+        // http.stream(method, url, body[, headers][, timeout]) -> streaming
+        // response handle (status/headers live; body via http.body_reader).
+        "stream" => {
+            check_http(
+                checker,
+                method,
+                args,
+                3,
+                &[Str, Str, Body, Headers, Int],
+                span,
+            );
+            Ty::Bytes
+        }
+        // http.request_from(method, url, body_reader[, headers][, timeout]):
+        // chunked upload pulled from an io reader handle. -> response handle.
+        "request_from" => {
+            check_http(
+                checker,
+                method,
+                args,
+                3,
+                &[Str, Str, Handle, Headers, Int],
+                span,
+            );
+            Ty::Bytes
+        }
+        // http.body_reader(resp) -> io reader handle over the response body.
+        "body_reader" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Bytes
+        }
+        // http.read_request_stream(conn) -> request handle (body read on demand).
+        "read_request_stream" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Bytes
+        }
+        // http.req_body_reader(req) -> io reader handle over the request body.
+        "req_body_reader" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Bytes
+        }
+        // http.close_reader(reader) -> unit: release an abandoned stream backend.
+        "close_reader" => {
+            check_http(checker, method, args, 1, &[Handle], span);
+            Ty::Unit
+        }
         // --- internal client-pool primitives (#990, prelude-only) -----------
         // Underscore-prefixed, positional-only, synthesized by the prelude
         // `http.Client`; argument counts only (the prelude supplies the types).

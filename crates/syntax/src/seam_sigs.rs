@@ -135,6 +135,24 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("http", "req_body_bytes", &["req"]),
     ("http", "req_version", &["req"]),
     ("http", "respond", &["conn", "status", "body", "headers"]),
+    // streaming body reader / writer + incremental server body read (#2366).
+    // `stream` mirrors `request`'s shape (headers/timeout optional); the readers
+    // are single-handle; `request_from` sends a chunked upload pulled from an io
+    // reader; `close_reader` releases an abandoned stream backend.
+    (
+        "http",
+        "stream",
+        &["method", "url", "body", "headers", "timeout"],
+    ),
+    (
+        "http",
+        "request_from",
+        &["method", "url", "body_reader", "headers", "timeout"],
+    ),
+    ("http", "body_reader", &["resp"]),
+    ("http", "read_request_stream", &["conn"]),
+    ("http", "req_body_reader", &["req"]),
+    ("http", "close_reader", &["reader"]),
     // ---- datetime (ticket #99/#338): timestamp conversions + format/parse ----
     ("datetime", "from_timestamp", &["timestamp"]),
     ("datetime", "from_timestamp_local", &["timestamp"]),
@@ -1129,6 +1147,9 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("http", "delete", "headers", SeamDefault::EmptyDict),
     ("http", "head", "headers", SeamDefault::EmptyDict),
     ("http", "options", "headers", SeamDefault::EmptyDict),
+    // Streaming verbs (#2366): same interior-`headers` default as `request`.
+    ("http", "stream", "headers", SeamDefault::EmptyDict),
+    ("http", "request_from", "headers", SeamDefault::EmptyDict),
     // `math.isclose(a, b, rel_tol=1e-9, abs_tol=0.0)`: `rel_tol` sits before the
     // trailing `abs_tol`, so it must default when a caller supplies only
     // `abs_tol` (`isclose(a, b, abs_tol=0.1)`). `abs_tol` is trailing and is
