@@ -2084,6 +2084,29 @@ def main():
     }
 
     #[test]
+    fn ordering_builtins_reject_incompatible_selector_signatures() {
+        for op in [
+            "sorted(xs, key=k)",
+            "xs.sort(key=k)",
+            "min(xs, key=k)",
+            "max(xs, key=k)",
+        ] {
+            for (params, message) in [
+                ("", "one argument"),
+                ("int64 x, int64 y", "one argument"),
+                ("str x", "element type"),
+            ] {
+                let src = format!("def k({params}) -> int64:\n    return 0\ndef main():\n    auto xs = [1, 2]\n    {op}\n");
+                let diagnostics = lower_errs(&src);
+                assert!(
+                    diagnostics.iter().any(|e| e.message.contains(message)),
+                    "{src}\n{diagnostics:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn lower_heap_nlargest_with_key() {
         // With a `key=` selector the lowering builds a parallel key list (calling
         // the selector closure per element) and orders via `zap_heap_topk_keyed`.
