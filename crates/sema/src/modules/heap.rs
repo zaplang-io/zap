@@ -14,7 +14,7 @@
 //! Both return `list[T]` (the element type of the iterable). Without `key=`, the
 //! element type must itself be orderable at runtime; with `key=`, the element
 //! type is unconstrained and the key's result type carries the ordering.
-//! The count is a signed machine integer and is clamped to the input length.
+//! The count is a machine integer and is clamped to the input length.
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{Arg, Expr};
@@ -70,11 +70,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 return Some(Ty::List(Box::new(Ty::Unknown)));
             }
             let nt = checker.infer(&args[0].value);
-            if !nt.is_signed_int() && !matches!(nt, Ty::UntypedInt | Ty::Unknown) {
+            if nt != Ty::Unknown && (!nt.is_int() || nt == Ty::Bigint) {
                 checker.error(
                     ErrorCode::ZAP4024,
                     format!(
-                        "heap.{method}() count must be a signed machine integer, found {}",
+                        "heap.{method}() count must be a machine integer, found {}",
                         nt.display()
                     ),
                     expr_span(&args[0].value),
@@ -154,6 +154,13 @@ fn check_merge(checker: &mut Checker, args: &[Arg]) -> Ty {
             }
             continue;
         }
+        if !seen.is_empty() {
+            checker.error(
+                ErrorCode::ZAP4023,
+                "positional argument follows keyword argument in heap.merge()".to_string(),
+                arg.span,
+            );
+        }
         let source = checker.infer(&arg.value);
         let Some(item) = checker.iterable_elem(&source).map(crate::default_type) else {
             checker.error(
@@ -216,7 +223,9 @@ fn check_key(checker: &mut Checker, method: &str, elem: &Ty, expr: &Expr) {
             ret
         }
         Expr::Name(name, _)
-            if checker.lookup(name).is_none() && matches!(name.as_str(), "len" | "abs") =>
+            if checker.lookup(name).is_none()
+                && !checker.sigs.contains_key(name)
+                && matches!(name.as_str(), "len" | "abs") =>
         {
             check_key_call(checker, elem, expr.clone(), span, false)
         }
@@ -292,7 +301,7 @@ fn check_key_call(
     let element = Expr::Name(name.to_string(), span);
     let args = if unbound_str {
         if let Expr::Attr { base, .. } = &mut callee {
-            *base = Box::new(element);
+            **base = element;
         }
         if !matches!(elem, Ty::Str | Ty::Unknown) {
             checker.error(

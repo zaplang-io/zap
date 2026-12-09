@@ -4807,6 +4807,7 @@ fn heap_merge_binds_only_its_options_by_keyword() {
     ));
     for call in [
         "heap.merge(iterables=[1])",
+        "heap.merge(key=None, [1])",
         "heap.merge([1], ascending=True)",
         "heap.merge([1], reverse=True, reverse=False)",
         "heap.merge([1], key=None, key=None)",

@@ -2090,6 +2090,8 @@ def main():
             "xs.sort(key=k)",
             "min(xs, key=k)",
             "max(xs, key=k)",
+            "map(k, xs)",
+            "filter(k, xs)",
         ] {
             for (params, message) in [
                 ("", "one argument"),
@@ -4556,16 +4558,34 @@ def main():\n    \
     }
 
     #[test]
-    fn heap_ctor_tuple_element_is_clean_error_not_ice() {
-        // A heap orders its elements; a tuple has no ordering, so the constructor
-        // rejects a tuple element cleanly — the same diagnostic as the `heap[(..)]`
-        // annotation, never an ICE and never "expects an element type name".
-        let errs = lower_errs("def main():\n    auto h = heap[(int64, int64)]()\n");
-        assert!(!errs.is_empty(), "heap[(..)]() should be a clean error");
-        assert!(
-            errs.iter().any(|e| e.message.contains("not supported yet")),
-            "expected a heap-unsupported diagnostic, got: {errs:?}"
-        );
+    fn heap_rejects_a_nonorderable_tuple_component_by_source_type() {
+        for src in [
+            "def main():\n    auto h = heap[(int64, (str, list[int64]))]()\n",
+            "def key(int64 x) -> (int64, list[int64]):\n    return (x, [x])\ndef main():\n    auto t = heap.nsmallest(1, [2, 1], key=key)\n",
+        ] {
+            let diagnostics = lower_errs(src);
+            assert!(diagnostics.iter().any(|e| e.message.contains("list[int64]")), "{diagnostics:?}");
+            assert!(diagnostics.iter().all(|e| !e.message.contains("struct#")), "{diagnostics:?}");
+        }
+    }
+
+    #[test]
+    fn lower_heap_merge_and_collection_surface() {
+        let module = lower_ok(include_str!("../../../tests/golden/heap_merged.zap"));
+        let text = format!("{module}");
+        for symbol in [
+            "$heap_merge",
+            "$heap_tuple_cmp",
+            "zap_heap_topk_keyed_cmp",
+            "zap_heap_probe_i64",
+            "zap_heap_probe_ptr",
+            "zap_heap_items",
+            "zap_heap_copy",
+            "zap_heap_clear",
+            "zap_heap_extend",
+        ] {
+            assert!(text.contains(symbol), "missing {symbol}");
+        }
     }
 
     #[test]

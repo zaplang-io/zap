@@ -420,7 +420,8 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err("str.join() takes exactly one argument"));
                 }
-                let (lv, _lt) = self.expr(&args[0].value)?;
+                let (lv, lt) = self.expr(&args[0].value)?;
+                let (lv, _) = self.snapshot_heap_operand(lv, lt);
                 let d = self.new_value(Ty::Ptr);
                 self.emit(Inst::Call {
                     dest: Some(d),

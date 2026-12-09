@@ -152,8 +152,8 @@ allocation, not a header plus a separate data buffer:
 ### Collection layout (coordinate with #21)
 
 - `list[T]`: `[ header | len: i64 | cap: i64 | data: *T ]`. Elements are unboxed
-  for supported scalar `T`, pointers for reference `T`. Native floats are not
-  supported in direct collection slots; dense floats use `array[f64]` (I#476).
+  for supported scalar `T`, with double bit patterns for `float64` and pointers
+  for reference `T`.
   Amortized-doubling growth.
   Stable sort (#336): `xs.sort()` sorts in place and `sorted(xs)` returns a new
   list (`zap_list_copy` makes the shallow copy first, leaving the input
@@ -161,8 +161,9 @@ allocation, not a header plus a separate data buffer:
   cmp_kind, reverse)`: a **stable bottom-up merge over an index permutation**,
   keyed by a parallel `keys` list of the same length (`keys == dst` for the
   no-key case, so elements compare by their own word). `cmp_kind` is `0` for a
-  signed `i64` compare (int/bool) or `1` for a byte-wise `ZapStr` compare
-  (`zap_str_cmp`); `reverse` flips the order while **preserving stability**
+  signed `i64` compare (int/bool), `1` for a byte-wise `ZapStr` comparison,
+  or `2` for the `float64` total order. `reverse` flips the order while
+  **preserving stability**
   (equal keys keep input order, as Python's `reverse=True`). The key array is
   read in full to order the indices before any element moves, so the `keys ==
   dst` alias is safe. A `key=` projection (a first-class function value, I#163)
@@ -273,20 +274,17 @@ allocation, not a header plus a separate data buffer:
   dtype = input) and `zap_array_mean_axis(arr, axis)` (float result), both
   raising on an out-of-range axis (`zap_array_axis_check` validates the rank-1
   scalar case). The array header layout is unchanged.
-- `heap[T]` (#76, D-0057): a binary min-heap priority queue — `[ header | len:
-  i64 | cap: i64 | data: *T | kind | dir ]`, a complete binary tree over a
-  growable element-word array (amortized-doubling growth). `kind` selects the
-  element word representation (`0` = `i64`, `1` = `str`), picking the typed
-  `zap_heap_{push,pop,peek}_{i64,ptr}` entry point; `dir` selects the ordering
-  (`0` = min, `1` = max). Elements are **ordered, not hashed**: `i64` words
-  compare numerically, `str` pointer words by `ZapStr` bytes (`zap_str_cmp`).
-  `push` sifts up, `pop` removes the root and sifts down, `peek` reads the root
-  (all O(log n)); `zap_heap_new(kind, dir)` constructs, `zap_heap_len` is the
-  count, and `zap_heap_items` snapshots the elements into a `list[T]` in
-  priority (root-first) order for non-destructive iteration. The comparator
-  surface is `heap[T](cmp="min"|"max")`; user-struct elements ordered via a
-  comparator / `__cmp__` function pointer, float elements, and an arbitrary
-  `cmp=` comparator function are clean follow-ups.
+- `heap[T]` (#76, D-0057, #1873): a binary priority queue with layout
+  `[ header | len | cap | data | kind | dir | cmpfn ]`. The data buffer holds
+  uniform 64-bit words. Kind selects signed words (0), byte-comparable
+  pointers (1), float words with NaN greatest (2), or a comparator callback
+  over pointer words (3). The callback is a code address. The collector traces
+  the data buffer and live pointer elements. Direction selects min (0) or
+  max (1). Push and pop sift in O(log n), and peek reads the root in O(1).
+  `zap_heap_items` drains a traced copy into a priority-ordered list, and
+  top-K ranks original indices against rooted key words to preserve ties in
+  either direction. Merge stores the heads of its source iterators in a
+  comparator heap over (key, input index) priorities.
 
 ### Calling convention
 

@@ -123,6 +123,12 @@ representation, object layout, calling convention, entry points) is
 | `crates/codegen/src/zap_ctx_win_x64.c` | Windows x64 coroutine context switch (A1) |
 | `crates/codegen/src/zap_win_a3.c` | Windows signals/faults via SEH (A3) |
 
+The heap runtime lives in [`runtime/heap.inc.c`](../crates/codegen/src/runtime/heap.inc.c).
+It stores typed element words, and tuple ordering calls compiler-emitted
+comparators. Top-K ranks source indices so projected keys and elements stay
+owned by GC-traced lists. [Merge lowering](../crates/ir/src/lower/heap_merge.rs)
+builds an iterator that keeps the next head of each source in a heap.
+
 **Two garbage collectors** (feature-gated in codegen): `gc-immix` is the default,
 precise, primary collector; `gc-boehm` is the conservative kept-green fallback.
 CI tests under **both** — a change must pass under each. The runtime-facing
@@ -261,7 +267,7 @@ tools) run on top of `zapc_analysis` so they never need LLVM.
 | Golden end-to-end programs | `tests/golden/` | ~176 programs: `name.zap` + `name.expected` (stdout), optional `name.exit` (non-zero code), `name.stderr` (diagnostics), `name.env` |
 | Driver integration suites | `crates/driver/tests/` | `golden.rs`, `gc.rs`, `signals.rs`, `profiling.rs`, `zap_cli.rs`, `lsp.rs`, `repl.rs`, `playground.rs`, `doctest.rs`, `error_codes.rs` |
 | Unit tests | next to the code in each crate | `#[cfg(test)]` modules |
-| Runtime C tests | `crates/codegen/src/*_test.c` / `.cc` | Windows context-switch, IOCP, SEH, and runtime harnesses run with MSYS2 UCRT64 in CI |
+| Runtime C tests | `crates/codegen/tests/*_test.c` and `crates/codegen/src/*_test.c` / `.cc` | Standalone runtime fragments and Windows context-switch, IOCP, SEH, and runtime harnesses |
 
 Golden programs are the primary regression net; a new language or stdlib feature
 should land with one or more. Two rules bite people:

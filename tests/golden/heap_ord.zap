@@ -11,8 +11,8 @@
 # pop smallest-first), a max-heap via `cmp="max"`, O(n) heapify `heap[Pt](xs)`,
 # `replace`/`pushpop`, `heap.nlargest`/`nsmallest` over a `list[Pt]` with no
 # `key=`, and a hand-written `__cmp__` heap. Negative cases (an unordered value
-# struct errors with "@derive(Ord)", a tuple element stays rejected) are host
-# lowering tests in `crates/ir/tests/heap_ord_dispatch_2338.rs`.
+# struct errors with "@derive(Ord)" and unordered tuple fields name their
+# type) are host lowering tests in `crates/ir/tests/heap_ord_dispatch_2338.rs`.
 
 @derive(Ord)
 value struct Pt:
@@ -42,6 +42,59 @@ def pts(list[Pt] xs) -> str:
     for p in xs:
         out = out + one(p)
     return out
+
+
+value struct CollectingHeapWord:
+    str text
+
+    def __cmp__(self, CollectingHeapWord other) -> int64:
+        gc.collect()
+        if self.text < other.text:
+            return -1
+        if self.text > other.text:
+            return 1
+        return 0
+
+    def __eq__(self, CollectingHeapWord other) -> bool:
+        gc.collect()
+        return self.text == other.text
+
+
+def collectable_heap_words() -> list[CollectingHeapWord]:
+    list[CollectingHeapWord] survivors = []
+    # Keep a sparse set of dynamically allocated strings alive so Immix can
+    # evacuate their blocks when the heap callbacks force a collection.
+    for i in range(4096):
+        auto text = "word-" + str(i)
+        if i % 1024 == 0:
+            survivors.append(CollectingHeapWord(text=text))
+    return survivors
+
+
+def collecting_heap_key(str text) -> CollectingHeapWord:
+    return CollectingHeapWord(text=text + "-key")
+
+
+def collect_inside_heap_callbacks():
+    auto words = collectable_heap_words()
+    auto h = heap[int64, CollectingHeapWord]()
+    h.push((0, words[3]))
+    # Equal first fields force the tuple comparator to call the nested struct.
+    h.extend([(0, words[2]), (0, words[0]), (0, words[1])])
+    assert h.peek()[1].text == "word-0"
+
+    # The needle matches after a failed comparison with the root.
+    auto needle = (0, CollectingHeapWord(text="word-" + str(1024)))
+    assert needle in h
+    h.remove(needle)
+    assert needle not in h
+    assert h.pop()[1].text == "word-0"
+    assert h.pop()[1].text == "word-2048"
+    assert h.pop()[1].text == "word-3072"
+
+    auto labels = [words[3].text, words[1].text, words[2].text, words[0].text]
+    assert heap.nsmallest(3, labels, key=collecting_heap_key) == ["word-0", "word-1024", "word-2048"]
+    assert heap.nlargest(3, labels, key=collecting_heap_key) == ["word-3072", "word-2048", "word-1024"]
 
 
 def main():
@@ -96,3 +149,4 @@ def main():
     print(str(mh.pop().cents))  # 10
     print(str(mh.pop().cents))  # 20
     print(str(mh.pop().cents))  # 30
+    collect_inside_heap_callbacks()

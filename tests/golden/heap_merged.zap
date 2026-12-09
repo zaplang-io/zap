@@ -370,7 +370,7 @@ def tuple_rank(str x) -> (int64, (bool, str)):
     return (len(x), (x == "zz", x.lower()))
 
 def tuple_heaps():
-    auto tasks = heap[(int64, (bool, str))]()
+    auto tasks = heap[int64, (bool, str)]()
     tasks.push((3, (False, "late")))
     tasks.push((1, (True, "B")))
     tasks.push((1, (False, "A")))
@@ -379,10 +379,11 @@ def tuple_heaps():
     assert tasks.pushpop((0, (False, "first")))[0] == 0
     assert tasks.pop()[1][1] == "B"
     auto copy = list(tasks)
+    gc.collect()
     assert copy[0][1][1] == "middle"
     assert copy[1][1][1] == "late"
 
-    auto maximum = heap[(int64, str)]([(1, "a"), (1, "b"), (2, "a")], cmp="max")
+    auto maximum = heap[int64, str]([(1, "a"), (1, "b"), (2, "a")], cmp="max")
     assert maximum.pop()[0] == 2
     assert maximum.pop()[1] == "b"
     auto first = heap.nsmallest(1, [(2, "a"), (1, "b"), (1, "a")])
@@ -397,6 +398,9 @@ struct KeyOffset:
     def distance(self, int64 x) -> int64:
         return abs(self.pivot - x)
 
+def narrow_key(int32 x) -> int32:
+    return -x
+
 def selector_forms():
     auto numbers = [5, 1, 3, -2]
     auto sign = -1
@@ -405,6 +409,8 @@ def selector_forms():
     assert heap.nsmallest(2, numbers, key=abs) == [1, -2]
     assert heap.nlargest(2, ["a", "abc", "bc"], key=len) == ["abc", "bc"]
     assert heap.nsmallest(2, ["z", "A", "a"], key=str.lower) == ["A", "a"]
+    list[int32] narrow = [4, 2, 3]
+    assert heap.nlargest(2, narrow, key=narrow_key) == [2, 3]
     auto target = KeyOffset(pivot=3)
     assert heap.nsmallest(3, numbers, key=target.distance) == [3, 5, 1]
 
@@ -446,6 +452,8 @@ def topk_iterables():
     assert len(heap.nsmallest(2, "")) == 0
     assert len(heap.nsmallest(2, ())) == 0
     assert heap.nlargest(0, heap_never_advance()) == []
+    uint64 huge = uint64(1) << uint64(63)
+    assert heap.nlargest(huge, [1, 2]) == [2, 1]
 
 
 def merge_unbounded(int64 start, list[int64] pulls):
@@ -480,12 +488,81 @@ def lazy_merge():
     assert len(pulls) == 0
     assert next(both) == 0
     assert pulls == [0, 1]
+    gc.collect()
     assert next(both) == 1
     assert pulls == [0, 1, 2]
     assert next(both) == 2
     assert pulls == [0, 1, 2, 3]
     auto nested = heap.merge(heap.merge([1, 4], [3]), [2])
     assert list(nested) == [1, 2, 3, 4]
+
+
+def heap_is_large(int64 x) -> bool:
+    return x > 1
+
+def heap_list_protocol():
+    auto original = heap[int64]([3, 1, 2, 2], cmp="max")
+    assert str(original) == "[3, 2, 2, 1]"
+    assert repr(original) == "[3, 2, 2, 1]"
+    assert f"{original}" == "[3, 2, 2, 1]"
+    print(original)
+    assert 2 in original
+    assert 4 not in original
+    assert bool(original)
+    auto independent = original.copy()
+    independent.remove(2)
+    assert list(independent) == [3, 2, 1]
+    independent.remove(3)
+    assert independent.peek() == 2
+    independent.remove(1)
+    assert list(independent) == [2]
+    try:
+        independent.remove(6)
+        assert False
+    except ValueError:
+        assert list(independent) == [2]
+    independent.extend(range(5, 8))
+    independent.extend(independent)
+    assert list(independent) == [7, 7, 6, 6, 5, 5, 2, 2]
+    assert list(original) == [3, 2, 2, 1]
+    assert sorted(original) == [1, 2, 2, 3]
+    assert min(original) == 1
+    assert max(original) == 3
+    assert sum(original) == 8
+    assert reversed(original) == [1, 2, 2, 3]
+    assert map(neg, original) == [-3, -2, -2, -1]
+    assert filter(heap_is_large, original) == [3, 2, 2]
+    for left, right in zip(original, [3, 2, 2, 1]):
+        assert left == right
+    auto i = 0
+    for index, x in enumerate(original, 10):
+        assert index == i + 10
+        assert x == list(original)[i]
+        i += 1
+    assert i == len(original)
+    assert any(original)
+    assert all(original)
+    independent.clear()
+    independent.clear()
+    assert not bool(independent)
+    assert str(independent) == "[]"
+    independent.push(4)
+    assert independent.pop() == 4
+
+    auto words = heap[str](["é", "a", "b"])
+    assert ",".join(words) == "a,b,é"
+    assert "b" in words
+    words.remove("a")
+    assert "a" not in words
+    auto pairs = heap[int64, str]([(1, "a"), (1, "b")])
+    pairs.remove((1, "a"))
+    assert (1, "b") in pairs
+    assert (1, "a") not in pairs
+    assert min(pairs)[1] == "b"
+    assert sorted(pairs)[0][1] == "b"
+    auto floats = heap[float64]([1.5, -2.0, 0.0], cmp="max")
+    assert sorted(floats) == [-2.0, 0.0, 1.5]
+    assert sorted(floats, reverse=True) == [1.5, 0.0, -2.0]
 
 
 def main():
@@ -508,3 +585,4 @@ def main():
     selector_forms()
     topk_iterables()
     lazy_merge()
+    heap_list_protocol()

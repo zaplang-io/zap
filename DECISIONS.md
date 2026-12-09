@@ -1099,6 +1099,9 @@ Operations: `push`, `pop`, `peek`, `len`, iteration. `heap` becomes a reserved
 type keyword; it is a GC-managed reference type. **Rationale:** an ergonomic
 built-in heap is rare and genuinely useful — a small differentiator.
 
+The [heap parity decision](decisions/stdlib/1873-heap-parity.md) specifies
+the current element types, collection operations, and selection functions.
+
 ## D-0058 — Signals, runtime diagnostics & fault reporting
 **Status:** Locked
 First-class Unix signal handling, built on the concurrency runtime.
@@ -5373,6 +5376,11 @@ or a bare name uniformly:
   tuple is a value aggregate whose delivery across the channel ABI is not
   implemented — unlike a set/dict key, which hashes a tuple through its key
   functions; tuple channels are a follow-up).
+
+**Superseding note (#1873).** The
+[heap parity decision](decisions/stdlib/1873-heap-parity.md) supersedes the
+tuple heap restriction above. A heap accepts fixed tuples whose components
+are orderable and compares them lexicographically.
 
 **Part B — `Optional[T]` (for hashable `T`) is hashable: usable as a dict key /
 set element (#704, CPython parity).** `None` and a present value are both
@@ -11952,6 +11960,9 @@ separate decision.
 ## D-0236 — `heap[T]` ergonomics: heapify, heapreplace/heappushpop, nlargest/nsmallest, and where `key=`/max-heap live (#978 / epic #966)
 
 **Status: Locked.**
+
+The [heap parity decision](decisions/stdlib/1873-heap-parity.md) extends
+this design to general iterables, tuple ordering, and lazy merge.
 
 **Context.** Zap already ships a generic `Comparable`-bound built-in `heap[T]`
 min-heap ([[D-0057]]) with `push`/`pop`/`peek`/`len` and priority-order

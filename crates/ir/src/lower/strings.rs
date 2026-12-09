@@ -155,6 +155,10 @@ impl<'a> FnLower<'a> {
             // `{v0, v1}` with Python-exact empty forms `[]`, `{}`, `set()`.
             // Elements/keys/values render in `repr` mode (so string elements are
             // quoted), via a synthesized per-container-type renderer.
+            Ty::Heap(elem) => {
+                let list = self.heap_snapshot(v, elem);
+                return self.render_value(list, Ty::List(elem), mode);
+            }
             Ty::List(_) | Ty::Dict(_, _) | Ty::Set(_) | Ty::VarTuple(_) => {
                 let f = self.container_repr_fn(vt)?;
                 let d = self.new_value(Ty::Ptr);
@@ -201,6 +205,7 @@ impl<'a> FnLower<'a> {
     pub(super) fn value_to_bool(&mut self, v: Value, vt: Ty) -> Result<Value, LowerError> {
         match vt {
             Ty::I1 => Ok(v),
+            Ty::Heap(_) => Ok(self.truthy(v, vt)),
             // Unsigned integers are falsey at zero exactly like signed ones; the
             // `!= 0` test is sign-agnostic (#552).
             Ty::I8

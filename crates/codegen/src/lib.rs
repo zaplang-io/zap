@@ -3725,6 +3725,24 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         self.declare_rt("zap_heap_pop_f64", &[p.into()], Some(f64t.into()));
         self.declare_rt("zap_heap_peek_f64", &[p.into()], Some(f64t.into()));
         self.declare_rt("zap_heap_items", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_heap_copy", &[p.into()], Some(p.into()));
+        self.declare_rt("zap_heap_clear", &[p.into()], None);
+        self.declare_rt("zap_heap_extend", &[p.into(), p.into()], None);
+        self.declare_rt(
+            "zap_heap_probe_i64",
+            &[p.into(), i.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_heap_probe_f64",
+            &[p.into(), f64t.into(), i.into()],
+            Some(i.into()),
+        );
+        self.declare_rt(
+            "zap_heap_probe_ptr",
+            &[p.into(), p.into(), i.into(), p.into()],
+            Some(i.into()),
+        );
         // heap ergonomics (#978, D-0236): O(n) heapify from a list,
         // heapreplace/heappushpop (pop-then-push / push-then-pop), and the
         // top-/bottom-K helpers behind `heap.nlargest`/`heap.nsmallest`. The

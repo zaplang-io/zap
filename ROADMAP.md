@@ -125,6 +125,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - OS parity (#1776) tracks the error, environment, and directory API updates
   alongside follow-up issues for metadata snapshots, descriptor operations,
   platform queries and process control.
+- Heap parity (#1873) covers typed priority queues, ordered tuples,
+  stable selection over iterables, lazy sorted merge, and collection operations.
+  See the [heap parity decision](decisions/stdlib/1873-heap-parity.md).
 - N-D array completeness + optimized SIMD kernels.
 - Formatter, LSP, package tooling.
 - C FFI (`extern "C"`) — generalizes interop to all languages, incl. Go via

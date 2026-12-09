@@ -11911,6 +11911,7 @@ impl<'a> FnLower<'a> {
                 // that. A `list` is copied first so the caller's list is left
                 // unchanged. Either way `copy` is a fresh, owned `list[elem]`.
                 let (copy, elem) = match lt {
+                    Ty::Heap(elem) => (self.heap_snapshot(lst, elem), elem),
                     Ty::List(elem) => {
                         let copy = self.new_value(Ty::List(elem));
                         self.emit(Inst::Call {
@@ -12087,6 +12088,7 @@ impl<'a> FnLower<'a> {
                             | Ty::Dict(_, _)
                             | Ty::Set(_)
                             | Ty::VarTuple(_)
+                            | Ty::Heap(_)
                             | Ty::Bytes
                     ) || vt == Ty::Complex
                         || vt == Ty::Bigint
@@ -12757,6 +12759,7 @@ impl<'a> FnLower<'a> {
                 }
                 let is_all = fname == "all";
                 let (v, vt) = self.expr(&args[0].value)?;
+                let (v, vt) = self.snapshot_heap_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("any()/all() expects a list"));
                 };
@@ -12789,6 +12792,7 @@ impl<'a> FnLower<'a> {
                     return Err(err("reversed() takes exactly one positional list argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                let (v, vt) = self.snapshot_heap_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("reversed() expects a list"));
                 };
@@ -14969,17 +14973,6 @@ impl<'a> FnLower<'a> {
     /// `fn(...) -> ...` form, and everything else to its ZIR spelling.
     fn render_ty(&self, t: &Ty) -> String {
         match t {
-            Ty::I64 => "int64".to_string(),
-            Ty::I1 => "bool".to_string(),
-            Ty::Ptr => "str".to_string(),
-            Ty::F64 => "float64".to_string(),
-            Ty::List(elem) => format!("list[{}]", self.render_ty(&self.elem_read_ty(*elem))),
-            Ty::Struct(sid) if self.plain_tuple_fields(*sid).is_some() => {
-                let fields = self.plain_tuple_fields(*sid).unwrap();
-                let parts = fields.iter().map(|t| self.render_ty(t)).collect::<Vec<_>>();
-                let comma = if parts.len() == 1 { "," } else { "" };
-                format!("({}{comma})", parts.join(", "))
-            }
             Ty::Struct(sid) => self
                 .ctx
                 .names
@@ -17570,17 +17563,15 @@ impl<'a> FnLower<'a> {
                          positional argument",
                     ));
                 };
-                if list_elem.val_suffix() != elem.val_suffix() {
+                if list_elem != elem
+                    && !matches!(items_expr, Expr::List(items, _) if items.is_empty())
+                {
                     return Err(err(
                         "heap[T](items) list element type does not match the heap element type",
                     ));
                 }
                 let h = self.new_value(Ty::Heap(elem));
-                self.emit(Inst::Call {
-                    dest: Some(h),
-                    func: "zap_heap_from_list_cmp".to_string(),
-                    args: vec![lst, d, cmpfn],
-                });
+                self.throwing_call(Some(h), "zap_heap_from_list_cmp", vec![lst, d, cmpfn]);
                 return Ok((h, Ty::Heap(elem)));
             }
             let h = self.new_value(Ty::Heap(elem));
@@ -17594,9 +17585,8 @@ impl<'a> FnLower<'a> {
         let kind = self.iconst(Ty::I64, deque_elem_tag(elem));
         // Heapify form `heap[T](xs)`: build the heap from the list's element
         // words in O(n) via `zap_heap_from_list` (Floyd), instead of an empty
-        // `zap_heap_new` + N sift-up pushes. The element word representation must
-        // match (sema has already checked the list is `list[T]`; the `val_suffix`
-        // assert guards the word-copy against any future kind drift).
+        // `zap_heap_new` + N sift-up pushes. Nonempty lists must have the
+        // same element representation and logical type as the heap.
         if let Some(items_expr) = items {
             let (lst, lty) = self.expr(items_expr)?;
             let Ty::List(list_elem) = lty else {
@@ -17605,7 +17595,8 @@ impl<'a> FnLower<'a> {
                      positional argument",
                 ));
             };
-            if list_elem.val_suffix() != elem.val_suffix() {
+            if list_elem != elem && !matches!(items_expr, Expr::List(items, _) if items.is_empty())
+            {
                 return Err(err(
                     "heap[T](items) list element type does not match the heap element type",
                 ));
@@ -17627,6 +17618,86 @@ impl<'a> FnLower<'a> {
         Ok((h, Ty::Heap(elem)))
     }
 
+    fn heap_snapshot(&mut self, heap: Value, elem: Elem) -> Value {
+        let out = self.new_value(Ty::List(elem));
+        if matches!(elem, Elem::Struct(_)) {
+            self.throwing_call(Some(out), "zap_heap_items", vec![heap]);
+        } else {
+            self.emit(Inst::Call {
+                dest: Some(out),
+                func: "zap_heap_items".into(),
+                args: vec![heap],
+            });
+        }
+        out
+    }
+
+    /// Builtins with list-backed implementations can read a heap snapshot.
+    fn snapshot_heap_operand(&mut self, value: Value, ty: Ty) -> (Value, Ty) {
+        match ty {
+            Ty::Heap(elem) => (self.heap_snapshot(value, elem), Ty::List(elem)),
+            _ => (value, ty),
+        }
+    }
+
+    fn heap_probe(
+        &mut self,
+        heap: Value,
+        elem: Elem,
+        value: Value,
+        ty: Ty,
+        remove: bool,
+    ) -> Result<Value, LowerError> {
+        if value_elem_kind(ty, &self.ctx.nested)? != elem {
+            return Err(err(format!(
+                "heap element must have type {}",
+                self.render_ty(&self.elem_read_ty(elem))
+            )));
+        }
+        let value = self.coerce(value, ty, elem.ty());
+        let mode = self.iconst(Ty::I64, i64::from(remove));
+        let mut args = vec![heap, value, mode];
+        match elem {
+            Elem::Struct(sid) => args.push(self.heap_eq_addr(sid)?),
+            Elem::Ptr | Elem::Bytes => {
+                let null = self.new_value(Ty::CPtr);
+                self.emit(Inst::NullConst { dest: null });
+                args.push(null);
+            }
+            _ => {}
+        }
+        let raw = self.new_value(Ty::I64);
+        self.throwing_call(
+            Some(raw),
+            &format!("zap_heap_probe_{}", elem.val_suffix()),
+            args,
+        );
+        Ok(self.truthy(raw, Ty::I64))
+    }
+
+    fn heap_eq_addr(&mut self, sid: u32) -> Result<Value, LowerError> {
+        let name = format!("$heap_eq${sid}");
+        if !self.ctx.generated.borrow().iter().any(|f| f.name == name) {
+            let ty = Ty::Struct(sid);
+            let mut b = FnLower::new(
+                name.clone(),
+                vec![ty, ty],
+                Ty::I64,
+                false,
+                true,
+                self.sigs,
+                self.ctx,
+            );
+            let (equal, ety) = b.binop(AstBin::Eq, 0, ty, 1, ty)?;
+            let equal = b.coerce(equal, ety, Ty::I64);
+            b.set_term(Term::Ret(Some(equal)));
+            self.ctx.generated.borrow_mut().push(b.func);
+        }
+        let dest = self.new_value(Ty::Ptr);
+        self.emit(Inst::FuncAddr { dest, func: name });
+        Ok(dest)
+    }
+
     /// Lower a heap method call (D-0057): `push(v)`, `pop()`, `peek()`. Each maps
     /// to the element-kind-suffixed runtime entry point. `pop`/`peek` return the
     /// element and abort at runtime on an empty heap (no exception path yet, like
@@ -17639,6 +17710,47 @@ impl<'a> FnLower<'a> {
         args: &[ast::Arg],
     ) -> Result<(Value, Ty), LowerError> {
         match name {
+            "copy" | "clear" if args.is_empty() => {
+                if name == "copy" {
+                    let ty = Ty::Heap(elem);
+                    let out = self.new_value(ty);
+                    self.emit(Inst::Call {
+                        dest: Some(out),
+                        func: "zap_heap_copy".into(),
+                        args: vec![recv],
+                    });
+                    Ok((out, ty))
+                } else {
+                    self.emit(Inst::Call {
+                        dest: None,
+                        func: "zap_heap_clear".into(),
+                        args: vec![recv],
+                    });
+                    Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                }
+            }
+            "remove" if args.len() == 1 => {
+                let (value, ty) = self.expr(&args[0].value)?;
+                self.heap_probe(recv, elem, value, ty, true)?;
+                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+            }
+            "extend" if args.len() == 1 => {
+                let input = &args[0].value;
+                let (value, ty) = if stmts::is_for_header_only_iterable(input) {
+                    self.lower_iter_builtin(input)?
+                } else {
+                    self.expr(input)?
+                };
+                let (values, actual) = self.collect_heap_input(value, ty)?;
+                if actual != elem
+                    && !matches!(input, Expr::List(items, _) | Expr::Tuple(items, _) if items.is_empty())
+                {
+                    return Err(err("heap.extend() element type does not match the heap"));
+                }
+                self.throwing_call(None, "zap_heap_extend", vec![recv, values]);
+                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+            }
+
             "push" => {
                 if args.len() != 1 {
                     return Err(err("push() takes exactly one argument"));
@@ -17750,7 +17862,7 @@ impl<'a> FnLower<'a> {
             }
             other => Err(err(format!(
                 "heap has no method '{other}' \
-                 (supported: push, pop, peek, replace, pushpop)"
+                 (supported: push, pop, peek, replace, pushpop, copy, clear, extend, remove)"
             ))),
         }
     }
@@ -17781,12 +17893,33 @@ impl<'a> FnLower<'a> {
             )));
         }
         let (nv, nt) = self.expr(&args[0].value)?;
-        if !matches!(nt, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64) {
+        if nt == Ty::I1 || nt == Ty::Char || matches!(nt, Ty::Enum(_)) || nt.int_width().is_none() {
             return Err(err(format!(
-                "heap.{name}() count must be a signed machine integer"
+                "heap.{name}() count must be a machine integer"
             )));
         }
-        let nv = self.coerce(nv, nt, Ty::I64);
+        let n = self.coerce(nv, nt, Ty::I64);
+        let nv = if nt == Ty::U64 {
+            let unsigned_max = self.iconst(Ty::U64, i64::MAX);
+            let above_max = self.new_value(Ty::I1);
+            self.emit(Inst::ICmp {
+                dest: above_max,
+                pred: CmpPred::Gt,
+                lhs: nv,
+                rhs: unsigned_max,
+            });
+            let max = self.iconst(Ty::I64, i64::MAX);
+            let clamped = self.new_value(Ty::I64);
+            self.emit(Inst::Select {
+                dest: clamped,
+                cond: above_max,
+                a: max,
+                b: n,
+            });
+            clamped
+        } else {
+            n
+        };
         let (input, input_ty) = self.expr(&args[1].value)?;
         let zero = self.iconst(Ty::I64, 0);
         let positive = self.new_value(Ty::I1);
@@ -21731,16 +21864,9 @@ impl<'a> FnLower<'a> {
                 Elem::Enum(_) => Ok(0),
                 // `str` and `bytes` are `ZapStr` words, ordered byte-wise (#1074).
                 Elem::Ptr | Elem::Bytes => Ok(1),
-                // Ordering `f64` elements directly is a clean follow-up (the
-                // runtime sort compares elements as `i64`/str words today); a
-                // `list[float]` is still sortable via a `key=` projection.
-                // A nested collection (#625) is not directly orderable (the
-                // runtime compares elements as `i64`/str words), like `f64` and
-                // structs; sort it via a `key=` projection.
-                // A function value (#1348) has no runtime ordering, like a
-                // struct / nested collection / complex; sort via a `key=`.
-                Elem::F64
-                | Elem::Struct(_)
+                Elem::F64 => Ok(2),
+                // Composite values without a comparator need a key projection.
+                Elem::Struct(_)
                 | Elem::Nested(_)
                 | Elem::VarTuple(_)
                 | Elem::Complex
@@ -21778,8 +21904,10 @@ impl<'a> FnLower<'a> {
                 // is threaded into `zap_list_sort_cmp` — exactly how a struct-keyed
                 // dict hands its `__hash__`/`__eq__` to the runtime.
                 if let Elem::Struct(sid) = elem {
-                    if self.struct_has_dunder(sid, "__cmp__") {
-                        let cmpfn = self.cmp_fn_addr(sid);
+                    if self.plain_tuple_fields(sid).is_some()
+                        || self.struct_has_dunder(sid, "__cmp__")
+                    {
+                        let cmpfn = self.heap_cmp_addr(sid)?;
                         return Ok((SortPlan::ByCmp { cmpfn }, reverse));
                     }
                     // A NAMED value struct with no `__cmp__`: point at the fix
@@ -21812,22 +21940,29 @@ impl<'a> FnLower<'a> {
         let [param] = sigs.get(sig_idx).params.as_slice() else {
             return Err(err(format!("{name} key= must take one argument")));
         };
+        self.check_selector_parameter(elem, *param, name)?;
+        Ok(*param)
+    }
+
+    fn check_selector_parameter(
+        &self,
+        elem: Elem,
+        param: Ty,
+        name: &str,
+    ) -> Result<(), LowerError> {
         let actual = self.elem_read_ty(elem);
-        let signed = |ty| match ty {
-            Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 => ty.int_width(),
-            _ => None,
-        };
-        let widens = signed(actual)
-            .zip(signed(*param))
-            .is_some_and(|(a, p)| a <= p);
-        if actual != *param && !widens {
+        // Signed list elements share an i64 storage word even when sema
+        // sees list[int8], list[int16], or list[int32]. The call sites cast
+        // to the exact closure parameter type before the indirect call.
+        let signed = |ty| matches!(ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
+        if actual != param && !(signed(actual) && signed(param)) {
             return Err(err(format!(
                 "{name} key= must accept element type {}, found {}",
                 self.render_ty(&actual),
-                self.render_ty(param),
+                self.render_ty(&param),
             )));
         }
-        Ok(*param)
+        Ok(())
     }
 
     /// Emit a compiled loop that applies the `key` function to every element of
@@ -21961,6 +22096,16 @@ impl<'a> FnLower<'a> {
             // derivation the `<` operator uses (#2329). The call runs in the
             // compiled reduce loop, where the best/candidate struct pointers are
             // held in allocas and so stay GC-reachable across its safepoint.
+            Elem::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
+                let order = self.heap_compare(a, b, Ty::Struct(sid))?;
+                let zero = self.iconst(Ty::I64, 0);
+                self.emit(Inst::ICmp {
+                    dest: d,
+                    pred: CmpPred::Lt,
+                    lhs: order,
+                    rhs: zero,
+                });
+            }
             Elem::Struct(sid) => {
                 if !self.struct_has_dunder(sid, "__cmp__") {
                     let what = self
@@ -22026,15 +22171,17 @@ impl<'a> FnLower<'a> {
         };
         let sig = self.ctx.fn_sigs.borrow().get(sig_idx).clone();
         let ret = sig.ret;
-        // Lower each iterable (lists only for now).
+        if sig.params.len() != args.len() - 1 {
+            return Err(err("map() function must take one argument per iterable"));
+        }
         let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len() - 1);
-        for a in &args[1..] {
+        for (a, param) in args[1..].iter().zip(&sig.params) {
             let (lv, lt) = self.expr(&a.value)?;
+            let (lv, lt) = self.snapshot_heap_operand(lv, lt);
             let Ty::List(e) = lt else {
-                return Err(err(
-                    "map() iterables must be lists (other iterables are a follow-up)",
-                ));
+                return Err(err("map() expects lists or heaps"));
             };
+            self.check_selector_parameter(e, *param, "map() function")?;
             lists.push((lv, e));
         }
         // minlen = min over all list lengths (stop at the shortest).
@@ -22106,14 +22253,14 @@ impl<'a> FnLower<'a> {
         let i = self.load(idx, Ty::I64);
         let mut argvals = Vec::with_capacity(lists.len());
         for (j, (lv, e)) in lists.iter().enumerate() {
-            let ev = self.new_value(e.ty());
+            let ev = self.new_value(self.elem_ty(*e));
             self.emit(Inst::Call {
                 dest: Some(ev),
                 func: format!("zap_list_get_{}", e.val_suffix()),
                 args: vec![*lv, i],
             });
-            let want = sig.params.get(j).copied().unwrap_or_else(|| e.ty());
-            let ev = self.coerce(ev, e.ty(), want);
+            let (ev, et) = self.narrow_read_elem(ev, *e);
+            let ev = self.coerce(ev, et, sig.params[j]);
             argvals.push(ev);
         }
         let (rv, rt) = self.emit_closure_call(fv, sig_idx, argvals)?;
@@ -22164,20 +22311,12 @@ impl<'a> FnLower<'a> {
                  function or a fn(T)->bool binding)",
             ));
         };
-        let want = self
-            .ctx
-            .fn_sigs
-            .borrow()
-            .get(sig_idx)
-            .params
-            .first()
-            .copied();
         let (lv, lt) = self.expr(&args[1].value)?;
+        let (lv, lt) = self.snapshot_heap_operand(lv, lt);
         let Ty::List(elem) = lt else {
-            return Err(err(
-                "filter() expects a list (other iterables are a follow-up)",
-            ));
+            return Err(err("filter() expects a list or heap"));
         };
+        let want = self.ordering_key_param(sig_idx, elem, "filter() predicate")?;
         let len = self.new_value(Ty::I64);
         self.emit(Inst::Call {
             dest: Some(len),
@@ -22217,14 +22356,15 @@ impl<'a> FnLower<'a> {
         });
         self.position(body_bb);
         let i = self.load(idx, Ty::I64);
-        let ev = self.new_value(elem.ty());
+        let ev = self.new_value(self.elem_ty(elem));
         self.emit(Inst::Call {
             dest: Some(ev),
             func: getter.clone(),
             args: vec![lv, i],
         });
         // Call the predicate, coercing the element to its parameter type.
-        let pev = self.coerce(ev, elem.ty(), want.unwrap_or_else(|| elem.ty()));
+        let (pev, pt) = self.narrow_read_elem(ev, elem);
+        let pev = self.coerce(pev, pt, want);
         let (bv, bt) = self.emit_closure_call(pv, sig_idx, vec![pev])?;
         let keep = self.truthy(bv, bt);
         self.set_term(Term::BrIf {
@@ -22265,10 +22405,11 @@ impl<'a> FnLower<'a> {
         default: Option<&Expr>,
     ) -> Result<(Value, Ty), LowerError> {
         let (xs, xt) = self.expr(seq)?;
+        let (xs, xt) = self.snapshot_heap_operand(xs, xt);
         let Ty::List(elem) = xt else {
             return Err(err("min()/max() iterable form expects a list"));
         };
-        let elem_word = elem.ty();
+        let elem_word = self.elem_ty(elem);
         // The comparison kind: the key function's return kind when `key=` is
         // given, else the element kind.
         let (keyfn, cmp_kind): (Option<(Value, u32, Ty)>, Elem) = match key {
@@ -22434,7 +22575,7 @@ impl<'a> FnLower<'a> {
 
         self.position(end_bb);
         let result = self.load(best, elem_word);
-        Ok((result, elem_word))
+        Ok(self.narrow_read_elem(result, elem))
     }
 
     /// Call a first-class function value (I#163) with already-lowered argument
@@ -22635,6 +22776,32 @@ impl<'a> FnLower<'a> {
         cmpfn
     }
 
+    fn heap_component_name(&self, ty: Ty) -> String {
+        match ty {
+            Ty::I64 => "int64".to_string(),
+            Ty::I1 => "bool".to_string(),
+            Ty::Ptr => "str".to_string(),
+            Ty::F64 => "float64".to_string(),
+            Ty::List(elem) => format!(
+                "list[{}]",
+                self.heap_component_name(self.elem_read_ty(elem))
+            ),
+            Ty::Struct(sid) => {
+                if let Some(fields) = self.plain_tuple_fields(sid) {
+                    let parts = fields
+                        .into_iter()
+                        .map(|field| self.heap_component_name(field))
+                        .collect::<Vec<_>>();
+                    let comma = if parts.len() == 1 { "," } else { "" };
+                    format!("({}{comma})", parts.join(", "))
+                } else {
+                    self.render_ty(&ty)
+                }
+            }
+            _ => self.render_ty(&ty),
+        }
+    }
+
     /// The comparator callback for tuple or named heap elements.
     fn heap_cmp_addr(&mut self, sid: u32) -> Result<Value, LowerError> {
         if self.plain_tuple_fields(sid).is_none() {
@@ -22708,7 +22875,7 @@ impl<'a> FnLower<'a> {
                 } else {
                     return Err(err(format!(
                         "heap cannot order tuple component {}",
-                        self.render_ty(&ty)
+                        self.heap_component_name(ty)
                     )));
                 }
             }
@@ -22764,7 +22931,7 @@ impl<'a> FnLower<'a> {
             _ => {
                 return Err(err(format!(
                     "heap cannot order tuple component {}",
-                    self.render_ty(&ty)
+                    self.heap_component_name(ty)
                 )))
             }
         };
