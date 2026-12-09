@@ -22,9 +22,9 @@ def main():
 
     # equality / inequality -> array[bool]; a bool element reads back as 0/1, so
     # observe the mask through its True-count (`.sum()`), which is unambiguous.
-    print("eq", (a == a).sum(), (a == b).sum())        # 2 0
-    print("ne", (a != b).sum())                        # 2
-    print("eqs", (a == complex(3.0, 4.0)).sum())       # 1
+    print("eq", (a == a).sum(), (a == b).sum())  # 2 0
+    print("ne", (a != b).sum())  # 2
+    print("eqs", (a == complex(3.0, 4.0)).sum())  # 1
 
     # whole-array prod / mean -> a scalar complex.
     print("prod", str(a.prod()))  # (20-15j)
@@ -34,7 +34,12 @@ def main():
     print("dot", str(a @ b), str(dot(a, b)))  # (-4-2j) (-4-2j)
 
     # 2-D matrix product. m = [[1, i], [-i, 1]] is Hermitian; m @ m = [[2, 2i], [-2i, 2]].
-    auto m = array[complex]([[complex(1.0, 0.0), complex(0.0, 1.0)], [complex(0.0, -1.0), complex(1.0, 0.0)]])
+    auto m = array[complex](
+        [
+            [complex(1.0, 0.0), complex(0.0, 1.0)],
+            [complex(0.0, -1.0), complex(1.0, 0.0)],
+        ],
+    )
     auto mm = m @ m
     print("mm", str(mm[0, 0]), str(mm[0, 1]), str(mm[1, 0]), str(mm[1, 1]))  # (2+0j) (0+2j) (0-2j) (2+0j)
 
