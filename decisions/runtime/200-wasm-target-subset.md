@@ -11,7 +11,26 @@ superseded-by:
 
 # WASM target — v1 target triple, subset, and GC model (B1)
 
-**Status:** Proposed (the GC model in §Decision awaits maintainer sign-off)
+**Status:** Proposed. **B2 (#201) and B3 (#202) are BLOCKED on #714 (Immix++)** —
+see §Sequencing. B1 (#200) itself is done and merged.
+
+> **Sequencing (decided 2026-12-09).** The WASM GC port (B2) and runtime subset
+> (B3) are blocked on the Immix++ epic #714 (concurrent + generational Immix).
+> B2's main runtime work is **single-threading the collector** (`#ifdef`-ing out
+> the `pthread`/atomics/STW handshake), and #714 **restructures exactly that
+> concurrency/threading machinery** (SATB + dirty-line barriers #716, concurrent
+> marking #717, sticky-generational #718). Porting the current collector to wasm
+> first would mean ad-hoc single-threading surgery on the most delicate code in
+> the tree that #714 then supersedes, plus merge churn. #714 preserves the
+> shadow-stack roots, block/line layout, `aligned_alloc` supply, and
+> opportunistic evacuation the wasm port relies on, so waiting loses nothing
+> structurally; the clean foundation is #714's (or a deliberate)
+> **single-threaded-STW config seam**, on top of which the wasm port is "select
+> that config + a wasm `aligned_alloc` arm." The collector-*independent* triple/
+> codegen/link plumbing (overlapping C1 #203) is not blocked, but on its own it
+> emits only a non-runnable wasm object, so there is no urgency to land it ahead
+> of #714 either. WASM is non-launch-blocking (design/0016) and not runnable in
+> CI yet, so the block costs little.
 
 Part of platform epic #158, Area B. Feasibility RFC:
 [Discussion #2368](https://github.com/zaplang-io/zap/discussions/2368). Normative
@@ -122,14 +141,18 @@ Area B.
   `wasm-ld`/`wasmtime` in the current environment; standing up the toolchain and
   a `wasm32-wasi`-compile-and-run CI job is part of B2/B3, scaffolded
   failing-first. Until then, wasm execution is not end-to-end verified.
-- **Held pending sign-off:** B2's collector port and B3 do not land until the
-  §Decision GC direction is confirmed. The port is additive and triple-gated: it
-  does not touch the native collector, scheduler, or codegen path.
+- **Blocked on #714 (Immix++) — see §Sequencing.** B2's collector port and B3 do
+  not start until #714's barrier/generational core (or at least a deliberate
+  single-threaded-STW config seam) exists, so the wasm port rides that seam
+  rather than inventing ad-hoc single-threading the epic will supersede. The GC
+  direction itself (port the shadow-stack Immix, not bump-and-leak) is signed
+  off; the sequencing is the open item. The port stays additive and triple-gated:
+  it does not touch the native collector, scheduler, or codegen path.
 - **Coroutines are a committed goal.** The collector choice is driven by it: the
   shadow-stack Immix is the GC that makes suspended-coroutine roots scannable in
   linear memory, so real coroutines (via the wasm context-switch seam) are an
   incremental addition on top of it rather than a GC rewrite.
 
-<!-- Related: design/0016 Area B; C1 #203 (target triples); #1489 null-deref,
-#1566 catchable errors (exception surface); ticket #48 (TargetData-driven
-layout). -->
+<!-- Related: design/0016 Area B; #714 Immix++ (blocks B2/B3 — see §Sequencing);
+C1 #203 (target triples); #1489 null-deref, #1566 catchable errors (exception
+surface); ticket #48 (TargetData-driven layout). -->

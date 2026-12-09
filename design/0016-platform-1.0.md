@@ -135,8 +135,12 @@ Ordering: **B1 (spike/design) → B2 + B3**.
 > on wasm v1" error** (never silently miscompiled; compile-time diagnostic where
 > statically detectable); signals/preemption/netpoller/`--race` compiled out.
 > `wasm32-unknown-unknown` is deferred (no system interface; strictly more work,
-> browser-only). **The GC model (B2 below) is flagged Proposed and needs
-> maintainer sign-off.**
+> browser-only). GC direction signed off as **port the existing precise
+> shadow-stack Immix** (not bump-and-leak). **B2 (#201) and B3 (#202) are now
+> BLOCKED on #714 (Immix++):** B2's core work is single-threading the collector,
+> which #714 restructures, so the wasm port rides #714's single-threaded-STW
+> config seam rather than ad-hoc surgery the epic would supersede (ADR
+> §Sequencing). WASM is non-launch-blocking, so the block is cheap.
 
 - **B1. WASM feasibility spike + subset definition.** ✅ Done — see the B1
   outcome box above. Size **M**.
@@ -165,12 +169,14 @@ Ordering: **B1 (spike/design) → B2 + B3**.
   (`-fwasm-exceptions`, engine-gated) with `raise` trapping as fallback (no
   `-lstdc++` Itanium personality on wasm). Overlaps **C1** (explicit `--target`
   plumbing); WASM is inherently a cross-compile. Size **L–XL**. Depends on B1 and
-  ideally on C1.
+  ideally on C1. **BLOCKED on #714 (Immix++)** — the single-threading work rides
+  #714's single-threaded-STW config seam (ADR §Sequencing).
 - **B3. WASM runtime subset.** A single-threaded zaprt subset: synchronous
   `main` (no M:N scheduler/monitor thread), coroutine/concurrency entry points
   trap with the clear v1 error, WASI shims for `io`/`fs`/`time`/`env`/`random`/
-  `exit`. Size **L**. Depends on B2. (Asyncify / the wasm stack-switching
-  proposal is the future path to real coroutines.)
+  `exit`. Size **L**. Depends on B2 (so transitively **blocked on #714**).
+  (Asyncify / the wasm stack-switching proposal is the future path to real
+  coroutines.)
 
 ### Area C — Cross-compilation + ARM-Linux
 
@@ -231,7 +237,7 @@ A1 ──► A3   ├─ A5(CI) ────────────────
 A1 ──► A4   │                              │
 A5(toolchain) ─(can start early)           │
 C2 (ARM) ───────────────────────────────── ┘
-B1 ──► B2 ──► B3      (WASM; B2 wants C1)
+B1 ──► B2 ──► B3      (WASM; B2 wants C1; B2/B3 BLOCKED on #714 Immix++)
 ```
 
 Critical path to "installable 1.0 on the platforms that matter": **D2 → D1**
