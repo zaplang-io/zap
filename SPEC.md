@@ -2103,11 +2103,19 @@ They are constructed from `complex` literals, or from real / integer literals
 promoted to complex (imaginary part 0, as `np.array([1, 2], dtype=complex)`).
 Element-wise `+`/`-`/`*`/`/` (array⊗array of equal shape, or array⊗scalar with a
 real or complex scalar), unary negation, `a.conj()` / `a.conjugate()` (→ a
-complex array) and `a.abs()` (→ an `f64` array of magnitudes), whole-array
-`sum(a)`, and real⊗complex promotion (a real operand against a complex one yields
-a complex result) all apply element-wise. In this first increment complex
-element-wise ops require equal shapes (dim-stretch broadcasting is a follow-up),
-and the per-axis reductions and `min`/`max`/`prod`/`mean` are real-only.
+complex array) and `a.abs()` (→ an `f64` array of magnitudes), and real⊗complex
+promotion (a real operand against a complex one yields a complex result) all apply
+element-wise. Element-wise `==` / `!=` yield an `array[bool]` mask (exact equality
+of both lanes; a `nan` lane compares unequal), array⊗array or array⊗scalar.
+Reductions `sum` / `prod` / `mean` apply whole-array (→ a scalar `complex`) and
+per-axis (`axis=`, → an `array[complex]`). Matrix products `@` / `dot` cover the
+1-D·1-D complex dot (→ a scalar `complex`, with **no** conjugation — `numpy.dot` /
+`@` semantics) and the 2-D (and mixed 1-D/2-D) complex matrix product, including a
+real operand against a complex one (#938). Complex arrays have **no ordering**, so
+`< <= > >=` and `min` / `max` are rejected, as `sort` / `argsort` reject complex.
+In this increment complex element-wise / comparison ops require equal shapes
+(dim-stretch broadcasting is a follow-up), and stacked (rank > 2) complex `@` is
+not yet supported.
 
 The real and imaginary parts read back as `array[f64]` of the same shape (N-D
 and strided inputs included) through `a.real` and `a.imag`, and `a.angle(deg=False)`

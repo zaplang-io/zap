@@ -667,6 +667,52 @@ void *zap_array_argpartition(void *ap, void *kp, int64_t axis) {
     return out;
 }
 
+/* Complex sum/prod along one axis (#938): op 0 sum, op 3 prod (min/max are
+ * rejected at lowering, complex having no ordering). `inb` points at the dense
+ * (contiguated) source element 0 as interleaved (re, im) doubles; `outb` is the
+ * fresh DTYPE_COMPLEX result buffer. The axis factorization matches the real
+ * kernels: source element (o, k, i) is flat o*axislen*inner + k*inner + i, and the
+ * result element (o, i) is o*inner + i. */
+static void zap_reduce_axis_complex(const void *inb, void *outb, int64_t outer,
+                                    int64_t axislen, int64_t inner, int64_t op) {
+    const double *in = (const double *)inb;
+    double *out = (double *)outb;
+    for (int64_t o = 0; o < outer; o++) {
+        for (int64_t i = 0; i < inner; i++) {
+            double ar = (op == 3) ? 1.0 : 0.0, ai = 0.0;
+            for (int64_t k = 0; k < axislen; k++) {
+                int64_t idx = o * axislen * inner + k * inner + i;
+                double re = in[2 * idx], im = in[2 * idx + 1];
+                if (op == 3) {
+                    double nr = ar * re - ai * im;
+                    double ni = ar * im + ai * re;
+                    ar = nr;
+                    ai = ni;
+                } else {
+                    ar += re;
+                    ai += im;
+                }
+            }
+            int64_t oidx = o * inner + i;
+            out[2 * oidx] = ar;
+            out[2 * oidx + 1] = ai;
+        }
+    }
+}
+/* Complex mean along one axis (#938): the complex axis-sum divided by the axis
+ * length, per lane (an empty axis divides by 0 -> nan lanes, as NumPy's mean). */
+static void zap_mean_axis_complex(const void *inb, void *outb, int64_t outer,
+                                  int64_t axislen, int64_t inner) {
+    zap_reduce_axis_complex(inb, outb, outer, axislen, inner, 0);
+    double *out = (double *)outb;
+    double dn = (double)axislen;
+    int64_t total = outer * inner;
+    for (int64_t t = 0; t < total; t++) {
+        out[2 * t] /= dn;
+        out[2 * t + 1] /= dn;
+    }
+}
+
 /* sum/min/max/prod along `axis` (op 0/1/2/3). Result keeps the input dtype. */
 void *zap_array_reduce_axis(void *ap, int64_t axis, int64_t op) {
     /* Compact a strided view so the factorization below walks a dense buffer
@@ -717,6 +763,10 @@ void *zap_array_reduce_axis(void *ap, int64_t axis, int64_t op) {
     case DTYPE_BOOL:
         zap_reduce_axis_bool(inb, outb, outer, axislen, inner, op);
         break;
+    case DTYPE_COMPLEX:
+        /* #938: complex sum(axis=)/prod(axis=); min/max rejected at lowering. */
+        zap_reduce_axis_complex(inb, outb, outer, axislen, inner, op);
+        break;
     default:
         break;
     }
@@ -729,6 +779,17 @@ void *zap_array_mean_axis(void *ap, int64_t axis) {
     (void)zap_array_axis_norm(axis, ((ZapArray *)ap)->ndim);
     ZapArray *a = (ZapArray *)zap_array_contig(ap); /* dense walk (#502) */
     axis = zap_array_axis_norm(axis, a->ndim);
+    /* #938: a complex mean(axis=) keeps the complex dtype (NumPy returns a complex
+     * array), computed as the complex axis-sum divided by the axis length. */
+    if (a->dtype == DTYPE_COMPLEX) {
+        int64_t couter, caxislen, cinner;
+        ZapArray *cres = zap_array_reduce_alloc(a, axis, DTYPE_COMPLEX, &couter,
+                                                &caxislen, &cinner);
+        const void *cinb =
+            (const char *)a->data + (size_t)a->off * zap_array_elem_size(a->dtype);
+        zap_mean_axis_complex(cinb, cres->data, couter, caxislen, cinner);
+        return cres;
+    }
     int64_t out_dtype = (a->dtype == DTYPE_F32) ? DTYPE_F32 : DTYPE_F64;
     int64_t outer, axislen, inner;
     ZapArray *res =
@@ -929,6 +990,29 @@ double zap_array_dotf(void *ap, void *bp) {
         acc += mm_load_f(a, k) * mm_load_f(b, k);
     }
     return acc;
+}
+/* 1-D . 1-D complex dot product -> a complex scalar (#938). Sum of a[k]*b[k]
+ * with the ordinary complex multiply and NO conjugation, matching numpy.dot /
+ * the `@` operator on complex vectors (np.vdot, which conjugates the left
+ * operand, is a separate function Zap does not expose here). Either operand may
+ * be a real dtype (its imaginary lane reads 0 via zap_cx_load). Lengths must
+ * match; a mismatch raises the same catchable ValueError as the real dot. */
+void *zap_array_dotc(void *ap, void *bp) {
+    ZapArray *a = (ZapArray *)zap_array_contig(ap);
+    ZapArray *b = (ZapArray *)zap_array_contig(bp);
+    int64_t n = a->dims[0];
+    if (b->dims[0] != n) {
+        zap_array_matmul_mismatch();
+    }
+    double sr = 0.0, si = 0.0;
+    for (int64_t k = 0; k < n; k++) {
+        double ar, ai, br, bi;
+        zap_cx_load(a, k, &ar, &ai);
+        zap_cx_load(b, k, &br, &bi);
+        sr += ar * br - ai * bi;
+        si += ar * bi + ai * br;
+    }
+    return zap_complex_new(sr, si);
 }
 
 /* The CPU budget (#905 / D-0176), defined later in zaprt.c (after this include);
@@ -1342,6 +1426,31 @@ static double *zap_mm_scratch(size_t need_doubles) {
         zap_mm_pool_cap = need_doubles;
     }
     return zap_mm_pool;
+}
+
+/* Complex matrix product res = a @ b (#938). A plain O(m*n*kk) triple loop with
+ * the complex multiply-accumulate; both operands are already contiguated by
+ * zap_array_matmul and either may be a real dtype (its imaginary lane reads 0).
+ * The result buffer `res` is a fresh contiguous DTYPE_COMPLEX array. There is no
+ * BLAS fast path (zgemm) for complex: the own kernel is always correct and the
+ * matmul BLAS seam only ever dispatches f32/f64. `a[i][k]` is flat index
+ * i*kk + k, `b[k][j]` is k*n + j, `res[i][j]` is i*n + j (row-major), which also
+ * covers the degenerate 1-D cases (m == 1 or n == 1) the plain path handles. */
+static void zap_matmul_c(ZapArray *a, ZapArray *b, ZapArray *res, int64_t m,
+                         int64_t n, int64_t kk) {
+    for (int64_t i = 0; i < m; i++) {
+        for (int64_t j = 0; j < n; j++) {
+            double cr = 0.0, ci = 0.0;
+            for (int64_t k = 0; k < kk; k++) {
+                double ar, ai, br, bi;
+                zap_cx_load(a, i * kk + k, &ar, &ai);
+                zap_cx_load(b, k * n + j, &br, &bi);
+                cr += ar * br - ai * bi;
+                ci += ar * bi + ai * br;
+            }
+            zap_cx_store(res, i * n + j, cr, ci);
+        }
+    }
 }
 
 static void zap_matmul_f(ZapArray *a, ZapArray *b, ZapArray *res, int64_t m,
@@ -2414,6 +2523,11 @@ void *zap_array_matmul(void *ap, void *bp, int64_t out_dtype) {
         /* (1,k)·(k,n) -> (n,) ; (m,k)·(k,) -> (m,) */
         int64_t len = (na == 1) ? n : m;
         res = (ZapArray *)zap_array_new(out_dtype, len);
+    }
+    /* Complex (#938): the own complex kernel, always (no zgemm BLAS path). */
+    if (out_dtype == DTYPE_COMPLEX) {
+        zap_matmul_c(a, b, res, m, n, kk);
+        return res;
     }
     int is_float = (out_dtype == DTYPE_F32 || out_dtype == DTYPE_F64);
     /* Dispatch (#904, D-0181): integer always own (exact); float -> BLAS when a

@@ -39,3 +39,20 @@ def main():
 
     auto mp = linalg.matrix_power(array[f64]([[2.0, 0.0], [0.0, 1.0]]), 3)
     print("mpow", str(mp[0, 0]), str(mp[1, 1]))  # 8.0 1.0
+
+    # eig eigenvector invariant (#938): numpy.linalg.eig returns (w, v) with
+    # `a @ v[:, j] == w[j] * v[:, j]` — now checkable in-language because complex
+    # `@` exists. A = [[0, -1], [1, 0]] has the conjugate pair ±i, so this exercises
+    # the dgeev conjugate-pair unpacking. The eigenvalue set and well-defined scalar
+    # facts are pinned above; raw eigenvector values are gauge-ambiguous, so pin the
+    # residual |A v - v Λ| (to fp tolerance) rather than the vectors. A @ v is a real
+    # matrix times a complex matrix (promotes to complex).
+    auto A = array[f64]([[0.0, -1.0], [1.0, 0.0]])
+    auto ew2, ev = linalg.eig(A)
+    auto Av = A @ ev
+    auto r00 = Av[0, 0] - ew2[0] * ev[0, 0]
+    auto r10 = Av[1, 0] - ew2[0] * ev[1, 0]
+    auto r01 = Av[0, 1] - ew2[1] * ev[0, 1]
+    auto r11 = Av[1, 1] - ew2[1] * ev[1, 1]
+    auto resid = abs(r00) + abs(r10) + abs(r01) + abs(r11)
+    print("eig_invariant", resid < 1e-9)  # True
