@@ -2829,6 +2829,11 @@ typedef struct {
  * allocation. */
 #define ZAP_HTTP_MAX_HEADER_BYTES (64 * 1024)
 #define ZAP_HTTP_MAX_LINE_BYTES (16 * 1024)
+/* Default server request-body ceiling (#1994): bounds memory a single client can
+ * drive via a huge Content-Length or an unbounded chunked body. Generous so
+ * ordinary uploads are unaffected; a body past it is a catchable error the server
+ * maps to 413. */
+#define ZAP_HTTP_MAX_BODY_BYTES (64 * 1024 * 1024)
 
 static int zap_dyn_reserve(ZapDynBuf *b, size_t extra) {
     /* Overflow-safe (#1974): a hostile Content-Length / chunk size must fail
@@ -5014,6 +5019,47 @@ void *zap_http_url(void *host_, int64_t port, void *path_) {
  * whole-operation deadline (net.set_read_deadline, I#567) is computed ONCE here so
  * it bounds the ENTIRE request (headers + body) regardless of byte pacing — a
  * slow-dribble peer that keeps resetting the per-park clock is still cut off. */
+/* Count the header lines in [hbuf,hlen) whose field name is `name`
+ * (case-insensitive). Used to reject a duplicate Content-Length — a classic
+ * request-smuggling vector (zaplang-io/zap#1994). */
+static int zap_http_header_occurs(const char *hbuf, size_t hlen, const char *name) {
+    size_t nlen = strlen(name);
+    size_t i = 0;
+    int count = 0;
+    while (i < hlen) {
+        size_t line = i;
+        while (i < hlen && hbuf[i] != '\n') {
+            i++;
+        }
+        size_t end = i;
+        if (end > line && hbuf[end - 1] == '\r') {
+            end--;
+        }
+        if (end - line > nlen && hbuf[line + nlen] == ':') {
+            int match = 1;
+            for (size_t k = 0; k < nlen; k++) {
+                char a = hbuf[line + k];
+                char bb = name[k];
+                if (a >= 'A' && a <= 'Z') {
+                    a = (char)(a - 'A' + 'a');
+                }
+                if (bb >= 'A' && bb <= 'Z') {
+                    bb = (char)(bb - 'A' + 'a');
+                }
+                if (a != bb) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) {
+                count++;
+            }
+        }
+        i++;
+    }
+    return count;
+}
+
 void *zap_http_read_request(void *c_) {
     ZapDynBuf b = {NULL, 0, 0};
     size_t hlen = 0, body_off = 0;
@@ -5024,6 +5070,13 @@ void *zap_http_read_request(void *c_) {
         if (zap_http_split(&b, &hlen, &body_off) == 0) {
             have_headers = 1;
             break;
+        }
+        if (b.len > ZAP_HTTP_MAX_HEADER_BYTES) {
+            /* No end-of-headers within the bound (request line included): one
+             * client must not drive unbounded allocation (#1994). */
+            zap_dyn_free(&b);
+            zap_io_panic(-1, "http: request header section too large");
+            return NULL;
         }
         ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
         if (r == -2 || r == -3) {
@@ -5041,66 +5094,250 @@ void *zap_http_read_request(void *c_) {
         return NULL;
     }
 
-    /* request line */
+    /* Request line = the FIRST line only. Parse exactly three space-separated
+     * tokens (method, request-target, version) within it; a malformed line is a
+     * catchable error the server maps to 400, not a mis-parse that scans on into
+     * the header block (#1994). */
+    size_t rl_end = 0;
+    while (rl_end < hlen && b.buf[rl_end] != '\n') {
+        rl_end++;
+    }
+    size_t rl = rl_end; /* request line is [0, rl), excluding CR/LF */
+    if (rl > 0 && b.buf[rl - 1] == '\r') {
+        rl--;
+    }
+
     size_t i = 0;
     size_t mstart = 0;
-    while (i < hlen && b.buf[i] != ' ') {
+    while (i < rl && b.buf[i] != ' ') {
         i++;
     }
     size_t mend = i;
-    while (i < hlen && b.buf[i] == ' ') {
+    while (i < rl && b.buf[i] == ' ') {
         i++;
     }
     size_t pstart = i;
-    while (i < hlen && b.buf[i] != ' ' && b.buf[i] != '\r' && b.buf[i] != '\n') {
+    while (i < rl && b.buf[i] != ' ') {
         i++;
     }
     size_t pend = i;
-    /* HTTP version token: skip the single space after the path, then read up to
-     * CR/LF/space. Absent (HTTP/0.9-style request line) leaves an empty token. */
-    size_t vcur = pend;
-    while (vcur < hlen && b.buf[vcur] == ' ') {
-        vcur++;
+    while (i < rl && b.buf[i] == ' ') {
+        i++;
     }
-    size_t vstart = vcur;
-    while (vcur < hlen && b.buf[vcur] != ' ' && b.buf[vcur] != '\r' && b.buf[vcur] != '\n') {
-        vcur++;
+    size_t vstart = i;
+    while (i < rl && b.buf[i] != ' ') {
+        i++;
     }
-    size_t vend = vcur;
-    /* header block begins after the request line */
-    size_t hstart = pend;
-    while (hstart < hlen && b.buf[hstart] != '\n') {
-        hstart++;
+    size_t vend = i;
+    while (i < rl && b.buf[i] == ' ') {
+        i++;
     }
-    if (hstart < hlen) {
-        hstart++;
+    /* exactly three non-empty tokens, nothing trailing */
+    if (mend == mstart || pend == pstart || vend == vstart || i < rl) {
+        zap_dyn_free(&b);
+        zap_http_value_error("http: malformed request line");
+        return NULL;
     }
-
-    /* read the body per Content-Length (relative to the header block) */
-    long clen = zap_http_content_length(b.buf + hstart, hlen > hstart ? hlen - hstart : 0);
-    if (clen < 0) {
-        clen = 0;
-    }
-    while ((size_t)(b.len - body_off) < (size_t)clen) {
-        ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
-        if (r == -2 || r == -3) {
+    {
+        const char *merr = zap_http_bad_method(b.buf + mstart, (int64_t)(mend - mstart));
+        if (merr) {
             zap_dyn_free(&b);
-            zap_io_panic((int)r, "http: read failed");
+            zap_http_value_error(merr);
             return NULL;
         }
-        if (r <= 0) {
-            break;
+        const char *uerr = zap_http_bad_url(b.buf + pstart, (int64_t)(pend - pstart));
+        if (uerr) {
+            zap_dyn_free(&b);
+            zap_http_value_error(uerr);
+            return NULL;
         }
     }
-    size_t bodylen = b.len - body_off;
-    if (bodylen > (size_t)clen) {
-        bodylen = (size_t)clen;
+    /* HTTP version: "HTTP/<major>.<minor>". An unrecognized form is a 400; a
+     * recognized but unsupported major (>= 2) is a distinct 505 error. */
+    int http11 = 0;
+    {
+        const char *v = b.buf + vstart;
+        size_t vlen = vend - vstart;
+        int form_ok = (vlen == 8 && memcmp(v, "HTTP/", 5) == 0 && v[5] >= '0' && v[5] <= '9' &&
+                       v[6] == '.' && v[7] >= '0' && v[7] <= '9');
+        if (!form_ok) {
+            zap_dyn_free(&b);
+            zap_http_value_error("http: malformed request line");
+            return NULL;
+        }
+        if (v[5] != '0' && v[5] != '1') {
+            zap_dyn_free(&b);
+            zap_http_value_error("http: unsupported HTTP version");
+            return NULL;
+        }
+        http11 = (v[5] == '1' && v[7] == '1');
+    }
+
+    /* header block begins after the request line */
+    size_t hstart = (rl_end < hlen) ? rl_end + 1 : hlen;
+    size_t hblk_len = hlen > hstart ? hlen - hstart : 0;
+
+    int chunked = zap_http_hdr_has_token(b.buf + hstart, hblk_len, "Transfer-Encoding", "chunked");
+    int cl_count = zap_http_header_occurs(b.buf + hstart, hblk_len, "Content-Length");
+    if (cl_count > 1) {
+        zap_dyn_free(&b);
+        zap_http_value_error("http: multiple Content-Length headers");
+        return NULL;
+    }
+    if (chunked && cl_count > 0) {
+        /* Content-Length alongside Transfer-Encoding is a smuggling vector. */
+        zap_dyn_free(&b);
+        zap_http_value_error("http: Content-Length with Transfer-Encoding");
+        return NULL;
+    }
+
+    /* Answer Expect: 100-continue before reading the body, so an HTTP/1.1 client
+     * waiting for the go-ahead sends it (#1994). */
+    if (http11 && zap_http_hdr_has_token(b.buf + hstart, hblk_len, "Expect", "100-continue")) {
+        const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+        zap_http_srv_send_all(c_, cont, strlen(cont));
+    }
+
+    /* Body: Transfer-Encoding: chunked (decoded here, strictly) or a validated
+     * Content-Length; anything else has no body. A truncated or malformed body is
+     * a catchable error, never a silent short success (#1994). `hstart`/`body_off`
+     * are offsets, stable across the `realloc`ing fills below. */
+    void *bodyobj = NULL;
+    if (chunked) {
+        ZapDynBuf out = {NULL, 0, 0};
+        size_t pos = body_off;
+        int ok = 1, framed = 0;
+        for (;;) {
+            const char *crlf;
+            while (!(crlf = zap_memfind(b.buf + pos, b.len - pos, "\r\n", 2))) {
+                if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
+                    zap_dyn_free(&out);
+                    zap_dyn_free(&b);
+                    zap_http_value_error("http: chunk size line too large");
+                    return NULL;
+                }
+                ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
+                if (r == -2 || r == -3) {
+                    zap_dyn_free(&out);
+                    zap_dyn_free(&b);
+                    zap_io_panic((int)r, "http: read failed");
+                    return NULL;
+                }
+                if (r <= 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            size_t line = (size_t)(crlf - (b.buf + pos));
+            uint64_t csize = 0;
+            if (!zap_http_parse_chunk_size(b.buf + pos, line, &csize)) {
+                zap_dyn_free(&out);
+                zap_dyn_free(&b);
+                zap_http_value_error("http: malformed chunked request body");
+                return NULL;
+            }
+            if (csize == 0) {
+                while (!zap_memfind(b.buf + pos, b.len - pos, "\r\n\r\n", 4)) {
+                    if (b.len - pos > ZAP_HTTP_MAX_LINE_BYTES) {
+                        zap_dyn_free(&out);
+                        zap_dyn_free(&b);
+                        zap_http_value_error("http: chunk trailer too large");
+                        return NULL;
+                    }
+                    ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
+                    if (r == -2 || r == -3) {
+                        zap_dyn_free(&out);
+                        zap_dyn_free(&b);
+                        zap_io_panic((int)r, "http: read failed");
+                        return NULL;
+                    }
+                    if (r <= 0) {
+                        break;
+                    }
+                }
+                framed = 1;
+                break;
+            }
+            if (csize > (uint64_t)(SIZE_MAX / 2) ||
+                (uint64_t)out.len + csize > (uint64_t)ZAP_HTTP_MAX_BODY_BYTES) {
+                zap_dyn_free(&out);
+                zap_dyn_free(&b);
+                zap_http_value_error("http: request body too large");
+                return NULL;
+            }
+            size_t data_start = pos + line + 2;
+            while (b.len < data_start + (size_t)csize + 2) {
+                ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
+                if (r == -2 || r == -3) {
+                    zap_dyn_free(&out);
+                    zap_dyn_free(&b);
+                    zap_io_panic((int)r, "http: read failed");
+                    return NULL;
+                }
+                if (r <= 0) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                break;
+            }
+            if (zap_dyn_reserve(&out, (size_t)csize) != 0) {
+                zap_dyn_free(&out);
+                zap_dyn_free(&b);
+                zap_net_panic("http: out of memory");
+                return NULL;
+            }
+            memcpy(out.buf + out.len, b.buf + data_start, (size_t)csize);
+            out.len += (size_t)csize;
+            pos = data_start + (size_t)csize + 2;
+        }
+        if (!framed) {
+            zap_dyn_free(&out);
+            zap_dyn_free(&b);
+            zap_io_panic(-1, "http: incomplete chunked request body");
+            return NULL;
+        }
+        bodyobj = zap_str_new(out.buf ? out.buf : "", (int64_t)out.len);
+        zap_dyn_free(&out);
+    } else {
+        long clen = zap_http_content_length(b.buf + hstart, hblk_len);
+        if (clen == -2) {
+            zap_dyn_free(&b);
+            zap_http_value_error("http: invalid Content-Length");
+            return NULL;
+        }
+        if (clen < 0) {
+            clen = 0;
+        }
+        if ((uint64_t)clen > (uint64_t)ZAP_HTTP_MAX_BODY_BYTES) {
+            zap_dyn_free(&b);
+            zap_http_value_error("http: request body too large");
+            return NULL;
+        }
+        while ((size_t)(b.len - body_off) < (size_t)clen) {
+            ssize_t r = zap_http_srv_fill(c_, &b, whole_deadline_ns);
+            if (r == -2 || r == -3) {
+                zap_dyn_free(&b);
+                zap_io_panic((int)r, "http: read failed");
+                return NULL;
+            }
+            if (r <= 0) {
+                /* peer closed before the declared body arrived: truncated. */
+                zap_dyn_free(&b);
+                zap_io_panic(-1, "http: incomplete request body");
+                return NULL;
+            }
+        }
+        bodyobj = zap_str_new(b.buf + body_off, (int64_t)clen);
     }
 
     void *method = zap_str_new(b.buf + mstart, (int64_t)(mend - mstart));
     void *path = zap_str_new(b.buf + pstart, (int64_t)(pend - pstart));
-    void *headers = zap_str_new(b.buf + hstart, (int64_t)(hlen > hstart ? hlen - hstart : 0));
-    void *bodyobj = zap_str_new(b.buf + body_off, (int64_t)bodylen);
+    void *headers = zap_str_new(b.buf + hstart, (int64_t)hblk_len);
     void *version = zap_str_new(b.buf + vstart, (int64_t)(vend - vstart));
     zap_dyn_free(&b);
     zap_check_cancel();

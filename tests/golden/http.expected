@@ -157,3 +157,18 @@ done
 == case: http_respond_status_range ==
 200
 low=yes high=yes
+== case: http_server_bad_reqline ==
+rejected
+== case: http_server_bad_version ==
+rejected
+== case: http_server_dup_content_length ==
+rejected
+== case: http_server_negative_content_length ==
+rejected
+== case: http_server_truncated_body ==
+rejected
+== case: http_server_chunked_body ==
+accepted:hello
+== case: http_server_expect_continue ==
+True
+True
