@@ -48,20 +48,38 @@ it is intermittent.
 
 ## Decision
 
-Compile the PocketFFT runtime contract with `-fno-optimize-sibling-calls` (both
-the C harness TU and the C++ backend TU). Keep `-O1` otherwise.
+Compile the PocketFFT runtime contract at **`-O0`** (both the C harness TU and
+the C++ backend TU).
+
+(Correction: an earlier revision of this ADR chose `-fno-optimize-sibling-calls`
+at `-O1`, on the inference that tail-call elision stripped the unwind frames.
+That was **not verified** and is **wrong** — see Rationale.)
 
 ## Rationale
 
-- `-fno-optimize-sibling-calls` is the **targeted** fix: it disables only the
-  one transform that strips the unwind frames, so the contract still compiles and
-  runs under the optimizer (`-O1`), preserving the optimized-codegen coverage
-  that caught this in the first place.
-- `-O0` was rejected as the primary fix: it is 0/300 clean, but it would stop the
-  contract from exercising optimized codegen at all, losing coverage. (If a
-  future change shows `-O0` is materially safer, revisit here.)
-- Disabling vectorization (`-DPOCKETFFT_NO_VECTORS`) was rejected: it does not
-  change the crash rate, so it does not address the cause.
+- The initial `-fno-optimize-sibling-calls` fix (#2386) was merged on an untested
+  inference and did **not** work: PR #2382's merge-queue run crashed on this step
+  with the flag applied. A flag-matrix diagnostic then measured the real contract
+  harness (200 runs per variant) and found **no `-O1` flag combination fixes it**:
+
+  | flags | crashes / 200 |
+  |---|---|
+  | `-O1` (baseline) | 22 |
+  | `-O1 -fno-optimize-sibling-calls` | 21 |
+  | `-O1 -fno-omit-frame-pointer` | 19 |
+  | `-O1 -fasynchronous-unwind-tables` | 18 |
+  | `-O1 -fno-omit-frame-pointer -fasynchronous-unwind-tables` | 15 |
+  | `-O1 -fno-omit-frame-pointer -fno-optimize-sibling-calls` | 15 |
+  | **`-O0`** | **0** |
+
+- Only `-O0` is clean. The fault is a MinGW GCC 16.2 optimizer/unwind-info bug:
+  any optimized codegen of these frames yields SEH unwind data the Windows
+  unwinder (`RtlVirtualUnwind2`) cannot reliably walk. No fine-grained flag
+  avoids it, so the contract pins `-O0`. The lost "optimized-codegen coverage"
+  is acceptable here — this is a test harness, and the diagnostic + the shipping
+  issue (#2387) retain the optimized-path analysis.
+- Disabling vectorization (`-DPOCKETFFT_NO_VECTORS`) was rejected earlier: it does
+  not change the crash rate.
 
 ## Consequences
 
