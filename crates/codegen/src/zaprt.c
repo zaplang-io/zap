@@ -5143,61 +5143,6 @@ double zap_heap_pushpop_f64(void *hp, double x) {
         zap_heap_pushpop_word((ZapHeap *)hp, zap_f64_bits(x)));
 }
 
-/* nlargest/nsmallest WITHOUT a key: heapify the whole input (O(n)) into a
- * heap whose direction selects largest-first (max-heap, `dir == HEAP_MAX`) or
- * smallest-first (min-heap), then pop `n` roots into a fresh list — so the
- * result is already in priority order (descending for nlargest, ascending for
- * nsmallest), matching Python. `n` is clamped to `[0, len]`. */
-void *zap_heap_topk(void *lp, int64_t n, int64_t dir, int64_t kind) {
-    ZapList *xs = (ZapList *)lp;
-    int64_t len = xs->len;
-    if (n < 0) {
-        n = 0;
-    }
-    if (n > len) {
-        n = len;
-    }
-    ZapList *out = (ZapList *)zap_list_new();
-    if (kind == HEAP_ELEM_STR) {
-        out->elem_ptr = 1; /* precise GC: result elements are pointers */
-    }
-    if (n == 0) {
-        return out;
-    }
-    ZapHeap *h = (ZapHeap *)zap_heap_from_list(lp, kind, dir);
-    for (int64_t k = 0; k < n; k++) {
-        zap_list_push(out, zap_heap_pop_word(h));
-    }
-    return out;
-}
-
-/* nlargest/nsmallest over an ordered-value-struct list without a key=
- * (zaplang-io/zap#2338): like `zap_heap_topk` but ordered by `cmpfn` (the element
- * `__cmp__`). Struct elements are pointer words, so the result list is marked
- * `elem_ptr` for precise GC. Each `zap_heap_pop_word` sifts through `__cmp__`; the
- * popped pointer is a C local across that sift (conservatively pinned, so it stays
- * valid) and is pushed into `out` immediately. */
-void *zap_heap_topk_cmp(void *lp, int64_t n, int64_t dir, void *cmpfn) {
-    ZapList *xs = (ZapList *)lp;
-    int64_t len = xs->len;
-    if (n < 0) {
-        n = 0;
-    }
-    if (n > len) {
-        n = len;
-    }
-    ZapList *out = (ZapList *)zap_list_new();
-    out->elem_ptr = 1; /* precise GC: struct elements are pointers */
-    if (n == 0) {
-        return out;
-    }
-    ZapHeap *h = (ZapHeap *)zap_heap_from_list_cmp(lp, dir, cmpfn);
-    for (int64_t k = 0; k < n; k++) {
-        zap_list_push(out, zap_heap_pop_word(h));
-    }
-    return out;
-}
-
 /* A (key, element, original-index) triple for keyed top-K. Stored in a scanned
  * buffer so pointer-valued keys/elements stay live across any GC during the
  * selection. */
@@ -5256,7 +5201,7 @@ static void *zap_heap_topk_select(void *ep, void *kp, int64_t n,
         n = len;
     }
     ZapList *out = (ZapList *)zap_list_new();
-    if (elem_kind == HEAP_ELEM_STR) {
+    if (elem_kind == HEAP_ELEM_STR || elem_kind == HEAP_ELEM_FN) {
         out->elem_ptr = 1;
     }
     if (n == 0) {
@@ -5285,6 +5230,18 @@ static void *zap_heap_topk_select(void *ep, void *kp, int64_t n,
     return out;
 }
 
+
+/* Use the same index tie-break without a projection, including for distinct
+ * objects that share a comparator key and for positive/negative zero. */
+void *zap_heap_topk(void *lp, int64_t n, int64_t dir, int64_t kind) {
+    ZapHeap order = {.kind = kind, .dir = dir};
+    return zap_heap_topk_select(lp, lp, n, &order, kind);
+}
+
+void *zap_heap_topk_cmp(void *lp, int64_t n, int64_t dir, void *cmpfn) {
+    ZapHeap order = {.kind = HEAP_ELEM_FN, .dir = dir, .cmpfn = cmpfn};
+    return zap_heap_topk_select(lp, lp, n, &order, HEAP_ELEM_FN);
+}
 
 void *zap_heap_topk_keyed(void *ep, void *kp, int64_t n, int64_t dir,
                           int64_t key_kind, int64_t elem_kind) {

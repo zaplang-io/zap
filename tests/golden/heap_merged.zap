@@ -409,6 +409,45 @@ def selector_forms():
     assert heap.nsmallest(3, numbers, key=target.distance) == [3, 5, 1]
 
 
+def heap_countdown(int64 start):
+    for i in range(start, 0, -1):
+        yield i
+
+def heap_never_advance():
+    raise ValueError("consumed a zero-count input")
+    yield 0
+
+struct HeapIter:
+    int64 current
+
+    def __next__(self) -> (int64, bool):
+        if self.current == 0:
+            return (0, False)
+        self.current = self.current - 1
+        return (self.current, True)
+
+def topk_iterables():
+    assert heap.nlargest(2, {5, 1, 3}) == [5, 3]
+    assert heap.nsmallest(2, (5, 1, 3)) == [1, 3]
+    assert heap.nlargest(2, "cab") == list("cb")
+    assert heap.nlargest(2, range(5)) == [4, 3]
+    assert heap.nlargest(2, (x * x for x in range(5))) == [16, 9]
+    assert heap.nsmallest(2, heap_countdown(4)) == [1, 2]
+    assert heap.nlargest(2, HeapIter(current=4)) == [3, 2]
+    auto counts = {"a": 1, "b": 5, "c": 3}
+    assert heap.nlargest(2, counts, key=lambda k: counts[k]) == ["b", "c"]
+    assert heap.nlargest(2, heap[int64]([3, 1, 5])) == [5, 3]
+    assert heap.nlargest(2, b"az") == [122, 97]
+    assert heap.nsmallest(2, deque[int64]()) == []
+    assert heap.nsmallest(2, set[int64]()) == []
+    assert heap.nsmallest(2, heap[int64]()) == []
+    assert heap.nsmallest(2, heap_countdown(0)) == []
+    assert heap.nsmallest(2, range(0)) == []
+    assert len(heap.nsmallest(2, "")) == 0
+    assert len(heap.nsmallest(2, ())) == 0
+    assert heap.nlargest(0, heap_never_advance()) == []
+
+
 def main():
     print("== case: heap_enum ==")
     c0_main()
@@ -427,3 +466,4 @@ def main():
     scalar_heap_types()
     tuple_heaps()
     selector_forms()
+    topk_iterables()

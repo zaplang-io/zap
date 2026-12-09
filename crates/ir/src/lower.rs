@@ -17785,12 +17785,89 @@ impl<'a> FnLower<'a> {
             )));
         }
         let nv = self.coerce(nv, nt, Ty::I64);
-        let (lst, lty) = self.expr(&args[1].value)?;
-        let Ty::List(elem) = lty else {
-            return Err(err(format!(
-                "heap.{name}() expects a list as its iterable argument, found {lty:?}"
-            )));
-        };
+        let (input, input_ty) = self.expr(&args[1].value)?;
+        let zero = self.iconst(Ty::I64, 0);
+        let positive = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: positive,
+            pred: CmpPred::Gt,
+            lhs: nv,
+            rhs: zero,
+        });
+        let select = self.new_block();
+        let empty = self.new_block();
+        let done = self.new_block();
+        self.set_term(Term::BrIf {
+            cond: positive,
+            then_bb: select,
+            else_bb: empty,
+        });
+
+        self.position(select);
+        let (lst, elem) = self.collect_heap_input(input, input_ty)?;
+        let key = args
+            .get(2)
+            .map(|arg| &arg.value)
+            .filter(|e| !matches!(e, Expr::None(_)));
+        let out = self.lower_heap_topk_list(dir, name, nv, lst, elem, key, captures)?;
+        let ty = Ty::List(elem);
+        let result = self.entry_alloca(ty);
+        self.store(result, out);
+        self.set_term(Term::Br(done));
+
+        self.position(empty);
+        let list = self.new_value(ty);
+        self.emit(Inst::Call {
+            dest: Some(list),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        self.store(result, list);
+        self.set_term(Term::Br(done));
+
+        self.position(done);
+        Ok((self.load(result, ty), ty))
+    }
+
+    fn collect_heap_input(&mut self, input: Value, ty: Ty) -> Result<(Value, Elem), LowerError> {
+        if let Ty::List(elem) = ty {
+            return Ok((input, elem));
+        }
+        let list = self.new_value(Ty::List(Elem::I64));
+        self.emit(Inst::Call {
+            dest: Some(list),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        let mut element = None;
+        self.iterate_value(input, ty, |s, v, t| {
+            let elem = list_elem_kind(t, &s.ctx.nested)?;
+            element = Some(elem);
+            let v = s.coerce(v, t, elem.ty());
+            let v = s.box_elem_for_store(v, elem.ty());
+            s.emit(Inst::Call {
+                dest: None,
+                func: format!("zap_list_push_{}", elem.val_suffix()),
+                args: vec![list, v],
+            });
+            Ok(())
+        })?;
+        let elem = element.unwrap_or(Elem::I64);
+        self.func.value_types[list as usize] = Ty::List(elem);
+        Ok((list, elem))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_heap_topk_list(
+        &mut self,
+        dir: i64,
+        name: &str,
+        nv: Value,
+        lst: Value,
+        elem: Elem,
+        key: Option<&Expr>,
+        captures: Option<fnvalues::LambdaCaptures>,
+    ) -> Result<Value, LowerError> {
         let d = self.iconst(Ty::I64, dir);
         let elem_tag = self.iconst(Ty::I64, deque_elem_tag(elem));
 
@@ -17800,10 +17877,6 @@ impl<'a> FnLower<'a> {
         // `__cmp__` comparator via `zap_heap_topk_cmp` (zaplang-io/zap#2338). A
         // nested-collection / complex / unordered-struct element has no runtime
         // ordering — it needs a `key=` that maps it to an orderable key.
-        let key = args
-            .get(2)
-            .map(|arg| &arg.value)
-            .filter(|e| !matches!(e, Expr::None(_)));
         let Some(key) = key else {
             if let Elem::Struct(sid) = elem {
                 let cmpfn = self.heap_cmp_addr(sid)?;
@@ -17811,7 +17884,7 @@ impl<'a> FnLower<'a> {
                 // Orders by `__cmp__` (a hand-written one may raise), so the call
                 // carries an unwind edge to a surrounding `try`.
                 self.throwing_call(Some(out), "zap_heap_topk_cmp", vec![lst, nv, d, cmpfn]);
-                return Ok((out, Ty::List(elem)));
+                return Ok(out);
             }
             if !heap_orderable(elem) {
                 return Err(err(format!(
@@ -17826,7 +17899,7 @@ impl<'a> FnLower<'a> {
                 func: "zap_heap_topk".to_string(),
                 args: vec![lst, nv, d, elem_tag],
             });
-            return Ok((out, Ty::List(elem)));
+            return Ok(out);
         };
         let (keyfn, sig_idx, param0, kret) = self.lower_heap_key(key, elem, name, captures)?;
         let key_elem = value_elem_kind(kret, &self.ctx.nested)?;
@@ -17866,7 +17939,7 @@ impl<'a> FnLower<'a> {
                 args: vec![snapshot, keys, nv, d, key_tag, elem_tag],
             });
         }
-        Ok((out, Ty::List(elem)))
+        Ok(out)
     }
 
     fn lower_heap_key(

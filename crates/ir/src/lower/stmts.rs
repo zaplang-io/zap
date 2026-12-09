@@ -5474,7 +5474,7 @@ impl<'a> FnLower<'a> {
 /// `zip(...)` cannot be lowered to a standalone value (they error "can only be
 /// used in a for-loop"), so `iter()` builds their reified iterator from the
 /// original call expression rather than pre-lowering it.
-fn is_for_header_only_iterable(e: &Expr) -> bool {
+pub(super) fn is_for_header_only_iterable(e: &Expr) -> bool {
     matches!(
         e,
         Expr::Call { callee, .. }

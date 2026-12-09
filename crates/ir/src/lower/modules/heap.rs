@@ -78,6 +78,20 @@ fn lower(
                 _ => {}
             }
         }
+        if (arg.name.as_deref() == Some("iterable") || (arg.name.is_none() && index == 1))
+            && crate::lower::stmts::is_for_header_only_iterable(&arg.value)
+        {
+            let (value, ty) = lowerer.lower_iter_builtin(&arg.value)?;
+            let slot = lowerer.entry_alloca(ty);
+            lowerer.store(slot, value);
+            let name = format!("$heap_iterable{slot}");
+            lowerer.declare(&name, slot, ty);
+            materialized.push(ast::Arg {
+                value: Expr::Name(name, arg.span),
+                ..arg.clone()
+            });
+            continue;
+        }
         materialized.extend(lowerer.materialize_seam_args(std::slice::from_ref(arg), None)?);
     }
     let args = reorder_seam_args("heap", method, params, &materialized);

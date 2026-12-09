@@ -85,39 +85,33 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 .get(2)
                 .map(|arg| &arg.value)
                 .filter(|e| !matches!(e, Expr::None(_)));
-            match &it {
-                Ty::List(elem) => {
-                    if let Some(expr) = key {
-                        check_key(checker, method, elem, expr);
-                    }
-                    if key.is_none() && !is_orderable(elem) {
-                        checker.error(
-                            ErrorCode::ZAP4024,
-                            format!(
-                                "heap.{method}() needs a list of an orderable element \
-                                 (integer, bool, char, enum, float64, str, or bytes), or a \
-                                 key= selecting an orderable key, found list[{}]",
-                                elem.display()
-                            ),
-                            expr_span(&args[1].value),
-                        );
-                    }
-                    Some(Ty::List(elem.clone()))
-                }
-                Ty::Unknown => Some(Ty::List(Box::new(Ty::Unknown))),
-                _ => {
+            let elem = match checker.iterable_elem(&it) {
+                Some(elem) => elem,
+                None => {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!(
-                            "heap.{method}() expects a list as its iterable argument, \
-                             found {}",
+                            "heap.{method}() expects an iterable, found {}",
                             it.display()
                         ),
                         expr_span(&args[1].value),
                     );
-                    Some(Ty::List(Box::new(Ty::Unknown)))
+                    Ty::Unknown
                 }
+            };
+            if let Some(expr) = key {
+                check_key(checker, method, &elem, expr);
+            } else if !is_orderable(&elem) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "heap.{method}() needs an orderable element or a key= selecting an orderable key, found {}",
+                        elem.display()
+                    ),
+                    expr_span(&args[1].value),
+                );
             }
+            Some(Ty::List(Box::new(elem)))
         }
         _ => None,
     }
