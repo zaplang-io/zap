@@ -1,10 +1,18 @@
 == case: http_bytes_body ==
 200
 bytes-roundtrip-ok
+== case: http_client_204_bodiless ==
+204
+204-empty-body
 == case: http_client_chunked ==
 200
 foobar
 done
+== case: http_client_double_shutdown ==
+double-shutdown-ok
+== case: http_client_head_bodiless ==
+200
+head-empty-body
 == case: http_client_keepalive ==
 200
 foo
@@ -41,6 +49,11 @@ negative-cap-rejected
 200
 hello world
 done
+== case: http_client_shutdown_through_copy ==
+copy-double-shutdown-ok
+copy-use-after-shutdown-caught
+== case: http_client_use_after_shutdown ==
+use-after-shutdown-caught
 == case: http_cookie_max_age ==
 omitted: absent
 malformed: absent
@@ -56,6 +69,29 @@ ok
 a=1 secure
 b=2 httponly
 2
+done
+== case: http_err_connection_refused ==
+os-error
+== case: http_err_protocol_hierarchy ==
+http-error
+oserror-catches-protocol
+== case: http_frame_chunk_cap_single ==
+single-declared-chunk-rejected
+done
+== case: http_frame_chunk_hostile_size ==
+hostile-chunk-caught
+done
+== case: http_frame_chunk_nonhex ==
+nonhex-chunk-caught
+done
+== case: http_frame_chunk_truncated ==
+truncated-chunk-caught
+done
+== case: http_frame_content_length_junk ==
+clen-junk-caught
+done
+== case: http_frame_content_length_overflow ==
+clen-overflow-caught
 done
 == case: http_header_injection ==
 hv-cr rejected
@@ -78,6 +114,21 @@ u-lf rejected
 u-crlf rejected
 u-nul rejected
 u-space rejected
+== case: http_oneshot_100_continue_skip ==
+200
+ok
+== case: http_oneshot_bad_status_line ==
+bad-status-line-caught
+== case: http_oneshot_chunked ==
+200
+foobar
+== case: http_oneshot_content_length_exact ==
+200
+ok
+== case: http_oneshot_empty_reply ==
+empty-reply-caught
+== case: http_oneshot_truncated ==
+truncated-caught
 == case: http_over_tls ==
 HTTP/1.1 200 OK
 POST /tls HTTP/1.1 ct=text/plain; charset=utf-8 body=name=zap
@@ -114,38 +165,6 @@ clean
 rejected=yes
 good=yes
 setcookie=[]
-== case: http_response_headers ==
-200
-req-8badf00d
-arn:aws:lambda:us-east-1:0:function:zap
-application/json
-2
-close
-ok
-== case: http_roundtrip ==
-200
-method=GET path=/hello
-== case: http_server_parse ==
-201
-POST /submit ct=text/plain; charset=utf-8 body=name=zap
-== case: http_frame_chunk_cap_single ==
-single-declared-chunk-rejected
-done
-== case: http_frame_chunk_hostile_size ==
-hostile-chunk-caught
-done
-== case: http_frame_chunk_nonhex ==
-nonhex-chunk-caught
-done
-== case: http_frame_content_length_junk ==
-clen-junk-caught
-done
-== case: http_frame_content_length_overflow ==
-clen-overflow-caught
-done
-== case: http_frame_chunk_truncated ==
-truncated-chunk-caught
-done
 == case: http_respond_reason_phrases ==
 True
 True
@@ -157,63 +176,44 @@ done
 == case: http_respond_status_range ==
 200
 low=yes high=yes
+== case: http_response_headers ==
+200
+req-8badf00d
+arn:aws:lambda:us-east-1:0:function:zap
+application/json
+2
+close
+ok
+== case: http_roundtrip ==
+200
+method=GET path=/hello
 == case: http_server_bad_reqline ==
 rejected
 == case: http_server_bad_version ==
 rejected
-== case: http_server_dup_content_length ==
-rejected
-== case: http_server_negative_content_length ==
-rejected
-== case: http_server_truncated_body ==
-rejected
 == case: http_server_chunked_body ==
 accepted:hello
+== case: http_server_dup_content_length ==
+rejected
 == case: http_server_expect_continue ==
 True
 True
-== case: http_client_double_shutdown ==
-double-shutdown-ok
-== case: http_client_use_after_shutdown ==
-use-after-shutdown-caught
-== case: http_client_shutdown_through_copy ==
-copy-double-shutdown-ok
-copy-use-after-shutdown-caught
-== case: http_oneshot_chunked ==
-200
-foobar
-== case: http_oneshot_content_length_exact ==
-200
-ok
-== case: http_oneshot_empty_reply ==
-empty-reply-caught
-== case: http_oneshot_bad_status_line ==
-bad-status-line-caught
-== case: http_oneshot_truncated ==
-truncated-caught
-== case: http_client_head_bodiless ==
-200
-head-empty-body
-== case: http_oneshot_100_continue_skip ==
-200
-ok
-== case: http_client_204_bodiless ==
-204
-204-empty-body
-== case: http_url_query_preserved ==
-200
-/?q=1
+== case: http_server_negative_content_length ==
+rejected
+== case: http_server_parse ==
+201
+POST /submit ct=text/plain; charset=utf-8 body=name=zap
+== case: http_server_truncated_body ==
+rejected
 == case: http_url_fragment_stripped ==
 200
 /p
+== case: http_url_query_preserved ==
+200
+/?q=1
 == case: http_url_rejects ==
 3
-== case: http_wire_host_port ==
-True
 == case: http_wire_caller_host_and_empty_post ==
 host=virtual.example cl=0
-== case: http_err_connection_refused ==
-os-error
-== case: http_err_protocol_hierarchy ==
-http-error
-oserror-catches-protocol
+== case: http_wire_host_port ==
+True
