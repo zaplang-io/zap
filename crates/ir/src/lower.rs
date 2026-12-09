@@ -17770,6 +17770,7 @@ impl<'a> FnLower<'a> {
         dir: i64,
         name: &str,
         args: &[ast::Arg],
+        captures: Option<fnvalues::LambdaCaptures>,
     ) -> Result<(Value, Ty), LowerError> {
         if args.len() < 2 || args.len() > 3 {
             return Err(err(format!(
@@ -17799,7 +17800,11 @@ impl<'a> FnLower<'a> {
         // `__cmp__` comparator via `zap_heap_topk_cmp` (zaplang-io/zap#2338). A
         // nested-collection / complex / unordered-struct element has no runtime
         // ordering — it needs a `key=` that maps it to an orderable key.
-        if args.len() < 3 {
+        let key = args
+            .get(2)
+            .map(|arg| &arg.value)
+            .filter(|e| !matches!(e, Expr::None(_)));
+        let Some(key) = key else {
             if let Elem::Struct(sid) = elem {
                 let cmpfn = self.heap_cmp_addr(sid)?;
                 let out = self.new_value(Ty::List(elem));
@@ -17822,18 +17827,8 @@ impl<'a> FnLower<'a> {
                 args: vec![lst, nv, d, elem_tag],
             });
             return Ok((out, Ty::List(elem)));
-        }
-
-        // key=: a `fn(T) -> K` value. Resolve its signature to learn K.
-        let (keyfn, kft) = self.expr(&args[2].value)?;
-        let Ty::Func(sig_idx) = kft else {
-            return Err(err(format!(
-                "heap.{name}() key= must be a function value fn(T) -> K, found {kft:?}"
-            )));
         };
-        let sig = self.ctx.fn_sigs.borrow().get(sig_idx).clone();
-        let param0 = self.ordering_key_param(sig_idx, elem, &format!("heap.{name}()"))?;
-        let kret = sig.ret;
+        let (keyfn, sig_idx, param0, kret) = self.lower_heap_key(key, elem, name, captures)?;
         let key_elem = value_elem_kind(kret, &self.ctx.nested)?;
         let key_cmp = match key_elem {
             Elem::Struct(sid) => Some(self.heap_cmp_addr(sid)?),
@@ -17872,6 +17867,83 @@ impl<'a> FnLower<'a> {
             });
         }
         Ok((out, Ty::List(elem)))
+    }
+
+    fn lower_heap_key(
+        &mut self,
+        key: &Expr,
+        elem: Elem,
+        name: &str,
+        captures: Option<fnvalues::LambdaCaptures>,
+    ) -> Result<(Value, u32, Ty, Ty), LowerError> {
+        let element_ty = self.elem_read_ty(elem);
+        let span = expr_span(key);
+        let element = Expr::Name("$heap_key_item".to_string(), span);
+        let params = ["$heap_key_item".to_string()];
+        let unary_args = || {
+            vec![ast::Arg {
+                name: None,
+                value: element.clone(),
+                spread: ast::ArgSpread::None,
+                span,
+            }]
+        };
+        let (keyfn, key_ty) = match key {
+            Expr::Lambda { params, body, .. } => {
+                if params.len() != 1 {
+                    return Err(err(format!("heap.{name}() key= must take one argument")));
+                }
+                let captures = captures.unwrap_or_else(|| self.capture_lambda(params, body));
+                self.finish_lambda(params, body, &[element_ty], None, captures)?
+            }
+            Expr::Name(n, _) if self.lookup(n).is_none() && matches!(n.as_str(), "len" | "abs") => {
+                let body = Expr::Call {
+                    callee: Box::new(key.clone()),
+                    args: unary_args(),
+                    span,
+                };
+                let captures = self.capture_lambda(&params, &body);
+                self.finish_lambda(&params, &body, &[element_ty], None, captures)?
+            }
+            Expr::Attr {
+                base, name: method, ..
+            } => {
+                self.push_scope();
+                let (receiver, args) = if matches!(base.as_ref(), Expr::Name(n, _) if n == "str") {
+                    (element.clone(), vec![])
+                } else {
+                    let (recv, ty) = self.expr(base)?;
+                    let slot = self.alloca(ty);
+                    self.store(slot, recv);
+                    self.declare("$heap_key_receiver", slot, ty);
+                    (
+                        Expr::Name("$heap_key_receiver".to_string(), span),
+                        unary_args(),
+                    )
+                };
+                let callee = Expr::Attr {
+                    base: Box::new(receiver),
+                    name: method.clone(),
+                    span,
+                };
+                let body = Expr::Call {
+                    callee: Box::new(callee),
+                    args,
+                    span,
+                };
+                let captures = self.capture_lambda(&params, &body);
+                let lowered = self.finish_lambda(&params, &body, &[element_ty], None, captures);
+                self.pop_scope();
+                lowered?
+            }
+            _ => self.expr(key)?,
+        };
+        let Ty::Func(sig_idx) = key_ty else {
+            return Err(err(format!("heap.{name}() key= must be a unary function")));
+        };
+        let param = self.ordering_key_param(sig_idx, elem, &format!("heap.{name}()"))?;
+        let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
+        Ok((keyfn, sig_idx, param, ret))
     }
 
     /// Lower `deque[T]()` / `deque[T](maxlen=n)` (#983) to `zap_deque_new(kind)` /

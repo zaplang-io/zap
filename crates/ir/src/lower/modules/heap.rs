@@ -9,9 +9,9 @@
 //! module rather than on a heap object; the actual loop (which evaluates `key=`
 //! per element) is built by [`FnLower::lower_heap_topk`].
 
-use zapc_syntax::ast;
+use zapc_syntax::ast::{self, Expr};
 
-use super::ModuleLower;
+use super::{reorder_seam_args, ModuleLower};
 use crate::ir::*;
 use crate::lower::{FnLower, LowerError};
 
@@ -32,5 +32,54 @@ fn lower(
         "nsmallest" => 0,
         _ => return Ok(None),
     };
-    Ok(Some(lowerer.lower_heap_topk(dir, method, args)?))
+    let params =
+        zapc_syntax::seam_sigs::seam_method_params("heap", method).expect("heap signature");
+    let mut materialized = Vec::with_capacity(args.len());
+    let mut captures = None;
+    for (index, arg) in args.iter().enumerate() {
+        if arg.name.as_deref() == Some("key") || (arg.name.is_none() && index == 2) {
+            match &arg.value {
+                Expr::Lambda { params, body, .. } => {
+                    captures = Some(lowerer.capture_lambda(params, body));
+                    materialized.push(arg.clone());
+                    continue;
+                }
+                Expr::Name(name, _)
+                    if lowerer.lookup(name).is_none()
+                        && !lowerer.sigs.contains_key(name)
+                        && matches!(name.as_str(), "len" | "abs") =>
+                {
+                    materialized.push(arg.clone());
+                    continue;
+                }
+                Expr::Attr { base, name, span } => {
+                    let expr = if matches!(base.as_ref(), Expr::Name(n, _) if n == "str") {
+                        arg.value.clone()
+                    } else {
+                        let recv = ast::Arg {
+                            name: None,
+                            value: (**base).clone(),
+                            spread: ast::ArgSpread::None,
+                            span: *span,
+                        };
+                        let mut recv = lowerer.materialize_seam_args(&[recv], None)?;
+                        Expr::Attr {
+                            base: Box::new(recv.remove(0).value),
+                            name: name.clone(),
+                            span: *span,
+                        }
+                    };
+                    materialized.push(ast::Arg {
+                        value: expr,
+                        ..arg.clone()
+                    });
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        materialized.extend(lowerer.materialize_seam_args(std::slice::from_ref(arg), None)?);
+    }
+    let args = reorder_seam_args("heap", method, params, &materialized);
+    Ok(Some(lowerer.lower_heap_topk(dir, method, &args, captures)?))
 }

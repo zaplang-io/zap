@@ -17,7 +17,7 @@
 //! The count is a signed machine integer and is clamped to the input length.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
@@ -83,11 +83,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             let it = checker.infer(&args[1].value);
             let key = args
                 .get(2)
-                .map(|arg| (&arg.value, checker.infer(&arg.value)));
+                .map(|arg| &arg.value)
+                .filter(|e| !matches!(e, Expr::None(_)));
             match &it {
                 Ty::List(elem) => {
-                    if let Some((expr, kt)) = &key {
-                        check_key_signature(checker, method, expr_span(expr), elem, kt);
+                    if let Some(expr) = key {
+                        check_key(checker, method, elem, expr);
                     }
                     if key.is_none() && !is_orderable(elem) {
                         checker.error(
@@ -122,43 +123,126 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     }
 }
 
-fn check_key_signature(checker: &mut Checker, method: &str, span: Span, elem: &Ty, key: &Ty) {
-    let Ty::Func(sig) = key else {
-        if !matches!(key, Ty::Unknown) {
-            checker.error(
-                ErrorCode::ZAP4021,
-                format!(
-                    "heap.{method}() key= must be a function, found {}",
-                    key.display()
-                ),
-                span,
-            );
+fn check_key(checker: &mut Checker, method: &str, elem: &Ty, expr: &Expr) {
+    let span = expr_span(expr);
+    let ret = match expr {
+        Expr::Lambda { params, body, .. } => {
+            let [param] = params.as_slice() else {
+                checker.error(
+                    ErrorCode::ZAP4021,
+                    format!("heap.{method}() key= must take one argument"),
+                    span,
+                );
+                return;
+            };
+            checker.push_scope();
+            checker.declare(param, elem.clone(), span);
+            let ret = checker.infer(body);
+            checker.pop_scope();
+            ret
         }
-        return;
-    };
-    let [param] = sig.params.as_slice() else {
-        checker.error(
-            ErrorCode::ZAP4021,
-            format!("heap.{method}() key= must take one argument"),
+        Expr::Name(name, _)
+            if checker.lookup(name).is_none() && matches!(name.as_str(), "len" | "abs") =>
+        {
+            check_key_call(checker, elem, expr.clone(), span, false)
+        }
+        Expr::Attr { base, .. } => check_key_call(
+            checker,
+            elem,
+            expr.clone(),
             span,
-        );
-        return;
+            matches!(base.as_ref(), Expr::Name(name, _) if name == "str"),
+        ),
+        _ => {
+            let key = checker.infer(expr);
+            let Ty::Func(sig) = key else {
+                if !matches!(key, Ty::Unknown)
+                    || matches!(expr, Expr::Name(name, _) if crate::BUILTINS.contains(&name.as_str()))
+                {
+                    checker.error(
+                        ErrorCode::ZAP4021,
+                        format!("heap.{method}() key= must be a unary function, len, abs, or a method reference"),
+                        span,
+                    );
+                }
+                return;
+            };
+            let [param] = sig.params.as_slice() else {
+                checker.error(
+                    ErrorCode::ZAP4021,
+                    format!("heap.{method}() key= must take one argument"),
+                    span,
+                );
+                return;
+            };
+            if param.variadic || param.kwargs || param.keyword_only {
+                checker.error(
+                    ErrorCode::ZAP4021,
+                    format!("heap.{method}() key= must take one argument positionally"),
+                    span,
+                );
+            } else if !checker.coercible(elem, &param.ty) {
+                checker.error(
+                    ErrorCode::ZAP4021,
+                    format!(
+                        "heap.{method}() key= must accept element type {}, found {}",
+                        elem.display(),
+                        param.ty.display()
+                    ),
+                    span,
+                );
+            }
+            sig.ret
+        }
     };
-    if param.variadic || param.kwargs || param.keyword_only {
+    if !is_orderable(&ret) {
         checker.error(
-            ErrorCode::ZAP4021,
-            format!("heap.{method}() key= must take one argument positionally"),
-            span,
-        );
-    } else if !checker.coercible(elem, &param.ty) {
-        checker.error(
-            ErrorCode::ZAP4021,
+            ErrorCode::ZAP4024,
             format!(
-                "heap.{method}() key= must accept element type {}, found {}",
-                elem.display(),
-                param.ty.display()
+                "heap.{method}() key= must return an orderable key, found {}",
+                ret.display()
             ),
             span,
         );
     }
+}
+
+fn check_key_call(
+    checker: &mut Checker,
+    elem: &Ty,
+    mut callee: Expr,
+    span: Span,
+    unbound_str: bool,
+) -> Ty {
+    let name = "$heap_key_value";
+    let element = Expr::Name(name.to_string(), span);
+    let args = if unbound_str {
+        if let Expr::Attr { base, .. } = &mut callee {
+            *base = Box::new(element);
+        }
+        if !matches!(elem, Ty::Str | Ty::Unknown) {
+            checker.error(
+                ErrorCode::ZAP4021,
+                "str method key= requires str elements".to_string(),
+                span,
+            );
+        }
+        vec![]
+    } else {
+        vec![Arg {
+            name: None,
+            value: element,
+            spread: zapc_syntax::ast::ArgSpread::None,
+            span,
+        }]
+    };
+    checker.push_scope();
+    checker.declare(name, elem.clone(), span);
+    let ret = checker.infer(&Expr::Call {
+        callee: Box::new(callee),
+        args,
+        span,
+    });
+    checker.pop_scope();
+    ret
 }

@@ -208,7 +208,7 @@ fn lower_seam_args(
 ) -> Result<Vec<ast::Arg>, LowerError> {
     // Bisect captures untyped lambda arguments in source order before binding
     // so it can obtain their parameter type from the sequence argument.
-    if module == "bisect" {
+    if matches!(module, "bisect" | "heap") {
         return Ok(args.to_vec());
     }
     let needs_order_fix = args.iter().any(|a| a.name.is_some())

@@ -391,6 +391,24 @@ def tuple_heaps():
     assert heap.nlargest(3, ["zz", "BB", "a", "bb"], key=tuple_rank) == ["zz", "BB", "bb"]
 
 
+struct KeyOffset:
+    int64 pivot
+
+    def distance(self, int64 x) -> int64:
+        return abs(self.pivot - x)
+
+def selector_forms():
+    auto numbers = [5, 1, 3, -2]
+    auto sign = -1
+    assert heap.nlargest(2, numbers, key=lambda x: x * sign) == [-2, 1]
+    assert heap.nsmallest(2, numbers, key=None) == [-2, 1]
+    assert heap.nsmallest(2, numbers, key=abs) == [1, -2]
+    assert heap.nlargest(2, ["a", "abc", "bc"], key=len) == ["abc", "bc"]
+    assert heap.nsmallest(2, ["z", "A", "a"], key=str.lower) == ["A", "a"]
+    auto target = KeyOffset(pivot=3)
+    assert heap.nsmallest(3, numbers, key=target.distance) == [3, 5, 1]
+
+
 def main():
     print("== case: heap_enum ==")
     c0_main()
@@ -408,3 +426,4 @@ def main():
     c6_main()
     scalar_heap_types()
     tuple_heaps()
+    selector_forms()
