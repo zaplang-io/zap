@@ -284,13 +284,47 @@ void zap_heap_clear(void *hp) {
 
 void *zap_heap_items(void *hp) {
     ZapHeap *h = (ZapHeap *)hp;
-    ZapList *out = (ZapList *)zap_list_new();
-    out->elem_ptr = h->kind == HEAP_ELEM_STR || h->kind == HEAP_ELEM_FN;
-    // Keep the scratch element words in a traced heap across comparisons.
-    ZapHeap *tmp = (ZapHeap *)zap_heap_copy(h);
-    while (tmp->len > 0) {
-        zap_list_push(out, zap_heap_pop_word(tmp));
+    int64_t n = h->len;
+    int64_t kind = h->kind;
+    // Drain a scratch copy in priority order, recording the popped element words.
+    // The scratch heap header is a C stack value and its backing buffer is malloc
+    // memory — NOT a GC object: a HEAP_ELEM_FN `__cmp__` fired during the sift may
+    // collect, and a GC-managed scratch held across that callback would be swept
+    // (the precise collector roots only shadow-stack slots). `items` never mutates
+    // `h`, so every element object stays reachable through the caller-rooted `h`
+    // and the recorded pointer words remain valid; the result list is built only
+    // after the callbacks finish, where no Zap code — and thus no collection —
+    // runs while the C-local `out` is held.
+    int64_t *ordered = NULL;
+    if (n > 0) {
+        ordered = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        int64_t *scratch_data = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+        if (!ordered || !scratch_data) {
+            free(ordered);
+            free(scratch_data);
+            const char *message = "heap snapshot is too large";
+            zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+        }
+        memcpy(scratch_data, h->data, (size_t)n * sizeof(int64_t));
+        ZapHeap scratch;
+        scratch.len = n;
+        scratch.cap = n;
+        scratch.data = scratch_data;
+        scratch.kind = kind;
+        scratch.dir = h->dir;
+        scratch.cmpfn = h->cmpfn;
+        scratch.pending = 0;
+        for (int64_t k = 0; k < n; k++) {
+            ordered[k] = zap_heap_pop_word(&scratch);
+        }
+        free(scratch_data);
     }
+    ZapList *out = (ZapList *)zap_list_new();
+    out->elem_ptr = kind == HEAP_ELEM_STR || kind == HEAP_ELEM_FN;
+    for (int64_t k = 0; k < n; k++) {
+        zap_list_push(out, ordered[k]);
+    }
+    free(ordered);
     return out;
 }
 
@@ -311,14 +345,22 @@ void zap_heap_extend(void *hp, void *lp) {
         zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(message, (int64_t)strlen(message)));
     }
     int64_t len = h->len + items->len;
-    // Publish only after heapify succeeds, since a user comparator may raise.
-    ZapHeap *tmp = zap_heap_clone(h, len);
-    memcpy(tmp->data + tmp->len, items->data, (size_t)items->len * sizeof(int64_t));
-    tmp->len = len;
-    zap_heap_heapify(tmp);
-    h->data = tmp->data;
-    h->len = tmp->len;
-    h->cap = tmp->cap;
+    // Append and heapify IN PLACE on the caller-rooted `h`. A HEAP_ELEM_FN
+    // `__cmp__` fired during heapify may collect, and the precise collector roots
+    // only shadow-stack slots, so a separate scratch heap built here and held
+    // across that callback would be swept. `h` is rooted by the compiled caller,
+    // so its backing buffer and every element survive the collection; `items`
+    // stays reachable through the caller too, and its words are copied in before
+    // any callback runs. (A comparator that raises mid-heapify leaves `h` holding
+    // the combined elements in an unspecified heap order — never a lost or
+    // dangling element; it no longer defers the publish, which a GC-managed
+    // scratch could not do safely.)
+    while (h->cap < len) {
+        zap_heap_grow(h);
+    }
+    memcpy(h->data + h->len, items->data, (size_t)items->len * sizeof(int64_t));
+    h->len = len;
+    zap_heap_heapify(h);
 }
 
 static void zap_heap_remove_at(ZapHeap *h, int64_t index) {
@@ -355,15 +397,13 @@ static int64_t zap_heap_probe(ZapHeap *h, int64_t value, int64_t remove, ZapHeap
             continue;
         }
         if (remove) {
-            if (h->kind == HEAP_ELEM_FN) {
-                ZapHeap *tmp = (ZapHeap *)zap_heap_copy(h);
-                zap_heap_remove_at(tmp, i);
-                h->data = tmp->data;
-                h->len = tmp->len;
-                h->cap = tmp->cap;
-            } else {
-                zap_heap_remove_at(h, i);
-            }
+            // Remove in place on the caller-rooted `h`. `zap_heap_remove_at` sifts
+            // (a HEAP_ELEM_FN `__cmp__` may collect), but every element stays
+            // reachable through `h` and the sift re-reads `h->data`, so no GC care
+            // beyond operating on the rooted heap is needed. (The earlier
+            // copy-on-remove built a scratch heap that a mid-sift collection would
+            // have swept, since the precise collector roots only shadow slots.)
+            zap_heap_remove_at(h, i);
         }
         return 1;
     }
@@ -426,24 +466,40 @@ void *zap_heap_from_list(void *lp, int64_t kind, int64_t dir) {
 
 /* O(n) heapify of an ordered-value-struct list (zaplang-io/zap#2338): like
  * `zap_heap_from_list` but a HEAP_ELEM_FN heap ordered by `cmpfn` (the element
- * `__cmp__`). The sift-down calls back into compiled `__cmp__`; `xs`/`h` are held
- * as C locals (pinning their headers), and `zap_heap_sift_down` re-reads
- * `h->data` after every comparison, so a relocation at the callback's safepoint
- * is picked up. The element-word copy happens before any callback, so caching
- * `xs->data`/`h->data` across the `memcpy` is safe. */
+ * `__cmp__`). The sift-down calls back into compiled `__cmp__`, which may collect;
+ * the precise collector roots only shadow-stack slots, so the freshly built heap
+ * `h` — not yet returned, reachable from no root — would be swept if it were
+ * heapified in place. Instead heapify a malloc scratch buffer (NOT a GC object):
+ * every element stays reachable through the caller-rooted `xs`, and the GC heap is
+ * built from the already-ordered words afterward, where no callback runs. */
 void *zap_heap_from_list_cmp(void *lp, int64_t dir, void *cmpfn) {
     ZapList *xs = (ZapList *)lp;
     int64_t len = xs->len;
-    ZapHeap *h = (ZapHeap *)zap_heap_new_cmp(dir, cmpfn);
     if (len == 0) {
-        return h;
+        return zap_heap_new_cmp(dir, cmpfn);
     }
+    int64_t *scratch_data = (int64_t *)malloc((size_t)len * sizeof(int64_t));
+    if (!scratch_data) {
+        const char *message = "heap is too large";
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+    }
+    memcpy(scratch_data, xs->data, (size_t)len * sizeof(int64_t));
+    ZapHeap scratch;
+    scratch.len = len;
+    scratch.cap = len;
+    scratch.data = scratch_data;
+    scratch.kind = HEAP_ELEM_FN;
+    scratch.dir = dir;
+    scratch.cmpfn = cmpfn;
+    scratch.pending = 0;
+    zap_heap_heapify(&scratch);
+    ZapHeap *h = (ZapHeap *)zap_heap_new_cmp(dir, cmpfn);
     while (h->cap < len) {
         zap_heap_grow(h);
     }
-    memcpy(h->data, xs->data, (size_t)len * sizeof(int64_t));
+    memcpy(h->data, scratch_data, (size_t)len * sizeof(int64_t));
     h->len = len;
-    zap_heap_heapify(h);
+    free(scratch_data);
     return h;
 }
 
@@ -563,14 +619,29 @@ static void *zap_heap_topk_select(void *ep, void *kp, int64_t n,
     if (n > len) {
         n = len;
     }
-    ZapList *out = (ZapList *)zap_list_new();
-    if (elem_kind == HEAP_ELEM_STR || elem_kind == HEAP_ELEM_FN) {
-        out->elem_ptr = 1;
-    }
     if (n == 0) {
-        return out;
+        ZapList *empty = (ZapList *)zap_list_new();
+        if (elem_kind == HEAP_ELEM_STR || elem_kind == HEAP_ELEM_FN) {
+            empty->elem_ptr = 1;
+        }
+        return empty;
     }
-    int64_t *indices = (int64_t *)zap_ptrbuf(len * (int64_t)sizeof(int64_t));
+    // Integer scratch in malloc memory, NOT GC buffers: a HEAP_ELEM_FN comparator
+    // calls back into `__cmp__`, which may collect, and the precise collector
+    // roots only shadow-stack slots, so a GC-managed scratch (or the result list)
+    // held across that callback would be swept. Indices are plain integers, so
+    // malloc memory holds them safely across the callbacks; `keys`/`elems` stay
+    // reachable through the caller's shadow frame and are re-read each access. The
+    // selected indices are gathered first; the result list is built only after the
+    // comparator phase, where no Zap code — and thus no collection — runs.
+    int64_t *indices = (int64_t *)malloc((size_t)len * sizeof(int64_t));
+    int64_t *selected = (int64_t *)malloc((size_t)n * sizeof(int64_t));
+    if (!indices || !selected) {
+        free(indices);
+        free(selected);
+        const char *message = "heap selection is too large";
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+    }
     for (int64_t i = 0; i < len; i++) {
         indices[i] = i;
     }
@@ -579,14 +650,22 @@ static void *zap_heap_topk_select(void *ep, void *kp, int64_t n,
     }
     int64_t heaplen = len;
     for (int64_t k = 0; k < n; k++) {
-        int64_t top = indices[0];
+        selected[k] = indices[0];
         heaplen--;
         if (heaplen > 0) {
             indices[0] = indices[heaplen];
             zap_heap_index_sift_down(indices, heaplen, 0, keys, order);
         }
-        zap_list_push(out, elems->data[top]);
     }
+    ZapList *out = (ZapList *)zap_list_new();
+    if (elem_kind == HEAP_ELEM_STR || elem_kind == HEAP_ELEM_FN) {
+        out->elem_ptr = 1;
+    }
+    for (int64_t k = 0; k < n; k++) {
+        zap_list_push(out, elems->data[selected[k]]);
+    }
+    free(indices);
+    free(selected);
     return out;
 }
 
