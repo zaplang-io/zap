@@ -1184,6 +1184,14 @@ enum {
      * by `zap_linalg_err`. Operand *alignment* mismatches (`solve`/`lstsq` a-b
      * shapes) stay plain `ValueError`, as in NumPy. */
     ZAP_EXC_LINALG_ERROR = 32,
+    /* Raised by the `http` client for an HTTP protocol fault distinct from a raw
+     * transport error (#1992): a non-HTTP/invalid status line, an empty reply, a
+     * truncated body, a malformed chunked body, or an invalid/over-long framing
+     * header. A subtype of `OSError` (urllib `URLError` ⊂ `OSError` style), so
+     * `except HTTPError` selects just the protocol faults while `except OSError`
+     * and `except Exception` still catch them, alongside the socket-level
+     * connect/DNS/read failures that also raise `OSError`. */
+    ZAP_EXC_HTTP_ERROR = 33,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1310,16 +1318,19 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_VALUE_ERROR: case ZAP_EXC_TYPE_ERROR: case ZAP_EXC_LOOKUP_ERROR:
     case ZAP_EXC_ARITHMETIC_ERROR: case ZAP_EXC_RUNTIME_ERROR:
     case ZAP_EXC_STOP_ITERATION: case ZAP_EXC_EXCEPTION_GROUP:
-    case ZAP_EXC_SCOPE_TIMEOUT: case ZAP_EXC_TIMEOUT_ERROR:
+    case ZAP_EXC_SCOPE_TIMEOUT:
     case ZAP_EXC_ASSERTION_ERROR: case ZAP_EXC_EOF_ERROR:
     case ZAP_EXC_MEMORY_ERROR: case ZAP_EXC_OS_ERROR:
     case ZAP_EXC_NULL_REFERENCE_ERROR: case ZAP_EXC_ATTRIBUTE_ERROR:
     case ZAP_EXC_ZLIB_ERROR:
         return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
+    /* TimeoutError ⊂ OSError (CPython parity; socket.timeout is an alias) and the
+     * HTTP protocol error + response-size cap live under OSError too (#1992). */
     case ZAP_EXC_FILE_NOT_FOUND_ERROR: case ZAP_EXC_RESPONSE_TOO_LARGE_ERROR:
     case ZAP_EXC_FILE_EXISTS_ERROR: case ZAP_EXC_PERMISSION_ERROR:
     case ZAP_EXC_IS_A_DIRECTORY_ERROR: case ZAP_EXC_NOT_A_DIRECTORY_ERROR:
+    case ZAP_EXC_TIMEOUT_ERROR: case ZAP_EXC_HTTP_ERROR:
         return ZAP_EXC_OS_ERROR;
     case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR: return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;

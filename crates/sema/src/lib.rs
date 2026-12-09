@@ -1152,6 +1152,7 @@ const BUILTINS: &[&str] = &[
     "IsADirectoryError",
     "NotADirectoryError",
     "ResponseTooLargeError",
+    "HTTPError",
     "NullReferenceError",
     "RegexError",
     "AttributeError",
@@ -1213,6 +1214,7 @@ fn is_os_error_type(name: &str) -> bool {
             | "IsADirectoryError"
             | "NotADirectoryError"
             | "ResponseTooLargeError"
+            | "HTTPError"
     )
 }
 
@@ -1246,6 +1248,7 @@ fn is_exception_type(name: &str) -> bool {
             | "IsADirectoryError"
             | "NotADirectoryError"
             | "ResponseTooLargeError"
+            | "HTTPError"
             | "NullReferenceError"
             | "RegexError"
             | "AttributeError"
