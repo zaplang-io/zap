@@ -45,7 +45,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         "default_rng" => {
             check_seam_arity(checker, "random", method, args.len(), 0, 1, span);
-            for arg in args {
+            for arg in args
+                .iter()
+                .filter(|arg| !matches!(arg.value, zapc_syntax::ast::Expr::None(_)))
+            {
                 require_type(checker, method, arg, fits_i64, "an integer that fits int64");
             }
             return Some(generator_ty());
@@ -324,7 +327,9 @@ fn check_seed(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
 
 /// Whether the call carries a `size=` keyword (array form) vs a scalar draw.
 fn has_size(args: &[Arg]) -> bool {
-    args.iter().any(|a| a.name.as_deref() == Some("size"))
+    args.iter().any(|a| {
+        a.name.as_deref() == Some("size") && !matches!(a.value, zapc_syntax::ast::Expr::None(_))
+    })
 }
 
 /// The NumPy `Generator` surface. Infers every argument (type-checking them),
@@ -348,6 +353,11 @@ fn check_numpy(
                         format!("random.{method} got multiple values for '{name}'"),
                         arg.span,
                     );
+                }
+                if matches!(name, "size" | "p")
+                    && matches!(arg.value, zapc_syntax::ast::Expr::None(_))
+                {
+                    continue;
                 }
                 match name {
                     "size" => require_type(

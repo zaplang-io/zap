@@ -568,6 +568,24 @@ def c12_main():
     print("choiceC", str(chC[0]), str(chC[1]), str(chC[7]))  # 3 2 3
     print("choiceScalar", str(random.choice(random.default_rng(42), 100)))  # 8
 
+    auto explicit_default = random.default_rng(42)
+    auto implicit_default = random.default_rng(42)
+    float64 no_size = random.normal(explicit_default, size=None)
+    int64 no_weights = random.choice(explicit_default, 100, p=None, size=None)
+    auto no_weights_array = random.choice(explicit_default, 100, size=(2, 2), p=None)
+    float64 baseline = random.normal(implicit_default)
+    int64 baseline_choice = random.choice(implicit_default, 100)
+    auto baseline_array = random.choice(implicit_default, 100, size=(2, 2))
+    auto entropy = random.random(random.default_rng(seed=None))
+    bool same_array = no_weights_array[0, 0] == baseline_array[0, 0] and no_weights_array[0, 1] == baseline_array[0, 1] and no_weights_array[1, 0] == baseline_array[1, 0] and no_weights_array[1, 1] == baseline_array[1, 1]
+    print(
+        "rng None defaults",
+        no_size == baseline,
+        no_weights == baseline_choice,
+        same_array,
+        entropy >= 0.0 and entropy < 1.0,
+    )
+
     # shuffle (in place) / permutation (int -> shuffled arange). Both are the
     # same random_interval Fisher-Yates over arange(10), so both give 5 6 ... 8.
     auto sh = array[i64]([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])

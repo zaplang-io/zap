@@ -2183,9 +2183,10 @@ operations are free functions on the handle rather than methods: `random.random
 `random.normal(g, loc=…, scale=…)` / `standard_normal(g)`, `exponential` /
 `standard_exponential`, `gamma` / `standard_gamma`, `beta`, `poisson(g, lam)`,
 `binomial(g, n, p)`, `choice(g, n, replace=…, p=…)` (over an int population),
-`shuffle(g, a)` (in place), and `permutation(g, x)`. A draw is a scalar unless a
-`size=` keyword is given — an int for a 1-D array or a tuple for an N-D array
-(row-major draw order). The distributions follow NumPy's exact algorithms
+`shuffle(g, a)` (in place), and `permutation(g, x)`. Omitted values and explicit
+`None` select the defaults for `default_rng`'s seed (entropy), draw size (scalar),
+and `choice` probabilities (uniform). An integer size produces a 1-D array and
+a tuple size produces an N-D array in row-major draw order (#2363). The distributions follow NumPy's exact algorithms
 (Lemire-bounded integers, 256-region ziggurat for normal/exponential, PTRS/BTPE
 for poisson/binomial, Floyd sampling for `choice`), with the ziggurat tables
 vendored from NumPy (BSD-3).

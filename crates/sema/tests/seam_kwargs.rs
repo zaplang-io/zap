@@ -4597,3 +4597,29 @@ fn fft_binds_real_hermitian_and_shift_calls() {
         assert_code(&fft_program(call), code);
     }
 }
+
+#[test]
+fn random_generator_explicit_none_uses_optional_defaults() {
+    assert_ok(&prog(concat!(
+        "    auto g = random.default_rng(seed=None)\n",
+        "    float64 draw = random.normal(g, size=None)\n",
+        "    float64 uniform = random.random(g, size=None)\n",
+        "    int64 integer = random.integers(g, 0, 10, size=None)\n",
+        "    int64 pick = random.choice(g, 10, p=None, size=None)\n",
+        "    auto picks = random.choice(g, 10, size=(2, 3), p=None)\n",
+    )));
+    for (call, code) in [
+        ("random.normal(g, size=None, size=2)", "ZAP4023"),
+        ("random.choice(g, 10, p=None, p=None)", "ZAP4023"),
+        ("random.choice(g, 10, p=0.5)", "ZAP4024"),
+        ("random.normal(g, size=\"large\")", "ZAP4024"),
+        ("random.integers(g, 0, 10, endpoint=None)", "ZAP4024"),
+    ] {
+        assert_code(
+            &prog(&format!(
+                "    auto g = random.default_rng(42)\n    auto draw = {call}\n"
+            )),
+            code,
+        );
+    }
+}

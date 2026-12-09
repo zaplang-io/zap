@@ -17,6 +17,10 @@ selection in D-0189. Zap's module-level generator and each
 within a Zap version. CPython uses Mersenne Twister. The separate NumPy-style
 PCG64 stream uses the existing `default_rng(seed)` API.
 
+The PCG64 surface treats explicit `None` the same as omission for
+`default_rng(seed=None)`, scalar draws with `size=None`, and uniform
+`choice` probabilities with `p=None` (#2363).
+
 ## Seeds and state
 
 `seed(a=None)` accepts booleans, signed and unsigned integers, `bigint`, real
