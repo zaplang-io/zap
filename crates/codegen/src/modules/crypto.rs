@@ -46,6 +46,27 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_crypto_hash_name", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_hash_digest_size", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_crypto_hash_block_size", &[p.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_crypto_evp_hash_open",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_crypto_evp_hash_close", &[p.into()], None);
+    cg.declare_rt("zap_crypto_evp_hash_copy", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_evp_hash_update", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_crypto_evp_hash_digest", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_evp_hash_hexdigest", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_evp_hash_name", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_evp_hash_digest_size",
+        &[p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_evp_hash_block_size",
+        &[p.into()],
+        Some(i.into()),
+    );
     // HMAC: (key, msg) -> hex digest.
     cg.declare_rt(
         "zap_crypto_hmac_sha256",

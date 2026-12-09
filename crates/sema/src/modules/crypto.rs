@@ -62,6 +62,15 @@ use super::{expect_argc, ModuleCheck, ModuleConst};
 use crate::{assignable, expr_span, Checker, CryptoCtxKind, Ty};
 
 const HASH_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::Hash);
+pub(crate) const SCOPED_HASH_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::ScopedHash);
+pub(crate) const HASH_SCOPE: Ty = Ty::CryptoCtx(CryptoCtxKind::HashScope);
+
+pub(crate) fn is_hash(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::CryptoCtx(CryptoCtxKind::Hash | CryptoCtxKind::ScopedHash)
+    )
+}
 
 /// The opaque streaming-HMAC context handle type `crypto.hmac_new` returns and
 /// `hmac_update` / `hmac_digest` / `hmac_hexdigest` consume (#1942).
@@ -142,7 +151,8 @@ fn expect_int(checker: &mut Checker, func: &str, arg: &Arg) {
 /// argument only when an earlier error already prevents compilation.
 fn expect_context(checker: &mut Checker, func: &str, arg: &Arg, expected: &Ty) {
     let t = checker.infer(&arg.value);
-    if &t != expected && (t != Ty::Unknown || checker.errors.is_empty()) {
+    let valid = &t == expected || (*expected == HASH_CTX && is_hash(&t));
+    if !valid && (t != Ty::Unknown || checker.errors.is_empty()) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
@@ -163,7 +173,30 @@ pub(crate) fn hash_attr(name: &str) -> Option<Ty> {
     }
 }
 
-pub(crate) fn check_hash_method(checker: &mut Checker, name: &str, args: &[Arg], span: Span) -> Ty {
+fn require_hash_scope(checker: &mut Checker, span: Span) -> Ty {
+    if checker.with_head != Some(span) {
+        checker.error(
+            ErrorCode::ZAP5128,
+            "a scoped hash must be opened directly in a with statement",
+            span,
+        );
+    } else if checker.in_generator {
+        checker.error(
+            ErrorCode::ZAP5128,
+            "a generator can be abandoned at a yield and cannot own a scoped hash",
+            span,
+        );
+    }
+    HASH_SCOPE
+}
+
+pub(crate) fn check_hash_method(
+    checker: &mut Checker,
+    receiver: &Ty,
+    name: &str,
+    args: &[Arg],
+    span: Span,
+) -> Ty {
     match name {
         "update" => {
             let params = zapc_syntax::seam_sigs::seam_method_params("Hash", name)
@@ -181,6 +214,7 @@ pub(crate) fn check_hash_method(checker: &mut Checker, name: &str, args: &[Arg],
             match name {
                 "digest" => Ty::Bytes,
                 "hexdigest" => Ty::Str,
+                "copy" if *receiver == SCOPED_HASH_CTX => require_hash_scope(checker, span),
                 _ => HASH_CTX,
             }
         }
@@ -251,13 +285,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(HASH_CTX)
         }
         // Streaming: crypto.<algo>_new() -> an opaque hash context.
-        "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new" => {
+        "sha256_new" | "sha512_new" | "sha1_new" | "md5_new" | "sha384_new" | "sha224_new"
+        | "sha3_256_new" | "sha3_512_new" | "blake2b_new" | "blake2s_new" => {
             if let [data] = args {
                 expect_digest_data(checker, method, data);
             } else {
                 super::expect_argc_range(checker, "crypto", method, args, 0, 1, span);
             }
-            Some(HASH_CTX)
+            Some(match method {
+                "sha3_256_new" | "sha3_512_new" | "blake2b_new" | "blake2s_new" => {
+                    require_hash_scope(checker, span)
+                }
+                _ => HASH_CTX,
+            })
         }
         // crypto.update(handle, data): feed more input into a streaming handle.
         "update" => {

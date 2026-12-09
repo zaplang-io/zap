@@ -185,8 +185,10 @@ runtime-symbol result table feeds shared call emission for all crypto methods;
 unknown entries fail lowering. Count coercion precedes the shared emitter.
 `tests/golden/crypto_byte_results.zap` checks binary operations and known answers.
 
-Streaming hash contexts (#1933) have a nominal reference type in ZIR. Their
-tagged, pointer-free state lives in the runtime's GC-managed atomic allocation.
+Streaming hash contexts have nominal reference types in ZIR. The portable
+digests (#1933) store their state in a tagged GC-managed atomic allocation.
+The scoped OpenSSL digests (#795) use an atomic wrapper around a C-owned
+`EVP_MD_CTX` and release it through the same exit paths as a `with` manager.
 The hash and CRC32C seams share lowering for bytearray snapshots and bytesview
 windows. File hashing uses the platform's binary file mode and a bounded
 scratch buffer.

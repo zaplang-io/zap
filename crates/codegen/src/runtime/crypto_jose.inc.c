@@ -1181,11 +1181,9 @@ int64_t zap_crypto_ed25519_verify(void *pem, void *msg, void *sig) {
  * Unlike the SHA-1/2 + MD5 core above (self-contained FIPS/RFC C), SHA-3 and
  * BLAKE2 are taken from OpenSSL's `EVP_Digest` (both present in OpenSSL
  * 1.1.1+/3.x, already linked) rather than hand-porting Keccak / BLAKE2 — a
- * deliberate trade recorded in D-0133. One-shot only in this cut: the streaming
- * handle model stores a pointer-free context inline in a GC buffer, which an
- * opaque `EVP_MD_CTX*` cannot do without a finalizer, and there is no consumer
- * for streaming SHA-3/BLAKE2 yet. BLAKE2b defaults to 512-bit and BLAKE2s to
- * 256-bit output, matching Python hashlib.blake2b/blake2s defaults. */
+ * deliberate trade recorded in D-0133. Streaming contexts own an EVP_MD_CTX
+ * for the duration of a with statement (#795). BLAKE2b defaults to 512-bit
+ * and BLAKE2s to 256-bit output, matching Python hashlib.blake2b/blake2s. */
 static void *zap_crypto_evp_oneshot_hex(const EVP_MD *md, void *data) {
     const ZapStr *d = (const ZapStr *)data;
     unsigned char out[EVP_MAX_MD_SIZE];
@@ -1214,6 +1212,152 @@ void *zap_crypto_blake2b(void *data) {
 }
 void *zap_crypto_blake2s(void *data) {
     return zap_crypto_evp_oneshot_hex(EVP_blake2s256(), data);
+}
+
+#define ZAP_CRYPTO_EVP_HASH_TAG UINT64_C(0x5a41504845565001)
+
+static const struct {
+    const char *name;
+    const EVP_MD *(*method)(void);
+} zap_crypto_evp_hash_algorithms[] = {
+    {"sha3_256", EVP_sha3_256},
+    {"sha3_512", EVP_sha3_512},
+    {"blake2b", EVP_blake2b512},
+    {"blake2s", EVP_blake2s256},
+};
+
+/* The GC moves this atomic wrapper as bytes. Its pointers refer only to C
+ * objects. Close clears the context before releasing it so aliases cannot
+ * access freed OpenSSL memory. Each live context belongs to one coroutine. */
+typedef struct {
+    uint64_t tag;
+    EVP_MD_CTX *ctx;
+    const void *owner;
+    size_t algorithm;
+} ZapEvpHash;
+
+static const void *zap_crypto_evp_hash_owner(void) {
+    M **slot = zap_cur_m_slot();
+    M *m = *slot;
+    return (m && m->current) ? (const void *)m->current : (const void *)slot;
+}
+
+static _Noreturn void zap_crypto_evp_hash_error(int64_t type, const char *message) {
+    zap_panic_typed(type, zap_crypto_cstr(message));
+    abort();
+}
+
+static ZapEvpHash *zap_crypto_evp_hash_live(void *handle) {
+    ZapEvpHash *hash = zap_crypto_context_payload(handle, sizeof(*hash), ZAP_CRYPTO_EVP_HASH_TAG);
+    if (hash->owner != zap_crypto_evp_hash_owner() || !hash->ctx) {
+        zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: hash is closed or belongs to another coroutine");
+    }
+    return hash;
+}
+
+static ZapStr *zap_crypto_evp_hash_wrap(size_t algorithm) {
+    ZapStr *handle = zap_str_alloc(sizeof(ZapEvpHash));
+    ZapEvpHash *hash = (ZapEvpHash *)(void *)handle->data;
+    *hash = (ZapEvpHash){
+        .tag = ZAP_CRYPTO_EVP_HASH_TAG,
+        .owner = zap_crypto_evp_hash_owner(),
+        .algorithm = algorithm,
+    };
+    return handle;
+}
+
+static EVP_MD_CTX *zap_crypto_evp_hash_alloc(void) {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        zap_crypto_evp_hash_error(ZAP_EXC_MEMORY_ERROR, "crypto: cannot allocate hash context");
+    }
+    return ctx;
+}
+
+static EVP_MD_CTX *zap_crypto_evp_hash_snapshot(const EVP_MD_CTX *source) {
+    EVP_MD_CTX *copy = zap_crypto_evp_hash_alloc();
+    if (EVP_MD_CTX_copy_ex(copy, source) != 1) {
+        EVP_MD_CTX_free(copy);
+        zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: cannot copy hash state");
+    }
+    return copy;
+}
+
+void *zap_crypto_evp_hash_open(const ZapStr *name, const ZapStr *data) {
+    size_t count = sizeof(zap_crypto_evp_hash_algorithms) / sizeof(zap_crypto_evp_hash_algorithms[0]);
+    for (size_t i = 0; i < count; ++i) {
+        const char *candidate = zap_crypto_evp_hash_algorithms[i].name;
+        size_t len = strlen(candidate);
+        if (name->len != (int64_t)len || memcmp(name->data, candidate, len) != 0) {
+            continue;
+        }
+        ZapStr *handle = zap_crypto_evp_hash_wrap(i);
+        ZapEvpHash *hash = (ZapEvpHash *)(void *)handle->data;
+        EVP_MD_CTX *ctx = zap_crypto_evp_hash_alloc();
+        if (EVP_DigestInit_ex(ctx, zap_crypto_evp_hash_algorithms[i].method(), NULL) != 1 ||
+            EVP_DigestUpdate(ctx, data->data, (size_t)data->len) != 1) {
+            EVP_MD_CTX_free(ctx);
+            zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: cannot initialize hash");
+        }
+        hash->ctx = ctx;
+        return handle;
+    }
+    zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: unsupported scoped hash algorithm");
+}
+
+void zap_crypto_evp_hash_close(ZapStr *handle) {
+    ZapEvpHash *hash = (ZapEvpHash *)(void *)handle->data;
+    EVP_MD_CTX *ctx = hash->ctx;
+    hash->ctx = NULL;
+    EVP_MD_CTX_free(ctx);
+}
+
+void *zap_crypto_evp_hash_copy(void *handle) {
+    ZapEvpHash *source = zap_crypto_evp_hash_live(handle);
+    ZapStr *copy = zap_crypto_evp_hash_wrap(source->algorithm);
+    ZapEvpHash *hash = (ZapEvpHash *)(void *)copy->data;
+    hash->ctx = zap_crypto_evp_hash_snapshot(source->ctx);
+    return copy;
+}
+
+void zap_crypto_evp_hash_update(void *handle, const ZapStr *data) {
+    ZapEvpHash *hash = zap_crypto_evp_hash_live(handle);
+    if (EVP_DigestUpdate(hash->ctx, data->data, (size_t)data->len) != 1) {
+        zap_crypto_evp_hash_close(handle);
+        zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: cannot update hash");
+    }
+}
+
+static void *zap_crypto_evp_hash_result(void *handle, int hex) {
+    EVP_MD_CTX *copy = zap_crypto_evp_hash_snapshot(zap_crypto_evp_hash_live(handle)->ctx);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int len = 0;
+    int ok = EVP_DigestFinal_ex(copy, out, &len);
+    EVP_MD_CTX_free(copy);
+    if (ok != 1) {
+        zap_crypto_evp_hash_error(ZAP_EXC_VALUE_ERROR, "crypto: cannot finalize hash");
+    }
+    return hex ? zap_crypto_hex_str(out, len) : zap_str_new((const char *)out, len);
+}
+
+void *zap_crypto_evp_hash_digest(void *handle) {
+    return zap_crypto_evp_hash_result(handle, 0);
+}
+
+void *zap_crypto_evp_hash_hexdigest(void *handle) {
+    return zap_crypto_evp_hash_result(handle, 1);
+}
+
+void *zap_crypto_evp_hash_name(void *handle) {
+    return zap_crypto_cstr(zap_crypto_evp_hash_algorithms[zap_crypto_evp_hash_live(handle)->algorithm].name);
+}
+
+int64_t zap_crypto_evp_hash_digest_size(void *handle) {
+    return EVP_MD_CTX_size(zap_crypto_evp_hash_live(handle)->ctx);
+}
+
+int64_t zap_crypto_evp_hash_block_size(void *handle) {
+    return EVP_MD_CTX_block_size(zap_crypto_evp_hash_live(handle)->ctx);
 }
 
 /* SHAKE lengths are counted in bytes before hex encoding. Bound the one-shot

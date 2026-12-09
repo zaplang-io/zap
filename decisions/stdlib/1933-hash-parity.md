@@ -35,8 +35,9 @@ surface from D-0056.
 Keeping object construction under `_new` preserves the one-shot return type.
 Zap omits Python's `usedforsecurity` setting because these streaming algorithms
 use Zap's portable digest implementations and have no per-call backend policy
-setting. The digest parameters accept keywords. SHA-3 and BLAKE2 streaming
-support is tracked by #795.
+setting. The digest parameters accept keywords. The scope-bound streaming
+constructors for SHA3-256/512 and BLAKE2b/s are specified in
+[the #795 decision](795-scoped-digests.md).
 
 ## One-shot SHA-3 and SHAKE
 
@@ -53,7 +54,8 @@ allocate the temporary digest buffer raises `MemoryError`.
 names match ASCII case-insensitively. An unsupported name raises `ValueError`.
 `crypto.algorithms_available` and `crypto.algorithms_guaranteed` each return
 a fresh `set[str]` of canonical lowercase names. Both report the same portable
-constructor set. They grow when more streaming constructors are supported.
+constructor set. They grow when more algorithms are available through
+`crypto.new`.
 
 `crypto.file_digest(path, digest)` accepts a filesystem path and a streaming
 algorithm name. It opens the path in binary mode, updates in bounded chunks,

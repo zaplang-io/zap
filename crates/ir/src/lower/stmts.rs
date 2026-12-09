@@ -1514,29 +1514,35 @@ impl<'a> FnLower<'a> {
                  protocol (`__enter__`/`__exit__`); a tuple is not a context manager",
             ));
         }
-        let name = self.ctx.names[sid as usize].clone();
-        let enter_m = format!("{}__{}", name, "__enter__");
-        let exit_m = format!("{}__{}", name, "__exit__");
-        let Some((_p, enter_ret)) = self.sigs.get(&enter_m).cloned() else {
-            return Err(err(format!(
-                "type '{name}' is not a context manager: define '__enter__(self)' \
-                 and '__exit__(self)' (I#185)"
-            )));
+        let (entered, enter_ret, exit_m, field_exits) = if sid == self.ctx.scoped_hash_ctx_sid {
+            // The scope head opens the context. Its cleanup uses the same
+            // exit paths as a user-defined context manager.
+            (
+                mgr,
+                mty,
+                "zap_crypto_evp_hash_close".to_string(),
+                Vec::new(),
+            )
+        } else {
+            let name = &self.ctx.names[sid as usize];
+            let enter_m = format!("{name}____enter__");
+            let exit_m = format!("{name}____exit__");
+            let Some((_p, enter_ret)) = self.sigs.get(&enter_m).cloned() else {
+                return Err(err(format!(
+                    "type '{name}' is not a context manager: define '__enter__(self)' \
+                     and '__exit__(self)' (I#185)"
+                )));
+            };
+            if !self.sigs.contains_key(&exit_m) {
+                return Err(err(format!(
+                    "context manager '{name}' defines '__enter__' but not '__exit__' (I#185)"
+                )));
+            }
+
+            let entered = self.new_value(enter_ret);
+            self.throwing_call(Some(entered), &enter_m, vec![mgr]);
+            (entered, enter_ret, exit_m, self.ctx.scoped_field_exits(sid))
         };
-        if !self.sigs.contains_key(&exit_m) {
-            return Err(err(format!(
-                "context manager '{name}' defines '__enter__' but not '__exit__' (I#185)"
-            )));
-        }
-
-        // `@scoped` owned-field teardown (#876, D-0159): the owner's `__exit__`
-        // runs first, then each owned `@scoped` field's `__exit__` in reverse
-        // declaration order. Empty for every manager that owns no `@scoped` field.
-        let field_exits = self.ctx.scoped_field_exits(sid);
-
-        // `NAME = mgr.__enter__()` on entry (result discarded without `as`).
-        let entered = self.new_value(enter_ret);
-        self.throwing_call(Some(entered), &enter_m, vec![mgr]);
         if let Some(alias) = &item.alias {
             let slot = self.alloca(enter_ret);
             self.store(slot, entered);
@@ -1547,12 +1553,14 @@ impl<'a> FnLower<'a> {
         let after = self.new_block();
 
         // Body: calls unwind to `lp`; an early exit runs `__exit__` via the stack.
+        let unwind_depth = self.landing_pads.len();
         self.landing_pads.push(lp);
         self.cleanups.push(Cleanup::WithExit {
             mgr,
             mgr_sid: sid,
             exit_fn: exit_m.clone(),
             field_exits: field_exits.clone(),
+            unwind_depth,
         });
         self.push_scope();
         self.lower_with_items(items, body, idx + 1)?;
@@ -1563,8 +1571,7 @@ impl<'a> FnLower<'a> {
         // Normal fall-through: run `__exit__`, the `@scoped` field drop-glue, then
         // continue past the `with`.
         if !self.terminated() {
-            self.throwing_call(None, &exit_m, vec![mgr]);
-            self.emit_scoped_field_teardown(mgr, sid, &field_exits);
+            self.emit_with_exit(mgr, sid, &exit_m, &field_exits);
             self.ensure_br(after);
         }
 
@@ -1581,8 +1588,7 @@ impl<'a> FnLower<'a> {
         let exc = self.new_value(Ty::Ptr);
         self.emit(Inst::LandingPad { dest: exc });
         self.emit_end_catch();
-        self.throwing_call(None, &exit_m, vec![mgr]);
-        self.emit_scoped_field_teardown(mgr, sid, &field_exits);
+        self.emit_with_exit(mgr, sid, &exit_m, &field_exits);
         if !self.terminated() {
             self.throwing_call(None, "zap_raise", vec![exc]);
             if !self.terminated() {
@@ -2122,13 +2128,17 @@ impl<'a> FnLower<'a> {
         let after = self.new_block();
 
         // --- protected body: calls unwind to `lp` ---
+        let unwind_depth = self.landing_pads.len();
         self.landing_pads.push(lp);
         // Register `finally` as a cleanup so an early `return`/`break`/`continue`
         // inside the body runs it before jumping (I#185, D-0069 — the gap I#22
         // deferred). The unwind and normal paths emit `finally` explicitly below.
         let has_finally_cleanup = finally.is_some();
         if let Some(f) = finally {
-            self.cleanups.push(Cleanup::Finally(f.clone()));
+            self.cleanups.push(Cleanup::Finally {
+                block: f.clone(),
+                unwind_depth,
+            });
         }
         self.push_scope();
         for st in &body.stmts {
@@ -2243,7 +2253,10 @@ impl<'a> FnLower<'a> {
             self.landing_pads.push(handler_lp);
             let cleanup_depth = self.cleanups.len();
             if let Some(f) = finally {
-                self.cleanups.push(Cleanup::Finally(f.clone()));
+                self.cleanups.push(Cleanup::Finally {
+                    block: f.clone(),
+                    unwind_depth,
+                });
             }
             self.cleanups.push(Cleanup::EndCatch);
             // Make the caught exception the active one for the duration of this
@@ -2403,11 +2416,15 @@ impl<'a> FnLower<'a> {
             // `finally` (if any) then `end_catch` as cleanups so an early
             // `return`/`break`/`continue` runs `end_catch` first, then `finally`
             // — the single `begin_catch` is closed exactly once on every exit.
+            let unwind_depth = self.landing_pads.len();
             let handler_lp = self.new_block();
             self.landing_pads.push(handler_lp);
             let cleanup_depth = self.cleanups.len();
             if let Some(f) = finally {
-                self.cleanups.push(Cleanup::Finally(f.clone()));
+                self.cleanups.push(Cleanup::Finally {
+                    block: f.clone(),
+                    unwind_depth,
+                });
             }
             self.cleanups.push(Cleanup::EndCatch);
             // The matched sub-group is the active exception for the handler, so a
