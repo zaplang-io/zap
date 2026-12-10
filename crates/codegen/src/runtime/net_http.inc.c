@@ -182,6 +182,15 @@ static void zap_net_check_buffer_size(int64_t n) {
     }
 }
 
+/* #1984: the effective per-park timeout composing two ms budgets where 0 means
+ * "no timeout" (the nearer deadline wins, but a 0 never shortens the other). Used
+ * to combine `set_timeout` (accept/send/recv) with `set_read_timeout` (recv). */
+static int64_t zap_net_timeout_min(int64_t a, int64_t b) {
+    if (a <= 0) return b;
+    if (b <= 0) return a;
+    return a < b ? a : b;
+}
+
 /* NUL-terminated malloc copy of a ZapStr's bytes (host/port/URL parsing). The
  * caller frees. Returns NULL only on allocation failure. */
 static char *zap_net_dupz(const ZapStr *s) {
@@ -527,6 +536,10 @@ static int64_t zap_conn_read_deadline_ms(void *c_);
  * plaintext OR a TLS connection (a read-only address query never touches the
  * stream, so it is safe on TLS — unlike recv/send/close). */
 static zap_fd_t zap_conn_fd(void *c_);
+/* Store / read the unified operation timeout (#1984) on either connection flavor,
+ * dispatching on the transport tag — the set_read_timeout twins for set_timeout. */
+static void zap_conn_set_timeout(void *c_, int64_t ms);
+static int64_t zap_conn_timeout(void *c_);
 
 /* ---- socket handle -------------------------------------------------------- *
  * A listener or connection. `pd` is the netpoller descriptor (plain malloc
@@ -563,6 +576,12 @@ typedef struct {
      * that field. Unused on POSIX (per-knob setsockopt options instead). */
     int64_t ka_idle_ms;
     int64_t ka_intvl_ms;
+    /* Unified operation timeout in ms set via `net.set_timeout` (#1984): bounds
+     * accept, send AND recv (Python's settimeout), unlike `read_timeout_ms`
+     * which is read-only. 0 = none (the default; Zap keeps the park-forever
+     * meaning — it does NOT adopt Python's 0 = non-blocking, since calls park
+     * only the calling coroutine). Appended at the tail, like `family`. */
+    int64_t timeout_ms;
 } ZapSock;
 
 static const ZapTypeDesc zap_desc_sock = {(int64_t)sizeof(ZapSock), ZAP_TD_ATOMIC, 0, NULL};
@@ -581,6 +600,7 @@ static ZapSock *zap_sock_wrap(zap_fd_t fd) {
     s->family = AF_UNSPEC;   /* ATOMIC objects are not zeroed; init explicitly. */
     s->ka_idle_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
     s->ka_intvl_ms = 0;      /* ATOMIC objects are not zeroed; init explicitly. */
+    s->timeout_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
     return s;
 }
 
@@ -865,6 +885,7 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
             s->read_timeout_ms = 0; s->read_deadline_ms = 0;
             s->family = AF_UNSPEC;
             s->ka_idle_ms = 0; s->ka_intvl_ms = 0;
+            s->timeout_ms = 0;
             return s;
         }
         if (pd) zap_netpoll_close(pd);
@@ -885,6 +906,23 @@ static void *zap_net_connect_impl(void *host_, int64_t port, int64_t deadline_ns
 
 void *zap_net_connect(void *host_, int64_t port) {
     return zap_net_connect_impl(host_, port, 0, 0);
+}
+
+/* net.connect(host, port, timeout_ms=0) (#1984): a hostname dial with an optional
+ * RELATIVE timeout in ms (0 = none). A positive `timeout_ms` is turned into one
+ * absolute monotonic-ns deadline covering resolution + every address attempt,
+ * then dialed via the same bounded path as net.connect_deadline — so a dial that
+ * cannot complete in time raises a catchable TimeoutError. A negative timeout is
+ * a ValueError. `zap_net_connect` (2-arg, unbounded) stays for the TLS dial. */
+void *zap_net_connect_timeout(void *host_, int64_t port, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: connect timeout must be non-negative",
+                                    sizeof("net: connect timeout must be non-negative") - 1));
+        return NULL;
+    }
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    return zap_net_connect_impl(host_, port, deadline_ns, 0);
 }
 
 void *zap_net_connect_ip_deadline(void *ip_, int64_t port, int64_t deadline_ns) {
@@ -912,6 +950,10 @@ void *zap_net_accept(void *l_) {
     ZapSock *l = (ZapSock *)l_;
     zap_fd_t lfd = l->fd;
     void *lpd = l->pd;
+    /* #1984: bound the wait by the listener's timeout (set_timeout, composed with
+     * any set_read_timeout). 0 = none (park forever, the pre-#1984 behaviour). A
+     * timed-out park raises TimeoutError instead of waiting silently. */
+    int64_t accept_timeout = zap_net_timeout_min(l->timeout_ms, l->read_timeout_ms);
     for (;;) {
         zap_check_cancel();
         zap_fd_t cfd = accept(lfd, NULL, NULL);
@@ -923,7 +965,12 @@ void *zap_net_accept(void *l_) {
             continue;
         }
         if (ZAP_SOCK_WOULDBLOCK(e)) {
-            int status = zap_sock_park(lfd, lpd, ZAP_POLL_READ, 0);
+            int status = zap_sock_park(lfd, lpd, ZAP_POLL_READ, accept_timeout);
+            if (status == -2 || status == -3) {
+                /* -2 = timeout -> TimeoutError; -3 = scope cancellation. */
+                zap_io_panic(status, "net: accept timed out");
+                return NULL;
+            }
             if (status < 0) {
                 zap_io_panic(status, "net: accept on a closed listener");
                 return NULL;
@@ -943,7 +990,9 @@ void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
     ZapSock *c = (ZapSock *)c_;
     zap_fd_t fd = c->fd;
     void *pd = c->pd;
-    int64_t timeout_ms = c->read_timeout_ms;
+    /* #1984: compose the read-specific timeout with the unified set_timeout
+     * (nearer nonzero wins); 0 on both = park forever (unchanged). */
+    int64_t timeout_ms = zap_net_timeout_min(c->read_timeout_ms, c->timeout_ms);
     /* Whole-operation read deadline (I#567): one absolute deadline for this recv,
      * composed with the per-park timeout at each park. 0 = none (unchanged). */
     int64_t whole_deadline_ns =
@@ -999,7 +1048,8 @@ void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
  * suppresses SIGPIPE on a peer close (the #77 signal subsystem is left alone).
  * `data` is malloc scratch, so it survives the parks. Returns bytes written, or
  * -1 on a hard error. */
-static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t len) {
+static ssize_t zap_sock_send_all_timeout(zap_fd_t fd, void *pd, const char *data, size_t len,
+                                         int64_t timeout_ms) {
     size_t off = 0;
     int initial = zap_io_status(pd, 0);
     if (initial) return initial;
@@ -1017,13 +1067,22 @@ static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t
             continue;
         }
         if (ZAP_SOCK_WOULDBLOCK(e)) {
-            int status = zap_sock_park(fd, pd, ZAP_POLL_WRITE, 0);
+            /* #1984: bound the write-readiness park by `timeout_ms` (0 = forever).
+             * A timed-out park returns -2, which the caller turns into a
+             * TimeoutError — Python's settimeout bounds send too. */
+            int status = zap_sock_park(fd, pd, ZAP_POLL_WRITE, timeout_ms);
             if (status < 0) return status;
             continue;
         }
         return -1;
     }
     return (ssize_t)off;
+}
+
+/* The original unbounded send-all (0 = park forever). Kept so the http/TLS write
+ * paths that do their own deadline handling are unchanged. */
+static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t len) {
+    return zap_sock_send_all_timeout(fd, pd, data, len, 0);
 }
 
 /* net.send(conn, data) -> int64 bytes written. Copies the payload to malloc
@@ -1045,7 +1104,9 @@ int64_t zap_net_send(void *c_, void *data_) {
     if (len > 0) {
         memcpy(scratch, data->data, len);
     }
-    ssize_t w = zap_sock_send_all(fd, pd, scratch, len);
+    /* #1984: net.send honors set_timeout (composed with set_read_timeout is
+     * read-only, so just the unified timeout here). */
+    ssize_t w = zap_sock_send_all_timeout(fd, pd, scratch, len, c->timeout_ms);
     free(scratch);
     if (w < 0) {
         zap_io_panic((int)w, "net: send failed");
@@ -1250,6 +1311,25 @@ void zap_net_set_read_deadline(void *s_, int64_t ms) {
     }
     zap_conn_set_read_deadline(s_, ms);
 }
+
+/* net.set_timeout(sock, ms) (ticket #1984): the unified operation timeout —
+ * Python's settimeout. Unlike set_read_timeout (reads only), it bounds accept,
+ * send AND recv. `ms == 0` restores the default (no timeout). A negative `ms` is
+ * a ValueError. It composes with set_read_timeout on recv (each park waits the
+ * nearer of the two). Zap keeps 0 = "no timeout"; it does NOT adopt Python's
+ * 0 = non-blocking (calls park only the calling coroutine). Cross-transport. */
+void zap_net_set_timeout(void *s_, int64_t ms) {
+    if (ms < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: timeout must be non-negative",
+                                    sizeof("net: timeout must be non-negative") - 1));
+        return;
+    }
+    zap_conn_set_timeout(s_, ms);
+}
+
+/* net.get_timeout(sock) -> int64 ms (0 = none). The set_timeout getter (#1984). */
+int64_t zap_net_get_timeout(void *s_) { return zap_conn_timeout(s_); }
 
 /* ===========================================================================
  * net: UDP datagram sockets (ticket #991, epic #985). A connectionless
@@ -1913,6 +1993,7 @@ void *zap_net_connect_unix(void *path_) {
     s->family = AF_UNIX;
     s->ka_idle_ms = 0;
     s->ka_intvl_ms = 0;
+    s->timeout_ms = 0;
     return s;
 }
 

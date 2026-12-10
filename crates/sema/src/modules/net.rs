@@ -167,9 +167,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Text, Int]);
             LISTENER
         }
-        // net.connect(host, port) -> connection handle.
+        // net.connect(host, port, timeout_ms=0) -> connection handle. `timeout_ms`
+        // (#1984) is an optional relative dial timeout in ms (0 = none); it is an
+        // optional-trailing keyword (SeamDefault::Int("0")), so the lowering
+        // synthesizes 0 when omitted.
         "connect" => {
-            check_sig(checker, method, args, span, &[Text, Int]);
+            check_sig_opt(checker, method, args, span, &[Text, Int, Int], 2);
             SOCKET
         }
         // net.connect_ip_deadline(ip, port, deadline_ns) -> connection handle.
@@ -221,6 +224,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "set_deadline_ns" | "set_read_timeout" | "set_read_deadline" => {
             check_sig(checker, method, args, span, &[Conn, Int]);
             Ty::Unit
+        }
+        // net.set_timeout(sock, ms) (#1984): the unified operation timeout (bounds
+        // accept, send, recv — Python's settimeout). 0 = none. Cross-transport.
+        "set_timeout" => {
+            check_sig(checker, method, args, span, &[Conn, Int]);
+            Ty::Unit
+        }
+        // net.get_timeout(sock) -> int64 ms (0 = none). Infallible.
+        "get_timeout" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Int64
         }
         // `close` is a reserved keyword (channel close); a socket close is spelled
         // `net.close_conn` / `net.close_listener` (both close any socket handle).

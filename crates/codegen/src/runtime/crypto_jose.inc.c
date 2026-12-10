@@ -1848,6 +1848,7 @@ typedef struct {
     void *pd;
     int64_t read_timeout_ms;  /* I#556: per-park TLS read deadline (0 = none). */
     int64_t read_deadline_ms; /* I#567: whole-op TLS read budget (0 = none). */
+    int64_t timeout_ms;       /* #1984: unified net.set_timeout budget (0 = none). */
     SSL *ssl;
     SSL_CTX *ctx;
 } ZapTls;
@@ -1904,6 +1905,26 @@ static zap_fd_t zap_conn_fd(void *c_) {
     }
 #endif
     return ((ZapSock *)c_)->fd;
+}
+
+/* #1984: store / read the unified operation timeout on either transport. */
+static void zap_conn_set_timeout(void *c_, int64_t ms) {
+#if !defined(ZAP_NO_OPENSSL)
+    if (((ZapConnHdr *)c_)->kind == ZAP_CONN_TLS) {
+        ((ZapTls *)c_)->timeout_ms = ms;
+        return;
+    }
+#endif
+    ((ZapSock *)c_)->timeout_ms = ms;
+}
+
+static int64_t zap_conn_timeout(void *c_) {
+#if !defined(ZAP_NO_OPENSSL)
+    if (((ZapConnHdr *)c_)->kind == ZAP_CONN_TLS) {
+        return ((ZapTls *)c_)->timeout_ms;
+    }
+#endif
+    return ((ZapSock *)c_)->timeout_ms;
 }
 
 /* Persistent absolute monotonic deadline shared by reads and writes. A zero
@@ -2203,6 +2224,7 @@ static void *zap_tls_dial(void *host_, int64_t port, int verify) {
     t->pd = pd;
     t->read_timeout_ms = 0;  /* ATOMIC objects are not zeroed. */
     t->read_deadline_ms = 0; /* ATOMIC objects are not zeroed. */
+    t->timeout_ms = 0;
     t->ssl = ssl;
     t->ctx = ctx;
     return t;
@@ -2217,7 +2239,7 @@ void *zap_tls_connect_resolved(void *host_, void *ip_, int64_t port, int64_t dea
     SSL *ssl = zap_tls_dial_raw_impl(host_, ip_, port, 1, deadline_ns, NULL, &ctx, &fd, &pd, NULL, 0);
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS; t->fd = fd; t->pd = pd;
-    t->read_timeout_ms = 0; t->read_deadline_ms = 0; t->ssl = ssl; t->ctx = ctx;
+    t->read_timeout_ms = 0; t->read_deadline_ms = 0; t->timeout_ms = 0; t->ssl = ssl; t->ctx = ctx;
     return t;
 }
 
@@ -2440,6 +2462,7 @@ void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port) {
     t->pd = pd;
     t->read_timeout_ms = 0;
     t->read_deadline_ms = 0;
+    t->timeout_ms = 0;
     t->ssl = ssl;
     t->ctx = ectx; /* the connection's own up-ref; close_conn's SSL_CTX_free balances it. */
     return t;
@@ -2531,7 +2554,9 @@ void *zap_tls_recv(void *t_, int64_t n) {
      * (rather than via `zap_tls_want`, which hardcodes an unbounded park and whose
      * -2 return means a protocol error) so a timed-out park is told apart from a
      * protocol error and turned into a catchable TimeoutError. */
-    int64_t timeout_ms = t->read_timeout_ms;
+    /* #1984: compose the read-specific timeout with the unified net.set_timeout
+     * (nearer nonzero wins), exactly as plaintext net.recv does. */
+    int64_t timeout_ms = zap_net_timeout_min(t->read_timeout_ms, t->timeout_ms);
     int64_t whole_deadline_ns =
         (t->read_deadline_ms > 0) ? zap_deadline_after_ms(t->read_deadline_ms) : 0;
     if (n <= 0) {
@@ -2777,6 +2802,7 @@ void *zap_tls_accept(void *l_) {
         t->pd = cpd;
         t->read_timeout_ms = 0;  /* ATOMIC objects are not zeroed. */
         t->read_deadline_ms = 0; /* ATOMIC objects are not zeroed. */
+        t->timeout_ms = 0;
         t->ssl = ssl;
         t->ctx = ctx; /* up-ref'd above; close_conn's SSL_CTX_free balances it */
         return t;

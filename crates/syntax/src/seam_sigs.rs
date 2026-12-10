@@ -812,7 +812,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // The two bounded dials use `deadline_ns` for the absolute monotonic-ns
     // budget (#1158, settling the name #559/#1138 reserved).
     ("net", "listen", &["host", "port"]),
-    ("net", "connect", &["host", "port"]),
+    ("net", "connect", &["host", "port", "timeout_ms"]),
     ("net", "connect_ip_deadline", &["ip", "port", "deadline_ns"]),
     ("net", "connect_deadline", &["host", "port", "deadline_ns"]),
     ("net", "accept", &["listener"]),
@@ -822,6 +822,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("net", "getpeername", &["sock"]),
     ("net", "getsockname", &["sock"]),
     ("net", "set_deadline_ns", &["conn", "ns"]),
+    ("net", "set_timeout", &["sock", "ms"]),
+    ("net", "get_timeout", &["sock"]),
     ("net", "set_read_timeout", &["conn", "ms"]),
     ("net", "set_read_deadline", &["conn", "ms"]),
     ("net", "close_conn", &["conn"]),
@@ -1041,9 +1043,11 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
-    // net (#2000): `recv`'s optional `peek` keyword (#1991) defaults when omitted
-    // so the per-method checker always reads the full positional list.
+    // net (#2000): optional trailing keywords default when omitted so the
+    // per-method checker always reads the full positional list. `recv`'s `peek`
+    // (#1991) and `connect`'s `timeout_ms` (#1984).
     ("net", "recv", "peek", SeamDefault::Bool(false)),
+    ("net", "connect", "timeout_ms", SeamDefault::Int("0")),
     // zlib (#2100): `level` precedes the trailing `wbits` in `compress`, so it
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.

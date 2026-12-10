@@ -197,7 +197,18 @@ fn lower(
         // wrong-element-type mismatch (regression caught by
         // `net_connect_deadline_stall`).
         "listen" => call_ret(lowerer, "zap_net_listen", a, Ty::Bytes, true),
-        "connect" => call_ret(lowerer, "zap_net_connect", a, Ty::Bytes, true),
+        // connect(host, port, timeout_ms=0) (#1984): `timeout_ms` is an optional
+        // trailing arg the seam binder leaves absent on a positional
+        // `connect(h, p)` call, so synthesize the default 0 and always lower to the
+        // 3-arg `zap_net_connect_timeout`.
+        "connect" => {
+            let mut cv = a;
+            if cv.len() == 2 {
+                let zero = lowerer.iconst(Ty::I64, 0);
+                cv.push(zero);
+            }
+            call_ret(lowerer, "zap_net_connect_timeout", cv, Ty::Bytes, true)
+        }
         "connect_ip_deadline" => {
             call_ret(lowerer, "zap_net_connect_ip_deadline", a, Ty::Bytes, true)
         }
@@ -234,6 +245,10 @@ fn lower(
             unpack_addr_tuple(lowerer, h)
         }
         // Throwing: a negative timeout raises ValueError (checked in the runtime).
+        // Throwing: a negative timeout raises ValueError (#1984).
+        "set_timeout" => call_void(lowerer, "zap_net_set_timeout", a, true),
+        // Infallible getter.
+        "get_timeout" => call_ret(lowerer, "zap_net_get_timeout", a, Ty::I64, false),
         "set_read_timeout" => call_void(lowerer, "zap_net_set_read_timeout", a, true),
         // Throwing: a negative deadline raises ValueError (checked in the runtime).
         "set_read_deadline" => call_void(lowerer, "zap_net_set_read_deadline", a, true),
