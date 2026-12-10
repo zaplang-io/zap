@@ -822,7 +822,10 @@ differs in a few places:
   `net.set_multicast_if(sock, iface)` take a numeric address for IPv4 and an
   interface **name** for IPv6 (the kernel addresses v6 membership by index),
   matching CPython's differing `IP_ADD_MEMBERSHIP` / `IPV6_JOIN_GROUP` argument
-  shapes.
+  shapes. Resolving an IPv6 interface **name** to its index is POSIX-only (it uses
+  `if_nametoindex`, which needs `iphlpapi` on Windows); the Windows build raises
+  "not supported on this platform" for that one path, while IPv4
+  interface-by-address and the default interface work everywhere.
 
 ### `os` environment and filesystem (#1776)
 

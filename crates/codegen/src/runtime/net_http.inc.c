@@ -3258,6 +3258,11 @@ static void zap_net_mcast_membership(void *sock_, void *group_, const char *ifac
             return;
         }
         if (have_iface) {
+#if defined(ZAP_PLATFORM_POSIX)
+            /* `if_nametoindex` lives in <net/if.h> and links with libc on POSIX; on
+             * Windows it needs iphlpapi, which the runtime does not link, so the
+             * IPv6 interface-by-name selection is a documented platform gap there
+             * (the default interface still works). */
             unsigned int idx = if_nametoindex(iface);
             if (idx == 0) {
                 free(gz);
@@ -3265,6 +3270,12 @@ static void zap_net_mcast_membership(void *sock_, void *group_, const char *ifac
                 return;
             }
             mreq.ipv6mr_interface = idx;
+#else
+            free(gz);
+            zap_net_panic(
+                "net: selecting an IPv6 multicast interface by name is not supported on this platform");
+            return;
+#endif
         } else {
             mreq.ipv6mr_interface = 0; /* default interface */
         }
@@ -3347,6 +3358,10 @@ void zap_net_set_multicast_if(void *sock_, void *iface_) {
             zap_net_os_panic("net: set_multicast_if failed");
         }
     } else if (s->family == AF_INET6) {
+#if defined(ZAP_PLATFORM_POSIX)
+        /* `if_nametoindex` needs iphlpapi on Windows, which the runtime does not
+         * link, so IPv6 interface selection by name is POSIX-only (see
+         * zap_net_mcast_membership). */
         unsigned int idx = if_nametoindex(iz);
         if (idx == 0) {
             zap_net_mcast_value_error("net: unknown IPv6 multicast interface name");
@@ -3356,6 +3371,10 @@ void zap_net_set_multicast_if(void *sock_, void *iface_) {
                        (socklen_t)sizeof idx) != 0) {
             zap_net_os_panic("net: set_multicast_if failed");
         }
+#else
+        zap_net_panic(
+            "net: selecting an IPv6 multicast interface by name is not supported on this platform");
+#endif
     } else {
         zap_net_mcast_value_error("net: multicast requires an IPv4/IPv6 UDP socket");
     }

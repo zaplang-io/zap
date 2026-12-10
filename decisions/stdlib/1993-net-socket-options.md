@@ -76,6 +76,12 @@ a catchable error; an out-of-range TTL or a malformed interface/group is a
 - A golden pins the deterministic round-trips (boolean options read back exactly,
   TTL and linger return what was set, `-1` after linger-off); a real multicast
   join needs a route, so it stays guarded as in #1142.
+- **Selecting an IPv6 multicast interface by name is POSIX-only.** The name→index
+  resolution uses `if_nametoindex`, which on Windows lives in `iphlpapi` (a
+  library the runtime does not link); the Windows build raises a clear "not
+  supported on this platform" for that one path (IPv4 interface-by-address and the
+  default interface still work everywhere), mirroring how `peer_cred` and the
+  keepalive tuning degrade on platforms that lack their primitive.
 - `net` remains **Experimental** (STABILITY.md §4.4). Builds on
   [stdlib/994-socket-options.md](994-socket-options.md) and the #1142 multicast
   options.
