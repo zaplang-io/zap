@@ -145,17 +145,125 @@ static ZapLogText g_log_fmt;
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 #define ZAP_LOG_DEFAULT_FMT "%(levelname)s:%(name)s:%(message)s"
 
-static const char *zap_log_levelname(int64_t level, char *scratch, size_t n) {
-    switch (level) {
-    case 10: return "DEBUG";
-    case 20: return "INFO";
-    case 30: return "WARNING";
-    case 40: return "ERROR";
-    case 50: return "CRITICAL";
-    default:
-        snprintf(scratch, n, "Level %lld", (long long)level);
-        return scratch;
+typedef struct ZapLogLevel {
+    ZapLogText name;
+    int64_t level;
+    struct ZapLogLevel *previous;
+} ZapLogLevel;
+
+static const ZapLogLevel zap_log_builtin_levels[] = {
+    {ZAP_LOG_TEXT("CRITICAL"), 50, NULL}, {ZAP_LOG_TEXT("FATAL"), 50, NULL},
+    {ZAP_LOG_TEXT("ERROR"), 40, NULL}, {ZAP_LOG_TEXT("WARNING"), 30, NULL},
+    {ZAP_LOG_TEXT("WARN"), 30, NULL}, {ZAP_LOG_TEXT("INFO"), 20, NULL},
+    {ZAP_LOG_TEXT("DEBUG"), 10, NULL}, {ZAP_LOG_TEXT("NOTSET"), 0, NULL},
+};
+#define ZAP_LOG_BUILTIN_LEVELS (sizeof zap_log_builtin_levels / sizeof *zap_log_builtin_levels)
+static ZapLogLevel *g_log_levels;
+static int64_t g_log_disable;
+
+static ZapLogText zap_log_levelname(int64_t level, char *scratch, size_t n) {
+    for (ZapLogLevel *entry = g_log_levels; entry; entry = entry->previous) {
+        if (entry->level == level) return entry->name;
     }
+    for (size_t i = 0; i < ZAP_LOG_BUILTIN_LEVELS; ++i) {
+        if (zap_log_builtin_levels[i].level == level) return zap_log_builtin_levels[i].name;
+    }
+    int len = snprintf(scratch, n, "Level %lld", (long long)level);
+    return (ZapLogText){scratch, (size_t)len};
+}
+
+static int zap_log_level_number(ZapLogText name, int64_t *level) {
+    for (ZapLogLevel *entry = g_log_levels; entry; entry = entry->previous) {
+        if (zap_log_equal(entry->name, name)) {
+            *level = entry->level;
+            return 1;
+        }
+    }
+    for (size_t i = 0; i < ZAP_LOG_BUILTIN_LEVELS; ++i) {
+        if (zap_log_equal(zap_log_builtin_levels[i].name, name)) {
+            *level = zap_log_builtin_levels[i].level;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int zap_log_enabled(int64_t level) {
+    return level > g_log_disable && level >= g_log_level;
+}
+
+void zap_logging_set_level_name(void *name) {
+    zap_np_lock(&g_log_mu);
+    int found = zap_log_level_number(zap_log_text(name), &g_log_level);
+    zap_np_unlock(&g_log_mu);
+    if (!found) zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.setLevel", "unknown level name");
+}
+
+void zap_logging_disable(int64_t level) {
+    zap_np_lock(&g_log_mu);
+    g_log_disable = level;
+    zap_np_unlock(&g_log_mu);
+}
+
+int64_t zap_logging_enabled(int64_t level) {
+    zap_np_lock(&g_log_mu);
+    int enabled = zap_log_enabled(level);
+    zap_np_unlock(&g_log_mu);
+    return enabled;
+}
+
+void *zap_logging_get_level_name(int64_t level) {
+    char scratch[64];
+    zap_np_lock(&g_log_mu);
+    ZapLogText name = zap_log_copy(zap_log_levelname(level, scratch, sizeof scratch));
+    zap_np_unlock(&g_log_mu);
+    void *result = zap_str_new(name.data, (int64_t)name.len);
+    zap_log_free(name);
+    return result;
+}
+
+void zap_logging_add_level_name(int64_t level, void *name) {
+    ZapLogLevel *entry = malloc(sizeof *entry);
+    if (!entry) {
+        perror("zap: malloc");
+        abort();
+    }
+    *entry = (ZapLogLevel){zap_log_copy(zap_log_text(name)), level, NULL};
+    zap_np_lock(&g_log_mu);
+    entry->previous = g_log_levels;
+    g_log_levels = entry;
+    zap_np_unlock(&g_log_mu);
+}
+
+void *zap_logging_level_names(void) {
+    /* Entries are immutable and live until exit. Capture the head before
+     * allocating any GC objects. */
+    zap_np_lock(&g_log_mu);
+    ZapLogLevel *head = g_log_levels;
+    zap_np_unlock(&g_log_mu);
+    void *out = zap_dict_new();
+    for (size_t i = 0; i < ZAP_LOG_BUILTIN_LEVELS; ++i) {
+        const ZapLogLevel *entry = &zap_log_builtin_levels[i];
+        void *key = zap_str_new(entry->name.data, (int64_t)entry->name.len);
+        zap_dict_set_str_i64(out, key, entry->level);
+    }
+    size_t size = 0;
+    for (ZapLogLevel *entry = head; entry; entry = entry->previous) ++size;
+    if (size) {
+        const ZapLogLevel **ordered = malloc(size * sizeof *ordered);
+        if (!ordered) {
+            perror("zap: malloc");
+            abort();
+        }
+        for (size_t i = size; i > 0; --i, head = head->previous) ordered[i - 1] = head;
+        for (size_t i = 0; i < size; ++i) {
+            const ZapLogLevel *entry = ordered[i];
+            void *key = zap_str_new(entry->name.data, (int64_t)entry->name.len);
+            zap_dict_set_str_i64(out, key, entry->level);
+        }
+        free(ordered);
+    }
+    return out;
 }
 
 static ZapLogText zap_log_time(int64_t now, char *buffer, size_t size) {
@@ -199,10 +307,7 @@ static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogTe
         if (zap_log_equal(spec.key, ZAP_LOG_TEXT("name"))) {
             value = ZAP_LOG_TEXT("root");
         } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("levelname"))) {
-            if (out) {
-                const char *name = zap_log_levelname(level, scratch, sizeof scratch);
-                value = (ZapLogText){name, strlen(name)};
-            }
+            if (out) value = zap_log_levelname(level, scratch, sizeof scratch);
         } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("asctime"))) {
             if (out) value = zap_log_time(zap_time_wall_ns(), scratch, sizeof scratch);
         } else if (!zap_log_equal(spec.key, ZAP_LOG_TEXT("message"))) {
@@ -306,7 +411,7 @@ static void zap_log_write_error(void) {
 
 void zap_logging_log(int64_t level, void *msg_) {
     zap_np_lock(&g_log_mu);
-    if (level < g_log_level) {
+    if (!zap_log_enabled(level)) {
         zap_np_unlock(&g_log_mu);
         return;
     }

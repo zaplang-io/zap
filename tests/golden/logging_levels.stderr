@@ -4,3 +4,6 @@ WARNING:root:w1
 WARNING:root:w2
 ERROR:root:e2
 CRITICAL:root:c2
+STATUS:root:custom
+WARNING:root:warning alias
+CRITICAL:root:fatal alias

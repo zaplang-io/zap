@@ -14,6 +14,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_logging_log", &[i.into(), p.into()], None);
     cg.declare_rt("zap_logging_set_level", &[i.into()], None);
+    cg.declare_rt("zap_logging_set_level_name", &[p.into()], None);
+    cg.declare_rt("zap_logging_get_level_name", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_logging_add_level_name", &[i.into(), p.into()], None);
+    cg.declare_rt("zap_logging_disable", &[i.into()], None);
+    cg.declare_rt("zap_logging_enabled", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_logging_level_names", &[], Some(p.into()));
     cg.declare_rt("zap_logging_get_level", &[], Some(i.into()));
     cg.declare_rt("zap_logging_set_stream", &[i.into()], None);
     cg.declare_rt("zap_logging_set_format", &[p.into()], None);

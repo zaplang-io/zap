@@ -991,6 +991,21 @@ fn logging_rejects_arguments_that_do_not_match_the_native_abi() {
     assert_code(&prog("    logging.log(msg=None, level=30)\n"), "ZAP4022");
 }
 
+#[test]
+fn logging_level_operations_bind_and_check_arguments() {
+    assert_ok(&prog(
+        "    logging.setLevel(level=\"WARN\")\n    logging.set_level(30)\n    logging.disable()\n    logging.disable(level=logging.NOTSET)\n    logging.addLevelName(levelName=\"NOTICE\", level=25)\n    bool enabled = logging.isEnabledFor(level=25)\n    str name = logging.getLevelName(level=25)\n    dict[str, int64] names = logging.getLevelNamesMapping()\n",
+    ));
+    assert_code(&prog("    logging.setLevel(level=None)\n"), "ZAP4022");
+    assert_code(&prog("    logging.disable(\"ERROR\")\n"), "ZAP4021");
+    assert_code(
+        &prog("    logging.addLevelName(levelName=1, level=25)\n"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    logging.getLevelName(level=2.5)\n"), "ZAP4022");
+    assert_code(&prog("    logging.getLevelNamesMapping(1)\n"), "ZAP4025");
+}
+
 // ---------------------------------------------------------------------------
 // crypto — KDFs / AEAD with their documented trailing optionals (dklen, salt,
 // info, aad). The highest-value footgun: a typo'd `dklen`/`iterations` was

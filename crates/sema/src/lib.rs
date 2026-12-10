@@ -23958,12 +23958,11 @@ def main():
             !errors("def main():\n    logging.frobnicate(\"x\")\n").is_empty(),
             "expected unknown logging.* function to error"
         );
-        // `logging.NOTSET` is not a known level, so the base resolves as a value
-        // and fails (no `logging` binding).
-        assert!(
-            !errors("def main():\n    auto x = logging.NOTSET\n").is_empty(),
-            "expected unknown logging level to error"
-        );
+        let errors = errors("def main():\n    auto x = logging.NO_SUCH_LEVEL\n");
+        assert!(errors.iter().any(|error| {
+            error.code == ErrorCode::ZAP3003
+                && error.message.contains("module 'logging' has no attribute 'NO_SUCH_LEVEL'")
+        }));
     }
 
     #[test]

@@ -27,6 +27,23 @@ static void zap_np_lock(pthread_mutex_t *m) { assert(pthread_mutex_lock(m) == 0)
 static void zap_np_unlock(pthread_mutex_t *m) { assert(pthread_mutex_unlock(m) == 0); }
 static int64_t zap_time_wall_ns(void) { return INT64_C(123456789); }
 
+static void *zap_str_new(const char *data, int64_t len) {
+    ZapStr *result = malloc(sizeof(*result) + (size_t)len);
+    assert(result);
+    result->len = len;
+    memcpy(result->data, data, (size_t)len);
+    return result;
+}
+
+/* Dictionary operations are covered by the compiled golden. */
+static void *zap_dict_new(void) { abort(); }
+static void zap_dict_set_str_i64(void *dict, void *key, int64_t value) {
+    (void)dict;
+    (void)key;
+    (void)value;
+    abort();
+}
+
 #include "../src/runtime/logging.inc.c"
 
 static ZapStr *str(ZapLogText text) {
@@ -157,6 +174,31 @@ static void test_nonblocking_stream(void) {
     assert(close(fds[0]) == 0);
 }
 
+static void test_levels(void) {
+    zap_logging_set_level(-10);
+    assert(!zap_logging_enabled(-1) && !zap_logging_enabled(0));
+    assert(zap_logging_enabled(1));
+    zap_logging_disable(50);
+    assert(!zap_logging_enabled(50) && zap_logging_enabled(51));
+    zap_logging_disable(0);
+
+    ZapStr *registered = str(ZAP_LOG_TEXT("NOTICE"));
+    zap_logging_add_level_name(25, registered);
+    zap_logging_set_level_name(registered);
+    assert(zap_logging_get_level() == 25);
+    free(registered);
+    ZapStr *name = zap_logging_get_level_name(25);
+    assert(zap_log_equal(zap_log_text(name), ZAP_LOG_TEXT("NOTICE")));
+    free(name);
+    name = zap_logging_get_level_name(INT64_MIN);
+    assert(zap_log_equal(zap_log_text(name), ZAP_LOG_TEXT("Level -9223372036854775808")));
+    free(name);
+    ZapStr *alias = str(ZAP_LOG_TEXT("WARN"));
+    zap_logging_set_level_name(alias);
+    assert(zap_logging_get_level() == 30);
+    free(alias);
+}
+
 int main(void) {
     ZapSB text = {0};
     zap_sb_addc(&text, "logging");
@@ -165,5 +207,6 @@ int main(void) {
     test_configuration();
     test_stream_errors();
     test_nonblocking_stream();
+    test_levels();
     return 0;
 }

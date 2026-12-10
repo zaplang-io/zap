@@ -27,21 +27,34 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 /// `int64`, Python's numeric values: DEBUG=10 … CRITICAL=50).
 fn const_ty(name: &str) -> Option<Ty> {
     match name {
-        "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL" => Some(Ty::Int64),
+        "NOTSET" | "DEBUG" | "INFO" | "WARN" | "WARNING" | "ERROR" | "FATAL" | "CRITICAL" => {
+            Some(Ty::Int64)
+        }
         _ => None,
     }
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    let (types, result): (&[Ty], Ty) = match method {
-        "debug" | "info" | "warning" | "error" | "critical" | "set_format" => {
-            (&[Ty::Str], Ty::Unit)
+    let (min, types, result): (usize, &[Ty], Ty) = match method {
+        "debug" | "info" | "warning" | "warn" | "error" | "critical" | "fatal" | "set_format" => {
+            (1, &[Ty::Str], Ty::Unit)
         }
-        "log" => (&[Ty::Int64, Ty::Str], Ty::Unit),
-        "set_level" | "set_stream" => (&[Ty::Int64], Ty::Unit),
-        "get_level" => (&[], Ty::Int64),
+        "log" | "addLevelName" => (2, &[Ty::Int64, Ty::Str], Ty::Unit),
+        "set_level" | "setLevel"
+            if args
+                .first()
+                .is_some_and(|a| checker.infer(&a.value) == Ty::Str) =>
+        {
+            (1, &[Ty::Str], Ty::Unit)
+        }
+        "set_level" | "setLevel" | "set_stream" => (1, &[Ty::Int64], Ty::Unit),
+        "disable" => (0, &[Ty::Int64], Ty::Unit),
+        "is_enabled_for" | "isEnabledFor" => (1, &[Ty::Int64], Ty::Bool),
+        "get_level" | "getEffectiveLevel" => (0, &[], Ty::Int64),
+        "getLevelName" => (1, &[Ty::Int64], Ty::Str),
+        "getLevelNamesMapping" => (0, &[], Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Int64))),
         _ => return None,
     };
-    expect_typed_args(checker, "logging", method, args, types.len(), types, span);
+    expect_typed_args(checker, "logging", method, args, min, types, span);
     Some(result)
 }
