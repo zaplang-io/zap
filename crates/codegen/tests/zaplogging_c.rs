@@ -12,6 +12,7 @@ fn logging_runtime_c_unit_test() {
     let compile = Command::new(compiler)
         .args([
             "-std=c11",
+            "-O1",
             "-Wall",
             "-Wextra",
             "-Werror",
