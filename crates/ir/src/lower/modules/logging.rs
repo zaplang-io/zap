@@ -60,7 +60,7 @@ fn lower(
         "set_level" => call_void(lowerer, "zap_logging_set_level", a, false),
         "get_level" => call_ret(lowerer, "zap_logging_get_level", a, Ty::I64, false),
         "set_stream" => call_void(lowerer, "zap_logging_set_stream", a, false),
-        "set_format" => call_void(lowerer, "zap_logging_set_format", a, false),
+        "set_format" => call_void(lowerer, "zap_logging_set_format", a, true),
         _ => return Ok(None),
     }))
 }

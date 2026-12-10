@@ -1,6 +1,6 @@
-DEBUG:d1
-INFO:i1
-WARNING:w1
-WARNING:w2
-ERROR:e2
-CRITICAL:c2
+DEBUG:root:d1
+INFO:root:i1
+WARNING:root:w1
+WARNING:root:w2
+ERROR:root:e2
+CRITICAL:root:c2

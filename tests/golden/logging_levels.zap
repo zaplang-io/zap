@@ -1,5 +1,5 @@
 # Golden fixture: logging — leveled emit + threshold filtering (ticket #101).
-# Default stream is stderr and the default format is "%(levelname)s:%(message)s"
+# Default stream is stderr and the default format is "%(levelname)s:%(name)s:%(message)s"
 # (no timestamp, deterministic). The log lines are asserted via the `.stderr`
 # companion; stdout carries only the final `get_level()` readback.
 def main():
