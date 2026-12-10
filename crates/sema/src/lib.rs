@@ -8751,6 +8751,13 @@ impl Checker {
                     if let Some(a) = &it.alias {
                         let bind_ty = if mt == modules::crypto::HASH_SCOPE {
                             modules::crypto::SCOPED_HASH_CTX
+                        } else if matches!(mt, Ty::NetHandle(_)) {
+                            // A `net` socket handle is itself the context value
+                            // (#1989): `with net.connect(...) as c:` binds `c` to
+                            // the socket (Python's socket `__enter__` returns self),
+                            // and the block-exit close is emitted by the lowering's
+                            // SocketClose cleanup — no `__enter__`/`__exit__` methods.
+                            mt.clone()
                         } else {
                             self.struct_info(&mt)
                                 .and_then(|si| si.methods.get("__enter__"))

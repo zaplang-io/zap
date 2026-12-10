@@ -586,6 +586,13 @@ typedef struct {
 
 static const ZapTypeDesc zap_desc_sock = {(int64_t)sizeof(ZapSock), ZAP_TD_ATOMIC, 0, NULL};
 
+/* GC finalizer (#1989): close an unclosed socket handle's fd + netpoller
+ * descriptor when the collector reclaims it, so a handle dropped without
+ * net.close_conn (e.g. on an exception path) does not leak its descriptor for the
+ * life of the process. Defined after zap_sock_shutdown; forward-declared here so
+ * the socket constructors can arm it. */
+static void zap_sock_finalize(void *obj, void *cd);
+
 /* Wrap an owned fd: make it non-blocking and register it with the netpoller.
  * Returns a GC handle. No park happens here, so building the GC object is safe. */
 static ZapSock *zap_sock_wrap(zap_fd_t fd) {
@@ -601,6 +608,7 @@ static ZapSock *zap_sock_wrap(zap_fd_t fd) {
     s->ka_idle_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
     s->ka_intvl_ms = 0;      /* ATOMIC objects are not zeroed; init explicitly. */
     s->timeout_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
+    zap_gc_register_finalizer(s, zap_sock_finalize, NULL); /* #1989: no fd leak */
     return s;
 }
 
@@ -886,6 +894,7 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
             s->family = AF_UNSPEC;
             s->ka_idle_ms = 0; s->ka_intvl_ms = 0;
             s->timeout_ms = 0;
+            zap_gc_register_finalizer(s, zap_sock_finalize, NULL); /* #1989 */
             return s;
         }
         if (pd) zap_netpoll_close(pd);
@@ -1227,6 +1236,22 @@ static void zap_sock_shutdown(zap_fd_t fd, void *pd) {
     if (ZAP_FD_VALID(fd)) {
         zap_sock_close_fd(fd);
     }
+}
+
+/* #1989: GC finalizer for a socket handle (armed by the constructors). Closes an
+ * fd that net.close_conn never closed. Idempotent — an explicitly closed handle
+ * has fd = -1 and is skipped. Runs at collection time: only the raw close, no
+ * allocation and no park. A handle reachable only by the collector has no parked
+ * waiter (a park would root it), so closing it here cannot race a live wait. */
+static void zap_sock_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapSock *s = (ZapSock *)obj;
+    if (s->fd < 0) {
+        return;
+    }
+    zap_sock_shutdown(s->fd, s->pd);
+    s->pd = NULL;
+    s->fd = -1;
 }
 
 /* net.close_conn / net.close_listener. Deregisters from the netpoller (waking
@@ -1994,6 +2019,7 @@ void *zap_net_connect_unix(void *path_) {
     s->ka_idle_ms = 0;
     s->ka_intvl_ms = 0;
     s->timeout_ms = 0;
+    zap_gc_register_finalizer(s, zap_sock_finalize, NULL); /* #1989 */
     return s;
 }
 

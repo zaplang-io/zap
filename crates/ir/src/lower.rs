@@ -8172,6 +8172,13 @@ enum Cleanup {
     /// normal fall-through, exception unwind, and structured early-exit — so an
     /// exception thrown by any Zap call inside the region unpins correctly (§2.2).
     PinRelease(Value),
+    /// Leaving a `with net.connect(...) as c:` block closes the socket (#1989):
+    /// emit `zap_net_close(handle)`. Like `ArenaClose`, runs on every exit path —
+    /// normal fall-through, exception unwind, and structured early-exit — so a
+    /// socket opened in a `with` head is always closed, including on an exception.
+    /// The manager is always a plaintext `net` handle (sema only routes a
+    /// `NetHandle` manager here), so `zap_net_close`'s TLS guard never fires.
+    SocketClose(Value),
 }
 
 /// State threaded through the lowering of a generator's `__next__` (I#67). The
@@ -8512,6 +8519,13 @@ impl<'a> FnLower<'a> {
                     self.emit(Inst::Call {
                         dest: None,
                         func: "zap_ffi_unpin".to_string(),
+                        args: vec![*handle],
+                    });
+                }
+                Cleanup::SocketClose(handle) => {
+                    self.emit(Inst::Call {
+                        dest: None,
+                        func: "zap_net_close".to_string(),
                         args: vec![*handle],
                     });
                 }

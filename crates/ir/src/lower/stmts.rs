@@ -1498,6 +1498,18 @@ impl<'a> FnLower<'a> {
                 return self.lower_leaf_with(items, body, idx, leaf_sid);
             }
         }
+        // net socket (#1989): `with net.connect(...) as c:` (or any expr whose
+        // sema type is a socket handle) closes the socket at block exit —
+        // `net.close_conn` on every exit path (the ArenaClose pattern), not the
+        // `__enter__`/`__exit__` struct protocol. A socket's IR type is `Ty::Bytes`
+        // (not a struct), so without this it would hit the "not a context manager"
+        // error below; recognized by the manager's recorded sema type.
+        if matches!(
+            self.ctx.types.type_at(expr_span(&item.expr)),
+            Some(crate::mono::SemaTy::NetHandle(_))
+        ) {
+            return self.lower_socket_with(items, body, idx);
+        }
         let (mgr, mty) = self.expr(&item.expr)?;
         let Ty::Struct(sid) = mty else {
             return Err(err(
@@ -1669,6 +1681,74 @@ impl<'a> FnLower<'a> {
         self.emit(Inst::Call {
             dest: None,
             func: "zap_arena_close".to_string(),
+            args: vec![handle],
+        });
+        if !self.terminated() {
+            self.throwing_call(None, "zap_raise", vec![exc]);
+            if !self.terminated() {
+                self.set_term(Term::Unreachable);
+            }
+        }
+        self.position(after);
+        Ok(())
+    }
+
+    /// Lower a `with net.connect(...) as c:` item (#1989). Mirrors
+    /// [`Self::lower_arena_with`]' exit-path structure (normal fall-through,
+    /// exception unwind, structured early-exit via the cleanup stack), but the
+    /// manager is a socket handle: the alias binds the same handle (Python's
+    /// socket `__enter__` returns self) and teardown is `zap_net_close(handle)` (a
+    /// [`Cleanup::SocketClose`]), so the socket is closed on every way out of the
+    /// block — including an exception — fixing the fd-leak-on-exception path.
+    fn lower_socket_with(
+        &mut self,
+        items: &[ast::WithItem],
+        body: &ast::Block,
+        idx: usize,
+    ) -> Result<(), LowerError> {
+        let (handle, hty) = self.expr(&items[idx].expr)?;
+        if let Some(alias) = &items[idx].alias {
+            let alias = alias.clone();
+            let slot = self.alloca(hty);
+            self.store(slot, handle);
+            self.declare(&alias, slot, hty);
+        }
+
+        let lp = self.new_block();
+        let after = self.new_block();
+        self.landing_pads.push(lp);
+        self.cleanups.push(Cleanup::SocketClose(handle));
+        self.push_scope();
+        self.lower_with_items(items, body, idx + 1)?;
+        self.pop_scope();
+        self.cleanups.pop();
+        self.landing_pads.pop();
+
+        // Normal fall-through: close, then continue past the `with`.
+        if !self.terminated() {
+            self.emit(Inst::Call {
+                dest: None,
+                func: "zap_net_close".to_string(),
+                args: vec![handle],
+            });
+            self.ensure_br(after);
+        }
+
+        // Body could not raise → no landing pad needed.
+        if !self.used_lps.contains(&lp) {
+            self.position(after);
+            return Ok(());
+        }
+
+        // Unwind path: close, then re-raise (chaining to the enclosing
+        // manager/`try`, `lp` already popped).
+        self.position(lp);
+        let exc = self.new_value(Ty::Ptr);
+        self.emit(Inst::LandingPad { dest: exc });
+        self.emit_end_catch();
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_net_close".to_string(),
             args: vec![handle],
         });
         if !self.terminated() {
