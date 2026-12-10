@@ -816,14 +816,17 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("net", "connect_ip_deadline", &["ip", "port", "deadline_ns"]),
     ("net", "connect_deadline", &["host", "port", "deadline_ns"]),
     ("net", "accept", &["listener"]),
-    ("net", "recv", &["conn", "n"]),
+    ("net", "recv", &["conn", "n", "peek"]),
     ("net", "send", &["conn", "data"]),
     ("net", "port", &["listener"]),
+    ("net", "getpeername", &["sock"]),
+    ("net", "getsockname", &["sock"]),
     ("net", "set_deadline_ns", &["conn", "ns"]),
     ("net", "set_read_timeout", &["conn", "ms"]),
     ("net", "set_read_deadline", &["conn", "ms"]),
     ("net", "close_conn", &["conn"]),
     ("net", "close_listener", &["listener"]),
+    ("net", "shutdown", &["sock", "how"]),
     // UDP datagram sockets (#991, epic #985). The 0-arg constructors
     // (udp_socket / udp_socket6) carry no params, so they need no kwargs row.
     ("net", "udp_bind", &["sock", "host", "port"]),
@@ -1038,6 +1041,9 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    // net (#2000): `recv`'s optional `peek` keyword (#1991) defaults when omitted
+    // so the per-method checker always reads the full positional list.
+    ("net", "recv", "peek", SeamDefault::Bool(false)),
     // zlib (#2100): `level` precedes the trailing `wbits` in `compress`, so it
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.

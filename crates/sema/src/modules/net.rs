@@ -111,14 +111,31 @@ impl P {
 /// — so argument expressions are type-checked regardless of arity, exactly as
 /// the old count-only path did.
 fn check_sig(checker: &mut Checker, method: &str, args: &[Arg], span: Span, params: &[P]) {
-    if args.len() != params.len() {
+    check_sig_opt(checker, method, args, span, params, params.len());
+}
+
+/// Like [`check_sig`] but the first `required` parameters are mandatory and the
+/// rest are optional trailing arguments (#1984 `connect(..., timeout_ms=)`, #1991
+/// `recv(..., peek=)`). An omitted trailing optional is a positional call the
+/// seam binder leaves absent, so the accepted count is `required..=params.len()`;
+/// the lowering synthesizes the default for the missing tail.
+fn check_sig_opt(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+    params: &[P],
+    required: usize,
+) {
+    if args.len() < required || args.len() > params.len() {
+        let accepted = if required == params.len() {
+            format!("{}", params.len())
+        } else {
+            format!("{required} to {}", params.len())
+        };
         checker.error(
             ErrorCode::ZAP4025,
-            format!(
-                "net.{method}() takes {} argument(s), found {}",
-                params.len(),
-                args.len()
-            ),
+            format!("net.{method}() takes {accepted} argument(s), found {}", args.len()),
             span,
         );
     }
@@ -172,9 +189,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Listener]);
             SOCKET
         }
-        // net.recv(conn, n) -> str (up to n bytes; empty on EOF).
+        // net.recv(conn, n, peek=False) -> str (up to n bytes; empty on EOF).
+        // `peek` (#1991) leaves the bytes in the kernel buffer (MSG_PEEK). It is an
+        // optional keyword with a `SeamDefault::Bool(false)`, so the binder fills
+        // the hole and the facet always sees three positional args.
         "recv" => {
-            check_sig(checker, method, args, span, &[Socket, Int]);
+            check_sig_opt(checker, method, args, span, &[Socket, Int, Flag], 2);
             Ty::Str
         }
         // net.send(conn, data) -> int64 (bytes written).
@@ -187,6 +207,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[AnySock]);
             Ty::Int64
         }
+        // net.getpeername(conn) -> (host, port): the remote address; net.getsockname
+        // (sock) -> (host, port): the local address (#1986). A read-only address
+        // query, so valid on a plaintext OR a TLS connection (Conn). AF_UNIX raises
+        // ValueError at runtime; an unconnected/closed socket raises OSError.
+        "getpeername" | "getsockname" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Tuple(vec![Ty::Str, Ty::Int64])
+        }
         // Deadline / timeout setters act on a connection of EITHER transport: the
         // runtime routes them through `zap_conn_*`, which dispatches on the shared
         // `kind` tag, so a TLS handle is valid here (unlike recv/send/close/port).
@@ -198,6 +226,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `net.close_conn` / `net.close_listener` (both close any socket handle).
         "close_conn" | "close_listener" => {
             check_sig(checker, method, args, span, &[AnySock]);
+            Ty::Unit
+        }
+        // net.shutdown(sock, how) (#1989): half-close "read" | "write" | "both".
+        // Plaintext only (a TLS handle is `bytes`, which AnySock rejects — shutting
+        // down a TLS socket's raw fd would desync the session).
+        "shutdown" => {
+            check_sig(checker, method, args, span, &[AnySock, Text]);
             Ty::Unit
         }
 

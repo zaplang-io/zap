@@ -1894,6 +1894,18 @@ static int64_t zap_conn_read_deadline_ms(void *c_) {
     return ((ZapSock *)c_)->read_deadline_ms;
 }
 
+/* #1986: the OS descriptor of either connection flavor. Defined here, where
+ * `ZapTls` is in scope, because `ZapSock.fd` (zap_fd_t) and `ZapTls.fd` (int)
+ * differ in width on Windows and cannot share a struct-header read. */
+static zap_fd_t zap_conn_fd(void *c_) {
+#if !defined(ZAP_NO_OPENSSL)
+    if (((ZapConnHdr *)c_)->kind == ZAP_CONN_TLS) {
+        return (zap_fd_t)((ZapTls *)c_)->fd;
+    }
+#endif
+    return ((ZapSock *)c_)->fd;
+}
+
 /* Persistent absolute monotonic deadline shared by reads and writes. A zero
  * value clears it. It does not start a new budget for each chunk or operation. */
 void zap_net_set_deadline_ns(void *c_, int64_t deadline_ns) {

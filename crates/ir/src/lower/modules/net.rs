@@ -147,6 +147,40 @@ fn unpack_peer_cred_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
     (dest, Ty::Struct(sid))
 }
 
+/// Unpack a `ZapAddr` handle (from `zap_net_getpeername` / `getsockname`) into a
+/// `(str, int64)` tuple via the two infallible field getters and the tuple
+/// aggregate path — the [`unpack_datagram_tuple`] shape with two fields.
+fn unpack_addr_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let host = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(host),
+        func: "zap_net_addr_host".to_string(),
+        args: vec![h],
+    });
+    let port = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(port),
+        func: "zap_net_addr_port".to_string(),
+        args: vec![h],
+    });
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::Ptr, Ty::I64]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in [host, port].into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -170,11 +204,35 @@ fn lower(
         "connect_deadline" => call_ret(lowerer, "zap_net_connect_deadline", a, Ty::Bytes, true),
         "set_deadline_ns" => call_void(lowerer, "zap_net_set_deadline_ns", a, true),
         "accept" => call_ret(lowerer, "zap_net_accept", a, Ty::Bytes, true),
-        "recv" => call_ret(lowerer, "zap_net_recv", a, Ty::Ptr, true),
+        // recv(conn, n, peek=False) (#1991): `peek` is an optional trailing arg
+        // the seam binder leaves absent on a positional `recv(c, n)` call, so
+        // synthesize the default `peek = 0` when only two args were lowered. The
+        // bool `peek` arrives as an i64 0/1 word (lower_args widens it).
+        "recv" => {
+            let mut rv = a;
+            if rv.len() == 2 {
+                let zero = lowerer.iconst(Ty::I64, 0);
+                rv.push(zero);
+            }
+            call_ret(lowerer, "zap_net_recv", rv, Ty::Ptr, true)
+        }
         "send" => call_ret(lowerer, "zap_net_send", a, Ty::I64, true),
         // Throwing since #1159: net.port on a Unix-domain socket raises ValueError
         // (it has no port), so the call must be an invoke to be catchable.
         "port" => call_ret(lowerer, "zap_net_port", a, Ty::I64, true),
+        // getpeername / getsockname -> (host, port): the throwing call returns a
+        // ZapAddr handle (GC pointer, rooted as the call dest), then two infallible
+        // getters unpack it into the (str, int64) tuple. (#1986)
+        "getpeername" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_getpeername", a);
+            unpack_addr_tuple(lowerer, h)
+        }
+        "getsockname" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_getsockname", a);
+            unpack_addr_tuple(lowerer, h)
+        }
         // Throwing: a negative timeout raises ValueError (checked in the runtime).
         "set_read_timeout" => call_void(lowerer, "zap_net_set_read_timeout", a, true),
         // Throwing: a negative deadline raises ValueError (checked in the runtime).
@@ -183,6 +241,9 @@ fn lower(
         // TLS handle (closing it as a raw fd would leak the SSL session), so the
         // call must be an invoke to be catchable inside `try`.
         "close_conn" | "close_listener" => call_void(lowerer, "zap_net_close", a, true),
+        // Throwing (#1989): a bad direction raises ValueError and a shutdown()
+        // failure raises OSError, so the call must be an invoke to be catchable.
+        "shutdown" => call_void(lowerer, "zap_net_shutdown", a, true),
 
         // ---- UDP datagram sockets (ticket #991, epic #985) ----
         // Constructors: socket() can fail (fd exhaustion), so throwing.

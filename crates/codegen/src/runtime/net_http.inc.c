@@ -519,6 +519,14 @@ static void zap_conn_set_read_timeout(void *c_, int64_t ms);
  * total-request budget on either transport, dispatching on the same tag. */
 static void zap_conn_set_read_deadline(void *c_, int64_t ms);
 static int64_t zap_conn_read_deadline_ms(void *c_);
+/* Read the OS descriptor from either connection flavor (#1986), dispatching on
+ * the transport tag. Defined in the TLS section (where `ZapTls` is in scope),
+ * because `ZapSock.fd` (zap_fd_t) and `ZapTls.fd` (int) differ in width on
+ * Windows, so the fd cannot be read through the shared `ZapConnHdr` — only the
+ * leading `kind` can. Lets `getpeername`/`getsockname`, declared here, work on a
+ * plaintext OR a TLS connection (a read-only address query never touches the
+ * stream, so it is safe on TLS — unlike recv/send/close). */
+static zap_fd_t zap_conn_fd(void *c_);
 
 /* ---- socket handle -------------------------------------------------------- *
  * A listener or connection. `pd` is the netpoller descriptor (plain malloc
@@ -930,7 +938,7 @@ void *zap_net_accept(void *l_) {
 /* net.recv(conn, n) -> str. Reads up to `n` bytes (one readiness-gated read);
  * returns an empty str on EOF. The scratch buffer is malloc (lives across the
  * park); the result is copied into a GC str at the end. */
-void *zap_net_recv(void *c_, int64_t n) {
+void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
     zap_net_require_plain(c_); /* #1978: refuse a TLS handle (would read raw records) */
     ZapSock *c = (ZapSock *)c_;
     zap_fd_t fd = c->fd;
@@ -940,6 +948,9 @@ void *zap_net_recv(void *c_, int64_t n) {
      * composed with the per-park timeout at each park. 0 = none (unchanged). */
     int64_t whole_deadline_ns =
         (c->read_deadline_ms > 0) ? zap_deadline_after_ms(c->read_deadline_ms) : 0;
+    /* #1991: `peek=True` sets MSG_PEEK — the bytes stay in the kernel buffer so a
+     * later recv re-reads them (protocol sniffing / length-prefix lookahead). */
+    int recv_flags = peek ? MSG_PEEK : 0;
     zap_net_check_recv_size(n);
     int initial = zap_io_status(pd, whole_deadline_ns);
     if (initial) { zap_io_panic(initial, "net: recv failed"); return NULL; }
@@ -952,7 +963,7 @@ void *zap_net_recv(void *c_, int64_t n) {
     for (;;) {
         int status = zap_io_status(pd, whole_deadline_ns);
         if (status) { free(buf); zap_io_panic(status, "net: recv failed"); return NULL; }
-        ssize_t r = (ssize_t)recv(fd, buf, (size_t)n, 0);
+        ssize_t r = (ssize_t)recv(fd, buf, (size_t)n, recv_flags);
         if (r >= 0) {
             got = r;
             break;
@@ -1071,6 +1082,81 @@ int64_t zap_net_port(void *s_) {
     return 0;
 }
 
+/* ---- net.getpeername / getsockname (ticket #1986) ------------------------- *
+ * The remote (peer) / local address of a connection. A precise GC object with a
+ * single leading pointer field (the host string, traced; the trailing `port`
+ * scalar is not), unpacked by the lowerer into a `(str, int64)` tuple via the
+ * two infallible getters — the ZapDatagram pattern, two fields instead of three.
+ * The host is numeric (inet_ntop, RFC-5952 for IPv6, no scope id — matching the
+ * #1261 inet_ntop surface; a zone id is #1995's concern). AF_UNIX has no
+ * host/port, so it raises ValueError (mirrors net.port); an unconnected socket
+ * (getpeername ENOTCONN) or a closed one (EBADF) raises OSError. */
+typedef struct {
+    ZapStr *host;
+    int64_t port;
+} ZapAddr;
+
+static const int32_t zap_off_addr[] = {(int32_t)offsetof(ZapAddr, host)};
+static const ZapTypeDesc zap_desc_addr = {(int64_t)sizeof(ZapAddr), ZAP_TD_PRECISE, 1,
+                                          zap_off_addr};
+
+/* Build a ZapAddr from a resolved sockaddr. ValueError for a Unix-domain (or any
+ * non-INET) family. Builds the GC object last, no park after. */
+static void *zap_net_addr_from_ss(const struct sockaddr_storage *ss) {
+    char hostbuf[INET6_ADDRSTRLEN];
+    hostbuf[0] = '\0';
+    int64_t port = 0;
+    if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+        inet_ntop(AF_INET6, &a6->sin6_addr, hostbuf, sizeof hostbuf);
+        port = (int64_t)ntohs(a6->sin6_port);
+    } else if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)ss;
+        inet_ntop(AF_INET, &a4->sin_addr, hostbuf, sizeof hostbuf);
+        port = (int64_t)ntohs(a4->sin_port);
+    } else {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_str_new("net: getpeername/getsockname need an IPv4/IPv6 socket (not Unix-domain)",
+                        sizeof("net: getpeername/getsockname need an IPv4/IPv6 socket (not Unix-domain)") - 1));
+        return NULL;
+    }
+    ZapAddr *out = (ZapAddr *)zap_obj(&zap_desc_addr);
+    out->host = NULL;
+    out->port = port;
+    out->host = (ZapStr *)zap_str_new(hostbuf, (int64_t)strlen(hostbuf));
+    return out;
+}
+
+/* net.getpeername(conn) -> (host, port): the remote address of a connection.
+ * Works on a plaintext, connected-UDP or TLS handle (fd via zap_conn_fd). */
+void *zap_net_getpeername(void *c_) {
+    zap_fd_t fd = zap_conn_fd(c_);
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) {
+        zap_net_os_panic("net: getpeername failed (socket not connected or closed)");
+        return NULL;
+    }
+    return zap_net_addr_from_ss(&ss);
+}
+
+/* net.getsockname(sock) -> (host, port): the local address of any socket. */
+void *zap_net_getsockname(void *c_) {
+    zap_fd_t fd = zap_conn_fd(c_);
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) {
+        zap_net_os_panic("net: getsockname failed (socket not bound or closed)");
+        return NULL;
+    }
+    return zap_net_addr_from_ss(&ss);
+}
+
+/* ZapAddr field getters (infallible), unpacked into the (str, int64) tuple. */
+void *zap_net_addr_host(void *a_) { return ((ZapAddr *)a_)->host; }
+int64_t zap_net_addr_port(void *a_) { return ((ZapAddr *)a_)->port; }
+
 /* Close a raw fd + netpoller descriptor. Used both by net.close and by the HTTP
  * client, which holds only fd+pd (never the GC handle) across its I/O parks. */
 static void zap_sock_shutdown(zap_fd_t fd, void *pd) {
@@ -1096,6 +1182,37 @@ void zap_net_close(void *s_) {
     zap_sock_shutdown(s->fd, s->pd);
     s->pd = NULL;
     s->fd = -1;
+}
+
+/* net.shutdown(sock, how) (ticket #1989): half-close one or both directions of a
+ * connection. `how` is "read" | "write" | "both" (a string selector, matching
+ * the "ipv4"/"ipv6" style of inet_pton). Unlike close_conn it leaves the fd open,
+ * so a peer sees end-of-stream on the shut direction while the socket can still be
+ * read/written on the other — the request/response half-close pattern. Plaintext
+ * only: shutting down the raw fd of a TLS connection would desync the session
+ * (use tls.close_conn), so a TLS handle is refused (#1978). An unknown `how` is a
+ * ValueError; a shutdown() syscall failure is an OSError. */
+void zap_net_shutdown(void *sock_, void *how_) {
+    zap_net_require_plain(sock_);
+    ZapSock *s = (ZapSock *)sock_;
+    const ZapStr *how = (const ZapStr *)how_;
+    int flag;
+    if (how->len == 4 && memcmp(how->data, "read", 4) == 0) {
+        flag = SHUT_RD;
+    } else if (how->len == 5 && memcmp(how->data, "write", 5) == 0) {
+        flag = SHUT_WR;
+    } else if (how->len == 4 && memcmp(how->data, "both", 4) == 0) {
+        flag = SHUT_RDWR;
+    } else {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_str_new("net: shutdown direction must be \"read\", \"write\" or \"both\"",
+                        sizeof("net: shutdown direction must be \"read\", \"write\" or \"both\"") - 1));
+        return;
+    }
+    if (shutdown(s->fd, flag) != 0) {
+        zap_net_os_panic("net: shutdown failed");
+    }
 }
 
 /* net.set_read_timeout(conn, ms) (I#485). Store a per-read deadline on the socket
