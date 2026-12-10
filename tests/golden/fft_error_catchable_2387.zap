@@ -1,11 +1,10 @@
-# A catchable error raised from inside the FFT runtime must stay catchable on
-# every target — including Windows, where the raise unwinds the stack via a
-# table-based SEH walk through the optimized `fft.inc.c` frames (zaplang-io/zap
-# #2387). An invalid transform length (`n=0`) reaches the runtime check
-# `zap_fft_check_length`, which raises a `ValueError` through `zap_fft_1d`'s
-# frame; `except ValueError` must catch it rather than the program crashing with
-# a `SIGSEGV` during the unwind. See
-# decisions/tooling/2383-windows-fft-unwind-sibling-calls.md.
+# A runtime error from inside the FFT module stays catchable: an invalid
+# transform length (`n=0`) reaches the runtime check `zap_fft_check_length`,
+# which raises a `ValueError` that unwinds through `zap_fft_1d`'s frame and must
+# be caught by `except ValueError`. (This was first written for #2387, which
+# hypothesized a Windows SEH-unwind crash on the shipping `__cxa_throw` path; a
+# diagnostic disproved that — shipping unwinds those frames cleanly — so this
+# remains as a plain cross-platform catchable-error correctness check.)
 import fft
 
 
