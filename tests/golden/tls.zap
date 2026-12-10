@@ -151,7 +151,7 @@ def c1_listen_server(str cert, str key) -> bytes:
 # handshake fails (a rejected probe), so the loop keeps serving; closing the
 # listener from `main` wakes the parked accept with a raise, which ends the loop
 # and lets the coroutine (and the program) exit cleanly.
-def c1_serve(bytes l):
+def c1_serve(tls.Listener l):
     try:
         while True:
             auto c = tls.accept(l)
@@ -164,7 +164,7 @@ def c1_serve(bytes l):
 
 # Probe a server with a client context: "ok:<echo>" on success, "reject" if the
 # handshake / verification fails (the catchable contract).
-def c1_probe(bytes ctx, int64 port) -> str:
+def c1_probe(tls.Context ctx, int64 port) -> str:
     try:
         auto c = tls.connect("127.0.0.1", port, ctx)
         tls.send(c, "ping")
@@ -515,7 +515,7 @@ def c3_listen_server(str cert, str key) -> bytes:
 # handshake fails (a rejected probe), so the loop keeps serving; closing the
 # listener from `main` wakes the parked accept with a raise, which ends the loop
 # and lets the coroutine (and the program) exit cleanly.
-def c3_serve(bytes l):
+def c3_serve(tls.Listener l):
     try:
         while True:
             auto c = tls.accept(l)
@@ -528,7 +528,7 @@ def c3_serve(bytes l):
 
 # Probe a server with a client context: "ok:<echo>" on success, "reject" if the
 # handshake / verification fails (the catchable contract).
-def c3_probe(bytes ctx, int64 port) -> str:
+def c3_probe(tls.Context ctx, int64 port) -> str:
     try:
         auto c = tls.connect("127.0.0.1", port, ctx)
         tls.send(c, "ping")
@@ -780,7 +780,7 @@ def c4_listen_server(str cert, str key) -> bytes:
 # handshake fails (a rejected probe), so the loop keeps serving; closing the
 # listener from `main` wakes the parked accept with a raise, which ends the loop
 # and lets the coroutine (and the program) exit cleanly.
-def c4_serve(bytes l):
+def c4_serve(tls.Listener l):
     try:
         while True:
             auto c = tls.accept(l)
@@ -793,7 +793,7 @@ def c4_serve(bytes l):
 
 # Probe a server with a client context: "ok:<echo>" on success, "reject" if the
 # handshake / verification fails (the catchable contract).
-def c4_probe(bytes ctx, int64 port) -> str:
+def c4_probe(tls.Context ctx, int64 port) -> str:
     try:
         auto c = tls.connect("127.0.0.1", port, ctx)
         tls.send(c, "ping")
@@ -991,7 +991,7 @@ def c5_listen_server(str cert, str key) -> bytes:
 # handshake fails (a rejected probe), so the loop keeps serving; closing the
 # listener from `main` wakes the parked accept with a raise, which ends the loop
 # and lets the coroutine (and the program) exit cleanly.
-def c5_serve(bytes l):
+def c5_serve(tls.Listener l):
     try:
         while True:
             auto c = tls.accept(l)
@@ -1004,7 +1004,7 @@ def c5_serve(bytes l):
 
 # Probe a server with a client context: "ok:<echo>" on success, "reject" if the
 # handshake / verification fails (the catchable contract).
-def c5_probe(bytes ctx, int64 port) -> str:
+def c5_probe(tls.Context ctx, int64 port) -> str:
     try:
         auto c = tls.connect("127.0.0.1", port, ctx)
         tls.send(c, "ping")

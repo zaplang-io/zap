@@ -1,153 +1,242 @@
-//! `tls` module — sema facet (tickets #147, #488; D-0062, D-0093).
+//! `tls` module — sema facet (tickets #147, #488, #560; D-0062, D-0093, D-0143).
 //!
 //! A TLS **client** over a `net`-style TCP connection, backed by system OpenSSL
 //! (`-lssl -lcrypto`): `connect`/`connect_insecure` perform the TCP connect and
-//! the TLS handshake (SNI, TLS 1.2/1.3) and return an opaque TLS connection
-//! handle typed as `bytes` here (the `net`/`crypto` handle pattern — no new
-//! `Ty`), then `send`/`recv` encrypt/decrypt over it and `close_conn` shuts it
-//! down. `connect` verifies the certificate chain against the system trust store
-//! AND the hostname by default; `connect_insecure` is the loudly-named opt-out
-//! (never the default). `import tls` is accepted but not required.
+//! the TLS handshake (SNI, TLS 1.2/1.3) and return a TLS connection handle, then
+//! `send`/`recv` encrypt/decrypt over it and `close_conn` shuts it down.
+//! `connect` verifies the certificate chain against the system trust store AND
+//! the hostname by default; `connect_insecure` is the loudly-named opt-out.
 //!
-//! The TLS **server** (#488, D-0093) mirrors the `net` server shape:
-//! `listen(host, port, cert_path, key_path)` loads a cert+key from disk into a
-//! server context and binds, `accept(listener)` runs the server-side handshake
-//! and yields a conn (the SAME opaque `bytes` handle as the client, so
-//! `send`/`recv`/`close_conn` are shared), `port(listener)` reports the bound
-//! port, and `close_listener(listener)` closes the listener — which makes a
-//! parked `accept` raise, as `net.close_listener` does for `net.accept`.
-//! `_test_server` is an internal test scaffold (a self-signed loopback echo
-//! server) for the golden suite, not stable API.
+//! Since #2013 the TLS contexts, listeners and connections are DISTINCT opaque
+//! handle types ([`Ty::TlsHandle`]), modelled on the `net` socket handles
+//! (#1977): a connection is `tls.Conn`, a configuration context is `tls.Context`
+//! and a listener is `tls.Listener`. They were all typed `bytes`, so a wrong
+//! object or argument reached the runtime unchecked (the runtime casts the value
+//! to `ZapTls` / `ZapTlsListener` / `ZapTlsCtx`, and e.g. passing a `bytes` as a
+//! context segfaulted inside `SSL_CTX_up_ref`). Every argument is now checked
+//! against its declared kind, and cross-kind misuse (a context where a
+//! connection is expected, or vice versa) is a compile error. A `tls.Conn` still
+//! flows through the `net` transport-seam calls (timeouts/deadlines/address
+//! queries) and the `http` client that share a connection handle (those widen
+//! their handle argument to accept it), closing the net/tls typing asymmetry the
+//! net epic (#2000) flagged. The lowering still emits the one GC pointer word, so
+//! IR / codegen / GC-rooting are unchanged.
+//!
+//! The TLS **server** (#488, D-0093): `listen(host, port, cert_path, key_path)`
+//! loads a cert+key from disk into a server context and binds, `accept(listener)`
+//! runs the server-side handshake and yields a `tls.Conn`, `port(listener)`
+//! reports the bound port, and `close_listener(listener)` closes the listener.
+//! `_test_server` / `_test_mtls_server` are internal test scaffolds (#1971), not
+//! stable API.
 //!
 //! TLS **client contexts** (#560, D-0143) mirror Python's `ssl` module for
 //! per-connection trust configuration: `create_default_context()` (system roots
-//! preloaded) and `SSLContext()` (empty trust store) build an opaque context
-//! handle (also `bytes`), `load_verify_locations(ctx, cafile[, capath])` adds CA
-//! trust additively and `load_cert_chain(ctx, certfile[, keyfile])` adds a client
-//! cert/key for mutual TLS, and `connect(host, port, ctx)` (the optional trailing
-//! context argument) dials with that context. Each context owns its own
-//! `SSL_CTX`, so concurrent dials with different private CAs never share trust.
+//! preloaded) and `SSLContext()` (empty trust store) build a `tls.Context`,
+//! `load_verify_locations(ctx, cafile[, capath])` adds CA trust additively and
+//! `load_cert_chain(ctx, certfile[, keyfile])` adds a client cert/key for mutual
+//! TLS, and `connect(host, port, ctx)` dials with that context.
 
+use zapc_diag::ErrorCode;
+use zapc_sema_types::TlsHandleKind;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use zapc_diag::ErrorCode;
-
-use super::{expect_argc, ModuleCheck};
+use super::ModuleCheck;
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "tls", check };
 
-/// Accept any argument count in `lo..=hi`, erroring with ZAP4025 otherwise, and
-/// still infer every argument so later diagnostics fire. Mirrors `expect_argc`
-/// for the `tls` surface methods that have an optional trailing argument.
-fn expect_argc_range(
+const CONN: Ty = Ty::TlsHandle(TlsHandleKind::Conn);
+const CONTEXT: Ty = Ty::TlsHandle(TlsHandleKind::Context);
+const LISTENER: Ty = Ty::TlsHandle(TlsHandleKind::Listener);
+
+/// The kind of value a `tls` parameter accepts (#2013), mirroring the `net`
+/// facet's `P` enum (#1977). A supplied argument whose inferred type does not
+/// match is a `ZAP4024` compile error. `Unknown` always passes — an erased value
+/// (generic / `Any` / an upstream error) is never second-guessed.
+#[derive(Clone, Copy)]
+enum P {
+    /// A TLS connection handle (`tls.Conn`).
+    Conn,
+    /// A TLS configuration context handle (`tls.Context`).
+    Context,
+    /// A TLS listener handle (`tls.Listener`).
+    Listener,
+    /// A text argument — host / path / name / IP.
+    Text,
+    /// A payload: `str` or `bytes`/`bytearray` (binary data is wrapped with
+    /// `bytes(...)`, the `net`/`PYTHON_DIFFERENCES.md` convention).
+    Data,
+    /// An integer — port / size / nanosecond deadline.
+    Int,
+}
+
+impl P {
+    /// Whether `t` is acceptable for this parameter kind. `Unknown` always
+    /// passes. The handle kinds compare exactly (no cross-kind coercion).
+    fn accepts(self, t: &Ty) -> bool {
+        if matches!(t, Ty::Unknown) {
+            return true;
+        }
+        match self {
+            P::Conn => matches!(t, Ty::TlsHandle(TlsHandleKind::Conn)),
+            P::Context => matches!(t, Ty::TlsHandle(TlsHandleKind::Context)),
+            P::Listener => matches!(t, Ty::TlsHandle(TlsHandleKind::Listener)),
+            P::Text => matches!(t, Ty::Str | Ty::StrView),
+            P::Data => matches!(
+                t,
+                Ty::Str | Ty::StrView | Ty::Bytes | Ty::BytesView | Ty::ByteArray
+            ),
+            P::Int => t.is_int() || matches!(t, Ty::UntypedInt),
+        }
+    }
+
+    /// The expected-type phrase used in the `ZAP4024` diagnostic.
+    fn label(self) -> &'static str {
+        match self {
+            P::Conn => "a tls.Conn connection handle",
+            P::Context => "a tls.Context handle",
+            P::Listener => "a tls.Listener handle",
+            P::Text => "a str",
+            P::Data => "a str or bytes payload",
+            P::Int => "an int",
+        }
+    }
+}
+
+/// Check a `tls` call against its positional parameter kinds (#2013): the arity
+/// (ZAP4025, same wording as the shared `expect_argc`) and each argument's type
+/// (ZAP4024). EVERY argument is inferred — including extras beyond the signature
+/// — so argument expressions are type-checked regardless of arity.
+fn check_sig(checker: &mut Checker, method: &str, args: &[Arg], span: Span, params: &[P]) {
+    check_sig_opt(checker, method, args, span, params, params.len());
+}
+
+/// Like [`check_sig`] but the first `required` parameters are mandatory and the
+/// rest are optional trailing arguments (`connect(host, port, ctx)`, the
+/// optional `capath` / `keyfile`). The accepted count is `required..=params.len()`.
+fn check_sig_opt(
     checker: &mut Checker,
     method: &str,
     args: &[Arg],
-    lo: usize,
-    hi: usize,
     span: Span,
+    params: &[P],
+    required: usize,
 ) {
-    if args.len() < lo || args.len() > hi {
+    if args.len() < required || args.len() > params.len() {
+        let accepted = if required == params.len() {
+            format!("{}", params.len())
+        } else {
+            format!("{required} to {}", params.len())
+        };
         checker.error(
             ErrorCode::ZAP4025,
             format!(
-                "tls.{method}() takes {lo} to {hi} argument(s), found {}",
+                "tls.{method}() takes {accepted} argument(s), found {}",
                 args.len()
             ),
             span,
         );
     }
-    for a in args {
-        checker.infer(&a.value);
+    for (i, a) in args.iter().enumerate() {
+        let at = checker.infer(&a.value);
+        if let Some(p) = params.get(i) {
+            if !p.accepts(&at) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "tls.{method}() argument {} must be {}, found {}",
+                        i + 1,
+                        p.label(),
+                        at.display()
+                    ),
+                    a.span,
+                );
+            }
+        }
     }
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    use P::*;
     Some(match method {
-        // tls.connect(host, port) -> TLS connection handle (chain + hostname
-        // verification against the system trust store ON).
-        // tls.connect(host, port, ctx) -> same, using a TLS client context
-        // (#560): the context's trust roots + optional client cert, SNI/hostname
-        // still checked against `host`.
+        // tls.connect(host, port) -> tls.Conn (chain + hostname verification
+        // against the system trust store ON). tls.connect(host, port, ctx) ->
+        // same, using a TLS client context (#560); SNI/hostname still checked.
         "connect" => {
-            expect_argc_range(checker, method, args, 2, 3, span);
-            Ty::Bytes
+            check_sig_opt(checker, method, args, span, &[Text, Int, Context], 2);
+            CONN
         }
-        // tls.connect_insecure(host, port) -> same, verification OFF (opt-in).
+        // tls.connect_insecure(host, port) -> tls.Conn, verification OFF (opt-in).
         "connect_insecure" => {
-            expect_argc(checker, "tls", method, args, 2, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Int]);
+            CONN
         }
-        // tls.create_default_context() -> client context with the system trust
-        // store preloaded (verify + hostname on) — the "augment" base (#560).
-        // tls.SSLContext() -> client context with an EMPTY trust store (trusts
-        // only what is loaded; verify + hostname still on) — the "replace" base.
-        "create_default_context" | "SSLContext" => {
-            expect_argc(checker, "tls", method, args, 0, span);
-            Ty::Bytes
-        }
-        // tls.load_verify_locations(ctx, cafile[, capath]) -> adds CA trust to the
-        // context (additive, like Python). capath is optional ("" = omitted).
-        "load_verify_locations" => {
-            expect_argc_range(checker, method, args, 2, 3, span);
-            Ty::Unit
-        }
-        // tls.load_cert_chain(ctx, certfile[, keyfile]) -> client cert + key for
-        // mutual TLS. keyfile is optional ("" / omitted = key is in certfile).
-        "load_cert_chain" => {
-            expect_argc_range(checker, method, args, 2, 3, span);
-            Ty::Unit
-        }
+        // Internal bounded dial with a pre-resolved IP (#2010 will expose the
+        // public timeout surface): connect_resolved(host, ip, port, deadline_ns).
         "connect_resolved" => {
-            expect_argc(checker, "tls", method, args, 4, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Text, Int, Int]);
+            CONN
         }
-        // tls.listen(host, port, cert_path, key_path) -> TLS listener handle
-        // (server SSL_CTX from the cert+key PEM files on disk, bound to host:port).
+        // tls.create_default_context() -> tls.Context (system roots preloaded).
+        // tls.SSLContext() -> tls.Context (EMPTY trust store).
+        "create_default_context" | "SSLContext" => {
+            check_sig(checker, method, args, span, &[]);
+            CONTEXT
+        }
+        // tls.load_verify_locations(ctx, cafile[, capath]) -> adds CA trust.
+        "load_verify_locations" => {
+            check_sig_opt(checker, method, args, span, &[Context, Text, Text], 2);
+            Ty::Unit
+        }
+        // tls.load_cert_chain(ctx, certfile[, keyfile]) -> client cert + key.
+        "load_cert_chain" => {
+            check_sig_opt(checker, method, args, span, &[Context, Text, Text], 2);
+            Ty::Unit
+        }
+        // tls.listen(host, port, cert_path, key_path) -> tls.Listener.
         "listen" => {
-            expect_argc(checker, "tls", method, args, 4, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Int, Text, Text]);
+            LISTENER
         }
-        // tls.accept(listener) -> TLS connection handle (server-side handshake).
-        // The handle unifies with the client's, so send/recv/close_conn are shared.
+        // tls.accept(listener) -> tls.Conn (server-side handshake).
         "accept" => {
-            expect_argc(checker, "tls", method, args, 1, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Listener]);
+            CONN
         }
         // tls.port(listener) -> int64 (bound local port; resolves an ephemeral 0).
         "port" => {
-            expect_argc(checker, "tls", method, args, 1, span);
+            check_sig(checker, method, args, span, &[Listener]);
             Ty::Int64
         }
-        // tls.recv(conn, n) -> str (up to n decrypted bytes; empty on clean EOF)
+        // tls.recv(conn, n) -> str (up to n decrypted bytes; empty on clean EOF).
         "recv" => {
-            expect_argc(checker, "tls", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Conn, Int]);
             Ty::Str
         }
-        // tls.send(conn, data) -> int64 (plaintext bytes written)
+        // tls.send(conn, data) -> int64 (plaintext bytes written).
         "send" => {
-            expect_argc(checker, "tls", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Conn, Data]);
             Ty::Int64
         }
         // `close` is the reserved channel-close token, so a TLS close is spelled
         // `tls.close_conn` / `tls.close_listener` (mirrors `net`).
-        "close_conn" | "close_listener" => {
-            expect_argc(checker, "tls", method, args, 1, span);
+        "close_conn" => {
+            check_sig(checker, method, args, span, &[Conn]);
             Ty::Unit
         }
-        // Internal test scaffold (deferred public server): start a background
-        // self-signed TLS echo server and return its ephemeral port.
+        "close_listener" => {
+            check_sig(checker, method, args, span, &[Listener]);
+            Ty::Unit
+        }
+        // Internal test scaffolds (#1971): not stable API. Their handle arguments
+        // are plain paths, so they are typed positionally like the public surface.
         "_test_server" => {
-            expect_argc(checker, "tls", method, args, 0, span);
+            check_sig(checker, method, args, span, &[]);
             Ty::Int64
         }
-        // Internal mutual-TLS test scaffold (#560): a client-auth-requiring echo
-        // server used by the golden suite to drive the public client context's
-        // `load_cert_chain`; not stable API.
         "_test_mtls_server" => {
-            expect_argc(checker, "tls", method, args, 3, span);
+            check_sig(checker, method, args, span, &[Text, Text, Text]);
             Ty::Int64
         }
         _ => return None,

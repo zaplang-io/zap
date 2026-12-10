@@ -11289,6 +11289,38 @@ impl<'a> FnLower<'a> {
                             );
                         }
                     }
+                    // #2014: the SSL-specific accessors on a TLS error binding.
+                    // They read the SAME `os_errno` / `os_strerror` slots as the
+                    // OS-error accessors (no new exception fields): `verify_code`
+                    // → the `SSL_get_verify_result` code, `verify_message` /
+                    // `reason` → the OpenSSL verify / error string. Gated by the
+                    // `$ssl_error$` marker so they only lower on a TLS binding.
+                    let ssl_field = match name.as_str() {
+                        "verify_code" => Some(("zap_exception_errno", Ty::I64, "Optional$int64")),
+                        "verify_message" | "reason" => {
+                            Some(("zap_exception_strerror", Ty::Ptr, "Optional$str"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((getter, payload, optional_name)) = ssl_field {
+                        let key = format!("$ssl_error${tyname}");
+                        if let Some((slot, _)) = self
+                            .scopes
+                            .iter()
+                            .rev()
+                            .find(|scope| scope.contains_key(tyname))
+                            .and_then(|scope| scope.get(&key))
+                            .copied()
+                        {
+                            let obj = self.load(slot, Ty::Ptr);
+                            return self.lower_caught_os_error_field(
+                                obj,
+                                getter,
+                                payload,
+                                optional_name,
+                            );
+                        }
+                    }
                     // Built-in module constant `math.pi`-style access (ticket
                     // #98), intercepted before the base is lowered as a value
                     // (module names are not bindings). Not intercepted when
@@ -23339,6 +23371,12 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "ConnectionRefusedError" => 37,
         "ConnectionResetError" => 38,
         "gaierror" => 39,
+        // #2014: the TLS error subtree (CPython ssl model). `tls.SSLError` ⊂
+        // OSError; `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂
+        // `tls.SSLError`. Must match the zaprt.c enum + zap_exception_parent.
+        "tls.SSLError" => 40,
+        "tls.SSLCertVerificationError" => 41,
+        "tls.SSLEOFError" => 42,
         _ => return None,
     })
 }

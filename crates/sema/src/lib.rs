@@ -1165,6 +1165,13 @@ const BUILTINS: &[&str] = &[
     "NullReferenceError",
     "RegexError",
     "AttributeError",
+    // #2014: the TLS error subtree (CPython ssl model), module-qualified like
+    // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
+    // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
+    // Nameable in `except`.
+    "tls.SSLError",
+    "tls.SSLCertVerificationError",
+    "tls.SSLEOFError",
     // Runtime-name attribute access over an `@reflect` type (#1731, ADR
     // `decisions/lang/1724-any-type.md` point 10): `getattr(obj, name)` /
     // `setattr(obj, name, value)` / `hasattr(obj, name)` where `name` is a
@@ -1233,6 +1240,23 @@ fn is_os_error_type(name: &str) -> bool {
             | "ConnectionRefusedError"
             | "ConnectionResetError"
             | "gaierror"
+            // #2014: the TLS error subtree is ⊂ OSError (CPython ssl.SSLError ⊂
+            // OSError), so `except OSError` catches it and the `$os_error$`
+            // marker enables `e.errno` / `e.strerror`.
+            | "tls.SSLError"
+            | "tls.SSLCertVerificationError"
+            | "tls.SSLEOFError"
+    )
+}
+
+/// The TLS error subtree (#2014): `tls.SSLError` and its two leaves. Gates the
+/// SSL-specific exception accessors (`e.verify_code` / `e.verify_message` /
+/// `e.reason`), which read the same `os_errno` / `os_strerror` slots the OS-error
+/// accessors use but are meaningful only on a TLS failure.
+fn is_ssl_error_type(name: &str) -> bool {
+    matches!(
+        name,
+        "tls.SSLError" | "tls.SSLCertVerificationError" | "tls.SSLEOFError"
     )
 }
 
@@ -1284,6 +1308,12 @@ fn is_exception_type(name: &str) -> bool {
             // built-in exception for linear-algebra failures, mirroring
             // numpy.linalg.LinAlgError.
             | "linalg.LinAlgError"
+            // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
+            // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
+            // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
+            | "tls.SSLError"
+            | "tls.SSLCertVerificationError"
+            | "tls.SSLEOFError"
     )
 }
 
@@ -5676,6 +5706,15 @@ impl Checker {
                 "net.Socket" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket),
                 "net.Listener" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Listener),
                 "net.Reader" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Reader),
+                // The opaque `tls` handles (#2013), spelled with their
+                // module-qualified names (`tls.Conn` / `tls.Context` /
+                // `tls.Listener`), matched here before the user-type fall-through
+                // so they are never mistaken for a user-defined type. Like the
+                // socket handles they have no byte-buffer interface and take no
+                // type arguments.
+                "tls.Conn" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Conn),
+                "tls.Context" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Context),
+                "tls.Listener" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Listener),
                 "pyobject" => Ty::Py,
                 // The universal `Any` type (#1724, ADR
                 // `decisions/lang/1724-any-type.md`). A reserved builtin type name
@@ -8721,6 +8760,22 @@ impl Checker {
                                 .unwrap()
                                 .insert(format!("$os_error${b}"), Ty::Unit);
                         }
+                        // #2014: a TLS error binding additionally enables the
+                        // ssl-specific accessors (`verify_code` / `verify_message`
+                        // / `reason`), which read the same `os_errno` /
+                        // `os_strerror` slots but are meaningful only on a TLS
+                        // failure. SSL error types are all ⊂ OSError, so the
+                        // `$os_error$` marker above was already set.
+                        if !ex.is_star
+                            && matches!(&ex.ty,
+                                Some(Type::Named { name, args, .. }) if args.is_empty() && is_ssl_error_type(name)
+                            )
+                        {
+                            self.scopes
+                                .last_mut()
+                                .unwrap()
+                                .insert(format!("$ssl_error${b}"), Ty::Unit);
+                        }
                     }
                     for st in &ex.body.stmts {
                         self.check_stmt(st);
@@ -9958,6 +10013,17 @@ impl Checker {
                         );
                         Ty::Unknown
                     }
+                    // A `tls` handle (#2013) is likewise not a byte buffer: it was
+                    // typed `bytes`, so indexing it read a byte of the raw
+                    // `ZapTls` / `ZapTlsListener` / `ZapTlsCtx` struct.
+                    Ty::TlsHandle(_) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "a tls handle cannot be indexed".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     ref ty if modules::random::is_opaque_handle(ty) => {
                         self.error(
                             ErrorCode::ZAP4024,
@@ -10018,6 +10084,17 @@ impl Checker {
                         self.error(
                             ErrorCode::ZAP4024,
                             "a net socket handle cannot be sliced".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
+                    // A `tls` handle (#2013) is likewise not a byte buffer: it was
+                    // typed `bytes`, so slicing it copied a range of the raw
+                    // `ZapTls` / `ZapTlsListener` / `ZapTlsCtx` struct.
+                    Ty::TlsHandle(_) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "a tls handle cannot be sliced".to_string(),
                             *span,
                         );
                         Ty::Unknown
@@ -10091,6 +10168,27 @@ impl Checker {
                         .is_some_and(|s| s.contains_key(&format!("$os_error${tyname}")))
                     {
                         let payload = if name == "errno" { Ty::Int64 } else { Ty::Str };
+                        return Ty::Optional(Box::new(payload));
+                    }
+                    // #2014: the SSL-specific accessors on a TLS error binding.
+                    // `verify_code` reads the `os_errno` slot (the
+                    // `SSL_get_verify_result` code on `tls.SSLCertVerificationError`);
+                    // `verify_message` / `reason` read the `os_strerror` slot (the
+                    // OpenSSL error / verify string). Gated by the `$ssl_error$`
+                    // marker so they are not offered on a plain OSError binding.
+                    if matches!(name.as_str(), "verify_code" | "verify_message" | "reason")
+                        && self
+                            .scopes
+                            .iter()
+                            .rev()
+                            .find(|s| s.contains_key(tyname))
+                            .is_some_and(|s| s.contains_key(&format!("$ssl_error${tyname}")))
+                    {
+                        let payload = if name == "verify_code" {
+                            Ty::Int64
+                        } else {
+                            Ty::Str
+                        };
                         return Ty::Optional(Box::new(payload));
                     }
                     // Built-in module constant `math.pi`-style access (ticket
@@ -11797,6 +11895,9 @@ impl Checker {
             // A `net` socket handle (#1977) is a GC-managed reference with
             // identity semantics, so `sock is other` is well-formed.
             Ty::NetHandle(_) => true,
+            // A `tls` handle (#2013) is likewise a GC-managed reference with
+            // identity semantics.
+            Ty::TlsHandle(_) => true,
             _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
             Ty::Named(n) => self.structs.get(n).is_some_and(|s| !s.is_value),
@@ -13899,17 +14000,18 @@ impl Checker {
                                 ),
                                 expr_span(&a.value),
                             );
-                        } else if matches!(t, Ty::NetHandle(_)) {
-                            // A `net` socket handle (#1977) has no textual form:
-                            // printing it previously rendered the raw `ZapSock`
-                            // bytes as if they were a string. Reject it like the
-                            // crypto handle (the Display allow-list already does
-                            // for `str`/`repr`/f-strings; `print` is the one
+                        } else if matches!(t, Ty::NetHandle(_) | Ty::TlsHandle(_)) {
+                            // A `net` socket handle (#1977) or a `tls` handle
+                            // (#2013) has no textual form: printing it previously
+                            // rendered the raw `ZapSock` / `ZapTls` bytes as if
+                            // they were a string. Reject it like the crypto handle
+                            // (the Display allow-list already does for
+                            // `str`/`repr`/f-strings; `print` is the one
                             // otherwise-permissive positional sink).
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
-                                    "cannot print {} — a socket handle has no textual form",
+                                    "cannot print {} — a handle has no textual form",
                                     t.display()
                                 ),
                                 expr_span(&a.value),
@@ -14200,12 +14302,12 @@ impl Checker {
                 "len" => {
                     for a in args {
                         let at = self.infer(&a.value);
-                        // A `net` socket handle (#1977) is not a sized value:
-                        // `len(sock)` previously read the handle as `bytes` and
-                        // returned the raw `ZapSock` byte length. `len` is
-                        // otherwise permissive (any value -> int64), so reject the
-                        // socket handles explicitly.
-                        if matches!(at, Ty::NetHandle(_)) {
+                        // A `net` socket handle (#1977) or a `tls` handle (#2013)
+                        // is not a sized value: `len(sock)` previously read the
+                        // handle as `bytes` and returned the raw struct byte
+                        // length. `len` is otherwise permissive (any value ->
+                        // int64), so reject the handles explicitly.
+                        if matches!(at, Ty::NetHandle(_) | Ty::TlsHandle(_)) {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!("{} has no len()", at.display()),

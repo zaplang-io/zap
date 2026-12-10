@@ -60,6 +60,34 @@ pub enum NetHandleKind {
     Reader,
 }
 
+/// The distinct kinds of opaque `tls` handle (#2013), modelled on
+/// [`NetHandleKind`] (#1977). TLS contexts, listeners and connections were all
+/// typed `bytes`, so a wrong object or argument reached the runtime unchecked
+/// (the runtime casts the value to `ZapTls` / `ZapTlsListener` / `ZapTlsCtx`,
+/// and e.g. passing a `bytes` as a context segfaulted inside `SSL_CTX_up_ref`).
+/// Each kind is now a distinct opaque GC reference, so cross-kind misuse (a
+/// context where a connection is expected, or vice versa) and non-handle
+/// arguments are compile errors, and a handle cannot be read as data. Like
+/// [`NetHandleKind`] it is sema-only: the `tls` lowering facet still emits the
+/// one GC pointer word (`Ty::Bytes` / `Ty::Ptr` at the IR level), so IR /
+/// codegen / GC-rooting are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsHandleKind {
+    /// A TLS connection: `tls.connect` / `tls.connect_insecure` / `tls.accept`,
+    /// and anything `tls.send` / `tls.recv` / `tls.close_conn` operate on. Also
+    /// flows through the `net` transport-seam calls and the `http` client that
+    /// share a connection handle. Spelled `tls.Conn` in source.
+    Conn,
+    /// A TLS client/server configuration context: `tls.create_default_context`
+    /// / `tls.SSLContext`, consumed by `tls.load_verify_locations` /
+    /// `tls.load_cert_chain` and the optional trailing context argument of
+    /// `tls.connect` / `tls.listen`. Spelled `tls.Context` in source.
+    Context,
+    /// A TLS listening socket: `tls.listen`, consumed by `tls.accept` /
+    /// `tls.port` / `tls.close_listener`. Spelled `tls.Listener` in source.
+    Listener,
+}
+
 /// A resolved type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -297,6 +325,17 @@ pub enum Ty {
     /// bridges into monomorphization (`to_ast_type` returns `None`): a socket
     /// cannot be a generic type argument.
     NetHandle(NetHandleKind),
+    /// A GC-managed opaque `tls` handle (#2013): a connection (`tls.Conn`), a
+    /// configuration context (`tls.Context`) or a listener (`tls.Listener`).
+    /// Previously every TLS context/listener/connection was typed `bytes`, which
+    /// let a handle be read as data and let any value be passed where a handle
+    /// was expected (a memory-safety hole — the runtime casts the value to the
+    /// `ZapTls*` structs). Like [`Ty::NetHandle`] it is a sema-only type that
+    /// lowers to the one GC pointer word (chosen by the `tls` lowering facet, so
+    /// IR / codegen / GC-rooting are unchanged). It is spellable in source as
+    /// `tls.Conn` / `tls.Context` / `tls.Listener` (resolved in `resolve_type`),
+    /// but it never bridges into monomorphization (`to_ast_type` returns `None`).
+    TlsHandle(TlsHandleKind),
     /// A **raw, non-GC C pointer** `cptr[T]` (C FFI, FFI-2 / #542,
     /// `docs/design/c-ffi.md` §4): the Zap spelling of a C `T*`. Unlike every Zap
     /// reference type (`str`, collections, structs, …) it is **not** a GC-managed
@@ -593,6 +632,9 @@ impl Ty {
             Ty::NetHandle(NetHandleKind::Socket) => "net.Socket".into(),
             Ty::NetHandle(NetHandleKind::Listener) => "net.Listener".into(),
             Ty::NetHandle(NetHandleKind::Reader) => "net.Reader".into(),
+            Ty::TlsHandle(TlsHandleKind::Conn) => "tls.Conn".into(),
+            Ty::TlsHandle(TlsHandleKind::Context) => "tls.Context".into(),
+            Ty::TlsHandle(TlsHandleKind::Listener) => "tls.Listener".into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),
@@ -755,6 +797,10 @@ impl Ty {
             // must never bridge into monomorphization (a socket is not a valid
             // generic type argument), so they fail closed here.
             Ty::NetHandle(_) => return None,
+            // The opaque TLS handles (#2013) are spellable as `tls.Conn` /
+            // `tls.Context` / `tls.Listener`, but like the socket handles they
+            // must never bridge into monomorphization, so they fail closed here.
+            Ty::TlsHandle(_) => return None,
             // C FFI types (#542) bridge back to their source annotations for
             // fidelity. A `cptr[T]` whose pointee cannot bridge fails closed like
             // any other composite element.
@@ -1058,6 +1104,14 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     // handle is that it cannot be read or written as data, nor confused across
     // kinds. Placed before the structural checks so no later rule can widen it.
     if matches!(from, Ty::NetHandle(_)) || matches!(to, Ty::NetHandle(_)) {
+        return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
+    }
+    // A `tls` handle (#2013) is likewise a distinct opaque GC reference,
+    // assignable only to the SAME handle kind (admitted by `from == to` above)
+    // or to / from an erased `Unknown` slot. It is never assignable to `bytes`
+    // or any other concrete type, and the three kinds (`tls.Conn` / `tls.Context`
+    // / `tls.Listener`) are not assignable across kinds.
+    if matches!(from, Ty::TlsHandle(_)) || matches!(to, Ty::TlsHandle(_)) {
         return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
     }
     // Numeric arrays (#2291, RFC #2290). This is the ONLY place #2291 adds a new
