@@ -2085,7 +2085,9 @@ fn tls_positional_unchanged() {
 fn tls_connect_timeout_and_accept_handshake_timeout() {
     // #2010: connect(timeout=) — the optional interior `ctx` defaults to None so
     // a timeout-only call binds with no context.
-    assert_ok(&prog("    auto c = tls.connect(\"h\", 443, timeout=5000)\n"));
+    assert_ok(&prog(
+        "    auto c = tls.connect(\"h\", 443, timeout=5000)\n",
+    ));
     assert_ok(&prog(
         "    auto c = tls.connect(host=\"h\", port=443, timeout=5000)\n",
     ));
