@@ -686,8 +686,30 @@ differs in a few places:
 - **A missing reverse record is an empty list, not an exception.** CPython's
   `gethostbyaddr` raises `socket.herror` when an address has no PTR record;
   `net.lookup_addr` returns `[]`. A non-numeric `ip` argument raises `ValueError`.
-- **No service-name resolution.** There is no `getaddrinfo(host, "http")`
-  service→port form; ports are plain integers.
+- **Service-name resolution is a separate helper, not a `getaddrinfo` port form.**
+  CPython accepts `getaddrinfo(host, "http")`; Zap's `net.getaddrinfo` takes an
+  integer port, and service names resolve through the dedicated
+  `net.getservbyname` / `net.getservbyport` helpers (#1995, below) — #992's
+  original deferral of service-name resolution is superseded there.
+
+### `net` resolver & host helpers (#1995, decisions/stdlib/1995-net-resolver-host-helpers.md)
+
+- **`net.getaddrinfo(host, port)` returns `list[(family, host, port)]` 3-tuples,
+  not CPython's `(family, type, proto, canonname, sockaddr)` 5-tuples.** `type` /
+  `proto` are the `AF_*` / `SOCK_*` / `IPPROTO_*` constants Zap does not expose,
+  and `canonname` is served by `net.getfqdn`. `family` is the string `"ipv4"` /
+  `"ipv6"` (the no-`AF_*` style), `port` is an `int64`, and the list is **ordered**
+  (dict/set order is unspecified in Zap, so the resolution order is kept in a
+  `list`, not a set). The tuples feed `net.connect(host, port)` directly.
+- **`getservbyname` / `getservbyport` are protocol-agnostic.** CPython's
+  `getservbyname(name, proto=None)` takes an optional protocol; Zap's
+  `net.getservbyname(name)` / `net.getservbyport(port)` check both TCP and UDP
+  entries. An unknown service raises `OSError`; the `proto` argument is deferred.
+- **IPv6 scope ids are preserved.** CPython keeps the `%zone` suffix of a
+  link-local address; earlier Zap `lookup_host` / `lookup_ipv6` / `recvfrom` /
+  `getpeername` dropped it. They now format through `getnameinfo`, so a scoped
+  address comes back as `fe80::1%en0` and can be fed straight back into
+  `net.connect` / `net.sendto`.
 
 ### `net` timeouts (#1984, decisions/stdlib/1984-net-timeouts.md)
 
@@ -764,10 +786,46 @@ differs in a few places:
   `get_*` twins), with `bool` or `int64` values.
 - **`SO_REUSEPORT` raises where the platform lacks it**, rather than failing to
   resolve a constant.
-- **Keepalive on/off only; no interval tuning yet.** `set_keepalive` toggles
-  `SO_KEEPALIVE`; the per-platform idle/interval/count knobs
-  (`TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` on Linux, `TCP_KEEPALIVE` on
-  macOS) and multicast membership are not yet exposed.
+- **More options are named functions too.** Keepalive interval tuning
+  (`set_keepalive_idle` / `_interval` / `_count`, #1141), multicast
+  (`join_multicast` / `set_multicast_ttl` / `_loopback`, #1142), and the #1993
+  additions below all follow the same named-function style.
+
+### `net` listen / connect options (#1988, decisions/stdlib/1988-net-listen-connect-options.md)
+
+- **Options are keyword arguments on the combined constructors, not a two-step
+  `socket()` / `setsockopt` / `bind`.** CPython's `socket.create_server(address,
+  backlog=, reuse_port=, dualstack_ipv6=)` and `create_connection(address,
+  source_address=)` map to `net.listen(host, port, backlog=128, reuse_port=False,
+  dualstack=False)` and `net.connect(host, port, timeout_ms=0, source_host="",
+  source_port=0)`.
+- **Source address is two scalar keywords, not a `(host, port)` tuple.** CPython's
+  `source_address=("10.0.0.2", 0)` becomes `source_host="10.0.0.2",
+  source_port=0`; `source_host=""` lets the OS choose the source. (The seam
+  keyword-default mechanism carries only scalar defaults, and Zap has no union
+  type for an optional tuple.)
+- **`dualstack` requires an IPv6 socket**, matching `create_server(dualstack_ipv6
+  =True)`, which demands `family=AF_INET6`; a dual-stack request that resolves
+  only to IPv4 raises.
+
+### `net` more socket options (#1993, decisions/stdlib/1993-net-socket-options.md)
+
+- **`net.set_linger(sock, seconds)` is one signed int, not `(onoff, timeout)`.**
+  CPython packs a `struct linger` via `setsockopt(SOL_SOCKET, SO_LINGER, ...)`;
+  Zap uses `seconds < 0` for off (the getter returns `-1`), `>= 0` for the
+  timeout, and `0` for an abortive RST close — no struct or tuple.
+- **TTL is `net.set_ttl` / `get_ttl`, family-dispatched.** One pair covers IPv4
+  `IP_TTL` and IPv6 `IPV6_UNICAST_HOPS`, chosen from the socket's actual family
+  (so it works on a TCP socket too); the multicast TTL stays `set_multicast_ttl`.
+- **The multicast interface keyword is `iface`, not `interface`.** `interface` is
+  a reserved keyword in Zap. `net.join_multicast(sock, group, iface="")` and
+  `net.set_multicast_if(sock, iface)` take a numeric address for IPv4 and an
+  interface **name** for IPv6 (the kernel addresses v6 membership by index),
+  matching CPython's differing `IP_ADD_MEMBERSHIP` / `IPV6_JOIN_GROUP` argument
+  shapes. Resolving an IPv6 interface **name** to its index is POSIX-only (it uses
+  `if_nametoindex`, which needs `iphlpapi` on Windows); the Windows build raises
+  "not supported on this platform" for that one path, while IPv4
+  interface-by-address and the default interface work everywhere.
 
 ### `os` environment and filesystem (#1776)
 

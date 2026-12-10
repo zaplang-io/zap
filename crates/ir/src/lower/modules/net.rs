@@ -181,6 +181,40 @@ fn unpack_addr_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
     (dest, Ty::Struct(sid))
 }
 
+/// Unpack a `ZapNameInfo` handle (from `zap_net_getnameinfo`) into a `(str, str)`
+/// tuple via the two infallible getters — the [`unpack_unix_datagram_tuple`]
+/// shape (host + service, both `str`). (#1995)
+fn unpack_nameinfo_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let host = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(host),
+        func: "zap_net_ni_host".to_string(),
+        args: vec![h],
+    });
+    let service = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(service),
+        func: "zap_net_ni_service".to_string(),
+        args: vec![h],
+    });
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::Ptr, Ty::Ptr]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in [host, service].into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -196,18 +230,35 @@ fn lower(
         // sema accepts must lower as `Ty::Bytes` or `list.append` rejects it as a
         // wrong-element-type mismatch (regression caught by
         // `net_connect_deadline_stall`).
-        "listen" => call_ret(lowerer, "zap_net_listen", a, Ty::Bytes, true),
-        // connect(host, port, timeout_ms=0) (#1984): `timeout_ms` is an optional
-        // trailing arg the seam binder leaves absent on a positional
-        // `connect(h, p)` call, so synthesize the default 0 and always lower to the
-        // 3-arg `zap_net_connect_timeout`.
+        // listen(host, port, backlog=128, reuse_port=False, dualstack=False) (#1988):
+        // the three options are optional-trailing args the seam binder leaves absent
+        // on a shorter call, so synthesize their defaults and always lower to the
+        // 5-arg `zap_net_listen_opts`. The bool args arrive as i64 0/1 words.
+        "listen" => {
+            let mut lv = a;
+            while lv.len() < 5 {
+                let d = match lv.len() {
+                    2 => lowerer.iconst(Ty::I64, 128), // backlog
+                    _ => lowerer.iconst(Ty::I64, 0),   // reuse_port / dualstack
+                };
+                lv.push(d);
+            }
+            call_ret(lowerer, "zap_net_listen_opts", lv, Ty::Bytes, true)
+        }
+        // connect(host, port, timeout_ms=0, source_host="", source_port=0) (#1984,
+        // #1988): the three options are optional-trailing args the seam binder
+        // leaves absent on a shorter positional call, so synthesize their defaults
+        // and always lower to the 5-arg `zap_net_connect_opts`.
         "connect" => {
             let mut cv = a;
-            if cv.len() == 2 {
-                let zero = lowerer.iconst(Ty::I64, 0);
-                cv.push(zero);
+            while cv.len() < 5 {
+                let d = match cv.len() {
+                    3 => lowerer.strconst(""),       // source_host
+                    _ => lowerer.iconst(Ty::I64, 0), // timeout_ms / source_port
+                };
+                cv.push(d);
             }
-            call_ret(lowerer, "zap_net_connect_timeout", cv, Ty::Bytes, true)
+            call_ret(lowerer, "zap_net_connect_opts", cv, Ty::Bytes, true)
         }
         "connect_ip_deadline" => {
             call_ret(lowerer, "zap_net_connect_ip_deadline", a, Ty::Bytes, true)
@@ -293,6 +344,31 @@ fn lower(
         "lookup_ipv6" => call_ret(lowerer, "zap_net_lookup_ipv6", a, Ty::List(Elem::Ptr), true),
         "lookup_addr" => call_ret(lowerer, "zap_net_lookup_addr", a, Ty::List(Elem::Ptr), true),
 
+        // ---- resolver & host helpers (ticket #1995, epic #2000) ----
+        // gethostname / getfqdn -> str; a syscall/resolver failure raises OSError.
+        "gethostname" => call_ret(lowerer, "zap_net_gethostname", a, Ty::Ptr, true),
+        "getfqdn" => call_ret(lowerer, "zap_net_getfqdn", a, Ty::Ptr, true),
+        // getaddrinfo(host, port) -> list[(family, host, port)]: the throwing call
+        // returns a ZapAddrInfo handle (GC pointer, rooted as the call dest), then a
+        // counted loop over the infallible getters builds the tuple list (the
+        // http.req_headers pattern).
+        "getaddrinfo" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_getaddrinfo", a);
+            lowerer.build_net_addrinfo_list(h)
+        }
+        // getnameinfo(ip, port) -> (host, service): the throwing call returns a
+        // ZapNameInfo handle; the two infallible getters unpack it into (str, str).
+        "getnameinfo" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_getnameinfo", a);
+            unpack_nameinfo_tuple(lowerer, h)
+        }
+        // getservbyname(name) -> int64 port; getservbyport(port) -> str name. An
+        // unknown service / port raises OSError.
+        "getservbyname" => call_ret(lowerer, "zap_net_getservbyname", a, Ty::I64, true),
+        "getservbyport" => call_ret(lowerer, "zap_net_getservbyport", a, Ty::Ptr, true),
+
         // ---- IP presentation <-> wire conversion (ticket #1261) ----
         // Pure parse/format over str/bytes words; malformed input, an unknown
         // family, or a bad packed width raises ValueError, so both are throwing
@@ -339,6 +415,22 @@ fn lower(
         "get_recv_buffer" => call_ret(lowerer, "zap_net_get_recv_buffer", a, Ty::I64, true),
         "get_send_buffer" => call_ret(lowerer, "zap_net_get_send_buffer", a, Ty::I64, true),
 
+        // ---- more socket options (ticket #1993, follow-up to #994) ----
+        // Setters throw on a setsockopt failure; the bool value arrives as an i64
+        // 0/1 word (lower_args widens it).
+        "set_broadcast" => call_void(lowerer, "zap_net_set_broadcast", a, true),
+        "set_linger" => call_void(lowerer, "zap_net_set_linger", a, true),
+        "set_v6only" => call_void(lowerer, "zap_net_set_v6only", a, true),
+        "set_ttl" => call_void(lowerer, "zap_net_set_ttl", a, true),
+        // Boolean getters -> i64 0/1 word compared to 0 (throwing on a getsockopt
+        // error); get_ttl / get_linger return the int value directly.
+        "get_broadcast" => call_bool_throwing(lowerer, "zap_net_get_broadcast", a),
+        "get_v6only" => call_bool_throwing(lowerer, "zap_net_get_v6only", a),
+        "get_reuseaddr" => call_bool_throwing(lowerer, "zap_net_get_reuseaddr", a),
+        "get_reuseport" => call_bool_throwing(lowerer, "zap_net_get_reuseport", a),
+        "get_ttl" => call_ret(lowerer, "zap_net_get_ttl", a, Ty::I64, true),
+        "get_linger" => call_ret(lowerer, "zap_net_get_linger", a, Ty::I64, true),
+
         // ---- TCP keepalive interval tuning (ticket #1141, follow-up to #994) ----
         "set_keepalive_idle" => call_void(lowerer, "zap_net_set_keepalive_idle", a, true),
         "set_keepalive_interval" => call_void(lowerer, "zap_net_set_keepalive_interval", a, true),
@@ -349,11 +441,26 @@ fn lower(
         }
         "get_keepalive_count" => call_ret(lowerer, "zap_net_get_keepalive_count", a, Ty::I64, true),
 
-        // ---- UDP multicast (ticket #1142, follow-up to #991/#994) ----
-        "join_multicast" => call_void(lowerer, "zap_net_join_multicast", a, true),
+        // ---- UDP multicast (ticket #1142, follow-up to #991/#994; #1993 extends) ----
+        // join_multicast(sock, group, interface="") (#1993): `interface` is an
+        // optional-trailing arg the seam binder leaves absent on a 2-arg call, so
+        // synthesize the empty-string default (= default interface).
+        "join_multicast" => {
+            let mut jv = a;
+            if jv.len() == 2 {
+                let empty = lowerer.strconst("");
+                jv.push(empty);
+            }
+            call_void(lowerer, "zap_net_join_multicast", jv, true)
+        }
         "leave_multicast" => call_void(lowerer, "zap_net_leave_multicast", a, true),
         "set_multicast_ttl" => call_void(lowerer, "zap_net_set_multicast_ttl", a, true),
         "set_multicast_loopback" => call_void(lowerer, "zap_net_set_multicast_loopback", a, true),
+        "set_multicast_if" => call_void(lowerer, "zap_net_set_multicast_if", a, true),
+        "get_multicast_ttl" => call_ret(lowerer, "zap_net_get_multicast_ttl", a, Ty::I64, true),
+        "get_multicast_loopback" => {
+            call_bool_throwing(lowerer, "zap_net_get_multicast_loopback", a)
+        }
         _ => return Ok(None),
     }))
 }

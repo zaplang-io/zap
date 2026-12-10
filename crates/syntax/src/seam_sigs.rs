@@ -895,8 +895,16 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // ---- net (ticket #104): plaintext TCP over opaque socket handles ----
     // The two bounded dials use `deadline_ns` for the absolute monotonic-ns
     // budget (#1158, settling the name #559/#1138 reserved).
-    ("net", "listen", &["host", "port"]),
-    ("net", "connect", &["host", "port", "timeout_ms"]),
+    (
+        "net",
+        "listen",
+        &["host", "port", "backlog", "reuse_port", "dualstack"],
+    ),
+    (
+        "net",
+        "connect",
+        &["host", "port", "timeout_ms", "source_host", "source_port"],
+    ),
     ("net", "connect_ip_deadline", &["ip", "port", "deadline_ns"]),
     ("net", "connect_deadline", &["host", "port", "deadline_ns"]),
     ("net", "accept", &["listener"]),
@@ -927,6 +935,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("net", "lookup_ipv4", &["name"]),
     ("net", "lookup_ipv6", &["name"]),
     ("net", "lookup_addr", &["ip"]),
+    // resolver & host helpers (#1995)
+    ("net", "getaddrinfo", &["host", "port"]),
+    ("net", "getnameinfo", &["ip", "port"]),
+    ("net", "getservbyname", &["name"]),
+    ("net", "getservbyport", &["port"]),
     // IP presentation <-> wire conversion (#1261). `family` is the selector, the
     // canonical keyword-bindable param.
     ("net", "inet_pton", &["family", "text"]),
@@ -950,6 +963,17 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("net", "get_keepalive", &["sock"]),
     ("net", "get_recv_buffer", &["sock"]),
     ("net", "get_send_buffer", &["sock"]),
+    // more socket options (#1993)
+    ("net", "set_broadcast", &["sock", "on"]),
+    ("net", "get_broadcast", &["sock"]),
+    ("net", "set_linger", &["sock", "seconds"]),
+    ("net", "get_linger", &["sock"]),
+    ("net", "set_v6only", &["sock", "on"]),
+    ("net", "get_v6only", &["sock"]),
+    ("net", "set_ttl", &["sock", "hops"]),
+    ("net", "get_ttl", &["sock"]),
+    ("net", "get_reuseaddr", &["sock"]),
+    ("net", "get_reuseport", &["sock"]),
     // TCP keepalive interval tuning (#1141, follow-up to #994).
     ("net", "set_keepalive_idle", &["sock", "seconds"]),
     ("net", "set_keepalive_interval", &["sock", "seconds"]),
@@ -958,10 +982,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("net", "get_keepalive_interval", &["sock"]),
     ("net", "get_keepalive_count", &["sock"]),
     // UDP multicast (#1142, follow-up to #991/#994).
-    ("net", "join_multicast", &["sock", "group"]),
+    ("net", "join_multicast", &["sock", "group", "iface"]),
     ("net", "leave_multicast", &["sock", "group"]),
     ("net", "set_multicast_ttl", &["sock", "hops"]),
     ("net", "set_multicast_loopback", &["sock", "on"]),
+    ("net", "set_multicast_if", &["sock", "iface"]),
+    ("net", "get_multicast_ttl", &["sock"]),
+    ("net", "get_multicast_loopback", &["sock"]),
     // ---- linalg (tickets #926-#928): LAPACK-backed linear algebra (NumPy names) ----
     ("linalg", "solve", &["a", "b"]),
     ("linalg", "inv", &["a"]),
@@ -1135,6 +1162,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // (#1991) and `connect`'s `timeout_ms` (#1984).
     ("net", "recv", "peek", SeamDefault::Bool(false)),
     ("net", "connect", "timeout_ms", SeamDefault::Int("0")),
+    // connect source address (#1988): "" = OS-chosen source, 0 = ephemeral port.
+    ("net", "connect", "source_host", SeamDefault::Str("")),
+    ("net", "connect", "source_port", SeamDefault::Int("0")),
+    // listen options (#1988).
+    ("net", "listen", "backlog", SeamDefault::Int("128")),
+    ("net", "listen", "reuse_port", SeamDefault::Bool(false)),
+    ("net", "listen", "dualstack", SeamDefault::Bool(false)),
+    // join_multicast interface (#1993): "" = default interface.
+    ("net", "join_multicast", "iface", SeamDefault::Str("")),
     // zlib (#2100): `level` precedes the trailing `wbits` in `compress`, so it
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.

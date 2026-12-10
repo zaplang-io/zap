@@ -171,17 +171,29 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     use P::*;
     Some(match method {
         // ---- TCP stream: connect / listen / accept / recv / send ----
-        // net.listen(host, port) -> listener handle.
+        // net.listen(host, port, backlog=128, reuse_port=False, dualstack=False) ->
+        // listener handle (#1988). `backlog` (Int), `reuse_port` / `dualstack`
+        // (Flag) are optional-trailing keywords with SeamDefaults, so the lowering
+        // synthesizes the defaults when omitted.
         "listen" => {
-            check_sig(checker, method, args, span, &[Text, Int]);
+            check_sig_opt(
+                checker,
+                method,
+                args,
+                span,
+                &[Text, Int, Int, Flag, Flag],
+                2,
+            );
             LISTENER
         }
-        // net.connect(host, port, timeout_ms=0) -> connection handle. `timeout_ms`
-        // (#1984) is an optional relative dial timeout in ms (0 = none); it is an
-        // optional-trailing keyword (SeamDefault::Int("0")), so the lowering
-        // synthesizes 0 when omitted.
+        // net.connect(host, port, timeout_ms=0, source_host="", source_port=0) ->
+        // connection handle. `timeout_ms` (#1984) is an optional relative dial
+        // timeout in ms (0 = none); `source_host` / `source_port` (#1988) bind a
+        // local source address before connecting ("" = OS-chosen). All three are
+        // optional-trailing keywords with SeamDefaults, so the lowering synthesizes
+        // the defaults when omitted.
         "connect" => {
-            check_sig_opt(checker, method, args, span, &[Text, Int, Int], 2);
+            check_sig_opt(checker, method, args, span, &[Text, Int, Int, Text, Int], 2);
             SOCKET
         }
         // net.connect_ip_deadline(ip, port, deadline_ns) -> connection handle.
@@ -305,6 +317,35 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Ty::List(Box::new(Ty::Str))
         }
 
+        // ---- resolver & host helpers (ticket #1995, epic #2000) ----
+        // net.gethostname() -> str; net.getfqdn() -> str (no arguments).
+        "gethostname" | "getfqdn" => {
+            check_sig(checker, method, args, span, &[]);
+            Ty::Str
+        }
+        // net.getaddrinfo(host, port) -> list[(family, host, port)]: an ORDERED
+        // list of tuples (dict/set order is unspecified in Zap), family as
+        // "ipv4"/"ipv6" (the #992 no-AF_*-constants style).
+        "getaddrinfo" => {
+            check_sig(checker, method, args, span, &[Text, Int]);
+            Ty::List(Box::new(Ty::Tuple(vec![Ty::Str, Ty::Str, Ty::Int64])))
+        }
+        // net.getnameinfo(ip, port) -> (host, service).
+        "getnameinfo" => {
+            check_sig(checker, method, args, span, &[Text, Int]);
+            Ty::Tuple(vec![Ty::Str, Ty::Str])
+        }
+        // net.getservbyname(name) -> int64 port.
+        "getservbyname" => {
+            check_sig(checker, method, args, span, &[Text]);
+            Ty::Int64
+        }
+        // net.getservbyport(port) -> str name.
+        "getservbyport" => {
+            check_sig(checker, method, args, span, &[Int]);
+            Ty::Str
+        }
+
         // ---- IP presentation <-> wire conversion (ticket #1261) ----
         // net.inet_pton(family, text) -> bytes.
         "inet_pton" => {
@@ -367,6 +408,28 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Ty::Int64
         }
 
+        // ---- more socket options (ticket #1993, follow-up to #994) ----
+        // Boolean on/off options.
+        "set_broadcast" | "set_v6only" => {
+            check_sig(checker, method, args, span, &[Socket, Flag]);
+            Ty::Unit
+        }
+        // Integer options: linger seconds (-1 = off) and the unicast TTL / hop limit.
+        "set_linger" | "set_ttl" => {
+            check_sig(checker, method, args, span, &[Socket, Int]);
+            Ty::Unit
+        }
+        // Boolean getters.
+        "get_broadcast" | "get_v6only" | "get_reuseaddr" | "get_reuseport" => {
+            check_sig(checker, method, args, span, &[Socket]);
+            Ty::Bool
+        }
+        // Integer getters.
+        "get_linger" | "get_ttl" => {
+            check_sig(checker, method, args, span, &[Socket]);
+            Ty::Int64
+        }
+
         // ---- TCP keepalive interval tuning (ticket #1141, follow-up to #994) ----
         "set_keepalive_idle" | "set_keepalive_interval" | "set_keepalive_count" => {
             check_sig(checker, method, args, span, &[Socket, Int]);
@@ -377,8 +440,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Ty::Int64
         }
 
-        // ---- UDP multicast (ticket #1142, follow-up to #991/#994) ----
-        "join_multicast" | "leave_multicast" => {
+        // ---- UDP multicast (ticket #1142, follow-up to #991/#994; #1993 extends) ----
+        // net.join_multicast(sock, group, iface="") (#1993): `iface` is an
+        // optional-trailing keyword (SeamDefault::Str(""), = default interface).
+        // Named `iface` (not `interface`, a reserved keyword).
+        "join_multicast" => {
+            check_sig_opt(checker, method, args, span, &[Socket, Text, Text], 2);
+            Ty::Unit
+        }
+        "leave_multicast" => {
             check_sig(checker, method, args, span, &[Socket, Text]);
             Ty::Unit
         }
@@ -389,6 +459,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "set_multicast_loopback" => {
             check_sig(checker, method, args, span, &[Socket, Flag]);
             Ty::Unit
+        }
+        // net.set_multicast_if(sock, interface) (#1993): outgoing interface.
+        "set_multicast_if" => {
+            check_sig(checker, method, args, span, &[Socket, Text]);
+            Ty::Unit
+        }
+        // net.get_multicast_ttl(sock) -> int64; net.get_multicast_loopback(sock) -> bool.
+        "get_multicast_ttl" => {
+            check_sig(checker, method, args, span, &[Socket]);
+            Ty::Int64
+        }
+        "get_multicast_loopback" => {
+            check_sig(checker, method, args, span, &[Socket]);
+            Ty::Bool
         }
         _ => return None,
     })

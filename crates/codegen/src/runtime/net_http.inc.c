@@ -34,6 +34,7 @@
 #include <sys/types.h>
 #include <sys/un.h>      /* AF_UNIX / sockaddr_un (I#993) */
 #include <netinet/tcp.h> /* TCP_NODELAY (I#994) */
+#include <net/if.h>      /* IF_NAMESIZE / if_nametoindex (multicast interface, #1993) */
 #else
 /* Windows TCP sockets run on Winsock2 (<winsock2.h>/<ws2tcpip.h>, included at the
  * top under the platform seam). getaddrinfo/sockaddr_in/ntohs and the SOCKET type
@@ -58,6 +59,12 @@
 #endif
 #ifndef SHUT_RDWR
 #define SHUT_RDWR SD_BOTH
+#endif
+
+/* IF_NAMESIZE is a POSIX <net/if.h> constant; Windows has no fixed-size
+ * equivalent for the net scope-id buffer, so provide a generous fallback. */
+#ifndef IF_NAMESIZE
+#define IF_NAMESIZE 64
 #endif
 
 /* ---- socket compatibility seam (I#198) ------------------------------------ *
@@ -756,13 +763,30 @@ static struct addrinfo *zap_net_resolve(const ZapStr *host, int64_t port, int pa
     return zap_net_resolve_flags(host, port, passive, 0);
 }
 
-/* net.listen(host, port) -> listener handle. Binds + listens; SO_REUSEADDR so a
- * server can rebind an ephemeral port promptly across test runs. Port 0 asks the
- * OS for an ephemeral port (read back with net.port). */
-void *zap_net_listen(void *host_, int64_t port) {
+/* net.listen(host, port, backlog=128, reuse_port=False, dualstack=False) ->
+ * listener handle. Binds + listens; SO_REUSEADDR so a server can rebind an
+ * ephemeral port promptly across test runs. Port 0 asks the OS for an ephemeral
+ * port (read back with net.port).
+ *
+ * #1988 options (CPython socket.create_server parity):
+ *   - `backlog` is the listen() queue depth (was fixed at 128).
+ *   - `reuse_port` sets SO_REUSEPORT before bind, so several listeners can share
+ *     one port and the kernel load-balances accepts across them; raises where the
+ *     platform lacks SO_REUSEPORT.
+ *   - `dualstack` turns IPV6_V6ONLY OFF on an IPv6 listener so it accepts both
+ *     IPv4-mapped and IPv6 clients on one socket; requires the bound socket to be
+ *     IPv6 (a ValueError otherwise, mirroring create_server(dualstack_ipv6=True),
+ *     which demands family=AF_INET6). Left alone (OS default) when False. */
+void *zap_net_listen_opts(void *host_, int64_t port, int64_t backlog, int64_t reuse_port,
+                          int64_t dualstack) {
     zap_net_startup();
+    /* A backlog below 1 is meaningless; clamp like CPython's create_server (which
+     * passes min 0 through, but 0 means "unspecified" on some kernels), so a
+     * caller that passes 0/negative still gets a usable queue. */
+    int backlog_i = backlog > 0 ? (backlog > 0x7fffffff ? 0x7fffffff : (int)backlog) : 128;
     struct addrinfo *res = zap_net_resolve((const ZapStr *)host_, port, 1);
     zap_fd_t fd = ZAP_INVALID_FD;
+    int bound_family = AF_UNSPEC;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (!ZAP_FD_VALID(fd)) {
@@ -776,8 +800,39 @@ void *zap_net_listen(void *host_, int64_t port) {
         int one = 1;
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
 #endif
+        if (reuse_port) {
+#ifdef SO_REUSEPORT
+            int rp = 1;
+            if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, (const char *)&rp, sizeof rp) != 0) {
+                zap_sock_close_fd(fd);
+                fd = ZAP_INVALID_FD;
+                continue;
+            }
+#else
+            zap_sock_close_fd(fd);
+            freeaddrinfo(res);
+            zap_net_panic("net: reuse_port is not supported on this platform");
+            return NULL;
+#endif
+        }
+        if (dualstack) {
+            if (ai->ai_family != AF_INET6) {
+                /* Can only turn off V6ONLY on an IPv6 socket — try the next
+                 * candidate address; if none is IPv6 we raise below. */
+                zap_sock_close_fd(fd);
+                fd = ZAP_INVALID_FD;
+                continue;
+            }
+            int off = 0;
+            if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off) != 0) {
+                zap_sock_close_fd(fd);
+                fd = ZAP_INVALID_FD;
+                continue;
+            }
+        }
         if (bind(fd, ai->ai_addr, (socklen_t)ai->ai_addrlen) == 0 &&
-            listen(fd, 128) == 0) {
+            listen(fd, backlog_i) == 0) {
+            bound_family = ai->ai_family;
             break;
         }
         zap_sock_close_fd(fd);
@@ -785,10 +840,23 @@ void *zap_net_listen(void *host_, int64_t port) {
     }
     freeaddrinfo(res);
     if (!ZAP_FD_VALID(fd)) {
+        if (dualstack) {
+            /* No IPv6 address was available for a dual-stack listener. */
+            zap_net_panic("net: dualstack listen requires an IPv6 address");
+            return NULL;
+        }
         zap_net_os_panic("net: listen failed");
         return NULL;
     }
+    (void)bound_family;
     return zap_sock_wrap(fd);
+}
+
+/* Pre-#1988 2-arg listen (default backlog 128, no reuse_port, no dualstack) —
+ * every internal caller (the tls listeners in crypto_jose.inc.c) routes through
+ * this so their behaviour is byte-for-byte unchanged. */
+void *zap_net_listen(void *host_, int64_t port) {
+    return zap_net_listen_opts(host_, port, 128, 0, 0);
 }
 
 /* net.connect(host, port) -> connection handle. Non-blocking connect: on
@@ -937,6 +1005,47 @@ void *zap_net_connect_timeout(void *host_, int64_t port, int64_t timeout_ms) {
     }
     int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
     return zap_net_connect_impl(host_, port, deadline_ns, 0);
+}
+
+/* net.connect(host, port, timeout_ms=0, source_host="", source_port=0) (#1988):
+ * the full-options dial. `timeout_ms` is the #1984 relative dial timeout; the two
+ * #1988 options bind a local source address before connecting (CPython
+ * create_connection(source_address=...)):
+ *   - `source_host` is a numeric local IP ("" = let the OS choose the source
+ *     address, the pre-#1988 behaviour).
+ *   - `source_port` is the local port (0 = ephemeral).
+ * The bind reuses the #2378 http.Client source-address path in
+ * zap_net_connect_bind_impl, which resolves the numeric source for each target
+ * address's family. A negative timeout is a ValueError. */
+void *zap_net_connect_opts(void *host_, int64_t port, int64_t timeout_ms, void *source_host_,
+                           int64_t source_port) {
+    if (timeout_ms < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: connect timeout must be non-negative",
+                                    sizeof("net: connect timeout must be non-negative") - 1));
+        return NULL;
+    }
+    const ZapStr *sh = (const ZapStr *)source_host_;
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    if (sh == NULL || sh->len == 0) {
+        /* No source address: byte-for-byte the plain timeout dial. */
+        return zap_net_connect_impl(host_, port, deadline_ns, 0);
+    }
+    /* Copy the numeric source host into a stack buffer (a connect failure in
+     * zap_net_connect_bind_impl raises via longjmp, so a malloc here would leak on
+     * that path). A valid numeric IP, optionally with a "%zone" scope id, fits in
+     * INET6_ADDRSTRLEN + IF_NAMESIZE; anything longer is not a numeric address. */
+    char bind_host[INET6_ADDRSTRLEN + IF_NAMESIZE + 1];
+    if (sh->len <= 0 || (size_t)sh->len >= sizeof bind_host ||
+        memchr(sh->data, '\0', (size_t)sh->len)) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: source_host must be a numeric IP address",
+                                    sizeof("net: source_host must be a numeric IP address") - 1));
+        return NULL;
+    }
+    memcpy(bind_host, sh->data, (size_t)sh->len);
+    bind_host[sh->len] = '\0';
+    return zap_net_connect_bind_impl(host_, port, deadline_ns, 0, bind_host, (long)source_port);
 }
 
 void *zap_net_connect_ip_deadline(void *ip_, int64_t port, int64_t deadline_ns) {
@@ -1321,15 +1430,28 @@ static const int32_t zap_off_addr[] = {(int32_t)offsetof(ZapAddr, host)};
 static const ZapTypeDesc zap_desc_addr = {(int64_t)sizeof(ZapAddr), ZAP_TD_PRECISE, 1,
                                           zap_off_addr};
 
+/* Format the numeric host of a sockaddr into `out` (size `outlen`), PRESERVING an
+ * IPv6 scope id so a link-local address comes back as "fe80::1%en0" (#1995) — the
+ * zone the bare inet_ntop drops. getnameinfo with NI_NUMERICHOST does no DNS (so
+ * no park and no network) and appends the "%zone" suffix for a scoped address,
+ * while producing the identical RFC-5952 string as inet_ntop for an unscoped one.
+ * `out` is left empty on a formatting failure. */
+static void zap_net_format_host(const struct sockaddr *sa, socklen_t sl, char *out, size_t outlen) {
+    out[0] = '\0';
+    (void)getnameinfo(sa, sl, out, (socklen_t)outlen, NULL, 0, NI_NUMERICHOST | NI_NUMERICSERV);
+}
+
 /* Build a ZapAddr from a resolved sockaddr. ValueError for a Unix-domain (or any
  * non-INET) family. Builds the GC object last, no park after. */
 static void *zap_net_addr_from_ss(const struct sockaddr_storage *ss) {
-    char hostbuf[INET6_ADDRSTRLEN];
+    char hostbuf[NI_MAXHOST];
     hostbuf[0] = '\0';
     int64_t port = 0;
     if (ss->ss_family == AF_INET6) {
         const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
-        inet_ntop(AF_INET6, &a6->sin6_addr, hostbuf, sizeof hostbuf);
+        /* #1995: scope-id-preserving format (fe80::...%zone) for link-local. */
+        zap_net_format_host((const struct sockaddr *)a6, (socklen_t)sizeof *a6, hostbuf,
+                            sizeof hostbuf);
         port = (int64_t)ntohs(a6->sin6_port);
     } else if (ss->ss_family == AF_INET) {
         const struct sockaddr_in *a4 = (const struct sockaddr_in *)ss;
@@ -1844,13 +1966,15 @@ void *zap_udp_recvfrom(void *sock_, int64_t n) {
 
     /* Format the numeric sender address into a stack buffer (no allocation, no
      * park). getaddrinfo is not needed on the receive side. */
-    char hostbuf[INET6_ADDRSTRLEN];
+    char hostbuf[NI_MAXHOST];
     hostbuf[0] = '\0';
     int64_t sport = 0;
     if (have) {
         if (ss.ss_family == AF_INET6) {
             struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
-            inet_ntop(AF_INET6, &a6->sin6_addr, hostbuf, sizeof hostbuf);
+            /* #1995: scope-id-preserving format for a link-local sender. */
+            zap_net_format_host((struct sockaddr *)a6, (socklen_t)sizeof *a6, hostbuf,
+                                sizeof hostbuf);
             sport = (int64_t)ntohs(a6->sin6_port);
         } else if (ss.ss_family == AF_INET) {
             struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
@@ -1932,11 +2056,11 @@ static void *zap_net_lookup_family(void *name_, int family) {
     }
     void *out = zap_list_new();
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
-        char ipbuf[INET6_ADDRSTRLEN];
+        char ipbuf[NI_MAXHOST];
         ipbuf[0] = '\0';
         if (ai->ai_family == AF_INET6) {
-            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr, ipbuf,
-                      sizeof ipbuf);
+            /* #1995: preserve a scope id (fe80::...%zone) a plain inet_ntop drops. */
+            zap_net_format_host(ai->ai_addr, (socklen_t)ai->ai_addrlen, ipbuf, sizeof ipbuf);
         } else if (ai->ai_family == AF_INET) {
             inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr, ipbuf,
                       sizeof ipbuf);
@@ -2020,6 +2144,315 @@ void *zap_net_lookup_addr(void *ip_) {
     }
     zap_check_cancel();
     return out;
+}
+
+/* ===========================================================================
+ * net: resolver & host helpers (ticket #1995, epic #2000). The host-name and
+ * structured-resolution surface CPython's `socket` has but #992 left out:
+ *   - gethostname() / getfqdn() — this machine's name.
+ *   - getaddrinfo(host, port) -> list[(family, host, port)] — structured numeric
+ *     resolution WITH ports, family as "ipv4"/"ipv6" (the #992 no-AF_*-constants
+ *     style). Ordered list[tuple] (dict/set order is unspecified in Zap).
+ *   - getnameinfo(ip, port) -> (host, service) — reverse of getaddrinfo.
+ *   - getservbyname(name) / getservbyport(port) — the /etc/services name<->port
+ *     map (revisits #992's deferral of service-name resolution).
+ * Scope ids (fe80::1%en0) are preserved by zap_net_format_host, which #992's
+ * lookup_host / lookup_ipv6 and the datagram receivers now route through.
+ *
+ * GC/park discipline as in #992: getaddrinfo/getnameinfo are bracketed by
+ * enter/leave_blocking; the C addrinfo/servent are malloc/static (never GC) and
+ * consulted only before the GC results are built, so no GC pointer is held across
+ * the blocking window.
+ * ========================================================================== */
+
+/* net.gethostname() -> str. This machine's configured host name. */
+void *zap_net_gethostname(void) {
+    zap_net_startup();
+    char buf[256];
+    buf[0] = '\0';
+    if (gethostname(buf, (int)sizeof buf) != 0) {
+        zap_net_os_panic("net: gethostname failed");
+        return NULL;
+    }
+    buf[sizeof buf - 1] = '\0'; /* gethostname may not NUL-terminate on truncation */
+    return zap_str_new(buf, (int64_t)strlen(buf));
+}
+
+/* net.getfqdn() -> str. The fully-qualified domain name for this host: the
+ * canonical name from resolving gethostname(), falling back to the bare host
+ * name when there is no canonical record (CPython socket.getfqdn behaviour). */
+void *zap_net_getfqdn(void) {
+    zap_net_startup();
+    char buf[256];
+    buf[0] = '\0';
+    if (gethostname(buf, (int)sizeof buf) != 0) {
+        zap_net_os_panic("net: getfqdn failed");
+        return NULL;
+    }
+    buf[sizeof buf - 1] = '\0';
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_CANONNAME;
+    struct addrinfo *res = NULL;
+    zap_enter_blocking();
+    int rc = getaddrinfo(buf, NULL, &hints, &res);
+    zap_leave_blocking();
+    if (g_is_cancelled()) {
+        if (res) {
+            freeaddrinfo(res);
+        }
+        zap_raise(cancelled_exc());
+        return NULL;
+    }
+    const char *fqdn = buf;
+    if (rc == 0 && res && res->ai_canonname && res->ai_canonname[0] != '\0') {
+        fqdn = res->ai_canonname;
+    }
+    void *out = zap_str_new(fqdn, (int64_t)strlen(fqdn)); /* copies before free */
+    if (res) {
+        freeaddrinfo(res);
+    }
+    zap_check_cancel();
+    return out;
+}
+
+/* net.getaddrinfo(host, port) result handle: a flat array of resolved endpoints,
+ * built once in the runtime and unpacked into a list[(family, host, port)] by the
+ * lowerer (the http.req_headers count+getters pattern). ATOMIC (no GC pointers —
+ * the host strings are C char and the getters build a fresh ZapStr each call);
+ * the malloc'd entries are released by a finalizer. */
+typedef struct {
+    int family;            /* AF_INET / AF_INET6 */
+    int64_t port;          /* host byte order */
+    char host[NI_MAXHOST]; /* numeric, scope-id preserving */
+} ZapAIEntry;
+
+typedef struct {
+    int64_t count;
+    ZapAIEntry *entries; /* malloc; freed by the finalizer */
+} ZapAddrInfo;
+
+static const ZapTypeDesc zap_desc_addrinfo = {(int64_t)sizeof(ZapAddrInfo), ZAP_TD_ATOMIC, 0, NULL};
+
+static void zap_net_addrinfo_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapAddrInfo *h = (ZapAddrInfo *)obj;
+    if (h->entries) {
+        free(h->entries);
+        h->entries = NULL;
+    }
+}
+
+/* net.getaddrinfo(host, port) -> list[(str family, str host, int64 port)].
+ * `ai_socktype = SOCK_STREAM` so each address appears once (not once per socket
+ * type), matching #992's lookup_host. An empty host resolves the loopback /
+ * wildcard per the resolver; a numeric host resolves with no network. */
+void *zap_net_getaddrinfo(void *host_, int64_t port) {
+    const ZapStr *host = (const ZapStr *)host_;
+    zap_net_check_port(port); /* #1981: 0..65535 */
+    char *hz = NULL;
+    if (host->len > 0) {
+        zap_net_reject_embedded_nul(host);
+        hz = zap_net_dupz(host);
+        if (!hz) {
+            zap_net_panic("net: out of memory");
+            return NULL;
+        }
+    }
+    zap_net_startup();
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    char portbuf[16];
+    snprintf(portbuf, sizeof portbuf, "%ld", (long)port);
+    struct addrinfo *res = NULL;
+    zap_enter_blocking();
+    int rc = getaddrinfo(hz, portbuf, &hints, &res);
+    zap_leave_blocking();
+    free(hz);
+    if (rc != 0) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "net: getaddrinfo failed: %s", gai_strerror(rc));
+        zap_net_os_panic(msg);
+        return NULL;
+    }
+    if (g_is_cancelled()) {
+        freeaddrinfo(res);
+        zap_raise(cancelled_exc());
+        return NULL;
+    }
+    int64_t n = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (a->ai_family == AF_INET || a->ai_family == AF_INET6) {
+            n++;
+        }
+    }
+    ZapAIEntry *entries = NULL;
+    if (n > 0) {
+        entries = (ZapAIEntry *)calloc((size_t)n, sizeof(ZapAIEntry));
+        if (!entries) {
+            freeaddrinfo(res);
+            zap_net_panic("net: out of memory");
+            return NULL;
+        }
+    }
+    int64_t i = 0;
+    for (struct addrinfo *a = res; a; a = a->ai_next) {
+        if (a->ai_family != AF_INET && a->ai_family != AF_INET6) {
+            continue;
+        }
+        entries[i].family = a->ai_family;
+        if (a->ai_family == AF_INET6) {
+            zap_net_format_host(a->ai_addr, (socklen_t)a->ai_addrlen, entries[i].host,
+                                sizeof entries[i].host);
+            entries[i].port = (int64_t)ntohs(((struct sockaddr_in6 *)a->ai_addr)->sin6_port);
+        } else {
+            inet_ntop(AF_INET, &((struct sockaddr_in *)a->ai_addr)->sin_addr, entries[i].host,
+                      sizeof entries[i].host);
+            entries[i].port = (int64_t)ntohs(((struct sockaddr_in *)a->ai_addr)->sin_port);
+        }
+        i++;
+    }
+    freeaddrinfo(res);
+    ZapAddrInfo *out = (ZapAddrInfo *)zap_obj(&zap_desc_addrinfo);
+    out->count = n;         /* ATOMIC objects are not zeroed; init explicitly. */
+    out->entries = entries; /* ATOMIC objects are not zeroed; init explicitly. */
+    zap_gc_register_finalizer(out, zap_net_addrinfo_finalize, NULL);
+    zap_check_cancel();
+    return out;
+}
+
+/* Infallible getters unpacked by the lowerer into the (family, host, port) tuples.
+ * The index is always in 0..count (the lowerer's counted loop). */
+int64_t zap_net_ai_count(void *h_) { return ((ZapAddrInfo *)h_)->count; }
+void *zap_net_ai_family(void *h_, int64_t i) {
+    const ZapAIEntry *e = &((ZapAddrInfo *)h_)->entries[i];
+    const char *f = (e->family == AF_INET6) ? "ipv6" : "ipv4";
+    return zap_str_new(f, (int64_t)strlen(f));
+}
+void *zap_net_ai_host(void *h_, int64_t i) {
+    const ZapAIEntry *e = &((ZapAddrInfo *)h_)->entries[i];
+    return zap_str_new(e->host, (int64_t)strlen(e->host));
+}
+int64_t zap_net_ai_port(void *h_, int64_t i) { return ((ZapAddrInfo *)h_)->entries[i].port; }
+
+/* net.getnameinfo(ip, port) result handle: the resolved (host, service) pair,
+ * unpacked into a (str, str) tuple by the lowerer. Precise GC with two traced
+ * string fields (the ZapUnixDatagram shape). */
+typedef struct {
+    ZapStr *host;
+    ZapStr *service;
+} ZapNameInfo;
+
+static const int32_t zap_off_nameinfo[] = {(int32_t)offsetof(ZapNameInfo, host),
+                                           (int32_t)offsetof(ZapNameInfo, service)};
+static const ZapTypeDesc zap_desc_nameinfo = {(int64_t)sizeof(ZapNameInfo), ZAP_TD_PRECISE, 2,
+                                              zap_off_nameinfo};
+
+/* net.getnameinfo(ip, port) -> (host, service): resolve a numeric IP + port to a
+ * host name and service name (reverse of getaddrinfo). A non-numeric IP raises
+ * ValueError; a resolver failure raises OSError. */
+void *zap_net_getnameinfo(void *ip_, int64_t port) {
+    const ZapStr *ip = (const ZapStr *)ip_;
+    zap_net_check_port(port);
+    zap_net_reject_embedded_nul(ip);
+    char *ipz = zap_net_dupz(ip);
+    if (!ipz) {
+        zap_net_panic("net: out of memory");
+        return NULL;
+    }
+    zap_net_startup();
+    struct sockaddr_storage ss;
+    memset(&ss, 0, sizeof ss);
+    socklen_t sl = 0;
+    unsigned char bin[16];
+    if (inet_pton(AF_INET, ipz, bin) == 1) {
+        struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
+        a4->sin_family = AF_INET;
+        memcpy(&a4->sin_addr, bin, 4);
+        a4->sin_port = htons((unsigned short)port);
+        sl = (socklen_t)sizeof(struct sockaddr_in);
+    } else if (inet_pton(AF_INET6, ipz, bin) == 1) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+        a6->sin6_family = AF_INET6;
+        memcpy(&a6->sin6_addr, bin, 16);
+        a6->sin6_port = htons((unsigned short)port);
+        sl = (socklen_t)sizeof(struct sockaddr_in6);
+    } else {
+        free(ipz);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: getnameinfo requires a numeric IP",
+                                    sizeof("net: getnameinfo requires a numeric IP") - 1));
+        return NULL;
+    }
+    free(ipz);
+    char host[NI_MAXHOST];
+    char serv[NI_MAXSERV];
+    host[0] = '\0';
+    serv[0] = '\0';
+    zap_enter_blocking();
+    int rc = getnameinfo((struct sockaddr *)&ss, sl, host, sizeof host, serv, sizeof serv, 0);
+    zap_leave_blocking();
+    if (g_is_cancelled()) {
+        zap_raise(cancelled_exc());
+        return NULL;
+    }
+    if (rc != 0) {
+        char msg[256];
+        snprintf(msg, sizeof msg, "net: getnameinfo failed: %s", gai_strerror(rc));
+        zap_net_os_panic(msg);
+        return NULL;
+    }
+    /* Build the GC object last (precise-Immix discipline): both pointer fields
+     * NULL first, then each filled from a fresh allocation and stored. */
+    ZapNameInfo *out = (ZapNameInfo *)zap_obj(&zap_desc_nameinfo);
+    out->host = NULL;
+    out->service = NULL;
+    out->host = (ZapStr *)zap_str_new(host, (int64_t)strlen(host));
+    out->service = (ZapStr *)zap_str_new(serv, (int64_t)strlen(serv));
+    zap_check_cancel();
+    return out;
+}
+
+void *zap_net_ni_host(void *h_) { return ((ZapNameInfo *)h_)->host; }
+void *zap_net_ni_service(void *h_) { return ((ZapNameInfo *)h_)->service; }
+
+/* net.getservbyname(name) -> int64. The port for a service name (the /etc/services
+ * map), e.g. "https" -> 443. An unknown service raises OSError. Checks both TCP
+ * and UDP entries (proto = any). */
+int64_t zap_net_getservbyname(void *name_) {
+    const ZapStr *name = (const ZapStr *)name_;
+    zap_net_reject_embedded_nul(name);
+    char *nz = zap_net_dupz(name);
+    if (!nz) {
+        zap_net_panic("net: out of memory");
+        return 0;
+    }
+    zap_net_startup();
+    struct servent *se = getservbyname(nz, NULL);
+    int64_t result = se ? (int64_t)ntohs((unsigned short)se->s_port) : -1;
+    free(nz);
+    if (result < 0) {
+        zap_net_os_panic("net: unknown service name");
+        return 0;
+    }
+    return result;
+}
+
+/* net.getservbyport(port) -> str. The canonical service name for a port, e.g.
+ * 443 -> "https". An unmapped port raises OSError. */
+void *zap_net_getservbyport(int64_t port) {
+    zap_net_check_port(port);
+    zap_net_startup();
+    struct servent *se = getservbyport(htons((unsigned short)port), NULL);
+    if (!se || !se->s_name) {
+        zap_net_os_panic("net: unknown service port");
+        return NULL;
+    }
+    return zap_str_new(se->s_name, (int64_t)strlen(se->s_name));
 }
 
 /* ===========================================================================
@@ -2488,6 +2921,135 @@ int64_t zap_net_get_send_buffer(void *s) {
 }
 
 /* ===========================================================================
+ * net: more socket options (ticket #1993, follow-up to #994). Broadcast permit
+ * (SO_BROADCAST), SO_LINGER (abortive/bounded close), IPV6_V6ONLY (dual-stack
+ * control at any time), the unicast TTL / hop limit (IP_TTL / IPV6_UNICAST_HOPS),
+ * and the reuse getters #994 left out — all in the same explicit named set_/get_
+ * style (Zap exposes no SO_* / level constants). A setsockopt/getsockopt failure
+ * (e.g. a v6-only option on a v4 socket) raises a catchable error.
+ * ========================================================================== */
+
+/* The socket's address family, read from the kernel via getsockname rather than
+ * the handle's cached `family`: TCP stream sockets leave `family` at AF_UNSPEC
+ * (only the datagram constructors set it), so the cache cannot drive IP_TTL vs
+ * IPV6_UNICAST_HOPS dispatch. Falls back to the cached family if getsockname
+ * fails. */
+static int zap_sock_domain(void *sock_) {
+    ZapSock *s = (ZapSock *)sock_;
+    struct sockaddr_storage ss;
+    socklen_t sl = (socklen_t)sizeof ss;
+    if (getsockname(s->fd, (struct sockaddr *)&ss, &sl) == 0) {
+        return ss.ss_family;
+    }
+    return s->family;
+}
+
+static void zap_net_opt_range_error(const char *msg) {
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
+/* net.set_broadcast(sock, on) — SO_BROADCAST (permit UDP broadcast sends, which
+ * the kernel refuses by default). net.get_broadcast(sock) -> bool. */
+void zap_net_set_broadcast(void *s, int64_t on) {
+    zap_net_setopt_int(s, SOL_SOCKET, SO_BROADCAST, on != 0, "net: set_broadcast failed");
+}
+int64_t zap_net_get_broadcast(void *s) {
+    return zap_net_getopt_int(s, SOL_SOCKET, SO_BROADCAST, "net: get_broadcast failed") != 0;
+}
+
+/* net.set_linger(sock, seconds) — SO_LINGER. `seconds < 0` turns lingering OFF
+ * (the default: close returns at once, the kernel flushes in the background).
+ * `seconds >= 0` turns it ON with that timeout: close blocks until the data is
+ * acknowledged or the timer expires, and `seconds == 0` makes close ABORTIVE (an
+ * RST, no TIME_WAIT). net.get_linger(sock) -> int64 (-1 when off, else the
+ * timeout seconds). */
+void zap_net_set_linger(void *sock_, int64_t seconds) {
+    ZapSock *s = (ZapSock *)sock_;
+    struct linger lg;
+    memset(&lg, 0, sizeof lg);
+    if (seconds < 0) {
+        lg.l_onoff = 0;
+        lg.l_linger = 0;
+    } else {
+        if (seconds > 0x7fff) {
+            seconds = 0x7fff; /* l_linger is a short on some platforms */
+        }
+        lg.l_onoff = 1;
+        lg.l_linger = (int)seconds;
+    }
+    if (setsockopt(s->fd, SOL_SOCKET, SO_LINGER, (const char *)&lg, (socklen_t)sizeof lg) != 0) {
+        zap_net_os_panic("net: set_linger failed");
+    }
+}
+int64_t zap_net_get_linger(void *sock_) {
+    ZapSock *s = (ZapSock *)sock_;
+    struct linger lg;
+    memset(&lg, 0, sizeof lg);
+    socklen_t sl = (socklen_t)sizeof lg;
+    if (getsockopt(s->fd, SOL_SOCKET, SO_LINGER, (char *)&lg, &sl) != 0) {
+        zap_net_os_panic("net: get_linger failed");
+        return 0;
+    }
+    return lg.l_onoff ? (int64_t)lg.l_linger : -1;
+}
+
+/* net.set_v6only(sock, on) / get_v6only(sock) — IPV6_V6ONLY. On an IPv6 socket,
+ * whether it is restricted to IPv6 (True) or accepts IPv4-mapped peers too
+ * (False, dual-stack). Creation-time control is net.listen(dualstack=); this is
+ * the standalone option (e.g. before net.udp_bind on an IPv6 datagram socket). */
+void zap_net_set_v6only(void *s, int64_t on) {
+    zap_net_setopt_int(s, IPPROTO_IPV6, IPV6_V6ONLY, on != 0, "net: set_v6only failed");
+}
+int64_t zap_net_get_v6only(void *s) {
+    return zap_net_getopt_int(s, IPPROTO_IPV6, IPV6_V6ONLY, "net: get_v6only failed") != 0;
+}
+
+/* net.set_ttl(sock, hops) / get_ttl(sock) — the UNICAST TTL (IPv4 IP_TTL) or hop
+ * limit (IPv6 IPV6_UNICAST_HOPS), 0..255: how many routers an ordinary (non-
+ * multicast) datagram/segment may cross. Family-dispatched on the kernel's view
+ * of the socket (works on a TCP socket, whose cached family is AF_UNSPEC). The
+ * multicast counterpart is net.set_multicast_ttl. */
+void zap_net_set_ttl(void *sock_, int64_t hops) {
+    if (hops < 0 || hops > 255) {
+        zap_net_opt_range_error("net: ttl must be 0..255");
+        return;
+    }
+    int fam = zap_sock_domain(sock_);
+    if (fam == AF_INET6) {
+        zap_net_setopt_int(sock_, IPPROTO_IPV6, IPV6_UNICAST_HOPS, (int)hops, "net: set_ttl failed");
+    } else if (fam == AF_INET) {
+        zap_net_setopt_int(sock_, IPPROTO_IP, IP_TTL, (int)hops, "net: set_ttl failed");
+    } else {
+        zap_net_opt_range_error("net: set_ttl requires an IPv4/IPv6 socket");
+    }
+}
+int64_t zap_net_get_ttl(void *sock_) {
+    int fam = zap_sock_domain(sock_);
+    if (fam == AF_INET6) {
+        return zap_net_getopt_int(sock_, IPPROTO_IPV6, IPV6_UNICAST_HOPS, "net: get_ttl failed");
+    } else if (fam == AF_INET) {
+        return zap_net_getopt_int(sock_, IPPROTO_IP, IP_TTL, "net: get_ttl failed");
+    }
+    zap_net_opt_range_error("net: get_ttl requires an IPv4/IPv6 socket");
+    return 0;
+}
+
+/* The reuse getters #994 omitted. net.get_reuseaddr(sock) -> bool. */
+int64_t zap_net_get_reuseaddr(void *s) {
+    return zap_net_getopt_int(s, SOL_SOCKET, SO_REUSEADDR, "net: get_reuseaddr failed") != 0;
+}
+/* net.get_reuseport(sock) -> bool. Raises where SO_REUSEPORT is unsupported. */
+int64_t zap_net_get_reuseport(void *s) {
+#ifdef SO_REUSEPORT
+    return zap_net_getopt_int(s, SOL_SOCKET, SO_REUSEPORT, "net: get_reuseport failed") != 0;
+#else
+    (void)s;
+    zap_net_panic("net: SO_REUSEPORT is not supported on this platform");
+    return 0;
+#endif
+}
+
+/* ===========================================================================
  * net: TCP keepalive interval tuning (ticket #1141, follow-up to #994). #994's
  * `set_keepalive` only toggles SO_KEEPALIVE on/off, leaving the probe timing at
  * the OS default (often a ~2h idle on Linux). These tune the idle time before
@@ -2655,15 +3217,19 @@ static void zap_net_mcast_value_error(const char *msg) {
 }
 
 /* Join (opt4=IP_ADD_MEMBERSHIP / opt6=IPV6_JOIN_GROUP) or leave
- * (IP_DROP_MEMBERSHIP / IPV6_LEAVE_GROUP) a group on the default interface. */
-static void zap_net_mcast_membership(void *sock_, void *group_, int opt4, int opt6,
-                                     const char *what) {
+ * (IP_DROP_MEMBERSHIP / IPV6_LEAVE_GROUP) a group. `iface` selects the interface
+ * (#1993): for IPv4 it is a numeric local interface address (e.g. "10.0.0.2");
+ * for IPv6 it is an interface NAME (e.g. "en0"), resolved to its index. A NULL or
+ * empty `iface` uses the default interface. */
+static void zap_net_mcast_membership(void *sock_, void *group_, const char *iface, int opt4,
+                                     int opt6, const char *what) {
     ZapSock *s = (ZapSock *)sock_;
     char *gz = zap_net_dupz((const ZapStr *)group_);
     if (!gz) {
         zap_net_panic("net: out of memory");
         return;
     }
+    int have_iface = iface && iface[0] != '\0';
     int rc;
     if (s->family == AF_INET) {
         struct ip_mreq mreq;
@@ -2673,7 +3239,15 @@ static void zap_net_mcast_membership(void *sock_, void *group_, int opt4, int op
             zap_net_mcast_value_error("net: invalid IPv4 multicast group");
             return;
         }
-        mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        if (have_iface) {
+            if (inet_pton(AF_INET, iface, &mreq.imr_interface) != 1) {
+                free(gz);
+                zap_net_mcast_value_error("net: multicast interface must be a numeric IPv4 address");
+                return;
+            }
+        } else {
+            mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+        }
         rc = setsockopt(s->fd, IPPROTO_IP, opt4, (const char *)&mreq, (socklen_t)sizeof mreq);
     } else if (s->family == AF_INET6) {
         struct ipv6_mreq mreq;
@@ -2683,7 +3257,28 @@ static void zap_net_mcast_membership(void *sock_, void *group_, int opt4, int op
             zap_net_mcast_value_error("net: invalid IPv6 multicast group");
             return;
         }
-        mreq.ipv6mr_interface = 0; /* default interface */
+        if (have_iface) {
+#if defined(ZAP_PLATFORM_POSIX)
+            /* `if_nametoindex` lives in <net/if.h> and links with libc on POSIX; on
+             * Windows it needs iphlpapi, which the runtime does not link, so the
+             * IPv6 interface-by-name selection is a documented platform gap there
+             * (the default interface still works). */
+            unsigned int idx = if_nametoindex(iface);
+            if (idx == 0) {
+                free(gz);
+                zap_net_mcast_value_error("net: unknown IPv6 multicast interface name");
+                return;
+            }
+            mreq.ipv6mr_interface = idx;
+#else
+            free(gz);
+            zap_net_panic(
+                "net: selecting an IPv6 multicast interface by name is not supported on this platform");
+            return;
+#endif
+        } else {
+            mreq.ipv6mr_interface = 0; /* default interface */
+        }
         rc = setsockopt(s->fd, IPPROTO_IPV6, opt6, (const char *)&mreq, (socklen_t)sizeof mreq);
     } else {
         free(gz);
@@ -2696,16 +3291,93 @@ static void zap_net_mcast_membership(void *sock_, void *group_, int opt4, int op
     }
 }
 
-/* net.join_multicast(sock, group). */
-void zap_net_join_multicast(void *s, void *g) {
-    zap_net_mcast_membership(s, g, IP_ADD_MEMBERSHIP, IPV6_JOIN_GROUP,
+/* net.join_multicast(sock, group, interface="") — #1993 adds the optional
+ * interface selector (numeric IPv4 address, or an IPv6 interface name). */
+void zap_net_join_multicast(void *s, void *g, void *iface_) {
+    const ZapStr *iface = (const ZapStr *)iface_;
+    if (iface && iface->len > 0) {
+        zap_net_reject_embedded_nul(iface);
+        char *iz = zap_net_dupz(iface);
+        if (!iz) {
+            zap_net_panic("net: out of memory");
+            return;
+        }
+        /* zap_net_mcast_membership can raise (longjmp) on a bad group/iface, which
+         * would leak iz — copy into a stack buffer first (an interface spec fits in
+         * INET6_ADDRSTRLEN for a v4 address or IF_NAMESIZE for a v6 name). */
+        char ibuf[INET6_ADDRSTRLEN + IF_NAMESIZE + 1];
+        size_t ilen = strlen(iz);
+        if (ilen >= sizeof ibuf) {
+            free(iz);
+            zap_net_mcast_value_error("net: multicast interface specifier too long");
+            return;
+        }
+        memcpy(ibuf, iz, ilen + 1);
+        free(iz);
+        zap_net_mcast_membership(s, g, ibuf, IP_ADD_MEMBERSHIP, IPV6_JOIN_GROUP,
+                                 "net: join_multicast failed");
+        return;
+    }
+    zap_net_mcast_membership(s, g, NULL, IP_ADD_MEMBERSHIP, IPV6_JOIN_GROUP,
                              "net: join_multicast failed");
 }
 
-/* net.leave_multicast(sock, group). */
+/* net.leave_multicast(sock, group) — on the default interface. */
 void zap_net_leave_multicast(void *s, void *g) {
-    zap_net_mcast_membership(s, g, IP_DROP_MEMBERSHIP, IPV6_LEAVE_GROUP,
+    zap_net_mcast_membership(s, g, NULL, IP_DROP_MEMBERSHIP, IPV6_LEAVE_GROUP,
                              "net: leave_multicast failed");
+}
+
+/* net.set_multicast_if(sock, interface) — the OUTGOING interface for multicast
+ * sends (IP_MULTICAST_IF / IPV6_MULTICAST_IF). IPv4 takes a numeric local
+ * interface address; IPv6 takes an interface name (resolved to its index). */
+void zap_net_set_multicast_if(void *sock_, void *iface_) {
+    ZapSock *s = (ZapSock *)sock_;
+    const ZapStr *iface = (const ZapStr *)iface_;
+    if (!iface || iface->len == 0) {
+        zap_net_mcast_value_error("net: set_multicast_if requires an interface");
+        return;
+    }
+    zap_net_reject_embedded_nul(iface);
+    char iz[INET6_ADDRSTRLEN + IF_NAMESIZE + 1];
+    if ((size_t)iface->len >= sizeof iz) {
+        zap_net_mcast_value_error("net: multicast interface specifier too long");
+        return;
+    }
+    memcpy(iz, iface->data, (size_t)iface->len);
+    iz[iface->len] = '\0';
+    if (s->family == AF_INET) {
+        struct in_addr ia;
+        memset(&ia, 0, sizeof ia);
+        if (inet_pton(AF_INET, iz, &ia) != 1) {
+            zap_net_mcast_value_error("net: multicast interface must be a numeric IPv4 address");
+            return;
+        }
+        if (setsockopt(s->fd, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ia, (socklen_t)sizeof ia) !=
+            0) {
+            zap_net_os_panic("net: set_multicast_if failed");
+        }
+    } else if (s->family == AF_INET6) {
+#if defined(ZAP_PLATFORM_POSIX)
+        /* `if_nametoindex` needs iphlpapi on Windows, which the runtime does not
+         * link, so IPv6 interface selection by name is POSIX-only (see
+         * zap_net_mcast_membership). */
+        unsigned int idx = if_nametoindex(iz);
+        if (idx == 0) {
+            zap_net_mcast_value_error("net: unknown IPv6 multicast interface name");
+            return;
+        }
+        if (setsockopt(s->fd, IPPROTO_IPV6, IPV6_MULTICAST_IF, (const char *)&idx,
+                       (socklen_t)sizeof idx) != 0) {
+            zap_net_os_panic("net: set_multicast_if failed");
+        }
+#else
+        zap_net_panic(
+            "net: selecting an IPv6 multicast interface by name is not supported on this platform");
+#endif
+    } else {
+        zap_net_mcast_value_error("net: multicast requires an IPv4/IPv6 UDP socket");
+    }
 }
 
 /* Set an IPv4 multicast scalar option with the platform-correct optval width
@@ -2754,6 +3426,55 @@ void zap_net_set_multicast_loopback(void *sock_, int64_t on) {
     } else {
         zap_net_mcast_value_error("net: multicast requires an IPv4/IPv6 UDP socket");
     }
+}
+
+/* Read an IPv4 multicast scalar option with the platform-correct optval width
+ * (u_char on POSIX, DWORD on Windows), the getter twin of zap_net_mcast_set4. */
+static int zap_net_mcast_get4(zap_fd_t fd, int opt, const char *what) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD v = 0;
+    socklen_t sl = (socklen_t)sizeof v;
+    if (getsockopt(fd, IPPROTO_IP, opt, (char *)&v, &sl) != 0) {
+        zap_net_os_panic(what);
+        return 0;
+    }
+    return (int)v;
+#else
+    unsigned char v = 0;
+    socklen_t sl = (socklen_t)sizeof v;
+    if (getsockopt(fd, IPPROTO_IP, opt, &v, &sl) != 0) {
+        zap_net_os_panic(what);
+        return 0;
+    }
+    return (int)v;
+#endif
+}
+
+/* net.get_multicast_ttl(sock) -> int64 (IP_MULTICAST_TTL / IPV6_MULTICAST_HOPS). */
+int64_t zap_net_get_multicast_ttl(void *sock_) {
+    ZapSock *s = (ZapSock *)sock_;
+    if (s->family == AF_INET) {
+        return (int64_t)zap_net_mcast_get4(s->fd, IP_MULTICAST_TTL, "net: get_multicast_ttl failed");
+    } else if (s->family == AF_INET6) {
+        return zap_net_getopt_int(s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS,
+                                  "net: get_multicast_ttl failed");
+    }
+    zap_net_mcast_value_error("net: multicast requires an IPv4/IPv6 UDP socket");
+    return 0;
+}
+
+/* net.get_multicast_loopback(sock) -> bool (IP_MULTICAST_LOOP / IPV6_MULTICAST_LOOP). */
+int64_t zap_net_get_multicast_loopback(void *sock_) {
+    ZapSock *s = (ZapSock *)sock_;
+    if (s->family == AF_INET) {
+        return zap_net_mcast_get4(s->fd, IP_MULTICAST_LOOP, "net: get_multicast_loopback failed") !=
+               0;
+    } else if (s->family == AF_INET6) {
+        return zap_net_getopt_int(s, IPPROTO_IPV6, IPV6_MULTICAST_LOOP,
+                                  "net: get_multicast_loopback failed") != 0;
+    }
+    zap_net_mcast_value_error("net: multicast requires an IPv4/IPv6 UDP socket");
+    return 0;
 }
 
 /* ===========================================================================
