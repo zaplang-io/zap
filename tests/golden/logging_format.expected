@@ -25,3 +25,9 @@ caught second
 ValueError: boom
 without exception detail
 root R1 done
+service.db service
+30 False
+10 True
+DEBUG:service.db.worker:inherited 1
+ERROR:service.db.worker:own level
+root root

@@ -27,8 +27,19 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 
 /// Type of a `logging` level threshold accessed as `logging.<name>` (all
 /// `int64`, Python's numeric values: DEBUG=10 … CRITICAL=50).
+pub(crate) const LOGGER: &str = "$logging_logger";
+
+fn logger_ty() -> Ty {
+    Ty::Named(LOGGER.into())
+}
+
+pub(crate) fn is_logger(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named(name) if name == LOGGER)
+}
+
 fn const_ty(name: &str) -> Option<Ty> {
     match name {
+        "root" => Some(logger_ty()),
         "NOTSET" | "DEBUG" | "INFO" | "WARN" | "WARNING" | "ERROR" | "FATAL" | "CRITICAL" => {
             Some(Ty::Int64)
         }
@@ -40,6 +51,27 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     if let Some((_, required)) = logging_emitter(method) {
         check_emitter(checker, method, args, span, required);
         return Some(Ty::Unit);
+    }
+    if method == "getLogger" {
+        expect_typed_args(
+            checker,
+            "logging",
+            method,
+            args,
+            0,
+            &[
+                if args
+                    .first()
+                    .is_some_and(|a| matches!(a.value, Expr::None(_)))
+                {
+                    Ty::Optional(Box::new(Ty::Str))
+                } else {
+                    Ty::Str
+                },
+            ],
+            span,
+        );
+        return Some(logger_ty());
     }
     let fields = Ty::List(Box::new(Ty::Str));
     let formats = [Ty::Str, fields];
@@ -110,4 +142,64 @@ fn check_emitter(checker: &mut Checker, method: &str, args: &[Arg], span: Span, 
     for arg in substitutions {
         checker.infer(&arg.value);
     }
+}
+
+pub(crate) fn check_logger_method(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+) -> Ty {
+    if let Some((_, required)) = logging_emitter(method) {
+        check_emitter(checker, method, args, span, required);
+        return Ty::Unit;
+    }
+    let module = if seam_method_params("logging.Logger", method).is_some() {
+        "logging.Logger"
+    } else {
+        "logging"
+    };
+    if let Some(params) = seam_method_params(module, method) {
+        let args = super::bind_seam_args(checker, module, method, params, args, span, true);
+        let (types, result): (&[Ty], Ty) = match method {
+            "getName" => (&[], Ty::Str),
+            "getParent" => (&[], logger_ty()),
+            "getChild" => (&[Ty::Str], logger_ty()),
+            "getChildren" => (&[], Ty::List(Box::new(logger_ty()))),
+            "setPropagate" | "setDisabled" => (&[Ty::Bool], Ty::Unit),
+            "getPropagate" | "getDisabled" => (&[], Ty::Bool),
+            "setLevel" | "set_level"
+                if args
+                    .first()
+                    .is_some_and(|a| checker.infer(&a.value) == Ty::Str) =>
+            {
+                (&[Ty::Str], Ty::Unit)
+            }
+            "setLevel" | "set_level" => (&[Ty::Int64], Ty::Unit),
+            "getEffectiveLevel" | "get_level" => (&[], Ty::Int64),
+            "isEnabledFor" | "is_enabled_for" => (&[Ty::Int64], Ty::Bool),
+            _ => return unknown_method(checker, "Logger", method, &args, span),
+        };
+        expect_typed_args(checker, module, method, &args, types.len(), types, span);
+        return result;
+    }
+    unknown_method(checker, "Logger", method, args, span)
+}
+
+fn unknown_method(
+    checker: &mut Checker,
+    class: &str,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+) -> Ty {
+    for arg in args {
+        checker.infer(&arg.value);
+    }
+    checker.error(
+        ErrorCode::ZAP4080,
+        format!("logging.{class} has no method '{method}'"),
+        span,
+    );
+    Ty::Unknown
 }

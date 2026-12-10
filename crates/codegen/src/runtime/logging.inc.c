@@ -142,7 +142,15 @@ static void zap_log_string(ZapSB *out, ZapLogText value, const ZapLogSpec *spec)
     }
 }
 
-static int64_t g_log_level = 30;
+typedef struct ZapLogger {
+    ZapLogText name;
+    int64_t level;
+    int propagate, disabled;
+    struct ZapLogger *parent, *next;
+} ZapLogger;
+
+static ZapLogger g_log_root = {.name = {"root", 4}, .level = 30, .propagate = 1};
+static ZapLogger *g_loggers;
 static int g_log_fd = 2;
 static ZapLogText g_log_fmt;
 static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -191,15 +199,155 @@ static int zap_log_level_number(ZapLogText name, int64_t *level) {
     return 0;
 }
 
-static int zap_log_enabled(int64_t level) {
-    return level > g_log_disable && level >= g_log_level;
+static ZapLogger *zap_log_logger(void *logger) { return logger ? logger : &g_log_root; }
+
+static int zap_log_descends(ZapLogText child, ZapLogText parent) {
+    return child.len > parent.len && child.data[parent.len] == '.' &&
+           memcmp(child.data, parent.data, parent.len) == 0;
 }
 
-void zap_logging_set_level_name(void *name) {
+static ZapLogger *zap_log_find_parent(ZapLogText name) {
+    ZapLogger *parent = &g_log_root;
+    size_t longest = 0;
+    for (ZapLogger *logger = g_loggers; logger; logger = logger->next) {
+        if (logger->name.len > longest && zap_log_descends(name, logger->name)) {
+            parent = logger;
+            longest = logger->name.len;
+        }
+    }
+    return parent;
+}
+
+static ZapLogger *zap_log_get_logger(ZapLogText name) {
+    if (!name.len || zap_log_equal(name, g_log_root.name)) return &g_log_root;
+    for (ZapLogger *logger = g_loggers; logger; logger = logger->next) {
+        if (zap_log_equal(name, logger->name)) return logger;
+    }
+    ZapLogger *logger = malloc(sizeof *logger);
+    if (!logger) {
+        perror("zap: malloc");
+        abort();
+    }
+    *logger = (ZapLogger){.name = zap_log_copy(name), .propagate = 1,
+                          .parent = zap_log_find_parent(name), .next = g_loggers};
+    for (ZapLogger *child = g_loggers; child; child = child->next) {
+        if (zap_log_descends(child->name, name) &&
+            (child->parent == &g_log_root || child->parent->name.len < name.len)) {
+            child->parent = logger;
+        }
+    }
+    g_loggers = logger;
+    return logger;
+}
+
+void *zap_logging_get_logger(void *name_) {
     zap_np_lock(&g_log_mu);
-    int found = zap_log_level_number(zap_log_text(name), &g_log_level);
+    ZapLogger *logger = zap_log_get_logger(zap_log_text(name_));
+    zap_np_unlock(&g_log_mu);
+    return logger;
+}
+
+void *zap_logging_logger_child(void *logger_, void *suffix_) {
+    ZapLogger *logger = zap_log_logger(logger_);
+    ZapLogText suffix = zap_log_text(suffix_);
+    if (logger == &g_log_root) return zap_logging_get_logger(suffix_);
+    ZapSB name = {0};
+    zap_sb_add(&name, logger->name.data, logger->name.len);
+    zap_sb_add(&name, ".", 1);
+    zap_sb_add(&name, suffix.data, suffix.len);
+    zap_np_lock(&g_log_mu);
+    ZapLogger *child = zap_log_get_logger((ZapLogText){name.p, name.len});
+    zap_np_unlock(&g_log_mu);
+    free(name.p);
+    return child;
+}
+
+void *zap_logging_logger_name(void *logger_) {
+    ZapLogText name = zap_log_logger(logger_)->name;
+    return zap_str_new(name.data, (int64_t)name.len);
+}
+
+void *zap_logging_logger_parent(void *logger_) {
+    zap_np_lock(&g_log_mu);
+    ZapLogger *logger = zap_log_logger(logger_);
+    ZapLogger *parent = logger->parent ? logger->parent : &g_log_root;
+    zap_np_unlock(&g_log_mu);
+    return parent;
+}
+
+void *zap_logging_logger_children(void *logger_) {
+    ZapLogger *logger = zap_log_logger(logger_);
+    ZapSB children = {0};
+    zap_np_lock(&g_log_mu);
+    for (ZapLogger *child = g_loggers; child; child = child->next) {
+        if (child->parent == logger) zap_sb_add(&children, (const char *)&child, sizeof child);
+    }
+    zap_np_unlock(&g_log_mu);
+    void *list = zap_list_new();
+    for (size_t i = 0; i < children.len; i += sizeof(ZapLogger *)) {
+        ZapLogger *child;
+        memcpy(&child, children.p + i, sizeof child);
+        zap_list_push_ptr(list, child);
+    }
+    free(children.p);
+    return list;
+}
+
+static int64_t zap_log_effective_level(const ZapLogger *logger) {
+    while (logger->level == 0 && logger->parent) logger = logger->parent;
+    return logger->level;
+}
+
+static int zap_log_enabled(const ZapLogger *logger, int64_t level) {
+    return !logger->disabled && level > g_log_disable && level >= zap_log_effective_level(logger);
+}
+
+void zap_logging_logger_set_level(void *logger, int64_t level) {
+    zap_np_lock(&g_log_mu);
+    zap_log_logger(logger)->level = level;
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_logger_set_level_name(void *logger, void *name) {
+    zap_np_lock(&g_log_mu);
+    int found = zap_log_level_number(zap_log_text(name), &zap_log_logger(logger)->level);
     zap_np_unlock(&g_log_mu);
     if (!found) zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.setLevel", "unknown level name");
+}
+
+void zap_logging_set_level_name(void *name) { zap_logging_logger_set_level_name(NULL, name); }
+
+int64_t zap_logging_logger_effective_level(void *logger) {
+    zap_np_lock(&g_log_mu);
+    int64_t level = zap_log_effective_level(zap_log_logger(logger));
+    zap_np_unlock(&g_log_mu);
+    return level;
+}
+
+void zap_logging_logger_set_propagate(void *logger, int64_t propagate) {
+    zap_np_lock(&g_log_mu);
+    zap_log_logger(logger)->propagate = propagate != 0;
+    zap_np_unlock(&g_log_mu);
+}
+
+int64_t zap_logging_logger_propagate(void *logger) {
+    zap_np_lock(&g_log_mu);
+    int value = zap_log_logger(logger)->propagate;
+    zap_np_unlock(&g_log_mu);
+    return value;
+}
+
+void zap_logging_logger_set_disabled(void *logger, int64_t disabled) {
+    zap_np_lock(&g_log_mu);
+    zap_log_logger(logger)->disabled = disabled != 0;
+    zap_np_unlock(&g_log_mu);
+}
+
+int64_t zap_logging_logger_disabled(void *logger) {
+    zap_np_lock(&g_log_mu);
+    int value = zap_log_logger(logger)->disabled;
+    zap_np_unlock(&g_log_mu);
+    return value;
 }
 
 void zap_logging_disable(int64_t level) {
@@ -208,12 +356,14 @@ void zap_logging_disable(int64_t level) {
     zap_np_unlock(&g_log_mu);
 }
 
-int64_t zap_logging_enabled(int64_t level) {
+int64_t zap_logging_logger_enabled(void *logger, int64_t level) {
     zap_np_lock(&g_log_mu);
-    int enabled = zap_log_enabled(level);
+    int enabled = zap_log_enabled(zap_log_logger(logger), level);
     zap_np_unlock(&g_log_mu);
     return enabled;
 }
+
+int64_t zap_logging_enabled(int64_t level) { return zap_logging_logger_enabled(NULL, level); }
 
 void *zap_logging_get_level_name(int64_t level) {
     char scratch[64];
@@ -409,8 +559,8 @@ static int zap_log_declares(const ZapList *fields, ZapLogText name) {
 /* Walk the same grammar for validation and output so a valid configuration
  * cannot get out of sync with the renderer. */
 static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogText message,
-                          const ZapList *fields, ZapLogMapping extra) {
-    int fields = 0;
+                          const ZapList *fields, ZapLogMapping extra, ZapLogText logger) {
+    int replacements = 0;
     const char *p = format.data, *end = p + format.len;
     while (p < end) {
         const char *literal = p;
@@ -429,7 +579,7 @@ static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogTe
         char scratch[64], kind = 's';
         ZapLogText value = message;
         if (zap_log_equal(spec.key, ZAP_LOG_TEXT("name"))) {
-            value = ZAP_LOG_TEXT("root");
+            value = logger;
         } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("levelname"))) {
             if (out) value = zap_log_levelname(level, scratch, sizeof scratch);
         } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("asctime"))) {
@@ -443,23 +593,14 @@ static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogTe
         }
         if (out && !zap_log_value(out, &spec, kind, value)) return 0;
         if (!out && kind == 's' && !zap_log_declares(fields, spec.key) && spec.kind != 's') return 0;
-        ++fields;
+        ++replacements;
     }
-    return fields != 0;
+    return replacements != 0;
 }
 
-void zap_logging_set_level(int64_t level) {
-    zap_np_lock(&g_log_mu);
-    g_log_level = level;
-    zap_np_unlock(&g_log_mu);
-}
+void zap_logging_set_level(int64_t level) { zap_logging_logger_set_level(NULL, level); }
 
-int64_t zap_logging_get_level(void) {
-    zap_np_lock(&g_log_mu);
-    int64_t level = g_log_level;
-    zap_np_unlock(&g_log_mu);
-    return level;
-}
+int64_t zap_logging_get_level(void) { return zap_logging_logger_effective_level(NULL); }
 
 void zap_logging_set_stream(int64_t fd) {
     if (fd < 0 || fd > INT_MAX) {
@@ -474,7 +615,7 @@ void zap_logging_set_stream(int64_t fd) {
 void zap_logging_set_format_fields(void *fmt_, void *fields) {
     ZapLogText fmt = zap_log_text(fmt_);
     if (!fmt.len) fmt = ZAP_LOG_TEXT("%(message)s");
-    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""), fields, (ZapLogMapping){0})) {
+    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""), fields, (ZapLogMapping){0}, g_log_root.name)) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.set_format", "invalid logging format");
     }
     ZapLogText copy = zap_log_copy(fmt);
@@ -565,18 +706,26 @@ static const char *zap_log_exception_name(int64_t type) {
         ? names[type] : "Exception";
 }
 
-void zap_logging_record(int64_t level, void *msg, void *args, void *mapping, int64_t mapping_kind,
+void zap_logging_logger_record(void *logger_, int64_t level, void *msg, void *args, void *mapping, int64_t mapping_kind,
                         void *extra, int64_t extra_kind, int64_t exc_info, void *exc_) {
     zap_np_lock(&g_log_mu);
-    if (!zap_log_enabled(level)) {
+    ZapLogger *logger = zap_log_logger(logger_);
+    if (!zap_log_enabled(logger, level)) {
+        zap_np_unlock(&g_log_mu);
+        return;
+    }
+    ZapLogger *destination = logger;
+    while (destination->parent && destination->propagate) destination = destination->parent;
+    if (destination != &g_log_root && level < 30) {
         zap_np_unlock(&g_log_mu);
         return;
     }
     ZapSB message = {0}, line = {0};
-    ZapLogText fmt = g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
+    ZapLogText fmt = destination != &g_log_root ? ZAP_LOG_TEXT("%(message)s")
+        : g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
     int ok = zap_log_message(&message, zap_log_text(msg), args, (ZapLogMapping){mapping, (int)mapping_kind})
           && zap_log_format(&line, fmt, level, (ZapLogText){message.p, message.len},
-                            NULL, (ZapLogMapping){extra, (int)extra_kind});
+                            NULL, (ZapLogMapping){extra, (int)extra_kind}, logger->name);
     if (ok) {
         const ZapException *exc = exc_;
         if (exc_info && exc) {
@@ -589,8 +738,9 @@ void zap_logging_record(int64_t level, void *msg, void *args, void *mapping, int
             }
         }
         zap_sb_add(&line, "\n", 1);
-        FILE *stdio_stream = g_log_fd == 1 ? stdout : g_log_fd == 2 ? stderr : NULL;
-        ok = zap_log_write(g_log_fd, line.p, line.len, stdio_stream) == 0;
+        int fd = destination == &g_log_root ? g_log_fd : 2;
+        FILE *stdio_stream = fd == 1 ? stdout : fd == 2 ? stderr : NULL;
+        ok = zap_log_write(fd, line.p, line.len, stdio_stream) == 0;
     }
     if (!ok) zap_log_write_error();
     free(message.p);
@@ -599,5 +749,5 @@ void zap_logging_record(int64_t level, void *msg, void *args, void *mapping, int
 }
 
 void zap_logging_log(int64_t level, void *msg) {
-    zap_logging_record(level, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_logger_record(NULL, level, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
 }

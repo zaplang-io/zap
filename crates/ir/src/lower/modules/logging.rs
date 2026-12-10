@@ -26,7 +26,23 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 
 /// Lower a `logging.<LEVEL>` attribute access to its `i64` threshold value
 /// (Python's numeric levels).
+pub(crate) const LOGGER: &str = "$logging_logger";
+
+fn logger_ty(lowerer: &FnLower) -> Ty {
+    Ty::Struct(lowerer.ctx.ids[LOGGER])
+}
+
 fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    if name == "root" {
+        let name = null(lowerer);
+        return Some(call_ret(
+            lowerer,
+            "zap_logging_get_logger",
+            vec![name],
+            logger_ty(lowerer),
+            false,
+        ));
+    }
     let v = level_value(name)?;
     Some((lowerer.iconst(Ty::I64, v), Ty::I64))
 }
@@ -50,7 +66,8 @@ fn lower(
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     if let Some((level, required)) = logging_emitter(method) {
-        return emit(lowerer, method, args, level, required).map(Some);
+        let logger = null(lowerer);
+        return emit(lowerer, logger, method, args, level, required).map(Some);
     }
     if matches!(method, "set_level" | "setLevel") {
         let (level, ty) = lowerer.expr(&args[0].value)?;
@@ -59,6 +76,19 @@ fn lower(
         } else {
             call_void(lowerer, "zap_logging_set_level", vec![level], false)
         }));
+    }
+    if method == "getLogger" {
+        let name = match args.first() {
+            Some(arg) if !matches!(arg.value, ast::Expr::None(_)) => lowerer.expr(&arg.value)?.0,
+            _ => null(lowerer),
+        };
+        return Ok(Some(call_ret(
+            lowerer,
+            "zap_logging_get_logger",
+            vec![name],
+            logger_ty(lowerer),
+            false,
+        )));
     }
     let mut a = lower_args(lowerer, args)?;
     Ok(Some(match method {
@@ -110,6 +140,7 @@ fn map_kind(ty: Ty) -> Option<i64> {
 
 fn emit(
     lowerer: &mut FnLower,
+    logger: Value,
     method: &str,
     args: &[ast::Arg],
     level: Option<i64>,
@@ -143,7 +174,7 @@ fn emit(
         _ => (null(lowerer), 0),
     };
 
-    let enabled = call_bool(lowerer, "zap_logging_enabled", vec![level]).0;
+    let enabled = call_bool(lowerer, "zap_logging_logger_enabled", vec![logger, level]).0;
     let write = lowerer.new_block();
     let done = lowerer.new_block();
     lowerer.set_term(Term::BrIf {
@@ -202,8 +233,9 @@ fn emit(
     let extra_kind = lowerer.iconst(Ty::I64, extra_kind);
     call_void(
         lowerer,
-        "zap_logging_record",
+        "zap_logging_logger_record",
         vec![
+            logger,
             level,
             msg,
             args,
@@ -219,4 +251,64 @@ fn emit(
     lowerer.set_term(Term::Br(done));
     lowerer.position(done);
     Ok((lowerer.iconst(Ty::I32, 0), Ty::I32))
+}
+
+pub(crate) fn lower_logger_method(
+    lowerer: &mut FnLower,
+    logger: Value,
+    method: &str,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    if let Some((level, required)) = logging_emitter(method) {
+        return emit(lowerer, logger, method, args, level, required);
+    }
+    let (module, params) = if let Some(params) = seam_method_params("logging.Logger", method) {
+        ("logging.Logger", params)
+    } else {
+        (
+            "logging",
+            seam_method_params("logging", method).expect("checked logger method"),
+        )
+    };
+    let args = super::lower_seam_args(lowerer, module, method, params, args)?;
+    let ty = logger_ty(lowerer);
+    let children = Ty::List(Elem::Struct(lowerer.ctx.ids[LOGGER]));
+    if matches!(method, "setLevel" | "set_level") {
+        let (level, ty) = lowerer.expr(&args[0].value)?;
+        let (symbol, throwing) = if ty == Ty::Ptr {
+            ("zap_logging_logger_set_level_name", true)
+        } else {
+            ("zap_logging_logger_set_level", false)
+        };
+        return Ok(call_void(lowerer, symbol, vec![logger, level], throwing));
+    }
+    let mut values = vec![logger];
+    values.extend(lower_args(lowerer, &args)?);
+    Ok(match method {
+        "getName" => call_ret(lowerer, "zap_logging_logger_name", values, Ty::Ptr, false),
+        "getParent" => call_ret(lowerer, "zap_logging_logger_parent", values, ty, false),
+        "getChild" => call_ret(lowerer, "zap_logging_logger_child", values, ty, false),
+        "getChildren" => call_ret(
+            lowerer,
+            "zap_logging_logger_children",
+            values,
+            children,
+            false,
+        ),
+        "setPropagate" => call_void(lowerer, "zap_logging_logger_set_propagate", values, false),
+        "setDisabled" => call_void(lowerer, "zap_logging_logger_set_disabled", values, false),
+        "getPropagate" => call_bool(lowerer, "zap_logging_logger_propagate", values),
+        "getDisabled" => call_bool(lowerer, "zap_logging_logger_disabled", values),
+        "getEffectiveLevel" | "get_level" => call_ret(
+            lowerer,
+            "zap_logging_logger_effective_level",
+            values,
+            Ty::I64,
+            false,
+        ),
+        "isEnabledFor" | "is_enabled_for" => {
+            call_bool(lowerer, "zap_logging_logger_enabled", values)
+        }
+        _ => return Err(crate::lower::err("unknown logging logger method")),
+    })
 }

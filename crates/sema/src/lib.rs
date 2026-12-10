@@ -15976,6 +15976,9 @@ impl Checker {
             if modules::random::is_random_instance(&bt) {
                 return modules::random::check_random_method(self, name, args, *span);
             }
+            if modules::logging::is_logger(&bt) {
+                return modules::logging::check_logger_method(self, name, args, *span);
+            }
             // Built-in `arena` methods (#553, D-0158): `a.alloc(bytes, n) -> bytes`
             // and `a.new(T, ...) -> T` for a leaf `T`. Typed precisely here, before
             // the generic struct-method path, because the first argument is a *type*
@@ -23961,7 +23964,9 @@ def main():
         let errors = errors("def main():\n    auto x = logging.NO_SUCH_LEVEL\n");
         assert!(errors.iter().any(|error| {
             error.code == ErrorCode::ZAP3003
-                && error.message.contains("module 'logging' has no attribute 'NO_SUCH_LEVEL'")
+                && error
+                    .message
+                    .contains("module 'logging' has no attribute 'NO_SUCH_LEVEL'")
         }));
     }
 

@@ -76,7 +76,7 @@ mod http;
 mod io;
 mod json;
 mod linalg;
-mod logging;
+pub(super) mod logging;
 mod math;
 mod net;
 mod os;

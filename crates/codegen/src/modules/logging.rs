@@ -20,12 +20,50 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_logging_disable", &[i.into()], None);
     cg.declare_rt("zap_logging_enabled", &[i.into()], Some(i.into()));
     cg.declare_rt("zap_logging_level_names", &[], Some(p.into()));
+    cg.declare_rt("zap_logging_get_logger", &[p.into()], Some(p.into()));
+    for name in ["name", "parent", "children"] {
+        cg.declare_rt(
+            &format!("zap_logging_logger_{name}"),
+            &[p.into()],
+            Some(p.into()),
+        );
+    }
+    cg.declare_rt(
+        "zap_logging_logger_child",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    for name in ["set_level", "set_propagate", "set_disabled"] {
+        cg.declare_rt(
+            &format!("zap_logging_logger_{name}"),
+            &[p.into(), i.into()],
+            None,
+        );
+    }
+    for name in ["effective_level", "propagate", "disabled"] {
+        cg.declare_rt(
+            &format!("zap_logging_logger_{name}"),
+            &[p.into()],
+            Some(i.into()),
+        );
+    }
+    cg.declare_rt(
+        "zap_logging_logger_set_level_name",
+        &[p.into(), p.into()],
+        None,
+    );
+    cg.declare_rt(
+        "zap_logging_logger_enabled",
+        &[p.into(), i.into()],
+        Some(i.into()),
+    );
     cg.declare_rt("zap_logging_get_level", &[], Some(i.into()));
     cg.declare_rt("zap_logging_set_stream", &[i.into()], None);
     cg.declare_rt("zap_logging_set_format_fields", &[p.into(), p.into()], None);
     cg.declare_rt(
-        "zap_logging_record",
+        "zap_logging_logger_record",
         &[
+            p.into(),
             i.into(),
             p.into(),
             p.into(),

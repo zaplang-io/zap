@@ -1022,7 +1022,7 @@ fn logging_emitter_keyword_options_are_typed() {
         &prog("    logging.error(\"x\", msg=\"duplicate\")\n"),
         "ZAP4023",
     );
-    assert_code(&prog("    logging.info(\"x\", *[1, 2])\n"), "ZAP4024");
+    assert_code(&prog("    logging.info(\"x\", *[1, 2])\n"), "ZAP5122");
 }
 
 // ---------------------------------------------------------------------------

@@ -24,7 +24,11 @@ def main():
     print(logging.getLevelName(level=30), logging.getLevelName(17))
     logging.addLevelName(levelName="NOTICE", level=25)
     logging.set_level(level="NOTICE")
-    print(logging.get_level(), logging.isEnabledFor(level=24), logging.is_enabled_for(25))
+    print(
+        logging.get_level(),
+        logging.isEnabledFor(level=24),
+        logging.is_enabled_for(25),
+    )
     auto names = logging.getLevelNamesMapping()
     print(names["NOTICE"], names["WARN"], names["FATAL"])
     logging.addLevelName(25, "STATUS")

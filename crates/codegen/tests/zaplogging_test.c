@@ -48,6 +48,8 @@ static void *zap_str_new(const char *data, int64_t len) {
 }
 
 /* Dictionary operations are covered by the compiled golden. */
+static void *zap_list_new(void) { abort(); }
+static void zap_list_push_ptr(void *list, void *ptr) { (void)list; (void)ptr; abort(); }
 static void *zap_dict_new(void) { abort(); }
 static void zap_dict_set_str_i64(void *dict, void *key, int64_t value) {
     (void)dict;
@@ -68,7 +70,7 @@ static ZapStr *str(ZapLogText text) {
 
 static void expect_format(ZapLogText format, ZapLogText message, ZapLogText expected) {
     ZapSB out = {0};
-    assert(zap_log_format(&out, format, 30, message, NULL, (ZapLogMapping){0}));
+    assert(zap_log_format(&out, format, 30, message, NULL, (ZapLogMapping){0}, g_log_root.name));
     assert(zap_log_equal((ZapLogText){out.p, out.len}, expected));
     free(out.p);
 }
@@ -93,7 +95,7 @@ static void test_formats(void) {
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
         assert(!zap_log_format(NULL, (ZapLogText){invalid[i], strlen(invalid[i])},
-                               30, ZAP_LOG_TEXT("m"), NULL, (ZapLogMapping){0}));
+                               30, ZAP_LOG_TEXT("m"), NULL, (ZapLogMapping){0}, g_log_root.name));
     }
 }
 
@@ -228,6 +230,31 @@ static void test_message_formatting(void) {
     free(word);
 }
 
+static void test_named_loggers(void) {
+    ZapStr *name = str(ZAP_LOG_TEXT("org.db.query"));
+    ZapLogger *child = zap_logging_get_logger(name);
+    assert(child == zap_logging_get_logger(name));
+    assert(zap_logging_logger_parent(child) == &g_log_root);
+    free(name);
+    name = str(ZAP_LOG_TEXT("org"));
+    ZapLogger *org = zap_logging_get_logger(name);
+    free(name);
+    assert(zap_logging_logger_parent(child) == org);
+    name = str(ZAP_LOG_TEXT("db"));
+    ZapLogger *db = zap_logging_logger_child(org, name);
+    free(name);
+    assert(zap_logging_logger_parent(child) == db);
+    assert(zap_logging_logger_parent(db) == org);
+    zap_logging_logger_set_level(org, 10);
+    assert(zap_logging_logger_enabled(child, 10));
+    zap_logging_logger_set_propagate(db, 0);
+    assert(!zap_logging_logger_propagate(db));
+    assert(zap_logging_logger_enabled(child, 10)); /* propagation is independent */
+    zap_logging_logger_set_disabled(child, 1);
+    assert(!zap_logging_logger_enabled(child, 50));
+    assert(zap_logging_logger_enabled(db, 10));
+}
+
 int main(void) {
     ZapSB text = {0};
     zap_sb_addc(&text, "logging");
@@ -238,5 +265,6 @@ int main(void) {
     test_nonblocking_stream();
     test_levels();
     test_message_formatting();
+    test_named_loggers();
     return 0;
 }
