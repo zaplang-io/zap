@@ -37,8 +37,16 @@ exception path) kept its descriptor for the life of the process
   existing `arena` / `pin` with-cleanups (`crates/ir/src/lower.rs`); sema binds a
   `NetHandle` manager to itself (mirroring the crypto hash-scope special case).
   Applies to listeners, connections and datagram sockets.
-- **GC finalizer**: every socket handle registers `zap_gc_register_finalizer`, so
-  a handle reclaimed without an explicit `close_conn` closes its fd + netpoller
-  descriptor at collection time. Idempotent with explicit close (fd = -1 is
-  skipped); runs with no allocation and no park; a handle reachable only by the
-  collector has no parked waiter, so the close cannot race a live wait.
+- **GC finalizer (leak safety-net): DEFERRED.** The intent was to close the fd of
+  a socket handle reclaimed without an explicit `close_conn`, so a dropped handle
+  (e.g. on an exception path) does not leak its descriptor for the life of the
+  process. A naive finalizer is **unsafe here**: the `http` client and the `tls`
+  paths deliberately hold a socket's `fd` + netpoller descriptor directly and let
+  the GC handle go unrooted across their I/O parks (see the `zap_sock_shutdown`
+  comment), so a finalizer that closes on collection closes a **still-live** fd
+  mid-exchange (observed as "remote closed before sending a response" / "accept on
+  a closed listener" on the full/arm64/Windows legs). A correct version needs the
+  fd-ownership transfer to **detach** the handle (set its fd to -1) wherever
+  http/tls take over the fd. That is a cross-cutting change, so it is deferred to a
+  linked sub-issue of #2000; `with` + `close_conn` already give deterministic
+  close, which is the bulk of the value. No finalizer ships in this PR.
