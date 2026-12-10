@@ -228,6 +228,13 @@ fn lower(
             call_ret(lowerer, "zap_net_recv", rv, Ty::Ptr, true)
         }
         "send" => call_ret(lowerer, "zap_net_send", a, Ty::I64, true),
+        // Buffered reads (#1991). reader is throwing (require_plain rejects a TLS
+        // handle); readline / read_exact are throwing (TimeoutError / OSError, and
+        // read_exact raises EOFError / ValueError). The reader handle and the
+        // bytes results are all the one GC pointer word (Ty::Bytes).
+        "reader" => call_ret(lowerer, "zap_net_reader", a, Ty::Bytes, true),
+        "readline" => call_ret(lowerer, "zap_net_readline", a, Ty::Bytes, true),
+        "read_exact" => call_ret(lowerer, "zap_net_read_exact", a, Ty::Bytes, true),
         // Throwing since #1159: net.port on a Unix-domain socket raises ValueError
         // (it has no port), so the call must be an invoke to be catchable.
         "port" => call_ret(lowerer, "zap_net_port", a, Ty::I64, true),

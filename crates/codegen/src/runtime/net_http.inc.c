@@ -1053,6 +1053,152 @@ void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
     return out;
 }
 
+/* ---- net.reader: buffered line / exact-length reads (ticket #1991) --------- *
+ * A buffered reader over a plaintext socket, the free-function counterpart of
+ * io.reader (D-0212, #969 — the codebase does not dispatch methods on opaque
+ * handles). `net.reader(conn)` wraps the socket; `net.readline(r)` returns one
+ * line (including the trailing '\n'; empty bytes at end of stream) and
+ * `net.read_exact(r, n)` returns exactly `n` bytes (EOFError on a short stream).
+ * Both return `bytes` and honor the socket's set_timeout / set_read_timeout /
+ * set_read_deadline (the same park path as net.recv). A precise GC object: the
+ * `sock` pointer is traced (so the socket outlives the reader); the fill buffer
+ * is malloc, freed by a GC finalizer. TLS has its own (future) reader — a raw
+ * read here would return undecrypted records, so a TLS handle is refused. */
+typedef struct {
+    ZapSock *sock; /* traced: keeps the underlying socket alive */
+    char *buf;     /* malloc fill buffer; unread bytes are [start, end) */
+    size_t cap;
+    size_t start;
+    size_t end;
+    int eof;
+} ZapNetReader;
+
+static const int32_t zap_off_reader[] = {(int32_t)offsetof(ZapNetReader, sock)};
+static const ZapTypeDesc zap_desc_reader = {(int64_t)sizeof(ZapNetReader), ZAP_TD_PRECISE, 1,
+                                            zap_off_reader};
+
+/* GC finalizer (#1991): free the reader's malloc fill buffer. */
+static void zap_net_reader_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapNetReader *r = (ZapNetReader *)obj;
+    if (r->buf) {
+        free(r->buf);
+        r->buf = NULL;
+    }
+}
+
+/* net.reader(conn) -> reader. Plaintext only (raw reads; TLS has its own path). */
+void *zap_net_reader(void *c_) {
+    zap_net_require_plain(c_);
+    ZapNetReader *r = (ZapNetReader *)zap_obj(&zap_desc_reader);
+    r->sock = NULL; /* PRECISE: init the traced field before any GC-triggering call */
+    r->buf = NULL;
+    r->cap = 0;
+    r->start = 0;
+    r->end = 0;
+    r->eof = 0;
+    r->sock = (ZapSock *)c_;
+    zap_gc_register_finalizer(r, zap_net_reader_finalize, NULL);
+    return r;
+}
+
+/* Pull one chunk from the socket into the reader's buffer (compacting / growing
+ * as needed). Returns bytes added (>0), or 0 at clean EOF (sets r->eof); raises
+ * TimeoutError / OSError on a park failure. The two timeout budgets mirror recv. */
+static int64_t zap_net_reader_pull(ZapNetReader *r, int64_t timeout_ms,
+                                   int64_t whole_deadline_ns) {
+    ZapSock *s = r->sock;
+    zap_fd_t fd = s->fd;
+    void *pd = s->pd;
+    if (r->start > 0) { /* compact the unread region to the front */
+        memmove(r->buf, r->buf + r->start, r->end - r->start);
+        r->end -= r->start;
+        r->start = 0;
+    }
+    if (r->end == r->cap) { /* grow when the tail is full */
+        size_t ncap = r->cap ? r->cap * 2 : 4096;
+        char *nb = (char *)realloc(r->buf, ncap);
+        if (!nb) {
+            zap_net_panic("net: out of memory");
+            return 0;
+        }
+        r->buf = nb;
+        r->cap = ncap;
+    }
+    for (;;) {
+        int status = zap_io_status(pd, whole_deadline_ns);
+        if (status) { zap_io_panic(status, "net: read failed"); return 0; }
+        ssize_t got = (ssize_t)recv(fd, r->buf + r->end, r->cap - r->end, 0);
+        if (got > 0) {
+            r->end += (size_t)got;
+            return (int64_t)got;
+        }
+        if (got == 0) { r->eof = 1; return 0; }
+        int e = ZAP_SOCK_ERR();
+        if (ZAP_SOCK_EINTR(e)) { continue; }
+        if (ZAP_SOCK_WOULDBLOCK(e)) {
+            int p = zap_sock_park2(fd, pd, ZAP_POLL_READ, timeout_ms, whole_deadline_ns);
+            if (p == -2 || p == -3) { zap_io_panic(p, "net: read failed"); return 0; }
+            if (p < 0) { r->eof = 1; return 0; } /* peer closed */
+            continue;
+        }
+        zap_io_panic(-1, "net: read failed");
+        return 0;
+    }
+}
+
+/* net.readline(r) -> bytes: one line including the trailing '\n'; the remaining
+ * partial (no '\n') then empty bytes once the stream is drained. */
+void *zap_net_readline(void *r_) {
+    ZapNetReader *r = (ZapNetReader *)r_;
+    ZapSock *s = r->sock;
+    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+    int64_t whole_deadline_ns =
+        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    for (;;) {
+        for (size_t i = r->start; i < r->end; i++) {
+            if (r->buf[i] == '\n') {
+                size_t linelen = i - r->start + 1;
+                void *out = zap_str_new(r->buf + r->start, (int64_t)linelen);
+                r->start = i + 1;
+                zap_check_cancel();
+                return out;
+            }
+        }
+        if (r->eof) {
+            size_t rem = r->end - r->start;
+            void *out = zap_str_new(r->buf + r->start, (int64_t)rem);
+            r->start = r->end;
+            return out;
+        }
+        zap_net_reader_pull(r, timeout_ms, whole_deadline_ns);
+    }
+}
+
+/* net.read_exact(r, n) -> bytes: exactly `n` bytes, or EOFError on a short
+ * stream. A negative `n` is a ValueError (as net.recv). */
+void *zap_net_read_exact(void *r_, int64_t n) {
+    ZapNetReader *r = (ZapNetReader *)r_;
+    zap_net_check_recv_size(n);
+    ZapSock *s = r->sock;
+    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+    int64_t whole_deadline_ns =
+        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    while ((int64_t)(r->end - r->start) < n) {
+        if (zap_net_reader_pull(r, timeout_ms, whole_deadline_ns) == 0) {
+            zap_panic_typed(
+                ZAP_EXC_EOF_ERROR,
+                zap_str_new("net: read_exact reached end of stream before n bytes",
+                            sizeof("net: read_exact reached end of stream before n bytes") - 1));
+            return NULL;
+        }
+    }
+    void *out = zap_str_new(r->buf + r->start, n);
+    r->start += (size_t)n;
+    zap_check_cancel();
+    return out;
+}
+
 /* Write all `len` bytes of `data` to `fd`, parking on EAGAIN. MSG_NOSIGNAL
  * suppresses SIGPIPE on a peer close (the #77 signal subsystem is left alone).
  * `data` is malloc scratch, so it survives the parks. Returns bytes written, or

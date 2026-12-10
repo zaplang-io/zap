@@ -5645,6 +5645,7 @@ impl Checker {
                 // byte-buffer interface, so there are no type arguments.
                 "net.Socket" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket),
                 "net.Listener" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Listener),
+                "net.Reader" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Reader),
                 "pyobject" => Ty::Py,
                 // The universal `Any` type (#1724, ADR
                 // `decisions/lang/1724-any-type.md`). A reserved builtin type name

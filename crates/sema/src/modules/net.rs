@@ -27,6 +27,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "net", check };
 
 const SOCKET: Ty = Ty::NetHandle(NetHandleKind::Socket);
 const LISTENER: Ty = Ty::NetHandle(NetHandleKind::Listener);
+const READER: Ty = Ty::NetHandle(NetHandleKind::Reader);
 
 /// The kind of value a `net` parameter accepts (#1977). Each method lists the
 /// kind it expects per position; a supplied argument whose inferred type does
@@ -62,6 +63,9 @@ enum P {
     Int,
     /// A boolean on/off option value.
     Flag,
+    /// A buffered reader handle (`net.Reader`, from `net.reader`) — consumed by
+    /// `net.readline` / `net.read_exact` (#1991).
+    Reader,
 }
 
 impl P {
@@ -86,6 +90,7 @@ impl P {
             P::Packed => matches!(t, Ty::Bytes | Ty::BytesView | Ty::ByteArray),
             P::Int => t.is_int() || matches!(t, Ty::UntypedInt),
             P::Flag => matches!(t, Ty::Bool),
+            P::Reader => matches!(t, Ty::NetHandle(NetHandleKind::Reader)),
         }
     }
 
@@ -101,6 +106,7 @@ impl P {
             P::Packed => "packed bytes",
             P::Int => "an int",
             P::Flag => "a bool",
+            P::Reader => "a net.Reader handle",
         }
     }
 }
@@ -204,6 +210,23 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "send" => {
             check_sig(checker, method, args, span, &[Socket, Data]);
             Ty::Int64
+        }
+        // Buffered stream reads (#1991), the free-function surface mirroring
+        // io.reader / io.readline (D-0212; the codebase does not dispatch methods
+        // on opaque handles). net.reader(conn) -> a net.Reader handle.
+        "reader" => {
+            check_sig(checker, method, args, span, &[Socket]);
+            READER
+        }
+        // net.readline(r) -> bytes (line incl. "\n"; empty bytes at end of stream).
+        "readline" => {
+            check_sig(checker, method, args, span, &[Reader]);
+            Ty::Bytes
+        }
+        // net.read_exact(r, n) -> bytes (exactly n bytes; EOFError on a short stream).
+        "read_exact" => {
+            check_sig(checker, method, args, span, &[Reader, Int]);
+            Ty::Bytes
         }
         // net.port(listener|conn) -> int64 (bound local port; resolves ephemeral 0).
         "port" => {

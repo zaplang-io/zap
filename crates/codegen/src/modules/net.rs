@@ -35,6 +35,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_net_accept", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_net_recv", &[p.into(), i.into(), i.into()], Some(p.into())); // (conn, n, peek) #1991
     cg.declare_rt("zap_net_send", &[p.into(), p.into()], Some(i.into()));
+    // Buffered reader (#1991): reader(conn) -> reader; readline(r) -> bytes;
+    // read_exact(r, n) -> bytes.
+    cg.declare_rt("zap_net_reader", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_readline", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_read_exact", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_net_port", &[p.into()], Some(i.into()));
     // getpeername / getsockname (#1986): conn -> ZapAddr handle, unpacked via the
     // two infallible getters into a (str, int64) tuple.
