@@ -15,6 +15,11 @@ static const int32_t zap_log_callback_offsets[] = {
 static const ZapTypeDesc zap_log_callback_desc = {
     sizeof(ZapLogCallback), ZAP_TD_PRECISE, 2, zap_log_callback_offsets, 0, NULL,
 };
+/* Registered callbacks are retained for the life of the process and never
+ * pruned: a handler/formatter/filter and its closure stay reachable the way a
+ * Python handler does, and ids must stay stable for the plans that reference
+ * them. Building throwaway callback objects therefore accumulates entries and
+ * lengthens the `zap_log_callback` id scan; callers reuse them like Python. */
 static ZapLogCallback *g_log_callbacks;
 
 int64_t zap_logging_store_callback(void *closure) {

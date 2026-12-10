@@ -31,9 +31,13 @@ spelling. `getLevelNamesMapping()` returns an independent `dict[str, int]`.
 Emitters take a `str` message. Convert other values with `str(value)`.
 A call can pass explicit positional substitutions or one dictionary with
 string keys and homogeneous string, integer, float, or bool values. It can
-also pass `exc_info=True` and a similarly typed `extra=` mapping. Argument
-expressions evaluate in source order. Rendering substitutions is deferred
-until the level check passes. Supported conversions are `%s`, decimal
+also pass `exc_info=True` and a similarly typed `extra=` mapping. The `msg`,
+`exc_info=`, and `extra=` arguments evaluate eagerly. The positional
+substitution operands, in contrast, are evaluated only after the level check
+passes and in source order: when the record is filtered out they are not
+evaluated at all, so their side effects do not run. This differs from CPython,
+where the call arguments always evaluate and only the `msg % args` formatting
+is deferred. Supported conversions are `%s`, decimal
 `%d`/`%i`, real `%f`/`%e`/`%g` and uppercase variants, and `%%`. Width,
 alignment, and precision use the same percent parser for messages and record
 formats. A mismatch reports one diagnostic to stderr and skips the affected

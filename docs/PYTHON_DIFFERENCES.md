@@ -323,6 +323,12 @@ uses `-1` as a literal upper bound, which makes the window empty for any valid
 - Emitters take a `str` message. Substitutions support explicit arguments and
   homogeneous scalar dictionaries. `exc_info` reports the active lexical
   catch's exception type and message, with no traceback.
+- Substitution operands are not evaluated when the level is disabled: unlike
+  CPython, where a `logging.debug(msg, expensive())` call always evaluates
+  `expensive()` and only defers the `msg % args` formatting, Zap skips the
+  operand expressions entirely (so their side effects do not run) when the
+  record is filtered out. `msg`, `exc_info=`, and `extra=` are still evaluated
+  eagerly.
 - Stream destinations take integer descriptors. File handlers write UTF-8
   bytes. Use an explicit component name with `getLogger`, and accessor
   methods for handler names, terminators, and logger state.

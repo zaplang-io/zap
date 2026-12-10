@@ -14,6 +14,13 @@
 #include <time.h>
 #include <unistd.h>
 
+/* The GC stubs below (`zap_buf`/`zap_obj`) are bump/`malloc` allocators that
+ * never free, and the module config persists to exit, so the deliberate leaks
+ * are expected. Switch off LeakSanitizer (ASan on Linux enables it by default)
+ * while keeping the address and undefined-behavior checks on.
+ * `__asan_default_options` is the weak hook ASan reads at startup. */
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
+
 typedef struct { int64_t len; char data[]; } ZapStr;
 enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_LOOKUP_ERROR = 5, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_KEY_ERROR = 7, ZAP_EXC_ARITHMETIC_ERROR = 8, ZAP_EXC_ZERO_DIVISION_ERROR = 9, ZAP_EXC_RUNTIME_ERROR = 10, ZAP_EXC_STOP_ITERATION = 11, ZAP_EXC_CANCELLED = 12, ZAP_EXC_EXCEPTION_GROUP = 13, ZAP_EXC_SCOPE_TIMEOUT = 14, ZAP_EXC_TIMEOUT_ERROR = 15, ZAP_EXC_ASSERTION_ERROR = 16, ZAP_EXC_EOF_ERROR = 17, ZAP_EXC_MEMORY_ERROR = 18, ZAP_EXC_OS_ERROR = 19, ZAP_EXC_FILE_NOT_FOUND_ERROR = 20, ZAP_EXC_RESPONSE_TOO_LARGE_ERROR = 21, ZAP_EXC_NULL_REFERENCE_ERROR = 22, ZAP_EXC_REGEX_ERROR = 23, ZAP_EXC_ATTRIBUTE_ERROR = 24, ZAP_EXC_OVERFLOW_ERROR = 25, ZAP_EXC_BROKEN_BARRIER_ERROR = 26, ZAP_EXC_FILE_EXISTS_ERROR = 27, ZAP_EXC_PERMISSION_ERROR = 28, ZAP_EXC_IS_A_DIRECTORY_ERROR = 29, ZAP_EXC_NOT_A_DIRECTORY_ERROR = 30, ZAP_EXC_ZLIB_ERROR = 31, ZAP_EXC_LINALG_ERROR = 32, ZAP_EXC_HTTP_ERROR = 33 };
 

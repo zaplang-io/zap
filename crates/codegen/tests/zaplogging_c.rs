@@ -10,7 +10,14 @@ fn logging_runtime_c_unit_test() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/zaplogging_test.c");
     let binary = Path::new(env!("CARGO_TARGET_TMPDIR")).join("zaplogging_test");
     let compile = Command::new(compiler)
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread"])
+        .args([
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-pthread",
+            "-fsanitize=address,undefined",
+        ])
         .arg(source)
         .arg("-o")
         .arg(&binary)

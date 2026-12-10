@@ -1,6 +1,12 @@
 /* Leveled logging (D-0056, epic #1897). Included by zaprt.c.
  * The native mutex protects both configuration and complete record writes.
- * Persistent configuration owns native copies of strings. */
+ * Persistent configuration owns native copies of strings.
+ *
+ * Known limitation: the mutex is held across the destination write (including
+ * the blocking `poll()` retry on a full non-blocking stream), so a stalled
+ * destination serializes logging on every coroutine until it drains. This
+ * keeps whole-line writes atomic and matches the pre-hierarchy behavior; it is
+ * not a per-handler lock. */
 
 /* --- shared: a tiny malloc-backed string builder --------------------------- */
 
