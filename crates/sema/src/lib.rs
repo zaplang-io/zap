@@ -8844,6 +8844,19 @@ impl Checker {
                             // and the block-exit close is emitted by the lowering's
                             // SocketClose cleanup — no `__enter__`/`__exit__` methods.
                             mt.clone()
+                        } else if matches!(
+                            mt,
+                            Ty::TlsHandle(
+                                zapc_sema_types::TlsHandleKind::Conn
+                                    | zapc_sema_types::TlsHandleKind::Listener
+                            )
+                        ) {
+                            // A `tls` connection / listener is its own context
+                            // value (#2012), closed at block exit by the lowering's
+                            // TlsClose cleanup. A `tls.Context` is deliberately NOT
+                            // a context manager (it owns no fd / session — mirrors
+                            // Python, where SSLContext is not a context manager).
+                            mt.clone()
                         } else {
                             self.struct_info(&mt)
                                 .and_then(|si| si.methods.get("__enter__"))

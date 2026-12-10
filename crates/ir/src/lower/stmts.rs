@@ -1510,6 +1510,31 @@ impl<'a> FnLower<'a> {
         ) {
             return self.lower_socket_with(items, body, idx);
         }
+        // tls connection / listener (#2012): `with tls.connect(...) as c:` /
+        // `with tls.listen(...) as l:` closes the handle at block exit via
+        // `zap_tls_close` / `zap_tls_close_listener`, the same cleanup machinery
+        // as `net` (a TLS handle's IR type is `Ty::Bytes`, not a struct, so it
+        // would otherwise hit the context-manager error below). A `tls.Context`
+        // is NOT a context manager (sema only routes a Conn / Listener here). The
+        // close function is picked from the sema kind — a TLS listener has no
+        // runtime kind tag.
+        if let Some(crate::mono::SemaTy::TlsHandle(kind)) =
+            self.ctx.types.type_at(expr_span(&item.expr))
+        {
+            // Only a connection / listener is a context manager; a `tls.Context`
+            // falls through to the generic struct-manager check below, which
+            // rejects it with the "not a context manager" error (it owns no fd /
+            // session), matching Python's non-manager SSLContext.
+            match kind {
+                zapc_sema_types::TlsHandleKind::Conn => {
+                    return self.lower_tls_with(items, body, idx, false);
+                }
+                zapc_sema_types::TlsHandleKind::Listener => {
+                    return self.lower_tls_with(items, body, idx, true);
+                }
+                zapc_sema_types::TlsHandleKind::Context => {}
+            }
+        }
         let (mgr, mty) = self.expr(&item.expr)?;
         let Ty::Struct(sid) = mty else {
             return Err(err(
@@ -1749,6 +1774,81 @@ impl<'a> FnLower<'a> {
         self.emit(Inst::Call {
             dest: None,
             func: "zap_net_close".to_string(),
+            args: vec![handle],
+        });
+        if !self.terminated() {
+            self.throwing_call(None, "zap_raise", vec![exc]);
+            if !self.terminated() {
+                self.set_term(Term::Unreachable);
+            }
+        }
+        self.position(after);
+        Ok(())
+    }
+
+    /// Lower `with tls.connect(...) as c:` / `with tls.listen(...) as l:` (#2012):
+    /// the TLS sibling of [`Self::lower_socket_with`]. The alias binds the same
+    /// handle (Python's `SSLSocket.__enter__` returns self) and teardown is
+    /// `zap_tls_close` (connection) or `zap_tls_close_listener` (listener) on
+    /// every exit path — normal fall-through, exception unwind, structured
+    /// early-exit — so the TLS session + fd are released even when the block
+    /// raises. `listener` selects the close function (fixed at compile time from
+    /// the manager's sema kind, since a TLS listener carries no runtime tag).
+    fn lower_tls_with(
+        &mut self,
+        items: &[ast::WithItem],
+        body: &ast::Block,
+        idx: usize,
+        listener: bool,
+    ) -> Result<(), LowerError> {
+        let close_fn = if listener {
+            "zap_tls_close_listener"
+        } else {
+            "zap_tls_close"
+        };
+        let (handle, hty) = self.expr(&items[idx].expr)?;
+        if let Some(alias) = &items[idx].alias {
+            let alias = alias.clone();
+            let slot = self.alloca(hty);
+            self.store(slot, handle);
+            self.declare(&alias, slot, hty);
+        }
+
+        let lp = self.new_block();
+        let after = self.new_block();
+        self.landing_pads.push(lp);
+        self.cleanups.push(Cleanup::TlsClose { handle, listener });
+        self.push_scope();
+        self.lower_with_items(items, body, idx + 1)?;
+        self.pop_scope();
+        self.cleanups.pop();
+        self.landing_pads.pop();
+
+        // Normal fall-through: close, then continue past the `with`.
+        if !self.terminated() {
+            self.emit(Inst::Call {
+                dest: None,
+                func: close_fn.to_string(),
+                args: vec![handle],
+            });
+            self.ensure_br(after);
+        }
+
+        // Body could not raise → no landing pad needed.
+        if !self.used_lps.contains(&lp) {
+            self.position(after);
+            return Ok(());
+        }
+
+        // Unwind path: close, then re-raise (chaining to the enclosing
+        // manager/`try`, `lp` already popped).
+        self.position(lp);
+        let exc = self.new_value(Ty::Ptr);
+        self.emit(Inst::LandingPad { dest: exc });
+        self.emit_end_catch();
+        self.emit(Inst::Call {
+            dest: None,
+            func: close_fn.to_string(),
             args: vec![handle],
         });
         if !self.terminated() {

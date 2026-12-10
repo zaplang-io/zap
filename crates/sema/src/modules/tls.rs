@@ -49,6 +49,9 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "tls", check };
 const CONN: Ty = Ty::TlsHandle(TlsHandleKind::Conn);
 const CONTEXT: Ty = Ty::TlsHandle(TlsHandleKind::Context);
 const LISTENER: Ty = Ty::TlsHandle(TlsHandleKind::Listener);
+// #2017: tls.reader(conn) returns the shared `net.Reader` handle, so
+// net.readline / net.read_exact read a TLS connection through the same reader.
+const READER: Ty = Ty::NetHandle(zapc_sema_types::NetHandleKind::Reader);
 
 /// The kind of value a `tls` parameter accepts (#2013), mirroring the `net`
 /// facet's `P` enum (#1977). A supplied argument whose inferred type does not
@@ -163,8 +166,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // tls.connect(host, port) -> tls.Conn (chain + hostname verification
         // against the system trust store ON). tls.connect(host, port, ctx) ->
         // same, using a TLS client context (#560); SNI/hostname still checked.
+        // tls.connect(host, port, ctx=, timeout=) (#2010): `timeout` (ms, 0 =
+        // none) bounds the TCP connect + handshake. `ctx` stays an optional
+        // interior positional (its SeamDefault::None binds the no-context dial
+        // when only `timeout=` is supplied).
         "connect" => {
-            check_sig_opt(checker, method, args, span, &[Text, Int, Context], 2);
+            check_sig_opt(checker, method, args, span, &[Text, Int, Context, Int], 2);
             CONN
         }
         // tls.connect_insecure(host, port) -> tls.Conn, verification OFF (opt-in).
@@ -199,9 +206,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Text, Int, Text, Text]);
             LISTENER
         }
-        // tls.accept(listener) -> tls.Conn (server-side handshake).
+        // tls.accept(listener, handshake_timeout=) -> tls.Conn (#2010). The
+        // handshake is deferred to the conn's first I/O (lazy), so one stalled
+        // peer never blocks accept; `handshake_timeout` (ms, 0 = a safe default)
+        // bounds that deferred handshake.
         "accept" => {
-            check_sig(checker, method, args, span, &[Listener]);
+            check_sig_opt(checker, method, args, span, &[Listener, Int], 1);
             CONN
         }
         // tls.port(listener) -> int64 (bound local port; resolves an ephemeral 0).
@@ -209,10 +219,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Listener]);
             Ty::Int64
         }
-        // tls.recv(conn, n) -> str (up to n decrypted bytes; empty on clean EOF).
+        // tls.recv(conn, n) -> str (up to n decrypted bytes; empty on EOF; a
+        // negative n is a ValueError). Binary-safe buffered reads go through
+        // tls.reader + net.readline / net.read_exact (which return bytes).
         "recv" => {
             check_sig(checker, method, args, span, &[Conn, Int]);
             Ty::Str
+        }
+        // tls.reader(conn) -> net.Reader (#2017): a buffered reader over the TLS
+        // connection, consumed by net.readline / net.read_exact — the same reader
+        // surface as net, so binary-safe line / exact-length reads work on TLS.
+        "reader" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            READER
         }
         // tls.send(conn, data) -> int64 (plaintext bytes written).
         "send" => {

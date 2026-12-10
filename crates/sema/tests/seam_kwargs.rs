@@ -2081,6 +2081,49 @@ fn tls_positional_unchanged() {
     assert_ok(&prog("    auto c = tls.connect(\"h\", 443)\n"));
 }
 
+#[test]
+fn tls_connect_timeout_and_accept_handshake_timeout() {
+    // #2010: connect(timeout=) — the optional interior `ctx` defaults to None so
+    // a timeout-only call binds with no context.
+    assert_ok(&prog("    auto c = tls.connect(\"h\", 443, timeout=5000)\n"));
+    assert_ok(&prog(
+        "    auto c = tls.connect(host=\"h\", port=443, timeout=5000)\n",
+    ));
+    // connect with both an explicit context and a timeout.
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context()\n    auto c = tls.connect(\"h\", 443, ctx, timeout=5000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context()\n    auto c = tls.connect(\"h\", 443, ctx=ctx, timeout=5000)\n",
+    ));
+    // #2010: accept(handshake_timeout=) bounds the deferred server handshake.
+    assert_ok(&prog(
+        "    tls.Listener l = tls.listen(\"127.0.0.1\", 8443, \"c.pem\", \"k.pem\")\n    tls.Conn c = tls.accept(l, handshake_timeout=10000)\n",
+    ));
+    assert_ok(&prog(
+        "    tls.Listener l = tls.listen(\"127.0.0.1\", 8443, \"c.pem\", \"k.pem\")\n    tls.Conn c = tls.accept(l)\n",
+    ));
+}
+
+#[test]
+fn tls_connect_timeout_type_checked() {
+    // timeout must be an int.
+    assert_code(
+        &prog("    auto c = tls.connect(\"h\", 443, timeout=\"soon\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn tls_accept_unknown_keyword_rejected() {
+    assert_code(
+        &prog(
+            "    tls.Listener l = tls.listen(\"127.0.0.1\", 8443, \"c.pem\", \"k.pem\")\n    auto c = tls.accept(l, handshake_timeoutt=1)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // argparse — global singleton parser; add_option/add_int take (name, default).
 // ---------------------------------------------------------------------------

@@ -866,6 +866,45 @@ differs in a few places:
   lookup with no record returns `[]`, as under #992). `except OSError` and
   `except Exception` still catch every connection error.
 
+### `tls` — Python parity (epic #2031, decisions/stdlib/2013..2017,2009,2010,2012,2014,2015)
+
+- **Contexts, listeners and connections are distinct opaque types** `tls.Context`
+  / `tls.Listener` / `tls.Conn` (#2013), not `bytes`. Every `tls` argument is
+  type-checked by kind; a handle cannot be indexed / sliced / `len()`-ed /
+  printed. A `tls.Conn` still flows through the `net` timeout/deadline/address
+  calls and the `http` client. Cross-transport misuse (`tls.send` on a
+  `net.Socket`, or vice versa) is a **compile** error (the runtime guards from
+  #1978 remain as defense-in-depth).
+- **Typed errors** `tls.SSLError ⊂ OSError`, with `tls.SSLCertVerificationError`
+  and `tls.SSLEOFError` under it (#2014). Unlike CPython, Zap's single-parent
+  hierarchy places `SSLCertVerificationError` under `SSLError` **only** (not also
+  `ValueError`), and `SSLError.library` is not exposed — `e.reason`,
+  `e.verify_code`, `e.verify_message` are. A missing cert / key / CA file raises
+  `FileNotFoundError`. `SSLZeroReturnError` / `SSLSyscallError` are not provided
+  (clean shutdown / raw syscall failures map to an empty read / `OSError`).
+- **`tls.recv` returns `str`** (consistent with `net.recv`), not `bytes` (#2017);
+  `recv(c, -1)` raises `ValueError`, `recv(c, 0)` returns `""`, and a peer closing
+  TCP without a TLS `close_notify` returns `""` (CPython's default
+  `suppress_ragged_eofs=True`). Binary-safe line / exact-length reads use
+  `tls.reader(conn)` — the same `net.Reader` as `net.reader`, consumed by
+  `net.readline` / `net.read_exact` (which return `bytes`).
+- **The server handshake runs lazily** (#2010): `tls.accept` returns immediately
+  after the TCP accept and the handshake runs on the connection's first I/O in
+  the handler (CPython `do_handshake_on_connect=False`), so one stalled peer never
+  blocks `accept`. `tls.accept(listener, handshake_timeout=)` and
+  `tls.connect(host, port, ctx=, timeout=)` bound the handshake / connect (ms; the
+  server default is 30 s), raising `TimeoutError` on expiry. A failed or rejected
+  handshake surfaces to the handler's first I/O (it is no longer silently skipped
+  inside `accept`).
+- **`create_default_context` / the 2-argument `connect` adopt CPython 3.13's
+  strict verify flags** (`X509_STRICT` + `PARTIAL_CHAIN`) (#2015); SNI is omitted
+  for IP literals (verified against IP SANs instead). A bare `tls.SSLContext()`
+  keeps OpenSSL defaults.
+- **Lifecycle:** `tls.Conn` / `tls.Listener` are context managers (`with`); a
+  `tls.Context` is not (as in Python). Operations on a closed handle raise
+  `OSError(EBADF)`. Using one `tls.Conn` concurrently from two coroutines is
+  **unsupported** (undefined), as OpenSSL forbids concurrent calls on one `SSL`.
+
 ### `os` environment and filesystem (#1776)
 
 - `os.getenv(key)` and `os.getenv(key, None)` return `Optional[str]`. A string
