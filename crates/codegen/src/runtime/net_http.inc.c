@@ -46,6 +46,20 @@
 #define MSG_NOSIGNAL 0 /* fallback: SIGPIPE possible on peer close, but compiles */
 #endif
 
+/* #1989: net.shutdown uses the POSIX SHUT_* direction selectors. Winsock spells
+ * them SD_RECEIVE / SD_SEND / SD_BOTH; MinGW-w64 usually also provides the SHUT_*
+ * aliases, so guard each (a no-op where they already exist, on POSIX and on the
+ * MinGW headers that define them). */
+#ifndef SHUT_RD
+#define SHUT_RD SD_RECEIVE
+#endif
+#ifndef SHUT_WR
+#define SHUT_WR SD_SEND
+#endif
+#ifndef SHUT_RDWR
+#define SHUT_RDWR SD_BOTH
+#endif
+
 /* ---- socket compatibility seam (I#198) ------------------------------------ *
  * On POSIX a socket is an int fd and errors come from errno; on Windows it is a
  * SOCKET (pointer-width — so the handle type is zap_fd_t, carried into the
@@ -180,6 +194,15 @@ static void zap_net_check_buffer_size(int64_t n) {
                         zap_str_new("net: buffer size must be in 0..2147483647",
                                     sizeof("net: buffer size must be in 0..2147483647") - 1));
     }
+}
+
+/* #1984: the effective per-park timeout composing two ms budgets where 0 means
+ * "no timeout" (the nearer deadline wins, but a 0 never shortens the other). Used
+ * to combine `set_timeout` (accept/send/recv) with `set_read_timeout` (recv). */
+static int64_t zap_net_timeout_min(int64_t a, int64_t b) {
+    if (a <= 0) return b;
+    if (b <= 0) return a;
+    return a < b ? a : b;
 }
 
 /* NUL-terminated malloc copy of a ZapStr's bytes (host/port/URL parsing). The
@@ -519,6 +542,18 @@ static void zap_conn_set_read_timeout(void *c_, int64_t ms);
  * total-request budget on either transport, dispatching on the same tag. */
 static void zap_conn_set_read_deadline(void *c_, int64_t ms);
 static int64_t zap_conn_read_deadline_ms(void *c_);
+/* Read the OS descriptor from either connection flavor (#1986), dispatching on
+ * the transport tag. Defined in the TLS section (where `ZapTls` is in scope),
+ * because `ZapSock.fd` (zap_fd_t) and `ZapTls.fd` (int) differ in width on
+ * Windows, so the fd cannot be read through the shared `ZapConnHdr` — only the
+ * leading `kind` can. Lets `getpeername`/`getsockname`, declared here, work on a
+ * plaintext OR a TLS connection (a read-only address query never touches the
+ * stream, so it is safe on TLS — unlike recv/send/close). */
+static zap_fd_t zap_conn_fd(void *c_);
+/* Store / read the unified operation timeout (#1984) on either connection flavor,
+ * dispatching on the transport tag — the set_read_timeout twins for set_timeout. */
+static void zap_conn_set_timeout(void *c_, int64_t ms);
+static int64_t zap_conn_timeout(void *c_);
 
 /* ---- socket handle -------------------------------------------------------- *
  * A listener or connection. `pd` is the netpoller descriptor (plain malloc
@@ -555,6 +590,12 @@ typedef struct {
      * that field. Unused on POSIX (per-knob setsockopt options instead). */
     int64_t ka_idle_ms;
     int64_t ka_intvl_ms;
+    /* Unified operation timeout in ms set via `net.set_timeout` (#1984): bounds
+     * accept, send AND recv (Python's settimeout), unlike `read_timeout_ms`
+     * which is read-only. 0 = none (the default; Zap keeps the park-forever
+     * meaning — it does NOT adopt Python's 0 = non-blocking, since calls park
+     * only the calling coroutine). Appended at the tail, like `family`. */
+    int64_t timeout_ms;
 } ZapSock;
 
 static const ZapTypeDesc zap_desc_sock = {(int64_t)sizeof(ZapSock), ZAP_TD_ATOMIC, 0, NULL};
@@ -573,6 +614,7 @@ static ZapSock *zap_sock_wrap(zap_fd_t fd) {
     s->family = AF_UNSPEC;   /* ATOMIC objects are not zeroed; init explicitly. */
     s->ka_idle_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
     s->ka_intvl_ms = 0;      /* ATOMIC objects are not zeroed; init explicitly. */
+    s->timeout_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
     return s;
 }
 
@@ -857,6 +899,7 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
             s->read_timeout_ms = 0; s->read_deadline_ms = 0;
             s->family = AF_UNSPEC;
             s->ka_idle_ms = 0; s->ka_intvl_ms = 0;
+            s->timeout_ms = 0;
             return s;
         }
         if (pd) zap_netpoll_close(pd);
@@ -877,6 +920,23 @@ static void *zap_net_connect_impl(void *host_, int64_t port, int64_t deadline_ns
 
 void *zap_net_connect(void *host_, int64_t port) {
     return zap_net_connect_impl(host_, port, 0, 0);
+}
+
+/* net.connect(host, port, timeout_ms=0) (#1984): a hostname dial with an optional
+ * RELATIVE timeout in ms (0 = none). A positive `timeout_ms` is turned into one
+ * absolute monotonic-ns deadline covering resolution + every address attempt,
+ * then dialed via the same bounded path as net.connect_deadline — so a dial that
+ * cannot complete in time raises a catchable TimeoutError. A negative timeout is
+ * a ValueError. `zap_net_connect` (2-arg, unbounded) stays for the TLS dial. */
+void *zap_net_connect_timeout(void *host_, int64_t port, int64_t timeout_ms) {
+    if (timeout_ms < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: connect timeout must be non-negative",
+                                    sizeof("net: connect timeout must be non-negative") - 1));
+        return NULL;
+    }
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    return zap_net_connect_impl(host_, port, deadline_ns, 0);
 }
 
 void *zap_net_connect_ip_deadline(void *ip_, int64_t port, int64_t deadline_ns) {
@@ -904,6 +964,10 @@ void *zap_net_accept(void *l_) {
     ZapSock *l = (ZapSock *)l_;
     zap_fd_t lfd = l->fd;
     void *lpd = l->pd;
+    /* #1984: bound the wait by the listener's timeout (set_timeout, composed with
+     * any set_read_timeout). 0 = none (park forever, the pre-#1984 behaviour). A
+     * timed-out park raises TimeoutError instead of waiting silently. */
+    int64_t accept_timeout = zap_net_timeout_min(l->timeout_ms, l->read_timeout_ms);
     for (;;) {
         zap_check_cancel();
         zap_fd_t cfd = accept(lfd, NULL, NULL);
@@ -915,7 +979,12 @@ void *zap_net_accept(void *l_) {
             continue;
         }
         if (ZAP_SOCK_WOULDBLOCK(e)) {
-            int status = zap_sock_park(lfd, lpd, ZAP_POLL_READ, 0);
+            int status = zap_sock_park(lfd, lpd, ZAP_POLL_READ, accept_timeout);
+            if (status == -2 || status == -3) {
+                /* -2 = timeout -> TimeoutError; -3 = scope cancellation. */
+                zap_io_panic(status, "net: accept timed out");
+                return NULL;
+            }
             if (status < 0) {
                 zap_io_panic(status, "net: accept on a closed listener");
                 return NULL;
@@ -930,16 +999,21 @@ void *zap_net_accept(void *l_) {
 /* net.recv(conn, n) -> str. Reads up to `n` bytes (one readiness-gated read);
  * returns an empty str on EOF. The scratch buffer is malloc (lives across the
  * park); the result is copied into a GC str at the end. */
-void *zap_net_recv(void *c_, int64_t n) {
+void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
     zap_net_require_plain(c_); /* #1978: refuse a TLS handle (would read raw records) */
     ZapSock *c = (ZapSock *)c_;
     zap_fd_t fd = c->fd;
     void *pd = c->pd;
-    int64_t timeout_ms = c->read_timeout_ms;
+    /* #1984: compose the read-specific timeout with the unified set_timeout
+     * (nearer nonzero wins); 0 on both = park forever (unchanged). */
+    int64_t timeout_ms = zap_net_timeout_min(c->read_timeout_ms, c->timeout_ms);
     /* Whole-operation read deadline (I#567): one absolute deadline for this recv,
      * composed with the per-park timeout at each park. 0 = none (unchanged). */
     int64_t whole_deadline_ns =
         (c->read_deadline_ms > 0) ? zap_deadline_after_ms(c->read_deadline_ms) : 0;
+    /* #1991: `peek=True` sets MSG_PEEK — the bytes stay in the kernel buffer so a
+     * later recv re-reads them (protocol sniffing / length-prefix lookahead). */
+    int recv_flags = peek ? MSG_PEEK : 0;
     zap_net_check_recv_size(n);
     int initial = zap_io_status(pd, whole_deadline_ns);
     if (initial) { zap_io_panic(initial, "net: recv failed"); return NULL; }
@@ -952,7 +1026,7 @@ void *zap_net_recv(void *c_, int64_t n) {
     for (;;) {
         int status = zap_io_status(pd, whole_deadline_ns);
         if (status) { free(buf); zap_io_panic(status, "net: recv failed"); return NULL; }
-        ssize_t r = (ssize_t)recv(fd, buf, (size_t)n, 0);
+        ssize_t r = (ssize_t)recv(fd, buf, (size_t)n, recv_flags);
         if (r >= 0) {
             got = r;
             break;
@@ -984,11 +1058,158 @@ void *zap_net_recv(void *c_, int64_t n) {
     return out;
 }
 
+/* ---- net.reader: buffered line / exact-length reads (ticket #1991) --------- *
+ * A buffered reader over a plaintext socket, the free-function counterpart of
+ * io.reader (D-0212, #969 — the codebase does not dispatch methods on opaque
+ * handles). `net.reader(conn)` wraps the socket; `net.readline(r)` returns one
+ * line (including the trailing '\n'; empty bytes at end of stream) and
+ * `net.read_exact(r, n)` returns exactly `n` bytes (EOFError on a short stream).
+ * Both return `bytes` and honor the socket's set_timeout / set_read_timeout /
+ * set_read_deadline (the same park path as net.recv). A precise GC object: the
+ * `sock` pointer is traced (so the socket outlives the reader); the fill buffer
+ * is malloc, freed by a GC finalizer. TLS has its own (future) reader — a raw
+ * read here would return undecrypted records, so a TLS handle is refused. */
+typedef struct {
+    ZapSock *sock; /* traced: keeps the underlying socket alive */
+    char *buf;     /* malloc fill buffer; unread bytes are [start, end) */
+    size_t cap;
+    size_t start;
+    size_t end;
+    int eof;
+} ZapNetReader;
+
+static const int32_t zap_off_reader[] = {(int32_t)offsetof(ZapNetReader, sock)};
+static const ZapTypeDesc zap_desc_reader = {(int64_t)sizeof(ZapNetReader), ZAP_TD_PRECISE, 1,
+                                            zap_off_reader};
+
+/* GC finalizer (#1991): free the reader's malloc fill buffer. */
+static void zap_net_reader_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapNetReader *r = (ZapNetReader *)obj;
+    if (r->buf) {
+        free(r->buf);
+        r->buf = NULL;
+    }
+}
+
+/* net.reader(conn) -> reader. Plaintext only (raw reads; TLS has its own path). */
+void *zap_net_reader(void *c_) {
+    zap_net_require_plain(c_);
+    ZapNetReader *r = (ZapNetReader *)zap_obj(&zap_desc_reader);
+    r->sock = NULL; /* PRECISE: init the traced field before any GC-triggering call */
+    r->buf = NULL;
+    r->cap = 0;
+    r->start = 0;
+    r->end = 0;
+    r->eof = 0;
+    r->sock = (ZapSock *)c_;
+    zap_gc_register_finalizer(r, zap_net_reader_finalize, NULL);
+    return r;
+}
+
+/* Pull one chunk from the socket into the reader's buffer (compacting / growing
+ * as needed). Returns bytes added (>0), or 0 at clean EOF (sets r->eof); raises
+ * TimeoutError / OSError on a park failure. The two timeout budgets mirror recv. */
+static int64_t zap_net_reader_pull(ZapNetReader *r, int64_t timeout_ms,
+                                   int64_t whole_deadline_ns) {
+    ZapSock *s = r->sock;
+    zap_fd_t fd = s->fd;
+    void *pd = s->pd;
+    if (r->start > 0) { /* compact the unread region to the front */
+        memmove(r->buf, r->buf + r->start, r->end - r->start);
+        r->end -= r->start;
+        r->start = 0;
+    }
+    if (r->end == r->cap) { /* grow when the tail is full */
+        size_t ncap = r->cap ? r->cap * 2 : 4096;
+        char *nb = (char *)realloc(r->buf, ncap);
+        if (!nb) {
+            zap_net_panic("net: out of memory");
+            return 0;
+        }
+        r->buf = nb;
+        r->cap = ncap;
+    }
+    for (;;) {
+        int status = zap_io_status(pd, whole_deadline_ns);
+        if (status) { zap_io_panic(status, "net: read failed"); return 0; }
+        ssize_t got = (ssize_t)recv(fd, r->buf + r->end, r->cap - r->end, 0);
+        if (got > 0) {
+            r->end += (size_t)got;
+            return (int64_t)got;
+        }
+        if (got == 0) { r->eof = 1; return 0; }
+        int e = ZAP_SOCK_ERR();
+        if (ZAP_SOCK_EINTR(e)) { continue; }
+        if (ZAP_SOCK_WOULDBLOCK(e)) {
+            int p = zap_sock_park2(fd, pd, ZAP_POLL_READ, timeout_ms, whole_deadline_ns);
+            if (p == -2 || p == -3) { zap_io_panic(p, "net: read failed"); return 0; }
+            if (p < 0) { r->eof = 1; return 0; } /* peer closed */
+            continue;
+        }
+        zap_io_panic(-1, "net: read failed");
+        return 0;
+    }
+}
+
+/* net.readline(r) -> bytes: one line including the trailing '\n'; the remaining
+ * partial (no '\n') then empty bytes once the stream is drained. */
+void *zap_net_readline(void *r_) {
+    ZapNetReader *r = (ZapNetReader *)r_;
+    ZapSock *s = r->sock;
+    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+    int64_t whole_deadline_ns =
+        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    for (;;) {
+        for (size_t i = r->start; i < r->end; i++) {
+            if (r->buf[i] == '\n') {
+                size_t linelen = i - r->start + 1;
+                void *out = zap_str_new(r->buf + r->start, (int64_t)linelen);
+                r->start = i + 1;
+                zap_check_cancel();
+                return out;
+            }
+        }
+        if (r->eof) {
+            size_t rem = r->end - r->start;
+            void *out = zap_str_new(r->buf + r->start, (int64_t)rem);
+            r->start = r->end;
+            return out;
+        }
+        zap_net_reader_pull(r, timeout_ms, whole_deadline_ns);
+    }
+}
+
+/* net.read_exact(r, n) -> bytes: exactly `n` bytes, or EOFError on a short
+ * stream. A negative `n` is a ValueError (as net.recv). */
+void *zap_net_read_exact(void *r_, int64_t n) {
+    ZapNetReader *r = (ZapNetReader *)r_;
+    zap_net_check_recv_size(n);
+    ZapSock *s = r->sock;
+    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+    int64_t whole_deadline_ns =
+        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    while ((int64_t)(r->end - r->start) < n) {
+        if (zap_net_reader_pull(r, timeout_ms, whole_deadline_ns) == 0) {
+            zap_panic_typed(
+                ZAP_EXC_EOF_ERROR,
+                zap_str_new("net: read_exact reached end of stream before n bytes",
+                            sizeof("net: read_exact reached end of stream before n bytes") - 1));
+            return NULL;
+        }
+    }
+    void *out = zap_str_new(r->buf + r->start, n);
+    r->start += (size_t)n;
+    zap_check_cancel();
+    return out;
+}
+
 /* Write all `len` bytes of `data` to `fd`, parking on EAGAIN. MSG_NOSIGNAL
  * suppresses SIGPIPE on a peer close (the #77 signal subsystem is left alone).
  * `data` is malloc scratch, so it survives the parks. Returns bytes written, or
  * -1 on a hard error. */
-static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t len) {
+static ssize_t zap_sock_send_all_timeout(zap_fd_t fd, void *pd, const char *data, size_t len,
+                                         int64_t timeout_ms) {
     size_t off = 0;
     int initial = zap_io_status(pd, 0);
     if (initial) return initial;
@@ -1006,13 +1227,22 @@ static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t
             continue;
         }
         if (ZAP_SOCK_WOULDBLOCK(e)) {
-            int status = zap_sock_park(fd, pd, ZAP_POLL_WRITE, 0);
+            /* #1984: bound the write-readiness park by `timeout_ms` (0 = forever).
+             * A timed-out park returns -2, which the caller turns into a
+             * TimeoutError — Python's settimeout bounds send too. */
+            int status = zap_sock_park(fd, pd, ZAP_POLL_WRITE, timeout_ms);
             if (status < 0) return status;
             continue;
         }
         return -1;
     }
     return (ssize_t)off;
+}
+
+/* The original unbounded send-all (0 = park forever). Kept so the http/TLS write
+ * paths that do their own deadline handling are unchanged. */
+static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t len) {
+    return zap_sock_send_all_timeout(fd, pd, data, len, 0);
 }
 
 /* net.send(conn, data) -> int64 bytes written. Copies the payload to malloc
@@ -1034,7 +1264,9 @@ int64_t zap_net_send(void *c_, void *data_) {
     if (len > 0) {
         memcpy(scratch, data->data, len);
     }
-    ssize_t w = zap_sock_send_all(fd, pd, scratch, len);
+    /* #1984: net.send honors set_timeout (composed with set_read_timeout is
+     * read-only, so just the unified timeout here). */
+    ssize_t w = zap_sock_send_all_timeout(fd, pd, scratch, len, c->timeout_ms);
     free(scratch);
     if (w < 0) {
         zap_io_panic((int)w, "net: send failed");
@@ -1071,6 +1303,81 @@ int64_t zap_net_port(void *s_) {
     return 0;
 }
 
+/* ---- net.getpeername / getsockname (ticket #1986) ------------------------- *
+ * The remote (peer) / local address of a connection. A precise GC object with a
+ * single leading pointer field (the host string, traced; the trailing `port`
+ * scalar is not), unpacked by the lowerer into a `(str, int64)` tuple via the
+ * two infallible getters — the ZapDatagram pattern, two fields instead of three.
+ * The host is numeric (inet_ntop, RFC-5952 for IPv6, no scope id — matching the
+ * #1261 inet_ntop surface; a zone id is #1995's concern). AF_UNIX has no
+ * host/port, so it raises ValueError (mirrors net.port); an unconnected socket
+ * (getpeername ENOTCONN) or a closed one (EBADF) raises OSError. */
+typedef struct {
+    ZapStr *host;
+    int64_t port;
+} ZapAddr;
+
+static const int32_t zap_off_addr[] = {(int32_t)offsetof(ZapAddr, host)};
+static const ZapTypeDesc zap_desc_addr = {(int64_t)sizeof(ZapAddr), ZAP_TD_PRECISE, 1,
+                                          zap_off_addr};
+
+/* Build a ZapAddr from a resolved sockaddr. ValueError for a Unix-domain (or any
+ * non-INET) family. Builds the GC object last, no park after. */
+static void *zap_net_addr_from_ss(const struct sockaddr_storage *ss) {
+    char hostbuf[INET6_ADDRSTRLEN];
+    hostbuf[0] = '\0';
+    int64_t port = 0;
+    if (ss->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *a6 = (const struct sockaddr_in6 *)ss;
+        inet_ntop(AF_INET6, &a6->sin6_addr, hostbuf, sizeof hostbuf);
+        port = (int64_t)ntohs(a6->sin6_port);
+    } else if (ss->ss_family == AF_INET) {
+        const struct sockaddr_in *a4 = (const struct sockaddr_in *)ss;
+        inet_ntop(AF_INET, &a4->sin_addr, hostbuf, sizeof hostbuf);
+        port = (int64_t)ntohs(a4->sin_port);
+    } else {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_str_new("net: getpeername/getsockname need an IPv4/IPv6 socket (not Unix-domain)",
+                        sizeof("net: getpeername/getsockname need an IPv4/IPv6 socket (not Unix-domain)") - 1));
+        return NULL;
+    }
+    ZapAddr *out = (ZapAddr *)zap_obj(&zap_desc_addr);
+    out->host = NULL;
+    out->port = port;
+    out->host = (ZapStr *)zap_str_new(hostbuf, (int64_t)strlen(hostbuf));
+    return out;
+}
+
+/* net.getpeername(conn) -> (host, port): the remote address of a connection.
+ * Works on a plaintext, connected-UDP or TLS handle (fd via zap_conn_fd). */
+void *zap_net_getpeername(void *c_) {
+    zap_fd_t fd = zap_conn_fd(c_);
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    if (getpeername(fd, (struct sockaddr *)&ss, &sl) != 0) {
+        zap_net_os_panic("net: getpeername failed (socket not connected or closed)");
+        return NULL;
+    }
+    return zap_net_addr_from_ss(&ss);
+}
+
+/* net.getsockname(sock) -> (host, port): the local address of any socket. */
+void *zap_net_getsockname(void *c_) {
+    zap_fd_t fd = zap_conn_fd(c_);
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    if (getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) {
+        zap_net_os_panic("net: getsockname failed (socket not bound or closed)");
+        return NULL;
+    }
+    return zap_net_addr_from_ss(&ss);
+}
+
+/* ZapAddr field getters (infallible), unpacked into the (str, int64) tuple. */
+void *zap_net_addr_host(void *a_) { return ((ZapAddr *)a_)->host; }
+int64_t zap_net_addr_port(void *a_) { return ((ZapAddr *)a_)->port; }
+
 /* Close a raw fd + netpoller descriptor. Used both by net.close and by the HTTP
  * client, which holds only fd+pd (never the GC handle) across its I/O parks. */
 static void zap_sock_shutdown(zap_fd_t fd, void *pd) {
@@ -1096,6 +1403,37 @@ void zap_net_close(void *s_) {
     zap_sock_shutdown(s->fd, s->pd);
     s->pd = NULL;
     s->fd = -1;
+}
+
+/* net.shutdown(sock, how) (ticket #1989): half-close one or both directions of a
+ * connection. `how` is "read" | "write" | "both" (a string selector, matching
+ * the "ipv4"/"ipv6" style of inet_pton). Unlike close_conn it leaves the fd open,
+ * so a peer sees end-of-stream on the shut direction while the socket can still be
+ * read/written on the other — the request/response half-close pattern. Plaintext
+ * only: shutting down the raw fd of a TLS connection would desync the session
+ * (use tls.close_conn), so a TLS handle is refused (#1978). An unknown `how` is a
+ * ValueError; a shutdown() syscall failure is an OSError. */
+void zap_net_shutdown(void *sock_, void *how_) {
+    zap_net_require_plain(sock_);
+    ZapSock *s = (ZapSock *)sock_;
+    const ZapStr *how = (const ZapStr *)how_;
+    int flag;
+    if (how->len == 4 && memcmp(how->data, "read", 4) == 0) {
+        flag = SHUT_RD;
+    } else if (how->len == 5 && memcmp(how->data, "write", 5) == 0) {
+        flag = SHUT_WR;
+    } else if (how->len == 4 && memcmp(how->data, "both", 4) == 0) {
+        flag = SHUT_RDWR;
+    } else {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_str_new("net: shutdown direction must be \"read\", \"write\" or \"both\"",
+                        sizeof("net: shutdown direction must be \"read\", \"write\" or \"both\"") - 1));
+        return;
+    }
+    if (shutdown(s->fd, flag) != 0) {
+        zap_net_os_panic("net: shutdown failed");
+    }
 }
 
 /* net.set_read_timeout(conn, ms) (I#485). Store a per-read deadline on the socket
@@ -1133,6 +1471,25 @@ void zap_net_set_read_deadline(void *s_, int64_t ms) {
     }
     zap_conn_set_read_deadline(s_, ms);
 }
+
+/* net.set_timeout(sock, ms) (ticket #1984): the unified operation timeout —
+ * Python's settimeout. Unlike set_read_timeout (reads only), it bounds accept,
+ * send AND recv. `ms == 0` restores the default (no timeout). A negative `ms` is
+ * a ValueError. It composes with set_read_timeout on recv (each park waits the
+ * nearer of the two). Zap keeps 0 = "no timeout"; it does NOT adopt Python's
+ * 0 = non-blocking (calls park only the calling coroutine). Cross-transport. */
+void zap_net_set_timeout(void *s_, int64_t ms) {
+    if (ms < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: timeout must be non-negative",
+                                    sizeof("net: timeout must be non-negative") - 1));
+        return;
+    }
+    zap_conn_set_timeout(s_, ms);
+}
+
+/* net.get_timeout(sock) -> int64 ms (0 = none). The set_timeout getter (#1984). */
+int64_t zap_net_get_timeout(void *s_) { return zap_conn_timeout(s_); }
 
 /* ===========================================================================
  * net: UDP datagram sockets (ticket #991, epic #985). A connectionless
@@ -1796,6 +2153,7 @@ void *zap_net_connect_unix(void *path_) {
     s->family = AF_UNIX;
     s->ka_idle_ms = 0;
     s->ka_intvl_ms = 0;
+    s->timeout_ms = 0;
     return s;
 }
 

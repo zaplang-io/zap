@@ -15,6 +15,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_net_listen", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_net_connect", &[p.into(), i.into()], Some(p.into()));
+    // connect(host, port, timeout_ms) (#1984): optional relative dial timeout.
+    cg.declare_rt(
+        "zap_net_connect_timeout",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt(
         "zap_net_connect_ip_deadline",
         &[p.into(), i.into(), i.into()],
@@ -27,12 +33,30 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_net_set_deadline_ns", &[p.into(), i.into()], None);
     cg.declare_rt("zap_net_accept", &[p.into()], Some(p.into()));
-    cg.declare_rt("zap_net_recv", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_net_recv",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    ); // (conn, n, peek) #1991
     cg.declare_rt("zap_net_send", &[p.into(), p.into()], Some(i.into()));
+    // Buffered reader (#1991): reader(conn) -> reader; readline(r) -> bytes;
+    // read_exact(r, n) -> bytes.
+    cg.declare_rt("zap_net_reader", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_readline", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_read_exact", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_net_port", &[p.into()], Some(i.into()));
+    // getpeername / getsockname (#1986): conn -> ZapAddr handle, unpacked via the
+    // two infallible getters into a (str, int64) tuple.
+    cg.declare_rt("zap_net_getpeername", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_getsockname", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_addr_host", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_addr_port", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_set_timeout", &[p.into(), i.into()], None); // #1984
+    cg.declare_rt("zap_net_get_timeout", &[p.into()], Some(i.into())); // #1984
     cg.declare_rt("zap_net_set_read_timeout", &[p.into(), i.into()], None);
     cg.declare_rt("zap_net_set_read_deadline", &[p.into(), i.into()], None);
     cg.declare_rt("zap_net_close", &[p.into()], None);
+    cg.declare_rt("zap_net_shutdown", &[p.into(), p.into()], None); // (sock, how) #1989
 
     // ---- UDP datagram sockets (ticket #991, epic #985) ----
     cg.declare_rt("zap_udp_socket", &[], Some(p.into()));

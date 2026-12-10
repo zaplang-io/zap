@@ -27,6 +27,7 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "net", check };
 
 const SOCKET: Ty = Ty::NetHandle(NetHandleKind::Socket);
 const LISTENER: Ty = Ty::NetHandle(NetHandleKind::Listener);
+const READER: Ty = Ty::NetHandle(NetHandleKind::Reader);
 
 /// The kind of value a `net` parameter accepts (#1977). Each method lists the
 /// kind it expects per position; a supplied argument whose inferred type does
@@ -62,6 +63,9 @@ enum P {
     Int,
     /// A boolean on/off option value.
     Flag,
+    /// A buffered reader handle (`net.Reader`, from `net.reader`) — consumed by
+    /// `net.readline` / `net.read_exact` (#1991).
+    Reader,
 }
 
 impl P {
@@ -86,6 +90,7 @@ impl P {
             P::Packed => matches!(t, Ty::Bytes | Ty::BytesView | Ty::ByteArray),
             P::Int => t.is_int() || matches!(t, Ty::UntypedInt),
             P::Flag => matches!(t, Ty::Bool),
+            P::Reader => matches!(t, Ty::NetHandle(NetHandleKind::Reader)),
         }
     }
 
@@ -101,6 +106,7 @@ impl P {
             P::Packed => "packed bytes",
             P::Int => "an int",
             P::Flag => "a bool",
+            P::Reader => "a net.Reader handle",
         }
     }
 }
@@ -111,12 +117,32 @@ impl P {
 /// — so argument expressions are type-checked regardless of arity, exactly as
 /// the old count-only path did.
 fn check_sig(checker: &mut Checker, method: &str, args: &[Arg], span: Span, params: &[P]) {
-    if args.len() != params.len() {
+    check_sig_opt(checker, method, args, span, params, params.len());
+}
+
+/// Like [`check_sig`] but the first `required` parameters are mandatory and the
+/// rest are optional trailing arguments (#1984 `connect(..., timeout_ms=)`, #1991
+/// `recv(..., peek=)`). An omitted trailing optional is a positional call the
+/// seam binder leaves absent, so the accepted count is `required..=params.len()`;
+/// the lowering synthesizes the default for the missing tail.
+fn check_sig_opt(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+    params: &[P],
+    required: usize,
+) {
+    if args.len() < required || args.len() > params.len() {
+        let accepted = if required == params.len() {
+            format!("{}", params.len())
+        } else {
+            format!("{required} to {}", params.len())
+        };
         checker.error(
             ErrorCode::ZAP4025,
             format!(
-                "net.{method}() takes {} argument(s), found {}",
-                params.len(),
+                "net.{method}() takes {accepted} argument(s), found {}",
                 args.len()
             ),
             span,
@@ -150,9 +176,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Text, Int]);
             LISTENER
         }
-        // net.connect(host, port) -> connection handle.
+        // net.connect(host, port, timeout_ms=0) -> connection handle. `timeout_ms`
+        // (#1984) is an optional relative dial timeout in ms (0 = none); it is an
+        // optional-trailing keyword (SeamDefault::Int("0")), so the lowering
+        // synthesizes 0 when omitted.
         "connect" => {
-            check_sig(checker, method, args, span, &[Text, Int]);
+            check_sig_opt(checker, method, args, span, &[Text, Int, Int], 2);
             SOCKET
         }
         // net.connect_ip_deadline(ip, port, deadline_ns) -> connection handle.
@@ -172,9 +201,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Listener]);
             SOCKET
         }
-        // net.recv(conn, n) -> str (up to n bytes; empty on EOF).
+        // net.recv(conn, n, peek=False) -> str (up to n bytes; empty on EOF).
+        // `peek` (#1991) leaves the bytes in the kernel buffer (MSG_PEEK). It is an
+        // optional keyword with a `SeamDefault::Bool(false)`, so the binder fills
+        // the hole and the facet always sees three positional args.
         "recv" => {
-            check_sig(checker, method, args, span, &[Socket, Int]);
+            check_sig_opt(checker, method, args, span, &[Socket, Int, Flag], 2);
             Ty::Str
         }
         // net.send(conn, data) -> int64 (bytes written).
@@ -182,10 +214,35 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Socket, Data]);
             Ty::Int64
         }
+        // Buffered stream reads (#1991), the free-function surface mirroring
+        // io.reader / io.readline (D-0212; the codebase does not dispatch methods
+        // on opaque handles). net.reader(conn) -> a net.Reader handle.
+        "reader" => {
+            check_sig(checker, method, args, span, &[Socket]);
+            READER
+        }
+        // net.readline(r) -> bytes (line incl. "\n"; empty bytes at end of stream).
+        "readline" => {
+            check_sig(checker, method, args, span, &[Reader]);
+            Ty::Bytes
+        }
+        // net.read_exact(r, n) -> bytes (exactly n bytes; EOFError on a short stream).
+        "read_exact" => {
+            check_sig(checker, method, args, span, &[Reader, Int]);
+            Ty::Bytes
+        }
         // net.port(listener|conn) -> int64 (bound local port; resolves ephemeral 0).
         "port" => {
             check_sig(checker, method, args, span, &[AnySock]);
             Ty::Int64
+        }
+        // net.getpeername(conn) -> (host, port): the remote address; net.getsockname
+        // (sock) -> (host, port): the local address (#1986). A read-only address
+        // query, so valid on a plaintext OR a TLS connection (Conn). AF_UNIX raises
+        // ValueError at runtime; an unconnected/closed socket raises OSError.
+        "getpeername" | "getsockname" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Tuple(vec![Ty::Str, Ty::Int64])
         }
         // Deadline / timeout setters act on a connection of EITHER transport: the
         // runtime routes them through `zap_conn_*`, which dispatches on the shared
@@ -194,10 +251,28 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Conn, Int]);
             Ty::Unit
         }
+        // net.set_timeout(sock, ms) (#1984): the unified operation timeout (bounds
+        // accept, send, recv — Python's settimeout). 0 = none. Cross-transport.
+        "set_timeout" => {
+            check_sig(checker, method, args, span, &[Conn, Int]);
+            Ty::Unit
+        }
+        // net.get_timeout(sock) -> int64 ms (0 = none). Infallible.
+        "get_timeout" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Int64
+        }
         // `close` is a reserved keyword (channel close); a socket close is spelled
         // `net.close_conn` / `net.close_listener` (both close any socket handle).
         "close_conn" | "close_listener" => {
             check_sig(checker, method, args, span, &[AnySock]);
+            Ty::Unit
+        }
+        // net.shutdown(sock, how) (#1989): half-close "read" | "write" | "both".
+        // Plaintext only (a TLS handle is `bytes`, which AnySock rejects — shutting
+        // down a TLS socket's raw fd would desync the session).
+        "shutdown" => {
+            check_sig(checker, method, args, span, &[AnySock, Text]);
             Ty::Unit
         }
 

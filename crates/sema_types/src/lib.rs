@@ -52,6 +52,12 @@ pub enum NetHandleKind {
     /// A listening socket: `net.listen` / `net.listen_unix`, consumed by
     /// `net.accept`. Spelled `net.Listener` in source.
     Listener,
+    /// A buffered stream reader over a socket (#1991): `net.reader(conn)`,
+    /// consumed by `net.readline` / `net.read_exact`. Spelled `net.Reader` in
+    /// source. A distinct kind (rather than the untyped `bytes` handle io.reader
+    /// uses) so a non-reader value cannot be read as a `ZapNetReader` — the same
+    /// safety the socket handles gained in #1977.
+    Reader,
 }
 
 /// A resolved type.
@@ -586,6 +592,7 @@ impl Ty {
             // rejection diagnostic reads "found net.Listener" / "found net.Socket".
             Ty::NetHandle(NetHandleKind::Socket) => "net.Socket".into(),
             Ty::NetHandle(NetHandleKind::Listener) => "net.Listener".into(),
+            Ty::NetHandle(NetHandleKind::Reader) => "net.Reader".into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),

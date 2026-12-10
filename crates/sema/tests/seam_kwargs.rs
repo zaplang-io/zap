@@ -5133,3 +5133,67 @@ fn heap_merge_binds_only_its_options_by_keyword() {
         assert_code(&prog(&format!("    auto it = {call}\n")), "ZAP4024");
     }
 }
+
+// ---------------------------------------------------------------------------
+// net (epic #2000): the keyword/default-bearing surface added in PR B.
+// `recv`'s `peek` and `connect`'s `timeout_ms` are optional trailing keywords
+// with SeamDefaults; `set_timeout`/`get_timeout`/`getpeername` bind by name.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn net_recv_peek_keyword() {
+    // Bound by keyword, by position, and omitted (the SeamDefault fills it).
+    assert_ok(&prog(
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    \
+         auto a = net.recv(c, 4, peek=True)\n    \
+         auto b = net.recv(conn=c, n=4)\n    \
+         auto d = net.recv(c, 4)\n",
+    ));
+    // A misspelled keyword is rejected (the footgun seam binding closes).
+    assert_code(
+        &prog(
+            "    auto c = net.connect(\"127.0.0.1\", 80)\n    \
+             auto a = net.recv(c, 4, peck=True)\n",
+        ),
+        "ZAP4023",
+    );
+    // Wrong type for the keyword value.
+    assert_code(
+        &prog(
+            "    auto c = net.connect(\"127.0.0.1\", 80)\n    \
+             auto a = net.recv(c, 4, peek=5)\n",
+        ),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn net_connect_timeout_ms_keyword() {
+    assert_ok(&prog(
+        "    auto c = net.connect(\"127.0.0.1\", 80, timeout_ms=3000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = net.connect(host=\"127.0.0.1\", port=80)\n",
+    ));
+    assert_code(
+        &prog("    auto c = net.connect(\"127.0.0.1\", 80, timeoutms=3000)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn net_set_timeout_and_getpeername_keywords() {
+    assert_ok(&prog(
+        "    auto c = net.connect(\"127.0.0.1\", 80)\n    \
+         net.set_timeout(sock=c, ms=50)\n    \
+         auto t = net.get_timeout(sock=c)\n    \
+         auto h, p = net.getpeername(sock=c)\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto c = net.connect(\"127.0.0.1\", 80)\n    \
+             net.set_timeout(socket=c, ms=50)\n",
+        ),
+        "ZAP4023",
+    );
+}
