@@ -101,8 +101,99 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_logging_get_level", &[], Some(i.into()));
     cg.declare_rt("zap_logging_set_stream", &[i.into()], None);
     cg.declare_rt("zap_logging_set_format_fields", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_logging_set_utc", &[i.into()], None);
     cg.declare_rt(
-        "zap_logging_logger_record",
+        "zap_logging_formatter",
+        &[p.into(), p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_logging_formatter_render",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_logging_formatter_set_utc", &[p.into(), i.into()], None);
+    cg.declare_rt(
+        "zap_logging_handler_set_formatter",
+        &[p.into(), p.into()],
+        None,
+    );
+    cg.declare_rt(
+        "zap_logging_saved_record",
+        &[p.into(), i.into(), p.into(), p.into(), i.into(), p.into()],
+        Some(p.into()),
+    );
+    for name in ["message", "name"] {
+        cg.declare_rt(
+            &format!("zap_logging_record_{name}"),
+            &[p.into()],
+            Some(p.into()),
+        );
+    }
+    cg.declare_rt("zap_logging_record_level", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_logging_filter", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_logging_filter_accept",
+        &[p.into(), p.into()],
+        Some(i.into()),
+    );
+    for name in [
+        "logger_add_filter",
+        "logger_remove_filter",
+        "handler_add_filter",
+        "handler_remove_filter",
+    ] {
+        cg.declare_rt(&format!("zap_logging_{name}"), &[p.into(), p.into()], None);
+    }
+    cg.declare_rt("zap_logging_store_callback", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_logging_callback_handler", &[i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_logging_formatter_with_render",
+        &[p.into(), p.into(), p.into(), i.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_logging_filter_with_callbacks",
+        &[p.into(), p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    for name in [
+        "formatter_callback",
+        "filter_callback",
+        "dispatch_callback",
+        "dispatch_record",
+    ] {
+        cg.declare_rt(&format!("zap_logging_{name}"), &[p.into()], Some(p.into()));
+    }
+    for name in ["dispatch_prefix", "record_field", "record_with_message"] {
+        cg.declare_rt(
+            &format!("zap_logging_{name}"),
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+    }
+    cg.declare_rt("zap_logging_dispatch_step", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_logging_dispatch_reject", &[p.into()], None);
+    cg.declare_rt("zap_logging_dispatch_write", &[p.into(), p.into()], None);
+    cg.declare_rt(
+        "zap_logging_dispatch_format",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    for name in ["formatter_time", "formatter_exception"] {
+        cg.declare_rt(
+            &format!("zap_logging_{name}"),
+            &[p.into(), p.into()],
+            Some(p.into()),
+        );
+    }
+    cg.declare_rt(
+        "zap_logging_formatter_uses_time",
+        &[p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_logging_dispatch",
         &[
             p.into(),
             i.into(),
@@ -114,7 +205,10 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
             i.into(),
             i.into(),
             p.into(),
+            p.into(),
+            i.into(),
+            p.into(),
         ],
-        None,
+        Some(p.into()),
     );
 }

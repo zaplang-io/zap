@@ -28,6 +28,19 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 /// (Python's numeric levels).
 pub(crate) const LOGGER: &str = "$logging_logger";
 pub(crate) const HANDLER: &str = "$logging_handler";
+pub(crate) const FORMATTER: &str = "$logging_formatter";
+pub(crate) const FILTER: &str = "$logging_filter";
+pub(crate) const RECORD: &str = "$logging_record";
+
+pub(crate) fn record_kind(lowerer: &FnLower, ty: Ty) -> Option<&'static str> {
+    [
+        (FORMATTER, "Formatter"),
+        (FILTER, "Filter"),
+        (RECORD, "LogRecord"),
+    ]
+    .into_iter()
+    .find_map(|(symbol, class)| (ty == Ty::Struct(lowerer.ctx.ids[symbol])).then_some(class))
+}
 
 fn logger_ty(lowerer: &FnLower) -> Ty {
     Ty::Struct(lowerer.ctx.ids[LOGGER])
@@ -91,9 +104,31 @@ fn lower(
             false,
         )));
     }
+    if let Some(result) = lower_extension_constructor(lowerer, method, args)? {
+        return Ok(Some(result));
+    }
     let mut a = lower_args(lowerer, args)?;
     let handler = Ty::Struct(lowerer.ctx.ids[HANDLER]);
     Ok(Some(match method {
+        "LogRecord" => {
+            if a.len() < 4 {
+                a.push(lowerer.strconst(""));
+            }
+            if a.len() < 5 {
+                a.push(lowerer.iconst(Ty::I64, 0));
+            }
+            if a.len() < 6 {
+                a.push(lowerer.strconst(""));
+            }
+            call_ret(
+                lowerer,
+                "zap_logging_saved_record",
+                a,
+                Ty::Struct(lowerer.ctx.ids[RECORD]),
+                false,
+            )
+        }
+        "setUtc" => call_void(lowerer, "zap_logging_set_utc", a, false),
         "StreamHandler" => {
             if a.is_empty() {
                 a.push(lowerer.iconst(Ty::I64, 2));
@@ -191,7 +226,23 @@ fn emit(
         Some(level) => lowerer.iconst(Ty::I64, level),
         None => lowerer.expr(&args[0].value)?.0,
     };
-    let (msg, _) = lowerer.expr(&args[required - 1].value)?;
+    let msg_arg = &args[required - 1];
+    let (msg, _) = lowerer.expr(&msg_arg.value)?;
+    let name = lowerer.func.name.clone();
+    let origin = lowerer
+        .ctx
+        .module_locations
+        .iter()
+        .filter(|(prefix, _)| name.starts_with(prefix))
+        .max_by_key(|(prefix, _)| prefix.len());
+    let loc = origin.map(|(_, loc)| loc).or(lowerer.ctx.loc.as_ref());
+    let name = origin
+        .and_then(|(prefix, _)| name.strip_prefix(prefix))
+        .unwrap_or(&name);
+    let (file, line) = crate::lower::LocInfo::file_line(loc, msg_arg.span);
+    let file = lowerer.strconst(&file);
+    let line = lowerer.iconst(Ty::I64, i64::from(line));
+    let function = lowerer.strconst(name);
     let exc_info = if let Some(arg) = args.get(required) {
         let (v, ty) = lowerer.expr(&arg.value)?;
         lowerer.coerce(v, ty, Ty::I64)
@@ -268,9 +319,9 @@ fn emit(
     };
     let mapping_kind = lowerer.iconst(Ty::I64, mapping_kind);
     let extra_kind = lowerer.iconst(Ty::I64, extra_kind);
-    call_void(
+    let dispatch = call_ret(
         lowerer,
-        "zap_logging_logger_record",
+        "zap_logging_dispatch",
         vec![
             logger,
             level,
@@ -282,12 +333,361 @@ fn emit(
             extra_kind,
             exc_info,
             exc,
+            file,
+            line,
+            function,
         ],
+        Ty::Ptr,
         false,
-    );
+    )
+    .0;
+    let worker = dispatch_worker(lowerer)?;
+    let run = lowerer.new_block();
+    branch_present(lowerer, dispatch, run, done);
+    lowerer.position(run);
+    call_void(lowerer, worker, vec![dispatch], true);
     lowerer.set_term(Term::Br(done));
     lowerer.position(done);
     Ok((lowerer.iconst(Ty::I32, 0), Ty::I32))
+}
+
+pub(super) fn lower_callback_args(
+    lowerer: &mut FnLower,
+    method: &str,
+    params: &[&str],
+    args: &[ast::Arg],
+) -> Option<Result<Vec<ast::Arg>, LowerError>> {
+    if !matches!(method, "Handler" | "Formatter" | "Filter") {
+        return None;
+    }
+    let record = Ty::Struct(lowerer.ctx.ids[RECORD]);
+    let materialized = args
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| {
+            let parameter = arg.name.as_deref().or_else(|| params.get(index).copied());
+            let callback = match (method, parameter) {
+                ("Handler", Some("emit")) => Some(("emit", vec![record, Ty::Ptr], Ty::Void)),
+                ("Formatter", Some("render")) => Some(("render", vec![record], Ty::Ptr)),
+                ("Filter", Some("predicate")) => Some(("predicate", vec![record], Ty::I1)),
+                ("Filter", Some("transform")) => Some(("transform", vec![record], record)),
+                _ => None,
+            };
+            let contextual = callback.map(|(name, params, ret)| {
+                let id = lowerer.ctx.fn_sigs.borrow_mut().intern(params, ret);
+                (name, 0, Ty::Func(id))
+            });
+            lowerer
+                .materialize_seam_args(std::slice::from_ref(arg), contextual)
+                .map(|mut materialized| materialized.remove(0))
+        })
+        .collect::<Result<Vec<_>, _>>();
+    Some(materialized.map(|args| super::reorder_seam_args("logging", method, params, &args)))
+}
+
+fn lower_extension_constructor(
+    lowerer: &mut FnLower,
+    method: &str,
+    args: &[ast::Arg],
+) -> Result<Option<(Value, Ty)>, LowerError> {
+    let str_at = |lowerer: &mut FnLower, i: usize, fallback: &str| -> Result<Value, LowerError> {
+        match args.get(i) {
+            Some(arg) if !matches!(arg.value, ast::Expr::None(_)) => {
+                Ok(lowerer.expr(&arg.value)?.0)
+            }
+            _ => Ok(lowerer.strconst(fallback)),
+        }
+    };
+    let opt_arg = |i: usize| {
+        args.get(i)
+            .filter(|arg| !matches!(arg.value, ast::Expr::None(_)))
+    };
+    let callback = |lowerer: &mut FnLower, i: usize| -> Result<Value, LowerError> {
+        let Some(arg) = opt_arg(i) else {
+            return Ok(lowerer.iconst(Ty::I64, 0));
+        };
+        let (closure, _) = lowerer.expr(&arg.value)?;
+        Ok(call_ret(
+            lowerer,
+            "zap_logging_store_callback",
+            vec![closure],
+            Ty::I64,
+            true,
+        )
+        .0)
+    };
+    let (symbol, values, result) = match method {
+        "Handler" => (
+            "zap_logging_callback_handler",
+            vec![callback(lowerer, 0)?],
+            HANDLER,
+        ),
+        "Formatter" => {
+            let format = str_at(lowerer, 0, "")?;
+            let datefmt = str_at(lowerer, 1, "")?;
+            let style = str_at(lowerer, 2, "%")?;
+            let utc = if let Some(arg) = opt_arg(3) {
+                let (value, ty) = lowerer.expr(&arg.value)?;
+                lowerer.coerce(value, ty, Ty::I64)
+            } else {
+                lowerer.iconst(Ty::I64, -1)
+            };
+            let fields = if let Some(arg) = opt_arg(4) {
+                lowerer.expr(&arg.value)?.0
+            } else {
+                null(lowerer)
+            };
+            let render = callback(lowerer, 5)?;
+            (
+                "zap_logging_formatter_with_render",
+                vec![format, datefmt, style, utc, fields, render],
+                FORMATTER,
+            )
+        }
+        "Filter" => {
+            let name = str_at(lowerer, 0, "")?;
+            let replacement = if let Some(arg) = opt_arg(1) {
+                lowerer.expr(&arg.value)?.0
+            } else {
+                null(lowerer)
+            };
+            let predicate = callback(lowerer, 2)?;
+            let transform = callback(lowerer, 3)?;
+            (
+                "zap_logging_filter_with_callbacks",
+                vec![name, replacement, predicate, transform],
+                FILTER,
+            )
+        }
+        _ => return Ok(None),
+    };
+    let ty = Ty::Struct(lowerer.ctx.ids[result]);
+    Ok(Some(call_ret(lowerer, symbol, values, ty, true)))
+}
+
+fn branch_present(lowerer: &mut FnLower, value: Value, yes: BlockId, no: BlockId) {
+    let absent = null(lowerer);
+    let cond = lowerer.new_value(Ty::I1);
+    lowerer.emit(Inst::ICmp {
+        dest: cond,
+        pred: CmpPred::Ne,
+        lhs: value,
+        rhs: absent,
+    });
+    lowerer.set_term(Term::BrIf {
+        cond,
+        then_bb: yes,
+        else_bb: no,
+    });
+}
+
+fn call_hook(
+    lowerer: &mut FnLower,
+    symbol: &str,
+    target: Value,
+    params: &[Ty],
+    result: Ty,
+) -> (Value, u32) {
+    let signature = lowerer
+        .ctx
+        .fn_sigs
+        .borrow_mut()
+        .intern(params.to_vec(), result);
+    let (closure, _) = call_ret(lowerer, symbol, vec![target], Ty::Func(signature), false);
+    (closure, signature)
+}
+
+// Keep the callback state machine in one generated Zap function per module.
+// The compiler roots its record and plan slots across closures. Each call can
+// unwind through the ordinary Zap exception edge without a native frame owning
+// a lock or relying on raw pointers into a movable GC object.
+fn dispatch_worker(lowerer: &FnLower) -> Result<&'static str, LowerError> {
+    const NAME: &str = "$logging_dispatch";
+    if lowerer
+        .ctx
+        .generated
+        .borrow()
+        .iter()
+        .any(|func| func.name == NAME)
+    {
+        return Ok(NAME);
+    }
+    let mut worker = FnLower::new(
+        NAME.into(),
+        vec![Ty::Ptr],
+        Ty::Void,
+        false,
+        false,
+        lowerer.sigs,
+        lowerer.ctx,
+    );
+    let plan = 0;
+    let record_ty = Ty::Struct(worker.ctx.ids[RECORD]);
+    let base_slot = worker.entry_alloca(record_ty);
+    let record_slot = worker.entry_alloca(record_ty);
+    let text_slot = worker.entry_alloca(Ty::Ptr);
+    let record = call_ret(
+        &mut worker,
+        "zap_logging_dispatch_record",
+        vec![plan],
+        record_ty,
+        false,
+    )
+    .0;
+    worker.store(record_slot, record);
+
+    let step = worker.new_block();
+    let done = worker.new_block();
+    let reject = worker.new_block();
+    worker.set_term(Term::Br(step));
+    worker.position(step);
+    let kind = call_ret(
+        &mut worker,
+        "zap_logging_dispatch_step",
+        vec![plan],
+        Ty::I64,
+        false,
+    )
+    .0;
+
+    // Keep these tags synchronized with runtime/logging_dispatch.inc.c.
+    let branches: Vec<_> = (1..=9).map(|tag| (tag, worker.new_block())).collect();
+    for &(tag, body) in &branches {
+        let constant = worker.iconst(Ty::I64, tag);
+        let cond = worker.new_value(Ty::I1);
+        worker.emit(Inst::ICmp {
+            dest: cond,
+            pred: CmpPred::Eq,
+            lhs: kind,
+            rhs: constant,
+        });
+        let next = worker.new_block();
+        worker.set_term(Term::BrIf {
+            cond,
+            then_bb: body,
+            else_bb: next,
+        });
+        worker.position(next);
+    }
+    worker.set_term(Term::Br(done));
+
+    for (tag, body) in branches {
+        worker.position(body);
+        match tag {
+            1 | 3 => {
+                let record = worker.load(record_slot, record_ty);
+                let updated = if tag == 1 {
+                    call_ret(
+                        &mut worker,
+                        "zap_logging_dispatch_prefix",
+                        vec![plan, record],
+                        record_ty,
+                        false,
+                    )
+                    .0
+                } else {
+                    let (closure, sig) = call_hook(
+                        &mut worker,
+                        "zap_logging_dispatch_callback",
+                        plan,
+                        &[record_ty],
+                        record_ty,
+                    );
+                    worker.emit_closure_call(closure, sig, vec![record])?.0
+                };
+                let keep = worker.new_block();
+                branch_present(&mut worker, updated, keep, reject);
+                worker.position(keep);
+                worker.store(record_slot, updated);
+            }
+            2 => {
+                let record = worker.load(record_slot, record_ty);
+                let (closure, sig) = call_hook(
+                    &mut worker,
+                    "zap_logging_dispatch_callback",
+                    plan,
+                    &[record_ty],
+                    Ty::I1,
+                );
+                let (cond, _) = worker.emit_closure_call(closure, sig, vec![record])?;
+                worker.set_term(Term::BrIf {
+                    cond,
+                    then_bb: step,
+                    else_bb: reject,
+                });
+                continue;
+            }
+            4 => {
+                let record = worker.load(record_slot, record_ty);
+                worker.store(base_slot, record);
+            }
+            5 => {
+                let record = worker.load(base_slot, record_ty);
+                worker.store(record_slot, record);
+            }
+            6 | 7 => {
+                let record = worker.load(record_slot, record_ty);
+                let text = if tag == 6 {
+                    let (closure, sig) = call_hook(
+                        &mut worker,
+                        "zap_logging_dispatch_callback",
+                        plan,
+                        &[record_ty],
+                        Ty::Ptr,
+                    );
+                    worker.emit_closure_call(closure, sig, vec![record])?.0
+                } else {
+                    call_ret(
+                        &mut worker,
+                        "zap_logging_dispatch_format",
+                        vec![plan, record],
+                        Ty::Ptr,
+                        false,
+                    )
+                    .0
+                };
+                let keep = worker.new_block();
+                branch_present(&mut worker, text, keep, reject);
+                worker.position(keep);
+                worker.store(text_slot, text);
+            }
+            8 => {
+                let text = worker.load(text_slot, Ty::Ptr);
+                call_void(
+                    &mut worker,
+                    "zap_logging_dispatch_write",
+                    vec![plan, text],
+                    false,
+                );
+            }
+            9 => {
+                let record = worker.load(record_slot, record_ty);
+                let text = worker.load(text_slot, Ty::Ptr);
+                let (closure, sig) = call_hook(
+                    &mut worker,
+                    "zap_logging_dispatch_callback",
+                    plan,
+                    &[record_ty, Ty::Ptr],
+                    Ty::Void,
+                );
+                worker.emit_closure_call(closure, sig, vec![record, text])?;
+            }
+            _ => unreachable!(),
+        }
+        worker.set_term(Term::Br(step));
+    }
+    worker.position(reject);
+    call_void(
+        &mut worker,
+        "zap_logging_dispatch_reject",
+        vec![plan],
+        false,
+    );
+    worker.set_term(Term::Br(step));
+    worker.position(done);
+    worker.set_term(Term::Ret(None));
+    lowerer.ctx.generated.borrow_mut().push(worker.func);
+    Ok(NAME)
 }
 
 pub(crate) fn lower_logger_method(
@@ -322,6 +722,8 @@ pub(crate) fn lower_logger_method(
     let mut values = vec![logger];
     values.extend(lower_args(lowerer, &args)?);
     Ok(match method {
+        "addFilter" => call_void(lowerer, "zap_logging_logger_add_filter", values, false),
+        "removeFilter" => call_void(lowerer, "zap_logging_logger_remove_filter", values, false),
         "addHandler" => call_void(lowerer, "zap_logging_logger_add_handler", values, false),
         "removeHandler" => call_void(lowerer, "zap_logging_logger_remove_handler", values, false),
         "hasHandlers" => call_bool(lowerer, "zap_logging_logger_has_handlers", values),
@@ -374,6 +776,9 @@ pub(crate) fn lower_handler_method(
     }
     values.extend(lower_args(lowerer, &args)?);
     Ok(match method {
+        "addFilter" => call_void(lowerer, "zap_logging_handler_add_filter", values, false),
+        "removeFilter" => call_void(lowerer, "zap_logging_handler_remove_filter", values, false),
+        "setFormatter" => call_void(lowerer, "zap_logging_handler_set_formatter", values, false),
         "setFormat" => call_void(lowerer, "zap_logging_handler_set_format", values, true),
         "setName" => call_void(lowerer, "zap_logging_handler_set_name", values, false),
         "getName" => call_ret(lowerer, "zap_logging_handler_name", values, Ty::Ptr, false),
@@ -390,4 +795,120 @@ pub(crate) fn lower_handler_method(
         "close" => call_void(lowerer, "zap_logging_handler_close", values, false),
         _ => return Err(crate::lower::err("unknown logging handler method")),
     })
+}
+
+pub(crate) fn lower_record_method(
+    lowerer: &mut FnLower,
+    receiver: Value,
+    class: &str,
+    method: &str,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    let module = format!("logging.{class}");
+    let params = seam_method_params(&module, method).expect("checked record method");
+    let args = super::lower_seam_args(lowerer, &module, method, params, args)?;
+    if matches!(
+        (class, method),
+        ("Formatter", "format") | ("Filter", "filter")
+    ) {
+        return call_record_method(lowerer, receiver, class, &args);
+    }
+    let mut values = vec![receiver];
+    values.extend(lower_args(lowerer, &args)?);
+    Ok(match (class, method) {
+        ("Formatter", "formatTime") => call_ret(
+            lowerer,
+            "zap_logging_formatter_time",
+            values,
+            Ty::Ptr,
+            false,
+        ),
+        ("Formatter", "formatException") => call_ret(
+            lowerer,
+            "zap_logging_formatter_exception",
+            values,
+            Ty::Ptr,
+            false,
+        ),
+        ("Formatter", "usesTime") => call_bool(lowerer, "zap_logging_formatter_uses_time", values),
+        ("Formatter", "setUtc") => {
+            call_void(lowerer, "zap_logging_formatter_set_utc", values, false)
+        }
+        ("LogRecord", "getMessage") => call_ret(
+            lowerer,
+            "zap_logging_record_message",
+            values,
+            Ty::Ptr,
+            false,
+        ),
+        ("LogRecord", "getName") => {
+            call_ret(lowerer, "zap_logging_record_name", values, Ty::Ptr, false)
+        }
+        ("LogRecord", "getLevel") => {
+            call_ret(lowerer, "zap_logging_record_level", values, Ty::I64, false)
+        }
+        ("LogRecord", "getField") => {
+            call_ret(lowerer, "zap_logging_record_field", values, Ty::Ptr, true)
+        }
+        ("LogRecord", "withMessage") => call_ret(
+            lowerer,
+            "zap_logging_record_with_message",
+            values,
+            Ty::Struct(lowerer.ctx.ids[RECORD]),
+            false,
+        ),
+        _ => return Err(crate::lower::err("unknown logging record method")),
+    })
+}
+
+fn call_record_method(
+    lowerer: &mut FnLower,
+    receiver: Value,
+    class: &str,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    let (record, ty) = lowerer.expr(&args[0].value)?;
+    let predicate = class == "Filter";
+    let result = if predicate { Ty::I1 } else { Ty::Ptr };
+    let symbol = if predicate {
+        "zap_logging_filter_callback"
+    } else {
+        "zap_logging_formatter_callback"
+    };
+    let slot = lowerer.entry_alloca(result);
+    let done = lowerer.new_block();
+    if predicate {
+        let prefix = call_bool(lowerer, "zap_logging_filter_accept", vec![receiver, record]).0;
+        lowerer.store(slot, prefix);
+        let accepted = lowerer.new_block();
+        lowerer.set_term(Term::BrIf {
+            cond: prefix,
+            then_bb: accepted,
+            else_bb: done,
+        });
+        lowerer.position(accepted);
+    }
+    let (closure, sig) = call_hook(lowerer, symbol, receiver, &[ty], result);
+    let invoke = lowerer.new_block();
+    let fallback = lowerer.new_block();
+    branch_present(lowerer, closure, invoke, fallback);
+    lowerer.position(invoke);
+    let value = lowerer.emit_closure_call(closure, sig, vec![record])?.0;
+    lowerer.store(slot, value);
+    lowerer.set_term(Term::Br(done));
+    lowerer.position(fallback);
+    if !predicate {
+        let value = call_ret(
+            lowerer,
+            "zap_logging_formatter_render",
+            vec![receiver, record],
+            Ty::Ptr,
+            true,
+        )
+        .0;
+        lowerer.store(slot, value);
+    }
+    lowerer.set_term(Term::Br(done));
+    lowerer.position(done);
+    Ok((lowerer.load(slot, result), result))
 }

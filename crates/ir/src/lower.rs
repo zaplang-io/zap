@@ -633,6 +633,7 @@ struct StructCtx {
     /// `NullReferenceError` message. `None` on the host-lowering / REPL paths
     /// (location degrades to `<unknown>:0`); `Some` on the real compile path.
     loc: Option<LocInfo>,
+    module_locations: Vec<(String, LocInfo)>,
     /// Mangled names (`Type__func`) of user-defined **associated functions**
     /// (receiverless `def`s on a struct/enum, #1260). A call `Type.func(args)`
     /// lowers like a namespaced free function with no receiver, so the call site
@@ -1240,7 +1241,7 @@ pub struct SourceLoc<'a> {
 /// `O(log lines)` lookup rather than a rescan at every deref site.
 struct LocInfo {
     file: String,
-    src: String,
+    src: std::sync::Arc<str>,
     index: zapc_diag::render::LineIndex,
 }
 
@@ -1250,7 +1251,7 @@ impl LocInfo {
     /// locked ADR example `... at foo.zap:7`: a runtime message wants the short,
     /// stable name, not a machine-specific absolute path (which would also make
     /// goldens non-deterministic). Absent location degrades to `("<unknown>", 0)`.
-    fn file_line(loc: &Option<LocInfo>, span: Span) -> (String, u32) {
+    fn file_line(loc: Option<&LocInfo>, span: Span) -> (String, u32) {
         match loc {
             Some(l) => {
                 let (line, _col) = l.index.line_col(&l.src, span.start);
@@ -1479,7 +1480,13 @@ pub fn lower_module_opts_with_types_located(
     names.push("$random_instance".to_string());
     let random_system_sid = names.len() as u32;
     names.push("$random_system".to_string());
-    for name in [modules::logging::LOGGER, modules::logging::HANDLER] {
+    for name in [
+        modules::logging::LOGGER,
+        modules::logging::HANDLER,
+        modules::logging::FORMATTER,
+        modules::logging::FILTER,
+        modules::logging::RECORD,
+    ] {
         ids.insert(name.to_string(), names.len() as u32);
         names.push(name.to_string());
     }
@@ -2191,12 +2198,26 @@ pub fn lower_module_opts_with_types_located(
         race,
         loc: loc.map(|l| LocInfo {
             file: l.file.to_string(),
-            src: l.src.to_string(),
+            src: l.src.into(),
             index: zapc_diag::render::LineIndex::new(l.src),
         }),
         associated_fns: HashSet::new(),
         extern_c: HashSet::new(),
         dir_members,
+        module_locations: types
+            .module_sources()
+            .iter()
+            .map(|m| {
+                (
+                    m.prefix.clone(),
+                    LocInfo {
+                        file: m.file.clone(),
+                        src: m.source.clone(),
+                        index: zapc_diag::render::LineIndex::new(&m.source),
+                    },
+                )
+            })
+            .collect(),
         types: types.clone(),
     };
 
@@ -8374,7 +8395,7 @@ impl<'a> FnLower<'a> {
             else_bb: cont_bb,
         });
         self.position(throw_bb);
-        let (file, line) = LocInfo::file_line(&self.ctx.loc, span);
+        let (file, line) = LocInfo::file_line(self.ctx.loc.as_ref(), span);
         let msg = null_reference_error_message(site, field, owner, &file, line);
         let m = self.new_value(Ty::Ptr);
         self.emit(Inst::StrConst {
@@ -13620,6 +13641,9 @@ impl<'a> FnLower<'a> {
             }
             if bty == Ty::Struct(self.ctx.ids[modules::logging::HANDLER]) {
                 return modules::logging::lower_handler_method(self, recv, name, args);
+            }
+            if let Some(class) = modules::logging::record_kind(self, bty) {
+                return modules::logging::lower_record_method(self, recv, class, name, args);
             }
             if bty == Ty::Match {
                 return self.lower_match_method(recv, name, args);

@@ -739,6 +739,14 @@ impl Ty {
     }
 }
 
+/// Origin of the locally indexed spans of a linked source module.
+#[derive(Clone, Debug)]
+pub struct ModuleSource {
+    pub prefix: String,
+    pub file: String,
+    pub source: std::sync::Arc<str>,
+}
+
 /// A span-keyed lookup of the type the checker inferred for every expression it
 /// visited (#1165), folded from `zapc_sema`'s per-expression records. It lives
 /// in this low-level crate (which `zapc_sema` and `zapc_ir`/`zapc_mono` both
@@ -747,6 +755,7 @@ impl Ty {
 /// constructor / call argument's type is `type_at(arg_span)`.
 #[derive(Clone, Debug, Default)]
 pub struct TypeMap {
+    module_sources: Vec<ModuleSource>,
     by_span: HashMap<Span, Ty>,
     /// Compile-time booleans folded by the checker, keyed by the folding
     /// expression's span (#1383, e.g. `issubclass`). Separate from `by_span`
@@ -799,10 +808,20 @@ impl TypeMap {
             const_bool.insert(span, b);
         }
         Self {
+            module_sources: Vec::new(),
             by_span,
             const_bool,
             narrowed: HashSet::new(),
         }
+    }
+
+    /// Associate the linked files with the qualified symbols that retain their spans.
+    pub fn set_module_sources(&mut self, sources: Vec<ModuleSource>) {
+        self.module_sources = sources;
+    }
+
+    pub fn module_sources(&self) -> &[ModuleSource] {
+        &self.module_sources
     }
 
     /// Replace the set of flow-narrowed `Name`-use spans (#2175, #2234). Called by

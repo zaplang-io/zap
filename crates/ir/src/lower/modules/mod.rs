@@ -211,6 +211,11 @@ fn lower_seam_args(
     if matches!(module, "bisect" | "heap") {
         return Ok(args.to_vec());
     }
+    if module == "logging" {
+        if let Some(bound) = logging::lower_callback_args(lowerer, method, params, args) {
+            return bound;
+        }
+    }
     let needs_order_fix = args.iter().any(|a| a.name.is_some())
         && args
             .iter()

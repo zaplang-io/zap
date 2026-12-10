@@ -1025,6 +1025,49 @@ fn logging_emitter_keyword_options_are_typed() {
     assert_code(&prog("    logging.info(\"x\", *[1, 2])\n"), "ZAP5122");
 }
 
+#[test]
+fn logging_object_keywords_and_operand_types() {
+    assert_ok(&prog(
+        "    auto log = logging.getLogger(name=\"app\")\n    auto h = logging.RotatingFileHandler(backupCount=2, filename=\"a.log\", maxBytes=5)\n    h.setFormatter(formatter=logging.Formatter(datefmt=\"%H:%M\", utc=True))\n    log.addHandler(handler=h)\n    h.addFilter(filter=logging.Filter(replacement=\"redacted\"))\n    auto r = logging.LogRecord(lineno=9, level=30, msg=\"m\", name=\"app\")\n    bool ok = logging.Filter().filter(record=r)\n",
+    ));
+    assert_code(
+        &prog("    logging.StreamHandler(sys.stderr())\n"),
+        "ZAP4021",
+    );
+    assert_code(&prog("    logging.FileHandler(filename=4)\n"), "ZAP4022");
+    assert_code(
+        &prog("    logging.getLogger().addHandler(handler=3)\n"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    logging.Formatter(utc=\"yes\")\n"), "ZAP4022");
+    assert_code(&prog("    logging.Filter().filter(record=4)\n"), "ZAP4022");
+    assert_code(
+        &prog("    logging.NullHandler().setFormatter(formatter=4)\n"),
+        "ZAP4022",
+    );
+}
+
+#[test]
+fn logging_extension_callbacks_have_nominal_record_signatures() {
+    let definitions = "def accept(logging.LogRecord r) -> bool:\n    return r.getLevel() >= 30\n\ndef redact(logging.LogRecord r) -> logging.LogRecord:\n    return r.withMessage(message=\"hidden\")\n\ndef render(logging.LogRecord r) -> str:\n    return r.getField(name=\"message\")\n\ndef emit(logging.LogRecord r, str text):\n    print(text)\n\n";
+    assert_ok(&format!("{definitions}{}", prog(
+        "    auto h = logging.Handler(emit=emit)\n    h.setFormatter(logging.Formatter(render=render))\n    h.addFilter(logging.Filter(transform=redact, predicate=accept))\n",
+    )));
+    for (call, code) in [
+        ("logging.Handler(emit=render)", "ZAP4022"),
+        ("logging.Handler()", "ZAP4025"),
+        ("logging.Handler(accept)", "ZAP4021"),
+        ("logging.Formatter(render=emit)", "ZAP4022"),
+        ("logging.Filter(predicate=render)", "ZAP4022"),
+        ("logging.Filter(transform=accept)", "ZAP4022"),
+    ] {
+        assert_code(
+            &format!("{definitions}{}", prog(&format!("    {call}\n"))),
+            code,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // crypto — KDFs / AEAD with their documented trailing optionals (dklen, salt,
 // info, aad). The highest-value footgun: a typo'd `dklen`/`iterations` was

@@ -18,7 +18,14 @@ typedef struct { int64_t len; char data[]; } ZapStr;
 enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_LOOKUP_ERROR = 5, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_KEY_ERROR = 7, ZAP_EXC_ARITHMETIC_ERROR = 8, ZAP_EXC_ZERO_DIVISION_ERROR = 9, ZAP_EXC_RUNTIME_ERROR = 10, ZAP_EXC_STOP_ITERATION = 11, ZAP_EXC_CANCELLED = 12, ZAP_EXC_EXCEPTION_GROUP = 13, ZAP_EXC_SCOPE_TIMEOUT = 14, ZAP_EXC_TIMEOUT_ERROR = 15, ZAP_EXC_ASSERTION_ERROR = 16, ZAP_EXC_EOF_ERROR = 17, ZAP_EXC_MEMORY_ERROR = 18, ZAP_EXC_OS_ERROR = 19, ZAP_EXC_FILE_NOT_FOUND_ERROR = 20, ZAP_EXC_RESPONSE_TOO_LARGE_ERROR = 21, ZAP_EXC_NULL_REFERENCE_ERROR = 22, ZAP_EXC_REGEX_ERROR = 23, ZAP_EXC_ATTRIBUTE_ERROR = 24, ZAP_EXC_OVERFLOW_ERROR = 25, ZAP_EXC_BROKEN_BARRIER_ERROR = 26, ZAP_EXC_FILE_EXISTS_ERROR = 27, ZAP_EXC_PERMISSION_ERROR = 28, ZAP_EXC_IS_A_DIRECTORY_ERROR = 29, ZAP_EXC_NOT_A_DIRECTORY_ERROR = 30, ZAP_EXC_ZLIB_ERROR = 31, ZAP_EXC_LINALG_ERROR = 32, ZAP_EXC_HTTP_ERROR = 33 };
 
 typedef struct { int64_t len; int64_t *data; } ZapList;
-typedef ZapList ZapDict;
+typedef struct {
+    int64_t len, cap;
+    int64_t *data, *keys;
+    uint8_t *tags;
+} ZapDict;
+enum { ZAP_TAG_TOMB = 1 };
+static const uint8_t *zap_d_tags(const ZapDict *dict) { return dict->tags; }
+static const int64_t *zap_d_keys(const ZapDict *dict) { return dict->keys; }
 typedef struct { int64_t type_id; const ZapStr *message; } ZapException;
 static int64_t zap_dict_sv_slot(ZapDict *dict, const char *data, int64_t len) {
     (void)dict;
@@ -38,6 +45,11 @@ static _Noreturn void zap_sys_fail_typed(int code, const char *op, const char *d
 static void zap_np_lock(pthread_mutex_t *m) { assert(pthread_mutex_lock(m) == 0); }
 static void zap_np_unlock(pthread_mutex_t *m) { assert(pthread_mutex_unlock(m) == 0); }
 static int64_t zap_time_wall_ns(void) { return INT64_C(123456789); }
+static int64_t zap_time_monotonic_ns(void) { return 7; }
+static int64_t zap_os_getpid(void) { return (int64_t)getpid(); }
+int64_t zap_threading_get_native_id(void) { return 17; }
+static const char *zap_log_task_name(void) { return "test-task"; }
+static void *zap_buf(int64_t n) { return malloc((size_t)n); }
 
 static void *zap_str_new(const char *data, int64_t len) {
     ZapStr *result = malloc(sizeof(*result) + (size_t)len);
@@ -60,7 +72,21 @@ static void zap_dict_set_str_i64(void *dict, void *key, int64_t value) {
     abort();
 }
 
+#include <stddef.h>
+typedef struct {
+    size_t size;
+    int kind, n_ptrs;
+    const int32_t *offsets;
+    uint64_t type_id;
+    const char *name;
+} ZapTypeDesc;
+enum { ZAP_TD_PRECISE };
+static void *zap_obj(const ZapTypeDesc *desc) { return calloc(1, desc->size); }
+static void zap_gc_add_root(void **slot) { (void)slot; }
+static void zap_gc_write_barrier(void **slot) { (void)slot; }
+
 #include "../src/runtime/logging.inc.c"
+#include "../src/runtime/logging_dispatch.inc.c"
 
 static ZapStr *str(ZapLogText text) {
     ZapStr *result = malloc(sizeof(*result) + text.len);
@@ -72,7 +98,9 @@ static ZapStr *str(ZapLogText text) {
 
 static void expect_format(ZapLogText format, ZapLogText message, ZapLogText expected) {
     ZapSB out = {0};
-    assert(zap_log_format(&out, format, 30, message, NULL, (ZapLogMapping){0}, g_log_root.name));
+    ZapLogRecordView record = {.level = 30, .name = g_log_root.name,
+                               .created = zap_time_wall_ns(), .message = message};
+    assert(zap_log_format(&out, format, &record, NULL, (ZapLogMapping){0}, NULL));
     assert(zap_log_equal((ZapLogText){out.p, out.len}, expected));
     free(out.p);
 }
@@ -97,7 +125,7 @@ static void test_formats(void) {
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
         assert(!zap_log_format(NULL, (ZapLogText){invalid[i], strlen(invalid[i])},
-                               30, ZAP_LOG_TEXT("m"), NULL, (ZapLogMapping){0}, g_log_root.name));
+                               NULL, NULL, (ZapLogMapping){0}, NULL));
     }
 }
 
@@ -283,10 +311,10 @@ static void test_handlers(void) {
     zap_logging_logger_add_handler(logger, quiet);
     zap_logging_handler_set_name(file, name);
     assert(zap_logging_handler_by_name(name) == file);
-    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
-    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
+    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
     ZapStr *second = str(ZAP_LOG_TEXT("def"));
-    zap_logging_logger_record(logger, 30, second, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_logger_record(logger, 30, second, NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
     zap_logging_handler_close(file);
     assert(zap_logging_handler_closed(file) && !zap_logging_handler_by_name(name));
     assert(zap_logging_logger_has_handlers(logger));
@@ -302,7 +330,7 @@ static void test_handlers(void) {
     free(two);
     file = zap_logging_file_handler(filename, mode, 1, 0);
     zap_logging_logger_add_handler(logger, file);
-    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
     zap_logging_shutdown();
     assert(zap_logging_handler_closed(file));
     expect_file(path, ZAP_LOG_TEXT("def\nabc\n"));
@@ -312,6 +340,131 @@ static void test_handlers(void) {
     free(name);
     free(msg);
     free(second);
+}
+
+static void test_records_and_filters(void) {
+    assert(setenv("TZ", "EST5", 1) == 0);
+    tzset();
+    ZapStr *fmt = str(ZAP_LOG_TEXT("%(asctime)s|%(levelno)03d|%(msecs)03d|%(created).3f|%(relativeCreated).0f|%(process)d|%(name)s|%(pathname)s|%(filename)s|%(module)s|%(lineno)d|%(funcName)s|%(msg)s|%(message)s|%(exc_info)s"));
+    ZapStr *date = str(ZAP_LOG_TEXT("%H:%M:%S"));
+    ZapStr *style = str(ZAP_LOG_TEXT("%"));
+    ZapLogFormatter *formatter = zap_logging_formatter(fmt, date, style, 1);
+    ZapStr *name = str(ZAP_LOG_TEXT("app.db"));
+    ZapStr *message = str(ZAP_LOG_TEXT("written"));
+    ZapStr *path = str(ZAP_LOG_TEXT("C:\\source\\app.zap"));
+    ZapStr *function = str(ZAP_LOG_TEXT("call"));
+    ZapLogSavedRecord *record = zap_logging_saved_record(name, 30, message, path, 21, function);
+    ZapStr *rendered = zap_logging_formatter_render(formatter, record);
+    char expected[256];
+    int n = snprintf(expected, sizeof expected,
+                     "00:00:00|030|123|0.123|0|%lld|app.db|C:\\source\\app.zap|app.zap|app|21|call|written|written|None",
+                     (long long)zap_os_getpid());
+    assert(zap_log_equal(zap_log_text(rendered), (ZapLogText){expected, (size_t)n}));
+    free(rendered);
+    assert(zap_logging_formatter_uses_time(formatter));
+    rendered = zap_logging_formatter_time(formatter, record);
+    assert(zap_log_equal(zap_log_text(rendered), ZAP_LOG_TEXT("00:00:00")));
+    free(rendered);
+    zap_logging_formatter_set_utc(formatter, 0);
+    rendered = zap_logging_formatter_render(formatter, record);
+    assert(memcmp(rendered->data, "19:00:00", 8) == 0);
+    free(rendered);
+    ZapStr *parent = str(ZAP_LOG_TEXT("app"));
+    ZapStr *unrelated = str(ZAP_LOG_TEXT("ap"));
+    ZapStr *replacement = str(ZAP_LOG_TEXT(""));
+    ZapLogFilter *filter = zap_logging_filter(parent, replacement);
+    assert(zap_logging_filter_accept(filter, record));
+    assert(!zap_logging_filter_accept(zap_logging_filter(unrelated, NULL), record));
+    ZapLogFilterLink filters = {filter, NULL};
+    ZapLogRecordView view = zap_log_record_view(record);
+    assert(zap_log_apply_filters(&filters, &view) && view.message.len == 0);
+    assert(zap_log_equal(view.raw, ZAP_LOG_TEXT("written")));
+    free(record);
+    free(parent);
+    free(unrelated);
+    free(replacement);
+    free(fmt);
+    free(date);
+    free(style);
+    free(name);
+    free(message);
+    free(path);
+    free(function);
+}
+
+static void test_callback_plan(void) {
+    int predicate_closure, transform_closure, render_closure, emit_closure;
+    int64_t predicate_id = zap_logging_store_callback(&predicate_closure);
+    int64_t transform_id = zap_logging_store_callback(&transform_closure);
+    int64_t render_id = zap_logging_store_callback(&render_closure);
+    int64_t emit_id = zap_logging_store_callback(&emit_closure);
+    ZapStr *name = str(ZAP_LOG_TEXT("callbacks"));
+    ZapLogger *logger = zap_logging_get_logger(name);
+    zap_logging_logger_set_propagate(logger, 0);
+    ZapLogFilter *predicate = zap_logging_filter_with_callbacks(NULL, NULL, predicate_id, 0);
+    ZapStr *replacement = str(ZAP_LOG_TEXT("redacted"));
+    ZapLogFilter *transform = zap_logging_filter_with_callbacks(name, replacement, 0, transform_id);
+    ZapLogHandler *handler = zap_logging_callback_handler(emit_id);
+    ZapStr *style = str(ZAP_LOG_TEXT("%"));
+    ZapLogFormatter *formatter = zap_logging_formatter_with_render(NULL, NULL, style, 0, NULL, render_id);
+    zap_logging_handler_set_formatter(handler, formatter);
+    zap_logging_logger_add_filter(logger, predicate);
+    zap_logging_handler_add_filter(handler, transform);
+    zap_logging_logger_add_handler(logger, handler);
+    assert(zap_logging_filter_callback(predicate) == &predicate_closure);
+    assert(zap_logging_formatter_callback(formatter) == &render_closure);
+
+    ZapStr *key = str(ZAP_LOG_TEXT("ticket")), *detail = str(ZAP_LOG_TEXT("a\0b"));
+    int64_t keys[] = {(int64_t)(intptr_t)key}, values[] = {(int64_t)(intptr_t)detail};
+    uint8_t tags[] = {2};
+    ZapDict fields = {1, 1, values, keys, tags};
+    ZapException exception = {ZAP_EXC_VALUE_ERROR, detail};
+    ZapStr *message = str(ZAP_LOG_TEXT("raw"));
+    ZapLogDispatch *plan = zap_logging_dispatch(logger, 30, message, NULL, NULL, 0, &fields, 1,
+                                               1, &exception, NULL, 0, NULL);
+    assert(plan);
+    free(detail); /* every callback-facing field belongs to the record snapshot */
+    ZapLogSavedRecord *record = zap_logging_dispatch_record(plan);
+    ZapStr *value = zap_logging_record_field(record, key);
+    assert(zap_log_equal(zap_log_text(value), ZAP_LOG_TEXT("a\0b")));
+    free(value);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_PREFIX);
+    assert(zap_logging_dispatch_prefix(plan, record) == record);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_PREDICATE);
+    assert(zap_logging_dispatch_callback(plan) == &predicate_closure);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_LOGGER_END);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_BEGIN_HANDLER);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_PREFIX);
+    ZapLogSavedRecord *redacted = zap_logging_dispatch_prefix(plan, record);
+    assert(redacted && redacted != record);
+    ZapLogRecordView view = zap_log_record_view(redacted);
+    assert(zap_log_equal(view.raw, ZAP_LOG_TEXT("raw")));
+    assert(zap_log_equal(view.message, ZAP_LOG_TEXT("redacted")));
+    assert(zap_log_equal(view.exc_text, ZAP_LOG_TEXT("ValueError: a\0b")));
+    assert(zap_log_equal(view.task_name, ZAP_LOG_TEXT("test-task")));
+    assert(view.thread == 17);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_TRANSFORM);
+    assert(zap_logging_dispatch_callback(plan) == &transform_closure);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_RENDER);
+    assert(zap_logging_dispatch_callback(plan) == &render_closure);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_EMIT);
+    assert(zap_logging_dispatch_callback(plan) == &emit_closure);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_FINISH);
+    free(redacted);
+    free(record);
+    free(plan);
+
+    plan = zap_logging_dispatch(logger, 30, message, NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_PREFIX);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_PREDICATE);
+    zap_logging_dispatch_reject(plan);
+    assert(zap_logging_dispatch_step(plan) == ZAP_LOG_FINISH);
+    free(plan);
+    free(message);
+    free(key);
+    free(name);
+    free(replacement);
+    free(style);
 }
 
 int main(void) {
@@ -326,5 +479,7 @@ int main(void) {
     test_message_formatting();
     test_named_loggers();
     test_handlers();
+    test_records_and_filters();
+    test_callback_plan();
     return 0;
 }

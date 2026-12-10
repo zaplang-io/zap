@@ -142,6 +142,16 @@ static void zap_log_string(ZapSB *out, ZapLogText value, const ZapLogSpec *spec)
     }
 }
 
+typedef struct ZapLogFilter {
+    ZapLogText prefix, replacement;
+    int64_t predicate, transform;
+} ZapLogFilter;
+
+typedef struct ZapLogFilterLink {
+    ZapLogFilter *filter;
+    struct ZapLogFilterLink *next;
+} ZapLogFilterLink;
+
 typedef struct ZapLogHandler ZapLogHandler;
 typedef struct ZapLogHandlerLink {
     ZapLogHandler *handler;
@@ -154,6 +164,7 @@ typedef struct ZapLogger {
     int propagate, disabled;
     struct ZapLogger *parent, *next;
     ZapLogHandlerLink *handlers;
+    ZapLogFilterLink *filters;
 } ZapLogger;
 
 static ZapLogger g_log_root = {.name = {"root", 4}, .level = 30, .propagate = 1};
@@ -428,18 +439,34 @@ void *zap_logging_level_names(void) {
     return out;
 }
 
-static ZapLogText zap_log_time(int64_t now, char *buffer, size_t size) {
-    time_t seconds = (time_t)(now / INT64_C(1000000000));
-    int millis = (int)(now % INT64_C(1000000000) / 1000000);
-    if (millis < 0) {
-        --seconds;
-        millis += 1000;
-    }
+typedef struct {
+    ZapLogText format, datefmt;
+    int utc, uses_time;
+    int64_t render;
+} ZapLogFormatter;
+
+typedef struct {
+    ZapLogText name, message, raw, pathname, function, arguments;
+    ZapLogText exc_text, exc_message, task_name, extras;
+    int64_t level, lineno, created, relative_ns, thread;
+} ZapLogRecordView;
+
+static int g_log_utc;
+static int64_t g_log_start_ns;
+static int g_log_started;
+
+static ZapLogText zap_log_time(int64_t now, const ZapLogFormatter *formatter, char *buffer, size_t size) {
+    int64_t whole = now / INT64_C(1000000000);
+    int64_t fraction = now % INT64_C(1000000000);
+    if (fraction < 0) { --whole; fraction += INT64_C(1000000000); }
+    time_t seconds = (time_t)whole;
     struct tm tmv;
-    if (!localtime_r(&seconds, &tmv)) return ZAP_LOG_TEXT("");
-    size_t n = strftime(buffer, size, "%Y-%m-%d %H:%M:%S", &tmv);
-    if (n && size - n >= 5) {
-        snprintf(buffer + n, size - n, ",%03d", millis);
+    int utc = formatter && formatter->utc >= 0 ? formatter->utc : g_log_utc;
+    if (!(utc ? gmtime_r(&seconds, &tmv) : localtime_r(&seconds, &tmv))) return ZAP_LOG_TEXT("");
+    ZapLogText datefmt = formatter ? formatter->datefmt : (ZapLogText){0};
+    size_t n = strftime(buffer, size, datefmt.len ? datefmt.data : "%Y-%m-%d %H:%M:%S", &tmv);
+    if (!datefmt.len && n && size - n >= 5) {
+        snprintf(buffer + n, size - n, ",%03d", (int)(fraction / 1000000));
         n += 4;
     }
     return (ZapLogText){buffer, n};
@@ -454,11 +481,8 @@ static const ZapStr *zap_log_list_item(const ZapList *list, int64_t i) {
     return (const ZapStr *)(intptr_t)list->data[i];
 }
 
-static int zap_log_map_item(ZapLogMapping mapping, ZapLogText key, char *kind,
-                            ZapLogText *text, char *scratch, size_t capacity) {
-    if (!mapping.dict || !mapping.kind) return 0;
-    int64_t slot = zap_dict_sv_slot((ZapDict *)mapping.dict, key.data, (int64_t)key.len);
-    if (slot < 0) return 0;
+static int zap_log_map_value(ZapLogMapping mapping, int64_t slot, char *kind,
+                             ZapLogText *text, char *scratch, size_t capacity) {
     int64_t word = zap_d_vals(mapping.dict)[slot];
     int n;
     switch (mapping.kind) {
@@ -485,6 +509,54 @@ static int zap_log_map_item(ZapLogMapping mapping, ZapLogText key, char *kind,
     }
     *text = (ZapLogText){scratch, (size_t)n};
     return 1;
+}
+
+static int zap_log_map_item(ZapLogMapping mapping, ZapLogText key, char *kind,
+                            ZapLogText *text, char *scratch, size_t capacity) {
+    if (!mapping.dict || !mapping.kind) return 0;
+    int64_t slot = zap_dict_sv_slot((ZapDict *)mapping.dict, key.data, (int64_t)key.len);
+    return slot >= 0 && zap_log_map_value(mapping, slot, kind, text, scratch, capacity);
+}
+
+/* A callback record owns the extra values it observed at capture time, even
+ * if its source dictionary is later changed or the record escapes. */
+typedef struct {
+    size_t key_len, value_len;
+    char kind;
+} ZapLogExtra;
+
+static void zap_log_pack_extras(ZapSB *out, ZapLogMapping mapping) {
+    if (!mapping.dict || !mapping.kind) return;
+    const ZapDict *dict = mapping.dict;
+    for (int64_t slot = 0; slot < dict->cap; ++slot) {
+        if (zap_d_tags(dict)[slot] <= ZAP_TAG_TOMB) continue;
+        ZapLogText key = zap_log_text((const ZapStr *)(intptr_t)zap_d_keys(dict)[slot]);
+        char kind, scratch[64];
+        ZapLogText value;
+        if (!zap_log_map_value(mapping, slot, &kind, &value, scratch, sizeof scratch)) continue;
+        ZapLogExtra field = {key.len, value.len, kind};
+        zap_sb_add(out, (const char *)&field, sizeof field);
+        zap_sb_add(out, key.data, key.len);
+        zap_sb_add(out, value.data, value.len);
+    }
+}
+
+static int zap_log_find_extra(ZapLogText extras, ZapLogText key, char *kind, ZapLogText *value) {
+    size_t offset = 0;
+    while (offset < extras.len) {
+        ZapLogExtra field;
+        memcpy(&field, extras.data + offset, sizeof field);
+        offset += sizeof field;
+        ZapLogText name = {extras.data + offset, field.key_len};
+        offset += field.key_len;
+        if (zap_log_equal(name, key)) {
+            *kind = field.kind;
+            *value = (ZapLogText){extras.data + offset, field.value_len};
+            return 1;
+        }
+        offset += field.value_len;
+    }
+    return 0;
 }
 
 static int zap_log_value(ZapSB *out, const ZapLogSpec *spec, char kind, ZapLogText text) {
@@ -565,11 +637,94 @@ static int zap_log_declares(const ZapList *fields, ZapLogText name) {
     return 0;
 }
 
-/* Walk the same grammar for validation and output so a valid configuration
- * cannot get out of sync with the renderer. */
-static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogText message,
-                          const ZapList *fields, ZapLogMapping extra, ZapLogText logger) {
-    int replacements = 0;
+enum {
+    LOG_NAME, LOG_MESSAGE, LOG_MSG, LOG_LEVELNAME, LOG_LEVELNO, LOG_ASCTIME,
+    LOG_PATHNAME, LOG_FILENAME, LOG_MODULE, LOG_LINENO, LOG_FUNCTION,
+    LOG_CREATED, LOG_MSECS, LOG_RELATIVE, LOG_PROCESS, LOG_PROCESS_NAME,
+    LOG_THREAD, LOG_THREAD_NAME, LOG_TASK_NAME, LOG_ARGS, LOG_EXC_INFO,
+    LOG_EXC_TEXT, LOG_STACK_INFO
+};
+
+static const char *zap_log_fields[] = {
+    [LOG_NAME] = "name", [LOG_MESSAGE] = "message", [LOG_MSG] = "msg",
+    [LOG_LEVELNAME] = "levelname", [LOG_LEVELNO] = "levelno", [LOG_ASCTIME] = "asctime",
+    [LOG_PATHNAME] = "pathname", [LOG_FILENAME] = "filename", [LOG_MODULE] = "module",
+    [LOG_LINENO] = "lineno", [LOG_FUNCTION] = "funcName",
+    [LOG_CREATED] = "created", [LOG_MSECS] = "msecs", [LOG_RELATIVE] = "relativeCreated",
+    [LOG_PROCESS] = "process", [LOG_PROCESS_NAME] = "processName",
+    [LOG_THREAD] = "thread", [LOG_THREAD_NAME] = "threadName", [LOG_TASK_NAME] = "taskName",
+    [LOG_ARGS] = "args", [LOG_EXC_INFO] = "exc_info", [LOG_EXC_TEXT] = "exc_text",
+    [LOG_STACK_INFO] = "stack_info",
+};
+
+static int zap_log_field(ZapLogText key) {
+    for (size_t i = 0; i < sizeof zap_log_fields / sizeof *zap_log_fields; ++i) {
+        const char *name = zap_log_fields[i];
+        if (zap_log_equal(key, (ZapLogText){name, strlen(name)})) return (int)i;
+    }
+    return -1;
+}
+
+static char zap_log_field_kind(int field) {
+    switch (field) {
+    case LOG_LEVELNO: case LOG_LINENO: case LOG_MSECS: case LOG_PROCESS: case LOG_THREAD: return 'i';
+    case LOG_CREATED: case LOG_RELATIVE: return 'f';
+    default: return 's';
+    }
+}
+
+static ZapLogText zap_log_field_value(int field, const ZapLogRecordView *r,
+                                      const ZapLogFormatter *formatter, char *scratch, size_t size) {
+    int n;
+    switch (field) {
+    case LOG_NAME: return r->name;
+    case LOG_MESSAGE: return r->message;
+    case LOG_MSG: return r->raw;
+    case LOG_LEVELNAME: return zap_log_levelname(r->level, scratch, size);
+    case LOG_ASCTIME: return zap_log_time(r->created, formatter, scratch, size);
+    case LOG_PATHNAME: return r->pathname;
+    case LOG_FUNCTION: return r->function;
+    case LOG_ARGS: return r->arguments.data ? r->arguments : ZAP_LOG_TEXT("()");
+    case LOG_EXC_INFO: return r->exc_text.data ? r->exc_message : ZAP_LOG_TEXT("None");
+    case LOG_EXC_TEXT: return r->exc_text.data ? r->exc_text : ZAP_LOG_TEXT("None");
+    case LOG_STACK_INFO: return ZAP_LOG_TEXT("None");
+    case LOG_PROCESS_NAME: return ZAP_LOG_TEXT("MainProcess");
+    case LOG_THREAD: n = snprintf(scratch, size, "%lld", (long long)r->thread); break;
+    case LOG_THREAD_NAME: n = snprintf(scratch, size, "Thread-%lld", (long long)r->thread); break;
+    case LOG_TASK_NAME: return r->task_name.data ? r->task_name : ZAP_LOG_TEXT("None");
+    case LOG_FILENAME: case LOG_MODULE: {
+        ZapLogText base = r->pathname;
+        for (size_t i = 0; i < r->pathname.len; ++i) {
+            if (r->pathname.data[i] == '/' || r->pathname.data[i] == '\\') {
+                base = (ZapLogText){r->pathname.data + i + 1, r->pathname.len - i - 1};
+            }
+        }
+        if (field == LOG_MODULE) {
+            for (size_t i = base.len; i > 1; --i) {
+                if (base.data[i - 1] == '.') { base.len = i - 1; break; }
+            }
+        }
+        return base;
+    }
+    case LOG_LEVELNO: n = snprintf(scratch, size, "%lld", (long long)r->level); break;
+    case LOG_LINENO: n = snprintf(scratch, size, "%lld", (long long)r->lineno); break;
+    case LOG_MSECS: {
+        int64_t ms = r->created % INT64_C(1000000000);
+        if (ms < 0) ms += INT64_C(1000000000);
+        n = snprintf(scratch, size, "%lld", (long long)(ms / 1000000));
+        break;
+    }
+    case LOG_CREATED: n = snprintf(scratch, size, "%.17g", (double)r->created / 1e9); break;
+    case LOG_RELATIVE: n = snprintf(scratch, size, "%.17g", (double)r->relative_ns / 1e6); break;
+    case LOG_PROCESS: n = snprintf(scratch, size, "%lld", (long long)zap_os_getpid()); break;
+    default: return ZAP_LOG_TEXT("");
+    }
+    return (ZapLogText){scratch, (size_t)n};
+}
+
+static int zap_log_format(ZapSB *out, ZapLogText format, const ZapLogRecordView *record,
+                          const ZapList *fields, ZapLogMapping extra, const ZapLogFormatter *formatter) {
+    unsigned rendered = 0;
     const char *p = format.data, *end = p + format.len;
     while (p < end) {
         const char *literal = p;
@@ -585,26 +740,29 @@ static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogTe
         }
         ZapLogSpec spec;
         if (!zap_log_spec(&p, end, &spec) || !spec.key.data) return 0;
-        char scratch[64], kind = 's';
-        ZapLogText value = message;
-        if (zap_log_equal(spec.key, ZAP_LOG_TEXT("name"))) {
-            value = logger;
-        } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("levelname"))) {
-            if (out) value = zap_log_levelname(level, scratch, sizeof scratch);
-        } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("asctime"))) {
-            if (out) value = zap_log_time(zap_time_wall_ns(), scratch, sizeof scratch);
-        } else if (!zap_log_equal(spec.key, ZAP_LOG_TEXT("message"))) {
-            if (out) {
-                if (!zap_log_map_item(extra, spec.key, &kind, &value, scratch, sizeof scratch)) return 0;
-            } else if (!zap_log_declares(fields, spec.key)) {
+        int field = zap_log_field(spec.key);
+        char kind = zap_log_field_kind(field);
+        if (out) {
+            char scratch[1024];
+            ZapLogText value;
+            if (field >= 0) {
+                value = zap_log_field_value(field, record, formatter, scratch, sizeof scratch);
+            } else if (!zap_log_find_extra(record->extras, spec.key, &kind, &value) &&
+                       !zap_log_map_item(extra, spec.key, &kind, &value, scratch, sizeof scratch)) {
                 return 0;
             }
+            if (!zap_log_value(out, &spec, kind, value)) return 0;
+        } else if (spec.kind == 0 || !strchr("sdifFeEgG", spec.kind)
+                   || (field < 0 && !zap_log_declares(fields, spec.key))
+                   || (field >= 0 && kind == 's' && spec.kind != 's')
+                   || (field >= 0 && kind == 'f' && strchr("di", spec.kind))) {
+            return 0;
         }
-        if (out && !zap_log_value(out, &spec, kind, value)) return 0;
-        if (!out && kind == 's' && !zap_log_declares(fields, spec.key) && spec.kind != 's') return 0;
-        ++replacements;
+        rendered |= 1;
+        if (field == LOG_EXC_TEXT) rendered |= 2;
+        if (field == LOG_ASCTIME) rendered |= 4;
     }
-    return replacements != 0;
+    return (int)rendered;
 }
 
 void zap_logging_set_level(int64_t level) { zap_logging_logger_set_level(NULL, level); }
@@ -624,7 +782,7 @@ void zap_logging_set_stream(int64_t fd) {
 void zap_logging_set_format_fields(void *fmt_, void *fields) {
     ZapLogText fmt = zap_log_text(fmt_);
     if (!fmt.len) fmt = ZAP_LOG_TEXT("%(message)s");
-    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""), fields, (ZapLogMapping){0}, g_log_root.name)) {
+    if (!zap_log_format(NULL, fmt, NULL, fields, (ZapLogMapping){0}, NULL)) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.set_format", "invalid logging format");
     }
     ZapLogText copy = zap_log_copy(fmt);
@@ -688,13 +846,16 @@ static void zap_log_write_error(void) {
     (void)zap_log_write(2, message, sizeof(message) - 1, stderr);
 }
 
-enum { ZAP_LOG_STREAM, ZAP_LOG_FILE, ZAP_LOG_NULL };
+enum { ZAP_LOG_STREAM, ZAP_LOG_FILE, ZAP_LOG_NULL, ZAP_LOG_CALLBACK };
 struct ZapLogHandler {
     ZapLogText name, format, terminator, path;
     int kind, fd, closed, backups;
     int64_t level, max_bytes;
     FILE *file;
     ZapLogHandler *next;
+    ZapLogFormatter *formatter;
+    ZapLogFilterLink *filters;
+    int64_t emit;
 };
 
 static ZapLogHandler *g_log_handlers;
@@ -968,7 +1129,7 @@ void zap_logging_handler_set_format(void *handler_, void *format) {
     ZapLogHandler *handler = handler_;
     ZapLogText fmt = zap_log_text(format);
     if (!fmt.len) fmt = ZAP_LOG_TEXT("%(message)s");
-    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""), NULL, (ZapLogMapping){0}, g_log_root.name)) {
+    if (!zap_log_format(NULL, fmt, NULL, NULL, (ZapLogMapping){0}, NULL)) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.Handler.setFormat", "invalid logging format");
     }
     zap_log_set_text(&handler->format, fmt);
@@ -1107,63 +1268,413 @@ static const char *zap_log_exception_name(int64_t type) {
         ? names[type] : "Exception";
 }
 
-static void zap_log_deliver(ZapLogHandler *handler, const ZapLogger *logger, int64_t level,
-                            ZapLogText message, ZapLogMapping extra, const ZapException *exc) {
-    if (handler->kind == ZAP_LOG_NULL || handler->closed || level < handler->level) return;
-    ZapLogText fmt = handler->format.data ? handler->format : ZAP_LOG_TEXT("%(message)s");
-    if (handler == &g_log_legacy) {
-        handler->fd = g_log_fd;
-        fmt = g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
-    }
-    ZapSB line = {0};
-    if (!zap_log_format(&line, fmt, level, message, NULL, extra, logger->name)) {
-        zap_log_write_error();
-        free(line.p);
-        return;
-    }
-    if (exc) {
-        zap_sb_add(&line, "\n", 1);
-        zap_sb_addc(&line, zap_log_exception_name(exc->type_id));
-        ZapLogText detail = zap_log_text(exc->message);
-        if (detail.len) {
-            zap_sb_addc(&line, ": ");
-            zap_sb_add(&line, detail.data, detail.len);
-        }
-    }
-    ZapLogText end = handler->terminator.data ? handler->terminator : ZAP_LOG_TEXT("\n");
-    zap_sb_add(&line, end.data, end.len);
-    if (!zap_log_handler_write(handler, &line)) zap_log_write_error();
-    free(line.p);
+void zap_logging_set_utc(int64_t utc) {
+    zap_np_lock(&g_log_mu);
+    g_log_utc = utc != 0;
+    zap_np_unlock(&g_log_mu);
 }
 
-void zap_logging_logger_record(void *logger_, int64_t level, void *msg, void *args, void *mapping, int64_t mapping_kind,
-                        void *extra, int64_t extra_kind, int64_t exc_info, void *exc_) {
+static ZapLogFormatter *zap_log_new_formatter(ZapLogText format, ZapLogText datefmt,
+                                              ZapLogText style, int64_t utc, const ZapList *fields) {
+    if (!format.len) format = ZAP_LOG_TEXT("%(message)s");
+    int valid = zap_log_format(NULL, format, NULL, fields, (ZapLogMapping){0}, NULL);
+    if (!zap_log_equal(style, ZAP_LOG_TEXT("%")) || !valid ||
+        (datefmt.len && memchr(datefmt.data, 0, datefmt.len))) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.Formatter", "invalid percent format, datefmt, or style");
+    }
+    ZapLogFormatter *formatter = malloc(sizeof *formatter);
+    if (!formatter) { perror("zap: malloc"); abort(); }
+    *formatter = (ZapLogFormatter){zap_log_copy(format), zap_log_copy(datefmt), (int)utc, (valid & 4) != 0, 0};
+    return formatter;
+}
+
+void *zap_logging_formatter(void *format, void *datefmt, void *style, int64_t utc) {
+    return zap_log_new_formatter(zap_log_text(format), zap_log_text(datefmt), zap_log_text(style), utc, NULL);
+}
+
+void zap_logging_formatter_set_utc(void *formatter_, int64_t utc) {
+    ZapLogFormatter *formatter = formatter_;
     zap_np_lock(&g_log_mu);
-    ZapLogger *logger = zap_log_logger(logger_);
-    if (!logger_) zap_log_enable_default();
-    if (zap_log_enabled(logger, level)) {
-        ZapSB message = {0};
-        if (!zap_log_message(&message, zap_log_text(msg), args, (ZapLogMapping){mapping, (int)mapping_kind})) {
-            zap_log_write_error();
-        } else {
-            ZapLogText text = {message.p, message.len};
-            ZapLogMapping fields = {extra, (int)extra_kind};
-            const ZapException *exc = exc_info ? exc_ : NULL;
-            int found = 0;
-            for (ZapLogger *cursor = logger; cursor; cursor = cursor->parent) {
-                for (ZapLogHandlerLink *link = cursor->handlers; link; link = link->next) {
-                    found = 1;
-                    zap_log_deliver(link->handler, logger, level, text, fields, exc);
-                }
-                if (!cursor->propagate) break;
-            }
-            if (!found) zap_log_deliver(&g_log_last_resort, logger, level, text, fields, exc);
+    formatter->utc = utc != 0;
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_handler_set_formatter(void *handler_, void *formatter) {
+    ZapLogHandler *handler = handler_;
+    zap_np_lock(&g_log_mu);
+    handler->formatter = formatter;
+    zap_np_unlock(&g_log_mu);
+}
+
+/* Packed records contain no GC pointers. In particular callback code can keep
+ * a record after the dispatch ends, without keeping native scratch alive. */
+enum { ZAP_LOG_RECORD_FIELDS = 10 };
+typedef struct {
+    int64_t level, lineno, created, relative_ns, thread;
+    size_t lengths[ZAP_LOG_RECORD_FIELDS];
+    unsigned present;
+    char data[];
+} ZapLogSavedRecord;
+
+static int64_t zap_log_relative_ns(void) {
+    int64_t now = zap_time_monotonic_ns();
+    if (!g_log_started) { g_log_start_ns = now; g_log_started = 1; }
+    return now - g_log_start_ns;
+}
+
+static void zap_log_pack_record(ZapSB *packed, const ZapLogRecordView *view) {
+    ZapLogSavedRecord header = {
+        .level = view->level, .lineno = view->lineno, .created = view->created,
+        .relative_ns = view->relative_ns, .thread = view->thread,
+    };
+    ZapLogText fields[ZAP_LOG_RECORD_FIELDS] = {
+        view->name, view->message, view->raw, view->pathname, view->function,
+        view->arguments, view->exc_text, view->exc_message, view->task_name, view->extras,
+    };
+    for (size_t i = 0; i < ZAP_LOG_RECORD_FIELDS; ++i) {
+        header.lengths[i] = fields[i].len;
+        if (fields[i].data) header.present |= 1u << i;
+    }
+    zap_sb_add(packed, (const char *)&header, offsetof(ZapLogSavedRecord, data));
+    for (size_t i = 0; i < ZAP_LOG_RECORD_FIELDS; ++i)
+        zap_sb_add(packed, fields[i].data, fields[i].len);
+}
+
+static void *zap_log_save_record(const ZapLogRecordView *view) {
+    ZapSB packed = {0};
+    zap_log_pack_record(&packed, view);
+    void *record = zap_buf((int64_t)packed.len);
+    memcpy(record, packed.p, packed.len);
+    free(packed.p);
+    return record;
+}
+
+static ZapLogRecordView zap_log_record_view(const ZapLogSavedRecord *record) {
+    ZapLogText f[ZAP_LOG_RECORD_FIELDS];
+    const char *data = record->data;
+    for (size_t i = 0; i < ZAP_LOG_RECORD_FIELDS; ++i) {
+        f[i] = (ZapLogText){record->present & (1u << i) ? data : NULL, record->lengths[i]};
+        data += record->lengths[i];
+    }
+    return (ZapLogRecordView){
+        .name = f[0], .message = f[1], .raw = f[2], .pathname = f[3], .function = f[4],
+        .arguments = f[5], .exc_text = f[6], .exc_message = f[7], .task_name = f[8], .extras = f[9],
+        .level = record->level, .lineno = record->lineno, .created = record->created,
+        .relative_ns = record->relative_ns, .thread = record->thread,
+    };
+}
+
+int64_t zap_threading_get_native_id(void);
+
+static ZapLogText zap_log_current_task_name(void) {
+    const char *name = zap_log_task_name();
+    return (ZapLogText){name, name ? strlen(name) : 0};
+}
+
+void *zap_logging_saved_record(void *name, int64_t level, void *message,
+                               void *pathname, int64_t line, void *function) {
+    ZapLogRecordView view = {
+        .name = zap_log_text(name), .message = zap_log_text(message), .raw = zap_log_text(message),
+        .pathname = zap_log_text(pathname), .function = zap_log_text(function),
+        .level = level, .lineno = line, .created = zap_time_wall_ns(),
+        .thread = zap_threading_get_native_id(), .task_name = zap_log_current_task_name(),
+    };
+    zap_np_lock(&g_log_mu);
+    view.relative_ns = zap_log_relative_ns();
+    zap_np_unlock(&g_log_mu);
+    return zap_log_save_record(&view);
+}
+
+void *zap_logging_record_with_message(void *record, void *message) {
+    ZapLogRecordView view = zap_log_record_view(record);
+    view.message = zap_log_text(message);
+    return zap_log_save_record(&view);
+}
+
+static void *zap_log_record_text(ZapLogText text) {
+    ZapLogText copy = zap_log_copy(text);
+    void *result = zap_str_new(copy.data, (int64_t)copy.len);
+    zap_log_free(copy);
+    return result;
+}
+
+void *zap_logging_record_message(void *record) { return zap_log_record_text(zap_log_record_view(record).message); }
+void *zap_logging_record_name(void *record) { return zap_log_record_text(zap_log_record_view(record).name); }
+int64_t zap_logging_record_level(void *record) { return ((ZapLogSavedRecord *)record)->level; }
+
+void *zap_logging_record_field(void *record, void *name) {
+    ZapLogText key = zap_log_text(name);
+    int field = zap_log_field(key);
+    char scratch[1024], kind;
+    ZapLogRecordView view = zap_log_record_view(record);
+    ZapLogText data;
+    if (field >= 0) {
+        zap_np_lock(&g_log_mu);
+        data = zap_log_copy(zap_log_field_value(field, &view, NULL, scratch, sizeof scratch));
+        zap_np_unlock(&g_log_mu);
+    } else {
+        ZapLogText value;
+        if (!zap_log_find_extra(view.extras, key, &kind, &value)) {
+            zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.LogRecord.getField", "unknown logging field");
         }
-        free(message.p);
+        data = zap_log_copy(value);
+    }
+    void *result = zap_str_new(data.data, (int64_t)data.len);
+    zap_log_free(data);
+    return result;
+}
+
+static int zap_log_render_record(ZapSB *out, ZapLogText format, const ZapLogRecordView *record,
+                                 ZapLogMapping extra, const ZapLogFormatter *formatter) {
+    int fields = zap_log_format(out, format, record, NULL, extra, formatter);
+    if (!fields) return 0;
+    if (record->exc_text.data && !(fields & 2)) {
+        zap_sb_add(out, "\n", 1);
+        zap_sb_add(out, record->exc_text.data, record->exc_text.len);
+    }
+    return 1;
+}
+
+void *zap_logging_formatter_render(void *formatter_, void *record_) {
+    const ZapLogFormatter *formatter = formatter_;
+    ZapLogRecordView record = zap_log_record_view(record_);
+    ZapSB out = {0};
+    zap_np_lock(&g_log_mu);
+    int ok = zap_log_render_record(&out, formatter->format, &record, (ZapLogMapping){0}, formatter);
+    zap_np_unlock(&g_log_mu);
+    if (!ok) {
+        free(out.p);
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.Formatter.format", "invalid record fields");
+    }
+    void *result = zap_str_new(out.p ? out.p : "", (int64_t)out.len);
+    free(out.p);
+    return result;
+}
+
+int64_t zap_logging_formatter_uses_time(void *formatter_) {
+    const ZapLogFormatter *formatter = formatter_;
+    return formatter->uses_time;
+}
+
+void *zap_logging_formatter_time(void *formatter, void *record_) {
+    const ZapLogSavedRecord *record = record_;
+    char output[1024];
+    zap_np_lock(&g_log_mu);
+    ZapLogText time = zap_log_time(record->created, formatter, output, sizeof output);
+    zap_np_unlock(&g_log_mu);
+    return zap_str_new(time.data, (int64_t)time.len);
+}
+
+void *zap_logging_formatter_exception(void *formatter, void *record) {
+    (void)formatter; /* Exception layout is shared by all percent formatters. */
+    return zap_log_record_text(zap_log_record_view(record).exc_text);
+}
+
+void *zap_logging_filter(void *name, void *replacement) {
+    ZapLogFilter *filter = malloc(sizeof *filter);
+    if (!filter) { perror("zap: malloc"); abort(); }
+    *filter = (ZapLogFilter){zap_log_copy(zap_log_text(name)),
+                             replacement ? zap_log_copy(zap_log_text(replacement)) : (ZapLogText){0},
+                             0, 0};
+    return filter;
+}
+
+static int zap_log_filter_accept(const ZapLogFilter *filter, ZapLogText name) {
+    return !filter->prefix.len || zap_log_equal(filter->prefix, name) ||
+           zap_log_descends(name, filter->prefix);
+}
+
+int64_t zap_logging_filter_accept(void *filter, void *record) {
+    return zap_log_filter_accept(filter, zap_log_record_view(record).name);
+}
+
+static void zap_log_change_filter(ZapLogFilterLink **link, void *filter, int add) {
+    zap_np_lock(&g_log_mu);
+    while (*link && (*link)->filter != filter) link = &(*link)->next;
+    if (add && !*link) {
+        *link = malloc(sizeof **link);
+        if (!*link) { perror("zap: malloc"); abort(); }
+        **link = (ZapLogFilterLink){filter, NULL};
+    } else if (!add && *link) {
+        ZapLogFilterLink *old = *link;
+        *link = old->next;
+        free(old);
     }
     zap_np_unlock(&g_log_mu);
 }
 
+void zap_logging_logger_add_filter(void *logger, void *filter) {
+    zap_log_change_filter(&zap_log_logger(logger)->filters, filter, 1);
+}
+void zap_logging_logger_remove_filter(void *logger, void *filter) {
+    zap_log_change_filter(&zap_log_logger(logger)->filters, filter, 0);
+}
+void zap_logging_handler_add_filter(void *handler, void *filter) {
+    zap_log_change_filter(&((ZapLogHandler *)handler)->filters, filter, 1);
+}
+void zap_logging_handler_remove_filter(void *handler, void *filter) {
+    zap_log_change_filter(&((ZapLogHandler *)handler)->filters, filter, 0);
+}
+
+static int zap_log_apply_filters(const ZapLogFilterLink *filters, ZapLogRecordView *record) {
+    for (; filters; filters = filters->next) {
+        const ZapLogFilter *filter = filters->filter;
+        if (!zap_log_filter_accept(filter, record->name)) return 0;
+        if (filter->replacement.data) record->message = filter->replacement;
+    }
+    return 1;
+}
+
+/* Represent substitution values as they were evaluated, without invoking a
+ * second user conversion just to populate the optional args field. */
+static void zap_log_display_arg(ZapSB *out, char kind, ZapLogText value) {
+    if (kind != 's') {
+        zap_sb_add(out, value.data, value.len);
+        return;
+    }
+    zap_sb_addc(out, "'");
+    for (size_t i = 0; i < value.len; ++i) {
+        char ch = value.data[i];
+        switch (ch) {
+        case 0: zap_sb_addc(out, "\\x00"); break;
+        case '\n': zap_sb_addc(out, "\\n"); break;
+        case '\r': zap_sb_addc(out, "\\r"); break;
+        case '\t': zap_sb_addc(out, "\\t"); break;
+        case '\\': case '\'': zap_sb_addc(out, "\\"); /* fall through */
+        default: zap_sb_add(out, &ch, 1); break;
+        }
+    }
+    zap_sb_addc(out, "'");
+}
+
+static void zap_log_display_args(ZapSB *out, const ZapList *args, ZapLogMapping mapping) {
+    if (mapping.dict && mapping.dict->len) {
+        const ZapDict *dict = mapping.dict;
+        zap_sb_addc(out, "{");
+        int seen = 0;
+        for (int64_t slot = 0; slot < dict->cap; ++slot) {
+            if (zap_d_tags(dict)[slot] <= ZAP_TAG_TOMB) continue;
+            char kind, scratch[64];
+            ZapLogText value;
+            if (!zap_log_map_value(mapping, slot, &kind, &value, scratch, sizeof scratch)) continue;
+            if (seen++) zap_sb_addc(out, ", ");
+            zap_log_display_arg(out, 's', zap_log_text((const ZapStr *)(intptr_t)zap_d_keys(dict)[slot]));
+            zap_sb_addc(out, ": ");
+            zap_log_display_arg(out, kind, value);
+        }
+        zap_sb_addc(out, "}");
+        return;
+    }
+    if (!args || !args->len) return;
+    zap_sb_addc(out, "(");
+    for (int64_t i = 0; i < args->len; i += 2) {
+        if (i) zap_sb_addc(out, ", ");
+        const ZapStr *kind = zap_log_list_item(args, i);
+        zap_log_display_arg(out, kind->data[0], zap_log_text(zap_log_list_item(args, i + 1)));
+    }
+    if (args->len == 2) zap_sb_addc(out, ",");
+    zap_sb_addc(out, ")");
+}
+
+typedef struct {
+    ZapSB message, arguments, exception;
+    ZapLogRecordView view;
+} ZapLogRecordScratch;
+
+/* Called with the logging mutex, before routing a record or taking a snapshot. */
+static int zap_log_prepare_record(ZapLogRecordScratch *scratch, const ZapLogger *logger,
+                                  int64_t level, void *msg, void *args, ZapLogMapping mapping,
+                                  void *pathname, int64_t lineno, void *function,
+                                  const ZapException *exc) {
+    ZapLogText raw = zap_log_text(msg);
+    if (!zap_log_message(&scratch->message, raw, args, mapping)) {
+        zap_log_write_error();
+        return 0;
+    }
+    zap_log_display_args(&scratch->arguments, args, mapping);
+    ZapLogText detail = exc ? zap_log_text(exc->message) : (ZapLogText){0};
+    if (exc) {
+        zap_sb_addc(&scratch->exception, zap_log_exception_name(exc->type_id));
+        if (detail.len) {
+            zap_sb_addc(&scratch->exception, ": ");
+            zap_sb_add(&scratch->exception, detail.data, detail.len);
+        }
+    }
+    scratch->view = (ZapLogRecordView){
+        .name = logger->name, .message = {scratch->message.p, scratch->message.len}, .raw = raw,
+        .arguments = {scratch->arguments.p, scratch->arguments.len},
+        .pathname = zap_log_text(pathname), .function = zap_log_text(function),
+        .level = level, .lineno = lineno, .created = zap_time_wall_ns(),
+        .relative_ns = zap_log_relative_ns(), .thread = zap_threading_get_native_id(),
+        .task_name = zap_log_current_task_name(),
+        .exc_text = {scratch->exception.p, scratch->exception.len}, .exc_message = detail,
+    };
+    return 1;
+}
+
+static void zap_log_free_record_scratch(ZapLogRecordScratch *scratch) {
+    free(scratch->message.p);
+    free(scratch->arguments.p);
+    free(scratch->exception.p);
+}
+
+static int zap_log_render_line(ZapLogHandler *handler, const ZapLogRecordView *record,
+                               ZapLogMapping extra, ZapSB *line) {
+    ZapLogText fmt = handler->formatter ? handler->formatter->format
+        : handler->format.data ? handler->format : ZAP_LOG_TEXT("%(message)s");
+    if (handler == &g_log_legacy) {
+        handler->fd = g_log_fd;
+        fmt = g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
+    }
+    if (zap_log_render_record(line, fmt, record, extra, handler->formatter)) return 1;
+    zap_log_write_error();
+    return 0;
+}
+
+static void zap_log_write_line(ZapLogHandler *handler, ZapSB *line) {
+    ZapLogText end = handler->terminator.data ? handler->terminator : ZAP_LOG_TEXT("\n");
+    zap_sb_add(line, end.data, end.len);
+    if (!zap_log_handler_write(handler, line)) zap_log_write_error();
+}
+
+static void zap_log_deliver(ZapLogHandler *handler, ZapLogRecordView record, ZapLogMapping extra) {
+    if (handler->kind == ZAP_LOG_NULL || handler->kind == ZAP_LOG_CALLBACK || handler->closed ||
+        record.level < handler->level || !zap_log_apply_filters(handler->filters, &record)) return;
+    ZapSB line = {0};
+    if (zap_log_render_line(handler, &record, extra, &line)) zap_log_write_line(handler, &line);
+    free(line.p);
+}
+
+static void zap_log_deliver_native(ZapLogger *logger, ZapLogRecordView record, ZapLogMapping fields) {
+    if (!zap_log_apply_filters(logger->filters, &record)) return;
+    int found = 0;
+    for (ZapLogger *cursor = logger; cursor; cursor = cursor->parent) {
+        for (ZapLogHandlerLink *link = cursor->handlers; link; link = link->next) {
+            found = 1;
+            zap_log_deliver(link->handler, record, fields);
+        }
+        if (!cursor->propagate) break;
+    }
+    if (!found) zap_log_deliver(&g_log_last_resort, record, fields);
+}
+
+void zap_logging_logger_record(void *logger_, int64_t level, void *msg, void *args, void *mapping, int64_t mapping_kind,
+                        void *extra, int64_t extra_kind, int64_t exc_info, void *exc_,
+                        void *pathname, int64_t lineno, void *function) {
+    zap_np_lock(&g_log_mu);
+    ZapLogger *logger = zap_log_logger(logger_);
+    if (!logger_) zap_log_enable_default();
+    ZapLogRecordScratch scratch = {0};
+    if (zap_log_enabled(logger, level) &&
+        zap_log_prepare_record(&scratch, logger, level, msg, args,
+            (ZapLogMapping){mapping, (int)mapping_kind}, pathname, lineno,
+            function, exc_info ? exc_ : NULL)) {
+        zap_log_deliver_native(logger, scratch.view, (ZapLogMapping){extra, (int)extra_kind});
+    }
+    zap_log_free_record_scratch(&scratch);
+    zap_np_unlock(&g_log_mu);
+}
+
 void zap_logging_log(int64_t level, void *msg) {
-    zap_logging_logger_record(NULL, level, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_logger_record(NULL, level, msg, NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
 }

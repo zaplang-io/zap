@@ -288,7 +288,10 @@ fn front_end_reports(
 ) -> Result<(Module, zapc_sema::TypeMap, Vec<Report>), Vec<Report>> {
     let pkg_roots = zapc_pkg::zenv::module_search_paths_from_env();
     let linked = modlink::load_program_linked(entry, target, pkg_roots).map_err(modlink_reports)?;
-    front_end_tail(entry, linked.module, &linked.import_prefixes)
+    let (module, mut types, warnings) =
+        front_end_tail(entry, linked.module, &linked.import_prefixes)?;
+    types.set_module_sources(linked.sources);
+    Ok((module, types, warnings))
 }
 
 /// Like [`front_end_reports`], but with explicit dependency package-search roots
@@ -303,7 +306,10 @@ fn front_end_reports_with(
     pkg_roots: Vec<PathBuf>,
 ) -> Result<(Module, zapc_sema::TypeMap, Vec<Report>), Vec<Report>> {
     let linked = modlink::load_program_linked(entry, target, pkg_roots).map_err(modlink_reports)?;
-    front_end_tail(entry, linked.module, &linked.import_prefixes)
+    let (module, mut types, warnings) =
+        front_end_tail(entry, linked.module, &linked.import_prefixes)?;
+    types.set_module_sources(linked.sources);
+    Ok((module, types, warnings))
 }
 
 /// Turn module-linker diagnostics into the uniform [`Report`] shape.

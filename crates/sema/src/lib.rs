@@ -11,6 +11,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use zapc_diag::ErrorCode;
+pub use zapc_sema_types::ModuleSource;
 use zapc_syntax::ast::*;
 use zapc_syntax::fstring::{self, FStringPart, FormatSpec};
 use zapc_syntax::genanalysis;
@@ -5588,6 +5589,11 @@ impl Checker {
                     args: args.clone(),
                     span: *span,
                 })
+            }
+            Type::Named { name, args, .. }
+                if args.is_empty() && zapc_syntax::seam::logging_handle_type(name).is_some() =>
+            {
+                Ty::Named(zapc_syntax::seam::logging_handle_type(name).unwrap().into())
             }
             Type::Named { name, args, span } => match name.as_str() {
                 // Reserved numeric-width type names (#1654, ADR
@@ -15981,6 +15987,9 @@ impl Checker {
             }
             if modules::logging::is_handler(&bt) {
                 return modules::logging::check_handler_method(self, name, args, *span);
+            }
+            if let Some(class) = modules::logging::record_kind(&bt) {
+                return modules::logging::check_record_method(self, class, name, args, *span);
             }
             // Built-in `arena` methods (#553, D-0158): `a.alloc(bytes, n) -> bytes`
             // and `a.new(T, ...) -> T` for a leaf `T`. Typed precisely here, before

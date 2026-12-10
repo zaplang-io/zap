@@ -12,7 +12,7 @@ use zapc_syntax::ast::{Arg, ArgSpread, Expr};
 use zapc_syntax::seam_sigs::{logging_emitter, seam_method_params, split_logging_args};
 use zapc_syntax::span::Span;
 
-use super::{expect_typed_args, ModuleCheck, ModuleConst};
+use super::{check_seam_arity, expect_typed_args, ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -47,6 +47,26 @@ pub(crate) fn is_handler(ty: &Ty) -> bool {
     matches!(ty, Ty::Named(name) if name == HANDLER)
 }
 
+pub(crate) const FORMATTER: &str = "$logging_formatter";
+pub(crate) const FILTER: &str = "$logging_filter";
+pub(crate) const RECORD: &str = "$logging_record";
+
+fn object_type(name: &str) -> Ty {
+    Ty::Named(name.into())
+}
+
+pub(crate) fn record_kind(ty: &Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Named(name) => match name.as_str() {
+            FORMATTER => Some("Formatter"),
+            FILTER => Some("Filter"),
+            RECORD => Some("LogRecord"),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn const_ty(name: &str) -> Option<Ty> {
     match name {
         "root" => Some(logger_ty()),
@@ -61,6 +81,25 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     if let Some((_, required)) = logging_emitter(method) {
         check_emitter(checker, method, args, span, required);
         return Some(Ty::Unit);
+    }
+    if let Some((result, types, callbacks)) = extension_constructor(method) {
+        check_seam_arity(
+            checker,
+            "logging",
+            method,
+            args.len(),
+            usize::from(method == "Handler"),
+            types.len() + callbacks.len(),
+            span,
+        );
+        let prefix = args.len().min(types.len());
+        // The constructor's complete arity was checked above. Allowing zero
+        // here keeps diagnostics about individual prefix arguments independent.
+        expect_typed_args(checker, "logging", method, &args[..prefix], 0, &types, span);
+        for (arg, callback) in args.iter().skip(prefix).zip(callbacks) {
+            check_callback(checker, arg, callback, method != "Handler");
+        }
+        return Some(object_type(result));
     }
     if method == "getLogger" {
         expect_typed_args(
@@ -86,6 +125,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     let fields = Ty::List(Box::new(Ty::Str));
     let formats = [Ty::Str, fields];
     let (min, types, result): (usize, &[Ty], Ty) = match method {
+        "LogRecord" => (
+            3,
+            &[Ty::Str, Ty::Int64, Ty::Str, Ty::Str, Ty::Int64, Ty::Str],
+            object_type(RECORD),
+        ),
+        "setUtc" => (1, &[Ty::Bool], Ty::Unit),
         "StreamHandler" => (0, &[Ty::Int64], handler_ty()),
         "FileHandler" => (1, &[Ty::Str, Ty::Str], handler_ty()),
         "RotatingFileHandler" => (1, &[Ty::Str, Ty::Str, Ty::Int64, Ty::Int64], handler_ty()),
@@ -111,6 +156,97 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     };
     expect_typed_args(checker, "logging", method, args, min, types, span);
     Some(result)
+}
+
+#[derive(Clone, Copy)]
+enum Callback {
+    Emit,
+    Render,
+    Predicate,
+    Transform,
+}
+
+type ExtensionConstructor = (&'static str, Vec<Ty>, &'static [Callback]);
+
+fn extension_constructor(method: &str) -> Option<ExtensionConstructor> {
+    Some(match method {
+        "Handler" => (HANDLER, vec![], &[Callback::Emit]),
+        "Formatter" => (
+            FORMATTER,
+            vec![
+                Ty::Optional(Box::new(Ty::Str)),
+                Ty::Optional(Box::new(Ty::Str)),
+                Ty::Str,
+                Ty::Optional(Box::new(Ty::Bool)),
+                Ty::Optional(Box::new(Ty::List(Box::new(Ty::Str)))),
+            ],
+            &[Callback::Render],
+        ),
+        "Filter" => (
+            FILTER,
+            vec![Ty::Str, Ty::Optional(Box::new(Ty::Str))],
+            &[Callback::Predicate, Callback::Transform],
+        ),
+        _ => return None,
+    })
+}
+
+fn check_callback(checker: &mut Checker, arg: &Arg, callback: &Callback, optional: bool) {
+    if optional && matches!(arg.value, Expr::None(_)) {
+        return;
+    }
+    let record = object_type(RECORD);
+    let (params, result, description) = match callback {
+        Callback::Emit => (
+            vec![record, Ty::Str],
+            Ty::Unit,
+            "fn(logging.LogRecord, str)",
+        ),
+        Callback::Render => (vec![record], Ty::Str, "fn(logging.LogRecord) -> str"),
+        Callback::Predicate => (vec![record], Ty::Bool, "fn(logging.LogRecord) -> bool"),
+        Callback::Transform => (
+            vec![record.clone()],
+            record,
+            "fn(logging.LogRecord) -> logging.LogRecord",
+        ),
+    };
+    let valid = if let Expr::Lambda {
+        params: names,
+        body,
+        ..
+    } = &arg.value
+    {
+        if names.len() == params.len() {
+            checker.push_scope();
+            for (name, ty) in names.iter().zip(params) {
+                checker.declare(name, ty, arg.span);
+            }
+            let actual = checker.infer(body);
+            checker.pop_scope();
+            actual == result || actual == Ty::Unknown
+        } else {
+            false
+        }
+    } else {
+        match checker.infer(&arg.value) {
+            Ty::Func(sig) => {
+                sig.params.iter().map(|param| &param.ty).eq(params.iter()) && sig.ret == result
+            }
+            Ty::Unknown => !matches!(arg.value, Expr::None(_)),
+            _ => false,
+        }
+    };
+    if !valid {
+        let (code, label) = match &arg.name {
+            Some(name) => (ErrorCode::ZAP4022, format!("keyword argument '{name}'")),
+            None => (ErrorCode::ZAP4021, "logging callback".to_owned()),
+        };
+        checker.error(
+            code,
+            format!("{label} must have type {description}"),
+            arg.span,
+        );
+    }
 }
 
 fn check_emitter(checker: &mut Checker, method: &str, args: &[Arg], span: Span, required: usize) {
@@ -178,7 +314,9 @@ pub(crate) fn check_logger_method(
     if let Some(params) = seam_method_params(module, method) {
         let args = super::bind_seam_args(checker, module, method, params, args, span, true);
         let handler = [handler_ty()];
+        let filter = [object_type(FILTER)];
         let (types, result): (&[Ty], Ty) = match method {
+            "addFilter" | "removeFilter" => (&filter, Ty::Unit),
             "hasHandlers" => (&[], Ty::Bool),
             "addHandler" | "removeHandler" => (&handler, Ty::Unit),
             "getName" => (&[], Ty::Str),
@@ -234,6 +372,8 @@ pub(crate) fn check_handler_method(
         return unknown_method(checker, "Handler", method, args, span);
     };
     let args = super::bind_seam_args(checker, module, method, params, args, span, true);
+    let filter = [object_type(FILTER)];
+    let formatter = [object_type(FORMATTER)];
     let (types, result): (&[Ty], Ty) = match method {
         "setLevel"
             if args
@@ -250,5 +390,33 @@ pub(crate) fn check_handler_method(
         _ => return unknown_method(checker, "Handler", method, &args, span),
     };
     expect_typed_args(checker, module, method, &args, types.len(), types, span);
+    result
+}
+
+pub(crate) fn check_record_method(
+    checker: &mut Checker,
+    class: &str,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+) -> Ty {
+    let module = format!("logging.{class}");
+    let Some(params) = seam_method_params(&module, method) else {
+        return unknown_method(checker, class, method, args, span);
+    };
+    let args = super::bind_seam_args(checker, &module, method, params, args, span, true);
+    let record = [object_type(RECORD)];
+    let (types, result): (&[Ty], Ty) = match (class, method) {
+        ("Formatter", "format" | "formatTime" | "formatException") => (&record, Ty::Str),
+        ("Formatter", "usesTime") => (&[], Ty::Bool),
+        ("Formatter", "setUtc") => (&[Ty::Bool], Ty::Unit),
+        ("Filter", "filter") => (&record, Ty::Bool),
+        ("LogRecord", "getMessage" | "getName") => (&[], Ty::Str),
+        ("LogRecord", "getLevel") => (&[], Ty::Int64),
+        ("LogRecord", "getField") => (&[Ty::Str], Ty::Str),
+        ("LogRecord", "withMessage") => (&[Ty::Str], object_type(RECORD)),
+        _ => return unknown_method(checker, class, method, &args, span),
+    };
+    expect_typed_args(checker, &module, method, &args, types.len(), types, span);
     result
 }

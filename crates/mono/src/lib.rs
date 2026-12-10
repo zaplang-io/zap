@@ -1566,7 +1566,9 @@ impl Mono<'_> {
                 // head so inference (unifying a bare `Queue[T]` function return
                 // against this annotated sink) and the later generic-instance
                 // renaming both key on the bare prelude name.
-                let name = zapc_syntax::seam::seam_generic_bare_type(name).unwrap_or(name.as_str());
+                let name = zapc_syntax::seam::seam_generic_bare_type(name)
+                    .or_else(|| zapc_syntax::seam::logging_handle_type(name))
+                    .unwrap_or(name.as_str());
                 if args.is_empty() {
                     // An associated-type projection `T.Out` (#1207) resolves to
                     // the concrete binding computed for this instance, before the

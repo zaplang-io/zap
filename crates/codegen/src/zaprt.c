@@ -14231,7 +14231,13 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/url.inc.c"
 #include "runtime/bisect.inc.c"
 #include "runtime/collections.inc.c"
+/* The scheduler's spawn target is a process-lifetime diagnostic name. */
+static const char *zap_log_task_name(void) {
+    M *worker = cur_m;
+    return worker && worker->current ? worker->current->name : NULL;
+}
 #include "runtime/logging.inc.c"
+#include "runtime/logging_dispatch.inc.c"
 #include "runtime/logging_argparse.inc.c"
 #include "runtime/csv.inc.c"
 #include "runtime/yaml.inc.c"
