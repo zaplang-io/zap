@@ -1,0 +1,6 @@
+port-65536: ValueError
+port-neg: ValueError
+nul-host: ValueError
+buf-neg: ValueError
+buf-huge: ValueError
+port-0: ok

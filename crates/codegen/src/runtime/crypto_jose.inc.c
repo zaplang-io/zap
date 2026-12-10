@@ -2458,9 +2458,26 @@ static int zap_tls_write_all(SSL *ssl, int fd, void *pd, const char *data, size_
     return 0;
 }
 
+/* #1978 (reverse guard): the `tls.*` I/O entry points must REFUSE a plaintext
+ * net handle. `ZapSock` and `ZapTls` share the leading `kind` tag, so a plain
+ * handle reaching `tls.send` / `tls.recv` / `tls.close_conn` would be cast to
+ * `ZapTls` and read an `SSL *` from beyond the `ZapSock` fields (OOB) — then
+ * drive OpenSSL on garbage. The typed handles (#1977) already make
+ * `tls.send(net_handle)` a compile error for statically-typed code; this is the
+ * runtime guard for the erased paths. The plaintext path is `net.send` / etc. */
+static void zap_tls_require_tls(const void *c_) {
+    if (((const ZapConnHdr *)c_)->kind != ZAP_CONN_TLS) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_str_new("tls: this call requires a TLS connection; use net.*",
+                        sizeof("tls: this call requires a TLS connection; use net.*") - 1));
+    }
+}
+
 /* tls.send(conn, data) -> int64 plaintext bytes written. Payload copied to
  * malloc scratch first so no GC pointer is held across the write parks. */
 int64_t zap_tls_send(void *t_, void *data_) {
+    zap_tls_require_tls(t_); /* #1978: refuse a plain net handle (would read SSL* OOB) */
     ZapTls *t = (ZapTls *)t_;
     int fd = t->fd;
     void *pd = t->pd;
@@ -2490,6 +2507,7 @@ int64_t zap_tls_send(void *t_, void *data_) {
  * read); an empty str on a clean peer shutdown or close. Scratch is malloc (it
  * lives across the parks); the result is copied into a GC str at the end. */
 void *zap_tls_recv(void *t_, int64_t n) {
+    zap_tls_require_tls(t_); /* #1978: refuse a plain net handle (would read SSL* OOB) */
     ZapTls *t = (ZapTls *)t_;
     int fd = t->fd;
     void *pd = t->pd;
@@ -2559,6 +2577,7 @@ void *zap_tls_recv(void *t_, int64_t n) {
  * not park for the peer's), frees the OpenSSL session + context and the socket.
  * Idempotent: a second close is a no-op. */
 void zap_tls_close(void *t_) {
+    zap_tls_require_tls(t_); /* #1978: refuse a plain net handle (use net.close_conn) */
     ZapTls *t = (ZapTls *)t_;
     if (t->ssl) {
         SSL_shutdown(t->ssl);

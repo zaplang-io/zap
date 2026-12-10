@@ -26,7 +26,15 @@ the opaque handle):
 - `net.udp_socket6() -> sock` — an unbound IPv6 (`AF_INET6`) datagram socket.
 - `net.udp_bind(sock, host, port)` — bind a local address; `port 0` asks the OS
   for an ephemeral port (read back with the existing `net.port(sock)`), an empty
-  host is the wildcard. `SO_REUSEADDR` is set, mirroring `net.listen`.
+  host is the wildcard. **`SO_REUSEADDR` is NOT set (amended by #1983,
+  decisions/stdlib/1983-net-reuseaddr.md).** The original design set it
+  unconditionally "mirroring `net.listen`", but that overwrote a caller's
+  `set_reuseaddr(sock, False)` and let a second UDP socket bind an already-used
+  address on Linux (a datagram is then delivered to only one socket, so a
+  leftover instance can silently steal traffic). Python's `bind` does not set it;
+  a duplicate bind now raises `OSError` (`EADDRINUSE`) by default, and a caller
+  that wants the shared-bind behaviour opts in with `set_reuseaddr(sock, True)`
+  before `udp_bind`.
 - `net.udp_connect(sock, host, port)` — record a default peer so the ordinary
   `net.send` / `net.recv` work on the datagram socket (connected UDP). No
   handshake, so it does not park.

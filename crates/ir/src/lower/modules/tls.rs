@@ -4,9 +4,9 @@
 //! `str`/`int64`/handle (`ptr`) words. The handshake, I/O, `listen`/`accept` and
 //! the test server can raise (connect/bind failure, certificate verification
 //! failure, protocol error, accept on a closed listener) so they are emitted
-//! with `throwing_call` (catchable inside `try`); `port`, `close_conn` and
-//! `close_listener` are infallible plain calls. See the "tls" sections of
-//! `zaprt.c`.
+//! with `throwing_call` (catchable inside `try`). `close_conn` also throws since
+//! #1978 (it rejects a plaintext net handle); `port` and `close_listener` are
+//! infallible plain calls. See the "tls" sections of `zaprt.c`.
 
 use zapc_syntax::ast;
 
@@ -69,7 +69,10 @@ fn lower(
         "port" => call_ret(lowerer, "zap_tls_port", a, Ty::I64, false),
         "recv" => call_ret(lowerer, "zap_tls_recv", a, Ty::Ptr, true),
         "send" => call_ret(lowerer, "zap_tls_send", a, Ty::I64, true),
-        "close_conn" => call_void(lowerer, "zap_tls_close", a, false),
+        // Throwing since #1978: `zap_tls_close` raises ValueError when handed a
+        // plaintext net handle (the reverse of net.close_conn's TLS guard), so it
+        // must be an invoke to be catchable inside `try`.
+        "close_conn" => call_void(lowerer, "zap_tls_close", a, true),
         "close_listener" => call_void(lowerer, "zap_tls_close_listener", a, false),
         "_test_server" => call_ret(lowerer, "zap_tls_test_server", a, Ty::I64, true),
         "_test_mtls_server" => call_ret(lowerer, "zap_tls_test_mtls_server", a, Ty::I64, true),

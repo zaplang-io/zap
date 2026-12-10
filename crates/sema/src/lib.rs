@@ -5637,6 +5637,14 @@ impl Checker {
                 "bigint" => Ty::Bigint,
                 "complex" => Ty::Complex,
                 "Match" => Ty::Match,
+                // The opaque `net` socket handles (#1977), spelled with their
+                // module-qualified names (`net.Socket` / `net.Listener`, the
+                // `mod.Type` grammar of I#283/D-0081). Matched here before the
+                // `other =>` user-type fall-through so they are never mistaken for
+                // a user-defined `Socket` / `Listener`. A socket handle has no
+                // byte-buffer interface, so there are no type arguments.
+                "net.Socket" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket),
+                "net.Listener" => Ty::NetHandle(zapc_sema_types::NetHandleKind::Listener),
                 "pyobject" => Ty::Py,
                 // The universal `Any` type (#1724, ADR
                 // `decisions/lang/1724-any-type.md`). A reserved builtin type name
@@ -9902,6 +9910,16 @@ impl Checker {
                         );
                         Ty::Unknown
                     }
+                    // A `net` socket handle (#1977) is not a byte buffer: indexing
+                    // it previously read a byte of the raw `ZapSock` struct.
+                    Ty::NetHandle(_) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "a net socket handle cannot be indexed".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     ref ty if modules::random::is_opaque_handle(ty) => {
                         self.error(
                             ErrorCode::ZAP4024,
@@ -9952,6 +9970,16 @@ impl Checker {
                         self.error(
                             ErrorCode::ZAP4024,
                             "an opaque crypto context handle cannot be sliced".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
+                    // A `net` socket handle (#1977) is not a byte buffer: slicing
+                    // it previously copied a range of the raw `ZapSock` struct.
+                    Ty::NetHandle(_) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            "a net socket handle cannot be sliced".to_string(),
                             *span,
                         );
                         Ty::Unknown
@@ -11728,6 +11756,9 @@ impl Checker {
             // An opaque streaming-crypto handle (#1942) is a GC-managed
             // reference (identity semantics), so `h is h2` is well-formed.
             Ty::CryptoCtx(_) => true,
+            // A `net` socket handle (#1977) is a GC-managed reference with
+            // identity semantics, so `sock is other` is well-formed.
+            Ty::NetHandle(_) => true,
             _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
             Ty::Named(n) => self.structs.get(n).is_some_and(|s| !s.is_value),
@@ -13830,6 +13861,18 @@ impl Checker {
                                 ),
                                 expr_span(&a.value),
                             );
+                        } else if matches!(t, Ty::NetHandle(_)) {
+                            // A `net` socket handle (#1977) has no textual form:
+                            // printing it previously rendered the raw `ZapSock`
+                            // bytes as if they were a string. Reject it like the
+                            // crypto handle (the Display allow-list already does
+                            // for `str`/`repr`/f-strings; `print` is the one
+                            // otherwise-permissive positional sink).
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!("cannot print {} — a socket handle has no textual form", t.display()),
+                                expr_span(&a.value),
+                            );
                         }
                     }
                     return Ty::Unit;
@@ -14115,7 +14158,19 @@ impl Checker {
                 }
                 "len" => {
                     for a in args {
-                        self.infer(&a.value);
+                        let at = self.infer(&a.value);
+                        // A `net` socket handle (#1977) is not a sized value:
+                        // `len(sock)` previously read the handle as `bytes` and
+                        // returned the raw `ZapSock` byte length. `len` is
+                        // otherwise permissive (any value -> int64), so reject the
+                        // socket handles explicitly.
+                        if matches!(at, Ty::NetHandle(_)) {
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!("{} has no len()", at.display()),
+                                expr_span(&a.value),
+                            );
+                        }
                     }
                     return Ty::Int64;
                 }
