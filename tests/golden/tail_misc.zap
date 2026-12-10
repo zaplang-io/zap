@@ -887,6 +887,24 @@ def check_random_distributions():
         assert False
     except ZeroDivisionError:
         pass
+    auto weibull_rng = random.Random(2)
+    auto weibull_state = weibull_rng.getstate()
+    while weibull_rng.random() <= 0.75:
+        weibull_state = weibull_rng.getstate()
+    weibull_rng.setstate(weibull_state)
+    try:
+        weibull_rng.weibullvariate(1.0, 1e-6)
+        assert False
+    except OverflowError:
+        pass
+    weibull_rng.setstate(weibull_state)
+    assert weibull_rng.weibullvariate(1.0, -1e-6) == 0.0
+    random.setstate(weibull_state)
+    try:
+        random.weibullvariate(1.0, 1e-6)
+        assert False
+    except OverflowError:
+        pass
     try:
         random.weibullvariate(1, 0)
         assert False

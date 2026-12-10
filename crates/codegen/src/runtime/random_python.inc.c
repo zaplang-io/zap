@@ -595,7 +595,12 @@ double zap_random_weibullvariate(void *handle, double alpha, double beta) {
     if (x == 0.0 && beta < 0.0) {
         zap_rng_error(ZAP_EXC_ZERO_DIVISION_ERROR, "random.weibullvariate drew zero with a negative shape");
     }
-    return alpha * pow(x, 1.0 / beta);
+    double exponent = 1.0 / beta;
+    double power = pow(x, exponent);
+    if (isinf(power) && isfinite(exponent)) {
+        zap_rng_error(ZAP_EXC_OVERFLOW_ERROR, "random.weibullvariate power exceeds float64 range");
+    }
+    return alpha * power;
 }
 
 /* Marsaglia and Tsang's acceptance test for the unit-scale gamma law. Keeping
