@@ -17175,6 +17175,107 @@ impl<'a> FnLower<'a> {
         (out, Ty::List(out_elem))
     }
 
+    /// Build a `list[(family, host, port)]` from a `ZapAddrInfo` handle (from
+    /// `net.getaddrinfo`, #1995): loop `0..zap_net_ai_count(h)` and push a
+    /// `(family: str, host: str, port: int64)` tuple per resolved endpoint. The
+    /// [`lower_http_header_pairs`] pattern with three fields — the tuple is
+    /// `(Ptr, Ptr, I64)`, built by the compiler's own intern + `StructNew` +
+    /// `FieldSet` path, and each `str` getter's result stays rooted (as a fresh
+    /// ZIR value) across the sibling getter call, so no GC pointer is dropped. The
+    /// handle `h` is the throwing-call dest (rooted), keeping the backing entries
+    /// alive for the whole loop.
+    fn build_net_addrinfo_list(&mut self, h: Value) -> (Value, Ty) {
+        let tuple_sid = self
+            .ctx
+            .tuples
+            .borrow_mut()
+            .intern(vec![Ty::Ptr, Ty::Ptr, Ty::I64]);
+        let out_elem = Elem::Struct(tuple_sid);
+        let out = self.new_value(Ty::List(out_elem));
+        self.emit(Inst::Call {
+            dest: Some(out),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        let count = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(count),
+            func: "zap_net_ai_count".to_string(),
+            args: vec![h],
+        });
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let end_bb = self.new_block();
+        self.set_term(Term::Br(cond_bb));
+        self.position(cond_bb);
+        let cur = self.load(idx, Ty::I64);
+        let c = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: c,
+            pred: CmpPred::Lt,
+            lhs: cur,
+            rhs: count,
+        });
+        self.set_term(Term::BrIf {
+            cond: c,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        let family = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(family),
+            func: "zap_net_ai_family".to_string(),
+            args: vec![h, i],
+        });
+        let host = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(host),
+            func: "zap_net_ai_host".to_string(),
+            args: vec![h, i],
+        });
+        let port = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(port),
+            func: "zap_net_ai_port".to_string(),
+            args: vec![h, i],
+        });
+        let tup = self.new_value(Ty::Struct(tuple_sid));
+        self.emit(Inst::StructNew {
+            dest: tup,
+            sid: tuple_sid,
+        });
+        for (fi, val) in [family, host, port].into_iter().enumerate() {
+            self.emit(Inst::FieldSet {
+                base: tup,
+                sid: tuple_sid,
+                idx: fi as u32,
+                val,
+            });
+        }
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_list_push_ptr".to_string(),
+            args: vec![out, tup],
+        });
+        let next = self.new_value(Ty::I64);
+        let one = self.iconst(Ty::I64, 1);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+        self.position(end_bb);
+        (out, Ty::List(out_elem))
+    }
+
     /// `http.parse_set_cookie(value)` — parse one `Set-Cookie` header value into
     /// the prelude `Cookie` value struct (#989), one
     /// `zap_http_cookie_<field>(value)` getter per field (the `url.split` /

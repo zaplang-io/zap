@@ -14,7 +14,19 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_net_listen", &[p.into(), i.into()], Some(p.into()));
+    // listen(host, port, backlog, reuse_port, dualstack) (#1988).
+    cg.declare_rt(
+        "zap_net_listen_opts",
+        &[p.into(), i.into(), i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt("zap_net_connect", &[p.into(), i.into()], Some(p.into()));
+    // connect(host, port, timeout_ms, source_host, source_port) (#1988).
+    cg.declare_rt(
+        "zap_net_connect_opts",
+        &[p.into(), i.into(), i.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
     // connect(host, port, timeout_ms) (#1984): optional relative dial timeout.
     cg.declare_rt(
         "zap_net_connect_timeout",
@@ -79,6 +91,23 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_net_lookup_ipv6", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_net_lookup_addr", &[p.into()], Some(p.into()));
 
+    // ---- resolver & host helpers (ticket #1995, epic #2000) ----
+    cg.declare_rt("zap_net_gethostname", &[], Some(p.into()));
+    cg.declare_rt("zap_net_getfqdn", &[], Some(p.into()));
+    // getaddrinfo(host, port) -> ZapAddrInfo handle, unpacked via count + the three
+    // positional getters into a list[(str, str, int64)].
+    cg.declare_rt("zap_net_getaddrinfo", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_net_ai_count", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_ai_family", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_net_ai_host", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_net_ai_port", &[p.into(), i.into()], Some(i.into()));
+    // getnameinfo(ip, port) -> ZapNameInfo handle, unpacked into (str, str).
+    cg.declare_rt("zap_net_getnameinfo", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_net_ni_host", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_ni_service", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_getservbyname", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_getservbyport", &[i.into()], Some(p.into()));
+
     // ---- IP presentation <-> wire conversion (ticket #1261) ----
     // (family: str, text: str) -> bytes ; (family: str, packed: bytes) -> str.
     cg.declare_rt("zap_net_inet_pton", &[p.into(), p.into()], Some(p.into()));
@@ -120,6 +149,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_net_get_recv_buffer", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_net_get_send_buffer", &[p.into()], Some(i.into()));
 
+    // ---- more socket options (ticket #1993, follow-up to #994) ----
+    cg.declare_rt("zap_net_set_broadcast", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_net_get_broadcast", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_set_linger", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_net_get_linger", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_set_v6only", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_net_get_v6only", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_set_ttl", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_net_get_ttl", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_get_reuseaddr", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_get_reuseport", &[p.into()], Some(i.into()));
+
     // ---- TCP keepalive interval tuning (ticket #1141, follow-up to #994) ----
     cg.declare_rt("zap_net_set_keepalive_idle", &[p.into(), i.into()], None);
     cg.declare_rt(
@@ -136,13 +177,26 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_net_get_keepalive_count", &[p.into()], Some(i.into()));
 
-    // ---- UDP multicast (ticket #1142, follow-up to #991/#994) ----
-    cg.declare_rt("zap_net_join_multicast", &[p.into(), p.into()], None);
+    // ---- UDP multicast (ticket #1142, follow-up to #991/#994; #1993 extends) ----
+    // join_multicast(sock, group, interface) — the interface arg is #1993.
+    cg.declare_rt(
+        "zap_net_join_multicast",
+        &[p.into(), p.into(), p.into()],
+        None,
+    );
     cg.declare_rt("zap_net_leave_multicast", &[p.into(), p.into()], None);
     cg.declare_rt("zap_net_set_multicast_ttl", &[p.into(), i.into()], None);
     cg.declare_rt(
         "zap_net_set_multicast_loopback",
         &[p.into(), i.into()],
         None,
+    );
+    // #1993: outgoing multicast interface + the multicast option getters.
+    cg.declare_rt("zap_net_set_multicast_if", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_net_get_multicast_ttl", &[p.into()], Some(i.into()));
+    cg.declare_rt(
+        "zap_net_get_multicast_loopback",
+        &[p.into()],
+        Some(i.into()),
     );
 }

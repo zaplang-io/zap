@@ -5197,3 +5197,94 @@ fn net_set_timeout_and_getpeername_keywords() {
         "ZAP4023",
     );
 }
+
+// ---------------------------------------------------------------------------
+// net (epic #2000 PR C): listen options (#1988), connect source address (#1988),
+// and the join_multicast interface (#1993) are optional-trailing keywords with
+// SeamDefaults; the resolver helpers bind by name.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn net_listen_options_keywords() {
+    // Each option bound by keyword (any subset), by position, and all omitted
+    // (the SeamDefaults fill backlog=128, reuse_port=False, dualstack=False).
+    assert_ok(&prog("    auto a = net.listen(\"::\", 0)\n"));
+    assert_ok(&prog("    auto a = net.listen(\"::\", 0, backlog=512)\n"));
+    assert_ok(&prog(
+        "    auto a = net.listen(\"::\", 0, reuse_port=True, dualstack=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto a = net.listen(\"::\", 0, 512, True, False)\n",
+    ));
+    assert_ok(&prog(
+        "    auto a = net.listen(host=\"::\", port=0, dualstack=True)\n",
+    ));
+    // A misspelled option keyword is rejected.
+    assert_code(
+        &prog("    auto a = net.listen(\"::\", 0, backlg=1)\n"),
+        "ZAP4023",
+    );
+    // Wrong value type for an option.
+    assert_code(
+        &prog("    auto a = net.listen(\"::\", 0, backlog=True)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn net_connect_source_keywords() {
+    // source_host / source_port bound by keyword, skipping the interior
+    // timeout_ms (filled from its SeamDefault), and by position.
+    assert_ok(&prog(
+        "    auto c = net.connect(\"h\", 80, source_host=\"10.0.0.2\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = net.connect(\"h\", 80, source_port=5000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = net.connect(\"h\", 80, timeout_ms=5, source_host=\"::1\", source_port=1)\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = net.connect(\"h\", 80, 1000, \"10.0.0.2\", 0)\n",
+    ));
+    assert_code(
+        &prog("    auto c = net.connect(\"h\", 80, source=\"x\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto c = net.connect(\"h\", 80, source_host=10)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn net_join_multicast_iface_keyword() {
+    assert_ok(&prog(
+        "    auto u = net.udp_socket()\n    \
+         net.join_multicast(u, \"239.1.2.3\")\n    \
+         net.join_multicast(u, \"239.1.2.3\", iface=\"10.0.0.2\")\n    \
+         net.join_multicast(u, \"239.1.2.3\", \"10.0.0.2\")\n",
+    ));
+    // `interface` is a reserved keyword; the parameter is `iface`.
+    assert_code(
+        &prog(
+            "    auto u = net.udp_socket()\n    \
+             net.join_multicast(u, \"239.1.2.3\", ifce=\"x\")\n",
+        ),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn net_resolver_helpers_keywords() {
+    assert_ok(&prog(
+        "    auto ai = net.getaddrinfo(host=\"localhost\", port=80)\n    \
+         auto ni = net.getnameinfo(ip=\"127.0.0.1\", port=80)\n    \
+         auto sp = net.getservbyname(name=\"https\")\n    \
+         auto sn = net.getservbyport(port=443)\n",
+    ));
+    assert_code(
+        &prog("    auto ai = net.getaddrinfo(hostname=\"localhost\", port=80)\n"),
+        "ZAP4023",
+    );
+}
