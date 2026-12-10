@@ -181,6 +181,15 @@ PKCS#1 v1.5 padding explicitly (#642, D-0102). Regression coverage lives in
 `tests/golden/crypto_rsa_key_binding.zap` alongside the original known answers.
 
 Shared RSA helpers centralize key-family checks and EVP padding initialization.
+The bundled logging surface spans the `logging.rs` seam facets, the keyword
+registry in `crates/syntax/src/seam_sigs.rs`, and the native
+`crates/codegen/src/runtime/logging.inc.c` fragment. The
+`logging_dispatch.inc.c` fragment snapshots routes for callbacks. The ZIR
+dispatch worker invokes those callbacks after native logging releases its
+mutex. The legacy argument parser resides in `logging_argparse.inc.c`.
+The native tests use
+`crates/codegen/tests/zaplogging_test.c`.
+
 Verifier configuration failures use the runtime's existing `logging` threshold,
 stream, and format with fixed DEBUG text; no cryptographic inputs are logged.
 

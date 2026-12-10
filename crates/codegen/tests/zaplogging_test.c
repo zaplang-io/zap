@@ -342,6 +342,78 @@ static void test_handlers(void) {
     free(second);
 }
 
+enum { LOG_THREADS = 4, RECORDS_PER_THREAD = 40 };
+
+typedef struct {
+    ZapLogger *logger;
+    int id;
+} LogThread;
+
+static void *write_records(void *context) {
+    const LogThread *thread = context;
+    for (int i = 0; i < RECORDS_PER_THREAD; ++i) {
+        char buffer[32];
+        int n = snprintf(buffer, sizeof buffer, "worker %d record %d", thread->id, i);
+        ZapStr *message = str((ZapLogText){buffer, (size_t)n});
+        zap_logging_logger_record(thread->logger, 30, message,
+                                  NULL, NULL, 0, NULL, 0, 0, NULL, NULL, 0, NULL);
+        free(message);
+    }
+    return NULL;
+}
+
+static void test_concurrent_rotation(void) {
+    char path[] = "/tmp/zaplogging-rotation-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0);
+    ZapStr *filename = str((ZapLogText){path, strlen(path)});
+    ZapStr *mode = str(ZAP_LOG_TEXT("a"));
+    ZapStr *name = str(ZAP_LOG_TEXT("rotation"));
+    ZapLogger *logger = zap_logging_get_logger(name);
+    ZapLogHandler *file = zap_logging_file_handler(filename, mode, 256, 32);
+    zap_logging_logger_set_propagate(logger, 0);
+    zap_logging_logger_add_handler(logger, file);
+    free(filename);
+    free(mode);
+    free(name);
+
+    pthread_t threads[LOG_THREADS];
+    LogThread context[LOG_THREADS];
+    for (int i = 0; i < LOG_THREADS; ++i) {
+        context[i] = (LogThread){logger, i};
+        assert(pthread_create(&threads[i], NULL, write_records, &context[i]) == 0);
+    }
+    for (int i = 0; i < LOG_THREADS; ++i) assert(pthread_join(threads[i], NULL) == 0);
+    zap_logging_handler_close(file);
+    zap_logging_logger_remove_handler(logger, file);
+
+    int seen[LOG_THREADS][RECORDS_PER_THREAD] = {{0}};
+    int count = 0;
+    for (int i = 0; i <= 32; ++i) {
+        char *backup = i ? zap_log_backup_path(file, i) : NULL;
+        const char *current = backup ? backup : path;
+        FILE *output = fopen(current, "rb");
+        if (!output) {
+            assert(i > 0 && errno == ENOENT);
+            free(backup);
+            break;
+        }
+        char line[64];
+        while (fgets(line, sizeof line, output)) {
+            int owner, sequence, parsed;
+            assert(sscanf(line, "worker %d record %d%n", &owner, &sequence, &parsed) == 2);
+            assert(line[parsed] == '\n' && line[parsed + 1] == 0);
+            assert(owner >= 0 && owner < LOG_THREADS);
+            assert(sequence >= 0 && sequence < RECORDS_PER_THREAD);
+            assert(seen[owner][sequence]++ == 0);
+            ++count;
+        }
+        assert(fclose(output) == 0 && unlink(current) == 0);
+        free(backup);
+    }
+    assert(count == LOG_THREADS * RECORDS_PER_THREAD);
+}
+
 static void test_records_and_filters(void) {
     assert(setenv("TZ", "EST5", 1) == 0);
     tzset();
@@ -390,6 +462,35 @@ static void test_records_and_filters(void) {
     free(message);
     free(path);
     free(function);
+}
+
+static void test_basic_config(void) {
+    ZapStr *style = str(ZAP_LOG_TEXT("%"));
+    ZapStr *filename = str(ZAP_LOG_TEXT("/missing-zap-directory/no.log"));
+    ZapStr *name = str(ZAP_LOG_TEXT("INFO"));
+    ZapLogHandler *handler = zap_logging_null_handler();
+    int64_t word = (int64_t)(intptr_t)handler;
+    ZapList handlers = {1, &word};
+    zap_logging_basic_config(2, 0, name, NULL, NULL, NULL, NULL, 0, 2, &handlers, 1, style);
+    assert(zap_logging_get_level() == 20);
+    assert(g_log_root.handlers && g_log_root.handlers->handler == handler);
+    zap_logging_basic_config(1, 50, NULL, NULL, NULL, filename, NULL, 1, 2, NULL, 0, style);
+    assert(zap_logging_get_level() == 20); /* no-op entirely, including validation */
+    if (setjmp(caught) == 0) {
+        zap_logging_basic_config(1, 50, NULL, NULL, NULL, filename, NULL, 1, 2, NULL, 1, style);
+        abort();
+    }
+    assert(zap_logging_get_level() == 20 && !zap_logging_handler_closed(handler));
+    if (setjmp(caught) == 0) {
+        zap_logging_basic_config(1, 50, NULL, NULL, NULL, filename, NULL, 0, 2, NULL, 1, style);
+        abort();
+    }
+    assert(!zap_logging_handler_closed(handler));
+    zap_logging_basic_config(1, 10, NULL, NULL, NULL, NULL, NULL, 1, 1, NULL, 1, style);
+    assert(zap_logging_handler_closed(handler) && zap_logging_get_level() == 10);
+    free(style);
+    free(filename);
+    free(name);
 }
 
 static void test_callback_plan(void) {
@@ -479,7 +580,9 @@ int main(void) {
     test_message_formatting();
     test_named_loggers();
     test_handlers();
+    test_concurrent_rotation();
     test_records_and_filters();
+    test_basic_config();
     test_callback_plan();
     return 0;
 }

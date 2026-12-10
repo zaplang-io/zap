@@ -101,6 +101,40 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         return Some(object_type(result));
     }
+    if method == "basicConfig" {
+        let level = args.first().map(|a| checker.infer(&a.value));
+        let mut types = [
+            if level == Some(Ty::Str) {
+                Ty::Str
+            } else {
+                Ty::Int64
+            },
+            Ty::Str,
+            Ty::Str,
+            Ty::Str,
+            Ty::Str,
+            Ty::Int64,
+            Ty::List(Box::new(handler_ty())),
+            Ty::Bool,
+            Ty::Str,
+        ];
+        for (arg, ty) in args.iter().zip(&mut types).take(7) {
+            if matches!(arg.value, Expr::None(_)) {
+                *ty = Ty::Optional(Box::new(ty.clone()));
+            }
+        }
+        if let Some(Arg {
+            value: Expr::List(elements, _),
+            ..
+        }) = args.get(6)
+        {
+            if elements.is_empty() {
+                types[6] = checker.infer(&args[6].value);
+            }
+        }
+        expect_typed_args(checker, "logging", method, args, 0, &types, span);
+        return Some(Ty::Unit);
+    }
     if method == "getLogger" {
         expect_typed_args(
             checker,
@@ -131,6 +165,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             object_type(RECORD),
         ),
         "setUtc" => (1, &[Ty::Bool], Ty::Unit),
+        "shutdown" => (0, &[], Ty::Unit),
         "StreamHandler" => (0, &[Ty::Int64], handler_ty()),
         "FileHandler" => (1, &[Ty::Str, Ty::Str], handler_ty()),
         "RotatingFileHandler" => (1, &[Ty::Str, Ty::Str, Ty::Int64, Ty::Int64], handler_ty()),
@@ -375,6 +410,8 @@ pub(crate) fn check_handler_method(
     let filter = [object_type(FILTER)];
     let formatter = [object_type(FORMATTER)];
     let (types, result): (&[Ty], Ty) = match method {
+        "addFilter" | "removeFilter" => (&filter, Ty::Unit),
+        "setFormatter" => (&formatter, Ty::Unit),
         "setLevel"
             if args
                 .first()

@@ -1,3 +1,11 @@
+configured!
+second call ignored!
+forced.
+True
+conflicting arguments
+still configured.
+could not open file
+file configured
 [DEBUG] starting
 [INFO] hello
 [WARNING] careful
@@ -43,7 +51,7 @@ jkl
 False
 service.db:030 sample.zap:42 read sample
 True False
-service.db:030 logging_format.zap:118 main redacted
+service.db:030 logging_format.zap:174 main redacted
 invalid style
 custom callback redacted report 42
 report %d R2

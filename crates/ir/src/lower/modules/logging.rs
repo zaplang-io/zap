@@ -83,6 +83,9 @@ fn lower(
         let logger = null(lowerer);
         return emit(lowerer, logger, method, args, level, required).map(Some);
     }
+    if method == "basicConfig" {
+        return lower_basic_config(lowerer, args).map(Some);
+    }
     if matches!(method, "set_level" | "setLevel") {
         let (level, ty) = lowerer.expr(&args[0].value)?;
         return Ok(Some(if ty == Ty::Ptr {
@@ -128,6 +131,7 @@ fn lower(
                 false,
             )
         }
+        "shutdown" => call_void(lowerer, "zap_logging_shutdown", a, false),
         "setUtc" => call_void(lowerer, "zap_logging_set_utc", a, false),
         "StreamHandler" => {
             if a.is_empty() {
@@ -911,4 +915,58 @@ fn call_record_method(
     lowerer.set_term(Term::Br(done));
     lowerer.position(done);
     Ok((lowerer.load(slot, result), result))
+}
+
+fn lower_basic_config(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let mut values = Vec::with_capacity(12);
+    let has = |index: usize| {
+        args.get(index)
+            .filter(|a| !matches!(a.value, ast::Expr::None(_)))
+    };
+    let mut level_kind = 0;
+    let mut level_number = lowerer.iconst(Ty::I64, 0);
+    let mut level_name = null(lowerer);
+    if let Some(a) = has(0) {
+        let (value, ty) = lowerer.expr(&a.value)?;
+        if ty == Ty::Ptr {
+            level_kind = 2;
+            level_name = value;
+        } else {
+            level_kind = 1;
+            level_number = lowerer.coerce(value, ty, Ty::I64);
+        }
+    }
+    values.extend([
+        lowerer.iconst(Ty::I64, level_kind),
+        level_number,
+        level_name,
+    ]);
+    for index in 1..=4 {
+        values.push(match has(index) {
+            Some(a) => lowerer.expr(&a.value)?.0,
+            None => null(lowerer),
+        });
+    }
+    let has_stream = lowerer.iconst(Ty::I64, i64::from(has(5).is_some()));
+    let stream = match has(5) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => lowerer.iconst(Ty::I64, 2),
+    };
+    values.extend([has_stream, stream]);
+    values.push(match has(6) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => null(lowerer),
+    });
+    values.push(match has(7) {
+        Some(a) => {
+            let (value, ty) = lowerer.expr(&a.value)?;
+            lowerer.coerce(value, ty, Ty::I64)
+        }
+        None => lowerer.iconst(Ty::I64, 0),
+    });
+    values.push(match has(8) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => lowerer.strconst("%"),
+    });
+    Ok(call_void(lowerer, "zap_logging_basic_config", values, true))
 }

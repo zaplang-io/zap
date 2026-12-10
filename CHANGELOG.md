@@ -46,6 +46,8 @@ The time parity update (#1881) adds CPU and performance clocks, target clock
 IDs and metadata, and Python-style calendar conversion and formatting. Invalid
 sleep lengths and overflowing duration conversions now raise typed errors.
 
+See the [added](changelog.d/1897.added.md) and [fixed](changelog.d/1897.fixed.md) logging fragments for #1897.
+
 ### Added
 
 - **`statistics` — descriptive statistics over scalar lists** (#980, D-0243,

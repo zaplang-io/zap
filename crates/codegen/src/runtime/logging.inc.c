@@ -317,7 +317,7 @@ static int64_t zap_log_effective_level(const ZapLogger *logger) {
 }
 
 static int zap_log_enabled(const ZapLogger *logger, int64_t level) {
-    return !logger->disabled && level > g_log_disable && level >= zap_log_effective_level(logger);
+    return !logger->disabled && level > 0 && level > g_log_disable && level >= zap_log_effective_level(logger);
 }
 
 void zap_logging_logger_set_level(void *logger, int64_t level) {
@@ -776,6 +776,7 @@ void zap_logging_set_stream(int64_t fd) {
     }
     zap_np_lock(&g_log_mu);
     g_log_fd = (int)fd;
+    zap_log_enable_default();
     zap_np_unlock(&g_log_mu);
 }
 
@@ -789,6 +790,7 @@ void zap_logging_set_format_fields(void *fmt_, void *fields) {
     zap_np_lock(&g_log_mu);
     zap_log_free(g_log_fmt);
     g_log_fmt = copy;
+    zap_log_enable_default();
     zap_np_unlock(&g_log_mu);
 }
 
@@ -1132,7 +1134,12 @@ void zap_logging_handler_set_format(void *handler_, void *format) {
     if (!zap_log_format(NULL, fmt, NULL, NULL, (ZapLogMapping){0}, NULL)) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.Handler.setFormat", "invalid logging format");
     }
-    zap_log_set_text(&handler->format, fmt);
+    ZapLogText copy = zap_log_copy(fmt);
+    zap_np_lock(&g_log_mu);
+    zap_log_free(handler->format);
+    handler->format = copy;
+    handler->formatter = NULL;
+    zap_np_unlock(&g_log_mu);
 }
 
 void zap_logging_handler_set_name(void *handler_, void *name) {
@@ -1523,6 +1530,101 @@ static int zap_log_apply_filters(const ZapLogFilterLink *filters, ZapLogRecordVi
         if (filter->replacement.data) record->message = filter->replacement;
     }
     return 1;
+}
+
+static void zap_log_clear_root(void) {
+    ZapLogHandlerLink *next = g_log_root.handlers;
+    g_log_root.handlers = NULL;
+    while (next) {
+        ZapLogHandlerLink *link = next;
+        next = link->next;
+        if (link == &g_log_legacy_link) {
+            link->next = NULL;
+        } else {
+            zap_log_close(link->handler);
+            free(link);
+        }
+    }
+}
+
+void zap_logging_basic_config(int64_t level_kind, int64_t level, void *level_name,
+                               void *format_, void *datefmt_, void *filename_, void *filemode_,
+                               int64_t has_stream, int64_t fd, void *handlers_,
+                               int64_t force, void *style_) {
+    zap_np_lock(&g_log_mu);
+    if (g_log_root.handlers && !force) {
+        zap_np_unlock(&g_log_mu);
+        return;
+    }
+    ZapLogText format = format_ ? zap_log_text(format_) : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
+    if (!format.len) format = ZAP_LOG_TEXT("%(message)s");
+    ZapLogText datefmt = zap_log_text(datefmt_);
+    ZapLogText mode = filemode_ ? zap_log_text(filemode_) : ZAP_LOG_TEXT("a");
+    ZapLogText filename = zap_log_text(filename_);
+    const ZapList *handlers = handlers_;
+    const char *error = NULL;
+    if ((has_stream && filename_) || (handlers && (has_stream || filename_))) {
+        error = "stream, filename, and handlers are mutually exclusive";
+    } else if (!zap_log_valid_fd(fd)) {
+        error = "descriptor is outside the native int range";
+    } else if (!zap_log_equal(zap_log_text(style_), ZAP_LOG_TEXT("%")) ||
+               !zap_log_format(NULL, format, NULL, NULL, (ZapLogMapping){0}, NULL) ||
+               (datefmt.len && memchr(datefmt.data, 0, datefmt.len))) {
+        error = "invalid percent format, datefmt, or style";
+    } else if (filename_ && ((filename.len && memchr(filename.data, 0, filename.len)) ||
+               (!zap_log_equal(mode, ZAP_LOG_TEXT("a")) && !zap_log_equal(mode, ZAP_LOG_TEXT("w"))))) {
+        error = "invalid filename or file mode";
+    } else if (level_kind == 2 && !zap_log_level_number(zap_log_text(level_name), &level)) {
+        error = "unknown level name";
+    }
+    for (int64_t i = 0; !error && handlers && i < handlers->len; ++i) {
+        if (!handlers->data[i]) error = "handlers must contain initialized Handler values";
+    }
+    if (error) {
+        zap_np_unlock(&g_log_mu);
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.basicConfig", error);
+    }
+
+    /* Open before replacing the root links. Every failure leaves the preceding
+     * handlers and level usable, even when force=True. */
+    ZapLogHandler *handler = NULL;
+    if (filename_) {
+        ZapLogText path = zap_log_copy(filename);
+        FILE *file = zap_log_open(path.data, *mode.data == 'a');
+        if (!file) {
+            int err = errno;
+            zap_log_free(path);
+            zap_np_unlock(&g_log_mu);
+            zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "logging.basicConfig", strerror(err));
+        }
+        handler = zap_log_new_handler(ZAP_LOG_FILE);
+        handler->file = file;
+        handler->path = path;
+    } else if (!handlers) {
+        handler = zap_log_new_handler(ZAP_LOG_STREAM);
+        handler->fd = (int)fd;
+    }
+    if (force) zap_log_clear_root();
+    if (level_kind) g_log_root.level = level;
+
+    /* A handler with its own formatter keeps that formatter. */
+    ZapLogFormatter *formatter = NULL;
+    for (int64_t i = 0; handler || (handlers && i < handlers->len); ++i) {
+        ZapLogHandler *output = handler ? handler : (ZapLogHandler *)(intptr_t)handlers->data[i];
+        if (handler) zap_log_register_handler(handler);
+        if (!output->format.data && !output->formatter) {
+            if (!formatter) {
+                formatter = malloc(sizeof *formatter);
+                if (!formatter) { perror("zap: malloc"); abort(); }
+                int uses_time = (zap_log_format(NULL, format, NULL, NULL, (ZapLogMapping){0}, NULL) & 4) != 0;
+                *formatter = (ZapLogFormatter){zap_log_copy(format), zap_log_copy(datefmt), -1, uses_time, 0};
+            }
+            output->formatter = formatter;
+        }
+        zap_log_add_handler(&g_log_root, output);
+        handler = NULL;
+    }
+    zap_np_unlock(&g_log_mu);
 }
 
 /* Represent substitution values as they were evaluated, without invoking a

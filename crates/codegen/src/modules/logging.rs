@@ -101,6 +101,25 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_logging_get_level", &[], Some(i.into()));
     cg.declare_rt("zap_logging_set_stream", &[i.into()], None);
     cg.declare_rt("zap_logging_set_format_fields", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_logging_shutdown", &[], None);
+    cg.declare_rt(
+        "zap_logging_basic_config",
+        &[
+            i.into(),
+            i.into(),
+            p.into(),
+            p.into(),
+            p.into(),
+            p.into(),
+            p.into(),
+            i.into(),
+            i.into(),
+            p.into(),
+            i.into(),
+            p.into(),
+        ],
+        None,
+    );
     cg.declare_rt("zap_logging_set_utc", &[i.into()], None);
     cg.declare_rt(
         "zap_logging_formatter",

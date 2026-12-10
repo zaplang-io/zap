@@ -1,7 +1,51 @@
 # Golden fixture: logging — configurable line format + stream redirect
 # (ticket #101). Output is directed to stdout (sys.stdout_fd()) so the exact
 # formatted lines and print ordering are compared through a pipe.
+def basic_logging():
+    auto named = logging.getLogger("bootstrap")
+    named.debug("named logger must not configure root")
+    auto h = logging.StreamHandler(sys.stdout_fd())
+    logging.basicConfig(handlers=[h], level="DEBUG", format="%(message)s!")
+    logging.debug("configured")
+    logging.basicConfig(level=logging.ERROR, format="%(message)s?")
+    logging.debug("second call ignored")
+    logging.basicConfig(
+        force=True,
+        level=logging.INFO,
+        stream=sys.stdout_fd(),
+        format="%(message)s.",
+    )
+    logging.debug("filtered after force")
+    logging.info("forced")
+    print(h.isClosed())
+    try:
+        logging.basicConfig(filename="out.log", stream=sys.stdout_fd(), force=True)
+        print("accepted conflicting arguments")
+    except ValueError:
+        print("conflicting arguments")
+    logging.info("still configured")
+    auto fd, path = fs.mkstemp()
+    io.close_fd(fd)
+    try:
+        logging.basicConfig(force=True, filename=path + "/missing")
+        print("accepted an invalid path")
+    except OSError:
+        print("could not open file")
+    logging.basicConfig(
+        force=True,
+        filename=path,
+        filemode="w",
+        format="%(message)s",
+        datefmt="%H:%M",
+    )
+    logging.warning("file configured")
+    logging.shutdown()
+    print(fs.read_file(path), end="")
+    os.remove(path)
+    logging.basicConfig(force=True, handlers=[])
+
 def main():
+    basic_logging()
     logging.set_stream(sys.stdout_fd())
     logging.set_level(logging.DEBUG)
     logging.set_format("[%(levelname)s] %(message)s")

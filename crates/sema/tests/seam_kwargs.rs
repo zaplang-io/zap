@@ -1068,6 +1068,22 @@ fn logging_extension_callbacks_have_nominal_record_signatures() {
     }
 }
 
+#[test]
+fn logging_basic_config_is_keyword_only_and_typed() {
+    assert_ok(&prog(
+        "    logging.basicConfig()\n    logging.basicConfig(force=True, style=\"%\", datefmt=\"%H:%M\", filename=\"app.log\", level=\"INFO\")\n    logging.basicConfig(handlers=[logging.NullHandler()], level=10)\n    logging.basicConfig(handlers=[])\n    logging.shutdown()\n",
+    ));
+    assert_code(&prog("    logging.basicConfig(30)\n"), "ZAP4025");
+    assert_code(
+        &prog("    logging.basicConfig(stream=sys.stdout())\n"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    logging.basicConfig(level=30.0)\n"), "ZAP4022");
+    assert_code(&prog("    logging.basicConfig(handlers=[2])\n"), "ZAP4022");
+    assert_code(&prog("    logging.basicConfig(force=1)\n"), "ZAP4022");
+    assert_code(&prog("    logging.basicConfig(timeout=1)\n"), "ZAP4023");
+}
+
 // ---------------------------------------------------------------------------
 // crypto — KDFs / AEAD with their documented trailing optionals (dklen, salt,
 // info, aad). The highest-value footgun: a typo'd `dklen`/`iterations` was

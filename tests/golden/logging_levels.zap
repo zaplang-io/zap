@@ -8,6 +8,9 @@ struct SideEffect:
 # (no timestamp, deterministic). The log lines are asserted via the `.stderr`
 # companion; stdout carries only the final `get_level()` readback.
 def main():
+    logging.debug("implicit configuration despite being disabled")
+    logging.basicConfig(level=logging.DEBUG)
+    logging.debug("later configuration was ignored")
     logging.set_level(logging.DEBUG)
     logging.debug("d1")
     logging.info("i1")
