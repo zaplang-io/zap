@@ -1,7 +1,6 @@
 # Golden fixture: logging — configurable line format + stream redirect
 # (ticket #101). Output is directed to stdout (sys.stdout_fd()) so the exact
-# formatted lines are compared directly; no `print()` is mixed in (print uses
-# buffered stdio, logging writes raw, so they must not share a stream here).
+# formatted lines and print ordering are compared through a pipe.
 def main():
     logging.set_stream(sys.stdout_fd())
     logging.set_level(logging.DEBUG)
@@ -20,3 +19,13 @@ def main():
         except ValueError:
             print("invalid format")
     logging.warning("previous format retained")
+    print("before")
+    logging.warning("middle")
+    print("after")
+    for fd in [-1, 4294967297]:
+        try:
+            logging.set_stream(fd)
+            print("accepted invalid descriptor")
+        except ValueError:
+            print("invalid descriptor")
+    logging.warning("previous descriptor retained")

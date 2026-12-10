@@ -1,6 +1,10 @@
 #define _POSIX_C_SOURCE 200809L
+#define ZAP_PLATFORM_POSIX 1
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdint.h>
@@ -92,11 +96,74 @@ static void test_configuration(void) {
     g_log_fmt = (ZapLogText){0};
 }
 
+static void *drain_pipe(void *context) {
+    int fd = *(int *)context;
+    char data[4096];
+    size_t total = 0;
+    ssize_t got;
+    while ((got = read(fd, data, sizeof data)) > 0) {
+        for (ssize_t i = 0; i < got; ++i) assert(data[i] == 'x');
+        total += (size_t)got;
+    }
+    assert(got == 0 && total == 256 * 1024);
+    return NULL;
+}
+
+static void test_stream_errors(void) {
+    for (int64_t fd = -1; fd != 0; fd = fd < 0 ? INT64_C(4294967297) : 0) {
+        if (setjmp(caught) == 0) {
+            zap_logging_set_stream(fd);
+            abort();
+        }
+    }
+
+    int fds[2], errors[2];
+    assert(pipe(fds) == 0 && pipe(errors) == 0);
+    assert(close(fds[0]) == 0);
+    int saved_err = dup(STDERR_FILENO);
+    assert(saved_err >= 0 && dup2(errors[1], STDERR_FILENO) == STDERR_FILENO);
+    assert(close(errors[1]) == 0);
+    zap_logging_set_stream(fds[1]);
+    ZapStr *msg = str(ZAP_LOG_TEXT("broken"));
+    zap_logging_log(30, msg);  /* A broken pipe must not deliver SIGPIPE. */
+    assert(close(fds[1]) == 0);
+    zap_logging_log(30, msg);  /* A closed descriptor also reports one error. */
+    free(msg);
+    assert(dup2(saved_err, STDERR_FILENO) == STDERR_FILENO);
+    assert(close(saved_err) == 0);
+    char data[256] = {0};
+    assert(read(errors[0], data, sizeof data - 1) > 0);
+    char *first = strstr(data, "--- Logging error ---");
+    assert(first);
+    char *second = strstr(first + 1, "--- Logging error ---");
+    assert(second && !strstr(second + 1, "--- Logging error ---"));
+    assert(close(errors[0]) == 0);
+}
+
+static void test_nonblocking_stream(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    int flags = fcntl(fds[1], F_GETFL);
+    assert(flags >= 0 && fcntl(fds[1], F_SETFL, flags | O_NONBLOCK) == 0);
+    char *data = malloc(256 * 1024);
+    assert(data);
+    memset(data, 'x', 256 * 1024);
+    pthread_t reader;
+    assert(pthread_create(&reader, NULL, drain_pipe, &fds[0]) == 0);
+    assert(zap_log_write(fds[1], data, 256 * 1024, NULL) == 0);
+    free(data);
+    assert(close(fds[1]) == 0);
+    assert(pthread_join(reader, NULL) == 0);
+    assert(close(fds[0]) == 0);
+}
+
 int main(void) {
     ZapSB text = {0};
     zap_sb_addc(&text, "logging");
     free(text.p);
     test_formats();
     test_configuration();
+    test_stream_errors();
+    test_nonblocking_stream();
     return 0;
 }

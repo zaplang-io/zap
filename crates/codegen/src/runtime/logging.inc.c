@@ -38,6 +38,10 @@ static void zap_sb_add(ZapSB *b, const char *s, size_t n) {
 
 static void zap_sb_addc(ZapSB *b, const char *s) { zap_sb_add(b, s, strlen(s)); }
 
+#if defined(ZAP_PLATFORM_POSIX)
+#include <poll.h>
+#endif
+
 typedef struct {
     const char *data;
     size_t len;
@@ -224,6 +228,10 @@ int64_t zap_logging_get_level(void) {
 }
 
 void zap_logging_set_stream(int64_t fd) {
+    if (fd < 0 || fd > INT_MAX) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.set_stream",
+                           "descriptor is outside the native int range");
+    }
     zap_np_lock(&g_log_mu);
     g_log_fd = (int)fd;
     zap_np_unlock(&g_log_mu);
@@ -242,6 +250,60 @@ void zap_logging_set_format(void *fmt_) {
     zap_np_unlock(&g_log_mu);
 }
 
+/* Scope SIGPIPE suppression to the worker doing this write. An already
+ * pending SIGPIPE belongs to the caller and must survive this operation. */
+static int zap_log_write(int fd, const char *data, size_t len, FILE *flush) {
+#if defined(ZAP_PLATFORM_POSIX)
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGPIPE);
+    int mask_error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    if (mask_error) return mask_error;
+    int was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+#endif
+    int error = 0;
+    if (flush && fflush(flush) != 0) error = errno;
+    size_t off = 0;
+    while (!error && off < len) {
+        size_t chunk = len - off;
+        if (chunk > INT_MAX) chunk = INT_MAX;
+        ssize_t wrote = write(fd, data + off, chunk);
+        if (wrote > 0) {
+            off += (size_t)wrote;
+            continue;
+        }
+        if (wrote == 0) {
+            error = EIO;
+            break;
+        }
+        if (errno == EINTR) continue;
+#if defined(ZAP_PLATFORM_POSIX)
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            struct pollfd p = {.fd = fd, .events = POLLOUT};
+            int ready;
+            do { ready = poll(&p, 1, -1); } while (ready < 0 && errno == EINTR);
+            if (ready > 0) continue;
+        }
+#endif
+        error = errno;
+    }
+#if defined(ZAP_PLATFORM_POSIX)
+    if (error == EPIPE && !was_pending && sigpending(&pending) == 0 &&
+        sigismember(&pending, SIGPIPE)) {
+        int signal_number;
+        sigwait(&blocked, &signal_number);
+    }
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+#endif
+    return error;
+}
+
+static void zap_log_write_error(void) {
+    static const char message[] = "--- Logging error ---\n";
+    /* A failure on stderr cannot be reported anywhere else. Do not recurse. */
+    (void)zap_log_write(2, message, sizeof(message) - 1, stderr);
+}
+
 void zap_logging_log(int64_t level, void *msg_) {
     zap_np_lock(&g_log_mu);
     if (level < g_log_level) {
@@ -253,13 +315,8 @@ void zap_logging_log(int64_t level, void *msg_) {
     zap_log_format(&line, fmt, level, zap_log_text(msg_));
     zap_sb_add(&line, "\n", 1);
 
-    size_t off = 0;
-    while (off < line.len) {
-        ssize_t wrote = write(g_log_fd, line.p + off, line.len - off);
-        if (wrote < 0 && errno == EINTR) continue;
-        if (wrote <= 0) break;
-        off += (size_t)wrote;
-    }
+    FILE *stdio_stream = g_log_fd == 1 ? stdout : g_log_fd == 2 ? stderr : NULL;
+    if (zap_log_write(g_log_fd, line.p, line.len, stdio_stream)) zap_log_write_error();
     free(line.p);
     zap_np_unlock(&g_log_mu);
 }
