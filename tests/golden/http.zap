@@ -850,7 +850,7 @@ def c15_serve(channel[int64] portch):
     net.close_conn(c)
     net.close_listener(l)
 
-def read_all(bytes conn) -> str:
+def read_all(net.Socket conn) -> str:
     # Read to EOF: the server sends `Connection: close`, so recv returns "" once
     # the whole response has arrived, independent of how TCP split the bytes.
     auto acc = ""

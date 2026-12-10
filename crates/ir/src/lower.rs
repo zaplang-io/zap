@@ -3213,6 +3213,14 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             "str" => Ok(Ty::Ptr),
             "bytes" => Ok(Ty::Bytes),
             "bytearray" => Ok(Ty::ByteArray),
+            // The opaque `net` socket handles (#1977) are a sema-only distinction
+            // (net.Socket / net.Listener); at the IR level they are the one GC
+            // pointer word the `net` lowering facet already emits as `Ty::Bytes`.
+            // A written annotation such as `list[net.Socket]` or `net.Listener l`
+            // resolves here, so it must map to the same `Ty::Bytes` the inferred
+            // (`auto`) form produces (otherwise a `list[net.Socket]` element kind
+            // would reject with ZAP6001).
+            "net.Socket" | "net.Listener" => Ok(Ty::Bytes),
             "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the

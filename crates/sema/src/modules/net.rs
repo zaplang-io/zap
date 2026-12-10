@@ -38,9 +38,18 @@ enum P {
     Socket,
     /// A listening socket handle (`net.Listener`).
     Listener,
-    /// Either socket handle (`close_conn` / `close_listener` / `port` /
-    /// the deadline setters accept a connection or a listener).
+    /// Either socket handle (`close_conn` / `close_listener` / `port` accept a
+    /// connection or a listener — but a plaintext one only).
     AnySock,
+    /// A connection handle of EITHER transport — a plaintext `net.Socket`/
+    /// `net.Listener` or a TLS handle (still typed `bytes`). Used only by the
+    /// read-timeout / read-deadline / deadline setters, which the runtime routes
+    /// through `zap_conn_*` (it dispatches on the shared `kind` tag), so they are
+    /// deliberately cross-transport — unlike `recv`/`send`/`close_conn`/`port`,
+    /// which are plaintext-only and reject a TLS handle (#1978). `bytes` is
+    /// accepted because `tls` handles are not yet a distinct type (see
+    /// decisions/stdlib/1977-net-typed-handles.md).
+    Conn,
     /// A text argument — host / path / name / IP / family / multicast group.
     Text,
     /// A payload: `str` or `bytes`/`bytearray` (binary data is wrapped with
@@ -68,6 +77,7 @@ impl P {
             P::Socket => matches!(t, Ty::NetHandle(NetHandleKind::Socket)),
             P::Listener => matches!(t, Ty::NetHandle(NetHandleKind::Listener)),
             P::AnySock => matches!(t, Ty::NetHandle(_)),
+            P::Conn => matches!(t, Ty::NetHandle(_) | Ty::Bytes | Ty::BytesView),
             P::Text => matches!(t, Ty::Str | Ty::StrView),
             P::Data => matches!(
                 t,
@@ -85,6 +95,7 @@ impl P {
             P::Socket => "a net.Socket connection handle",
             P::Listener => "a net.Listener handle",
             P::AnySock => "a net.Socket or net.Listener handle",
+            P::Conn => "a connection handle (net.Socket or a TLS connection)",
             P::Text => "a str",
             P::Data => "a str or bytes payload",
             P::Packed => "packed bytes",
@@ -176,9 +187,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[AnySock]);
             Ty::Int64
         }
-        // Deadline / timeout setters act on a connection or listener handle.
+        // Deadline / timeout setters act on a connection of EITHER transport: the
+        // runtime routes them through `zap_conn_*`, which dispatches on the shared
+        // `kind` tag, so a TLS handle is valid here (unlike recv/send/close/port).
         "set_deadline_ns" | "set_read_timeout" | "set_read_deadline" => {
-            check_sig(checker, method, args, span, &[AnySock, Int]);
+            check_sig(checker, method, args, span, &[Conn, Int]);
             Ty::Unit
         }
         // `close` is a reserved keyword (channel close); a socket close is spelled

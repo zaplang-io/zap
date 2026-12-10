@@ -7,7 +7,7 @@
 # === case: net_absolute_deadline ===
 # Validate expired bounds before ready I/O, then clear and reuse the connection.
 
-def c0_peer(bytes listener, channel[int64] ready):
+def c0_peer(net.Listener listener, channel[int64] ready):
     auto socket = net.accept(listener)
     net.close_listener(listener)
     try:
@@ -71,7 +71,7 @@ def c0_main():
 def c1_main():
     auto listener = net.listen("127.0.0.1", 0)
     auto port = net.port(listener)
-    list[bytes] sockets = []
+    list[net.Socket] sockets = []
     auto timed_out = False
     try:
         for i in range(0, 512):
@@ -239,7 +239,7 @@ def fail_after(channel[int64] entered):
     raise ValueError("cancel I/O fixture")
 
 def reader(
-    bytes socket,
+    net.Socket socket,
     channel[int64] entered,
     Atomic[int64] cancelled,
     Atomic[int64] cleaned,
@@ -253,7 +253,7 @@ def reader(
         net.close_conn(socket)
         cleaned.add(1)
 
-def c5_peer(bytes listener, channel[int64] done):
+def c5_peer(net.Listener listener, channel[int64] done):
     auto socket = net.accept(listener)
     net.close_listener(listener)
     try:
@@ -298,7 +298,7 @@ def c5_main():
 # The peer reads one byte, then stops consuming. A payload larger than loopback
 # socket buffers must backpressure; one absolute budget bounds all partial writes.
 
-def c6_peer(bytes listener, channel[int64] release):
+def c6_peer(net.Listener listener, channel[int64] release):
     auto socket = net.accept(listener)
     net.close_listener(listener)
     try:
