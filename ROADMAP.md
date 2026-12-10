@@ -110,6 +110,10 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - **Later language features** — data-carrying enums + `match`, default/keyword
   args, `set` type, decorators/annotations (see `OPEN-QUESTIONS.md`).
 
+- Logging has typed emitters, named loggers, handler routing, and root
+  configuration, with typed callbacks for custom filters, formatters, and
+  handlers. [#1897](decisions/stdlib/1897-logging-parity.md)
+
 ## Phase 4 — Interop
 
 - **Python runtime interop** — embed CPython, marshal Zap ↔ Python, GIL

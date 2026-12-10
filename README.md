@@ -267,6 +267,22 @@ def main():
 merges already sorted inputs and accepts `key=` and `reverse=`.
 See the [heap parity decision](decisions/stdlib/1873-heap-parity.md).
 
+### Logging
+
+Configure the root once, then log under an explicit component name.
+
+```zap
+def main():
+    logging.basicConfig(level=logging.INFO)
+    auto log = logging.getLogger("app.db")
+    log.info("connected to %s", "primary")
+```
+
+The default root format includes the logger name. Attach stream, file,
+rotating, null, or callback handlers to a logger for separate outputs and
+thresholds. Filters and formatters can use typed Zap callbacks.
+See the [logging API and compatibility decisions](decisions/stdlib/1897-logging-parity.md).
+
 ### Time and clocks
 
 Use `time.perf_counter()` or `time.perf_counter_ns()` for elapsed time and

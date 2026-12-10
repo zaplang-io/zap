@@ -1,3 +1,62 @@
+configured!
+second call ignored!
+forced.
+True
+conflicting arguments
+still configured.
+could not open file
+file configured
 [DEBUG] starting
 [INFO] hello
 [WARNING] careful
+WARN    |     m|%
+bare
+invalid format
+invalid format
+invalid format
+invalid format
+invalid format
+invalid format
+previous format retained
+before
+middle
+after
+invalid descriptor
+invalid descriptor
+previous descriptor retained
+user ann failed 003 times (12.5%)
+ann  !
+raw % unchanged
+caught first
+ValueError: boom
+caught second
+ValueError: boom
+without exception detail
+root R1 done
+service.db service
+30 False
+10 True
+DEBUG:service.db.worker:inherited 1
+ERROR:service.db.worker:own level
+root root
+True True
+service.db.worker handler without newline
+False
+True True
+ghi
+def
+abc
+ghi
+jkl
+False
+service.db:030 sample.zap:42 read sample
+True False
+service.db:030 logging_format.zap:174 main redacted
+invalid style
+custom callback redacted report 42
+report %d R2
+nested callback
+sibling report 42 [R2]
+False
+True
+custom direct record

@@ -413,6 +413,21 @@ static void test_instances(void) {
     assert(zap_random_randint(a, 2, 2) == 2);
 }
 
+static void test_weibull_overflow(void) {
+    void *system = zap_random_new(1);
+    /* The fixed CSPRNG double has x in (0, 1). A tiny negative shape
+     * overflows while a tiny positive shape underflows. */
+    if (setjmp(caught) == 0) {
+        zap_random_weibullvariate(system, 1.0, -1e-6);
+        abort();
+    }
+    assert(exception == ZAP_EXC_OVERFLOW_ERROR);
+    assert(zap_random_weibullvariate(system, 1.0, 1e-6) == 0.0);
+    assert(zap_random_weibullvariate(system, 2.0, INFINITY) == 2.0);
+    assert(isnan(zap_random_weibullvariate(system, 1.0, NAN)));
+    assert(isinf(zap_random_weibullvariate(system, INFINITY, 1.0)));
+}
+
 int main(void) {
     test_randint_bounds();
     test_seed_and_snapshot();
@@ -420,6 +435,8 @@ int main(void) {
     test_sequence_index();
     test_sampling();
     test_distributions();
+    test_weibull_overflow();
+    entropy_calls = 0;
     test_instances();
     for (size_t i = 0; i < allocation_count; i++) free(allocations[i]);
     return 0;

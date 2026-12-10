@@ -318,6 +318,26 @@ CPython's [pure-Python fallback](https://github.com/python/cpython/blob/main/Lib
 uses `-1` as a literal upper bound, which makes the window empty for any valid
 `lo`. Pass `hi=None` or omit `hi` to select the length in either implementation.
 
+### `logging` (epic #1897)
+
+- Emitters take a `str` message. Substitutions support explicit arguments and
+  homogeneous scalar dictionaries. `exc_info` reports the active lexical
+  catch's exception type and message, with no traceback.
+- Substitution operands are not evaluated when the level is disabled: unlike
+  CPython, where a `logging.debug(msg, expensive())` call always evaluates
+  `expensive()` and only defers the `msg % args` formatting, Zap skips the
+  operand expressions entirely (so their side effects do not run) when the
+  record is filtered out. `msg`, `exc_info=`, and `extra=` are still evaluated
+  eagerly.
+- Stream destinations take integer descriptors. File handlers write UTF-8
+  bytes. Use an explicit component name with `getLogger`, and accessor
+  methods for handler names, terminators, and logger state.
+- Zap supports percent-style formatting, a per-formatter UTC switch, and
+  name-prefix filters. Typed Zap callbacks can filter, replace, format, and
+  emit records. See the
+  [logging decision](../decisions/stdlib/1897-logging-parity.md) for the
+  supported record fields and handler types.
+
 ### `math` (epic #1769; D-0234, decisions/stdlib/1773-math-domain-range.md, 1775-math-variadic-surface.md)
 
 Zap's `math` tracks CPython's `math` closely after the #1769 parity pass, with a

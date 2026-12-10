@@ -88,7 +88,8 @@ The module and both instance types provide `triangular(low=0, high=1, mode=None)
 `gammavariate(alpha, beta)`, `betavariate(alpha, beta)`, `paretovariate(alpha)`,
 `weibullvariate(alpha, beta)`, `vonmisesvariate(mu, kappa)`, and
 `binomialvariate(n=1, p=0.5)`. The exponential parameter is a rate. The gamma
-parameters are shape and scale. The Weibull parameters are scale and shape.
+parameters are shape and scale. The Weibull parameters are scale and shape. A finite power that exceeds
+float64 range raises `OverflowError` (#2391).
 These kernels use the selected generator. The two normal methods share a
 Box–Muller implementation without a cached variate. Gamma uses the
 Marsaglia–Tsang algorithm, and binomial sampling reduces dense cases using

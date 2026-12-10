@@ -147,6 +147,18 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
     }
 }
 
+/// Opaque logging types nameable in callback signatures and annotations.
+pub fn logging_handle_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "logging.Logger" => "$logging_logger",
+        "logging.Handler" => "$logging_handler",
+        "logging.Formatter" => "$logging_formatter",
+        "logging.Filter" => "$logging_filter",
+        "logging.LogRecord" => "$logging_record",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

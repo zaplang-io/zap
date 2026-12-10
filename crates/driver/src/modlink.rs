@@ -62,6 +62,7 @@ struct SrcModule {
     /// Mangle prefix for this module's top-level symbols (empty for the entry).
     prefix: String,
     file: String,
+    source: std::sync::Arc<str>,
     /// The package source root this module lives in — the directory its own
     /// sibling (`local`) imports resolve against. The entry's is its directory;
     /// a dependency module's is `<pkg_root>/<name>/src`.
@@ -103,6 +104,7 @@ struct ModuleFacts {
 pub struct Linked {
     pub module: Module,
     pub import_prefixes: HashMap<String, String>,
+    pub sources: Vec<zapc_sema::ModuleSource>,
 }
 
 /// Load the program rooted at `entry_path`, resolving dependency imports through
@@ -146,6 +148,15 @@ pub fn load_program_linked(
             Some(module) => Ok(Linked {
                 module,
                 import_prefixes: std::mem::take(&mut loader.entry_import_prefixes),
+                sources: loader
+                    .modules
+                    .iter()
+                    .map(|m| zapc_sema::ModuleSource {
+                        prefix: m.prefix.clone(),
+                        file: m.file.clone(),
+                        source: m.source.clone(),
+                    })
+                    .collect(),
             }),
             None => Err(Vec::new()),
         }
@@ -461,6 +472,7 @@ impl<'t> Loader<'t> {
             path: path.to_string(),
             prefix,
             file: file_label,
+            source: src.into(),
             src_root,
             ast,
             is_entry,

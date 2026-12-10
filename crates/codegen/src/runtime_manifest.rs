@@ -227,6 +227,16 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/logging.inc.c",
+        text: include_str!("runtime/logging.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "runtime/logging_dispatch.inc.c",
+        text: include_str!("runtime/logging_dispatch.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/logging_argparse.inc.c",
         text: include_str!("runtime/logging_argparse.inc.c"),
         in_tu: true,

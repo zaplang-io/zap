@@ -1566,7 +1566,9 @@ impl Mono<'_> {
                 // head so inference (unifying a bare `Queue[T]` function return
                 // against this annotated sink) and the later generic-instance
                 // renaming both key on the bare prelude name.
-                let name = zapc_syntax::seam::seam_generic_bare_type(name).unwrap_or(name.as_str());
+                let name = zapc_syntax::seam::seam_generic_bare_type(name)
+                    .or_else(|| zapc_syntax::seam::logging_handle_type(name))
+                    .unwrap_or(name.as_str());
                 if args.is_empty() {
                     // An associated-type projection `T.Out` (#1207) resolves to
                     // the concrete binding computed for this instance, before the
@@ -5759,6 +5761,13 @@ impl Mono<'_> {
             {
                 let string = self.named("str", Vec::new());
                 self.request("Optional", &[string]);
+            }
+            if variant == "getHandlerByName"
+                && matches!(self.types.type_at(span), Some(SemaTy::Optional(inner))
+                    if matches!(inner.as_ref(), SemaTy::Named(name) if name == "$logging_handler"))
+            {
+                let handler = self.named("$logging_handler", Vec::new());
+                self.request("Optional", &[handler]);
             }
             // Ordinary method call `recv.m(args)`.
             let (bexpr, bcty) = self.rewrite_expr(base, env, None)?;

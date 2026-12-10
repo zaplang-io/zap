@@ -16,6 +16,13 @@
    example (or a recorded gap) fails CI. Edits here run in CI's host (no-LLVM)
    job, so keep the grammar well-formed and in step with the parser.
 
+   Logging (#1897) uses qualified calls and ordinary method calls.
+   logging.basicConfig(level=logging.INFO) binds keyword-only configuration.
+   logger.info("connected to %s", host) uses the existing argument list,
+   with interpolation after the level check. Custom handlers and filters use
+   the existing func_type syntax with logging.LogRecord as a qualified type.
+   See decisions/stdlib/1897-logging-parity.md.
+
    RSA key-family/padding validation (#642, D-0102) is a stdlib runtime
    contract; it uses the existing call grammar and adds no productions.
 

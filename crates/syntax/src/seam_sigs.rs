@@ -358,15 +358,99 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("yaml", "load", &["s"]),
     ("yaml", "dump", &["v"]),
     // ---- logging (ticket #101): level-tagged record emitters ----
-    ("logging", "debug", &["msg"]),
-    ("logging", "info", &["msg"]),
-    ("logging", "warning", &["msg"]),
-    ("logging", "error", &["msg"]),
-    ("logging", "critical", &["msg"]),
-    ("logging", "log", &["level", "msg"]),
+    ("logging", "warn", &["msg", "exc_info", "extra"]),
+    ("logging", "fatal", &["msg", "exc_info", "extra"]),
+    ("logging", "setLevel", &["level"]),
+    ("logging", "disable", &["level"]),
+    ("logging", "getEffectiveLevel", &[]),
+    ("logging", "isEnabledFor", &["level"]),
+    ("logging", "is_enabled_for", &["level"]),
+    ("logging", "getLevelName", &["level"]),
+    ("logging", "addLevelName", &["level", "levelName"]),
+    ("logging", "getLevelNamesMapping", &[]),
+    ("logging", "debug", &["msg", "exc_info", "extra"]),
+    ("logging", "info", &["msg", "exc_info", "extra"]),
+    ("logging", "warning", &["msg", "exc_info", "extra"]),
+    ("logging", "error", &["msg", "exc_info", "extra"]),
+    ("logging", "critical", &["msg", "exc_info", "extra"]),
+    ("logging", "log", &["level", "msg", "exc_info", "extra"]),
+    ("logging", "exception", &["msg", "exc_info", "extra"]),
+    ("logging", "getLogger", &["name"]),
+    ("logging.Logger", "getName", &[]),
+    ("logging.Logger", "getParent", &[]),
+    ("logging.Logger", "getChild", &["suffix"]),
+    ("logging.Logger", "getChildren", &[]),
+    ("logging.Logger", "setPropagate", &["enabled"]),
+    ("logging.Logger", "setDisabled", &["disabled"]),
+    ("logging.Logger", "getPropagate", &[]),
+    ("logging.Logger", "getDisabled", &[]),
+    ("logging", "StreamHandler", &["stream"]),
+    ("logging", "FileHandler", &["filename", "mode"]),
+    (
+        "logging",
+        "RotatingFileHandler",
+        &["filename", "mode", "maxBytes", "backupCount"],
+    ),
+    ("logging", "NullHandler", &[]),
+    ("logging", "getHandlerByName", &["name"]),
+    ("logging", "getHandlerNames", &[]),
+    ("logging.Logger", "addHandler", &["handler"]),
+    ("logging.Logger", "removeHandler", &["handler"]),
+    ("logging.Logger", "hasHandlers", &[]),
+    ("logging.Handler", "setLevel", &["level"]),
+    ("logging.Handler", "setFormat", &["fmt"]),
+    ("logging.Handler", "setName", &["name"]),
+    ("logging.Handler", "getName", &[]),
+    ("logging.Handler", "setTerminator", &["terminator"]),
+    ("logging.Handler", "getTerminator", &[]),
+    ("logging.Handler", "isClosed", &[]),
+    ("logging.Handler", "flush", &[]),
+    ("logging.Handler", "close", &[]),
+    (
+        "logging",
+        "Formatter",
+        &["fmt", "datefmt", "style", "utc", "fields", "render"],
+    ),
+    ("logging", "Handler", &["emit"]),
+    (
+        "logging",
+        "LogRecord",
+        &["name", "level", "msg", "pathname", "lineno", "funcName"],
+    ),
+    (
+        "logging",
+        "Filter",
+        &["name", "replacement", "predicate", "transform"],
+    ),
+    ("logging", "setUtc", &["utc"]),
+    ("logging.Formatter", "format", &["record"]),
+    ("logging.Formatter", "formatTime", &["record"]),
+    ("logging.Formatter", "formatException", &["record"]),
+    ("logging.Formatter", "usesTime", &[]),
+    ("logging.Formatter", "setUtc", &["utc"]),
+    ("logging.Filter", "filter", &["record"]),
+    ("logging.LogRecord", "getMessage", &[]),
+    ("logging.LogRecord", "getName", &[]),
+    ("logging.LogRecord", "getLevel", &[]),
+    ("logging.LogRecord", "getField", &["name"]),
+    ("logging.LogRecord", "withMessage", &["message"]),
+    ("logging.Logger", "addFilter", &["filter"]),
+    ("logging.Logger", "removeFilter", &["filter"]),
+    ("logging.Handler", "addFilter", &["filter"]),
+    ("logging.Handler", "removeFilter", &["filter"]),
+    ("logging.Handler", "setFormatter", &["formatter"]),
+    (
+        "logging",
+        "basicConfig",
+        &[
+            "level", "format", "datefmt", "filename", "filemode", "stream", "handlers", "force",
+            "style",
+        ],
+    ),
+    ("logging", "shutdown", &[]),
     ("logging", "set_level", &["level"]),
     ("logging", "set_stream", &["stream"]),
-    ("logging", "set_format", &["fmt"]),
+    ("logging", "set_format", &["fmt", "fields"]),
     ("crypto", "md5", &["data"]),
     ("crypto", "sha1", &["data"]),
     ("crypto", "sha224", &["data"]),
@@ -1149,6 +1233,45 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("bytes", "hex", "sep", SeamDefault::Omitted),
     ("bytearray", "hex", "sep", SeamDefault::Omitted),
     ("bytesview", "hex", "sep", SeamDefault::Omitted),
+    (
+        "logging",
+        "RotatingFileHandler",
+        "mode",
+        SeamDefault::Str("a"),
+    ),
+    (
+        "logging",
+        "RotatingFileHandler",
+        "maxBytes",
+        SeamDefault::Int("0"),
+    ),
+    ("logging", "basicConfig", "level", SeamDefault::None),
+    ("logging", "basicConfig", "format", SeamDefault::None),
+    ("logging", "basicConfig", "datefmt", SeamDefault::None),
+    ("logging", "basicConfig", "filename", SeamDefault::None),
+    ("logging", "basicConfig", "filemode", SeamDefault::Str("a")),
+    ("logging", "basicConfig", "stream", SeamDefault::None),
+    ("logging", "basicConfig", "handlers", SeamDefault::None),
+    ("logging", "basicConfig", "force", SeamDefault::Bool(false)),
+    ("logging", "Formatter", "fmt", SeamDefault::Str("")),
+    ("logging", "Formatter", "datefmt", SeamDefault::Str("")),
+    ("logging", "Formatter", "style", SeamDefault::Str("%")),
+    ("logging", "LogRecord", "pathname", SeamDefault::Str("")),
+    ("logging", "LogRecord", "lineno", SeamDefault::Int("0")),
+    ("logging", "Filter", "name", SeamDefault::Str("")),
+    ("logging", "Filter", "replacement", SeamDefault::None),
+    ("logging", "Filter", "predicate", SeamDefault::None),
+    ("logging", "Formatter", "utc", SeamDefault::None),
+    ("logging", "Formatter", "fields", SeamDefault::None),
+    ("logging", "warn", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "fatal", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "debug", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "info", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "warning", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "error", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "critical", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "log", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "exception", "exc_info", SeamDefault::Bool(true)),
     // `argparse.ArgumentParser(prog="", description="")` (#997, D-0238): both
     // optional, so `prog` must default when a caller supplies only
     // `description=` by keyword (`description` is trailing, filled in lowering).
@@ -1301,7 +1424,7 @@ pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
         ("random", "sample" | "choices") => Some(2),
-        ("heap", "merge") => Some(0),
+        ("heap", "merge") | ("logging", "basicConfig") => Some(0),
         (
             "bisect",
             "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",
@@ -1338,12 +1461,44 @@ pub fn random_has_generator_overload(method: &str) -> bool {
     matches!(method, "random" | "uniform" | "choice" | "shuffle")
 }
 
+/// Fixed level and number of required positional slots in an emitter.
+pub fn logging_emitter(method: &str) -> Option<(Option<i64>, usize)> {
+    let level = match method {
+        "debug" => 10,
+        "info" => 20,
+        "warning" | "warn" => 30,
+        "error" | "exception" => 40,
+        "critical" | "fatal" => 50,
+        "log" => return Some((None, 2)),
+        _ => return None,
+    };
+    Some((Some(level), 1))
+}
+
+/// Keep the required positional prefix and the keywords for the common
+/// seam binder. Overflow positionals are interpolation values.
+pub fn split_logging_args(
+    args: &[crate::ast::Arg],
+    required: usize,
+) -> (Vec<crate::ast::Arg>, Vec<crate::ast::Arg>) {
+    let mut position = 0;
+    args.iter().cloned().partition(|arg| {
+        if arg.name.is_some() {
+            true
+        } else {
+            position += 1;
+            position <= required
+        }
+    })
+}
+
 /// A module signature the shared binder can select without checking types.
 pub fn unambiguous_seam_method_params(
     module: &str,
     method: &str,
 ) -> Option<&'static [&'static str]> {
     if (module == "random" && random_has_generator_overload(method))
+        || (module == "logging" && logging_emitter(method).is_some())
         || (module, method) == ("heap", "merge")
     {
         return None;

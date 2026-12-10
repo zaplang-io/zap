@@ -35,7 +35,7 @@ leave alone): `zap_ctx_win_x64.c`, `zap_win_a3.c`, `zap_np_iocp.{c,h}`, `zapfft.
   type descriptors) **plus** the `#include` list that pulls in every fragment.
 - `runtime/` — one `.inc.c` per stdlib module body, lifted out of `zaprt.c`:
   `array`, `str`, `os_fs`, `crypto`, `bytes`, `time_datetime`, `math_random`,
-  `json`, `xml`, `url`, `collections`, `logging_argparse`, `csv`, `yaml`, `zlib`,
+  `json`, `xml`, `url`, `collections`, `logging`, `logging_dispatch`, `logging_argparse`, `csv`, `yaml`, `zlib`,
   `sync`, `net_http`, `tls`, `crypto_jose`, `threading`, `profile`, plus the core
   fragments `gc.inc.c`, `race.inc.c`, and `any.inc.c` (the `Any` type's descriptor
   substrate — inline-scalar / none / boxed-pair leaf descriptors and

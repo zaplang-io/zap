@@ -76,7 +76,7 @@ mod http;
 mod io;
 mod json;
 mod linalg;
-mod logging;
+pub(super) mod logging;
 mod math;
 mod net;
 mod os;
@@ -237,7 +237,7 @@ pub(crate) fn check_builtin_module_call(
                 params,
                 args,
                 span,
-                matches!(module, "os" | "fs"),
+                matches!(module, "os" | "fs" | "logging"),
             );
             &bound[..]
         }

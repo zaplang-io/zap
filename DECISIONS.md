@@ -41,6 +41,7 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 |---|---|---|
 | [#1814](decisions/stdlib/1814-random-parity.md) | Python-style random calls and instances, typed PCG64 overloads, and value-safe selection | D-0056, D-0133, D-0189 |
 | [#1881](decisions/stdlib/1881-time-parity.md) | Time clocks, sleep validation, durations, and calendar parity | D-0056 |
+| [#1897](decisions/stdlib/1897-logging-parity.md) | Typed logging, logger hierarchy, handlers, records, and configuration | D-0056 |
 | [#1923](decisions/stdlib/1923-base64-parity.md) | Base-N codecs, decoder validation, and typed input errors | D-0056, D-0133 |
 | [#1931](decisions/lang/1931-binary-hex-methods.md) | hex methods and whitespace-aware binary constructors | D-0056 |
 | [#1932](decisions/stdlib/1932-hex-separators-and-buffers.md) | grouped hex encoding and bytes-like inputs for the hex codecs and crypto aliases | D-0056, D-0133 |

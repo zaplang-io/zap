@@ -942,6 +942,148 @@ fn logging_positional_unchanged() {
     assert_ok(&prog("    logging.log(2, \"hello\")\n"));
 }
 
+#[test]
+fn logging_rejects_arguments_that_do_not_match_the_native_abi() {
+    for method in ["debug", "info", "warning", "error", "critical"] {
+        for value in ["42", "3.0", "[1, 2]", "None", "optional"] {
+            for (keyword, diagnostic) in [("", "ZAP4021"), ("msg=", "ZAP4022")] {
+                assert_code(
+                    &prog(&format!(
+                        "    Optional[str] optional = None\n    logging.{method}({keyword}{value})\n"
+                    )),
+                    diagnostic,
+                );
+            }
+        }
+    }
+    for (method, parameter, value, other) in [
+        ("log", "level", "3.5", ", \"message\""),
+        ("log", "level", "\"WARNING\"", ", \"message\""),
+        ("log", "level", "large", ", \"message\""),
+        ("set_level", "level", "3.5", ""),
+        ("set_level", "level", "large", ""),
+        ("set_stream", "stream", "sys.stdout()", ""),
+        ("set_stream", "stream", "None", ""),
+        ("set_stream", "stream", "large", ""),
+        ("set_format", "fmt", "1", ""),
+        ("set_format", "fmt", "optional", ""),
+    ] {
+        let declarations = "    bigint large = 5\n    Optional[str] optional = None\n";
+        assert_code(
+            &prog(&format!(
+                "{declarations}    logging.{method}({value}{other})\n"
+            )),
+            "ZAP4021",
+        );
+        let other = if other.is_empty() {
+            ""
+        } else {
+            ", msg=\"message\""
+        };
+        assert_code(
+            &prog(&format!(
+                "{declarations}    logging.{method}({parameter}={value}{other})\n"
+            )),
+            "ZAP4022",
+        );
+    }
+    assert_code(&prog("    logging.log(30, [])\n"), "ZAP4021");
+    assert_code(&prog("    logging.log(msg=None, level=30)\n"), "ZAP4022");
+}
+
+#[test]
+fn logging_level_operations_bind_and_check_arguments() {
+    assert_ok(&prog(
+        "    logging.setLevel(level=\"WARN\")\n    logging.set_level(30)\n    logging.disable()\n    logging.disable(level=logging.NOTSET)\n    logging.addLevelName(levelName=\"NOTICE\", level=25)\n    bool enabled = logging.isEnabledFor(level=25)\n    str name = logging.getLevelName(level=25)\n    dict[str, int64] names = logging.getLevelNamesMapping()\n",
+    ));
+    assert_code(&prog("    logging.setLevel(level=None)\n"), "ZAP4022");
+    assert_code(&prog("    logging.disable(\"ERROR\")\n"), "ZAP4021");
+    assert_code(
+        &prog("    logging.addLevelName(levelName=1, level=25)\n"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    logging.getLevelName(level=2.5)\n"), "ZAP4022");
+    assert_code(&prog("    logging.getLevelNamesMapping(1)\n"), "ZAP4025");
+}
+
+#[test]
+fn logging_emitter_keyword_options_are_typed() {
+    assert_ok(&prog(
+        "    logging.exception(\"%s %d\", \"name\", 4, exc_info=False)\n    logging.log(msg=\"message\", extra={\"request\": 2}, level=30)\n    logging.info(\"%(name)s\", {\"name\": \"ann\"})\n",
+    ));
+    assert_code(&prog("    logging.log(exc_info=True)\n"), "ZAP4025");
+    assert_code(&prog("    logging.log(30, \"x\", exc_info=1)\n"), "ZAP4022");
+    assert_code(&prog("    logging.warning(\"x\", extra=[1])\n"), "ZAP4022");
+    assert_code(
+        &prog("    logging.exception(\"x\", stack_info=True)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    logging.error(\"x\", msg=\"duplicate\")\n"),
+        "ZAP4023",
+    );
+    assert_code(&prog("    logging.info(\"x\", *[1, 2])\n"), "ZAP5122");
+}
+
+#[test]
+fn logging_object_keywords_and_operand_types() {
+    assert_ok(&prog(
+        "    auto log = logging.getLogger(name=\"app\")\n    auto h = logging.RotatingFileHandler(backupCount=2, filename=\"a.log\", maxBytes=5)\n    h.setFormatter(formatter=logging.Formatter(datefmt=\"%H:%M\", utc=True))\n    log.addHandler(handler=h)\n    h.addFilter(filter=logging.Filter(replacement=\"redacted\"))\n    auto r = logging.LogRecord(lineno=9, level=30, msg=\"m\", name=\"app\")\n    bool ok = logging.Filter().filter(record=r)\n",
+    ));
+    assert_code(
+        &prog("    logging.StreamHandler(sys.stderr())\n"),
+        "ZAP4021",
+    );
+    assert_code(&prog("    logging.FileHandler(filename=4)\n"), "ZAP4022");
+    assert_code(
+        &prog("    logging.getLogger().addHandler(handler=3)\n"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    logging.Formatter(utc=\"yes\")\n"), "ZAP4022");
+    assert_code(&prog("    logging.Filter().filter(record=4)\n"), "ZAP4022");
+    assert_code(
+        &prog("    logging.NullHandler().setFormatter(formatter=4)\n"),
+        "ZAP4022",
+    );
+}
+
+#[test]
+fn logging_extension_callbacks_have_nominal_record_signatures() {
+    let definitions = "def accept(logging.LogRecord r) -> bool:\n    return r.getLevel() >= 30\n\ndef redact(logging.LogRecord r) -> logging.LogRecord:\n    return r.withMessage(message=\"hidden\")\n\ndef render(logging.LogRecord r) -> str:\n    return r.getField(name=\"message\")\n\ndef emit(logging.LogRecord r, str text):\n    print(text)\n\n";
+    assert_ok(&format!("{definitions}{}", prog(
+        "    auto h = logging.Handler(emit=emit)\n    h.setFormatter(logging.Formatter(render=render))\n    h.addFilter(logging.Filter(transform=redact, predicate=accept))\n",
+    )));
+    for (call, code) in [
+        ("logging.Handler(emit=render)", "ZAP4022"),
+        ("logging.Handler()", "ZAP4025"),
+        ("logging.Handler(accept)", "ZAP4021"),
+        ("logging.Formatter(render=emit)", "ZAP4022"),
+        ("logging.Filter(predicate=render)", "ZAP4022"),
+        ("logging.Filter(transform=accept)", "ZAP4022"),
+    ] {
+        assert_code(
+            &format!("{definitions}{}", prog(&format!("    {call}\n"))),
+            code,
+        );
+    }
+}
+
+#[test]
+fn logging_basic_config_is_keyword_only_and_typed() {
+    assert_ok(&prog(
+        "    logging.basicConfig()\n    logging.basicConfig(force=True, style=\"%\", datefmt=\"%H:%M\", filename=\"app.log\", level=\"INFO\")\n    logging.basicConfig(handlers=[logging.NullHandler()], level=10)\n    logging.basicConfig(handlers=[])\n    logging.shutdown()\n",
+    ));
+    assert_code(&prog("    logging.basicConfig(30)\n"), "ZAP4025");
+    assert_code(
+        &prog("    logging.basicConfig(stream=sys.stdout())\n"),
+        "ZAP4022",
+    );
+    assert_code(&prog("    logging.basicConfig(level=30.0)\n"), "ZAP4022");
+    assert_code(&prog("    logging.basicConfig(handlers=[2])\n"), "ZAP4022");
+    assert_code(&prog("    logging.basicConfig(force=1)\n"), "ZAP4022");
+    assert_code(&prog("    logging.basicConfig(timeout=1)\n"), "ZAP4023");
+}
+
 // ---------------------------------------------------------------------------
 // crypto — KDFs / AEAD with their documented trailing optionals (dklen, salt,
 // info, aad). The highest-value footgun: a typo'd `dklen`/`iterations` was

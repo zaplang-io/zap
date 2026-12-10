@@ -2644,6 +2644,9 @@ type name (no new syntax), and a reference-payload `Queue[T]` inherits the open
 aarch64 evacuation caveat (I#223). CSV is a **`@derive(Csv)`** (`to_csv`/`from_csv`), not a module; `testing`
 is the **`@test`** annotation framework (§17), not an importable module.
 
+The `logging` module's typed emitter, logger, handler, and record contracts
+are defined in [the logging decision](decisions/stdlib/1897-logging-parity.md).
+
 **`datetime` formatting (#286).** A `DateTime` renders as ISO-8601 extended via
 `datetime.format(dt)`; `datetime.strftime(dt, fmt)` (equivalently the 2-arg
 `datetime.format(dt, fmt)`) renders a custom format with a Python-faithful

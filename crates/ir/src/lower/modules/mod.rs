@@ -38,7 +38,7 @@ mod http;
 mod io;
 mod json;
 mod linalg;
-mod logging;
+pub(super) mod logging;
 mod math;
 mod net;
 mod os;
@@ -210,6 +210,11 @@ fn lower_seam_args(
     // so it can obtain their parameter type from the sequence argument.
     if matches!(module, "bisect" | "heap") {
         return Ok(args.to_vec());
+    }
+    if module == "logging" {
+        if let Some(bound) = logging::lower_callback_args(lowerer, method, params, args) {
+            return bound;
+        }
     }
     let needs_order_fix = args.iter().any(|a| a.name.is_some())
         && args
