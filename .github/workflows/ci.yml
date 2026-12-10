@@ -1,15 +1,24 @@
 name: CI
 
-# Two gates (Epic #1088 / Discussion #1087, Workstream 2):
+# Two gates (Epic #1088 / Discussion #1087, Workstream 2) + a fail-fast pre-flight
+# (issue #2399):
 #
 #   * FAST PR gate — runs on `pull_request`: the host build (front-end crates, no
 #     LLVM: fmt/clippy/test/zap-fmt) and the Node extension. Quick contributor
 #     feedback, cheap to run on every push.
+#   * CHANGED-SURFACE PRE-FLIGHT (#2399) — a cheap no-LLVM job that maps the files
+#     a PR changed to their host-safe tests and runs ONLY those, first. It is the
+#     GATE for the full matrix: the heavy legs `needs: [changes, preflight]`, so a
+#     typo burns ~1-2 min here instead of the whole LLVM/aarch64/Windows matrix.
+#     It never reduces coverage (the host job still runs the full no-LLVM suite and
+#     the matrix still runs everything, after the gate) and FAILS SAFE to the full
+#     suite on anything it cannot map (scripts/ci-preflight.sh).
 #   * FULL gate — the LLVM 18 matrix (both collectors) + aarch64 + the Windows
 #     jobs. These NO LONGER run on `pull_request`. They run on the `merge_group`
 #     candidate (so the merge queue tests each PR rebased on main + the PRs ahead
-#     of it) and on `push` to `main` (post-merge). This ends the matrix-on-every-
-#     push CI waste while keeping "main always builds, tested-as-rebased".
+#     of it) and on `push` to `main` (post-merge), and only once the pre-flight is
+#     green. This ends the matrix-on-every-push CI waste while keeping "main always
+#     builds, tested-as-rebased".
 #
 # The single `CI gate` aggregate (bottom) is the required status check on both
 # events: green on a PR when the fast jobs pass, green in the queue when the full
@@ -199,6 +208,60 @@ jobs:
       - name: Zap fmt check
         run: cargo run -q --bin zap -- fmt --check tests/golden tests/diff tests/conformance
 
+  # Changed-surface pre-flight (issue #2399,
+  # decisions/tooling/2399-ci-failfast-changed-surface.md). FAIL FAST on the code a
+  # PR actually changes: map the changed files to their host-safe tests and run
+  # ONLY those, first — so a typo surfaces in ~1-2 min here instead of after the
+  # whole expensive LLVM/aarch64/Windows matrix has spun up. This job is the GATE
+  # for the heavy legs: `full`/`arm64`/`ffi-asan`/the four `windows-*` jobs all
+  # `needs: [changes, preflight]`, so in the merge queue they only start once this
+  # is green (where the CI-minute saving is).
+  #
+  # It NEVER reduces coverage. It is a reorder + an early gate only: the `host` job
+  # still runs the FULL no-LLVM suite (for complete signal), and the gated matrix
+  # still runs every test it runs today, AFTER this passes. The mapping lives in
+  # `scripts/ci-preflight.sh`, which FAILS SAFE — anything it does not recognise, or
+  # any diff it cannot compute, runs the full host-safe suite — so a bug in it can
+  # only ever run MORE than necessary, never silently skip a test or wedge the
+  # pipeline (unit-tested offline: scripts/tests/ci-preflight.test.sh).
+  #
+  # Host runner, no LLVM: `zap ir`/`zap fmt` lower/format without codegen, and a
+  # changed default-member crate runs its own targeted `cargo test -p`. codegen and
+  # the runtime C are LLVM/Windows-only, so a change there is recorded as
+  # matrix-only and left to the gated legs (the pre-flight does not fail on it).
+  preflight:
+    name: changed-surface pre-flight (no LLVM)
+    needs: changes
+    # Runs on every event where Rust changed: on a PR for ~1-2 min contributor
+    # feedback, and on merge_group/push as the gate for the heavy matrix.
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # Mirror the base/ref inputs the `changes` job uses; ci-preflight.sh resolves
+      # the merge-base diff from them (git-based change detection — mtime is
+      # useless on a fresh CI checkout, every file stamped at checkout time).
+      EVENT_NAME: ${{ github.event_name }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      MERGE_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+      PUSH_BEFORE: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history so the PR / merge_group / push base SHAs are present for
+          # the merge-base diff (identical to the `changes` job's checkout).
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: preflight
+
+      - name: Run the changed-surface pre-flight
+        run: scripts/ci-preflight.sh run
+
   # VS Code extension (ticket #231, tooling epic #157 / Area B). The editor
   # client is Node/TypeScript and lives entirely outside the Cargo workspace
   # (editors/vscode/), so it is never touched by the Rust jobs above. This job
@@ -273,7 +336,9 @@ jobs:
   # LLVM and installs no LLVM/C deps, so it is not a hang source).
   full:
     name: full (LLVM 18 + codegen)
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399): spin up the heavy matrix
+    # only once the cheap no-LLVM pre-flight is green.
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: ubuntu-latest
@@ -383,7 +448,8 @@ jobs:
   # GITHUB_TOKEN so it works while the GHCR package is private (owned by this org).
   arm64:
     name: arm64 (aarch64 Linux + codegen)
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399).
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: ubuntu-24.04-arm
@@ -469,7 +535,8 @@ jobs:
   # neither hides nor manufactures a finding.
   ffi-asan:
     name: "ASan (FFI goldens, gc-immix) — #549"
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399).
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push
     # (the LLVM-18 container + an instrumented runtime rebuild are too heavy for
     # every push), exactly like `full`/`arm64`.
@@ -528,7 +595,8 @@ jobs:
   # (gc_parked_coroutine, immix_evac_coro_stress, ...).
   windows-ctxswitch:
     name: "Windows coroutine context switch (I#195 / A1)"
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399).
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: windows-latest
@@ -605,7 +673,8 @@ jobs:
   # now builds and runs on Windows, I#218 — see the `windows-runtime` job.)
   windows-a3:
     name: "Windows signals / preemption / faults (I#197 / A3)"
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399).
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: windows-latest
@@ -666,7 +735,8 @@ jobs:
   # builds and runs on Windows, I#218 — see the `windows-runtime` job.)
   windows-netpoller:
     name: "Windows IOCP netpoller (I#196 / A2)"
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399).
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: windows-latest
@@ -734,7 +804,8 @@ jobs:
   # still build+test best-effort in `windows-crates`.
   windows-runtime:
     name: "Windows full-program runtime (I#198 / A4)"
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399).
+    needs: [changes, preflight]
     # FULL gate: the merge-queue candidate and post-merge main, NOT every PR push.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: windows-latest
@@ -861,7 +932,9 @@ jobs:
   # follow-up), so codegen-dependent tests cannot run on this host yet.
   windows-crates:
     name: "Windows front-end crates (I#199 / A5)"
-    needs: changes
+    # Gated on the changed-surface pre-flight (#2399) — best-effort, but still
+    # should not burn a Windows runner before the pre-flight is green.
+    needs: [changes, preflight]
     # FULL gate (best-effort): the merge-queue candidate and post-merge main.
     if: needs.changes.outputs.rust == 'true' && (github.event_name == 'merge_group' || github.event_name == 'push')
     runs-on: windows-latest
@@ -925,6 +998,7 @@ jobs:
     needs:
       - changes
       - host
+      - preflight
       - full
       - arm64
       - windows-ctxswitch
@@ -942,7 +1016,7 @@ jobs:
           # The per-job results, as a compact JSON object the script parses. Each
           # value is one of success / failure / cancelled / skipped.
           JOB_RESULTS: >-
-            {"changes":"${{ needs.changes.result }}","host":"${{ needs.host.result }}","full":"${{ needs.full.result }}","arm64":"${{ needs.arm64.result }}","windows-ctxswitch":"${{ needs.windows-ctxswitch.result }}","windows-a3":"${{ needs.windows-a3.result }}","windows-netpoller":"${{ needs.windows-netpoller.result }}","windows-runtime":"${{ needs.windows-runtime.result }}"}
+            {"changes":"${{ needs.changes.result }}","host":"${{ needs.host.result }}","preflight":"${{ needs.preflight.result }}","full":"${{ needs.full.result }}","arm64":"${{ needs.arm64.result }}","windows-ctxswitch":"${{ needs.windows-ctxswitch.result }}","windows-a3":"${{ needs.windows-a3.result }}","windows-netpoller":"${{ needs.windows-netpoller.result }}","windows-runtime":"${{ needs.windows-runtime.result }}"}
         with:
           script: |
             const marker = '<!-- mq-report -->';
@@ -1041,11 +1115,17 @@ jobs:
   # `windows-crates` is intentionally NOT a dependency: it is best-effort
   # (`continue-on-error: true`) and must stay non-blocking, so it is excluded from
   # the gate rather than being allowed to turn the gate red.
+  #
+  # `preflight` (#2399) IS a dependency, and must be: the heavy legs now
+  # `needs: [changes, preflight]`, so a FAILED pre-flight SKIPS the matrix — and a
+  # skipped required job counts as green here. Watching `preflight` directly turns
+  # that pre-flight failure RED (instead of a broken PR merging on skipped legs).
   ci-gate:
     name: CI gate
     needs:
       - changes
       - host
+      - preflight
       - vscode-extension
       - full
       - arm64
@@ -1062,6 +1142,7 @@ jobs:
           set -u
           echo "changes:           ${{ needs.changes.result }}"
           echo "host:              ${{ needs.host.result }}"
+          echo "preflight:         ${{ needs.preflight.result }}"
           echo "vscode-extension:  ${{ needs.vscode-extension.result }}"
           echo "full:              ${{ needs.full.result }}"
           echo "arm64:             ${{ needs.arm64.result }}"
