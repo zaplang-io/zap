@@ -942,6 +942,55 @@ fn logging_positional_unchanged() {
     assert_ok(&prog("    logging.log(2, \"hello\")\n"));
 }
 
+#[test]
+fn logging_rejects_arguments_that_do_not_match_the_native_abi() {
+    for method in ["debug", "info", "warning", "error", "critical"] {
+        for value in ["42", "3.0", "[1, 2]", "None", "optional"] {
+            for (keyword, diagnostic) in [("", "ZAP4021"), ("msg=", "ZAP4022")] {
+                assert_code(
+                    &prog(&format!(
+                        "    Optional[str] optional = None\n    logging.{method}({keyword}{value})\n"
+                    )),
+                    diagnostic,
+                );
+            }
+        }
+    }
+    for (method, parameter, value, other) in [
+        ("log", "level", "3.5", ", \"message\""),
+        ("log", "level", "\"WARNING\"", ", \"message\""),
+        ("log", "level", "large", ", \"message\""),
+        ("set_level", "level", "3.5", ""),
+        ("set_level", "level", "large", ""),
+        ("set_stream", "stream", "sys.stdout()", ""),
+        ("set_stream", "stream", "None", ""),
+        ("set_stream", "stream", "large", ""),
+        ("set_format", "fmt", "1", ""),
+        ("set_format", "fmt", "optional", ""),
+    ] {
+        let declarations = "    bigint large = 5\n    Optional[str] optional = None\n";
+        assert_code(
+            &prog(&format!(
+                "{declarations}    logging.{method}({value}{other})\n"
+            )),
+            "ZAP4021",
+        );
+        let other = if other.is_empty() {
+            ""
+        } else {
+            ", msg=\"message\""
+        };
+        assert_code(
+            &prog(&format!(
+                "{declarations}    logging.{method}({parameter}={value}{other})\n"
+            )),
+            "ZAP4022",
+        );
+    }
+    assert_code(&prog("    logging.log(30, [])\n"), "ZAP4021");
+    assert_code(&prog("    logging.log(msg=None, level=30)\n"), "ZAP4022");
+}
+
 // ---------------------------------------------------------------------------
 // crypto — KDFs / AEAD with their documented trailing optionals (dklen, salt,
 // info, aad). The highest-value footgun: a typo'd `dklen`/`iterations` was

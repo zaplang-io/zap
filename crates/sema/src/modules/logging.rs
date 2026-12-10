@@ -10,7 +10,7 @@
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck, ModuleConst};
+use super::{expect_typed_args, ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -33,36 +33,15 @@ fn const_ty(name: &str) -> Option<Ty> {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    Some(match method {
-        // Per-level emitters: logging.info("...") -> Unit.
-        "debug" | "info" | "warning" | "error" | "critical" => {
-            expect_argc(checker, "logging", method, args, 1, span);
-            Ty::Unit
+    let (types, result): (&[Ty], Ty) = match method {
+        "debug" | "info" | "warning" | "error" | "critical" | "set_format" => {
+            (&[Ty::Str], Ty::Unit)
         }
-        // Generic emitter: logging.log(level, msg) -> Unit.
-        "log" => {
-            expect_argc(checker, "logging", method, args, 2, span);
-            Ty::Unit
-        }
-        // Configuration.
-        "set_level" => {
-            expect_argc(checker, "logging", method, args, 1, span);
-            Ty::Unit
-        }
-        "get_level" => {
-            expect_argc(checker, "logging", method, args, 0, span);
-            Ty::Int64
-        }
-        // Direct output to a raw fd (default stderr = sys.stderr_fd()).
-        "set_stream" => {
-            expect_argc(checker, "logging", method, args, 1, span);
-            Ty::Unit
-        }
-        // Line format template: %(asctime)s / %(levelname)s / %(message)s.
-        "set_format" => {
-            expect_argc(checker, "logging", method, args, 1, span);
-            Ty::Unit
-        }
+        "log" => (&[Ty::Int64, Ty::Str], Ty::Unit),
+        "set_level" | "set_stream" => (&[Ty::Int64], Ty::Unit),
+        "get_level" => (&[], Ty::Int64),
         _ => return None,
-    })
+    };
+    expect_typed_args(checker, "logging", method, args, types.len(), types, span);
+    Some(result)
 }
