@@ -1203,6 +1203,13 @@ static int64_t zap_py_exception_type_id(const char *name) {
     if (strcmp(name, "NotADirectoryError") == 0) return ZAP_EXC_NOT_A_DIRECTORY_ERROR;
     if (strcmp(name, "OSError") == 0) return ZAP_EXC_OS_ERROR;
     if (strcmp(name, "IOError") == 0) return ZAP_EXC_OS_ERROR;
+    /* #2394: the connection-error subtree + resolver error (CPython socket names). */
+    if (strcmp(name, "ConnectionError") == 0) return ZAP_EXC_CONNECTION_ERROR;
+    if (strcmp(name, "BrokenPipeError") == 0) return ZAP_EXC_BROKEN_PIPE_ERROR;
+    if (strcmp(name, "ConnectionAbortedError") == 0) return ZAP_EXC_CONNECTION_ABORTED_ERROR;
+    if (strcmp(name, "ConnectionRefusedError") == 0) return ZAP_EXC_CONNECTION_REFUSED_ERROR;
+    if (strcmp(name, "ConnectionResetError") == 0) return ZAP_EXC_CONNECTION_RESET_ERROR;
+    if (strcmp(name, "gaierror") == 0) return ZAP_EXC_GAI_ERROR;
     if (strcmp(name, "HTTPError") == 0) return ZAP_EXC_HTTP_ERROR;
     if (strcmp(name, "BaseException") == 0) return ZAP_EXC_BASE;
     return ZAP_EXC_EXCEPTION;

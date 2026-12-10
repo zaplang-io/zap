@@ -1276,6 +1276,13 @@ static const char *zap_log_exception_name(int64_t type) {
         [ZAP_EXC_IS_A_DIRECTORY_ERROR] = "IsADirectoryError", [ZAP_EXC_NOT_A_DIRECTORY_ERROR] = "NotADirectoryError",
         [ZAP_EXC_ZLIB_ERROR] = "ZlibError", [ZAP_EXC_LINALG_ERROR] = "LinAlgError",
         [ZAP_EXC_HTTP_ERROR] = "HTTPError",
+        /* #2394: the connection-error subtree + resolver error. */
+        [ZAP_EXC_CONNECTION_ERROR] = "ConnectionError",
+        [ZAP_EXC_BROKEN_PIPE_ERROR] = "BrokenPipeError",
+        [ZAP_EXC_CONNECTION_ABORTED_ERROR] = "ConnectionAbortedError",
+        [ZAP_EXC_CONNECTION_REFUSED_ERROR] = "ConnectionRefusedError",
+        [ZAP_EXC_CONNECTION_RESET_ERROR] = "ConnectionResetError",
+        [ZAP_EXC_GAI_ERROR] = "gaierror",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";

@@ -149,6 +149,76 @@ static void zap_net_os_panic(const char *msg) {
     zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
 }
 
+/* #2394: map a raw socket error (errno on POSIX, WSAGetLastError on Windows) to
+ * the matching `ConnectionError` leaf id, or 0 when it is not a connection fault
+ * (the caller then raises a plain `OSError`). CPython's socket error model routes
+ * ECONNREFUSED/RESET/ABORTED and EPIPE/ESHUTDOWN to the dedicated subclasses. */
+static int64_t zap_net_connection_exc_id(int err) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    switch (err) {
+    case WSAECONNREFUSED: return ZAP_EXC_CONNECTION_REFUSED_ERROR;
+    case WSAECONNRESET: return ZAP_EXC_CONNECTION_RESET_ERROR;
+    case WSAECONNABORTED: return ZAP_EXC_CONNECTION_ABORTED_ERROR;
+    case WSAESHUTDOWN: return ZAP_EXC_BROKEN_PIPE_ERROR; /* Winsock has no EPIPE */
+    default: return 0;
+    }
+#else
+    switch (err) {
+    case ECONNREFUSED: return ZAP_EXC_CONNECTION_REFUSED_ERROR;
+    case ECONNRESET: return ZAP_EXC_CONNECTION_RESET_ERROR;
+    case ECONNABORTED: return ZAP_EXC_CONNECTION_ABORTED_ERROR;
+#ifdef EPIPE
+    case EPIPE: return ZAP_EXC_BROKEN_PIPE_ERROR;
+#endif
+#ifdef ESHUTDOWN
+    case ESHUTDOWN: return ZAP_EXC_BROKEN_PIPE_ERROR;
+#endif
+    default: return 0;
+    }
+#endif
+}
+
+/* #2394: raise a socket I/O failure as the errno-specific exception — a
+ * `ConnectionError` leaf when `err` names a connection fault, else a plain
+ * `OSError` — carrying the OS `errno` and `strerror` on the exception (CPython
+ * parity: `e.errno` is set, `except OSError` / `except Exception` still catch it).
+ * `op` is the message prefix. `err == 0` means the errno was not captured: raise a
+ * plain `OSError` with just `op` and no errno (the pre-#2394 behavior), so every
+ * existing call site is unchanged until it threads a real errno. */
+static void zap_net_fail_errno(const char *op, int err) {
+    int64_t type_id = (err != 0) ? zap_net_connection_exc_id(err) : 0;
+    if (type_id == 0) {
+        type_id = ZAP_EXC_OS_ERROR;
+    }
+    void *description = NULL;
+    void *message = zap_str_new(op, (int64_t)strlen(op));
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (err != 0) {
+        const char *detail = strerror(err);
+        description = zap_str_new(detail, (int64_t)strlen(detail));
+        message = zap_str_concat(zap_str_concat(message, zap_str_new(": ", 2)), description);
+    }
+#endif
+    ZapException *exc = (ZapException *)zap_exception_new(type_id, message);
+    exc->os_errno = err;
+    exc->os_strerror = description;
+    zap_raise(exc);
+}
+
+/* #2394: raise a name/address resolution failure as `gaierror` (⊂ OSError,
+ * CPython's socket.gaierror), carrying the `EAI_*` code in `errno` and
+ * `gai_strerror` in both the message and `strerror`. */
+static void zap_net_fail_gai(const char *op, int gai_err) {
+    const char *detail = gai_strerror(gai_err);
+    void *description = zap_str_new(detail, (int64_t)strlen(detail));
+    void *message = zap_str_concat(
+        zap_str_concat(zap_str_new(op, (int64_t)strlen(op)), zap_str_new(": ", 2)), description);
+    ZapException *exc = (ZapException *)zap_exception_new(ZAP_EXC_GAI_ERROR, message);
+    exc->os_errno = gai_err;
+    exc->os_strerror = description;
+    zap_raise(exc);
+}
+
 /* #1981: reject an embedded NUL byte in a host / IP / name argument. The value
  * is used as a C string (via `zap_net_dupz` / getaddrinfo), so everything after
  * the first NUL is silently dropped — which defeats suffix-based allow-lists
@@ -607,6 +677,27 @@ typedef struct {
 
 static const ZapTypeDesc zap_desc_sock = {(int64_t)sizeof(ZapSock), ZAP_TD_ATOMIC, 0, NULL};
 
+/* GC finalizer that closes a socket's fd+pd when a handle is reclaimed without an
+ * explicit close_conn / `with` (#2397). Only acts when the ZapSock STILL owns its
+ * fd (ZAP_FD_VALID): the http client and the TLS paths pull a socket's fd+pd out
+ * and DETACH the originating ZapSock (zap_sock_detach sets fd = -1), so this skips
+ * handles whose fd was handed to a raw-fd owner and never double-closes a live fd.
+ * Runs at collection time: no allocation, no park, idempotent with close_conn. */
+static void zap_net_sock_finalize(void *obj, void *cd);
+
+/* Drop a ZapSock's claim on its fd+pd after the fd has been handed to a raw-fd
+ * owner (the http client / TLS, which keep fd+pd in C locals across their parks
+ * while the GC handle goes unrooted). After this the #2397 finalizer and a stray
+ * close_conn both skip the handle, and the new owner is solely responsible for the
+ * close. `-1` assigned to a Windows SOCKET is INVALID_SOCKET, so ZAP_FD_VALID reads
+ * false after detach on every platform. `static inline`: the only callers are in
+ * the OpenSSL-gated http/TLS section, so a `-DZAP_NO_OPENSSL` build leaves it
+ * unreferenced without tripping -Wunused-function. */
+static inline void zap_sock_detach(ZapSock *s) {
+    s->fd = (zap_fd_t)-1;
+    s->pd = NULL;
+}
+
 /* Wrap an owned fd: make it non-blocking and register it with the netpoller.
  * Returns a GC handle. No park happens here, so building the GC object is safe. */
 static ZapSock *zap_sock_wrap(zap_fd_t fd) {
@@ -622,6 +713,8 @@ static ZapSock *zap_sock_wrap(zap_fd_t fd) {
     s->ka_idle_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
     s->ka_intvl_ms = 0;      /* ATOMIC objects are not zeroed; init explicitly. */
     s->timeout_ms = 0;       /* ATOMIC objects are not zeroed; init explicitly. */
+    /* #2397: close the fd if the handle is dropped without an explicit close. */
+    zap_gc_register_finalizer(s, zap_net_sock_finalize, NULL);
     return s;
 }
 
@@ -700,17 +793,28 @@ static void zap_net_timeout_panic(void) {
     zap_panic_typed(ZAP_EXC_TIMEOUT_ERROR, zap_str_new("net: read timed out", 19));
 }
 
-static void zap_io_panic(int status, const char *message) {
+/* #2394: the errno-aware form. `err` is the raw socket error captured at the
+ * failing syscall (0 = not captured). A hard failure routes through
+ * `zap_net_fail_errno`, which raises the ConnectionError leaf matching `err`
+ * (ECONNREFUSED → ConnectionRefusedError, …) or a plain OSError, carrying errno.
+ * The park-status cases (cancel / deadline) are unchanged. */
+static void zap_io_panic_errno(int status, const char *message, int err) {
     if (status == -3 || g_is_cancelled()) { zap_raise(cancelled_exc()); return; }
     if (status == -2) {
         const char *timeout = "net: I/O deadline exceeded";
         zap_panic_typed(ZAP_EXC_TIMEOUT_ERROR, zap_str_new(timeout, (int64_t)strlen(timeout)));
         return;
     }
-    /* A socket connect / DNS / send / recv failure is an OSError (#1992), so
-     * `except OSError` catches it — not the generic base Exception it used to be.
-     * (TimeoutError above is also ⊂ OSError now.) */
-    zap_panic_typed(ZAP_EXC_OS_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+    /* A socket connect / DNS / send / recv failure is an OSError (#1992) — or,
+     * since #2394, the errno-specific ConnectionError subclass — so `except
+     * OSError` and `except Exception` both still catch it. */
+    zap_net_fail_errno(message, err);
+}
+
+/* The errno-less form kept for the many call sites that have no captured errno:
+ * a plain OSError (the pre-#2394 behavior), with the timeout / cancel cases. */
+static void zap_io_panic(int status, const char *message) {
+    zap_io_panic_errno(status, message, 0);
 }
 
 /* ---- net.listen / connect / accept / recv / send / port / set_read_timeout /
@@ -746,9 +850,7 @@ static struct addrinfo *zap_net_resolve_flags(const ZapStr *host, int64_t port, 
     zap_leave_blocking();
     free(hz);
     if (rc != 0) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: resolve failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: resolve failed", rc); /* #2394: gaierror, EAI code carried */
         return NULL;
     }
     if (g_is_cancelled()) {
@@ -895,6 +997,9 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
     zap_net_startup();
     struct addrinfo *res = zap_net_resolve_flags((const ZapStr *)host_, port, 0, numeric);
     zap_fd_t fd = ZAP_INVALID_FD;
+    /* #2394: remember the last connect failure's errno so the final panic can
+     * raise the specific ConnectionError subclass (ECONNREFUSED → refused, …). */
+    int conn_errno = 0;
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         outcome = zap_io_status(NULL, deadline_ns);
         if (outcome) break;
@@ -945,7 +1050,10 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
                 if (outcome < 0) break;
                 int soerr = 0;
                 socklen_t sl = sizeof soerr;
-                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) < 0 || soerr != 0) break;
+                if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) < 0 || soerr != 0) {
+                    if (soerr != 0) conn_errno = soerr; /* #2394: the real connect errno */
+                    break;
+                }
                 /* A stale/early writable latch is not proof of connection.
                  * SO_ERROR may still be zero while SYN is pending. */
                 struct sockaddr_storage peer;
@@ -954,6 +1062,7 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
                 ok = 1; break;
             }
             if (ZAP_SOCK_ISCONN(e)) ok = 1;
+            else conn_errno = e; /* #2394: a synchronous connect failure's errno */
             break;
         }
         if (ok) {
@@ -968,6 +1077,7 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
             s->family = AF_UNSPEC;
             s->ka_idle_ms = 0; s->ka_intvl_ms = 0;
             s->timeout_ms = 0;
+            zap_gc_register_finalizer(s, zap_net_sock_finalize, NULL); /* #2397 */
             return s;
         }
         if (pd) zap_netpoll_close(pd);
@@ -976,7 +1086,10 @@ static void *zap_net_connect_bind_impl(void *host_, int64_t port, int64_t deadli
         if (outcome == -2 || outcome == -3) break;
     }
     freeaddrinfo(res);
-    zap_io_panic(outcome, "net: connect failed");
+    /* #2394: raise the errno-specific ConnectionError (ConnectionRefusedError on
+     * ECONNREFUSED, …), or a plain OSError when no connect errno was captured
+     * (e.g. a deadline / cancel, which zap_io_panic_errno handles by status). */
+    zap_io_panic_errno(outcome, "net: connect failed", conn_errno);
     return NULL;
 }
 
@@ -1100,7 +1213,8 @@ void *zap_net_accept(void *l_) {
             }
             continue;
         }
-        zap_net_os_panic("net: accept failed");
+        /* #2394: ECONNABORTED -> ConnectionAbortedError; else OSError, errno set. */
+        zap_net_fail_errno("net: accept failed", e);
         return NULL;
     }
 }
@@ -1158,7 +1272,8 @@ void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
             continue;
         }
         free(buf);
-        zap_io_panic(-1, "net: recv failed");
+        /* #2394: ECONNRESET -> ConnectionResetError; else OSError, errno set. */
+        zap_io_panic_errno(-1, "net: recv failed", e);
         return NULL;
     }
     void *out = zap_str_new(buf, (int64_t)got);
@@ -1256,7 +1371,7 @@ static int64_t zap_net_reader_pull(ZapNetReader *r, int64_t timeout_ms,
             if (p < 0) { r->eof = 1; return 0; } /* peer closed */
             continue;
         }
-        zap_io_panic(-1, "net: read failed");
+        zap_io_panic_errno(-1, "net: read failed", e); /* #2394: ECONNRESET -> reset */
         return 0;
     }
 }
@@ -1318,8 +1433,9 @@ void *zap_net_read_exact(void *r_, int64_t n) {
  * `data` is malloc scratch, so it survives the parks. Returns bytes written, or
  * -1 on a hard error. */
 static ssize_t zap_sock_send_all_timeout(zap_fd_t fd, void *pd, const char *data, size_t len,
-                                         int64_t timeout_ms) {
+                                         int64_t timeout_ms, int *out_err) {
     size_t off = 0;
+    if (out_err) *out_err = 0; /* #2394: the socket errno on a hard failure, else 0 */
     int initial = zap_io_status(pd, 0);
     if (initial) return initial;
     while (off < len) {
@@ -1343,6 +1459,7 @@ static ssize_t zap_sock_send_all_timeout(zap_fd_t fd, void *pd, const char *data
             if (status < 0) return status;
             continue;
         }
+        if (out_err) *out_err = e; /* #2394: EPIPE/ECONNRESET -> BrokenPipe/Reset */
         return -1;
     }
     return (ssize_t)off;
@@ -1351,7 +1468,7 @@ static ssize_t zap_sock_send_all_timeout(zap_fd_t fd, void *pd, const char *data
 /* The original unbounded send-all (0 = park forever). Kept so the http/TLS write
  * paths that do their own deadline handling are unchanged. */
 static ssize_t zap_sock_send_all(zap_fd_t fd, void *pd, const char *data, size_t len) {
-    return zap_sock_send_all_timeout(fd, pd, data, len, 0);
+    return zap_sock_send_all_timeout(fd, pd, data, len, 0, NULL);
 }
 
 /* net.send(conn, data) -> int64 bytes written. Copies the payload to malloc
@@ -1375,10 +1492,13 @@ int64_t zap_net_send(void *c_, void *data_) {
     }
     /* #1984: net.send honors set_timeout (composed with set_read_timeout is
      * read-only, so just the unified timeout here). */
-    ssize_t w = zap_sock_send_all_timeout(fd, pd, scratch, len, c->timeout_ms);
+    int send_err = 0;
+    ssize_t w = zap_sock_send_all_timeout(fd, pd, scratch, len, c->timeout_ms, &send_err);
     free(scratch);
     if (w < 0) {
-        zap_io_panic((int)w, "net: send failed");
+        /* #2394: a hard send failure threads its errno (EPIPE -> BrokenPipeError,
+         * ECONNRESET -> ConnectionResetError); a park status (-2/-3) ignores it. */
+        zap_io_panic_errno((int)w, "net: send failed", (w == -1) ? send_err : 0);
         return 0;
     }
     return (int64_t)w;
@@ -1508,6 +1628,19 @@ static void zap_sock_shutdown(zap_fd_t fd, void *pd) {
     }
     if (ZAP_FD_VALID(fd)) {
         zap_sock_close_fd(fd);
+    }
+}
+
+/* #2397: close the fd+pd of a socket reclaimed by the GC without an explicit
+ * close. Skips a detached handle (fd invalid) — the http/TLS fd owner closed it —
+ * and a handle already closed via close_conn. No allocation / park at GC time. */
+static void zap_net_sock_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapSock *s = (ZapSock *)obj;
+    if (ZAP_FD_VALID(s->fd)) {
+        zap_sock_shutdown(s->fd, s->pd);
+        s->pd = NULL;
+        s->fd = (zap_fd_t)-1;
     }
 }
 
@@ -1680,9 +1813,7 @@ static struct addrinfo *zap_udp_resolve(const ZapStr *host, int64_t port, int fa
     zap_leave_blocking();
     free(hz);
     if (rc != 0) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: resolve failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: resolve failed", rc); /* #2394: gaierror, EAI code carried */
         return NULL;
     }
     if (g_is_cancelled()) {
@@ -1838,9 +1969,7 @@ int64_t zap_udp_sendto(void *sock_, void *data_, void *host_, int64_t port) {
             zap_raise(cancelled_exc());
             return 0;
         }
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: resolve failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: resolve failed", rc); /* #2394: gaierror, EAI code carried */
         return 0;
     }
     int initial = zap_io_status(pd, 0);
@@ -1960,7 +2089,7 @@ void *zap_udp_recvfrom(void *sock_, int64_t n) {
             continue;
         }
         free(buf);
-        zap_io_panic(-1, "net: recvfrom failed");
+        zap_io_panic_errno(-1, "net: recvfrom failed", e); /* #2394 */
         return NULL;
     }
 
@@ -2044,9 +2173,7 @@ static void *zap_net_lookup_family(void *name_, int family) {
     zap_leave_blocking();
     free(hz);
     if (rc != 0) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: lookup failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: lookup failed", rc); /* #2394: gaierror, EAI code carried */
         return NULL;
     }
     if (g_is_cancelled()) {
@@ -2133,9 +2260,7 @@ void *zap_net_lookup_addr(void *ip_) {
     no_record = no_record || (rc == EAI_NODATA);
 #endif
     if (rc != 0 && !no_record) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: reverse lookup failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: reverse lookup failed", rc); /* #2394: gaierror */
         return NULL;
     }
     void *out = zap_list_new();
@@ -2274,9 +2399,7 @@ void *zap_net_getaddrinfo(void *host_, int64_t port) {
     zap_leave_blocking();
     free(hz);
     if (rc != 0) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: getaddrinfo failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: getaddrinfo failed", rc); /* #2394: gaierror */
         return NULL;
     }
     if (g_is_cancelled()) {
@@ -2401,9 +2524,7 @@ void *zap_net_getnameinfo(void *ip_, int64_t port) {
         return NULL;
     }
     if (rc != 0) {
-        char msg[256];
-        snprintf(msg, sizeof msg, "net: getnameinfo failed: %s", gai_strerror(rc));
-        zap_net_os_panic(msg);
+        zap_net_fail_gai("net: getnameinfo failed", rc); /* #2394: gaierror */
         return NULL;
     }
     /* Build the GC object last (precise-Immix discipline): both pointer fields
@@ -2541,6 +2662,7 @@ void *zap_net_connect_unix(void *path_) {
     zap_sock_make_nonblocking(fd);
     void *pd = zap_netpoll_open((int64_t)fd);
     int ok = 0;
+    int conn_errno = 0; /* #2394: the connect failure errno for the final panic */
     for (;;) {
         int rc = connect(fd, (struct sockaddr *)&addr, al);
         if (rc == 0) {
@@ -2559,6 +2681,7 @@ void *zap_net_connect_unix(void *path_) {
             int soerr = 0;
             socklen_t sl = sizeof soerr;
             if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&soerr, &sl) < 0 || soerr != 0) {
+                if (soerr != 0) conn_errno = soerr;
                 break;
             }
             ok = 1;
@@ -2566,6 +2689,8 @@ void *zap_net_connect_unix(void *path_) {
         }
         if (ZAP_SOCK_ISCONN(e)) {
             ok = 1;
+        } else {
+            conn_errno = e;
         }
         break;
     }
@@ -2574,7 +2699,8 @@ void *zap_net_connect_unix(void *path_) {
             zap_netpoll_close(pd);
         }
         zap_sock_close_fd(fd);
-        zap_net_os_panic("net: connect_unix failed");
+        /* #2394: ECONNREFUSED -> ConnectionRefusedError; else OSError, errno set. */
+        zap_net_fail_errno("net: connect_unix failed", conn_errno);
         return NULL;
     }
     ZapSock *s = (ZapSock *)zap_obj(&zap_desc_sock);
@@ -2587,6 +2713,7 @@ void *zap_net_connect_unix(void *path_) {
     s->ka_idle_ms = 0;
     s->ka_intvl_ms = 0;
     s->timeout_ms = 0;
+    zap_gc_register_finalizer(s, zap_net_sock_finalize, NULL); /* #2397 */
     return s;
 }
 
@@ -2754,7 +2881,7 @@ void *zap_net_recvfrom_unix(void *sock_, int64_t n) {
             continue;
         }
         free(buf);
-        zap_io_panic(-1, "net: recvfrom_unix failed");
+        zap_io_panic_errno(-1, "net: recvfrom_unix failed", e); /* #2394 */
         return NULL;
     }
 
@@ -3547,3 +3674,512 @@ void *zap_net_peer_cred(void *sock_) {
 int64_t zap_net_peer_cred_uid(void *c_) { return ((ZapPeerCred *)c_)->uid; }
 int64_t zap_net_peer_cred_gid(void *c_) { return ((ZapPeerCred *)c_)->gid; }
 int64_t zap_net_peer_cred_pid(void *c_) { return ((ZapPeerCred *)c_)->pid; }
+
+/* ===========================================================================
+ * net: descriptors — socketpair / fileno / adopt-from-fd / fd passing
+ * (ticket #1996, epic #2000). POSIX only (AF_UNIX + SCM_RIGHTS); the Winsock
+ * build raises OSError for the fd-passing surface, matching the option-gate
+ * style of the rest of `net`. See decisions/stdlib/1996-net-descriptors.md.
+ * =========================================================================== */
+
+/* net.socketpair() -> (net.Socket, net.Socket): a connected AF_UNIX stream pair.
+ * The two handles are traced (PRECISE), so building the second socket (which may
+ * trigger a collection) never reclaims the first. */
+typedef struct {
+    ZapSock *a;
+    ZapSock *b;
+} ZapSockPair;
+static const int32_t zap_off_sockpair[] = {(int32_t)offsetof(ZapSockPair, a),
+                                           (int32_t)offsetof(ZapSockPair, b)};
+static const ZapTypeDesc zap_desc_sockpair = {(int64_t)sizeof(ZapSockPair), ZAP_TD_PRECISE, 2,
+                                              zap_off_sockpair};
+
+void *zap_net_socketpair(void) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_net_panic("net: socketpair is not supported on this platform");
+    return NULL;
+#else
+    zap_net_startup();
+    int fds[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        zap_net_fail_errno("net: socketpair failed", ZAP_SOCK_ERR());
+        return NULL;
+    }
+    ZapSockPair *p = (ZapSockPair *)zap_obj(&zap_desc_sockpair);
+    p->a = NULL; /* PRECISE: init both traced fields before any GC-triggering call */
+    p->b = NULL;
+    /* zap_sock_wrap allocates (and may collect): store each result immediately so
+     * `p` (a live C root) keeps the already-wrapped socket traced. */
+    p->a = zap_sock_wrap((zap_fd_t)fds[0]);
+    p->b = zap_sock_wrap((zap_fd_t)fds[1]);
+    return p;
+#endif
+}
+void *zap_net_pair_a(void *p_) { return ((ZapSockPair *)p_)->a; }
+void *zap_net_pair_b(void *p_) { return ((ZapSockPair *)p_)->b; }
+
+/* net.fileno(sock) -> int64: the raw OS descriptor, or -1 on a closed/detached
+ * handle (CPython parity). Plaintext only (a TLS handle hides its fd). Read-only:
+ * never detaches, so the socket still owns and will close the fd. */
+int64_t zap_net_fileno(void *c_) {
+    zap_net_require_plain(c_);
+    ZapSock *s = (ZapSock *)c_;
+    if (!ZAP_FD_VALID(s->fd)) {
+        return -1;
+    }
+    return (int64_t)s->fd;
+}
+
+/* Adopt an inherited descriptor as an owned socket handle (#1996): systemd socket
+ * activation, a zero-downtime restart handing over a listener, or a parent passing
+ * a connected fd. Takes OWNERSHIP (no dup — matches CPython's socket(fileno=fd),
+ * NOT fromfd which dups): the returned handle's close / finalizer closes the fd.
+ * A negative fd is a ValueError; a non-descriptor fd is an OSError (EBADF). */
+static void *zap_net_adopt_fd(int64_t fd) {
+    if (fd < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: fd must be non-negative",
+                                    sizeof("net: fd must be non-negative") - 1));
+        return NULL;
+    }
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (fcntl((int)fd, F_GETFD) == -1) {
+        zap_net_fail_errno("net: not a valid descriptor", errno);
+        return NULL;
+    }
+#endif
+    zap_net_startup();
+    return zap_sock_wrap((zap_fd_t)fd);
+}
+void *zap_net_socket_from_fd(int64_t fd) { return zap_net_adopt_fd(fd); }
+void *zap_net_listener_from_fd(int64_t fd) { return zap_net_adopt_fd(fd); }
+
+/* net.send_fds(sock, data, fds) -> int64: send `data` together with a list of
+ * descriptors over an AF_UNIX socket via SCM_RIGHTS (one sendmsg; returns the
+ * data bytes sent, which may be < len, as CPython's send_fds). Requires at least
+ * one data byte and one fd (SCM_RIGHTS cannot travel on an empty datagram). */
+int64_t zap_net_send_fds(void *sock_, void *data_, void *fds_) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)sock_;
+    (void)data_;
+    (void)fds_;
+    zap_net_panic("net: send_fds is not supported on this platform");
+    return 0;
+#else
+    zap_net_require_plain(sock_);
+    ZapSock *s = (ZapSock *)sock_;
+    const ZapStr *data = (const ZapStr *)data_;
+    ZapList *fds = (ZapList *)fds_;
+    int64_t nfds = fds ? zap_list_len(fds) : 0;
+    int64_t dlen = (data && data->len > 0) ? data->len : 0;
+    if (nfds <= 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: send_fds requires at least one descriptor",
+                                    sizeof("net: send_fds requires at least one descriptor") - 1));
+        return 0;
+    }
+    if (dlen <= 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: send_fds requires at least one data byte",
+                                    sizeof("net: send_fds requires at least one data byte") - 1));
+        return 0;
+    }
+    size_t fdbytes = (size_t)nfds * sizeof(int);
+    /* Copy the payload and the fd array to malloc scratch so no GC object is held
+     * across the write parks. */
+    char *scratch = (char *)malloc((size_t)dlen);
+    int *fdarr = (int *)malloc(fdbytes);
+    size_t clen = CMSG_SPACE(fdbytes);
+    char *cmsgbuf = (char *)calloc(1, clen);
+    if (!scratch || !fdarr || !cmsgbuf) {
+        free(scratch);
+        free(fdarr);
+        free(cmsgbuf);
+        zap_net_panic("net: out of memory");
+        return 0;
+    }
+    memcpy(scratch, data->data, (size_t)dlen);
+    for (int64_t i = 0; i < nfds; i++) {
+        fdarr[i] = (int)zap_list_get_i64(fds, i);
+    }
+    struct iovec iov;
+    iov.iov_base = scratch;
+    iov.iov_len = (size_t)dlen;
+    struct msghdr msg;
+    memset(&msg, 0, sizeof msg);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsgbuf;
+    msg.msg_controllen = clen;
+    struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+    cm->cmsg_level = SOL_SOCKET;
+    cm->cmsg_type = SCM_RIGHTS;
+    cm->cmsg_len = CMSG_LEN(fdbytes);
+    memcpy(CMSG_DATA(cm), fdarr, fdbytes);
+    int64_t result = 0;
+    for (;;) {
+        int st = zap_io_status(s->pd, 0);
+        if (st) {
+            zap_io_panic(st, "net: send_fds failed");
+            break;
+        }
+        ssize_t w = sendmsg(s->fd, &msg, MSG_NOSIGNAL);
+        if (w >= 0) {
+            result = (int64_t)w;
+            break;
+        }
+        int e = ZAP_SOCK_ERR();
+        if (ZAP_SOCK_EINTR(e)) {
+            continue;
+        }
+        if (ZAP_SOCK_WOULDBLOCK(e)) {
+            int p = zap_sock_park(s->fd, s->pd, ZAP_POLL_WRITE, s->timeout_ms);
+            if (p < 0) {
+                zap_io_panic(p, "net: send_fds failed");
+                break;
+            }
+            continue;
+        }
+        zap_io_panic_errno(-1, "net: send_fds failed", e);
+        break;
+    }
+    free(scratch);
+    free(fdarr);
+    free(cmsgbuf);
+    zap_check_cancel();
+    return result;
+#endif
+}
+
+/* net.recv_fds(sock, bufsize, maxfds) -> (data, fds): receive up to `bufsize`
+ * data bytes and up to `maxfds` descriptors passed via SCM_RIGHTS. Returns the
+ * data as `str` and the received fds as an ORDERED `list[int64]`. (CPython's
+ * recv_fds also returns msg_flags + the sender address; Zap returns the (data,
+ * fds) pair — see the ADR.) */
+typedef struct {
+    ZapStr *data;
+    ZapList *fds;
+} ZapRecvFds;
+static const int32_t zap_off_recvfds[] = {(int32_t)offsetof(ZapRecvFds, data),
+                                          (int32_t)offsetof(ZapRecvFds, fds)};
+static const ZapTypeDesc zap_desc_recvfds = {(int64_t)sizeof(ZapRecvFds), ZAP_TD_PRECISE, 2,
+                                             zap_off_recvfds};
+
+void *zap_net_recv_fds(void *sock_, int64_t bufsize, int64_t maxfds) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)sock_;
+    (void)bufsize;
+    (void)maxfds;
+    zap_net_panic("net: recv_fds is not supported on this platform");
+    return NULL;
+#else
+    zap_net_require_plain(sock_);
+    ZapSock *s = (ZapSock *)sock_;
+    if (bufsize < 0 || maxfds < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: recv_fds sizes must be non-negative",
+                                    sizeof("net: recv_fds sizes must be non-negative") - 1));
+        return NULL;
+    }
+    size_t dcap = (size_t)(bufsize > 0 ? bufsize : 1);
+    size_t fdbytes = (size_t)(maxfds > 0 ? maxfds : 1) * sizeof(int);
+    char *buf = (char *)malloc(dcap);
+    size_t clen = CMSG_SPACE(fdbytes);
+    char *cmsgbuf = (char *)malloc(clen);
+    if (!buf || !cmsgbuf) {
+        free(buf);
+        free(cmsgbuf);
+        zap_net_panic("net: out of memory");
+        return NULL;
+    }
+    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+    struct iovec iov;
+    iov.iov_base = buf;
+    iov.iov_len = (size_t)bufsize;
+    struct msghdr msg;
+    ssize_t r = 0;
+    int ok = 0;
+    for (;;) {
+        int st = zap_io_status(s->pd, 0);
+        if (st) {
+            free(buf);
+            free(cmsgbuf);
+            zap_io_panic(st, "net: recv_fds failed");
+            return NULL;
+        }
+        memset(&msg, 0, sizeof msg);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsgbuf;
+        msg.msg_controllen = clen;
+        r = recvmsg(s->fd, &msg, 0);
+        if (r >= 0) {
+            ok = 1;
+            break;
+        }
+        int e = ZAP_SOCK_ERR();
+        if (ZAP_SOCK_EINTR(e)) {
+            continue;
+        }
+        if (ZAP_SOCK_WOULDBLOCK(e)) {
+            int p = zap_sock_park(s->fd, s->pd, ZAP_POLL_READ, timeout_ms);
+            if (p == -2 || p == -3) {
+                free(buf);
+                free(cmsgbuf);
+                zap_io_panic(p, "net: recv_fds failed");
+                return NULL;
+            }
+            if (p < 0) {
+                r = 0; /* peer closed -> empty data, no fds */
+                ok = 1;
+                break;
+            }
+            continue;
+        }
+        free(buf);
+        free(cmsgbuf);
+        zap_io_panic_errno(-1, "net: recv_fds failed", e);
+        return NULL;
+    }
+    (void)ok;
+    /* Build the GC result last; the data buffer and cmsg stay in malloc scratch,
+     * so each zap_list_push / zap_str_new (which may collect) never touches live
+     * descriptors. `out` is a C root; both traced fields are NULL-initialised
+     * before any further allocation. */
+    ZapRecvFds *out = (ZapRecvFds *)zap_obj(&zap_desc_recvfds);
+    out->data = NULL;
+    out->fds = NULL;
+    out->fds = (ZapList *)zap_list_new();
+    for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+        if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) {
+            size_t payload = cm->cmsg_len - CMSG_LEN(0);
+            size_t nf = payload / sizeof(int);
+            int *fdp = (int *)(void *)CMSG_DATA(cm);
+            for (size_t i = 0; i < nf; i++) {
+                zap_list_push_i64(out->fds, (int64_t)fdp[i]);
+            }
+        }
+    }
+    out->data = (ZapStr *)zap_str_new(buf, (int64_t)(r > 0 ? r : 0));
+    free(buf);
+    free(cmsgbuf);
+    zap_check_cancel();
+    return out;
+#endif
+}
+void *zap_net_rfds_data(void *o_) { return ((ZapRecvFds *)o_)->data; }
+void *zap_net_rfds_fds(void *o_) { return ((ZapRecvFds *)o_)->fds; }
+
+/* ===========================================================================
+ * net: zero-copy / buffer I/O — recv_into / recvfrom_into / sendfile
+ * (ticket #2395, epic #2000, deferred from #1991). See
+ * decisions/stdlib/2395-net-buffer-io.md.
+ * =========================================================================== */
+
+/* net.recv_into(conn, buf, nbytes=0) -> int64: read directly into the caller's
+ * bytearray (no intermediate allocation), returning the count (0 at EOF). Fills
+ * at most min(len(buf), nbytes) bytes; nbytes <= 0 means the whole buffer. Does
+ * NOT change the buffer's length (CPython recv_into parity). Honors the socket
+ * timeouts. The bytearray's `data` is a GC atomic buffer a park may relocate, so
+ * it is re-read AFTER each park, immediately before the recv (no allocation in
+ * between) — the same discipline as zap_bytearray_grow. */
+int64_t zap_net_recv_into(void *c_, void *buf_, int64_t nbytes) {
+    zap_net_require_plain(c_);
+    ZapSock *c = (ZapSock *)c_;
+    zap_fd_t fd = c->fd;
+    void *pd = c->pd;
+    ZapByteArray *ba = (ZapByteArray *)buf_;
+    if (nbytes < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("net: recv_into nbytes must be non-negative",
+                                    sizeof("net: recv_into nbytes must be non-negative") - 1));
+        return 0;
+    }
+    int64_t cap = ba->len; /* the writable region is the buffer's current length */
+    int64_t want = (nbytes > 0 && nbytes < cap) ? nbytes : cap;
+    if (want <= 0) {
+        return 0;
+    }
+    int64_t timeout_ms = zap_net_timeout_min(c->read_timeout_ms, c->timeout_ms);
+    int64_t whole_deadline_ns =
+        (c->read_deadline_ms > 0) ? zap_deadline_after_ms(c->read_deadline_ms) : 0;
+    int initial = zap_io_status(pd, whole_deadline_ns);
+    if (initial) {
+        zap_io_panic(initial, "net: recv_into failed");
+        return 0;
+    }
+    for (;;) {
+        int status = zap_io_status(pd, whole_deadline_ns);
+        if (status) {
+            zap_io_panic(status, "net: recv_into failed");
+            return 0;
+        }
+        char *dst = ba->data; /* re-read AFTER any park: the buffer may have moved */
+        ssize_t r = (ssize_t)recv(fd, dst, (size_t)want, 0);
+        if (r >= 0) {
+            zap_check_cancel();
+            return (int64_t)r;
+        }
+        int e = ZAP_SOCK_ERR();
+        if (ZAP_SOCK_EINTR(e)) {
+            continue;
+        }
+        if (ZAP_SOCK_WOULDBLOCK(e)) {
+            int p = zap_sock_park2(fd, pd, ZAP_POLL_READ, timeout_ms, whole_deadline_ns);
+            if (p == -2 || p == -3) {
+                zap_io_panic(p, "net: recv_into failed");
+                return 0;
+            }
+            if (p < 0) {
+                return 0; /* peer closed -> EOF */
+            }
+            continue;
+        }
+        zap_io_panic_errno(-1, "net: recv_into failed", e); /* #2394 */
+        return 0;
+    }
+}
+
+/* net.recvfrom_into(sock, buf) -> (count, host, port): a datagram counterpart of
+ * recv_into that also reports the sender address. Fills the bytearray (no
+ * allocation) and returns the byte count plus the numeric sender host/port. */
+typedef struct {
+    int64_t count;
+    ZapStr *host;
+    int64_t port;
+} ZapRecvFromInto;
+static const int32_t zap_off_rfi[] = {(int32_t)offsetof(ZapRecvFromInto, host)};
+static const ZapTypeDesc zap_desc_rfi = {(int64_t)sizeof(ZapRecvFromInto), ZAP_TD_PRECISE, 1,
+                                         zap_off_rfi};
+
+void *zap_net_recvfrom_into(void *sock_, void *buf_) {
+    zap_net_require_plain(sock_);
+    ZapSock *s = (ZapSock *)sock_;
+    zap_fd_t fd = s->fd;
+    void *pd = s->pd;
+    ZapByteArray *ba = (ZapByteArray *)buf_;
+    int64_t want = ba->len;
+    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+    int64_t whole_deadline_ns =
+        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    struct sockaddr_storage ss;
+    socklen_t slen;
+    ssize_t got = 0;
+    int have = 0;
+    int initial = zap_io_status(pd, whole_deadline_ns);
+    if (initial) {
+        zap_io_panic(initial, "net: recvfrom_into failed");
+        return NULL;
+    }
+    for (;;) {
+        int status = zap_io_status(pd, whole_deadline_ns);
+        if (status) {
+            zap_io_panic(status, "net: recvfrom_into failed");
+            return NULL;
+        }
+        slen = (socklen_t)sizeof ss;
+        char *dst = ba->data; /* re-read AFTER any park: the buffer may have moved */
+        got = recvfrom(fd, dst, (size_t)(want > 0 ? want : 0), 0, (struct sockaddr *)&ss, &slen);
+        if (got >= 0) {
+            have = 1;
+            break;
+        }
+        int e = ZAP_SOCK_ERR();
+        if (ZAP_SOCK_EINTR(e)) {
+            continue;
+        }
+        if (ZAP_SOCK_WOULDBLOCK(e)) {
+            int p = zap_sock_park2(fd, pd, ZAP_POLL_READ, timeout_ms, whole_deadline_ns);
+            if (p == -2 || p == -3) {
+                zap_io_panic(p, "net: recvfrom_into failed");
+                return NULL;
+            }
+            if (p < 0) {
+                got = 0;
+                have = 0;
+                break;
+            }
+            continue;
+        }
+        zap_io_panic_errno(-1, "net: recvfrom_into failed", e);
+        return NULL;
+    }
+    char hostbuf[NI_MAXHOST];
+    hostbuf[0] = '\0';
+    int64_t sport = 0;
+    if (have) {
+        if (ss.ss_family == AF_INET6) {
+            struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&ss;
+            zap_net_format_host((struct sockaddr *)a6, (socklen_t)sizeof *a6, hostbuf,
+                                sizeof hostbuf);
+            sport = (int64_t)ntohs(a6->sin6_port);
+        } else if (ss.ss_family == AF_INET) {
+            struct sockaddr_in *a4 = (struct sockaddr_in *)&ss;
+            inet_ntop(AF_INET, &a4->sin_addr, hostbuf, sizeof hostbuf);
+            sport = (int64_t)ntohs(a4->sin_port);
+        }
+    }
+    ZapRecvFromInto *out = (ZapRecvFromInto *)zap_obj(&zap_desc_rfi);
+    out->host = NULL; /* PRECISE: init the traced field before any allocation */
+    out->count = (int64_t)(got > 0 ? got : 0);
+    out->port = sport;
+    out->host = (ZapStr *)zap_str_new(hostbuf, (int64_t)strlen(hostbuf));
+    zap_check_cancel();
+    return out;
+}
+int64_t zap_net_rfi_count(void *o_) { return ((ZapRecvFromInto *)o_)->count; }
+void *zap_net_rfi_host(void *o_) { return ((ZapRecvFromInto *)o_)->host; }
+int64_t zap_net_rfi_port(void *o_) { return ((ZapRecvFromInto *)o_)->port; }
+
+/* net.sendfile(conn, path) -> int64: stream a file's whole contents to the
+ * socket, returning the bytes sent. Honors the socket send timeout. Portable
+ * read+send streaming (the file is read into a scratch buffer, written with the
+ * park-aware send-all) — correct on every platform; a kernel sendfile(2) fast
+ * path is a transparent future optimization that does not change the behavior.
+ * DIVERGENCE (ADR): takes a file PATH, not an open file object (Zap has no
+ * socket-shaped file-object parity). Plaintext only (a TLS stream must go through
+ * the TLS write path). */
+int64_t zap_net_sendfile(void *c_, void *path_) {
+    zap_net_require_plain(c_);
+    ZapSock *c = (ZapSock *)c_;
+    const ZapStr *path = (const ZapStr *)path_;
+    zap_net_reject_embedded_nul(path);
+    char *pz = zap_net_dupz(path);
+    if (!pz) {
+        zap_net_panic("net: out of memory");
+        return 0;
+    }
+    FILE *f = fopen(pz, "rb");
+    int open_errno = errno;
+    free(pz);
+    if (!f) {
+        zap_net_fail_errno("net: sendfile open failed", open_errno);
+        return 0;
+    }
+    zap_fd_t fd = c->fd;
+    void *pd = c->pd;
+    char chunk[65536];
+    int64_t total = 0;
+    for (;;) {
+        size_t r = fread(chunk, 1, sizeof chunk, f);
+        if (r == 0) {
+            if (ferror(f)) {
+                fclose(f);
+                zap_net_os_panic("net: sendfile read failed");
+                return 0;
+            }
+            break; /* EOF */
+        }
+        int send_err = 0;
+        ssize_t w = zap_sock_send_all_timeout(fd, pd, chunk, r, c->timeout_ms, &send_err);
+        if (w < 0) {
+            fclose(f);
+            zap_io_panic_errno((int)w, "net: sendfile failed", (w == -1) ? send_err : 0);
+            return 0;
+        }
+        total += (int64_t)w;
+    }
+    fclose(f);
+    zap_check_cancel();
+    return total;
+}

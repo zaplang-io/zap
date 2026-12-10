@@ -1192,6 +1192,31 @@ enum {
      * and `except Exception` still catch them, alongside the socket-level
      * connect/DNS/read failures that also raise `OSError`. */
     ZAP_EXC_HTTP_ERROR = 33,
+    /* The connection-error subtree (zaplang-io/zap#2394, deferred from #1980),
+     * CPython-faithful: `ConnectionError` ⊂ `OSError`, with the four specific
+     * socket faults under it. `net` routes a failed syscall to the matching leaf
+     * by errno (ECONNREFUSED → refused, etc.) and attaches the OS `errno` to the
+     * raised exception; `except OSError` / `except Exception` still catch every
+     * one, and `except ConnectionError` catches the whole subtree. Matches
+     * CPython's `socket`/`OSError` error model (`e.errno` carried). */
+    ZAP_EXC_CONNECTION_ERROR = 34,
+    /* `BrokenPipeError` ⊂ `ConnectionError` — EPIPE / ESHUTDOWN on a write to a
+     * peer that has closed its receive side. */
+    ZAP_EXC_BROKEN_PIPE_ERROR = 35,
+    /* `ConnectionAbortedError` ⊂ `ConnectionError` — ECONNABORTED (a connection
+     * aborted before/while being accepted). */
+    ZAP_EXC_CONNECTION_ABORTED_ERROR = 36,
+    /* `ConnectionRefusedError` ⊂ `ConnectionError` — ECONNREFUSED (no listener at
+     * the target). */
+    ZAP_EXC_CONNECTION_REFUSED_ERROR = 37,
+    /* `ConnectionResetError` ⊂ `ConnectionError` — ECONNRESET (the peer reset the
+     * connection). */
+    ZAP_EXC_CONNECTION_RESET_ERROR = 38,
+    /* `gaierror` ⊂ `OSError` (zaplang-io/zap#2394) — a name/address resolution
+     * failure from `getaddrinfo` / `getnameinfo`, CPython's `socket.gaierror`.
+     * The `errno` slot carries the `EAI_*` code; the message carries
+     * `gai_strerror`. Previously these mapped to a plain `OSError`. */
+    ZAP_EXC_GAI_ERROR = 39,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1331,7 +1356,13 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_FILE_EXISTS_ERROR: case ZAP_EXC_PERMISSION_ERROR:
     case ZAP_EXC_IS_A_DIRECTORY_ERROR: case ZAP_EXC_NOT_A_DIRECTORY_ERROR:
     case ZAP_EXC_TIMEOUT_ERROR: case ZAP_EXC_HTTP_ERROR:
+    /* #2394: ConnectionError and gaierror are direct children of OSError. */
+    case ZAP_EXC_CONNECTION_ERROR: case ZAP_EXC_GAI_ERROR:
         return ZAP_EXC_OS_ERROR;
+    /* #2394: the four specific socket faults sit under ConnectionError. */
+    case ZAP_EXC_BROKEN_PIPE_ERROR: case ZAP_EXC_CONNECTION_ABORTED_ERROR:
+    case ZAP_EXC_CONNECTION_REFUSED_ERROR: case ZAP_EXC_CONNECTION_RESET_ERROR:
+        return ZAP_EXC_CONNECTION_ERROR;
     case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR: return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:

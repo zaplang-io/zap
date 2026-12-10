@@ -1154,6 +1154,14 @@ const BUILTINS: &[&str] = &[
     "NotADirectoryError",
     "ResponseTooLargeError",
     "HTTPError",
+    // #2394: the connection-error subtree + resolver error (CPython socket model),
+    // all ⊂ OSError (the four leaves ⊂ ConnectionError). Nameable in `except`.
+    "ConnectionError",
+    "BrokenPipeError",
+    "ConnectionAbortedError",
+    "ConnectionRefusedError",
+    "ConnectionResetError",
+    "gaierror",
     "NullReferenceError",
     "RegexError",
     "AttributeError",
@@ -1216,6 +1224,15 @@ fn is_os_error_type(name: &str) -> bool {
             | "NotADirectoryError"
             | "ResponseTooLargeError"
             | "HTTPError"
+            // #2394: the connection-error subtree + resolver error are ⊂ OSError
+            // and carry `errno`, so `except ConnectionRefusedError as e:` (etc.)
+            // exposes the same OS-error metadata as `except OSError as e:`.
+            | "ConnectionError"
+            | "BrokenPipeError"
+            | "ConnectionAbortedError"
+            | "ConnectionRefusedError"
+            | "ConnectionResetError"
+            | "gaierror"
     )
 }
 
@@ -1250,6 +1267,13 @@ fn is_exception_type(name: &str) -> bool {
             | "NotADirectoryError"
             | "ResponseTooLargeError"
             | "HTTPError"
+            // #2394: the connection-error subtree + resolver error (⊂ OSError).
+            | "ConnectionError"
+            | "BrokenPipeError"
+            | "ConnectionAbortedError"
+            | "ConnectionRefusedError"
+            | "ConnectionResetError"
+            | "gaierror"
             | "NullReferenceError"
             | "RegexError"
             | "AttributeError"

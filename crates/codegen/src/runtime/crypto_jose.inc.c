@@ -2040,6 +2040,9 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
     }
     int fd = sock->fd;
     void *pd = sock->pd;
+    /* #2397: the ZapTls built below owns fd+pd now; drop the GC ZapSock's claim so
+     * its finalizer never closes this live fd once `sock` goes unrooted. */
+    zap_sock_detach(sock);
 
     SSL_CTX *ctx;
     if (ext_ctx) {
@@ -2746,6 +2749,9 @@ void *zap_tls_listen(void *host_, int64_t port, void *cert_, void *key_) {
     ZapSock *s = (ZapSock *)l_v;
     int fd = s->fd;
     void *pd = s->pd;
+    /* #2397: the ZapTlsListener owns fd+pd now; drop the GC ZapSock's claim so its
+     * finalizer never closes this live listener fd once `s` goes unrooted. */
+    zap_sock_detach(s);
     ZapTlsListener *l = (ZapTlsListener *)zap_obj(&zap_desc_tls_listener);
     l->fd = fd;
     l->pd = pd;
@@ -4776,6 +4782,9 @@ static void zap_http_connect_tunnel(const char *proxy_host, long proxy_port,
                                              bind_port);
     int fd = conn->fd;
     void *pd = conn->pd;
+    /* #2397: the tunnel owns fd+pd now; detach the GC ZapSock so its finalizer
+     * never closes this live fd once `conn` goes unrooted across the parks below. */
+    zap_sock_detach(conn);
     char req[600];
     int n = snprintf(req, sizeof req, "CONNECT %s:%ld HTTP/1.1\r\nHost: %s:%ld\r\n\r\n", target_host,
                      target_port, target_host, target_port);
@@ -4865,6 +4874,7 @@ static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext
                                                                  deadline_ns, 0, src_host, src_port);
             hc->fd = conn->fd;
             hc->pd = conn->pd;
+            zap_sock_detach(conn); /* #2397: the ZapHttpConn owns fd+pd now */
         }
         return;
     }
@@ -4876,6 +4886,7 @@ static void zap_http_dial(const ZapHttpUrl *u, int64_t deadline_ns, SSL_CTX *ext
                                                              src_host, src_port);
         hc->fd = conn->fd;
         hc->pd = conn->pd;
+        zap_sock_detach(conn); /* #2397: the ZapHttpConn owns fd+pd now */
         hc->proxied_plain = 1;
         return;
     }

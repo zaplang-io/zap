@@ -2309,7 +2309,10 @@ impl<'a> FnLower<'a> {
                 let obj_slot = self.alloca(Ty::Ptr);
                 self.store(obj_slot, exc);
                 self.declare(&exc_obj_key(bind), obj_slot, Ty::Ptr);
-                if matches!(type_id, Some(19..=21 | 27..=30)) {
+                // OSError and its errno-carrying subclasses expose e.errno /
+                // e.strerror / e.filename: ids 19..=21, 27..=30, and #2394's
+                // connection-error subtree + gaierror (34..=39).
+                if matches!(type_id, Some(19..=21 | 27..=30 | 34..=39)) {
                     self.declare(&format!("$os_error${bind}"), obj_slot, Ty::Ptr);
                 }
                 // If this clause catches a package-defined `@exception` struct

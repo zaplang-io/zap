@@ -215,6 +215,115 @@ fn unpack_nameinfo_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
     (dest, Ty::Struct(sid))
 }
 
+/// Unpack a `ZapSockPair` handle (from `zap_net_socketpair`) into a
+/// `(net.Socket, net.Socket)` tuple via the two infallible handle getters. Both
+/// fields are the opaque handle word (`Ty::Bytes`, like `accept`'s result), and
+/// no park occurs between the getters, so both stay live while the tuple is built.
+fn unpack_sockpair_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let a = lowerer.new_value(Ty::Bytes);
+    lowerer.emit(Inst::Call {
+        dest: Some(a),
+        func: "zap_net_pair_a".to_string(),
+        args: vec![h],
+    });
+    let b = lowerer.new_value(Ty::Bytes);
+    lowerer.emit(Inst::Call {
+        dest: Some(b),
+        func: "zap_net_pair_b".to_string(),
+        args: vec![h],
+    });
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::Bytes, Ty::Bytes]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in [a, b].into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
+
+/// Unpack a `ZapRecvFds` handle (from `zap_net_recv_fds`) into a
+/// `(str, list[int64])` tuple: the data string and the ordered list of received
+/// descriptors, via the two infallible getters.
+fn unpack_recvfds_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let data = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(data),
+        func: "zap_net_rfds_data".to_string(),
+        args: vec![h],
+    });
+    let fds = lowerer.new_value(Ty::List(Elem::I64));
+    lowerer.emit(Inst::Call {
+        dest: Some(fds),
+        func: "zap_net_rfds_fds".to_string(),
+        args: vec![h],
+    });
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::Ptr, Ty::List(Elem::I64)]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in [data, fds].into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
+
+/// Unpack a `ZapRecvFromInto` handle (from `zap_net_recvfrom_into`) into a
+/// `(int64, str, int64)` tuple: the byte count plus the numeric sender host/port,
+/// via the three infallible getters (the `recvfrom` shape with the count first).
+fn unpack_recvfrom_into_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let count = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(count),
+        func: "zap_net_rfi_count".to_string(),
+        args: vec![h],
+    });
+    let host = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(host),
+        func: "zap_net_rfi_host".to_string(),
+        args: vec![h],
+    });
+    let port = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(port),
+        func: "zap_net_rfi_port".to_string(),
+        args: vec![h],
+    });
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::I64, Ty::Ptr, Ty::I64]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in [count, host, port].into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -461,6 +570,54 @@ fn lower(
         "get_multicast_loopback" => {
             call_bool_throwing(lowerer, "zap_net_get_multicast_loopback", a)
         }
+
+        // ---- descriptors: socketpair / fileno / adopt-from-fd / fd passing (#1996) ----
+        // socketpair() -> (Socket, Socket): the throwing call returns a ZapSockPair
+        // handle (GC pointer, rooted as the call dest); two infallible getters then
+        // unpack it into the (handle, handle) tuple.
+        "socketpair" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_socketpair", a);
+            unpack_sockpair_tuple(lowerer, h)
+        }
+        // fileno(sock) -> int64: the raw fd (-1 when closed). Throwing (require_plain
+        // rejects a TLS handle with ValueError).
+        "fileno" => call_ret(lowerer, "zap_net_fileno", a, Ty::I64, true),
+        // socket_from_fd / listener_from_fd(fd) -> handle: adopt an inherited fd.
+        // Throwing (a bad fd raises OSError/ValueError). The handle is the Bytes word.
+        "socket_from_fd" => call_ret(lowerer, "zap_net_socket_from_fd", a, Ty::Bytes, true),
+        "listener_from_fd" => call_ret(lowerer, "zap_net_listener_from_fd", a, Ty::Bytes, true),
+        // send_fds(sock, data, fds) -> int64 bytes sent. Throwing (OSError / ValueError).
+        "send_fds" => call_ret(lowerer, "zap_net_send_fds", a, Ty::I64, true),
+        // recv_fds(sock, bufsize, maxfds) -> (data, fds): the throwing call returns a
+        // ZapRecvFds handle; two infallible getters unpack it into (str, list[int64]).
+        "recv_fds" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_recv_fds", a);
+            unpack_recvfds_tuple(lowerer, h)
+        }
+
+        // ---- zero-copy / buffer I/O: recv_into / recvfrom_into / sendfile (#2395) ----
+        // recv_into(conn, buf, nbytes=0) -> int64: `nbytes` is an optional-trailing
+        // arg the seam binder leaves absent on a 2-arg call, so synthesize 0 (= fill
+        // the whole buffer). Throwing (TimeoutError / OSError / ValueError).
+        "recv_into" => {
+            let mut rv = a;
+            if rv.len() == 2 {
+                let zero = lowerer.iconst(Ty::I64, 0);
+                rv.push(zero);
+            }
+            call_ret(lowerer, "zap_net_recv_into", rv, Ty::I64, true)
+        }
+        // recvfrom_into(sock, buf) -> (count, host, port): the throwing call returns a
+        // ZapRecvFromInto handle; three infallible getters unpack it into the tuple.
+        "recvfrom_into" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_net_recvfrom_into", a);
+            unpack_recvfrom_into_tuple(lowerer, h)
+        }
+        // sendfile(conn, path) -> int64 bytes streamed. Throwing (OSError / timeout).
+        "sendfile" => call_ret(lowerer, "zap_net_sendfile", a, Ty::I64, true),
         _ => return Ok(None),
     }))
 }

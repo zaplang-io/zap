@@ -1751,6 +1751,37 @@ fn math_net_positional_unchanged() {
     ));
 }
 
+// --- #2395 recv_into: the `nbytes` byte cap is an optional-trailing keyword
+// (SeamDefault::Int("0") = fill the whole buffer).
+#[test]
+fn net_recv_into_nbytes_keyword() {
+    let setup = "    auto c = net.connect(\"h\", 80)\n    auto buf = bytearray(64)\n";
+    // Omitted (positional 2-arg), positional 3-arg, and by keyword.
+    assert_ok(&prog(&format!(
+        "{setup}    auto n = net.recv_into(c, buf)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{setup}    auto n = net.recv_into(c, buf, 32)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{setup}    auto n = net.recv_into(c, buf, nbytes=32)\n"
+    )));
+    // The required args bind by keyword too, in either order.
+    assert_ok(&prog(&format!(
+        "{setup}    auto n = net.recv_into(conn=c, buf=buf, nbytes=16)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{setup}    auto n = net.recv_into(nbytes=16, buf=buf, conn=c)\n"
+    )));
+    // An unknown keyword is rejected.
+    assert_code(
+        &prog(&format!(
+            "{setup}    auto n = net.recv_into(c, buf, nbyte=16)\n"
+        )),
+        "ZAP4023",
+    );
+}
+
 // --- #1261 IP presentation<->wire: keyword binding on `family`/`text`/`packed`.
 #[test]
 fn net_inet_pton_ntop_keyword_reorder_and_unknown() {

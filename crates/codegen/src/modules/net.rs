@@ -131,6 +131,48 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_net_unixdgram_data", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_net_unixdgram_path", &[p.into()], Some(p.into()));
 
+    // ---- descriptors: socketpair / fileno / adopt-from-fd / fd passing (#1996) ----
+    // socketpair() -> ZapSockPair handle, unpacked via two getters into (Socket, Socket).
+    cg.declare_rt("zap_net_socketpair", &[], Some(p.into()));
+    cg.declare_rt("zap_net_pair_a", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_pair_b", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_fileno", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_socket_from_fd", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_net_listener_from_fd", &[i.into()], Some(p.into()));
+    // send_fds(sock, data, fds-list) -> int64 ; recv_fds(sock, bufsize, maxfds) ->
+    // ZapRecvFds handle, unpacked into (data: str, fds: list[int64]).
+    cg.declare_rt(
+        "zap_net_send_fds",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_net_recv_fds",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_net_rfds_data", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_rfds_fds", &[p.into()], Some(p.into()));
+
+    // ---- zero-copy / buffer I/O: recv_into / recvfrom_into / sendfile (#2395) ----
+    // recv_into(conn, buf, nbytes) -> int64 count.
+    cg.declare_rt(
+        "zap_net_recv_into",
+        &[p.into(), p.into(), i.into()],
+        Some(i.into()),
+    );
+    // recvfrom_into(sock, buf) -> ZapRecvFromInto handle -> (count, host, port).
+    cg.declare_rt(
+        "zap_net_recvfrom_into",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_net_rfi_count", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_net_rfi_host", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_net_rfi_port", &[p.into()], Some(i.into()));
+    // sendfile(conn, path) -> int64 bytes sent.
+    cg.declare_rt("zap_net_sendfile", &[p.into(), p.into()], Some(i.into()));
+
     // ---- AF_UNIX peer credentials (ticket #1143, follow-up to #993) ----
     cg.declare_rt("zap_net_peer_cred", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_net_peer_cred_uid", &[p.into()], Some(i.into()));

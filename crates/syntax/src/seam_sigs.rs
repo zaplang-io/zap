@@ -952,6 +952,17 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("net", "sendto_unix", &["sock", "data", "path"]),
     ("net", "recvfrom_unix", &["sock", "n"]),
     ("net", "peer_cred", &["sock"]),
+    // Descriptors: socketpair / fileno / adopt-from-fd / fd passing (#1996).
+    ("net", "socketpair", &[]),
+    ("net", "fileno", &["sock"]),
+    ("net", "socket_from_fd", &["fd"]),
+    ("net", "listener_from_fd", &["fd"]),
+    ("net", "send_fds", &["sock", "data", "fds"]),
+    ("net", "recv_fds", &["sock", "bufsize", "maxfds"]),
+    // Zero-copy / buffer I/O: recv_into / recvfrom_into / sendfile (#2395).
+    ("net", "recv_into", &["conn", "buf", "nbytes"]),
+    ("net", "recvfrom_into", &["sock", "buf"]),
+    ("net", "sendfile", &["conn", "path"]),
     // Socket options (#994, epic #985).
     ("net", "set_reuseaddr", &["sock", "on"]),
     ("net", "set_reuseport", &["sock", "on"]),
@@ -1161,6 +1172,8 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // per-method checker always reads the full positional list. `recv`'s `peek`
     // (#1991) and `connect`'s `timeout_ms` (#1984).
     ("net", "recv", "peek", SeamDefault::Bool(false)),
+    // #2395: recv_into's byte cap is optional (0 = fill the whole buffer).
+    ("net", "recv_into", "nbytes", SeamDefault::Int("0")),
     ("net", "connect", "timeout_ms", SeamDefault::Int("0")),
     // connect source address (#1988): "" = OS-chosen source, 0 = ephemeral port.
     ("net", "connect", "source_host", SeamDefault::Str("")),
