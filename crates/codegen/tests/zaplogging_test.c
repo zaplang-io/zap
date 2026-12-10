@@ -178,7 +178,9 @@ static void *drain_pipe(void *context) {
 }
 
 static void test_stream_errors(void) {
-    for (int64_t fd = -1; fd != 0; fd = fd < 0 ? INT64_C(4294967297) : 0) {
+    /* `fd` is modified and read across setjmp/longjmp, so it must be volatile
+     * (its value after longjmp is otherwise indeterminate; GCC -Wclobbered). */
+    for (volatile int64_t fd = -1; fd != 0; fd = fd < 0 ? INT64_C(4294967297) : 0) {
         if (setjmp(caught) == 0) {
             zap_logging_set_stream(fd);
             abort();
