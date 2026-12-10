@@ -66,6 +66,12 @@ enum P {
     /// A buffered reader handle (`net.Reader`, from `net.reader`) — consumed by
     /// `net.readline` / `net.read_exact` (#1991).
     Reader,
+    /// A writable byte buffer: a `bytearray` whose storage `recv_into` /
+    /// `recvfrom_into` fill in place (#2395). Only `bytearray` is accepted — an
+    /// immutable `bytes` / `str` cannot be written into.
+    ByteArrayMut,
+    /// A `list[int]` of descriptors for `net.send_fds` (#1996).
+    IntList,
 }
 
 impl P {
@@ -91,6 +97,10 @@ impl P {
             P::Int => t.is_int() || matches!(t, Ty::UntypedInt),
             P::Flag => matches!(t, Ty::Bool),
             P::Reader => matches!(t, Ty::NetHandle(NetHandleKind::Reader)),
+            P::ByteArrayMut => matches!(t, Ty::ByteArray),
+            P::IntList => {
+                matches!(t, Ty::List(inner) if inner.is_int() || matches!(**inner, Ty::UntypedInt))
+            }
         }
     }
 
@@ -107,6 +117,8 @@ impl P {
             P::Int => "an int",
             P::Flag => "a bool",
             P::Reader => "a net.Reader handle",
+            P::ByteArrayMut => "a bytearray",
+            P::IntList => "a list[int]",
         }
     }
 }
@@ -473,6 +485,61 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "get_multicast_loopback" => {
             check_sig(checker, method, args, span, &[Socket]);
             Ty::Bool
+        }
+
+        // ---- descriptors: socketpair / fileno / adopt-from-fd / fd passing (#1996) ----
+        // net.socketpair() -> (net.Socket, net.Socket): a connected AF_UNIX pair.
+        "socketpair" => {
+            check_sig(checker, method, args, span, &[]);
+            Ty::Tuple(vec![SOCKET, SOCKET])
+        }
+        // net.fileno(sock) -> int64: the raw fd (-1 when closed). Plaintext only, so
+        // AnySock (a listener or a connection, never a TLS handle).
+        "fileno" => {
+            check_sig(checker, method, args, span, &[AnySock]);
+            Ty::Int64
+        }
+        // net.socket_from_fd(fd) -> net.Socket ; net.listener_from_fd(fd) ->
+        // net.Listener: adopt an inherited descriptor (takes ownership).
+        "socket_from_fd" => {
+            check_sig(checker, method, args, span, &[Int]);
+            SOCKET
+        }
+        "listener_from_fd" => {
+            check_sig(checker, method, args, span, &[Int]);
+            LISTENER
+        }
+        // net.send_fds(sock, data, fds) -> int64 bytes sent: send `data` plus a list
+        // of descriptors over an AF_UNIX socket (SCM_RIGHTS).
+        "send_fds" => {
+            check_sig(checker, method, args, span, &[Socket, Data, IntList]);
+            Ty::Int64
+        }
+        // net.recv_fds(sock, bufsize, maxfds) -> (data, fds): receive up to `bufsize`
+        // data bytes and up to `maxfds` descriptors as an ORDERED list[int64].
+        "recv_fds" => {
+            check_sig(checker, method, args, span, &[Socket, Int, Int]);
+            Ty::Tuple(vec![Ty::Str, Ty::List(Box::new(Ty::Int64))])
+        }
+
+        // ---- zero-copy / buffer I/O: recv_into / recvfrom_into / sendfile (#2395) ----
+        // net.recv_into(conn, buf, nbytes=0) -> int64: read into the caller's
+        // bytearray (no allocation), returning the count. `nbytes` is an optional
+        // trailing keyword (SeamDefault::Int("0") = fill the whole buffer).
+        "recv_into" => {
+            check_sig_opt(checker, method, args, span, &[Socket, ByteArrayMut, Int], 2);
+            Ty::Int64
+        }
+        // net.recvfrom_into(sock, buf) -> (count, host, port): the datagram form.
+        "recvfrom_into" => {
+            check_sig(checker, method, args, span, &[Socket, ByteArrayMut]);
+            Ty::Tuple(vec![Ty::Int64, Ty::Str, Ty::Int64])
+        }
+        // net.sendfile(conn, path) -> int64 bytes streamed: stream a file to the
+        // socket (path-based — see the ADR divergence from CPython's file object).
+        "sendfile" => {
+            check_sig(checker, method, args, span, &[Socket, Text]);
+            Ty::Int64
         }
         _ => return None,
     })

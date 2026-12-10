@@ -827,6 +827,45 @@ differs in a few places:
   "not supported on this platform" for that one path, while IPv4
   interface-by-address and the default interface work everywhere.
 
+### `net` descriptors (#1996, decisions/stdlib/1996-net-descriptors.md)
+
+- **POSIX only.** `socketpair`, `fileno`, adopt-from-fd and the `SCM_RIGHTS`
+  descriptor passing all rely on AF_UNIX / `SCM_RIGHTS`; on Windows they raise
+  `OSError` ("not supported on this platform"), like the other platform-gated
+  `net` options.
+- **`net.socketpair()` takes no `family` / `type` / `proto`.** It always returns a
+  connected `AF_UNIX` `SOCK_STREAM` `(net.Socket, net.Socket)` pair (the
+  no-constants style of the rest of `net`).
+- **`net.socket_from_fd(fd)` / `net.listener_from_fd(fd)` take ownership of the
+  fd (no `dup`).** This matches CPython's `socket.socket(fileno=fd)`, not
+  `socket.fromfd` (which dups). Two named entry points stand in for CPython's
+  single `socket(fileno=, type=)` because `net` has no socket-type constants.
+  `net.fileno(sock)` returns the raw fd (`-1` once closed) and never detaches it.
+- **`net.send_fds(sock, data, fds)` takes one `data` buffer**, not an iterable of
+  buffers, and requires at least one data byte and one fd.
+  **`net.recv_fds(sock, bufsize, maxfds)` returns `(data, fds)`** — a `str` and an
+  ordered `list[int]` — dropping CPython's `msg_flags` and sender address.
+
+### `net` buffer I/O (#2395, decisions/stdlib/2395-net-buffer-io.md)
+
+- **`net.recv_into(conn, buf, nbytes=0)` / `net.recvfrom_into(sock, buf)` fill a
+  `bytearray`** (not an arbitrary writable buffer protocol) and return the byte
+  count; they do not change the buffer's length, matching CPython `recv_into`.
+- **`net.sendfile(conn, path)` takes a file path, not an open file object.** Zap
+  has no socket-shaped file object; the whole file is streamed and the bytes-sent
+  count returned. The socket send timeout applies.
+
+### `net` connection errors (#2394, decisions/lang/2394-connection-error-hierarchy.md)
+
+- **The CPython connection-error subtree is available and errno is carried.**
+  `ConnectionError ⊂ OSError`, with `BrokenPipeError` / `ConnectionAbortedError` /
+  `ConnectionRefusedError` / `ConnectionResetError` under it, and `gaierror ⊂
+  OSError` for `getaddrinfo` / `getnameinfo` failures. `net` picks the subclass by
+  errno and sets `e.errno` (an `Optional[int]`, read with `.is_some()` /
+  `.unwrap()`), like Zap's `os` / `fs` errors. `herror` is not provided (reverse
+  lookup with no record returns `[]`, as under #992). `except OSError` and
+  `except Exception` still catch every connection error.
+
 ### `os` environment and filesystem (#1776)
 
 - `os.getenv(key)` and `os.getenv(key, None)` return `Optional[str]`. A string

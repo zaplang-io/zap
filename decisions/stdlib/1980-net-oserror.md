@@ -6,7 +6,7 @@ pr:
 date: 2026-12-10
 domain: stdlib
 supersedes:
-superseded-by:
+superseded-by: 2394
 ---
 
 # `net` failures are `OSError`

@@ -23330,6 +23330,15 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,
+        // #2394: the connection-error subtree + resolver error (CPython socket
+        // model). ConnectionError ⊂ OSError; the four leaves ⊂ ConnectionError;
+        // gaierror ⊂ OSError. Must match the zaprt.c enum + zap_exception_parent.
+        "ConnectionError" => 34,
+        "BrokenPipeError" => 35,
+        "ConnectionAbortedError" => 36,
+        "ConnectionRefusedError" => 37,
+        "ConnectionResetError" => 38,
+        "gaierror" => 39,
         _ => return None,
     })
 }
