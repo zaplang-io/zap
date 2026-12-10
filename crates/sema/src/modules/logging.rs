@@ -37,6 +37,16 @@ pub(crate) fn is_logger(ty: &Ty) -> bool {
     matches!(ty, Ty::Named(name) if name == LOGGER)
 }
 
+pub(crate) const HANDLER: &str = "$logging_handler";
+
+fn handler_ty() -> Ty {
+    Ty::Named(HANDLER.into())
+}
+
+pub(crate) fn is_handler(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named(name) if name == HANDLER)
+}
+
 fn const_ty(name: &str) -> Option<Ty> {
     match name {
         "root" => Some(logger_ty()),
@@ -76,6 +86,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     let fields = Ty::List(Box::new(Ty::Str));
     let formats = [Ty::Str, fields];
     let (min, types, result): (usize, &[Ty], Ty) = match method {
+        "StreamHandler" => (0, &[Ty::Int64], handler_ty()),
+        "FileHandler" => (1, &[Ty::Str, Ty::Str], handler_ty()),
+        "RotatingFileHandler" => (1, &[Ty::Str, Ty::Str, Ty::Int64, Ty::Int64], handler_ty()),
+        "NullHandler" => (0, &[], handler_ty()),
+        "getHandlerByName" => (1, &[Ty::Str], Ty::Optional(Box::new(handler_ty()))),
+        "getHandlerNames" => (0, &[], Ty::Set(Box::new(Ty::Str))),
         "set_format" => (1, &formats, Ty::Unit),
         "addLevelName" => (2, &[Ty::Int64, Ty::Str], Ty::Unit),
         "set_level" | "setLevel"
@@ -161,7 +177,10 @@ pub(crate) fn check_logger_method(
     };
     if let Some(params) = seam_method_params(module, method) {
         let args = super::bind_seam_args(checker, module, method, params, args, span, true);
+        let handler = [handler_ty()];
         let (types, result): (&[Ty], Ty) = match method {
+            "hasHandlers" => (&[], Ty::Bool),
+            "addHandler" | "removeHandler" => (&handler, Ty::Unit),
             "getName" => (&[], Ty::Str),
             "getParent" => (&[], logger_ty()),
             "getChild" => (&[Ty::Str], logger_ty()),
@@ -202,4 +221,34 @@ fn unknown_method(
         span,
     );
     Ty::Unknown
+}
+
+pub(crate) fn check_handler_method(
+    checker: &mut Checker,
+    method: &str,
+    args: &[Arg],
+    span: Span,
+) -> Ty {
+    let module = "logging.Handler";
+    let Some(params) = seam_method_params(module, method) else {
+        return unknown_method(checker, "Handler", method, args, span);
+    };
+    let args = super::bind_seam_args(checker, module, method, params, args, span, true);
+    let (types, result): (&[Ty], Ty) = match method {
+        "setLevel"
+            if args
+                .first()
+                .is_some_and(|a| checker.infer(&a.value) == Ty::Str) =>
+        {
+            (&[Ty::Str], Ty::Unit)
+        }
+        "setLevel" => (&[Ty::Int64], Ty::Unit),
+        "setFormat" | "setName" | "setTerminator" => (&[Ty::Str], Ty::Unit),
+        "getName" | "getTerminator" => (&[], Ty::Str),
+        "isClosed" => (&[], Ty::Bool),
+        "flush" | "close" => (&[], Ty::Unit),
+        _ => return unknown_method(checker, "Handler", method, &args, span),
+    };
+    expect_typed_args(checker, module, method, &args, types.len(), types, span);
+    result
 }

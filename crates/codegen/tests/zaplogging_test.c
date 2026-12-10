@@ -31,7 +31,7 @@ static int64_t *zap_d_vals(const ZapDict *dict) { return dict->data; }
 static jmp_buf caught;
 
 static _Noreturn void zap_sys_fail_typed(int code, const char *op, const char *detail) {
-    assert(code == ZAP_EXC_VALUE_ERROR && op && detail);
+    assert((code == ZAP_EXC_VALUE_ERROR || code == ZAP_EXC_OS_ERROR) && op && detail);
     longjmp(caught, 1);
 }
 
@@ -50,6 +50,8 @@ static void *zap_str_new(const char *data, int64_t len) {
 /* Dictionary operations are covered by the compiled golden. */
 static void *zap_list_new(void) { abort(); }
 static void zap_list_push_ptr(void *list, void *ptr) { (void)list; (void)ptr; abort(); }
+static void *zap_set_new(void) { abort(); }
+static void zap_set_add_str(void *set, void *value) { (void)set; (void)value; abort(); }
 static void *zap_dict_new(void) { abort(); }
 static void zap_dict_set_str_i64(void *dict, void *key, int64_t value) {
     (void)dict;
@@ -255,6 +257,63 @@ static void test_named_loggers(void) {
     assert(zap_logging_logger_enabled(db, 10));
 }
 
+static void expect_file(const char *path, ZapLogText expected) {
+    FILE *file = fopen(path, "rb");
+    assert(file);
+    char data[128];
+    size_t n = fread(data, 1, sizeof data, file);
+    assert(zap_log_equal((ZapLogText){data, n}, expected));
+    assert(fclose(file) == 0);
+}
+
+static void test_handlers(void) {
+    char path[] = "/tmp/zaplogging-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0 && close(fd) == 0);
+    ZapStr *filename = str((ZapLogText){path, strlen(path)});
+    ZapStr *mode = str(ZAP_LOG_TEXT("a"));
+    ZapLogHandler *file = zap_logging_file_handler(filename, mode, 8, 2);
+    ZapLogHandler *quiet = zap_logging_null_handler();
+    ZapStr *name = str(ZAP_LOG_TEXT("files"));
+    ZapLogger *logger = zap_logging_get_logger(name);
+    zap_logging_logger_set_propagate(logger, 0);
+    ZapStr *msg = str(ZAP_LOG_TEXT("abc"));
+    zap_logging_logger_add_handler(logger, file);
+    zap_logging_logger_add_handler(logger, file);
+    zap_logging_logger_add_handler(logger, quiet);
+    zap_logging_handler_set_name(file, name);
+    assert(zap_logging_handler_by_name(name) == file);
+    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    ZapStr *second = str(ZAP_LOG_TEXT("def"));
+    zap_logging_logger_record(logger, 30, second, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_handler_close(file);
+    assert(zap_logging_handler_closed(file) && !zap_logging_handler_by_name(name));
+    assert(zap_logging_logger_has_handlers(logger));
+    zap_logging_logger_remove_handler(logger, file);
+    zap_logging_logger_remove_handler(logger, quiet);
+    assert(!zap_logging_logger_has_handlers(logger));
+    expect_file(path, ZAP_LOG_TEXT("def\n"));
+    char *one = zap_log_backup_path(file, 1), *two = zap_log_backup_path(file, 2);
+    expect_file(one, ZAP_LOG_TEXT("abc\n"));
+    expect_file(two, ZAP_LOG_TEXT("abc\n"));
+    assert(unlink(one) == 0 && unlink(two) == 0);
+    free(one);
+    free(two);
+    file = zap_logging_file_handler(filename, mode, 1, 0);
+    zap_logging_logger_add_handler(logger, file);
+    zap_logging_logger_record(logger, 30, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
+    zap_logging_shutdown();
+    assert(zap_logging_handler_closed(file));
+    expect_file(path, ZAP_LOG_TEXT("def\nabc\n"));
+    assert(unlink(path) == 0);
+    free(filename);
+    free(mode);
+    free(name);
+    free(msg);
+    free(second);
+}
+
 int main(void) {
     ZapSB text = {0};
     zap_sb_addc(&text, "logging");
@@ -266,5 +325,6 @@ int main(void) {
     test_levels();
     test_message_formatting();
     test_named_loggers();
+    test_handlers();
     return 0;
 }

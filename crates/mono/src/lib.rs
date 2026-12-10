@@ -5760,6 +5760,13 @@ impl Mono<'_> {
                 let string = self.named("str", Vec::new());
                 self.request("Optional", &[string]);
             }
+            if variant == "getHandlerByName"
+                && matches!(self.types.type_at(span), Some(SemaTy::Optional(inner))
+                    if matches!(inner.as_ref(), SemaTy::Named(name) if name == "$logging_handler"))
+            {
+                let handler = self.named("$logging_handler", Vec::new());
+                self.request("Optional", &[handler]);
+            }
             // Ordinary method call `recv.m(args)`.
             let (bexpr, bcty) = self.rewrite_expr(base, env, None)?;
             // Built-in `dict.get(key) -> Optional[V]` (ticket #281): a safe read.

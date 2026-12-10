@@ -142,11 +142,18 @@ static void zap_log_string(ZapSB *out, ZapLogText value, const ZapLogSpec *spec)
     }
 }
 
+typedef struct ZapLogHandler ZapLogHandler;
+typedef struct ZapLogHandlerLink {
+    ZapLogHandler *handler;
+    struct ZapLogHandlerLink *next;
+} ZapLogHandlerLink;
+
 typedef struct ZapLogger {
     ZapLogText name;
     int64_t level;
     int propagate, disabled;
     struct ZapLogger *parent, *next;
+    ZapLogHandlerLink *handlers;
 } ZapLogger;
 
 static ZapLogger g_log_root = {.name = {"root", 4}, .level = 30, .propagate = 1};
@@ -355,6 +362,8 @@ void zap_logging_disable(int64_t level) {
     g_log_disable = level;
     zap_np_unlock(&g_log_mu);
 }
+
+static void zap_log_enable_default(void);
 
 int64_t zap_logging_logger_enabled(void *logger, int64_t level) {
     zap_np_lock(&g_log_mu);
@@ -679,6 +688,398 @@ static void zap_log_write_error(void) {
     (void)zap_log_write(2, message, sizeof(message) - 1, stderr);
 }
 
+enum { ZAP_LOG_STREAM, ZAP_LOG_FILE, ZAP_LOG_NULL };
+struct ZapLogHandler {
+    ZapLogText name, format, terminator, path;
+    int kind, fd, closed, backups;
+    int64_t level, max_bytes;
+    FILE *file;
+    ZapLogHandler *next;
+};
+
+static ZapLogHandler *g_log_handlers;
+static int g_log_atexit;
+static ZapLogHandler g_log_legacy = {.kind = ZAP_LOG_STREAM};
+static ZapLogHandler g_log_last_resort = {.kind = ZAP_LOG_STREAM, .fd = 2, .level = 30};
+static ZapLogHandlerLink g_log_legacy_link = {&g_log_legacy, NULL};
+
+static void zap_log_enable_default(void) {
+    if (!g_log_root.handlers) {
+        g_log_legacy_link.next = NULL;
+        g_log_root.handlers = &g_log_legacy_link;
+    }
+}
+
+int64_t zap_logging_prepare(void *logger, int64_t level) {
+    zap_np_lock(&g_log_mu);
+    if (!logger) zap_log_enable_default();
+    int enabled = zap_log_enabled(zap_log_logger(logger), level);
+    zap_np_unlock(&g_log_mu);
+    return enabled;
+}
+
+static void zap_log_close(ZapLogHandler *handler) {
+    if (handler->file) {
+        fclose(handler->file);
+        handler->file = NULL;
+    }
+    handler->closed = 1;
+}
+
+void zap_logging_shutdown(void) {
+    zap_np_lock(&g_log_mu);
+    for (ZapLogHandler *handler = g_log_handlers; handler; handler = handler->next) {
+        zap_log_close(handler);
+    }
+    zap_np_unlock(&g_log_mu);
+}
+
+static void zap_log_register_handler(ZapLogHandler *handler) {
+    if (!g_log_atexit) {
+        if (atexit(zap_logging_shutdown) != 0) abort();
+        g_log_atexit = 1;
+    }
+    handler->next = g_log_handlers;
+    g_log_handlers = handler;
+}
+
+static ZapLogHandler *zap_log_new_handler(int kind) {
+    ZapLogHandler *handler = calloc(1, sizeof *handler);
+    if (!handler) {
+        perror("zap: calloc");
+        abort();
+    }
+    handler->kind = kind;
+    return handler;
+}
+
+static int zap_log_valid_fd(int64_t fd) { return fd >= 0 && fd <= INT_MAX; }
+
+void *zap_logging_stream_handler(int64_t fd) {
+    if (!zap_log_valid_fd(fd)) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.StreamHandler", "descriptor is outside the native int range");
+    }
+    ZapLogHandler *handler = zap_log_new_handler(ZAP_LOG_STREAM);
+    handler->fd = (int)fd;
+    zap_np_lock(&g_log_mu);
+    zap_log_register_handler(handler);
+    zap_np_unlock(&g_log_mu);
+    return handler;
+}
+
+void *zap_logging_null_handler(void) {
+    ZapLogHandler *handler = zap_log_new_handler(ZAP_LOG_NULL);
+    zap_np_lock(&g_log_mu);
+    zap_log_register_handler(handler);
+    zap_np_unlock(&g_log_mu);
+    return handler;
+}
+
+#if defined(ZAP_PLATFORM_WINDOWS)
+static wchar_t *zap_log_wide(const char *path) {
+    int len = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!len) {
+        errno = EINVAL;
+        return NULL;
+    }
+    wchar_t *out = malloc((size_t)len * sizeof *out);
+    if (!out) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, out, len)) {
+        free(out);
+        errno = EINVAL;
+        return NULL;
+    }
+    return out;
+}
+#endif
+
+static FILE *zap_log_open(const char *path, int append) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    wchar_t *wide = zap_log_wide(path);
+    if (!wide) return NULL;
+    FILE *file = _wfopen(wide, append ? L"ab" : L"wb");
+    int error = errno;
+    free(wide);
+    errno = error;
+    return file;
+#else
+    return fopen(path, append ? "ab" : "wb");
+#endif
+}
+
+static int zap_log_rename(const char *from, const char *to) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    wchar_t *source = zap_log_wide(from);
+    if (!source) return -1;
+    wchar_t *dest = zap_log_wide(to);
+    if (!dest) { free(source); return -1; }
+    int ok = MoveFileExW(source, dest, MOVEFILE_REPLACE_EXISTING);
+    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+    free(source);
+    free(dest);
+    if (ok) return 0;
+    errno = error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND ? ENOENT : EACCES;
+    return -1;
+#else
+    return rename(from, to);
+#endif
+}
+
+static ZapLogHandler *zap_log_make_file(ZapLogText path, ZapLogText mode,
+                                        int64_t max_bytes, int64_t backups) {
+    if (!path.len || memchr(path.data, 0, path.len) ||
+        (!zap_log_equal(mode, ZAP_LOG_TEXT("a")) && !zap_log_equal(mode, ZAP_LOG_TEXT("w"))) ||
+        max_bytes < 0 || backups < 0 || backups > INT_MAX) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.FileHandler", "invalid filename, file mode, or rotation limit");
+    }
+    ZapLogText filename = zap_log_copy(path);
+    FILE *file = zap_log_open(filename.data, max_bytes > 0 || *mode.data == 'a');
+    if (!file) {
+        int error = errno;
+        zap_log_free(filename);
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "logging.FileHandler", strerror(error));
+    }
+    ZapLogHandler *handler = zap_log_new_handler(ZAP_LOG_FILE);
+    handler->file = file;
+    handler->path = filename;
+    handler->max_bytes = max_bytes;
+    handler->backups = (int)backups;
+    return handler;
+}
+
+void *zap_logging_file_handler(void *path, void *mode, int64_t max_bytes, int64_t backups) {
+    ZapLogHandler *handler = zap_log_make_file(zap_log_text(path), zap_log_text(mode), max_bytes, backups);
+    zap_np_lock(&g_log_mu);
+    zap_log_register_handler(handler);
+    zap_np_unlock(&g_log_mu);
+    return handler;
+}
+
+static char *zap_log_backup_path(const ZapLogHandler *handler, int index) {
+    char *path = malloc(handler->path.len + 16);
+    if (!path) { perror("zap: malloc"); abort(); }
+    memcpy(path, handler->path.data, handler->path.len);
+    snprintf(path + handler->path.len, 16, ".%d", index);
+    return path;
+}
+
+static int zap_log_rotate(ZapLogHandler *handler, size_t incoming) {
+    if (!handler->max_bytes || !handler->backups) return 1;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (_fseeki64(handler->file, 0, SEEK_END) != 0) return 0;
+    int64_t position = _ftelli64(handler->file);
+#else
+    if (fseeko(handler->file, 0, SEEK_END) != 0) return 0;
+    off_t position = ftello(handler->file);
+#endif
+    if (position < 0) return 0;
+    if (!position || (position < handler->max_bytes &&
+                      incoming < (uint64_t)(handler->max_bytes - position))) return 1;
+
+    fclose(handler->file);
+    int ok = 1;
+    for (int i = handler->backups; i > 0 && ok; --i) {
+        char *dest = zap_log_backup_path(handler, i);
+        char *source = i > 1 ? zap_log_backup_path(handler, i - 1) : NULL;
+        if (zap_log_rename(source ? source : handler->path.data, dest) != 0 && errno != ENOENT) ok = 0;
+        free(source);
+        free(dest);
+    }
+    handler->file = zap_log_open(handler->path.data, 1);
+    return ok && handler->file;
+}
+
+static FILE *zap_log_stdio(int fd) { return fd == 1 ? stdout : fd == 2 ? stderr : NULL; }
+
+static int zap_log_handler_write(ZapLogHandler *handler, ZapSB *line) {
+    if (handler->kind == ZAP_LOG_STREAM) {
+        return zap_log_write(handler->fd, line->p, line->len, zap_log_stdio(handler->fd)) == 0;
+    }
+    if (!handler->file) handler->file = zap_log_open(handler->path.data, 1);
+    if (!handler->file || !zap_log_rotate(handler, line->len)) return 0;
+    if (!line->len) return 1;
+    int ok = fwrite(line->p, 1, line->len, handler->file) == line->len &&
+             fflush(handler->file) == 0;
+    if (!ok) clearerr(handler->file);
+    return ok;
+}
+
+static ZapLogHandler *zap_log_find_handler(ZapLogText name) {
+    for (ZapLogHandler *h = g_log_handlers; name.len && h; h = h->next) {
+        if (!h->closed && zap_log_equal(h->name, name)) return h;
+    }
+    return NULL;
+}
+
+void *zap_logging_handler_by_name(void *name) {
+    zap_np_lock(&g_log_mu);
+    ZapLogHandler *handler = zap_log_find_handler(zap_log_text(name));
+    zap_np_unlock(&g_log_mu);
+    return handler;
+}
+
+void *zap_logging_handler_names(void) {
+    ZapSB names = {0};
+    zap_np_lock(&g_log_mu);
+    for (ZapLogHandler *h = g_log_handlers; h; h = h->next) {
+        if (h->closed || !h->name.len) continue;
+        ZapLogText copy = zap_log_copy(h->name);
+        zap_sb_add(&names, (const char *)&copy, sizeof copy);
+    }
+    zap_np_unlock(&g_log_mu);
+    void *out = zap_set_new();
+    for (size_t i = 0; i < names.len; i += sizeof(ZapLogText)) {
+        ZapLogText name;
+        memcpy(&name, names.p + i, sizeof name);
+        zap_set_add_str(out, zap_str_new(name.data, (int64_t)name.len));
+        zap_log_free(name);
+    }
+    free(names.p);
+    return out;
+}
+
+void zap_logging_handler_set_level(void *handler_, int64_t level) {
+    ZapLogHandler *handler = handler_;
+    zap_np_lock(&g_log_mu);
+    handler->level = level;
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_handler_set_level_name(void *handler_, void *name) {
+    ZapLogHandler *handler = handler_;
+    zap_np_lock(&g_log_mu);
+    int found = zap_log_level_number(zap_log_text(name), &handler->level);
+    zap_np_unlock(&g_log_mu);
+    if (!found) zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.Handler.setLevel", "unknown level name");
+}
+
+static void zap_log_set_text(ZapLogText *dest, ZapLogText value) {
+    ZapLogText copy = zap_log_copy(value);
+    zap_np_lock(&g_log_mu);
+    zap_log_free(*dest);
+    *dest = copy;
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_handler_set_format(void *handler_, void *format) {
+    ZapLogHandler *handler = handler_;
+    ZapLogText fmt = zap_log_text(format);
+    if (!fmt.len) fmt = ZAP_LOG_TEXT("%(message)s");
+    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""), NULL, (ZapLogMapping){0}, g_log_root.name)) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.Handler.setFormat", "invalid logging format");
+    }
+    zap_log_set_text(&handler->format, fmt);
+}
+
+void zap_logging_handler_set_name(void *handler_, void *name) {
+    ZapLogHandler *handler = handler_;
+    ZapLogText value = zap_log_text(name);
+    ZapLogText copy = zap_log_copy(value);
+    zap_np_lock(&g_log_mu);
+    ZapLogHandler *old = zap_log_find_handler(value);
+    if (old && old != handler) {
+        zap_log_free(old->name);
+        old->name = (ZapLogText){0};
+    }
+    zap_log_free(handler->name);
+    handler->name = copy;
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_handler_set_terminator(void *handler_, void *terminator) {
+    ZapLogHandler *handler = handler_;
+    zap_log_set_text(&handler->terminator, zap_log_text(terminator));
+}
+
+static void *zap_log_handler_text(ZapLogText *value, ZapLogText fallback) {
+    zap_np_lock(&g_log_mu);
+    ZapLogText text = zap_log_copy(value->data ? *value : fallback);
+    zap_np_unlock(&g_log_mu);
+    void *result = zap_str_new(text.data, (int64_t)text.len);
+    zap_log_free(text);
+    return result;
+}
+
+void *zap_logging_handler_name(void *handler_) {
+    ZapLogHandler *handler = handler_;
+    return zap_log_handler_text(&handler->name, ZAP_LOG_TEXT(""));
+}
+
+void *zap_logging_handler_terminator(void *handler_) {
+    ZapLogHandler *handler = handler_;
+    return zap_log_handler_text(&handler->terminator, ZAP_LOG_TEXT("\n"));
+}
+
+void zap_logging_handler_flush(void *handler_) {
+    ZapLogHandler *handler = handler_;
+    zap_np_lock(&g_log_mu);
+    if (!handler->closed && handler->kind == ZAP_LOG_STREAM) {
+        int error = zap_log_write(handler->fd, NULL, 0, zap_log_stdio(handler->fd));
+        if (error) zap_log_write_error();
+    } else if (handler->file && fflush(handler->file) != 0) {
+        zap_log_write_error();
+    }
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_handler_close(void *handler_) {
+    zap_np_lock(&g_log_mu);
+    zap_log_close(handler_);
+    zap_np_unlock(&g_log_mu);
+}
+
+int64_t zap_logging_handler_closed(void *handler_) {
+    ZapLogHandler *handler = handler_;
+    zap_np_lock(&g_log_mu);
+    int closed = handler->closed;
+    zap_np_unlock(&g_log_mu);
+    return closed;
+}
+
+static void zap_log_add_handler(ZapLogger *logger, ZapLogHandler *handler) {
+    ZapLogHandlerLink **link = &logger->handlers;
+    for (; *link; link = &(*link)->next) {
+        if ((*link)->handler == handler) return;
+    }
+    *link = malloc(sizeof **link);
+    if (!*link) { perror("zap: malloc"); abort(); }
+    **link = (ZapLogHandlerLink){handler, NULL};
+}
+
+void zap_logging_logger_add_handler(void *logger, void *handler) {
+    zap_np_lock(&g_log_mu);
+    zap_log_add_handler(zap_log_logger(logger), handler);
+    zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_logger_remove_handler(void *logger_, void *handler) {
+    zap_np_lock(&g_log_mu);
+    ZapLogger *logger = zap_log_logger(logger_);
+    for (ZapLogHandlerLink **link = &logger->handlers; *link; link = &(*link)->next) {
+        if ((*link)->handler == handler) {
+            ZapLogHandlerLink *old = *link;
+            *link = old->next;
+            if (old != &g_log_legacy_link) free(old);
+            break;
+        }
+    }
+    zap_np_unlock(&g_log_mu);
+}
+
+int64_t zap_logging_logger_has_handlers(void *logger_) {
+    int found = 0;
+    zap_np_lock(&g_log_mu);
+    for (ZapLogger *logger = zap_log_logger(logger_); logger; logger = logger->parent) {
+        if (logger->handlers) { found = 1; break; }
+        if (!logger->propagate) break;
+    }
+    zap_np_unlock(&g_log_mu);
+    return found;
+}
+
 /* The builtin exception IDs are stable across the runtime ABI. */
 static const char *zap_log_exception_name(int64_t type) {
     static const char *names[] = {
@@ -706,45 +1107,60 @@ static const char *zap_log_exception_name(int64_t type) {
         ? names[type] : "Exception";
 }
 
+static void zap_log_deliver(ZapLogHandler *handler, const ZapLogger *logger, int64_t level,
+                            ZapLogText message, ZapLogMapping extra, const ZapException *exc) {
+    if (handler->kind == ZAP_LOG_NULL || handler->closed || level < handler->level) return;
+    ZapLogText fmt = handler->format.data ? handler->format : ZAP_LOG_TEXT("%(message)s");
+    if (handler == &g_log_legacy) {
+        handler->fd = g_log_fd;
+        fmt = g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
+    }
+    ZapSB line = {0};
+    if (!zap_log_format(&line, fmt, level, message, NULL, extra, logger->name)) {
+        zap_log_write_error();
+        free(line.p);
+        return;
+    }
+    if (exc) {
+        zap_sb_add(&line, "\n", 1);
+        zap_sb_addc(&line, zap_log_exception_name(exc->type_id));
+        ZapLogText detail = zap_log_text(exc->message);
+        if (detail.len) {
+            zap_sb_addc(&line, ": ");
+            zap_sb_add(&line, detail.data, detail.len);
+        }
+    }
+    ZapLogText end = handler->terminator.data ? handler->terminator : ZAP_LOG_TEXT("\n");
+    zap_sb_add(&line, end.data, end.len);
+    if (!zap_log_handler_write(handler, &line)) zap_log_write_error();
+    free(line.p);
+}
+
 void zap_logging_logger_record(void *logger_, int64_t level, void *msg, void *args, void *mapping, int64_t mapping_kind,
                         void *extra, int64_t extra_kind, int64_t exc_info, void *exc_) {
     zap_np_lock(&g_log_mu);
     ZapLogger *logger = zap_log_logger(logger_);
-    if (!zap_log_enabled(logger, level)) {
-        zap_np_unlock(&g_log_mu);
-        return;
-    }
-    ZapLogger *destination = logger;
-    while (destination->parent && destination->propagate) destination = destination->parent;
-    if (destination != &g_log_root && level < 30) {
-        zap_np_unlock(&g_log_mu);
-        return;
-    }
-    ZapSB message = {0}, line = {0};
-    ZapLogText fmt = destination != &g_log_root ? ZAP_LOG_TEXT("%(message)s")
-        : g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
-    int ok = zap_log_message(&message, zap_log_text(msg), args, (ZapLogMapping){mapping, (int)mapping_kind})
-          && zap_log_format(&line, fmt, level, (ZapLogText){message.p, message.len},
-                            NULL, (ZapLogMapping){extra, (int)extra_kind}, logger->name);
-    if (ok) {
-        const ZapException *exc = exc_;
-        if (exc_info && exc) {
-            zap_sb_add(&line, "\n", 1);
-            zap_sb_addc(&line, zap_log_exception_name(exc->type_id));
-            ZapLogText detail = zap_log_text(exc->message);
-            if (detail.len) {
-                zap_sb_addc(&line, ": ");
-                zap_sb_add(&line, detail.data, detail.len);
+    if (!logger_) zap_log_enable_default();
+    if (zap_log_enabled(logger, level)) {
+        ZapSB message = {0};
+        if (!zap_log_message(&message, zap_log_text(msg), args, (ZapLogMapping){mapping, (int)mapping_kind})) {
+            zap_log_write_error();
+        } else {
+            ZapLogText text = {message.p, message.len};
+            ZapLogMapping fields = {extra, (int)extra_kind};
+            const ZapException *exc = exc_info ? exc_ : NULL;
+            int found = 0;
+            for (ZapLogger *cursor = logger; cursor; cursor = cursor->parent) {
+                for (ZapLogHandlerLink *link = cursor->handlers; link; link = link->next) {
+                    found = 1;
+                    zap_log_deliver(link->handler, logger, level, text, fields, exc);
+                }
+                if (!cursor->propagate) break;
             }
+            if (!found) zap_log_deliver(&g_log_last_resort, logger, level, text, fields, exc);
         }
-        zap_sb_add(&line, "\n", 1);
-        int fd = destination == &g_log_root ? g_log_fd : 2;
-        FILE *stdio_stream = fd == 1 ? stdout : fd == 2 ? stderr : NULL;
-        ok = zap_log_write(fd, line.p, line.len, stdio_stream) == 0;
+        free(message.p);
     }
-    if (!ok) zap_log_write_error();
-    free(message.p);
-    free(line.p);
     zap_np_unlock(&g_log_mu);
 }
 

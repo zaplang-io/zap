@@ -31,3 +31,13 @@ service.db service
 DEBUG:service.db.worker:inherited 1
 ERROR:service.db.worker:own level
 root root
+True True
+service.db.worker handler without newline
+False
+True True
+ghi
+def
+abc
+ghi
+jkl
+False

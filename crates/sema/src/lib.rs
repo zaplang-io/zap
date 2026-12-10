@@ -15979,6 +15979,9 @@ impl Checker {
             if modules::logging::is_logger(&bt) {
                 return modules::logging::check_logger_method(self, name, args, *span);
             }
+            if modules::logging::is_handler(&bt) {
+                return modules::logging::check_handler_method(self, name, args, *span);
+            }
             // Built-in `arena` methods (#553, D-0158): `a.alloc(bytes, n) -> bytes`
             // and `a.new(T, ...) -> T` for a leaf `T`. Typed precisely here, before
             // the generic struct-method path, because the first argument is a *type*

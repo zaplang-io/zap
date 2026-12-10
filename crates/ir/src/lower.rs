@@ -1479,8 +1479,10 @@ pub fn lower_module_opts_with_types_located(
     names.push("$random_instance".to_string());
     let random_system_sid = names.len() as u32;
     names.push("$random_system".to_string());
-    ids.insert(modules::logging::LOGGER.to_string(), names.len() as u32);
-    names.push(modules::logging::LOGGER.to_string());
+    for name in [modules::logging::LOGGER, modules::logging::HANDLER] {
+        ids.insert(name.to_string(), names.len() as u32);
+        names.push(name.to_string());
+    }
 
     // The built-in capability interfaces as existential collection KEYS (#2300,
     // ADR `decisions/lang/2300-hashable-existential-key.md`). `Hashable` /
@@ -13615,6 +13617,9 @@ impl<'a> FnLower<'a> {
             }
             if bty == Ty::Struct(self.ctx.ids[modules::logging::LOGGER]) {
                 return modules::logging::lower_logger_method(self, recv, name, args);
+            }
+            if bty == Ty::Struct(self.ctx.ids[modules::logging::HANDLER]) {
+                return modules::logging::lower_handler_method(self, recv, name, args);
             }
             if bty == Ty::Match {
                 return self.lower_match_method(recv, name, args);

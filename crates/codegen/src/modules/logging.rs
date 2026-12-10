@@ -57,6 +57,47 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into()],
         Some(i.into()),
     );
+    cg.declare_rt("zap_logging_prepare", &[p.into(), i.into()], Some(i.into()));
+    cg.declare_rt("zap_logging_stream_handler", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_logging_null_handler", &[], Some(p.into()));
+    cg.declare_rt(
+        "zap_logging_file_handler",
+        &[p.into(), p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_logging_handler_by_name", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_logging_handler_names", &[], Some(p.into()));
+    cg.declare_rt(
+        "zap_logging_logger_has_handlers",
+        &[p.into()],
+        Some(i.into()),
+    );
+    for name in ["add_handler", "remove_handler"] {
+        cg.declare_rt(
+            &format!("zap_logging_logger_{name}"),
+            &[p.into(), p.into()],
+            None,
+        );
+    }
+    cg.declare_rt("zap_logging_handler_set_level", &[p.into(), i.into()], None);
+    for name in ["set_format", "set_level_name", "set_name", "set_terminator"] {
+        cg.declare_rt(
+            &format!("zap_logging_handler_{name}"),
+            &[p.into(), p.into()],
+            None,
+        );
+    }
+    for name in ["name", "terminator"] {
+        cg.declare_rt(
+            &format!("zap_logging_handler_{name}"),
+            &[p.into()],
+            Some(p.into()),
+        );
+    }
+    for name in ["flush", "close"] {
+        cg.declare_rt(&format!("zap_logging_handler_{name}"), &[p.into()], None);
+    }
+    cg.declare_rt("zap_logging_handler_closed", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_logging_get_level", &[], Some(i.into()));
     cg.declare_rt("zap_logging_set_stream", &[i.into()], None);
     cg.declare_rt("zap_logging_set_format_fields", &[p.into(), p.into()], None);
