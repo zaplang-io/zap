@@ -1,3 +1,8 @@
+struct SideEffect:
+    def __str__(self) -> str:
+        print("formatted")
+        return "unexpected"
+
 # Golden fixture: logging — leveled emit + threshold filtering (ticket #101).
 # Default stream is stderr and the default format is "%(levelname)s:%(name)s:%(message)s"
 # (no timestamp, deterministic). The log lines are asserted via the `.stderr`
@@ -38,3 +43,8 @@ def main():
     logging.log(-5, "negative")
     logging.warn("warning alias")
     logging.fatal("fatal alias")
+    logging.setLevel(logging.WARNING)
+    logging.debug("never %s", SideEffect())
+    logging.warning("%d", "wrong")
+    logging.warning("%d %d", 1)
+    logging.warning("%(missing)s", {"given": "yes"})

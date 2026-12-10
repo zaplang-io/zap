@@ -1006,6 +1006,25 @@ fn logging_level_operations_bind_and_check_arguments() {
     assert_code(&prog("    logging.getLevelNamesMapping(1)\n"), "ZAP4025");
 }
 
+#[test]
+fn logging_emitter_keyword_options_are_typed() {
+    assert_ok(&prog(
+        "    logging.exception(\"%s %d\", \"name\", 4, exc_info=False)\n    logging.log(msg=\"message\", extra={\"request\": 2}, level=30)\n    logging.info(\"%(name)s\", {\"name\": \"ann\"})\n",
+    ));
+    assert_code(&prog("    logging.log(exc_info=True)\n"), "ZAP4025");
+    assert_code(&prog("    logging.log(30, \"x\", exc_info=1)\n"), "ZAP4022");
+    assert_code(&prog("    logging.warning(\"x\", extra=[1])\n"), "ZAP4022");
+    assert_code(
+        &prog("    logging.exception(\"x\", stack_info=True)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    logging.error(\"x\", msg=\"duplicate\")\n"),
+        "ZAP4023",
+    );
+    assert_code(&prog("    logging.info(\"x\", *[1, 2])\n"), "ZAP4024");
+}
+
 // ---------------------------------------------------------------------------
 // crypto — KDFs / AEAD with their documented trailing optionals (dklen, salt,
 // info, aad). The highest-value footgun: a typo'd `dklen`/`iterations` was

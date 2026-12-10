@@ -29,3 +29,15 @@ def main():
         except ValueError:
             print("invalid descriptor")
     logging.warning("previous descriptor retained")
+    logging.set_format("%(message)s")
+    logging.warning("user %s failed %03d times (%.1f%%)", "ann", 3, 12.5)
+    logging.log(30, "%(user)-5s!", {"user": "ann"})
+    logging.warning("raw % unchanged")
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        logging.exception("caught %s", "first")
+        logging.error("caught second", exc_info=True)
+        logging.exception("without exception detail", exc_info=False)
+    logging.set_format("%(name)s %(request)s %(message)s", fields=["request"])
+    logging.warning("done", extra={"request": "R1"})

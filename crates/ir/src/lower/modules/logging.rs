@@ -7,11 +7,12 @@
 //! `super` (like `math.pi`).
 
 use zapc_syntax::ast;
+use zapc_syntax::seam_sigs::{logging_emitter, seam_method_params, split_logging_args};
 
 use super::support::{call_bool, call_ret, call_void, lower_args};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
-use crate::lower::{FnLower, LowerError};
+use crate::lower::{FnLower, LowerError, RenderMode};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "logging",
@@ -48,17 +49,8 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    // Per-level emitters: synthesize the level constant, then the lowered `msg`.
-    if let Some(level) = match method {
-        "debug" | "info" | "warning" | "warn" | "error" | "critical" | "fatal" => {
-            level_value(&method.to_ascii_uppercase())
-        }
-        _ => None,
-    } {
-        let lvl = lowerer.iconst(Ty::I64, level);
-        let mut a = vec![lvl];
-        a.extend(lower_args(lowerer, args)?);
-        return Ok(Some(call_void(lowerer, "zap_logging_log", a, false)));
+    if let Some((level, required)) = logging_emitter(method) {
+        return emit(lowerer, method, args, level, required).map(Some);
     }
     if matches!(method, "set_level" | "setLevel") {
         let (level, ty) = lowerer.expr(&args[0].value)?;
@@ -70,7 +62,6 @@ fn lower(
     }
     let mut a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "log" => call_void(lowerer, "zap_logging_log", a, false),
         "disable" => {
             if a.is_empty() {
                 a.push(lowerer.iconst(Ty::I64, 50));
@@ -91,7 +82,141 @@ fn lower(
             false,
         ),
         "set_stream" => call_void(lowerer, "zap_logging_set_stream", a, true),
-        "set_format" => call_void(lowerer, "zap_logging_set_format", a, true),
+        "set_format" => {
+            if a.len() == 1 {
+                a.push(null(lowerer));
+            }
+            call_void(lowerer, "zap_logging_set_format_fields", a, true)
+        }
         _ => return Ok(None),
     }))
+}
+
+fn null(lowerer: &mut FnLower) -> Value {
+    let dest = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::NullConst { dest });
+    dest
+}
+
+fn map_kind(ty: Ty) -> Option<i64> {
+    match ty {
+        Ty::Dict(Elem::Ptr, Elem::Ptr) => Some(1),
+        Ty::Dict(Elem::Ptr, Elem::I64) => Some(2),
+        Ty::Dict(Elem::Ptr, Elem::F64) => Some(3),
+        Ty::Dict(Elem::Ptr, Elem::Bool) => Some(4),
+        _ => None,
+    }
+}
+
+fn emit(
+    lowerer: &mut FnLower,
+    method: &str,
+    args: &[ast::Arg],
+    level: Option<i64>,
+    required: usize,
+) -> Result<(Value, Ty), LowerError> {
+    let args = lowerer.materialize_seam_args(args, None)?;
+    let (prefix, substitutions) = split_logging_args(&args, required);
+    let params = seam_method_params("logging", method).expect("logging emitter signature");
+    let args = super::reorder_seam_args("logging", method, params, &prefix);
+    let level = match level {
+        Some(level) => lowerer.iconst(Ty::I64, level),
+        None => lowerer.expr(&args[0].value)?.0,
+    };
+    let (msg, _) = lowerer.expr(&args[required - 1].value)?;
+    let exc_info = if let Some(arg) = args.get(required) {
+        let (v, ty) = lowerer.expr(&arg.value)?;
+        lowerer.coerce(v, ty, Ty::I64)
+    } else {
+        lowerer.iconst(Ty::I64, i64::from(method == "exception"))
+    };
+    let exc = lowerer
+        .active_exc
+        .last()
+        .copied()
+        .unwrap_or_else(|| null(lowerer));
+    let (extra, extra_kind) = match args.get(required + 1) {
+        Some(arg) if !matches!(&arg.value, ast::Expr::None(_)) => {
+            let (v, ty) = lowerer.expr(&arg.value)?;
+            (v, map_kind(ty).unwrap_or(0))
+        }
+        _ => (null(lowerer), 0),
+    };
+
+    let enabled = call_bool(lowerer, "zap_logging_enabled", vec![level]).0;
+    let write = lowerer.new_block();
+    let done = lowerer.new_block();
+    lowerer.set_term(Term::BrIf {
+        cond: enabled,
+        then_bb: write,
+        else_bb: done,
+    });
+    lowerer.position(write);
+
+    let mut values = substitutions
+        .iter()
+        .map(|arg| &arg.value)
+        .map(|expr| {
+            if matches!(expr, ast::Expr::None(_)) {
+                Ok((lowerer.strconst("None"), Ty::Ptr))
+            } else {
+                lowerer.expr(expr)
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut mapping = null(lowerer);
+    let mut mapping_kind = 0;
+    if let [(value, ty)] = values.as_slice() {
+        if let Some(kind) = map_kind(*ty) {
+            mapping = *value;
+            mapping_kind = kind;
+            values.clear();
+        }
+    }
+    let args = if values.is_empty() {
+        null(lowerer)
+    } else {
+        let list = call_ret(lowerer, "zap_list_new", vec![], Ty::List(Elem::Ptr), false).0;
+        for (v, ty) in values {
+            let kind = if ty.is_float() {
+                "f"
+            } else if ty == Ty::I1 {
+                "b"
+            } else if ty.int_width().is_some() && ty != Ty::Char {
+                if matches!(ty, Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64) {
+                    "u"
+                } else {
+                    "i"
+                }
+            } else {
+                "s"
+            };
+            let kind = lowerer.strconst(kind);
+            let text = lowerer.render_value(v, ty, RenderMode::Str)?;
+            call_void(lowerer, "zap_list_push_ptr", vec![list, kind], false);
+            call_void(lowerer, "zap_list_push_ptr", vec![list, text], false);
+        }
+        list
+    };
+    let mapping_kind = lowerer.iconst(Ty::I64, mapping_kind);
+    let extra_kind = lowerer.iconst(Ty::I64, extra_kind);
+    call_void(
+        lowerer,
+        "zap_logging_record",
+        vec![
+            level,
+            msg,
+            args,
+            mapping,
+            mapping_kind,
+            extra,
+            extra_kind,
+            exc_info,
+            exc,
+        ],
+        false,
+    );
+    lowerer.set_term(Term::Br(done));
+    lowerer.position(done);
+    Ok((lowerer.iconst(Ty::I32, 0), Ty::I32))
 }

@@ -358,8 +358,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("yaml", "load", &["s"]),
     ("yaml", "dump", &["v"]),
     // ---- logging (ticket #101): level-tagged record emitters ----
-    ("logging", "warn", &["msg"]),
-    ("logging", "fatal", &["msg"]),
+    ("logging", "warn", &["msg", "exc_info", "extra"]),
+    ("logging", "fatal", &["msg", "exc_info", "extra"]),
     ("logging", "setLevel", &["level"]),
     ("logging", "disable", &["level"]),
     ("logging", "getEffectiveLevel", &[]),
@@ -368,15 +368,16 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("logging", "getLevelName", &["level"]),
     ("logging", "addLevelName", &["level", "levelName"]),
     ("logging", "getLevelNamesMapping", &[]),
-    ("logging", "debug", &["msg"]),
-    ("logging", "info", &["msg"]),
-    ("logging", "warning", &["msg"]),
-    ("logging", "error", &["msg"]),
-    ("logging", "critical", &["msg"]),
-    ("logging", "log", &["level", "msg"]),
+    ("logging", "debug", &["msg", "exc_info", "extra"]),
+    ("logging", "info", &["msg", "exc_info", "extra"]),
+    ("logging", "warning", &["msg", "exc_info", "extra"]),
+    ("logging", "error", &["msg", "exc_info", "extra"]),
+    ("logging", "critical", &["msg", "exc_info", "extra"]),
+    ("logging", "log", &["level", "msg", "exc_info", "extra"]),
+    ("logging", "exception", &["msg", "exc_info", "extra"]),
     ("logging", "set_level", &["level"]),
     ("logging", "set_stream", &["stream"]),
-    ("logging", "set_format", &["fmt"]),
+    ("logging", "set_format", &["fmt", "fields"]),
     ("crypto", "md5", &["data"]),
     ("crypto", "sha1", &["data"]),
     ("crypto", "sha224", &["data"]),
@@ -1159,6 +1160,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("bytes", "hex", "sep", SeamDefault::Omitted),
     ("bytearray", "hex", "sep", SeamDefault::Omitted),
     ("bytesview", "hex", "sep", SeamDefault::Omitted),
+    ("logging", "warn", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "fatal", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "debug", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "info", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "warning", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "error", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "critical", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "log", "exc_info", SeamDefault::Bool(false)),
+    ("logging", "exception", "exc_info", SeamDefault::Bool(true)),
     // `argparse.ArgumentParser(prog="", description="")` (#997, D-0238): both
     // optional, so `prog` must default when a caller supplies only
     // `description=` by keyword (`description` is trailing, filled in lowering).
@@ -1348,12 +1358,44 @@ pub fn random_has_generator_overload(method: &str) -> bool {
     matches!(method, "random" | "uniform" | "choice" | "shuffle")
 }
 
+/// Fixed level and number of required positional slots in an emitter.
+pub fn logging_emitter(method: &str) -> Option<(Option<i64>, usize)> {
+    let level = match method {
+        "debug" => 10,
+        "info" => 20,
+        "warning" | "warn" => 30,
+        "error" | "exception" => 40,
+        "critical" | "fatal" => 50,
+        "log" => return Some((None, 2)),
+        _ => return None,
+    };
+    Some((Some(level), 1))
+}
+
+/// Keep the required positional prefix and the keywords for the common
+/// seam binder. Overflow positionals are interpolation values.
+pub fn split_logging_args(
+    args: &[crate::ast::Arg],
+    required: usize,
+) -> (Vec<crate::ast::Arg>, Vec<crate::ast::Arg>) {
+    let mut position = 0;
+    args.iter().cloned().partition(|arg| {
+        if arg.name.is_some() {
+            true
+        } else {
+            position += 1;
+            position <= required
+        }
+    })
+}
+
 /// A module signature the shared binder can select without checking types.
 pub fn unambiguous_seam_method_params(
     module: &str,
     method: &str,
 ) -> Option<&'static [&'static str]> {
     if (module == "random" && random_has_generator_overload(method))
+        || (module == "logging" && logging_emitter(method).is_some())
         || (module, method) == ("heap", "merge")
     {
         return None;

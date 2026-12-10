@@ -50,7 +50,7 @@ typedef struct {
 #define ZAP_LOG_TEXT(s) ((ZapLogText){(s), sizeof(s) - 1})
 
 static ZapLogText zap_log_text(const ZapStr *s) {
-    return (ZapLogText){s->data, (size_t)s->len};
+    return s ? (ZapLogText){s->data, (size_t)s->len} : ZAP_LOG_TEXT("");
 }
 
 static int zap_log_equal(ZapLogText a, ZapLogText b) {
@@ -74,6 +74,7 @@ static void zap_log_free(ZapLogText text) { free((void *)text.data); }
  * bytes in literals and field values. */
 typedef struct {
     ZapLogText key;
+    char flags[6];
     int left;
     int width;
     int precision;
@@ -99,8 +100,10 @@ static int zap_log_spec(const char **cursor, const char *end, ZapLogSpec *spec) 
         spec->key = (ZapLogText){key, (size_t)(close - key)};
         p = close + 1;
     }
+    size_t flags = 0;
     while (p < end && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0')) {
         if (*p == '-') spec->left = 1;
+        if (!strchr(spec->flags, *p)) spec->flags[flags++] = *p;
         ++p;
     }
     spec->width = zap_log_decimal(&p, end);
@@ -283,9 +286,130 @@ static ZapLogText zap_log_time(int64_t now, char *buffer, size_t size) {
     return (ZapLogText){buffer, n};
 }
 
+typedef struct {
+    const ZapDict *dict;
+    int kind;
+} ZapLogMapping;
+
+static const ZapStr *zap_log_list_item(const ZapList *list, int64_t i) {
+    return (const ZapStr *)(intptr_t)list->data[i];
+}
+
+static int zap_log_map_item(ZapLogMapping mapping, ZapLogText key, char *kind,
+                            ZapLogText *text, char *scratch, size_t capacity) {
+    if (!mapping.dict || !mapping.kind) return 0;
+    int64_t slot = zap_dict_sv_slot((ZapDict *)mapping.dict, key.data, (int64_t)key.len);
+    if (slot < 0) return 0;
+    int64_t word = zap_d_vals(mapping.dict)[slot];
+    int n;
+    switch (mapping.kind) {
+    case 1:
+        *kind = 's';
+        *text = zap_log_text((const ZapStr *)(intptr_t)word);
+        return 1;
+    case 2:
+        *kind = 'i';
+        n = snprintf(scratch, capacity, "%lld", (long long)word);
+        break;
+    case 3: {
+        *kind = 'f';
+        double value;
+        memcpy(&value, &word, sizeof value);
+        n = snprintf(scratch, capacity, "%.17g", value);
+        break;
+    }
+    case 4:
+        *kind = 'b';
+        *text = word ? ZAP_LOG_TEXT("True") : ZAP_LOG_TEXT("False");
+        return 1;
+    default: return 0;
+    }
+    *text = (ZapLogText){scratch, (size_t)n};
+    return 1;
+}
+
+static int zap_log_value(ZapSB *out, const ZapLogSpec *spec, char kind, ZapLogText text) {
+    if (spec->kind == 's') {
+        zap_log_string(out, text, spec);
+        return 1;
+    }
+    if (spec->kind == 0) return 0;
+    int integral = strchr("di", spec->kind) != NULL;
+    int real = strchr("fFeEgG", spec->kind) != NULL;
+    if ((!integral && !real) || kind == 's' || (integral && kind == 'f')) return 0;
+    char input[128];
+    if (text.len >= sizeof input) return 0;
+    memcpy(input, text.data, text.len);
+    input[text.len] = 0;
+
+    char precision[16] = "";
+    if (spec->precision >= 0) snprintf(precision, sizeof precision, ".%d", spec->precision);
+    char format[48];
+    snprintf(format, sizeof format, "%%%s%d%s%s%c", spec->flags, spec->width, precision,
+             integral ? "ll" : "", integral && kind == 'u' ? 'u' : spec->kind);
+    size_t capacity = (size_t)spec->width + (spec->precision < 0 ? 6u : (size_t)spec->precision) + 384;
+    zap_sb_ensure(out, capacity);
+    char *target = out->p + out->len;
+    int n;
+    if (integral && kind == 'u') {
+        n = snprintf(target, capacity, format, strtoull(input, NULL, 10));
+    } else if (integral) {
+        long long value = kind == 'b' ? (text.len == 4) : strtoll(input, NULL, 10);
+        n = snprintf(target, capacity, format, value);
+    } else {
+        double value = kind == 'b' ? (double)(text.len == 4) : strtod(input, NULL);
+        n = snprintf(target, capacity, format, value);
+    }
+    if (n < 0 || (size_t)n >= capacity) return 0;
+    out->len += (size_t)n;
+    return 1;
+}
+
+static int zap_log_message(ZapSB *out, ZapLogText msg, const ZapList *args, ZapLogMapping mapping) {
+    if ((!args || !args->len) && (!mapping.dict || !mapping.dict->len)) {
+        zap_sb_add(out, msg.data, msg.len);
+        return 1;
+    }
+    int64_t i = 0;
+    const char *p = msg.data, *end = p + msg.len;
+    while (p < end) {
+        const char *literal = p;
+        const char *percent = memchr(p, '%', (size_t)(end - p));
+        p = percent ? percent : end;
+        zap_sb_add(out, literal, (size_t)(p - literal));
+        if (p == end) break;
+        ++p;
+        if (p < end && *p == '%') {
+            zap_sb_add(out, p++, 1);
+            continue;
+        }
+        ZapLogSpec spec;
+        if (!zap_log_spec(&p, end, &spec)) return 0;
+        char scratch[64], kind;
+        ZapLogText text;
+        if (spec.key.data) {
+            if (!zap_log_map_item(mapping, spec.key, &kind, &text, scratch, sizeof scratch)) return 0;
+        } else {
+            if (!args || i >= args->len) return 0;
+            kind = zap_log_list_item(args, i++)->data[0];
+            text = zap_log_text(zap_log_list_item(args, i++));
+        }
+        if (!zap_log_value(out, &spec, kind, text)) return 0;
+    }
+    return !args || i == args->len;
+}
+
+static int zap_log_declares(const ZapList *fields, ZapLogText name) {
+    for (int64_t i = 0; fields && i < fields->len; ++i) {
+        if (zap_log_equal(name, zap_log_text(zap_log_list_item(fields, i)))) return 1;
+    }
+    return 0;
+}
+
 /* Walk the same grammar for validation and output so a valid configuration
  * cannot get out of sync with the renderer. */
-static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogText message) {
+static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogText message,
+                          const ZapList *fields, ZapLogMapping extra) {
     int fields = 0;
     const char *p = format.data, *end = p + format.len;
     while (p < end) {
@@ -301,8 +425,8 @@ static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogTe
             continue;
         }
         ZapLogSpec spec;
-        if (!zap_log_spec(&p, end, &spec) || spec.kind != 's') return 0;
-        char scratch[64];
+        if (!zap_log_spec(&p, end, &spec) || !spec.key.data) return 0;
+        char scratch[64], kind = 's';
         ZapLogText value = message;
         if (zap_log_equal(spec.key, ZAP_LOG_TEXT("name"))) {
             value = ZAP_LOG_TEXT("root");
@@ -311,9 +435,14 @@ static int zap_log_format(ZapSB *out, ZapLogText format, int64_t level, ZapLogTe
         } else if (zap_log_equal(spec.key, ZAP_LOG_TEXT("asctime"))) {
             if (out) value = zap_log_time(zap_time_wall_ns(), scratch, sizeof scratch);
         } else if (!zap_log_equal(spec.key, ZAP_LOG_TEXT("message"))) {
-            return 0;
+            if (out) {
+                if (!zap_log_map_item(extra, spec.key, &kind, &value, scratch, sizeof scratch)) return 0;
+            } else if (!zap_log_declares(fields, spec.key)) {
+                return 0;
+            }
         }
-        if (out) zap_log_string(out, value, &spec);
+        if (out && !zap_log_value(out, &spec, kind, value)) return 0;
+        if (!out && kind == 's' && !zap_log_declares(fields, spec.key) && spec.kind != 's') return 0;
         ++fields;
     }
     return fields != 0;
@@ -342,10 +471,10 @@ void zap_logging_set_stream(int64_t fd) {
     zap_np_unlock(&g_log_mu);
 }
 
-void zap_logging_set_format(void *fmt_) {
+void zap_logging_set_format_fields(void *fmt_, void *fields) {
     ZapLogText fmt = zap_log_text(fmt_);
     if (!fmt.len) fmt = ZAP_LOG_TEXT("%(message)s");
-    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""))) {
+    if (!zap_log_format(NULL, fmt, 0, ZAP_LOG_TEXT(""), fields, (ZapLogMapping){0})) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "logging.set_format", "invalid logging format");
     }
     ZapLogText copy = zap_log_copy(fmt);
@@ -409,19 +538,66 @@ static void zap_log_write_error(void) {
     (void)zap_log_write(2, message, sizeof(message) - 1, stderr);
 }
 
-void zap_logging_log(int64_t level, void *msg_) {
+/* The builtin exception IDs are stable across the runtime ABI. */
+static const char *zap_log_exception_name(int64_t type) {
+    static const char *names[] = {
+        [ZAP_EXC_BASE] = "BaseException", [ZAP_EXC_EXCEPTION] = "Exception",
+        [ZAP_EXC_VALUE_ERROR] = "ValueError", [ZAP_EXC_TYPE_ERROR] = "TypeError",
+        [ZAP_EXC_LOOKUP_ERROR] = "LookupError", [ZAP_EXC_INDEX_ERROR] = "IndexError",
+        [ZAP_EXC_KEY_ERROR] = "KeyError", [ZAP_EXC_ARITHMETIC_ERROR] = "ArithmeticError",
+        [ZAP_EXC_ZERO_DIVISION_ERROR] = "ZeroDivisionError",
+        [ZAP_EXC_RUNTIME_ERROR] = "RuntimeError", [ZAP_EXC_STOP_ITERATION] = "StopIteration",
+        [ZAP_EXC_CANCELLED] = "Cancelled", [ZAP_EXC_EXCEPTION_GROUP] = "ExceptionGroup",
+        [ZAP_EXC_SCOPE_TIMEOUT] = "ScopeTimeout", [ZAP_EXC_TIMEOUT_ERROR] = "TimeoutError",
+        [ZAP_EXC_ASSERTION_ERROR] = "AssertionError", [ZAP_EXC_EOF_ERROR] = "EOFError",
+        [ZAP_EXC_MEMORY_ERROR] = "MemoryError", [ZAP_EXC_OS_ERROR] = "OSError",
+        [ZAP_EXC_FILE_NOT_FOUND_ERROR] = "FileNotFoundError",
+        [ZAP_EXC_RESPONSE_TOO_LARGE_ERROR] = "ResponseTooLargeError",
+        [ZAP_EXC_NULL_REFERENCE_ERROR] = "NullReferenceError", [ZAP_EXC_REGEX_ERROR] = "RegexError",
+        [ZAP_EXC_ATTRIBUTE_ERROR] = "AttributeError", [ZAP_EXC_OVERFLOW_ERROR] = "OverflowError",
+        [ZAP_EXC_BROKEN_BARRIER_ERROR] = "BrokenBarrierError",
+        [ZAP_EXC_FILE_EXISTS_ERROR] = "FileExistsError", [ZAP_EXC_PERMISSION_ERROR] = "PermissionError",
+        [ZAP_EXC_IS_A_DIRECTORY_ERROR] = "IsADirectoryError", [ZAP_EXC_NOT_A_DIRECTORY_ERROR] = "NotADirectoryError",
+        [ZAP_EXC_ZLIB_ERROR] = "ZlibError", [ZAP_EXC_LINALG_ERROR] = "LinAlgError",
+        [ZAP_EXC_HTTP_ERROR] = "HTTPError",
+    };
+    return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
+        ? names[type] : "Exception";
+}
+
+void zap_logging_record(int64_t level, void *msg, void *args, void *mapping, int64_t mapping_kind,
+                        void *extra, int64_t extra_kind, int64_t exc_info, void *exc_) {
     zap_np_lock(&g_log_mu);
     if (!zap_log_enabled(level)) {
         zap_np_unlock(&g_log_mu);
         return;
     }
+    ZapSB message = {0}, line = {0};
     ZapLogText fmt = g_log_fmt.data ? g_log_fmt : ZAP_LOG_TEXT(ZAP_LOG_DEFAULT_FMT);
-    ZapSB line = {0};
-    zap_log_format(&line, fmt, level, zap_log_text(msg_));
-    zap_sb_add(&line, "\n", 1);
-
-    FILE *stdio_stream = g_log_fd == 1 ? stdout : g_log_fd == 2 ? stderr : NULL;
-    if (zap_log_write(g_log_fd, line.p, line.len, stdio_stream)) zap_log_write_error();
+    int ok = zap_log_message(&message, zap_log_text(msg), args, (ZapLogMapping){mapping, (int)mapping_kind})
+          && zap_log_format(&line, fmt, level, (ZapLogText){message.p, message.len},
+                            NULL, (ZapLogMapping){extra, (int)extra_kind});
+    if (ok) {
+        const ZapException *exc = exc_;
+        if (exc_info && exc) {
+            zap_sb_add(&line, "\n", 1);
+            zap_sb_addc(&line, zap_log_exception_name(exc->type_id));
+            ZapLogText detail = zap_log_text(exc->message);
+            if (detail.len) {
+                zap_sb_addc(&line, ": ");
+                zap_sb_add(&line, detail.data, detail.len);
+            }
+        }
+        zap_sb_add(&line, "\n", 1);
+        FILE *stdio_stream = g_log_fd == 1 ? stdout : g_log_fd == 2 ? stderr : NULL;
+        ok = zap_log_write(g_log_fd, line.p, line.len, stdio_stream) == 0;
+    }
+    if (!ok) zap_log_write_error();
+    free(message.p);
     free(line.p);
     zap_np_unlock(&g_log_mu);
+}
+
+void zap_logging_log(int64_t level, void *msg) {
+    zap_logging_record(level, msg, NULL, NULL, 0, NULL, 0, 0, NULL);
 }

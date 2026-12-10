@@ -16,3 +16,12 @@ after
 invalid descriptor
 invalid descriptor
 previous descriptor retained
+user ann failed 003 times (12.5%)
+ann  !
+raw % unchanged
+caught first
+ValueError: boom
+caught second
+ValueError: boom
+without exception detail
+root R1 done

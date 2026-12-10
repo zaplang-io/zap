@@ -15,7 +15,19 @@
 #include <unistd.h>
 
 typedef struct { int64_t len; char data[]; } ZapStr;
-enum { ZAP_EXC_VALUE_ERROR = 3 };
+enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC_TYPE_ERROR = 4, ZAP_EXC_LOOKUP_ERROR = 5, ZAP_EXC_INDEX_ERROR = 6, ZAP_EXC_KEY_ERROR = 7, ZAP_EXC_ARITHMETIC_ERROR = 8, ZAP_EXC_ZERO_DIVISION_ERROR = 9, ZAP_EXC_RUNTIME_ERROR = 10, ZAP_EXC_STOP_ITERATION = 11, ZAP_EXC_CANCELLED = 12, ZAP_EXC_EXCEPTION_GROUP = 13, ZAP_EXC_SCOPE_TIMEOUT = 14, ZAP_EXC_TIMEOUT_ERROR = 15, ZAP_EXC_ASSERTION_ERROR = 16, ZAP_EXC_EOF_ERROR = 17, ZAP_EXC_MEMORY_ERROR = 18, ZAP_EXC_OS_ERROR = 19, ZAP_EXC_FILE_NOT_FOUND_ERROR = 20, ZAP_EXC_RESPONSE_TOO_LARGE_ERROR = 21, ZAP_EXC_NULL_REFERENCE_ERROR = 22, ZAP_EXC_REGEX_ERROR = 23, ZAP_EXC_ATTRIBUTE_ERROR = 24, ZAP_EXC_OVERFLOW_ERROR = 25, ZAP_EXC_BROKEN_BARRIER_ERROR = 26, ZAP_EXC_FILE_EXISTS_ERROR = 27, ZAP_EXC_PERMISSION_ERROR = 28, ZAP_EXC_IS_A_DIRECTORY_ERROR = 29, ZAP_EXC_NOT_A_DIRECTORY_ERROR = 30, ZAP_EXC_ZLIB_ERROR = 31, ZAP_EXC_LINALG_ERROR = 32, ZAP_EXC_HTTP_ERROR = 33 };
+
+typedef struct { int64_t len; int64_t *data; } ZapList;
+typedef ZapList ZapDict;
+typedef struct { int64_t type_id; const ZapStr *message; } ZapException;
+static int64_t zap_dict_sv_slot(ZapDict *dict, const char *data, int64_t len) {
+    (void)dict;
+    (void)data;
+    (void)len;
+    return -1;
+}
+static int64_t *zap_d_vals(const ZapDict *dict) { return dict->data; }
+
 static jmp_buf caught;
 
 static _Noreturn void zap_sys_fail_typed(int code, const char *op, const char *detail) {
@@ -56,7 +68,7 @@ static ZapStr *str(ZapLogText text) {
 
 static void expect_format(ZapLogText format, ZapLogText message, ZapLogText expected) {
     ZapSB out = {0};
-    assert(zap_log_format(&out, format, 30, message));
+    assert(zap_log_format(&out, format, 30, message, NULL, (ZapLogMapping){0}));
     assert(zap_log_equal((ZapLogText){out.p, out.len}, expected));
     free(out.p);
 }
@@ -81,7 +93,7 @@ static void test_formats(void) {
     };
     for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
         assert(!zap_log_format(NULL, (ZapLogText){invalid[i], strlen(invalid[i])},
-                               30, ZAP_LOG_TEXT("m")));
+                               30, ZAP_LOG_TEXT("m"), NULL, (ZapLogMapping){0}));
     }
 }
 
@@ -92,11 +104,11 @@ static void test_configuration(void) {
     zap_logging_set_level(10);
     assert(zap_logging_get_level() == 10);
     ZapStr *fmt = str(ZAP_LOG_TEXT(""));
-    zap_logging_set_format(fmt);
+    zap_logging_set_format_fields(fmt, NULL);
     free(fmt);
     ZapStr *invalid = str(ZAP_LOG_TEXT("%(missing)s"));
     if (setjmp(caught) == 0) {
-        zap_logging_set_format(invalid);
+        zap_logging_set_format_fields(invalid, NULL);
         abort();
     }
     free(invalid);
@@ -199,6 +211,23 @@ static void test_levels(void) {
     free(alias);
 }
 
+static void test_message_formatting(void) {
+    ZapStr *kind = str(ZAP_LOG_TEXT("i"));
+    ZapStr *word = str(ZAP_LOG_TEXT("27"));
+    int64_t data[] = {(int64_t)(intptr_t)kind, (int64_t)(intptr_t)word};
+    ZapList args = {2, data};
+    ZapSB out = {0};
+    assert(zap_log_message(&out, ZAP_LOG_TEXT("num=%05d %%"), &args, (ZapLogMapping){0}));
+    assert(zap_log_equal((ZapLogText){out.p, out.len}, ZAP_LOG_TEXT("num=00027 %")));
+    assert(!zap_log_message(&out, ZAP_LOG_TEXT("%d %d"), &args, (ZapLogMapping){0}));
+    assert(!zap_log_message(&out, ZAP_LOG_TEXT("extra"), &args, (ZapLogMapping){0}));
+    assert(!zap_log_message(&out, ZAP_LOG_TEXT("%(key)s"), &args, (ZapLogMapping){0}));
+    assert(!zap_log_message(&out, ZAP_LOG_TEXT("%"), &args, (ZapLogMapping){0}));
+    free(out.p);
+    free(kind);
+    free(word);
+}
+
 int main(void) {
     ZapSB text = {0};
     zap_sb_addc(&text, "logging");
@@ -208,5 +237,6 @@ int main(void) {
     test_stream_errors();
     test_nonblocking_stream();
     test_levels();
+    test_message_formatting();
     return 0;
 }
