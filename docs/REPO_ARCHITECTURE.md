@@ -316,7 +316,12 @@ concatenated output is verified byte-identical to the sum of its originals.
 
 Build, collector, and CI-gate mechanics (dev container, `make` targets, the two
 `push`/`pull_request` triggers, clippy/fmt gates) are in
-[`CONTRIBUTING.md`](../CONTRIBUTING.md).
+[`CONTRIBUTING.md`](../CONTRIBUTING.md). A **changed-surface pre-flight** (#2399,
+`scripts/ci-preflight.sh`, decisions/tooling/2399-ci-failfast-changed-surface.md)
+sits in front of the heavy matrix: it maps a PR's changed files to their
+host-safe tests, runs only those first, and gates the LLVM/aarch64/Windows legs
+on the result — a reorder + early gate that reduces no coverage and fails safe to
+the full suite on anything it cannot map.
 
 ---
 

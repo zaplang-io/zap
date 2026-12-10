@@ -75,16 +75,25 @@ only as the last step before you push.
 
 ## The CI gates
 
-CI is split into two gates, aggregated by the single **`CI gate`** status check
-(so a PR is mergeable only when that is green):
+CI is split into two gates plus a fail-fast pre-flight, aggregated by the single
+**`CI gate`** status check (so a PR is mergeable only when that is green):
 
 - **Fast PR gate** — runs on `pull_request`: the `host` job (front-end crates, no
   LLVM — build + test + `cargo fmt` + clippy + `zap fmt`) and the Node extension
   (`.github/workflows/ci.yml`). Quick feedback on every push.
+- **Changed-surface pre-flight** (#2399) — a cheap no-LLVM job that maps the files
+  your PR changes to their host-safe tests (`cargo test -p` for a touched crate,
+  `zap fmt --check` + `zap ir` for changed `.zap` fixtures) and runs only those,
+  first. It is the **gate for the full matrix**: the heavy legs only spin up once
+  it is green, so a typo in your changed surface reds in ~1-2 min instead of
+  burning the whole matrix. It reduces no coverage and fails safe to the full
+  suite on anything it cannot map (`scripts/ci-preflight.sh`; classifier tested by
+  `scripts/tests/ci-preflight.test.sh`).
 - **Full matrix** — runs on the `merge_group` candidate and on `push` to `main`,
-  **not** on `pull_request`: LLVM 18 + codegen under **both** collectors, aarch64
-  Linux, the Windows UCRT64 jobs, and the ASan FFI-goldens lane. The merge queue
-  therefore tests your PR rebased on `main` plus the PRs ahead of it.
+  **not** on `pull_request`, and only once the pre-flight is green: LLVM 18 +
+  codegen under **both** collectors, aarch64 Linux, the Windows UCRT64 jobs, and
+  the ASan FFI-goldens lane. The merge queue therefore tests your PR rebased on
+  `main` plus the PRs ahead of it.
 
 Two fast host-only process checks also run on every PR:
 [`process-checks.yml`](.github/workflows/process-checks.yml) (per-file ADR
