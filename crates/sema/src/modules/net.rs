@@ -141,7 +141,10 @@ fn check_sig_opt(
         };
         checker.error(
             ErrorCode::ZAP4025,
-            format!("net.{method}() takes {accepted} argument(s), found {}", args.len()),
+            format!(
+                "net.{method}() takes {accepted} argument(s), found {}",
+                args.len()
+            ),
             span,
         );
     }

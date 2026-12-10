@@ -33,7 +33,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt("zap_net_set_deadline_ns", &[p.into(), i.into()], None);
     cg.declare_rt("zap_net_accept", &[p.into()], Some(p.into()));
-    cg.declare_rt("zap_net_recv", &[p.into(), i.into(), i.into()], Some(p.into())); // (conn, n, peek) #1991
+    cg.declare_rt(
+        "zap_net_recv",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    ); // (conn, n, peek) #1991
     cg.declare_rt("zap_net_send", &[p.into(), p.into()], Some(i.into()));
     // Buffered reader (#1991): reader(conn) -> reader; readline(r) -> bytes;
     // read_exact(r, n) -> bytes.

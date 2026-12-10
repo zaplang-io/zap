@@ -669,6 +669,20 @@ differs in a few places:
 - **No service-name resolution.** There is no `getaddrinfo(host, "http")`
   service→port form; ports are plain integers.
 
+### `net` timeouts (#1984, decisions/stdlib/1984-net-timeouts.md)
+
+- **`net.set_timeout(sock, 0)` means "no timeout" (park forever), NOT Python's
+  `settimeout(0)` = non-blocking.** CPython's `settimeout(0.0)` / `setblocking
+  (False)` puts the socket in non-blocking mode (calls raise `BlockingIOError`
+  immediately). Zap calls park only the calling coroutine — the worker thread is
+  never blocked — so a busy non-blocking mode is unnecessary; `0` clears the
+  timeout and a positive value bounds `accept` / `send` / `recv`. A negative
+  timeout is a `ValueError`.
+- **No non-blocking "try receive".** Following from the above, there is no
+  `recv`-that-returns-immediately form; use a small `set_timeout` and catch
+  `TimeoutError` if a bounded wait is wanted. (Tracked for reconsideration as a
+  linked sub-issue of #2000 if a real need appears.)
+
 ### `net` IP presentation ↔ wire conversion (#1261, decisions/stdlib/1261-ip-presentation-wire.md)
 
 - **Address family is a portable string, not an `AF_*` integer.** CPython's
