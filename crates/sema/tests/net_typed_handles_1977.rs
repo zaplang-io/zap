@@ -42,7 +42,10 @@ fn assert_code(src: &str, code: &str) {
 #[track_caller]
 fn assert_some_error(src: &str) {
     let errs = sema_errors(src);
-    assert!(!errs.is_empty(), "expected at least one sema error, got none");
+    assert!(
+        !errs.is_empty(),
+        "expected at least one sema error, got none"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -185,7 +188,10 @@ fn handle_concatenation_is_error() {
 #[test]
 fn connect_int_host_str_port_is_error() {
     // net.connect(123, "80"): int host, str port.
-    assert_code("def main():\n    auto c = net.connect(123, \"80\")\n", "ZAP4024");
+    assert_code(
+        "def main():\n    auto c = net.connect(123, \"80\")\n",
+        "ZAP4024",
+    );
 }
 
 #[test]
@@ -299,16 +305,12 @@ fn send_on_a_listener_is_error() {
 #[test]
 fn listener_not_assignable_to_socket_annotation() {
     // net.connect returns a net.Socket; annotating it net.Listener is an error.
-    assert_some_error(
-        "def main():\n    net.Listener l = net.connect(\"127.0.0.1\", 80)\n",
-    );
+    assert_some_error("def main():\n    net.Listener l = net.connect(\"127.0.0.1\", 80)\n");
 }
 
 #[test]
 fn socket_not_assignable_to_listener_annotation() {
-    assert_some_error(
-        "def main():\n    net.Socket s = net.listen(\"127.0.0.1\", 0)\n",
-    );
+    assert_some_error("def main():\n    net.Socket s = net.listen(\"127.0.0.1\", 0)\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -317,7 +319,10 @@ fn socket_not_assignable_to_listener_annotation() {
 
 #[test]
 fn connect_missing_port_is_arity_error() {
-    assert_code("def main():\n    auto c = net.connect(\"127.0.0.1\")\n", "ZAP4025");
+    assert_code(
+        "def main():\n    auto c = net.connect(\"127.0.0.1\")\n",
+        "ZAP4025",
+    );
 }
 
 // ---------------------------------------------------------------------------

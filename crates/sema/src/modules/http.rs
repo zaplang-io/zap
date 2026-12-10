@@ -91,7 +91,10 @@ fn kind_accepts(kind: ArgKind, t: &Ty) -> bool {
         // accepted: http operates on a connection, never a listener.
         ArgKind::Handle => matches!(
             t,
-            Ty::Bytes | Ty::BytesView | Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket) | Ty::Unknown
+            Ty::Bytes
+                | Ty::BytesView
+                | Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket)
+                | Ty::Unknown
         ),
         ArgKind::Body => {
             matches!(

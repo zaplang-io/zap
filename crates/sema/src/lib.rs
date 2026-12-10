@@ -13870,7 +13870,10 @@ impl Checker {
                             // otherwise-permissive positional sink).
                             self.error(
                                 ErrorCode::ZAP4024,
-                                format!("cannot print {} — a socket handle has no textual form", t.display()),
+                                format!(
+                                    "cannot print {} — a socket handle has no textual form",
+                                    t.display()
+                                ),
                                 expr_span(&a.value),
                             );
                         }
