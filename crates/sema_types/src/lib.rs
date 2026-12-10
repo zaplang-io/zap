@@ -34,6 +34,26 @@ pub enum CryptoCtxKind {
     Hmac,
 }
 
+/// The distinct kinds of opaque `net` socket handle (#1977). A `net` socket is
+/// no longer typed `bytes` (which let a handle be indexed, sliced, concatenated,
+/// printed or sent as data, and let any `str`/`bytes`/`int` be passed where a
+/// handle is expected — a memory-safety hole, since the runtime casts the value
+/// to `ZapSock { int kind; int fd; void *pd; ... }`). It is now one of these
+/// distinct opaque handle kinds, so cross-kind misuse (a listener where a
+/// connection is expected, or vice versa) and non-handle arguments are compile
+/// errors. Both kinds still flow through the `tls` / `http` calls that share a
+/// connection handle (those widen their handle argument to accept them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetHandleKind {
+    /// A connected socket: `net.connect`, `net.accept`, the UDP / Unix-domain
+    /// sockets, and anything `net.send` / `net.recv` / `net.close_conn` operate
+    /// on. Spelled `net.Socket` in source.
+    Socket,
+    /// A listening socket: `net.listen` / `net.listen_unix`, consumed by
+    /// `net.accept`. Spelled `net.Listener` in source.
+    Listener,
+}
+
 /// A resolved type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -260,6 +280,17 @@ pub enum Ty {
     /// A GC-managed streaming-crypto context. Its family is checked at each
     /// seam call. There is no source annotation or byte-buffer interface.
     CryptoCtx(CryptoCtxKind),
+    /// A GC-managed opaque `net` socket handle (#1977): a connection
+    /// (`net.Socket`) or a listener (`net.Listener`). Previously every socket was
+    /// typed `bytes`; the distinct handle kinds make cross-kind and non-handle
+    /// misuse a compile error and stop a handle being read as data. Like
+    /// [`Ty::CryptoCtx`] it is a sema-only type that lowers to the one GC pointer
+    /// word (`Ty::Bytes` at the IR level, chosen by the `net` lowering facet, so
+    /// IR / codegen / GC-rooting are unchanged). It is spellable in source as
+    /// `net.Socket` / `net.Listener` (resolved in `resolve_type`), but it never
+    /// bridges into monomorphization (`to_ast_type` returns `None`): a socket
+    /// cannot be a generic type argument.
+    NetHandle(NetHandleKind),
     /// A **raw, non-GC C pointer** `cptr[T]` (C FFI, FFI-2 / #542,
     /// `docs/design/c-ffi.md` §4): the Zap spelling of a C `T*`. Unlike every Zap
     /// reference type (`str`, collections, structs, …) it is **not** a GC-managed
@@ -551,6 +582,10 @@ impl Ty {
             Ty::CryptoCtx(CryptoCtxKind::ScopedHash) => "scoped hash context handle".into(),
             Ty::CryptoCtx(CryptoCtxKind::HashScope) => "hash context manager".into(),
             Ty::CryptoCtx(CryptoCtxKind::Hmac) => "HMAC context handle".into(),
+            // The opaque socket handles (#1977) name their source spelling, so a
+            // rejection diagnostic reads "found net.Listener" / "found net.Socket".
+            Ty::NetHandle(NetHandleKind::Socket) => "net.Socket".into(),
+            Ty::NetHandle(NetHandleKind::Listener) => "net.Listener".into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),
@@ -708,6 +743,11 @@ impl Ty {
             // with `auto` and passed to the HMAC functions — those flows never
             // need an AST form — it simply cannot appear as a generic argument.
             Ty::CryptoCtx(_) => return None,
+            // The opaque socket handles (#1977) are spellable as `net.Socket` /
+            // `net.Listener` in an annotation, but like the crypto handle they
+            // must never bridge into monomorphization (a socket is not a valid
+            // generic type argument), so they fail closed here.
+            Ty::NetHandle(_) => return None,
             // C FFI types (#542) bridge back to their source annotations for
             // fidelity. A `cptr[T]` whose pointee cannot bridge fails closed like
             // any other composite element.
@@ -982,6 +1022,17 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     // binding. Dynamic and erased values cannot acquire a context type.
     if matches!(from, Ty::CryptoCtx(_)) || matches!(to, Ty::CryptoCtx(_)) {
         return false;
+    }
+    // A `net` socket handle (#1977) is a distinct opaque GC reference. It is
+    // assignable only to the SAME handle kind (the `from == to` fast path above
+    // already admitted that) or to / from an erased `Unknown` slot (so a handle
+    // still flows through an inferred binding or a generic position). It is never
+    // assignable to `bytes` or any other concrete type, and `net.Socket` is not
+    // assignable to `net.Listener` or vice versa — the whole point of the typed
+    // handle is that it cannot be read or written as data, nor confused across
+    // kinds. Placed before the structural checks so no later rule can widen it.
+    if matches!(from, Ty::NetHandle(_)) || matches!(to, Ty::NetHandle(_)) {
+        return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
     }
     // Numeric arrays (#2291, RFC #2290). This is the ONLY place #2291 adds a new
     // diagnostic, and it fires in exactly ONE shape: two arrays whose dtypes are

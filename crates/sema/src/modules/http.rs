@@ -84,7 +84,18 @@ fn kind_accepts(kind: ArgKind, t: &Ty) -> bool {
         ArgKind::Str => is_str_like(t),
         ArgKind::Int => is_int_like(t),
         ArgKind::Bool => matches!(t, Ty::Bool | Ty::Unknown),
-        ArgKind::Handle => matches!(t, Ty::Bytes | Ty::BytesView | Ty::Unknown),
+        // A response/request handle (http's own, still `bytes`), a TLS
+        // connection (`tls` handles are still `bytes`), or a plaintext `net`
+        // connection (`net.Socket` since #1977 — http accepts BOTH transports
+        // through one connection argument). A `net.Listener` is deliberately NOT
+        // accepted: http operates on a connection, never a listener.
+        ArgKind::Handle => matches!(
+            t,
+            Ty::Bytes
+                | Ty::BytesView
+                | Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket)
+                | Ty::Unknown
+        ),
         ArgKind::Body => {
             matches!(
                 t,

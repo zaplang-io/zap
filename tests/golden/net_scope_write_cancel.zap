@@ -1,7 +1,7 @@
 # With one worker the writer must park before peer/trigger can run. With several
 # workers this also covers cancellation racing with a successful partial write.
 
-def peer(bytes listener, channel[int64] entered, channel[int64] release):
+def peer(net.Listener listener, channel[int64] entered, channel[int64] release):
     auto socket = net.accept(listener)
     net.close_listener(listener)
     try:
@@ -15,7 +15,12 @@ def trigger(channel[int64] entered):
     auto started = <-entered
     raise ValueError("cancel write fixture")
 
-def writer(bytes socket, bytes payload, Atomic[int64] cleaned, Atomic[int64] cancelled):
+def writer(
+    net.Socket socket,
+    bytes payload,
+    Atomic[int64] cleaned,
+    Atomic[int64] cancelled,
+):
     try:
         net.send(socket, payload)
     except Cancelled:

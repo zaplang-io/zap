@@ -8,7 +8,7 @@
 # A TCP peer consumes a ClientHello byte but never completes TLS. The numeric
 # address avoids DNS; hostname remains the verified certificate/SNI identity.
 
-def c0_peer(bytes listener, channel[int64] release):
+def c0_peer(net.Listener listener, channel[int64] release):
     auto socket = net.accept(listener)
     net.close_listener(listener)
     try:
@@ -346,7 +346,7 @@ def c3_main():
     tls.close_conn(c)
 
 # === case: tls_scope_handshake_cancel ===
-def c4_peer(bytes listener, channel[int64] entered, channel[int64] done):
+def c4_peer(net.Listener listener, channel[int64] entered, channel[int64] done):
     auto socket = net.accept(listener)
     net.close_listener(listener)
     try:

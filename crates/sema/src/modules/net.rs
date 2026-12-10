@@ -1,250 +1,318 @@
 //! `net` module — sema facet (ticket #104, D-0056).
 //!
 //! TCP sockets on the netpoller: a client `connect`, a `listen`/`accept` server
-//! loop, and `recv`/`send` over opaque socket handles. A socket handle (listener
-//! or connection) is an opaque GC object typed as `bytes` here (so `auto c =
-//! net.connect(...)` binds and flows through args/assign without new `Ty`
-//! machinery), exactly like the `crypto`/`sync` handle pattern. TLS lives in the
-//! `tls` module; UDP datagram sockets (`udp_socket`/`udp_bind`/`udp_connect`/
-//! `sendto`/`recvfrom`) were added in #991, the DNS resolution surface
-//! (`lookup_host`/`lookup_ipv4`/`lookup_ipv6`/`lookup_addr`, returning
-//! `list[str]`) in #992, and Unix domain sockets (`listen_unix`/`connect_unix`
-//! stream + `unixgram_socket`/`unixgram_bind`/`sendto_unix`/`recvfrom_unix`
-//! datagram) in #993, and socket options (`set_nodelay`/`set_keepalive`/
-//! `set_reuseaddr`/`set_reuseport`/`set_recv_buffer`/`set_send_buffer` + the
-//! `get_*` twins) in #994 (epic #985). `import net` is accepted but not required.
+//! loop, and `recv`/`send` over socket handles. A socket handle is a distinct
+//! opaque GC type since #1977: a connection is `net.Socket` and a listener is
+//! `net.Listener` ([`Ty::NetHandle`]), not the old `bytes` typing that let a
+//! handle be read as data and let any `str`/`bytes`/`int` flow into a socket
+//! parameter (a memory-safety hole, because the runtime casts the value to
+//! `ZapSock { int kind; int fd; void *pd; ... }`). Every argument is now checked
+//! against its declared kind, and cross-kind misuse (a listener where a
+//! connection is expected, or vice versa) is a compile error. Both handle kinds
+//! still flow through the `tls` / `http` calls that share a connection handle
+//! (those widen their handle argument to accept them). TLS lives in the `tls`
+//! module; UDP datagram sockets (#991), the DNS resolution surface (#992),
+//! Unix domain sockets (#993), and socket options (#994, epic #985) were added
+//! earlier. `import net` is accepted but not required.
 
+use zapc_diag::ErrorCode;
+use zapc_sema_types::NetHandleKind;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
+use super::ModuleCheck;
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "net", check };
 
+const SOCKET: Ty = Ty::NetHandle(NetHandleKind::Socket);
+const LISTENER: Ty = Ty::NetHandle(NetHandleKind::Listener);
+
+/// The kind of value a `net` parameter accepts (#1977). Each method lists the
+/// kind it expects per position; a supplied argument whose inferred type does
+/// not match is a `ZAP4024` compile error. `Unknown` always passes — an erased
+/// value (generic/`Any`/an upstream error) is never second-guessed.
+#[derive(Clone, Copy)]
+enum P {
+    /// A connected socket handle (`net.Socket`).
+    Socket,
+    /// A listening socket handle (`net.Listener`).
+    Listener,
+    /// Either socket handle (`close_conn` / `close_listener` / `port` accept a
+    /// connection or a listener — but a plaintext one only).
+    AnySock,
+    /// A connection handle of EITHER transport — a plaintext `net.Socket`/
+    /// `net.Listener` or a TLS handle (still typed `bytes`). Used only by the
+    /// read-timeout / read-deadline / deadline setters, which the runtime routes
+    /// through `zap_conn_*` (it dispatches on the shared `kind` tag), so they are
+    /// deliberately cross-transport — unlike `recv`/`send`/`close_conn`/`port`,
+    /// which are plaintext-only and reject a TLS handle (#1978). `bytes` is
+    /// accepted because `tls` handles are not yet a distinct type (see
+    /// decisions/stdlib/1977-net-typed-handles.md).
+    Conn,
+    /// A text argument — host / path / name / IP / family / multicast group.
+    Text,
+    /// A payload: `str` or `bytes`/`bytearray` (binary data is wrapped with
+    /// `bytes(...)`, the #991/`PYTHON_DIFFERENCES.md` convention).
+    Data,
+    /// Packed network-order octets (`bytes`), for `inet_ntop`.
+    Packed,
+    /// An integer — port / size / milliseconds / seconds / count / TTL /
+    /// nanosecond deadline / buffer bytes.
+    Int,
+    /// A boolean on/off option value.
+    Flag,
+}
+
+impl P {
+    /// Whether `t` is acceptable for this parameter kind. `Unknown` always
+    /// passes. The handle kinds compare exactly (no cross-kind coercion); the
+    /// scalar kinds accept their value type and its borrowed view where one
+    /// exists.
+    fn accepts(self, t: &Ty) -> bool {
+        if matches!(t, Ty::Unknown) {
+            return true;
+        }
+        match self {
+            P::Socket => matches!(t, Ty::NetHandle(NetHandleKind::Socket)),
+            P::Listener => matches!(t, Ty::NetHandle(NetHandleKind::Listener)),
+            P::AnySock => matches!(t, Ty::NetHandle(_)),
+            P::Conn => matches!(t, Ty::NetHandle(_) | Ty::Bytes | Ty::BytesView),
+            P::Text => matches!(t, Ty::Str | Ty::StrView),
+            P::Data => matches!(
+                t,
+                Ty::Str | Ty::StrView | Ty::Bytes | Ty::BytesView | Ty::ByteArray
+            ),
+            P::Packed => matches!(t, Ty::Bytes | Ty::BytesView | Ty::ByteArray),
+            P::Int => t.is_int() || matches!(t, Ty::UntypedInt),
+            P::Flag => matches!(t, Ty::Bool),
+        }
+    }
+
+    /// The expected-type phrase used in the `ZAP4024` diagnostic.
+    fn label(self) -> &'static str {
+        match self {
+            P::Socket => "a net.Socket connection handle",
+            P::Listener => "a net.Listener handle",
+            P::AnySock => "a net.Socket or net.Listener handle",
+            P::Conn => "a connection handle (net.Socket or a TLS connection)",
+            P::Text => "a str",
+            P::Data => "a str or bytes payload",
+            P::Packed => "packed bytes",
+            P::Int => "an int",
+            P::Flag => "a bool",
+        }
+    }
+}
+
+/// Check a `net` call against its positional parameter kinds (#1977): the arity
+/// (ZAP4025, same wording as the shared `expect_argc`) and each argument's type
+/// (ZAP4024). EVERY argument is inferred — including extras beyond the signature
+/// — so argument expressions are type-checked regardless of arity, exactly as
+/// the old count-only path did.
+fn check_sig(checker: &mut Checker, method: &str, args: &[Arg], span: Span, params: &[P]) {
+    if args.len() != params.len() {
+        checker.error(
+            ErrorCode::ZAP4025,
+            format!(
+                "net.{method}() takes {} argument(s), found {}",
+                params.len(),
+                args.len()
+            ),
+            span,
+        );
+    }
+    for (i, a) in args.iter().enumerate() {
+        let at = checker.infer(&a.value);
+        if let Some(p) = params.get(i) {
+            if !p.accepts(&at) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "net.{method}() argument {} must be {}, found {}",
+                        i + 1,
+                        p.label(),
+                        at.display()
+                    ),
+                    a.span,
+                );
+            }
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    use P::*;
     Some(match method {
-        // net.listen(host, port) -> listener handle
+        // ---- TCP stream: connect / listen / accept / recv / send ----
+        // net.listen(host, port) -> listener handle.
         "listen" => {
-            expect_argc(checker, "net", method, args, 2, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Int]);
+            LISTENER
         }
-        // net.connect(host, port) -> connection handle
+        // net.connect(host, port) -> connection handle.
         "connect" => {
-            expect_argc(checker, "net", method, args, 2, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Int]);
+            SOCKET
         }
+        // net.connect_ip_deadline(ip, port, deadline_ns) -> connection handle.
         "connect_ip_deadline" => {
-            expect_argc(checker, "net", method, args, 3, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Int, Int]);
+            SOCKET
         }
         // net.connect_deadline(host, port, deadline_ns) -> conn (#1138): a
         // hostname-aware bounded dial; the absolute monotonic-ns deadline covers
-        // resolution + every address attempt. Positional like connect_ip_deadline.
+        // resolution + every address attempt.
         "connect_deadline" => {
-            expect_argc(checker, "net", method, args, 3, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Text, Int, Int]);
+            SOCKET
         }
-        "set_deadline_ns" => {
-            expect_argc(checker, "net", method, args, 2, span);
-            Ty::Unit
-        }
-        // net.accept(listener) -> connection handle
+        // net.accept(listener) -> connection handle.
         "accept" => {
-            expect_argc(checker, "net", method, args, 1, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[Listener]);
+            SOCKET
         }
-        // net.recv(conn, n) -> str (up to n bytes; empty on EOF)
+        // net.recv(conn, n) -> str (up to n bytes; empty on EOF).
         "recv" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Int]);
             Ty::Str
         }
-        // net.send(conn, data) -> int64 (bytes written)
+        // net.send(conn, data) -> int64 (bytes written).
         "send" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Data]);
             Ty::Int64
         }
-        // net.port(listener) -> int64 (bound local port; resolves an ephemeral 0)
+        // net.port(listener|conn) -> int64 (bound local port; resolves ephemeral 0).
         "port" => {
-            expect_argc(checker, "net", method, args, 1, span);
+            check_sig(checker, method, args, span, &[AnySock]);
             Ty::Int64
         }
-        // net.set_read_timeout(conn, ms) -> unit. Bounds each read park by `ms`
-        // (0 = no timeout, the default); a `recv`/`read_request` that exceeds it
-        // raises TimeoutError. Negative `ms` is a ValueError at runtime.
-        "set_read_timeout" => {
-            expect_argc(checker, "net", method, args, 2, span);
-            Ty::Unit
-        }
-        // net.set_read_deadline(conn, ms) -> unit. Bounds the WHOLE read operation
-        // (a `recv`, or an entire `http.read_request`) by `ms` regardless of byte
-        // pacing (0 = none, the default), so a slow-dribble peer that keeps
-        // resetting the per-park `set_read_timeout` clock is still cut off with a
-        // TimeoutError. Composes with `set_read_timeout`. Negative `ms` is a
-        // ValueError at runtime.
-        "set_read_deadline" => {
-            expect_argc(checker, "net", method, args, 2, span);
+        // Deadline / timeout setters act on a connection of EITHER transport: the
+        // runtime routes them through `zap_conn_*`, which dispatches on the shared
+        // `kind` tag, so a TLS handle is valid here (unlike recv/send/close/port).
+        "set_deadline_ns" | "set_read_timeout" | "set_read_deadline" => {
+            check_sig(checker, method, args, span, &[Conn, Int]);
             Ty::Unit
         }
         // `close` is a reserved keyword (channel close); a socket close is spelled
         // `net.close_conn` / `net.close_listener` (both close any socket handle).
         "close_conn" | "close_listener" => {
-            expect_argc(checker, "net", method, args, 1, span);
+            check_sig(checker, method, args, span, &[AnySock]);
             Ty::Unit
         }
 
         // ---- UDP datagram sockets (ticket #991, epic #985) ----
-        // net.udp_socket() -> sock handle (AF_INET). net.udp_socket6() -> AF_INET6.
-        // An unbound datagram socket; typed `bytes` like every other net handle.
         "udp_socket" | "udp_socket6" => {
-            expect_argc(checker, "net", method, args, 0, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[]);
+            SOCKET
         }
-        // net.udp_bind(sock, host, port) -> unit. Bind a datagram socket to a
-        // local address (port 0 = OS-assigned ephemeral, read back via net.port).
         "udp_bind" => {
-            expect_argc(checker, "net", method, args, 3, span);
+            check_sig(checker, method, args, span, &[Socket, Text, Int]);
             Ty::Unit
         }
-        // net.udp_connect(sock, host, port) -> unit. Record the default peer so
-        // net.send / net.recv work on the datagram socket (connected UDP).
         "udp_connect" => {
-            expect_argc(checker, "net", method, args, 3, span);
+            check_sig(checker, method, args, span, &[Socket, Text, Int]);
             Ty::Unit
         }
-        // net.sendto(sock, data, host, port) -> int64 (bytes sent in the one
-        // datagram). The connectionless counterpart of net.send.
         "sendto" => {
-            expect_argc(checker, "net", method, args, 4, span);
+            check_sig(checker, method, args, span, &[Socket, Data, Text, Int]);
             Ty::Int64
         }
-        // net.recvfrom(sock, n) -> (data, host, port): the datagram payload (up
-        // to `n` bytes), the numeric sender IP, and the sender port. The
-        // connectionless counterpart of net.recv.
+        // net.recvfrom(sock, n) -> (data, host, port).
         "recvfrom" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Int]);
             Ty::Tuple(vec![Ty::Str, Ty::Str, Ty::Int64])
         }
 
         // ---- DNS resolution surface (ticket #992, epic #985) ----
-        // net.lookup_host(name) -> list[str]: numeric IPs (A + AAAA).
-        // net.lookup_ipv4 / lookup_ipv6 restrict to one family.
-        "lookup_host" | "lookup_ipv4" | "lookup_ipv6" => {
-            expect_argc(checker, "net", method, args, 1, span);
-            Ty::List(Box::new(Ty::Str))
-        }
-        // net.lookup_addr(ip) -> list[str]: reverse (PTR) hostname(s) of a
-        // numeric IP; empty when the address has no reverse record.
-        "lookup_addr" => {
-            expect_argc(checker, "net", method, args, 1, span);
+        "lookup_host" | "lookup_ipv4" | "lookup_ipv6" | "lookup_addr" => {
+            check_sig(checker, method, args, span, &[Text]);
             Ty::List(Box::new(Ty::Str))
         }
 
         // ---- IP presentation <-> wire conversion (ticket #1261) ----
-        // net.inet_pton(family, text) -> bytes: parse an IPv4/IPv6 literal into
-        // its network-order octets (4 bytes for "ipv4", 16 for "ipv6"). A pure,
-        // I/O-free operation (no sockets, no DNS); malformed text, an unknown
-        // family, or a family/text mismatch raises ValueError at runtime.
+        // net.inet_pton(family, text) -> bytes.
         "inet_pton" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Text, Text]);
             Ty::Bytes
         }
-        // net.inet_ntop(family, packed) -> str: format 4-/16-byte octets into
-        // canonical text (RFC 5952 for IPv6, with ::ffff:a.b.c.d IPv4-mapped
-        // handling). An unknown family or a packed width that does not match the
-        // family (not 4 for "ipv4" / 16 for "ipv6") raises ValueError at runtime.
+        // net.inet_ntop(family, packed) -> str.
         "inet_ntop" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Text, Packed]);
             Ty::Str
         }
 
         // ---- Unix domain sockets (ticket #993, epic #985) ----
-        // net.listen_unix(path) -> listener handle; net.connect_unix(path) ->
-        // connection handle. Both reuse net.accept/recv/send/close_* (opaque
-        // `bytes` handle, as the TCP side).
-        "listen_unix" | "connect_unix" => {
-            expect_argc(checker, "net", method, args, 1, span);
-            Ty::Bytes
+        "listen_unix" => {
+            check_sig(checker, method, args, span, &[Text]);
+            LISTENER
         }
-        // net.unixgram_socket() -> datagram socket handle (unbound AF_UNIX).
+        "connect_unix" => {
+            check_sig(checker, method, args, span, &[Text]);
+            SOCKET
+        }
         "unixgram_socket" => {
-            expect_argc(checker, "net", method, args, 0, span);
-            Ty::Bytes
+            check_sig(checker, method, args, span, &[]);
+            SOCKET
         }
-        // net.unixgram_bind(sock, path) -> unit.
         "unixgram_bind" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Text]);
             Ty::Unit
         }
-        // net.sendto_unix(sock, data, path) -> int64 (bytes sent in the one
-        // datagram): the AF_UNIX counterpart of net.sendto.
         "sendto_unix" => {
-            expect_argc(checker, "net", method, args, 3, span);
+            check_sig(checker, method, args, span, &[Socket, Data, Text]);
             Ty::Int64
         }
-        // net.recvfrom_unix(sock, n) -> (data, path): the datagram payload and
-        // the sender's bound path ("" for an unbound sender).
+        // net.recvfrom_unix(sock, n) -> (data, path).
         "recvfrom_unix" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Int]);
             Ty::Tuple(vec![Ty::Str, Ty::Str])
         }
-        // net.peer_cred(sock) -> (uid, gid, pid): the connecting peer's
-        // credentials on a connected Unix-domain socket (#1143). Non-AF_UNIX
-        // raises; Linux-only for now (raises elsewhere).
+        // net.peer_cred(sock) -> (uid, gid, pid).
         "peer_cred" => {
-            expect_argc(checker, "net", method, args, 1, span);
+            check_sig(checker, method, args, span, &[Socket]);
             Ty::Tuple(vec![Ty::Int64, Ty::Int64, Ty::Int64])
         }
 
         // ---- socket options (ticket #994, epic #985) ----
-        // Setters take (sock, value); the on/off ones a bool, the buffer ones an
-        // int64 byte count. A setsockopt failure (e.g. a TCP option on a non-TCP
-        // socket) raises.
-        "set_reuseaddr" | "set_reuseport" | "set_nodelay" | "set_keepalive" | "set_recv_buffer"
-        | "set_send_buffer" => {
-            expect_argc(checker, "net", method, args, 2, span);
+        "set_reuseaddr" | "set_reuseport" | "set_nodelay" | "set_keepalive" => {
+            check_sig(checker, method, args, span, &[Socket, Flag]);
             Ty::Unit
         }
-        // Boolean option getters.
+        "set_recv_buffer" | "set_send_buffer" => {
+            check_sig(checker, method, args, span, &[Socket, Int]);
+            Ty::Unit
+        }
         "get_nodelay" | "get_keepalive" => {
-            expect_argc(checker, "net", method, args, 1, span);
+            check_sig(checker, method, args, span, &[Socket]);
             Ty::Bool
         }
-        // Buffer-size getters -> int64 (the OS value, possibly rounded/doubled).
         "get_recv_buffer" | "get_send_buffer" => {
-            expect_argc(checker, "net", method, args, 1, span);
+            check_sig(checker, method, args, span, &[Socket]);
             Ty::Int64
         }
 
         // ---- TCP keepalive interval tuning (ticket #1141, follow-up to #994) ----
-        // Setters take (sock, seconds|count); a non-positive value raises
-        // ValueError, an unsupported knob raises at runtime.
         "set_keepalive_idle" | "set_keepalive_interval" | "set_keepalive_count" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Int]);
             Ty::Unit
         }
-        // Getters -> int64 (seconds / count).
         "get_keepalive_idle" | "get_keepalive_interval" | "get_keepalive_count" => {
-            expect_argc(checker, "net", method, args, 1, span);
+            check_sig(checker, method, args, span, &[Socket]);
             Ty::Int64
         }
 
         // ---- UDP multicast (ticket #1142, follow-up to #991/#994) ----
-        // join/leave a group (sock, group); the group literal must parse in the
-        // socket's family. A malformed group is a ValueError.
         "join_multicast" | "leave_multicast" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Text]);
             Ty::Unit
         }
-        // set_multicast_ttl(sock, hops): 0..255 (ValueError otherwise).
         "set_multicast_ttl" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Int]);
             Ty::Unit
         }
-        // set_multicast_loopback(sock, on): whether this host receives its own
-        // outgoing multicast.
         "set_multicast_loopback" => {
-            expect_argc(checker, "net", method, args, 2, span);
+            check_sig(checker, method, args, span, &[Socket, Flag]);
             Ty::Unit
         }
         _ => return None,

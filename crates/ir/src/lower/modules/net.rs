@@ -179,7 +179,10 @@ fn lower(
         "set_read_timeout" => call_void(lowerer, "zap_net_set_read_timeout", a, true),
         // Throwing: a negative deadline raises ValueError (checked in the runtime).
         "set_read_deadline" => call_void(lowerer, "zap_net_set_read_deadline", a, true),
-        "close_conn" | "close_listener" => call_void(lowerer, "zap_net_close", a, false),
+        // Throwing since #1978: `zap_net_close` raises ValueError when handed a
+        // TLS handle (closing it as a raw fd would leak the SSL session), so the
+        // call must be an invoke to be catchable inside `try`.
+        "close_conn" | "close_listener" => call_void(lowerer, "zap_net_close", a, true),
 
         // ---- UDP datagram sockets (ticket #991, epic #985) ----
         // Constructors: socket() can fail (fd exhaustion), so throwing.
