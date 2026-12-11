@@ -83,6 +83,10 @@ integer draws. Negative `k` yields an empty list for `choices` and raises
 
 ## Distributions
 
+For finite endpoints and a valid triangular mode, `uniform` and `triangular`
+keep draws within the interval even when subtracting the endpoints would
+overflow. This differs from CPython on such wide ranges (#2410).
+
 The module and both instance types provide `triangular(low=0, high=1, mode=None)`,
 `gauss(mu=0, sigma=1)`, `normalvariate(mu=0, sigma=1)`,
 `lognormvariate(mu, sigma)`, `expovariate(lambd=1)`,

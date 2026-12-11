@@ -238,8 +238,17 @@ double zap_random_f64(void *handle) {
     return (double)(x >> 11) * (1.0 / 9007199254740992.0); /* 2^53 */
 }
 
+/* Opposite-sign finite endpoints can have an infinite difference. In that
+ * case the two products are finite and their sum lies between the endpoints. */
+static double zap_rng_interpolate(double a, double b, double width, double fraction) {
+    if (isinf(width) && isfinite(a) && isfinite(b)) {
+        return a * (1.0 - fraction) + b * fraction;
+    }
+    return a + width * fraction;
+}
+
 double zap_random_uniform(void *handle, double a, double b) {
-    return a + (b - a) * zap_random_f64(handle);
+    return zap_rng_interpolate(a, b, b - a, zap_random_f64(handle));
 }
 
 int64_t zap_random_randint(void *handle, int64_t a, int64_t b) {
@@ -556,11 +565,21 @@ double zap_random_triangular(void *handle, double low, double high, double mode,
     if (low == high) {
         return low;
     }
-    double split = explicit_mode ? (mode - low) / (high - low) : 0.5;
-    if (u > split) {
-        return high + (low - high) * sqrt((1.0 - u) * (1.0 - split));
+    double width = high - low;
+    double split = 0.5;
+    if (explicit_mode) {
+        if (isinf(width) && isfinite(low) && isfinite(high)) {
+            /* Scale before subtraction so both differences stay finite even
+             * when the mode lies at the far endpoint. */
+            split = (0.5 * mode - 0.5 * low) / (0.5 * high - 0.5 * low);
+        } else {
+            split = (mode - low) / width;
+        }
     }
-    return low + (high - low) * sqrt(u * split);
+    if (u > split) {
+        return zap_rng_interpolate(high, low, -width, sqrt((1.0 - u) * (1.0 - split)));
+    }
+    return zap_rng_interpolate(low, high, width, sqrt(u * split));
 }
 
 double zap_random_normalvariate(void *handle, double mu, double sigma) {

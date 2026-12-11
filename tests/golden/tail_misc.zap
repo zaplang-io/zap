@@ -856,6 +856,12 @@ def check_random_sampling():
 
 def check_random_distributions():
     assert random.triangular(high=7, low=7, mode=None) == 7.0
+    random.seed(42)
+    for _ in range(16):
+        float64 wide_uniform = random.uniform(-1e308, 1e308)
+        float64 wide_triangular = random.triangular(1e308, -1e308, mode=-9e307)
+        assert -1e308 <= wide_uniform and wide_uniform <= 1e308
+        assert -1e308 <= wide_triangular and wide_triangular <= 1e308
     assert random.gauss(mu=6, sigma=0) == 6.0
     assert random.normalvariate(sigma=0) == 0.0
     assert random.lognormvariate(0, 0) == 1.0
