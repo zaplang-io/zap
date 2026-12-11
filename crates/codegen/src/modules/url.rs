@@ -36,6 +36,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_url_encode_query", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_url_canonical_query", &[p.into()], Some(p.into()));
 
+    // Authority-structure validator (url.split / url.join, #1962): str -> void;
+    // raises a catchable ValueError on a malformed bracketed host.
+    cg.declare_rt("zap_url_check", &[p.into()], None);
     // `UrlParts` field getters (url.split): str -> str, except the two scalar
     // fields which return int64 (has_authority: 0/1; port: value or -1).
     cg.declare_rt("zap_url_scheme", &[p.into()], Some(p.into()));
