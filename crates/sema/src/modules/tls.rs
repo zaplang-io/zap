@@ -41,10 +41,24 @@ use zapc_sema_types::TlsHandleKind;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::ModuleCheck;
+use super::{ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "tls", check };
+
+/// The `tls` module's compile-time constant facet (#2020/#2022/#2024, epic
+/// #2031): the policy constants the context-configuration surface takes are flat
+/// module `int64` constants (`tls.CERT_REQUIRED`, `tls.TLS1_3`, …), mirroring the
+/// `logging` level thresholds and `crypto` constants rather than a tier-1 enum
+/// type (which carries no runtime value, note #2190) or a nested
+/// `tls.TLSVersion.TLSv1_3` (Zap has no module-scoped enum-type surface). Each
+/// value is a STABLE SEMANTIC integer owned by Zap; the runtime translates it to
+/// the OpenSSL constant, so the ABI never depends on version-variable `SSL_OP_*`
+/// / `X509_V_FLAG_*` macro values. See `PYTHON_DIFFERENCES.md`.
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "tls",
+    const_ty: |name| zapc_syntax::seam_sigs::tls_const_value(name).map(|_| Ty::Int64),
+};
 
 const CONN: Ty = Ty::TlsHandle(TlsHandleKind::Conn);
 const CONTEXT: Ty = Ty::TlsHandle(TlsHandleKind::Context);
@@ -70,8 +84,14 @@ enum P {
     /// A payload: `str` or `bytes`/`bytearray` (binary data is wrapped with
     /// `bytes(...)`, the `net`/`PYTHON_DIFFERENCES.md` convention).
     Data,
-    /// An integer — port / size / nanosecond deadline.
+    /// An integer — port / size / nanosecond deadline / a policy constant
+    /// (`tls.CERT_REQUIRED`, a version, a verify-flag / option bitmask).
     Int,
+    /// A boolean toggle (`check_hostname`), mirroring the `net` facet's `Flag`.
+    Flag,
+    /// An ordered `list[str]` — the ALPN protocol names, whose order is the
+    /// client's preference order, so a dict (unspecified order, #1066) is wrong.
+    StrList,
 }
 
 impl P {
@@ -91,6 +111,8 @@ impl P {
                 Ty::Str | Ty::StrView | Ty::Bytes | Ty::BytesView | Ty::ByteArray
             ),
             P::Int => t.is_int() || matches!(t, Ty::UntypedInt),
+            P::Flag => matches!(t, Ty::Bool),
+            P::StrList => matches!(t, Ty::List(inner) if matches!(**inner, Ty::Str | Ty::StrView)),
         }
     }
 
@@ -103,6 +125,8 @@ impl P {
             P::Text => "a str",
             P::Data => "a str or bytes payload",
             P::Int => "an int",
+            P::Flag => "a bool",
+            P::StrList => "a list[str]",
         }
     }
 }
@@ -185,26 +209,140 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Text, Text, Int, Int]);
             CONN
         }
-        // tls.create_default_context() -> tls.Context (system roots preloaded).
-        // tls.SSLContext() -> tls.Context (EMPTY trust store).
-        "create_default_context" | "SSLContext" => {
-            check_sig(checker, method, args, span, &[]);
+        // tls.create_default_context(purpose=, cafile=, capath=, cadata=) ->
+        // tls.Context (#2022/#2024). `purpose` (tls.PURPOSE_SERVER_AUTH default,
+        // or PURPOSE_CLIENT_AUTH for a server verifying clients) sets the context
+        // role, enforced at connect/listen; the trailing string sources add CA
+        // trust (a file, a hashed dir, or in-memory PEM) at construction. System
+        // roots are preloaded. All arguments optional.
+        "create_default_context" => {
+            check_sig_opt(checker, method, args, span, &[Int, Text, Text, Text], 0);
             CONTEXT
         }
-        // tls.load_verify_locations(ctx, cafile[, capath]) -> adds CA trust.
+        // tls.SSLContext(purpose=) -> tls.Context (EMPTY trust store; trusts only
+        // what is loaded). `purpose` sets the role as above. Argument optional.
+        "SSLContext" => {
+            check_sig_opt(checker, method, args, span, &[Int], 0);
+            CONTEXT
+        }
+        // tls.load_verify_locations(ctx, cafile=, capath=, cadata=) -> adds CA
+        // trust additively from a PEM bundle file, a hashed-cert directory, and/or
+        // in-memory PEM text (`cadata`, #2022). At least one source is required
+        // (a runtime ValueError otherwise).
         "load_verify_locations" => {
-            check_sig_opt(checker, method, args, span, &[Context, Text, Text], 2);
+            check_sig_opt(checker, method, args, span, &[Context, Text, Text, Text], 1);
             Ty::Unit
         }
-        // tls.load_cert_chain(ctx, certfile[, keyfile]) -> client cert + key.
+        // tls.load_cert_chain(ctx, certfile, keyfile=, password=) -> cert + key
+        // (#2022). `password` decrypts an encrypted private key WITHOUT prompting
+        // on the terminal; an encrypted key with a wrong/absent password RAISES.
         "load_cert_chain" => {
-            check_sig_opt(checker, method, args, span, &[Context, Text, Text], 2);
+            check_sig_opt(checker, method, args, span, &[Context, Text, Text, Text], 2);
             Ty::Unit
         }
-        // tls.listen(host, port, cert_path, key_path) -> tls.Listener.
+        // tls.listen(host, port, cert_path, key_path) -> tls.Listener (the
+        // self-contained 4-arg form), OR tls.listen(host, port, ctx) -> the same,
+        // using a prebuilt SERVER context (#2024). The context form is positional
+        // (its 3rd argument is a tls.Context, not a path); a server role is
+        // required at runtime. Both forms are kept.
         "listen" => {
-            check_sig(checker, method, args, span, &[Text, Int, Text, Text]);
+            if args.len() == 3 {
+                check_sig(checker, method, args, span, &[Text, Int, Context]);
+            } else {
+                check_sig(checker, method, args, span, &[Text, Int, Text, Text]);
+            }
             LISTENER
+        }
+        // tls.set_minimum_version(ctx, version) / set_maximum_version(ctx, version)
+        // -> clamp the negotiated protocol to [min, max] (#2020). `version` is a
+        // tls.TLS1_2 / tls.TLS1_3 constant.
+        "set_minimum_version" | "set_maximum_version" => {
+            check_sig(checker, method, args, span, &[Context, Int]);
+            Ty::Unit
+        }
+        // tls.set_ciphers(ctx, spec) -> restrict the TLS 1.2 (and earlier) cipher
+        // list; set_ciphersuites(ctx, spec) -> the TLS 1.3 ciphersuite list
+        // (#2020). An OpenSSL cipher string; an empty/invalid result RAISES.
+        "set_ciphers" | "set_ciphersuites" => {
+            check_sig(checker, method, args, span, &[Context, Text]);
+            Ty::Unit
+        }
+        // tls.get_ciphers(ctx) -> list[str] of enabled cipher names (#2020).
+        "get_ciphers" => {
+            check_sig(checker, method, args, span, &[Context]);
+            Ty::List(Box::new(Ty::Str))
+        }
+        // tls.set_alpn_protocols(ctx, ["h2", "http/1.1"]) -> offer/select these
+        // ALPN protocols IN PREFERENCE ORDER (#2020/#2024). An ORDERED list[str],
+        // never a dict (dict order is unspecified, #1066). On a client context the
+        // list is offered; on a server context it is the selection priority.
+        "set_alpn_protocols" => {
+            check_sig(checker, method, args, span, &[Context, StrList]);
+            Ty::Unit
+        }
+        // tls.set_check_hostname(ctx, on) -> toggle peer-hostname verification
+        // (#2020). Independent of the chain verify mode, but Python's guard holds:
+        // turning it on while verify_mode is CERT_NONE (or setting CERT_NONE while
+        // it is on) RAISES ValueError at runtime.
+        "set_check_hostname" => {
+            check_sig(checker, method, args, span, &[Context, Flag]);
+            Ty::Unit
+        }
+        // tls.set_verify_mode(ctx, tls.CERT_REQUIRED) -> chain-verification mode
+        // (#2020). get_verify_mode(ctx) -> the current mode as an int.
+        "set_verify_mode" => {
+            check_sig(checker, method, args, span, &[Context, Int]);
+            Ty::Unit
+        }
+        "get_verify_mode" => {
+            check_sig(checker, method, args, span, &[Context]);
+            Ty::Int64
+        }
+        // tls.set_verify_flags(ctx, tls.VERIFY_CRL_CHECK_LEAF) -> extra X.509
+        // verification flags, including CRL checking (#2020/#2022). The CRLs
+        // themselves are loaded via load_verify_locations / cadata.
+        "set_verify_flags" => {
+            check_sig(checker, method, args, span, &[Context, Int]);
+            Ty::Unit
+        }
+        // tls.set_options(ctx, tls.OP_NO_COMPRESSION | ...) -> OR protocol option
+        // bits into the context (#2020).
+        "set_options" => {
+            check_sig(checker, method, args, span, &[Context, Int]);
+            Ty::Unit
+        }
+        // tls.selected_alpn_protocol(conn) -> the negotiated ALPN protocol name,
+        // or "" if none was agreed (#2020). Takes a connection, not a context.
+        "selected_alpn_protocol" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Str
+        }
+        // tls.set_default_verify_paths(ctx) / load_default_certs(ctx) -> load the
+        // system default trust store into the context (#2022). Useful on a bare
+        // tls.SSLContext() that starts with an empty store.
+        "set_default_verify_paths" | "load_default_certs" => {
+            check_sig(checker, method, args, span, &[Context]);
+            Ty::Unit
+        }
+        // tls.get_ca_certs(ctx) -> list[str] of the trusted CA certificates as PEM
+        // text (#2022). cert_store_stats(ctx) -> dict[str, int] with the trust
+        // store's "x509" / "x509_ca" / "crl" counts.
+        "get_ca_certs" => {
+            check_sig(checker, method, args, span, &[Context]);
+            Ty::List(Box::new(Ty::Str))
+        }
+        "cert_store_stats" => {
+            check_sig(checker, method, args, span, &[Context]);
+            Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Int64))
+        }
+        // tls.set_sni_cert(ctx, servername, certfile, keyfile=) -> register a
+        // per-name server certificate so a server context can present different
+        // certificates by SNI name (#2024). A per-name certificate TABLE rather
+        // than a user callback (the first-cut choice). keyfile defaults to the
+        // cert file.
+        "set_sni_cert" => {
+            check_sig_opt(checker, method, args, span, &[Context, Text, Text, Text], 3);
+            Ty::Unit
         }
         // tls.accept(listener, handshake_timeout=) -> tls.Conn (#2010). The
         // handshake is deferred to the conn's first I/O (lazy), so one stalled

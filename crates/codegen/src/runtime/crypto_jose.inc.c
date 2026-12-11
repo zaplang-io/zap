@@ -2502,30 +2502,133 @@ static void zap_tls_ctx_finalize(void *obj, void *cd) {
     }
 }
 
-/* Build a client SSL_CTX floored at TLS 1.2 with peer verification on. When
- * `load_system`, the system trust store is preloaded (the default-context path);
- * otherwise the trust store starts empty (the bare-context path). Returns NULL
- * on OpenSSL failure, with the error queue populated for the caller's raise. */
-static SSL_CTX *zap_tls_new_client_ctx(int load_system) {
-    SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
+/* ---- Context configuration state (#2020/#2022/#2024, epic #2031) ----
+ *
+ * The per-context policy a `tls.Context` carries beyond its SSL_CTX — the
+ * client/server role, the check_hostname toggle, a server ALPN list and the SNI
+ * certificate table — is hung off the SSL_CTX itself via OpenSSL ex_data, NOT off
+ * the ZapTlsCtx GC wrapper. An SSL_CTX is reference counted, and a listener or
+ * connection takes its own ref, so the policy must live as long as any ref does;
+ * the GC wrapper can be collected the moment it is unreachable (right after
+ * tls.listen takes its ref, say), which would leave an SNI / ALPN callback arg
+ * dangling. ex_data is released by its registered free function when the SSL_CTX's
+ * last ref drops, so the lifetime is exactly right. */
+typedef struct {
+    char *name;    /* NUL-terminated SNI servername, malloc'd */
+    SSL_CTX *ctx;  /* the child server context presenting this name's cert */
+} ZapSniEntry;
+
+typedef struct {
+    int role;            /* 0 = client (SERVER_AUTH), 1 = server (CLIENT_AUTH) */
+    int check_hostname;  /* 1 = verify the peer hostname on a client dial */
+    unsigned char *alpn; /* wire-format ALPN list (len-prefixed names), or NULL */
+    size_t alpn_len;
+    ZapSniEntry *sni;    /* per-name server cert table, or NULL */
+    int sni_len;
+    int sni_cap;
+} ZapTlsCfg;
+
+static int g_tls_cfg_ex_idx = -1;
+static pthread_once_t g_tls_cfg_once = PTHREAD_ONCE_INIT;
+
+/* ex_data free hook: release the config blob when the SSL_CTX's last ref drops. */
+static void zap_tls_cfg_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl,
+                                void *argp) {
+    (void)parent;
+    (void)ad;
+    (void)idx;
+    (void)argl;
+    (void)argp;
+    ZapTlsCfg *cfg = (ZapTlsCfg *)ptr;
+    if (!cfg) {
+        return;
+    }
+    free(cfg->alpn);
+    for (int i = 0; i < cfg->sni_len; i++) {
+        free(cfg->sni[i].name);
+        if (cfg->sni[i].ctx) {
+            SSL_CTX_free(cfg->sni[i].ctx);
+        }
+    }
+    free(cfg->sni);
+    free(cfg);
+}
+
+static void zap_tls_cfg_init_once(void) {
+    g_tls_cfg_ex_idx = SSL_CTX_get_ex_new_index(0, NULL, NULL, NULL, zap_tls_cfg_ex_free);
+}
+
+/* Get-or-create the config attached to `ctx`, or NULL on an ex_data / OOM
+ * failure (a caller treats that as a context-init failure). The index is
+ * registered exactly once (pthread_once, like g_tls_bio_once). A fresh config
+ * defaults check_hostname on, matching Python. */
+static ZapTlsCfg *zap_tls_cfg(SSL_CTX *ctx) {
+    pthread_once(&g_tls_cfg_once, zap_tls_cfg_init_once);
+    if (g_tls_cfg_ex_idx < 0) {
+        return NULL;
+    }
+    ZapTlsCfg *cfg = (ZapTlsCfg *)SSL_CTX_get_ex_data(ctx, g_tls_cfg_ex_idx);
+    if (cfg) {
+        return cfg;
+    }
+    cfg = (ZapTlsCfg *)calloc(1, sizeof(*cfg));
+    if (!cfg) {
+        return NULL;
+    }
+    cfg->check_hostname = 1;
+    if (SSL_CTX_set_ex_data(ctx, g_tls_cfg_ex_idx, cfg) != 1) {
+        free(cfg);
+        return NULL;
+    }
+    return cfg;
+}
+
+/* Validate a tls.Context handle and return its SSL_CTX, raising ValueError when
+ * the handle is uninitialized. The shared entry for every config setter. */
+static SSL_CTX *zap_tls_ctx_ssl(void *ctx_, const char *what) {
+    ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
+    if (!c || !c->ctx) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "tls: %s: context is not initialized", what);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+        return NULL;
+    }
+    return c->ctx;
+}
+
+/* Raise a ValueError carrying a fixed message — the common config-misuse path. */
+static void zap_tls_value_error(const char *msg) {
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
+/* Build an SSL_CTX for `role` (0 client, 1 server) floored at TLS 1.2. A client
+ * context turns peer verification on (and, when `load_system`, preloads the
+ * system trust store + CPython 3.13's stricter flags, #2015); a server context
+ * starts with verification off (the caller opts into client-cert checking via
+ * set_verify_mode + load_verify_locations). Returns NULL on OpenSSL failure with
+ * the error queue populated for the caller's raise. */
+static SSL_CTX *zap_tls_new_ctx_for(int role, int load_system) {
+    SSL_CTX *ctx = SSL_CTX_new(role ? TLS_server_method() : TLS_client_method());
     if (!ctx) {
         return NULL;
     }
     (void)SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
-    if (load_system && SSL_CTX_set_default_verify_paths(ctx) != 1) {
-        SSL_CTX_free(ctx);
-        return NULL;
-    }
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
-    /* #2015: create_default_context (load_system) adopts CPython 3.13's stricter
-     * defaults; a bare tls.SSLContext() (load_system == 0) keeps OpenSSL's. */
-    if (load_system) {
-        zap_tls_ctx_strict_verify(ctx);
+    if (role == 0) {
+        if (load_system && SSL_CTX_set_default_verify_paths(ctx) != 1) {
+            SSL_CTX_free(ctx);
+            return NULL;
+        }
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+        if (load_system) {
+            zap_tls_ctx_strict_verify(ctx);
+        }
+    } else {
+        SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
     }
     return ctx;
 }
 
-/* Wrap a freshly built client SSL_CTX in a GC handle with a finalizer. */
+/* Wrap a freshly built SSL_CTX in a GC handle with a finalizer. */
 static void *zap_tls_wrap_ctx(SSL_CTX *ctx) {
     ZapTlsCtx *c = (ZapTlsCtx *)zap_obj(&zap_desc_tls_ctx);
     c->ctx = ctx; /* ATOMIC objects are not zeroed; init explicitly. */
@@ -2533,25 +2636,105 @@ static void *zap_tls_wrap_ctx(SSL_CTX *ctx) {
     return c;
 }
 
-/* tls.create_default_context() -> ctx. System roots preloaded; verify + hostname
- * on (the "augment" base — load_verify_locations adds private CAs on top). */
-void *zap_tls_create_default_context(void) {
-    SSL_CTX *ctx = zap_tls_new_client_ctx(1);
+/* Load in-memory PEM CA certificates (`cadata`, #2022) into the context's trust
+ * store. Returns the number of certificates added, or -1 on a parse error (the
+ * error queue is populated). An empty / absent `cadata` adds nothing and returns
+ * 0. CRLs are not read here (load them via a cafile); mixed PEM would stop the
+ * certificate scan. */
+static int zap_tls_add_cadata(SSL_CTX *ctx, const ZapStr *cad) {
+    if (!cad || cad->len <= 0) {
+        return 0;
+    }
+    BIO *bio = BIO_new_mem_buf(cad->data, (int)cad->len);
+    if (!bio) {
+        return -1;
+    }
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    int n = 0;
+    for (;;) {
+        X509 *x = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+        if (!x) {
+            break;
+        }
+        if (store && X509_STORE_add_cert(store, x) == 1) {
+            n++;
+        }
+        X509_free(x);
+    }
+    BIO_free(bio);
+    ERR_clear_error(); /* the terminating PEM_read_bio_X509 leaves a benign EOF error */
+    return n > 0 ? n : -1;
+}
+
+/* Forward declarations: the context constructors below raise via zap_tls_ssl_panic
+ * and probe paths via zap_tls_require_file, both defined further down (after the
+ * loaders they were originally written for). */
+static void zap_tls_ssl_panic(const char *what);
+static void zap_tls_require_file(const ZapStr *s, const char *label);
+
+/* tls.create_default_context(purpose, cafile, capath, cadata) -> ctx (#2022/
+ * #2024). `purpose` picks the role (PURPOSE_SERVER_AUTH = client dialing a
+ * server, the default; PURPOSE_CLIENT_AUTH = server verifying clients). System
+ * roots are preloaded; the trailing sources add CA trust at construction (a PEM
+ * file, a hashed dir, and/or in-memory PEM). verify + hostname on for a client. */
+void *zap_tls_create_default_context(int64_t purpose, void *cafile_, void *capath_,
+                                     void *cadata_) {
+    int role = (purpose == 1) ? 1 : 0;
+    SSL_CTX *ctx = zap_tls_new_ctx_for(role, 1);
     if (!ctx) {
         zap_net_panic("tls: create_default_context: SSL_CTX init failed");
         return NULL;
     }
-    return zap_tls_wrap_ctx(ctx);
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    if (!cfg) {
+        SSL_CTX_free(ctx);
+        zap_net_panic("tls: create_default_context: out of memory");
+        return NULL;
+    }
+    cfg->role = role;
+    void *h = zap_tls_wrap_ctx(ctx);
+    /* Additional trust sources (checked for existence before OpenSSL sees them). */
+    const ZapStr *caf = (const ZapStr *)cafile_;
+    const ZapStr *cap = (const ZapStr *)capath_;
+    const ZapStr *cad = (const ZapStr *)cadata_;
+    zap_tls_require_file(caf, "create_default_context cafile");
+    zap_tls_require_file(cap, "create_default_context capath");
+    int have_file = caf && caf->len > 0;
+    int have_path = cap && cap->len > 0;
+    if (have_file || have_path) {
+        char *cafile = have_file ? zap_net_dupz(caf) : NULL;
+        char *capath = have_path ? zap_net_dupz(cap) : NULL;
+        int ok = SSL_CTX_load_verify_locations(ctx, cafile, capath) == 1;
+        free(cafile);
+        free(capath);
+        if (!ok) {
+            zap_tls_ssl_panic("tls: create_default_context: loading CA locations failed");
+            return NULL;
+        }
+    }
+    if (cad && cad->len > 0 && zap_tls_add_cadata(ctx, cad) < 0) {
+        zap_tls_ssl_panic("tls: create_default_context: cadata is not valid PEM");
+        return NULL;
+    }
+    return h;
 }
 
-/* tls.SSLContext() -> ctx. Empty trust store (trusts only what is loaded); verify
- * + hostname still on (the "replace" base). */
-void *zap_tls_ssl_context(void) {
-    SSL_CTX *ctx = zap_tls_new_client_ctx(0);
+/* tls.SSLContext(purpose) -> ctx. Empty trust store (trusts only what is loaded);
+ * `purpose` picks the role as above. A client context keeps verify + hostname on. */
+void *zap_tls_ssl_context(int64_t purpose) {
+    int role = (purpose == 1) ? 1 : 0;
+    SSL_CTX *ctx = zap_tls_new_ctx_for(role, 0);
     if (!ctx) {
         zap_net_panic("tls: SSLContext: SSL_CTX init failed");
         return NULL;
     }
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    if (!cfg) {
+        SSL_CTX_free(ctx);
+        zap_net_panic("tls: SSLContext: out of memory");
+        return NULL;
+    }
+    cfg->role = role;
     return zap_tls_wrap_ctx(ctx);
 }
 
@@ -2620,35 +2803,43 @@ static void zap_tls_require_file(const ZapStr *s, const char *label) {
  * argument may be "" (omitted), but at least one must be given. A nonexistent or
  * malformed path raises (with the OpenSSL reason) and leaves the context's prior
  * trust untouched. */
-void zap_tls_load_verify_locations(void *ctx_, void *cafile_, void *capath_) {
+void zap_tls_load_verify_locations(void *ctx_, void *cafile_, void *capath_, void *cadata_) {
     ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
     const ZapStr *caf = (const ZapStr *)cafile_;
     const ZapStr *cap = (const ZapStr *)capath_;
+    const ZapStr *cad = (const ZapStr *)cadata_;
     int have_file = caf && caf->len > 0;
     int have_path = cap && cap->len > 0;
-    if (!have_file && !have_path) {
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
-                        zap_str_new("tls: load_verify_locations requires cafile or capath",
-                                    sizeof("tls: load_verify_locations requires cafile or capath") - 1));
+    int have_data = cad && cad->len > 0; /* #2022: in-memory PEM */
+    if (!have_file && !have_path && !have_data) {
+        zap_tls_value_error("tls: load_verify_locations requires cafile, capath or cadata");
         return;
     }
     /* #2014: a missing CA file / directory is a FileNotFoundError, not an
      * SSLError (checked before OpenSSL sees the path). */
     zap_tls_require_file(caf, "load_verify_locations cafile");
     zap_tls_require_file(cap, "load_verify_locations capath");
-    char *cafile = have_file ? zap_net_dupz(caf) : NULL;
-    char *capath = have_path ? zap_net_dupz(cap) : NULL;
-    if ((have_file && !cafile) || (have_path && !capath)) {
+    if (have_file || have_path) {
+        char *cafile = have_file ? zap_net_dupz(caf) : NULL;
+        char *capath = have_path ? zap_net_dupz(cap) : NULL;
+        if ((have_file && !cafile) || (have_path && !capath)) {
+            free(cafile);
+            free(capath);
+            zap_net_panic("tls: out of memory");
+            return;
+        }
+        int ok = SSL_CTX_load_verify_locations(c->ctx, cafile, capath) == 1;
         free(cafile);
         free(capath);
-        zap_net_panic("tls: out of memory");
-        return;
+        if (!ok) {
+            zap_tls_ssl_panic("tls: load_verify_locations failed");
+            return;
+        }
     }
-    int ok = SSL_CTX_load_verify_locations(c->ctx, cafile, capath) == 1;
-    free(cafile);
-    free(capath);
-    if (!ok) {
-        zap_tls_ssl_panic("tls: load_verify_locations failed");
+    /* #2022: in-memory CA certificates (a secret manager / env var) with no
+     * temp file. Malformed data raises, leaving any file/dir trust just added. */
+    if (have_data && zap_tls_add_cadata(c->ctx, cad) < 0) {
+        zap_tls_ssl_panic("tls: load_verify_locations: cadata is not valid PEM");
     }
 }
 
@@ -2656,14 +2847,32 @@ void zap_tls_load_verify_locations(void *ctx_, void *cafile_, void *capath_) {
  * and its private key (mutual TLS). `keyfile` "" means the key is in `certfile`.
  * A bad cert path, bad key path, or a key that does not match the certificate
  * each raise a clear, catchable error. */
-void zap_tls_load_cert_chain(void *ctx_, void *certfile_, void *keyfile_) {
+/* #2022: the PEM passphrase callback. OpenSSL calls it to decrypt an encrypted
+ * private key; `userdata` is the caller's password (a malloc'd C string) or NULL.
+ * With NO password it returns 0 — OpenSSL then FAILS the decryption and the load
+ * raises, rather than falling back to its built-in terminal prompt (which would
+ * print `Enter PEM pass phrase:` and block a worker thread, #2022). Never prompts. */
+static int zap_tls_pem_passwd_cb(char *buf, int size, int rwflag, void *userdata) {
+    (void)rwflag;
+    const char *pw = (const char *)userdata;
+    if (!pw) {
+        return 0;
+    }
+    int n = (int)strlen(pw);
+    if (n > size) {
+        n = size;
+    }
+    memcpy(buf, pw, (size_t)n);
+    return n;
+}
+
+void zap_tls_load_cert_chain(void *ctx_, void *certfile_, void *keyfile_, void *password_) {
     ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
     const ZapStr *cf = (const ZapStr *)certfile_;
     const ZapStr *kf = (const ZapStr *)keyfile_;
+    const ZapStr *pw = (const ZapStr *)password_;
     if (!cf || cf->len <= 0) {
-        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
-                        zap_str_new("tls: load_cert_chain requires a certfile",
-                                    sizeof("tls: load_cert_chain requires a certfile") - 1));
+        zap_tls_value_error("tls: load_cert_chain requires a certfile");
         return;
     }
     /* #2014: a missing cert / key file is a FileNotFoundError, not an SSLError. */
@@ -2671,33 +2880,46 @@ void zap_tls_load_cert_chain(void *ctx_, void *certfile_, void *keyfile_) {
     zap_tls_require_file(kf, "load_cert_chain keyfile");
     char *certfile = zap_net_dupz(cf);
     char *keyfile = (kf && kf->len > 0) ? zap_net_dupz(kf) : NULL;
-    if (!certfile || ((kf && kf->len > 0) && !keyfile)) {
+    char *passwd = (pw && pw->len > 0) ? zap_net_dupz(pw) : NULL;
+    if (!certfile || ((kf && kf->len > 0) && !keyfile) || ((pw && pw->len > 0) && !passwd)) {
         free(certfile);
         free(keyfile);
+        free(passwd);
         zap_net_panic("tls: out of memory");
         return;
     }
     const char *key_path = keyfile ? keyfile : certfile; /* Python: key defaults to cert. */
-    if (SSL_CTX_use_certificate_chain_file(c->ctx, certfile) != 1) {
-        free(certfile);
-        free(keyfile);
+    /* #2022: route key decryption through our callback (suppresses the terminal
+     * prompt); `passwd` NULL => an encrypted key fails to load and raises. */
+    SSL_CTX_set_default_passwd_cb(c->ctx, zap_tls_pem_passwd_cb);
+    SSL_CTX_set_default_passwd_cb_userdata(c->ctx, passwd);
+    int ok_cert = SSL_CTX_use_certificate_chain_file(c->ctx, certfile) == 1;
+    int ok_key = ok_cert && SSL_CTX_use_PrivateKey_file(c->ctx, key_path, SSL_FILETYPE_PEM) == 1;
+    int ok_match = ok_key && SSL_CTX_check_private_key(c->ctx) == 1;
+    /* Clear the callback + password BEFORE any raise (a longjmp would otherwise
+     * leak `passwd` and leave the context pointing at freed memory). */
+    SSL_CTX_set_default_passwd_cb_userdata(c->ctx, NULL);
+    SSL_CTX_set_default_passwd_cb(c->ctx, NULL);
+    free(certfile);
+    free(keyfile);
+    if (passwd) {
+        /* Best-effort scrub of the plaintext password before freeing. */
+        memset(passwd, 0, strlen(passwd));
+        free(passwd);
+    }
+    if (!ok_cert) {
         zap_tls_ssl_panic("tls: load_cert_chain: certificate load failed");
         return;
     }
-    if (SSL_CTX_use_PrivateKey_file(c->ctx, key_path, SSL_FILETYPE_PEM) != 1) {
-        free(certfile);
-        free(keyfile);
-        zap_tls_ssl_panic("tls: load_cert_chain: private key load failed");
+    if (!ok_key) {
+        /* An encrypted key with a wrong / missing password lands here (no prompt). */
+        zap_tls_ssl_panic("tls: load_cert_chain: private key load failed (wrong or missing password?)");
         return;
     }
-    if (SSL_CTX_check_private_key(c->ctx) != 1) {
-        free(certfile);
-        free(keyfile);
+    if (!ok_match) {
         zap_tls_ssl_panic("tls: load_cert_chain: key does not match certificate");
         return;
     }
-    free(certfile);
-    free(keyfile);
 }
 
 /* tls.connect(host, port, ctx) -> handle. Dial host:port and run the TLS
@@ -2712,16 +2934,26 @@ void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port, int64_t timeout
         zap_net_panic("tls: connect: context is not initialized");
         return NULL;
     }
+    /* #2024: a server context must not be dialed as a client (its SSL_CTX uses
+     * TLS_server_method and never completes a client handshake). Raise early. */
+    ZapTlsCfg *cfg = zap_tls_cfg(c->ctx);
+    if (cfg && cfg->role == 1) {
+        zap_tls_value_error("tls: connect requires a client context (got a server context)");
+        return NULL;
+    }
     SSL_CTX *ectx = NULL;
     int fd = -1;
     void *pd = NULL;
-    /* verify=1 => SSL_set1_host(host) is applied; the context carries the trust
-     * roots and verify mode. The dial takes exactly one up_ref on c->ctx after
-     * the socket is up and frees it on any failure. #2010: timeout_ms (0 = none)
-     * bounds the TCP connect + handshake. */
+    /* #2020: the context's check_hostname toggle drives the per-connection
+     * SSL_set1_host peer-identity check; the chain verify mode stays on the
+     * context (SSL_CTX_set_verify), so a client can keep CA checking while
+     * turning hostname matching off. The dial takes exactly one up_ref on c->ctx
+     * after the socket is up and frees it on any failure. #2010: timeout_ms
+     * (0 = none) bounds the TCP connect + handshake. */
+    int check_host = cfg ? cfg->check_hostname : 1;
     int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
-    SSL *ssl = zap_tls_dial_raw_impl(host_, NULL, port, 1, deadline_ns, c->ctx, &ectx, &fd, &pd,
-                                     NULL, 0);
+    SSL *ssl = zap_tls_dial_raw_impl(host_, NULL, port, check_host, deadline_ns, c->ctx, &ectx, &fd,
+                                     &pd, NULL, 0);
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS; /* ATOMIC objects are not zeroed; init explicitly. */
     t->fd = fd;
@@ -2734,6 +2966,350 @@ void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port, int64_t timeout
     t->pending_accept = 0; t->handshake_timeout_ms = 0; /* client dial */
     zap_gc_register_finalizer(t, zap_tls_conn_finalize, NULL); /* #2012 */
     return t;
+}
+
+/* ================= Context configuration surface (epic #2031) =================
+ * #2020 version / cipher / ALPN / verify-mode / options knobs on a tls.Context,
+ * plus #2022 default-trust + introspection. Each takes a tls.Context (validated
+ * by zap_tls_ctx_ssl) and raises on misuse, so the lowering emits them as
+ * throwing calls. The policy constants are Zap's own stable ints, translated to
+ * OpenSSL values here, so the ABI never depends on version-variable macros. */
+
+/* #2024 server-side ALPN: pick the first server-preferred protocol that the
+ * client also offered. cfg->alpn is this server context's wire-format preference
+ * list; `in`/`inlen` is the client's offer. No overlap fails the handshake
+ * (CPython raises on the client), rather than silently continuing unprotected. */
+static int zap_tls_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                                  const unsigned char *in, unsigned int inlen, void *arg) {
+    (void)ssl;
+    ZapTlsCfg *cfg = (ZapTlsCfg *)arg;
+    if (!cfg || !cfg->alpn || cfg->alpn_len == 0) {
+        return SSL_TLSEXT_ERR_NOACK;
+    }
+    if (SSL_select_next_proto((unsigned char **)out, outlen, cfg->alpn,
+                              (unsigned int)cfg->alpn_len, in, inlen) == OPENSSL_NPN_NEGOTIATED) {
+        return SSL_TLSEXT_ERR_OK;
+    }
+    return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* tls.set_minimum_version / set_maximum_version (#2020): clamp the negotiated
+ * protocol. The argument is a tls.TLS1_2 / TLS1_3 constant, whose value equals
+ * the OpenSSL version macro, so it is passed straight through. */
+void zap_tls_set_min_version(void *ctx_, int64_t version) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_minimum_version");
+    if (SSL_CTX_set_min_proto_version(ctx, (int)version) != 1) {
+        zap_tls_ssl_panic("tls: set_minimum_version failed");
+    }
+}
+void zap_tls_set_max_version(void *ctx_, int64_t version) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_maximum_version");
+    if (SSL_CTX_set_max_proto_version(ctx, (int)version) != 1) {
+        zap_tls_ssl_panic("tls: set_maximum_version failed");
+    }
+}
+
+/* tls.set_ciphers(ctx, spec) (#2020): restrict the TLS 1.2-and-earlier cipher
+ * list (OpenSSL cipher string). An empty match set raises. */
+void zap_tls_set_ciphers(void *ctx_, void *spec_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_ciphers");
+    char *spec = zap_net_dupz((const ZapStr *)spec_);
+    if (!spec) {
+        zap_net_panic("tls: out of memory");
+        return;
+    }
+    int ok = SSL_CTX_set_cipher_list(ctx, spec) == 1;
+    free(spec);
+    if (!ok) {
+        zap_tls_ssl_panic("tls: set_ciphers: no cipher in the list is available");
+    }
+}
+
+/* tls.set_ciphersuites(ctx, spec) (#2020): the TLS 1.3 ciphersuite list. */
+void zap_tls_set_ciphersuites(void *ctx_, void *spec_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_ciphersuites");
+    char *spec = zap_net_dupz((const ZapStr *)spec_);
+    if (!spec) {
+        zap_net_panic("tls: out of memory");
+        return;
+    }
+    int ok = SSL_CTX_set_ciphersuites(ctx, spec) == 1;
+    free(spec);
+    if (!ok) {
+        zap_tls_ssl_panic("tls: set_ciphersuites: invalid TLS 1.3 ciphersuite list");
+    }
+}
+
+/* tls.get_ciphers(ctx) -> list[str] (#2020): the enabled cipher names. A
+ * throwaway SSL is created only to enumerate the context's effective list. */
+void *zap_tls_get_ciphers(void *ctx_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "get_ciphers");
+    void *out = zap_list_new();
+    SSL *ssl = SSL_new(ctx);
+    if (ssl) {
+        STACK_OF(SSL_CIPHER) *cs = SSL_get_ciphers(ssl);
+        int n = cs ? sk_SSL_CIPHER_num(cs) : 0;
+        for (int i = 0; i < n; i++) {
+            const SSL_CIPHER *ci = sk_SSL_CIPHER_value(cs, i);
+            const char *nm = ci ? SSL_CIPHER_get_name(ci) : NULL;
+            if (nm) {
+                zap_list_push_ptr(out, zap_str_new(nm, (int64_t)strlen(nm)));
+            }
+        }
+        SSL_free(ssl);
+    }
+    return out;
+}
+
+/* tls.set_alpn_protocols(ctx, ["h2", "http/1.1"]) (#2020/#2024): offer (client)
+ * or prefer (server) these ALPN protocols IN ORDER. The list is converted to the
+ * length-prefixed wire format and stored on the context config (a server reads it
+ * in the select callback; a client hands a copy to OpenSSL). An empty list clears
+ * any prior setting. */
+void zap_tls_set_alpn_protocols(void *ctx_, void *list_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_alpn_protocols");
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    if (!cfg) {
+        zap_net_panic("tls: set_alpn_protocols: out of memory");
+        return;
+    }
+    int64_t n = list_ ? zap_list_len(list_) : 0;
+    size_t total = 0;
+    for (int64_t i = 0; i < n; i++) {
+        const ZapStr *p = (const ZapStr *)zap_list_get_ptr(list_, i);
+        if (!p || p->len <= 0 || p->len > 255) {
+            zap_tls_value_error("tls: set_alpn_protocols: each protocol name must be 1..255 bytes");
+            return;
+        }
+        total += 1 + (size_t)p->len;
+    }
+    unsigned char *wire = NULL;
+    if (total) {
+        wire = (unsigned char *)malloc(total);
+        if (!wire) {
+            zap_net_panic("tls: out of memory");
+            return;
+        }
+        size_t off = 0;
+        for (int64_t i = 0; i < n; i++) {
+            const ZapStr *p = (const ZapStr *)zap_list_get_ptr(list_, i);
+            wire[off++] = (unsigned char)p->len;
+            memcpy(wire + off, p->data, (size_t)p->len);
+            off += (size_t)p->len;
+        }
+    }
+    free(cfg->alpn);
+    cfg->alpn = wire;
+    cfg->alpn_len = total;
+    if (cfg->role == 0) {
+        /* Client: offer the list directly (OpenSSL copies the buffer). 0 = OK. */
+        if (wire && SSL_CTX_set_alpn_protos(ctx, wire, (unsigned int)total) != 0) {
+            zap_tls_ssl_panic("tls: set_alpn_protocols failed");
+        }
+    } else {
+        /* Server: select from the client's offer against cfg->alpn. */
+        SSL_CTX_set_alpn_select_cb(ctx, zap_tls_alpn_select_cb, cfg);
+    }
+}
+
+/* tls.set_check_hostname(ctx, on) (#2020). Python's guard: hostname checking
+ * cannot be enabled while verify_mode is CERT_NONE. */
+void zap_tls_set_check_hostname(void *ctx_, int64_t on) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_check_hostname");
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    if (!cfg) {
+        zap_net_panic("tls: set_check_hostname: out of memory");
+        return;
+    }
+    if (on && SSL_CTX_get_verify_mode(ctx) == SSL_VERIFY_NONE) {
+        zap_tls_value_error(
+            "tls: cannot enable check_hostname while verify_mode is CERT_NONE");
+        return;
+    }
+    cfg->check_hostname = on ? 1 : 0;
+}
+
+/* tls.set_verify_mode(ctx, tls.CERT_*) (#2020). CERT_NONE cannot be set while
+ * check_hostname is on (Python's guard). On a server, CERT_REQUIRED requests AND
+ * requires a client certificate (mutual TLS). */
+void zap_tls_set_verify_mode(void *ctx_, int64_t mode) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_verify_mode");
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    int vm;
+    switch (mode) {
+    case 0: /* CERT_NONE */
+        if (cfg && cfg->check_hostname) {
+            zap_tls_value_error(
+                "tls: cannot set CERT_NONE while check_hostname is enabled");
+            return;
+        }
+        vm = SSL_VERIFY_NONE;
+        break;
+    case 1: /* CERT_OPTIONAL: request + check if presented */
+        vm = SSL_VERIFY_PEER;
+        break;
+    case 2: /* CERT_REQUIRED: a peer certificate is mandatory */
+        vm = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        break;
+    default:
+        zap_tls_value_error("tls: invalid verify mode (use tls.CERT_NONE/OPTIONAL/REQUIRED)");
+        return;
+    }
+    SSL_CTX_set_verify(ctx, vm, NULL);
+}
+
+/* tls.get_verify_mode(ctx) -> int (#2020): CERT_NONE / OPTIONAL / REQUIRED. */
+int64_t zap_tls_get_verify_mode(void *ctx_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "get_verify_mode");
+    int vm = SSL_CTX_get_verify_mode(ctx);
+    if (vm == SSL_VERIFY_NONE) {
+        return 0;
+    }
+    return (vm & SSL_VERIFY_FAIL_IF_NO_PEER_CERT) ? 2 : 1;
+}
+
+/* tls.set_verify_flags(ctx, bits) (#2020/#2022): extra X.509 verification flags,
+ * including CRL checking. Assigning (Python-style) — the CRL + strict bits are
+ * cleared first, then the requested set applied. The CRLs themselves load via
+ * load_verify_locations / cadata. */
+void zap_tls_set_verify_flags(void *ctx_, int64_t flags) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_verify_flags");
+    X509_VERIFY_PARAM *param = SSL_CTX_get0_param(ctx);
+    if (!param) {
+        zap_tls_ssl_panic("tls: set_verify_flags: no verify parameters");
+        return;
+    }
+    X509_VERIFY_PARAM_clear_flags(
+        param, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL | X509_V_FLAG_X509_STRICT);
+    unsigned long f = 0;
+    if (flags & 1) { /* VERIFY_CRL_CHECK_LEAF */
+        f |= X509_V_FLAG_CRL_CHECK;
+    }
+    if (flags & 2) { /* VERIFY_CRL_CHECK_CHAIN */
+        f |= X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL;
+    }
+    if (flags & 4) { /* VERIFY_X509_STRICT */
+        f |= X509_V_FLAG_X509_STRICT;
+    }
+    if (f) {
+        X509_VERIFY_PARAM_set_flags(param, f);
+    }
+}
+
+/* tls.set_options(ctx, bits) (#2020): OR protocol-option bits into the context.
+ * Each Zap bit maps to its SSL_OP_* macro (whose value varies by version). */
+void zap_tls_set_options(void *ctx_, int64_t opts) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_options");
+    long o = 0;
+    if (opts & 1) {
+        o |= SSL_OP_ALL;
+    }
+    if (opts & 2) {
+        o |= SSL_OP_NO_COMPRESSION;
+    }
+    if (opts & 4) {
+        o |= SSL_OP_CIPHER_SERVER_PREFERENCE;
+    }
+    if (opts & 8) {
+        o |= SSL_OP_SINGLE_DH_USE;
+    }
+    if (opts & 16) {
+        o |= SSL_OP_SINGLE_ECDH_USE;
+    }
+    if (opts & 32) {
+        o |= SSL_OP_NO_TICKET;
+    }
+    if (opts & 64) {
+        o |= SSL_OP_NO_RENEGOTIATION;
+    }
+    (void)SSL_CTX_set_options(ctx, o);
+}
+
+/* tls.selected_alpn_protocol(conn) -> str (#2020): the ALPN protocol negotiated
+ * on this connection, or "" if none. Drives the lazy handshake first (#2010) so
+ * the result is available, and rejects a closed connection. */
+void *zap_tls_selected_alpn_protocol(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_open(t, "selected_alpn_protocol");
+    zap_tls_require_handshake(t);
+    const unsigned char *data = NULL;
+    unsigned int len = 0;
+    SSL_get0_alpn_selected(t->ssl, &data, &len);
+    if (!data || len == 0) {
+        return zap_str_new("", 0);
+    }
+    return zap_str_new((const char *)data, (int64_t)len);
+}
+
+/* tls.set_default_verify_paths(ctx) / load_default_certs(ctx) (#2022): load the
+ * system default trust store (useful on a bare tls.SSLContext()). */
+void zap_tls_set_default_verify_paths(void *ctx_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_default_verify_paths");
+    if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+        zap_tls_ssl_panic("tls: set_default_verify_paths failed");
+    }
+}
+
+/* tls.get_ca_certs(ctx) -> list[str] (#2022): the trusted CA certificates, each
+ * as PEM text (Zap returns PEM strings rather than CPython's decoded dicts / DER
+ * bytes — recorded in PYTHON_DIFFERENCES). */
+void *zap_tls_get_ca_certs(void *ctx_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "get_ca_certs");
+    void *out = zap_list_new();
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    STACK_OF(X509_OBJECT) *objs = store ? X509_STORE_get0_objects(store) : NULL;
+    int n = objs ? sk_X509_OBJECT_num(objs) : 0;
+    for (int i = 0; i < n; i++) {
+        X509_OBJECT *o = sk_X509_OBJECT_value(objs, i);
+        if (!o || X509_OBJECT_get_type(o) != X509_LU_X509) {
+            continue;
+        }
+        X509 *x = X509_OBJECT_get0_X509(o);
+        BIO *bio = BIO_new(BIO_s_mem());
+        if (!bio) {
+            continue;
+        }
+        if (x && PEM_write_bio_X509(bio, x) == 1) {
+            char *data = NULL;
+            long len = BIO_get_mem_data(bio, &data);
+            if (data && len > 0) {
+                zap_list_push_ptr(out, zap_str_new(data, (int64_t)len));
+            }
+        }
+        BIO_free(bio);
+    }
+    return out;
+}
+
+/* tls.cert_store_stats(ctx) -> dict[str, int] (#2022): "x509" / "x509_ca" / "crl"
+ * counts of the context's trust store (CPython parity). */
+void *zap_tls_cert_store_stats(void *ctx_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "cert_store_stats");
+    int64_t x509 = 0, x509_ca = 0, crl = 0;
+    X509_STORE *store = SSL_CTX_get_cert_store(ctx);
+    STACK_OF(X509_OBJECT) *objs = store ? X509_STORE_get0_objects(store) : NULL;
+    int n = objs ? sk_X509_OBJECT_num(objs) : 0;
+    for (int i = 0; i < n; i++) {
+        X509_OBJECT *o = sk_X509_OBJECT_value(objs, i);
+        if (!o) {
+            continue;
+        }
+        int ty = X509_OBJECT_get_type(o);
+        if (ty == X509_LU_X509) {
+            x509++;
+            X509 *x = X509_OBJECT_get0_X509(o);
+            if (x && X509_check_ca(x) > 0) {
+                x509_ca++;
+            }
+        } else if (ty == X509_LU_CRL) {
+            crl++;
+        }
+    }
+    void *d = zap_dict_new();
+    zap_dict_set_str_i64(d, zap_str_new("x509", 4), x509);
+    zap_dict_set_str_i64(d, zap_str_new("x509_ca", 7), x509_ca);
+    zap_dict_set_str_i64(d, zap_str_new("crl", 3), crl);
+    return d;
 }
 
 /* Write all `len` bytes of `data` over `ssl`, parking on WANT_*. `data` is
@@ -3175,6 +3751,130 @@ void *zap_tls_listen(void *host_, int64_t port, void *cert_, void *key_) {
     l->fd = fd;
     l->pd = pd;
     l->ctx = ctx;
+    zap_gc_register_finalizer(l, zap_tls_listener_finalize, NULL); /* #2012 */
+    return l;
+}
+
+/* SNI servername callback (#2024): at the start of a server handshake, look the
+ * client's requested servername up in the context's per-name certificate table
+ * and, on a hit, switch the connection to that name's child context (its cert +
+ * key). An unknown name keeps the listener's default certificate. The callback
+ * arg is the context config, which lives on the SSL_CTX via ex_data, so it
+ * survives as long as any accepted connection's handshake runs. */
+static int zap_tls_sni_servername_cb(SSL *ssl, int *al, void *arg) {
+    (void)al;
+    ZapTlsCfg *cfg = (ZapTlsCfg *)arg;
+    const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (name && cfg) {
+        for (int i = 0; i < cfg->sni_len; i++) {
+            if (cfg->sni[i].name && strcmp(cfg->sni[i].name, name) == 0) {
+                SSL_set_SSL_CTX(ssl, cfg->sni[i].ctx);
+                break;
+            }
+        }
+    }
+    return SSL_TLSEXT_ERR_OK;
+}
+
+/* tls.set_sni_cert(ctx, servername, certfile, keyfile) (#2024): register a
+ * per-name server certificate so a server context presents different certificates
+ * by SNI name (a per-name TABLE rather than a user callback for the first cut).
+ * Each name gets its own child server context (cert + key); the servername
+ * callback is installed on first use. keyfile "" means the key is in certfile. */
+void zap_tls_set_sni_cert(void *ctx_, void *name_, void *certfile_, void *keyfile_) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_sni_cert");
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    if (!cfg) {
+        zap_net_panic("tls: set_sni_cert: out of memory");
+        return;
+    }
+    const ZapStr *nm = (const ZapStr *)name_;
+    const ZapStr *cf = (const ZapStr *)certfile_;
+    const ZapStr *kf = (const ZapStr *)keyfile_;
+    if (!nm || nm->len <= 0) {
+        zap_tls_value_error("tls: set_sni_cert requires a servername");
+        return;
+    }
+    if (!cf || cf->len <= 0) {
+        zap_tls_value_error("tls: set_sni_cert requires a certfile");
+        return;
+    }
+    /* #2014: a missing cert / key file is a FileNotFoundError. */
+    zap_tls_require_file(cf, "set_sni_cert certfile");
+    zap_tls_require_file(kf, "set_sni_cert keyfile");
+    char *certp = zap_net_dupz(cf);
+    char *keyp = (kf && kf->len > 0) ? zap_net_dupz(kf) : NULL;
+    if (!certp || ((kf && kf->len > 0) && !keyp)) {
+        free(certp);
+        free(keyp);
+        zap_net_panic("tls: out of memory");
+        return;
+    }
+    SSL_CTX *child = zap_tls_make_server_ctx(certp, keyp ? keyp : certp);
+    free(certp);
+    free(keyp);
+    if (!child) {
+        zap_tls_ssl_panic("tls: set_sni_cert: loading cert/key failed");
+        return;
+    }
+    if (cfg->sni_len == cfg->sni_cap) {
+        int ncap = cfg->sni_cap ? cfg->sni_cap * 2 : 4;
+        ZapSniEntry *ns = (ZapSniEntry *)realloc(cfg->sni, (size_t)ncap * sizeof(ZapSniEntry));
+        if (!ns) {
+            SSL_CTX_free(child);
+            zap_net_panic("tls: out of memory");
+            return;
+        }
+        cfg->sni = ns;
+        cfg->sni_cap = ncap;
+    }
+    char *namez = (char *)malloc((size_t)nm->len + 1);
+    if (!namez) {
+        SSL_CTX_free(child);
+        zap_net_panic("tls: out of memory");
+        return;
+    }
+    memcpy(namez, nm->data, (size_t)nm->len);
+    namez[nm->len] = '\0';
+    cfg->sni[cfg->sni_len].name = namez;
+    cfg->sni[cfg->sni_len].ctx = child;
+    cfg->sni_len++;
+    SSL_CTX_set_tlsext_servername_callback(ctx, zap_tls_sni_servername_cb);
+    SSL_CTX_set_tlsext_servername_arg(ctx, cfg);
+}
+
+/* tls.listen(host, port, ctx) -> listener (#2024): bind + listen using a prebuilt
+ * SERVER context (its cert/key, client-cert verify mode, SNI table and ALPN). The
+ * context must have the server role (create_default_context(tls.PURPOSE_CLIENT_AUTH)
+ * or SSLContext(tls.PURPOSE_CLIENT_AUTH)); a client context is rejected. The
+ * listener takes its own ref on the server SSL_CTX (released by close_listener /
+ * the finalizer), so it outlives the context handle. */
+void *zap_tls_listen_ctx(void *host_, int64_t port, void *ctx_) {
+    ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
+    if (!c || !c->ctx) {
+        zap_tls_value_error("tls: listen: context is not initialized");
+        return NULL;
+    }
+    ZapTlsCfg *cfg = zap_tls_cfg(c->ctx);
+    if (!cfg || cfg->role != 1) {
+        zap_tls_value_error(
+            "tls: listen requires a server context (build it with "
+            "create_default_context(tls.PURPOSE_CLIENT_AUTH))");
+        return NULL;
+    }
+    /* Bind+listen (raises on failure), then adopt fd/pd into the listener handle
+     * and take the server context's own ref. Mirrors the 4-arg listen's #2397
+     * detach so the GC ZapSock never closes this live fd. */
+    void *l_v = zap_net_listen(host_, port);
+    ZapSock *s = (ZapSock *)l_v;
+    int fd = s->fd;
+    void *pd = s->pd;
+    zap_sock_detach(s);
+    SSL_CTX_up_ref(c->ctx);
+    ZapTlsListener *l = (ZapTlsListener *)zap_obj(&zap_desc_tls_listener);
+    l->fd = fd;
+    l->pd = pd;
+    l->ctx = c->ctx;
     zap_gc_register_finalizer(l, zap_tls_listener_finalize, NULL); /* #2012 */
     return l;
 }

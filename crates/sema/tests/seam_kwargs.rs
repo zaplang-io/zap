@@ -2126,6 +2126,173 @@ fn tls_accept_unknown_keyword_rejected() {
     );
 }
 
+// --- PR2 context configuration (#2020/#2022/#2024) ---
+
+#[test]
+fn tls_ctx_constructors_purpose_and_sources() {
+    // create_default_context: all optional, keyword-bindable, reorderable.
+    assert_ok(&prog("    auto ctx = tls.create_default_context()\n"));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(tls.PURPOSE_CLIENT_AUTH)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(cadata=\"-----BEGIN-----\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(purpose=tls.PURPOSE_SERVER_AUTH, cafile=\"/tmp/ca.pem\")\n",
+    ));
+    // SSLContext with an optional purpose.
+    assert_ok(&prog("    auto ctx = tls.SSLContext()\n"));
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext(tls.PURPOSE_CLIENT_AUTH)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext(purpose=tls.PURPOSE_CLIENT_AUTH)\n",
+    ));
+}
+
+#[test]
+fn tls_load_cadata_and_password_keywords() {
+    // load_verify_locations gains cadata; load_cert_chain gains password.
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext()\n    tls.load_verify_locations(ctx, cadata=\"-----BEGIN-----\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext()\n    tls.load_verify_locations(ctx=ctx, cafile=\"/tmp/ca.pem\", capath=\"/tmp/d\", cadata=\"pem\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext()\n    tls.load_cert_chain(ctx, \"/tmp/c.pem\", password=\"secret\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.SSLContext()\n    tls.load_cert_chain(ctx=ctx, certfile=\"/tmp/c.pem\", keyfile=\"/tmp/k.pem\", password=\"secret\")\n",
+    ));
+}
+
+#[test]
+fn tls_config_setters_and_constants() {
+    let p = "    auto ctx = tls.create_default_context()\n";
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_minimum_version(ctx, tls.TLS1_3)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_maximum_version(ctx, version=tls.TLS1_2)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_ciphers(ctx, \"ECDHE+AESGCM\")\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_ciphersuites(ctx, \"TLS_AES_256_GCM_SHA384\")\n"
+    )));
+    assert_ok(&prog(&format!("{p}    auto cs = tls.get_ciphers(ctx)\n")));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_alpn_protocols(ctx, [\"h2\", \"http/1.1\"])\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_check_hostname(ctx, False)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_verify_mode(ctx, tls.CERT_REQUIRED)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    auto m = tls.get_verify_mode(ctx)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_verify_flags(ctx, tls.VERIFY_CRL_CHECK_LEAF)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_options(ctx, tls.OP_NO_COMPRESSION)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    tls.set_default_verify_paths(ctx)\n    tls.load_default_certs(ctx)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{p}    auto certs = tls.get_ca_certs(ctx)\n    auto st = tls.cert_store_stats(ctx)\n"
+    )));
+}
+
+#[test]
+fn tls_constants_are_int() {
+    // The policy constants are flat module int64 values (not a tier-1 enum).
+    assert_ok(&prog(
+        "    int64 a = tls.CERT_NONE\n    int64 b = tls.CERT_OPTIONAL\n    int64 c = tls.CERT_REQUIRED\n",
+    ));
+    assert_ok(&prog(
+        "    int64 a = tls.TLS1\n    int64 b = tls.TLS1_1\n    int64 c = tls.TLS1_2\n    int64 d = tls.TLS1_3\n",
+    ));
+    assert_ok(&prog(
+        "    int64 a = tls.PURPOSE_SERVER_AUTH\n    int64 b = tls.PURPOSE_CLIENT_AUTH\n",
+    ));
+    assert_ok(&prog(
+        "    int64 a = tls.VERIFY_CRL_CHECK_LEAF\n    int64 b = tls.VERIFY_CRL_CHECK_CHAIN\n    int64 c = tls.VERIFY_X509_STRICT\n",
+    ));
+    assert_ok(&prog(
+        "    int64 a = tls.OP_NO_COMPRESSION\n    int64 b = tls.OP_CIPHER_SERVER_PREFERENCE\n    int64 c = tls.OP_NO_TICKET\n",
+    ));
+}
+
+#[test]
+fn tls_selected_alpn_protocol_takes_a_conn() {
+    assert_ok(&prog(
+        "    auto c = tls.connect(\"h\", 443)\n    auto p = tls.selected_alpn_protocol(c)\n",
+    ));
+    // A context is not a connection.
+    assert_code(
+        &prog(
+            "    auto ctx = tls.create_default_context()\n    auto p = tls.selected_alpn_protocol(ctx)\n",
+        ),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn tls_listen_context_overload() {
+    // #2024: the 3-arg context form and the 4-arg cert/key form both type-check.
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(tls.PURPOSE_CLIENT_AUTH)\n    tls.Listener l = tls.listen(\"0.0.0.0\", 8443, ctx)\n",
+    ));
+    assert_ok(&prog(
+        "    tls.Listener l = tls.listen(\"0.0.0.0\", 8443, \"c.pem\", \"k.pem\")\n",
+    ));
+}
+
+#[test]
+fn tls_set_sni_cert_keywords() {
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(tls.PURPOSE_CLIENT_AUTH)\n    tls.set_sni_cert(ctx, \"a.example\", \"a.pem\", \"a.key\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(tls.PURPOSE_CLIENT_AUTH)\n    tls.set_sni_cert(ctx, servername=\"b.example\", certfile=\"b.pem\")\n",
+    ));
+}
+
+#[test]
+fn tls_config_wrong_handle_kind_rejected() {
+    // A connection is not a context (and vice versa).
+    assert_code(
+        &prog(
+            "    auto c = tls.connect(\"h\", 443)\n    tls.set_verify_mode(c, tls.CERT_REQUIRED)\n",
+        ),
+        "ZAP4024",
+    );
+    // set_alpn_protocols wants a list[str], not a dict (ordered!) or a str.
+    assert_code(
+        &prog(
+            "    auto ctx = tls.create_default_context()\n    tls.set_alpn_protocols(ctx, \"h2\")\n",
+        ),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn tls_config_unknown_keyword_rejected() {
+    assert_code(
+        &prog(
+            "    auto ctx = tls.create_default_context()\n    tls.set_verify_mode(ctx, modee=tls.CERT_REQUIRED)\n",
+        ),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // argparse — global singleton parser; add_option/add_int take (name, default).
 // ---------------------------------------------------------------------------

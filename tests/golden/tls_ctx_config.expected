@@ -1,0 +1,13 @@
+== case: tls_cfg_bad_cipher ==
+reject
+== case: tls_cfg_build_ok ==
+2
+ok
+== case: tls_cfg_hostname_guard ==
+reject
+== case: tls_cfg_missing_cert ==
+reject
+== case: tls_cfg_role_client_listen ==
+reject
+== case: tls_cfg_role_server_connect ==
+reject

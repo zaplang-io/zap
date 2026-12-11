@@ -1054,9 +1054,49 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // no context.
     ("tls", "connect", &["host", "port", "ctx", "timeout"]),
     ("tls", "connect_insecure", &["host", "port"]),
-    ("tls", "load_verify_locations", &["ctx", "cafile", "capath"]),
-    ("tls", "load_cert_chain", &["ctx", "certfile", "keyfile"]),
+    // Context constructors + trust loaders (#2022/#2024): `purpose` selects the
+    // client/server role; the CA sources and the key `password` are optional.
+    (
+        "tls",
+        "create_default_context",
+        &["purpose", "cafile", "capath", "cadata"],
+    ),
+    ("tls", "SSLContext", &["purpose"]),
+    (
+        "tls",
+        "load_verify_locations",
+        &["ctx", "cafile", "capath", "cadata"],
+    ),
+    (
+        "tls",
+        "load_cert_chain",
+        &["ctx", "certfile", "keyfile", "password"],
+    ),
     ("tls", "listen", &["host", "port", "cert_path", "key_path"]),
+    // #2020 context-configuration setters/getters.
+    ("tls", "set_minimum_version", &["ctx", "version"]),
+    ("tls", "set_maximum_version", &["ctx", "version"]),
+    ("tls", "set_ciphers", &["ctx", "ciphers"]),
+    ("tls", "set_ciphersuites", &["ctx", "ciphersuites"]),
+    ("tls", "get_ciphers", &["ctx"]),
+    ("tls", "set_alpn_protocols", &["ctx", "protocols"]),
+    ("tls", "set_check_hostname", &["ctx", "check"]),
+    ("tls", "set_verify_mode", &["ctx", "mode"]),
+    ("tls", "get_verify_mode", &["ctx"]),
+    ("tls", "set_verify_flags", &["ctx", "flags"]),
+    ("tls", "set_options", &["ctx", "options"]),
+    ("tls", "selected_alpn_protocol", &["conn"]),
+    // #2022 default trust + introspection.
+    ("tls", "set_default_verify_paths", &["ctx"]),
+    ("tls", "load_default_certs", &["ctx"]),
+    ("tls", "get_ca_certs", &["ctx"]),
+    ("tls", "cert_store_stats", &["ctx"]),
+    // #2024 per-name SNI certificate table.
+    (
+        "tls",
+        "set_sni_cert",
+        &["ctx", "servername", "certfile", "keyfile"],
+    ),
     // #2010: `accept` gains an optional `handshake_timeout=` (ms, 0 = a safe
     // default) bounding the deferred server handshake.
     ("tls", "accept", &["listener", "handshake_timeout"]),
@@ -1158,6 +1198,48 @@ pub enum SeamDefault {
     Bool(bool),
 }
 
+/// The stable semantic value of a `tls.<CONST>` policy constant (epic #2031,
+/// #2020/#2022/#2024), or `None` if `name` is not one. These are flat module
+/// `int64` constants (`tls.CERT_REQUIRED`, `tls.TLS1_3`, …) — Zap's own stable
+/// values, translated to the OpenSSL constants by the runtime so the ABI never
+/// depends on version-variable `SSL_OP_*` / `X509_V_FLAG_*` macros. Shared by the
+/// `zapc_sema` constant facet (which needs only the type) and the `zapc_ir`
+/// constant lowering (which needs the value) so the two cannot drift. See
+/// `PYTHON_DIFFERENCES.md` for the divergence from Python's `ssl.TLSVersion` /
+/// `ssl.Purpose` enum classes.
+pub fn tls_const_value(name: &str) -> Option<i64> {
+    Some(match name {
+        // Peer-verification mode (Python ssl.CERT_* numeric values).
+        "CERT_NONE" => 0,
+        "CERT_OPTIONAL" => 1,
+        "CERT_REQUIRED" => 2,
+        // Protocol version floor/ceiling. These equal the TLS wire version numbers
+        // (TLS1_VERSION = 0x0301 = 769, …) and pass straight to
+        // SSL_CTX_set_min/max_proto_version, which take exactly these.
+        "TLS1" => 769,
+        "TLS1_1" => 770,
+        "TLS1_2" => 771,
+        "TLS1_3" => 772,
+        // Context purpose = the client/server role (Python ssl.Purpose).
+        "PURPOSE_SERVER_AUTH" => 0,
+        "PURPOSE_CLIENT_AUTH" => 1,
+        // verify_flags bits (-> X509_V_FLAG_* in C).
+        "VERIFY_DEFAULT" => 0,
+        "VERIFY_CRL_CHECK_LEAF" => 1,
+        "VERIFY_CRL_CHECK_CHAIN" => 2,
+        "VERIFY_X509_STRICT" => 4,
+        // options bits (-> SSL_OP_* in C; OR-ed into the context).
+        "OP_ALL" => 1,
+        "OP_NO_COMPRESSION" => 2,
+        "OP_CIPHER_SERVER_PREFERENCE" => 4,
+        "OP_SINGLE_DH_USE" => 8,
+        "OP_SINGLE_ECDH_USE" => 16,
+        "OP_NO_TICKET" => 32,
+        "OP_NO_RENEGOTIATION" => 64,
+        _ => return None,
+    })
+}
+
 // The parser cannot produce a name starting with '$'. Keep the omitted
 // slot distinct from every source expression, including an explicit None.
 const OMITTED_SEAM_ARGUMENT: &str = "$seam_omitted";
@@ -1200,6 +1282,57 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("tls", "connect", "ctx", SeamDefault::None),
     ("tls", "connect", "timeout", SeamDefault::Int("0")),
     ("tls", "accept", "handshake_timeout", SeamDefault::Int("0")),
+    // Context constructors / loaders (#2022/#2024): every argument is optional, so
+    // each carries a default — `purpose` defaults to PURPOSE_SERVER_AUTH (0, a
+    // client), the CA sources and the key `password` to "". A default lets a
+    // later keyword be supplied alone (e.g. create_default_context(cadata=...))
+    // while the earlier holes fill in.
+    (
+        "tls",
+        "create_default_context",
+        "purpose",
+        SeamDefault::Int("0"),
+    ),
+    (
+        "tls",
+        "create_default_context",
+        "cafile",
+        SeamDefault::Str(""),
+    ),
+    (
+        "tls",
+        "create_default_context",
+        "capath",
+        SeamDefault::Str(""),
+    ),
+    (
+        "tls",
+        "create_default_context",
+        "cadata",
+        SeamDefault::Str(""),
+    ),
+    ("tls", "SSLContext", "purpose", SeamDefault::Int("0")),
+    (
+        "tls",
+        "load_verify_locations",
+        "cafile",
+        SeamDefault::Str(""),
+    ),
+    (
+        "tls",
+        "load_verify_locations",
+        "capath",
+        SeamDefault::Str(""),
+    ),
+    (
+        "tls",
+        "load_verify_locations",
+        "cadata",
+        SeamDefault::Str(""),
+    ),
+    ("tls", "load_cert_chain", "keyfile", SeamDefault::Str("")),
+    ("tls", "load_cert_chain", "password", SeamDefault::Str("")),
+    ("tls", "set_sni_cert", "keyfile", SeamDefault::Str("")),
     // zlib (#2100): `level` precedes the trailing `wbits` in `compress`, so it
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.

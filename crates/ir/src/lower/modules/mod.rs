@@ -146,6 +146,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     uuid::MODULE_CONST,
     crypto::MODULE_CONST,
     zlib::MODULE_CONST,
+    tls::MODULE_CONST,
 ];
 
 /// Lower a built-in `signal`/`gc`/`runtime`-style module call, or return
