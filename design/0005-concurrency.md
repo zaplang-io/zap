@@ -243,8 +243,10 @@ with mu:                     # context manager (D-0027) — released on block ex
     counter += 1            # even on exception
 
 auto rw = sync.RWMutex()
-with rw.rlock():  v = cache[k]     # shared read
-with rw.wlock():  cache[k] = v     # exclusive write
+with rw.rlock():
+    v = cache[k]             # shared read
+with rw.wlock():
+    cache[k] = v             # exclusive write
 
 auto once = sync.Once()
 once.do(init)                # init runs exactly once across all coroutines

@@ -18,6 +18,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_mutex_lock", &[p.into()], None);
     cg.declare_rt("zap_mutex_unlock", &[p.into()], None);
     cg.declare_rt("zap_mutex_trylock", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_rwmutex_new", &[], Some(p.into()));
+    cg.declare_rt("zap_rwmutex_rlock", &[p.into()], None);
+    cg.declare_rt("zap_rwmutex_runlock", &[p.into()], None);
+    cg.declare_rt("zap_rwmutex_wlock", &[p.into()], None);
+    cg.declare_rt("zap_rwmutex_wunlock", &[p.into()], None);
     // WaitGroup
     cg.declare_rt("zap_waitgroup_new", &[], Some(p.into()));
     cg.declare_rt("zap_waitgroup_add", &[p.into(), i.into()], None);

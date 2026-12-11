@@ -897,6 +897,45 @@ struct SyncCondition:
     def __exit__(self):
         self.release()
 
+struct SyncRWMutex:
+    def acquire_read(self):
+        sync._rw_rlock(self)
+
+    def release_read(self):
+        sync._rw_runlock(self)
+
+    def acquire_write(self):
+        sync._rw_wlock(self)
+
+    def release_write(self):
+        sync._rw_wunlock(self)
+
+    def rlock(self) -> SyncReadGuard:
+        return SyncReadGuard(lock=self)
+
+    def wlock(self) -> SyncWriteGuard:
+        return SyncWriteGuard(lock=self)
+
+struct SyncReadGuard:
+    SyncRWMutex lock
+
+    def __enter__(self) -> SyncRWMutex:
+        self.lock.acquire_read()
+        return self.lock
+
+    def __exit__(self):
+        self.lock.release_read()
+
+struct SyncWriteGuard:
+    SyncRWMutex lock
+
+    def __enter__(self) -> SyncRWMutex:
+        self.lock.acquire_write()
+        return self.lock
+
+    def __exit__(self):
+        self.lock.release_write()
+
 struct Lock:
     sync.Mutex _h
 

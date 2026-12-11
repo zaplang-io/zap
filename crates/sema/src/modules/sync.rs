@@ -27,6 +27,10 @@ enum Operand {
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     use Operand::*;
     let (public, operands, returns): (&str, &[Operand], Option<Ty>) = match method {
+        "rwmutex" | "RWMutex" => ("RWMutex", &[], None),
+        "_rw_rlock" | "_rw_runlock" | "_rw_wlock" | "_rw_wunlock" => {
+            ("", &[Handle("SyncRWMutex")], Some(Ty::Unit))
+        }
         "mutex" | "Mutex" => ("Mutex", &[], None),
         "waitgroup" | "WaitGroup" => ("WaitGroup", &[], None),
         "once" | "Once" => ("Once", &[], None),

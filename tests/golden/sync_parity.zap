@@ -73,6 +73,7 @@ def main():
     check_waitgroup_and_once()
     check_cancelled_waits()
     check_objects(SyncHolder(ready=sync.Event(), done=sync.WaitGroup()))
+    check_rwmutex()
 
 def check_cancelled_wait(int64 which, Atomic[int64] cancelled):
     auto mutex = sync.mutex()
@@ -206,3 +207,56 @@ def check_objects(SyncHolder holder):
     if count.load() != 1:
         raise RuntimeError("Once method did not initialize")
     print("Object API")
+
+def overlapping_reader(sync.RWMutex rw, channel[int64] entered, sync.Event leave):
+    with rw.rlock():
+        entered <- 1
+        leave.wait()
+
+def exclusive_writer(sync.RWMutex rw, Atomic[int64] written):
+    with rw.wlock():
+        written.add(1)
+
+def cancelled_writer(sync.RWMutex rw, Atomic[int64] cancelled):
+    try:
+        scope(timeout=25, grace=3000):
+            rw.acquire_write()
+            rw.release_write()
+            raise RuntimeError("writer acquired during a read lock")
+    except ScopeTimeout:
+        cancelled.add(1)
+
+def check_rwmutex():
+    auto rw = sync.RWMutex()
+    auto entered = channel[int64](2)
+    auto leave = sync.Event()
+    auto written = Atomic[int64](0)
+    auto cancelled = Atomic[int64](0)
+    scope(timeout=3000, grace=3000):
+        spawn overlapping_reader(rw, entered, leave)
+        spawn overlapping_reader(rw, entered, leave)
+        auto first = <-entered
+        auto second = <-entered
+        scope:
+            spawn cancelled_writer(rw, cancelled)
+        spawn exclusive_writer(rw, written)
+        leave.set()
+    if cancelled.load() != 1 or written.load() != 1:
+        raise RuntimeError("cancelled writer blocked subsequent progress")
+    for mode in range(2):
+        try:
+            if mode == 0:
+                rw.release_read()
+            else:
+                rw.release_write()
+            raise ValueError("released an unheld RWMutex")
+        except RuntimeError:
+            pass
+    try:
+        with rw.wlock():
+            raise ValueError("writer unwind")
+    except ValueError:
+        pass
+    with rw.rlock():
+        pass
+    print("RWMutex")

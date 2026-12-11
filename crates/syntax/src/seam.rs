@@ -153,6 +153,7 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
 pub fn sync_type(name: &str) -> Option<&'static str> {
     Some(match name {
         "sync.Mutex" => "SyncMutex",
+        "sync.RWMutex" => "SyncRWMutex",
         "sync.WaitGroup" => "SyncWaitGroup",
         "sync.Once" => "SyncOnce",
         "sync.RLock" => "SyncRLock",
@@ -173,6 +174,7 @@ pub fn is_sync_type(name: &str) -> bool {
             | "SyncEvent"
             | "SyncSemaphore"
             | "SyncCondition"
+            | "SyncRWMutex"
     )
 }
 

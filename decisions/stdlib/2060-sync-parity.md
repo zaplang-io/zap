@@ -65,3 +65,13 @@ keyword `value`. Locks, semaphores and conditions support `with object:`.
 supports a deadline in seconds through `wait(timeout=...)` and `wait_timeout`.
 Shareable handles are usable as module globals. A global can use a `const`
 binding to prevent reassignment while its primitive remains mutable.
+
+## Reader-writer locking (#2066)
+
+`sync.RWMutex()` permits simultaneous readers and one exclusive writer.
+Queued writers have priority over new readers and are handed the lock in
+queue order. Both acquisitions are cancellable. Use `with rw.rlock():` or
+`with rw.wlock():`, or pair the corresponding `acquire_read` and
+`release_read` or `acquire_write` and `release_write` methods. Release of an
+unheld mode raises `RuntimeError`. The lock is non-reentrant and does not
+support upgrading or downgrading.

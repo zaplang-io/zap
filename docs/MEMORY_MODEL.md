@@ -66,7 +66,7 @@ observes `true`, (4) is guaranteed to see the (1) write. Make `ready` a plain
 
 ## Atomics are sequentially consistent
 
-`Atomic[T]` operations — `load`, `store`, `fetch_add`, `compare_exchange`, … —
+`Atomic[T]` operations — `load`, `store`, `add`, `compare_and_swap`, … —
 are **sequentially consistent**. They take **no memory-ordering argument**: there
 is no `Relaxed`/`Acquire`/`Release` surface. You reason about atomics with one
 rule — they form a single global order every coroutine agrees on — the same model

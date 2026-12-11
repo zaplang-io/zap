@@ -89,6 +89,17 @@ fn lower(
         "wait_timeout" => call_bool_throwing(lowerer, "zap_waitgroup_wait_timeout", a),
         "_cond_acquire_timeout" => call_bool_throwing(lowerer, "zap_cond_acquire_timeout", a),
         "_cond_wait_timeout" => call_bool_throwing(lowerer, "zap_cond_wait_timeout", a),
+        "rwmutex" | "RWMutex" => call_ret(
+            lowerer,
+            "zap_rwmutex_new",
+            a,
+            handle_type(lowerer, "SyncRWMutex")?,
+            false,
+        ),
+        "_rw_rlock" => call_void(lowerer, "zap_rwmutex_rlock", a, true),
+        "_rw_runlock" => call_void(lowerer, "zap_rwmutex_runlock", a, true),
+        "_rw_wlock" => call_void(lowerer, "zap_rwmutex_wlock", a, true),
+        "_rw_wunlock" => call_void(lowerer, "zap_rwmutex_wunlock", a, true),
         // Mutex
         "mutex" | "Mutex" => call_ret(
             lowerer,

@@ -281,3 +281,118 @@ static void once_finish(ZapOnce *o, int success) {
 
 void zap_once_end(void *op) { once_finish(op, 1); }
 void zap_once_abort(void *op) { once_finish(op, 0); }
+
+/* Readers share the lock. Writers are handed ownership in FIFO order before
+ * queued readers, so a continuous stream of readers cannot starve a writer. */
+typedef struct {
+    pthread_mutex_t mu;
+    int64_t readers;
+    int writer;
+    Waiter *read_head, *read_tail;
+    Waiter *write_head, *write_tail;
+} ZapRWMutex;
+
+static const ZapTypeDesc zap_desc_rwmutex = {
+    (int64_t)sizeof(ZapRWMutex), ZAP_TD_ATOMIC, 0, NULL
+};
+
+void *zap_rwmutex_new(void) {
+    ZapRWMutex *rw = (ZapRWMutex *)zap_obj(&zap_desc_rwmutex);
+    pthread_mutex_init(&rw->mu, NULL);
+    rw->readers = 0;
+    rw->writer = 0;
+    rw->read_head = rw->read_tail = rw->write_head = rw->write_tail = NULL;
+    race_sync_reset(rw);
+    race_sync_reset(&rw->readers);
+    return rw;
+}
+
+/* Called with mu held. A reader observes preceding writers. Only writers
+ * observe the clock accumulated by readers, so readers remain unordered. */
+static void rwmutex_wake(ZapRWMutex *rw) {
+    if (rw->writer) {
+        return;
+    }
+    if (rw->readers == 0) {
+        Waiter *writer = threading_q_pop(&rw->write_head, &rw->write_tail);
+        if (writer) {
+            rw->writer = 1;
+            threading_coready(writer);
+            return;
+        }
+    }
+    if (rw->write_head) {
+        return;
+    }
+    Waiter *reader;
+    while ((reader = threading_q_pop(&rw->read_head, &rw->read_tail)) != NULL) {
+        rw->readers++;
+        threading_coready(reader);
+    }
+}
+
+void zap_rwmutex_rlock(void *rwp) {
+    zap_check_cancel();
+    ZapRWMutex *rw = (ZapRWMutex *)rwp;
+    zap_np_lock(&rw->mu);
+    if (!rw->writer && !rw->write_head) {
+        rw->readers++;
+        zap_np_unlock(&rw->mu);
+    } else if (!threading_wait_ready(threading_park(&rw->mu, &rw->read_head, &rw->read_tail,
+                                                    -1.0, NULL, 1))) {
+        return;
+    }
+    zap_race_mutex_acquire(rw);
+}
+
+void zap_rwmutex_wlock(void *rwp) {
+    zap_check_cancel();
+    ZapRWMutex *rw = (ZapRWMutex *)rwp;
+    zap_np_lock(&rw->mu);
+    if (!rw->writer && rw->readers == 0) {
+        rw->writer = 1;
+        zap_np_unlock(&rw->mu);
+    } else {
+        ThreadWaitResult result = threading_park(&rw->mu, &rw->write_head, &rw->write_tail,
+                                                 -1.0, NULL, 1);
+        if (result != THREAD_WAIT_READY) {
+            zap_np_lock(&rw->mu);
+            rwmutex_wake(rw);
+            zap_np_unlock(&rw->mu);
+            (void)threading_wait_ready(result);
+            return;
+        }
+    }
+    zap_race_mutex_acquire(rw);
+    zap_race_mutex_acquire(&rw->readers);
+}
+
+void zap_rwmutex_runlock(void *rwp) {
+    ZapRWMutex *rw = (ZapRWMutex *)rwp;
+    zap_np_lock(&rw->mu);
+    if (rw->readers == 0) {
+        zap_np_unlock(&rw->mu);
+        const char message[] = "cannot release an unheld RWMutex read lock";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(message, sizeof message - 1));
+        return;
+    }
+    zap_race_mutex_release(&rw->readers);
+    rw->readers--;
+    rwmutex_wake(rw);
+    zap_np_unlock(&rw->mu);
+}
+
+void zap_rwmutex_wunlock(void *rwp) {
+    ZapRWMutex *rw = (ZapRWMutex *)rwp;
+    zap_np_lock(&rw->mu);
+    if (!rw->writer) {
+        zap_np_unlock(&rw->mu);
+        const char message[] = "cannot release an unheld RWMutex write lock";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(message, sizeof message - 1));
+        return;
+    }
+    zap_race_mutex_release(rw);
+    rw->writer = 0;
+    rwmutex_wake(rw);
+    zap_np_unlock(&rw->mu);
+}
