@@ -1048,11 +1048,18 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("linalg", "matrix_norm", &["x", "ord", "keepdims"]),
     // ---- tls (tickets #147/#488/#560): client/server TLS; ctx/capath/keyfile ----
     // optional trailing (Python `ssl` names; host/port/conn/n/data as in `net`).
-    ("tls", "connect", &["host", "port", "ctx"]),
+    // #2010: `connect` gains an optional `timeout=` (ms, 0 = none) bounding the
+    // TCP connect + TLS handshake; `ctx` stays an optional interior positional
+    // (SeamDefault::None below) so `connect(host, port, timeout=5000)` binds with
+    // no context.
+    ("tls", "connect", &["host", "port", "ctx", "timeout"]),
     ("tls", "connect_insecure", &["host", "port"]),
     ("tls", "load_verify_locations", &["ctx", "cafile", "capath"]),
     ("tls", "load_cert_chain", &["ctx", "certfile", "keyfile"]),
     ("tls", "listen", &["host", "port", "cert_path", "key_path"]),
+    // #2010: `accept` gains an optional `handshake_timeout=` (ms, 0 = a safe
+    // default) bounding the deferred server handshake.
+    ("tls", "accept", &["listener", "handshake_timeout"]),
     ("tls", "recv", &["conn", "n"]),
     ("tls", "send", &["conn", "data"]),
     // ---- argparse (ticket #101): global singleton parser; `default` trailing ----
@@ -1184,6 +1191,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("net", "listen", "dualstack", SeamDefault::Bool(false)),
     // join_multicast interface (#1993): "" = default interface.
     ("net", "join_multicast", "iface", SeamDefault::Str("")),
+    // tls (#2010): `ctx` is an optional INTERIOR positional for `connect` — it
+    // must default when a caller supplies only `timeout=` (`connect(host, port,
+    // timeout=5000)`), so the binder fills the hole with `None` (the lowering
+    // reads an absent/None ctx as the no-context dial). `timeout` (ms, 0 = none)
+    // bounds the connect + handshake; `handshake_timeout` (ms, 0 = safe default)
+    // bounds the deferred server-side handshake.
+    ("tls", "connect", "ctx", SeamDefault::None),
+    ("tls", "connect", "timeout", SeamDefault::Int("0")),
+    ("tls", "accept", "handshake_timeout", SeamDefault::Int("0")),
     // zlib (#2100): `level` precedes the trailing `wbits` in `compress`, so it
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.

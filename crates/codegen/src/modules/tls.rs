@@ -17,7 +17,12 @@ use super::Cg;
 pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
-    cg.declare_rt("zap_tls_connect", &[p.into(), i.into()], Some(p.into()));
+    // #2010: connect/connect_ctx take a trailing timeout_ms (0 = none).
+    cg.declare_rt(
+        "zap_tls_connect",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt(
         "zap_tls_connect_resolved",
         &[p.into(), p.into(), i.into(), i.into()],
@@ -43,7 +48,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     );
     cg.declare_rt(
         "zap_tls_connect_ctx",
-        &[p.into(), p.into(), i.into()],
+        &[p.into(), p.into(), i.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
@@ -51,9 +56,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), i.into(), p.into(), p.into()],
         Some(p.into()),
     );
-    cg.declare_rt("zap_tls_accept", &[p.into()], Some(p.into()));
+    // #2010: accept takes a trailing handshake_timeout_ms (0 = safe default).
+    cg.declare_rt("zap_tls_accept", &[p.into(), i.into()], Some(p.into()));
     cg.declare_rt("zap_tls_port", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_tls_recv", &[p.into(), i.into()], Some(p.into()));
+    // tls.reader(conn) -> net.Reader handle (#2017).
+    cg.declare_rt("zap_tls_reader", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_tls_send", &[p.into(), p.into()], Some(i.into()));
     cg.declare_rt("zap_tls_close", &[p.into()], None);
     cg.declare_rt("zap_tls_close_listener", &[p.into()], None);

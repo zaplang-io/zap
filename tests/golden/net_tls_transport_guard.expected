@@ -1,3 +1,0 @@
-tls.send-on-plain: ValueError
-tls.recv-on-plain: ValueError
-tls.close-on-plain: ValueError

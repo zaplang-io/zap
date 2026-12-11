@@ -77,7 +77,12 @@ x29GIzLvicHaw/U/LYviOHA/sPgO4DF0/uujyBS/nKaQTig/+fQaphz5ckL5i1mu
     finally:
         tls.close_listener(listener)
 
-def writer(bytes socket, bytes payload, Atomic[int64] cancelled, Atomic[int64] cleaned):
+def writer(
+    tls.Conn socket,
+    bytes payload,
+    Atomic[int64] cancelled,
+    Atomic[int64] cleaned,
+):
     try:
         tls.send(socket, payload)
     except Cancelled:

@@ -1217,6 +1217,29 @@ enum {
      * The `errno` slot carries the `EAI_*` code; the message carries
      * `gai_strerror`. Previously these mapped to a plain `OSError`. */
     ZAP_EXC_GAI_ERROR = 39,
+    /* The TLS error subtree (zaplang-io/zap#2014, epic #2031),
+     * decisions/stdlib/2014-tls-ssl-error.md, CPython `ssl` model. `SSLError` ⊂
+     * `OSError` (CPython's `ssl.SSLError` is an `OSError` subclass), so
+     * `except OSError` / `except Exception` still catch a TLS failure while
+     * `except tls.SSLError` selects just the TLS ones. The `tls` runtime raises
+     * this for a handshake / protocol / read / write failure, carrying the
+     * OpenSSL error string as the message and (where read) the human-readable
+     * reason in the `os_strerror` slot (surfaced as `e.reason`). Module-qualified
+     * in source (`tls.SSLError`), like `zlib.error` / `linalg.LinAlgError`. */
+    ZAP_EXC_SSL_ERROR = 40,
+    /* `tls.SSLCertVerificationError` ⊂ `tls.SSLError` (zaplang-io/zap#2014) — a
+     * certificate chain or hostname verification failure. CPython makes it ⊂
+     * (`SSLError`, `ValueError`); Zap's single-parent hierarchy places it under
+     * `SSLError` only (recorded in the ADR). It carries the
+     * `SSL_get_verify_result` code in the `os_errno` slot (surfaced as
+     * `e.verify_code`) and `X509_verify_cert_error_string(code)` in the
+     * `os_strerror` slot (surfaced as `e.verify_message` / `e.reason`). */
+    ZAP_EXC_SSL_CERT_VERIFICATION_ERROR = 41,
+    /* `tls.SSLEOFError` ⊂ `tls.SSLError` (zaplang-io/zap#2014, #2017) — the TLS
+     * connection was closed abruptly (the peer shut the TCP stream without a
+     * TLS `close_notify`). Distinct so a caller can tell a truncation from an
+     * ordinary protocol error, mirroring CPython's `ssl.SSLEOFError`. */
+    ZAP_EXC_SSL_EOF_ERROR = 42,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1358,7 +1381,12 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_TIMEOUT_ERROR: case ZAP_EXC_HTTP_ERROR:
     /* #2394: ConnectionError and gaierror are direct children of OSError. */
     case ZAP_EXC_CONNECTION_ERROR: case ZAP_EXC_GAI_ERROR:
+    /* #2014: tls.SSLError is a direct child of OSError (CPython ssl model). */
+    case ZAP_EXC_SSL_ERROR:
         return ZAP_EXC_OS_ERROR;
+    /* #2014: the two TLS error leaves sit under tls.SSLError. */
+    case ZAP_EXC_SSL_CERT_VERIFICATION_ERROR: case ZAP_EXC_SSL_EOF_ERROR:
+        return ZAP_EXC_SSL_ERROR;
     /* #2394: the four specific socket faults sit under ConnectionError. */
     case ZAP_EXC_BROKEN_PIPE_ERROR: case ZAP_EXC_CONNECTION_ABORTED_ERROR:
     case ZAP_EXC_CONNECTION_REFUSED_ERROR: case ZAP_EXC_CONNECTION_RESET_ERROR:

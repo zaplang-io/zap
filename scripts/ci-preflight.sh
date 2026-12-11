@@ -251,6 +251,20 @@ run() {
   zapfiles=$(printf '%s\n' "$plan_out" | sed -n 's/^ZAP_FILES=//p')
   matrixonly=$(printf '%s\n' "$plan_out" | sed -n 's/^MATRIX_ONLY=//p')
 
+  # Drop any DELETED fixture from the changed-.zap list. A deletion still shows in
+  # `git diff --name-only` (so `plan`, a pure path classifier, keeps it), but the
+  # file is gone and `zap fmt --check` / `zap ir` error on a missing path. Its
+  # removal is verified by the gated matrix. Filtered here (execution time, where
+  # the filesystem is available) so `plan` stays offline/path-only (its unit tests
+  # feed fixture paths that need not exist on disk).
+  if [ -n "$zapfiles" ]; then
+    _present=""
+    for _z in $zapfiles; do
+      [ -f "$_z" ] && _present="$_present $_z"
+    done
+    zapfiles=${_present# }
+  fi
+
   if [ "$fallback" = "1" ]; then
     run_full
     return $?

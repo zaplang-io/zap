@@ -3246,6 +3246,11 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // (`auto`) form produces (otherwise a `list[net.Socket]` element kind
             // would reject with ZAP6001).
             "net.Socket" | "net.Listener" => Ok(Ty::Bytes),
+            // The `tls` handles (#2013) lower to the same opaque GC pointer word
+            // (`Ty::Bytes`) the `tls` facet emits, so a written annotation
+            // (`tls.Conn c` / `tls.Listener l` / `list[tls.Conn]`) matches the
+            // inferred (`auto`) form — otherwise it would reject with ZAP6001.
+            "tls.Conn" | "tls.Context" | "tls.Listener" => Ok(Ty::Bytes),
             "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the
@@ -8204,6 +8209,14 @@ enum Cleanup {
     /// The manager is always a plaintext `net` handle (sema only routes a
     /// `NetHandle` manager here), so `zap_net_close`'s TLS guard never fires.
     SocketClose(Value),
+    /// Leaving a `with tls.connect(...) as c:` / `with tls.listen(...) as l:`
+    /// block closes the TLS connection or listener (#2012): emit `zap_tls_close`
+    /// (conn) or `zap_tls_close_listener` (listener) on every exit path, like
+    /// `SocketClose`. The kind is fixed here at compile time from the manager's
+    /// sema `TlsHandle` kind — a TLS listener carries no runtime kind tag, and
+    /// `zap_net_close` would reject a TLS handle (the #1978 guard) — so the close
+    /// function is chosen at lowering, not by a runtime dispatch.
+    TlsClose { handle: Value, listener: bool },
 }
 
 /// State threaded through the lowering of a generator's `__next__` (I#67). The
@@ -8551,6 +8564,18 @@ impl<'a> FnLower<'a> {
                     self.emit(Inst::Call {
                         dest: None,
                         func: "zap_net_close".to_string(),
+                        args: vec![*handle],
+                    });
+                }
+                Cleanup::TlsClose { handle, listener } => {
+                    self.emit(Inst::Call {
+                        dest: None,
+                        func: if *listener {
+                            "zap_tls_close_listener"
+                        } else {
+                            "zap_tls_close"
+                        }
+                        .to_string(),
                         args: vec![*handle],
                     });
                 }
@@ -11272,6 +11297,38 @@ impl<'a> FnLower<'a> {
                     };
                     if let Some((getter, payload, optional_name)) = error_field {
                         let key = format!("$os_error${tyname}");
+                        if let Some((slot, _)) = self
+                            .scopes
+                            .iter()
+                            .rev()
+                            .find(|scope| scope.contains_key(tyname))
+                            .and_then(|scope| scope.get(&key))
+                            .copied()
+                        {
+                            let obj = self.load(slot, Ty::Ptr);
+                            return self.lower_caught_os_error_field(
+                                obj,
+                                getter,
+                                payload,
+                                optional_name,
+                            );
+                        }
+                    }
+                    // #2014: the SSL-specific accessors on a TLS error binding.
+                    // They read the SAME `os_errno` / `os_strerror` slots as the
+                    // OS-error accessors (no new exception fields): `verify_code`
+                    // → the `SSL_get_verify_result` code, `verify_message` /
+                    // `reason` → the OpenSSL verify / error string. Gated by the
+                    // `$ssl_error$` marker so they only lower on a TLS binding.
+                    let ssl_field = match name.as_str() {
+                        "verify_code" => Some(("zap_exception_errno", Ty::I64, "Optional$int64")),
+                        "verify_message" | "reason" => {
+                            Some(("zap_exception_strerror", Ty::Ptr, "Optional$str"))
+                        }
+                        _ => None,
+                    };
+                    if let Some((getter, payload, optional_name)) = ssl_field {
+                        let key = format!("$ssl_error${tyname}");
                         if let Some((slot, _)) = self
                             .scopes
                             .iter()
@@ -23339,6 +23396,12 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "ConnectionRefusedError" => 37,
         "ConnectionResetError" => 38,
         "gaierror" => 39,
+        // #2014: the TLS error subtree (CPython ssl model). `tls.SSLError` ⊂
+        // OSError; `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂
+        // `tls.SSLError`. Must match the zaprt.c enum + zap_exception_parent.
+        "tls.SSLError" => 40,
+        "tls.SSLCertVerificationError" => 41,
+        "tls.SSLEOFError" => 42,
         _ => return None,
     })
 }

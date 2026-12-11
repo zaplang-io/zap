@@ -3,7 +3,7 @@ def trigger(channel[int64] entered):
     raise ValueError("cancel TLS fixture")
 
 def reader(
-    bytes socket,
+    tls.Conn socket,
     channel[int64] entered,
     Atomic[int64] cancelled,
     Atomic[int64] cleaned,

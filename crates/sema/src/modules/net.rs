@@ -42,14 +42,15 @@ enum P {
     /// Either socket handle (`close_conn` / `close_listener` / `port` accept a
     /// connection or a listener — but a plaintext one only).
     AnySock,
-    /// A connection handle of EITHER transport — a plaintext `net.Socket`/
-    /// `net.Listener` or a TLS handle (still typed `bytes`). Used only by the
-    /// read-timeout / read-deadline / deadline setters, which the runtime routes
-    /// through `zap_conn_*` (it dispatches on the shared `kind` tag), so they are
-    /// deliberately cross-transport — unlike `recv`/`send`/`close_conn`/`port`,
-    /// which are plaintext-only and reject a TLS handle (#1978). `bytes` is
-    /// accepted because `tls` handles are not yet a distinct type (see
-    /// decisions/stdlib/1977-net-typed-handles.md).
+    /// A connection handle of EITHER transport — a plaintext `net.Socket` or a
+    /// TLS `tls.Conn` (a distinct opaque type since #2013; previously `bytes`).
+    /// Used only by the read-timeout / read-deadline / deadline / timeout setters
+    /// and the address queries, which the runtime routes through `zap_conn_*` (it
+    /// dispatches on the shared `kind` tag), so they are deliberately
+    /// cross-transport — unlike `recv`/`send`/`close_conn`/`port`, which are
+    /// plaintext-only and reject a TLS handle (#1978). `bytes` is still accepted
+    /// for an erased/untyped handle value (see
+    /// decisions/stdlib/1977-net-typed-handles.md and 2013-tls-typed-handles.md).
     Conn,
     /// A text argument — host / path / name / IP / family / multicast group.
     Text,
@@ -87,7 +88,13 @@ impl P {
             P::Socket => matches!(t, Ty::NetHandle(NetHandleKind::Socket)),
             P::Listener => matches!(t, Ty::NetHandle(NetHandleKind::Listener)),
             P::AnySock => matches!(t, Ty::NetHandle(_)),
-            P::Conn => matches!(t, Ty::NetHandle(_) | Ty::Bytes | Ty::BytesView),
+            P::Conn => matches!(
+                t,
+                Ty::NetHandle(_)
+                    | Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Conn)
+                    | Ty::Bytes
+                    | Ty::BytesView
+            ),
             P::Text => matches!(t, Ty::Str | Ty::StrView),
             P::Data => matches!(
                 t,

@@ -1291,10 +1291,25 @@ void *zap_net_recv(void *c_, int64_t n, int64_t peek) {
  * Both return `bytes` and honor the socket's set_timeout / set_read_timeout /
  * set_read_deadline (the same park path as net.recv). A precise GC object: the
  * `sock` pointer is traced (so the socket outlives the reader); the fill buffer
- * is malloc, freed by a GC finalizer. TLS has its own (future) reader — a raw
- * read here would return undecrypted records, so a TLS handle is refused. */
+ * is malloc, freed by a GC finalizer. Since #2017 the reader also serves a TLS
+ * connection: `tls.reader(conn)` builds the SAME ZapNetReader over a `ZapTls`,
+ * and `zap_net_reader_pull` dispatches the byte-read on the shared `kind` tag —
+ * a plaintext socket reads raw, a TLS connection decrypts via
+ * `zap_tls_reader_fill` (defined in the OpenSSL region, where `ZapTls` is known),
+ * so `net.readline` / `net.read_exact` work over both transports through one
+ * reader. */
+#if !defined(ZAP_NO_OPENSSL)
+/* #2017: fill up to `cap` decrypted bytes from a TLS connection `conn` into
+ * `dst` (one readiness-gated SSL_read, parking on WANT_*; the ZapTls carries its
+ * own read-timeout / deadline budget). Returns bytes read (>0), or 0 at end of
+ * stream (clean close_notify OR an unclean TCP close — the suppress_ragged_eofs
+ * default); raises on a genuine protocol / syscall error. Defined in
+ * crypto_jose.inc.c. */
+int64_t zap_tls_reader_fill(void *conn, char *dst, int64_t cap);
+#endif
+
 typedef struct {
-    ZapSock *sock; /* traced: keeps the underlying socket alive */
+    ZapSock *sock; /* traced: keeps the underlying socket (either transport) alive */
     char *buf;     /* malloc fill buffer; unread bytes are [start, end) */
     size_t cap;
     size_t start;
@@ -1354,6 +1369,20 @@ static int64_t zap_net_reader_pull(ZapNetReader *r, int64_t timeout_ms,
         r->buf = nb;
         r->cap = ncap;
     }
+#if !defined(ZAP_NO_OPENSSL)
+    /* #2017: a TLS connection decrypts via the OpenSSL read path (its own timeout
+     * budget); the plaintext recv loop below is skipped. */
+    if (((ZapConnHdr *)r->sock)->kind == ZAP_CONN_TLS) {
+        int64_t got = zap_tls_reader_fill(r->sock, r->buf + r->end,
+                                          (int64_t)(r->cap - r->end));
+        if (got > 0) {
+            r->end += (size_t)got;
+            return got;
+        }
+        r->eof = 1;
+        return 0;
+    }
+#endif
     for (;;) {
         int status = zap_io_status(pd, whole_deadline_ns);
         if (status) { zap_io_panic(status, "net: read failed"); return 0; }
@@ -1380,10 +1409,16 @@ static int64_t zap_net_reader_pull(ZapNetReader *r, int64_t timeout_ms,
  * partial (no '\n') then empty bytes once the stream is drained. */
 void *zap_net_readline(void *r_) {
     ZapNetReader *r = (ZapNetReader *)r_;
-    ZapSock *s = r->sock;
-    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
-    int64_t whole_deadline_ns =
-        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    /* The ZapSock timeout fields are read only for a plaintext conn; a TLS conn
+     * has a different layout (#2017), and its fill owns its own budget. */
+    int64_t timeout_ms = 0;
+    int64_t whole_deadline_ns = 0;
+    if (((ZapConnHdr *)r->sock)->kind == ZAP_CONN_PLAIN) {
+        ZapSock *s = r->sock;
+        timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+        whole_deadline_ns =
+            (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    }
     for (;;) {
         for (size_t i = r->start; i < r->end; i++) {
             if (r->buf[i] == '\n') {
@@ -1409,10 +1444,14 @@ void *zap_net_readline(void *r_) {
 void *zap_net_read_exact(void *r_, int64_t n) {
     ZapNetReader *r = (ZapNetReader *)r_;
     zap_net_check_recv_size(n);
-    ZapSock *s = r->sock;
-    int64_t timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
-    int64_t whole_deadline_ns =
-        (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    int64_t timeout_ms = 0;
+    int64_t whole_deadline_ns = 0;
+    if (((ZapConnHdr *)r->sock)->kind == ZAP_CONN_PLAIN) {
+        ZapSock *s = r->sock;
+        timeout_ms = zap_net_timeout_min(s->read_timeout_ms, s->timeout_ms);
+        whole_deadline_ns =
+            (s->read_deadline_ms > 0) ? zap_deadline_after_ms(s->read_deadline_ms) : 0;
+    }
     while ((int64_t)(r->end - r->start) < n) {
         if (zap_net_reader_pull(r, timeout_ms, whole_deadline_ns) == 0) {
             zap_panic_typed(

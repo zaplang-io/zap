@@ -1851,6 +1851,14 @@ typedef struct {
     int64_t timeout_ms;       /* #1984: unified net.set_timeout budget (0 = none). */
     SSL *ssl;
     SSL_CTX *ctx;
+    /* #2010: a server conn from tls.accept is returned BEFORE its handshake runs
+     * (lazy handshake) so one stalled peer never blocks accept. `pending_accept`
+     * is 1 until the first send/recv/reader drives SSL_do_handshake (in
+     * accept-state); `handshake_timeout_ms` bounds that deferred handshake
+     * (0 = the safe default). A client conn is fully handshaked by the dial, so
+     * `pending_accept` is 0. */
+    int pending_accept;
+    int64_t handshake_timeout_ms;
 } ZapTls;
 
 /* ATOMIC: fd is a scalar; pd/ssl/ctx are non-GC heap (netpoller + OpenSSL), so
@@ -1978,20 +1986,196 @@ static int zap_tls_want(SSL *ssl, int ret, int fd, void *pd) {
     return zap_tls_want2(ssl, ret, fd, pd, 0);
 }
 
-/* Raise a Zap exception for a handshake failure, including the top OpenSSL error
- * string when one is queued (e.g. "certificate verify failed"). Captures the
- * error BEFORE any SSL_free so the queue is not disturbed. */
-static void zap_tls_handshake_panic(void) {
+/* #2014 (epic #2031): raise a handshake / protocol failure as the right typed
+ * `tls` exception, CPython's ssl model. `verify_result` is the caller-captured
+ * `SSL_get_verify_result(ssl)` read BEFORE the `SSL *` was freed (it needs the
+ * live handle); a value other than `X509_V_OK` means a certificate chain or
+ * hostname/IP verification failure and raises `tls.SSLCertVerificationError`
+ * (⊂ SSLError ⊂ OSError), carrying the verify code in the `os_errno` slot
+ * (`e.verify_code`) and `X509_verify_cert_error_string` in the `os_strerror`
+ * slot (`e.verify_message` / `e.reason`). Otherwise it raises a generic
+ * `tls.SSLError` carrying the top OpenSSL error-queue string as the reason.
+ * `host` (may be NULL — e.g. a server-side client-cert rejection) is woven into
+ * a verification message so a hostname/IP mismatch names the peer. The ERR queue
+ * is thread-local, so `ERR_get_error` here is still valid after `SSL_free`. */
+__attribute__((noreturn)) static void zap_tls_handshake_fail(long verify_result,
+                                                             const char *host) {
     unsigned long e = ERR_get_error();
-    char msg[384];
+    char b[256];
+    b[0] = 0;
     if (e) {
-        char b[256];
         ERR_error_string_n(e, b, sizeof b);
+    }
+    if (verify_result != X509_V_OK) {
+        const char *vs = X509_verify_cert_error_string(verify_result);
+        if (!vs) {
+            vs = "certificate verify failed";
+        }
+        char msg[512];
+        if (host && host[0]) {
+            snprintf(msg, sizeof msg,
+                     "tls: certificate verify failed for '%s': %s", host, vs);
+        } else {
+            snprintf(msg, sizeof msg, "tls: certificate verify failed: %s", vs);
+        }
+        void *description = zap_str_new(vs, (int64_t)strlen(vs));
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_SSL_CERT_VERIFICATION_ERROR,
+            zap_str_new(msg, (int64_t)strlen(msg)));
+        exc->os_errno = (int64_t)verify_result;
+        exc->os_strerror = description;
+        zap_raise(exc);
+    }
+    char msg[384];
+    void *description = NULL;
+    if (e) {
         snprintf(msg, sizeof msg, "tls: handshake failed: %s", b);
+        description = zap_str_new(b, (int64_t)strlen(b));
     } else {
         snprintf(msg, sizeof msg, "tls: handshake failed");
     }
-    zap_net_panic(msg);
+    ZapException *exc = (ZapException *)zap_exception_new(
+        ZAP_EXC_SSL_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    exc->os_strerror = description;
+    zap_raise(exc);
+    abort(); /* unreachable: zap_raise unwinds */
+}
+
+/* #2012: GC finalizer for a ZapTls that was never closed (an exception path, a
+ * handle dropped without tls.close_conn). Mirrors net's zap_net_sock_finalize
+ * (#2397): idempotent with the explicit close via the fd/ssl guards, so a
+ * handle closed by hand is a no-op here while a leaked one still releases its
+ * descriptor and OpenSSL state instead of pinning them for the life of the
+ * process. Runs on the collector post-mark, so it does NOT SSL_shutdown (no
+ * close_notify round trip — a finalizer must never park / do blocking I/O);
+ * SSL_free over the BIO_NOCLOSE BIO leaves the fd for zap_sock_shutdown. */
+static void zap_tls_conn_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapTls *t = (ZapTls *)obj;
+    if (t->ssl) {
+        SSL_free(t->ssl);
+        t->ssl = NULL;
+    }
+    if (t->ctx) {
+        SSL_CTX_free(t->ctx);
+        t->ctx = NULL;
+    }
+    if (t->fd >= 0) {
+        zap_sock_shutdown(t->fd, t->pd);
+        t->pd = NULL;
+        t->fd = -1;
+    }
+}
+
+/* #2012: a closed TLS connection (its fd was shut and the SSL* freed by
+ * tls.close_conn) must raise on any further send / recv / etc. rather than hand
+ * SSL_read / SSL_write a NULL SSL* (a segfault on OpenSSL 1.1.1 / 3.0.x). CPython
+ * raises OSError(EBADF) on a closed socket; mirror that, carrying errno=EBADF so
+ * `except OSError as e: e.errno` sees it. */
+static void zap_tls_require_open(const ZapTls *t, const char *op) {
+    if (!t->ssl || t->fd < 0) {
+        char msg[128];
+        snprintf(msg, sizeof msg, "tls: %s on a closed connection", op);
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_OS_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+        exc->os_errno = EBADF;
+        zap_raise(exc);
+    }
+}
+
+/* #2010: a safe default bound for a deferred server handshake when the caller
+ * passes no tls.accept(handshake_timeout=) (ms). */
+#define ZAP_TLS_DEFAULT_HANDSHAKE_TIMEOUT_MS 30000
+
+/* #2010: drive a server connection's DEFERRED handshake before its first I/O.
+ * tls.accept returns the conn immediately with its SSL in accept-state
+ * (pending_accept == 1); the first send / recv / reader runs SSL_do_handshake
+ * here, parking on WANT_* (so a slow peer frees the worker) and bounded by
+ * `handshake_timeout_ms` (0 => the safe default). A client connection
+ * (pending_accept == 0) is a no-op — its handshake already ran in the dial.
+ * Raises tls.SSLCertVerificationError / tls.SSLError on a failed or rejected
+ * handshake and TimeoutError when the budget elapses, so the handler coroutine
+ * observes the handshake result (unlike the old inline accept loop, which
+ * silently skipped a bad peer). */
+static void zap_tls_require_handshake(ZapTls *t) {
+    if (!t->pending_accept) {
+        return;
+    }
+    int fd = t->fd;
+    void *pd = t->pd;
+    SSL *ssl = t->ssl;
+    int64_t budget = t->handshake_timeout_ms > 0 ? t->handshake_timeout_ms
+                                                 : ZAP_TLS_DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    int64_t deadline_ns = zap_deadline_after_ms(budget);
+    for (;;) {
+        int status = zap_io_status(pd, deadline_ns);
+        if (status) {
+            zap_io_panic(status, "tls: handshake failed");
+            return;
+        }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
+        int r = SSL_do_handshake(ssl);
+        if (r == 1) {
+            t->pending_accept = 0;
+            return;
+        }
+        int w = zap_tls_want2(ssl, r, fd, pd, deadline_ns);
+        if (w == 0) {
+            continue; /* parked -> ready, retry */
+        }
+        if (w == -4 || w == -5) {
+            /* cancellation (-4) or the handshake deadline elapsed (-5). */
+            zap_io_panic(w == -4 ? -3 : -2, "tls: handshake failed");
+            return;
+        }
+        /* -1 closed, -2 protocol / client-cert verification error, -3 shutdown:
+         * raise the typed ssl exception (server side has no SNI host). */
+        long vr = SSL_get_verify_result(ssl);
+        zap_tls_handshake_fail(vr, NULL); /* noreturn */
+    }
+}
+
+/* #2015: adopt CPython 3.13's stricter default verification flags on a client
+ * context — X509_STRICT (reject a leaf without an Authority Key Identifier) and
+ * PARTIAL_CHAIN (accept an intermediate loaded as a trust anchor). Applied to
+ * tls.create_default_context and the 2-argument verified connect; a bare
+ * tls.SSLContext() deliberately keeps OpenSSL's defaults. */
+static void zap_tls_ctx_strict_verify(SSL_CTX *ctx) {
+    X509_VERIFY_PARAM *p = SSL_CTX_get0_param(ctx);
+    if (p) {
+        X509_VERIFY_PARAM_set_flags(p,
+                                    X509_V_FLAG_X509_STRICT | X509_V_FLAG_PARTIAL_CHAIN);
+    }
+}
+
+/* #2015: configure SNI + peer-identity verification for a client dial to `hz`.
+ * RFC 6066 forbids an IP literal in SNI, so SNI (SSL_set_tlsext_host_name) is
+ * sent ONLY for a DNS name; an IPv4 / IPv6 literal is verified against the
+ * certificate's IP SANs with X509_VERIFY_PARAM_set1_ip_asc instead of
+ * SSL_set1_host (which matches DNS names, not IPs, on OpenSSL 1.1.1). The
+ * set1_host / set1_ip return values are CHECKED — a discarded failure would
+ * silently leave identity checking OFF — and a failure returns 0 so the caller
+ * aborts the handshake rather than proceeding unverified. */
+static int zap_tls_set_identity(SSL *ssl, const char *hz, int verify) {
+    unsigned char ipbuf[16];
+    int is_ip = (inet_pton(AF_INET, hz, ipbuf) == 1) ||
+                (inet_pton(AF_INET6, hz, ipbuf) == 1);
+    if (!is_ip) {
+        (void)SSL_set_tlsext_host_name(ssl, hz); /* SNI: DNS names only */
+    }
+    if (verify) {
+        if (is_ip) {
+            if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), hz) != 1) {
+                return 0;
+            }
+        } else {
+            SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+            if (SSL_set1_host(ssl, hz) != 1) {
+                return 0;
+            }
+        }
+    }
+    return 1;
 }
 
 /* Internal client dial WITHOUT a GC handle: TCP-connect to host:port (raises on
@@ -2060,6 +2244,7 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
         if (verify) {
             SSL_CTX_set_default_verify_paths(ctx); /* system trust store */
             SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+            zap_tls_ctx_strict_verify(ctx); /* #2015: 2-arg connect = strict defaults */
         } else {
             SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
         }
@@ -2078,10 +2263,14 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
         zap_net_panic("tls: socket BIO initialization failed");
         return NULL;
     }
-    (void)SSL_set_tlsext_host_name(ssl, hz); /* SNI */
-    if (verify) {
-        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        (void)SSL_set1_host(ssl, hz); /* hostname verification */
+    /* #2015: SNI (DNS only) + checked hostname/IP verification; a failed
+     * set1_host/set1_ip aborts rather than dialing with identity checking off. */
+    if (!zap_tls_set_identity(ssl, hz, verify)) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_net_panic("tls: failed to set certificate identity check");
+        return NULL;
     }
     SSL_set_connect_state(ssl);
     for (;;) {
@@ -2090,6 +2279,7 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
             SSL_free(ssl); SSL_CTX_free(ctx); zap_sock_shutdown(fd, pd);
             zap_io_panic(status, "tls: handshake failed"); return NULL;
         }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         int r = SSL_connect(ssl);
         if (r == 1) {
             break;
@@ -2104,20 +2294,14 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
         }
         /* -1 closed, -2 protocol/verification error, -3 early shutdown */
         if (w == -2) {
-            char saved[384];
-            unsigned long e = ERR_get_error();
-            if (e) {
-                char b[256];
-                ERR_error_string_n(e, b, sizeof b);
-                snprintf(saved, sizeof saved, "tls: handshake failed: %s", b);
-            } else {
-                snprintf(saved, sizeof saved, "tls: handshake failed");
-            }
+            /* #2014: capture the verify result while the SSL* is still live, then
+             * free and raise the typed ssl exception (SSLCertVerificationError on
+             * a verify failure, else SSLError). `hz` is the SNI/verify hostname. */
+            long vr = SSL_get_verify_result(ssl);
             SSL_free(ssl);
             SSL_CTX_free(ctx);
             zap_sock_shutdown(fd, pd);
-                zap_io_panic(-1, saved);
-            return NULL;
+            zap_tls_handshake_fail(vr, hz);
         }
         SSL_free(ssl);
         SSL_CTX_free(ctx);
@@ -2131,8 +2315,10 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
     return ssl;
 }
 
-static SSL *zap_tls_dial_raw(void *host_, int64_t port, int verify, SSL_CTX **out_ctx, int *out_fd, void **out_pd) {
-    return zap_tls_dial_raw_impl(host_, NULL, port, verify, 0, NULL, out_ctx, out_fd, out_pd, NULL, 0);
+static SSL *zap_tls_dial_raw(void *host_, int64_t port, int verify, int64_t deadline_ns,
+                             SSL_CTX **out_ctx, int *out_fd, void **out_pd) {
+    return zap_tls_dial_raw_impl(host_, NULL, port, verify, deadline_ns, NULL, out_ctx, out_fd,
+                                 out_pd, NULL, 0);
 }
 
 /* Run a client TLS handshake over an ALREADY-CONNECTED fd/pd (#2367): the second
@@ -2156,6 +2342,7 @@ static SSL *zap_tls_handshake_over_fd(const char *hz, int fd, void *pd, int veri
         if (verify) {
             SSL_CTX_set_default_verify_paths(ctx);
             SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+            zap_tls_ctx_strict_verify(ctx); /* #2015 */
         } else {
             SSL_CTX_set_verify(ctx, SSL_VERIFY_NONE, NULL);
         }
@@ -2174,10 +2361,13 @@ static SSL *zap_tls_handshake_over_fd(const char *hz, int fd, void *pd, int veri
         zap_net_panic("tls: socket BIO initialization failed");
         return NULL;
     }
-    (void)SSL_set_tlsext_host_name(ssl, hz);
-    if (verify) {
-        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        (void)SSL_set1_host(ssl, hz);
+    /* #2015: SNI (DNS only) + checked hostname/IP verification over the tunnel. */
+    if (!zap_tls_set_identity(ssl, hz, verify)) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_net_panic("tls: failed to set certificate identity check");
+        return NULL;
     }
     SSL_set_connect_state(ssl);
     for (;;) {
@@ -2189,6 +2379,7 @@ static SSL *zap_tls_handshake_over_fd(const char *hz, int fd, void *pd, int veri
             zap_io_panic(status, "tls: handshake failed");
             return NULL;
         }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         int r = SSL_connect(ssl);
         if (r == 1) {
             break;
@@ -2204,11 +2395,13 @@ static SSL *zap_tls_handshake_over_fd(const char *hz, int fd, void *pd, int veri
             zap_io_panic(w == -4 ? -3 : -2, "tls: handshake failed");
             return NULL;
         }
+        /* #2014: a protocol / certificate-verification error over the proxy
+         * tunnel raises the same typed ssl exception as a direct dial. */
+        long vr = SSL_get_verify_result(ssl);
         SSL_free(ssl);
         SSL_CTX_free(ctx);
         zap_sock_shutdown(fd, pd);
-        zap_net_panic("tls: handshake failed over proxy tunnel");
-        return NULL;
+        zap_tls_handshake_fail(vr, hz);
     }
     *out_ctx = ctx;
     return ssl;
@@ -2216,11 +2409,11 @@ static SSL *zap_tls_handshake_over_fd(const char *hz, int fd, void *pd, int veri
 
 /* Shared body of tls.connect / tls.connect_insecure: dial and wrap in a GC
  * handle built only after the handshake's last park. */
-static void *zap_tls_dial(void *host_, int64_t port, int verify) {
+static void *zap_tls_dial(void *host_, int64_t port, int verify, int64_t deadline_ns) {
     SSL_CTX *ctx = NULL;
     int fd = -1;
     void *pd = NULL;
-    SSL *ssl = zap_tls_dial_raw(host_, port, verify, &ctx, &fd, &pd);
+    SSL *ssl = zap_tls_dial_raw(host_, port, verify, deadline_ns, &ctx, &fd, &pd);
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS;  /* ATOMIC objects are not zeroed; init explicitly. */
     t->fd = fd;
@@ -2230,11 +2423,18 @@ static void *zap_tls_dial(void *host_, int64_t port, int verify) {
     t->timeout_ms = 0;
     t->ssl = ssl;
     t->ctx = ctx;
+    t->pending_accept = 0; /* client dial: handshake already ran */
+    t->handshake_timeout_ms = 0;
+    zap_gc_register_finalizer(t, zap_tls_conn_finalize, NULL); /* #2012 */
     return t;
 }
 
-/* tls.connect(host, port) -> handle. Chain + hostname verification ON. */
-void *zap_tls_connect(void *host_, int64_t port) { return zap_tls_dial(host_, port, 1); }
+/* tls.connect(host, port, timeout_ms) -> handle. Chain + hostname verification
+ * ON. #2010: timeout_ms (0 = none) bounds the TCP connect + TLS handshake. */
+void *zap_tls_connect(void *host_, int64_t port, int64_t timeout_ms) {
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    return zap_tls_dial(host_, port, 1, deadline_ns);
+}
 /* Verified bounded dial: DNS/SNI identity and already-resolved numeric IP are
  * separate. The same absolute budget covers TCP connect and TLS handshake. */
 void *zap_tls_connect_resolved(void *host_, void *ip_, int64_t port, int64_t deadline_ns) {
@@ -2243,12 +2443,16 @@ void *zap_tls_connect_resolved(void *host_, void *ip_, int64_t port, int64_t dea
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS; t->fd = fd; t->pd = pd;
     t->read_timeout_ms = 0; t->read_deadline_ms = 0; t->timeout_ms = 0; t->ssl = ssl; t->ctx = ctx;
+    t->pending_accept = 0; t->handshake_timeout_ms = 0; /* client dial */
+    zap_gc_register_finalizer(t, zap_tls_conn_finalize, NULL); /* #2012 */
     return t;
 }
 
 /* tls.connect_insecure(host, port) -> handle. Verification OFF (explicit opt-in;
  * never the default). Documented as unsafe. */
-void *zap_tls_connect_insecure(void *host_, int64_t port) { return zap_tls_dial(host_, port, 0); }
+void *zap_tls_connect_insecure(void *host_, int64_t port) {
+    return zap_tls_dial(host_, port, 0, 0);
+}
 
 /* ---- TLS client contexts (ticket #560, D-0144) ---------------------------- *
  * A per-connection, isolated TLS client configuration mirroring Python's
@@ -2313,6 +2517,11 @@ static SSL_CTX *zap_tls_new_client_ctx(int load_system) {
         return NULL;
     }
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    /* #2015: create_default_context (load_system) adopts CPython 3.13's stricter
+     * defaults; a bare tls.SSLContext() (load_system == 0) keeps OpenSSL's. */
+    if (load_system) {
+        zap_tls_ctx_strict_verify(ctx);
+    }
     return ctx;
 }
 
@@ -2346,20 +2555,64 @@ void *zap_tls_ssl_context(void) {
     return zap_tls_wrap_ctx(ctx);
 }
 
-/* Raise a tls error carrying the top OpenSSL error-queue string, prefixed with
- * `what`. Used by the context loaders so a bad PEM / mismatched key is a clear,
- * catchable failure rather than a silent misconfiguration. */
+/* #2014 (epic #2031): raise a tls error carrying the top OpenSSL error-queue
+ * string, prefixed with `what`, as a catchable `tls.SSLError` (⊂ OSError). Used
+ * by the context loaders so a bad PEM / mismatched key is a clear, typed failure
+ * (CPython's ssl.SSLError) rather than a silent misconfiguration or a bare
+ * Exception. The OpenSSL reason string is attached in the `os_strerror` slot
+ * (surfaced as `e.reason`). */
 static void zap_tls_ssl_panic(const char *what) {
     char msg[384];
+    void *description = NULL;
     unsigned long e = ERR_get_error();
     if (e) {
         char b[256];
         ERR_error_string_n(e, b, sizeof b);
         snprintf(msg, sizeof msg, "%s: %s", what, b);
+        description = zap_str_new(b, (int64_t)strlen(b));
     } else {
         snprintf(msg, sizeof msg, "%s", what);
     }
-    zap_net_panic(msg);
+    ZapException *exc = (ZapException *)zap_exception_new(
+        ZAP_EXC_SSL_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    exc->os_strerror = description;
+    zap_raise(exc);
+}
+
+/* #2014: a certificate / key / CA path that does not exist raises
+ * `FileNotFoundError` (CPython parity: a missing file is a FileNotFoundError, not
+ * an SSLError), carrying the OS errno. Called by the loaders before handing the
+ * path to OpenSSL, which would otherwise report a generic PEM error. `label`
+ * names the argument in the message; an empty / absent argument is skipped. The
+ * temporary C string is freed BEFORE the raise (the raise longjmps), so no
+ * allocation leaks on the error path. Existence is probed with `fopen` (portable
+ * and always in scope, unlike `access`/`F_OK` in an isolated test harness): a
+ * hashed-cert *directory* (capath) opens non-NULL on POSIX, so only a genuine
+ * ENOENT is treated as missing. */
+static void zap_tls_require_file(const ZapStr *s, const char *label) {
+    if (!s || s->len <= 0) {
+        return;
+    }
+    char *path = zap_net_dupz(s);
+    if (!path) {
+        return; /* OOM is reported by the real load that follows */
+    }
+    errno = 0;
+    FILE *probe = fopen(path, "rb");
+    int missing = (probe == NULL && errno == ENOENT);
+    if (probe) {
+        fclose(probe);
+    }
+    if (missing) {
+        char msg[512];
+        snprintf(msg, sizeof msg, "tls: %s: no such file: %.400s", label, path);
+        free(path);
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_FILE_NOT_FOUND_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+        exc->os_errno = ENOENT;
+        zap_raise(exc);
+    }
+    free(path);
 }
 
 /* tls.load_verify_locations(ctx, cafile, capath). Additively add CA trust to the
@@ -2379,6 +2632,10 @@ void zap_tls_load_verify_locations(void *ctx_, void *cafile_, void *capath_) {
                                     sizeof("tls: load_verify_locations requires cafile or capath") - 1));
         return;
     }
+    /* #2014: a missing CA file / directory is a FileNotFoundError, not an
+     * SSLError (checked before OpenSSL sees the path). */
+    zap_tls_require_file(caf, "load_verify_locations cafile");
+    zap_tls_require_file(cap, "load_verify_locations capath");
     char *cafile = have_file ? zap_net_dupz(caf) : NULL;
     char *capath = have_path ? zap_net_dupz(cap) : NULL;
     if ((have_file && !cafile) || (have_path && !capath)) {
@@ -2409,6 +2666,9 @@ void zap_tls_load_cert_chain(void *ctx_, void *certfile_, void *keyfile_) {
                                     sizeof("tls: load_cert_chain requires a certfile") - 1));
         return;
     }
+    /* #2014: a missing cert / key file is a FileNotFoundError, not an SSLError. */
+    zap_tls_require_file(cf, "load_cert_chain certfile");
+    zap_tls_require_file(kf, "load_cert_chain keyfile");
     char *certfile = zap_net_dupz(cf);
     char *keyfile = (kf && kf->len > 0) ? zap_net_dupz(kf) : NULL;
     if (!certfile || ((kf && kf->len > 0) && !keyfile)) {
@@ -2446,7 +2706,7 @@ void zap_tls_load_cert_chain(void *ctx_, void *certfile_, void *keyfile_) {
  * own ref on the context's SSL_CTX (balanced by tls.close_conn), so it outlives
  * the context. On any failure the borrowed ref is released and the socket torn
  * down inside the shared dial path. */
-void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port) {
+void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port, int64_t timeout_ms) {
     ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
     if (!c->ctx) {
         zap_net_panic("tls: connect: context is not initialized");
@@ -2457,8 +2717,11 @@ void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port) {
     void *pd = NULL;
     /* verify=1 => SSL_set1_host(host) is applied; the context carries the trust
      * roots and verify mode. The dial takes exactly one up_ref on c->ctx after
-     * the socket is up and frees it on any failure. */
-    SSL *ssl = zap_tls_dial_raw_impl(host_, NULL, port, 1, 0, c->ctx, &ectx, &fd, &pd, NULL, 0);
+     * the socket is up and frees it on any failure. #2010: timeout_ms (0 = none)
+     * bounds the TCP connect + handshake. */
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    SSL *ssl = zap_tls_dial_raw_impl(host_, NULL, port, 1, deadline_ns, c->ctx, &ectx, &fd, &pd,
+                                     NULL, 0);
     ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
     t->kind = ZAP_CONN_TLS; /* ATOMIC objects are not zeroed; init explicitly. */
     t->fd = fd;
@@ -2468,6 +2731,8 @@ void *zap_tls_connect_ctx(void *ctx_, void *host_, int64_t port) {
     t->timeout_ms = 0;
     t->ssl = ssl;
     t->ctx = ectx; /* the connection's own up-ref; close_conn's SSL_CTX_free balances it. */
+    t->pending_accept = 0; t->handshake_timeout_ms = 0; /* client dial */
+    zap_gc_register_finalizer(t, zap_tls_conn_finalize, NULL); /* #2012 */
     return t;
 }
 
@@ -2485,6 +2750,7 @@ static int zap_tls_write_all(SSL *ssl, int fd, void *pd, const char *data, size_
         if (chunk > (1u << 20)) {
             chunk = 1u << 20; /* keep within SSL_write's int count */
         }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         int r = SSL_write(ssl, data + off, (int)chunk);
         if (r > 0) {
             off += (size_t)r;
@@ -2512,11 +2778,44 @@ static void zap_tls_require_tls(const void *c_) {
     }
 }
 
+/* #2017: after SSL_read returns <= 0 with a non-WANT error, decide whether it is
+ * END OF STREAM to report as an empty read (CPython's default
+ * suppress_ragged_eofs=True) or a genuine failure to RAISE. A clean close
+ * (SSL_ERROR_ZERO_RETURN = close_notify) and an UNCLEAN close (the peer shut TCP
+ * without close_notify) are end of stream; a received fatal TLS alert or any
+ * other protocol error is NOT — so e.g. a server rejecting the client
+ * certificate (a certificate_required alert that, in TLS 1.3, surfaces on the
+ * first read after a client-side handshake success) raises rather than looking
+ * like an empty read. On OpenSSL 3.0 an unclean EOF is SSL_ERROR_SSL with reason
+ * SSL_R_UNEXPECTED_EOF_WHILE_READING; on 1.1.1 it is SSL_ERROR_SYSCALL with no
+ * TLS alert queued. The caller clears the error queue before the op (#2009), so
+ * ERR_peek_error reflects only this op. Returns 1 for end of stream, 0 to raise.
+ * NOTE: `SSL_read` returning 0 is deliberately NOT treated as EOF on its own — a
+ * fatal alert can also return 0, and conflating them swallowed an mTLS rejection
+ * (collector/timing-dependent, caught on the gc-boehm leg). */
+static int zap_tls_read_is_eof(int ssl_err) {
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+        return 1;
+    }
+    if (ssl_err == SSL_ERROR_SYSCALL) {
+        return ERR_peek_error() == 0; /* transport EOF with no TLS alert (1.1.1) */
+    }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    if (ssl_err == SSL_ERROR_SSL &&
+        ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+        return 1; /* OpenSSL 3.0 unclean EOF */
+    }
+#endif
+    return 0; /* fatal alert / protocol error -> raise */
+}
+
 /* tls.send(conn, data) -> int64 plaintext bytes written. Payload copied to
  * malloc scratch first so no GC pointer is held across the write parks. */
 int64_t zap_tls_send(void *t_, void *data_) {
     zap_tls_require_tls(t_); /* #1978: refuse a plain net handle (would read SSL* OOB) */
     ZapTls *t = (ZapTls *)t_;
+    zap_tls_require_open(t, "send"); /* #2012: closed conn -> OSError(EBADF), not SSL_write(NULL) */
+    zap_tls_require_handshake(t); /* #2010: run a deferred server handshake first */
     int fd = t->fd;
     void *pd = t->pd;
     SSL *ssl = t->ssl;
@@ -2547,6 +2846,8 @@ int64_t zap_tls_send(void *t_, void *data_) {
 void *zap_tls_recv(void *t_, int64_t n) {
     zap_tls_require_tls(t_); /* #1978: refuse a plain net handle (would read SSL* OOB) */
     ZapTls *t = (ZapTls *)t_;
+    zap_tls_require_open(t, "recv"); /* #2012: closed conn -> OSError(EBADF), not SSL_read(NULL) */
+    zap_tls_require_handshake(t); /* #2010: run a deferred server handshake first */
     int fd = t->fd;
     void *pd = t->pd;
     SSL *ssl = t->ssl;
@@ -2562,7 +2863,16 @@ void *zap_tls_recv(void *t_, int64_t n) {
     int64_t timeout_ms = zap_net_timeout_min(t->read_timeout_ms, t->timeout_ms);
     int64_t whole_deadline_ns =
         (t->read_deadline_ms > 0) ? zap_deadline_after_ms(t->read_deadline_ms) : 0;
-    if (n <= 0) {
+    if (n < 0) {
+        /* #2017: a negative size is a ValueError (CPython recv(-1)), not a silent
+         * empty read. recv(c, 0) returns an empty str, as CPython's recv(0). */
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_str_new("tls: recv size must be non-negative",
+                        sizeof("tls: recv size must be non-negative") - 1));
+        return NULL;
+    }
+    if (n == 0) {
         return zap_str_new("", 0);
     }
     if (n > (1 << 30)) {
@@ -2579,6 +2889,7 @@ void *zap_tls_recv(void *t_, int64_t n) {
     for (;;) {
         int status = zap_io_status(pd, whole_deadline_ns);
         if (status) { free(buf); zap_io_panic(status, "tls: recv failed"); return NULL; }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         int r = SSL_read(ssl, buf, (int)n);
         if (r > 0) {
             got = r;
@@ -2599,8 +2910,10 @@ void *zap_tls_recv(void *t_, int64_t n) {
             }
             continue; /* parked -> ready, retry SSL_read */
         }
-        if (e == SSL_ERROR_ZERO_RETURN) {
-            got = 0; /* clean TLS shutdown -> EOF */
+        /* #2017: a clean close (close_notify) or an unclean TCP EOF reads as ""
+         * (suppress_ragged_eofs); a fatal TLS alert / protocol error raises. */
+        if (zap_tls_read_is_eof(e)) {
+            got = 0;
             break;
         }
         free(buf);
@@ -2613,6 +2926,81 @@ void *zap_tls_recv(void *t_, int64_t n) {
     return out;
 }
 
+/* #2017: the TLS fill behind the unified net.Reader. One readiness-gated
+ * SSL_read of up to `cap` decrypted bytes into `dst`, parking on WANT_* with the
+ * conn's own read-timeout / deadline budget (as zap_tls_recv). Returns bytes
+ * read (>0), 0 at end of stream — a clean close_notify OR an unclean TCP close
+ * (the suppress_ragged_eofs default) — and raises on a genuine protocol /
+ * syscall error. `conn` is a ZapTls (the reader only reaches here when the
+ * shared kind tag is ZAP_CONN_TLS). Called from zap_net_reader_pull. */
+int64_t zap_tls_reader_fill(void *conn, char *dst, int64_t cap) {
+    ZapTls *t = (ZapTls *)conn;
+    zap_tls_require_open(t, "read");
+    zap_tls_require_handshake(t); /* #2010: run a deferred server handshake first */
+    int fd = t->fd;
+    void *pd = t->pd;
+    SSL *ssl = t->ssl;
+    int64_t timeout_ms = zap_net_timeout_min(t->read_timeout_ms, t->timeout_ms);
+    int64_t whole_deadline_ns =
+        (t->read_deadline_ms > 0) ? zap_deadline_after_ms(t->read_deadline_ms) : 0;
+    if (cap <= 0) {
+        return 0;
+    }
+    if (cap > (1 << 30)) {
+        cap = 1 << 30;
+    }
+    for (;;) {
+        int status = zap_io_status(pd, whole_deadline_ns);
+        if (status) {
+            zap_io_panic(status, "tls: read failed");
+            return 0;
+        }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
+        int r = SSL_read(ssl, dst, (int)cap);
+        if (r > 0) {
+            return (int64_t)r;
+        }
+        int e = SSL_get_error(ssl, r);
+        if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) {
+            int mode = (e == SSL_ERROR_WANT_WRITE) ? ZAP_POLL_WRITE : ZAP_POLL_READ;
+            int p = zap_sock_park2(fd, pd, mode, timeout_ms, whole_deadline_ns);
+            if (p == -2 || p == -3) {
+                zap_io_panic(p, "tls: read failed"); /* deadline -> TimeoutError */
+                return 0;
+            }
+            if (p < 0) {
+                return 0; /* closed under us -> EOF */
+            }
+            continue;
+        }
+        if (zap_tls_read_is_eof(e)) {
+            return 0; /* end of stream (clean or unclean EOF), #2017 */
+        }
+        zap_io_panic(-1, "tls: read failed");
+        return 0;
+    }
+}
+
+/* tls.reader(conn) -> net.Reader (#2017): a buffered reader over a TLS
+ * connection, consumed by net.readline / net.read_exact exactly as a plaintext
+ * net.reader (the "same reader as net"). The reader is the SAME ZapNetReader
+ * (defined in net_http.inc.c); its pull dispatches on the conn kind, so this
+ * just type-checks the handle and builds the reader over the TLS conn. */
+void *zap_tls_reader(void *conn) {
+    zap_tls_require_tls(conn);
+    zap_tls_require_open((const ZapTls *)conn, "reader");
+    ZapNetReader *r = (ZapNetReader *)zap_obj(&zap_desc_reader);
+    r->sock = NULL; /* PRECISE: init the traced field before any GC-triggering call */
+    r->buf = NULL;
+    r->cap = 0;
+    r->start = 0;
+    r->end = 0;
+    r->eof = 0;
+    r->sock = (ZapSock *)conn; /* a ZapTls*, read back via the shared kind tag */
+    zap_gc_register_finalizer(r, zap_net_reader_finalize, NULL);
+    return r;
+}
+
 /* tls.close_conn(conn). Sends a close_notify (best-effort, single pass — does
  * not park for the peer's), frees the OpenSSL session + context and the socket.
  * Idempotent: a second close is a no-op. */
@@ -2620,6 +3008,7 @@ void zap_tls_close(void *t_) {
     zap_tls_require_tls(t_); /* #1978: refuse a plain net handle (use net.close_conn) */
     ZapTls *t = (ZapTls *)t_;
     if (t->ssl) {
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         SSL_shutdown(t->ssl);
         SSL_free(t->ssl); /* BIO_NOCLOSE: does not close the fd */
         t->ssl = NULL;
@@ -2666,6 +3055,24 @@ typedef struct {
 static const ZapTypeDesc zap_desc_tls_listener = {(int64_t)sizeof(ZapTlsListener), ZAP_TD_ATOMIC, 0,
                                                   NULL};
 
+/* #2012: GC finalizer for a ZapTlsListener that was never closed. Idempotent
+ * with tls.close_listener via the fd guard (a listener closed by hand is a no-op
+ * here), so a dropped listener still releases its fd and server-ctx ref. The
+ * underlying GC ZapSock was detached (#2397), so this is the sole owner of fd. */
+static void zap_tls_listener_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapTlsListener *l = (ZapTlsListener *)obj;
+    if (l->fd >= 0) {
+        zap_sock_shutdown(l->fd, l->pd);
+        l->pd = NULL;
+        l->fd = -1;
+    }
+    if (l->ctx) {
+        SSL_CTX_free(l->ctx);
+        l->ctx = NULL;
+    }
+}
+
 /* Build a server SSL_CTX from a PEM certificate(-chain) file and a PEM private
  * key file, both on disk. Floors at TLS 1.2, as the client. Returns NULL on any
  * failure (bad path, malformed PEM, key/cert mismatch); the OpenSSL error queue
@@ -2702,6 +3109,7 @@ static SSL *zap_tls_server_handshake(int cfd, void *cpd, SSL_CTX *ctx) {
     }
     SSL_set_accept_state(ssl);
     for (;;) {
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         int r = SSL_accept(ssl);
         if (r == 1) {
             return ssl;
@@ -2717,6 +3125,10 @@ static SSL *zap_tls_server_handshake(int cfd, void *cpd, SSL_CTX *ctx) {
  * cert+key into a server SSL_CTX, then binds+listens via the shared net path
  * (SO_REUSEADDR; port 0 => OS-assigned ephemeral, read back with tls.port). */
 void *zap_tls_listen(void *host_, int64_t port, void *cert_, void *key_) {
+    /* #2014: a missing server cert / key file is a FileNotFoundError (checked
+     * before the dup / OpenSSL load). */
+    zap_tls_require_file((const ZapStr *)cert_, "listen cert_path");
+    zap_tls_require_file((const ZapStr *)key_, "listen key_path");
     char *cert = zap_net_dupz((const ZapStr *)cert_);
     char *key = zap_net_dupz((const ZapStr *)key_);
     if (!cert || !key) {
@@ -2727,18 +3139,25 @@ void *zap_tls_listen(void *host_, int64_t port, void *cert_, void *key_) {
     }
     SSL_CTX *ctx = zap_tls_make_server_ctx(cert, key);
     if (!ctx) {
+        /* #2014: a bad / mismatched server cert or key is an SSLError (the PEM
+         * reason is attached as e.reason), not a bare Exception. */
         char saved[384];
+        void *description = NULL;
         unsigned long e = ERR_get_error();
         if (e) {
             char b[256];
             ERR_error_string_n(e, b, sizeof b);
             snprintf(saved, sizeof saved, "tls: listen: loading cert/key failed: %s", b);
+            description = zap_str_new(b, (int64_t)strlen(b));
         } else {
             snprintf(saved, sizeof saved, "tls: listen: loading cert/key failed");
         }
         free(cert);
         free(key);
-        zap_net_panic(saved);
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_SSL_ERROR, zap_str_new(saved, (int64_t)strlen(saved)));
+        exc->os_strerror = description;
+        zap_raise(exc);
         return NULL;
     }
     free(cert);
@@ -2756,6 +3175,7 @@ void *zap_tls_listen(void *host_, int64_t port, void *cert_, void *key_) {
     l->fd = fd;
     l->pd = pd;
     l->ctx = ctx;
+    zap_gc_register_finalizer(l, zap_tls_listener_finalize, NULL); /* #2012 */
     return l;
 }
 
@@ -2767,7 +3187,7 @@ void *zap_tls_listen(void *host_, int64_t port, void *cert_, void *key_) {
  * net contract). fd/pd/ctx are pulled into C locals up front (the GC listener is
  * never touched across a park), and the GC ZapTls is built only after the last
  * handshake park. */
-void *zap_tls_accept(void *l_) {
+void *zap_tls_accept(void *l_, int64_t handshake_timeout_ms) {
     ZapTlsListener *l = (ZapTlsListener *)l_;
     zap_fd_t lfd = l->fd;
     void *lpd = l->pd;
@@ -2792,16 +3212,27 @@ void *zap_tls_accept(void *l_) {
             zap_net_panic("tls: accept failed");
             return NULL;
         }
+        /* #2010: LAZY handshake. Build the server SSL in accept-state but do NOT
+         * run SSL_accept here — the handshake is deferred to the accepted conn's
+         * first send/recv/reader (zap_tls_require_handshake), so one stalled or
+         * silent peer can never block this accept loop or delay other peers. The
+         * handshake result (including a client-cert verification failure) surfaces
+         * to the handler coroutine on first I/O rather than being silently skipped
+         * here, which is also how a server observes handshake failures. */
         zap_sock_make_nonblocking(cfd);
         void *cpd = zap_netpoll_open((int64_t)cfd);
         SSL_CTX_up_ref(ctx); /* the conn's own ref, released by tls.close_conn */
-        SSL *ssl = zap_tls_server_handshake(cfd, cpd, ctx);
-        if (!ssl) {
+        SSL *ssl = SSL_new(ctx);
+        if (!ssl || !zap_tls_set_fd(ssl, cfd)) {
+            if (ssl) {
+                SSL_free(ssl);
+            }
             SSL_CTX_free(ctx); /* undo the up-ref for this failed conn */
             zap_sock_shutdown(cfd, cpd);
-            zap_check_cancel();
-            continue; /* bad handshake — skip this peer, keep accepting */
+            zap_net_panic("tls: accept: SSL setup failed");
+            return NULL;
         }
+        SSL_set_accept_state(ssl);
         ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
         t->kind = ZAP_CONN_TLS; /* ATOMIC objects are not zeroed; init explicitly. */
         t->fd = cfd;
@@ -2811,6 +3242,9 @@ void *zap_tls_accept(void *l_) {
         t->timeout_ms = 0;
         t->ssl = ssl;
         t->ctx = ctx; /* up-ref'd above; close_conn's SSL_CTX_free balances it */
+        t->pending_accept = 1; /* #2010: handshake runs on first I/O */
+        t->handshake_timeout_ms = handshake_timeout_ms;
+        zap_gc_register_finalizer(t, zap_tls_conn_finalize, NULL); /* #2012 */
         return t;
     }
 }
@@ -2819,10 +3253,26 @@ void *zap_tls_accept(void *l_) {
  * `tls.listen(host, 0, ...)` can be discovered. Mirrors net.port. */
 int64_t zap_tls_port(void *l_) {
     ZapTlsListener *l = (ZapTlsListener *)l_;
+    /* #2012: a closed listener raises OSError(EBADF) rather than silently
+     * returning 0 (which a caller cannot tell from a real ephemeral-port race). */
+    if (l->fd < 0) {
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_OS_ERROR,
+            zap_str_new("tls: port on a closed listener",
+                        sizeof("tls: port on a closed listener") - 1));
+        exc->os_errno = EBADF;
+        zap_raise(exc);
+    }
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
     if (getsockname(l->fd, (struct sockaddr *)&ss, &sl) != 0) {
-        return 0;
+        int e = errno;
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_OS_ERROR,
+            zap_str_new("tls: port: getsockname failed",
+                        sizeof("tls: port: getsockname failed") - 1));
+        exc->os_errno = e;
+        zap_raise(exc);
     }
     if (ss.ss_family == AF_INET6) {
         return (int64_t)ntohs(((struct sockaddr_in6 *)&ss)->sin6_port);
@@ -2929,6 +3379,7 @@ static void *zap_tls_test_serve(void *arg) {
         if (ssl) {
             char rb[4096];
             for (;;) {
+                ERR_clear_error(); /* #2009: empty the error queue before the op */
                 int r = SSL_read(ssl, rb, (int)sizeof rb);
                 if (r > 0) {
                     (void)zap_tls_write_all(ssl, cfd, cpd, rb, (size_t)r);
@@ -2938,6 +3389,7 @@ static void *zap_tls_test_serve(void *arg) {
                     break;
                 }
             }
+            ERR_clear_error(); /* #2009: empty the error queue before the op */
             SSL_shutdown(ssl);
             SSL_free(ssl);
         }
@@ -3028,6 +3480,7 @@ static void *zap_tls_test_serve_mtls(void *arg) {
         }
         char rb[4096];
         for (;;) {
+            ERR_clear_error(); /* #2009: empty the error queue before the op */
             int r = SSL_read(ssl, rb, (int)sizeof rb);
             if (r > 0) {
                 (void)zap_tls_write_all(ssl, cfd, cpd, rb, (size_t)r);
@@ -3037,6 +3490,7 @@ static void *zap_tls_test_serve_mtls(void *arg) {
                 break;
             }
         }
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         SSL_shutdown(ssl);
         SSL_free(ssl);
         zap_sock_shutdown(cfd, cpd);
@@ -3474,6 +3928,7 @@ static ssize_t zap_http_tls_fill(ZapDynBuf *b, SSL *ssl, int fd, void *pd, int64
     for (;;) {
         int status = zap_io_status(pd, whole_deadline_ns);
         if (status) return status;
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         int r = SSL_read(ssl, b->buf + b->len, (int)avail);
         if (r > 0) {
             b->len += (size_t)r;
@@ -3531,6 +3986,7 @@ static ssize_t zap_httpconn_fill(ZapHttpConn *c, ZapDynBuf *b) {
 /* Shut down and close the connection (the TLS session + context when present). */
 static void zap_httpconn_close(ZapHttpConn *c) {
     if (c->tls && c->ssl) {
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
         SSL_shutdown(c->ssl);
         SSL_free(c->ssl);
         c->ssl = NULL;
