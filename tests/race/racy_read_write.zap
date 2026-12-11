@@ -19,13 +19,13 @@ int64 counter = 0
 int64 sink = 0
 
 
-def writer(bytes wg, int64 iters):
+def writer(sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         counter = i
     sync.done(wg)
 
 
-def reader(bytes wg, int64 iters):
+def reader(sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         sink = counter
     sync.done(wg)

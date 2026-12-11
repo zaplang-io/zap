@@ -26,7 +26,7 @@ fn cpu_profile_folded_names_hot_function() {
     // intervals elapse) while the profiler samples; ZAP_PROFILE auto-starts at
     // the first spawn and the folded profile is flushed at program exit.
     let src = "\
-def hot_loop(Atomic[int64] c, bytes wg):
+def hot_loop(Atomic[int64] c, sync.WaitGroup wg):
     auto i = 0
     while i < 60000000:
         i = i + 1

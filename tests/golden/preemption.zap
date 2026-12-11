@@ -24,7 +24,7 @@ def spinner(Atomic[bool] done):
             spinning = False
         x = x + 1
 
-def peer(Atomic[int64] counter, bytes wg):
+def peer(Atomic[int64] counter, sync.WaitGroup wg):
     counter.add(1)
     sync.done(wg)
 

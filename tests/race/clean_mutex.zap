@@ -14,7 +14,7 @@
 int64 counter = 0
 
 
-def bump(bytes mu, bytes wg, int64 iters):
+def bump(sync.Mutex mu, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         sync.lock(mu)
         counter = counter + 1

@@ -10,7 +10,7 @@
 # truthfully) makes every increment land exactly once, so the total is
 # `n * iters`; a CAS that lied about success or was not atomic would lose
 # updates. Joined by a WaitGroup; deterministic under both collectors.
-def worker(Atomic[int64] a, bytes wg, int64 iters):
+def worker(Atomic[int64] a, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         auto swapped = False
         while not swapped:

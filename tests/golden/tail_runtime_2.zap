@@ -96,7 +96,7 @@ def c1_main():
 # deterministic while still proving the lock and the join both work (a dropped
 # lock would corrupt the deque and change the count; a broken wait would print
 # before the workers finished).
-def worker(bytes mu, deque[int64] d, bytes wg, int64 iters):
+def worker(sync.Mutex mu, deque[int64] d, sync.WaitGroup wg, int64 iters):
     auto i = 0
     while i < iters:
         sync.lock(mu)

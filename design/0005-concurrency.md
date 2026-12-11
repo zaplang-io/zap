@@ -239,12 +239,14 @@ These are **standard-library types** (in a `sync` module), not keywords.
 import sync
 
 auto mu = sync.Mutex()
-with mu.lock():              # context manager (D-0027) — released on block exit,
+with mu:                     # context manager (D-0027) — released on block exit,
     counter += 1            # even on exception
 
 auto rw = sync.RWMutex()
-with rw.rlock():  v = cache[k]     # shared read
-with rw.wlock():  cache[k] = v     # exclusive write
+with rw.rlock():
+    v = cache[k]             # shared read
+with rw.wlock():
+    cache[k] = v             # exclusive write
 
 auto once = sync.Once()
 once.do(init)                # init runs exactly once across all coroutines
@@ -268,19 +270,18 @@ Inside the worker, `with wg.tracked():` (a context manager wrapping
 decrements the group.
 Results come back over `results`, per the D-0032 pattern.
 
-**Atomics** provide lock-free single-word operations with explicit ordering:
+**Atomics** provide sequentially consistent lock-free single-word operations:
 
 ```python
 auto n = sync.Atomic[int64](0)
-n.add(1)                     # seq-cst by default
-auto cur = n.load(order=sync.Acquire)
-n.store(cur + 1, order=sync.Release)
-auto swapped = n.compare_exchange(expected, desired)
+n.add(1)
+auto cur = n.load()
+n.store(cur + 1)
+auto swapped = n.compare_and_swap(expected, desired)
 ```
 
-The default ordering is **sequentially consistent**; `Acquire`, `Release`,
-`AcqRel`, and `Relaxed` are available for experts and map to the LLVM atomic
-orderings.
+Both prelude `Atomic[T]` and module-qualified `sync.Atomic[T]` name the same
+type. The operations use sequential consistency.
 
 Prefer `Mutex`/channels; reach for `Atomic` only for counters, flags, and
 lock-free structures.
@@ -393,6 +394,10 @@ coroutine:
   wakes a wait in its own body — not only the coroutine's spawn scope (I#1398).
   Only a sleep on a native thread (`main`) keeps the blocking, non-cancellable
   path (nothing to free, nothing to cancel);
+- blocking synchronization calls on mutexes, reentrant mutexes, WaitGroups,
+  Once, events, semaphores and conditions, and `threading.Thread.join`. Timed
+  waits observe both their own timeout and the scope deadline. A cancelled
+  condition wait reacquires its lock at the original depth before unwinding;
 - entering or leaving a nested `scope:`;
 - an explicit `checkpoint()` call in long CPU-bound loops.
 

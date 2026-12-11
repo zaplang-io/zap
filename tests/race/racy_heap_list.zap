@@ -17,7 +17,7 @@
 #   $ zap run --race tests/race/racy_heap_list.zap
 #   -> a data-race report for a `shared heap location` (`list element`); non-zero
 #      exit. Without `--race` it compiles and runs (nondeterministic total).
-def bump(list[int64] shared, bytes wg, int64 iters):
+def bump(list[int64] shared, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         shared[0] = shared[0] + 1
     sync.done(wg)

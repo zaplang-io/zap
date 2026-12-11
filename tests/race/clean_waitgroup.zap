@@ -18,12 +18,12 @@ int64 shared = 0
 int64 result = 0
 
 
-def worker(bytes wg_inner):
+def worker(sync.WaitGroup wg_inner):
     shared = 77
     sync.done(wg_inner)
 
 
-def collector(bytes wg_inner, bytes wg_outer):
+def collector(sync.WaitGroup wg_inner, sync.WaitGroup wg_outer):
     sync.wait(wg_inner)
     result = shared
     sync.done(wg_outer)

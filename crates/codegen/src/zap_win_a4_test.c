@@ -93,6 +93,18 @@ extern void zap_spawn(void *fn, void *arg);
 extern void zap_chan_send_i64(void *ch, int64_t v);
 extern int64_t zap_chan_recv_i64(void *ch);
 extern void zap_rt_join_all(void);
+extern void *zap_waitgroup_new(void);
+extern void zap_waitgroup_add(void *wg, int64_t count);
+extern int64_t zap_waitgroup_wait_timeout(void *wg, double seconds);
+extern void *zap_once_new(void);
+extern int64_t zap_once_begin(void *once);
+extern void zap_once_abort(void *once);
+extern void zap_once_end(void *once);
+extern void *zap_rwmutex_new(void);
+extern void zap_rwmutex_rlock(void *rw);
+extern void zap_rwmutex_runlock(void *rw);
+extern void zap_rwmutex_wlock(void *rw);
+extern void zap_rwmutex_wunlock(void *rw);
 extern void *zap_event_new(void);
 extern void zap_event_set(void *event);
 extern int64_t zap_event_wait_timeout(void *event, double seconds);
@@ -358,6 +370,28 @@ int main(void) {
     CHECK(draw >= 0.0 && draw < 1.0 &&
               zap_str_len(zap_random_randbytes(sysrng, 65537)) == 65537,
           "T12 SystemRandom draws from BCrypt across multiple blocks");
+
+    /* T13 synchronization ABI on both Windows collectors. */
+    void *wg = zap_waitgroup_new();
+    zap_waitgroup_add(wg, 1);
+    CHECK(!zap_waitgroup_wait_timeout(wg, 0.005), "T13 native WaitGroup wait expires");
+    zap_waitgroup_add(wg, -1);
+    CHECK(zap_waitgroup_wait_timeout(wg, 0), "T13 drained WaitGroup is reusable");
+    void *once = zap_once_new();
+    CHECK(zap_once_begin(once), "T13 fresh Once elects an initializer");
+    zap_once_abort(once);
+    CHECK(zap_once_begin(once), "T13 aborted Once can retry");
+    zap_once_end(once);
+    CHECK(!zap_once_begin(once), "T13 completed Once elects no new initializer");
+
+    void *rw = zap_rwmutex_new();
+    zap_rwmutex_rlock(rw);
+    zap_rwmutex_rlock(rw);
+    zap_rwmutex_runlock(rw);
+    zap_rwmutex_runlock(rw);
+    zap_rwmutex_wlock(rw);
+    zap_rwmutex_wunlock(rw);
+    puts("ok   - T13 RWMutex admits shared readers and a subsequent writer");
 
     zap_rt_join_all();
 

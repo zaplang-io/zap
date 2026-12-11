@@ -16,7 +16,7 @@ import concurrent
 # Counter is passed by reference (a heap struct), so all four workers hit the
 # same cell. Deterministic under both collectors; no heap-byte assertions.
 
-def c0_worker(Counter c, bytes wg, int64 iters):
+def c0_worker(Counter c, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         c.add(1)
     sync.done(wg)
@@ -66,7 +66,7 @@ def c1_main():
 # exact final count and a full read-back prove no lost or corrupted entries under
 # both collectors and the preemptive scheduler. No heap-byte assertions.
 
-def c2_worker(ConcurrentMap[int64, int64] m, bytes wg, int64 base, int64 cnt):
+def c2_worker(ConcurrentMap[int64, int64] m, sync.WaitGroup wg, int64 base, int64 cnt):
     int64 i = 0
     while i < cnt:
         m.put(base + i, (base + i) * 2)
@@ -124,7 +124,7 @@ def c3_b2i(bool x) -> int64:
         return 1
     return 0
 
-def c3_producer(Queue[int64] q, bytes wg, int64 base, int64 reps):
+def c3_producer(Queue[int64] q, sync.WaitGroup wg, int64 base, int64 reps):
     for i in range(0, reps):
         q.push(base + i)
         if i % 500 == 0:
@@ -210,7 +210,7 @@ def c4_main():
 # indivisible under both collectors and the preemptive scheduler. Pop order
 # varies, but the sum is invariant. No heap-byte assertions.
 
-def pusher(ConcurrentStack[int64] st, bytes wg, int64 base, int64 cnt):
+def pusher(ConcurrentStack[int64] st, sync.WaitGroup wg, int64 base, int64 cnt):
     int64 i = 0
     while i < cnt:
         st.push(base + i)

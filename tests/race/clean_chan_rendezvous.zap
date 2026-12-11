@@ -19,13 +19,13 @@ int64 shared = 0
 int64 result = 0
 
 
-def producer(channel[int64] ch, bytes wg):
+def producer(channel[int64] ch, sync.WaitGroup wg):
     shared = 42
     ch <- 1
     sync.done(wg)
 
 
-def consumer(channel[int64] ch, bytes wg):
+def consumer(channel[int64] ch, sync.WaitGroup wg):
     auto tok = <-ch
     result = shared + tok
     sync.done(wg)

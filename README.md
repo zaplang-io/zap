@@ -33,6 +33,12 @@ transforms over numeric arrays with PocketFFT, along with frequency bins and
 frequency shifts. Axis selection, crop and zero padding, and normalization
 are described in [the numeric array specification](SPEC.md#15-numeric-arrays-d-0011).
 
+Zap's shared-state primitives live in `sync`. For example, `with mutex:`
+acquires a `sync.Mutex()` and releases it on exit. The bundled `queue` module
+provides typed blocking FIFO, LIFO and priority queues. Blocking waits can
+be cancelled by an enclosing `scope`.
+[Sync and queue API](decisions/stdlib/2060-sync-parity.md).
+
 ## Repository layout
 
 ```

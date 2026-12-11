@@ -12,7 +12,7 @@
 # Expected (slice 4):
 #   $ zap run --race tests/race/clean_heap_mutex.zap
 #   -> clean (no race report); prints 100000; exit 0.
-def bump(list[int64] shared, bytes mu, bytes wg, int64 iters):
+def bump(list[int64] shared, sync.Mutex mu, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         sync.lock(mu)
         shared[0] = shared[0] + 1

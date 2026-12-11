@@ -23,6 +23,7 @@ pub fn bundled_source(name: &str) -> Option<&'static str> {
     match name {
         "serde" => Some(include_str!("../stdlib_zap/serde.zap")),
         "buildkit" => Some(include_str!("../stdlib_zap/buildkit.zap")),
+        "queue" => Some(include_str!("../stdlib_zap/queue.zap")),
         _ => None,
     }
 }

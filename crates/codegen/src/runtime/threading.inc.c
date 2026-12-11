@@ -61,11 +61,11 @@ static int threading_check_timeout(double secs, int lock) {
     return 1;
 }
 
-/* A timer is a stack local owned by a parked waiter. The handle lock protects
- * queue membership; the timer lock protects deadline membership and decides
- * who wakes a timed waiter. Both locks are taken in handle -> timer order.
- * The timer service never accesses a handle. Hand-off operations skip any
- * waiter the timer already woke, so a racing expiry cannot consume a permit. */
+/* A stack-local record arbitrates between a handoff, timeout and cancellation.
+ * The handle lock protects its FIFO; the registry lock protects the deadline
+ * and cancellation lists and the outcome. If both locks are needed, acquire
+ * the handle first. Expiry and cancellation only touch the registry lock.
+ * A handoff skips waiters whose outcome is already decided. */
 typedef struct ThreadTimer {
     struct ThreadTimer *next;
     struct ThreadTimer **prev_next;
@@ -73,13 +73,17 @@ typedef struct ThreadTimer {
     pthread_mutex_t *handle_mu;
     Waiter **head, **tail;
     double deadline;
-    int signalled;
+    ThreadWaitResult result;
+    Scope *scope;
+    struct ThreadTimer *cancel_next;
+    struct ThreadTimer **cancel_prev_next;
 } ThreadTimer;
 
 static pthread_mutex_t g_thread_timer_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_thread_timer_cv = PTHREAD_COND_INITIALIZER;
 static pthread_t g_thread_timer_thread;
 static ThreadTimer *g_thread_timers;
+static ThreadTimer *g_thread_cancel_waits;
 static int g_thread_timer_started;
 static int g_thread_timer_stopped;
 
@@ -107,20 +111,44 @@ static void thread_timer_add(ThreadTimer *timer) {
     }
 }
 
-/* Return the first waiter that can still accept a handoff. A successful claim
- * unlinks the timer before the caller publishes state and invokes coready. */
+static void thread_wait_complete(ThreadTimer *wait, ThreadWaitResult result) {
+    wait->result = result;
+    if (wait->prev_next) {
+        thread_timer_remove(wait);
+    }
+    if (wait->cancel_prev_next) {
+        *wait->cancel_prev_next = wait->cancel_next;
+        if (wait->cancel_next) {
+            wait->cancel_next->cancel_prev_next = wait->cancel_prev_next;
+        }
+        wait->cancel_prev_next = NULL;
+    }
+}
+
+static void scope_cancel_sync(Scope *scope) {
+    zap_np_lock(&g_thread_timer_mu);
+    ThreadTimer *wait = g_thread_cancel_waits;
+    while (wait) {
+        ThreadTimer *next = wait->cancel_next;
+        if (scope_contains(scope, wait->scope)) {
+            thread_wait_complete(wait, THREAD_WAIT_CANCELLED);
+            coready(wait->waiter);
+        }
+        wait = next;
+    }
+    zap_np_unlock(&g_thread_timer_mu);
+}
+
+/* Claim a live waiter while the handle is locked. The caller can then
+ * publish ownership or the new predicate before waking it. */
 static Waiter *threading_q_pop(Waiter **head, Waiter **tail) {
     Waiter *w;
     while ((w = q_pop(head, tail)) != NULL) {
-        ThreadTimer *timer = w->thread_timer;
-        if (!timer) {
-            return w;
-        }
+        ThreadTimer *wait = w->thread_timer;
         zap_np_lock(&g_thread_timer_mu);
-        int pending = timer->prev_next != NULL;
+        int pending = wait->result == THREAD_WAIT_PENDING;
         if (pending) {
-            thread_timer_remove(timer);
-            timer->signalled = 1;
+            thread_wait_complete(wait, THREAD_WAIT_READY);
         }
         zap_np_unlock(&g_thread_timer_mu);
         if (pending) {
@@ -133,13 +161,14 @@ static Waiter *threading_q_pop(Waiter **head, Waiter **tail) {
 /* A native timed waiter sleeps on the timer mutex, not the handle
  * mutex. Publish the condition variable predicate under the same mutex. */
 static void threading_coready(Waiter *w) {
-    if (w->thread_timer) {
-        zap_np_lock(&g_thread_timer_mu);
-        coready(w);
-        zap_np_unlock(&g_thread_timer_mu);
-    } else {
-        coready(w);
-    }
+    zap_np_lock(&g_thread_timer_mu);
+    coready(w);
+    zap_np_unlock(&g_thread_timer_mu);
+}
+
+static void sync_wake_observer(Waiter *waiter) {
+    race_release_to_waiter(waiter->g);
+    threading_coready(waiter);
 }
 
 /* The timer service rechecks monotonic time after every wake. Bound each
@@ -175,7 +204,7 @@ static void *thread_timer_main(void *unused) {
             thread_timer_sleep(remaining);
             continue;
         }
-        thread_timer_remove(timer);
+        thread_wait_complete(timer, THREAD_WAIT_EXPIRED);
         coready(timer->waiter);
     }
     pthread_mutex_unlock(&g_thread_timer_mu);
@@ -194,84 +223,88 @@ static void threading_timers_shutdown(void) {
     }
 }
 
-/* Remove `w` from the queue if present (used when a timed waiter gives up). */
-static void q_remove(Waiter **head, Waiter **tail, Waiter *w) {
-    Waiter *prev = NULL, *cur = *head;
-    while (cur) {
-        if (cur == w) {
-            if (prev) {
-                prev->next = cur->next;
-            } else {
-                *head = cur->next;
-            }
-            if (*tail == cur) {
-                *tail = prev;
-            }
-            cur->next = NULL;
-            return;
-        }
-        prev = cur;
-        cur = cur->next;
-    }
-}
-
-/* copark detected stack exhaustion before publishing the parked state.
- * Disarm under the timer mutex before releasing it, then undo queueing. */
+/* copark detected stack exhaustion before publishing the parked state. */
 static void thread_timer_unparked(Waiter *w) {
-    ThreadTimer *timer = w->thread_timer;
-    thread_timer_remove(timer);
+    ThreadTimer *wait = w->thread_timer;
+    thread_wait_complete(wait, THREAD_WAIT_FAILED);
     zap_np_unlock(&g_thread_timer_mu);
-    zap_np_lock(timer->handle_mu);
-    q_remove(timer->head, timer->tail, w);
-    zap_np_unlock(timer->handle_mu);
+    zap_np_lock(wait->handle_mu);
+    scope_q_remove(wait->head, wait->tail, w);
+    zap_np_unlock(wait->handle_mu);
 }
 
-/* Hold the timer mutex until copark switches out, closing the race between
- * arming the timer and parking. copark drops it before leaving the GC blocking
- * region on a native thread. Return with neither mutex held. */
-static int copark_timed(pthread_mutex_t *mu, Waiter **head, Waiter **tail, double secs, void *owner) {
-    if (secs <= 0.0) {
-        zap_np_unlock(mu);
-        return 0;
-    }
+/* Negative seconds denotes an untimed wait. Return with neither lock held.
+ * A condition wait consumes the outcome only after it reacquires its lock. */
+static ThreadWaitResult threading_park(pthread_mutex_t *mu, Waiter **head, Waiter **tail,
+                                       double secs, void *owner, int cancellable) {
+    G *g = cur_m ? cur_m->current : NULL;
+    Scope *scope = cancellable && g ? g->cancel_scope : NULL;
     Waiter w = {.val = (uint64_t)(uintptr_t)owner};
-    ThreadTimer timer = {
-        .waiter = &w,
-        .handle_mu = mu,
-        .head = head,
-        .tail = tail,
-        .deadline = zap_time_monotonic_seconds() + secs,
-    };
-    w.thread_timer = &timer;
+    ThreadTimer wait = {.waiter = &w, .handle_mu = mu, .head = head, .tail = tail,
+                        .scope = scope};
+    w.thread_timer = &wait;
     zap_np_lock(&g_thread_timer_mu);
-    if (g_thread_timer_stopped) {
+    if (scope && g_is_cancelled()) {
         zap_np_unlock(&g_thread_timer_mu);
         zap_np_unlock(mu);
-        return 0;
+        return THREAD_WAIT_CANCELLED;
     }
-    if (!g_thread_timer_started) {
+    if (secs == 0.0 || (secs > 0.0 && g_thread_timer_stopped)) {
+        zap_np_unlock(&g_thread_timer_mu);
+        zap_np_unlock(mu);
+        return THREAD_WAIT_EXPIRED;
+    }
+    if (secs > 0.0 && !g_thread_timer_started) {
         if (zap_gc_pthread_create(&g_thread_timer_thread, NULL, thread_timer_main, NULL) != 0) {
             zap_np_unlock(&g_thread_timer_mu);
             zap_np_unlock(mu);
-            threading_error(ZAP_EXC_RUNTIME_ERROR, "could not start threading timer service");
-            return 0;
+            return THREAD_WAIT_FAILED;
         }
         g_thread_timer_started = 1;
     }
     q_push(head, tail, &w);
-    thread_timer_add(&timer);
+    if (scope) {
+        wait.cancel_next = g_thread_cancel_waits;
+        wait.cancel_prev_next = &g_thread_cancel_waits;
+        if (wait.cancel_next) {
+            wait.cancel_next->cancel_prev_next = &wait.cancel_next;
+        }
+        g_thread_cancel_waits = &wait;
+    }
+    if (secs > 0.0) {
+        wait.deadline = zap_time_monotonic_seconds() + secs;
+        thread_timer_add(&wait);
+    }
+    if (g) {
+        g->park_reason = "synchronization";
+    }
+    /* Keep the registry locked until the scheduler publishes the parked G. */
     zap_np_unlock(mu);
     copark_impl(&g_thread_timer_mu, &w, thread_timer_unparked);
-
     if (!w.g) {
         pthread_cond_destroy(&w.cv);
     }
-    if (!timer.signalled) {
+    if (wait.result != THREAD_WAIT_READY) {
         zap_np_lock(mu);
-        q_remove(head, tail, &w);
+        scope_q_remove(head, tail, &w);
         zap_np_unlock(mu);
     }
-    return timer.signalled;
+    return wait.result;
+}
+
+static int threading_wait_ready(ThreadWaitResult result) {
+    if (result == THREAD_WAIT_CANCELLED) {
+        zap_raise(cancelled_exc());
+    }
+    if (result == THREAD_WAIT_FAILED) {
+        threading_error(ZAP_EXC_RUNTIME_ERROR, "could not start synchronization timer");
+    }
+    return result == THREAD_WAIT_READY;
+}
+
+static int copark_timed(pthread_mutex_t *mu, Waiter **head, Waiter **tail,
+                        double secs, void *owner) {
+    return threading_wait_ready(threading_park(mu, head, tail, fmax(secs, 0.0), owner, 1));
 }
 
 /* ---- Thread lifecycle and active registry ------------------------------- */
@@ -337,6 +370,7 @@ void *zap_thread_new(int64_t daemon) {
     memset(t, 0, sizeof(*t));
     pthread_mutex_init(&t->mu, NULL);
     t->daemon = daemon != 0;
+    race_sync_reset(t);
     return t;
 }
 
@@ -586,6 +620,7 @@ static int thread_check_join(ZapThread *t) {
 void zap_thread_finish(void *tp) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
+    zap_race_mutex_release(t);
     t->done = 1;
     int daemon = t->daemon;
     zap_np_lock(&g_thread_registry_mu);
@@ -616,22 +651,25 @@ void zap_thread_finish(void *tp) {
 }
 
 void zap_thread_join(void *tp) {
+    zap_check_cancel();
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
     if (!thread_check_join(t)) {
         return;
     }
     if (t->done) {
+        zap_race_mutex_acquire(t);
         zap_np_unlock(&t->mu);
         return;
     }
-    Waiter w = {0};
-    q_push(&t->wq_head, &t->wq_tail, &w);
-    copark(&t->mu, &w); /* releases t->mu; woken by zap_thread_finish */
+    if (threading_wait_ready(threading_park(&t->mu, &t->wq_head, &t->wq_tail, -1.0, NULL, 1))) {
+        zap_race_mutex_acquire(t);
+    }
 }
 
 /* Join with a timeout (seconds). 1 if the thread finished, 0 on timeout. */
 int64_t zap_thread_join_timeout(void *tp, double secs) {
+    zap_check_cancel();
     if (!threading_check_timeout(secs, 0)) {
         return 0;
     }
@@ -641,10 +679,15 @@ int64_t zap_thread_join_timeout(void *tp, double secs) {
         return 0;
     }
     if (t->done) {
+        zap_race_mutex_acquire(t);
         zap_np_unlock(&t->mu);
         return 1;
     }
-    return copark_timed(&t->mu, &t->wq_head, &t->wq_tail, secs, NULL);
+    int joined = copark_timed(&t->mu, &t->wq_head, &t->wq_tail, secs, NULL);
+    if (joined) {
+        zap_race_mutex_acquire(t);
+    }
+    return joined;
 }
 
 int64_t zap_thread_is_alive(void *tp) {
@@ -667,6 +710,7 @@ void zap_thread_lock_release(void *mp) {
  * timeout that races the handoff still returns "acquired" rather than losing the
  * lock. */
 int64_t zap_mutex_lock_timeout(void *mp, double secs) {
+    zap_check_cancel();
     if (!threading_check_timeout(secs, 1)) {
         return 0;
     }
@@ -713,12 +757,13 @@ static const ZapTypeDesc zap_desc_rlock = {(int64_t)sizeof(ZapRLock), ZAP_TD_ATO
 
 /* Reserved `owner` value during an unlock->wake handoff: the lock is not free
  * (racers, including the just-released holder, must park) but not yet claimed by
- * the woken waiter, which overwrites it with its own id. Never a real id (G
- * pointers are heap addresses; a thread id is never 1). */
+ * the woken waiter, which overwrites it with its own id. Aligned G pointers
+ * and tagged non-null TLS addresses are both distinct from 1. */
 #define ZAP_RLOCK_HANDOFF ((void *)(uintptr_t)1)
 
 static void rlock_init(ZapRLock *r) {
     pthread_mutex_init(&r->mu, NULL);
+    race_sync_reset(r);
     r->owner = NULL;
     r->count = 0;
     r->wq_head = r->wq_tail = NULL;
@@ -730,7 +775,10 @@ void *zap_rlock_new(void) {
     return r;
 }
 
-static void rlock_acquire_depth(ZapRLock *r, int64_t depth) {
+static void rlock_acquire_depth(ZapRLock *r, int64_t depth, int cancellable) {
+    if (cancellable) {
+        zap_check_cancel();
+    }
     void *self = thr_self_id();
     zap_np_lock(&r->mu);
     if (r->owner == self) {
@@ -739,23 +787,26 @@ static void rlock_acquire_depth(ZapRLock *r, int64_t depth) {
         return;
     }
     if (r->owner == NULL) {
+        zap_race_mutex_acquire(r);
         r->owner = self;
         r->count = depth;
         zap_np_unlock(&r->mu);
         return;
     }
-    Waiter w = {0};
-    q_push(&r->wq_head, &r->wq_tail, &w);
-    copark(&r->mu, &w);
+    if (!threading_wait_ready(threading_park(&r->mu, &r->wq_head, &r->wq_tail,
+                                             -1.0, NULL, cancellable))) {
+        return;
+    }
     /* Woken by a direct handoff from zap_rlock_unlock: owner is the HANDOFF
      * sentinel and count is already 1; claim it by stamping our id. */
     zap_np_lock(&r->mu);
+    zap_race_mutex_acquire(r);
     r->owner = self;
     r->count = depth;
     zap_np_unlock(&r->mu);
 }
 
-void zap_rlock_lock(void *rp) { rlock_acquire_depth((ZapRLock *)rp, 1); }
+void zap_rlock_lock(void *rp) { rlock_acquire_depth((ZapRLock *)rp, 1, 1); }
 
 int64_t zap_rlock_trylock(void *rp) {
     ZapRLock *r = (ZapRLock *)rp;
@@ -766,6 +817,7 @@ int64_t zap_rlock_trylock(void *rp) {
         r->count++;
         got = 1;
     } else if (r->owner == NULL) {
+        zap_race_mutex_acquire(r);
         r->owner = self;
         r->count = 1;
         got = 1;
@@ -775,6 +827,7 @@ int64_t zap_rlock_trylock(void *rp) {
 }
 
 int64_t zap_rlock_lock_timeout(void *rp, double secs) {
+    zap_check_cancel();
     if (!threading_check_timeout(secs, 1)) {
         return 0;
     }
@@ -786,6 +839,9 @@ int64_t zap_rlock_lock_timeout(void *rp, double secs) {
     void *self = thr_self_id();
     zap_np_lock(&r->mu);
     if (r->owner == self || r->owner == NULL) {
+        if (r->owner == NULL) {
+            zap_race_mutex_acquire(r);
+        }
         r->owner = self;
         r->count++;
         zap_np_unlock(&r->mu);
@@ -795,6 +851,7 @@ int64_t zap_rlock_lock_timeout(void *rp, double secs) {
         return 0;
     }
     zap_np_lock(&r->mu);
+    zap_race_mutex_acquire(r);
     r->owner = self;
     zap_np_unlock(&r->mu);
     return 1;
@@ -810,6 +867,7 @@ int64_t zap_thread_rlock_locked(void *rp) {
 
 /* Drop all reentrant acquisitions and hand off to the next acquirer. */
 static void rlock_release_locked(ZapRLock *r) {
+    zap_race_mutex_release(r);
     Waiter *nx = threading_q_pop(&r->wq_head, &r->wq_tail);
     if (nx) {
         r->owner = ZAP_RLOCK_HANDOFF;
@@ -850,16 +908,18 @@ void *zap_event_new(void) {
     pthread_mutex_init(&e->mu, NULL);
     e->is_set = 0;
     e->wq_head = e->wq_tail = NULL;
+    race_sync_reset(e);
     return e;
 }
 
 void zap_event_set(void *ep) {
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
+    zap_race_mutex_release(e);
     e->is_set = 1;
     Waiter *x;
     while ((x = threading_q_pop(&e->wq_head, &e->wq_tail)) != NULL) {
-        threading_coready(x);
+        sync_wake_observer(x);
     }
     zap_np_unlock(&e->mu);
 }
@@ -868,6 +928,7 @@ void zap_event_clear(void *ep) {
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
     e->is_set = 0;
+    race_sync_reset(e);
     zap_np_unlock(&e->mu);
 }
 
@@ -880,24 +941,26 @@ int64_t zap_event_is_set(void *ep) {
 }
 
 void zap_event_wait(void *ep) {
+    zap_check_cancel();
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
     if (e->is_set) {
+        zap_race_mutex_acquire(e);
         zap_np_unlock(&e->mu);
         return;
     }
-    Waiter w = {0};
-    q_push(&e->wq_head, &e->wq_tail, &w);
-    copark(&e->mu, &w);
+    (void)threading_wait_ready(threading_park(&e->mu, &e->wq_head, &e->wq_tail, -1.0, NULL, 1));
 }
 
 int64_t zap_event_wait_timeout(void *ep, double secs) {
+    zap_check_cancel();
     if (!threading_check_timeout(secs, 0)) {
         return 0;
     }
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
     if (e->is_set) {
+        zap_race_mutex_acquire(e);
         zap_np_unlock(&e->mu);
         return 1;
     }
@@ -926,6 +989,7 @@ static void *sem_new(int64_t n, int bounded) {
     s->count = n;
     s->bound = bounded ? n : -1;
     s->wq_head = s->wq_tail = NULL;
+    race_sync_reset(s);
     return s;
 }
 
@@ -933,25 +997,27 @@ void *zap_sem_new(int64_t n) { return sem_new(n, 0); }
 void *zap_bounded_sem_new(int64_t n) { return sem_new(n, 1); }
 
 void zap_sem_acquire(void *sp) {
+    zap_check_cancel();
     ZapSem *s = (ZapSem *)sp;
     zap_np_lock(&s->mu);
     if (s->count > 0) {
+        race_sem_acquire(s);
         s->count--;
         zap_np_unlock(&s->mu);
         return;
     }
-    Waiter w = {0};
-    q_push(&s->wq_head, &s->wq_tail, &w);
-    copark(&s->mu, &w); /* woken by a direct permit handoff */
+    (void)threading_wait_ready(threading_park(&s->mu, &s->wq_head, &s->wq_tail, -1.0, NULL, 1));
 }
 
 int64_t zap_sem_acquire_timeout(void *sp, double secs) {
+    zap_check_cancel();
     if (!threading_check_timeout(secs, 0)) {
         return 0;
     }
     ZapSem *s = (ZapSem *)sp;
     zap_np_lock(&s->mu);
     if (s->count > 0) {
+        race_sem_acquire(s);
         s->count--;
         zap_np_unlock(&s->mu);
         return 1;
@@ -981,9 +1047,10 @@ void zap_sem_release_n(void *sp, int64_t n) {
         if (!w) {
             break;
         }
-        threading_coready(w);
+        sync_wake_observer(w);
         n--;
     }
+    race_sem_release(s, s->count, n);
     s->count += n;
     zap_np_unlock(&s->mu);
 }
@@ -1047,15 +1114,15 @@ static void cond_drop_locked(ZapCond *c, int all) {
     }
 }
 
-static void cond_acquire_depth(ZapCond *c, int64_t depth) {
+static void cond_acquire_depth(ZapCond *c, int64_t depth, int cancellable) {
     if (c->is_plain_lock) {
-        zap_mutex_lock(c->external_lock);
+        mutex_lock(c->external_lock, cancellable);
     } else {
-        rlock_acquire_depth(cond_rlock(c), depth);
+        rlock_acquire_depth(cond_rlock(c), depth, cancellable);
     }
 }
 
-void zap_cond_acquire(void *cp) { cond_acquire_depth((ZapCond *)cp, 1); }
+void zap_cond_acquire(void *cp) { cond_acquire_depth((ZapCond *)cp, 1, 1); }
 
 int64_t zap_cond_acquire_timeout(void *cp, double secs) {
     ZapCond *c = (ZapCond *)cp;
@@ -1091,16 +1158,10 @@ static int cond_wait(ZapCond *c, int timed, double secs) {
     }
     cond_drop_locked(c, 1);
     zap_np_unlock(guard);
-    int signalled = 1;
-    if (timed) {
-        signalled = copark_timed(&c->mu, &c->head, &c->tail, secs, NULL);
-    } else {
-        Waiter w = {0};
-        q_push(&c->head, &c->tail, &w);
-        copark(&c->mu, &w);
-    }
-    cond_acquire_depth(c, depth);
-    return signalled;
+    ThreadWaitResult result = threading_park(&c->mu, &c->head, &c->tail,
+                                             timed ? fmax(secs, 0.0) : -1.0, NULL, 1);
+    cond_acquire_depth(c, depth, 0);
+    return threading_wait_ready(result);
 }
 
 void zap_cond_wait(void *cp) { (void)cond_wait((ZapCond *)cp, 0, 0.0); }
@@ -1128,7 +1189,7 @@ static void cond_notify_n(ZapCond *c, int64_t n, int all) {
         if (!w) {
             break;
         }
-        threading_coready(w);
+        sync_wake_observer(w);
         if (!all) {
             n--;
         }

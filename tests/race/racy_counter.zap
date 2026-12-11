@@ -16,7 +16,7 @@
 int64 counter = 0
 
 
-def bump(bytes wg, int64 iters):
+def bump(sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         counter = counter + 1
     sync.done(wg)

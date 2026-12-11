@@ -19,7 +19,7 @@ struct Cell:
     int64 n
 
 
-def bump(Cell c, bytes wg, int64 iters):
+def bump(Cell c, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         c.n = c.n + 1
     sync.done(wg)

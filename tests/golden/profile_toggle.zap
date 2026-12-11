@@ -9,7 +9,7 @@
 # matches on stderr. ZAP_PROFILE_OUT=/dev/null (profile_toggle.env) keeps the
 # test dir clean. The printed total is the deterministic sentinel; no
 # sample-count/timing assertion (sampling is non-deterministic).
-def busy(Atomic[int64] c, bytes wg):
+def busy(Atomic[int64] c, sync.WaitGroup wg):
     auto i = 0
     while i < 3000000:
         i = i + 1

@@ -18,6 +18,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_mutex_lock", &[p.into()], None);
     cg.declare_rt("zap_mutex_unlock", &[p.into()], None);
     cg.declare_rt("zap_mutex_trylock", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_rwmutex_new", &[], Some(p.into()));
+    cg.declare_rt("zap_rwmutex_rlock", &[p.into()], None);
+    cg.declare_rt("zap_rwmutex_runlock", &[p.into()], None);
+    cg.declare_rt("zap_rwmutex_wlock", &[p.into()], None);
+    cg.declare_rt("zap_rwmutex_wunlock", &[p.into()], None);
     // WaitGroup
     cg.declare_rt("zap_waitgroup_new", &[], Some(p.into()));
     cg.declare_rt("zap_waitgroup_add", &[p.into(), i.into()], None);
@@ -27,9 +32,15 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_once_new", &[], Some(p.into()));
     cg.declare_rt("zap_once_begin", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_once_end", &[p.into()], None);
+    cg.declare_rt("zap_once_abort", &[p.into()], None);
     // I#175 primitives, shared with the `threading` wrapper surface. A timeout
     // is an `f64` (seconds) and the timed waits return an `int64` C boolean.
     let f = cg.ctx.f64_type();
+    cg.declare_rt(
+        "zap_waitgroup_wait_timeout",
+        &[p.into(), f.into()],
+        Some(i.into()),
+    );
     cg.declare_rt(
         "zap_mutex_lock_timeout",
         &[p.into(), f.into()],

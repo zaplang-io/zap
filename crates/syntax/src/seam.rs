@@ -49,6 +49,8 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
     // The lock-free MPSC `Queue[T]` (I#184, D-0078) — built by `new_queue[T]()`.
     ("concurrent", "Queue", "new_queue", "Queue"),
     ("threading", "local", "__threading_local", "ThreadLocal"),
+    ("sync", "Atomic", "Atomic", "Atomic"),
+    ("sync", "AtomicArray", "AtomicArray", "AtomicArray"),
     // The keep-alive HTTP client `http.Client(...)` (#990) — a non-generic
     // prelude struct built by the prelude factory `__http_client(...)`, which
     // creates the connection pool. Same callee-rewrite sugar: `http.Client(...)`
@@ -145,6 +147,35 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
         }
         _ => None,
     }
+}
+
+/// Implementation names for the opaque synchronization types.
+pub fn sync_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "sync.Mutex" => "SyncMutex",
+        "sync.RWMutex" => "SyncRWMutex",
+        "sync.WaitGroup" => "SyncWaitGroup",
+        "sync.Once" => "SyncOnce",
+        "sync.RLock" => "SyncRLock",
+        "sync.Event" => "SyncEvent",
+        "sync.Semaphore" => "SyncSemaphore",
+        "sync.Condition" => "SyncCondition",
+        _ => return None,
+    })
+}
+
+pub fn is_sync_type(name: &str) -> bool {
+    matches!(
+        name,
+        "SyncMutex"
+            | "SyncWaitGroup"
+            | "SyncOnce"
+            | "SyncRLock"
+            | "SyncEvent"
+            | "SyncSemaphore"
+            | "SyncCondition"
+            | "SyncRWMutex"
+    )
 }
 
 /// Opaque logging types nameable in callback signatures and annotations.

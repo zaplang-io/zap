@@ -1398,9 +1398,13 @@ spawn detached metrics_flusher()  # daemon: opts out of all scopes (D-0044)
 
 - **Channels (D-0031):** unbuffered by default; `(capacity)` makes it buffered;
   `close`, comma-ok receive, and `select` for multiplexing.
-- **Sync primitives (D-0032):** `Mutex`, `RWMutex`, `WaitGroup`, atomics, `Once`.
-  `WaitGroup` is the primary way to wait for `spawn`ed coroutines (results come
-  back over channels).
+- **Sync primitives (D-0032):** `Mutex`, `RLock`, `RWMutex`, `WaitGroup`,
+  `Once`, `Event`, `Semaphore`, `Condition` and atomics. Lock guards release
+  on block exit. WaitGroup can join fire-and-forget coroutines and supports
+  timed waits in seconds.
+- **Blocking queues:** the bundled `queue` module offers typed FIFO, LIFO
+  and priority queues with deadlines, task completion and shutdown. See the
+  [sync and queue decisions](decisions/stdlib/2060-sync-parity.md).
 - **Cancellation (D-0033; surface D-0044):** structured concurrency — a `scope:`
   block owns the coroutines spawned inside it and joins them at the dedent; a
   child failure cancels siblings and re-raises (an aggregate `ExceptionGroup` if
@@ -1409,7 +1413,7 @@ spawn detached metrics_flusher()  # daemon: opts out of all scopes (D-0044)
   **nonnegative integer number of milliseconds** — no unit suffix and no `Duration`
   type (`_` digit separators are allowed, e.g. `timeout=30_000`); a negative value
   raises `ValueError`, and zero cancels immediately. At expiry, cancellation reaches
-  owned children (including nested scopes and parked channel operations);
+  owned children (including nested scopes and parked channel and synchronization waits);
   `finally`/`with` run and the scope awaits them. After draining, the scope raises
   **`ScopeTimeout`** to its caller — an `Exception` subtype carrying the deadline and
   the complete set of coroutines still outstanding at the deadline (each by name and

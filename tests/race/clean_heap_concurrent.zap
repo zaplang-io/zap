@@ -15,7 +15,7 @@
 import concurrent
 
 
-def bump(Counter c, bytes wg, int64 iters):
+def bump(Counter c, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         c.add(1)
     sync.done(wg)

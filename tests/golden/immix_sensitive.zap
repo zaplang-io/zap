@@ -64,13 +64,13 @@ def c0_main():
 # deterministic regardless of scheduling. No heap-byte assertions; identical under
 # the moving Immix collector and non-moving Boehm.
 
-def sleeper(Atomic[int64] c, bytes wg):
+def sleeper(Atomic[int64] c, sync.WaitGroup wg):
     time.sleep_for(time.micros(300))
     auto junk = [1, 2, 3]  # a little heap churn to feed the collector
     c.add(1)
     sync.done(wg)
 
-def locker(bytes mu, Atomic[int64] c, bytes wg):
+def locker(sync.Mutex mu, Atomic[int64] c, sync.WaitGroup wg):
     sync.lock(mu)
     time.sleep_for(time.micros(100))  # hold the lock across a blocking sleep
     c.add(1)

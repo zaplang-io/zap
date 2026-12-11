@@ -15,7 +15,7 @@ def b2i(bool x) -> int64:
         return 1
     return 0
 
-def producer(Queue[int64] q, bytes wg, int64 base, int64 reps):
+def producer(Queue[int64] q, sync.WaitGroup wg, int64 base, int64 reps):
     for i in range(0, reps):
         q.push(base + i)
     sync.done(wg)

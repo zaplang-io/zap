@@ -8,7 +8,7 @@
 # samples the profiler happened to take); the harness also checks that stderr
 # carries the profiler's end-of-run banner. There is NO sample-count or timing
 # assertion — sampling is non-deterministic, exactly like the GC goldens.
-def busy(Atomic[int64] c, bytes wg):
+def busy(Atomic[int64] c, sync.WaitGroup wg):
     auto i = 0
     while i < 3000000:
         i = i + 1

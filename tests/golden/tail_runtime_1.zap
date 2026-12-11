@@ -349,7 +349,7 @@ def c9_main():
 # appears if the pin/park/resume/unpin/rejoin cycle is correct; green under both
 # collectors (the dedicated M participates in GC like any worker).
 
-def pinned(channel[int64] ch, Atomic[int64] out, bytes wg):
+def pinned(channel[int64] ch, Atomic[int64] out, sync.WaitGroup wg):
     runtime.lock_os_thread()
     auto v = <-ch  # park while pinned; resume on the dedicated M
     auto s = v * 2

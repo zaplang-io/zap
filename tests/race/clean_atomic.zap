@@ -11,7 +11,7 @@
 # Expected (detector slice):
 #   $ zap run --race tests/race/clean_atomic.zap
 #   -> clean (no race report); prints 100000; exit 0.
-def bump(Atomic[int64] a, bytes wg, int64 iters):
+def bump(Atomic[int64] a, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         a.add(1)
     sync.done(wg)

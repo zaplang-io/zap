@@ -7452,6 +7452,10 @@ static void all_remove(G *g) {
 void zap_race_on_spawn(G *child);
 void zap_race_mutex_acquire(void *mu);
 void zap_race_mutex_release(void *mu);
+static void race_sync_reset(void *key);
+static void race_release_to_waiter(G *to);
+static void race_sem_release(void *key, int64_t existing, int64_t n);
+static void race_sem_acquire(void *key);
 /* Shadow-table relocation hook (slice 4, #684): the precise Immix evacuator
  * (`zap_evac_copy` in zapgc.inc.c, #included BEFORE zaprace.inc.c) calls this for
  * every object it moves so a heap location's shadow follows the object through
@@ -11055,6 +11059,7 @@ static int scope_contains(Scope *ancestor, Scope *scope) {
     return 0;
 }
 static void scope_cancel_io(Scope *sc);
+static void scope_cancel_sync(Scope *sc);
 static void sel_claim_cancel(Waiter *w); /* #1414: wake a parked select on cancel */
 
 static void scope_request_cancel(Scope *sc) {
@@ -11063,6 +11068,7 @@ static void scope_request_cancel(Scope *sc) {
     pthread_cond_broadcast(&sc->cv);
     zap_np_unlock(&sc->mu);
     scope_cancel_io(sc);
+    scope_cancel_sync(sc);
     zap_np_lock(&g_scope_wait_mu);
     size_t count = 0;
     for (ScopeWait *n = g_scope_waits; n; n = n->next)
@@ -14552,6 +14558,15 @@ static const char *zap_log_task_name(void) {
 #include "runtime/zlib.inc.c"
 static Waiter *threading_q_pop(Waiter **head, Waiter **tail);
 static void threading_coready(Waiter *w);
+typedef enum {
+    THREAD_WAIT_PENDING, THREAD_WAIT_READY, THREAD_WAIT_EXPIRED,
+    THREAD_WAIT_CANCELLED, THREAD_WAIT_FAILED
+} ThreadWaitResult;
+static ThreadWaitResult threading_park(pthread_mutex_t *mu, Waiter **head, Waiter **tail,
+                                       double secs, void *owner, int cancellable);
+static int threading_wait_ready(ThreadWaitResult result);
+static int copark_timed(pthread_mutex_t *mu, Waiter **head, Waiter **tail, double secs, void *owner);
+static int threading_check_timeout(double secs, int lock);
 #include "runtime/sync.inc.c"
 #include "runtime/net_http.inc.c"
 #include "runtime/tls.inc.c"

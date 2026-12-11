@@ -1051,7 +1051,14 @@ impl StructCtx {
     /// marker implicitly ([`BUILTIN_SHAREABLE_TYPES`]). The one rule the race
     /// instrumentation and the sharing lint both consult, so their scopes match.
     fn name_is_shareable(&self, name: &str) -> bool {
-        self.shareable_types.contains(name) || zapc_syntax::BUILTIN_SHAREABLE_TYPES.contains(&name)
+        let name = zapc_syntax::seam::sync_type(name).unwrap_or(name);
+        self.shareable_types.contains(name)
+            || zapc_syntax::BUILTIN_SHAREABLE_TYPES.contains(&name)
+            || (zapc_syntax::seam::is_sync_type(name)
+                && self
+                    .ids
+                    .get(name)
+                    .is_some_and(|id| self.prelude_ids.contains(id)))
     }
 
     /// The slot index of `name` iff it is a module global that `--race` should
@@ -3210,6 +3217,16 @@ fn stmt_uses_capability(s: &ast::Stmt) -> bool {
 
 fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
     match t {
+        ast::Type::Named { name, args, .. }
+            if args.is_empty() && zapc_syntax::seam::sync_type(name).is_some() =>
+        {
+            let backing = zapc_syntax::seam::sync_type(name).unwrap();
+            env.ids
+                .get(backing)
+                .copied()
+                .map(Ty::Struct)
+                .ok_or_else(|| err(format!("missing builtin synchronization type {name}")))
+        }
         ast::Type::Named { name, args, .. } => match name.as_str() {
             "int" | "int64" | "i64" => Ok(Ty::I64),
             "int32" | "i32" => Ok(Ty::I32),
@@ -9702,8 +9719,15 @@ impl<'a> FnLower<'a> {
     /// `dest` (a `StructNew` heap object or a `StackStruct` stack slot). Shared by
     /// [`Self::copy_value_struct`] and [`Self::spill_repr_c_to_stack`].
     fn copy_struct_fields_into(&mut self, src: Value, dest: Value, sid: u32) {
-        let fields = self.ctx.fields[sid as usize].clone();
-        for (i, (_, fty)) in fields.iter().enumerate() {
+        let tuple_fields = self.ctx.tuples.borrow().fields(sid);
+        let tuple = tuple_fields.is_some();
+        let fields = tuple_fields.unwrap_or_else(|| {
+            self.ctx.fields[sid as usize]
+                .iter()
+                .map(|(_, ty)| *ty)
+                .collect()
+        });
+        for (i, fty) in fields.iter().enumerate() {
             let idx = i as u32;
             let fv = self.new_value(*fty);
             self.emit(Inst::FieldGet {
@@ -9726,7 +9750,8 @@ impl<'a> FnLower<'a> {
                 // is consumed by the very next `FieldSet` with no allocation
                 // between, so it stays valid.
                 Ty::Struct(fsid)
-                    if self.ctx.is_value_struct(fsid)
+                    if (self.ctx.is_value_struct(fsid)
+                        || (tuple && self.ctx.tuples.borrow().is_tuple(fsid)))
                         && !(self.ctx.repr_c_ids.contains(&sid)
                             && self.ctx.repr_c_ids.contains(&fsid)) =>
                 {
@@ -18574,9 +18599,7 @@ impl<'a> FnLower<'a> {
     /// Lower `deque[T]()` / `deque[T](maxlen=n)` (#983) to `zap_deque_new(kind)` /
     /// `zap_deque_bounded(maxlen, kind)` where `kind` tags the element word
     /// representation (0 = i64, 1 = ptr/str, 2 = f64) for GC tracing and the typed
-    /// entry points. A deque is a value sequence (like `list`), so an `f64`
-    /// element is admitted; struct/tuple elements are a documented follow-up (as
-    /// for `heap`).
+    /// entry points. Fixed tuples use the traced pointer representation.
     fn lower_deque_new(
         &mut self,
         elem_expr: &Expr,
@@ -18584,7 +18607,9 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let ety = resolve_ty(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let elem = value_elem_kind(ety, &self.ctx.nested)?;
-        Self::reject_nonprimitive_elem(elem, "deque")?;
+        if !matches!(elem, Elem::Struct(sid) if self.ctx.tuples.borrow().is_tuple(sid)) {
+            Self::reject_nonprimitive_elem(elem, "deque")?;
+        }
         let mut maxlen: Option<Value> = None;
         for a in args {
             match a.name.as_deref() {
@@ -18642,6 +18667,7 @@ impl<'a> FnLower<'a> {
                     return Err(err(format!("{name}() value has the wrong element type")));
                 }
                 let v = self.coerce(v, vt, elem.ty());
+                let v = self.box_deque_item(v, elem);
                 self.emit(Inst::Call {
                     dest: None,
                     func: format!("zap_deque_{name}_{suffix}"),
@@ -18658,6 +18684,7 @@ impl<'a> FnLower<'a> {
                 let expected = self.elem_read_ty(elem);
                 let v = self.expr_coerced(&value.value, expected, zapc_diag::ErrorCode::ZAP4021)?;
                 let v = self.coerce(v, expected, elem.ty());
+                let v = self.box_deque_item(v, elem);
                 self.throwing_call(
                     None,
                     &format!("zap_deque_insert_{suffix}"),
@@ -18701,6 +18728,15 @@ impl<'a> FnLower<'a> {
                 "deque has no method '{other}' (supported: append, appendleft, pop, \
                  popleft, get, insert, clear)"
             ))),
+        }
+    }
+
+    /// A fixed tuple passed by value may be backed by a callee's stack slot.
+    /// A deque owns a traced heap copy of each fixed tuple it stores.
+    fn box_deque_item(&mut self, value: Value, elem: Elem) -> Value {
+        match elem {
+            Elem::Struct(sid) => self.copy_value_struct(value, sid),
+            _ => value,
         }
     }
 

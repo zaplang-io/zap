@@ -105,6 +105,41 @@ def c3_main():
     print(q.get(1))
     print(len(q))
 
+def store_tuple(deque[(int64, str)] items, (int64, str) item, bool at_front):
+    if at_front:
+        items.appendleft(item)
+    else:
+        items.append(item)
+
+def insert_tuple(deque[(int64, str)] items, (int64, str) item):
+    items.insert(1, item)
+
+def check_tuple_items():
+    auto items = deque[int64, str](maxlen=3)
+    store_tuple(items, (3, str(30)), False)
+    store_tuple(items, (1, str(10)), True)
+    insert_tuple(items, (2, str(20)))
+    gc.collect()
+    assert items.get(1) == (2, "20")
+    assert items[2] == (3, "30")
+    int64 sum = 0
+    for entry in items:
+        sum += entry[0]
+    assert sum == 6
+    try:
+        insert_tuple(items, (9, "overflow"))
+        assert False
+    except IndexError:
+        pass
+    assert items.popleft() == (1, "10")
+    assert items.pop() == (3, "30")
+    assert items.pop() == (2, "20")
+    try:
+        items.get(0)
+        assert False
+    except IndexError:
+        pass
+
 def main():
     print("== case: deque_basic ==")
     c0_main()
@@ -114,3 +149,4 @@ def main():
     c2_main()
     print("== case: deque_str ==")
     c3_main()
+    check_tuple_items()

@@ -2,6 +2,7 @@
  * arena and exception harness. The LLVM goldens exercise the real GC/ABI. */
 #define _DEFAULT_SOURCE
 #include <assert.h>
+#include <float.h>
 #include <math.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -429,6 +430,41 @@ static void test_instances(void) {
     assert(zap_random_randint(a, 2, 2) == 2);
 }
 
+/* FMA contraction can change the rounding of normal-width interpolation. */
+static void assert_within_one_ulp(double actual, double expected) {
+    assert(actual >= nextafter(expected, -INFINITY) &&
+           actual <= nextafter(expected, INFINITY));
+}
+
+static void test_wide_interpolation(void) {
+    double low = -DBL_MAX, high = DBL_MAX;
+    const double modes[] = {low, low * 0.75, 0, high * 0.75, high};
+    zap_random_seed(NULL, 53);
+    for (int i = 0; i < 128; i++) {
+        double forward = zap_random_uniform(NULL, low, high);
+        double reverse = zap_random_uniform(NULL, high, low);
+        double centered = zap_random_triangular(NULL, low, high, 0.0, 0);
+        assert(isfinite(forward) && forward >= low && forward <= high);
+        assert(isfinite(reverse) && reverse >= low && reverse <= high);
+        assert(isfinite(centered) && centered >= low && centered <= high);
+        for (size_t j = 0; j < sizeof modes / sizeof *modes; j++) {
+            double ascending = zap_random_triangular(NULL, low, high, modes[j], 1);
+            double descending = zap_random_triangular(NULL, high, low, modes[j], 1);
+            assert(isfinite(ascending) && ascending >= low && ascending <= high);
+            assert(isfinite(descending) && descending >= low && descending <= high);
+        }
+    }
+
+    zap_random_seed(NULL, 42);
+    double u = zap_random_f64(NULL);
+    zap_random_seed(NULL, 42);
+    assert_within_one_ulp(zap_random_uniform(NULL, 1.0, 4.0), 1.0 + 3.0 * u);
+    zap_random_seed(NULL, 42);
+    double expected = u > 0.25 ? 4.0 - 4.0 * sqrt((1.0 - u) * 0.75)
+                               : 4.0 * sqrt(u * 0.25);
+    assert_within_one_ulp(zap_random_triangular(NULL, 0.0, 4.0, 1.0, 1), expected);
+}
+
 static void test_weibull_overflow(void) {
     void *system = zap_random_new(1);
     /* The fixed CSPRNG double has x in (0, 1). A tiny negative shape
@@ -451,6 +487,7 @@ int main(void) {
     test_sequence_index();
     test_sampling();
     test_distributions();
+    test_wide_interpolation();
     test_weibull_overflow();
     entropy_calls = 0;
     test_instances();

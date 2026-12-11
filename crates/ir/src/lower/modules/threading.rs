@@ -141,7 +141,8 @@ fn lower_wrapper_ctor(
     new_func: &str,
     handle_args: Vec<Value>,
 ) -> Result<(Value, Ty), LowerError> {
-    let handle = lowerer.new_value(Ty::Ptr);
+    let sid = wrapper_id(lowerer, type_name)?;
+    let handle = lowerer.new_value(lowerer.ctx.fields[sid as usize][0].1);
     if matches!(new_func, "zap_sem_new" | "zap_bounded_sem_new") {
         lowerer.throwing_call(Some(handle), new_func, handle_args);
     } else {
@@ -151,7 +152,6 @@ fn lower_wrapper_ctor(
             args: handle_args,
         });
     }
-    let sid = wrapper_id(lowerer, type_name)?;
     let d = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest: d, sid });
     lowerer.emit(Inst::FieldSet {
@@ -176,7 +176,7 @@ fn lower_condition_ctor(
                 Some("RLock") if wrapper_id(lowerer, "RLock")? == sid => 0,
                 _ => return Err(err("threading.Condition requires Lock or RLock")),
             };
-            let handle = lowerer.new_value(Ty::Bytes);
+            let handle = lowerer.new_value(lowerer.ctx.fields[sid as usize][0].1);
             lowerer.emit(Inst::FieldGet {
                 dest: handle,
                 base: lock,
