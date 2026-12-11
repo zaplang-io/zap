@@ -115,11 +115,45 @@ impl<'a> FnLower<'a> {
     /// handler on each delivery (so it runs in full Zap context).
     pub(super) fn emit_on_signal_registrations(&mut self, meta: &[(i64, String)]) {
         for (signo, fn_name) in meta {
+            let wrapper = format!("$signal_handler${fn_name}");
+            if !self
+                .ctx
+                .generated
+                .borrow()
+                .iter()
+                .any(|func| func.name == wrapper)
+            {
+                let mut handler = FnLower::new(
+                    wrapper.clone(),
+                    Vec::new(),
+                    Ty::Void,
+                    false,
+                    false,
+                    self.sigs,
+                    self.ctx,
+                );
+                let unwind = handler.new_block();
+                handler.landing_pads.push(unwind);
+                handler.throwing_call(None, fn_name, Vec::new());
+                handler.set_term(Term::Ret(None));
+
+                handler.position(unwind);
+                let exception = handler.new_value(Ty::Ptr);
+                handler.emit(Inst::LandingPad { dest: exception });
+                handler.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_g_uncaught".into(),
+                    args: vec![exception],
+                });
+                handler.emit_end_catch();
+                handler.set_term(Term::Ret(None));
+                self.ctx.generated.borrow_mut().push(handler.func);
+            }
             let s = self.iconst(Ty::I64, *signo);
             let fv = self.new_value(Ty::Ptr);
             self.emit(Inst::FuncAddr {
                 dest: fv,
-                func: fn_name.clone(),
+                func: wrapper,
             });
             self.emit(Inst::Call {
                 dest: None,

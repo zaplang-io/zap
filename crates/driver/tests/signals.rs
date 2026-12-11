@@ -74,6 +74,54 @@ fn fault_signal_prints_crash_report() {
     }
 }
 
+#[test]
+fn imported_handler_has_an_exception_boundary() {
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("imported_signal_handler");
+    std::fs::create_dir_all(&dir).expect("create signal fixture directory");
+    let zap = dir.join("main.zap");
+    let exe = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(
+        dir.join("handler.zap"),
+        r#"@on_signal(Signal.SIGTERM)
+def on_term():
+    raise ValueError("imported signal handler failed")
+"#,
+    )
+    .expect("write imported signal handler");
+    std::fs::write(
+        &zap,
+        r#"import handler
+import time
+
+def main():
+    __raise_signal(15)
+    __signal_drain()
+    time.sleep_for(time.seconds(5))
+"#,
+    )
+    .expect("write imported-handler fixture");
+    let build = Command::new(env!("CARGO_BIN_EXE_zapc"))
+        .arg("build")
+        .arg(&zap)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("build imported-handler fixture");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let output = Command::new(&exe)
+        .output()
+        .expect("run imported-handler fixture");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("imported signal handler failed"),
+        "{output:?}"
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn scope_restores_sigterm_on_all_exit_paths() {
