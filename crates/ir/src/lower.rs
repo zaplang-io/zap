@@ -17346,6 +17346,196 @@ impl<'a> FnLower<'a> {
         (out, Ty::List(out_elem))
     }
 
+    /// Destructure a `list[(str,str)]` argument into two parallel `str` lists
+    /// (keys, values) with a counted IR loop over the interned `(str,str)` tuple
+    /// fields (`url.encode_query` ordered-pairs input, #1965). The list element
+    /// is a pointer to the interned 2-field tuple struct; `FieldGet` reads each
+    /// field. Both output lists are rooted as the dests of their `zap_list_new`
+    /// calls, and the per-element `str`s stay live via the push, so the loop is
+    /// GC-safe. Returns `(keys, vals)`.
+    fn build_url_split_pairs(&mut self, list: Value) -> (Value, Value) {
+        let tuple_sid = self.ctx.tuples.borrow_mut().intern(vec![Ty::Ptr, Ty::Ptr]);
+        let keys = self.new_value(Ty::List(Elem::Ptr));
+        self.emit(Inst::Call {
+            dest: Some(keys),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        let vals = self.new_value(Ty::List(Elem::Ptr));
+        self.emit(Inst::Call {
+            dest: Some(vals),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        let count = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(count),
+            func: "zap_list_len".to_string(),
+            args: vec![list],
+        });
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let end_bb = self.new_block();
+        self.set_term(Term::Br(cond_bb));
+        self.position(cond_bb);
+        let cur = self.load(idx, Ty::I64);
+        let c = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: c,
+            pred: CmpPred::Lt,
+            lhs: cur,
+            rhs: count,
+        });
+        self.set_term(Term::BrIf {
+            cond: c,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        let elem = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(elem),
+            func: "zap_list_get_ptr".to_string(),
+            args: vec![list, i],
+        });
+        let k = self.field_get(elem, tuple_sid, 0, Ty::Ptr);
+        let v = self.field_get(elem, tuple_sid, 1, Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_list_push_ptr".to_string(),
+            args: vec![keys, k],
+        });
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_list_push_ptr".to_string(),
+            args: vec![vals, v],
+        });
+        let next = self.new_value(Ty::I64);
+        let one = self.iconst(Ty::I64, 1);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: i,
+            rhs: one,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+        self.position(end_bb);
+        (keys, vals)
+    }
+
+    /// Zip the two parallel `str` lists returned by `zap_url_parse_pairs` (a
+    /// 2-element outer list `[keys, vals]`) into a `list[(str,str)]`
+    /// (`url.parse_qsl`, #1966). The runtime cannot build a tuple with the IR's
+    /// interned sid, so the pairing happens here: a counted IR loop reads
+    /// `keys[i]` / `vals[i]`, builds the interned `(str,str)` tuple
+    /// (StructNew+FieldSet), and pushes it into the output list (`Elem::Struct`
+    /// so a later `auto` binding reads the tuple fields back correctly — the
+    /// seam-tuple-list-field-types discipline). GC-safe: `out` and the source
+    /// lists are rooted, and each tuple stays live via the push.
+    fn build_url_zip_pairs(&mut self, outer: Value) -> (Value, Ty) {
+        let tuple_sid = self.ctx.tuples.borrow_mut().intern(vec![Ty::Ptr, Ty::Ptr]);
+        let out_elem = Elem::Struct(tuple_sid);
+        let zero_i = self.iconst(Ty::I64, 0);
+        let one_i = self.iconst(Ty::I64, 1);
+        let keys = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(keys),
+            func: "zap_list_get_ptr".to_string(),
+            args: vec![outer, zero_i],
+        });
+        let vals = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(vals),
+            func: "zap_list_get_ptr".to_string(),
+            args: vec![outer, one_i],
+        });
+        let out = self.new_value(Ty::List(out_elem));
+        self.emit(Inst::Call {
+            dest: Some(out),
+            func: "zap_list_new".to_string(),
+            args: vec![],
+        });
+        let count = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(count),
+            func: "zap_list_len".to_string(),
+            args: vec![keys],
+        });
+        let idx = self.alloca(Ty::I64);
+        let zero = self.iconst(Ty::I64, 0);
+        self.store(idx, zero);
+        let cond_bb = self.new_block();
+        let body_bb = self.new_block();
+        let end_bb = self.new_block();
+        self.set_term(Term::Br(cond_bb));
+        self.position(cond_bb);
+        let cur = self.load(idx, Ty::I64);
+        let c = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: c,
+            pred: CmpPred::Lt,
+            lhs: cur,
+            rhs: count,
+        });
+        self.set_term(Term::BrIf {
+            cond: c,
+            then_bb: body_bb,
+            else_bb: end_bb,
+        });
+        self.position(body_bb);
+        let i = self.load(idx, Ty::I64);
+        let k = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(k),
+            func: "zap_list_get_ptr".to_string(),
+            args: vec![keys, i],
+        });
+        let v = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(v),
+            func: "zap_list_get_ptr".to_string(),
+            args: vec![vals, i],
+        });
+        let tup = self.new_value(Ty::Struct(tuple_sid));
+        self.emit(Inst::StructNew {
+            dest: tup,
+            sid: tuple_sid,
+        });
+        self.emit(Inst::FieldSet {
+            base: tup,
+            sid: tuple_sid,
+            idx: 0,
+            val: k,
+        });
+        self.emit(Inst::FieldSet {
+            base: tup,
+            sid: tuple_sid,
+            idx: 1,
+            val: v,
+        });
+        self.emit(Inst::Call {
+            dest: None,
+            func: "zap_list_push_ptr".to_string(),
+            args: vec![out, tup],
+        });
+        let next = self.new_value(Ty::I64);
+        self.emit(Inst::Bin {
+            dest: next,
+            op: BinOp::Add,
+            lhs: i,
+            rhs: one_i,
+        });
+        self.store(idx, next);
+        self.set_term(Term::Br(cond_bb));
+        self.position(end_bb);
+        (out, Ty::List(out_elem))
+    }
+
     /// `http.parse_set_cookie(value)` — parse one `Set-Cookie` header value into
     /// the prelude `Cookie` value struct (#989), one
     /// `zap_http_cookie_<field>(value)` getter per field (the `url.split` /

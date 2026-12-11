@@ -947,6 +947,7 @@ def c12_main():
         path="/search",
         query="q=zap",
         fragment="",
+        netloc="",
     )
     print(url.build(p1))  # https://example.com:443/search?q=zap
     # IPv6 host (unbracketed) is re-wrapped in "[...]" on build.
@@ -959,6 +960,7 @@ def c12_main():
         path="/",
         query="",
         fragment="",
+        netloc="",
     )
     print(url.build(p2))  # http://[::1]/
     # userinfo + fragment.
@@ -971,6 +973,7 @@ def c12_main():
         path="/f",
         query="",
         fragment="top",
+        netloc="",
     )
     print(url.build(p3))  # ftp://anon@h/f#top
 
@@ -1105,9 +1108,10 @@ def c13_main():
     assert url.unquote("%E2%82%AC", errors="strict") == "€"
     print("strict-valid-ok")
 
-    # --- an unrecognized `errors` name raises a catchable LookupError ---
+    # --- an unrecognized `errors` name raises a catchable LookupError
+    # (`strict` / `replace` / `ignore` are the valid names, #1964) ---
     try:
-        print(url.unquote("A", errors="ignore"))
+        print(url.unquote("A", errors="bogus"))
         print("mode-NO-RAISE")
     except LookupError:
         print("mode-raised")

@@ -30,6 +30,7 @@ def up(
         path=path,
         query=query,
         fragment=frag,
+        netloc="",
     )
 
 

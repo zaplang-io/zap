@@ -516,6 +516,64 @@ value struct UrlParts:
     str path
     str query
     str fragment
+    str netloc
+
+    # WHATWG-style accessors (#1967), layered on the RFC-3986 core. `netloc` is
+    # the raw authority (a direct field, Python-property-like). `hostname()`
+    # ASCII-lowercases the (bracket-stripped) `host`; `username()` / `password()`
+    # parse `netloc` the way Python's SplitResult does (userinfo before the last
+    # '@', split on the first ':'), returning None when absent and an empty
+    # string when present-but-empty.
+    def hostname(self) -> str:
+        return url._lower(self.host)
+
+    def username(self) -> Optional[str]:
+        if url._ui_has(self.netloc) == 0:
+            return None
+        return url._ui_user(self.netloc)
+
+    def password(self) -> Optional[str]:
+        if url._ui_has(self.netloc) == 0:
+            return None
+        if url._ui_has_pass(self.netloc) == 0:
+            return None
+        return url._ui_pass(self.netloc)
+
+# url.defrag(s) result (#1968): the URL with its fragment removed, and the
+# fragment (without '#'), mirroring Python's DefragResult.
+value struct Defrag:
+    str url
+    str fragment
+
+# url.parse(s) result (#1968): like UrlParts (SplitResult) but with the legacy
+# `;params` component Python keeps distinct in ParseResult. Same WHATWG-style
+# accessors. `params` sits between `path` and `query` (field index 6).
+value struct ParseResult:
+    str scheme
+    bool has_authority
+    str userinfo
+    str host
+    int64 port
+    str path
+    str params
+    str query
+    str fragment
+    str netloc
+
+    def hostname(self) -> str:
+        return url._lower(self.host)
+
+    def username(self) -> Optional[str]:
+        if url._ui_has(self.netloc) == 0:
+            return None
+        return url._ui_user(self.netloc)
+
+    def password(self) -> Optional[str]:
+        if url._ui_has(self.netloc) == 0:
+            return None
+        if url._ui_has_pass(self.netloc) == 0:
+            return None
+        return url._ui_pass(self.netloc)
 
 # os.stat_result / fs.stat (#968, D-0211; extended for #1781). Built from ONE
 # stat(2)/lstat(2) snapshot (the lowering reads every field from one cached
@@ -4936,6 +4994,10 @@ fn references_prelude(module: &Module) -> bool {
         // or the struct. Over-injection for a `url.quote`-only program is
         // harmless — the unused struct emits no code.
         "\"UrlParts\"",
+        // url.defrag / url.parse result structs (#1968): injected for any program
+        // naming the `url` module or the struct directly.
+        "\"Defrag\"",
+        "\"ParseResult\"",
         "\"url\"",
         // The `fs.stat` metadata value struct (#968, D-0211): injected for any
         // program that names the `fs` module or the struct. Over-injection for an

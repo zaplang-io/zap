@@ -1112,6 +1112,39 @@ differs in a few places:
   default prompt written to stderr, echo suppressed and restored around the
   read, and an `EOFError` at end-of-input (where Zap's `input()` also raises).
 
+### `url` (`urllib.parse`) (epic #1969, decisions/stdlib/1964-url-python-parity-additions.md)
+
+`url` is a **WHATWG-flavoured layer on an RFC-3986 core**, not a line-for-line
+`urllib.parse`. The surface covers `quote`/`quote_plus`/`quote_path`,
+`unquote`/`unquote_plus`/`unquote_to_bytes`, `encode_query`/`canonical_query`,
+`split`/`build`, `parse`/`unparse`, `defrag`, `join`, and
+`parse_query`/`parse_query_first`/`parse_qsl`. The intentional divergences:
+
+- **No IDNA / punycode / UTS-46 / Unicode normalization.** Hosts are not
+  IDNA-encoded and `hostname()` only ASCII-lowercases (the full-WHATWG Unicode
+  host pipeline is out of scope). There is no confusable-netloc NFKC check.
+- **`encode_query` defaults to `%20`, not `+`** (D-0056). Python's `urlencode`
+  defaults to `quote_plus` (space → `+`); Zap keeps `%20` so the SigV4-compatible
+  `quote` is the default encoder. Pass `plus=True` for the
+  `application/x-www-form-urlencoded` form. Form mode is a boolean `plus=`, not
+  Python's `quote_via=` callable.
+- **`parse_query` / `parse_query_first` / `parse_qsl` default
+  `keep_blank_values=True`** (D-0209), where Python defaults to `False`. Pass
+  `keep_blank_values=False` for the Python default. `parse_qsl` keeps CPython's
+  name (the dict readers use the Zap `parse_query` spelling).
+- **WHATWG-style accessors are methods.** `UrlParts` / `ParseResult` expose
+  `hostname()`, `username()`, `password()` as methods (and `netloc` as a field),
+  rather than Python's `SplitResult` properties; `username()` / `password()` are
+  `Optional[str]` (`None` absent, `""` present-but-empty), matching CPython's
+  value distinction. The `host` field keeps its original case; `hostname()`
+  lowercases.
+- **`params` lives on a separate `ParseResult`.** `url.split` returns `UrlParts`
+  (no params, like CPython `SplitResult`); `url.parse` returns `ParseResult`
+  (with the legacy `;params`, like CPython `ParseResult`), extracted only for the
+  CPython `uses_params` scheme allowlist.
+- **No `encoding=` parameter.** Zap `str` is UTF-8; the codec is fixed. `errors=`
+  (`"strict"` / `"replace"` / `"ignore"`) is supported on the decoders.
+
 ---
 
 ## Parity backlog

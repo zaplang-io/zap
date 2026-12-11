@@ -1534,6 +1534,161 @@ fn url_keyword_and_unknown() {
 }
 
 #[test]
+fn url_quote_safe_and_quote_plus_kwargs() {
+    // #1964: optional `safe` set on quote / quote_plus (keyword-capable).
+    assert_ok(&prog("    auto q = url.quote(\"a b/c\", safe=\":/\")\n"));
+    assert_ok(&prog("    auto q = url.quote(s=\"a b\", safe=\"/\")\n"));
+    assert_ok(&prog("    auto q = url.quote_plus(\"a b/c+\")\n"));
+    assert_ok(&prog("    auto q = url.quote_plus(\"a b\", safe=\"/\")\n"));
+    assert_ok(&prog("    auto q = url.quote_plus(s=\"a b\", safe=\"\")\n"));
+    // unknown keyword rejected on both.
+    assert_code(
+        &prog("    auto q = url.quote(\"a\", keep=\"/\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto q = url.quote_plus(\"a\", keep=\"/\")\n"),
+        "ZAP4023",
+    );
+    // a non-str `safe` is a type error.
+    assert_code(&prog("    auto q = url.quote(\"a\", safe=1)\n"), "ZAP4024");
+}
+
+#[test]
+fn url_unquote_to_bytes_and_ignore() {
+    // #1964: unquote_to_bytes is single-argument (positional or keyword).
+    assert_ok(&prog("    auto b = url.unquote_to_bytes(\"%FF%00a\")\n"));
+    assert_ok(&prog("    auto b = url.unquote_to_bytes(s=\"%FF\")\n"));
+    assert_code(
+        &prog("    auto b = url.unquote_to_bytes(text=\"%FF\")\n"),
+        "ZAP4023",
+    );
+    // errors="ignore" is now an accepted unquote mode (still just a str).
+    assert_ok(&prog(
+        "    auto s = url.unquote(\"a%FFb\", errors=\"ignore\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = url.unquote_plus(\"a%FFb\", errors=\"ignore\")\n",
+    ));
+}
+
+#[test]
+fn url_encode_query_pairs_and_options() {
+    // #1965: dict or ordered list[(str,str)] input; plus / safe keyword options.
+    assert_ok(&prog(
+        "    auto d = {\"q\": \"a b\"}\n    auto s = url.encode_query(d)\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = url.encode_query([(\"b\", \"2\"), (\"a\", \"x y\")])\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = {\"q\": \"a b\"}\n    auto s = url.encode_query(d, plus=True)\n",
+    ));
+    // `safe=` alone (interior `plus` defaults to False via SeamDefault).
+    assert_ok(&prog(
+        "    auto s = url.encode_query([(\"p\", \"a/b c\")], safe=\"/\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = url.encode_query([(\"p\", \"a b\")], plus=True, safe=\"/\")\n",
+    ));
+    // unknown keyword rejected.
+    assert_code(
+        &prog("    auto d = {\"q\": \"v\"}\n    auto s = url.encode_query(d, mode=True)\n"),
+        "ZAP4023",
+    );
+    // wrong option / input types.
+    assert_code(
+        &prog("    auto d = {\"q\": \"v\"}\n    auto s = url.encode_query(d, plus=\"x\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto s = url.encode_query([(\"a\", 1)])\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn url_parse_qsl_and_query_options() {
+    // #1966: parse_qsl + option set, shared with parse_query / parse_query_first.
+    assert_ok(&prog("    auto r = url.parse_qsl(\"a=1&b=2\")\n"));
+    assert_ok(&prog(
+        "    auto r = url.parse_qsl(\"a=1\", keep_blank_values=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = url.parse_qsl(\"a=1\", strict_parsing=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = url.parse_qsl(\"a=1\", max_num_fields=2)\n",
+    ));
+    // interior holes default when a later option is supplied by keyword.
+    assert_ok(&prog(
+        "    auto r = url.parse_qsl(\"a=1;b=2\", separator=\";\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = url.parse_qsl(\"a=1\", errors=\"ignore\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = url.parse_query(\"a=1;b=2\", separator=\";\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = url.parse_query_first(\"a=1&b=\", keep_blank_values=False)\n",
+    ));
+    // unknown keyword rejected.
+    assert_code(
+        &prog("    auto r = url.parse_qsl(\"a\", foo=True)\n"),
+        "ZAP4023",
+    );
+    // wrong option types.
+    assert_code(
+        &prog("    auto r = url.parse_qsl(\"a\", max_num_fields=\"x\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto r = url.parse_qsl(\"a\", separator=1)\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto r = url.parse_qsl(\"a\", keep_blank_values=1)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn url_defrag_parse_unparse_and_allow_fragments() {
+    // #1968: defrag / parse / unparse + allow_fragments on split / parse / join.
+    assert_ok(&prog("    auto d = url.defrag(\"http://h/p#f\")\n"));
+    assert_ok(&prog("    auto p = url.parse(\"http://h/a;x=1?q#f\")\n"));
+    assert_ok(&prog(
+        "    auto p = url.parse(\"//h/p\", scheme=\"https\")\n",
+    ));
+    // allow_fragments keyword on split / parse / join.
+    assert_ok(&prog(
+        "    auto p = url.split(\"http://h/p#f\", allow_fragments=False)\n",
+    ));
+    assert_ok(&prog(
+        "    auto p = url.parse(\"http://h/p#f\", allow_fragments=False)\n",
+    ));
+    assert_ok(&prog(
+        "    auto u = url.join(\"http://h/a\", \"b#f\", allow_fragments=False)\n",
+    ));
+    // unparse round-trips a ParseResult.
+    assert_ok(&prog(
+        "    auto s = url.unparse(url.parse(\"http://h/a;x=1?q#f\"))\n",
+    ));
+    // unknown keyword rejected.
+    assert_code(&prog("    auto d = url.defrag(\"x\", foo=1)\n"), "ZAP4023");
+    // wrong option types.
+    assert_code(
+        &prog("    auto p = url.parse(\"x\", allow_fragments=\"y\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto u = url.join(\"a\", \"b\", allow_fragments=1)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
 fn io_keyword_reorder_and_unknown() {
     assert_ok(&prog(
         "    auto fd = io.open(path=\"/tmp/x\", mode=\"r\")\n",

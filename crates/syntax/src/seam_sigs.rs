@@ -687,8 +687,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // omitted), rowed for a uniform keyword-capable surface (`sys.getpass(prompt=...)`).
     ("sys", "getpass", &["prompt"]),
     // ---- url (ticket #335): percent-encoding + query builders ----
-    ("url", "quote", &["s"]),
+    ("url", "quote", &["s", "safe"]),
     ("url", "quote_path", &["s"]),
+    ("url", "quote_plus", &["s", "safe"]),
+    ("url", "unquote_to_bytes", &["s"]),
     // `unquote`/`unquote_plus` take an optional trailing `errors` ("strict" |
     // "replace", default "replace") controlling UTF-8 handling of the decoded
     // octets (#1242). It is a trailing optional — omitting it (the common case)
@@ -698,18 +700,55 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // yet, so it is positional-or-keyword for now.
     ("url", "unquote", &["s", "errors"]),
     ("url", "unquote_plus", &["s", "errors"]),
-    ("url", "encode_query", &["d"]),
+    ("url", "encode_query", &["d", "plus", "safe"]),
     ("url", "canonical_query", &["d"]),
     // url parse / build (#970, D-0209). `join` is the one that materially
     // benefits from keywords — two same-typed `str` args, so `url.join(base=...,
     // ref=...)` reads clearly and guards against an accidental swap; the rest
     // are single-argument and rowed only for a uniform keyword-capable surface.
-    ("url", "split", &["s"]),
+    ("url", "split", &["s", "scheme", "allow_fragments"]),
     ("url", "build", &["parts"]),
-    ("url", "parse_query", &["q"]),
-    ("url", "parse_query_first", &["q"]),
+    (
+        "url",
+        "parse_query",
+        &[
+            "q",
+            "keep_blank_values",
+            "strict_parsing",
+            "max_num_fields",
+            "separator",
+            "errors",
+        ],
+    ),
+    (
+        "url",
+        "parse_query_first",
+        &[
+            "q",
+            "keep_blank_values",
+            "strict_parsing",
+            "max_num_fields",
+            "separator",
+            "errors",
+        ],
+    ),
+    (
+        "url",
+        "parse_qsl",
+        &[
+            "q",
+            "keep_blank_values",
+            "strict_parsing",
+            "max_num_fields",
+            "separator",
+            "errors",
+        ],
+    ),
     ("url", "encode_query_multi", &["d"]),
-    ("url", "join", &["base", "ref"]),
+    ("url", "join", &["base", "ref", "allow_fragments"]),
+    ("url", "defrag", &["s"]),
+    ("url", "parse", &["s", "scheme", "allow_fragments"]),
+    ("url", "unparse", &["parts"]),
     // ---- uuid (ticket #975, D-0232/D-0233; Python-parity #1958) ----
     // uuid4/uuid7/nil/max/namespace_*/getnode take no args, so no row. `nanoid`
     // stays positional (its 0/1/2-arg forms bind different parameters, which the
@@ -1691,6 +1730,79 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("bisect", "insort_right", "hi", SeamDefault::None),
     ("bisect", "insort", "lo", SeamDefault::Int("0")),
     ("bisect", "insort", "hi", SeamDefault::None),
+    // url.encode_query(query, plus=False, safe="") (#1965): `plus` sits before
+    // the trailing `safe`, so it must default when a caller supplies only
+    // `safe=` by keyword (`encode_query(q, safe="/")`). `safe` is last and needs
+    // no row.
+    ("url", "encode_query", "plus", SeamDefault::Bool(false)),
+    // Query readers (#1966): keep_blank_values / strict_parsing / max_num_fields
+    // / separator each precede the trailing `errors`, so each must default when a
+    // later option is supplied by keyword (e.g. `parse_qsl(q, separator=";")`).
+    // `errors` is last and needs no row. Zap keeps blank values by default
+    // (keep_blank_values=True), a documented divergence from Python's False.
+    (
+        "url",
+        "parse_query",
+        "keep_blank_values",
+        SeamDefault::Bool(true),
+    ),
+    (
+        "url",
+        "parse_query",
+        "strict_parsing",
+        SeamDefault::Bool(false),
+    ),
+    (
+        "url",
+        "parse_query",
+        "max_num_fields",
+        SeamDefault::Int("-1"),
+    ),
+    ("url", "parse_query", "separator", SeamDefault::Str("&")),
+    (
+        "url",
+        "parse_query_first",
+        "keep_blank_values",
+        SeamDefault::Bool(true),
+    ),
+    (
+        "url",
+        "parse_query_first",
+        "strict_parsing",
+        SeamDefault::Bool(false),
+    ),
+    (
+        "url",
+        "parse_query_first",
+        "max_num_fields",
+        SeamDefault::Int("-1"),
+    ),
+    (
+        "url",
+        "parse_query_first",
+        "separator",
+        SeamDefault::Str("&"),
+    ),
+    (
+        "url",
+        "parse_qsl",
+        "keep_blank_values",
+        SeamDefault::Bool(true),
+    ),
+    (
+        "url",
+        "parse_qsl",
+        "strict_parsing",
+        SeamDefault::Bool(false),
+    ),
+    ("url", "parse_qsl", "max_num_fields", SeamDefault::Int("-1")),
+    ("url", "parse_qsl", "separator", SeamDefault::Str("&")),
+    // url.split(s, scheme="", allow_fragments=True) (#1967/#1968): `scheme`
+    // precedes the trailing `allow_fragments`, so it must default when a caller
+    // supplies only `allow_fragments=` by keyword.
+    ("url", "split", "scheme", SeamDefault::Str("")),
+    // url.parse(s, scheme="", allow_fragments=True) (#1968): same as split.
+    ("url", "parse", "scheme", SeamDefault::Str("")),
 ];
 
 /// The [`SeamDefault`] for `(module, method, param)`, or `None` when the
