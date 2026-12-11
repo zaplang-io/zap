@@ -2778,6 +2778,37 @@ static void zap_tls_require_tls(const void *c_) {
     }
 }
 
+/* #2017: after SSL_read returns <= 0 with a non-WANT error, decide whether it is
+ * END OF STREAM to report as an empty read (CPython's default
+ * suppress_ragged_eofs=True) or a genuine failure to RAISE. A clean close
+ * (SSL_ERROR_ZERO_RETURN = close_notify) and an UNCLEAN close (the peer shut TCP
+ * without close_notify) are end of stream; a received fatal TLS alert or any
+ * other protocol error is NOT — so e.g. a server rejecting the client
+ * certificate (a certificate_required alert that, in TLS 1.3, surfaces on the
+ * first read after a client-side handshake success) raises rather than looking
+ * like an empty read. On OpenSSL 3.0 an unclean EOF is SSL_ERROR_SSL with reason
+ * SSL_R_UNEXPECTED_EOF_WHILE_READING; on 1.1.1 it is SSL_ERROR_SYSCALL with no
+ * TLS alert queued. The caller clears the error queue before the op (#2009), so
+ * ERR_peek_error reflects only this op. Returns 1 for end of stream, 0 to raise.
+ * NOTE: `SSL_read` returning 0 is deliberately NOT treated as EOF on its own — a
+ * fatal alert can also return 0, and conflating them swallowed an mTLS rejection
+ * (collector/timing-dependent, caught on the gc-boehm leg). */
+static int zap_tls_read_is_eof(int ssl_err) {
+    if (ssl_err == SSL_ERROR_ZERO_RETURN) {
+        return 1;
+    }
+    if (ssl_err == SSL_ERROR_SYSCALL) {
+        return ERR_peek_error() == 0; /* transport EOF with no TLS alert (1.1.1) */
+    }
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    if (ssl_err == SSL_ERROR_SSL &&
+        ERR_GET_REASON(ERR_peek_error()) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+        return 1; /* OpenSSL 3.0 unclean EOF */
+    }
+#endif
+    return 0; /* fatal alert / protocol error -> raise */
+}
+
 /* tls.send(conn, data) -> int64 plaintext bytes written. Payload copied to
  * malloc scratch first so no GC pointer is held across the write parks. */
 int64_t zap_tls_send(void *t_, void *data_) {
@@ -2879,13 +2910,9 @@ void *zap_tls_recv(void *t_, int64_t n) {
             }
             continue; /* parked -> ready, retry SSL_read */
         }
-        /* #2017: any end-of-stream is an empty read (CPython's default
-         * suppress_ragged_eofs=True) — a clean TLS shutdown (ZERO_RETURN) AND an
-         * unclean TCP close without close_notify (SSL_read returns 0 with a
-         * SYSCALL / SSL error) are both treated as EOF rather than raising, so a
-         * truncated connection reads as "" like a graceful one. Only a genuine
-         * protocol / syscall failure (r < 0) raises. */
-        if (e == SSL_ERROR_ZERO_RETURN || r == 0) {
+        /* #2017: a clean close (close_notify) or an unclean TCP EOF reads as ""
+         * (suppress_ragged_eofs); a fatal TLS alert / protocol error raises. */
+        if (zap_tls_read_is_eof(e)) {
             got = 0;
             break;
         }
@@ -2946,8 +2973,8 @@ int64_t zap_tls_reader_fill(void *conn, char *dst, int64_t cap) {
             }
             continue;
         }
-        if (e == SSL_ERROR_ZERO_RETURN || r == 0) {
-            return 0; /* end of stream (clean or unclean), #2017 */
+        if (zap_tls_read_is_eof(e)) {
+            return 0; /* end of stream (clean or unclean EOF), #2017 */
         }
         zap_io_panic(-1, "tls: read failed");
         return 0;
