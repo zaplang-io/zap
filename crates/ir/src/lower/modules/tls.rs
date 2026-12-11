@@ -27,7 +27,10 @@ fn unpack_peercert_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
     let getters: &[(&str, Ty)] = &[
         ("zap_tls_pc_subject", Ty::Ptr),
         ("zap_tls_pc_issuer", Ty::Ptr),
-        ("zap_tls_pc_san", Ty::Ptr),
+        // list[str]: typed as a List so a `cert.subject_alt_name[i]` subscript
+        // dispatches a pointer-element read (a bare Ptr loses the element kind,
+        // reading elements back empty — seam-tuple-list-field-types / #1074).
+        ("zap_tls_pc_san", Ty::List(Elem::Ptr)),
         ("zap_tls_pc_not_before", Ty::Ptr),
         ("zap_tls_pc_not_after", Ty::Ptr),
         ("zap_tls_pc_serial", Ty::Ptr),
@@ -345,8 +348,15 @@ fn lower(
         "session_reused" => call_bool_throwing(lowerer, "zap_tls_session_reused", a),
         // server_hostname(conn) -> str ("" if no SNI).
         "server_hostname" => call_ret(lowerer, "zap_tls_server_hostname", a, Ty::Ptr, true),
-        // get_verified_chain(conn) -> list[str] PEM (element kind Ptr = str, #1074).
-        "get_verified_chain" => call_ret(lowerer, "zap_tls_get_verified_chain", a, Ty::Ptr, true),
+        // get_verified_chain(conn) -> list[str] PEM. Typed List(Elem::Ptr) (not
+        // bare Ptr) so an element subscript reads a pointer back (#1074).
+        "get_verified_chain" => call_ret(
+            lowerer,
+            "zap_tls_get_verified_chain",
+            a,
+            Ty::List(Elem::Ptr),
+            true,
+        ),
         // ---- #2019 module-level certificate helpers ----
         // get_server_certificate(host, port, timeout=) -> str PEM. Pad the
         // optional trailing timeout (ms, 0 = none) when omitted.
