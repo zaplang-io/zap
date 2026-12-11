@@ -37,6 +37,15 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if method == "once_do" {
+        let span = args
+            .first()
+            .ok_or_else(|| err("missing Once argument"))?
+            .span;
+        return lowerer
+            .call(&ast::Expr::Name("__sync_once_do".into(), span), args)
+            .map(Some);
+    }
     let timed = matches!(
         method,
         "lock_timeout" | "event_wait_timeout" | "sem_acquire_timeout"
@@ -85,8 +94,9 @@ fn lower(
             handle_type(lowerer, "SyncOnce")?,
             false,
         ),
-        "once_begin" => call_bool(lowerer, "zap_once_begin", a),
-        "once_end" => call_void(lowerer, "zap_once_end", a, false),
+        "once_begin" => call_bool_throwing(lowerer, "zap_once_begin", a),
+        "once_end" => call_void(lowerer, "zap_once_end", a, true),
+        "once_abort" => call_void(lowerer, "zap_once_abort", a, true),
         // Mutex timed acquire (I#175).
         "lock_timeout" => call_bool_throwing(lowerer, "zap_mutex_lock_timeout", a),
         // RLock (I#175).

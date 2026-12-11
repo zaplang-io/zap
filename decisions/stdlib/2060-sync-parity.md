@@ -24,3 +24,15 @@ identity tests and have no byte or content operations.
 The existing flat functions are positional-only. Counts must fit the signed
 `int64` ABI. Timeouts take real seconds and convert integer and float arguments
 to `float64` before calling the runtime.
+
+## WaitGroup and Once failures (#2063)
+
+WaitGroup updates are transactional. Underflow raises `ValueError` and
+overflow raises `OverflowError`. Both preserve the previous count and waiters.
+
+`sync.once_do(once, init)` runs a zero-argument callable on the current
+coroutine. A successful return publishes completion. If the callable raises
+or is cancelled, the exception propagates and another caller can retry.
+`once_begin` rejects recursion. Only the successful caller of `once_begin`
+may call `once_end` or `once_abort`. Use `once_abort` on failure when using
+this manual pair. Both operations wake waiting callers.

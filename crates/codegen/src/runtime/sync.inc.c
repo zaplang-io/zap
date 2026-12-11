@@ -33,14 +33,16 @@
  * (re-locking deadlocks — a bug, per D-0032).
  * ========================================================================== */
 
-/* Stable synchronization owner across coroutine migrations. A native caller
- * (including main) is identified by its native pthread handle. */
+/* Coroutine owners use an aligned G pointer across scheduler migrations.
+ * Native callers use the address of an aligned TLS token with bit zero set,
+ * so the two identity spaces are disjoint across pthread implementations. */
+static __thread uintptr_t sync_native_owner;
 static void *thr_self_id(void) {
     M *m = cur_m;
     if (m && m->current) {
         return m->current;
     }
-    return (void *)(uintptr_t)pthread_self();
+    return (void *)((uintptr_t)&sync_native_owner | (uintptr_t)1);
 }
 
 /* ---- Mutex: non-reentrant, FIFO, parks the waiter --------------------------
@@ -134,7 +136,7 @@ void zap_mutex_unlock(void *mp) { (void)mutex_unlock(mp, 0); }
 
 /* ---- WaitGroup: the primary join for fire-and-forget `spawn`s (D-0032) -----
  * `wait()` parks until the counter returns to 0. `done()` is `add(-1)`. A
- * counter driven below 0 is a bug and panics (Go semantics). */
+ * counter update that would underflow or overflow leaves the count intact. */
 typedef struct {
     pthread_mutex_t mu;
     int64_t count;
@@ -155,12 +157,14 @@ void *zap_waitgroup_new(void) {
 void zap_waitgroup_add(void *wp, int64_t n) {
     ZapWaitGroup *w = (ZapWaitGroup *)wp;
     zap_np_lock(&w->mu);
-    w->count += n;
-    if (w->count < 0) {
+    if (n < -w->count || n > INT64_MAX - w->count) {
         zap_np_unlock(&w->mu);
-        zap_panic(zap_str_new("negative WaitGroup counter", 26));
+        const char *message = n < 0 ? "negative WaitGroup counter" : "WaitGroup counter overflow";
+        zap_panic_typed(n < 0 ? ZAP_EXC_VALUE_ERROR : ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new(message, (int64_t)strlen(message)));
         return;
     }
+    w->count += n;
     /* --race: a `done()` (decrement) is a release — publish the caller's clock
      * into the group so every `wait()` that returns observes it. Done under
      * `w->mu` and before any `coready` below, so the publish happens-before a
@@ -199,23 +203,14 @@ void zap_waitgroup_wait(void *wp) {
     zap_race_wg_acquire(wp);
 }
 
-/* ---- Once: run an initializer exactly once across all coroutines -----------
- * No first-class functions yet (so no `once.do(fn)`), so the surface is a
- * begin/end pair:
- *
- *     if sync.once_begin(o):     # true for exactly one caller
- *         init()
- *         sync.once_end(o)       # completion is visible to every waiter
- *
- * `once_begin` returns 1 to the single winning caller and 0 to the rest; a
- * loser that arrives while `init()` is still running parks until `once_end`, so
- * the completion of `init()` happens-before the return of every `once_begin`
- * (D-0032 / design/0005 happens-before rule for `Once.do`). A loser arriving
- * after completion returns 0 immediately. */
+/* ---- Once: publish a successful initializer once, retry after failure. ----
+ * Raw callers own the begin/end/abort lifecycle. Use the callable API to
+ * guarantee abort on unwind. */
 typedef struct {
     pthread_mutex_t mu;
-    int state;                    /* 0 = fresh, 1 = running, 2 = done           */
-    Waiter *wq_head, *wq_tail;    /* losers waiting for the winner to finish     */
+    int done;
+    void *owner;
+    Waiter *wq_head, *wq_tail;
 } ZapOnce;
 
 static const ZapTypeDesc zap_desc_once = {(int64_t)sizeof(ZapOnce), ZAP_TD_ATOMIC, 0, NULL};
@@ -223,49 +218,56 @@ static const ZapTypeDesc zap_desc_once = {(int64_t)sizeof(ZapOnce), ZAP_TD_ATOMI
 void *zap_once_new(void) {
     ZapOnce *o = (ZapOnce *)zap_obj(&zap_desc_once);
     pthread_mutex_init(&o->mu, NULL);
-    o->state = 0;
+    o->done = 0;
+    o->owner = NULL;
     o->wq_head = o->wq_tail = NULL;
     return o;
 }
 
 int64_t zap_once_begin(void *op) {
     ZapOnce *o = (ZapOnce *)op;
-    zap_np_lock(&o->mu);
-    if (o->state == 2) {
-        zap_np_unlock(&o->mu);
-        /* --race: a loser arriving after completion still observes the winner's
-         * initializer — acquire the Once clock (#679). */
-        zap_race_once_acquire(op);
-        return 0; /* already completed */
+    void *self = thr_self_id();
+    for (;;) {
+        zap_np_lock(&o->mu);
+        if (o->done || !o->owner) {
+            int64_t initialize = !o->done;
+            if (initialize) {
+                o->owner = self;
+            }
+            /* Also acquire a failed winner's writes before retrying. */
+            zap_race_once_acquire(op);
+            zap_np_unlock(&o->mu);
+            return initialize;
+        }
+        if (o->owner == self) {
+            zap_np_unlock(&o->mu);
+            const char message[] = "recursive Once initialization";
+            zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(message, sizeof message - 1));
+            return 0;
+        }
+        Waiter w = {0};
+        q_push(&o->wq_head, &o->wq_tail, &w);
+        copark(&o->mu, &w);
     }
-    if (o->state == 0) {
-        o->state = 1;
-        zap_np_unlock(&o->mu);
-        return 1; /* winner: caller runs init, then calls once_end (no acquire) */
-    }
-    /* state == 1: a winner is running init; park until it completes. */
-    Waiter w;
-    w.g = NULL;
-    q_push(&o->wq_head, &o->wq_tail, &w);
-    copark(&o->mu, &w);
-    /* --race: woken by `once_end` — acquire the winner's clock so the
-     * initializer happens-before this return (#679). */
-    zap_race_once_acquire(op);
-    return 0;
 }
 
-void zap_once_end(void *op) {
-    ZapOnce *o = (ZapOnce *)op;
-    /* --race: release the winner's clock (its initializer ran before this) into
-     * the Once, published BEFORE waking any loser, so every loser's `once_begin`
-     * return is ordered after the initializer (#679). */
-    zap_race_once_release(op);
+static void once_finish(ZapOnce *o, int success) {
     zap_np_lock(&o->mu);
-    o->state = 2;
-    Waiter *x;
-    while ((x = q_pop(&o->wq_head, &o->wq_tail)) != NULL) {
-        coready(x);
+    if (o->owner != thr_self_id()) {
+        zap_np_unlock(&o->mu);
+        const char message[] = "Once completion requires the current initializer";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(message, sizeof message - 1));
+        return;
+    }
+    zap_race_once_release(o);
+    o->done = success;
+    o->owner = NULL;
+    Waiter *w;
+    while ((w = q_pop(&o->wq_head, &o->wq_tail)) != NULL) {
+        coready(w);
     }
     zap_np_unlock(&o->mu);
 }
 
+void zap_once_end(void *op) { once_finish(op, 1); }
+void zap_once_abort(void *op) { once_finish(op, 0); }

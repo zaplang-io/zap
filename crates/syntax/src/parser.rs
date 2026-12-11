@@ -753,6 +753,15 @@ struct SyncWaitGroup:
 struct SyncOnce:
     pass
 
+def __sync_once_do(SyncOnce once, fn() init):
+    if sync.once_begin(once):
+        try:
+            init()
+        except BaseException:
+            sync.once_abort(once)
+            raise
+        sync.once_end(once)
+
 struct SyncRLock:
     pass
 

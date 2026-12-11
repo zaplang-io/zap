@@ -27,6 +27,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_once_new", &[], Some(p.into()));
     cg.declare_rt("zap_once_begin", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_once_end", &[p.into()], None);
+    cg.declare_rt("zap_once_abort", &[p.into()], None);
     // I#175 primitives, shared with the `threading` wrapper surface. A timeout
     // is an `f64` (seconds) and the timed waits return an `int64` C boolean.
     let f = cg.ctx.f64_type();

@@ -21,6 +21,7 @@ enum Operand {
     Handle(&'static str),
     Count,
     Seconds,
+    Callback,
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
@@ -39,7 +40,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "add" => ("", &[Handle("SyncWaitGroup"), Count], Some(Ty::Unit)),
         "done" | "wait" => ("", &[Handle("SyncWaitGroup")], Some(Ty::Unit)),
         "once_begin" => ("", &[Handle("SyncOnce")], Some(Ty::Bool)),
-        "once_end" => ("", &[Handle("SyncOnce")], Some(Ty::Unit)),
+        "once_do" => ("", &[Handle("SyncOnce"), Callback], Some(Ty::Unit)),
+        "once_end" | "once_abort" => ("", &[Handle("SyncOnce")], Some(Ty::Unit)),
         "rlock_lock" | "rlock_unlock" => ("", &[Handle("SyncRLock")], Some(Ty::Unit)),
         "rlock_trylock" => ("", &[Handle("SyncRLock")], Some(Ty::Bool)),
         "event_set" | "event_clear" | "event_wait" => ("", &[Handle("SyncEvent")], Some(Ty::Unit)),
@@ -85,12 +87,25 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     || matches!(ty, Ty::Uint8 | Ty::Uint16 | Ty::Uint32),
                 "an int64 count".into(),
             ),
+            Callback => (
+                match &arg.value {
+                    Expr::Lambda { params, body, .. } => {
+                        params.is_empty() && matches!(checker.infer(body), Ty::Unit | Ty::Unknown)
+                    }
+                    _ => {
+                        matches!(&ty, Ty::Func(sig) if sig.params.is_empty() && sig.ret == Ty::Unit)
+                    }
+                },
+                "a callable with no arguments or result".into(),
+            ),
             Seconds => (
                 ty.is_numeric() && !matches!(ty, Ty::Bool | Ty::Bigint | Ty::Complex),
                 "a real timeout in seconds".into(),
             ),
         };
-        if matches!(arg.value, Expr::None(_)) || (!valid && ty != Ty::Unknown) {
+        if matches!(arg.value, Expr::None(_))
+            || (!valid && (ty != Ty::Unknown || matches!(arg.value, Expr::Lambda { .. })))
+        {
             checker.error(
                 ErrorCode::ZAP4021,
                 format!("sync.{method}() expects {expected}, got {}", ty.display()),
