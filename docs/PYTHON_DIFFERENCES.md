@@ -866,7 +866,7 @@ differs in a few places:
   lookup with no record returns `[]`, as under #992). `except OSError` and
   `except Exception` still catch every connection error.
 
-### `tls` — Python parity (epic #2031, decisions/stdlib/2013..2017,2009,2010,2012,2014,2015)
+### `tls` — Python parity (epic #2031, decisions/stdlib/2013..2017,2009,2010,2012,2014,2015,2020,2022,2024)
 
 - **Contexts, listeners and connections are distinct opaque types** `tls.Context`
   / `tls.Listener` / `tls.Conn` (#2013), not `bytes`. Every `tls` argument is
@@ -904,6 +904,41 @@ differs in a few places:
   `tls.Context` is not (as in Python). Operations on a closed handle raise
   `OSError(EBADF)`. Using one `tls.Conn` concurrently from two coroutines is
   **unsupported** (undefined), as OpenSSL forbids concurrent calls on one `SSL`.
+- **Context configuration is free functions, not fields, and the policy
+  constants are flat module `int64` values** (#2020/#2022/#2024). Python assigns
+  `ctx.minimum_version`, `ctx.verify_mode`, `ctx.check_hostname`; Zap spells these
+  `tls.set_minimum_version(ctx, tls.TLS1_3)`, `tls.set_verify_mode(ctx,
+  tls.CERT_REQUIRED)`, `tls.set_check_hostname(ctx, False)` (an opaque handle has
+  no assignable fields). There is **no `ssl.TLSVersion` / `ssl.Purpose` enum
+  class** and no nested `tls.TLSVersion.TLSv1_3`: the versions are `tls.TLS1` /
+  `TLS1_1` / `TLS1_2` / `TLS1_3`, the purposes `tls.PURPOSE_SERVER_AUTH` /
+  `PURPOSE_CLIENT_AUTH`, alongside `tls.CERT_*`, `tls.VERIFY_CRL_CHECK_LEAF` /
+  `_CHAIN` / `VERIFY_X509_STRICT` and `tls.OP_*` — all `int64`, Zap's own stable
+  values mapped to the OpenSSL constants by the runtime. `set_alpn_protocols`
+  takes an **ordered `list[str]`**, never a dict (dict order is unspecified,
+  #1066). `check_hostname` controls only the peer-hostname check; the chain verify
+  mode is independent, but `CERT_NONE` cannot coexist with `check_hostname` on
+  (Python's guard, a `ValueError`).
+- **Certificate loading extras** (#2022): `load_cert_chain(ctx, certfile,
+  keyfile=, password=)` never prompts — an encrypted key with a wrong/missing
+  `password` raises `tls.SSLError` (CPython falls back to a terminal prompt when
+  `password` is omitted). `cadata=` (on `load_verify_locations` /
+  `create_default_context`) loads in-memory CA **certificates** only; load CRLs
+  from a `cafile`. CRL checking is `set_verify_flags(ctx,
+  tls.VERIFY_CRL_CHECK_LEAF)`. `get_ca_certs(ctx)` returns a `list[str]` of **PEM
+  text** (not CPython's decoded dicts or DER bytes); `cert_store_stats(ctx)`
+  returns a `dict[str, int]` of `x509` / `x509_ca` / `crl` counts.
+- **Server contexts and SNI** (#2024): a server context is
+  `create_default_context(tls.PURPOSE_CLIENT_AUTH)` (CPython
+  `create_default_context(Purpose.CLIENT_AUTH)` / `PROTOCOL_TLS_SERVER`); its role
+  is enforced — a server context passed to `tls.connect`, or a client context to
+  `tls.listen`, raises. `tls.listen(host, port, ctx)` is a 3-argument overload
+  (the 4-argument cert/key form stays). SNI selection is a per-name certificate
+  **table** (`tls.set_sni_cert(ctx, servername, certfile, keyfile=)`), not a user
+  `sni_callback`; it swaps the presented certificate only (no per-name independent
+  verify policy in v1). Server ALPN with no client overlap fails the handshake.
+- **Session resumption** (`ssl.SSLContext.session`) is not yet supported (a linked
+  follow-up to #2020).
 
 ### `os` environment and filesystem (#1776)
 

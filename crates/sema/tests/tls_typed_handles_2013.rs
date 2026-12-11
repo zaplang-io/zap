@@ -374,19 +374,34 @@ fn listen_too_few_args() {
 }
 
 #[test]
-fn create_default_context_takes_no_args() {
+fn create_default_context_purpose_is_int() {
+    // #2022/#2024: create_default_context now takes an optional leading `purpose`
+    // (int) and optional CA sources. A str as the first positional binds to
+    // `purpose` and is a type error, not an arity error.
     assert_code(
         "def main():\n    auto ctx = tls.create_default_context(\"ca.pem\")\n",
+        "ZAP4024",
+    );
+    // More than the four optional arguments is still an arity error.
+    assert_code(
+        "def main():\n    auto ctx = tls.create_default_context(0, \"a\", \"b\", \"c\", \"d\")\n",
         "ZAP4025",
     );
 }
 
 #[test]
-fn load_cert_chain_too_many_args() {
-    assert_code(
+fn load_cert_chain_password_arg_accepted() {
+    // #2022: load_cert_chain gains a 4th argument, `password`.
+    assert_ok(
         "def main():\n    \
          auto ctx = tls.SSLContext()\n    \
          tls.load_cert_chain(ctx, \"c.pem\", \"k.pem\", \"pw\")\n",
+    );
+    // A fifth argument is still an arity error.
+    assert_code(
+        "def main():\n    \
+         auto ctx = tls.SSLContext()\n    \
+         tls.load_cert_chain(ctx, \"c.pem\", \"k.pem\", \"pw\", \"x\")\n",
         "ZAP4025",
     );
 }
