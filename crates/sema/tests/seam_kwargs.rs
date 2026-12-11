@@ -1534,6 +1534,45 @@ fn url_keyword_and_unknown() {
 }
 
 #[test]
+fn url_quote_safe_and_quote_plus_kwargs() {
+    // #1964: optional `safe` set on quote / quote_plus (keyword-capable).
+    assert_ok(&prog("    auto q = url.quote(\"a b/c\", safe=\":/\")\n"));
+    assert_ok(&prog("    auto q = url.quote(s=\"a b\", safe=\"/\")\n"));
+    assert_ok(&prog("    auto q = url.quote_plus(\"a b/c+\")\n"));
+    assert_ok(&prog("    auto q = url.quote_plus(\"a b\", safe=\"/\")\n"));
+    assert_ok(&prog("    auto q = url.quote_plus(s=\"a b\", safe=\"\")\n"));
+    // unknown keyword rejected on both.
+    assert_code(
+        &prog("    auto q = url.quote(\"a\", keep=\"/\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto q = url.quote_plus(\"a\", keep=\"/\")\n"),
+        "ZAP4023",
+    );
+    // a non-str `safe` is a type error.
+    assert_code(&prog("    auto q = url.quote(\"a\", safe=1)\n"), "ZAP4024");
+}
+
+#[test]
+fn url_unquote_to_bytes_and_ignore() {
+    // #1964: unquote_to_bytes is single-argument (positional or keyword).
+    assert_ok(&prog("    auto b = url.unquote_to_bytes(\"%FF%00a\")\n"));
+    assert_ok(&prog("    auto b = url.unquote_to_bytes(s=\"%FF\")\n"));
+    assert_code(
+        &prog("    auto b = url.unquote_to_bytes(text=\"%FF\")\n"),
+        "ZAP4023",
+    );
+    // errors="ignore" is now an accepted unquote mode (still just a str).
+    assert_ok(&prog(
+        "    auto s = url.unquote(\"a%FFb\", errors=\"ignore\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = url.unquote_plus(\"a%FFb\", errors=\"ignore\")\n",
+    ));
+}
+
+#[test]
 fn io_keyword_reorder_and_unknown() {
     assert_ok(&prog(
         "    auto fd = io.open(path=\"/tmp/x\", mode=\"r\")\n",

@@ -49,6 +49,56 @@ fn url_parts_sid(lowerer: &FnLower) -> Result<u32, LowerError> {
         .ok_or_else(|| err("UrlParts struct unavailable (built-in prelude missing)"))
 }
 
+/// Emit a constant `str` `Value` (an omitted optional `safe` set pads the
+/// runtime's fixed `(s, safe)` shape with an empty string).
+fn str_const(lowerer: &mut FnLower, s: &str) -> Value {
+    let dest = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::StrConst {
+        dest,
+        bytes: s.as_bytes().to_vec(),
+    });
+    dest
+}
+
+/// `url.quote(s[, safe])` / `url.quote_plus(s[, safe])` (#1964). `quote` with no
+/// `safe` is the existing strict encoder (`zap_url_quote`); with `safe` it keeps
+/// those extra bytes (`zap_url_quote_safe`). `quote_plus` always takes a `safe`
+/// (padded to "" when omitted) and maps space -> `+`. All are infallible plain
+/// calls returning a `str`.
+fn lower_quote(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+    plus: bool,
+) -> Result<(Value, Ty), LowerError> {
+    let (s, _) = lowerer.expr(&args[0].value)?;
+    let d = lowerer.new_value(Ty::Ptr);
+    if plus {
+        let safe = match args.get(1) {
+            Some(a) => lowerer.expr(&a.value)?.0,
+            None => str_const(lowerer, ""),
+        };
+        lowerer.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_url_quote_plus".to_string(),
+            args: vec![s, safe],
+        });
+    } else if let Some(a) = args.get(1) {
+        let safe = lowerer.expr(&a.value)?.0;
+        lowerer.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_url_quote_safe".to_string(),
+            args: vec![s, safe],
+        });
+    } else {
+        lowerer.emit(Inst::Call {
+            dest: Some(d),
+            func: "zap_url_quote".to_string(),
+            args: vec![s],
+        });
+    }
+    Ok((d, Ty::Ptr))
+}
+
 /// Emit an infallible `zap_url_<field>(s) -> str` getter.
 fn str_getter(lowerer: &mut FnLower, func: &str, s: Value) -> Value {
     let v = lowerer.new_value(Ty::Ptr);
@@ -244,8 +294,22 @@ fn lower(
     Ok(Some(match method {
         "split" => lower_split(lowerer, &args[0])?,
         "build" => lower_build(lowerer, &args[0])?,
+        "quote" => lower_quote(lowerer, args, false)?,
+        "quote_plus" => lower_quote(lowerer, args, true)?,
         "unquote" => lower_unquote(lowerer, args, false)?,
         "unquote_plus" => lower_unquote(lowerer, args, true)?,
+        "unquote_to_bytes" => {
+            // Percent-decode to raw octets returned as `bytes` (no UTF-8 step,
+            // no `+` mapping); infallible plain call typed `bytes` (#1964).
+            let (s, _) = lowerer.expr(&args[0].value)?;
+            let d = lowerer.new_value(Ty::Bytes);
+            lowerer.emit(Inst::Call {
+                dest: Some(d),
+                func: "zap_url_unquote_to_bytes".to_string(),
+                args: vec![s],
+            });
+            (d, Ty::Bytes)
+        }
         "parse_query" => {
             // `dict[str, list[str]]`: the value is a NESTED collection, so its
             // element must be `Elem::Nested(list[str])`, NOT a bare `Elem::Ptr` —
@@ -271,7 +335,6 @@ fn lower(
         _ => {
             let a = lower_args(lowerer, args)?;
             match method {
-                "quote" => plain_call(lowerer, "zap_url_quote", a, Ty::Ptr),
                 "quote_path" => plain_call(lowerer, "zap_url_quote_path", a, Ty::Ptr),
                 "encode_query" => plain_call(lowerer, "zap_url_encode_query", a, Ty::Ptr),
                 "canonical_query" => plain_call(lowerer, "zap_url_canonical_query", a, Ty::Ptr),

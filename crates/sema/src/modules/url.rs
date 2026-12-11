@@ -124,6 +124,40 @@ fn expect_unquote(checker: &mut Checker, method: &str, args: &[Arg], span: Span)
     }
 }
 
+/// Type-check `url.quote` / `url.quote_plus` (#1964): a required `str`/`bytes`
+/// first argument and an optional `safe` `str` (the set of extra characters to
+/// leave unescaped). Each argument is inferred either way so it is still checked
+/// on an arity mismatch.
+fn expect_quote(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+    expect_argc_range(checker, "url", method, args, 1, 2, span);
+    if let Some(arg) = args.first() {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.{method}() expects a str argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if let Some(arg) = args.get(1) {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Str) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.{method}() expects a str `safe` argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+}
+
 /// Require exactly one argument assignable to `want` (a query map), with a
 /// human-readable `desc` for the diagnostic.
 fn expect_dict(
@@ -153,10 +187,23 @@ const URL_PARTS: &str = "UrlParts";
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     Some(match method {
-        // Byte-level percent encoders: str -> str.
-        "quote" | "quote_path" => {
+        // Byte-level percent encoder keeping `/`: str -> str.
+        "quote_path" => {
             expect_str(checker, method, args, span);
             Ty::Str
+        }
+        // Percent encoders with an optional `safe` set (#1964): `quote` is the
+        // strict RFC-3986 form (space -> `%20`); `quote_plus` is the
+        // form-encoded variant (space -> `+`). Both: `(s[, safe]) -> str`.
+        "quote" | "quote_plus" => {
+            expect_quote(checker, method, args, span);
+            Ty::Str
+        }
+        // Percent-decode `%XX` to raw octets, returned as `bytes` with no UTF-8
+        // interpretation and no `+` mapping (Python `unquote_to_bytes`, #1964).
+        "unquote_to_bytes" => {
+            expect_str(checker, method, args, span);
+            Ty::Bytes
         }
         // Percent decoders: `(s: str[, errors: str]) -> str` (#1242). `errors`
         // ("strict" | "replace") selects how invalid UTF-8 in the decoded octets

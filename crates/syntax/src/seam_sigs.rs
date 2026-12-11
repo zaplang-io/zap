@@ -687,8 +687,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // omitted), rowed for a uniform keyword-capable surface (`sys.getpass(prompt=...)`).
     ("sys", "getpass", &["prompt"]),
     // ---- url (ticket #335): percent-encoding + query builders ----
-    ("url", "quote", &["s"]),
+    ("url", "quote", &["s", "safe"]),
     ("url", "quote_path", &["s"]),
+    ("url", "quote_plus", &["s", "safe"]),
+    ("url", "unquote_to_bytes", &["s"]),
     // `unquote`/`unquote_plus` take an optional trailing `errors` ("strict" |
     // "replace", default "replace") controlling UTF-8 handling of the decoded
     // octets (#1242). It is a trailing optional — omitting it (the common case)

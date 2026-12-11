@@ -22,6 +22,12 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // Byte-level percent codec: str -> str.
     cg.declare_rt("zap_url_quote", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_url_quote_path", &[p.into()], Some(p.into()));
+    // `safe`-aware encoders (#1964): (s, safe) -> str. `quote_safe` is strict
+    // (space -> `%20`), `quote_plus` is the form variant (space -> `+`).
+    cg.declare_rt("zap_url_quote_safe", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_url_quote_plus", &[p.into(), p.into()], Some(p.into()));
+    // Raw-octet decode to `bytes` (#1964): str -> bytes (same ZapStr carrier).
+    cg.declare_rt("zap_url_unquote_to_bytes", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_url_unquote", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_url_unquote_plus", &[p.into()], Some(p.into()));
     // `errors=`-aware variants (#1242): (str, errors) -> str. Both may raise (a

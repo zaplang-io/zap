@@ -52,6 +52,55 @@ static void *zap_url_encode(void *sp, int keep_slash) {
 void *zap_url_quote(void *sp) { return zap_url_encode(sp, 0); }
 void *zap_url_quote_path(void *sp) { return zap_url_encode(sp, 1); }
 
+/* Is byte `c` a member of the `safe` set (a ZapStr of extra characters the
+ * caller wants passed through unescaped)? Linear scan — `safe` is tiny. */
+static int zap_url_in_safe(unsigned char c, const ZapStr *safe) {
+    for (int64_t i = 0; i < safe->len; i++) {
+        if ((unsigned char)safe->data[i] == c) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Percent-encode `sp`, passing through the RFC-3986 unreserved set plus every
+ * byte in `safe` (Python `quote(string, safe=...)`, #1964). When `plus`, a space
+ * becomes `+` rather than `%20` and `/` is NOT implicitly kept (Python
+ * `quote_plus`, `application/x-www-form-urlencoded`); otherwise it is the strict
+ * `quote` form (space -> `%20`). `safe` is honoured in both forms. The default
+ * (empty `safe`, `plus=0`) is byte-identical to `zap_url_quote`, so SigV4 callers
+ * are unaffected (D-0056). */
+static void *zap_url_encode_safe(void *sp, void *safe_p, int plus) {
+    ZapStr *s = (ZapStr *)sp;
+    const ZapStr *safe = (const ZapStr *)safe_p;
+    int64_t n = s->len;
+    const unsigned char *in = (const unsigned char *)s->data;
+    static const char hex[] = "0123456789ABCDEF";
+    char *out = (char *)zap_buf(n > 0 ? n * 3 : 1);
+    int64_t o = 0;
+    for (int64_t i = 0; i < n; i++) {
+        unsigned char c = in[i];
+        /* In form mode a space is always `+`, even when ' ' is in `safe`
+         * (CPython quotes with `safe + ' '` then replaces ' ' with '+'), so the
+         * space test precedes the safe test. */
+        if (plus && c == ' ') {
+            out[o++] = '+';
+        } else if (zap_url_is_unreserved(c) || zap_url_in_safe(c, safe)) {
+            out[o++] = (char)c;
+        } else {
+            out[o++] = '%';
+            out[o++] = hex[(c >> 4) & 0xF];
+            out[o++] = hex[c & 0xF];
+        }
+    }
+    return zap_str_new(out, o);
+}
+
+/* `url.quote(s, safe=...)` (#1964): strict percent-encode keeping the unreserved
+ * set and `safe`. `url.quote_plus(s, safe=...)`: the form variant (space -> `+`). */
+void *zap_url_quote_safe(void *sp, void *safe_p) { return zap_url_encode_safe(sp, safe_p, 0); }
+void *zap_url_quote_plus(void *sp, void *safe_p) { return zap_url_encode_safe(sp, safe_p, 1); }
+
 /* Hex digit value, or -1 if `c` is not a hex digit. */
 static int zap_url_hexval(unsigned char c) {
     if (c >= '0' && c <= '9') {
@@ -105,7 +154,10 @@ static int64_t zap_url_decode_octets(const ZapStr *s, int plus, char *out) {
  *                      (`zap_utf8_decode_replace`), so a lenient W3C-baggage
  *                      decode never raises. This is the default `url.unquote`
  *                      (Python `urllib.parse.unquote` parity).
- * The `%`-escape handling itself stays lenient in BOTH modes (a malformed `%`
+ *   mode 2 "ignore"  — drop each maximal invalid subpart entirely
+ *                      (`zap_utf8_decode_ignore`), never raising (#1964, Python
+ *                      `unquote(..., errors="ignore")`).
+ * The `%`-escape handling itself stays lenient in ALL modes (a malformed `%`
  * is left literal); only the UTF-8 validity of the decoded octets differs. */
 static void *zap_url_decode_mode(void *sp, int plus, int mode) {
     ZapStr *s = (ZapStr *)sp;
@@ -113,6 +165,9 @@ static void *zap_url_decode_mode(void *sp, int plus, int mode) {
     int64_t o = zap_url_decode_octets(s, plus, buf);
     if (mode == 1) {
         return zap_utf8_decode_replace((const unsigned char *)buf, o);
+    }
+    if (mode == 2) {
+        return zap_utf8_decode_ignore((const unsigned char *)buf, o);
     }
     int64_t bad = 0;
     if (!zap_utf8_valid((const unsigned char *)buf, o, &bad)) {
@@ -125,7 +180,7 @@ static void *zap_url_decode_mode(void *sp, int plus, int mode) {
 
 /* Resolve an `errors` str to a decode mode, raising a catchable LookupError for
  * an unrecognized name (as CPython's codec machinery does). "strict" -> 0,
- * "replace" -> 1. */
+ * "replace" -> 1, "ignore" -> 2 (#1964). */
 static int zap_url_errmode(void *errors_sp) {
     const ZapStr *e = (const ZapStr *)errors_sp;
     if (e->len == 6 && memcmp(e->data, "strict", 6) == 0) {
@@ -134,7 +189,10 @@ static int zap_url_errmode(void *errors_sp) {
     if (e->len == 7 && memcmp(e->data, "replace", 7) == 0) {
         return 1;
     }
-    const char *m = "url.unquote: errors must be \"strict\" or \"replace\"";
+    if (e->len == 6 && memcmp(e->data, "ignore", 6) == 0) {
+        return 2;
+    }
+    const char *m = "url.unquote: errors must be \"strict\", \"replace\" or \"ignore\"";
     zap_panic_typed(ZAP_EXC_LOOKUP_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     return 0; /* unreachable: zap_panic_typed unwinds */
 }
@@ -151,6 +209,19 @@ void *zap_url_unquote_e(void *sp, void *errors) {
 }
 void *zap_url_unquote_plus_e(void *sp, void *errors) {
     return zap_url_decode_mode(sp, 1, zap_url_errmode(errors));
+}
+
+/* `url.unquote_to_bytes(s) -> bytes` (#1964): percent-decode `%XX` to raw octets
+ * and return them as `bytes`, with NO UTF-8 interpretation and NO `+` -> space
+ * mapping (exactly CPython `unquote_to_bytes`). A malformed `%` escape is left
+ * literal (lenient, like the str decoders). The byte buffer shares the `ZapStr`
+ * carrier; the lowering types the result `bytes`, so the arbitrary (possibly
+ * non-UTF-8) octets are preserved verbatim rather than validated. */
+void *zap_url_unquote_to_bytes(void *sp) {
+    ZapStr *s = (ZapStr *)sp;
+    char *buf = (char *)zap_buf(s->len > 0 ? s->len : 1);
+    int64_t o = zap_url_decode_octets(s, 0, buf);
+    return zap_str_new(buf, o);
 }
 
 /* Byte-lexicographic compare of two ZapStr* (shorter sorts first on a prefix
