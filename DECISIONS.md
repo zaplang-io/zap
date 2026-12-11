@@ -476,6 +476,10 @@ toolbox: **Mutex, RWMutex, WaitGroup, atomics, Once.** `WaitGroup` matters
 because `spawn` is fire-and-forget (D-0013) — it is the primary "wait for these
 coroutines to finish" primitive; results flow back over channels.
 
+The implemented sync object API, cancellation and failure contracts,
+readers-writer locking, and Python-shaped queues are recorded in the
+[sync and queue parity](decisions/stdlib/2060-sync-parity.md) decision for #2060.
+
 ## D-0033 — Cancellation: structured concurrency
 **Status:** Locked (model) — surface resolved by D-0044
 Child coroutines are **scoped** to a parent; leaving the scope awaits/cancels
@@ -10548,7 +10552,9 @@ structs — no monomorphization, no ABI regression.
   `oset` supports `int64`/`str`. Aggregate (struct/tuple) elements, and a
   `float64` `oset` element (hashable under D-0139/#803 but needing the backing
   set's `_f64` path), are **documented follow-ups** — the same incremental
-  element scope `heap` has (it rejects tuple/struct elements too).
+  element scope `heap` has (it rejects tuple/struct elements too). In #2067,
+  `deque` gained fixed-tuple elements for the bundled priority queue. The deque
+  stores a traced heap copy of each tuple.
 
 **Why not monomorphize (the issue's literal approach).** It would wrap a tuned
 type-erased handle in a per-instantiation struct — a heap-object + pointer

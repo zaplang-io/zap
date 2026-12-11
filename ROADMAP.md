@@ -84,7 +84,8 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   (#511, `D-0174`, done), and boolean-mask & fancy (integer-array) indexing +
   `where` (#510, `D-0175`, done) — which completes the #499 feature set. `D-0011`.
 - **Concurrency track** — coroutines + channels (unbuffered/buffered, `close`,
-  `select`), sync primitives, structured concurrency, DRF-SC memory model.
+  `select`), typed sync objects and cancellable waits, structured concurrency,
+  blocking queues for Python migration, and the DRF-SC memory model.
   `D-0008`, `D-0031`–`D-0034`. The experimental Python migration surface
   includes `threading` identity and lifecycle, barriers, timers, and typed
   thread-local storage ([#2037](decisions/stdlib/2037-threading-parity.md)).

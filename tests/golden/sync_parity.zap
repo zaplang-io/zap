@@ -1,10 +1,39 @@
 import sync
+import threading
+import queue
 
 def fail_once():
     raise ValueError("initializer failed")
 
 def init_once(Atomic[int64] count):
     count.add(1)
+
+def retry_raw_once(sync.Once once, sync.Event attempting, Atomic[int64] finished):
+    attempting.set()
+    if not sync.once_begin(once):
+        raise RuntimeError("aborted Once was reported complete")
+    sync.once_end(once)
+    finished.add(1)
+
+def check_raw_once_abort():
+    auto once = sync.once()
+    auto attempting = sync.event()
+    auto finished = Atomic[int64](0)
+    scope(timeout=3000, grace=3000):
+        if not sync.once_begin(once):
+            raise RuntimeError("fresh Once was reported complete")
+        spawn retry_raw_once(once, attempting, finished)
+        try:
+            try:
+                attempting.wait()
+                fail_once()
+            except BaseException:
+                sync.once_abort(once)
+                raise
+        except ValueError:
+            pass
+    if finished.load() != 1 or sync.once_begin(once):
+        raise RuntimeError("another waiter did not finish the aborted Once")
 
 def check_waitgroup_and_once():
     auto wg = sync.waitgroup()
@@ -67,13 +96,16 @@ def check_waitgroup_and_once():
     sync.once_end(recursive)
     if sync.once_begin(recursive):
         raise ValueError("completed Once allowed another initializer")
+    check_raw_once_abort()
     print("WaitGroup and Once")
 
 def main():
     check_waitgroup_and_once()
     check_cancelled_waits()
+    check_cancelled_other_primitives()
     check_objects(SyncHolder(ready=sync.Event(), done=sync.WaitGroup()))
     check_rwmutex()
+    check_queues()
 
 def check_cancelled_wait(int64 which, Atomic[int64] cancelled):
     auto mutex = sync.mutex()
@@ -226,6 +258,18 @@ def cancelled_writer(sync.RWMutex rw, Atomic[int64] cancelled):
     except ScopeTimeout:
         cancelled.add(1)
 
+def cancelled_reader(sync.RWMutex rw):
+    with rw.wlock():
+        try:
+            scope(timeout=25, grace=3000):
+                with rw.rlock():
+                    raise RuntimeError("reader acquired during a write lock")
+        except ScopeTimeout:
+            pass
+    # A stale read handoff would keep this writer waiting.
+    with rw.wlock():
+        pass
+
 def check_rwmutex():
     auto rw = sync.RWMutex()
     auto entered = channel[int64](2)
@@ -259,4 +303,171 @@ def check_rwmutex():
         pass
     with rw.rlock():
         pass
+    scope(timeout=3000, grace=3000):
+        spawn cancelled_reader(rw)
     print("RWMutex")
+
+def queue_producer(queue.BlockingQueue[int64] q, int64 start):
+    for i in range(20):
+        q.put(start + i)
+
+def queue_consumer(queue.BlockingQueue[int64] q, Atomic[int64] sum):
+    for i in range(20):
+        sum.add(q.get())
+        q.task_done()
+
+def queue_timeout_waiter(queue.BlockingQueue[int64] q, Atomic[int64] clean):
+    try:
+        scope(timeout=25, grace=3000):
+            q.get(timeout=60.0)
+            raise RuntimeError("empty queue returned an item")
+    except ScopeTimeout:
+        clean.add(1)
+
+def check_queues():
+    auto fifo = queue.Queue[int64](maxsize=1)
+    if not fifo.empty() or fifo.full() or fifo.qsize() != 0:
+        raise RuntimeError("incorrect initial queue state")
+    try:
+        fifo.get_nowait()
+        raise RuntimeError("get_nowait succeeded on an empty queue")
+    except queue.Empty:
+        pass
+    try:
+        fifo.task_done()
+        raise RuntimeError("task_done accepted with no tasks")
+    except ValueError:
+        pass
+    fifo.put(item=10)
+    if fifo.empty() or not fifo.full() or fifo.qsize() != 1:
+        raise RuntimeError("incorrect full queue state")
+    try:
+        fifo.put(99, timeout=0.0)
+        raise RuntimeError("put succeeded on a full queue")
+    except queue.Full:
+        pass
+    if fifo.get(block=False) != 10:
+        raise RuntimeError("FIFO lost the first item")
+    fifo.task_done()
+    auto clean = Atomic[int64](0)
+    scope:
+        spawn queue_timeout_waiter(fifo, clean)
+    if clean.load() != 1:
+        raise RuntimeError("queue wait did not unwind")
+    auto sum = Atomic[int64](0)
+    scope(timeout=3000, grace=3000):
+        spawn queue_producer(fifo, 0)
+        spawn queue_consumer(fifo, sum)
+        spawn queue_producer(fifo, 20)
+        spawn queue_consumer(fifo, sum)
+    fifo.join()
+    if sum.load() != 780:
+        raise RuntimeError("bounded MPMC FIFO lost work")
+
+    auto stack = queue.LifoQueue[str]()
+    stack.put_nowait("a")
+    stack.put_nowait("b")
+    if stack.get() != "b" or stack.get() != "a":
+        raise RuntimeError("LIFO order is wrong")
+    stack.task_done()
+    stack.task_done()
+    stack.join()
+    auto priority = queue.PriorityQueue[int64, str]()
+    priority.put((3, "a"))
+    priority.put((1, "c"))
+    priority.put((1, "b"))
+    if priority.get() != (1, "b") or priority.get() != (1, "c"):
+        raise RuntimeError("priority order is wrong")
+    priority.task_done()
+    priority.task_done()
+    priority.shutdown()
+    if priority.get() != (3, "a"):
+        raise RuntimeError("graceful shutdown discarded buffered work")
+    priority.task_done()
+    priority.join()
+    try:
+        priority.get()
+        raise RuntimeError("shutdown queue allowed a receive")
+    except queue.ShutDown:
+        pass
+    try:
+        priority.put((0, "d"))
+        raise RuntimeError("shutdown queue allowed a send")
+    except queue.ShutDown:
+        pass
+
+    auto simple = queue.SimpleQueue[int64]()
+    simple.put(1)
+    simple.put(2)
+    if simple.get() != 1 or simple.get() != 2:
+        raise RuntimeError("unbounded FIFO order is wrong")
+    simple.shutdown(immediate=True)
+    simple.task_done()
+    simple.task_done()
+    simple.join()
+    print("Queues")
+
+def hold_resources(
+    sync.RLock lock,
+    sync.Once once,
+    sync.Event ready,
+    sync.Event release,
+):
+    with lock:
+        if not sync.once_begin(once):
+            raise RuntimeError("fresh Once was owned")
+        ready.set()
+        release.wait()
+        sync.once_end(once)
+
+def wait_for_finish(sync.Event finish):
+    finish.wait()
+
+def check_cancelled_owners():
+    auto lock = sync.RLock()
+    auto once = sync.Once()
+    auto ready = sync.Event()
+    auto release = sync.Event()
+    scope:
+        spawn hold_resources(lock, once, ready, release)
+        ready.wait()
+        try:
+            sync.once_end(once)
+            raise ValueError("non-owner completed Once")
+        except RuntimeError:
+            pass
+        for timeout in [-1.0, 60.0]:
+            try:
+                scope(timeout=25, grace=3000):
+                    lock.acquire(timeout=timeout)
+                    raise ValueError("RLock acquire returned without cancellation")
+            except ScopeTimeout:
+                pass
+        try:
+            scope(timeout=25, grace=3000):
+                sync.once_begin(once)
+                raise ValueError("Once returned while initializing")
+        except ScopeTimeout:
+            pass
+        release.set()
+    with lock:
+        pass
+    if sync.once_begin(once):
+        raise RuntimeError("cancelling a waiter reopened Once")
+
+    auto finish = sync.Event()
+    auto worker = threading.Thread(target=lambda: wait_for_finish(finish))
+    worker.start()
+    try:
+        scope(timeout=25, grace=3000):
+            worker.join()
+            raise ValueError("joined an unfinished thread")
+    except ScopeTimeout:
+        pass
+    finally:
+        finish.set()
+    worker.join()
+
+def check_cancelled_other_primitives():
+    scope:
+        spawn check_cancelled_owners()

@@ -270,19 +270,18 @@ Inside the worker, `with wg.tracked():` (a context manager wrapping
 decrements the group.
 Results come back over `results`, per the D-0032 pattern.
 
-**Atomics** provide lock-free single-word operations with explicit ordering:
+**Atomics** provide sequentially consistent lock-free single-word operations:
 
 ```python
 auto n = sync.Atomic[int64](0)
-n.add(1)                     # seq-cst by default
-auto cur = n.load(order=sync.Acquire)
-n.store(cur + 1, order=sync.Release)
-auto swapped = n.compare_exchange(expected, desired)
+n.add(1)
+auto cur = n.load()
+n.store(cur + 1)
+auto swapped = n.compare_and_swap(expected, desired)
 ```
 
-The default ordering is **sequentially consistent**; `Acquire`, `Release`,
-`AcqRel`, and `Relaxed` are available for experts and map to the LLVM atomic
-orderings.
+Both prelude `Atomic[T]` and module-qualified `sync.Atomic[T]` name the same
+type. The operations use sequential consistency.
 
 Prefer `Mutex`/channels; reach for `Atomic` only for counters, flags, and
 lock-free structures.

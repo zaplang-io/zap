@@ -480,7 +480,7 @@ fn clean_expected_total(name: &str) -> Option<&'static str> {
         "clean_chan_buffered.zap" => Some("1098"),
         "clean_waitgroup.zap" => Some("77"),
         "clean_once.zap" => Some("246"),
-        "clean_sync.zap" => Some("7"),
+        "clean_sync.zap" => Some("10"),
         // Slice 4 (#684) shared-heap fixtures.
         "clean_heap_mutex.zap" => Some("100000"),
         "clean_heap_concurrent.zap" => Some("100000"),

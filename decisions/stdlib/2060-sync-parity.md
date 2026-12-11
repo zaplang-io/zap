@@ -33,9 +33,14 @@ overflow raises `OverflowError`. Both preserve the previous count and waiters.
 `sync.once_do(once, init)` runs a zero-argument callable on the current
 coroutine. A successful return publishes completion. If the callable raises
 or is cancelled, the exception propagates and another caller can retry.
-`once_begin` rejects recursion. Only the successful caller of `once_begin`
-may call `once_end` or `once_abort`. Use `once_abort` on failure when using
-this manual pair. Both operations wake waiting callers.
+Use `once.do(init)` or `sync.once_do(once, init)` for exception-safe
+initialization. The raw `once_begin`, `once_end` and `once_abort` functions
+are a low-level compatibility protocol. After `once_begin` returns true,
+the winning caller must call `once_end` on success or `once_abort` on every
+failure path, including cancellation. Abandoning the call without either
+completion keeps the Once owned and leaves subsequent callers waiting.
+Only the winner may finish or abort, and a recursive begin raises
+`RuntimeError`. Both completion and abort wake waiting callers.
 
 ## Cancellable waits (#2062)
 
@@ -75,3 +80,35 @@ queue order. Both acquisitions are cancellable. Use `with rw.rlock():` or
 `release_read` or `acquire_write` and `release_write` methods. Release of an
 unheld mode raises `RuntimeError`. The lock is non-reentrant and does not
 support upgrading or downgrading.
+
+## Python-shaped queues (#2067)
+
+The bundled `queue` module exports `Queue[T](maxsize=0)`,
+`LifoQueue[T](maxsize=0)`, `PriorityQueue[T](maxsize=0)` and
+`SimpleQueue[T]()`. They return `queue.BlockingQueue[T]`. Bounds at zero or
+below mean unbounded. A priority queue compares elements with `<`, including
+fixed tuples in lexicographic order. Use `queue.PriorityQueue[(int64, str)]()`
+for pairs with an integer priority and a string payload. The deque stores
+a traced heap copy of each fixed tuple so the pair outlives the caller.
+Priority insertion finds a position by binary
+search and then moves deque elements. Equal priorities are inserted after their
+peers. FIFO and LIFO use the ends of the deque.
+
+`put(item, block=True, timeout=None)` and `get(block=True, timeout=None)` accept
+ordinary method keywords. Timed calls use one monotonic deadline in seconds
+across all wakeups. The nonblocking calls raise `queue.Full` or `queue.Empty`
+when the operation cannot proceed. `qsize()`, `empty()` and `full()` are
+snapshots. Each successful put adds an unfinished task. `task_done()` removes
+one, and `join()` waits for zero. Extra `task_done()` calls raise `ValueError`.
+
+`shutdown()` rejects future puts and permits already-queued items to drain.
+`shutdown(immediate=True)` discards queued items and clears their unfinished
+task entries. Both wake all blocked callers. A closed empty queue raises
+`queue.ShutDown` on get. `SimpleQueue[T]` uses the same condition-based
+implementation and includes the completion and shutdown methods.
+
+All the queues support multiple producers and consumers. The condition lock
+supplies happens-before edges and its waits cooperate with scope cancellation.
+Channels keep their existing rendezvous, buffering, and `select` semantics
+and are the idiom for passing values between coroutines. Channel length and
+capacity inspection are outside this queue API.

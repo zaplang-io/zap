@@ -213,6 +213,21 @@ Zap has one CSP model (SPEC §12).
 | Channel receive | `v = q.get()` | `v = <-ch` (or `v, ok = <-ch`) | Comma-ok form reports closure. |
 | Multiplex | `asyncio.wait(...)` / `select` | `select:` with `case` / `default` | CSP `select` over channel ops; `default` is the non-blocking arm. |
 
+### Synchronization and queues
+
+`sync.Mutex`, `RLock`, `Event`, `Semaphore` and `Condition` use the same
+runtime for coroutines and dedicated `threading.Thread` workers. A scope
+deadline can unwind a blocked synchronization call. A condition wait restores
+its lock depth before propagating cancellation. `WaitGroup`, `Once`,
+`RWMutex` and atomics are Zap extensions.
+
+The bundled `queue` constructors use explicit element types, for example
+`queue.Queue[int64](maxsize=4)`. `PriorityQueue` requires the element to support
+`<`. `SimpleQueue` shares the unbounded FIFO implementation and supports
+completion tracking and shutdown. Immediate shutdown discards queued work
+and retains the completion count for tasks already taken by consumers.
+[Sync and queue decisions](../decisions/stdlib/2060-sync-parity.md).
+
 ### Data modeling
 
 Python models data with classes; Zap uses nominal `struct` / `enum` /

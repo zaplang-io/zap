@@ -240,10 +240,14 @@ and `runtime/accel/random.inc.c` implements PCG64 array draws.
 
 The `threading` wrappers live in the syntax prelude. Their seam facets share
 the C mutex, condition, event and semaphore implementations with `sync`.
-The timed-wait service arbitrates timeout and handoff without owning a
-scheduler worker. The thread registry traces active wrapper objects and
+The wait registry arbitrates timeout, scope cancellation and handoff without
+occupying a scheduler worker. The thread registry traces active wrapper objects and
 dedicated-thread local bindings. See
 [threading compatibility](../decisions/stdlib/2037-threading-parity.md).
+
+The bundled `queue` module lives in `crates/driver/stdlib_zap/queue.zap`. The
+module linker loads it as Zap code. It uses a typed deque and the sync
+condition lock for storage and synchronization.
 
 The `time` facet materializes `ClockInfo` and `StructTime` from native
 clock IDs and calendar snapshots. The runtime resolves clock constants using

@@ -657,6 +657,7 @@ matching per-section tier; this table is the cross-surface source of truth.
 | `signal`/`gc`/`runtime` — the dump/stats **output format** | **I** |
 | `hex` — grouped encoding and strict decoding, plus binary `.hex()` and `fromhex` constructors (#1931, #1932) | **E** |
 | `crypto`, `base64`, `net`, `http`, `tls`, `zlib`, `gzip`, `yaml` | **E** |
+| `sync` opaque objects and guards, cancellable timed waits, `RWMutex`, and the bundled Python-shaped `queue` API. See [the synchronization decisions](../decisions/stdlib/2060-sync-parity.md). | **E** |
 | `threading` — dedicated OS threads for Python migration, with cooperative timed synchronization, thread identity, barriers, timers, bounded semaphores and typed thread-local storage. See the [threading compatibility decisions](../decisions/stdlib/2037-threading-parity.md). | **E** |
 | `concurrent` — lock-free `Counter` + MPSC `Queue[T]` (D-0078; `Queue[T]` is built by `new_queue[T]()` or the equivalent module-qualified `concurrent.Queue[T]()`, D-0202); the multicore `Queue[T]` hang/UAF under gc-boehm (I#710, a #223 follow-up) is fixed (D-0128), pending the Graviton re-run that clears #223 | **E** |
 | `AtomicArray[T]` — fixed-capacity array of seq_cst CAS-able slots (`load`/`store`/`compare_and_swap`/`len`), reference slots traced + forwarded by the moving collector (#844, D-0146); v1 elements are a reference type or `int64`; node-liveness on aarch64-Linux tracked by #223/#650 | **E** |

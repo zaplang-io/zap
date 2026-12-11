@@ -447,7 +447,11 @@ type_name     ::= IDENT { "." IDENT }         (* `Point`, or module-qualified
                                                  `mod.Type` (I#283/D-0081); a seam
                                                  generic head `concurrent.Queue`
                                                  resolves to the bare prelude type
-                                                 (I#996/D-0202) *)
+                                                 (I#996/D-0202); opaque sync types
+                                                 use module-qualified names such
+                                                 as `sync.Mutex`, and the bundled
+                                                 queue type is
+                                                 `queue.BlockingQueue[T]`. *)
                 | TYPE_KEYWORD ;              (* int64, list, dict, array, ... *)
 tuple_type    ::= "(" [ type { "," type } ] ")" ;
 func_type     ::= [ "fn" ] "(" [ type { "," type } ] ")" "->" type
@@ -1133,7 +1137,9 @@ dotted_name   ::= IDENT { "." IDENT } ;
                  use the ordinary positional and keyword argument grammar.
                  `heap.merge(a, b, …, key=…, reverse=…)` accepts any number
                  of positional iterables and the two keyword-only options.
-                 `heap[(int64, str)]` uses the existing fixed-tuple type syntax.
+                 `heap[(int64, str)]`, `deque[(int64, str)]`, and
+                 `queue.PriorityQueue[(int64, str)]()` use fixed-tuple
+                 type syntax.
                  Python-facing scalar synonyms: `int` is the name for the 64-bit
                  signed integer (= int64/i64, I#581 / PR #582) and `float` the
                  name for the 64-bit double (= float64/f64), just as Python's

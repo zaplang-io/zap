@@ -25,6 +25,11 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
+Sync handles have distinct nominal types and support methods and context
+managers. Sync waits cooperate with scope cancellation, and failed Once
+initializers can be retried. This release also adds writer-preferring
+`sync.RWMutex` and the bundled typed `queue` module (#2060).
+
 The signal parity updates (#2083) preserve the `Signal` type on receive,
 restore dispositions when scopes exit, and report handler exceptions. The
 module adds process-wide dispositions, notification release, portable signal
