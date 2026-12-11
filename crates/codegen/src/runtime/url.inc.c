@@ -303,6 +303,56 @@ static void *zap_url_build_query(void *dp, int do_sort) {
 void *zap_url_encode_query(void *dp) { return zap_url_build_query(dp, 0); }
 void *zap_url_canonical_query(void *dp) { return zap_url_build_query(dp, 1); }
 
+/* Join two parallel raw key/value `ZapList*`s into `k=v&...`, percent-encoding
+ * each component with `zap_url_encode_safe(.., safe, plus)` (#1965). `plus`
+ * selects the `application/x-www-form-urlencoded` form (space -> `+`); `safe` is
+ * the extra pass-through set. Caller order is preserved verbatim (no sort), so
+ * interleaved repeated keys round-trip. The encoded parts are held in a traced
+ * ZapList while being built (GC-safe; url runtime never collects mid-call). */
+static void *zap_url_join_pairs(void *rawk, void *rawv, int64_t plus, void *safe) {
+    int64_t m = zap_list_len(rawk);
+    void *parts = zap_list_new();
+    for (int64_t i = 0; i < m; i++) {
+        if (i > 0) {
+            zap_list_push_ptr(parts, zap_str_new("&", 1));
+        }
+        void *k = zap_list_get_ptr(rawk, i);
+        void *v = zap_list_get_ptr(rawv, i);
+        zap_list_push_ptr(parts, zap_url_encode_safe(k, safe, (int)plus));
+        zap_list_push_ptr(parts, zap_str_new("=", 1));
+        zap_list_push_ptr(parts, zap_url_encode_safe(v, safe, (int)plus));
+    }
+    return zap_json_join(parts);
+}
+
+/* `url.encode_query(dict, plus=, safe=)` with options (#1965). Reads the dict's
+ * keys/values (iteration order — unspecified) into parallel lists and joins
+ * them. Equivalent to `zap_url_encode_query` when plus=0 and safe is empty, but
+ * honours the form mode and `safe` set. */
+void *zap_url_encode_query_opt(void *dp, int64_t plus, void *safe) {
+    void *keys = zap_dict_keys_ptr(dp);
+    int64_t m = zap_list_len(keys);
+    void *vals = zap_list_new();
+    for (int64_t i = 0; i < m; i++) {
+        void *k = zap_list_get_ptr(keys, i);
+        void *v = zap_dict_get_str_ptr(dp, k);
+        if (v == NULL) {
+            v = zap_str_new("", 0);
+        }
+        zap_list_push_ptr(vals, v);
+    }
+    return zap_url_join_pairs(keys, vals, plus, safe);
+}
+
+/* `url.encode_query(list[(str,str)], plus=, safe=)` (#1965): the ordered-pairs
+ * input form. The lowering has already destructured the `list[(str,str)]` into
+ * two parallel `str` lists (an IR loop over the tuple fields), so caller order
+ * and interleaved repeated keys are preserved exactly (Python `urlencode` over a
+ * sequence of two-tuples). */
+void *zap_url_encode_pairs(void *keys, void *vals, int64_t plus, void *safe) {
+    return zap_url_join_pairs(keys, vals, plus, safe);
+}
+
 /* ===========================================================================
  * stdlib: url parse / build — urlsplit / parse_qs / urljoin (ticket #970,
  *   D-0209)
@@ -422,8 +472,13 @@ static int zap_url_is_scheme_char(unsigned char c) {
 }
 
 /* RFC-3986 §3 split of `sp` into `f`. Never raises (port validity is reported
- * via `port_valid` for the caller to act on). */
-static void zap_url_split_fields(const void *sp, ZapUrlFields *f) {
+ * via `port_valid` for the caller to act on). `allow_frag` (Python `urlsplit`'s
+ * `allow_fragments`, #1968): when 0 the leading `#...` is NOT split off as a
+ * fragment — it stays part of whatever component it falls in (path / query, or
+ * even the authority), exactly as CPython does. The 2-argument
+ * `zap_url_split_fields` wrapper keeps the default (`allow_frag = 1`) so the
+ * existing getters are unchanged. */
+static void zap_url_split_fields_ex(const void *sp, int allow_frag, ZapUrlFields *f) {
     const ZapStr *s = (const ZapStr *)sp;
     memset(f, 0, sizeof(*f));
     f->port = -1;
@@ -454,14 +509,17 @@ static void zap_url_split_fields(const void *sp, ZapUrlFields *f) {
     const char *p = clean;
     int64_t n = cn;
 
-    /* 1. fragment: everything after the first '#'. */
+    /* 1. fragment: everything after the first '#' (only when `allow_frag`;
+     *    otherwise the '#...' stays in the following components, #1968). */
     int64_t end = n;
-    for (int64_t i = 0; i < end; i++) {
-        if (p[i] == '#') {
-            f->fragment = p + i + 1;
-            f->fragment_len = end - (i + 1);
-            end = i;
-            break;
+    if (allow_frag) {
+        for (int64_t i = 0; i < end; i++) {
+            if (p[i] == '#') {
+                f->fragment = p + i + 1;
+                f->fragment_len = end - (i + 1);
+                end = i;
+                break;
+            }
         }
     }
 
@@ -622,6 +680,12 @@ static void zap_url_split_fields(const void *sp, ZapUrlFields *f) {
     }
 }
 
+/* Default (`allow_frag = 1`) split used by the one-argument `url.split(s)`
+ * getters, unchanged from #970 / #1962. */
+static void zap_url_split_fields(const void *sp, ZapUrlFields *f) {
+    zap_url_split_fields_ex(sp, 1, f);
+}
+
 /* Validate a URL's authority structure and raise a catchable ValueError on a
  * malformed bracketed host (#1962), the way Python `urlsplit` does. `url.split`
  * emits this as the first (throwing) step, before composing the fields, so any
@@ -697,6 +761,177 @@ void *zap_url_fragment(void *sp) {
     ZapUrlFields f;
     zap_url_split_fields(sp, &f);
     return zap_str_new(f.fragment ? f.fragment : "", f.fragment_len);
+}
+
+/* Raw authority slice (Python `SplitResult.netloc`) — the common-path getter for
+ * the new `UrlParts.netloc` field (#1967). Brackets / userinfo / an invalid or
+ * padded port are preserved verbatim. */
+void *zap_url_netloc(void *sp) {
+    ZapUrlFields f;
+    zap_url_split_fields(sp, &f);
+    return zap_str_new(f.netloc ? f.netloc : "", f.netloc_len);
+}
+
+/* ===========================================================================
+ * Option-aware split getters (url.split with scheme=/allow_fragments=, and
+ * url.parse, #1967/#1968). Each re-parses with the caller's `allow_frag`
+ * (the `zap_url_split_fields_ex` core). The scheme getter falls back to `dflt`
+ * when the URL carries no scheme (Python `urlsplit(url, scheme=...)`); the
+ * default is used verbatim (only a URL-derived scheme is lower-cased). The port
+ * getter raises on an invalid port; `zap_url_check_opt` raises on a malformed
+ * bracketed host.
+ * =========================================================================== */
+static void *zap_url_scheme_lower(const ZapUrlFields *f) {
+    char *out = (char *)zap_buf(f->scheme_len > 0 ? f->scheme_len : 1);
+    for (int64_t i = 0; i < f->scheme_len; i++) {
+        unsigned char c = (unsigned char)f->scheme[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : (char)c;
+    }
+    return zap_str_new(out, f->scheme_len);
+}
+
+void *zap_url_scheme_opt(void *sp, void *dflt, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    if (f.scheme_len > 0) {
+        return zap_url_scheme_lower(&f);
+    }
+    const ZapStr *d = (const ZapStr *)dflt;
+    return zap_str_new(d->data, d->len);
+}
+int64_t zap_url_has_authority_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return f.has_authority ? 1 : 0;
+}
+void *zap_url_userinfo_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return zap_str_new(f.userinfo ? f.userinfo : "", f.userinfo_len);
+}
+void *zap_url_host_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return zap_str_new(f.host ? f.host : "", f.host_len);
+}
+int64_t zap_url_port_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    if (!f.port_valid) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("url.split: invalid port in URL", 30));
+    }
+    return f.port;
+}
+void *zap_url_path_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return zap_str_new(f.path ? f.path : "", f.path_len);
+}
+void *zap_url_query_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return zap_str_new(f.query ? f.query : "", f.query_len);
+}
+void *zap_url_fragment_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return zap_str_new(f.fragment ? f.fragment : "", f.fragment_len);
+}
+void *zap_url_netloc_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    return zap_str_new(f.netloc ? f.netloc : "", f.netloc_len);
+}
+void zap_url_check_opt(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    if (f.structural_err) {
+        const char *m = "url.split: invalid bracketed host in URL";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+}
+
+/* ===========================================================================
+ * WHATWG-style accessor helpers (#1967), backing `UrlParts.hostname()` /
+ * `.username()` / `.password()`. They parse the raw `netloc` the way Python's
+ * `SplitResult` properties do: userinfo is everything before the LAST '@', and
+ * within it the FIRST ':' splits username / password. `hostname()` ASCII-lower-
+ * cases the (already bracket-stripped) host — no IDNA / Unicode folding.
+ * =========================================================================== */
+void *zap_url_lower(void *sp) {
+    const ZapStr *s = (const ZapStr *)sp;
+    char *out = (char *)zap_buf(s->len > 0 ? s->len : 1);
+    for (int64_t i = 0; i < s->len; i++) {
+        unsigned char c = (unsigned char)s->data[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : (char)c;
+    }
+    return zap_str_new(out, s->len);
+}
+/* Index of the LAST '@' in (`p`,`n`), or -1. */
+static int64_t zap_url_last_at(const char *p, int64_t n) {
+    for (int64_t i = n - 1; i >= 0; i--) {
+        if (p[i] == '@') {
+            return i;
+        }
+    }
+    return -1;
+}
+/* 1 iff the netloc carries userinfo (contains '@'); username/password are None
+ * in Python when this is 0. */
+int64_t zap_url_ui_has(void *np) {
+    const ZapStr *s = (const ZapStr *)np;
+    return zap_url_last_at(s->data, s->len) >= 0 ? 1 : 0;
+}
+/* The username: the userinfo (before the last '@') up to its first ':'. */
+void *zap_url_ui_user(void *np) {
+    const ZapStr *s = (const ZapStr *)np;
+    int64_t at = zap_url_last_at(s->data, s->len);
+    if (at < 0) {
+        return zap_str_new("", 0);
+    }
+    int64_t c = -1;
+    for (int64_t i = 0; i < at; i++) {
+        if (s->data[i] == ':') {
+            c = i;
+            break;
+        }
+    }
+    int64_t ulen = (c >= 0) ? c : at;
+    return zap_str_new(s->data, ulen);
+}
+/* 1 iff the userinfo contains a ':' (password present; None in Python otherwise). */
+int64_t zap_url_ui_has_pass(void *np) {
+    const ZapStr *s = (const ZapStr *)np;
+    int64_t at = zap_url_last_at(s->data, s->len);
+    if (at < 0) {
+        return 0;
+    }
+    for (int64_t i = 0; i < at; i++) {
+        if (s->data[i] == ':') {
+            return 1;
+        }
+    }
+    return 0;
+}
+/* The password: the userinfo after its first ':'. */
+void *zap_url_ui_pass(void *np) {
+    const ZapStr *s = (const ZapStr *)np;
+    int64_t at = zap_url_last_at(s->data, s->len);
+    if (at < 0) {
+        return zap_str_new("", 0);
+    }
+    int64_t c = -1;
+    for (int64_t i = 0; i < at; i++) {
+        if (s->data[i] == ':') {
+            c = i;
+            break;
+        }
+    }
+    if (c < 0) {
+        return zap_str_new("", 0);
+    }
+    return zap_str_new(s->data + c + 1, at - (c + 1));
 }
 
 /* Emit a validated port (0-65535, so at most five digits) as ':' + decimal into
@@ -907,6 +1142,146 @@ static void *zap_url_parse_query_impl(void *qp, int multi) {
 void *zap_url_parse_query(void *qp) { return zap_url_parse_query_impl(qp, 1); }
 void *zap_url_parse_query_first(void *qp) { return zap_url_parse_query_impl(qp, 0); }
 
+/* Count non-overlapping occurrences of `sep` (length `sl` >= 1) in (`p`,`n`). */
+static int64_t zap_url_count_sep(const char *p, int64_t n, const char *sep, int64_t sl) {
+    int64_t cnt = 0;
+    for (int64_t i = 0; i + sl <= n;) {
+        if (memcmp(p + i, sep, (size_t)sl) == 0) {
+            cnt++;
+            i += sl;
+        } else {
+            i++;
+        }
+    }
+    return cnt;
+}
+
+/* Shared parse core for parse_qsl / parse_qs with options (#1966), matching
+ * CPython 3.13 `parse_qsl`. Splits (`q`) on the `sep` substring; for each
+ * segment the first `=` partitions name/value; keys/values are unquote_plus-
+ * decoded under `mode` and pushed (in order) into the parallel `keys`/`vals`
+ * lists. `keep_blank` keeps a segment whose value is empty; `strict` raises a
+ * catchable ValueError for a segment with no `=` (and for an empty segment);
+ * `max_fields >= 0` raises if `1 + count(sep)` exceeds it (the DoS guard). An
+ * empty `sep` raises ValueError. Caller order is preserved verbatim. */
+static void zap_url_qsl_fill(const ZapStr *q, int64_t keep_blank, int64_t strict,
+                             int64_t max_fields, const ZapStr *sep, int mode,
+                             void *keys, void *vals) {
+    const char *p = q->data;
+    int64_t n = q->len;
+    const char *sd = sep->data;
+    int64_t sl = sep->len;
+    if (sl == 0) {
+        const char *m = "url.parse_qsl: separator must be a non-empty string";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (n == 0) {
+        return; /* empty query -> no pairs (CPython returns []). */
+    }
+    if (max_fields >= 0) {
+        int64_t num_fields = 1 + zap_url_count_sep(p, n, sd, sl);
+        if (max_fields < num_fields) {
+            const char *m = "url.parse_qsl: max number of fields exceeded";
+            zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+    }
+    int64_t start = 0;
+    while (1) {
+        int64_t pos = -1;
+        for (int64_t j = start; j + sl <= n; j++) {
+            if (memcmp(p + j, sd, (size_t)sl) == 0) {
+                pos = j;
+                break;
+            }
+        }
+        int64_t seg_start = start;
+        int64_t seg_end = (pos >= 0) ? pos : n;
+        int64_t seglen = seg_end - seg_start;
+        if (seglen > 0 || strict) {
+            int64_t eq = -1;
+            for (int64_t j = seg_start; j < seg_end; j++) {
+                if (p[j] == '=') {
+                    eq = j;
+                    break;
+                }
+            }
+            int has_eq = (eq >= 0);
+            if (!has_eq && strict) {
+                const char *m = "url.parse_qsl: bad query field";
+                zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+            }
+            const char *kp = p + seg_start;
+            int64_t klen = has_eq ? (eq - seg_start) : seglen;
+            const char *vp = has_eq ? (p + eq + 1) : (p + seg_end);
+            int64_t vlen = has_eq ? (seg_end - (eq + 1)) : 0;
+            if (vlen > 0 || keep_blank) {
+                void *key = zap_url_decode_mode(zap_str_new(kp, klen), 1, mode);
+                void *val = zap_url_decode_mode(zap_str_new(vp, vlen), 1, mode);
+                zap_list_push_ptr(keys, key);
+                zap_list_push_ptr(vals, val);
+            }
+        }
+        if (pos < 0) {
+            break;
+        }
+        start = pos + sl;
+    }
+}
+
+/* `url.parse_qsl(q, ...)` -> list[(str,str)] (#1966): returns a 2-element list
+ * [keys, vals] of parallel `str` lists; the lowering zips them into the interned
+ * `(str,str)` tuples (the runtime cannot build a tuple with the IR's interned
+ * sid). Throwing (strict / max_num_fields / empty separator / unknown errors). */
+void *zap_url_parse_pairs(void *qp, int64_t keep_blank, int64_t strict,
+                          int64_t max_fields, void *sep, void *errors) {
+    int mode = zap_url_errmode(errors);
+    void *keys = zap_list_new();
+    void *vals = zap_list_new();
+    zap_url_qsl_fill((const ZapStr *)qp, keep_blank, strict, max_fields,
+                     (const ZapStr *)sep, mode, keys, vals);
+    void *out = zap_list_new();
+    zap_list_push_ptr(out, keys);
+    zap_list_push_ptr(out, vals);
+    return out;
+}
+
+/* `url.parse_query(q, ...)` / `url.parse_query_first(q, ...)` with options
+ * (#1966): the option-aware dict builders. `multi` accumulates every value under
+ * its key in a `list[str]` (parse_query, dict[str,list[str]]); otherwise the
+ * first value wins (parse_query_first, dict[str,str]). Throwing like
+ * `zap_url_parse_pairs`. */
+void *zap_url_parse_query_e(void *qp, int64_t keep_blank, int64_t strict,
+                            int64_t max_fields, void *sep, void *errors,
+                            int64_t multi) {
+    int mode = zap_url_errmode(errors);
+    void *keys = zap_list_new();
+    void *vals = zap_list_new();
+    zap_url_qsl_fill((const ZapStr *)qp, keep_blank, strict, max_fields,
+                     (const ZapStr *)sep, mode, keys, vals);
+    void *d = zap_dict_new();
+    int64_t m = zap_list_len(keys);
+    for (int64_t i = 0; i < m; i++) {
+        void *k = zap_list_get_ptr(keys, i);
+        void *v = zap_list_get_ptr(vals, i);
+        if (multi) {
+            void *lst = NULL;
+            if (zap_dict_contains_str(d, k)) {
+                lst = zap_dict_get_str_ptr(d, k);
+            }
+            if (lst == NULL) {
+                lst = zap_list_new();
+                zap_dict_set_str_ptr(d, k, lst);
+            }
+            zap_list_push_ptr(lst, v);
+        } else {
+            if (!zap_dict_contains_str(d, k)) {
+                zap_dict_set_str_ptr(d, k, v);
+            }
+        }
+    }
+    return d;
+}
+
 /* Build `k=v&...` from a `dict[str, list[str]]`, percent-encoding every key and
  * value with `zap_url_quote` and emitting one `k=v` per value (repeated keys),
  * in the dict's iteration order (unspecified). Companion to `encode_query`
@@ -975,8 +1350,10 @@ static int zap_url_seg_eq(const ZapUrlSeg *s, const char *lit, int64_t litn) {
  * preserved rather than rewritten from the decomposed host (#1961 §2). An empty
  * base or reference returns the other operand unchanged. A malformed bracketed
  * host in either operand raises a catchable ValueError, as `url.split` does
- * (#1962), so the lowering is a throwing call. */
-void *zap_url_join(void *base_p, void *ref_p) {
+ * (#1962), so the lowering is a throwing call. `allow_frag` (Python urljoin's
+ * `allow_fragments`, #1968) is threaded into both splits: when 0, a '#...' in
+ * either operand stays in the path/query rather than becoming a fragment. */
+void *zap_url_join_ex(void *base_p, void *ref_p, int64_t allow_frag) {
     const ZapStr *base = (const ZapStr *)base_p;
     const ZapStr *ref = (const ZapStr *)ref_p;
     /* empty operands: urljoin returns the other side verbatim. */
@@ -988,8 +1365,8 @@ void *zap_url_join(void *base_p, void *ref_p) {
     }
 
     ZapUrlFields b, r;
-    zap_url_split_fields(base_p, &b);
-    zap_url_split_fields(ref_p, &r);
+    zap_url_split_fields_ex(base_p, (int)allow_frag, &b);
+    zap_url_split_fields_ex(ref_p, (int)allow_frag, &r);
     if (b.structural_err || r.structural_err) {
         const char *m = "url.join: invalid bracketed host in URL";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
@@ -1180,5 +1557,156 @@ void *zap_url_join(void *base_p, void *ref_p) {
         memcpy(out + o, t_frag, (size_t)t_frag_len);
         o += t_frag_len;
     }
+    return zap_str_new(out, o);
+}
+
+/* Default (`allow_frag = 1`) join for the two-argument `url.join(base, ref)`. */
+void *zap_url_join(void *base_p, void *ref_p) {
+    return zap_url_join_ex(base_p, ref_p, 1);
+}
+
+/* ===========================================================================
+ * stdlib: url defrag / parse / unparse (ticket #1968)
+ * ---------------------------------------------------------------------------
+ * `url.defrag` splits off the fragment; `url.parse` / `url.unparse` add the
+ * legacy `;params` component Python keeps distinct in `ParseResult` (vs the
+ * `SplitResult` that `url.split` mirrors). WHATWG has no params; this is the
+ * Python-compat layer. `ParseResult` carries the same fields as `UrlParts` plus
+ * `params`, so its WHATWG accessors behave identically.
+ * =========================================================================== */
+
+/* Reassemble a URL from split fields with NO fragment (`url.defrag`'s first
+ * result = urlunsplit(split(s) with fragment="")). Uses the raw netloc slice and
+ * the explicit authority bit, matching `zap_url_join`'s urlunsplit tail: the
+ * scheme is lower-cased, an authority forces a '/' before a non-empty relative
+ * path, and an authority-less path starting "//" is guarded. */
+void *zap_url_defrag_url(void *sp) {
+    ZapUrlFields f;
+    zap_url_split_fields(sp, &f);
+    int64_t cap = f.scheme_len + f.netloc_len + f.path_len + f.query_len + 24;
+    char *out = (char *)zap_buf(cap > 0 ? cap : 1);
+    int64_t o = 0;
+    if (f.scheme_len > 0) {
+        for (int64_t i = 0; i < f.scheme_len; i++) {
+            unsigned char c = (unsigned char)f.scheme[i];
+            out[o++] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : (char)c;
+        }
+        out[o++] = ':';
+    }
+    if (f.has_authority) {
+        out[o++] = '/';
+        out[o++] = '/';
+        memcpy(out + o, f.netloc, (size_t)f.netloc_len);
+        o += f.netloc_len;
+        if (f.path_len > 0 && f.path[0] != '/') {
+            out[o++] = '/';
+        }
+    } else if (f.path_len >= 2 && f.path[0] == '/' && f.path[1] == '/') {
+        out[o++] = '/';
+        out[o++] = '/';
+    }
+    memcpy(out + o, f.path, (size_t)f.path_len);
+    o += f.path_len;
+    if (f.query != NULL) {
+        out[o++] = '?';
+        memcpy(out + o, f.query, (size_t)f.query_len);
+        o += f.query_len;
+    }
+    return zap_str_new(out, o);
+}
+
+/* The schemes for which CPython `urlparse` recognises a `;params` component
+ * (`urllib.parse.uses_params`), compared case-insensitively against `sc`. An
+ * empty scheme ("") is included, so a scheme-less URL still yields params. */
+static int zap_url_uses_params(const char *sc, int64_t n) {
+    static const char *const L[] = {
+        "",     "ftp",   "hdl",  "prospero", "http", "imap", "https", "shttp",
+        "rtsp", "rtspu", "sip",  "sips",     "mms",  "sftp", "tel"};
+    for (size_t k = 0; k < sizeof(L) / sizeof(L[0]); k++) {
+        int64_t m = (int64_t)strlen(L[k]);
+        if (m != n) {
+            continue;
+        }
+        int eq = 1;
+        for (int64_t i = 0; i < n; i++) {
+            unsigned char c = (unsigned char)sc[i];
+            if (c >= 'A' && c <= 'Z') {
+                c = (unsigned char)(c - 'A' + 'a');
+            }
+            if (c != (unsigned char)L[k][i]) {
+                eq = 0;
+                break;
+            }
+        }
+        if (eq) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Index of the ';' that begins the `;params` of a path (CPython `_splitparams`),
+ * or -1 when there is none. If the path has a '/', the ';' is searched for from
+ * the LAST '/' onward (so params attach to the final segment only); otherwise
+ * the first ';' anywhere. */
+static int64_t zap_url_params_at(const char *path, int64_t n) {
+    int64_t last_slash = -1;
+    for (int64_t i = 0; i < n; i++) {
+        if (path[i] == '/') {
+            last_slash = i;
+        }
+    }
+    int64_t from = (last_slash >= 0) ? last_slash : 0;
+    for (int64_t i = from; i < n; i++) {
+        if (path[i] == ';') {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* `url.parse` path field: the path with any `;params` stripped (only for a
+ * uses_params scheme). */
+void *zap_url_pr_path(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    if (zap_url_uses_params(f.scheme ? f.scheme : "", f.scheme_len)) {
+        int64_t i = zap_url_params_at(f.path, f.path_len);
+        if (i >= 0) {
+            return zap_str_new(f.path, i);
+        }
+    }
+    return zap_str_new(f.path ? f.path : "", f.path_len);
+}
+
+/* `url.parse` params field: the `;params` content (after the ';'), or "". */
+void *zap_url_pr_params(void *sp, int64_t allow_frag) {
+    ZapUrlFields f;
+    zap_url_split_fields_ex(sp, (int)allow_frag, &f);
+    if (zap_url_uses_params(f.scheme ? f.scheme : "", f.scheme_len)) {
+        int64_t i = zap_url_params_at(f.path, f.path_len);
+        if (i >= 0) {
+            return zap_str_new(f.path + i + 1, f.path_len - (i + 1));
+        }
+    }
+    return zap_str_new("", 0);
+}
+
+/* `url.unparse` path reassembly: `path;params` when params is non-empty, else
+ * `path` (CPython urlunparse reinserts params before urlunsplit). */
+void *zap_url_join_params(void *path_p, void *params_p) {
+    const ZapStr *path = (const ZapStr *)path_p;
+    const ZapStr *params = (const ZapStr *)params_p;
+    if (params->len == 0) {
+        return zap_str_new(path->data, path->len);
+    }
+    int64_t n = path->len + 1 + params->len;
+    char *out = (char *)zap_buf(n > 0 ? n : 1);
+    int64_t o = 0;
+    memcpy(out + o, path->data, (size_t)path->len);
+    o += path->len;
+    out[o++] = ';';
+    memcpy(out + o, params->data, (size_t)params->len);
+    o += params->len;
     return zap_str_new(out, o);
 }

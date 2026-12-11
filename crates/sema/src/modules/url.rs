@@ -181,6 +181,149 @@ fn expect_dict(
     }
 }
 
+/// Type-check `url.encode_query` (#1965): `(query[, plus: bool][, safe: str])`.
+/// `query` is either a `dict[str, str]` (hash order) or an ordered
+/// `list[(str, str)]` (caller order, interleaved repeats preserved). `plus`
+/// selects the `application/x-www-form-urlencoded` form (space -> `+`); `safe`
+/// is the extra pass-through set. Both options are keyword-capable.
+fn expect_encode_query(checker: &mut Checker, args: &[Arg], span: Span) {
+    expect_argc_range(checker, "url", "encode_query", args, 1, 3, span);
+    let dict_ty = Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str));
+    let list_ty = Ty::List(Box::new(Ty::Tuple(vec![Ty::Str, Ty::Str])));
+    if let Some(arg) = args.first() {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &dict_ty) && !assignable(&t, &list_ty) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.encode_query() expects a dict[str, str] or list[(str, str)] \
+                     argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if let Some(arg) = args.get(1) {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Bool) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.encode_query() expects a bool `plus` argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if let Some(arg) = args.get(2) {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Str) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.encode_query() expects a str `safe` argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+}
+
+/// Type-check the shared query-reader options (#1966) on `url.parse_qsl` /
+/// `url.parse_query` / `url.parse_query_first`: a required `str`/`bytes` query,
+/// then `keep_blank_values: bool`, `strict_parsing: bool`, `max_num_fields:
+/// int64`, `separator: str`, `errors: str`, all optional and keyword-capable.
+/// Each argument is inferred either way so it is still checked on an arity
+/// mismatch.
+fn expect_parse_query(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+    expect_argc_range(checker, "url", method, args, 1, 6, span);
+    if let Some(arg) = args.first() {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.{method}() expects a str argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    // (name, position, expected type, human description).
+    let opts: [(&str, usize, &Ty, &str); 5] = [
+        ("keep_blank_values", 1, &Ty::Bool, "a bool"),
+        ("strict_parsing", 2, &Ty::Bool, "a bool"),
+        ("max_num_fields", 3, &Ty::Int64, "an int64"),
+        ("separator", 4, &Ty::Str, "a str"),
+        ("errors", 5, &Ty::Str, "a str"),
+    ];
+    for (name, pos, want, desc) in opts {
+        if let Some(arg) = args.get(pos) {
+            let t = checker.infer(&arg.value);
+            if !assignable(&t, want) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "url.{method}() expects {desc} `{name}` argument, found {}",
+                        t.display()
+                    ),
+                    expr_span(&arg.value),
+                );
+            }
+        }
+    }
+}
+
+/// Type-check `url.split` / `url.parse` (#1967/#1968): a required `str`/`bytes`
+/// URL, then an optional `scheme: str` default and `allow_fragments: bool`, both
+/// keyword-capable. Each argument is inferred either way.
+fn expect_split(checker: &mut Checker, method: &str, args: &[Arg], span: Span) {
+    expect_argc_range(checker, "url", method, args, 1, 3, span);
+    if let Some(arg) = args.first() {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.{method}() expects a str argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if let Some(arg) = args.get(1) {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Str) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.{method}() expects a str `scheme` argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if let Some(arg) = args.get(2) {
+        let t = checker.infer(&arg.value);
+        if !assignable(&t, &Ty::Bool) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "url.{method}() expects a bool `allow_fragments` argument, found {}",
+                    t.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
+    }
+}
+
 /// The prelude value-struct name `url.split` returns / `url.build` consumes.
 /// Kept in step with `zapc_syntax::parser::PRELUDE_SRC`.
 const URL_PARTS: &str = "UrlParts";
@@ -214,8 +357,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_unquote(checker, method, args, span);
             Ty::Str
         }
-        // Query builders over a dict[str,str].
-        "encode_query" | "canonical_query" => {
+        // SigV4 canonical query builder over a dict[str,str] (sorted).
+        "canonical_query" => {
             expect_dict(
                 checker,
                 method,
@@ -224,6 +367,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)),
                 "a dict[str, str] argument",
             );
+            Ty::Str
+        }
+        // Query builder (#1965): dict[str,str] OR ordered list[(str,str)], with
+        // optional `plus` (form mode) and `safe` set.
+        "encode_query" => {
+            expect_encode_query(checker, args, span);
             Ty::Str
         }
         // Repeated-key query encoder over a dict[str, list[str]] (#970).
@@ -238,10 +387,23 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Ty::Str
         }
-        // Decompose a URL into the prelude `UrlParts` value struct (#970).
+        // Decompose a URL into the prelude `UrlParts` value struct (#970, with
+        // `scheme=` default + `allow_fragments=` #1967/#1968).
         "split" => {
-            expect_str(checker, method, args, span);
+            expect_split(checker, method, args, span);
             Ty::Named(URL_PARTS.to_string())
+        }
+        // WHATWG accessor helpers backing `UrlParts.hostname()` / `username()` /
+        // `password()` (#1967): single-`str` private primitives. `_lower`,
+        // `_ui_user`, `_ui_pass` return a `str`; `_ui_has`, `_ui_has_pass` return
+        // an `int64` flag the prelude method compares against 0.
+        "_lower" | "_ui_user" | "_ui_pass" => {
+            expect_str(checker, method, args, span);
+            Ty::Str
+        }
+        "_ui_has" | "_ui_has_pass" => {
+            expect_str(checker, method, args, span);
+            Ty::Int64
         }
         // Reassemble a URL from a `UrlParts` value struct (#970).
         "build" => {
@@ -261,25 +423,75 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Ty::Str
         }
-        // Query-string readers (#970): str -> dict.
+        // Query-string readers (#970, options #1966): str -> dict.
         "parse_query" => {
-            expect_str(checker, method, args, span);
+            expect_parse_query(checker, method, args, span);
             Ty::Dict(Box::new(Ty::Str), Box::new(Ty::List(Box::new(Ty::Str))))
         }
         "parse_query_first" => {
-            expect_str(checker, method, args, span);
+            expect_parse_query(checker, method, args, span);
             Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str))
         }
-        // RFC-3986 reference resolution (#970): (base, ref) -> str.
+        // Ordered query reader (#1966): str -> list[(str, str)], preserving
+        // caller order and interleaved repeated keys (Python `parse_qsl`).
+        "parse_qsl" => {
+            expect_parse_query(checker, method, args, span);
+            Ty::List(Box::new(Ty::Tuple(vec![Ty::Str, Ty::Str])))
+        }
+        // RFC-3986 reference resolution (#970): (base, ref[, allow_fragments])
+        // -> str (allow_fragments #1968).
         "join" => {
-            expect_argc(checker, "url", method, args, 2, span);
-            for arg in args {
+            expect_argc_range(checker, "url", method, args, 2, 3, span);
+            for arg in args.iter().take(2) {
                 let t = checker.infer(&arg.value);
                 if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
                     checker.error(
                         ErrorCode::ZAP4024,
                         format!(
                             "url.{method}() expects str arguments, found {}",
+                            t.display()
+                        ),
+                        expr_span(&arg.value),
+                    );
+                }
+            }
+            if let Some(arg) = args.get(2) {
+                let t = checker.infer(&arg.value);
+                if !assignable(&t, &Ty::Bool) {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "url.{method}() expects a bool `allow_fragments` argument, found {}",
+                            t.display()
+                        ),
+                        expr_span(&arg.value),
+                    );
+                }
+            }
+            Ty::Str
+        }
+        // urldefrag (#1968): str -> the Defrag value struct (url, fragment).
+        "defrag" => {
+            expect_str(checker, method, args, span);
+            Ty::Named("Defrag".to_string())
+        }
+        // urlparse (#1968): like split but into ParseResult (adds legacy params).
+        "parse" => {
+            expect_split(checker, method, args, span);
+            Ty::Named("ParseResult".to_string())
+        }
+        // urlunparse (#1968): ParseResult -> str.
+        "unparse" => {
+            expect_argc(checker, "url", method, args, 1, span);
+            if let Some(arg) = args.first() {
+                let t = checker.infer(&arg.value);
+                if !assignable(&t, &Ty::Named("ParseResult".to_string()))
+                    && !matches!(t, Ty::Unknown)
+                {
+                    checker.error(
+                        ErrorCode::ZAP4024,
+                        format!(
+                            "url.{method}() expects a ParseResult argument, found {}",
                             t.display()
                         ),
                         expr_span(&arg.value),
