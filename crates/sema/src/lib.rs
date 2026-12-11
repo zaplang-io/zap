@@ -16027,6 +16027,38 @@ impl Checker {
                     return Ty::Unit;
                 }
                 _ => {
+                    // A local binding (parameter or `let`-bound variable) shadows
+                    // any global function, enum, or struct of the same name (#2409):
+                    // `f(args)` where `f` is an in-scope value is an indirect call
+                    // through that value — a callable user struct (`f.__call__`,
+                    // D-0047) or a first-class function value (I#163) — never a
+                    // named-function call. This precedence must be decided BEFORE the
+                    // global interpretations below (`self.sigs` / enums / structs),
+                    // otherwise a user's global `def mk(...)` captures a call to an
+                    // in-scope local `mk`, reporting a spurious arity error against
+                    // the global's signature. First surfaced inside the
+                    // needle-injected prelude's `DefaultDict.__getitem__`, whose
+                    // `mk()` invokes a local `fn() -> V` — pulled in whenever any
+                    // prelude needle (e.g. a `"http"` string literal) fires — but it
+                    // is a general lexical-scoping bug reproducible in pure user code.
+                    if let Some(vt) = self.lookup(fname) {
+                        // A callable user struct held in a variable (D-0047):
+                        // `f(args)` desugars to `f.__call__(args)`.
+                        if self.struct_info(&vt).is_some() {
+                            for a in args {
+                                self.infer(&a.value);
+                            }
+                            return self.op_result(&vt, "__call__", "Call", "()", span);
+                        }
+                        // A first-class function value held in a variable (I#163):
+                        // `f(args)` is an indirect call. Function values are typed
+                        // loosely (`Unknown`) for now, so accept the call and type
+                        // the result loosely; the lowerer carries the real signature.
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Unknown;
+                    }
                     if let Some(sig) = self.sigs.get(fname).cloned() {
                         // `@deprecated` free function (I#472, D-0109): warn here.
                         self.warn_deprecated_call(fname, span);
@@ -16120,25 +16152,10 @@ impl Checker {
                         }
                         return Ty::Named(fname.clone());
                     }
-                    // A callable user struct held in a variable (D-0047):
-                    // `f(args)` desugars to `f.__call__(args)`.
-                    if let Some(vt) = self.lookup(fname) {
-                        if self.struct_info(&vt).is_some() {
-                            for a in args {
-                                self.infer(&a.value);
-                            }
-                            return self.op_result(&vt, "__call__", "Call", "()", span);
-                        }
-                        // A first-class function value held in a variable (I#163):
-                        // `f(args)` is an indirect call. Function values are typed
-                        // loosely (`Unknown`) for now, so accept the call and
-                        // type the result loosely; the lowerer carries the real
-                        // signature.
-                        for a in args {
-                            self.infer(&a.value);
-                        }
-                        return Ty::Unknown;
-                    }
+                    // (An in-scope local binding of this name was already handled as
+                    // an indirect/callable-value call at the top of this arm, so a
+                    // name reaching here is neither a known global function/type nor
+                    // a local value.)
                     self.error(
                         ErrorCode::ZAP3003,
                         format!("call to unknown function '{fname}'"),
