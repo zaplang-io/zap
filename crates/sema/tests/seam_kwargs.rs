@@ -5658,3 +5658,26 @@ fn net_resolver_helpers_keywords() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn sync_object_parameter_names_and_flat_positional_only_calls() {
+    assert_ok(
+        r#"import sync
+def main():
+    auto m = sync.Mutex()
+    m.acquire(timeout=0.0, blocking=True)
+    m.release()
+    auto s = sync.Semaphore(value=1)
+    s.release(n=1)
+    sync.WaitGroup().wait(timeout=0.0)
+"#,
+    );
+    assert_code(
+        "import sync\ndef main():\n    sync.Semaphore(count=1)\n",
+        "ZAP4023",
+    );
+    assert_code(
+        "import sync\ndef main():\n    sync.wait(wg=sync.waitgroup())\n",
+        "ZAP4023",
+    );
+}

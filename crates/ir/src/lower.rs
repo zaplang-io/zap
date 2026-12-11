@@ -1051,7 +1051,14 @@ impl StructCtx {
     /// marker implicitly ([`BUILTIN_SHAREABLE_TYPES`]). The one rule the race
     /// instrumentation and the sharing lint both consult, so their scopes match.
     fn name_is_shareable(&self, name: &str) -> bool {
-        self.shareable_types.contains(name) || zapc_syntax::BUILTIN_SHAREABLE_TYPES.contains(&name)
+        let name = zapc_syntax::seam::sync_type(name).unwrap_or(name);
+        self.shareable_types.contains(name)
+            || zapc_syntax::BUILTIN_SHAREABLE_TYPES.contains(&name)
+            || (zapc_syntax::seam::is_sync_type(name)
+                && self
+                    .ids
+                    .get(name)
+                    .is_some_and(|id| self.prelude_ids.contains(id)))
     }
 
     /// The slot index of `name` iff it is a module global that `--race` should

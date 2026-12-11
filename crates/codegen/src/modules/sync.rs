@@ -32,6 +32,11 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // is an `f64` (seconds) and the timed waits return an `int64` C boolean.
     let f = cg.ctx.f64_type();
     cg.declare_rt(
+        "zap_waitgroup_wait_timeout",
+        &[p.into(), f.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
         "zap_mutex_lock_timeout",
         &[p.into(), f.into()],
         Some(i.into()),

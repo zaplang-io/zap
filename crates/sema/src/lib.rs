@@ -2587,7 +2587,11 @@ impl Checker {
     /// the built-in concurrency primitives / concurrent collections that carry
     /// the marker implicitly ([`BUILTIN_SHAREABLE_TYPES`]). No other allowlist.
     fn name_is_shareable(&self, name: &str) -> bool {
-        self.shareable_types.contains(name) || BUILTIN_SHAREABLE_TYPES.contains(&name)
+        let name = zapc_syntax::seam::sync_type(name).unwrap_or(name);
+        self.shareable_types.contains(name)
+            || BUILTIN_SHAREABLE_TYPES.contains(&name)
+            || (zapc_syntax::seam::is_sync_type(name)
+                && self.structs.get(name).is_some_and(|info| info.is_prelude))
     }
 
     /// Is a module global's declared type `@shareable`? Decided on the type's

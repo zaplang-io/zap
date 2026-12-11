@@ -745,13 +745,63 @@ def __threading_check_blocking(bool blocking, bool has_timeout):
         raise ValueError(\"can't specify a timeout for a non-blocking call\")
 
 struct SyncMutex:
-    pass
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return sync.trylock(self)
+        return sync.lock_timeout(self, timeout)
+
+    def release(self):
+        sync._mutex_release(self)
+
+    def locked(self) -> bool:
+        return sync._mutex_locked(self)
+
+    def lock(self):
+        sync.lock(self)
+
+    def unlock(self):
+        self.release()
+
+    def trylock(self) -> bool:
+        return sync.trylock(self)
+
+    def __enter__(self) -> SyncMutex:
+        self.lock()
+        return self
+
+    def __exit__(self):
+        self.release()
 
 struct SyncWaitGroup:
-    pass
+    def add(self, int64 n):
+        sync.add(self, n)
+
+    def done(self):
+        sync.done(self)
+
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
+        sync.wait(self)
+        return True
+
+    def wait_timeout(self, float64 timeout) -> bool:
+        return sync.wait_timeout(self, timeout)
+
+    def tracked(self) -> SyncWaitGroup:
+        return self
+
+    def __enter__(self) -> SyncWaitGroup:
+        self.add(1)
+        return self
+
+    def __exit__(self):
+        self.done()
 
 struct SyncOnce:
-    pass
+    def do(self, fn() init):
+        __sync_once_do(self, init)
 
 def __sync_once_do(SyncOnce once, fn() init):
     if sync.once_begin(once):
@@ -763,16 +813,89 @@ def __sync_once_do(SyncOnce once, fn() init):
         sync.once_end(once)
 
 struct SyncRLock:
-    pass
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return sync.rlock_trylock(self)
+        return sync._rlock_timeout(self, timeout)
+
+    def release(self):
+        sync.rlock_unlock(self)
+
+    def locked(self) -> bool:
+        return sync._rlock_locked(self)
+
+    def __enter__(self) -> SyncRLock:
+        sync.rlock_lock(self)
+        return self
+
+    def __exit__(self):
+        self.release()
 
 struct SyncEvent:
-    pass
+    def set(self):
+        sync.event_set(self)
+
+    def clear(self):
+        sync.event_clear(self)
+
+    def is_set(self) -> bool:
+        return sync.event_is_set(self)
+
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
+        sync.event_wait(self)
+        return True
+
+    def wait_timeout(self, float64 timeout) -> bool:
+        return sync.event_wait_timeout(self, timeout)
 
 struct SyncSemaphore:
-    pass
+    def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
+        return __threading_sem_acquire(self, blocking, timeout)
+
+    def release(self, int64 n = 1):
+        sync._sem_release(self, n)
+
+    def __enter__(self) -> SyncSemaphore:
+        sync.sem_acquire(self)
+        return self
+
+    def __exit__(self):
+        self.release()
 
 struct SyncCondition:
-    pass
+    def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
+        __threading_check_blocking(blocking, timeout != -1.0)
+        if not blocking:
+            return sync._cond_acquire_timeout(self, 0.0)
+        return sync._cond_acquire_timeout(self, timeout)
+
+    def release(self):
+        sync.cond_release(self)
+
+    def wait(self, Optional[float64] timeout = None) -> bool:
+        if timeout.is_some():
+            return self.wait_timeout(timeout.unwrap())
+        sync.cond_wait(self)
+        return True
+
+    def wait_timeout(self, float64 timeout) -> bool:
+        return sync._cond_wait_timeout(self, timeout)
+
+    def notify(self, int64 n = 1):
+        sync.cond_notify(self, n)
+
+    def notify_all(self):
+        sync.cond_notify_all(self)
+
+    def __enter__(self) -> SyncCondition:
+        sync.cond_acquire(self)
+        return self
+
+    def __exit__(self):
+        self.release()
 
 struct Lock:
     sync.Mutex _h

@@ -48,9 +48,17 @@ fn lower(
     }
     let timed = matches!(
         method,
-        "lock_timeout" | "event_wait_timeout" | "sem_acquire_timeout"
+        "lock_timeout"
+            | "event_wait_timeout"
+            | "sem_acquire_timeout"
+            | "wait_timeout"
+            | "_rlock_timeout"
+            | "_cond_acquire_timeout"
+            | "_cond_wait_timeout"
     );
-    let a = if timed {
+    let a = if method == "Semaphore" && args.is_empty() {
+        vec![lowerer.iconst(Ty::I64, 1)]
+    } else if timed {
         let [handle, seconds] = args else {
             return Err(err("invalid sync timeout arguments"));
         };
@@ -58,12 +66,31 @@ fn lower(
         let (seconds, ty) = lowerer.expr(&seconds.value)?;
         let seconds = lowerer.convert(seconds, ty, Ty::F64);
         vec![handle, seconds]
+    } else if matches!(
+        method,
+        "semaphore" | "Semaphore" | "add" | "cond_notify" | "_sem_release"
+    ) {
+        let (count, handles) = args
+            .split_last()
+            .ok_or_else(|| err("missing synchronization count"))?;
+        let mut lowered = lower_args(lowerer, handles)?;
+        let (count, ty) = lowerer.expr(&count.value)?;
+        lowered.push(lowerer.convert(count, ty, Ty::I64));
+        lowered
     } else {
         lower_args(lowerer, args)?
     };
     Ok(Some(match method {
+        "_mutex_release" => call_void(lowerer, "zap_thread_lock_release", a, true),
+        "_mutex_locked" => call_bool(lowerer, "zap_thread_lock_locked", a),
+        "_rlock_locked" => call_bool(lowerer, "zap_thread_rlock_locked", a),
+        "_rlock_timeout" => call_bool_throwing(lowerer, "zap_rlock_lock_timeout", a),
+        "_sem_release" => call_void(lowerer, "zap_sem_release_n", a, true),
+        "wait_timeout" => call_bool_throwing(lowerer, "zap_waitgroup_wait_timeout", a),
+        "_cond_acquire_timeout" => call_bool_throwing(lowerer, "zap_cond_acquire_timeout", a),
+        "_cond_wait_timeout" => call_bool_throwing(lowerer, "zap_cond_wait_timeout", a),
         // Mutex
-        "mutex" => call_ret(
+        "mutex" | "Mutex" => call_ret(
             lowerer,
             "zap_mutex_new",
             a,
@@ -74,7 +101,7 @@ fn lower(
         "unlock" => call_void(lowerer, "zap_mutex_unlock", a, false),
         "trylock" => call_bool(lowerer, "zap_mutex_trylock", a),
         // WaitGroup
-        "waitgroup" => call_ret(
+        "waitgroup" | "WaitGroup" => call_ret(
             lowerer,
             "zap_waitgroup_new",
             a,
@@ -87,7 +114,7 @@ fn lower(
         "done" => call_void(lowerer, "zap_waitgroup_done", a, true),
         "wait" => call_void(lowerer, "zap_waitgroup_wait", a, true),
         // Once
-        "once" => call_ret(
+        "once" | "Once" => call_ret(
             lowerer,
             "zap_once_new",
             a,
@@ -100,7 +127,7 @@ fn lower(
         // Mutex timed acquire (I#175).
         "lock_timeout" => call_bool_throwing(lowerer, "zap_mutex_lock_timeout", a),
         // RLock (I#175).
-        "rlock" => call_ret(
+        "rlock" | "RLock" => call_ret(
             lowerer,
             "zap_rlock_new",
             a,
@@ -112,7 +139,7 @@ fn lower(
         "rlock_unlock" => call_void(lowerer, "zap_rlock_unlock", a, true),
         "rlock_trylock" => call_bool(lowerer, "zap_rlock_trylock", a),
         // Event (I#175).
-        "event" => call_ret(
+        "event" | "Event" => call_ret(
             lowerer,
             "zap_event_new",
             a,
@@ -125,7 +152,7 @@ fn lower(
         "event_wait" => call_void(lowerer, "zap_event_wait", a, true),
         "event_wait_timeout" => call_bool_throwing(lowerer, "zap_event_wait_timeout", a),
         // Semaphore (I#175).
-        "semaphore" => call_ret(
+        "semaphore" | "Semaphore" => call_ret(
             lowerer,
             "zap_sem_new",
             a,
@@ -136,7 +163,7 @@ fn lower(
         "sem_acquire_timeout" => call_bool_throwing(lowerer, "zap_sem_acquire_timeout", a),
         "sem_release" => call_void(lowerer, "zap_sem_release", a, true),
         // Condition (I#175).
-        "condition" => call_ret(
+        "condition" | "Condition" => call_ret(
             lowerer,
             "zap_cond_new",
             a,

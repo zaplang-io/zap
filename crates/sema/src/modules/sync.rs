@@ -27,13 +27,22 @@ enum Operand {
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     use Operand::*;
     let (public, operands, returns): (&str, &[Operand], Option<Ty>) = match method {
-        "mutex" => ("Mutex", &[], None),
-        "waitgroup" => ("WaitGroup", &[], None),
-        "once" => ("Once", &[], None),
-        "rlock" => ("RLock", &[], None),
-        "event" => ("Event", &[], None),
-        "semaphore" => ("Semaphore", &[Count], None),
-        "condition" => ("Condition", &[], None),
+        "mutex" | "Mutex" => ("Mutex", &[], None),
+        "waitgroup" | "WaitGroup" => ("WaitGroup", &[], None),
+        "once" | "Once" => ("Once", &[], None),
+        "rlock" | "RLock" => ("RLock", &[], None),
+        "event" | "Event" => ("Event", &[], None),
+        "semaphore" | "Semaphore" => ("Semaphore", &[Count], None),
+        "condition" | "Condition" => ("Condition", &[], None),
+        "_mutex_release" => ("", &[Handle("SyncMutex")], Some(Ty::Unit)),
+        "_mutex_locked" => ("", &[Handle("SyncMutex")], Some(Ty::Bool)),
+        "_rlock_locked" => ("", &[Handle("SyncRLock")], Some(Ty::Bool)),
+        "_rlock_timeout" => ("", &[Handle("SyncRLock"), Seconds], Some(Ty::Bool)),
+        "_sem_release" => ("", &[Handle("SyncSemaphore"), Count], Some(Ty::Unit)),
+        "wait_timeout" => ("", &[Handle("SyncWaitGroup"), Seconds], Some(Ty::Bool)),
+        "_cond_acquire_timeout" | "_cond_wait_timeout" => {
+            ("", &[Handle("SyncCondition"), Seconds], Some(Ty::Bool))
+        }
         "lock" | "unlock" => ("", &[Handle("SyncMutex")], Some(Ty::Unit)),
         "trylock" => ("", &[Handle("SyncMutex")], Some(Ty::Bool)),
         "lock_timeout" => ("", &[Handle("SyncMutex"), Seconds], Some(Ty::Bool)),
@@ -60,7 +69,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "sync",
         method,
         args.len(),
-        operands.len(),
+        if method == "Semaphore" {
+            0
+        } else {
+            operands.len()
+        },
         operands.len(),
         span,
     );

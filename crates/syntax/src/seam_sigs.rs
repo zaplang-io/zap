@@ -48,6 +48,7 @@
 /// the seam registry name as dispatched (`"zlib"`, `"gzip"`, `"http"`, …), i.e.
 /// the same `module` string the sema/lowering dispatch receives.
 pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
+    ("sync", "Semaphore", &["value"]),
     // ---- fft (NumPy calling convention, #2141) ----
     ("fft", "fft", &["a", "n", "axis", "norm"]),
     ("fft", "ifft", &["a", "n", "axis", "norm"]),

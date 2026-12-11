@@ -188,20 +188,26 @@ void zap_waitgroup_add(void *wp, int64_t n) {
 
 void zap_waitgroup_done(void *wp) { zap_waitgroup_add(wp, -1); }
 
-void zap_waitgroup_wait(void *wp) {
+static int waitgroup_wait(void *wp, double secs) {
     zap_check_cancel();
     ZapWaitGroup *w = (ZapWaitGroup *)wp;
     zap_np_lock(&w->mu);
     if (w->count == 0) {
+        zap_race_wg_acquire(wp);
         zap_np_unlock(&w->mu);
-        /* --race: acquire the group's clock — the fast path still joins every
-         * `done()` that already brought the counter to 0 (#679). */
-        zap_race_wg_acquire(wp);
-        return;
+        return 1;
     }
-    if (threading_wait_ready(threading_park(&w->mu, &w->wq_head, &w->wq_tail, -1.0, NULL, 1))) {
+    int ready = threading_wait_ready(threading_park(&w->mu, &w->wq_head, &w->wq_tail, secs, NULL, 1));
+    if (ready) {
         zap_race_wg_acquire(wp);
     }
+    return ready;
+}
+
+void zap_waitgroup_wait(void *wp) { (void)waitgroup_wait(wp, -1.0); }
+
+int64_t zap_waitgroup_wait_timeout(void *wp, double secs) {
+    return threading_check_timeout(secs, 0) && waitgroup_wait(wp, fmax(secs, 0.0));
 }
 
 /* ---- Once: publish a successful initializer once, retry after failure. ----

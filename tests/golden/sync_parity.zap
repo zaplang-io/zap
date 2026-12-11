@@ -8,6 +8,10 @@ def init_once(Atomic[int64] count):
 
 def check_waitgroup_and_once():
     auto wg = sync.waitgroup()
+    uint8 initial = 1
+    auto permits = sync.semaphore(initial)
+    if not sync.sem_acquire_timeout(permits, 0):
+        raise RuntimeError("unsigned semaphore count did not reach the runtime")
     try:
         sync.done(wg)
         raise RuntimeError("accepted underflow")
@@ -68,6 +72,7 @@ def check_waitgroup_and_once():
 def main():
     check_waitgroup_and_once()
     check_cancelled_waits()
+    check_objects(SyncHolder(ready=sync.Event(), done=sync.WaitGroup()))
 
 def check_cancelled_wait(int64 which, Atomic[int64] cancelled):
     auto mutex = sync.mutex()
@@ -141,3 +146,63 @@ def check_cancelled_waits():
     if cleaned.load() != 1:
         raise RuntimeError("sibling failure did not unwind the parked waiter")
     print("Cancellation")
+
+sync.Mutex global_lock = sync.Mutex()
+
+struct SyncHolder:
+    sync.Event ready
+    sync.WaitGroup done
+
+def check_objects(SyncHolder holder):
+    try:
+        with global_lock:
+            if global_lock.acquire(blocking=False):
+                raise ValueError("non-reentrant lock was acquired twice")
+            raise RuntimeError("leave through with")
+    except RuntimeError:
+        pass
+    if global_lock.locked():
+        raise ValueError("with failed to release mutex")
+    auto rlock = sync.RLock()
+    with rlock:
+        with rlock:
+            if not rlock.locked():
+                raise RuntimeError("reentrant lock is not held")
+    if rlock.locked():
+        raise RuntimeError("reentrant guard retained depth")
+
+    auto group = holder.done
+    try:
+        with group.tracked():
+            if group.wait(timeout=0.0):
+                raise ValueError("tracking did not increment the group")
+            raise RuntimeError("leave through tracking guard")
+    except RuntimeError:
+        pass
+    if not group.wait_timeout(0.0):
+        raise RuntimeError("tracking guard did not decrement the group")
+
+    auto sem = sync.Semaphore(value=0)
+    if sem.acquire(blocking=False):
+        raise ValueError("empty semaphore acquired")
+    sem.release(n=2)
+    with sem:
+        if not sem.acquire(blocking=False):
+            raise RuntimeError("lost second permit")
+    if not sem.acquire(timeout=0.0):
+        raise RuntimeError("with failed to release permit")
+
+    auto cond = sync.Condition()
+    with cond:
+        if cond.wait(timeout=0.0):
+            raise RuntimeError("unexpected condition notification")
+        cond.notify(n=1)
+
+    holder.ready.set()
+    if not holder.ready.wait(timeout=0.0):
+        raise RuntimeError("set event was not ready")
+    auto count = sync.Atomic[int64](0)
+    sync.Once().do(init=lambda: init_once(count))
+    if count.load() != 1:
+        raise RuntimeError("Once method did not initialize")
+    print("Object API")

@@ -54,3 +54,14 @@ timed out and cancelled attempts add no handoff edge. Semaphore permits keep
 their release provenance. An initial permit does not publish the clock of an
 unrelated release. Event waiters woken before a clear retain the edge from
 the set that woke them.
+
+## Object API and guards (#2065)
+
+The capitalized sync constructors return the same primitive as their flat
+counterparts. The flat calls remain available. The objects support ordinary
+method keyword arguments. `sync.Semaphore(value=1)` also accepts the constructor
+keyword `value`. Locks, semaphores and conditions support `with object:`.
+`with wg.tracked():` brackets one task with `add(1)` and `done()`. WaitGroup
+supports a deadline in seconds through `wait(timeout=...)` and `wait_timeout`.
+Shareable handles are usable as module globals. A global can use a `const`
+binding to prevent reassignment while its primitive remains mutable.

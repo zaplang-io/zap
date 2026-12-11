@@ -239,7 +239,7 @@ These are **standard-library types** (in a `sync` module), not keywords.
 import sync
 
 auto mu = sync.Mutex()
-with mu.lock():              # context manager (D-0027) — released on block exit,
+with mu:                     # context manager (D-0027) — released on block exit,
     counter += 1            # even on exception
 
 auto rw = sync.RWMutex()
