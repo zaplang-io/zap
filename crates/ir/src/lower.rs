@@ -13456,6 +13456,36 @@ impl<'a> FnLower<'a> {
             ) {
                 return self.lower_reflect_param_query(fname, args);
             }
+            // A local binding (parameter or `let`-bound variable) shadows any
+            // global function, enum, generator, or struct constructor of the same
+            // name (#2409): `f(args)` where `f` is an in-scope value is an indirect
+            // call through that value — a first-class function value (I#163) or a
+            // callable user struct (`f.__call__`, D-0047) — never a named-callee
+            // resolution. This precedence must be decided BEFORE the global
+            // interpretations below (enum conversion, generator/struct construction,
+            // `self.sigs`), mirroring the sema call checker; otherwise a user's
+            // global `def mk(...)` captures a call to an in-scope local `mk` and the
+            // defensive arity backstop reports a spurious `missing required
+            // argument`. The hand-written builtins above (`sum`/`len`/`print`/…) and
+            // `extern "c"` names still win, exactly as in sema (builtins are matched
+            // before the `_` user-name arm there). First surfaced inside the
+            // needle-injected prelude's `DefaultDict.__getitem__`, whose `mk()`
+            // invokes a local `fn() -> V`.
+            if let Some((slot, Ty::Func(idx))) = self.lookup(fname) {
+                let cv = self.load(slot, Ty::Func(idx));
+                return self.lower_closure_call(cv, idx, args);
+            }
+            if let Some((slot, Ty::Struct(sid))) = self.lookup(fname) {
+                // A tuple is an anonymous struct with no `__call__` and no
+                // `ctx.names` entry: reject the call cleanly rather than indexing
+                // out of bounds (#2059). CPython raises `TypeError` here.
+                if self.ctx.tuples.borrow().is_tuple(sid) {
+                    return Err(err("a tuple is not callable"));
+                }
+                let recv = self.load(slot, Ty::Struct(sid));
+                let mangled = format!("{}____call__", self.ctx.names[sid as usize]);
+                return self.call_resolved_method(recv, "__call__", mangled, args);
+            }
             // Tier-1 enum conversion `Color(x)` (D-0018/D-0020): the enum is its
             // backing `i64`, so this is just a coercion of the int argument.
             if let Some(info) = self.ctx.enums.get(fname) {
@@ -13599,32 +13629,10 @@ impl<'a> FnLower<'a> {
                 let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
                 return Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }));
             }
-            // A first-class function value held in a local (I#163): `f(args)`
-            // where `f` is a variable of function type is an indirect call
-            // through its closure record.
-            if let Some((slot, Ty::Func(idx))) = self.lookup(fname) {
-                let cv = self.load(slot, Ty::Func(idx));
-                return self.lower_closure_call(cv, idx, args);
-            }
-            // A callable user struct held in a variable (D-0047): `f(args)` where
-            // `f` is a struct value desugars to `f.__call__(args)`. `lookup`
-            // yields the variable's stack slot, so the receiver must be loaded.
-            // Routed through the resolved-method path (not `call_dunder`) so the
-            // sugar fills omitted default arguments and accepts keyword / out-of-
-            // order arguments exactly as the explicit `f.__call__(args)` form does
-            // (#1228): `__call__` is an ordinary method, and the dateutil-style
-            // `MO()` default-argument call is the motivating case.
-            if let Some((slot, Ty::Struct(sid))) = self.lookup(fname) {
-                // A tuple is an anonymous struct with no `__call__` and no
-                // `ctx.names` entry: reject the call cleanly rather than indexing
-                // out of bounds (#2059). CPython raises `TypeError` here.
-                if self.ctx.tuples.borrow().is_tuple(sid) {
-                    return Err(err("a tuple is not callable"));
-                }
-                let recv = self.load(slot, Ty::Struct(sid));
-                let mangled = format!("{}____call__", self.ctx.names[sid as usize]);
-                return self.call_resolved_method(recv, "__call__", mangled, args);
-            }
+            // (First-class function-value locals and callable-struct locals that
+            // shadow a global of the same name were already handled above, before
+            // the global interpretations, so `f` reaching here is not an in-scope
+            // local of `Func`/`Struct` type.)
             // A callable module-level `const`/global whose type implements
             // `__call__` (D-0047, #1228): `MO(args)` where `MO` is a module global
             // of struct type desugars to `MO.__call__(args)`, exactly like the
