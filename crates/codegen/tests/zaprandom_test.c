@@ -274,6 +274,22 @@ static void test_sampling(void) {
     weights_data[2] = 5;
     choices = zap_random_choices_indices(NULL, 3, 5, &weights, 1, 0);
     for (int i = 0; i < 5; i++) assert(choices->data[i] == 1);
+    int64_t adjacent[] = {INT64_C(9007199254740993), INT64_C(9007199254740992)};
+    ZapList cumulative = {.len = 2, .data = adjacent};
+    if (setjmp(caught) == 0) {
+        zap_random_choices_indices(NULL, 2, 1, &cumulative, 1, 0);
+        abort();
+    }
+    assert(exception == ZAP_EXC_VALUE_ERROR);
+
+    adjacent[0] = adjacent[1];
+    choices = zap_random_choices_indices(NULL, 2, 3, &cumulative, 1, 0);
+    assert(choices->len == 3);
+    for (int i = 0; i < 3; i++) assert(choices->data[i] == 0);
+    adjacent[1]++;
+    choices = zap_random_choices_indices(NULL, 2, 3, &cumulative, 1, 0);
+    assert(choices->len == 3);
+
     assert(((ZapList *)zap_random_choices_indices(NULL, 0, -1, NULL, 0, 0))->len == 0);
     if (setjmp(caught) == 0) {
         zap_random_sample_indices(NULL, 3, 6, &counts);
