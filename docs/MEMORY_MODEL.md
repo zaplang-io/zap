@@ -30,7 +30,12 @@ coroutine) and these cross-coroutine **synchronizing edges**:
 | **spawn** | `spawn f()` happens-before the first statement of `f` (parent → child). |
 | **scope join** | A *joined* child happens-before the code after the `scope:` that owns it (child → parent). "Joined" = ran to completion, or was cancelled and **drained** (see below). |
 | **channel** | A send happens-before the matching receive. |
-| **Mutex / RWMutex** | An `unlock` happens-before the next `lock` that acquires it. |
+| **Mutex / RLock** | The release that frees the lock happens-before the next successful acquisition, including try and timed acquisition. |
+| **RWMutex** | A write release happens-before later read or write acquisitions. Each read release happens-before the next write acquisition. |
+| **Event** | A set happens-before the waits that it wakes or that observe the set flag. Clearing the event starts a new generation. |
+| **Semaphore** | A release happens-before acquisition of one of its permits. Initial permits carry no release edge. |
+| **Condition** | Releasing its lock orders later acquisitions. A notification also happens-before each waiter it wakes. |
+| **Thread join** | Completion of the thread happens-before each successful join. |
 | **WaitGroup** | A `done` happens-before the `wait` it releases. |
 | **Once** | The initializer happens-before every call that observes it complete. |
 | **Atomic** | Every `Atomic` op is in one global order; an `Atomic` write happens-before every `Atomic` read that observes it. |

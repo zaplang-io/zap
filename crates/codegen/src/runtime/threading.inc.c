@@ -166,6 +166,11 @@ static void threading_coready(Waiter *w) {
     zap_np_unlock(&g_thread_timer_mu);
 }
 
+static void sync_wake_observer(Waiter *waiter) {
+    race_release_to_waiter(waiter->g);
+    threading_coready(waiter);
+}
+
 /* The timer service rechecks monotonic time after every wake. Bound each
  * platform wait so even very large user timeouts fit time_t and the native
  * condition variable's duration type. macOS supplies a relative wait. */
@@ -365,6 +370,7 @@ void *zap_thread_new(int64_t daemon) {
     memset(t, 0, sizeof(*t));
     pthread_mutex_init(&t->mu, NULL);
     t->daemon = daemon != 0;
+    race_sync_reset(t);
     return t;
 }
 
@@ -614,6 +620,7 @@ static int thread_check_join(ZapThread *t) {
 void zap_thread_finish(void *tp) {
     ZapThread *t = (ZapThread *)tp;
     zap_np_lock(&t->mu);
+    zap_race_mutex_release(t);
     t->done = 1;
     int daemon = t->daemon;
     zap_np_lock(&g_thread_registry_mu);
@@ -651,10 +658,13 @@ void zap_thread_join(void *tp) {
         return;
     }
     if (t->done) {
+        zap_race_mutex_acquire(t);
         zap_np_unlock(&t->mu);
         return;
     }
-    (void)threading_wait_ready(threading_park(&t->mu, &t->wq_head, &t->wq_tail, -1.0, NULL, 1));
+    if (threading_wait_ready(threading_park(&t->mu, &t->wq_head, &t->wq_tail, -1.0, NULL, 1))) {
+        zap_race_mutex_acquire(t);
+    }
 }
 
 /* Join with a timeout (seconds). 1 if the thread finished, 0 on timeout. */
@@ -669,10 +679,15 @@ int64_t zap_thread_join_timeout(void *tp, double secs) {
         return 0;
     }
     if (t->done) {
+        zap_race_mutex_acquire(t);
         zap_np_unlock(&t->mu);
         return 1;
     }
-    return copark_timed(&t->mu, &t->wq_head, &t->wq_tail, secs, NULL);
+    int joined = copark_timed(&t->mu, &t->wq_head, &t->wq_tail, secs, NULL);
+    if (joined) {
+        zap_race_mutex_acquire(t);
+    }
+    return joined;
 }
 
 int64_t zap_thread_is_alive(void *tp) {
@@ -742,12 +757,13 @@ static const ZapTypeDesc zap_desc_rlock = {(int64_t)sizeof(ZapRLock), ZAP_TD_ATO
 
 /* Reserved `owner` value during an unlock->wake handoff: the lock is not free
  * (racers, including the just-released holder, must park) but not yet claimed by
- * the woken waiter, which overwrites it with its own id. Never a real id (G
- * pointers are heap addresses; a thread id is never 1). */
+ * the woken waiter, which overwrites it with its own id. Aligned G pointers
+ * and tagged non-null TLS addresses are both distinct from 1. */
 #define ZAP_RLOCK_HANDOFF ((void *)(uintptr_t)1)
 
 static void rlock_init(ZapRLock *r) {
     pthread_mutex_init(&r->mu, NULL);
+    race_sync_reset(r);
     r->owner = NULL;
     r->count = 0;
     r->wq_head = r->wq_tail = NULL;
@@ -771,6 +787,7 @@ static void rlock_acquire_depth(ZapRLock *r, int64_t depth, int cancellable) {
         return;
     }
     if (r->owner == NULL) {
+        zap_race_mutex_acquire(r);
         r->owner = self;
         r->count = depth;
         zap_np_unlock(&r->mu);
@@ -783,6 +800,7 @@ static void rlock_acquire_depth(ZapRLock *r, int64_t depth, int cancellable) {
     /* Woken by a direct handoff from zap_rlock_unlock: owner is the HANDOFF
      * sentinel and count is already 1; claim it by stamping our id. */
     zap_np_lock(&r->mu);
+    zap_race_mutex_acquire(r);
     r->owner = self;
     r->count = depth;
     zap_np_unlock(&r->mu);
@@ -799,6 +817,7 @@ int64_t zap_rlock_trylock(void *rp) {
         r->count++;
         got = 1;
     } else if (r->owner == NULL) {
+        zap_race_mutex_acquire(r);
         r->owner = self;
         r->count = 1;
         got = 1;
@@ -820,6 +839,9 @@ int64_t zap_rlock_lock_timeout(void *rp, double secs) {
     void *self = thr_self_id();
     zap_np_lock(&r->mu);
     if (r->owner == self || r->owner == NULL) {
+        if (r->owner == NULL) {
+            zap_race_mutex_acquire(r);
+        }
         r->owner = self;
         r->count++;
         zap_np_unlock(&r->mu);
@@ -829,6 +851,7 @@ int64_t zap_rlock_lock_timeout(void *rp, double secs) {
         return 0;
     }
     zap_np_lock(&r->mu);
+    zap_race_mutex_acquire(r);
     r->owner = self;
     zap_np_unlock(&r->mu);
     return 1;
@@ -844,6 +867,7 @@ int64_t zap_thread_rlock_locked(void *rp) {
 
 /* Drop all reentrant acquisitions and hand off to the next acquirer. */
 static void rlock_release_locked(ZapRLock *r) {
+    zap_race_mutex_release(r);
     Waiter *nx = threading_q_pop(&r->wq_head, &r->wq_tail);
     if (nx) {
         r->owner = ZAP_RLOCK_HANDOFF;
@@ -884,16 +908,18 @@ void *zap_event_new(void) {
     pthread_mutex_init(&e->mu, NULL);
     e->is_set = 0;
     e->wq_head = e->wq_tail = NULL;
+    race_sync_reset(e);
     return e;
 }
 
 void zap_event_set(void *ep) {
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
+    zap_race_mutex_release(e);
     e->is_set = 1;
     Waiter *x;
     while ((x = threading_q_pop(&e->wq_head, &e->wq_tail)) != NULL) {
-        threading_coready(x);
+        sync_wake_observer(x);
     }
     zap_np_unlock(&e->mu);
 }
@@ -902,6 +928,7 @@ void zap_event_clear(void *ep) {
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
     e->is_set = 0;
+    race_sync_reset(e);
     zap_np_unlock(&e->mu);
 }
 
@@ -918,6 +945,7 @@ void zap_event_wait(void *ep) {
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
     if (e->is_set) {
+        zap_race_mutex_acquire(e);
         zap_np_unlock(&e->mu);
         return;
     }
@@ -932,6 +960,7 @@ int64_t zap_event_wait_timeout(void *ep, double secs) {
     ZapEvent *e = (ZapEvent *)ep;
     zap_np_lock(&e->mu);
     if (e->is_set) {
+        zap_race_mutex_acquire(e);
         zap_np_unlock(&e->mu);
         return 1;
     }
@@ -960,6 +989,7 @@ static void *sem_new(int64_t n, int bounded) {
     s->count = n;
     s->bound = bounded ? n : -1;
     s->wq_head = s->wq_tail = NULL;
+    race_sync_reset(s);
     return s;
 }
 
@@ -971,6 +1001,7 @@ void zap_sem_acquire(void *sp) {
     ZapSem *s = (ZapSem *)sp;
     zap_np_lock(&s->mu);
     if (s->count > 0) {
+        race_sem_acquire(s);
         s->count--;
         zap_np_unlock(&s->mu);
         return;
@@ -986,6 +1017,7 @@ int64_t zap_sem_acquire_timeout(void *sp, double secs) {
     ZapSem *s = (ZapSem *)sp;
     zap_np_lock(&s->mu);
     if (s->count > 0) {
+        race_sem_acquire(s);
         s->count--;
         zap_np_unlock(&s->mu);
         return 1;
@@ -1015,9 +1047,10 @@ void zap_sem_release_n(void *sp, int64_t n) {
         if (!w) {
             break;
         }
-        threading_coready(w);
+        sync_wake_observer(w);
         n--;
     }
+    race_sem_release(s, s->count, n);
     s->count += n;
     zap_np_unlock(&s->mu);
 }
@@ -1156,7 +1189,7 @@ static void cond_notify_n(ZapCond *c, int64_t n, int all) {
         if (!w) {
             break;
         }
-        threading_coready(w);
+        sync_wake_observer(w);
         if (!all) {
             n--;
         }

@@ -400,6 +400,8 @@ fn race_fixtures_present() {
         "clean_chan_buffered.zap",
         "clean_waitgroup.zap",
         "clean_once.zap",
+        "clean_sync.zap",
+        "racy_heap_sync.zap",
         "racy_heap_list.zap",
         "racy_heap_struct.zap",
         "clean_heap_mutex.zap",
@@ -478,6 +480,7 @@ fn clean_expected_total(name: &str) -> Option<&'static str> {
         "clean_chan_buffered.zap" => Some("1098"),
         "clean_waitgroup.zap" => Some("77"),
         "clean_once.zap" => Some("246"),
+        "clean_sync.zap" => Some("7"),
         // Slice 4 (#684) shared-heap fixtures.
         "clean_heap_mutex.zap" => Some("100000"),
         "clean_heap_concurrent.zap" => Some("100000"),
@@ -546,9 +549,10 @@ fn check_race_fixture(bin: &str, zap: &std::path::Path, maxprocs: Option<&str>) 
     let base_out = run_with_timeout(base, per_test, &format!("{label} (no --race{suffix})"));
     if base_out.status.code() != Some(0) {
         return Outcome::Failed(format!(
-            "non-race run of {name}{suffix} should exit 0, got {:?} (stderr:\n{})",
+            "non-race run of {name}{suffix} should exit 0, got {:?}\n--- stderr ---\n{}\n--- stdout ---\n{}",
             base_out.status.code(),
-            String::from_utf8_lossy(&base_out.stderr)
+            String::from_utf8_lossy(&base_out.stderr),
+            String::from_utf8_lossy(&base_out.stdout)
         ));
     }
 

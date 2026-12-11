@@ -64,6 +64,7 @@ void *zap_mutex_new(void) {
     m->locked = 0;
     m->owner = NULL;
     m->wq_head = m->wq_tail = NULL;
+    race_sync_reset(m);
     return m;
 }
 
@@ -153,6 +154,7 @@ void *zap_waitgroup_new(void) {
     pthread_mutex_init(&w->mu, NULL);
     w->count = 0;
     w->wq_head = w->wq_tail = NULL;
+    race_sync_reset(w);
     return w;
 }
 
@@ -220,6 +222,7 @@ void *zap_once_new(void) {
     o->done = 0;
     o->owner = NULL;
     o->wq_head = o->wq_tail = NULL;
+    race_sync_reset(o);
     return o;
 }
 

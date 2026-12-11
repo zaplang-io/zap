@@ -45,3 +45,12 @@ lexical scope. An enclosing scope can also wake them. A handoff, timeout and
 cancellation compete to complete the same waiter. When cancellation wins,
 the waiter cannot consume ownership or a permit. Condition waits reacquire
 their lock at the saved recursion depth before propagating cancellation.
+
+## Happens-before edges (#2064)
+
+Successful lock acquisitions, event waits, semaphore acquisitions, condition
+notifications and thread joins carry the edges in the memory model. Failed,
+timed out and cancelled attempts add no handoff edge. Semaphore permits keep
+their release provenance. An initial permit does not publish the clock of an
+unrelated release. Event waiters woken before a clear retain the edge from
+the set that woke them.

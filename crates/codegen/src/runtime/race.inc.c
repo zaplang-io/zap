@@ -211,10 +211,20 @@ static RaceSlot *race_slots = NULL;
 static int64_t race_slots_len = 0;
 static int64_t race_slots_cap = 0;
 
-/* Per-sync-object clock (a `Mutex`), keyed by the object pointer. */
+/* A batch of buffered permits carries one release clock. Initial permits
+ * precede every recorded batch and have no publisher. */
+typedef struct RacePermit {
+    struct RacePermit *next;
+    RaceVC clock;
+    int64_t count;
+} RacePermit;
+
+/* Per-sync-object clock and optional semaphore permit queue. */
 typedef struct {
     const void *key;
     RaceVC c;
+    RacePermit *permit_head, *permit_tail;
+    int64_t unpublished_permits;
 } RaceSync;
 
 static RaceSync *race_syncs = NULL;
@@ -326,10 +336,10 @@ static RaceSlot *race_slot(const void *slot, int64_t sub, int kind, int64_t name
 }
 
 /* Get-or-create the clock for a sync object. Caller holds race_mu. */
-static RaceVC *race_sync_vc(const void *key) {
+static RaceSync *race_sync_entry(const void *key) {
     for (int64_t i = 0; i < race_syncs_len; i++) {
         if (race_syncs[i].key == key) {
-            return &race_syncs[i].c;
+            return &race_syncs[i];
         }
     }
     if (race_syncs_len == race_syncs_cap) {
@@ -344,11 +354,95 @@ static RaceVC *race_sync_vc(const void *key) {
         race_syncs_cap = ncap;
     }
     RaceSync *e = &race_syncs[race_syncs_len++];
-    e->key = key;
-    e->c.v = NULL;
-    e->c.len = 0;
-    e->c.cap = 0;
-    return &e->c;
+    *e = (RaceSync){.key = key};
+    return e;
+}
+
+static RaceVC *race_sync_vc(const void *key) {
+    return &race_sync_entry(key)->c;
+}
+
+static void race_permit_free(RacePermit *permit) {
+    free(permit->clock.v);
+    free(permit);
+}
+
+/* Reset a reused address at construction, or a latched event on clear. */
+static void race_sync_reset(void *key) {
+    if (!race_enabled) {
+        return;
+    }
+    zap_np_lock(&race_mu);
+    for (int64_t i = 0; i < race_syncs_len; i++) {
+        RaceSync *e = &race_syncs[i];
+        if (e->key != key) {
+            continue;
+        }
+        while (e->permit_head) {
+            RacePermit *permit = e->permit_head;
+            e->permit_head = permit->next;
+            race_permit_free(permit);
+        }
+        e->permit_tail = NULL;
+        e->unpublished_permits = 0;
+        e->c.len = 0;
+        break;
+    }
+    zap_np_unlock(&race_mu);
+}
+
+static void race_sem_release(void *key, int64_t existing, int64_t n) {
+    if (!race_enabled || n == 0) {
+        return;
+    }
+    zap_np_lock(&race_mu);
+    G *g = NULL;
+    RaceVC *current = race_cur_vc(&g);
+    RaceSync *e = race_sync_entry(key);
+    RacePermit *permit = calloc(1, sizeof *permit);
+    if (!permit) {
+        abort();
+    }
+    if (current) {
+        race_vc_copy(&permit->clock, current);
+        race_vc_set(current, g->race_gid, race_vc_get(current, g->race_gid) + 1);
+    }
+    permit->count = n;
+    if (e->permit_tail) {
+        e->permit_tail->next = permit;
+    } else {
+        /* Before the first tracked batch, any permits already in the
+         * semaphore precede it and have no clock. */
+        e->unpublished_permits = existing;
+        e->permit_head = permit;
+    }
+    e->permit_tail = permit;
+    zap_np_unlock(&race_mu);
+}
+
+static void race_sem_acquire(void *key) {
+    if (!race_enabled) {
+        return;
+    }
+    zap_np_lock(&race_mu);
+    RaceSync *e = race_sync_entry(key);
+    RacePermit *permit = e->permit_head;
+    if (e->unpublished_permits > 0) {
+        e->unpublished_permits--;
+    } else if (permit) {
+        RaceVC *current = race_vc_of_g(cur_m ? cur_m->current : NULL);
+        if (current) {
+            race_vc_join(current, &permit->clock);
+        }
+        if (--permit->count == 0) {
+            e->permit_head = permit->next;
+            if (!e->permit_head) {
+                e->permit_tail = NULL;
+            }
+            race_permit_free(permit);
+        }
+    }
+    zap_np_unlock(&race_mu);
 }
 
 static const char *race_name_of(int64_t name_id) {
@@ -688,6 +782,23 @@ void zap_race_chan_xfer(void *from_g, void *to_g) {
     if (fg && tg && fg->race_gid >= 0 && tg->race_gid >= 0 && fg->race_gid < race_ngids &&
         tg->race_gid < race_ngids && fg->race_gid != tg->race_gid) {
         race_vc_join(&race_gvc[tg->race_gid], &race_gvc[fg->race_gid]);
+    }
+    zap_np_unlock(&race_mu);
+}
+
+/* A release handed directly to one waiter, with the release epoch closed
+ * before the publisher performs any more user memory accesses. */
+static void race_release_to_waiter(G *to) {
+    if (!race_enabled || !to) {
+        return;
+    }
+    zap_np_lock(&race_mu);
+    (void)race_vc_of_g(to);
+    G *from = NULL;
+    RaceVC *current = race_cur_vc(&from);
+    if (current && from != to && to->race_gid >= 0) {
+        race_vc_join(&race_gvc[to->race_gid], current);
+        race_vc_set(current, from->race_gid, race_vc_get(current, from->race_gid) + 1);
     }
     zap_np_unlock(&race_mu);
 }

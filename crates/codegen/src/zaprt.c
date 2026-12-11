@@ -7452,6 +7452,10 @@ static void all_remove(G *g) {
 void zap_race_on_spawn(G *child);
 void zap_race_mutex_acquire(void *mu);
 void zap_race_mutex_release(void *mu);
+static void race_sync_reset(void *key);
+static void race_release_to_waiter(G *to);
+static void race_sem_release(void *key, int64_t existing, int64_t n);
+static void race_sem_acquire(void *key);
 /* Shadow-table relocation hook (slice 4, #684): the precise Immix evacuator
  * (`zap_evac_copy` in zapgc.inc.c, #included BEFORE zaprace.inc.c) calls this for
  * every object it moves so a heap location's shadow follows the object through
