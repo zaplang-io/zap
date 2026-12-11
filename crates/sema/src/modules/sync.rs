@@ -1,164 +1,117 @@
-//! `sync` module — sema facet (ticket #103, D-0032).
-//!
-//! Coroutine synchronization primitives: `Mutex`, `WaitGroup`, and `Once`.
-//! Following the established seam pattern (`deque`/`crypto`), each primitive is
-//! an opaque handle typed as `bytes`: `sync.mutex()`/`sync.waitgroup()`/
-//! `sync.once()` create one and the remaining functions operate on it. The
-//! handle is passed by value, so a worker coroutine receives a `WaitGroup` as a
-//! `bytes` parameter (`def worker(bytes wg, ...)`), matching the D-0032
-//! fire-and-forget join pattern.
-//!
-//! Blocking operations (`lock` on a contended mutex, `wait`, `once_begin` while
-//! another caller is initializing) park the coroutine on the scheduler rather
-//! than the OS thread — the runtime builds them on the shared `copark`/`coready`
-//! primitive (see the `sync` section of `zaprt.c`).
-//!
-//! `Atomic[T]` (I#176, D-0066) is a sibling `sync` primitive but is NOT part of
-//! this flat `sync.*` surface: it is the prelude generic `struct Atomic[T]`
-//! (`crates/syntax/src/parser.rs`), whose methods lower to inline LLVM atomics —
-//! see `lower_atomic_method` in `crates/ir/src/lower.rs`. Still deferred (noted in
-//! the PR): `RWMutex`, and the `with mu.lock():` / `with wg.tracked():`
-//! context-manager guards (blocked on general context managers, D-0027).
+//! Type checks for the positional-only flat synchronization API.
 
-use zapc_syntax::ast::Arg;
+use zapc_diag::ErrorCode;
+use zapc_syntax::ast::{Arg, ArgSpread, Expr};
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, ModuleCheck};
-use crate::{Checker, Ty};
+use super::{check_seam_arity, ModuleCheck};
+use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "sync",
     check,
 };
 
+pub(crate) fn is_handle(checker: &Checker, ty: &Ty) -> bool {
+    matches!(ty, Ty::Named(name) if zapc_syntax::seam::is_sync_type(name)
+        && checker.structs.get(name).is_some_and(|info| info.is_prelude))
+}
+
+enum Operand {
+    Handle(&'static str),
+    Count,
+    Seconds,
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
-    match method {
-        // --- Mutex ---------------------------------------------------------
-        // sync.mutex() -> handle (unlocked).
-        "mutex" => {
-            expect_argc(checker, "sync", "mutex", args, 0, span);
-            Some(Ty::Bytes)
-        }
-        // sync.lock(m) / sync.unlock(m): acquire / release, no result. `lock`
-        // parks the coroutine while the mutex is held by another.
-        "lock" | "unlock" => {
-            expect_argc(checker, "sync", method, args, 1, span);
-            Some(Ty::Unit)
-        }
-        // sync.trylock(m) -> bool: non-blocking acquire (true iff acquired).
-        "trylock" => {
-            expect_argc(checker, "sync", "trylock", args, 1, span);
-            Some(Ty::Bool)
-        }
-
-        // --- WaitGroup -----------------------------------------------------
-        // sync.waitgroup() -> handle (counter at 0).
-        "waitgroup" => {
-            expect_argc(checker, "sync", "waitgroup", args, 0, span);
-            Some(Ty::Bytes)
-        }
-        // sync.add(wg, n): adjust the counter by n, no result.
-        "add" => {
-            expect_argc(checker, "sync", "add", args, 2, span);
-            Some(Ty::Unit)
-        }
-        // sync.done(wg): decrement the counter (== add(wg, -1)), no result.
-        "done" => {
-            expect_argc(checker, "sync", "done", args, 1, span);
-            Some(Ty::Unit)
-        }
-        // sync.wait(wg): park until the counter returns to 0, no result.
-        "wait" => {
-            expect_argc(checker, "sync", "wait", args, 1, span);
-            Some(Ty::Unit)
-        }
-
-        // --- Once ----------------------------------------------------------
-        // sync.once() -> handle (fresh).
-        "once" => {
-            expect_argc(checker, "sync", "once", args, 0, span);
-            Some(Ty::Bytes)
-        }
-        // sync.once_begin(o) -> bool: true for exactly one caller (which then
-        // runs the initializer and calls once_end); false for the rest, after
-        // the initializer has completed.
-        "once_begin" => {
-            expect_argc(checker, "sync", "once_begin", args, 1, span);
-            Some(Ty::Bool)
-        }
-        // sync.once_end(o): publish completion, waking any parked losers.
-        "once_end" => {
-            expect_argc(checker, "sync", "once_end", args, 1, span);
-            Some(Ty::Unit)
-        }
-
-        // --- Mutex timed acquire (I#175) -----------------------------------
-        // sync.lock_timeout(m, secs) -> bool: acquire within `secs`; true iff
-        // acquired. Backs threading.Lock.acquire_timeout.
-        "lock_timeout" => {
-            expect_argc(checker, "sync", "lock_timeout", args, 2, span);
-            Some(Ty::Bool)
-        }
-
-        // --- RLock: reentrant lock (I#175) ---------------------------------
-        "rlock" => {
-            expect_argc(checker, "sync", "rlock", args, 0, span);
-            Some(Ty::Bytes)
-        }
-        "rlock_lock" | "rlock_unlock" => {
-            expect_argc(checker, "sync", method, args, 1, span);
-            Some(Ty::Unit)
-        }
-        "rlock_trylock" => {
-            expect_argc(checker, "sync", "rlock_trylock", args, 1, span);
-            Some(Ty::Bool)
-        }
-
-        // --- Event: a latch (I#175) ----------------------------------------
-        "event" => {
-            expect_argc(checker, "sync", "event", args, 0, span);
-            Some(Ty::Bytes)
-        }
-        "event_set" | "event_clear" | "event_wait" => {
-            expect_argc(checker, "sync", method, args, 1, span);
-            Some(Ty::Unit)
-        }
-        "event_is_set" => {
-            expect_argc(checker, "sync", "event_is_set", args, 1, span);
-            Some(Ty::Bool)
-        }
-        "event_wait_timeout" => {
-            expect_argc(checker, "sync", "event_wait_timeout", args, 2, span);
-            Some(Ty::Bool)
-        }
-
-        // --- Semaphore: counting semaphore (I#175) -------------------------
-        "semaphore" => {
-            expect_argc(checker, "sync", "semaphore", args, 1, span);
-            Some(Ty::Bytes)
-        }
-        "sem_acquire" | "sem_release" => {
-            expect_argc(checker, "sync", method, args, 1, span);
-            Some(Ty::Unit)
-        }
-        "sem_acquire_timeout" => {
-            expect_argc(checker, "sync", "sem_acquire_timeout", args, 2, span);
-            Some(Ty::Bool)
-        }
-
-        // --- Condition: condition variable over an internal lock (I#175) ---
-        "condition" => {
-            expect_argc(checker, "sync", "condition", args, 0, span);
-            Some(Ty::Bytes)
-        }
+    use Operand::*;
+    let (public, operands, returns): (&str, &[Operand], Option<Ty>) = match method {
+        "mutex" => ("Mutex", &[], None),
+        "waitgroup" => ("WaitGroup", &[], None),
+        "once" => ("Once", &[], None),
+        "rlock" => ("RLock", &[], None),
+        "event" => ("Event", &[], None),
+        "semaphore" => ("Semaphore", &[Count], None),
+        "condition" => ("Condition", &[], None),
+        "lock" | "unlock" => ("", &[Handle("SyncMutex")], Some(Ty::Unit)),
+        "trylock" => ("", &[Handle("SyncMutex")], Some(Ty::Bool)),
+        "lock_timeout" => ("", &[Handle("SyncMutex"), Seconds], Some(Ty::Bool)),
+        "add" => ("", &[Handle("SyncWaitGroup"), Count], Some(Ty::Unit)),
+        "done" | "wait" => ("", &[Handle("SyncWaitGroup")], Some(Ty::Unit)),
+        "once_begin" => ("", &[Handle("SyncOnce")], Some(Ty::Bool)),
+        "once_end" => ("", &[Handle("SyncOnce")], Some(Ty::Unit)),
+        "rlock_lock" | "rlock_unlock" => ("", &[Handle("SyncRLock")], Some(Ty::Unit)),
+        "rlock_trylock" => ("", &[Handle("SyncRLock")], Some(Ty::Bool)),
+        "event_set" | "event_clear" | "event_wait" => ("", &[Handle("SyncEvent")], Some(Ty::Unit)),
+        "event_is_set" => ("", &[Handle("SyncEvent")], Some(Ty::Bool)),
+        "event_wait_timeout" => ("", &[Handle("SyncEvent"), Seconds], Some(Ty::Bool)),
+        "sem_acquire" | "sem_release" => ("", &[Handle("SyncSemaphore")], Some(Ty::Unit)),
+        "sem_acquire_timeout" => ("", &[Handle("SyncSemaphore"), Seconds], Some(Ty::Bool)),
         "cond_acquire" | "cond_release" | "cond_wait" | "cond_notify_all" => {
-            expect_argc(checker, "sync", method, args, 1, span);
-            Some(Ty::Unit)
+            ("", &[Handle("SyncCondition")], Some(Ty::Unit))
         }
-        "cond_notify" => {
-            expect_argc(checker, "sync", "cond_notify", args, 2, span);
-            Some(Ty::Unit)
+        "cond_notify" => ("", &[Handle("SyncCondition"), Count], Some(Ty::Unit)),
+        _ => return None,
+    };
+    check_seam_arity(
+        checker,
+        "sync",
+        method,
+        args.len(),
+        operands.len(),
+        operands.len(),
+        span,
+    );
+    for (index, arg) in args.iter().enumerate() {
+        let ty = checker.infer(&arg.value);
+        if arg.name.is_some() || arg.spread != ArgSpread::None {
+            checker.error(
+                ErrorCode::ZAP4023,
+                format!("sync.{method}() takes positional arguments"),
+                arg.span,
+            );
+            continue;
         }
-        _ => None,
+        let Some(operand) = operands.get(index) else {
+            continue;
+        };
+        let (valid, expected) = match operand {
+            Handle(name) => (
+                matches!(&ty, Ty::Named(actual) if actual == name) && is_handle(checker, &ty),
+                format!("sync.{}", name.trim_start_matches("Sync")),
+            ),
+            Count => (
+                (ty.is_int() && checker.coercible(&ty, &Ty::Int64))
+                    || matches!(ty, Ty::Uint8 | Ty::Uint16 | Ty::Uint32),
+                "an int64 count".into(),
+            ),
+            Seconds => (
+                ty.is_numeric() && !matches!(ty, Ty::Bool | Ty::Bigint | Ty::Complex),
+                "a real timeout in seconds".into(),
+            ),
+        };
+        if matches!(arg.value, Expr::None(_)) || (!valid && ty != Ty::Unknown) {
+            checker.error(
+                ErrorCode::ZAP4021,
+                format!("sync.{method}() expects {expected}, got {}", ty.display()),
+                expr_span(&arg.value),
+            );
+        }
+    }
+    if let Some(ty) = returns {
+        return Some(ty);
+    }
+    let name =
+        zapc_syntax::seam::sync_type(&format!("sync.{public}")).expect("registered sync type");
+    let ty = Ty::Named(name.into());
+    if is_handle(checker, &ty) {
+        Some(ty)
+    } else {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("the builtin sync.{public} type is shadowed"),
+            span,
+        );
+        Some(Ty::Unknown)
     }
 }

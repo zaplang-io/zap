@@ -744,8 +744,29 @@ def __threading_check_blocking(bool blocking, bool has_timeout):
     if not blocking and has_timeout:
         raise ValueError(\"can't specify a timeout for a non-blocking call\")
 
+struct SyncMutex:
+    pass
+
+struct SyncWaitGroup:
+    pass
+
+struct SyncOnce:
+    pass
+
+struct SyncRLock:
+    pass
+
+struct SyncEvent:
+    pass
+
+struct SyncSemaphore:
+    pass
+
+struct SyncCondition:
+    pass
+
 struct Lock:
-    bytes _h
+    sync.Mutex _h
 
     def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
         __threading_check_blocking(blocking, timeout != -1.0)
@@ -773,7 +794,7 @@ struct Lock:
         self.release()
 
 struct RLock:
-    bytes _h
+    sync.RLock _h
 
     def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
         __threading_check_blocking(blocking, timeout != -1.0)
@@ -801,7 +822,7 @@ struct RLock:
         self.release()
 
 struct Event:
-    bytes _h
+    sync.Event _h
 
     def set(self):
         sync.event_set(self._h)
@@ -824,7 +845,7 @@ struct Event:
     def wait_timeout(self, float64 timeout) -> bool:
         return sync.event_wait_timeout(self._h, timeout)
 
-def __threading_sem_acquire(bytes handle, bool blocking, Optional[float64] timeout) -> bool:
+def __threading_sem_acquire(sync.Semaphore handle, bool blocking, Optional[float64] timeout) -> bool:
     __threading_check_blocking(blocking, timeout.is_some())
     if not blocking:
         return sync.sem_acquire_timeout(handle, 0.0)
@@ -834,7 +855,7 @@ def __threading_sem_acquire(bytes handle, bool blocking, Optional[float64] timeo
     return True
 
 struct Semaphore:
-    bytes _h
+    sync.Semaphore _h
 
     def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
         return __threading_sem_acquire(self._h, blocking, timeout)
@@ -856,7 +877,7 @@ struct Semaphore:
         self.release()
 
 struct BoundedSemaphore:
-    bytes _h
+    sync.Semaphore _h
 
     def acquire(self, bool blocking = True, Optional[float64] timeout = None) -> bool:
         return __threading_sem_acquire(self._h, blocking, timeout)
@@ -878,7 +899,7 @@ struct BoundedSemaphore:
         self.release()
 
 struct Condition:
-    bytes _h
+    sync.Condition _h
 
     def acquire(self, bool blocking = True, float64 timeout = -1.0) -> bool:
         __threading_check_blocking(blocking, timeout != -1.0)
@@ -5000,6 +5021,7 @@ fn references_prelude(module: &Module) -> bool {
         // The `threading` OS-thread compat surface (I#175): `Thread` and the
         // other primitive wrappers ship in the prelude, injected for any program
         // that names the module or a wrapper type.
+        "\"sync\"",
         "\"threading\"",
         "\"Thread\"",
         "\"Lock\"",

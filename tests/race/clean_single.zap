@@ -15,13 +15,13 @@
 int64 counter = 0
 
 
-def worker(bytes wg, int64 iters):
+def worker(sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         counter = counter + 1
     sync.done(wg)
 
 
-def other(bytes wg):
+def other(sync.WaitGroup wg):
     print("other coroutine touches nothing shared")
     sync.done(wg)
 

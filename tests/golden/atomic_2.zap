@@ -10,7 +10,7 @@
 # `load`/`+1`/`store` would race and drop updates, changing the count. The shared
 # cell is passed by reference (it is a heap box), so all four workers hit the same
 # word. Deterministic under both collectors.
-def worker(Atomic[int64] a, bytes wg, int64 iters):
+def worker(Atomic[int64] a, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         a.add(1)
     sync.done(wg)

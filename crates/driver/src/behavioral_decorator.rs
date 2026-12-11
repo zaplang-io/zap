@@ -117,7 +117,7 @@
 //!
 //! @shareable                        # guarded store → silences the #664 ZAP5125 lint
 //! struct fib$Cache:
-//!     bytes lock                    # a sync.mutex() handle
+//!     sync.Mutex lock                    # a sync.mutex() handle
 //!     dict[fib$Key, int64] data
 //!
 //! fib$Cache fib$cache = fib$Cache(sync.mutex(), {})   # immortal module global
@@ -946,7 +946,7 @@ fn build_cache_wrapper(
         span: sp,
     }));
 
-    // @shareable struct <wrapper>$Cache: bytes lock; dict[<Key>, R] data
+    // @shareable struct <wrapper>$Cache: sync.Mutex lock; dict[<Key>, R] data
     out.push(Item::Struct(StructDef {
         decorators: vec![Decorator {
             name: SHAREABLE_MARKER.to_string(),
@@ -958,7 +958,7 @@ fn build_cache_wrapper(
         fields: vec![
             Field {
                 decorators: Vec::new(),
-                ty: named_ty("bytes", sp),
+                ty: named_ty("sync.Mutex", sp),
                 name: "lock".to_string(),
                 bits: None,
                 default: None,

@@ -207,7 +207,7 @@ def primitive_misuse():
         c.notify_all()
     print(failures.load())
 
-def timed_worker(Event e, bytes done, Atomic[int64] checks, Event ready):
+def timed_worker(Event e, sync.WaitGroup done, Atomic[int64] checks, Event ready):
     ready.set_()
     if e.wait_timeout(2.0):
         checks.add(1)
@@ -486,7 +486,7 @@ def local_isolation():
 # in main(), a parked timed waiter frees its worker M, so the timer thread is the
 # only thing that can resume it. Covers event + lock + join timeouts that truly
 # elapse, plus repeated GC while a waiter is parked on a live timer; checks == 3.
-def expiry_worker(Event blocked, bytes done, Atomic[int64] checks):
+def expiry_worker(Event blocked, sync.WaitGroup done, Atomic[int64] checks):
     if not blocked.wait_timeout(0.2):
         checks.add(1)
     sync.done(done)

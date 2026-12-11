@@ -19,7 +19,7 @@
 # Expected (slice 4):
 #   $ zap run --race tests/race/clean_heap_evac.zap
 #   -> clean (no race report); prints 40000; exit 0.
-def bump(list[int64] shared, bytes mu, bytes wg, int64 iters):
+def bump(list[int64] shared, sync.Mutex mu, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         # Churn small list garbage so blocks fragment and become evacuation
         # sources, then guard the shared-element update with the shared lock.

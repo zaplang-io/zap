@@ -5663,6 +5663,11 @@ impl Checker {
                 })
             }
             Type::Named { name, args, .. }
+                if args.is_empty() && zapc_syntax::seam::sync_type(name).is_some() =>
+            {
+                Ty::Named(zapc_syntax::seam::sync_type(name).unwrap().into())
+            }
+            Type::Named { name, args, .. }
                 if args.is_empty() && zapc_syntax::seam::logging_handle_type(name).is_some() =>
             {
                 Ty::Named(zapc_syntax::seam::logging_handle_type(name).unwrap().into())
@@ -10078,6 +10083,10 @@ impl Checker {
                         );
                         Ty::Unknown
                     }
+                    ref ty if modules::sync::is_handle(self, ty) => {
+                        self.error(ErrorCode::ZAP4024, "a sync handle cannot be indexed", *span);
+                        Ty::Unknown
+                    }
                     ref ty if modules::random::is_opaque_handle(ty) => {
                         self.error(
                             ErrorCode::ZAP4024,
@@ -10151,6 +10160,10 @@ impl Checker {
                             "a tls handle cannot be sliced".to_string(),
                             *span,
                         );
+                        Ty::Unknown
+                    }
+                    ref ty if modules::sync::is_handle(self, ty) => {
+                        self.error(ErrorCode::ZAP4024, "a sync handle cannot be sliced", *span);
                         Ty::Unknown
                     }
                     ref ty if modules::random::is_opaque_handle(ty) => {
@@ -11360,6 +11373,14 @@ impl Checker {
     /// Check a binary operator with a user-struct operand (D-0047), returning the
     /// result type, or `None` to fall back to the built-in-type rules.
     fn check_struct_binop(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Option<Ty> {
+        if modules::sync::is_handle(self, l) || modules::sync::is_handle(self, r) {
+            self.error(
+                ErrorCode::ZAP4024,
+                "sync handles support identity tests only",
+                span,
+            );
+            return Some(Ty::Unknown);
+        }
         use BinOp::*;
         // `x in a` dispatches on the container (right operand). A struct that
         // defines `__contains__` uses it; otherwise, if the container is iterable
@@ -14364,7 +14385,9 @@ impl Checker {
                         // handle as `bytes` and returned the raw struct byte
                         // length. `len` is otherwise permissive (any value ->
                         // int64), so reject the handles explicitly.
-                        if matches!(at, Ty::NetHandle(_) | Ty::TlsHandle(_)) {
+                        if matches!(at, Ty::NetHandle(_) | Ty::TlsHandle(_))
+                            || modules::sync::is_handle(self, &at)
+                        {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!("{} has no len()", at.display()),
@@ -16136,6 +16159,14 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
+                            if info.is_prelude && zapc_syntax::seam::is_sync_type(fname) {
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    "use a sync module constructor",
+                                    span,
+                                );
+                                return Ty::Unknown;
+                            }
                             if info.is_prelude && modules::is_threading_wrapper(fname) {
                                 self.error(
                                     ErrorCode::ZAP4025,

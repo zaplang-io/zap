@@ -16,14 +16,14 @@
 # stop-the-world stall unrelated to profiling (reported separately); the
 # profiler's own EINTR airtightness (SA_RESTART, the nanosleep rem-loop, the
 # poll() fallback loop, and skipping off-CPU coroutines) is independent of it.
-def cpu(Atomic[int64] c, bytes wg):
+def cpu(Atomic[int64] c, sync.WaitGroup wg):
     auto i = 0
     while i < 2000000:
         i = i + 1
     c.add(1)
     sync.done(wg)
 
-def pinned_io(Atomic[int64] c, bytes wg):
+def pinned_io(Atomic[int64] c, sync.WaitGroup wg):
     runtime.lock_os_thread()  # OS-thread lock (ticket #172/#175 substrate)
     auto i = 0
     while i < 20:

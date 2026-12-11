@@ -19,14 +19,14 @@ int64 shared = 0
 int64 result = 0
 
 
-def producer(channel[int64] ch, bytes wg):
+def producer(channel[int64] ch, sync.WaitGroup wg):
     shared = 99
     for i in range(0, 1000):
         ch <- i
     sync.done(wg)
 
 
-def consumer(channel[int64] ch, bytes wg):
+def consumer(channel[int64] ch, sync.WaitGroup wg):
     auto last = 0
     for i in range(0, 1000):
         last = <-ch

@@ -3210,6 +3210,16 @@ fn stmt_uses_capability(s: &ast::Stmt) -> bool {
 
 fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
     match t {
+        ast::Type::Named { name, args, .. }
+            if args.is_empty() && zapc_syntax::seam::sync_type(name).is_some() =>
+        {
+            let backing = zapc_syntax::seam::sync_type(name).unwrap();
+            env.ids
+                .get(backing)
+                .copied()
+                .map(Ty::Struct)
+                .ok_or_else(|| err(format!("missing builtin synchronization type {name}")))
+        }
         ast::Type::Named { name, args, .. } => match name.as_str() {
             "int" | "int64" | "i64" => Ok(Ty::I64),
             "int32" | "i32" => Ok(Ty::I32),

@@ -20,19 +20,19 @@ int64 result1 = 0
 int64 result2 = 0
 
 
-def init_shared(bytes once):
+def init_shared(sync.Once once):
     if sync.once_begin(once):
         shared = 123
         sync.once_end(once)
 
 
-def p1(bytes once, bytes wg):
+def p1(sync.Once once, sync.WaitGroup wg):
     init_shared(once)
     result1 = shared
     sync.done(wg)
 
 
-def p2(bytes once, bytes wg):
+def p2(sync.Once once, sync.WaitGroup wg):
     init_shared(once)
     result2 = shared
     sync.done(wg)

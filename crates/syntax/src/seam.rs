@@ -147,6 +147,33 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
     }
 }
 
+/// Implementation names for the opaque synchronization types.
+pub fn sync_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "sync.Mutex" => "SyncMutex",
+        "sync.WaitGroup" => "SyncWaitGroup",
+        "sync.Once" => "SyncOnce",
+        "sync.RLock" => "SyncRLock",
+        "sync.Event" => "SyncEvent",
+        "sync.Semaphore" => "SyncSemaphore",
+        "sync.Condition" => "SyncCondition",
+        _ => return None,
+    })
+}
+
+pub fn is_sync_type(name: &str) -> bool {
+    matches!(
+        name,
+        "SyncMutex"
+            | "SyncWaitGroup"
+            | "SyncOnce"
+            | "SyncRLock"
+            | "SyncEvent"
+            | "SyncSemaphore"
+            | "SyncCondition"
+    )
+}
+
 /// Opaque logging types nameable in callback signatures and annotations.
 pub fn logging_handle_type(name: &str) -> Option<&'static str> {
     Some(match name {

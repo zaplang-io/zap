@@ -61,7 +61,7 @@ def c0_main():
 # always exactly 1, however the scheduler interleaves the workers — so the
 # output is deterministic. A WaitGroup joins the workers before the count is
 # read.
-def worker(bytes o, deque[int64] d, bytes wg):
+def worker(sync.Once o, deque[int64] d, sync.WaitGroup wg):
     if sync.once_begin(o):
         d.append(1)
         sync.once_end(o)

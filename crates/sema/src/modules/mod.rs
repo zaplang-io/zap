@@ -85,7 +85,7 @@ pub(super) mod random;
 mod runtime;
 pub(crate) mod signal;
 mod statistics;
-mod sync;
+pub(super) mod sync;
 mod sys;
 mod threading;
 pub(crate) use threading::is_threading_wrapper;

@@ -13,7 +13,7 @@ import time
 # `n * iters` proves the seq_cst CAS is indivisible under both collectors and the
 # preemptive scheduler. No heap-byte assertions (the house rule for GC goldens).
 
-def worker(AtomicArray[int64] a, bytes wg, int64 iters):
+def worker(AtomicArray[int64] a, sync.WaitGroup wg, int64 iters):
     for i in range(0, iters):
         auto done = False
         while not done:

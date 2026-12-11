@@ -10,7 +10,7 @@ def b2i(bool x) -> int64:
         return 1
     return 0
 
-def worker(Atomic[bool] flag, Atomic[int64] winners, bytes wg):
+def worker(Atomic[bool] flag, Atomic[int64] winners, sync.WaitGroup wg):
     if flag.compare_and_swap(False, True):
         winners.add(1)
     sync.done(wg)

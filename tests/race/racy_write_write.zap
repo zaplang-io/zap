@@ -17,7 +17,7 @@
 int64 counter = 0
 
 
-def writer(bytes wg, int64 v, int64 iters):
+def writer(sync.WaitGroup wg, int64 v, int64 iters):
     for i in range(0, iters):
         counter = v
     sync.done(wg)
