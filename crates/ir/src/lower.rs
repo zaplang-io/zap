@@ -1481,6 +1481,7 @@ pub fn lower_module_opts_with_types_located(
     let random_system_sid = names.len() as u32;
     names.push("$random_system".to_string());
     for name in [
+        modules::signal::DISPOSITION,
         modules::logging::LOGGER,
         modules::logging::HANDLER,
         modules::logging::FORMATTER,
@@ -4687,12 +4688,6 @@ impl DecoratorPlan {
                     // on each delivery.
                     for d in &f.decorators {
                         if d.name == "on_signal" {
-                            if !f.params.is_empty() {
-                                errors.push(err(format!(
-                                    "@on_signal handler '{}' must take no parameters",
-                                    f.name
-                                )));
-                            }
                             match on_signal_number(d, ctx) {
                                 Ok(signo) => on_signal_meta.push((signo, f.name.clone())),
                                 Err(e) => errors.push(e),
@@ -4815,11 +4810,11 @@ fn on_signal_number(d: &ast::Decorator, ctx: &StructCtx) -> Result<i64, LowerErr
         ));
     }
     if let Expr::Attr { base, name, .. } = &d.args[0].value {
-        if let Expr::Name(tyname, _) = base.as_ref() {
-            if tyname == "Signal" {
-                if let Some(v) = ctx.enums.get("Signal").and_then(|e| e.member_value(name)) {
-                    return Ok(v);
-                }
+        if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal" || n == "signal" ||
+            ctx.module_aliases.get(n).is_some_and(|module| module == "signal"))
+        {
+            if let Some(number) = zapc_syntax::parser::signal_number(name) {
+                return Ok(number);
             }
         }
     }
@@ -7245,10 +7240,6 @@ fn lower_fn(
             func: "zap_signal_init".to_string(),
             args: vec![],
         });
-        // `@on_signal(Signal.X)` handler registrations (ticket #77): each spawns
-        // a detached receiver coroutine over `signal.notify(X)` that invokes the
-        // decorated function on every delivery. Emitted at the top of `main`.
-        b.emit_on_signal_registrations(on_signal_meta);
     }
     // `main` — and each REPL entry thunk (`__repl_entry`, I#159) — installs an
     // implicit top-level landing pad so an exception that propagates out is
@@ -7269,6 +7260,9 @@ fn lower_fn(
         // other. Only `main` carries this (a REPL entry does not re-init).
         if is_main && b.ctx.has_init_work() {
             b.throwing_call(None, INIT_GLOBALS_FN, vec![]);
+        }
+        if is_main {
+            b.emit_on_signal_registrations(on_signal_meta);
         }
         for st in &f.body.stmts {
             b.stmt(st)?;
@@ -11416,6 +11410,15 @@ impl<'a> FnLower<'a> {
                     return Ok((self.lower_py_getattr(bv, name), Ty::Py));
                 }
                 if let Ty::Enum(enum_id) = bty {
+                    if name == "value"
+                        && self
+                            .ctx
+                            .enums
+                            .get("Signal")
+                            .is_some_and(|e| e.enum_id == enum_id)
+                    {
+                        return Ok((self.coerce(bv, bty, Ty::I64), Ty::I64));
+                    }
                     return self.lower_enum_name(bv, enum_id);
                 }
                 // The receiver type decides (I#141): a struct with a field
@@ -23402,6 +23405,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "tls.SSLError" => 40,
         "tls.SSLCertVerificationError" => 41,
         "tls.SSLEOFError" => 42,
+        "ItimerError" | "signal.ItimerError" => 43,
         _ => return None,
     })
 }

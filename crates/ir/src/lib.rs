@@ -3491,6 +3491,27 @@ def main():\n    \
     }
 
     #[test]
+    fn empty_signal_cancel_list_skips_signal_registration() {
+        let calls = |module: &Module, symbol: &str| {
+            let main = module.funcs.iter().find(|f| f.name == "main").unwrap();
+            main.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+                matches!(inst, Inst::Call { func, .. } | Inst::Invoke { func, .. } if func == symbol)
+            })
+        };
+        let empty = lower_ok(
+            "def main():\n    scope(cancel_on=[], timeout=100, grace=25):\n        pass\n",
+        );
+        let nonempty = lower_ok(
+            "def main():\n    auto sig = Signal.SIGTERM\n    scope(cancel_on=[sig]):\n        pass\n",
+        );
+        assert!(calls(&empty, "zap_scope_timeout"));
+        for symbol in ["zap_signal_scope_mask", "zap_scope_cancel_on"] {
+            assert!(!calls(&empty, symbol), "empty list still calls {symbol}");
+            assert!(calls(&nonempty, symbol), "nonempty list skips {symbol}");
+        }
+    }
+
+    #[test]
     fn scope_spawn_detached_ownership() {
         // A `spawn` inside a `scope:` is owned by that scope's handle; `spawn
         // detached` is owned by nothing; a bare `spawn` by the root (D-0044).

@@ -187,6 +187,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/signal_platform.inc.c",
+        text: include_str!("runtime/signal_platform.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/statistics.inc.c",
         text: include_str!("runtime/statistics.inc.c"),
         in_tu: true,

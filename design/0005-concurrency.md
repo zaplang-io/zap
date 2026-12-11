@@ -711,16 +711,15 @@ re-queued when the fd is ready.
 
 ### Signals (as built — ticket #77, D-0058)
 
-First-class Unix signals, built on the scheduler + netpoller. The capability
+Native signals use the scheduler for coroutine delivery. The
+[signal parity decision](../decisions/stdlib/2083-signal-parity.md) specifies
+registration, portability, and timers. The capability
 ships in every binary and wires up lazily; the mechanism:
 
-- **Dedicated signal thread + self-pipe + netpoller.** The handled async signals
-  are masked on the main thread (so scheduler workers, created later, inherit the
-  block) and UNBLOCKED only on a dedicated signal thread, so an async-signal-safe
-  handler — which only `write()`s the signal number to a **self-pipe registered
-  with the netpoller** — runs there rather than on a worker mid context-switch.
-  The signal thread PARKS on the netpoller (`zap_netpoll_wait`, the native-waiter
-  path) and, on readiness, drains the pipe and **dispatches in normal context**.
+- **Dedicated signal thread and self-pipe.** An async-signal-safe handler writes
+  the signal number to the self-pipe. The dedicated signal thread waits for
+  readiness and dispatches in normal context. Subscribing leaves each caller's
+  signal mask intact.
   (D-0058 describes the dispatcher as a separate coroutine; collapsing it into the
   signal thread avoids forcing the M:N worker pool onto every binary — default
   handlers are on by default — and fan-out is a non-blocking, non-allocating
@@ -738,13 +737,16 @@ ships in every binary and wires up lazily; the mechanism:
   auto-exit** — the program decides when to exit after cleanup). `cancel_on` is
   strictly **opt-in and signal-only**: a bare `scope:` or `scope(timeout=…)`
   installs no signal handling. The **first subscription to a signal anywhere takes
-  over its disposition process-wide**, so **applications own shutdown; libraries
-  should not grab signals** out from under the program that embeds them.
+  over its disposition process-wide**. After the last subscription goes away,
+  Zap restores the previous disposition or resumes its built-in default.
+  This also applies when a scope unwinds or reaches its deadline.
+  **Applications own shutdown; libraries should coordinate subscriptions** with
+  the program that embeds them.
   Generalizing `cancel_on` beyond signals (channel / cancellation-token triggers)
   is deferred — tracked as `zaplang-io/zap#492`.
-- **`Signal` is a compiler-known tier-1 enum** whose variant discriminants ARE the
-  Unix signal numbers (so the runtime ABI speaks raw numbers); `SIGKILL`/`SIGSTOP`
-  are excluded (uncatchable).
+- **`Signal` is a compiler-known tier-1 enum.** Its discriminants stay stable
+  across platforms. The runtime maps signals to native numbers.
+  `SIGKILL` and `SIGSTOP` are values and cannot be subscribed.
 - **Default diagnostic handlers** (ON by default, opt out at build with
   `-DZAP_NO_DEFAULT_SIGNALS`, user-overridable): `SIGQUIT` -> coroutine stacks +
   runtime/scheduler summary; `SIGUSR1` -> force a GC + print memory stats. Both

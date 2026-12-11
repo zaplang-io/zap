@@ -137,7 +137,10 @@ module_binding ::= [ "const" ] ( type | "auto" ) IDENT "=" expr NEWLINE ;
 decorators    ::= { "@" decorator_name [ "(" [ arg_list ] ")" ] NEWLINE } ;
                   (* Built-in decorators include `@on_signal(Signal.X)` (D-0058,
                      ticket #77): on a function, register it as a handler for
-                     signal X — no new syntax, it is a decorator with one arg.
+                     signal X. The function takes no arguments or one Signal
+                     and returns no value. The qualified spelling signal.X
+                     is also accepted. The signal module uses ordinary calls
+                     with positional arguments for all new APIs (#2083).
                      Field decorators `@default(expr)`, `@validate(...)` and
                      `@range(...)` generate construction-time code (D-0101).
                      A *dotted* function decorator `@recv.method(...)` desugars,
@@ -683,7 +686,8 @@ unsafe_stmt   ::= "unsafe" block ;
                      number of milliseconds (no unit suffix; D-0094). On expiry the
                      scope cancels its tree and raises `ScopeTimeout` to the caller;
                      0 cancels immediately, a negative value raises ValueError.
-                     cancel_on=[Signal.X, ...] — a listed signal cancels the scope
+                     cancel_on=[Signal.X, ...] — each element is a Signal expression;
+                     a listed signal cancels the scope
                      tree (D-0058, ticket #77); grace=<ms> — for a timeout, the
                      cooperative-drain window after which a non-draining child is
                      SEVERED (detached + leaked) and `ScopeTimeout` is raised with

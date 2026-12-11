@@ -1283,6 +1283,7 @@ static const char *zap_log_exception_name(int64_t type) {
         [ZAP_EXC_CONNECTION_REFUSED_ERROR] = "ConnectionRefusedError",
         [ZAP_EXC_CONNECTION_RESET_ERROR] = "ConnectionResetError",
         [ZAP_EXC_GAI_ERROR] = "gaierror",
+        [ZAP_EXC_ITIMER_ERROR] = "ItimerError",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";

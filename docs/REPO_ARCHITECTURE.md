@@ -153,6 +153,12 @@ surface.
 Start at [`crates/sema/src/modules/mod.rs`](../crates/sema/src/modules/mod.rs) —
 its header documents the seam and names the twin registries.
 
+The `signal` facets carry the prelude enum through channel lowering. Native
+translation is isolated in
+[`runtime/signal_platform.inc.c`](../crates/codegen/src/runtime/signal_platform.inc.c).
+The dispatch thread on POSIX and the console callback on Windows share the
+runtime's subscription table and nonblocking channel delivery.
+
 The `os` and `fs` facets share lowering for metadata and directory traversal.
 [The system runtime fragment](../crates/codegen/src/runtime/os_fs.inc.c)
 validates length-prefixed strings before passing them to native APIs and

@@ -2954,15 +2954,14 @@ snapshots. Elements include orderable fixed tuples. The `heap` namespace
 provides stable `nlargest` and `nsmallest` over iterables and lazy `merge`
 over sorted inputs. See the [heap parity contract](decisions/stdlib/1873-heap-parity.md).
 
-**Signals & runtime diagnostics (D-0058).** `signal.notify(SIG…) -> channel[Signal]`
-delivers signals over a channel (async, coalesced, fan-out, `notify` takes over
-disposition); `@on_signal(SIG…)` is decorator sugar; `scope(cancel_on=[SIG…],
-grace=…)` turns `SIGTERM`/`SIGINT` into structured graceful shutdown. Fault
-signals (`SIGSEGV`/`SIGFPE`/…) print a crash diagnostic (location + backtrace).
-Default, opt-out, overridable handlers: `SIGQUIT` (stack+runtime dump), `SIGUSR1`
-(force GC + memory stats), `SIGUSR2` (profiling — deferred). The `gc`/`runtime`
-module (`gc.collect()`, `gc.stats()`, `runtime.coroutine_dump()`) exposes the same
-programmatically; `zap inspect <pid>` triggers them against a running process.
+**Signals & runtime diagnostics (D-0058, #2083).** `signal.notify(sig)`
+delivers typed `Signal` values over a coalescing channel. `signal.stop(ch)`
+removes the subscription. `@on_signal(sig)` registers a detached handler, and
+`scope(cancel_on=[sig], grace=ms)` enables cooperative cancellation with an
+optional hard-exit deadline. The last subscription restores the previous or
+runtime-default disposition. Fault signals print a crash diagnostic. See the
+[signal decision](decisions/stdlib/2083-signal-parity.md) for registration,
+platform availability, and timer semantics.
 
 ### Time clocks, sleep, and calendar conversions
 

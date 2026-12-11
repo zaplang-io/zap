@@ -83,7 +83,7 @@ mod os;
 mod process;
 pub(super) mod random;
 mod runtime;
-mod signal;
+pub(crate) mod signal;
 mod statistics;
 mod sync;
 mod sys;
@@ -184,6 +184,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     crypto::MODULE_CONST,
     zlib::MODULE_CONST,
     tls::MODULE_CONST,
+    signal::MODULE_CONST,
 ];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered

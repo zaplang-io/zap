@@ -1105,6 +1105,10 @@ the current element types, collection operations, and selection functions.
 
 ## D-0058 — Signals, runtime diagnostics & fault reporting
 **Status:** Locked
+The [signal parity decision](decisions/stdlib/2083-signal-parity.md) updates
+the surface and defines the current disposition, transport, and platform
+contracts.
+
 First-class Unix signal handling, built on the concurrency runtime.
 - **Mechanism:** scheduler threads mask signals; a dedicated signal thread's
   async-signal-safe handler writes a **self-pipe registered with the netpoller**,

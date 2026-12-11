@@ -489,6 +489,12 @@ void *zap_random_choices_indices(void *handle, int64_t len, int64_t k, void *wei
             if (float_weights) {
                 memcpy(&weight, &word, sizeof weight);
             } else {
+                /* Check integer ordering before conversion: adjacent int64
+                 * weights can collapse to the same double above 2^53. */
+                if (word < 0 || (cumulative && i > 0 && word < weights->data[i - 1])) {
+                    zap_rng_error(ZAP_EXC_VALUE_ERROR,
+                                  "random.choices cumulative weights must be nondecreasing and nonnegative");
+                }
                 weight = (double)word;
             }
             if (!isfinite(weight) || weight < (cumulative ? total : 0.0)) {

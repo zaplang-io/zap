@@ -18,6 +18,28 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_signal_init", &[], None);
     cg.declare_rt("zap_signal_notify", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_stop", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_signal_disposition", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_get", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_set", &[i.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_number", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_signal_description", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_valid", &[], Some(p.into()));
+    cg.declare_rt("zap_signal_scope_mask", &[p.into()], Some(i.into()));
+    let f = cg.ctx.f64_type();
+    cg.declare_rt("zap_signal_send", &[i.into()], None);
+    cg.declare_rt("zap_signal_alarm", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_signal_getitimer", &[i.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_signal_setitimer",
+        &[i.into(), f.into(), f.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_signal_timer_part",
+        &[p.into(), i.into()],
+        Some(f.into()),
+    );
     cg.declare_rt("zap_signal_on", &[i.into(), p.into()], None);
     cg.declare_rt("zap_scope_cancel_on", &[p.into(), i.into(), i.into()], None);
     cg.declare_rt("zap_scope_disarm", &[p.into()], None);

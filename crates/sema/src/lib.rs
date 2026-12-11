@@ -1162,6 +1162,7 @@ const BUILTINS: &[&str] = &[
     "ConnectionRefusedError",
     "ConnectionResetError",
     "gaierror",
+    "ItimerError",
     "NullReferenceError",
     "RegexError",
     "AttributeError",
@@ -1240,6 +1241,8 @@ fn is_os_error_type(name: &str) -> bool {
             | "ConnectionRefusedError"
             | "ConnectionResetError"
             | "gaierror"
+            | "ItimerError"
+            | "signal.ItimerError"
             // #2014: the TLS error subtree is ⊂ OSError (CPython ssl.SSLError ⊂
             // OSError), so `except OSError` catches it and the `$os_error$`
             // marker enables `e.errno` / `e.strerror`.
@@ -1298,6 +1301,8 @@ fn is_exception_type(name: &str) -> bool {
             | "ConnectionRefusedError"
             | "ConnectionResetError"
             | "gaierror"
+            | "ItimerError"
+            | "signal.ItimerError"
             | "NullReferenceError"
             | "RegexError"
             | "AttributeError"
@@ -6253,6 +6258,27 @@ impl Checker {
     fn check_fn_decorators(&mut self, f: &Function) {
         for d in &f.decorators {
             self.check_decorator(d, DecoTarget::Function, None);
+            if d.name == "on_signal" {
+                let params_ok = f.params.is_empty()
+                    || (f.params.len() == 1
+                        && !f.params[0].variadic
+                        && !f.params[0].kwargs
+                        && !f.params[0].keyword_only
+                        && f.params[0].ty.as_ref().is_some_and(
+                            |ty| matches!(self.resolve_type(ty), Ty::Named(n) if n == "Signal"),
+                        ));
+                let returns_none = f
+                    .ret
+                    .as_ref()
+                    .map_or(true, |ty| self.resolve_type(ty) == Ty::Unit);
+                if !params_ok || !returns_none {
+                    self.error(
+                        ErrorCode::ZAP5037,
+                        "@on_signal handler must take zero arguments or one Signal and return None",
+                        d.span,
+                    );
+                }
+            }
         }
         for p in &f.params {
             for d in &p.decorators {
@@ -6500,14 +6526,13 @@ impl Checker {
                         d.span,
                     );
                 } else {
+                    modules::signal::check_subscription(self, &d.args[0].value);
                     let ok = matches!(
                         &d.args[0].value,
                         Expr::Attr { base, name, .. }
-                            if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal")
-                                && self
-                                    .enums
-                                    .get("Signal")
-                                    .is_some_and(|e| e.variant(name).is_some())
+                            if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal" || n == "signal" ||
+                                self.module_aliases.get(n).is_some_and(|module| module == "signal"))
+                                && zapc_syntax::parser::signal_number(name).is_some()
                     );
                     if !ok {
                         self.error(
@@ -7938,6 +7963,7 @@ impl Checker {
                     if let Expr::List(elems, _) = &a.value {
                         for e in elems {
                             let et = self.infer(e);
+                            modules::signal::check_subscription(self, e);
                             if !matches!(&et, Ty::Named(n) if n == "Signal")
                                 && !matches!(et, Ty::Unknown)
                             {
@@ -10305,6 +10331,9 @@ impl Checker {
                         *span,
                     );
                     return Ty::Unknown;
+                }
+                if name == "value" && matches!(&b, Ty::Named(n) if n == "Signal") {
+                    return Ty::Int64;
                 }
                 // `.name` on an enum value yields its member name (D-0018).
                 if matches!(&b, Ty::Named(n) if self.enums.contains_key(n)) && name == "name" {
@@ -30826,5 +30855,36 @@ def main():
             def diagonal(int64 v) -> Pair:\n        return Pair(v, v)\n\
             def main():\n    \
             auto p = Pair.diagonal(3)\n    print(p.a)\n");
+    }
+
+    #[test]
+    fn checks_decorator_and_registration_signatures() {
+        ok(r#"import signal
+
+@on_signal(Signal.SIGINT)
+def handle(Signal sig):
+    pass
+
+def main():
+    auto old = signal.signal(Signal.SIGINT, handle)
+    signal.signal(Signal.SIGINT, old)
+    signal.signal(Signal.SIGINT, signal.SIG_IGN)
+    signal.stop(signal.notify(Signal.SIGTERM))
+"#);
+        for signature in ["int64 sig", "Signal... sig", "Signal sig, Signal second"] {
+            let src = format!("@on_signal(Signal.SIGINT)\ndef handle({signature}):\n    pass\n");
+            assert!(!errors(&src).is_empty(), "{src}");
+        }
+        for call in [
+            "signal.signal(Signal.SIGINT, 1)",
+            "signal.signal(Signal.SIGINT, wrong)",
+            "signal.getsignal(sig=Signal.SIGINT)",
+            "signal.stop(channel[int64](1))",
+        ] {
+            let src = format!(
+                "import signal\ndef wrong(Signal sig) -> int64:\n    return 0\ndef main():\n    {call}\n",
+            );
+            assert!(!errors(&src).is_empty(), "{src}");
+        }
     }
 }

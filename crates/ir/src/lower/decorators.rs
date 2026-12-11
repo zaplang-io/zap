@@ -115,18 +115,59 @@ impl<'a> FnLower<'a> {
     /// handler on each delivery (so it runs in full Zap context).
     pub(super) fn emit_on_signal_registrations(&mut self, meta: &[(i64, String)]) {
         for (signo, fn_name) in meta {
+            let takes_signal = self
+                .sigs
+                .get(fn_name)
+                .is_some_and(|(params, _)| params.len() == 1);
+            let (fv, _) = self.signal_handler_address(fn_name, takes_signal);
             let s = self.iconst(Ty::I64, *signo);
-            let fv = self.new_value(Ty::Ptr);
-            self.emit(Inst::FuncAddr {
-                dest: fv,
-                func: fn_name.clone(),
-            });
-            self.emit(Inst::Call {
-                dest: None,
-                func: "zap_signal_on".to_string(),
-                args: vec![s, fv],
-            });
+            self.throwing_call(None, "zap_signal_on", vec![s, fv]);
         }
+    }
+
+    pub(super) fn signal_handler_address(&mut self, name: &str, takes_signal: bool) -> (Value, Ty) {
+        let wrapper = format!("$signal_handler${name}");
+        if !self
+            .ctx
+            .generated
+            .borrow()
+            .iter()
+            .any(|func| func.name == wrapper)
+        {
+            let mut handler = FnLower::new(
+                wrapper.clone(),
+                vec![Ty::I64],
+                Ty::Void,
+                false,
+                false,
+                self.sigs,
+                self.ctx,
+            );
+            let unwind = handler.new_block();
+            handler.landing_pads.push(unwind);
+            let args = if takes_signal { vec![0] } else { Vec::new() };
+            handler.throwing_call(None, name, args);
+            handler.set_term(Term::Ret(None));
+
+            handler.position(unwind);
+            let exception = handler.new_value(Ty::Ptr);
+            handler.emit(Inst::LandingPad { dest: exception });
+            handler.emit(Inst::Call {
+                dest: None,
+                func: "zap_g_uncaught".into(),
+                args: vec![exception],
+            });
+            handler.emit_end_catch();
+            handler.set_term(Term::Ret(None));
+            self.ctx.generated.borrow_mut().push(handler.func);
+        }
+        let ty = Ty::Ptr;
+        let value = self.new_value(ty);
+        self.emit(Inst::FuncAddr {
+            dest: value,
+            func: wrapper,
+        });
+        (value, ty)
     }
 
     /// Lower `reflect_has(type, name) -> bool` / `reflect_names(type) -> str`.

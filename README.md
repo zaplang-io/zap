@@ -412,6 +412,11 @@ accept both kinds of streaming hash object. Raw digest results are
 `crypto.random_bytes`.
 [Digest parity decision](decisions/stdlib/1933-hash-parity.md).
 
+Use `signal.notify(Signal.SIGINT)` to receive a typed signal on a coalescing
+channel, and `signal.stop(ch)` to release the subscription. Applications can
+also register handlers or cancel a scope in response to a signal. POSIX
+provides alarm and interval timers. [Signal reference](decisions/stdlib/2083-signal-parity.md).
+
 The `random` module supports reproducible simulation, weighted sampling,
 integer and byte draws, and scalar distributions. Use `random.Random(seed=42)`
 for an independent stream and `random.SystemRandom()` for OS-backed draws.

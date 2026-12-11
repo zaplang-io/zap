@@ -75,7 +75,8 @@ elements share the instance. This value-copy rule also applies to
 
 `choices` accepts integer or real weights of the same length as the
 population. Relative weights must be nonnegative, cumulative weights must be
-nondecreasing, and the total must be finite and positive. Supplying both
+nondecreasing, and the total must be finite and positive. Zap checks integer
+cumulative ordering before rounding to its floating-point sampling precision (#2403). Supplying both
 weight forms is a compile-time error. The unweighted form uses exact bounded
 integer draws. Negative `k` yields an empty list for `choices` and raises
 `ValueError` for `sample`.

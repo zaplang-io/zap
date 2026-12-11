@@ -118,9 +118,8 @@ pub fn parse_expr_fragment(src: &str, base: u32) -> (Expr, Vec<ParseError>) {
 /// `runtime`/`datetime` surface. They are injected ahead of the user's items
 /// (see [`prelude_items`]) so every ordinary enum/struct path — member access,
 /// `match`, `channel[Signal]`, field access — works unchanged. A `Signal`
-/// variant's backing integer IS its Unix (Linux) signal number, so the runtime
-/// ABI speaks raw signal numbers. SIGKILL/SIGSTOP are intentionally absent
-/// (uncatchable). `MemStats` mirrors `gc.stats()`; `DateTime` is the civil-time
+/// variant uses a stable Zap number. The runtime translates to native signal
+/// numbers at its OS boundary, and rejects subscriptions to reserved signals. `MemStats` mirrors `gc.stats()`; `DateTime` is the civil-time
 /// value `datetime.*` produces (its methods live on the module, so the struct
 /// itself stays method-free and emits no code when a program never uses it).
 /// `KeyInfo` is the validated asymmetric-key metadata `crypto.key_info()`
@@ -134,16 +133,66 @@ enum Signal:
     SIGHUP = 1
     SIGINT = 2
     SIGQUIT = 3
+    SIGILL = 4
+    SIGTRAP = 5
     SIGABRT = 6
+    SIGBUS = 7
+    SIGFPE = 8
+    SIGKILL = 9
     SIGUSR1 = 10
+    SIGSEGV = 11
     SIGUSR2 = 12
     SIGPIPE = 13
     SIGALRM = 14
     SIGTERM = 15
+    SIGSTKFLT = 16
     SIGCHLD = 17
     SIGCONT = 18
+    SIGSTOP = 19
     SIGTSTP = 20
+    SIGTTIN = 21
+    SIGTTOU = 22
+    SIGURG = 23
+    SIGXCPU = 24
+    SIGXFSZ = 25
+    SIGVTALRM = 26
+    SIGPROF = 27
     SIGWINCH = 28
+    SIGIO = 29
+    SIGPWR = 30
+    SIGSYS = 31
+    SIGBREAK = 32
+    SIGRTMIN = 34
+    SIGRTMIN1 = 35
+    SIGRTMIN2 = 36
+    SIGRTMIN3 = 37
+    SIGRTMIN4 = 38
+    SIGRTMIN5 = 39
+    SIGRTMIN6 = 40
+    SIGRTMIN7 = 41
+    SIGRTMIN8 = 42
+    SIGRTMIN9 = 43
+    SIGRTMIN10 = 44
+    SIGRTMIN11 = 45
+    SIGRTMIN12 = 46
+    SIGRTMIN13 = 47
+    SIGRTMIN14 = 48
+    SIGRTMIN15 = 49
+    SIGRTMIN16 = 50
+    SIGRTMIN17 = 51
+    SIGRTMIN18 = 52
+    SIGRTMIN19 = 53
+    SIGRTMIN20 = 54
+    SIGRTMIN21 = 55
+    SIGRTMIN22 = 56
+    SIGRTMIN23 = 57
+    SIGRTMIN24 = 58
+    SIGRTMIN25 = 59
+    SIGRTMIN26 = 60
+    SIGRTMIN27 = 61
+    SIGRTMIN28 = 62
+    SIGRTMIN29 = 63
+    SIGRTMAX = 64
 
 # `gc.stats()` snapshot (#2080). All four byte/count fields are read from one
 # consistent reading. heap_bytes: bytes mapped from the OS for the heap.
@@ -4807,6 +4856,28 @@ fn item_type_name(item: &crate::ast::Item) -> Option<&str> {
         Item::Annotation(a) => Some(&a.name),
         _ => None,
     }
+}
+
+/// The stable Zap discriminant for a named signal. Module aliases share the
+/// canonical enum member, so formatting always uses its primary name.
+pub fn signal_number(name: &str) -> Option<i64> {
+    let name = match name {
+        "SIGIOT" => "SIGABRT",
+        "SIGCLD" => "SIGCHLD",
+        "SIGPOLL" => "SIGIO",
+        name => name,
+    };
+    PRELUDE_SRC
+        .strip_prefix("enum Signal:\n")?
+        .lines()
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.trim().split_once(" = "))
+        .find_map(|(member, number)| (member == name).then(|| number.parse().ok()).flatten())
+}
+
+/// Signals which the scheduler, fault reporter or the operating system own.
+pub fn signal_is_reserved(number: i64) -> bool {
+    matches!(number, 4 | 7 | 8 | 9 | 11 | 19 | 23 | 27)
 }
 
 /// Does `module` reference any of the signals surface (ticket #77)? Used to
