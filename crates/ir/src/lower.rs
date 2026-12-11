@@ -11416,6 +11416,15 @@ impl<'a> FnLower<'a> {
                     return Ok((self.lower_py_getattr(bv, name), Ty::Py));
                 }
                 if let Ty::Enum(enum_id) = bty {
+                    if name == "value"
+                        && self
+                            .ctx
+                            .enums
+                            .get("Signal")
+                            .is_some_and(|e| e.enum_id == enum_id)
+                    {
+                        return Ok((self.coerce(bv, bty, Ty::I64), Ty::I64));
+                    }
                     return self.lower_enum_name(bv, enum_id);
                 }
                 // The receiver type decides (I#141): a struct with a field

@@ -10306,6 +10306,9 @@ impl Checker {
                     );
                     return Ty::Unknown;
                 }
+                if name == "value" && matches!(&b, Ty::Named(n) if n == "Signal") {
+                    return Ty::Int64;
+                }
                 // `.name` on an enum value yields its member name (D-0018).
                 if matches!(&b, Ty::Named(n) if self.enums.contains_key(n)) && name == "name" {
                     return Ty::Str;

@@ -276,3 +276,28 @@ fn tuple_channel_element_still_rejected() {
         "expected a clean tuple-element rejection, got {errs:?}"
     );
 }
+
+#[test]
+fn signal_notify_keeps_enum_in_inferred_and_select_receives() {
+    let m = lower_ok(
+        r#"import signal
+
+def main():
+    auto ch = signal.notify(Signal.SIGTERM)
+    auto sig = <-ch
+    print(sig, sig.name, sig.value + 1, str(sig), f"{sig}")
+    print(<-ch)
+    list[Signal] received = []
+    received.append(sig)
+    select:
+        case selected = <-ch:
+            received.append(selected)
+            print(selected.name)
+"#,
+    );
+
+    let Some(Ty::Chan(zapc_ir::Elem::Enum(id))) = recv_result_ty(&m, "zap_signal_notify") else {
+        panic!("signal.notify must return a channel whose element is Signal");
+    };
+    assert_eq!(recv_result_ty(&m, "zap_chan_recv_i64"), Some(Ty::Enum(id)));
+}
