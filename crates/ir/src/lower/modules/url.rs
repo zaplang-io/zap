@@ -67,6 +67,11 @@ fn str_getter(lowerer: &mut FnLower, func: &str, s: Value) -> Value {
 fn lower_split(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), LowerError> {
     let sid = url_parts_sid(lowerer)?;
     let (s, _) = lowerer.expr(&arg.value)?;
+    // Validate the authority structure first (#1962): a malformed bracketed host
+    // raises a catchable ValueError before any field is read, so even a caller
+    // that only looks at `.scheme` sees the error. This is a throwing call
+    // (invoke) because `zap_url_check` can raise.
+    lowerer.throwing_call(None, "zap_url_check", vec![s]);
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
 
@@ -162,13 +167,15 @@ fn lower_build(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), Low
     let query = lowerer.field_get(base, sid, 6, Ty::Ptr);
     let fragment = lowerer.field_get(base, sid, 7, Ty::Ptr);
     let d = lowerer.new_value(Ty::Ptr);
-    lowerer.emit(Inst::Call {
-        dest: Some(d),
-        func: "zap_url_build".to_string(),
-        args: vec![
+    // `zap_url_build` raises a catchable ValueError for an out-of-range port
+    // (#1959), so it is a throwing call.
+    lowerer.throwing_call(
+        Some(d),
+        "zap_url_build",
+        vec![
             scheme, has_auth, userinfo, host, port, path, query, fragment,
         ],
-    });
+    );
     Ok((d, Ty::Ptr))
 }
 
@@ -271,7 +278,14 @@ fn lower(
                 "encode_query_multi" => {
                     plain_call(lowerer, "zap_url_encode_query_multi", a, Ty::Ptr)
                 }
-                "join" => plain_call(lowerer, "zap_url_join", a, Ty::Ptr),
+                // `zap_url_join` raises a catchable ValueError on a malformed
+                // bracketed host in either operand (#1961/#1962), so it is a
+                // throwing call.
+                "join" => {
+                    let d = lowerer.new_value(Ty::Ptr);
+                    lowerer.throwing_call(Some(d), "zap_url_join", a);
+                    (d, Ty::Ptr)
+                }
                 _ => return Ok(None),
             }
         }

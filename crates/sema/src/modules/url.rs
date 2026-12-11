@@ -32,22 +32,30 @@
 //!
 //! - `url.split(s) -> UrlParts` — RFC-3986 decomposition into the prelude value
 //!   struct `UrlParts` (`scheme`, `has_authority`, `userinfo`, `host`, `port`,
-//!   `path`, `query`, `fragment`). Lenient like Python `urlsplit`; a present but
-//!   non-numeric / out-of-range `port` raises a catchable `ValueError`. The
-//!   IPv6 `host` is stored WITHOUT its brackets (Python `.hostname` form), and
-//!   `port` is `-1` when absent.
+//!   `path`, `query`, `fragment`). Like Python `urlsplit` it strips leading
+//!   C0-control/space and removes embedded tab/CR/LF (#1962), then raises a
+//!   catchable `ValueError` for a malformed bracketed host or a present but
+//!   non-numeric / out-of-range `port`. The IPv6 `host` is stored WITHOUT its
+//!   brackets (Python `.hostname` form), and `port` is `-1` when absent.
 //! - `url.build(parts: UrlParts) -> str` — the inverse of `split` (Python
 //!   `urlunsplit`); round-trips a normalized URL (`build(split(s)) == s`). A
-//!   host containing `:` (an IPv6 literal) is re-wrapped in `[...]`.
+//!   host containing `:` (an IPv6 literal) is re-wrapped in `[...]`. Emits the
+//!   authority whenever `has_authority` is set or any of userinfo/host/port is
+//!   present, and raises a catchable `ValueError` for a port outside `-1` or
+//!   `0`-`65535` (#1959/#1960).
 //! - `url.parse_query(q: str) -> dict[str, list[str]]` — read `k=v&k=v` into a
 //!   multimap (Python `parse_qs`), honoring `%XX`, `+`->space and repeated keys;
 //!   a blank value / a key with no `=` is kept with an empty value (Go
-//!   `url.ParseQuery` form). A malformed `%XX` is left literal (like `unquote`).
+//!   `url.ParseQuery` form). A malformed `%XX` escape is left literal, and the
+//!   decoded octets are interpreted as UTF-8 with U+FFFD substituted for any
+//!   invalid sequence (CPython `parse_qs` default `errors="replace"`, #1963).
 //! - `url.parse_query_first(q: str) -> dict[str, str]` — the first value per key
 //!   (a scalar convenience over `parse_query`).
 //! - `url.join(base: str, ref: str) -> str` — resolve a relative reference
-//!   against a base per RFC-3986 §5 (Python `urljoin`; `.`/`..` removal,
-//!   absolute / scheme-relative / query-only / fragment-only references).
+//!   against a base, matching CPython `urljoin` (#1961): segment-based path
+//!   resolution (a relative base stays relative, excess `..` is dropped without
+//!   anchoring to root), with the reference's / inherited authority passed
+//!   through verbatim. Raises `ValueError` for a malformed bracketed host.
 //! - `url.encode_query_multi(d: dict[str, list[str]]) -> str` — the repeated-key
 //!   query encoder (companion to `encode_query`, which is `dict[str,str]`).
 //!
