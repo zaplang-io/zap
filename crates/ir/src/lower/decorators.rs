@@ -121,11 +121,7 @@ impl<'a> FnLower<'a> {
                 .is_some_and(|(params, _)| params.len() == 1);
             let (fv, _) = self.signal_handler_address(fn_name, takes_signal);
             let s = self.iconst(Ty::I64, *signo);
-            self.emit(Inst::Call {
-                dest: None,
-                func: "zap_signal_on".to_string(),
-                args: vec![s, fv],
-            });
+            self.throwing_call(None, "zap_signal_on", vec![s, fv]);
         }
     }
 

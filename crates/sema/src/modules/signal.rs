@@ -2,6 +2,7 @@
 
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{Arg, Expr};
+use zapc_syntax::parser::{signal_is_reserved, signal_number};
 use zapc_syntax::span::Span;
 
 use super::{ModuleCheck, ModuleConst};
@@ -16,7 +17,12 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
 
 pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
     name: "signal",
-    const_ty: |name| matches!(name, "SIG_DFL" | "SIG_IGN").then(disposition),
+    const_ty: |name| match name {
+        "SIG_DFL" | "SIG_IGN" => Some(disposition()),
+        "NSIG" => Some(Ty::Int64),
+        _ if signal_number(name).is_some() => Some(signal()),
+        _ => None,
+    },
 };
 
 fn disposition() -> Ty {
@@ -42,9 +48,27 @@ fn expect(checker: &mut Checker, arg: &Arg, expected: Ty) {
     }
 }
 
+pub(crate) fn check_subscription(checker: &mut Checker, expr: &Expr) {
+    if let Expr::Attr { base, name, .. } = expr {
+        if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal" || n == "signal" ||
+            checker.module_aliases.get(n).is_some_and(|module| module == "signal"))
+            && signal_number(name).is_some_and(signal_is_reserved)
+        {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!("{name} is reserved or uncatchable"),
+                expr_span(expr),
+            );
+        }
+    }
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     let channel = Ty::Chan(Box::new(signal()));
     let (arity, result) = match method {
+        "valid_signals" => (0, Ty::Set(Box::new(signal()))),
+        "strsignal" => (1, Ty::Str),
+        "Signals" => (1, signal()),
         "notify" => (1, channel.clone()),
         "stop" => (1, Ty::Bool),
         "getsignal" => (1, disposition()),
@@ -61,8 +85,20 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
     }
     if method == "stop" {
         expect(checker, &args[0], channel);
-    } else {
+    } else if method == "Signals" {
+        let actual = checker.infer(&args[0].value);
+        if !actual.is_int() && actual != Ty::Unknown {
+            checker.error(
+                ErrorCode::ZAP4024,
+                "signal.Signals expects an integer",
+                expr_span(&args[0].value),
+            );
+        }
+    } else if method != "valid_signals" {
         expect(checker, &args[0], signal());
+        if matches!(method, "notify" | "signal") {
+            check_subscription(checker, &args[0].value);
+        }
     }
     if method == "signal" {
         let value = &args[1].value;

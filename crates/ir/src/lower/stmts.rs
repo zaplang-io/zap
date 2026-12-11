@@ -819,6 +819,17 @@ impl<'a> FnLower<'a> {
     /// parent's in-flight exception (rule 4; the parent's failure wins over the
     /// children's, which are cancelled).
     fn lower_scope(&mut self, opts: &[ast::Arg], body: &ast::Block) -> Result<(), LowerError> {
+        let cancel_option = opts
+            .iter()
+            .find(|option| option.name.as_deref() == Some("cancel_on"));
+        let cancel_mask = if let Some(option) = cancel_option {
+            let (list, _) = self.expr(&option.value)?;
+            let mask = self.new_value(Ty::I64);
+            self.throwing_call(Some(mask), "zap_signal_scope_mask", vec![list]);
+            Some(mask)
+        } else {
+            None
+        };
         let on_error = self.scope_on_error(opts)?;
         let policy = self.iconst(Ty::I64, on_error);
         let handle = self.new_value(Ty::Ptr);
@@ -868,8 +879,7 @@ impl<'a> FnLower<'a> {
         // optional hard-exit deadline. The subscription is removed inside
         // `zap_scope_exit`/`_cancel` (after the join), so it stays active while
         // the scope awaits its children.
-        let cancel_mask = self.scope_cancel_mask(opts)?;
-        if cancel_mask != 0 {
+        if let Some(mask) = cancel_mask {
             let grace = match cached_grace {
                 Some(value) => value,
                 None => match self.scope_grace(opts)? {
@@ -877,11 +887,10 @@ impl<'a> FnLower<'a> {
                     None => self.iconst(Ty::I64, 0),
                 },
             };
-            let maskv = self.iconst(Ty::I64, cancel_mask);
             self.emit(Inst::Call {
                 dest: None,
                 func: "zap_scope_cancel_on".to_string(),
-                args: vec![handle, maskv, grace],
+                args: vec![handle, mask, grace],
             });
         }
 
@@ -976,44 +985,6 @@ impl<'a> FnLower<'a> {
             }
         }
         Ok(policy)
-    }
-
-    /// The `cancel_on` signal bitmask for a `scope(cancel_on=[Signal.X, ...])`
-    /// (ticket #77, D-0058): bit N set for each listed signal number. Returns 0
-    /// when the scope has no `cancel_on`. The `Signal` members are tier-1
-    /// discriminants that ARE the OS signal numbers.
-    fn scope_cancel_mask(&self, opts: &[ast::Arg]) -> Result<i64, LowerError> {
-        let mut mask: i64 = 0;
-        for a in opts {
-            if a.name.as_deref() != Some("cancel_on") {
-                continue;
-            }
-            let Expr::List(elems, _) = &a.value else {
-                return Err(err(
-                    "scope cancel_on expects a list, e.g. cancel_on=[Signal.SIGINT]",
-                ));
-            };
-            for e in elems {
-                let signo = match e {
-                    Expr::Attr { base, name, .. } if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal") => {
-                        self.ctx
-                            .enums
-                            .get("Signal")
-                            .and_then(|en| en.member_value(name))
-                            .ok_or_else(|| err(format!("unknown Signal member '{name}'")))?
-                    }
-                    _ => {
-                        return Err(err(
-                            "scope cancel_on expects Signal members, e.g. Signal.SIGINT",
-                        ))
-                    }
-                };
-                if (1..63).contains(&signo) {
-                    mask |= 1i64 << signo;
-                }
-            }
-        }
-        Ok(mask)
     }
 
     /// The `grace=<ms>` hard-exit deadline expression for a `scope(...)`, lowered

@@ -1,11 +1,11 @@
 //! Lower signal values and subscriptions to the runtime ABI.
 
-use zapc_syntax::ast;
+use zapc_syntax::{ast, parser::signal_number};
 
 use super::support::call_ret;
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
-use crate::lower::{err, FnLower, LowerError};
+use crate::lower::{FnLower, LowerError};
 
 pub(in crate::lower) const DISPOSITION: &str = "$signal_disposition";
 
@@ -20,6 +20,13 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 };
 
 fn constant(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    if name == "NSIG" {
+        return Some((lowerer.iconst(Ty::I64, 65), Ty::I64));
+    }
+    if let Some(number) = signal_number(name) {
+        let ty = Ty::Enum(lowerer.ctx.enums.get("Signal")?.enum_id);
+        return Some((lowerer.iconst(ty, number), ty));
+    }
     let mode = match name {
         "SIG_DFL" => 0,
         "SIG_IGN" => 1,
@@ -47,15 +54,22 @@ fn lower(
         let (stopped, _) = call_ret(lowerer, "zap_signal_stop", vec![ch], Ty::I64, false);
         return Ok(Some((lowerer.coerce(stopped, Ty::I64, Ty::I1), Ty::I1)));
     }
+    let Some(signal) = lowerer.ctx.enums.get("Signal") else {
+        return Ok(None);
+    };
     let (runtime, ty) = match method {
-        "notify" => {
-            let signal = lowerer
-                .ctx
-                .enums
-                .get("Signal")
-                .ok_or_else(|| err("missing Signal enum"))?;
-            ("zap_signal_notify", Ty::Chan(Elem::Enum(signal.enum_id)))
+        "valid_signals" => {
+            return Ok(Some(call_ret(
+                lowerer,
+                "zap_signal_valid",
+                vec![],
+                Ty::Set(Elem::Enum(signal.enum_id)),
+                false,
+            )))
         }
+        "Signals" => ("zap_signal_number", Ty::Enum(signal.enum_id)),
+        "strsignal" => ("zap_signal_description", Ty::Ptr),
+        "notify" => ("zap_signal_notify", Ty::Chan(Elem::Enum(signal.enum_id))),
         "getsignal" => ("zap_signal_get", disposition),
         "signal" => ("zap_signal_set", disposition),
         _ => return Ok(None),

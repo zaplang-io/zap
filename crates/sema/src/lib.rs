@@ -6521,14 +6521,13 @@ impl Checker {
                         d.span,
                     );
                 } else {
+                    modules::signal::check_subscription(self, &d.args[0].value);
                     let ok = matches!(
                         &d.args[0].value,
                         Expr::Attr { base, name, .. }
-                            if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal")
-                                && self
-                                    .enums
-                                    .get("Signal")
-                                    .is_some_and(|e| e.variant(name).is_some())
+                            if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal" || n == "signal" ||
+                                self.module_aliases.get(n).is_some_and(|module| module == "signal"))
+                                && zapc_syntax::parser::signal_number(name).is_some()
                     );
                     if !ok {
                         self.error(
@@ -7959,6 +7958,7 @@ impl Checker {
                     if let Expr::List(elems, _) = &a.value {
                         for e in elems {
                             let et = self.infer(e);
+                            modules::signal::check_subscription(self, e);
                             if !matches!(&et, Ty::Named(n) if n == "Signal")
                                 && !matches!(et, Ty::Unknown)
                             {

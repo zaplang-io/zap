@@ -22,6 +22,10 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_signal_disposition", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_signal_get", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_signal_set", &[i.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_number", &[i.into()], Some(i.into()));
+    cg.declare_rt("zap_signal_description", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_valid", &[], Some(p.into()));
+    cg.declare_rt("zap_signal_scope_mask", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_signal_on", &[i.into(), p.into()], None);
     cg.declare_rt("zap_scope_cancel_on", &[p.into(), i.into(), i.into()], None);
     cg.declare_rt("zap_scope_disarm", &[p.into()], None);

@@ -4810,11 +4810,11 @@ fn on_signal_number(d: &ast::Decorator, ctx: &StructCtx) -> Result<i64, LowerErr
         ));
     }
     if let Expr::Attr { base, name, .. } = &d.args[0].value {
-        if let Expr::Name(tyname, _) = base.as_ref() {
-            if tyname == "Signal" {
-                if let Some(v) = ctx.enums.get("Signal").and_then(|e| e.member_value(name)) {
-                    return Ok(v);
-                }
+        if matches!(base.as_ref(), Expr::Name(n, _) if n == "Signal" || n == "signal" ||
+            ctx.module_aliases.get(n).is_some_and(|module| module == "signal"))
+        {
+            if let Some(number) = zapc_syntax::parser::signal_number(name) {
+                return Ok(number);
             }
         }
     }
@@ -7240,10 +7240,6 @@ fn lower_fn(
             func: "zap_signal_init".to_string(),
             args: vec![],
         });
-        // `@on_signal(Signal.X)` handler registrations (ticket #77): each spawns
-        // a detached receiver coroutine over `signal.notify(X)` that invokes the
-        // decorated function on every delivery. Emitted at the top of `main`.
-        b.emit_on_signal_registrations(on_signal_meta);
     }
     // `main` — and each REPL entry thunk (`__repl_entry`, I#159) — installs an
     // implicit top-level landing pad so an exception that propagates out is
@@ -7264,6 +7260,9 @@ fn lower_fn(
         // other. Only `main` carries this (a REPL entry does not re-init).
         if is_main && b.ctx.has_init_work() {
             b.throwing_call(None, INIT_GLOBALS_FN, vec![]);
+        }
+        if is_main {
+            b.emit_on_signal_registrations(on_signal_meta);
         }
         for st in &f.body.stmts {
             b.stmt(st)?;

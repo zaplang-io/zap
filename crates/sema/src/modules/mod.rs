@@ -83,7 +83,7 @@ mod os;
 mod process;
 pub(super) mod random;
 mod runtime;
-mod signal;
+pub(crate) mod signal;
 mod statistics;
 mod sync;
 mod sys;

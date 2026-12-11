@@ -12851,7 +12851,10 @@ int64_t zap_netpoll_selftest(void) { return ZAP_NP_SELFTEST_CHECKS; }
 #define ZAP_HAVE_BACKTRACE 1
 #endif
 
-#define ZAP_NSIG 65 /* table span: standard + a margin of RT signals (Linux)    */
+#include "runtime/signal_platform.inc.c"
+#if defined(ZAP_PLATFORM_POSIX)
+#include <poll.h>
+#endif
 /* Fixed alternate-stack size: SIGSTKSZ is not a compile-time constant on recent
  * glibc, so size the crash-handler stack explicitly (well above MINSIGSTKSZ). */
 #define ZAP_ALTSTACK_SIZE (64 * 1024)
@@ -12895,7 +12898,6 @@ static struct sigaction g_sig_previous[ZAP_NSIG];
 #endif
 
 static int g_sig_pipe[2] = {-1, -1}; /* [0]=read (netpoller), [1]=write (handler)*/
-static void *g_sig_pd = NULL;        /* PollDesc for the read end                */
 static pthread_t g_sig_thread;
 static volatile int g_sig_active = 0;    /* subsystem started                    */
 static int g_sig_shutdown = 0;  /* signal thread asked to stop (#213, D-0121):
@@ -12921,6 +12923,7 @@ static sig_atomic_t g_sig_delivered = 0;
 static pthread_mutex_t g_sig_sync_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_sig_sync_cv = PTHREAD_COND_INITIALIZER;
 static int64_t g_sig_sync_seq = 0;
+static int64_t g_sig_sync_sent = 0;
 
 /* Human-readable signal name for diagnostics (no allocation; async-safe-ish). */
 static const char *sig_name(int s) {
@@ -13044,7 +13047,7 @@ void zap_runtime_coroutine_dump(void) { zap_coroutine_dump_to(stderr); }
 
 /* ---- default diagnostic handlers ------------------------------------------ */
 static void zap_sig_run_default(int signo) {
-    if (signo == SIGUSR1) {
+    if (signo == ZAP_SIG_USR1) {
         zap_gc_collect();
         int64_t heap = 0, live = 0;
         zap_gc_stats(&heap, &live);
@@ -13054,9 +13057,9 @@ static void zap_sig_run_default(int signo) {
                 (long long)heap, (long long)live, (long long)zap_gc_count(),
                 (long long)zap_runtime_num_coroutines());
         fflush(stderr);
-    } else if (signo == SIGQUIT) {
+    } else if (signo == ZAP_SIG_QUIT) {
         zap_coroutine_dump_to(stderr);
-    } else if (signo == SIGUSR2) {
+    } else if (signo == ZAP_SIG_USR2) {
         /* D-0058: SIGUSR2 toggles the CPU profiler. Runs on the dedicated signal
          * thread in normal context, so start/stop may allocate, open the output
          * file, start the monitor thread, and symbolicate at stop. */
@@ -13100,7 +13103,7 @@ static int zap_sig_dispatch(int signo) {
     if (run_default) {
         zap_sig_run_default(signo);
     }
-    return had_sub;
+    return had_sub || run_default;
 }
 
 /* ---- the dedicated signal thread (POSIX) ---------------------------------- *
@@ -13131,20 +13134,20 @@ static void *zap_sig_thread_main(void *arg) {
     sigset_t empty;
     sigemptyset(&empty);
     pthread_sigmask(SIG_SETMASK, &empty, NULL);
-    /* Registered mutator (Immix): this thread parks via zap_netpoll_wait ->
-     * copark's native path, which brackets the wait with enter/leave_blocking;
-     * it never allocates GC memory and is GC-safe while blocked (like main). */
     zap_mutator_register();
     unsigned char buf[64];
+    struct pollfd watch = {.fd = g_sig_pipe[0], .events = POLLIN};
     for (;;) {
-        int64_t r = zap_netpoll_wait(g_sig_pd, ZAP_POLL_READ, 0);
-        if (__atomic_load_n(&g_sig_shutdown, __ATOMIC_RELAXED)) {
+        zap_enter_blocking();
+        int ready;
+        do {
+            ready = poll(&watch, 1, -1);
+        } while (ready < 0 && errno == EINTR);
+        zap_leave_blocking();
+        if (ready <= 0 || __atomic_load_n(&g_sig_shutdown, __ATOMIC_RELAXED)) {
             break;
         }
-        if (r == ZAP_POLL_CLOSED) {
-            break;
-        }
-        /* Edge-triggered: drain the pipe to EAGAIN, dispatching each signo. */
+        /* Drain all pending observations. The pipe is level-triggered. */
         for (;;) {
             ssize_t n = read(g_sig_pipe[0], buf, sizeof buf);
             if (n <= 0) {
@@ -13159,11 +13162,12 @@ static void *zap_sig_thread_main(void *arg) {
                     pthread_cond_broadcast(&g_sig_sync_cv);
                     zap_np_unlock(&g_sig_sync_mu);
                 } else {
-                    zap_sig_dispatch((int)buf[i]);
+                    zap_sig_dispatch(zap_sig_from_native(buf[i]));
                 }
             }
         }
     }
+    zap_mutator_unregister();
     return NULL;
 }
 #endif /* ZAP_PLATFORM_POSIX (self-pipe signal transport) */
@@ -13268,7 +13272,7 @@ static void zap_sig_install(int signo) {
     sa.sa_handler = zap_sig_handler;
     sa.sa_flags = SA_RESTART;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(signo, &sa, &g_sig_previous[signo]) == 0) {
+    if (sigaction(zap_sig_native(signo), &sa, &g_sig_previous[signo]) == 0) {
         g_sig_installed[signo] = 1;
     }
 #endif
@@ -13282,7 +13286,7 @@ static void zap_sig_release_unused(int signo) {
         return;
     }
 #if defined(ZAP_PLATFORM_POSIX)
-    if (sigaction(signo, &g_sig_previous[signo], NULL) != 0) {
+    if (sigaction(zap_sig_native(signo), &g_sig_previous[signo], NULL) != 0) {
         return;
     }
 #endif
@@ -13325,14 +13329,6 @@ static void zap_sig_start_once(void) {
         int fd = fcntl(g_sig_pipe[i], F_GETFD, 0);
         fcntl(g_sig_pipe[i], F_SETFD, fd | FD_CLOEXEC);
     }
-    g_sig_pd = zap_netpoll_open(g_sig_pipe[0]);
-    if (!g_sig_pd) {
-        /* Netpoller unavailable (non-Linux v1): signals degrade to no-ops. */
-        close(g_sig_pipe[0]);
-        close(g_sig_pipe[1]);
-        g_sig_pipe[0] = g_sig_pipe[1] = -1;
-        return;
-    }
     zap_install_fault_handlers();
     int rc = zap_gc_pthread_create(&g_sig_thread, NULL, zap_sig_thread_main, NULL);
     if (rc != 0) {
@@ -13364,19 +13360,20 @@ static void zap_signal_shutdown(void) {
     return;
 #else
     __atomic_store_n(&g_sig_shutdown, 1, __ATOMIC_RELAXED);
-    /* Wake the signal thread off its netpoller park so it observes g_sig_shutdown
-     * and exits. zap_netpoll_wake now LATCHES when the thread is momentarily
-     * between waits (not parked), so this wake is race-free — a plain self-pipe
-     * write would rely on an EPOLLET edge that is lost if the pipe is non-empty,
-     * which is exactly how this join used to hang intermittently. */
-    if (g_sig_pd) {
-        zap_netpoll_wake(g_sig_pd, ZAP_POLL_READ);
-    }
+    /* If the nonblocking pipe is full, it is already readable. */
+    unsigned char wake = ZAP_SIG_SYNC_BYTE;
+    ssize_t written;
+    do {
+        written = write(g_sig_pipe[1], &wake, sizeof wake);
+    } while (written < 0 && errno == EINTR);
     zap_gc_pthread_join(g_sig_thread, NULL);
-    if (g_sig_pd) {
-        zap_netpoll_close(g_sig_pd);
-        g_sig_pd = NULL;
+    zap_np_lock(&g_sig_mu);
+    for (int s = 1; s < ZAP_NSIG; ++s) {
+        if (g_sig_installed[s]) {
+            sigaction(zap_sig_native(s), &g_sig_previous[s], NULL);
+        }
     }
+    zap_np_unlock(&g_sig_mu);
     if (g_sig_pipe[0] >= 0) {
         close(g_sig_pipe[0]);
     }
@@ -13398,14 +13395,14 @@ void zap_signal_init(void) {
         return;
     }
     zap_np_lock(&g_sig_mu);
-    g_sig_default[SIGQUIT] = 1;
-    zap_sig_install(SIGQUIT);
-    g_sig_default[SIGUSR1] = 1;
-    zap_sig_install(SIGUSR1);
+    g_sig_default[ZAP_SIG_QUIT] = 1;
+    zap_sig_install(ZAP_SIG_QUIT);
+    g_sig_default[ZAP_SIG_USR1] = 1;
+    zap_sig_install(ZAP_SIG_USR1);
     /* SIGUSR2 -> toggle the CPU profiler (ticket #78, D-0058). Like the SIGQUIT/
      * SIGUSR1 defaults, a user `notify`/`@on_signal` for SIGUSR2 overrides it. */
-    g_sig_default[SIGUSR2] = 1;
-    zap_sig_install(SIGUSR2);
+    g_sig_default[ZAP_SIG_USR2] = 1;
+    zap_sig_install(ZAP_SIG_USR2);
     zap_np_unlock(&g_sig_mu);
     /* Parse ZAP_PROFILE / ZAP_PROFILE_HZ / ZAP_PROFILE_OUT now (main top); the
      * auto-start itself is deferred to zap_sched_init, once the worker Ms that a
@@ -13415,9 +13412,19 @@ void zap_signal_init(void) {
 }
 
 /* ---- public ABI: signal.notify(signo) -> channel[Signal] ------------------ */
+static int zap_sig_subscription_valid(int64_t signo) {
+    return signo > 0 && signo < ZAP_NSIG && zap_sig_catchable((int)signo);
+}
+
+static void zap_sig_bad_subscription(void) {
+    const char *msg = "signal is reserved, uncatchable, or unavailable";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
 void *zap_signal_notify(int64_t signo) {
-    if (zap_signal_ensure() != 0 || signo <= 0 || signo >= ZAP_NSIG) {
-        return zap_chan_new(1); /* inert channel: subsystem unavailable */
+    if (!zap_sig_subscription_valid(signo) || zap_signal_ensure() != 0) {
+        zap_sig_bad_subscription();
+        return NULL;
     }
     void *ch = zap_chan_new(1); /* cap-1 buffered + coalescing (D-0058) */
     SigSub *s = (SigSub *)zap_obj(&zap_desc_sigsub);
@@ -13479,18 +13486,46 @@ void *zap_signal_disposition(int64_t ignore) {
     return ignore ? &g_sig_ignore : NULL;
 }
 
-static int zap_sig_subscription_valid(int s) {
-    return s > 0 && s < ZAP_NSIG && s != SIGSEGV && s != SIGBUS &&
-           s != SIGFPE && s != SIGILL;
+int64_t zap_signal_number(int64_t signo) {
+    if (signo <= 0 || signo >= ZAP_NSIG || !zap_sig_description((int)signo)) {
+        const char *msg = "invalid Signal number";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    }
+    return signo;
 }
 
-static void zap_sig_bad_subscription(void) {
-    const char *msg = "signal is reserved, uncatchable, or unavailable";
-    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+void *zap_signal_description(int64_t signo) {
+    int s = (int)zap_signal_number(signo);
+    const char *description = zap_sig_description(s);
+    return zap_str_new(description, (int64_t)strlen(description));
+}
+
+void *zap_signal_valid(void) {
+    void *signals = zap_set_new();
+    int64_t root = zap_ffi_root(signals);
+    for (int s = 1; s < ZAP_NSIG; ++s) {
+        if (zap_sig_available(s)) zap_set_add_i64(signals, s);
+    }
+    zap_ffi_unroot(root);
+    return signals;
+}
+
+int64_t zap_signal_scope_mask(void *value) {
+    const ZapList *signals = value;
+    uint64_t mask = 0;
+    for (int64_t i = 0; i < signals->len; ++i) {
+        int64_t s = signals->data[i];
+        if (!zap_sig_subscription_valid(s)) {
+            zap_sig_bad_subscription();
+            return 0;
+        }
+        mask |= UINT64_C(1) << (s - 1);
+    }
+    return (int64_t)mask;
 }
 
 void *zap_signal_get(int64_t signo) {
-    if (signo < 1 || signo >= ZAP_NSIG || !zap_sig_subscription_valid((int)signo)) {
+    if (!zap_sig_subscription_valid(signo)) {
         zap_sig_bad_subscription();
         return NULL;
     }
@@ -13510,7 +13545,7 @@ static void *zap_sig_action_loop(void *arg) {
 }
 
 void *zap_signal_set(int64_t signo, void *handler) {
-    if (signo < 1 || signo >= ZAP_NSIG || !zap_sig_subscription_valid((int)signo) ||
+    if (!zap_sig_subscription_valid(signo) ||
         zap_signal_ensure() != 0) {
         zap_sig_bad_subscription();
         return NULL;
@@ -13868,7 +13903,7 @@ void zap_scope_timeout(void *scope_, int64_t duration_ms, int64_t grace_ms) {
 }
 
 /* `scope(cancel_on=[..], grace=ms)` (ticket #77): arm `scope` to cancel when any
- * signal in `mask` (bit N = signal N) fires; `grace_ms > 0` adds a hard-exit
+ * signal in `mask` (bit N-1 = signal N) fires; `grace_ms > 0` adds a hard-exit
  * deadline measured from the first such signal. Called right after
  * zap_scope_enter; paired with zap_scope_disarm at the scope's dedent. */
 void zap_scope_cancel_on(void *scope_, int64_t mask, int64_t grace_ms) {
@@ -13877,8 +13912,8 @@ void zap_scope_cancel_on(void *scope_, int64_t mask, int64_t grace_ms) {
     }
     Scope *sc = (Scope *)scope_;
     zap_np_lock(&g_sig_mu);
-    for (int s = 1; s < ZAP_NSIG && s < 63; s++) {
-        if (!(mask & (1LL << s))) {
+    for (int s = 1; s < ZAP_NSIG; s++) {
+        if (!((uint64_t)mask & (UINT64_C(1) << (s - 1)))) {
             continue;
         }
         ScopeSigSub *n = (ScopeSigSub *)malloc(sizeof(ScopeSigSub));
@@ -13952,28 +13987,22 @@ static void zap_sig_mark_roots(void) {
  * `__signal_selftest`; it is not a public language surface. */
 void zap_signal_raise(int64_t signo) {
     int s = (int)signo;
-    int is_fault = (s == SIGSEGV || s == SIGFPE || s == SIGBUS || s == SIGILL);
+    int native = zap_sig_native(s);
 #if defined(ZAP_PLATFORM_WINDOWS)
-    /* No kill(2)/process-directed signals on Windows. A fault signal terminates
-     * via the CRT raise(); any other signal is delivered straight through the
-     * (synchronous) dispatch core — the same path the console handler uses. */
-    if (is_fault) {
-        raise(s);
+    if (s == 4 || s == 8 || s == 11) {
+        raise(native);
         return;
     }
-    if (g_sig_active) {
-        zap_sig_dispatch(s);
-    }
+    if (g_sig_active) zap_sig_dispatch(s);
 #else
-    if (is_fault || !g_sig_active) {
-        kill(getpid(), s); /* fault: the crash handler runs + re-raises (no return) */
-        return;
-    }
+    if (!native) return;
+    zap_np_lock(&g_sig_mu);
+    int captured = g_sig_installed[s];
+    zap_np_unlock(&g_sig_mu);
     sig_atomic_t before = __atomic_load_n(&g_sig_delivered, __ATOMIC_RELAXED);
-    kill(getpid(), s);
-    /* Spin until the async handler has written this edge to the self-pipe, so a
-     * following __signal_drain sees it first in FIFO order. Bounded so a dropped
-     * signal cannot hang a test. */
+    kill(getpid(), native);
+    if (!captured) return;
+    /* The internal hook waits for the handler's write before a drain barrier. */
     for (int i = 0;
          i < 2000000 &&
          __atomic_load_n(&g_sig_delivered, __ATOMIC_RELAXED) == before;
@@ -14003,13 +14032,25 @@ void zap_signal_drain(void) {
      * reach while parked here. Its roots were flushed on entry (same contract as
      * copark's native-waiter path / scope_join). */
     zap_enter_blocking();
-    zap_np_lock(&g_sig_sync_mu);
-    int64_t want = g_sig_sync_seq + 1;
-    unsigned char b = ZAP_SIG_SYNC_BYTE;
-    ssize_t r;
-    do {
-        r = write(g_sig_pipe[1], &b, 1);
-    } while (r < 0 && errno == EINTR);
+    const unsigned char b = ZAP_SIG_SYNC_BYTE;
+    int64_t want;
+    for (;;) {
+        zap_np_lock(&g_sig_sync_mu);
+        ssize_t written = write(g_sig_pipe[1], &b, 1);
+        if (written == 1) {
+            want = ++g_sig_sync_sent;
+            break;
+        }
+        int error = errno;
+        zap_np_unlock(&g_sig_sync_mu);
+        if (error == EAGAIN || error == EWOULDBLOCK) {
+            struct pollfd watch = {.fd = g_sig_pipe[1], .events = POLLOUT};
+            poll(&watch, 1, -1);
+        } else if (error != EINTR) {
+            zap_leave_blocking();
+            return;
+        }
+    }
     while (g_sig_sync_seq < want) {
         pthread_cond_wait(&g_sig_sync_cv, &g_sig_sync_mu);
     }
@@ -14028,7 +14069,7 @@ void zap_signal_drain(void) {
 #define ZAP_SIG_SELFTEST_CHECKS 2
 int64_t zap_signal_selftest(void) {
     int64_t passed = 0;
-    void *ch = zap_signal_notify(SIGUSR2);
+    void *ch = zap_signal_notify(ZAP_SIG_USR2);
     if (!g_sig_active) {
         fprintf(stderr, "signal selftest: subsystem inactive\n");
         return 0;
@@ -14039,8 +14080,8 @@ int64_t zap_signal_selftest(void) {
      * after the first raise the cap-1 channel already holds the edge and the
      * second coalesces; no spin/settle needed. SIGUSR2 is not console-reachable,
      * which is exactly why the direct-dispatch path is exercised here. */
-    zap_signal_raise(SIGUSR2);
-    zap_signal_raise(SIGUSR2); /* second edge: buffer full -> coalesced (dropped) */
+    zap_signal_raise(ZAP_SIG_USR2);
+    zap_signal_raise(ZAP_SIG_USR2); /* second edge: buffer full -> coalesced (dropped) */
 #else
     /* POSIX: must be PROCESS-directed (kill(getpid)), not thread-directed (raise):
      * the handled signal is masked on this thread and unblocked only on the signal
@@ -14063,11 +14104,11 @@ int64_t zap_signal_selftest(void) {
     nanosleep(&ts, NULL);
 #endif
     int64_t got = zap_chan_recv_i64(ch); /* one delivery */
-    if (got == SIGUSR2) {
+    if (got == ZAP_SIG_USR2) {
         passed++;
     } else {
         fprintf(stderr, "signal selftest: delivered %lld, want %d\n",
-                (long long)got, SIGUSR2);
+                (long long)got, ZAP_SIG_USR2);
     }
     /* The coalesced edge must have left the channel empty (no second value). */
     zap_np_lock(&((ZapChan *)ch)->mu);

@@ -31,3 +31,26 @@ def main():
     __raise_signal(2)
     __signal_drain()
     signal.signal(Signal.SIGINT, old)
+
+    assert signal.SIGINT == Signal.SIGINT
+    assert signal.SIGIOT == Signal.SIGABRT
+    assert signal.SIGPOLL == Signal.SIGIO
+    assert signal.Signals(15) == Signal.SIGTERM
+    assert signal.strsignal(signal.SIGINT) == "Interrupt"
+    assert signal.NSIG > signal.SIGRTMAX.value
+    assert Signal.SIGINT in signal.valid_signals()
+    auto sigterm = signal.SIGTERM
+    scope(cancel_on=[sigterm, sigterm]):
+        pass
+    bool rejected = False
+    try:
+        signal.notify(signal.Signals(9))
+    except ValueError:
+        rejected = True
+    assert rejected
+    rejected = False
+    try:
+        signal.Signals(0)
+    except ValueError:
+        rejected = True
+    assert rejected
