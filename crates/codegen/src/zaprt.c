@@ -1241,6 +1241,14 @@ enum {
      * ordinary protocol error, mirroring CPython's `ssl.SSLEOFError`. */
     ZAP_EXC_SSL_EOF_ERROR = 42,
     ZAP_EXC_ITIMER_ERROR = 43,
+    /* `tls.SSLWantReadError` / `tls.SSLWantWriteError` ⊂ `tls.SSLError`
+     * (zaplang-io/zap#2026) — the non-blocking memory-BIO engine (`tls.wrap_bio`
+     * / SSLObject) needs more incoming ciphertext (read) or needs its outgoing
+     * ciphertext drained (write) before the operation can make progress. The
+     * caller pumps the memory BIOs and retries, mirroring CPython's
+     * `ssl.SSLWantReadError` / `ssl.SSLWantWriteError`. */
+    ZAP_EXC_SSL_WANT_READ_ERROR = 44,
+    ZAP_EXC_SSL_WANT_WRITE_ERROR = 45,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1386,8 +1394,9 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_SSL_ERROR:
     case ZAP_EXC_ITIMER_ERROR:
         return ZAP_EXC_OS_ERROR;
-    /* #2014: the two TLS error leaves sit under tls.SSLError. */
+    /* #2014/#2026: the TLS error leaves all sit under tls.SSLError. */
     case ZAP_EXC_SSL_CERT_VERIFICATION_ERROR: case ZAP_EXC_SSL_EOF_ERROR:
+    case ZAP_EXC_SSL_WANT_READ_ERROR: case ZAP_EXC_SSL_WANT_WRITE_ERROR:
         return ZAP_EXC_SSL_ERROR;
     /* #2394: the four specific socket faults sit under ConnectionError. */
     case ZAP_EXC_BROKEN_PIPE_ERROR: case ZAP_EXC_CONNECTION_ABORTED_ERROR:

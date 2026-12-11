@@ -1085,7 +1085,52 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("tls", "get_verify_mode", &["ctx"]),
     ("tls", "set_verify_flags", &["ctx", "flags"]),
     ("tls", "set_options", &["ctx", "options"]),
+    ("tls", "set_session_reuse", &["ctx", "on"]),
     ("tls", "selected_alpn_protocol", &["conn"]),
+    // #2019 peer / connection inspection (all take a tls.Conn) + module helpers.
+    ("tls", "getpeercert", &["conn"]),
+    ("tls", "getpeercert_der", &["conn"]),
+    ("tls", "version", &["conn"]),
+    ("tls", "cipher", &["conn"]),
+    ("tls", "session_reused", &["conn"]),
+    ("tls", "server_hostname", &["conn"]),
+    ("tls", "get_verified_chain", &["conn"]),
+    (
+        "tls",
+        "get_server_certificate",
+        &["host", "port", "timeout"],
+    ),
+    ("tls", "DER_cert_to_PEM_cert", &["der"]),
+    ("tls", "PEM_cert_to_DER_cert", &["pem"]),
+    ("tls", "cert_time_to_seconds", &["s"]),
+    // #2026 connection upgrade.
+    (
+        "tls",
+        "wrap_socket",
+        &["sock", "server_hostname", "ctx", "server_side", "timeout"],
+    ),
+    ("tls", "unwrap", &["conn"]),
+    // #2026 wrap_bio / SSLObject (TLS over a memory transport).
+    ("tls", "membio", &[]),
+    ("tls", "membio_write", &["bio", "data"]),
+    ("tls", "membio_read", &["bio", "n"]),
+    ("tls", "membio_pending", &["bio"]),
+    ("tls", "membio_write_eof", &["bio"]),
+    (
+        "tls",
+        "wrap_bio",
+        &[
+            "incoming",
+            "outgoing",
+            "server_side",
+            "server_hostname",
+            "ctx",
+        ],
+    ),
+    ("tls", "obj_do_handshake", &["o"]),
+    ("tls", "obj_read", &["o", "n"]),
+    ("tls", "obj_write", &["o", "data"]),
+    ("tls", "obj_unwrap", &["o"]),
     // #2022 default trust + introspection.
     ("tls", "set_default_verify_paths", &["ctx"]),
     ("tls", "load_default_certs", &["ctx"]),
@@ -1282,6 +1327,33 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("tls", "connect", "ctx", SeamDefault::None),
     ("tls", "connect", "timeout", SeamDefault::Int("0")),
     ("tls", "accept", "handshake_timeout", SeamDefault::Int("0")),
+    // #2019: get_server_certificate's probe timeout (ms, 0 = none) is optional.
+    (
+        "tls",
+        "get_server_certificate",
+        "timeout",
+        SeamDefault::Int("0"),
+    ),
+    // #2026: wrap_socket's optionals — no caller context / hostname / server
+    // role / handshake timeout by default (a plain client upgrade).
+    (
+        "tls",
+        "wrap_socket",
+        "server_hostname",
+        SeamDefault::Str(""),
+    ),
+    ("tls", "wrap_socket", "ctx", SeamDefault::None),
+    (
+        "tls",
+        "wrap_socket",
+        "server_side",
+        SeamDefault::Bool(false),
+    ),
+    ("tls", "wrap_socket", "timeout", SeamDefault::Int("0")),
+    // #2026: wrap_bio's optionals — client by default, no hostname, no context.
+    ("tls", "wrap_bio", "server_side", SeamDefault::Bool(false)),
+    ("tls", "wrap_bio", "server_hostname", SeamDefault::Str("")),
+    ("tls", "wrap_bio", "ctx", SeamDefault::None),
     // Context constructors / loaders (#2022/#2024): every argument is optional, so
     // each carries a default — `purpose` defaults to PURPOSE_SERVER_AUTH (0, a
     // client), the CA sources and the key `password` to "". A default lets a

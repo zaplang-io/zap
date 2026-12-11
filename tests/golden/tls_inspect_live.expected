@@ -1,0 +1,22 @@
+== case: tls_inspect_peer ==
+version_ok
+cipher_ok
+CN=localhost
+2
+DNS:localhost
+serial_ok
+v3
+der_ok
+chain_ok
+fresh
+roundtrip_ok
+ping
+closed_raises
+done
+== case: tls_starttls_wrap ==
+OK
+upgraded
+old_handle_dead
+secret
+unwrapped
+done

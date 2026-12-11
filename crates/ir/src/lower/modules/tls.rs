@@ -10,12 +10,75 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_ret, call_void, empty_str, lower_args};
+use super::support::{call_bool_throwing, call_ret, call_void, empty_str, lower_args};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "tls", lower };
+
+/// Unpack a `ZapPeerCert` handle (from `zap_tls_getpeercert`, #2019) into the
+/// `(subject, issuer, subject_alt_name, not_before, not_after, serial_number,
+/// version)` tuple via the seven infallible getters — the net `unpack_*_tuple`
+/// discipline. The six leading fields are GC pointer words (`str` / the SAN
+/// `list[str]`), the last an `int64`; no park runs between the getters, so the
+/// intermediate stays live while the tuple is built.
+fn unpack_peercert_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let getters: &[(&str, Ty)] = &[
+        ("zap_tls_pc_subject", Ty::Ptr),
+        ("zap_tls_pc_issuer", Ty::Ptr),
+        // list[str]: typed as a List so a `cert.subject_alt_name[i]` subscript
+        // dispatches a pointer-element read (a bare Ptr loses the element kind,
+        // reading elements back empty — seam-tuple-list-field-types / #1074).
+        ("zap_tls_pc_san", Ty::List(Elem::Ptr)),
+        ("zap_tls_pc_not_before", Ty::Ptr),
+        ("zap_tls_pc_not_after", Ty::Ptr),
+        ("zap_tls_pc_serial", Ty::Ptr),
+        ("zap_tls_pc_version", Ty::I64),
+    ];
+    unpack_handle_tuple(lowerer, h, getters)
+}
+
+/// Unpack a `ZapCipher` handle (from `zap_tls_cipher`, #2019) into the
+/// `(name, protocol, bits)` tuple via its three infallible getters.
+fn unpack_cipher_tuple(lowerer: &mut FnLower, h: Value) -> (Value, Ty) {
+    let getters: &[(&str, Ty)] = &[
+        ("zap_tls_cipher_name", Ty::Ptr),
+        ("zap_tls_cipher_protocol", Ty::Ptr),
+        ("zap_tls_cipher_bits", Ty::I64),
+    ];
+    unpack_handle_tuple(lowerer, h, getters)
+}
+
+/// Shared tuple-unpack: call each infallible getter on the intermediate handle
+/// `h`, then build a `Struct` of the collected field types (the net.rs
+/// `unpack_*_tuple` shape). The field IR types are read from `getters`.
+fn unpack_handle_tuple(lowerer: &mut FnLower, h: Value, getters: &[(&str, Ty)]) -> (Value, Ty) {
+    let mut vals = Vec::with_capacity(getters.len());
+    let mut tys = Vec::with_capacity(getters.len());
+    for (func, ty) in getters {
+        let v = lowerer.new_value(*ty);
+        lowerer.emit(Inst::Call {
+            dest: Some(v),
+            func: (*func).to_string(),
+            args: vec![h],
+        });
+        vals.push(v);
+        tys.push(*ty);
+    }
+    let sid = lowerer.ctx.tuples.borrow_mut().intern(tys);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in vals.into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
 
 /// The `tls` module's constant lowering (#2020/#2022/#2024, epic #2031): a
 /// `tls.<CONST>` policy constant lowers to its stable semantic `int64` value (the
@@ -86,6 +149,97 @@ fn lower(
             call_ret(lowerer, "zap_tls_listen_ctx", a, Ty::Bytes, true)
         } else {
             call_ret(lowerer, "zap_tls_listen", a, Ty::Bytes, true)
+        }));
+    }
+    // tls.wrap_socket(sock, server_hostname, ctx, server_side, timeout) (#2026).
+    // Seam-bound args: [sock, (host|""), (ctx | None), (server_side), (timeout)].
+    // Like `connect`, `ctx` is an optional interior positional padded to
+    // `Expr::None` when omitted (and `Expr::None` is NOT lowerable), so this is
+    // handled BEFORE the shared `lower_args`: the context's presence is read
+    // from the AST and selects the ctx vs no-ctx runtime symbol. Omitted trailing
+    // optionals (server_side, timeout) pad to 0; `server_side` is a bool coerced
+    // to i64 by lower_args. A net.Socket / tls.Context handle is the opaque GC
+    // pointer word (`Ty::Bytes`).
+    if method == "wrap_socket" {
+        let sock = lower_args(lowerer, &args[0..1])?[0];
+        let host = if args.len() >= 2 && !matches!(&args[1].value, ast::Expr::None(_)) {
+            lower_args(lowerer, &args[1..2])?[0]
+        } else {
+            empty_str(lowerer)
+        };
+        let has_ctx = args.len() >= 3 && !matches!(&args[2].value, ast::Expr::None(_));
+        let ctx = if has_ctx {
+            Some(lower_args(lowerer, &args[2..3])?[0])
+        } else {
+            None
+        };
+        let server_side = if args.len() >= 4 && !matches!(&args[3].value, ast::Expr::None(_)) {
+            lower_args(lowerer, &args[3..4])?[0]
+        } else {
+            lowerer.iconst(Ty::I64, 0)
+        };
+        let timeout = if args.len() >= 5 {
+            lower_args(lowerer, &args[4..5])?[0]
+        } else {
+            lowerer.iconst(Ty::I64, 0)
+        };
+        return Ok(Some(match ctx {
+            Some(ctx) => call_ret(
+                lowerer,
+                "zap_tls_wrap_socket_ctx",
+                vec![sock, ctx, host, server_side, timeout],
+                Ty::Bytes,
+                true,
+            ),
+            None => call_ret(
+                lowerer,
+                "zap_tls_wrap_socket",
+                vec![sock, host, server_side, timeout],
+                Ty::Bytes,
+                true,
+            ),
+        }));
+    }
+    // tls.wrap_bio(incoming, outgoing, server_side, server_hostname, ctx) (#2026).
+    // Seam-bound args: [incoming, outgoing, (server_side), (host|""), (ctx|None)].
+    // `ctx` is the optional interior positional padded to `Expr::None`, so this
+    // is handled BEFORE the shared lower_args (like connect / wrap_socket): the
+    // ctx presence selects the ctx vs no-ctx runtime symbol. server_side is a
+    // bool coerced to i64 by lower_args.
+    if method == "wrap_bio" {
+        let incoming = lower_args(lowerer, &args[0..1])?[0];
+        let outgoing = lower_args(lowerer, &args[1..2])?[0];
+        let server_side = if args.len() >= 3 && !matches!(&args[2].value, ast::Expr::None(_)) {
+            lower_args(lowerer, &args[2..3])?[0]
+        } else {
+            lowerer.iconst(Ty::I64, 0)
+        };
+        let host = if args.len() >= 4 && !matches!(&args[3].value, ast::Expr::None(_)) {
+            lower_args(lowerer, &args[3..4])?[0]
+        } else {
+            empty_str(lowerer)
+        };
+        let has_ctx = args.len() >= 5 && !matches!(&args[4].value, ast::Expr::None(_));
+        let ctx = if has_ctx {
+            Some(lower_args(lowerer, &args[4..5])?[0])
+        } else {
+            None
+        };
+        return Ok(Some(match ctx {
+            Some(ctx) => call_ret(
+                lowerer,
+                "zap_tls_wrap_bio",
+                vec![incoming, outgoing, ctx, server_side, host],
+                Ty::Bytes,
+                true,
+            ),
+            None => call_ret(
+                lowerer,
+                "zap_tls_wrap_bio_default",
+                vec![incoming, outgoing, server_side, host],
+                Ty::Bytes,
+                true,
+            ),
         }));
     }
     let a = lower_args(lowerer, args)?;
@@ -165,10 +319,83 @@ fn lower(
         "get_verify_mode" => call_ret(lowerer, "zap_tls_get_verify_mode", a, Ty::I64, true),
         "set_verify_flags" => call_void(lowerer, "zap_tls_set_verify_flags", a, true),
         "set_options" => call_void(lowerer, "zap_tls_set_options", a, true),
+        // #2406 set_session_reuse(ctx, on): the bool is coerced to i64 by
+        // lower_args. Throwing (a context-init failure raises).
+        "set_session_reuse" => call_void(lowerer, "zap_tls_set_session_reuse", a, true),
         // selected_alpn_protocol(conn) -> str (empty if none negotiated).
         "selected_alpn_protocol" => {
             call_ret(lowerer, "zap_tls_selected_alpn_protocol", a, Ty::Ptr, true)
         }
+        // ---- #2019 peer / connection inspection ----
+        // getpeercert(conn) -> 7-tuple: the throwing call returns a ZapPeerCert
+        // intermediate; the seven getters unpack it into the tuple.
+        "getpeercert" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_tls_getpeercert", a);
+            unpack_peercert_tuple(lowerer, h)
+        }
+        // getpeercert_der(conn) -> bytes (DER; empty bytes if no peer cert).
+        "getpeercert_der" => call_ret(lowerer, "zap_tls_getpeercert_der", a, Ty::Bytes, true),
+        // version(conn) -> str.
+        "version" => call_ret(lowerer, "zap_tls_version", a, Ty::Ptr, true),
+        // cipher(conn) -> (name, protocol, bits): ZapCipher intermediate + 3 getters.
+        "cipher" => {
+            let h = lowerer.new_value(Ty::Ptr);
+            lowerer.throwing_call(Some(h), "zap_tls_cipher", a);
+            unpack_cipher_tuple(lowerer, h)
+        }
+        // session_reused(conn) -> bool (i64 0/1 normalized to i1).
+        "session_reused" => call_bool_throwing(lowerer, "zap_tls_session_reused", a),
+        // server_hostname(conn) -> str ("" if no SNI).
+        "server_hostname" => call_ret(lowerer, "zap_tls_server_hostname", a, Ty::Ptr, true),
+        // get_verified_chain(conn) -> list[str] PEM. Typed List(Elem::Ptr) (not
+        // bare Ptr) so an element subscript reads a pointer back (#1074).
+        "get_verified_chain" => call_ret(
+            lowerer,
+            "zap_tls_get_verified_chain",
+            a,
+            Ty::List(Elem::Ptr),
+            true,
+        ),
+        // ---- #2019 module-level certificate helpers ----
+        // get_server_certificate(host, port, timeout=) -> str PEM. Pad the
+        // optional trailing timeout (ms, 0 = none) when omitted.
+        "get_server_certificate" => {
+            let mut args = a;
+            if args.len() < 3 {
+                let z = lowerer.iconst(Ty::I64, 0);
+                args.push(z);
+            }
+            call_ret(
+                lowerer,
+                "zap_tls_get_server_certificate",
+                args,
+                Ty::Ptr,
+                true,
+            )
+        }
+        // DER_cert_to_PEM_cert(der) -> str ; PEM_cert_to_DER_cert(pem) -> bytes.
+        "DER_cert_to_PEM_cert" => call_ret(lowerer, "zap_tls_der_to_pem", a, Ty::Ptr, true),
+        "PEM_cert_to_DER_cert" => call_ret(lowerer, "zap_tls_pem_to_der", a, Ty::Bytes, true),
+        // cert_time_to_seconds(s) -> int64.
+        "cert_time_to_seconds" => {
+            call_ret(lowerer, "zap_tls_cert_time_to_seconds", a, Ty::I64, true)
+        }
+        // #2026 unwrap(conn) -> net.Socket (the opaque GC pointer word, Ty::Bytes
+        // like the net socket handle). Throwing: raises on a plain/closed handle.
+        "unwrap" => call_ret(lowerer, "zap_tls_unwrap", a, Ty::Bytes, true),
+        // #2026 memory-BIO transport. membio() can OOM; read/write raise on a
+        // freed BIO -> throwing. pending / write_eof never raise.
+        "membio" => call_ret(lowerer, "zap_tls_membio", a, Ty::Bytes, true),
+        "membio_write" => call_ret(lowerer, "zap_tls_membio_write", a, Ty::I64, true),
+        "membio_read" => call_ret(lowerer, "zap_tls_membio_read", a, Ty::Bytes, true),
+        "membio_pending" => call_ret(lowerer, "zap_tls_membio_pending", a, Ty::I64, false),
+        "membio_write_eof" => call_void(lowerer, "zap_tls_membio_write_eof", a, false),
+        // SSLObject ops: all raise the want signals / SSLError -> throwing.
+        "obj_do_handshake" => call_void(lowerer, "zap_tls_obj_do_handshake", a, true),
+        "obj_read" => call_ret(lowerer, "zap_tls_obj_read", a, Ty::Bytes, true),
+        "obj_write" => call_ret(lowerer, "zap_tls_obj_write", a, Ty::I64, true),
+        "obj_unwrap" => call_void(lowerer, "zap_tls_obj_unwrap", a, true),
         // #2022 default trust + introspection.
         "set_default_verify_paths" | "load_default_certs" => {
             call_void(lowerer, "zap_tls_set_default_verify_paths", a, true)

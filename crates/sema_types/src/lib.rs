@@ -86,6 +86,17 @@ pub enum TlsHandleKind {
     /// A TLS listening socket: `tls.listen`, consumed by `tls.accept` /
     /// `tls.port` / `tls.close_listener`. Spelled `tls.Listener` in source.
     Listener,
+    /// A TLS engine over a caller-driven memory transport (#2026 `wrap_bio`): an
+    /// `SSL` whose ciphertext flows through two [`MemBio`] handles rather than a
+    /// socket fd, so TLS can run over a non-socket transport. Consumed by
+    /// `tls.obj_do_handshake` / `obj_read` / `obj_write` / `obj_unwrap`. Spelled
+    /// `tls.SSLObject` in source.
+    Object,
+    /// An in-memory BIO buffer (#2026 `wrap_bio`): the incoming (ciphertext from
+    /// the peer) or outgoing (ciphertext to the peer) side of an
+    /// [`Object`]. Fed / drained with `tls.membio_write` / `membio_read`.
+    /// Spelled `tls.MemBio` in source.
+    MemBio,
 }
 
 /// A resolved type.
@@ -635,6 +646,8 @@ impl Ty {
             Ty::TlsHandle(TlsHandleKind::Conn) => "tls.Conn".into(),
             Ty::TlsHandle(TlsHandleKind::Context) => "tls.Context".into(),
             Ty::TlsHandle(TlsHandleKind::Listener) => "tls.Listener".into(),
+            Ty::TlsHandle(TlsHandleKind::Object) => "tls.SSLObject".into(),
+            Ty::TlsHandle(TlsHandleKind::MemBio) => "tls.MemBio".into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),

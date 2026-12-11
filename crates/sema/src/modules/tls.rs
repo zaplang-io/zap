@@ -63,6 +63,9 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 const CONN: Ty = Ty::TlsHandle(TlsHandleKind::Conn);
 const CONTEXT: Ty = Ty::TlsHandle(TlsHandleKind::Context);
 const LISTENER: Ty = Ty::TlsHandle(TlsHandleKind::Listener);
+// #2026 wrap_bio: the memory-BIO TLS engine and its ciphertext buffers.
+const OBJECT: Ty = Ty::TlsHandle(TlsHandleKind::Object);
+const MEMBIO: Ty = Ty::TlsHandle(TlsHandleKind::MemBio);
 // #2017: tls.reader(conn) returns the shared `net.Reader` handle, so
 // net.readline / net.read_exact read a TLS connection through the same reader.
 const READER: Ty = Ty::NetHandle(zapc_sema_types::NetHandleKind::Reader);
@@ -79,6 +82,17 @@ enum P {
     Context,
     /// A TLS listener handle (`tls.Listener`).
     Listener,
+    /// A plaintext `net.Socket` handle — the connected socket `tls.wrap_socket`
+    /// upgrades to a `tls.Conn` (#2026). The one `tls.*` parameter that takes a
+    /// `net` handle rather than a `tls` one.
+    Socket,
+    /// A `tls.SSLObject` — the memory-BIO TLS engine `tls.wrap_bio` produces
+    /// (#2026), driven by `obj_do_handshake` / `obj_read` / `obj_write` /
+    /// `obj_unwrap`.
+    Object,
+    /// A `tls.MemBio` — an in-memory ciphertext buffer feeding a `tls.SSLObject`
+    /// (#2026).
+    MemBio,
     /// A text argument — host / path / name / IP.
     Text,
     /// A payload: `str` or `bytes`/`bytearray` (binary data is wrapped with
@@ -105,6 +119,9 @@ impl P {
             P::Conn => matches!(t, Ty::TlsHandle(TlsHandleKind::Conn)),
             P::Context => matches!(t, Ty::TlsHandle(TlsHandleKind::Context)),
             P::Listener => matches!(t, Ty::TlsHandle(TlsHandleKind::Listener)),
+            P::Socket => matches!(t, Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket)),
+            P::Object => matches!(t, Ty::TlsHandle(TlsHandleKind::Object)),
+            P::MemBio => matches!(t, Ty::TlsHandle(TlsHandleKind::MemBio)),
             P::Text => matches!(t, Ty::Str | Ty::StrView),
             P::Data => matches!(
                 t,
@@ -122,6 +139,9 @@ impl P {
             P::Conn => "a tls.Conn connection handle",
             P::Context => "a tls.Context handle",
             P::Listener => "a tls.Listener handle",
+            P::Socket => "a net.Socket handle",
+            P::Object => "a tls.SSLObject handle",
+            P::MemBio => "a tls.MemBio handle",
             P::Text => "a str",
             P::Data => "a str or bytes payload",
             P::Int => "an int",
@@ -311,11 +331,190 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             check_sig(checker, method, args, span, &[Context, Int]);
             Ty::Unit
         }
+        // tls.set_session_reuse(ctx, on) (#2406): enable/disable per-context
+        // client session resumption (an abbreviated handshake on reconnect to
+        // the same server). A client-context feature; observe the result on a
+        // conn with tls.session_reused.
+        "set_session_reuse" => {
+            check_sig(checker, method, args, span, &[Context, Flag]);
+            Ty::Unit
+        }
         // tls.selected_alpn_protocol(conn) -> the negotiated ALPN protocol name,
         // or "" if none was agreed (#2020). Takes a connection, not a context.
         "selected_alpn_protocol" => {
             check_sig(checker, method, args, span, &[Conn]);
             Ty::Str
+        }
+        // ---- #2019 peer / connection inspection (on a tls.Conn) ----
+        // tls.getpeercert(conn) -> an ORDERED tuple of the negotiated peer
+        // certificate's fields (subject, issuer, subject_alt_name, not_before,
+        // not_after, serial_number, version). subject/issuer are RFC4514 DN
+        // strings, subject_alt_name an ordered list[str] of "DNS:x"/"IP:x", the
+        // times OpenSSL text form, serial_number an uppercase hex string, and
+        // version an int. A tuple (not CPython's nested dict): the shape is
+        // fixed and ordered, and Zap dict iteration order is unspecified
+        // (#1066). Raises if the peer presented no certificate.
+        "getpeercert" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Tuple(vec![
+                Ty::Str,                     // subject (RFC4514 DN)
+                Ty::Str,                     // issuer (RFC4514 DN)
+                Ty::List(Box::new(Ty::Str)), // subject_alt_name
+                Ty::Str,                     // not_before
+                Ty::Str,                     // not_after
+                Ty::Str,                     // serial_number (hex)
+                Ty::Int64,                   // version
+            ])
+        }
+        // tls.getpeercert_der(conn) -> bytes (CPython binary_form=True): the peer
+        // certificate in DER. Empty bytes when the peer presented none.
+        "getpeercert_der" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Bytes
+        }
+        // tls.version(conn) -> str: the negotiated protocol ("TLSv1.3"), "" if
+        // no handshake completed.
+        "version" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Str
+        }
+        // tls.cipher(conn) -> (name, protocol, bits): the negotiated cipher's
+        // OpenSSL name, the protocol it belongs to, and its symmetric key bits.
+        "cipher" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Tuple(vec![Ty::Str, Ty::Str, Ty::Int64])
+        }
+        // tls.session_reused(conn) -> bool (#2019/#2406): whether this handshake
+        // reused a cached TLS session (an abbreviated handshake).
+        "session_reused" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Bool
+        }
+        // tls.server_hostname(conn) -> str: the SNI name — client side the name
+        // dialed, server side the name the client requested; "" if none.
+        "server_hostname" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::Str
+        }
+        // tls.get_verified_chain(conn) -> list[str]: the verified peer chain as
+        // PEM strings, leaf first (empty if verification was off).
+        "get_verified_chain" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::List(Box::new(Ty::Str))
+        }
+        // ---- #2026 connection upgrade ----
+        // tls.wrap_socket(sock, server_hostname="", ctx=, server_side=False,
+        // timeout=0) -> tls.Conn: upgrade a connected net.Socket to TLS in
+        // place (STARTTLS / proxy-CONNECT / connect-one-name-verify-another). A
+        // client upgrade needs server_hostname or ctx; server_side=True needs a
+        // server ctx. The old net.Socket becomes unusable after the upgrade
+        // (any net.* on it raises). timeout (ms, 0 = none) bounds the client
+        // handshake.
+        "wrap_socket" => {
+            check_sig_opt(
+                checker,
+                method,
+                args,
+                span,
+                &[Socket, Text, Context, Flag, Int],
+                1,
+            );
+            CONN
+        }
+        // tls.unwrap(conn) -> net.Socket: the reverse — send close_notify and
+        // hand the plaintext socket back. The tls.Conn becomes unusable after.
+        "unwrap" => {
+            check_sig(checker, method, args, span, &[Conn]);
+            Ty::NetHandle(zapc_sema_types::NetHandleKind::Socket)
+        }
+        // ---- #2026 wrap_bio / SSLObject (TLS over a memory transport) ----
+        // tls.membio() -> tls.MemBio: a fresh in-memory ciphertext buffer.
+        "membio" => {
+            check_sig(checker, method, args, span, &[]);
+            MEMBIO
+        }
+        // tls.membio_write(bio, data) -> int: append bytes, returning the count.
+        "membio_write" => {
+            check_sig(checker, method, args, span, &[MemBio, Data]);
+            Ty::Int64
+        }
+        // tls.membio_read(bio, n) -> bytes: pull up to n bytes out.
+        "membio_read" => {
+            check_sig(checker, method, args, span, &[MemBio, Int]);
+            Ty::Bytes
+        }
+        // tls.membio_pending(bio) -> int: bytes currently buffered.
+        "membio_pending" => {
+            check_sig(checker, method, args, span, &[MemBio]);
+            Ty::Int64
+        }
+        // tls.membio_write_eof(bio): signal no more data (empty read -> EOF).
+        "membio_write_eof" => {
+            check_sig(checker, method, args, span, &[MemBio]);
+            Ty::Unit
+        }
+        // tls.wrap_bio(incoming, outgoing, server_side=False, server_hostname="",
+        // ctx=) -> tls.SSLObject: a TLS engine over two memory BIOs (TLS on a
+        // non-socket transport). A server engine needs a server ctx; a client
+        // engine with a server_hostname checks the peer identity.
+        "wrap_bio" => {
+            check_sig_opt(
+                checker,
+                method,
+                args,
+                span,
+                &[MemBio, MemBio, Flag, Text, Context],
+                2,
+            );
+            OBJECT
+        }
+        // tls.obj_do_handshake(o): one handshake step; raises
+        // tls.SSLWantReadError / SSLWantWriteError until enough is pumped.
+        "obj_do_handshake" => {
+            check_sig(checker, method, args, span, &[Object]);
+            Ty::Unit
+        }
+        // tls.obj_read(o, n) -> bytes (empty on a clean close); obj_write(o,
+        // data) -> int. Both raise the want signals when the BIOs need pumping.
+        "obj_read" => {
+            check_sig(checker, method, args, span, &[Object, Int]);
+            Ty::Bytes
+        }
+        "obj_write" => {
+            check_sig(checker, method, args, span, &[Object, Data]);
+            Ty::Int64
+        }
+        // tls.obj_unwrap(o): begin/continue the TLS shutdown; raises the want
+        // signals until the bidirectional close_notify exchange completes.
+        "obj_unwrap" => {
+            check_sig(checker, method, args, span, &[Object]);
+            Ty::Unit
+        }
+        // ---- #2019 module-level certificate helpers ----
+        // tls.get_server_certificate(host, port, timeout=) -> str: probe-dial
+        // host:port WITHOUT verification and return the server's leaf cert as
+        // PEM (CPython ssl.get_server_certificate). `timeout` ms optional.
+        "get_server_certificate" => {
+            check_sig_opt(checker, method, args, span, &[Text, Int, Int], 2);
+            Ty::Str
+        }
+        // tls.DER_cert_to_PEM_cert(der) -> str: one DER certificate re-encoded
+        // as PEM text.
+        "DER_cert_to_PEM_cert" => {
+            check_sig(checker, method, args, span, &[Data]);
+            Ty::Str
+        }
+        // tls.PEM_cert_to_DER_cert(pem) -> bytes: the first certificate in a PEM
+        // string as DER.
+        "PEM_cert_to_DER_cert" => {
+            check_sig(checker, method, args, span, &[Text]);
+            Ty::Bytes
+        }
+        // tls.cert_time_to_seconds(s) -> int: parse a certificate time string
+        // ("Jan  1 00:00:00 2025 GMT") to Unix seconds (UTC).
+        "cert_time_to_seconds" => {
+            check_sig(checker, method, args, span, &[Text]);
+            Ty::Int64
         }
         // tls.set_default_verify_paths(ctx) / load_default_certs(ctx) -> load the
         // system default trust store into the context (#2022). Useful on a bare
