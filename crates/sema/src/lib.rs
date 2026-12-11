@@ -1173,6 +1173,10 @@ const BUILTINS: &[&str] = &[
     "tls.SSLError",
     "tls.SSLCertVerificationError",
     "tls.SSLEOFError",
+    // #2026: the non-blocking memory-BIO engine's want-more signals, also ⊂
+    // `tls.SSLError`.
+    "tls.SSLWantReadError",
+    "tls.SSLWantWriteError",
     // Runtime-name attribute access over an `@reflect` type (#1731, ADR
     // `decisions/lang/1724-any-type.md` point 10): `getattr(obj, name)` /
     // `setattr(obj, name, value)` / `hasattr(obj, name)` where `name` is a
@@ -1249,17 +1253,23 @@ fn is_os_error_type(name: &str) -> bool {
             | "tls.SSLError"
             | "tls.SSLCertVerificationError"
             | "tls.SSLEOFError"
+            | "tls.SSLWantReadError"
+            | "tls.SSLWantWriteError"
     )
 }
 
-/// The TLS error subtree (#2014): `tls.SSLError` and its two leaves. Gates the
+/// The TLS error subtree (#2014/#2026): `tls.SSLError` and its leaves. Gates the
 /// SSL-specific exception accessors (`e.verify_code` / `e.verify_message` /
 /// `e.reason`), which read the same `os_errno` / `os_strerror` slots the OS-error
 /// accessors use but are meaningful only on a TLS failure.
 fn is_ssl_error_type(name: &str) -> bool {
     matches!(
         name,
-        "tls.SSLError" | "tls.SSLCertVerificationError" | "tls.SSLEOFError"
+        "tls.SSLError"
+            | "tls.SSLCertVerificationError"
+            | "tls.SSLEOFError"
+            | "tls.SSLWantReadError"
+            | "tls.SSLWantWriteError"
     )
 }
 
@@ -1319,6 +1329,9 @@ fn is_exception_type(name: &str) -> bool {
             | "tls.SSLError"
             | "tls.SSLCertVerificationError"
             | "tls.SSLEOFError"
+            // #2026: the memory-BIO want-more signals, also ⊂ tls.SSLError.
+            | "tls.SSLWantReadError"
+            | "tls.SSLWantWriteError"
     )
 }
 
@@ -5720,6 +5733,8 @@ impl Checker {
                 "tls.Conn" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Conn),
                 "tls.Context" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Context),
                 "tls.Listener" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Listener),
+                "tls.SSLObject" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Object),
+                "tls.MemBio" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::MemBio),
                 "pyobject" => Ty::Py,
                 // The universal `Any` type (#1724, ADR
                 // `decisions/lang/1724-any-type.md`). A reserved builtin type name

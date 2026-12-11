@@ -1505,6 +1505,10 @@ impl<'a> FnLower<'a> {
                     return self.lower_tls_with(items, body, idx, true);
                 }
                 zapc_sema_types::TlsHandleKind::Context => {}
+                // #2026: an SSLObject / MemBio owns no fd — not a context
+                // manager (like tls.Context, falls through to the reject).
+                zapc_sema_types::TlsHandleKind::Object | zapc_sema_types::TlsHandleKind::MemBio => {
+                }
             }
         }
         let (mgr, mty) = self.expr(&item.expr)?;

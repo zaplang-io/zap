@@ -2294,6 +2294,133 @@ fn tls_config_unknown_keyword_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// tls — PR3 (#2019 inspection, #2026 upgrade / wrap_bio, #2406 resumption).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tls_inspection_calls_take_a_conn() {
+    // #2019: every peer/connection inspection call takes a tls.Conn.
+    let c = "    auto c = tls.connect(\"h\", 443)\n";
+    assert_ok(&prog(&format!(
+        "{c}    auto subj, iss, sans, nb, na, ser, ver = tls.getpeercert(c)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{c}    auto der = tls.getpeercert_der(c)\n"
+    )));
+    assert_ok(&prog(&format!("{c}    auto v = tls.version(c)\n")));
+    assert_ok(&prog(&format!(
+        "{c}    auto name, proto, bits = tls.cipher(c)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{c}    if tls.session_reused(c):\n        pass\n"
+    )));
+    assert_ok(&prog(&format!("{c}    auto h = tls.server_hostname(c)\n")));
+    assert_ok(&prog(&format!(
+        "{c}    auto chain = tls.get_verified_chain(c)\n"
+    )));
+    // keyword form.
+    assert_ok(&prog(&format!(
+        "{c}    auto cert = tls.getpeercert(conn=c)\n"
+    )));
+    // A context is not a connection.
+    assert_code(
+        &prog("    auto ctx = tls.create_default_context()\n    auto v = tls.version(ctx)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn tls_module_cert_helpers() {
+    // #2019: module-level helpers. get_server_certificate's timeout is optional.
+    assert_ok(&prog(
+        "    auto pem = tls.get_server_certificate(\"h\", 443)\n",
+    ));
+    assert_ok(&prog(
+        "    auto pem = tls.get_server_certificate(\"h\", 443, timeout=5000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto pem = tls.get_server_certificate(host=\"h\", port=443)\n",
+    ));
+    assert_ok(&prog(
+        "    auto der = tls.PEM_cert_to_DER_cert(\"-----BEGIN-----\")\n    auto pem = tls.DER_cert_to_PEM_cert(der)\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = tls.cert_time_to_seconds(\"Jan  1 00:00:00 2025 GMT\")\n",
+    ));
+}
+
+#[test]
+fn tls_wrap_socket_and_unwrap_keywords() {
+    // #2026: wrap_socket takes a net.Socket; the optionals are keyword-bindable.
+    assert_ok(&prog(
+        "    auto s = net.connect(\"h\", 25)\n    auto c = tls.wrap_socket(s, \"h\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = net.connect(\"h\", 25)\n    auto c = tls.wrap_socket(s, server_hostname=\"h\", timeout=3000)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context()\n    auto s = net.connect(\"h\", 25)\n    auto c = tls.wrap_socket(s, ctx=ctx)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context(tls.PURPOSE_CLIENT_AUTH)\n    auto s = net.connect(\"h\", 25)\n    auto c = tls.wrap_socket(s, ctx=ctx, server_side=True)\n",
+    ));
+    // unwrap reverses it, back to a net.Socket.
+    assert_ok(&prog(
+        "    auto s = net.connect(\"h\", 25)\n    auto c = tls.wrap_socket(s, \"h\")\n    auto back = tls.unwrap(c)\n    net.send(back, \"X\")\n",
+    ));
+    // wrap_socket wants a net.Socket, not a tls.Conn.
+    assert_code(
+        &prog("    auto c = tls.connect(\"h\", 443)\n    auto c2 = tls.wrap_socket(c, \"h\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn tls_wrap_bio_and_sslobject() {
+    // #2026: the memory-BIO engine surface.
+    let m = "    auto inc = tls.membio()\n    auto out = tls.membio()\n";
+    assert_ok(&prog(&format!(
+        "{m}    auto o = tls.wrap_bio(inc, out, server_hostname=\"h\")\n    tls.obj_do_handshake(o)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    auto o = tls.wrap_bio(inc, out)\n    auto d = tls.obj_read(o, 1024)\n    auto n = tls.obj_write(o, \"hi\")\n    tls.obj_unwrap(o)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{m}    tls.membio_write(inc, b\"ct\")\n    auto p = tls.membio_pending(inc)\n    auto r = tls.membio_read(inc, 16)\n    tls.membio_write_eof(inc)\n"
+    )));
+    // wrap_bio with a server context.
+    assert_ok(&prog(&format!(
+        "    auto ctx = tls.create_default_context(tls.PURPOSE_CLIENT_AUTH)\n{m}    auto o = tls.wrap_bio(inc, out, ctx=ctx, server_side=True)\n"
+    )));
+    // obj_* want a tls.SSLObject; a MemBio is not one.
+    assert_code(
+        &prog(&format!("{m}    tls.obj_do_handshake(inc)\n")),
+        "ZAP4024",
+    );
+    // wrap_bio wants MemBio arguments; a context is not a MemBio.
+    assert_code(
+        &prog("    auto ctx = tls.create_default_context()\n    auto o = tls.wrap_bio(ctx, ctx)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn tls_set_session_reuse_and_reused() {
+    // #2406: set_session_reuse(ctx, on); session_reused(conn) -> bool.
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context()\n    tls.set_session_reuse(ctx, True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ctx = tls.create_default_context()\n    tls.set_session_reuse(ctx=ctx, on=False)\n",
+    ));
+    // set_session_reuse wants a context, not a connection.
+    assert_code(
+        &prog("    auto c = tls.connect(\"h\", 443)\n    tls.set_session_reuse(c, True)\n"),
+        "ZAP4024",
+    );
+}
+
+// ---------------------------------------------------------------------------
 // argparse — global singleton parser; add_option/add_int take (name, default).
 // ---------------------------------------------------------------------------
 

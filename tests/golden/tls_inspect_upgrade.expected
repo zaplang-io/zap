@@ -1,0 +1,15 @@
+== case: tls_cert_time_to_seconds ==
+1735689600
+reject
+== case: tls_membio_read_negative ==
+reject
+== case: tls_membio_roundtrip ==
+5
+5
+5
+hello
+0
+0
+== case: tls_wrap_bio_want_read ==
+want_read
+has_output

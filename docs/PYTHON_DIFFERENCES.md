@@ -881,7 +881,7 @@ differs in a few places:
   lookup with no record returns `[]`, as under #992). `except OSError` and
   `except Exception` still catch every connection error.
 
-### `tls` — Python parity (epic #2031, decisions/stdlib/2013..2017,2009,2010,2012,2014,2015,2020,2022,2024)
+### `tls` — Python parity (epic #2031, decisions/stdlib/2013..2017,2009,2010,2012,2014,2015,2019,2020,2022,2024,2026,2406)
 
 - **Contexts, listeners and connections are distinct opaque types** `tls.Context`
   / `tls.Listener` / `tls.Conn` (#2013), not `bytes`. Every `tls` argument is
@@ -952,8 +952,45 @@ differs in a few places:
   **table** (`tls.set_sni_cert(ctx, servername, certfile, keyfile=)`), not a user
   `sni_callback`; it swaps the presented certificate only (no per-name independent
   verify policy in v1). Server ALPN with no client overlap fails the handshake.
-- **Session resumption** (`ssl.SSLContext.session`) is not yet supported (a linked
-  follow-up to #2020).
+- **Peer / connection inspection** (#2019): `tls.getpeercert(conn)` returns an
+  **ordered tuple** `(subject, issuer, subject_alt_name, not_before, not_after,
+  serial_number, version)`, not CPython's nested dict — `subject` / `issuer` are
+  single RFC 4514 DN strings (not nested RDN tuples), `subject_alt_name` an ordered
+  `list[str]` of `"DNS:name"` / `"IP:addr"`, `serial_number` an uppercase hex
+  string, `version` an int. It **raises `ValueError`** when the peer presented no
+  certificate (CPython returns `{}`); `tls.getpeercert_der(conn)` returns empty
+  `bytes` there (CPython returns `None`). Also `tls.version(conn) -> str`,
+  `tls.cipher(conn) -> (name, protocol, bits)`, `tls.session_reused(conn) -> bool`,
+  `tls.server_hostname(conn) -> str`, `tls.get_verified_chain(conn) -> list[str]`
+  (PEM), and the module helpers `tls.get_server_certificate(host, port, timeout=)`
+  (an unverified probe, as in CPython), `tls.DER_cert_to_PEM_cert`,
+  `tls.PEM_cert_to_DER_cert`, `tls.cert_time_to_seconds`. This is
+  peer-certificate inspection on a live connection, not a general X.509 parser
+  (#773). Inspection on a `tls.SSLObject` (below) is not yet exposed.
+- **Connection upgrade** (#2026): `tls.wrap_socket(sock, server_hostname="", ctx=,
+  server_side=False, timeout=0)` upgrades a connected `net.Socket` to a `tls.Conn`
+  in place (STARTTLS / proxy CONNECT / connect-one-name-verify-another), and
+  `tls.unwrap(conn)` returns the plaintext `net.Socket`. The old handle becomes
+  **unusable** after either (any `net.*` on a wrapped socket, or `tls.*` on an
+  unwrapped conn, raises); timeouts carry over. `wrap_socket` takes a **raw**
+  `net.Socket`, so there is no carried plaintext — do not wrap a socket whose
+  `net.reader` already buffered bytes (they would be stranded). A client upgrade
+  needs a `server_hostname` or a `ctx`; a server upgrade needs a server `ctx`.
+- **TLS over a non-socket transport** (#2026): `tls.wrap_bio(incoming, outgoing,
+  server_side=False, server_hostname="", ctx=)` builds a `tls.SSLObject` over two
+  `tls.membio()` buffers (`membio_write` / `membio_read` / `membio_pending` /
+  `membio_write_eof`), driven by `obj_do_handshake` / `obj_read` / `obj_write` /
+  `obj_unwrap`. As in CPython's `SSLObject`, these raise `tls.SSLWantReadError` /
+  `tls.SSLWantWriteError` (both ⊂ `tls.SSLError`) when the caller must feed more
+  incoming ciphertext / drain the outgoing side, then retry. `tls.SSLObject` and
+  `tls.MemBio` are distinct opaque handle types.
+- **Client session resumption** (#2406): `tls.set_session_reuse(ctx, on)` enables a
+  per-context client session cache (CPython resumes automatically via
+  `SSLContext`); a later `tls.connect(ctx)` to the same server resumes with an
+  abbreviated handshake, observable with `tls.session_reused(conn)`. The cache is
+  per-context (not a per-host table) and applies to `tls.connect(ctx)` only — not
+  to `tls.wrap_socket` / `tls.wrap_bio` in v1. TLS 1.3 post-handshake tickets are
+  captured (via OpenSSL's new-session callback) and resume too.
 
 ### `os` environment and filesystem (#1776)
 

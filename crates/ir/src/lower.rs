@@ -3251,7 +3251,9 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             // (`Ty::Bytes`) the `tls` facet emits, so a written annotation
             // (`tls.Conn c` / `tls.Listener l` / `list[tls.Conn]`) matches the
             // inferred (`auto`) form — otherwise it would reject with ZAP6001.
-            "tls.Conn" | "tls.Context" | "tls.Listener" => Ok(Ty::Bytes),
+            "tls.Conn" | "tls.Context" | "tls.Listener" | "tls.SSLObject" | "tls.MemBio" => {
+                Ok(Ty::Bytes)
+            }
             "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the
@@ -23406,6 +23408,9 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "tls.SSLCertVerificationError" => 41,
         "tls.SSLEOFError" => 42,
         "ItimerError" | "signal.ItimerError" => 43,
+        // #2026: the memory-BIO want-more signals ⊂ tls.SSLError.
+        "tls.SSLWantReadError" => 44,
+        "tls.SSLWantWriteError" => 45,
         _ => return None,
     })
 }

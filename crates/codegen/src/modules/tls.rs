@@ -65,11 +65,78 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_tls_get_verify_mode", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_tls_set_verify_flags", &[p.into(), i.into()], None);
     cg.declare_rt("zap_tls_set_options", &[p.into(), i.into()], None);
+    // #2406 client session resumption toggle.
+    cg.declare_rt("zap_tls_set_session_reuse", &[p.into(), i.into()], None);
     cg.declare_rt(
         "zap_tls_selected_alpn_protocol",
         &[p.into()],
         Some(p.into()),
     );
+    // #2019 peer / connection inspection. getpeercert / cipher return an
+    // intermediate handle unpacked into a tuple by the lowerer's infallible
+    // getters; the rest return a str / bytes / list handle, bool word or int.
+    cg.declare_rt("zap_tls_getpeercert", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_subject", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_issuer", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_san", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_not_before", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_not_after", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_serial", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pc_version", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_tls_getpeercert_der", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_version", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_cipher", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_cipher_name", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_cipher_protocol", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_cipher_bits", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_tls_session_reused", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_tls_server_hostname", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_get_verified_chain", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_tls_get_server_certificate",
+        &[p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_tls_der_to_pem", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_pem_to_der", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_cert_time_to_seconds", &[p.into()], Some(i.into()));
+    // #2026 connection upgrade. wrap_socket has a no-ctx and a ctx form (the
+    // lowerer picks by the presence of a context argument); unwrap reverses it.
+    cg.declare_rt(
+        "zap_tls_wrap_socket",
+        &[p.into(), p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_tls_wrap_socket_ctx",
+        &[p.into(), p.into(), p.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_tls_unwrap", &[p.into()], Some(p.into()));
+    // #2026 wrap_bio / SSLObject (TLS over a memory transport).
+    cg.declare_rt("zap_tls_membio", &[], Some(p.into()));
+    cg.declare_rt(
+        "zap_tls_membio_write",
+        &[p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_tls_membio_read", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_membio_pending", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_tls_membio_write_eof", &[p.into()], None);
+    cg.declare_rt(
+        "zap_tls_wrap_bio",
+        &[p.into(), p.into(), p.into(), i.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_tls_wrap_bio_default",
+        &[p.into(), p.into(), i.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_tls_obj_do_handshake", &[p.into()], None);
+    cg.declare_rt("zap_tls_obj_read", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_tls_obj_write", &[p.into(), p.into()], Some(i.into()));
+    cg.declare_rt("zap_tls_obj_unwrap", &[p.into()], None);
     // #2022: default trust + trust-store introspection.
     cg.declare_rt("zap_tls_set_default_verify_paths", &[p.into()], None);
     cg.declare_rt("zap_tls_get_ca_certs", &[p.into()], Some(p.into()));

@@ -2202,6 +2202,11 @@ static int zap_tls_set_identity(SSL *ssl, const char *hz, int verify) {
 /* `bind_host`/`bind_port` (zaplang-io/zap#2378): an optional numeric local
  * address bound before the TCP connect (the https `source_address` path);
  * `bind_host == NULL` is the pre-#2378 dial, byte-for-byte unchanged. */
+/* #2406: offer this context's cached client session (if resumption is on) on a
+ * dial for an abbreviated handshake. Defined with the config state further down
+ * (it needs the complete ZapTlsCfg), forward-declared here. No-op when `ext_ctx`
+ * is NULL or carries no resumption config. */
+static void zap_tls_maybe_reuse_session(SSL *ssl, SSL_CTX *ext_ctx);
 static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int verify, int64_t deadline_ns, SSL_CTX *ext_ctx, SSL_CTX **out_ctx, int *out_fd, void **out_pd, const char *bind_host, long bind_port) {
     const ZapStr *hostname = host_;
     char hz[256];
@@ -2273,6 +2278,7 @@ static SSL *zap_tls_dial_raw_impl(void *host_, void *ip_, int64_t port, int veri
         return NULL;
     }
     SSL_set_connect_state(ssl);
+    zap_tls_maybe_reuse_session(ssl, ext_ctx); /* #2406 */
     for (;;) {
         int status = zap_io_status(pd, deadline_ns);
         if (status) {
@@ -2526,10 +2532,23 @@ typedef struct {
     ZapSniEntry *sni;    /* per-name server cert table, or NULL */
     int sni_len;
     int sni_cap;
+    /* #2406 client session resumption: when `session_reuse` is on, the most
+     * recent client SSL_SESSION dialed through this context is cached here (the
+     * new_session_cb captures it, including the TLS 1.3 post-handshake ticket),
+     * and a later dial reuses it (SSL_set_session) for an abbreviated handshake.
+     * Per-context, not keyed by host (v1). Guarded by g_tls_session_mu. */
+    int session_reuse;
+    SSL_SESSION *saved_session;
 } ZapTlsCfg;
 
 static int g_tls_cfg_ex_idx = -1;
 static pthread_once_t g_tls_cfg_once = PTHREAD_ONCE_INIT;
+/* #2406: one process-wide lock guarding every context's saved_session slot. The
+ * save (new_session_cb, on an SSL_read thread) and the reuse (SSL_set_session,
+ * on a dial) can run on different OS threads for one context. Contention is
+ * negligible (resumption events are rare), so a shared lock beats a per-context
+ * mutex that every context would have to init/destroy. */
+static pthread_mutex_t g_tls_session_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* ex_data free hook: release the config blob when the SSL_CTX's last ref drops. */
 static void zap_tls_cfg_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int idx, long argl,
@@ -2551,6 +2570,9 @@ static void zap_tls_cfg_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad, int
         }
     }
     free(cfg->sni);
+    if (cfg->saved_session) {
+        SSL_SESSION_free(cfg->saved_session); /* #2406 */
+    }
     free(cfg);
 }
 
@@ -3312,6 +3334,556 @@ void *zap_tls_cert_store_stats(void *ctx_) {
     return d;
 }
 
+/* ===================== #2406 client session resumption ===================== */
+
+/* The new-session capture callback: OpenSSL calls it when a client session
+ * becomes cacheable (TLS 1.2 at the handshake, TLS 1.3 when the post-handshake
+ * NewSessionTicket arrives on the first read). It stores the session into the
+ * dialing context's cfg so a later dial can resume. Returning 1 tells OpenSSL
+ * the application keeps the reference (it is not freed under us). */
+static int zap_tls_new_session_cb(SSL *ssl, SSL_SESSION *sess) {
+    SSL_CTX *ctx = SSL_get_SSL_CTX(ssl);
+    if (g_tls_cfg_ex_idx < 0) {
+        return 0;
+    }
+    ZapTlsCfg *cfg = (ZapTlsCfg *)SSL_CTX_get_ex_data(ctx, g_tls_cfg_ex_idx);
+    if (!cfg || !cfg->session_reuse) {
+        return 0; /* not retained: OpenSSL frees its reference */
+    }
+    pthread_mutex_lock(&g_tls_session_mu);
+    if (cfg->saved_session) {
+        SSL_SESSION_free(cfg->saved_session);
+    }
+    cfg->saved_session = sess; /* take the reference OpenSSL handed us */
+    pthread_mutex_unlock(&g_tls_session_mu);
+    return 1;
+}
+
+/* The defined-late half of the dial-time forward declaration: offer the cached
+ * session (if any) for an abbreviated handshake. SSL_set_session up-refs, so a
+ * concurrent cache replacement can't pull it out from under the handshake. */
+static void zap_tls_maybe_reuse_session(SSL *ssl, SSL_CTX *ext_ctx) {
+    if (!ext_ctx || g_tls_cfg_ex_idx < 0) {
+        return;
+    }
+    ZapTlsCfg *cfg = (ZapTlsCfg *)SSL_CTX_get_ex_data(ext_ctx, g_tls_cfg_ex_idx);
+    if (!cfg || !cfg->session_reuse) {
+        return;
+    }
+    pthread_mutex_lock(&g_tls_session_mu);
+    if (cfg->saved_session) {
+        SSL_set_session(ssl, cfg->saved_session);
+    }
+    pthread_mutex_unlock(&g_tls_session_mu);
+}
+
+/* tls.set_session_reuse(ctx, on) (#2406): enable / disable per-context client
+ * session resumption. On: switch the SSL_CTX client session cache on and
+ * install the capture callback. Off: switch it off, drop the callback, and free
+ * any cached session. A client feature — harmless on a server context (the
+ * cache mode simply goes unused). */
+void zap_tls_set_session_reuse(void *ctx_, int64_t on) {
+    SSL_CTX *ctx = zap_tls_ctx_ssl(ctx_, "set_session_reuse");
+    ZapTlsCfg *cfg = zap_tls_cfg(ctx);
+    if (!cfg) {
+        zap_tls_value_error("tls: set_session_reuse: context initialization failed");
+        return;
+    }
+    pthread_mutex_lock(&g_tls_session_mu);
+    cfg->session_reuse = on ? 1 : 0;
+    if (on) {
+        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
+        SSL_CTX_sess_set_new_cb(ctx, zap_tls_new_session_cb);
+    } else {
+        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+        SSL_CTX_sess_set_new_cb(ctx, NULL);
+        if (cfg->saved_session) {
+            SSL_SESSION_free(cfg->saved_session);
+            cfg->saved_session = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_tls_session_mu);
+}
+
+/* Forward decl: the #1978 reverse guard (a plaintext net handle reaching a
+ * tls.* entry point RAISES) is defined with the I/O entry points further down,
+ * but the inspection calls below are emitted earlier. */
+static void zap_tls_require_tls(const void *c_);
+
+/* ===================== #2019 peer / connection inspection ===================
+ * Live-connection inspection of the negotiated peer certificate, protocol
+ * version and cipher, plus the module-level PEM/DER helpers. This is NOT a
+ * general X.509 parser (#773 keeps that out of `crypto`): every certificate
+ * accessor here reads what the TLS handshake already validated for THIS
+ * connection. The aggregate returns (getpeercert's 7-tuple, cipher's 3-tuple)
+ * follow net's intermediate-handle discipline — a PRECISE GC struct whose
+ * fields the lowerer reads back into a tuple via infallible getters, built last
+ * with no park after (precise-Immix safety, the ZapDatagram pattern). */
+
+/* SSL_get1_peer_certificate is the OpenSSL 3.0 canonical name (up-refs the
+ * cert; the caller X509_free's). On 1.1.1 only the deprecated
+ * SSL_get_peer_certificate exists — same contract. */
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#define SSL_get1_peer_certificate SSL_get_peer_certificate
+#endif
+
+/* Render an X509_NAME as an RFC 2253 / RFC 4514 distinguished-name string
+ * ("CN=example.com,O=Example,C=US"). Zap flattens CPython's nested RDN tuples
+ * to one canonical string (recorded in PYTHON_DIFFERENCES). "" on any failure. */
+static void *zap_tls_name_str(X509_NAME *name) {
+    if (!name) {
+        return zap_str_new("", 0);
+    }
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        return zap_str_new("", 0);
+    }
+    void *out;
+    if (X509_NAME_print_ex(bio, name, 0, XN_FLAG_RFC2253) < 0) {
+        out = zap_str_new("", 0);
+    } else {
+        char *data = NULL;
+        long len = BIO_get_mem_data(bio, &data);
+        out = (data && len > 0) ? zap_str_new(data, (int64_t)len) : zap_str_new("", 0);
+    }
+    BIO_free(bio);
+    return out;
+}
+
+/* Render an ASN1_TIME as its OpenSSL text form ("Jan  1 00:00:00 2025 GMT"),
+ * the notBefore / notAfter representation CPython also surfaces. The input is
+ * `const` across OpenSSL versions; cast is unnecessary. "" on failure. */
+static void *zap_tls_asn1_time_str(const ASN1_TIME *t) {
+    if (!t) {
+        return zap_str_new("", 0);
+    }
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        return zap_str_new("", 0);
+    }
+    void *out;
+    if (ASN1_TIME_print(bio, t) != 1) {
+        out = zap_str_new("", 0);
+    } else {
+        char *data = NULL;
+        long len = BIO_get_mem_data(bio, &data);
+        out = (data && len > 0) ? zap_str_new(data, (int64_t)len) : zap_str_new("", 0);
+    }
+    BIO_free(bio);
+    return out;
+}
+
+/* Render a certificate's serial number as an uppercase hex string (CPython's
+ * serialNumber field). "" on failure. */
+static void *zap_tls_serial_str(X509 *cert) {
+    ASN1_INTEGER *ser = X509_get_serialNumber(cert);
+    if (!ser) {
+        return zap_str_new("", 0);
+    }
+    BIGNUM *bn = ASN1_INTEGER_to_BN(ser, NULL);
+    if (!bn) {
+        return zap_str_new("", 0);
+    }
+    char *hex = BN_bn2hex(bn);
+    BN_free(bn);
+    if (!hex) {
+        return zap_str_new("", 0);
+    }
+    void *out = zap_str_new(hex, (int64_t)strlen(hex));
+    OPENSSL_free(hex);
+    return out;
+}
+
+/* Build the ORDERED list[str] of subject alternative names, each tagged with
+ * its kind: "DNS:example.com" / "IP:1.2.3.4" / "IP:::1". An ordered list (not a
+ * dict/set) preserves the certificate's SAN order (#1066). Kinds other than DNS
+ * and IP are skipped (the two the hostname/IP identity check uses). */
+static void *zap_tls_san_list(X509 *cert) {
+    void *out = zap_list_new();
+    GENERAL_NAMES *sans =
+        (GENERAL_NAMES *)X509_get_ext_d2i(cert, NID_subject_alt_name, NULL, NULL);
+    if (!sans) {
+        return out;
+    }
+    int n = sk_GENERAL_NAME_num(sans);
+    for (int i = 0; i < n; i++) {
+        GENERAL_NAME *gn = sk_GENERAL_NAME_value(sans, i);
+        if (!gn) {
+            continue;
+        }
+        if (gn->type == GEN_DNS) {
+            const unsigned char *d = ASN1_STRING_get0_data(gn->d.dNSName);
+            int l = ASN1_STRING_length(gn->d.dNSName);
+            /* Skip an embedded NUL (a classic SAN spoofing vector) and names
+             * that overflow the fixed entry buffer (RFC caps DNS at 253). */
+            if (d && l > 0 && l < 254 && !memchr(d, '\0', (size_t)l)) {
+                char e[260];
+                memcpy(e, "DNS:", 4);
+                memcpy(e + 4, d, (size_t)l);
+                zap_list_push_ptr(out, zap_str_new(e, (int64_t)(l + 4)));
+            }
+        } else if (gn->type == GEN_IPADD) {
+            const unsigned char *ip = ASN1_STRING_get0_data(gn->d.iPAddress);
+            int l = ASN1_STRING_length(gn->d.iPAddress);
+            char addr[INET6_ADDRSTRLEN];
+            addr[0] = '\0';
+            if (ip && l == 4) {
+                inet_ntop(AF_INET, ip, addr, sizeof addr);
+            } else if (ip && l == 16) {
+                inet_ntop(AF_INET6, ip, addr, sizeof addr);
+            }
+            if (addr[0]) {
+                char e[INET6_ADDRSTRLEN + 4];
+                int al = snprintf(e, sizeof e, "IP:%s", addr);
+                if (al > 0 && al < (int)sizeof e) {
+                    zap_list_push_ptr(out, zap_str_new(e, (int64_t)al));
+                }
+            }
+        }
+    }
+    GENERAL_NAMES_free(sans);
+    return out;
+}
+
+/* The getpeercert 7-tuple intermediate (#2019): six traced string/list pointer
+ * fields plus the scalar version, read back into
+ * (subject, issuer, subject_alt_name, not_before, not_after, serial_number,
+ *  version) by the lowerer. PRECISE over the six pointer offsets. */
+typedef struct {
+    ZapStr *subject;
+    ZapStr *issuer;
+    void *san; /* ZapList of str */
+    ZapStr *not_before;
+    ZapStr *not_after;
+    ZapStr *serial;
+    int64_t version;
+} ZapPeerCert;
+
+static const int32_t zap_off_peercert[] = {
+    (int32_t)offsetof(ZapPeerCert, subject),    (int32_t)offsetof(ZapPeerCert, issuer),
+    (int32_t)offsetof(ZapPeerCert, san),        (int32_t)offsetof(ZapPeerCert, not_before),
+    (int32_t)offsetof(ZapPeerCert, not_after),  (int32_t)offsetof(ZapPeerCert, serial),
+};
+static const ZapTypeDesc zap_desc_peercert = {(int64_t)sizeof(ZapPeerCert), ZAP_TD_PRECISE, 6,
+                                              zap_off_peercert};
+
+/* tls.getpeercert(conn) -> (subject, issuer, subject_alt_name, not_before,
+ * not_after, serial_number, version) (#2019). Drives the lazy handshake first
+ * (#2010), rejects a plaintext/closed handle, and RAISES ValueError when the
+ * peer presented no certificate (a server that requested none, or an anonymous
+ * cipher) — CPython returns {} there, but a Zap tuple has no empty form, so the
+ * caller must guard (recorded in PYTHON_DIFFERENCES). */
+void *zap_tls_getpeercert(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "getpeercert");
+    zap_tls_require_handshake(t);
+    X509 *cert = SSL_get1_peer_certificate(t->ssl);
+    if (!cert) {
+        zap_tls_value_error("tls: getpeercert: no peer certificate");
+        return NULL;
+    }
+    /* Build the container first, NULL the traced fields, then fill each from a
+     * fresh allocation stored immediately — no park after (the ZapDatagram
+     * precise-Immix discipline). `cert` stays live until the last field. */
+    ZapPeerCert *pc = (ZapPeerCert *)zap_obj(&zap_desc_peercert);
+    pc->subject = NULL;
+    pc->issuer = NULL;
+    pc->san = NULL;
+    pc->not_before = NULL;
+    pc->not_after = NULL;
+    pc->serial = NULL;
+    pc->version = (int64_t)X509_get_version(cert) + 1; /* 0-based -> v1/v2/v3 */
+    pc->subject = (ZapStr *)zap_tls_name_str(X509_get_subject_name(cert));
+    pc->issuer = (ZapStr *)zap_tls_name_str(X509_get_issuer_name(cert));
+    pc->san = zap_tls_san_list(cert);
+    pc->not_before = (ZapStr *)zap_tls_asn1_time_str(X509_get0_notBefore(cert));
+    pc->not_after = (ZapStr *)zap_tls_asn1_time_str(X509_get0_notAfter(cert));
+    pc->serial = (ZapStr *)zap_tls_serial_str(cert);
+    X509_free(cert);
+    return pc;
+}
+void *zap_tls_pc_subject(void *p_) { return ((ZapPeerCert *)p_)->subject; }
+void *zap_tls_pc_issuer(void *p_) { return ((ZapPeerCert *)p_)->issuer; }
+void *zap_tls_pc_san(void *p_) { return ((ZapPeerCert *)p_)->san; }
+void *zap_tls_pc_not_before(void *p_) { return ((ZapPeerCert *)p_)->not_before; }
+void *zap_tls_pc_not_after(void *p_) { return ((ZapPeerCert *)p_)->not_after; }
+void *zap_tls_pc_serial(void *p_) { return ((ZapPeerCert *)p_)->serial; }
+int64_t zap_tls_pc_version(void *p_) { return ((ZapPeerCert *)p_)->version; }
+
+/* tls.getpeercert_der(conn) -> bytes (#2019, CPython binary_form=True): the
+ * peer certificate in DER. Empty bytes when the peer presented none (CPython
+ * returns None; Zap bytes has no None form — recorded). */
+void *zap_tls_getpeercert_der(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "getpeercert_der");
+    zap_tls_require_handshake(t);
+    X509 *cert = SSL_get1_peer_certificate(t->ssl);
+    if (!cert) {
+        return zap_str_new("", 0);
+    }
+    unsigned char *der = NULL;
+    int len = i2d_X509(cert, &der);
+    X509_free(cert);
+    if (len <= 0 || !der) {
+        if (der) {
+            OPENSSL_free(der);
+        }
+        zap_tls_ssl_panic("tls: getpeercert_der: DER encoding failed");
+        return NULL;
+    }
+    void *out = zap_str_new((const char *)der, (int64_t)len);
+    OPENSSL_free(der);
+    return out;
+}
+
+/* tls.version(conn) -> str (#2019): the negotiated protocol ("TLSv1.3"), or ""
+ * if no handshake has completed. */
+void *zap_tls_version(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "version");
+    zap_tls_require_handshake(t);
+    const char *v = SSL_get_version(t->ssl);
+    return zap_str_new(v ? v : "", v ? (int64_t)strlen(v) : 0);
+}
+
+/* tls.cipher(conn) -> (name, protocol, bits) (#2019). The cipher intermediate:
+ * two traced string fields + the scalar bit count. */
+typedef struct {
+    ZapStr *name;
+    ZapStr *protocol;
+    int64_t bits;
+} ZapCipher;
+static const int32_t zap_off_cipher[] = {
+    (int32_t)offsetof(ZapCipher, name),
+    (int32_t)offsetof(ZapCipher, protocol),
+};
+static const ZapTypeDesc zap_desc_cipher = {(int64_t)sizeof(ZapCipher), ZAP_TD_PRECISE, 2,
+                                            zap_off_cipher};
+void *zap_tls_cipher(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "cipher");
+    zap_tls_require_handshake(t);
+    const SSL_CIPHER *c = SSL_get_current_cipher(t->ssl);
+    const char *nm = c ? SSL_CIPHER_get_name(c) : "";
+    const char *pv = c ? SSL_CIPHER_get_version(c) : "";
+    int bits = 0;
+    if (c) {
+        (void)SSL_CIPHER_get_bits(c, &bits);
+    }
+    ZapCipher *out = (ZapCipher *)zap_obj(&zap_desc_cipher);
+    out->name = NULL;
+    out->protocol = NULL;
+    out->bits = (int64_t)bits;
+    out->name = (ZapStr *)zap_str_new(nm, (int64_t)strlen(nm));
+    out->protocol = (ZapStr *)zap_str_new(pv, (int64_t)strlen(pv));
+    return out;
+}
+void *zap_tls_cipher_name(void *c_) { return ((ZapCipher *)c_)->name; }
+void *zap_tls_cipher_protocol(void *c_) { return ((ZapCipher *)c_)->protocol; }
+int64_t zap_tls_cipher_bits(void *c_) { return ((ZapCipher *)c_)->bits; }
+
+/* tls.session_reused(conn) -> bool (#2019/#2406): whether this handshake reused
+ * a cached TLS session (an abbreviated handshake) rather than a full one. */
+int64_t zap_tls_session_reused(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "session_reused");
+    zap_tls_require_handshake(t);
+    return SSL_session_reused(t->ssl) ? 1 : 0;
+}
+
+/* tls.server_hostname(conn) -> str (#2019): the SNI name — on a client conn the
+ * name sent in the dial, on a server conn the name the client requested. ""
+ * when none (an IP-literal dial sends no SNI, or the client offered none). */
+void *zap_tls_server_hostname(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "server_hostname");
+    zap_tls_require_handshake(t);
+    const char *h = SSL_get_servername(t->ssl, TLSEXT_NAMETYPE_host_name);
+    return zap_str_new(h ? h : "", h ? (int64_t)strlen(h) : 0);
+}
+
+/* tls.get_verified_chain(conn) -> list[str] (#2019): the verified peer
+ * certificate chain as PEM strings, leaf first. Empty list on a connection
+ * where verification was off / no chain is retained. Mirrors get_ca_certs'
+ * PEM-list build. */
+void *zap_tls_get_verified_chain(void *conn_) {
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_tls(conn_);
+    zap_tls_require_open(t, "get_verified_chain");
+    zap_tls_require_handshake(t);
+    void *out = zap_list_new();
+    STACK_OF(X509) *chain = SSL_get0_verified_chain(t->ssl);
+    int n = chain ? sk_X509_num(chain) : 0;
+    for (int i = 0; i < n; i++) {
+        X509 *x = sk_X509_value(chain, i);
+        BIO *bio = BIO_new(BIO_s_mem());
+        if (!bio) {
+            continue;
+        }
+        if (x && PEM_write_bio_X509(bio, x) == 1) {
+            char *data = NULL;
+            long len = BIO_get_mem_data(bio, &data);
+            if (data && len > 0) {
+                zap_list_push_ptr(out, zap_str_new(data, (int64_t)len));
+            }
+        }
+        BIO_free(bio);
+    }
+    return out;
+}
+
+/* tls.DER_cert_to_PEM_cert(der) -> str (#2019): one DER certificate re-encoded
+ * as PEM text. ValueError on malformed DER. */
+void *zap_tls_der_to_pem(void *der_) {
+    const ZapStr *der = (const ZapStr *)der_;
+    const unsigned char *p = (const unsigned char *)der->data;
+    X509 *cert = d2i_X509(NULL, &p, (long)der->len);
+    if (!cert) {
+        zap_tls_value_error("tls: DER_cert_to_PEM_cert: invalid DER certificate");
+        return NULL;
+    }
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio || PEM_write_bio_X509(bio, cert) != 1) {
+        if (bio) {
+            BIO_free(bio);
+        }
+        X509_free(cert);
+        zap_tls_ssl_panic("tls: DER_cert_to_PEM_cert: PEM encoding failed");
+        return NULL;
+    }
+    char *data = NULL;
+    long len = BIO_get_mem_data(bio, &data);
+    void *out = (data && len > 0) ? zap_str_new(data, (int64_t)len) : zap_str_new("", 0);
+    BIO_free(bio);
+    X509_free(cert);
+    return out;
+}
+
+/* tls.PEM_cert_to_DER_cert(pem) -> bytes (#2019): the first certificate in a
+ * PEM string as DER. ValueError on a malformed/absent PEM certificate. */
+void *zap_tls_pem_to_der(void *pem_) {
+    const ZapStr *pem = (const ZapStr *)pem_;
+    BIO *bio = BIO_new_mem_buf(pem->data, (int)pem->len);
+    if (!bio) {
+        zap_net_panic("tls: out of memory");
+        return NULL;
+    }
+    X509 *cert = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    BIO_free(bio);
+    if (!cert) {
+        zap_tls_value_error("tls: PEM_cert_to_DER_cert: invalid PEM certificate");
+        return NULL;
+    }
+    unsigned char *der = NULL;
+    int len = i2d_X509(cert, &der);
+    X509_free(cert);
+    if (len <= 0 || !der) {
+        if (der) {
+            OPENSSL_free(der);
+        }
+        zap_tls_ssl_panic("tls: PEM_cert_to_DER_cert: DER encoding failed");
+        return NULL;
+    }
+    void *out = zap_str_new((const char *)der, (int64_t)len);
+    OPENSSL_free(der);
+    return out;
+}
+
+/* Days from the civil date to 1970-01-01 (Howard Hinnant's algorithm). Portable
+ * and timezone-free, so tls.cert_time_to_seconds needs no timegm (absent on
+ * Windows) / strptime. `m` is 1..12. */
+static int64_t zap_tls_days_from_civil(int64_t y, unsigned m, unsigned d) {
+    y -= (m <= 2);
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153u * (m + (m > 2 ? -3u : 9u)) + 2u) / 5u + d - 1u;
+    unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+/* tls.cert_time_to_seconds(s) -> int (#2019): parse a certificate time string
+ * ("Jan  1 00:00:00 2025 GMT", the getpeercert notBefore/notAfter form) to Unix
+ * seconds (UTC). ValueError on an unparseable string. */
+int64_t zap_tls_cert_time_to_seconds(void *s_) {
+    const ZapStr *s = (const ZapStr *)s_;
+    char buf[64];
+    if (s->len <= 0 || s->len >= (int64_t)sizeof buf) {
+        zap_tls_value_error("tls: cert_time_to_seconds: invalid time string");
+        return 0;
+    }
+    memcpy(buf, s->data, (size_t)s->len);
+    buf[s->len] = '\0';
+    char mon[8] = {0};
+    int day = 0, hh = 0, mm = 0, ss = 0, year = 0;
+    /* %3s %d absorbs the two-space single-digit-day padding OpenSSL emits. */
+    if (sscanf(buf, "%3s %d %d:%d:%d %d", mon, &day, &hh, &mm, &ss, &year) != 6) {
+        zap_tls_value_error("tls: cert_time_to_seconds: unparseable time string");
+        return 0;
+    }
+    static const char *months = "JanFebMarAprMayJunJulAugSepOctNovDec";
+    const char *pos = strstr(months, mon);
+    if (!pos || ((pos - months) % 3) != 0 || strlen(mon) != 3) {
+        zap_tls_value_error("tls: cert_time_to_seconds: unrecognized month");
+        return 0;
+    }
+    if (day < 1 || day > 31 || hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 60) {
+        zap_tls_value_error("tls: cert_time_to_seconds: time field out of range");
+        return 0;
+    }
+    unsigned month = (unsigned)((pos - months) / 3) + 1u;
+    int64_t days = zap_tls_days_from_civil(year, month, (unsigned)day);
+    return days * 86400 + (int64_t)hh * 3600 + (int64_t)mm * 60 + ss;
+}
+
+/* tls.get_server_certificate(host, port, timeout) -> str (#2019): dial
+ * host:port WITHOUT verification (this is a probe — like CPython's
+ * ssl.get_server_certificate, which does not verify) and return the server's
+ * leaf certificate as PEM. `timeout` ms (0 = none) bounds the connect +
+ * handshake. No GC handle is built across the dial's parks; the PEM string is
+ * the last allocation. */
+void *zap_tls_get_server_certificate(void *host_, int64_t port, int64_t timeout_ms) {
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    SSL_CTX *ctx = NULL;
+    int fd = -1;
+    void *pd = NULL;
+    SSL *ssl = zap_tls_dial_raw(host_, port, 0, deadline_ns, &ctx, &fd, &pd);
+    X509 *cert = SSL_get1_peer_certificate(ssl);
+    if (!cert) {
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_tls_ssl_panic("tls: get_server_certificate: server presented no certificate");
+        return NULL;
+    }
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio || PEM_write_bio_X509(bio, cert) != 1) {
+        if (bio) {
+            BIO_free(bio);
+        }
+        X509_free(cert);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        zap_sock_shutdown(fd, pd);
+        zap_tls_ssl_panic("tls: get_server_certificate: PEM encoding failed");
+        return NULL;
+    }
+    char *data = NULL;
+    long len = BIO_get_mem_data(bio, &data);
+    void *out = (data && len > 0) ? zap_str_new(data, (int64_t)len) : zap_str_new("", 0);
+    BIO_free(bio);
+    X509_free(cert);
+    SSL_free(ssl);
+    SSL_CTX_free(ctx);
+    zap_sock_shutdown(fd, pd);
+    return out;
+}
+
 /* Write all `len` bytes of `data` over `ssl`, parking on WANT_*. `data` is
  * caller-owned (GC-free) scratch that survives the parks. Returns 0 on success,
  * -1 on error. Shared by tls.send and the https client transport. */
@@ -3598,6 +4170,603 @@ void zap_tls_close(void *t_) {
         t->pd = NULL;
         t->fd = -1;
     }
+}
+
+/* Forward decl: the server-side handshake helper is defined with the TLS
+ * server surface further down, but wrap_socket (a server upgrade) is emitted
+ * here. */
+static SSL *zap_tls_server_handshake(int cfd, void *cpd, SSL_CTX *ctx);
+
+/* ================== #2026 connection upgrade (wrap_socket / unwrap) =========
+ * Upgrade an already-connected plaintext net.Socket to a tls.Conn in place (the
+ * STARTTLS / proxy-CONNECT / connect-one-name-verify-another pattern), and the
+ * reverse. The socket's fd/pd are pulled into the TLS handle and the old
+ * net.Socket is POISONED — its kind is flipped to ZAP_CONN_TLS so any later
+ * net.* use raises via the #1978 guard (zap_net_require_plain), and its fd is
+ * invalidated so the #2397 finalizer never closes the live descriptor. The
+ * socket's read/write timeouts carry over. wrap_socket takes a RAW net.Socket
+ * (no buffered net.reader), so there is no Zap-level plaintext buffer to carry
+ * into the TLS session; any bytes a net.reader already consumed off this socket
+ * would be stranded — do not wrap a socket whose reader buffered data. */
+
+/* Shared body of the client/server socket upgrade. Validates first (so a bad
+ * request leaves the socket untouched), THEN poisons the old handle and runs
+ * the handshake over the fd. `ext_ctx` is the caller's SSL_CTX (NULL only on
+ * the default client path); the new conn takes its own ref. `server_side`
+ * selects the server handshake (ext_ctx required). On a handshake failure the
+ * fd is torn down inside the helpers / here and the error raised. */
+static void *zap_tls_wrap_impl(void *sock_, SSL_CTX *ext_ctx, void *host_, int server_side,
+                               int64_t timeout_ms) {
+    zap_net_require_plain(sock_); /* must be a plaintext net.Socket, not a tls handle */
+    ZapSock *s = (ZapSock *)sock_;
+    if (!ZAP_FD_VALID(s->fd)) {
+        ZapException *exc = (ZapException *)zap_exception_new(
+            ZAP_EXC_OS_ERROR, zap_str_new("tls: wrap_socket on a closed socket",
+                                          sizeof("tls: wrap_socket on a closed socket") - 1));
+        exc->os_errno = EBADF;
+        zap_raise(exc);
+        return NULL;
+    }
+    /* Validate the request against the socket BEFORE consuming it. */
+    char hz[256];
+    int verify = 0;
+    if (server_side) {
+        if (!ext_ctx) {
+            zap_tls_value_error("tls: wrap_socket: a server upgrade requires a server context");
+            return NULL;
+        }
+        ZapTlsCfg *cfg = zap_tls_cfg(ext_ctx);
+        if (cfg && cfg->role != 1) {
+            zap_tls_value_error(
+                "tls: wrap_socket: server_side=True requires a server context "
+                "(build it with create_default_context(tls.PURPOSE_CLIENT_AUTH))");
+            return NULL;
+        }
+    } else {
+        const ZapStr *host = (const ZapStr *)host_;
+        if (ext_ctx) {
+            ZapTlsCfg *cfg = zap_tls_cfg(ext_ctx);
+            if (cfg && cfg->role == 1) {
+                zap_tls_value_error(
+                    "tls: wrap_socket: a client upgrade requires a client context "
+                    "(got a server context)");
+                return NULL;
+            }
+            /* Identity check applies only when a hostname is supplied; the chain
+             * verify mode lives on the context. */
+            verify = (cfg ? cfg->check_hostname : 1) && host->len > 0;
+        } else {
+            if (host->len <= 0) {
+                zap_tls_value_error(
+                    "tls: wrap_socket: a client upgrade needs server_hostname or ctx");
+                return NULL;
+            }
+            verify = 1; /* default client path: chain + hostname against server_hostname */
+        }
+        if (host->len > 0) {
+            if (host->len >= (int64_t)sizeof(hz) || memchr(host->data, '\0', (size_t)host->len)) {
+                zap_tls_value_error("tls: wrap_socket: invalid server_hostname");
+                return NULL;
+            }
+            memcpy(hz, host->data, (size_t)host->len);
+            hz[host->len] = '\0';
+        } else {
+            hz[0] = '\0';
+        }
+    }
+
+    int fd = (int)s->fd;
+    void *pd = s->pd;
+    int64_t rt = s->read_timeout_ms;
+    int64_t rd = s->read_deadline_ms;
+    int64_t tt = s->timeout_ms;
+    int64_t deadline_ns = timeout_ms > 0 ? zap_deadline_after_ms(timeout_ms) : 0;
+    /* Poison the old handle up front: the ZapTls below owns fd/pd now, and any
+     * net.* on the stale socket must raise rather than touch the raw TLS stream
+     * (#1978). Done before the handshake can park/raise so a failure path still
+     * leaves it poisoned (its fd handed on, never double-closed). */
+    s->kind = ZAP_CONN_TLS;
+    zap_sock_detach(s);
+
+    SSL *ssl;
+    SSL_CTX *conn_ctx;
+    if (server_side) {
+        SSL_CTX_up_ref(ext_ctx); /* the conn's own ref, released by tls.close_conn */
+        ssl = zap_tls_server_handshake(fd, pd, ext_ctx);
+        if (!ssl) {
+            SSL_CTX_free(ext_ctx); /* undo the up-ref for this failed conn */
+            zap_sock_shutdown(fd, pd);
+            zap_tls_ssl_panic("tls: wrap_socket: server handshake failed");
+            return NULL;
+        }
+        conn_ctx = ext_ctx;
+    } else {
+        /* Client handshake over the already-open fd, SNI/verify host = hz
+         * (reuses the proxy-tunnel path). Frees fd/pd + the ctx ref and raises
+         * on failure. */
+        conn_ctx = NULL;
+        ssl = zap_tls_handshake_over_fd(hz, fd, pd, verify, deadline_ns, ext_ctx, &conn_ctx);
+    }
+    ZapTls *t = (ZapTls *)zap_obj(&zap_desc_tls);
+    t->kind = ZAP_CONN_TLS; /* ATOMIC objects are not zeroed; init explicitly. */
+    t->fd = fd;
+    t->pd = pd;
+    t->read_timeout_ms = rt; /* #2026: carry the socket's timeouts across the upgrade */
+    t->read_deadline_ms = rd;
+    t->timeout_ms = tt;
+    t->ssl = ssl;
+    t->ctx = conn_ctx;
+    t->pending_accept = 0; /* wrap_socket handshakes eagerly (both sides) */
+    t->handshake_timeout_ms = 0;
+    zap_gc_register_finalizer(t, zap_tls_conn_finalize, NULL); /* #2012 */
+    return t;
+}
+
+/* tls.wrap_socket(sock, server_hostname, server_side, timeout) -> tls.Conn
+ * (#2026): the default-context upgrade (no caller context). A client upgrade
+ * verifies against the system trust store + `server_hostname`; `server_side` is
+ * rejected (a server upgrade needs a context). */
+void *zap_tls_wrap_socket(void *sock_, void *host_, int64_t server_side, int64_t timeout_ms) {
+    return zap_tls_wrap_impl(sock_, NULL, host_, (int)server_side, timeout_ms);
+}
+
+/* tls.wrap_socket(sock, ctx=, server_hostname=, server_side=, timeout=) ->
+ * tls.Conn (#2026): the upgrade over a caller-supplied context. A client
+ * context dials with its trust config; a server context (server_side=True)
+ * presents its cert/key. */
+void *zap_tls_wrap_socket_ctx(void *sock_, void *ctx_, void *host_, int64_t server_side,
+                              int64_t timeout_ms) {
+    ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
+    if (!c->ctx) {
+        zap_net_panic("tls: wrap_socket: context is not initialized");
+        return NULL;
+    }
+    return zap_tls_wrap_impl(sock_, c->ctx, host_, (int)server_side, timeout_ms);
+}
+
+/* tls.unwrap(conn) -> net.Socket (#2026): the reverse of wrap_socket. Sends a
+ * best-effort close_notify (non-parking — a single attempt, WANT ignored), then
+ * hands the SAME fd + netpoller desc back as a plaintext net.Socket, carrying
+ * the timeouts. The tls.Conn is POISONED (fd invalidated, SSL freed) so any
+ * later tls.* raises OSError(EBADF) via the closed-handle guard and its
+ * finalizer skips the handed-off fd. A deferred server handshake is completed
+ * first (so the TLS session is well-formed before teardown). */
+void *zap_tls_unwrap(void *conn_) {
+    zap_tls_require_tls(conn_); /* #1978: refuse a plain net handle */
+    ZapTls *t = (ZapTls *)conn_;
+    zap_tls_require_open(t, "unwrap");
+    zap_tls_require_handshake(t); /* #2010: finish a deferred handshake first */
+    int fd = t->fd;
+    void *pd = t->pd;
+    int64_t rt = t->read_timeout_ms;
+    int64_t rd = t->read_deadline_ms;
+    int64_t tt = t->timeout_ms;
+    if (t->ssl) {
+        ERR_clear_error(); /* #2009: empty the error queue before the op */
+        SSL_shutdown(t->ssl); /* best-effort close_notify; does not wait for the peer's */
+        SSL_free(t->ssl);     /* BIO_NOCLOSE: leaves the fd open for the net.Socket */
+        t->ssl = NULL;
+    }
+    if (t->ctx) {
+        SSL_CTX_free(t->ctx);
+        t->ctx = NULL;
+    }
+    /* Poison the tls handle: the fd is handed to the new ZapSock, so the #2012
+     * closed-handle guard raises on any later tls.* and the conn finalizer skips
+     * the now-invalid fd. */
+    t->fd = -1;
+    t->pd = NULL;
+    /* Build the plaintext socket over the SAME fd/pd (reuse the poller desc — do
+     * NOT re-register, which would open a second desc for one fd). */
+    ZapSock *sock = (ZapSock *)zap_obj(&zap_desc_sock);
+    sock->kind = ZAP_CONN_PLAIN; /* ATOMIC objects are not zeroed; init explicitly. */
+    sock->fd = (zap_fd_t)fd;
+    sock->pd = pd;
+    sock->read_timeout_ms = rt;
+    sock->read_deadline_ms = rd;
+    sock->family = AF_UNSPEC;
+    sock->ka_idle_ms = 0;
+    sock->ka_intvl_ms = 0;
+    sock->timeout_ms = tt;
+    zap_gc_register_finalizer(sock, zap_net_sock_finalize, NULL); /* #2397 */
+    return sock;
+}
+
+/* ================ #2026 wrap_bio / SSLObject (memory transport) =============
+ * TLS over a caller-driven transport instead of a socket fd: two in-memory BIOs
+ * carry the ciphertext (incoming = peer->us, outgoing = us->peer) and an SSL
+ * engine runs the handshake / records over them. The caller pumps the BIOs
+ * (membio_write the bytes it received off its transport, membio_read the bytes
+ * to send) and retries on tls.SSLWantReadError / tls.SSLWantWriteError. Mirrors
+ * CPython's ssl.MemoryBIO + SSLObject. There is no fd and no netpoller park: the
+ * engine never blocks, it signals "need more incoming / drain outgoing" by
+ * raising, so the caller drives the I/O. */
+
+/* A memory BIO buffer (tls.MemBio): a GC wrapper over an OpenSSL mem BIO. */
+typedef struct {
+    BIO *bio;
+} ZapMemBio;
+static void zap_tls_membio_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapMemBio *b = (ZapMemBio *)obj;
+    if (b->bio) {
+        BIO_free(b->bio); /* drops the wrapper's ref; SSL_set_bio up_ref'd its own */
+        b->bio = NULL;
+    }
+}
+static const ZapTypeDesc zap_desc_membio = {(int64_t)sizeof(ZapMemBio), ZAP_TD_ATOMIC, 0, NULL};
+
+/* A TLS engine over two memory BIOs (tls.SSLObject). */
+typedef struct {
+    SSL *ssl;
+    SSL_CTX *ctx;
+} ZapSSLObject;
+static void zap_tls_sslobject_finalize(void *obj, void *cd) {
+    (void)cd;
+    ZapSSLObject *o = (ZapSSLObject *)obj;
+    if (o->ssl) {
+        SSL_free(o->ssl); /* drops the SSL's ref on each BIO (the wrappers keep theirs) */
+        o->ssl = NULL;
+    }
+    if (o->ctx) {
+        SSL_CTX_free(o->ctx);
+        o->ctx = NULL;
+    }
+}
+static const ZapTypeDesc zap_desc_sslobject = {(int64_t)sizeof(ZapSSLObject), ZAP_TD_ATOMIC, 0,
+                                               NULL};
+
+/* The want-more signals: raised when the memory-BIO engine cannot progress
+ * until the caller feeds incoming ciphertext (read) or drains the outgoing
+ * ciphertext (write). Both ⊂ tls.SSLError. */
+static void zap_tls_want_read_raise(void) {
+    zap_raise((ZapException *)zap_exception_new(
+        ZAP_EXC_SSL_WANT_READ_ERROR,
+        zap_str_new("tls: want read (feed more incoming ciphertext, then retry)",
+                    sizeof("tls: want read (feed more incoming ciphertext, then retry)") - 1)));
+}
+static void zap_tls_want_write_raise(void) {
+    zap_raise((ZapException *)zap_exception_new(
+        ZAP_EXC_SSL_WANT_WRITE_ERROR,
+        zap_str_new("tls: want write (drain outgoing ciphertext, then retry)",
+                    sizeof("tls: want write (drain outgoing ciphertext, then retry)") - 1)));
+}
+
+/* A sane cap on a single membio_read / obj_read request so the `int` count
+ * passed to BIO_read / SSL_read never overflows. */
+#define ZAP_TLS_MEM_READ_CAP (1 << 30)
+
+/* tls.membio() -> tls.MemBio (#2026): a fresh in-memory BIO. Its empty-read
+ * behavior starts as "retry" (-1), so a read before any write signals want; a
+ * later membio_write_eof flips it to report EOF. */
+void *zap_tls_membio(void) {
+    BIO *bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        zap_net_panic("tls: membio: out of memory");
+        return NULL;
+    }
+    BIO_set_mem_eof_return(bio, -1); /* empty read => retry, not EOF, until write_eof */
+    ZapMemBio *b = (ZapMemBio *)zap_obj(&zap_desc_membio);
+    b->bio = bio;
+    zap_gc_register_finalizer(b, zap_tls_membio_finalize, NULL);
+    return b;
+}
+
+/* tls.membio_write(bio, data) -> int (#2026): append ciphertext/plaintext bytes
+ * to the BIO, returning the count written. */
+int64_t zap_tls_membio_write(void *b_, void *data_) {
+    ZapMemBio *b = (ZapMemBio *)b_;
+    if (!b->bio) {
+        zap_tls_value_error("tls: membio_write on a freed memory BIO");
+        return 0;
+    }
+    const ZapStr *data = (const ZapStr *)data_;
+    if (data->len <= 0) {
+        return 0;
+    }
+    if (data->len > ZAP_TLS_MEM_READ_CAP) {
+        zap_tls_value_error("tls: membio_write: chunk too large");
+        return 0;
+    }
+    int r = BIO_write(b->bio, data->data, (int)data->len);
+    if (r < 0) {
+        zap_tls_ssl_panic("tls: membio_write failed");
+        return 0;
+    }
+    return (int64_t)r;
+}
+
+/* tls.membio_read(bio, n) -> bytes (#2026): pull up to `n` bytes out of the BIO;
+ * empty bytes when it holds none. */
+void *zap_tls_membio_read(void *b_, int64_t n) {
+    ZapMemBio *b = (ZapMemBio *)b_;
+    if (!b->bio) {
+        zap_tls_value_error("tls: membio_read on a freed memory BIO");
+        return NULL;
+    }
+    if (n < 0) {
+        zap_tls_value_error("tls: membio_read: size must be non-negative");
+        return NULL;
+    }
+    if (n == 0) {
+        return zap_str_new("", 0);
+    }
+    if (n > ZAP_TLS_MEM_READ_CAP) {
+        n = ZAP_TLS_MEM_READ_CAP;
+    }
+    char *buf = (char *)malloc((size_t)n);
+    if (!buf) {
+        zap_net_panic("tls: out of memory");
+        return NULL;
+    }
+    int r = BIO_read(b->bio, buf, (int)n);
+    void *out = (r > 0) ? zap_str_new(buf, (int64_t)r) : zap_str_new("", 0);
+    free(buf);
+    return out;
+}
+
+/* tls.membio_pending(bio) -> int (#2026): bytes currently buffered. */
+int64_t zap_tls_membio_pending(void *b_) {
+    ZapMemBio *b = (ZapMemBio *)b_;
+    if (!b->bio) {
+        return 0;
+    }
+    return (int64_t)BIO_ctrl_pending(b->bio);
+}
+
+/* tls.membio_write_eof(bio) (#2026): signal no more data will be written, so a
+ * subsequent empty read reports EOF (0) rather than want-read. */
+void zap_tls_membio_write_eof(void *b_) {
+    ZapMemBio *b = (ZapMemBio *)b_;
+    if (!b->bio) {
+        return;
+    }
+    BIO_set_mem_eof_return(b->bio, 0);
+}
+
+/* tls.wrap_bio(incoming, outgoing, server_side, server_hostname, ctx) ->
+ * tls.SSLObject (#2026). Build a TLS engine whose read BIO is `incoming` and
+ * write BIO is `outgoing`. `ctx` (may be NULL) supplies the trust config; a
+ * server engine (server_side) requires a server context. A client engine with
+ * a server_hostname sends SNI and checks the peer identity. */
+void *zap_tls_wrap_bio(void *incoming_, void *outgoing_, void *ctx_, int64_t server_side,
+                       void *host_) {
+    ZapMemBio *incoming = (ZapMemBio *)incoming_;
+    ZapMemBio *outgoing = (ZapMemBio *)outgoing_;
+    if (!incoming->bio || !outgoing->bio) {
+        zap_tls_value_error("tls: wrap_bio: a memory BIO was already freed");
+        return NULL;
+    }
+    const ZapStr *host = (const ZapStr *)host_;
+    int check_host = 1; /* client hostname-identity toggle (default on) */
+    SSL_CTX *conn_ctx;
+    if (ctx_) {
+        ZapTlsCtx *c = (ZapTlsCtx *)ctx_;
+        if (!c->ctx) {
+            zap_net_panic("tls: wrap_bio: context is not initialized");
+            return NULL;
+        }
+        ZapTlsCfg *cfg = zap_tls_cfg(c->ctx);
+        if (server_side) {
+            if (cfg && cfg->role != 1) {
+                zap_tls_value_error(
+                    "tls: wrap_bio: server_side=True requires a server context");
+                return NULL;
+            }
+        } else if (cfg && cfg->role == 1) {
+            zap_tls_value_error("tls: wrap_bio: a client engine requires a client context");
+            return NULL;
+        }
+        check_host = cfg ? cfg->check_hostname : 1;
+        SSL_CTX_up_ref(c->ctx);
+        conn_ctx = c->ctx;
+    } else {
+        if (server_side) {
+            zap_tls_value_error("tls: wrap_bio: a server engine requires a context");
+            return NULL;
+        }
+        conn_ctx = SSL_CTX_new(TLS_client_method());
+        if (!conn_ctx) {
+            zap_net_panic("tls: SSL_CTX_new failed");
+            return NULL;
+        }
+        (void)SSL_CTX_set_min_proto_version(conn_ctx, TLS1_2_VERSION);
+        if (host->len > 0) {
+            SSL_CTX_set_default_verify_paths(conn_ctx);
+            SSL_CTX_set_verify(conn_ctx, SSL_VERIFY_PEER, NULL);
+            zap_tls_ctx_strict_verify(conn_ctx); /* #2015 strict defaults */
+        } else {
+            SSL_CTX_set_verify(conn_ctx, SSL_VERIFY_NONE, NULL);
+        }
+    }
+    SSL *ssl = SSL_new(conn_ctx);
+    if (!ssl) {
+        SSL_CTX_free(conn_ctx);
+        zap_net_panic("tls: SSL_new failed");
+        return NULL;
+    }
+    /* Both BIOs are shared with their MemBio wrappers, so up_ref before
+     * SSL_set_bio takes ownership — otherwise SSL_free and the wrapper finalizer
+     * would double-free them. */
+    BIO_up_ref(incoming->bio);
+    BIO_up_ref(outgoing->bio);
+    SSL_set_bio(ssl, incoming->bio, outgoing->bio); /* rbio = incoming, wbio = outgoing */
+    if (server_side) {
+        SSL_set_accept_state(ssl);
+    } else {
+        if (host->len > 0) {
+            char hz[256];
+            if (host->len >= (int64_t)sizeof(hz) ||
+                memchr(host->data, '\0', (size_t)host->len)) {
+                SSL_free(ssl);
+                SSL_CTX_free(conn_ctx);
+                zap_tls_value_error("tls: wrap_bio: invalid server_hostname");
+                return NULL;
+            }
+            memcpy(hz, host->data, (size_t)host->len);
+            hz[host->len] = '\0';
+            if (!zap_tls_set_identity(ssl, hz, check_host)) {
+                SSL_free(ssl);
+                SSL_CTX_free(conn_ctx);
+                zap_tls_value_error("tls: wrap_bio: failed to set certificate identity check");
+                return NULL;
+            }
+        }
+        SSL_set_connect_state(ssl);
+    }
+    ZapSSLObject *o = (ZapSSLObject *)zap_obj(&zap_desc_sslobject);
+    o->ssl = ssl;
+    o->ctx = conn_ctx;
+    zap_gc_register_finalizer(o, zap_tls_sslobject_finalize, NULL);
+    return o;
+}
+
+/* The no-context form the lowerer emits when wrap_bio is called without a ctx
+ * (avoids a null-pointer IR constant): a default client engine. */
+void *zap_tls_wrap_bio_default(void *incoming_, void *outgoing_, int64_t server_side,
+                               void *host_) {
+    return zap_tls_wrap_bio(incoming_, outgoing_, NULL, server_side, host_);
+}
+
+/* tls.obj_do_handshake(o) (#2026): drive the handshake one step. Raises
+ * SSLWantReadError / SSLWantWriteError until the caller has pumped enough
+ * ciphertext, SSLCertVerificationError on a verify failure, else SSLError. */
+void zap_tls_obj_do_handshake(void *o_) {
+    ZapSSLObject *o = (ZapSSLObject *)o_;
+    if (!o->ssl) {
+        zap_tls_value_error("tls: obj_do_handshake on a freed SSLObject");
+        return;
+    }
+    ERR_clear_error(); /* #2009 */
+    int r = SSL_do_handshake(o->ssl);
+    if (r == 1) {
+        return;
+    }
+    int e = SSL_get_error(o->ssl, r);
+    if (e == SSL_ERROR_WANT_READ) {
+        zap_tls_want_read_raise();
+        return;
+    }
+    if (e == SSL_ERROR_WANT_WRITE) {
+        zap_tls_want_write_raise();
+        return;
+    }
+    long vr = SSL_get_verify_result(o->ssl);
+    zap_tls_handshake_fail(vr, NULL); /* noreturn: CertVerification if vr != OK else SSLError */
+}
+
+/* tls.obj_read(o, n) -> bytes (#2026): up to `n` decrypted bytes. Empty bytes on
+ * a clean TLS close (ZERO_RETURN). Raises the want signals when more incoming
+ * ciphertext is needed / the outgoing side must be drained first. */
+void *zap_tls_obj_read(void *o_, int64_t n) {
+    ZapSSLObject *o = (ZapSSLObject *)o_;
+    if (!o->ssl) {
+        zap_tls_value_error("tls: obj_read on a freed SSLObject");
+        return NULL;
+    }
+    if (n < 0) {
+        zap_tls_value_error("tls: obj_read: size must be non-negative");
+        return NULL;
+    }
+    if (n == 0) {
+        return zap_str_new("", 0);
+    }
+    if (n > ZAP_TLS_MEM_READ_CAP) {
+        n = ZAP_TLS_MEM_READ_CAP;
+    }
+    char *buf = (char *)malloc((size_t)n);
+    if (!buf) {
+        zap_net_panic("tls: out of memory");
+        return NULL;
+    }
+    ERR_clear_error(); /* #2009 */
+    int r = SSL_read(o->ssl, buf, (int)n);
+    if (r > 0) {
+        void *out = zap_str_new(buf, (int64_t)r);
+        free(buf);
+        return out;
+    }
+    free(buf);
+    int e = SSL_get_error(o->ssl, r);
+    if (e == SSL_ERROR_ZERO_RETURN) {
+        return zap_str_new("", 0); /* peer sent close_notify: clean EOF */
+    }
+    if (e == SSL_ERROR_WANT_READ) {
+        zap_tls_want_read_raise();
+        return NULL;
+    }
+    if (e == SSL_ERROR_WANT_WRITE) {
+        zap_tls_want_write_raise();
+        return NULL;
+    }
+    zap_tls_ssl_panic("tls: obj_read failed");
+    return NULL;
+}
+
+/* tls.obj_write(o, data) -> int (#2026): encrypt `data`, returning the count
+ * accepted. Raises the want signals when the engine must first drain / be fed. */
+int64_t zap_tls_obj_write(void *o_, void *data_) {
+    ZapSSLObject *o = (ZapSSLObject *)o_;
+    if (!o->ssl) {
+        zap_tls_value_error("tls: obj_write on a freed SSLObject");
+        return 0;
+    }
+    const ZapStr *data = (const ZapStr *)data_;
+    if (data->len <= 0) {
+        return 0;
+    }
+    size_t len = (size_t)data->len;
+    if (len > ZAP_TLS_MEM_READ_CAP) {
+        len = ZAP_TLS_MEM_READ_CAP; /* one SSL_write call; caller loops for the rest */
+    }
+    ERR_clear_error(); /* #2009 */
+    int r = SSL_write(o->ssl, data->data, (int)len);
+    if (r > 0) {
+        return (int64_t)r;
+    }
+    int e = SSL_get_error(o->ssl, r);
+    if (e == SSL_ERROR_WANT_READ) {
+        zap_tls_want_read_raise();
+        return 0;
+    }
+    if (e == SSL_ERROR_WANT_WRITE) {
+        zap_tls_want_write_raise();
+        return 0;
+    }
+    zap_tls_ssl_panic("tls: obj_write failed");
+    return 0;
+}
+
+/* tls.obj_unwrap(o) (#2026): begin / continue the TLS shutdown. Returns once the
+ * bidirectional close_notify exchange is complete; raises SSLWantReadError while
+ * the peer's close_notify is still outstanding (the caller pumps and retries). */
+void zap_tls_obj_unwrap(void *o_) {
+    ZapSSLObject *o = (ZapSSLObject *)o_;
+    if (!o->ssl) {
+        zap_tls_value_error("tls: obj_unwrap on a freed SSLObject");
+        return;
+    }
+    ERR_clear_error(); /* #2009 */
+    int r = SSL_shutdown(o->ssl);
+    if (r == 1) {
+        return; /* bidirectional shutdown complete */
+    }
+    if (r == 0) {
+        /* our close_notify is queued in the outgoing BIO; the peer's has not
+         * been seen yet — drain + feed, then retry. */
+        zap_tls_want_read_raise();
+        return;
+    }
+    int e = SSL_get_error(o->ssl, r);
+    if (e == SSL_ERROR_WANT_READ) {
+        zap_tls_want_read_raise();
+        return;
+    }
+    if (e == SSL_ERROR_WANT_WRITE) {
+        zap_tls_want_write_raise();
+        return;
+    }
+    zap_tls_ssl_panic("tls: obj_unwrap failed");
 }
 
 /* ---- public TLS server (ticket #488, D-0093) ------------------------------ *
