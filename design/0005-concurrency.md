@@ -393,6 +393,10 @@ coroutine:
   wakes a wait in its own body — not only the coroutine's spawn scope (I#1398).
   Only a sleep on a native thread (`main`) keeps the blocking, non-cancellable
   path (nothing to free, nothing to cancel);
+- blocking synchronization calls on mutexes, reentrant mutexes, WaitGroups,
+  Once, events, semaphores and conditions, and `threading.Thread.join`. Timed
+  waits observe both their own timeout and the scope deadline. A cancelled
+  condition wait reacquires its lock at the original depth before unwinding;
 - entering or leaving a nested `scope:`;
 - an explicit `checkpoint()` call in long CPU-bound loops.
 

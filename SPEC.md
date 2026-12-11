@@ -1409,7 +1409,7 @@ spawn detached metrics_flusher()  # daemon: opts out of all scopes (D-0044)
   **nonnegative integer number of milliseconds** — no unit suffix and no `Duration`
   type (`_` digit separators are allowed, e.g. `timeout=30_000`); a negative value
   raises `ValueError`, and zero cancels immediately. At expiry, cancellation reaches
-  owned children (including nested scopes and parked channel operations);
+  owned children (including nested scopes and parked channel and synchronization waits);
   `finally`/`with` run and the scope awaits them. After draining, the scope raises
   **`ScopeTimeout`** to its caller — an `Exception` subtype carrying the deadline and
   the complete set of coroutines still outstanding at the deadline (each by name and

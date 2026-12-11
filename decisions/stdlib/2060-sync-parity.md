@@ -36,3 +36,12 @@ or is cancelled, the exception propagates and another caller can retry.
 `once_begin` rejects recursion. Only the successful caller of `once_begin`
 may call `once_end` or `once_abort`. Use `once_abort` on failure when using
 this manual pair. Both operations wake waiting callers.
+
+## Cancellable waits (#2062)
+
+Blocking mutex acquisition is cancellable, as in Python's asyncio primitives.
+All blocking sync operations and thread joins register against the innermost
+lexical scope. An enclosing scope can also wake them. A handoff, timeout and
+cancellation compete to complete the same waiter. When cancellation wins,
+the waiter cannot consume ownership or a permit. Condition waits reacquire
+their lock at the saved recursion depth before propagating cancellation.

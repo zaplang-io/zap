@@ -67,7 +67,10 @@ void *zap_mutex_new(void) {
     return m;
 }
 
-void zap_mutex_lock(void *mp) {
+static void mutex_lock(void *mp, int cancellable) {
+    if (cancellable) {
+        zap_check_cancel();
+    }
     ZapMutex *m = (ZapMutex *)mp;
     void *self = thr_self_id();
     zap_np_lock(&m->mu);
@@ -81,14 +84,13 @@ void zap_mutex_lock(void *mp) {
         zap_race_mutex_acquire(mp);
         return;
     }
-    /* Contended: enqueue and park. On wake the lock has been handed to us
-     * directly (see `zap_mutex_unlock`); `copark` releases `m->mu`. */
-    Waiter w = {.val = (uint64_t)(uintptr_t)self};
-    q_push(&m->wq_head, &m->wq_tail, &w);
-    copark(&m->mu, &w);
-    /* Woken with ownership (direct handoff): acquire the lock's clock now. */
-    zap_race_mutex_acquire(mp);
+    if (threading_wait_ready(threading_park(&m->mu, &m->wq_head, &m->wq_tail,
+                                            -1.0, self, cancellable))) {
+        zap_race_mutex_acquire(mp);
+    }
 }
+
+void zap_mutex_lock(void *mp) { mutex_lock(mp, 1); }
 
 /* Try to acquire without blocking: 1 on success, 0 if already held. */
 int64_t zap_mutex_trylock(void *mp) {
@@ -175,8 +177,8 @@ void zap_waitgroup_add(void *wp, int64_t n) {
     if (w->count == 0) {
         /* Release every waiter; each returns from its `copark`. */
         Waiter *x;
-        while ((x = q_pop(&w->wq_head, &w->wq_tail)) != NULL) {
-            coready(x);
+        while ((x = threading_q_pop(&w->wq_head, &w->wq_tail)) != NULL) {
+            threading_coready(x);
         }
     }
     zap_np_unlock(&w->mu);
@@ -185,6 +187,7 @@ void zap_waitgroup_add(void *wp, int64_t n) {
 void zap_waitgroup_done(void *wp) { zap_waitgroup_add(wp, -1); }
 
 void zap_waitgroup_wait(void *wp) {
+    zap_check_cancel();
     ZapWaitGroup *w = (ZapWaitGroup *)wp;
     zap_np_lock(&w->mu);
     if (w->count == 0) {
@@ -194,13 +197,9 @@ void zap_waitgroup_wait(void *wp) {
         zap_race_wg_acquire(wp);
         return;
     }
-    Waiter x;
-    x.g = NULL;
-    q_push(&w->wq_head, &w->wq_tail, &x);
-    copark(&w->mu, &x); /* releases `w->mu`; woken when count hits 0 */
-    /* --race: woken (counter reached 0) — acquire the group's clock, ordering
-     * this waiter after every `done()` (#679). */
-    zap_race_wg_acquire(wp);
+    if (threading_wait_ready(threading_park(&w->mu, &w->wq_head, &w->wq_tail, -1.0, NULL, 1))) {
+        zap_race_wg_acquire(wp);
+    }
 }
 
 /* ---- Once: publish a successful initializer once, retry after failure. ----
@@ -225,6 +224,7 @@ void *zap_once_new(void) {
 }
 
 int64_t zap_once_begin(void *op) {
+    zap_check_cancel();
     ZapOnce *o = (ZapOnce *)op;
     void *self = thr_self_id();
     for (;;) {
@@ -245,9 +245,10 @@ int64_t zap_once_begin(void *op) {
             zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(message, sizeof message - 1));
             return 0;
         }
-        Waiter w = {0};
-        q_push(&o->wq_head, &o->wq_tail, &w);
-        copark(&o->mu, &w);
+        if (!threading_wait_ready(threading_park(&o->mu, &o->wq_head, &o->wq_tail, -1.0, NULL, 1))) {
+            return 0;
+        }
+        zap_check_cancel();
     }
 }
 
@@ -263,8 +264,8 @@ static void once_finish(ZapOnce *o, int success) {
     o->done = success;
     o->owner = NULL;
     Waiter *w;
-    while ((w = q_pop(&o->wq_head, &o->wq_tail)) != NULL) {
-        coready(w);
+    while ((w = threading_q_pop(&o->wq_head, &o->wq_tail)) != NULL) {
+        threading_coready(w);
     }
     zap_np_unlock(&o->mu);
 }

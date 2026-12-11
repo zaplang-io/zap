@@ -67,3 +67,77 @@ def check_waitgroup_and_once():
 
 def main():
     check_waitgroup_and_once()
+    check_cancelled_waits()
+
+def check_cancelled_wait(int64 which, Atomic[int64] cancelled):
+    auto mutex = sync.mutex()
+    auto wg = sync.waitgroup()
+    auto event = sync.event()
+    auto sem = sync.semaphore(0)
+    auto cond = sync.condition()
+    sync.lock(mutex)
+    sync.add(wg, 1)
+    sync.cond_acquire(cond)
+    sync.cond_acquire(cond)
+    try:
+        scope(timeout=30, grace=3000):
+            if which == 0:
+                sync.lock(mutex)
+            elif which == 1:
+                sync.wait(wg)
+            elif which == 2:
+                sync.event_wait(event)
+            elif which == 3:
+                sync.sem_acquire_timeout(sem, 60)
+            elif which == 4:
+                sync.cond_wait(cond)
+            else:
+                sync.event_wait_timeout(event, 60)
+            raise RuntimeError("wait returned without cancellation")
+    except ScopeTimeout:
+        cancelled.add(1)
+    finally:
+        # Condition.wait must restore both levels before unwinding.
+        sync.cond_release(cond)
+        sync.cond_release(cond)
+        sync.unlock(mutex)
+        sync.done(wg)
+    if not sync.trylock(mutex):
+        raise RuntimeError("a cancelled waiter kept the lock")
+    sync.unlock(mutex)
+    sync.sem_release(sem)
+    if not sync.sem_acquire_timeout(sem, 0):
+        raise RuntimeError("a cancelled waiter consumed a permit")
+    sync.event_set(event)
+    sync.event_wait(event)
+
+def cancelled_sibling(sync.Event event, sync.Event ready, Atomic[int64] cleaned):
+    try:
+        sync.event_set(ready)
+        sync.event_wait(event)
+    finally:
+        cleaned.add(1)
+
+def fail_sibling(sync.Event ready):
+    sync.event_wait(ready)
+    raise ValueError("sibling failed")
+
+def check_cancelled_waits():
+    auto cancelled = Atomic[int64](0)
+    scope:
+        for which in range(6):
+            spawn check_cancelled_wait(which, cancelled)
+    if cancelled.load() != 6:
+        raise RuntimeError("deadline failed to cancel a synchronization wait")
+
+    auto ready = sync.event()
+    auto cleaned = Atomic[int64](0)
+    try:
+        scope:
+            spawn cancelled_sibling(sync.event(), ready, cleaned)
+            spawn fail_sibling(ready)
+    except ValueError:
+        pass
+    if cleaned.load() != 1:
+        raise RuntimeError("sibling failure did not unwind the parked waiter")
+    print("Cancellation")

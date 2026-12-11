@@ -70,7 +70,7 @@ fn lower(
             handle_type(lowerer, "SyncMutex")?,
             false,
         ),
-        "lock" => call_void(lowerer, "zap_mutex_lock", a, false),
+        "lock" => call_void(lowerer, "zap_mutex_lock", a, true),
         "unlock" => call_void(lowerer, "zap_mutex_unlock", a, false),
         "trylock" => call_bool(lowerer, "zap_mutex_trylock", a),
         // WaitGroup
@@ -85,7 +85,7 @@ fn lower(
         // runtime (#1566), so `add`/`done` must lower through an unwind edge.
         "add" => call_void(lowerer, "zap_waitgroup_add", a, true),
         "done" => call_void(lowerer, "zap_waitgroup_done", a, true),
-        "wait" => call_void(lowerer, "zap_waitgroup_wait", a, false),
+        "wait" => call_void(lowerer, "zap_waitgroup_wait", a, true),
         // Once
         "once" => call_ret(
             lowerer,
@@ -107,7 +107,7 @@ fn lower(
             handle_type(lowerer, "SyncRLock")?,
             false,
         ),
-        "rlock_lock" => call_void(lowerer, "zap_rlock_lock", a, false),
+        "rlock_lock" => call_void(lowerer, "zap_rlock_lock", a, true),
         // Releasing an un-acquired RLock raises a catchable exception (#1566).
         "rlock_unlock" => call_void(lowerer, "zap_rlock_unlock", a, true),
         "rlock_trylock" => call_bool(lowerer, "zap_rlock_trylock", a),
@@ -122,7 +122,7 @@ fn lower(
         "event_set" => call_void(lowerer, "zap_event_set", a, false),
         "event_clear" => call_void(lowerer, "zap_event_clear", a, false),
         "event_is_set" => call_bool(lowerer, "zap_event_is_set", a),
-        "event_wait" => call_void(lowerer, "zap_event_wait", a, false),
+        "event_wait" => call_void(lowerer, "zap_event_wait", a, true),
         "event_wait_timeout" => call_bool_throwing(lowerer, "zap_event_wait_timeout", a),
         // Semaphore (I#175).
         "semaphore" => call_ret(
@@ -132,7 +132,7 @@ fn lower(
             handle_type(lowerer, "SyncSemaphore")?,
             true,
         ),
-        "sem_acquire" => call_void(lowerer, "zap_sem_acquire", a, false),
+        "sem_acquire" => call_void(lowerer, "zap_sem_acquire", a, true),
         "sem_acquire_timeout" => call_bool_throwing(lowerer, "zap_sem_acquire_timeout", a),
         "sem_release" => call_void(lowerer, "zap_sem_release", a, true),
         // Condition (I#175).
@@ -143,7 +143,7 @@ fn lower(
             handle_type(lowerer, "SyncCondition")?,
             false,
         ),
-        "cond_acquire" => call_void(lowerer, "zap_cond_acquire", a, false),
+        "cond_acquire" => call_void(lowerer, "zap_cond_acquire", a, true),
         "cond_release" => call_void(lowerer, "zap_cond_release", a, true),
         "cond_wait" => call_void(lowerer, "zap_cond_wait", a, true),
         "cond_notify" => call_void(lowerer, "zap_cond_notify", a, true),
