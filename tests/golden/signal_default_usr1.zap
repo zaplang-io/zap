@@ -7,8 +7,12 @@
 # present), making the test deterministic. The harness checks that stderr
 # contains the handler's banner (signal_default_usr1.stderr).
 
+import signal
+
 def main() -> int64:
     exercise_subscriptions()
+    signal.signal(Signal.SIGUSR1, signal.SIG_IGN)
+    signal.signal(Signal.SIGUSR1, signal.SIG_DFL)
     __raise_signal(10)
     __signal_drain()
     print("usr1 default ran")

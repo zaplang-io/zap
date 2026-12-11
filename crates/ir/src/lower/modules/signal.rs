@@ -2,7 +2,7 @@
 
 use zapc_syntax::{ast, parser::signal_number};
 
-use super::support::call_ret;
+use super::support::{build_pair, call_bool, call_ret, call_void};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{FnLower, LowerError};
@@ -20,8 +20,15 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 };
 
 fn constant(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
-    if name == "NSIG" {
-        return Some((lowerer.iconst(Ty::I64, 65), Ty::I64));
+    let number = match name {
+        "NSIG" => Some(65),
+        "ITIMER_REAL" => Some(0),
+        "ITIMER_VIRTUAL" => Some(1),
+        "ITIMER_PROF" => Some(2),
+        _ => None,
+    };
+    if let Some(number) = number {
+        return Some((lowerer.iconst(Ty::I64, number), Ty::I64));
     }
     if let Some(number) = signal_number(name) {
         let ty = Ty::Enum(lowerer.ctx.enums.get("Signal")?.enum_id);
@@ -51,8 +58,60 @@ fn lower(
     let disposition = Ty::Struct(lowerer.ctx.ids[DISPOSITION]);
     if method == "stop" {
         let (ch, _) = lowerer.expr(&args[0].value)?;
-        let (stopped, _) = call_ret(lowerer, "zap_signal_stop", vec![ch], Ty::I64, false);
-        return Ok(Some((lowerer.coerce(stopped, Ty::I64, Ty::I1), Ty::I1)));
+        return Ok(Some(call_bool(lowerer, "zap_signal_stop", vec![ch])));
+    }
+    if matches!(method, "setitimer" | "getitimer") {
+        let (which, ty) = lowerer.expr(&args[0].value)?;
+        let which = lowerer.coerce(which, ty, Ty::I64);
+        let timer = if method == "setitimer" {
+            let (delay, ty) = lowerer.expr(&args[1].value)?;
+            let delay = lowerer.coerce(delay, ty, Ty::F64);
+            let interval = if let Some(arg) = args.get(2) {
+                let (value, ty) = lowerer.expr(&arg.value)?;
+                lowerer.coerce(value, ty, Ty::F64)
+            } else {
+                let zero = lowerer.iconst(Ty::I64, 0);
+                lowerer.coerce(zero, Ty::I64, Ty::F64)
+            };
+            call_ret(
+                lowerer,
+                "zap_signal_setitimer",
+                vec![which, delay, interval],
+                Ty::Ptr,
+                true,
+            )
+            .0
+        } else {
+            call_ret(lowerer, "zap_signal_getitimer", vec![which], Ty::Ptr, true).0
+        };
+        let delay_index = lowerer.iconst(Ty::I64, 0);
+        let interval_index = lowerer.iconst(Ty::I64, 1);
+        let delay = call_ret(
+            lowerer,
+            "zap_signal_timer_part",
+            vec![timer, delay_index],
+            Ty::F64,
+            false,
+        )
+        .0;
+        let interval = call_ret(
+            lowerer,
+            "zap_signal_timer_part",
+            vec![timer, interval_index],
+            Ty::F64,
+            false,
+        )
+        .0;
+        return Ok(Some(build_pair(lowerer, delay, Ty::F64, interval, Ty::F64)));
+    }
+    if method == "raise_signal" || method == "alarm" {
+        let (value, ty) = lowerer.expr(&args[0].value)?;
+        let value = lowerer.coerce(value, ty, Ty::I64);
+        return Ok(Some(if method == "raise_signal" {
+            call_void(lowerer, "zap_signal_send", vec![value], true)
+        } else {
+            call_ret(lowerer, "zap_signal_alarm", vec![value], Ty::I64, true)
+        }));
     }
     let Some(signal) = lowerer.ctx.enums.get("Signal") else {
         return Ok(None);

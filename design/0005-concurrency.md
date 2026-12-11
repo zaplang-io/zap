@@ -711,7 +711,9 @@ re-queued when the fd is ready.
 
 ### Signals (as built — ticket #77, D-0058)
 
-First-class Unix signals, built on the scheduler + netpoller. The capability
+Native signals use the scheduler for coroutine delivery. The
+[signal parity decision](../decisions/stdlib/2083-signal-parity.md) specifies
+registration, portability, and timers. The capability
 ships in every binary and wires up lazily; the mechanism:
 
 - **Dedicated signal thread and self-pipe.** An async-signal-safe handler writes
@@ -742,9 +744,9 @@ ships in every binary and wires up lazily; the mechanism:
   the program that embeds them.
   Generalizing `cancel_on` beyond signals (channel / cancellation-token triggers)
   is deferred — tracked as `zaplang-io/zap#492`.
-- **`Signal` is a compiler-known tier-1 enum** whose variant discriminants ARE the
-  Unix signal numbers (so the runtime ABI speaks raw numbers); `SIGKILL`/`SIGSTOP`
-  are excluded (uncatchable).
+- **`Signal` is a compiler-known tier-1 enum.** Its discriminants stay stable
+  across platforms. The runtime maps signals to native numbers.
+  `SIGKILL` and `SIGSTOP` are values and cannot be subscribed.
 - **Default diagnostic handlers** (ON by default, opt out at build with
   `-DZAP_NO_DEFAULT_SIGNALS`, user-overridable): `SIGQUIT` -> coroutine stacks +
   runtime/scheduler summary; `SIGUSR1` -> force a GC + print memory stats. Both

@@ -1162,6 +1162,7 @@ const BUILTINS: &[&str] = &[
     "ConnectionRefusedError",
     "ConnectionResetError",
     "gaierror",
+    "ItimerError",
     "NullReferenceError",
     "RegexError",
     "AttributeError",
@@ -1240,6 +1241,8 @@ fn is_os_error_type(name: &str) -> bool {
             | "ConnectionRefusedError"
             | "ConnectionResetError"
             | "gaierror"
+            | "ItimerError"
+            | "signal.ItimerError"
             // #2014: the TLS error subtree is ⊂ OSError (CPython ssl.SSLError ⊂
             // OSError), so `except OSError` catches it and the `$os_error$`
             // marker enables `e.errno` / `e.strerror`.
@@ -1298,6 +1301,8 @@ fn is_exception_type(name: &str) -> bool {
             | "ConnectionRefusedError"
             | "ConnectionResetError"
             | "gaierror"
+            | "ItimerError"
+            | "signal.ItimerError"
             | "NullReferenceError"
             | "RegexError"
             | "AttributeError"

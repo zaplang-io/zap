@@ -19,7 +19,7 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
     name: "signal",
     const_ty: |name| match name {
         "SIG_DFL" | "SIG_IGN" => Some(disposition()),
-        "NSIG" => Some(Ty::Int64),
+        "NSIG" | "ITIMER_REAL" | "ITIMER_VIRTUAL" | "ITIMER_PROF" => Some(Ty::Int64),
         _ if signal_number(name).is_some() => Some(signal()),
         _ => None,
     },
@@ -65,34 +65,50 @@ pub(crate) fn check_subscription(checker: &mut Checker, expr: &Expr) {
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     let channel = Ty::Chan(Box::new(signal()));
-    let (arity, result) = match method {
-        "valid_signals" => (0, Ty::Set(Box::new(signal()))),
-        "strsignal" => (1, Ty::Str),
-        "Signals" => (1, signal()),
-        "notify" => (1, channel.clone()),
-        "stop" => (1, Ty::Bool),
-        "getsignal" => (1, disposition()),
-        "signal" => (2, disposition()),
+    let (min, max, result) = match method {
+        "valid_signals" => (0, 0, Ty::Set(Box::new(signal()))),
+        "strsignal" => (1, 1, Ty::Str),
+        "Signals" => (1, 1, signal()),
+        "notify" => (1, 1, channel.clone()),
+        "stop" => (1, 1, Ty::Bool),
+        "getsignal" => (1, 1, disposition()),
+        "signal" => (2, 2, disposition()),
+        "raise_signal" => (1, 1, Ty::Unit),
+        "alarm" => (1, 1, Ty::Int64),
+        "setitimer" => (2, 3, Ty::Tuple(vec![Ty::Float64, Ty::Float64])),
+        "getitimer" => (1, 1, Ty::Tuple(vec![Ty::Float64, Ty::Float64])),
         _ => return None,
     };
-    if args.len() != arity || (method != "notify" && args.iter().any(|arg| arg.name.is_some())) {
+    if !(min..=max).contains(&args.len())
+        || (method != "notify" && args.iter().any(|arg| arg.name.is_some()))
+    {
         checker.error(
             ErrorCode::ZAP4025,
-            format!("signal.{method} takes {arity} positional argument(s)"),
+            format!("invalid positional arguments for signal.{method}"),
             span,
         );
         return Some(result);
     }
     if method == "stop" {
         expect(checker, &args[0], channel);
-    } else if method == "Signals" {
+    } else if matches!(method, "Signals" | "alarm" | "setitimer" | "getitimer") {
         let actual = checker.infer(&args[0].value);
         if !actual.is_int() && actual != Ty::Unknown {
             checker.error(
                 ErrorCode::ZAP4024,
-                "signal.Signals expects an integer",
+                format!("signal.{method} expects an integer first argument"),
                 expr_span(&args[0].value),
             );
+        }
+        for arg in &args[1..] {
+            let ty = checker.infer(&arg.value);
+            if (!ty.is_numeric() || matches!(ty, Ty::Complex)) && ty != Ty::Unknown {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    "timer duration must be real",
+                    expr_span(&arg.value),
+                );
+            }
         }
     } else if method != "valid_signals" {
         expect(checker, &args[0], signal());

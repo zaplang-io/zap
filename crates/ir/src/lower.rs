@@ -23405,6 +23405,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "tls.SSLError" => 40,
         "tls.SSLCertVerificationError" => 41,
         "tls.SSLEOFError" => 42,
+        "ItimerError" | "signal.ItimerError" => 43,
         _ => return None,
     })
 }

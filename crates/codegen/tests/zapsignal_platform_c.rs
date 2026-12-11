@@ -14,6 +14,7 @@ fn signal_platform_c_unit_test() {
     let compile = Command::new(compiler)
         .args(["-std=c11", "-O1", "-Wall", "-Wextra", "-Werror"])
         .arg(src)
+        .arg("-lm")
         .arg("-o")
         .arg(&bin)
         .output()

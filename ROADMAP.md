@@ -122,6 +122,10 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 
 ## Phase 5 — Hardening & tooling
 
+- Signal parity (#2083) defines portable signal values, process dispositions,
+  typed notifications, and POSIX timers. See the
+  [signal decision](decisions/stdlib/2083-signal-parity.md).
+
 - Precise GC (Immix-style) replacing Boehm. GC north star — concurrent +
   generational "Immix++" with FFI pinning — is `D-0127` /
   [`docs/design/gc-immixpp.md`](docs/design/gc-immixpp.md) (epic #714; Phase-2

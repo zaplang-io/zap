@@ -472,7 +472,13 @@ fn modf(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerEr
         func: "zap_math_modf_ipart".to_string(),
         args: vec![x],
     });
-    Ok(build_pair(lowerer, frac, Ty::F64, ipart, Ty::F64))
+    Ok(super::support::build_pair(
+        lowerer,
+        frac,
+        Ty::F64,
+        ipart,
+        Ty::F64,
+    ))
 }
 
 /// `frexp(x)` -> `(mantissa, exponent)` as a `(float64, int)` tuple.
@@ -490,27 +496,13 @@ fn frexp(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerE
         func: "zap_math_frexp_exp".to_string(),
         args: vec![x],
     });
-    Ok(build_pair(lowerer, mant, Ty::F64, exp, Ty::I64))
-}
-
-/// Assemble a two-field tuple value `(a: at, b: bt)`.
-fn build_pair(lowerer: &mut FnLower, a: Value, at: Ty, b: Value, bt: Ty) -> (Value, Ty) {
-    let sid = lowerer.ctx.tuples.borrow_mut().intern(vec![at, bt]);
-    let dest = lowerer.new_value(Ty::Struct(sid));
-    lowerer.emit(Inst::StructNew { dest, sid });
-    lowerer.emit(Inst::FieldSet {
-        base: dest,
-        sid,
-        idx: 0,
-        val: a,
-    });
-    lowerer.emit(Inst::FieldSet {
-        base: dest,
-        sid,
-        idx: 1,
-        val: b,
-    });
-    (dest, Ty::Struct(sid))
+    Ok(super::support::build_pair(
+        lowerer,
+        mant,
+        Ty::F64,
+        exp,
+        Ty::I64,
+    ))
 }
 
 /// Materialise an arbitrary iterable argument into a fresh `list[f64]`, coercing

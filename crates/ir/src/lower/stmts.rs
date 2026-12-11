@@ -819,9 +819,10 @@ impl<'a> FnLower<'a> {
     /// parent's in-flight exception (rule 4; the parent's failure wins over the
     /// children's, which are cancelled).
     fn lower_scope(&mut self, opts: &[ast::Arg], body: &ast::Block) -> Result<(), LowerError> {
-        let cancel_option = opts
-            .iter()
-            .find(|option| option.name.as_deref() == Some("cancel_on"));
+        let cancel_option = opts.iter().find(|option| {
+            option.name.as_deref() == Some("cancel_on")
+                && !matches!(&option.value, Expr::List(items, _) if items.is_empty())
+        });
         let cancel_mask = if let Some(option) = cancel_option {
             let (list, _) = self.expr(&option.value)?;
             let mask = self.new_value(Ty::I64);

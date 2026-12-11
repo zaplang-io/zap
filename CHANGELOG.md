@@ -25,6 +25,11 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
+The signal parity updates (#2083) preserve the `Signal` type on receive,
+restore dispositions when scopes exit, and report handler exceptions. The
+module adds process-wide dispositions, notification release, portable signal
+introspection, and POSIX interval timers.
+
 The OS parity updates (#1776) add typed native error attributes, environment
 mutation, and Python-style directory operations. `os.getenv(key)` now returns
 `Optional[str]`. The two-argument string-default form returns `str`.

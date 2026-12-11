@@ -195,3 +195,23 @@ static const char *zap_sig_description(int sig) {
     default: return sig >= 34 && sig < ZAP_NSIG ? "Real-time signal" : NULL;
     }
 }
+
+#if !defined(_WIN32)
+#include <math.h>
+#include <sys/time.h>
+
+static int zap_sig_make_timeval(double value, struct timeval *result) {
+    if (!isfinite(value) || value < 0.0) return 0;
+    const double sec_limit = sizeof(result->tv_sec) >= 8 ? 0x1p63 : 0x1p31;
+    double seconds;
+    double micros = ceil(modf(value, &seconds) * 1e6);
+    if (micros >= 1e6) {
+        seconds++;
+        micros = 0;
+    }
+    if (seconds >= sec_limit) return 0;
+    result->tv_sec = (time_t)seconds;
+    result->tv_usec = (suseconds_t)micros;
+    return 1;
+}
+#endif

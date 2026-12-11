@@ -1,5 +1,9 @@
 import signal
 
+def echo_term(Signal sig):
+    assert sig == Signal.SIGTERM
+    signal.raise_signal(Signal.SIGINT)
+
 def main():
     auto ch = signal.notify(Signal.SIGTERM)
     __raise_signal(15)
@@ -54,3 +58,52 @@ def main():
     except ValueError:
         rejected = True
     assert rejected
+
+    auto ack = signal.notify(Signal.SIGINT)
+    auto previous = signal.signal(Signal.SIGTERM, echo_term)
+    auto registered = signal.getsignal(Signal.SIGTERM)
+    signal.signal(Signal.SIGTERM, previous)
+    signal.signal(Signal.SIGTERM, registered)
+    signal.raise_signal(Signal.SIGTERM)
+    assert <-ack == Signal.SIGINT
+    signal.signal(Signal.SIGTERM, previous)
+    assert signal.stop(ack)
+    timers()
+
+def timers():
+    when target.os == .windows:
+        bool unavailable = False
+        try:
+            signal.getitimer(signal.ITIMER_REAL)
+        except signal.ItimerError:
+            unavailable = True
+        assert unavailable
+    else:
+        auto alarms = signal.notify(Signal.SIGALRM)
+        assert signal.alarm(10) == 0
+        auto remaining = signal.alarm(0)
+        assert remaining > 0 and remaining <= 10
+        assert signal.alarm(0) == 0
+        try:
+            auto previous = signal.setitimer(signal.ITIMER_REAL, 0.05, 0.05)
+            assert previous[0] == 0.0 and previous[1] == 0.0
+            auto current = signal.getitimer(signal.ITIMER_REAL)
+            assert current[0] >= 0.0 and current[0] <= 0.05
+            assert current[1] == 0.05
+            assert <-alarms == Signal.SIGALRM
+            assert <-alarms == Signal.SIGALRM
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            assert signal.stop(alarms)
+        bool rejected = False
+        try:
+            signal.setitimer(signal.ITIMER_REAL, -1.0)
+        except signal.ItimerError:
+            rejected = True
+        assert rejected
+        rejected = False
+        try:
+            signal.getitimer(signal.ITIMER_PROF)
+        except OSError:
+            rejected = True
+        assert rejected

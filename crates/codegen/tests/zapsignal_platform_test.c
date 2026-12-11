@@ -28,6 +28,14 @@ int main(void) {
         }
     }
     assert(zap_sig_from_native(0) == 0);
+    struct timeval result;
+    assert(zap_sig_make_timeval(0.0, &result) && result.tv_sec == 0 && result.tv_usec == 0);
+    assert(zap_sig_make_timeval(0.000000001, &result) && result.tv_usec == 1);
+    assert(zap_sig_make_timeval(1.999999999, &result) && result.tv_sec == 2 && result.tv_usec == 0);
+    assert(!zap_sig_make_timeval(-0.5, &result));
+    assert(!zap_sig_make_timeval(NAN, &result));
+    assert(!zap_sig_make_timeval(INFINITY, &result));
+    assert(!zap_sig_make_timeval(0x1p63, &result));
 #if defined(SIGRTMIN) && defined(SIGRTMAX)
     assert(zap_sig_native(34) == SIGRTMIN);
     assert(zap_sig_native(64) == SIGRTMAX);

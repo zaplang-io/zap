@@ -94,6 +94,7 @@ def on_term():
 import time
 
 def main():
+    gc.collect()
     __raise_signal(15)
     __signal_drain()
     time.sleep_for(time.seconds(5))
@@ -122,26 +123,76 @@ def main():
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
 fn scope_restores_sigterm_on_all_exit_paths() {
     use std::os::unix::process::ExitStatusExt;
 
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let bin = env!("CARGO_BIN_EXE_zapc");
+    let helpers = r#"import time
+import sys
+
+def wait_for_deadline():
+    time.sleep_for(time.seconds(10))
+
+def wait_for_signal(channel[int64] ready, channel[int64] handled):
+    auto hold = channel[int64]()
+    try:
+        scope(cancel_on=[Signal.SIGTERM]):
+            ready <- 1
+            auto unused = <-hold
+    except Cancelled:
+        handled <- 1
+
+"#;
     let scopes = [
-        ("normal", "    scope(cancel_on=[Signal.SIGTERM]):\n        pass\n"),
+        (
+            "normal",
+            "    scope(cancel_on=[Signal.SIGTERM]):\n        pass\n",
+        ),
         (
             "exception",
-            "    try:\n        scope(cancel_on=[Signal.SIGTERM]):\n            raise ValueError(\"leave\")\n    except ValueError:\n        pass\n",
+            r#"    try:
+        scope(cancel_on=[Signal.SIGTERM]):
+            raise ValueError("leave")
+    except ValueError:
+        pass
+"#,
         ),
         (
             "timeout",
-            "    try:\n        scope(cancel_on=[Signal.SIGTERM], timeout=10):\n            time.sleep_for(time.seconds(30))\n    except ScopeTimeout:\n        pass\n",
+            r#"    try:
+        scope(cancel_on=[Signal.SIGTERM], timeout=100, grace=1000):
+            spawn wait_for_deadline()
+    except ScopeTimeout:
+        sys.write(sys.stderr(), "deadline reached")
+"#,
         ),
         (
             "nested",
-            "    scope(cancel_on=[Signal.SIGTERM]):\n        scope(cancel_on=[Signal.SIGTERM]):\n            pass\n        __raise_signal(15)\n        __signal_drain()\n    sys.write(sys.stderr(), \"outer subscription handled the first signal\")\n",
+            r#"    scope(cancel_on=[Signal.SIGTERM]):
+        scope(cancel_on=[Signal.SIGTERM]):
+            pass
+        __raise_signal(15)
+        __signal_drain()
+    sys.write(sys.stderr(), "remaining scope handled the first signal")
+"#,
+        ),
+        (
+            "concurrent",
+            r#"    auto ready = channel[int64]()
+    auto handled = channel[int64]()
+    scope(timeout=3000):
+        spawn wait_for_signal(ready, handled)
+        assert <-ready == 1
+        scope(cancel_on=[Signal.SIGTERM]):
+            pass
+        __raise_signal(15)
+        __signal_drain()
+        assert <-handled == 1
+    sys.write(sys.stderr(), "remaining scope handled the first signal")
+"#,
         ),
     ];
     for (name, scope) in scopes {
@@ -149,9 +200,7 @@ fn scope_restores_sigterm_on_all_exit_paths() {
         let exe = dir.join(format!("restore_sigterm_{name}"));
         std::fs::write(
             &zap,
-            format!(
-                "import time\nimport sys\n\ndef main():\n{scope}    __raise_signal(15)\n    __signal_drain()\n"
-            ),
+            format!("{helpers}def main():\n{scope}    __raise_signal(15)\n    __signal_drain()\n"),
         )
         .expect("write scope signal repro");
         let build = Command::new(bin)
@@ -168,11 +217,20 @@ fn scope_restores_sigterm_on_all_exit_paths() {
         );
         let output = Command::new(&exe).output().expect("run scope signal repro");
         assert_eq!(output.status.signal(), Some(15), "{name}: {output:?}");
-        if name == "nested" {
-            assert_eq!(
-                output.stderr,
-                b"outer subscription handled the first signal\n"
-            );
+        match name {
+            "timeout" => assert_eq!(output.stderr, b"deadline reached"),
+            "nested" | "concurrent" => {
+                assert_eq!(output.stderr, b"remaining scope handled the first signal");
+            }
+            "normal" => {
+                let inherited = Command::new("sh")
+                    .args(["-c", r#"trap '' TERM; exec "$1""#, "sh"])
+                    .arg(&exe)
+                    .output()
+                    .expect("run scope with an inherited SIGTERM ignore disposition");
+                assert!(inherited.status.success(), "{inherited:?}");
+            }
+            _ => {}
         }
     }
 }
@@ -205,4 +263,98 @@ fn unsubscribed_sigint_uses_the_os_disposition() {
     let result = Command::new(&exe).output().expect("run SIGINT repro");
     assert_eq!(result.status.signal(), Some(2), "{result:?}");
     assert!(result.stdout.is_empty(), "{result:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn signal_flood_does_not_hang_process_shutdown() {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let zap = dir.join("signal_flood_exit.zap");
+    let exe = dir.join("signal_flood_exit");
+    std::fs::write(
+        &zap,
+        r#"import signal
+import sys
+
+def main():
+    signal.notify(Signal.SIGWINCH)
+    sys.write(sys.stdout(), "R")
+    input()
+"#,
+    )
+    .expect("write signal shutdown fixture");
+    let build = Command::new(env!("CARGO_BIN_EXE_zapc"))
+        .arg("build")
+        .arg(&zap)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("build signal shutdown fixture");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    for round in 0..100 {
+        let mut child = Command::new(&exe)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start signal shutdown fixture");
+        let mut stdout = child.stdout.take().expect("readiness pipe");
+        let mut stdin = child.stdin.take().expect("release pipe");
+        let mut watch = libc::pollfd {
+            fd: stdout.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut marker = [0];
+        // SAFETY: watch is a live pollfd and stdout owns the descriptor.
+        if unsafe { libc::poll(&mut watch, 1, 5_000) } != 1
+            || stdout.read_exact(&mut marker).is_err()
+            || marker != *b"R"
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("round {round}: signal subscription did not become ready");
+        }
+
+        let pid = child.id() as libc::pid_t;
+        // Build a backlog before releasing main, and keep sending briefly
+        // across teardown. SIGWINCH is ignored under the restored disposition.
+        // SAFETY: the direct child remains unreaped while we use its PID.
+        for _ in 0..32 {
+            unsafe { libc::kill(pid, libc::SIGWINCH) };
+        }
+        if let Err(error) = stdin.write_all(b"exit\n") {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("round {round}: could not release main: {error}");
+        }
+        drop(stdin);
+        for _ in 0..128 {
+            unsafe { libc::kill(pid, libc::SIGWINCH) };
+        }
+
+        // Stop sending so a lost shutdown wake cannot be rescued by the test.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = child.try_wait().expect("poll fixture exit") {
+                assert!(status.success(), "round {round}: {status}");
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("round {round}: process hung while stopping the signal thread");
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }

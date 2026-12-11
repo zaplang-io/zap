@@ -306,3 +306,23 @@ pub(super) fn lower_digest_data(
     };
     Ok(call_ret(lowerer, func, args, Ty::Bytes, false).0)
 }
+
+/// Assemble a two-field tuple value `(a: at, b: bt)`.
+pub(super) fn build_pair(lowerer: &mut FnLower, a: Value, at: Ty, b: Value, bt: Ty) -> (Value, Ty) {
+    let sid = lowerer.ctx.tuples.borrow_mut().intern(vec![at, bt]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 0,
+        val: a,
+    });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 1,
+        val: b,
+    });
+    (dest, Ty::Struct(sid))
+}

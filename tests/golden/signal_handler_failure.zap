@@ -1,7 +1,8 @@
+import signal
 import time
 
-@on_signal(Signal.SIGTERM)
-def on_term():
+def on_term(Signal sig):
+    assert sig == Signal.SIGTERM
     try:
         raise ValueError("caught inside signal handler")
     except ValueError:
@@ -11,7 +12,8 @@ def on_term():
     raise RuntimeError("uncaught signal handler failure")
 
 def main():
-    __raise_signal(15)
+    signal.signal(Signal.SIGTERM, on_term)
+    signal.raise_signal(Signal.SIGTERM)
     __signal_drain()
     time.sleep_for(time.seconds(10))
     print("unreachable")
