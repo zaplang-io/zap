@@ -23,3 +23,11 @@ def main():
     assert len(received) == 2
     assert received[0] == Signal.SIGTERM
     assert received[1] == Signal.SIGTERM
+    assert signal.stop(ch)
+    assert not signal.stop(ch)
+    assert not signal.stop(channel[Signal](1))
+
+    auto old = signal.signal(Signal.SIGINT, signal.SIG_IGN)
+    __raise_signal(2)
+    __signal_drain()
+    signal.signal(Signal.SIGINT, old)

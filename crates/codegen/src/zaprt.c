@@ -12883,6 +12883,13 @@ static ScopeSigSub *g_scope_deadlines;
 static ScopeSigSub *g_scope_subs[ZAP_NSIG]; /* cancel_on subscriptions, per signo */
 static int g_sig_default[ZAP_NSIG];         /* 1 => run the built-in default      */
 static int g_sig_installed[ZAP_NSIG];       /* OS handler installed for this sig  */
+/* Explicit dispositions are compiled code pointers or one of the two sentinel
+ * values. Each signal opens at most one detached receiver, on demand. Its
+ * channel carries the code pointer selected when the edge was dispatched. */
+static char g_sig_ignore;
+static void *g_sig_handlers[ZAP_NSIG];
+static ZapChan *g_sig_handler_channels[ZAP_NSIG];
+static int64_t g_sig_handler_numbers[ZAP_NSIG];
 #if defined(ZAP_PLATFORM_POSIX)
 static struct sigaction g_sig_previous[ZAP_NSIG];
 #endif
@@ -12951,13 +12958,14 @@ static int chan_offer_word(ZapChan *c, uint64_t v) {
         zap_np_unlock(&c->mu);
         return 0;
     }
-    if (c->count == 0 && c->recvq_head) {
-        Waiter *r = q_pop(&c->recvq_head, &c->recvq_tail);
-        r->val = v;
-        r->ok = 1;
-        coready(r);
-        zap_np_unlock(&c->mu);
-        return 1;
+    if (c->count == 0) {
+        Waiter *r;
+        while ((r = q_pop(&c->recvq_head, &c->recvq_tail)) != NULL) {
+            if (deliver_to_receiver(r, v, NULL)) {
+                zap_np_unlock(&c->mu);
+                return 1;
+            }
+        }
     }
     if (c->cap > 0 && c->count < c->cap) {
         c->buf[c->tail] = v;
@@ -13058,16 +13066,17 @@ static void zap_sig_run_default(int signo) {
 
 /* ---- dispatch (runs on the dedicated signal thread, normal context) ------- */
 static void zap_grace_arm(ScopeSigSub *ss); /* fwd */
-static void zap_sig_dispatch(int signo) {
+static int zap_sig_dispatch(int signo) {
     if (signo <= 0 || signo >= ZAP_NSIG) {
-        return;
+        return 0;
     }
     zap_np_lock(&g_sig_mu);
     /* Any user handler for this signal — a `notify` subscriber OR a
      * `scope(cancel_on=...)` subscription — takes over its disposition and
      * suppresses the built-in default (D-0058 "a user notify/@on_signal for that
      * signal wins"). */
-    int had_sub = (g_sig_subs[signo] != NULL) || (g_scope_subs[signo] != NULL);
+    void *handler = g_sig_handlers[signo];
+    int had_sub = handler || (g_sig_subs[signo] != NULL) || (g_scope_subs[signo] != NULL);
     for (SigSub *s = g_sig_subs[signo]; s; s = s->next) {
         chan_offer_word((ZapChan *)s->chan, (uint64_t)(int64_t)signo);
     }
@@ -13082,12 +13091,16 @@ static void zap_sig_dispatch(int signo) {
             zap_grace_arm(ss);
         }
     }
+    if (handler && handler != &g_sig_ignore) {
+        chan_offer_word(g_sig_handler_channels[signo], (uint64_t)(uintptr_t)handler);
+    }
     int run_default = (!had_sub) && g_sig_default[signo];
     zap_np_unlock(&g_sig_mu);
     /* scope_request_cancel also dequeues and wakes cancelled channel waiters. */
     if (run_default) {
         zap_sig_run_default(signo);
     }
+    return had_sub;
 }
 
 /* ---- the dedicated signal thread (POSIX) ---------------------------------- *
@@ -13265,7 +13278,7 @@ static void zap_sig_install(int signo) {
  * the transport installed and is selected again by the dispatcher. */
 static void zap_sig_release_unused(int signo) {
     if (!g_sig_installed[signo] || g_sig_subs[signo] || g_scope_subs[signo] ||
-        g_sig_default[signo]) {
+        g_sig_default[signo] || g_sig_handlers[signo]) {
         return;
     }
 #if defined(ZAP_PLATFORM_POSIX)
@@ -13283,14 +13296,7 @@ static void zap_sig_release_unused(int signo) {
  * user subscription (notify / cancel_on) exists for the signal, so A3 suppresses
  * the OS default (process termination); otherwise the default (terminate) runs. */
 static int zap_win_console_deliver_cb(int signo) {
-    if (signo <= 0 || signo >= ZAP_NSIG) {
-        return 0;
-    }
-    zap_np_lock(&g_sig_mu);
-    int had_sub = (g_sig_subs[signo] != NULL) || (g_scope_subs[signo] != NULL);
-    zap_np_unlock(&g_sig_mu);
-    zap_sig_dispatch(signo);
-    return had_sub;
+    return zap_sig_dispatch(signo);
 }
 
 static void zap_sig_start_once(void) {
@@ -13425,7 +13431,7 @@ void *zap_signal_notify(int64_t signo) {
 }
 
 /* ---- public ABI: @on_signal(signo) handler registration ------------------- */
-typedef void (*zap_sig_cb)(void);
+typedef void (*zap_sig_cb)(int64_t);
 typedef struct {
     void *ch;
     zap_sig_cb fn;
@@ -13437,8 +13443,8 @@ typedef struct {
 static void *zap_sig_cb_loop(void *arg) {
     SigCbArg *a = (SigCbArg *)arg;
     for (;;) {
-        (void)zap_chan_recv_i64(a->ch); /* block until a signal is delivered */
-        a->fn();
+        int64_t signo = zap_chan_recv_i64(a->ch);
+        a->fn(signo);
     }
     return NULL;
 }
@@ -13451,6 +13457,86 @@ void zap_signal_on(int64_t signo, void *fn) {
     /* `a` holds `ch` (already rooted by its SigSub) and a code pointer; it is
      * reachable from the spawned G's arg field, which both collectors trace. */
     zap_spawn_detached(zap_sig_cb_loop, a);
+}
+
+int64_t zap_signal_stop(void *ch) {
+    zap_np_lock(&g_sig_mu);
+    for (int s = 1; s < ZAP_NSIG; s++) {
+        for (SigSub **link = &g_sig_subs[s]; *link; link = &(*link)->next) {
+            if ((*link)->chan == ch) {
+                *link = (*link)->next;
+                zap_sig_release_unused(s);
+                zap_np_unlock(&g_sig_mu);
+                return 1;
+            }
+        }
+    }
+    zap_np_unlock(&g_sig_mu);
+    return 0;
+}
+
+void *zap_signal_disposition(int64_t ignore) {
+    return ignore ? &g_sig_ignore : NULL;
+}
+
+static int zap_sig_subscription_valid(int s) {
+    return s > 0 && s < ZAP_NSIG && s != SIGSEGV && s != SIGBUS &&
+           s != SIGFPE && s != SIGILL;
+}
+
+static void zap_sig_bad_subscription(void) {
+    const char *msg = "signal is reserved, uncatchable, or unavailable";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+}
+
+void *zap_signal_get(int64_t signo) {
+    if (signo < 1 || signo >= ZAP_NSIG || !zap_sig_subscription_valid((int)signo)) {
+        zap_sig_bad_subscription();
+        return NULL;
+    }
+    zap_np_lock(&g_sig_mu);
+    void *handler = g_sig_handlers[signo];
+    zap_np_unlock(&g_sig_mu);
+    return handler;
+}
+
+static void *zap_sig_action_loop(void *arg) {
+    int64_t signo = *(const int64_t *)arg;
+    for (;;) {
+        uintptr_t code = (uintptr_t)zap_chan_recv_i64(g_sig_handler_channels[signo]);
+        ((zap_sig_cb)code)(signo);
+    }
+    return NULL;
+}
+
+void *zap_signal_set(int64_t signo, void *handler) {
+    if (signo < 1 || signo >= ZAP_NSIG || !zap_sig_subscription_valid((int)signo) ||
+        zap_signal_ensure() != 0) {
+        zap_sig_bad_subscription();
+        return NULL;
+    }
+    zap_np_lock(&g_sig_mu);
+    int needs_channel = handler && handler != &g_sig_ignore && !g_sig_handler_channels[signo];
+    zap_np_unlock(&g_sig_mu);
+    ZapChan *channel = needs_channel ? zap_chan_new(1) : NULL;
+    zap_np_lock(&g_sig_mu);
+    int start = channel && !g_sig_handler_channels[signo];
+    if (start) {
+        g_sig_handler_channels[signo] = channel;
+        g_sig_handler_numbers[signo] = signo;
+    }
+    void *previous = g_sig_handlers[signo];
+    g_sig_handlers[signo] = handler;
+    if (handler) {
+        zap_sig_install((int)signo);
+    } else {
+        zap_sig_release_unused((int)signo);
+    }
+    zap_np_unlock(&g_sig_mu);
+    if (start) {
+        zap_spawn_detached(zap_sig_action_loop, &g_sig_handler_numbers[signo]);
+    }
+    return previous;
 }
 
 /* ---- public ABI: scope(cancel_on=mask, grace=ms) -------------------------- */
@@ -13852,6 +13938,7 @@ static void zap_sig_mark_roots(void) {
         /* Marking each head traces the whole {next, chan} chain via the precise
          * SigSub descriptor (the marker is a transitive BFS worklist). */
         zap_gc_mark(g_sig_subs[s]);
+        zap_gc_mark(g_sig_handler_channels[s]);
     }
     zap_np_unlock(&g_sig_mu);
 }

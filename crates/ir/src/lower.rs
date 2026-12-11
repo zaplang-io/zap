@@ -1481,6 +1481,7 @@ pub fn lower_module_opts_with_types_located(
     let random_system_sid = names.len() as u32;
     names.push("$random_system".to_string());
     for name in [
+        modules::signal::DISPOSITION,
         modules::logging::LOGGER,
         modules::logging::HANDLER,
         modules::logging::FORMATTER,
@@ -4687,12 +4688,6 @@ impl DecoratorPlan {
                     // on each delivery.
                     for d in &f.decorators {
                         if d.name == "on_signal" {
-                            if !f.params.is_empty() {
-                                errors.push(err(format!(
-                                    "@on_signal handler '{}' must take no parameters",
-                                    f.name
-                                )));
-                            }
                             match on_signal_number(d, ctx) {
                                 Ok(signo) => on_signal_meta.push((signo, f.name.clone())),
                                 Err(e) => errors.push(e),

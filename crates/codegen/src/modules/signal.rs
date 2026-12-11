@@ -18,6 +18,10 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_signal_init", &[], None);
     cg.declare_rt("zap_signal_notify", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_stop", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_signal_disposition", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_get", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_signal_set", &[i.into(), p.into()], Some(p.into()));
     cg.declare_rt("zap_signal_on", &[i.into(), p.into()], None);
     cg.declare_rt("zap_scope_cancel_on", &[p.into(), i.into(), i.into()], None);
     cg.declare_rt("zap_scope_disarm", &[p.into()], None);

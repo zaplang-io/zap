@@ -184,6 +184,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     crypto::MODULE_CONST,
     zlib::MODULE_CONST,
     tls::MODULE_CONST,
+    signal::MODULE_CONST,
 ];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered

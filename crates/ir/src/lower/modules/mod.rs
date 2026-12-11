@@ -45,7 +45,7 @@ mod os;
 mod process;
 pub(super) mod random;
 mod runtime;
-mod signal;
+pub(super) mod signal;
 mod statistics;
 mod support;
 mod sync;
@@ -147,6 +147,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     crypto::MODULE_CONST,
     zlib::MODULE_CONST,
     tls::MODULE_CONST,
+    signal::MODULE_CONST,
 ];
 
 /// Lower a built-in `signal`/`gc`/`runtime`-style module call, or return

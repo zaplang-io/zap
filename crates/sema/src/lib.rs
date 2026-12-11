@@ -6253,6 +6253,27 @@ impl Checker {
     fn check_fn_decorators(&mut self, f: &Function) {
         for d in &f.decorators {
             self.check_decorator(d, DecoTarget::Function, None);
+            if d.name == "on_signal" {
+                let params_ok = f.params.is_empty()
+                    || (f.params.len() == 1
+                        && !f.params[0].variadic
+                        && !f.params[0].kwargs
+                        && !f.params[0].keyword_only
+                        && f.params[0].ty.as_ref().is_some_and(
+                            |ty| matches!(self.resolve_type(ty), Ty::Named(n) if n == "Signal"),
+                        ));
+                let returns_none = f
+                    .ret
+                    .as_ref()
+                    .map_or(true, |ty| self.resolve_type(ty) == Ty::Unit);
+                if !params_ok || !returns_none {
+                    self.error(
+                        ErrorCode::ZAP5037,
+                        "@on_signal handler must take zero arguments or one Signal and return None",
+                        d.span,
+                    );
+                }
+            }
         }
         for p in &f.params {
             for d in &p.decorators {
@@ -30829,5 +30850,36 @@ def main():
             def diagonal(int64 v) -> Pair:\n        return Pair(v, v)\n\
             def main():\n    \
             auto p = Pair.diagonal(3)\n    print(p.a)\n");
+    }
+
+    #[test]
+    fn checks_decorator_and_registration_signatures() {
+        ok(r#"import signal
+
+@on_signal(Signal.SIGINT)
+def handle(Signal sig):
+    pass
+
+def main():
+    auto old = signal.signal(Signal.SIGINT, handle)
+    signal.signal(Signal.SIGINT, old)
+    signal.signal(Signal.SIGINT, signal.SIG_IGN)
+    signal.stop(signal.notify(Signal.SIGTERM))
+"#);
+        for signature in ["int64 sig", "Signal... sig", "Signal sig, Signal second"] {
+            let src = format!("@on_signal(Signal.SIGINT)\ndef handle({signature}):\n    pass\n");
+            assert!(!errors(&src).is_empty(), "{src}");
+        }
+        for call in [
+            "signal.signal(Signal.SIGINT, 1)",
+            "signal.signal(Signal.SIGINT, wrong)",
+            "signal.getsignal(sig=Signal.SIGINT)",
+            "signal.stop(channel[int64](1))",
+        ] {
+            let src = format!(
+                "import signal\ndef wrong(Signal sig) -> int64:\n    return 0\ndef main():\n    {call}\n",
+            );
+            assert!(!errors(&src).is_empty(), "{src}");
+        }
     }
 }

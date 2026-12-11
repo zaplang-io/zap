@@ -1,45 +1,78 @@
-//! `signal` module — lowering facet (ticket #77, D-0058).
+//! Lower signal values and subscriptions to the runtime ABI.
 
 use zapc_syntax::ast;
 
-use super::ModuleLower;
+use super::support::call_ret;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
+
+pub(in crate::lower) const DISPOSITION: &str = "$signal_disposition";
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "signal",
     lower,
 };
 
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "signal",
+    lower: constant,
+};
+
+fn constant(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    let mode = match name {
+        "SIG_DFL" => 0,
+        "SIG_IGN" => 1,
+        _ => return None,
+    };
+    let mode = lowerer.iconst(Ty::I64, mode);
+    let ty = Ty::Struct(lowerer.ctx.ids[DISPOSITION]);
+    Some(call_ret(
+        lowerer,
+        "zap_signal_disposition",
+        vec![mode],
+        ty,
+        false,
+    ))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
-    match method {
-        // signal.notify(Signal) -> channel[Signal]. The argument is a tier-1
-        // `Signal`, i.e. its backing i64 = the OS signal number; the channel
-        // uses the same word ABI as an ordinary channel[Signal].
+    let disposition = Ty::Struct(lowerer.ctx.ids[DISPOSITION]);
+    if method == "stop" {
+        let (ch, _) = lowerer.expr(&args[0].value)?;
+        let (stopped, _) = call_ret(lowerer, "zap_signal_stop", vec![ch], Ty::I64, false);
+        return Ok(Some((lowerer.coerce(stopped, Ty::I64, Ty::I1), Ty::I1)));
+    }
+    let (runtime, ty) = match method {
         "notify" => {
-            if args.len() != 1 {
-                return Err(err("signal.notify(sig) takes exactly one argument"));
-            }
-            let (v, vt) = lowerer.expr(&args[0].value)?;
-            let signo = lowerer.coerce(v, vt, Ty::I64);
             let signal = lowerer
                 .ctx
                 .enums
                 .get("Signal")
                 .ok_or_else(|| err("missing Signal enum"))?;
-            let ty = Ty::Chan(Elem::Enum(signal.enum_id));
-            let ch = lowerer.new_value(ty);
-            lowerer.emit(Inst::Call {
-                dest: Some(ch),
-                func: "zap_signal_notify".to_string(),
-                args: vec![signo],
-            });
-            Ok(Some((ch, ty)))
+            ("zap_signal_notify", Ty::Chan(Elem::Enum(signal.enum_id)))
         }
-        _ => Ok(None),
+        "getsignal" => ("zap_signal_get", disposition),
+        "signal" => ("zap_signal_set", disposition),
+        _ => return Ok(None),
+    };
+    let (sig, ty_sig) = lowerer.expr(&args[0].value)?;
+    let sig = lowerer.coerce(sig, ty_sig, Ty::I64);
+    let mut values = vec![sig];
+    if method == "signal" {
+        let value = match &args[1].value {
+            ast::Expr::Name(name, _)
+                if lowerer.lookup(name).is_none() && lowerer.sigs.contains_key(name) =>
+            {
+                lowerer.signal_handler_address(name, true).0
+            }
+            value => lowerer.expr(value)?.0,
+        };
+        values.push(value);
     }
+    Ok(Some(call_ret(lowerer, runtime, values, ty, true)))
 }
