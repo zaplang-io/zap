@@ -2956,7 +2956,7 @@ over sorted inputs. See the [heap parity contract](decisions/stdlib/1873-heap-pa
 
 **Signals & runtime diagnostics (D-0058).** `signal.notify(SIG…) -> channel[Signal]`
 delivers signals over a channel (async, coalesced, fan-out, `notify` takes over
-disposition); `@on_signal(SIG…)` is decorator sugar; `scope(cancel_on=[SIG…],
+disposition for the lifetime of the subscription); `@on_signal(SIG…)` is decorator sugar; `scope(cancel_on=[SIG…],
 grace=…)` turns `SIGTERM`/`SIGINT` into structured graceful shutdown. Fault
 signals (`SIGSEGV`/`SIGFPE`/…) print a crash diagnostic (location + backtrace).
 Default, opt-out, overridable handlers: `SIGQUIT` (stack+runtime dump), `SIGUSR1`

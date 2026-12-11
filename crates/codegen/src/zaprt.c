@@ -12883,6 +12883,9 @@ static ScopeSigSub *g_scope_deadlines;
 static ScopeSigSub *g_scope_subs[ZAP_NSIG]; /* cancel_on subscriptions, per signo */
 static int g_sig_default[ZAP_NSIG];         /* 1 => run the built-in default      */
 static int g_sig_installed[ZAP_NSIG];       /* OS handler installed for this sig  */
+#if defined(ZAP_PLATFORM_POSIX)
+static struct sigaction g_sig_previous[ZAP_NSIG];
+#endif
 
 static int g_sig_pipe[2] = {-1, -1}; /* [0]=read (netpoller), [1]=write (handler)*/
 static void *g_sig_pd = NULL;        /* PollDesc for the read end                */
@@ -13109,11 +13112,9 @@ static void zap_sig_handler(int signo) {
 
 static void *zap_sig_thread_main(void *arg) {
     (void)arg;
-    /* This is the one thread with the handled async signals UNBLOCKED, so a
-     * process-directed signal is delivered here (its async-safe handler writes
-     * the self-pipe) rather than to a scheduler worker mid context-switch
-     * (D-0058 "scheduler threads mask signals"). Start from an empty mask so any
-     * signal whose handler is installed later is already unblocked here. */
+    /* Accept process signals even when the parent masked them on the
+     * thread that started the interpreter. Subscriber changes never modify
+     * the caller's mask. */
     sigset_t empty;
     sigemptyset(&empty);
     pthread_sigmask(SIG_SETMASK, &empty, NULL);
@@ -13238,12 +13239,10 @@ static void zap_install_fault_handlers(void) {
 }
 #endif /* ZAP_PLATFORM_POSIX fault handler */
 
-/* Install (idempotently) the handler for `signo`. Caller holds g_sig_mu. POSIX:
- * the async self-pipe handler, SA_RESTART so a slow syscall resumes; also block
- * the signal on the installing thread so it is delivered to the dedicated signal
- * thread. Windows: the single SetConsoleCtrlHandler (installed in start_once)
- * already catches every console-reachable signal, so this just records the
- * subscription — a non-console signal is inert but still table-tracked. */
+/* Install our async-safe handler. Only the dedicated thread runs the
+ * dispatcher. No subscriber changes a thread's signal mask: a mask could
+ * outlive the subscription on that thread or one created while subscribed.
+ * The caller holds g_sig_mu. */
 static void zap_sig_install(int signo) {
     if (signo <= 0 || signo >= ZAP_NSIG || g_sig_installed[signo]) {
         return;
@@ -13256,18 +13255,25 @@ static void zap_sig_install(int signo) {
     sa.sa_handler = zap_sig_handler;
     sa.sa_flags = SA_RESTART;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(signo, &sa, NULL) == 0) {
+    if (sigaction(signo, &sa, &g_sig_previous[signo]) == 0) {
         g_sig_installed[signo] = 1;
-        /* Block this signal on the installing thread so it is delivered to the
-         * dedicated signal thread (the only one that unblocks it). Done on the
-         * main thread at startup (so scheduler workers, created later, inherit
-         * the block); best-effort for a signal first subscribed from a worker. */
-        sigset_t s;
-        sigemptyset(&s);
-        sigaddset(&s, signo);
-        pthread_sigmask(SIG_BLOCK, &s, NULL);
     }
 #endif
+}
+
+/* Drop our OS handler once there is no consumer. A built-in default keeps
+ * the transport installed and is selected again by the dispatcher. */
+static void zap_sig_release_unused(int signo) {
+    if (!g_sig_installed[signo] || g_sig_subs[signo] || g_scope_subs[signo] ||
+        g_sig_default[signo]) {
+        return;
+    }
+#if defined(ZAP_PLATFORM_POSIX)
+    if (sigaction(signo, &g_sig_previous[signo], NULL) != 0) {
+        return;
+    }
+#endif
+    g_sig_installed[signo] = 0;
 }
 
 /* ---- lazy start / shutdown ------------------------------------------------ */
@@ -13832,6 +13838,7 @@ void zap_scope_disarm(void *scope_) {
                 pp = &n->next;
             }
         }
+        zap_sig_release_unused(s);
     }
     zap_np_unlock(&g_sig_mu);
 }

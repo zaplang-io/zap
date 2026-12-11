@@ -8,7 +8,20 @@
 # contains the handler's banner (signal_default_usr1.stderr).
 
 def main() -> int64:
+    exercise_subscriptions()
     __raise_signal(10)
     __signal_drain()
     print("usr1 default ran")
     return 0
+
+def exercise_subscriptions():
+    scope(cancel_on=[Signal.SIGUSR1]):
+        scope(cancel_on=[Signal.SIGUSR1]):
+            pass
+        __raise_signal(10)
+        __signal_drain()
+    try:
+        scope(cancel_on=[Signal.SIGUSR1]):
+            raise ValueError("leaving a scope")
+    except ValueError:
+        pass

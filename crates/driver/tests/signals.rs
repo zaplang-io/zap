@@ -73,3 +73,58 @@ fn fault_signal_prints_crash_report() {
         );
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn scope_restores_sigterm_on_all_exit_paths() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let bin = env!("CARGO_BIN_EXE_zapc");
+    let scopes = [
+        ("normal", "    scope(cancel_on=[Signal.SIGTERM]):\n        pass\n"),
+        (
+            "exception",
+            "    try:\n        scope(cancel_on=[Signal.SIGTERM]):\n            raise ValueError(\"leave\")\n    except ValueError:\n        pass\n",
+        ),
+        (
+            "timeout",
+            "    try:\n        scope(cancel_on=[Signal.SIGTERM], timeout=10):\n            time.sleep_for(time.seconds(30))\n    except ScopeTimeout:\n        pass\n",
+        ),
+        (
+            "nested",
+            "    scope(cancel_on=[Signal.SIGTERM]):\n        scope(cancel_on=[Signal.SIGTERM]):\n            pass\n        __raise_signal(15)\n        __signal_drain()\n    print(\"outer subscription handled the first signal\")\n",
+        ),
+    ];
+    for (name, scope) in scopes {
+        let zap = dir.join(format!("restore_sigterm_{name}.zap"));
+        let exe = dir.join(format!("restore_sigterm_{name}"));
+        std::fs::write(
+            &zap,
+            format!(
+                "import time\n\ndef main():\n{scope}    __raise_signal(15)\n    __signal_drain()\n"
+            ),
+        )
+        .expect("write scope signal repro");
+        let build = Command::new(bin)
+            .arg("build")
+            .arg(&zap)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("build scope signal repro");
+        assert!(
+            build.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let output = Command::new(&exe).output().expect("run scope signal repro");
+        assert_eq!(output.status.signal(), Some(15), "{name}: {output:?}");
+        if name == "nested" {
+            assert_eq!(
+                output.stdout,
+                b"outer subscription handled the first signal\n"
+            );
+        }
+    }
+}
