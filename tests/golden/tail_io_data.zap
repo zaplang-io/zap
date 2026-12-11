@@ -1108,9 +1108,10 @@ def c13_main():
     assert url.unquote("%E2%82%AC", errors="strict") == "€"
     print("strict-valid-ok")
 
-    # --- an unrecognized `errors` name raises a catchable LookupError ---
+    # --- an unrecognized `errors` name raises a catchable LookupError
+    # (`strict` / `replace` / `ignore` are the valid names, #1964) ---
     try:
-        print(url.unquote("A", errors="ignore"))
+        print(url.unquote("A", errors="bogus"))
         print("mode-NO-RAISE")
     except LookupError:
         print("mode-raised")
