@@ -489,6 +489,13 @@ read-only byte window corresponding to a Python `memoryview`).
 `crypto.token_hex` and `crypto.token_urlsafe` match
 `secrets.token_hex` and `secrets.token_urlsafe`.
 
+### `signal` (#2083)
+
+Python turns an otherwise unhandled Ctrl-C into `KeyboardInterrupt`. Zap
+keeps the inherited OS disposition, which usually terminates the process
+without unwinding. Use `scope(cancel_on=[Signal.SIGINT])` for application-owned
+cooperative cleanup. [Signal parity decision](../decisions/stdlib/2083-signal-parity.md).
+
 ### `random` (#1814)
 
 Zap uses xoshiro256** for the module and `Random()`. Its snapshots are

@@ -141,7 +141,7 @@ fn scope_restores_sigterm_on_all_exit_paths() {
         ),
         (
             "nested",
-            "    scope(cancel_on=[Signal.SIGTERM]):\n        scope(cancel_on=[Signal.SIGTERM]):\n            pass\n        __raise_signal(15)\n        __signal_drain()\n    print(\"outer subscription handled the first signal\")\n",
+            "    scope(cancel_on=[Signal.SIGTERM]):\n        scope(cancel_on=[Signal.SIGTERM]):\n            pass\n        __raise_signal(15)\n        __signal_drain()\n    sys.write(sys.stderr(), \"outer subscription handled the first signal\")\n",
         ),
     ];
     for (name, scope) in scopes {
@@ -150,7 +150,7 @@ fn scope_restores_sigterm_on_all_exit_paths() {
         std::fs::write(
             &zap,
             format!(
-                "import time\n\ndef main():\n{scope}    __raise_signal(15)\n    __signal_drain()\n"
+                "import time\nimport sys\n\ndef main():\n{scope}    __raise_signal(15)\n    __signal_drain()\n"
             ),
         )
         .expect("write scope signal repro");
@@ -170,9 +170,39 @@ fn scope_restores_sigterm_on_all_exit_paths() {
         assert_eq!(output.status.signal(), Some(15), "{name}: {output:?}");
         if name == "nested" {
             assert_eq!(
-                output.stdout,
+                output.stderr,
                 b"outer subscription handled the first signal\n"
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn unsubscribed_sigint_uses_the_os_disposition() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let zap = dir.join("signal_sigint_default.zap");
+    let exe = dir.join("signal_sigint_default");
+    std::fs::write(
+        &zap,
+        "def main():\n    try:\n        __raise_signal(2)\n    finally:\n        print(\"unreachable cleanup\")\n",
+    )
+    .expect("write SIGINT repro");
+    let build = Command::new(env!("CARGO_BIN_EXE_zapc"))
+        .arg("build")
+        .arg(&zap)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .expect("build SIGINT repro");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let result = Command::new(&exe).output().expect("run SIGINT repro");
+    assert_eq!(result.status.signal(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty(), "{result:?}");
 }
