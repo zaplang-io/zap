@@ -32,6 +32,7 @@
 #if !defined(ZAP_NO_ZLIB)
 #include <inttypes.h>
 #include <limits.h>
+#include <time.h>
 /* One inflate/deflate output step works on at most this many bytes, so zlib's
  * 32-bit `avail_out` never overflows regardless of total output size. */
 #define ZAP_Z_CHUNK ((uInt)(1u << 16))
@@ -160,10 +161,22 @@ static void zap_z_check_level(int64_t level) {
     }
 }
 
+static uint32_t zap_gzip_mtime(int64_t mtime, int64_t now) {
+    if (now) {
+        mtime = (int64_t)time(NULL);
+    }
+    if (mtime < 0 || mtime > UINT32_MAX) {
+        const char message[] = "gzip: mtime must be in 0..4294967295";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(message, sizeof message - 1));
+    }
+    return (uint32_t)mtime;
+}
+
 /* DEFLATE-compress `in` at `level` with the given `windowBits` wrapper (15 =
  * zlib, -9..-15 = raw, 25..31 = gzip). A bad `windowBits` fails `deflateInit2`
  * and raises `zlib.error`. */
-static void *zap_z_compress(const ZapStr *in, int64_t level, int windowBits) {
+static void *zap_z_compress(const ZapStr *in, int64_t level, int windowBits,
+                            gz_header *header) {
     zap_z_check_level(level);
     z_stream strm;
     memset(&strm, 0, sizeof strm);
@@ -174,6 +187,10 @@ static void *zap_z_compress(const ZapStr *in, int64_t level, int windowBits) {
     }
     if (irc != Z_OK) {
         return zap_z_fault("Invalid initialization option");
+    }
+    if (header && deflateSetHeader(&strm, header) != Z_OK) {
+        deflateEnd(&strm);
+        return zap_z_fault("gzip: unable to set header");
     }
     size_t fed = 0;
     size_t cap = ZAP_Z_CHUNK;
@@ -317,15 +334,18 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize,
 
 /* --- zlib wrapper (RFC 1950, Adler-32); `wbits` selects the window/wrapper --- */
 void *zap_zlib_compress(void *data, int64_t level, int64_t wbits) {
-    return zap_z_compress((const ZapStr *)data, level, (int)wbits);
+    return zap_z_compress((const ZapStr *)data, level, (int)wbits, NULL);
 }
 void *zap_zlib_decompress(void *data, int64_t wbits, int64_t bufsize) {
     return zap_z_decompress((const ZapStr *)data, (int)wbits, bufsize, 0);
 }
 
 /* --- gzip wrapper (RFC 1952, ISO CRC32, poly 0x04C11DB7); fixed window --- */
-void *zap_gzip_compress(void *data, int64_t level) {
-    return zap_z_compress((const ZapStr *)data, level, MAX_WBITS + 16);
+void *zap_gzip_compress(void *data, int64_t level, int64_t mtime, int64_t now) {
+    gz_header header = {0};
+    header.time = zap_gzip_mtime(mtime, now);
+    header.os = 255;
+    return zap_z_compress((const ZapStr *)data, level, MAX_WBITS + 16, &header);
 }
 void *zap_gzip_decompress(void *data) {
     return zap_z_decompress((const ZapStr *)data, MAX_WBITS + 16, 0, 1);
@@ -858,9 +878,11 @@ void *zap_zlib_decompress(void *data, int64_t wbits, int64_t bufsize) {
     (void)bufsize;
     return zap_z_unavailable();
 }
-void *zap_gzip_compress(void *data, int64_t level) {
+void *zap_gzip_compress(void *data, int64_t level, int64_t mtime, int64_t now) {
     (void)data;
     (void)level;
+    (void)mtime;
+    (void)now;
     return zap_z_unavailable();
 }
 void *zap_gzip_decompress(void *data) {

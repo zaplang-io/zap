@@ -124,7 +124,7 @@ fn missing_earlier_parameter_is_rejected() {
 
 #[test]
 fn gzip_keyword_binding_shared() {
-    assert_ok(&prog("    auto b = gzip.compress(data=\"hi\", level=6)\n"));
+    assert_ok(&prog("    auto b = gzip.compress(data=\"hi\", compresslevel=6)\n"));
 }
 
 #[test]
@@ -4632,13 +4632,13 @@ fn time_numeric_domains() {
 
 #[test]
 fn compress_levels_require_integers() {
-    for module in ["zlib", "gzip"] {
+    for (module, keyword) in [("zlib", "level"), ("gzip", "compresslevel")] {
         assert_ok(&prog(&format!(
             "    {module}.compress(b\"x\", bigint(5))\n"
         )));
         for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)", "None"] {
             assert_code(
-                &prog(&format!("    {module}.compress(b\"x\", level={level})\n")),
+                &prog(&format!("    {module}.compress(b\"x\", {keyword}={level})\n")),
                 "ZAP4024",
             );
         }
@@ -5853,5 +5853,27 @@ fn compression_accepts_binary_buffer_inputs() {
         for data in ["42", "None", "[1, 2]"] {
             assert_code(&prog(&format!("    {call}({data})\n")), "ZAP4024");
         }
+    }
+}
+
+#[test]
+fn gzip_compress_keyword_only_mtime_and_level_default() {
+    for call in [
+        "gzip.compress(b\"x\")",
+        "gzip.compress(b\"x\", 1, mtime=0)",
+        "gzip.compress(mtime=4294967295, data=b\"x\")",
+        "gzip.compress(mtime=None, compresslevel=9, data=b\"x\")",
+        "gzip.compress(b\"x\", mtime=bigint(10))",
+    ] {
+        assert_ok(&prog(&format!("    {call}\n")));
+    }
+    for (call, code) in [
+        ("gzip.compress(b\"x\", 6, 0)", "ZAP4025"),
+        ("gzip.compress(b\"x\", level=6)", "ZAP4023"),
+        ("gzip.compress(b\"x\", mtime=1.25)", "ZAP4024"),
+        ("gzip.compress(b\"x\", mtime=\"now\")", "ZAP4024"),
+        ("zlib.compress(b\"x\", mtime=0)", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}\n")), code);
     }
 }

@@ -90,7 +90,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         &["level", "method", "wbits", "memLevel", "strategy", "zdict"],
     ),
     ("zlib", "decompressobj", &["wbits", "zdict"]),
-    ("gzip", "compress", &["data", "level"]),
+    ("gzip", "compress", &["data", "compresslevel", "mtime"]),
     ("gzip", "decompress", &["data"]),
     // ---- http (ticket #104): client verbs take an optional trailing headers ----
     // dict[str,str] (#280) and an optional per-request total-deadline `timeout`
@@ -1449,6 +1449,7 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.
     // The streaming constructors' options all precede the trailing `zdict`.
+    ("gzip", "compress", "compresslevel", SeamDefault::Int("6")),
     ("zlib", "compress", "level", SeamDefault::Int("-1")),
     ("zlib", "decompress", "wbits", SeamDefault::Int("15")),
     ("zlib", "compressobj", "level", SeamDefault::Int("-1")),
@@ -1819,7 +1820,7 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
-        ("random", "sample" | "choices") => Some(2),
+        ("random", "sample" | "choices") | ("gzip", "compress") => Some(2),
         ("heap", "merge") | ("logging", "basicConfig") => Some(0),
         (
             "bisect",

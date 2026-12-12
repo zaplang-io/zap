@@ -133,6 +133,26 @@ def assert_bad_gzip_files():
         rejected += 1
     assert rejected == 10
 
+def assert_gzip_header():
+    auto prefix = b"\x1f\x8b\x08\x00\x00\x00\x00\x00"
+    assert gzip.compress(b"x")[:10] == prefix + b"\x00\xff"
+    assert gzip.compress(b"x", -1)[:10] == prefix + b"\x00\xff"
+    assert gzip.compress(b"x", 0)[:10] == prefix + b"\x04\xff"
+    assert gzip.compress(b"x", 1)[:10] == prefix + b"\x04\xff"
+    assert gzip.compress(b"x", 6)[:10] == prefix + b"\x00\xff"
+    assert gzip.compress(b"x", 9)[:10] == prefix + b"\x02\xff"
+    assert gzip.compress(b"x", mtime=0x78563412)[4:8] == b"\x12\x34\x56\x78"
+    assert gzip.compress(b"x", mtime=4294967295)[4:8] == b"\xff\xff\xff\xff"
+    assert gzip.compress(b"x", mtime=None)[4:8] != b"\x00\x00\x00\x00"
+    auto rejected = 0
+    for stamp in [-1, 4294967296]:
+        try:
+            auto bad = gzip.compress(b"x", mtime=stamp)
+            assert False
+        except OverflowError:
+            rejected += 1
+    assert rejected == 2
+
 def main():
     # A corrupt header / garbage input raises zlib.error.
     assert caught_as_zlib_error(b"not zlib data")
@@ -169,4 +189,5 @@ def main():
     assert_gzip_faults()
     assert_gzip_members()
     assert_bad_gzip_files()
+    assert_gzip_header()
     print("zlib.error catchability: PASS")

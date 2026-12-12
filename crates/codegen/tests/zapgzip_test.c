@@ -23,7 +23,7 @@ typedef struct {
 } ZapTypeDesc;
 
 enum { ZAP_TD_ATOMIC, ZAP_EXC_ZLIB_ERROR, ZAP_EXC_MEMORY_ERROR,
-       ZAP_EXC_GZIP_BAD_FILE, ZAP_EXC_EOF_ERROR };
+       ZAP_EXC_GZIP_BAD_FILE, ZAP_EXC_EOF_ERROR, ZAP_EXC_OVERFLOW_ERROR };
 static ZapStr *strings[256];
 static size_t string_count;
 static jmp_buf thrown;
@@ -74,6 +74,10 @@ static void zap_gc_register_finalizer(void *obj, void (*f)(void *, void *), void
     assert(strstr(exc_message, (message)) != NULL); \
 } while (0)
 
+static ZapStr *compress_gzip(ZapStr *payload, int64_t level) {
+    return zap_gzip_compress(payload, level, 0, 0);
+}
+
 static void same_bytes(const ZapStr *actual, const ZapStr *expected) {
     assert(actual->len == expected->len);
     assert(memcmp(actual->data, expected->data, (size_t)actual->len) == 0);
@@ -86,7 +90,7 @@ static void test_chunks(void) {
         state = state * UINT32_C(1664525) + UINT32_C(1013904223);
         payload->data[i] = (char)(state >> 24);
     }
-    ZapStr *gzip = zap_gzip_compress(payload, 0);
+    ZapStr *gzip = compress_gzip(payload, 0);
     ZapStr *zlib = zap_zlib_compress(payload, 0, 15);
     assert(gzip->len > 131072);
     assert(zlib->len > 131072);
@@ -99,24 +103,24 @@ static void test_chunks(void) {
     ZapStr *empty = zap_str_alloc(0);
     assert(zap_zlib_crc32(empty, 42) == 42);
     assert(zap_zlib_adler32(empty, 42) == 42);
-    same_bytes(zap_gzip_decompress(zap_gzip_compress(empty, -1)), empty);
+    same_bytes(zap_gzip_decompress(compress_gzip(empty, -1)), empty);
 }
 
 static void test_levels(void) {
     ZapStr *input = zap_str_new("x", 1);
-    EXPECT_ERROR(zap_gzip_compress(input, INT64_C(4294967297)),
+    EXPECT_ERROR(compress_gzip(input, INT64_C(4294967297)),
                  ZAP_EXC_ZLIB_ERROR, "4294967297");
     EXPECT_ERROR(zap_zlib_compress(input, INT64_C(-4294967297), 15),
                  ZAP_EXC_ZLIB_ERROR, "-4294967297");
-    EXPECT_ERROR(zap_gzip_compress(input, 10), ZAP_EXC_ZLIB_ERROR, "10");
+    EXPECT_ERROR(compress_gzip(input, 10), ZAP_EXC_ZLIB_ERROR, "10");
     EXPECT_ERROR(zap_zlib_compress(input, -2, 15), ZAP_EXC_ZLIB_ERROR, "-2");
-    same_bytes(zap_gzip_decompress(zap_gzip_compress(input, 9)), input);
+    same_bytes(zap_gzip_decompress(compress_gzip(input, 9)), input);
 }
 
 static void test_members(void) {
-    ZapStr *ab = zap_gzip_compress(zap_str_new("ab", 2), 6);
-    ZapStr *empty = zap_gzip_compress(zap_str_new("", 0), 6);
-    ZapStr *cd = zap_gzip_compress(zap_str_new("cd", 2), 6);
+    ZapStr *ab = compress_gzip(zap_str_new("ab", 2), 6);
+    ZapStr *empty = compress_gzip(zap_str_new("", 0), 6);
+    ZapStr *cd = compress_gzip(zap_str_new("cd", 2), 6);
     ZapStr *many = zap_str_alloc(empty->len * 4 + ab->len + cd->len + 12);
     memset(many->data, 0, (size_t)many->len);
     char *out = many->data;
@@ -137,7 +141,7 @@ static void test_members(void) {
 }
 
 static void test_errors(void) {
-    ZapStr *blob = zap_gzip_compress(zap_str_new("abc", 3), 0);
+    ZapStr *blob = compress_gzip(zap_str_new("abc", 3), 0);
     ZapStr *truncated = zap_str_new(blob->data, blob->len - 1);
     EXPECT_ERROR(zap_gzip_decompress(truncated), ZAP_EXC_EOF_ERROR, "end-of-stream");
     blob->data[2] = 7;

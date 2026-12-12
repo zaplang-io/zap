@@ -85,7 +85,7 @@ pub(super) fn expect_data(checker: &mut Checker, module: &str, func: &str, arg: 
 
 /// An integer-valued argument (`level`, `wbits`, `bufsize`, checksum `value`,
 /// flush mode, …). Infers it so a wrong type is still reported.
-fn expect_int(checker: &mut Checker, module: &str, func: &str, what: &str, arg: &Arg) {
+pub(super) fn expect_int(checker: &mut Checker, module: &str, func: &str, what: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
     if matches!(arg.value, Expr::None(_)) || (!t.is_int() && !matches!(t, Ty::Unknown)) {
         checker.error(
@@ -96,31 +96,6 @@ fn expect_int(checker: &mut Checker, module: &str, func: &str, what: &str, arg: 
             ),
             expr_span(&arg.value),
         );
-    }
-}
-
-/// Type-check a `module.compress(data, level?)` call (the two-argument form kept
-/// for `gzip`, whose signature is `compress(data, level?)`). Shared by `gzip`;
-/// `zlib.compress` has its own three-argument form with `wbits`.
-pub(super) fn check_compress(checker: &mut Checker, module: &str, args: &[Arg], span: Span) {
-    // Keyword binding applied centrally (#998, D-0204); `args` is normalized.
-    if args.is_empty() || args.len() > 2 {
-        checker.error(
-            ErrorCode::ZAP4025,
-            format!(
-                "{module}.compress(data, level?) takes 1 or 2 arguments, found {}",
-                args.len()
-            ),
-            span,
-        );
-        for a in args {
-            checker.infer(&a.value);
-        }
-        return;
-    }
-    expect_data(checker, module, "compress", &args[0]);
-    if let Some(level) = args.get(1) {
-        expect_int(checker, module, "compress", "level", level);
     }
 }
 

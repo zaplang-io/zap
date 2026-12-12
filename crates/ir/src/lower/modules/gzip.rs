@@ -6,11 +6,13 @@
 //! and its CRC32 trailer).
 
 use zapc_syntax::ast;
+use zapc_syntax::ast::Expr;
 
-use super::zlib::{lower_compress, lower_decompress};
+use super::support::lower_zapstr_data;
+use super::zlib::{checked_int, lower_decompress};
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{FnLower, LowerError};
+use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "gzip",
@@ -23,7 +25,25 @@ fn lower(
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     match method {
-        "compress" => Ok(Some(lower_compress(lowerer, "zap_gzip_compress", args)?)),
+        "compress" => {
+            let data = lower_zapstr_data(
+                lowerer,
+                args.first().ok_or_else(|| err("gzip.compress requires data"))?,
+            )?;
+            let level = match args.get(1) {
+                Some(arg) => checked_int(lowerer, arg)?,
+                None => lowerer.iconst(Ty::I64, 6),
+            };
+            let (mtime, now) = match args.get(2) {
+                Some(arg) if matches!(arg.value, Expr::None(_)) => (lowerer.iconst(Ty::I64, 0), 1),
+                Some(arg) => (checked_int(lowerer, arg)?, 0),
+                None => (lowerer.iconst(Ty::I64, 0), 0),
+            };
+            let now = lowerer.iconst(Ty::I64, now);
+            let dest = lowerer.new_value(Ty::Bytes);
+            lowerer.throwing_call(Some(dest), "zap_gzip_compress", vec![data, level, mtime, now]);
+            Ok(Some((dest, Ty::Bytes)))
+        }
         "decompress" => Ok(Some(lower_decompress(
             lowerer,
             "zap_gzip_decompress",

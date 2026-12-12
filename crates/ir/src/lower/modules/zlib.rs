@@ -16,7 +16,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::empty_str;
+use super::support::{empty_str, lower_zapstr_data};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -135,24 +135,6 @@ fn data_or_empty(
         Some(a) => lower_zapstr_data(lowerer, a),
         None => Ok(empty_str(lowerer)),
     }
-}
-
-/// Lower `module.compress(data, level?)` -> `func(data, level)` for the `gzip`
-/// two-argument signature. Returns a `bytes` pointer (#2101) via a throwing call
-/// (#2102). `zlib.compress` has its own three-argument `wbits` form below.
-pub(super) fn lower_compress(
-    lowerer: &mut FnLower,
-    func: &str,
-    args: &[ast::Arg],
-) -> Result<(Value, Ty), LowerError> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(err("compress takes one or two arguments"));
-    }
-    let data = lower_zapstr_data(lowerer, &args[0])?;
-    let level = level_or_default(lowerer, args.get(1))?;
-    let d = lowerer.new_value(Ty::Bytes);
-    lowerer.throwing_call(Some(d), func, vec![data, level]);
-    Ok((d, Ty::Bytes))
 }
 
 /// Lower `module.decompress(data)` -> `func(data)` for the `gzip` single-argument
