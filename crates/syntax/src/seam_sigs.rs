@@ -90,8 +90,25 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         &["level", "method", "wbits", "memLevel", "strategy", "zdict"],
     ),
     ("zlib", "decompressobj", &["wbits", "zdict"]),
-    ("gzip", "compress", &["data", "level"]),
+    ("gzip", "compress", &["data", "compresslevel", "mtime"]),
+    (
+        "gzip",
+        "GzipFile",
+        &["filename", "mode", "compresslevel", "fileobj", "mtime"],
+    ),
     ("gzip", "decompress", &["data"]),
+    (
+        "gzip",
+        "open",
+        &[
+            "filename",
+            "mode",
+            "compresslevel",
+            "encoding",
+            "errors",
+            "newline",
+        ],
+    ),
     // ---- http (ticket #104): client verbs take an optional trailing headers ----
     // dict[str,str] (#280) and an optional per-request total-deadline `timeout`
     // in milliseconds (#986, D-0229). `headers` is an *interior* optional (a
@@ -1449,6 +1466,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.
     // The streaming constructors' options all precede the trailing `zdict`.
+    ("gzip", "GzipFile", "filename", SeamDefault::None),
+    ("gzip", "GzipFile", "mode", SeamDefault::None),
+    ("gzip", "GzipFile", "compresslevel", SeamDefault::Int("6")),
+    ("gzip", "GzipFile", "fileobj", SeamDefault::None),
+    ("gzip", "open", "mode", SeamDefault::Str("rb")),
+    ("gzip", "open", "compresslevel", SeamDefault::Int("6")),
+    ("gzip", "open", "encoding", SeamDefault::None),
+    ("gzip", "open", "errors", SeamDefault::None),
+    ("gzip", "compress", "compresslevel", SeamDefault::Int("6")),
     ("zlib", "compress", "level", SeamDefault::Int("-1")),
     ("zlib", "decompress", "wbits", SeamDefault::Int("15")),
     ("zlib", "compressobj", "level", SeamDefault::Int("-1")),
@@ -1819,12 +1845,32 @@ pub fn seam_param_default(module: &str, method: &str, param: &str) -> Option<Sea
 pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
     match (module, method) {
         ("base64", "a85encode" | "a85decode") => Some(1),
-        ("random", "sample" | "choices") => Some(2),
+        ("gzip", "open") => Some(3),
+        ("random", "sample" | "choices") | ("gzip", "compress") => Some(2),
         ("heap", "merge") | ("logging", "basicConfig") => Some(0),
         (
             "bisect",
             "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",
         ) => Some(4),
+        _ => None,
+    }
+}
+
+/// A literal text mode determines the static return type of gzip.open.
+pub fn gzip_text_mode(expr: &crate::ast::Expr) -> Option<&'static str> {
+    match expr {
+        crate::ast::Expr::Str {
+            value,
+            bytes: false,
+            fstring: false,
+            ..
+        } => match value.as_str() {
+            "rt" => Some("rb"),
+            "wt" => Some("wb"),
+            "xt" => Some("xb"),
+            "at" => Some("ab"),
+            _ => None,
+        },
         _ => None,
     }
 }

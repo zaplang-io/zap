@@ -124,7 +124,9 @@ fn missing_earlier_parameter_is_rejected() {
 
 #[test]
 fn gzip_keyword_binding_shared() {
-    assert_ok(&prog("    auto b = gzip.compress(data=\"hi\", level=6)\n"));
+    assert_ok(&prog(
+        "    auto b = gzip.compress(data=\"hi\", compresslevel=6)\n",
+    ));
 }
 
 #[test]
@@ -4632,13 +4634,15 @@ fn time_numeric_domains() {
 
 #[test]
 fn compress_levels_require_integers() {
-    for module in ["zlib", "gzip"] {
+    for (module, keyword) in [("zlib", "level"), ("gzip", "compresslevel")] {
         assert_ok(&prog(&format!(
             "    {module}.compress(b\"x\", bigint(5))\n"
         )));
-        for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)"] {
+        for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)", "None"] {
             assert_code(
-                &prog(&format!("    {module}.compress(b\"x\", level={level})\n")),
+                &prog(&format!(
+                    "    {module}.compress(b\"x\", {keyword}={level})\n"
+                )),
                 "ZAP4024",
             );
         }
@@ -5835,4 +5839,111 @@ def main():
         "import sync\ndef main():\n    sync.wait(wg=sync.waitgroup())\n",
         "ZAP4023",
     );
+}
+
+#[test]
+fn compression_accepts_binary_buffer_inputs() {
+    for call in [
+        "gzip.compress",
+        "gzip.decompress",
+        "zlib.compress",
+        "zlib.decompress",
+        "zlib.crc32",
+        "zlib.adler32",
+    ] {
+        for data in [
+            "b\"abc\"",
+            "bytearray(b\"abc\")",
+            "b\"xabcx\".view(1, 4)",
+            "\"abc\"",
+        ] {
+            assert_ok(&prog(&format!("    {call}({data})\n")));
+        }
+        for data in ["42", "None", "[1, 2]"] {
+            assert_code(&prog(&format!("    {call}({data})\n")), "ZAP4024");
+        }
+    }
+}
+
+#[test]
+fn gzip_compress_keyword_only_mtime_and_level_default() {
+    for call in [
+        "gzip.compress(b\"x\")",
+        "gzip.compress(b\"x\", 1, mtime=0)",
+        "gzip.compress(mtime=4294967295, data=b\"x\")",
+        "gzip.compress(mtime=None, compresslevel=9, data=b\"x\")",
+        "gzip.compress(b\"x\", mtime=bigint(10))",
+    ] {
+        assert_ok(&prog(&format!("    {call}\n")));
+    }
+    for (call, code) in [
+        ("gzip.compress(b\"x\", 6, 0)", "ZAP4025"),
+        ("gzip.compress(b\"x\", level=6)", "ZAP4023"),
+        ("gzip.compress(b\"x\", mtime=1.25)", "ZAP4024"),
+        ("gzip.compress(b\"x\", mtime=\"now\")", "ZAP4024"),
+        ("zlib.compress(b\"x\", mtime=0)", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}\n")), code);
+    }
+}
+
+#[test]
+fn gzip_open_uses_literal_text_modes_and_keyword_only_text_options() {
+    assert_ok(&prog(
+        "    GzipFile reader = gzip.open(filename=\"file.gz\")",
+    ));
+    assert_ok(&prog(
+        "    GzipFile writer = gzip.open(\"file.gz\", \"xb\", 1)",
+    ));
+    assert_ok(&prog(
+        "    GzipTextFile writer = gzip.open(errors=\"strict\", filename=\"file.gz\", mode=\"wt\")",
+    ));
+    assert_ok(&prog(
+        "    GzipTextFile reader = gzip.open(\"file.gz\", \"rt\", encoding=None, newline=None)",
+    ));
+    assert_code(
+        &prog("    gzip.open(\"file.gz\", \"rb\", encoding=\"utf-8\")"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    gzip.open(\"file.gz\", \"rt\", 6, \"utf-8\")"),
+        "ZAP4025",
+    );
+    assert_code(
+        &prog("    gzip.open(\"file.gz\", \"rt\", errors=1)"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    gzip.open(mode=\"rt\")"), "ZAP4025");
+}
+
+#[test]
+fn gzip_file_accepts_structural_streams_and_named_constructor_arguments() {
+    let stream = r#"struct Memory:
+    def read(self, int64 n) -> bytes:
+        return b""
+    def write(self, bytes data) -> int64:
+        return len(data)
+    def flush(self):
+        pass
+    def seek(self, int64 offset, int64 whence) -> int64:
+        return 0
+    def seekable(self) -> bool:
+        return True
+
+"#;
+    let src = prog(
+        "    auto file = gzip.GzipFile(mtime=12, mode=\"wb\", fileobj=Memory())\n    auto same = gzip.open(Memory())\n    auto text = gzip.open(Memory(), \"rt\")\n    auto value = file.mtime\n    bool closed = file.closed\n",
+    );
+    assert_ok(&format!("{stream}{src}"));
+    for (call, code) in [
+        ("gzip.GzipFile()", "ZAP4025"),
+        ("gzip.GzipFile(mode=\"rb\")", "ZAP4025"),
+        ("gzip.GzipFile(fileobj=5)", "ZAP4024"),
+        ("gzip.GzipFile(fileobj=\"file.gz\")", "ZAP4024"),
+        ("gzip.GzipFile(\"file.gz\", mtime=1.5)", "ZAP4024"),
+        ("gzip.GzipFile(\"file.gz\", unknown=0)", "ZAP4023"),
+        ("gzip.open(None)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    {call}\n")), code);
+    }
 }

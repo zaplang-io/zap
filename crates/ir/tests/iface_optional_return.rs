@@ -139,3 +139,67 @@ fn plain_non_generic_interface_return_still_lowers() {
          \x20   return n.name()\n",
     );
 }
+
+#[test]
+fn interface_field_owns_its_pair_after_the_storing_function_returns() {
+    use zapc_ir::Inst;
+
+    let (ast, parse, lex) = parse_str(
+        r#"interface Readable:
+    def read(self) -> int64
+
+struct Holder:
+    Readable item
+
+def wrap(Readable item) -> Holder:
+    return Holder(item=item)
+
+def replace(Holder holder, Readable item):
+    holder.item = item
+
+def replace_chained(Holder a, Holder b, Readable item):
+    a.item = b.item = item
+"#,
+    );
+    assert!(parse.is_empty() && lex.is_empty(), "{parse:?} {lex:?}");
+    let errors = zapc_sema::check(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+    let (module, errors) = lower_module(&ast);
+    assert!(errors.is_empty(), "{errors:?}");
+    let holder_sid = module
+        .structs
+        .iter()
+        .position(|s| s.name == "Holder")
+        .unwrap() as u32;
+    let fat_sid = module
+        .interfaces
+        .iter()
+        .find(|i| i.name == "Readable")
+        .unwrap()
+        .fat_sid;
+    for (function, expected) in [("wrap", 1), ("replace", 1), ("replace_chained", 2)] {
+        let f = module.funcs.iter().find(|f| f.name == function).unwrap();
+        let insts: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).collect();
+        let owned: Vec<_> = insts
+            .iter()
+            .filter_map(|inst| match inst {
+                Inst::StructNew { dest, sid } if *sid == fat_sid => Some(*dest),
+                _ => None,
+            })
+            .collect();
+        let stored: Vec<_> = insts
+            .iter()
+            .filter_map(|inst| match inst {
+                Inst::FieldSet {
+                    sid, idx: 0, val, ..
+                } if *sid == holder_sid => Some(*val),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored.len(), expected, "{function}");
+        assert!(
+            stored.iter().all(|v| owned.contains(v)),
+            "{function} stored an interface from its stack"
+        );
+    }
+}

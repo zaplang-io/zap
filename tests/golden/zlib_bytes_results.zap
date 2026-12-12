@@ -25,6 +25,28 @@ def check_roundtrip(bytes original):
     # gzip framing round-trips to the same bytes (the shared #2101 fix).
     assert gzip.decompress(gzip.compress(original)) == original
 
+def assert_buffer_inputs():
+    auto payload = b"\x00\xffabc"
+    auto view = (b"x" + payload + b"y").view(1, 6)
+    auto array = bytearray(payload)
+    auto gz = gzip.compress(array)
+    auto zz = zlib.compress(array)
+    array[1] = 1
+    assert gzip.decompress(bytearray(gz)) == payload
+    assert zlib.decompress(bytearray(zz)) == payload
+    auto gz_view = (b"x" + gzip.compress(view) + b"y").view(1, len(gz) + 1)
+    auto zz_view = (b"x" + zlib.compress(view) + b"y").view(1, len(zz) + 1)
+    assert gzip.decompress(gz_view) == payload
+    assert zlib.decompress(zz_view) == payload
+    assert zlib.crc32(view) == zlib.crc32(payload)
+    assert zlib.adler32(view) == zlib.adler32(payload)
+    assert zlib.crc32(array) == zlib.crc32(b"\x00\x01abc")
+    assert zlib.adler32(array) == zlib.adler32(b"\x00\x01abc")
+    assert zlib.crc32(b"xy".view(1, 1), 8) == 8
+    assert zlib.adler32(bytearray(), 8) == 8
+    assert gzip.decompress(b"x".view(0, 0)) == b""
+    assert zlib.decompress(zlib.compress(bytearray())) == b""
+
 def main():
     # Multibyte UTF-8 text: 5 bytes, 2 code points — the result counts BYTES.
     auto data = zlib.decompress(zlib.compress("é€"))
@@ -60,4 +82,5 @@ def main():
     auto r = zlib.decompress(zlib.compress(bytes([10, 20, 30, 40, 50])))
     assert r[1:4] == bytes([20, 30, 40])
     assert r[::2] == bytes([10, 30, 50])
+    assert_buffer_inputs()
     print("zlib/gzip bytes result operations: PASS")

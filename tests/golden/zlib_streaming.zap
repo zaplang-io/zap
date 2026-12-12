@@ -13,6 +13,45 @@ def roundtrip_stream(bytes payload) -> bytes:
     auto d = zlib.decompressobj()
     return d.decompress(out)
 
+def assert_compressobj_option_bounds():
+    auto rejected = 0
+    try:
+        zlib.compressobj(method=4294967304)
+    except OverflowError as e:
+        assert "method" in e
+        rejected += 1
+    try:
+        zlib.compressobj(memLevel=-4294967288)
+    except OverflowError as e:
+        assert "memLevel" in e
+        rejected += 1
+    try:
+        zlib.compressobj(strategy=4294967296)
+    except OverflowError as e:
+        assert "strategy" in e
+        rejected += 1
+    try:
+        zlib.compressobj(memLevel=uint64(9223372036854775816))
+    except OverflowError:
+        rejected += 1
+    try:
+        zlib.compressobj(strategy=bigint("18446744073709551616"))
+    except OverflowError:
+        rejected += 1
+    for option in [0, 10]:
+        try:
+            zlib.compressobj(memLevel=option)
+        except zlib.error:
+            rejected += 1
+    assert rejected == 7
+
+    auto stream = zlib.compressobj(
+        method=int8(8),
+        memLevel=uint64(1),
+        strategy=bigint(4),
+    )
+    assert zlib.decompress(stream.compress(b"xy") + stream.flush()) == b"xy"
+
 def main():
     # One-byte-at-a-time feed round-trips, including empty and non-UTF-8 bytes.
     assert roundtrip_stream(b"hello world") == b"hello world"
@@ -121,4 +160,5 @@ def main():
     auto db = da.copy()
     assert da.decompress(da.unconsumed_tail) == db.decompress(db.unconsumed_tail)
 
+    assert_compressobj_option_bounds()
     print("zlib streaming objects: PASS")

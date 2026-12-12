@@ -56,7 +56,10 @@ divergence from CPython, which raises `TypeError`).
   `compress(data)`, `flush(mode=Z_FINISH)`, `copy()`, and
   `decompress(data, max_length=0)`, `flush(length=DEF_BUF_SIZE)`, `copy()`, plus
   the attributes `unused_data`, `unconsumed_tail`, `eof`; `memLevel`, `strategy`
-  and preset dictionaries are supported. The Zap types are `Compress` /
+  and preset dictionaries are supported. `compressobj` raises `OverflowError`
+  when `method`, `memLevel`, or `strategy` exceeds the native integer range.
+  Zlib validates representable values against its supported options (#2421).
+  The Zap types are `Compress` /
   `Decompress` (CPython's own `type().__name__`), prelude reference structs over
   an opaque, GC-finalized native `z_stream` handle; the handle runs
   `deflateEnd` / `inflateEnd` and frees its scratch when the collector proves it
@@ -94,9 +97,10 @@ stdlib surface uniformly keyword-capable instead, as it already did for
 - **Integer constants as immediates.** `MAX_WBITS`, `Z_FINISH`, … are fixed
   parts of the zlib API contract, identical across builds, so compile-time
   immediates are correct and cheapest; only the version strings vary by build.
-- **gzip left at two arguments.** gzip's own parity (its `compresslevel` /
-  `mtime` signature, streaming file object) is epic #2091; #2100 only shares the
-  `bytes`-result fix (#2101) and the `zlib.error` type (#2102) with it.
+- **gzip compatibility.** The later [gzip parity decision](2091-gzip-parity.md)
+  adds gzip's own keyword signature, timestamp and file APIs. The one-shot
+  entry points and checksums accept bytes-like buffers and split large inputs
+  into chunks before passing them to zlib.
 
 ## Consequences
 

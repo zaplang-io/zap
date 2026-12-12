@@ -353,6 +353,22 @@ uses `-1` as a literal upper bound, which makes the window empty for any valid
   [logging decision](../decisions/stdlib/1897-logging-parity.md) for the
   supported record fields and handler types.
 
+### `gzip` (epic #2091)
+
+- Zap binary compression functions and checksums also accept UTF-8 `str`.
+  Gzip validates the header CRC and reserved bits through system zlib.
+- `gzip.open(path, "rt")` selects the statically typed UTF-8 text handle
+  through a literal mode. Dynamic modes select binary operations. The text
+  handle supports strict, ignore, and replace decoding, universal or LF
+  input newlines, and writes the supplied line endings.
+- To wrap a user file, implement `GzipStream` and pass it as `fileobj` or as
+  the first argument to `gzip.open`. An omitted mode selects `"rb"`. Use
+  `close_()` or `with`. Backward seeks require a seekable source.
+- `mtime` is an `Optional[int64]`. `member_name` exposes the latest
+  decoded header filename with a length limit. `readinto` takes a
+  `bytearray` and `writelines` takes a `list[bytes]`.
+  See the [gzip parity decision](../decisions/stdlib/2091-gzip-parity.md).
+
 ### `math` (epic #1769; D-0234, decisions/stdlib/1773-math-domain-range.md, 1775-math-variadic-surface.md)
 
 Zap's `math` tracks CPython's `math` closely after the #1769 parity pass, with a

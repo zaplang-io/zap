@@ -16,7 +16,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::empty_str;
+use super::support::{empty_str, lower_zapstr_data};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -103,6 +103,38 @@ fn int_or(
     }
 }
 
+/// Preserve the sign and range of compression options when converting to i64.
+pub(super) fn checked_int(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<Value, LowerError> {
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    if ty == Ty::U64 {
+        let big = lowerer.coerce(value, ty, Ty::Bigint);
+        Ok(lowerer.convert(big, Ty::Bigint, Ty::I64))
+    } else {
+        Ok(lowerer.convert(value, ty, Ty::I64))
+    }
+}
+
+fn checked_int_or(
+    lowerer: &mut FnLower,
+    arg: Option<&ast::Arg>,
+    default: i64,
+) -> Result<Value, LowerError> {
+    match arg {
+        Some(arg) => checked_int(lowerer, arg),
+        None => Ok(lowerer.iconst(Ty::I64, default)),
+    }
+}
+
+fn compressobj_options(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<Vec<Value>, LowerError> {
+    Ok(vec![
+        checked_int_or(lowerer, args.first(), DEFAULT_LEVEL)?,
+        checked_int_or(lowerer, args.get(1), 8 /* DEFLATED */)?,
+        checked_int_or(lowerer, args.get(2), DEFAULT_WBITS)?,
+        checked_int_or(lowerer, args.get(3), 8 /* DEF_MEM_LEVEL */)?,
+        checked_int_or(lowerer, args.get(4), 0 /* Z_DEFAULT_STRATEGY */)?,
+    ])
+}
+
 /// Lower an optional trailing `bytes`/`str` argument (e.g. a preset dictionary),
 /// defaulting to an empty buffer when omitted.
 fn data_or_empty(
@@ -111,27 +143,9 @@ fn data_or_empty(
     idx: usize,
 ) -> Result<Value, LowerError> {
     match args.get(idx) {
-        Some(a) => Ok(lowerer.expr(&a.value)?.0),
+        Some(a) => lower_zapstr_data(lowerer, a),
         None => Ok(empty_str(lowerer)),
     }
-}
-
-/// Lower `module.compress(data, level?)` -> `func(data, level)` for the `gzip`
-/// two-argument signature. Returns a `bytes` pointer (#2101) via a throwing call
-/// (#2102). `zlib.compress` has its own three-argument `wbits` form below.
-pub(super) fn lower_compress(
-    lowerer: &mut FnLower,
-    func: &str,
-    args: &[ast::Arg],
-) -> Result<(Value, Ty), LowerError> {
-    if args.is_empty() || args.len() > 2 {
-        return Err(err("compress takes one or two arguments"));
-    }
-    let (data, _) = lowerer.expr(&args[0].value)?;
-    let level = int_or(lowerer, args, 1, DEFAULT_LEVEL)?;
-    let d = lowerer.new_value(Ty::Bytes);
-    lowerer.throwing_call(Some(d), func, vec![data, level]);
-    Ok((d, Ty::Bytes))
 }
 
 /// Lower `module.decompress(data)` -> `func(data)` for the `gzip` single-argument
@@ -144,7 +158,7 @@ pub(super) fn lower_decompress(
     if args.len() != 1 {
         return Err(err("decompress takes exactly one argument"));
     }
-    let (data, _) = lowerer.expr(&args[0].value)?;
+    let data = lower_zapstr_data(lowerer, &args[0])?;
     let d = lowerer.new_value(Ty::Bytes);
     lowerer.throwing_call(Some(d), func, vec![data]);
     Ok((d, Ty::Bytes))
@@ -195,9 +209,9 @@ fn lower(
             if args.is_empty() || args.len() > 3 {
                 return Err(err("zlib.compress takes 1 to 3 arguments"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
-            let level = int_or(lowerer, args, 1, DEFAULT_LEVEL)?;
-            let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
+            let level = checked_int_or(lowerer, args.get(1), DEFAULT_LEVEL)?;
+            let wbits = checked_int_or(lowerer, args.get(2), DEFAULT_WBITS)?;
             bytes_call(lowerer, "zap_zlib_compress", vec![data, level, wbits], true)
         }
         // zlib.decompress(data, wbits?, bufsize?) -> bytes.
@@ -205,8 +219,8 @@ fn lower(
             if args.is_empty() || args.len() > 3 {
                 return Err(err("zlib.decompress takes 1 to 3 arguments"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
-            let wbits = int_or(lowerer, args, 1, DEFAULT_WBITS)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
+            let wbits = checked_int_or(lowerer, args.get(1), DEFAULT_WBITS)?;
             let bufsize = int_or(lowerer, args, 2, DEFAULT_BUFSIZE)?;
             bytes_call(
                 lowerer,
@@ -220,7 +234,7 @@ fn lower(
             if args.is_empty() || args.len() > 2 {
                 return Err(err("zlib.crc32/adler32 takes 1 or 2 arguments"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
             let default = if method == "adler32" { 1 } else { 0 };
             let value = int_or(lowerer, args, 1, default)?;
             let func = if method == "crc32" {
@@ -263,25 +277,16 @@ fn lower(
             if args.len() > 6 {
                 return Err(err("zlib.compressobj takes at most 6 arguments"));
             }
-            let level = int_or(lowerer, args, 0, DEFAULT_LEVEL)?;
-            let cmethod = int_or(lowerer, args, 1, 8 /* DEFLATED */)?;
-            let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
-            let mem_level = int_or(lowerer, args, 3, 8 /* DEF_MEM_LEVEL */)?;
-            let strategy = int_or(lowerer, args, 4, 0 /* Z_DEFAULT_STRATEGY */)?;
-            let zdict = data_or_empty(lowerer, args, 5)?;
-            lower_obj_factory(
-                lowerer,
-                "Compress",
-                "__zlib_compressobj",
-                vec![level, cmethod, wbits, mem_level, strategy, zdict],
-            )?
+            let mut operands = compressobj_options(lowerer, args)?;
+            operands.push(data_or_empty(lowerer, args, 5)?);
+            lower_obj_factory(lowerer, "Compress", "__zlib_compressobj", operands)?
         }
         // zlib.decompressobj(wbits?, zdict?) -> Decompress, via `__zlib_decompressobj`.
         "decompressobj" => {
             if args.len() > 2 {
                 return Err(err("zlib.decompressobj takes at most 2 arguments"));
             }
-            let wbits = int_or(lowerer, args, 0, DEFAULT_WBITS)?;
+            let wbits = checked_int_or(lowerer, args.first(), DEFAULT_WBITS)?;
             let zdict = data_or_empty(lowerer, args, 1)?;
             lower_obj_factory(
                 lowerer,
@@ -295,25 +300,16 @@ fn lower(
             if args.len() != 6 {
                 return Err(err("zlib._compressobj_new takes 6 arguments"));
             }
-            let level = int_or(lowerer, args, 0, DEFAULT_LEVEL)?;
-            let cmethod = int_or(lowerer, args, 1, 8)?;
-            let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
-            let mem_level = int_or(lowerer, args, 3, 8)?;
-            let strategy = int_or(lowerer, args, 4, 0)?;
-            let (zdict, _) = lowerer.expr(&args[5].value)?;
-            bytes_call(
-                lowerer,
-                "zap_zlib_compressobj_new",
-                vec![level, cmethod, wbits, mem_level, strategy, zdict],
-                true,
-            )
+            let mut operands = compressobj_options(lowerer, args)?;
+            operands.push(lower_zapstr_data(lowerer, &args[5])?);
+            bytes_call(lowerer, "zap_zlib_compressobj_new", operands, true)
         }
         "_decompressobj_new" => {
             if args.len() != 2 {
                 return Err(err("zlib._decompressobj_new takes 2 arguments"));
             }
-            let wbits = int_or(lowerer, args, 0, DEFAULT_WBITS)?;
-            let (zdict, _) = lowerer.expr(&args[1].value)?;
+            let wbits = checked_int_or(lowerer, args.first(), DEFAULT_WBITS)?;
+            let zdict = lower_zapstr_data(lowerer, &args[1])?;
             bytes_call(
                 lowerer,
                 "zap_zlib_decompressobj_new",
@@ -323,7 +319,7 @@ fn lower(
         }
         "_compressobj_compress" => {
             let (h, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
             bytes_call(
                 lowerer,
                 "zap_zlib_compressobj_compress",
@@ -342,7 +338,7 @@ fn lower(
         }
         "_decompressobj_decompress" => {
             let (h, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
             let max_length = int_or(lowerer, args, 2, 0)?;
             bytes_call(
                 lowerer,

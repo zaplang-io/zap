@@ -7,7 +7,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_ret, lower_digest_data};
+use super::support::{call_ret, lower_zapstr_data};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -27,7 +27,7 @@ fn lower(
             let [arg] = args else {
                 return Err(err("hash.crc32c takes one argument"));
             };
-            let data = lower_digest_data(lowerer, arg)?;
+            let data = lower_zapstr_data(lowerer, arg)?;
             call_ret(lowerer, "zap_hash_crc32c", vec![data], Ty::U32, false)
         }
         _ => return Ok(None),

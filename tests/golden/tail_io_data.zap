@@ -1319,7 +1319,7 @@ def c16_main():
     # reordered: level before data
     print(zlib.decompress(zlib.compress(level=1, data=data)))
     # gzip shares the path; keyword form
-    print(gzip.decompress(gzip.compress(data=data, level=6)))
+    print(gzip.decompress(gzip.compress(data=data, compresslevel=6)))
     # decompress bound by keyword too
     print(gzip.decompress(data=gzip.compress(data)))
 

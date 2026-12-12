@@ -10,7 +10,7 @@
 use zapc_syntax::ast;
 use zapc_syntax::seam_sigs::scoped_hash_evp_name;
 
-use super::support::{call_bool, call_ret, call_void, lower_digest_data};
+use super::support::{call_bool, call_ret, call_void, lower_zapstr_data};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
@@ -250,7 +250,7 @@ pub(in crate::lower) fn lower_hash_method(
         let [data] = args.as_slice() else {
             return Err(err("Hash.update requires data"));
         };
-        let data = lower_digest_data(lowerer, data)?;
+        let data = lower_zapstr_data(lowerer, data)?;
         return call_hash(lowerer, ty, name, vec![handle, data]);
     }
     if !args.is_empty() {
@@ -295,7 +295,7 @@ fn make_hash(
     initial: Option<&ast::Arg>,
 ) -> Result<(Value, Ty), LowerError> {
     let data = initial
-        .map(|arg| lower_digest_data(lowerer, arg))
+        .map(|arg| lower_zapstr_data(lowerer, arg))
         .transpose()?;
     let hash = call_crypto(lowerer, "zap_crypto_new_named", vec![name])?;
     if let Some(data) = data {
@@ -397,7 +397,7 @@ fn lower(
             bytes: evp_name.as_bytes().to_vec(),
         });
         let data = if let Some(initial) = args.first() {
-            lower_digest_data(lowerer, initial)?
+            lower_zapstr_data(lowerer, initial)?
         } else {
             let empty = lowerer.new_value(Ty::Ptr);
             lowerer.emit(Inst::StrConst {
@@ -416,7 +416,7 @@ fn lower(
         if args.len() != 1 {
             return Err(err("crypto hash one-shot takes exactly one argument"));
         }
-        let data = lower_digest_data(m, &args[0])?;
+        let data = lower_zapstr_data(m, &args[0])?;
         Ok(Some(call_crypto(m, func, vec![data])?))
     };
     // Lower exactly `n` reference (str/bytes/handle) arguments and call `func`.
@@ -457,7 +457,7 @@ fn lower(
                 return Err(err("crypto.update takes exactly two arguments"));
             }
             let (h, ty) = lowerer.expr(&args[0].value)?;
-            let data = lower_digest_data(lowerer, &args[1])?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_hash(lowerer, ty, method, vec![h, data])?))
         }
         "hexdigest" | "digest" => {
@@ -761,7 +761,7 @@ fn lower(
             let [data, length] = args else {
                 return Err(err("SHAKE takes data and length"));
             };
-            let data = lower_digest_data(lowerer, data)?;
+            let data = lower_zapstr_data(lowerer, data)?;
             let (length, ty) = lowerer.expr(&length.value)?;
             let length = lowerer.coerce(length, ty, Ty::I64);
             let symbol = if method == "shake_128" {

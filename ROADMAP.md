@@ -92,6 +92,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - **Standard library FFT parity** — selectable axes and lengths, batched
   real and Hermitian transforms, and dtype-preserving frequency shifts
   ([#2141](decisions/stdlib/2141-fft-parity.md)).
+- **Standard library gzip parity** — concatenated members, typed gzip errors,
+  portable headers, and streaming binary and UTF-8 files
+  ([#2091](decisions/stdlib/2091-gzip-parity.md)).
 - **Standard library random parity** — independent generators, state snapshots,
   scalar distributions, typed draws, and weighted sampling
   ([#1814](decisions/stdlib/1814-random-parity.md)).

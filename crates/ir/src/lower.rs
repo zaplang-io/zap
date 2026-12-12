@@ -9068,8 +9068,12 @@ impl<'a> FnLower<'a> {
     /// and non-struct types pass through unchanged.
     fn copy_field_value(&mut self, v: Value, ty: Ty, src: &ast::Expr) -> Value {
         if let Ty::Struct(sid) = ty {
-            if self.ctx.is_value_struct(sid)
-                && (is_lvalue_read(src) || self.ctx.inline_eligible(sid))
+            // Interface pairs are stack-backed at call boundaries and when a
+            // concrete value is coerced to an interface. A field owns a
+            // traced heap copy of the pair, retaining the same referent.
+            if self.ctx.iid_of_fat_sid(sid).is_some()
+                || (self.ctx.is_value_struct(sid)
+                    && (is_lvalue_read(src) || self.ctx.inline_eligible(sid)))
             {
                 return self.copy_value_struct(v, sid);
             }
@@ -9567,9 +9571,8 @@ impl<'a> FnLower<'a> {
     /// addition, an **interface value** — physically a two-word `{data, itable}`
     /// fat pointer built on a stack alloca — is copied into a heap cell so the
     /// element word is a stable, GC-traced pointer to the pair instead of a
-    /// dangling stack address once the building frame returns. (A struct *field*
-    /// of interface type is laid out inline-in-aggregate and so needs no box;
-    /// only a uniform one-word collection cell does.) The heap cell is a
+    /// dangling stack address once the building frame returns. Struct fields
+    /// similarly retain a heap copy via [`Self::copy_field_value`]. The cell is a
     /// pointer-free-leaf-safe copy: its `data` word is a heap pointer the tracer
     /// follows, and its `itable` word is a static global the precise tracer
     /// skips as a non-heap pointer. Read-back reconstitutes the same
@@ -21413,7 +21416,7 @@ impl<'a> FnLower<'a> {
                 .field(sid, name)
                 .ok_or_else(|| err(format!("no field '{name}' on struct")))?;
             let cv = self.coerce(v, vt, fty);
-            let cv = self.copy_if_value(cv, fty, value_expr);
+            let cv = self.copy_field_value(cv, fty, value_expr);
             // --race (#684): a write of a shared heap struct field (chained form).
             self.emit_race_field(bv, sid, idx, name, true, *span);
             self.emit(Inst::FieldSet {
@@ -23645,6 +23648,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // #2026: the memory-BIO want-more signals ⊂ tls.SSLError.
         "tls.SSLWantReadError" => 44,
         "tls.SSLWantWriteError" => 45,
+        "gzip.BadGzipFile" => 46,
         _ => return None,
     })
 }

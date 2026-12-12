@@ -16,6 +16,13 @@
    example (or a recorded gap) fails CI. Edits here run in CI's host (no-LLVM)
    job, so keep the grammar well-formed and in step with the parser.
 
+   Gzip (#2091) uses qualified calls and standard with and except syntax.
+   For example, gzip.compress(data, compresslevel=6, mtime=0) uses the
+   ordinary keyword argument rule. Seam binding makes mtime keyword-only.
+   A literal text mode in gzip.open(path, "rt") selects GzipTextFile during
+   type checking. except gzip.BadGzipFile: uses the qualified exception type.
+   See decisions/stdlib/2091-gzip-parity.md.
+
    Logging (#1897) uses qualified calls and ordinary method calls.
    logging.basicConfig(level=logging.INFO) binds keyword-only configuration.
    logger.info("connected to %s", host) uses the existing argument list,

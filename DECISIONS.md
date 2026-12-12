@@ -181,6 +181,11 @@ is added by **D-0051** (plain `struct` stays a reference type, D-0023). **Full O
 consideration.
 
 ## D-0016 — Interfaces: structural, compile-time checked
+
+Aggregate fields that retain an interface value own a traced heap copy of its
+`{data, itable}` pair (#2419). Copying the pair preserves the concrete object's
+identity across factory returns and field reassignment.
+
 **Status:** Locked
 Interfaces are **structural** and satisfied **implicitly** by any struct whose
 method set matches — but conformance is **checked at compile time**. Using a
@@ -1192,6 +1197,12 @@ on staged generics/macros; the `Int`/`Float` split honors Zap's static-typing
 pitch; recursive-descent keeps v1 small and correct with a clean SIMD upgrade path.
 
 ## D-0060 — `zlib`/`gzip` compression: link system zlib on the #121 seam
+**Updated API:** [zlib parity](decisions/stdlib/2100-zlib-parity.md) adds raw
+streams, window selection, streaming objects and dictionaries.
+[gzip parity](decisions/stdlib/2091-gzip-parity.md) adds file streams and typed
+gzip errors, splits one-shot buffers into zlib-sized chunks, and changes
+`gzip.compress` to `compresslevel=6` and keyword-only `mtime=0`.
+
 **Status:** Locked — resolves issue #106 (listed under D-0056's bundled std)
 **Surface** (flat modules on the #121 seam; `import zlib`/`import gzip` accepted,
 not required, like `crypto`/`signal`):
