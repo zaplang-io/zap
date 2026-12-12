@@ -32,6 +32,29 @@ pub(super) fn lower_makedirs(
     call_void(lowerer, symbol, args, true)
 }
 
+/// `fs.rmtree(path, ignore_errors=False)` -> pad the optional `ignore_errors`
+/// bool to the fixed 2-word runtime call (#2023). The bool arrives as `i64` via
+/// `lower_args`, matching `zap_fs_rmtree(void*, int64_t)`. Throwing: a real
+/// removal error (when `ignore_errors` is false) must reach try/except.
+fn lower_rmtree(lowerer: &mut FnLower, mut args: Vec<Value>) -> (Value, Ty) {
+    if args.len() == 1 {
+        args.push(lowerer.iconst(Ty::I64, 0));
+    }
+    call_void(lowerer, "zap_fs_rmtree", args, true)
+}
+
+/// `fs.copytree(src, dst, symlinks=False, ignore_dangling_symlinks=False,
+/// dirs_exist_ok=False)` -> the destination path (str). Pads the three optional
+/// bools to the fixed 5-word runtime call (#2021); each arrives as `i64` via
+/// `lower_args`, matching `zap_fs_copytree(void*, void*, int64_t, int64_t,
+/// int64_t)`. The returned value is a `str` pointer. Throwing.
+fn lower_copytree(lowerer: &mut FnLower, mut args: Vec<Value>) -> (Value, Ty) {
+    while args.len() < 5 {
+        args.push(lowerer.iconst(Ty::I64, 0));
+    }
+    call_ret(lowerer, "zap_fs_copytree", args, Ty::Ptr, true)
+}
+
 /// Build the prelude `Stat` value struct from ONE stat(2)/lstat(2) snapshot
 /// (#1781). `zap_fs_stat_open(path, follow)` is the throwing/validating gate — it
 /// performs the single syscall and caches the `struct stat` in an opaque handle,
@@ -336,10 +359,16 @@ fn lower(
         }
         "mtime" => call_ret(lowerer, "zap_fs_mtime", a, Ty::I64, true),
         "rename" => call_void(lowerer, "zap_fs_rename", a, true),
-        "move" => call_void(lowerer, "zap_fs_move", a, true),
-        "copy" => call_void(lowerer, "zap_fs_copy", a, true),
+        // copy / copyfile / copy2 / move return the DESTINATION path (a str
+        // pointer word), so they lower throwing `call_ret` with Ty::Ptr (#2021).
+        "move" => call_ret(lowerer, "zap_fs_move", a, Ty::Ptr, true),
+        "copy" => call_ret(lowerer, "zap_fs_copy", a, Ty::Ptr, true),
+        "copyfile" => call_ret(lowerer, "zap_fs_copyfile", a, Ty::Ptr, true),
+        "copy2" => call_ret(lowerer, "zap_fs_copy2", a, Ty::Ptr, true),
+        "copymode" => call_void(lowerer, "zap_fs_copymode", a, true),
+        "copystat" => call_void(lowerer, "zap_fs_copystat", a, true),
         "makedirs" => lower_makedirs(lowerer, a, "zap_fs_makedirs", true),
-        "rmtree" => call_void(lowerer, "zap_fs_rmtree", a, true),
+        "rmtree" => lower_rmtree(lowerer, a),
         "read_bytes" => call_ret(lowerer, "zap_fs_read_bytes", a, Ty::Bytes, true),
         "write_bytes" => call_void(lowerer, "zap_fs_write_bytes", a, true),
         "append" => call_void(lowerer, "zap_fs_append", a, true),
@@ -356,7 +385,7 @@ fn lower(
         // plain throwing void call.
         "scandir" => lowerer.lower_fs_scandir(a[0]),
         "walk" => lowerer.lower_fs_walk("zap_fs_walk", a),
-        "copytree" => call_void(lowerer, "zap_fs_copytree", a, true),
+        "copytree" => lower_copytree(lowerer, a),
         _ => return Ok(None),
     }))
 }

@@ -23649,6 +23649,11 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "tls.SSLWantReadError" => 44,
         "tls.SSLWantWriteError" => 45,
         "gzip.BadGzipFile" => 46,
+        // #2016: the shutil copy error leaves, module-qualified `fs.SameFileError`
+        // / `fs.SpecialFileError`, both ⊂ OSError. Must match the zaprt.c enum +
+        // zap_exception_parent.
+        "fs.SameFileError" => 47,
+        "fs.SpecialFileError" => 48,
         _ => return None,
     })
 }
