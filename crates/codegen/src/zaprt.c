@@ -14542,6 +14542,10 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 
 #include "runtime/json.inc.c"
 #include "runtime/xml.inc.c"
+/* Unicode NFKC tables + algorithm must precede url.inc.c, whose
+ * `zap_url_check` calls `zap_unicode_nfkc_checknetloc` (#1962). */
+#include "runtime/unicode_ucd_tables.inc.c"
+#include "runtime/unicode_nfkc.inc.c"
 #include "runtime/url.inc.c"
 #include "runtime/bisect.inc.c"
 #include "runtime/collections.inc.c"

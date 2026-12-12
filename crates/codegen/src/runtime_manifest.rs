@@ -207,6 +207,16 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/unicode_ucd_tables.inc.c",
+        text: include_str!("runtime/unicode_ucd_tables.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "runtime/unicode_nfkc.inc.c",
+        text: include_str!("runtime/unicode_nfkc.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/url.inc.c",
         text: include_str!("runtime/url.inc.c"),
         in_tu: true,

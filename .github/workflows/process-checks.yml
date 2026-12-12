@@ -35,3 +35,24 @@ jobs:
       # Changelog fragments must be named changelog.d/<number>.<kind>.md.
       - name: Changelog fragment names are valid
         run: scripts/build-changelog.sh --check
+
+  unicode-tables:
+    name: Unicode NFKC tables are up to date
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # The committed UCD tables (crates/codegen/src/runtime/unicode_ucd_tables.inc.c)
+      # must match what tools/gen-unicode-nfkc.py produces from CPython
+      # `unicodedata` at the target Unicode version (15.1.0 == CPython 3.13). We
+      # pin Python 3.13 so the generator's byte-for-byte `--check` is authoritative;
+      # on any other version the generator soft-passes with a notice. (The
+      # always-on C harness `unicode_nfkc` separately validates the committed
+      # tables against the official conformance vectors on every CI host.)
+      - name: Set up Python 3.13 (Unicode 15.1.0)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Generated NFKC tables match the generator
+        run: python3 tools/gen-unicode-nfkc.py --check

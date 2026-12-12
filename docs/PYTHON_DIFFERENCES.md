@@ -1135,9 +1135,12 @@ differs in a few places:
 `split`/`build`, `parse`/`unparse`, `defrag`, `join`, and
 `parse_query`/`parse_query_first`/`parse_qsl`. The intentional divergences:
 
-- **No IDNA / punycode / UTS-46 / Unicode normalization.** Hosts are not
-  IDNA-encoded and `hostname()` only ASCII-lowercases (the full-WHATWG Unicode
-  host pipeline is out of scope). There is no confusable-netloc NFKC check.
+- **No IDNA / punycode / UTS-46 host encoding.** Hosts are not IDNA-encoded and
+  `hostname()` only ASCII-lowercases (the full-WHATWG Unicode host pipeline is
+  out of scope). The **confusable-netloc NFKC check is implemented**, though
+  (#1962): like CPython 3.13 `urlsplit` `_checknetloc`, a non-ASCII authority
+  that gains a `/?#@:` delimiter under NFKC normalization raises `ValueError`
+  (e.g. `a＃@evil.com`), while legit non-ASCII IDN hosts pass.
 - **`encode_query` defaults to `%20`, not `+`** (D-0056). Python's `urlencode`
   defaults to `quote_plus` (space → `+`); Zap keeps `%20` so the SigV4-compatible
   `quote` is the default encoder. Pass `plus=True` for the

@@ -2,8 +2,8 @@
 # sub-issues #1959 (build port overflow / range), #1960 (build authority/path
 # corruption), #1961 (join relative-base mangling + authority rewrite), #1962
 # (split input sanitising + bracketed-host validation; the NFKC confusable-netloc
-# check is intentionally NOT here — it is held for the Unicode-normalization
-# work), and #1963 (parse_query invalid-UTF-8 -> U+FFFD). Every expected value is
+# check lives in its own fixture url_nfkc_1962, alongside the Unicode-normalization
+# subsystem that backs it), and #1963 (parse_query invalid-UTF-8 -> U+FFFD). Every expected value is
 # the CPython 3.13 urllib.parse result (urlunsplit / urljoin / urlsplit /
 # parse_qs). Exhaustive companion to the `url_parse` / `url_unquote_errors`
 # cases in `tail_io_data`; exercises the walled-garden intent, not a minimum.
