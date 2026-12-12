@@ -582,9 +582,13 @@ def main():
     crypto.update(handle, "abc")
     auto text_digest = crypto.digest(handle)
     assert text_digest + b"x" == hex.decode("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") + b"x"
-    for count in [-1, 0, 1, 2, 31, 32, 255, 256, 257, 1024]:
+    # A negative count now raises a catchable ValueError (zaplang-io/zap#1945);
+    # it used to clamp to an empty value. That contract is the walled garden of
+    # tests/golden/crypto_negative_count_1945.zap; here the loop covers the
+    # non-negative sizes, 0 included.
+    for count in [0, 1, 2, 31, 32, 255, 256, 257, 1024]:
         auto result = crypto.random_bytes(count)
-        auto size = count if count >= 0 else 0
+        auto size = count
         assert len(result) == size
         assert result == result[:]
         assert result[:0] == b""

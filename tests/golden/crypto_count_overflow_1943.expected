@@ -1,0 +1,3 @@
+pbkdf2 iteration overflow rejected
+key-length overflow rejected
+in-range derivation unchanged

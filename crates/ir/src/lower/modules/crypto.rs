@@ -20,6 +20,15 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     lower,
 };
 
+/// A literal `None` argument (#1946). Sema accepts `None` only in the optional
+/// trailing slots (`salt`/`info`/`aad`/`dklen`), where it means "use the
+/// default"; lowering must then substitute the default rather than lower the
+/// `None` (which has no runtime representation these runtime entry points
+/// accept). In every non-optional slot sema has already rejected `None`.
+fn is_none_arg(arg: &ast::Arg) -> bool {
+    matches!(arg.value, ast::Expr::None(_))
+}
+
 /// Public streaming constructor names. Runtime dispatch uses the spelling.
 const STREAM_HASH_NAMES: &[&str] = &["md5", "sha1", "sha224", "sha256", "sha384", "sha512"];
 
@@ -309,7 +318,9 @@ fn call_result1(
     func: &str,
     arg: &ast::Arg,
 ) -> Result<(Value, Ty), LowerError> {
-    let (v, _) = lowerer.expr(&arg.value)?;
+    // The single argument is bytes-like (an Ed25519 public key), so normalize a
+    // `bytearray`/`bytesview` into the shared layout (#1946).
+    let v = lower_zapstr_data(lowerer, arg)?;
     call_crypto(lowerer, func, vec![v])
 }
 
@@ -325,7 +336,8 @@ fn lower_key_info(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), 
         .ids
         .get("KeyInfo")
         .ok_or_else(|| err("KeyInfo struct unavailable (built-in prelude missing)"))?;
-    let (pem, _) = lowerer.expr(&arg.value)?;
+    // Normalize a `bytearray`/`bytesview` PEM into the shared layout (#1946).
+    let pem = lower_zapstr_data(lowerer, arg)?;
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
 
@@ -430,6 +442,23 @@ fn lower(
         }
         Ok(Some(call_crypto(m, func, vals)?))
     };
+    // Lower exactly `n` bytes-like data arguments through `lower_zapstr_data`,
+    // which normalizes a `bytearray`/`bytesview` into the shared `ZapStr` byte
+    // layout the runtime reads (#1946) and is a no-op for `str`/`bytes`. Used for
+    // the all-data functions (HMAC one-shots, signatures, key import/export),
+    // so a `bytearray`/`bytesview` key/message/PEM/component is accepted exactly
+    // where `bytes` is, instead of being passed through with the wrong layout.
+    let data_refs =
+        |m: &mut FnLower, func: &str, n: usize| -> Result<Option<(Value, Ty)>, LowerError> {
+            if args.len() != n {
+                return Err(err("crypto call has the wrong number of arguments"));
+            }
+            let mut vals = Vec::with_capacity(n);
+            for a in args {
+                vals.push(lower_zapstr_data(m, a)?);
+            }
+            Ok(Some(call_crypto(m, func, vals)?))
+        };
     match method {
         "sha256" => one_shot(lowerer, "zap_crypto_sha256"),
         "sha512" => one_shot(lowerer, "zap_crypto_sha512"),
@@ -476,8 +505,8 @@ fn lower(
             } else {
                 "zap_crypto_hmac_sha512"
             };
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (msg, _) = lowerer.expr(&args[1].value)?;
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let msg = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(lowerer, func, vec![key, msg])?))
         }
         // crypto.hmac_sha256_raw(key, msg) -> bytes: the raw 32-byte digest (#153).
@@ -485,8 +514,8 @@ fn lower(
             if args.len() != 2 {
                 return Err(err("crypto.hmac_sha256_raw takes exactly two arguments"));
             }
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (msg, _) = lowerer.expr(&args[1].value)?;
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let msg = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(
                 lowerer,
                 "zap_crypto_hmac_sha256_raw",
@@ -500,8 +529,8 @@ fn lower(
             if args.len() != 2 {
                 return Err(err("crypto.constant_time_eq takes exactly two arguments"));
             }
-            let (a, _) = lowerer.expr(&args[0].value)?;
-            let (b, _) = lowerer.expr(&args[1].value)?;
+            let a = lower_zapstr_data(lowerer, &args[0])?;
+            let b = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(
                 lowerer,
                 "zap_crypto_constant_time_eq",
@@ -520,8 +549,8 @@ fn lower(
             } else {
                 "zap_crypto_rsa_sha256_sign"
             };
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(lowerer, func, vec![key, data])?))
         }
         // crypto.rsa_sha256_verify(pem_pubkey, data, sig) -> bool (#628). The
@@ -532,9 +561,9 @@ fn lower(
                     "crypto.rsa_sha256_verify takes exactly three arguments",
                 ));
             }
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
-            let (sig, _) = lowerer.expr(&args[2].value)?;
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
+            let sig = lower_zapstr_data(lowerer, &args[2])?;
             Ok(Some(call_crypto(
                 lowerer,
                 "zap_crypto_rsa_sha256_verify",
@@ -559,8 +588,8 @@ fn lower(
             } else {
                 "zap_crypto_p256_public_key_pem"
             };
-            let (a, _) = lowerer.expr(&args[0].value)?;
-            let (b, _) = lowerer.expr(&args[1].value)?;
+            let a = lower_zapstr_data(lowerer, &args[0])?;
+            let b = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(lowerer, func, vec![a, b])?))
         }
         // crypto.ed25519_public_key_pem(x_bytes) -> bytes (#643).
@@ -588,8 +617,8 @@ fn lower(
             } else {
                 "zap_crypto_ed25519_sign"
             };
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (msg, _) = lowerer.expr(&args[1].value)?;
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let msg = lower_zapstr_data(lowerer, &args[1])?;
             Ok(Some(call_crypto(lowerer, func, vec![key, msg])?))
         }
         // crypto.p256_sha256_verify / ed25519_verify(public_pem, msg, sig) -> bool
@@ -605,9 +634,9 @@ fn lower(
             } else {
                 "zap_crypto_ed25519_verify"
             };
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (msg, _) = lowerer.expr(&args[1].value)?;
-            let (sig, _) = lowerer.expr(&args[2].value)?;
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let msg = lower_zapstr_data(lowerer, &args[1])?;
+            let sig = lower_zapstr_data(lowerer, &args[2])?;
             Ok(Some(call_crypto(lowerer, func, vec![key, msg, sig])?))
         }
         // crypto.pbkdf2_hmac(hash_name, password, salt, iterations, dklen=0)
@@ -620,12 +649,13 @@ fn lower(
                     "crypto.pbkdf2_hmac takes 4 or 5 arguments (hash_name, password, salt, iterations, dklen=0)",
                 ));
             }
-            let (name, _) = lowerer.expr(&args[0].value)?;
-            let (password, _) = lowerer.expr(&args[1].value)?;
-            let (salt, _) = lowerer.expr(&args[2].value)?;
+            let name = lower_zapstr_data(lowerer, &args[0])?;
+            let password = lower_zapstr_data(lowerer, &args[1])?;
+            let salt = lower_zapstr_data(lowerer, &args[2])?;
             let (iter_v, iter_t) = lowerer.expr(&args[3].value)?;
             let iterations = lowerer.coerce(iter_v, iter_t, Ty::I64);
-            let dklen = if args.len() == 5 {
+            // `dklen=None` (or omitted) → 0, the hash's native digest length.
+            let dklen = if args.len() == 5 && !is_none_arg(&args[4]) {
                 let (dk_v, dk_t) = lowerer.expr(&args[4].value)?;
                 lowerer.coerce(dk_v, dk_t, Ty::I64)
             } else {
@@ -646,15 +676,16 @@ fn lower(
                     "crypto.scrypt takes 5 or 6 arguments (password, salt, n, r, p, dklen=64)",
                 ));
             }
-            let (password, _) = lowerer.expr(&args[0].value)?;
-            let (salt, _) = lowerer.expr(&args[1].value)?;
+            let password = lower_zapstr_data(lowerer, &args[0])?;
+            let salt = lower_zapstr_data(lowerer, &args[1])?;
             let (n_v, n_t) = lowerer.expr(&args[2].value)?;
             let n = lowerer.coerce(n_v, n_t, Ty::I64);
             let (r_v, r_t) = lowerer.expr(&args[3].value)?;
             let r = lowerer.coerce(r_v, r_t, Ty::I64);
             let (p_v, p_t) = lowerer.expr(&args[4].value)?;
             let p = lowerer.coerce(p_v, p_t, Ty::I64);
-            let dklen = if args.len() == 6 {
+            // `dklen=None` (or omitted) → 64, Python's default.
+            let dklen = if args.len() == 6 && !is_none_arg(&args[5]) {
                 let (dk_v, dk_t) = lowerer.expr(&args[5].value)?;
                 lowerer.coerce(dk_v, dk_t, Ty::I64)
             } else {
@@ -678,11 +709,12 @@ fn lower(
                     "crypto AEAD takes 3 or 4 arguments (key, nonce, data, aad=\"\")",
                 ));
             }
-            let (key, _) = lowerer.expr(&args[0].value)?;
-            let (nonce, _) = lowerer.expr(&args[1].value)?;
-            let (data, _) = lowerer.expr(&args[2].value)?;
-            let aad = if args.len() == 4 {
-                lowerer.expr(&args[3].value)?.0
+            let key = lower_zapstr_data(lowerer, &args[0])?;
+            let nonce = lower_zapstr_data(lowerer, &args[1])?;
+            let data = lower_zapstr_data(lowerer, &args[2])?;
+            // `aad=None` (or omitted) → the empty string (no associated data).
+            let aad = if args.len() == 4 && !is_none_arg(&args[3]) {
+                lower_zapstr_data(lowerer, &args[3])?
             } else {
                 let d = lowerer.new_value(Ty::Ptr);
                 lowerer.emit(Inst::StrConst {
@@ -712,8 +744,8 @@ fn lower(
                     "crypto.hkdf takes 3 to 5 arguments (hash_name, ikm, length, salt=\"\", info=\"\")",
                 ));
             }
-            let (name, _) = lowerer.expr(&args[0].value)?;
-            let (ikm, _) = lowerer.expr(&args[1].value)?;
+            let name = lower_zapstr_data(lowerer, &args[0])?;
+            let ikm = lower_zapstr_data(lowerer, &args[1])?;
             let (len_v, len_t) = lowerer.expr(&args[2].value)?;
             let length = lowerer.coerce(len_v, len_t, Ty::I64);
             let empty_str = |m: &mut FnLower| -> Value {
@@ -724,13 +756,14 @@ fn lower(
                 });
                 d
             };
-            let salt = if args.len() >= 4 {
-                lowerer.expr(&args[3].value)?.0
+            // `salt=None` / `info=None` (or omitted) → the empty string.
+            let salt = if args.len() >= 4 && !is_none_arg(&args[3]) {
+                lower_zapstr_data(lowerer, &args[3])?
             } else {
                 empty_str(lowerer)
             };
-            let info = if args.len() == 5 {
-                lowerer.expr(&args[4].value)?.0
+            let info = if args.len() == 5 && !is_none_arg(&args[4]) {
+                lower_zapstr_data(lowerer, &args[4])?
             } else {
                 empty_str(lowerer)
             };
@@ -782,7 +815,7 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("crypto.b64url_encode takes exactly one argument"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
             let urlsafe = lowerer.iconst(Ty::I64, 1);
             let pad = lowerer.iconst(Ty::I64, 0);
             Ok(Some(call_crypto(
@@ -796,7 +829,7 @@ fn lower(
             if args.len() != 1 {
                 return Err(err("crypto.b64url_decode takes exactly one argument"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
             let urlsafe = lowerer.iconst(Ty::I64, 1);
             Ok(Some(call_crypto(
                 lowerer,
@@ -806,8 +839,21 @@ fn lower(
         }
         // Streaming HMAC (#766): hmac_new(hash_name, key) -> handle; update(h,
         // data); hexdigest/digest(h). Mirrors the streaming-hash handle surface.
-        "hmac_new" => refs(lowerer, "zap_crypto_hmac_new", 2),
-        "hmac_update" => refs(lowerer, "zap_crypto_hmac_update", 2),
+        "hmac_new" => data_refs(lowerer, "zap_crypto_hmac_new", 2),
+        // The first argument is the opaque HMAC handle (lowered unchanged); only
+        // the second (`data`) is bytes-like and is normalized (#1946).
+        "hmac_update" => {
+            if args.len() != 2 {
+                return Err(err("crypto.hmac_update takes exactly two arguments"));
+            }
+            let (handle, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_hmac_update",
+                vec![handle, data],
+            )?))
+        }
         "hmac_hexdigest" => refs(lowerer, "zap_crypto_hmac_hexdigest", 1),
         "hmac_digest" => refs(lowerer, "zap_crypto_hmac_digest", 1),
         // crypto.randbelow(n) -> int (#767): count coerces to i64; the runtime
@@ -838,27 +884,27 @@ fn lower(
         }
         // RSA PKCS#1 v1.5 SHA-384/512 and RSA-PSS (PS256/384/512) sign/verify
         // (#768). Sign takes (pem, data) -> bytes; verify (pem, data, sig) -> bool.
-        "rsa_sha384_sign" => refs(lowerer, "zap_crypto_rsa_sha384_sign", 2),
-        "rsa_sha512_sign" => refs(lowerer, "zap_crypto_rsa_sha512_sign", 2),
-        "rsa_sha384_verify" => refs(lowerer, "zap_crypto_rsa_sha384_verify", 3),
-        "rsa_sha512_verify" => refs(lowerer, "zap_crypto_rsa_sha512_verify", 3),
-        "rsa_pss_sha256_sign" => refs(lowerer, "zap_crypto_rsa_pss_sha256_sign", 2),
-        "rsa_pss_sha384_sign" => refs(lowerer, "zap_crypto_rsa_pss_sha384_sign", 2),
-        "rsa_pss_sha512_sign" => refs(lowerer, "zap_crypto_rsa_pss_sha512_sign", 2),
-        "rsa_pss_sha256_verify" => refs(lowerer, "zap_crypto_rsa_pss_sha256_verify", 3),
-        "rsa_pss_sha384_verify" => refs(lowerer, "zap_crypto_rsa_pss_sha384_verify", 3),
-        "rsa_pss_sha512_verify" => refs(lowerer, "zap_crypto_rsa_pss_sha512_verify", 3),
+        "rsa_sha384_sign" => data_refs(lowerer, "zap_crypto_rsa_sha384_sign", 2),
+        "rsa_sha512_sign" => data_refs(lowerer, "zap_crypto_rsa_sha512_sign", 2),
+        "rsa_sha384_verify" => data_refs(lowerer, "zap_crypto_rsa_sha384_verify", 3),
+        "rsa_sha512_verify" => data_refs(lowerer, "zap_crypto_rsa_sha512_verify", 3),
+        "rsa_pss_sha256_sign" => data_refs(lowerer, "zap_crypto_rsa_pss_sha256_sign", 2),
+        "rsa_pss_sha384_sign" => data_refs(lowerer, "zap_crypto_rsa_pss_sha384_sign", 2),
+        "rsa_pss_sha512_sign" => data_refs(lowerer, "zap_crypto_rsa_pss_sha512_sign", 2),
+        "rsa_pss_sha256_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha256_verify", 3),
+        "rsa_pss_sha384_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha384_verify", 3),
+        "rsa_pss_sha512_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha512_verify", 3),
         // Additional JOSE ECDSA curves P-384 (ES384) / P-521 (ES512) (#769).
-        "p384_public_key_pem" => refs(lowerer, "zap_crypto_p384_public_key_pem", 2),
-        "p521_public_key_pem" => refs(lowerer, "zap_crypto_p521_public_key_pem", 2),
-        "p384_sha384_sign" => refs(lowerer, "zap_crypto_p384_sha384_sign", 2),
-        "p384_sha384_verify" => refs(lowerer, "zap_crypto_p384_sha384_verify", 3),
-        "p521_sha512_sign" => refs(lowerer, "zap_crypto_p521_sha512_sign", 2),
-        "p521_sha512_verify" => refs(lowerer, "zap_crypto_p521_sha512_verify", 3),
+        "p384_public_key_pem" => data_refs(lowerer, "zap_crypto_p384_public_key_pem", 2),
+        "p521_public_key_pem" => data_refs(lowerer, "zap_crypto_p521_public_key_pem", 2),
+        "p384_sha384_sign" => data_refs(lowerer, "zap_crypto_p384_sha384_sign", 2),
+        "p384_sha384_verify" => data_refs(lowerer, "zap_crypto_p384_sha384_verify", 3),
+        "p521_sha512_sign" => data_refs(lowerer, "zap_crypto_p521_sha512_sign", 2),
+        "p521_sha512_verify" => data_refs(lowerer, "zap_crypto_p521_sha512_verify", 3),
         // Private-key PEM builders from private JWK components (#778, D-0136).
-        "rsa_private_key_pem" => refs(lowerer, "zap_crypto_rsa_private_key_pem", 8),
-        "p256_private_key_pem" => refs(lowerer, "zap_crypto_p256_private_key_pem", 1),
-        "ed25519_private_key_pem" => refs(lowerer, "zap_crypto_ed25519_private_key_pem", 1),
+        "rsa_private_key_pem" => data_refs(lowerer, "zap_crypto_rsa_private_key_pem", 8),
+        "p256_private_key_pem" => data_refs(lowerer, "zap_crypto_p256_private_key_pem", 1),
+        "ed25519_private_key_pem" => data_refs(lowerer, "zap_crypto_ed25519_private_key_pem", 1),
         // crypto.random_bytes(n) / crypto.token_hex(n): count coerces to i64.
         "random_bytes" | "token_hex" => {
             if args.len() != 1 {
