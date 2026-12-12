@@ -698,6 +698,33 @@ void zap_url_check(void *sp) {
         const char *m = "url.split: invalid bracketed host in URL";
         zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
+    /* NFKC confusable-netloc check (#1962), matching CPython `urlsplit`
+     * `_checknetloc`: a non-ASCII authority that gains a `/?#@:` delimiter under
+     * NFKC normalization is rejected, so a full-width `＠` / `／` / `＃` (or
+     * `℀`->`a/c`) cannot smuggle an authority delimiter past the parser. Legit
+     * IDN hosts (münchen.example) and ASCII authorities are unaffected. The
+     * helper lives in unicode_nfkc.inc.c (same translation unit). */
+    if (f.has_authority && zap_unicode_nfkc_checknetloc(f.netloc, f.netloc_len)) {
+        char buf[512];
+        const char *pre = "url.split: netloc '";
+        const char *post = "' contains invalid characters under NFKC normalization";
+        size_t o = 0;
+        size_t plen = strlen(pre);
+        memcpy(buf, pre, plen);
+        o += plen;
+        /* copy as much of the netloc as fits, leaving room for the suffix + NUL */
+        size_t room = sizeof(buf) - strlen(post) - 1 - o;
+        size_t nl = (size_t)(f.netloc_len > 0 ? f.netloc_len : 0);
+        if (nl > room) {
+            nl = room;
+        }
+        memcpy(buf + o, f.netloc, nl);
+        o += nl;
+        size_t slen = strlen(post);
+        memcpy(buf + o, post, slen);
+        o += slen;
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(buf, (int64_t)o));
+    }
 }
 
 /* scheme (lowercased, RFC-3986 §3.1 scheme is case-insensitive). */
