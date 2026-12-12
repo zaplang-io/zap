@@ -103,6 +103,27 @@ fn int_or(
     }
 }
 
+/// Compression levels must remain in range even for unsigned 64-bit arguments.
+pub(super) fn checked_int(
+    lowerer: &mut FnLower,
+    arg: &ast::Arg,
+) -> Result<Value, LowerError> {
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    if ty == Ty::U64 {
+        let big = lowerer.coerce(value, ty, Ty::Bigint);
+        Ok(lowerer.convert(big, Ty::Bigint, Ty::I64))
+    } else {
+        Ok(lowerer.convert(value, ty, Ty::I64))
+    }
+}
+
+fn level_or_default(lowerer: &mut FnLower, arg: Option<&ast::Arg>) -> Result<Value, LowerError> {
+    match arg {
+        Some(arg) => checked_int(lowerer, arg),
+        None => Ok(lowerer.iconst(Ty::I64, DEFAULT_LEVEL)),
+    }
+}
+
 /// Lower an optional trailing `bytes`/`str` argument (e.g. a preset dictionary),
 /// defaulting to an empty buffer when omitted.
 fn data_or_empty(
@@ -128,7 +149,7 @@ pub(super) fn lower_compress(
         return Err(err("compress takes one or two arguments"));
     }
     let (data, _) = lowerer.expr(&args[0].value)?;
-    let level = int_or(lowerer, args, 1, DEFAULT_LEVEL)?;
+    let level = level_or_default(lowerer, args.get(1))?;
     let d = lowerer.new_value(Ty::Bytes);
     lowerer.throwing_call(Some(d), func, vec![data, level]);
     Ok((d, Ty::Bytes))
@@ -196,7 +217,7 @@ fn lower(
                 return Err(err("zlib.compress takes 1 to 3 arguments"));
             }
             let (data, _) = lowerer.expr(&args[0].value)?;
-            let level = int_or(lowerer, args, 1, DEFAULT_LEVEL)?;
+            let level = level_or_default(lowerer, args.get(1))?;
             let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
             bytes_call(lowerer, "zap_zlib_compress", vec![data, level, wbits], true)
         }
@@ -263,7 +284,7 @@ fn lower(
             if args.len() > 6 {
                 return Err(err("zlib.compressobj takes at most 6 arguments"));
             }
-            let level = int_or(lowerer, args, 0, DEFAULT_LEVEL)?;
+            let level = level_or_default(lowerer, args.first())?;
             let cmethod = int_or(lowerer, args, 1, 8 /* DEFLATED */)?;
             let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
             let mem_level = int_or(lowerer, args, 3, 8 /* DEF_MEM_LEVEL */)?;
@@ -295,7 +316,7 @@ fn lower(
             if args.len() != 6 {
                 return Err(err("zlib._compressobj_new takes 6 arguments"));
             }
-            let level = int_or(lowerer, args, 0, DEFAULT_LEVEL)?;
+            let level = level_or_default(lowerer, args.first())?;
             let cmethod = int_or(lowerer, args, 1, 8)?;
             let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
             let mem_level = int_or(lowerer, args, 3, 8)?;

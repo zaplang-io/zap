@@ -25,15 +25,47 @@
  * (the lowering facet types every buffer result `Ty::Bytes`, #2101). A corrupt,
  * truncated or otherwise failing stream, and a bad compression level or window,
  * raise a catchable `zlib.error` (`ZAP_EXC_ZLIB_ERROR`, #2102); a zlib
- * `Z_MEM_ERROR` or a failed scratch allocation raises `MemoryError`. Inputs are
- * capped at ~4 GiB per feed (zlib's 32-bit `avail_in`); streaming many pieces
- * lifts the whole-payload ceiling.
+ * `Z_MEM_ERROR` or a failed scratch allocation raises `MemoryError`. One-shot
+ * operations and checksums split inputs into chunks to fit zlib's `avail_in`.
  * ======================================================================== */
 
 #if !defined(ZAP_NO_ZLIB)
 /* One inflate/deflate output step works on at most this many bytes, so zlib's
  * 32-bit `avail_out` never overflows regardless of total output size. */
 #define ZAP_Z_CHUNK ((uInt)(1u << 16))
+#ifndef ZAP_Z_INPUT_CHUNK
+#define ZAP_Z_INPUT_CHUNK UINT_MAX
+#endif
+
+static uInt zap_z_input_size(size_t remaining) {
+    return remaining > ZAP_Z_INPUT_CHUNK ? ZAP_Z_INPUT_CHUNK : (uInt)remaining;
+}
+
+static void zap_z_refill(z_stream *stream, const ZapStr *input, size_t *fed) {
+    if (stream->avail_in == 0 && *fed < (size_t)input->len) {
+        stream->next_in = (Bytef *)(input->data + *fed);
+        stream->avail_in = zap_z_input_size((size_t)input->len - *fed);
+        *fed += stream->avail_in;
+    }
+}
+
+/* Keep both size_t and the signed Zap byte count representable. A small
+ * initial allocation works for streams whose size is unknown or very large. */
+static int zap_z_grow(unsigned char **buf, size_t *cap) {
+    size_t limit = SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX;
+    if (*cap == limit) {
+        return 0;
+    }
+    size_t next = *cap <= limit / 2 ? *cap * 2 : limit;
+    unsigned char *grown = realloc(*buf, next);
+    if (!grown) {
+        return 0;
+    }
+    *buf = grown;
+    *cap = next;
+    return 1;
+}
+
 
 /* Raise a catchable `zlib.error` carrying `msg` (never returns, #2102). */
 static void *zap_z_fault(const char *msg) {
@@ -85,20 +117,22 @@ static void *zap_z_finish_bytes(const unsigned char *buf, size_t len) {
 /* Validate a one-shot compression `level` (-1 = default, or 0..9) the way
  * CPython does, so a bad level reports "Bad compression level" rather than the
  * generic deflate-init failure. */
-static void zap_z_check_level(int level) {
+static void zap_z_check_level(int64_t level) {
     if (level != Z_DEFAULT_COMPRESSION && (level < 0 || level > 9)) {
-        zap_z_fault("Bad compression level");
+        char message[96];
+        snprintf(message, sizeof message, "Bad compression level: %" PRId64, level);
+        zap_z_fault(message);
     }
 }
 
 /* DEFLATE-compress `in` at `level` with the given `windowBits` wrapper (15 =
  * zlib, -9..-15 = raw, 25..31 = gzip). A bad `windowBits` fails `deflateInit2`
  * and raises `zlib.error`. */
-static void *zap_z_compress(const ZapStr *in, int level, int windowBits) {
+static void *zap_z_compress(const ZapStr *in, int64_t level, int windowBits) {
     zap_z_check_level(level);
     z_stream strm;
     memset(&strm, 0, sizeof strm);
-    int irc = deflateInit2(&strm, level, Z_DEFLATED, windowBits, 8 /* memLevel */,
+    int irc = deflateInit2(&strm, (int)level, Z_DEFLATED, windowBits, 8 /* memLevel */,
                            Z_DEFAULT_STRATEGY);
     if (irc == Z_MEM_ERROR) {
         return zap_z_oom();
@@ -106,9 +140,8 @@ static void *zap_z_compress(const ZapStr *in, int level, int windowBits) {
     if (irc != Z_OK) {
         return zap_z_fault("Invalid initialization option");
     }
-    strm.next_in = (Bytef *)(uintptr_t)in->data;
-    strm.avail_in = (uInt)in->len;
-    size_t cap = (size_t)deflateBound(&strm, (uLong)in->len) + 16;
+    size_t fed = 0;
+    size_t cap = ZAP_Z_CHUNK;
     unsigned char *scratch = (unsigned char *)malloc(cap);
     if (!scratch) {
         deflateEnd(&strm);
@@ -117,21 +150,17 @@ static void *zap_z_compress(const ZapStr *in, int level, int windowBits) {
     size_t total = 0;
     int rc;
     do {
-        if (total == cap) {
-            cap += ZAP_Z_CHUNK;
-            unsigned char *grown = (unsigned char *)realloc(scratch, cap);
-            if (!grown) {
-                free(scratch);
-                deflateEnd(&strm);
-                return zap_z_oom();
-            }
-            scratch = grown;
+        if (total == cap && !zap_z_grow(&scratch, &cap)) {
+            free(scratch);
+            deflateEnd(&strm);
+            return zap_z_oom();
         }
+        zap_z_refill(&strm, in, &fed);
         size_t room = cap - total;
         strm.next_out = scratch + total;
         strm.avail_out = room > ZAP_Z_CHUNK ? ZAP_Z_CHUNK : (uInt)room;
         uInt before = strm.avail_out;
-        rc = deflate(&strm, Z_FINISH);
+        rc = deflate(&strm, fed == (size_t)in->len ? Z_FINISH : Z_NO_FLUSH);
         total += (size_t)(before - strm.avail_out);
     } while (rc == Z_OK);
     deflateEnd(&strm);
@@ -158,16 +187,8 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize)
     if (irc != Z_OK) {
         return zap_z_fault("Invalid initialization option");
     }
-    strm.next_in = (Bytef *)(uintptr_t)in->data;
-    strm.avail_in = (uInt)in->len;
-    size_t cap;
-    if (bufsize > 0) {
-        cap = (size_t)bufsize;
-    } else if (in->len > 0) {
-        cap = (size_t)in->len * 2 + 64;
-    } else {
-        cap = 64;
-    }
+    size_t fed = 0;
+    size_t cap = bufsize > 0 && bufsize < ZAP_Z_CHUNK ? (size_t)bufsize : ZAP_Z_CHUNK;
     unsigned char *scratch = (unsigned char *)malloc(cap);
     if (!scratch) {
         inflateEnd(&strm);
@@ -176,16 +197,12 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize)
     size_t total = 0;
     int rc;
     for (;;) {
-        if (total == cap) {
-            cap = cap * 2 + 64;
-            unsigned char *grown = (unsigned char *)realloc(scratch, cap);
-            if (!grown) {
-                free(scratch);
-                inflateEnd(&strm);
-                return zap_z_oom();
-            }
-            scratch = grown;
+        if (total == cap && !zap_z_grow(&scratch, &cap)) {
+            free(scratch);
+            inflateEnd(&strm);
+            return zap_z_oom();
         }
+        zap_z_refill(&strm, in, &fed);
         size_t room = cap - total;
         strm.next_out = scratch + total;
         strm.avail_out = room > ZAP_Z_CHUNK ? ZAP_Z_CHUNK : (uInt)room;
@@ -232,7 +249,7 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize)
 
 /* --- zlib wrapper (RFC 1950, Adler-32); `wbits` selects the window/wrapper --- */
 void *zap_zlib_compress(void *data, int64_t level, int64_t wbits) {
-    return zap_z_compress((const ZapStr *)data, (int)level, (int)wbits);
+    return zap_z_compress((const ZapStr *)data, level, (int)wbits);
 }
 void *zap_zlib_decompress(void *data, int64_t wbits, int64_t bufsize) {
     return zap_z_decompress((const ZapStr *)data, (int)wbits, bufsize);
@@ -240,7 +257,7 @@ void *zap_zlib_decompress(void *data, int64_t wbits, int64_t bufsize) {
 
 /* --- gzip wrapper (RFC 1952, ISO CRC32, poly 0x04C11DB7); fixed window --- */
 void *zap_gzip_compress(void *data, int64_t level) {
-    return zap_z_compress((const ZapStr *)data, (int)level, MAX_WBITS + 16);
+    return zap_z_compress((const ZapStr *)data, level, MAX_WBITS + 16);
 }
 void *zap_gzip_decompress(void *data) {
     return zap_z_decompress((const ZapStr *)data, MAX_WBITS + 16, 0);
@@ -250,13 +267,21 @@ void *zap_gzip_decompress(void *data) {
 int64_t zap_zlib_crc32(void *data, int64_t value) {
     const ZapStr *s = (const ZapStr *)data;
     uLong c = (uLong)(uint32_t)value;
-    c = crc32(c, (const Bytef *)s->data, (uInt)s->len);
+    for (size_t offset = 0; offset < (size_t)s->len;) {
+        uInt chunk = zap_z_input_size((size_t)s->len - offset);
+        c = crc32(c, (const Bytef *)s->data + offset, chunk);
+        offset += chunk;
+    }
     return (int64_t)(uint32_t)c;
 }
 int64_t zap_zlib_adler32(void *data, int64_t value) {
     const ZapStr *s = (const ZapStr *)data;
     uLong a = (uLong)(uint32_t)value;
-    a = adler32(a, (const Bytef *)s->data, (uInt)s->len);
+    for (size_t offset = 0; offset < (size_t)s->len;) {
+        uInt chunk = zap_z_input_size((size_t)s->len - offset);
+        a = adler32(a, (const Bytef *)s->data + offset, chunk);
+        offset += chunk;
+    }
     return (int64_t)(uint32_t)a;
 }
 int64_t zap_zlib_crc32_combine(int64_t crc1, int64_t crc2, int64_t len2) {
@@ -357,7 +382,7 @@ static void zap_zlib_keep_zdict(ZapZlibStream *z, const ZapStr *zdict) {
 
 void *zap_zlib_compressobj_new(int64_t level, int64_t method, int64_t wbits,
                                int64_t memLevel, int64_t strategy, void *zdict) {
-    zap_z_check_level((int)level);
+    zap_z_check_level(level);
     ZapZlibStream *z = zap_zlib_stream_alloc(1);
     z->wbits = (int)wbits;
     z->level = (int)level;
