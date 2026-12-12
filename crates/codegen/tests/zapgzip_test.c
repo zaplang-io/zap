@@ -23,7 +23,7 @@ typedef struct {
 } ZapTypeDesc;
 
 enum { ZAP_TD_ATOMIC, ZAP_EXC_ZLIB_ERROR, ZAP_EXC_MEMORY_ERROR,
-       ZAP_EXC_GZIP_BAD_FILE, ZAP_EXC_EOF_ERROR, ZAP_EXC_OVERFLOW_ERROR };
+       ZAP_EXC_GZIP_BAD_FILE, ZAP_EXC_EOF_ERROR, ZAP_EXC_OVERFLOW_ERROR, ZAP_EXC_VALUE_ERROR };
 static ZapStr *strings[256];
 static size_t string_count;
 static jmp_buf thrown;

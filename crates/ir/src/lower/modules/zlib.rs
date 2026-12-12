@@ -104,10 +104,7 @@ fn int_or(
 }
 
 /// Compression levels must remain in range even for unsigned 64-bit arguments.
-pub(super) fn checked_int(
-    lowerer: &mut FnLower,
-    arg: &ast::Arg,
-) -> Result<Value, LowerError> {
+pub(super) fn checked_int(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<Value, LowerError> {
     let (value, ty) = lowerer.expr(&arg.value)?;
     if ty == Ty::U64 {
         let big = lowerer.coerce(value, ty, Ty::Bigint);

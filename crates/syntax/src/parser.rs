@@ -5013,7 +5013,8 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    let (mut module, perrs, lerrs) = parse_str(PRELUDE_SRC);
+    let source = format!("{PRELUDE_SRC}\n{}", include_str!("gzip_file.zap"));
+    let (mut module, perrs, lerrs) = parse_str(&source);
     for item in &mut module.items {
         if let crate::ast::Item::Struct(s) = item {
             s.is_prelude = true;
@@ -5235,6 +5236,10 @@ fn references_prelude(module: &Module) -> bool {
         // for any program that names a constructor or a struct directly; a
         // `zlib.compress`-only program names none of these, so it stays
         // prelude-free (the unused structs emit no code anyway).
+        "\"GzipFile\"",
+        "\"GzipTextFile\"",
+        "\"GzipStream\"",
+        "\"gzip\"",
         "\"compressobj\"",
         "\"decompressobj\"",
         "\"Compress\"",

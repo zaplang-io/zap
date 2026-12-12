@@ -36,12 +36,16 @@ fn compression_calls_unwind_only_when_a_handler_is_active() {
             .iter()
             .flat_map(|b| &b.insts)
             .filter_map(|inst| match inst {
-                Inst::Call { func, dest: Some(dest), .. } if func == symbol => {
-                    Some((false, function.value_ty(*dest)))
-                }
-                Inst::Invoke { func, dest: Some(dest), .. } if func == symbol => {
-                    Some((true, function.value_ty(*dest)))
-                }
+                Inst::Call {
+                    func,
+                    dest: Some(dest),
+                    ..
+                } if func == symbol => Some((false, function.value_ty(*dest))),
+                Inst::Invoke {
+                    func,
+                    dest: Some(dest),
+                    ..
+                } if func == symbol => Some((true, function.value_ty(*dest))),
                 _ => None,
             })
             .collect();

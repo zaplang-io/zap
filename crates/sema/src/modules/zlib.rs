@@ -70,7 +70,10 @@ fn const_ty(name: &str) -> Option<Ty> {
 pub(super) fn expect_data(checker: &mut Checker, module: &str, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
     if matches!(arg.value, Expr::None(_))
-        || !matches!(t, Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::BytesView | Ty::Unknown)
+        || !matches!(
+            t,
+            Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::BytesView | Ty::Unknown
+        )
     {
         checker.error(
             ErrorCode::ZAP4024,

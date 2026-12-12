@@ -124,7 +124,9 @@ fn missing_earlier_parameter_is_rejected() {
 
 #[test]
 fn gzip_keyword_binding_shared() {
-    assert_ok(&prog("    auto b = gzip.compress(data=\"hi\", compresslevel=6)\n"));
+    assert_ok(&prog(
+        "    auto b = gzip.compress(data=\"hi\", compresslevel=6)\n",
+    ));
 }
 
 #[test]
@@ -4638,7 +4640,9 @@ fn compress_levels_require_integers() {
         )));
         for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)", "None"] {
             assert_code(
-                &prog(&format!("    {module}.compress(b\"x\", {keyword}={level})\n")),
+                &prog(&format!(
+                    "    {module}.compress(b\"x\", {keyword}={level})\n"
+                )),
                 "ZAP4024",
             );
         }
@@ -5847,7 +5851,12 @@ fn compression_accepts_binary_buffer_inputs() {
         "zlib.crc32",
         "zlib.adler32",
     ] {
-        for data in ["b\"abc\"", "bytearray(b\"abc\")", "b\"xabcx\".view(1, 4)", "\"abc\""] {
+        for data in [
+            "b\"abc\"",
+            "bytearray(b\"abc\")",
+            "b\"xabcx\".view(1, 4)",
+            "\"abc\"",
+        ] {
             assert_ok(&prog(&format!("    {call}({data})\n")));
         }
         for data in ["42", "None", "[1, 2]"] {
@@ -5876,4 +5885,33 @@ fn gzip_compress_keyword_only_mtime_and_level_default() {
     ] {
         assert_code(&prog(&format!("    {call}\n")), code);
     }
+}
+
+#[test]
+fn gzip_open_uses_literal_text_modes_and_keyword_only_text_options() {
+    assert_ok(&prog(
+        "    GzipFile reader = gzip.open(filename=\"file.gz\")",
+    ));
+    assert_ok(&prog(
+        "    GzipFile writer = gzip.open(\"file.gz\", \"xb\", 1)",
+    ));
+    assert_ok(&prog(
+        "    GzipTextFile writer = gzip.open(errors=\"strict\", filename=\"file.gz\", mode=\"wt\")",
+    ));
+    assert_ok(&prog(
+        "    GzipTextFile reader = gzip.open(\"file.gz\", \"rt\", encoding=None, newline=None)",
+    ));
+    assert_code(
+        &prog("    gzip.open(\"file.gz\", \"rb\", encoding=\"utf-8\")"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    gzip.open(\"file.gz\", \"rt\", 6, \"utf-8\")"),
+        "ZAP4025",
+    );
+    assert_code(
+        &prog("    gzip.open(\"file.gz\", \"rt\", errors=1)"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    gzip.open(mode=\"rt\")"), "ZAP4025");
 }
