@@ -23645,6 +23645,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // #2026: the memory-BIO want-more signals ⊂ tls.SSLError.
         "tls.SSLWantReadError" => 44,
         "tls.SSLWantWriteError" => 45,
+        "gzip.BadGzipFile" => 46,
         _ => return None,
     })
 }

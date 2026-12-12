@@ -106,6 +106,39 @@ static void *zap_z_rc_fault(int rc, const char *action, const char *detail) {
     return NULL; /* unreachable */
 }
 
+/* zlib validates the framing as well as the DEFLATE payload. Its framing
+ * diagnostics become gzip.BadGzipFile, while DEFLATE errors keep zlib.error. */
+static void *zap_gzip_read_fault(int rc, const char *detail) {
+    int type = ZAP_EXC_GZIP_BAD_FILE;
+    const char *message = NULL;
+    if (rc == Z_BUF_ERROR) {
+        type = ZAP_EXC_EOF_ERROR;
+        message = "Compressed file ended before the end-of-stream marker was reached";
+    } else if (rc == Z_MEM_ERROR) {
+        return zap_z_oom();
+    } else if (rc == Z_DATA_ERROR && detail) {
+        if (!strcmp(detail, "incorrect header check")) {
+            message = "Not a gzipped file";
+        } else if (!strcmp(detail, "unknown compression method")) {
+            message = "Unknown compression method";
+        } else if (!strcmp(detail, "incorrect data check")) {
+            message = "CRC check failed";
+        } else if (!strcmp(detail, "incorrect length check")) {
+            message = "Incorrect length of data produced";
+        } else if (!strcmp(detail, "header crc mismatch") ||
+                   !strcmp(detail, "unknown header flags set")) {
+            message = detail;
+        }
+    }
+    if (!message) {
+        return zap_z_rc_fault(rc, "decompressing", detail);
+    }
+    char buf[160];
+    snprintf(buf, sizeof buf, "gzip: %s", message);
+    zap_panic_typed(type, zap_str_new(buf, (int64_t)strlen(buf)));
+    return NULL;
+}
+
 /* Copy `len` scratch bytes into a fresh GC `bytes` object (a `ZapStr` whose
  * atomic data buffer is traced through the string descriptor). */
 static void *zap_z_finish_bytes(const unsigned char *buf, size_t len) {
@@ -217,7 +250,7 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize,
             if (*strm.next_in != 0x1f) {
                 free(scratch);
                 inflateEnd(&strm);
-                return zap_z_rc_fault(Z_DATA_ERROR, "decompressing", "incorrect header check");
+                return zap_gzip_read_fault(Z_DATA_ERROR, "incorrect header check");
             }
             at_header = 0;
         }
@@ -250,8 +283,10 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize,
              * means the compressed data ended mid-stream (truncated input). */
             free(scratch);
             inflateEnd(&strm);
-            return zap_z_rc_fault(-5, "decompressing",
-                                  "incomplete or truncated stream");
+            if (gzip_members) {
+                return zap_gzip_read_fault(rc, NULL);
+            }
+            return zap_z_rc_fault(rc, "decompressing", "incomplete or truncated stream");
         }
         if (rc == Z_MEM_ERROR) {
             free(scratch);
@@ -268,6 +303,9 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize,
                 snprintf(keep, sizeof keep, "%s", detail);
             }
             inflateEnd(&strm);
+            if (gzip_members) {
+                return zap_gzip_read_fault(rc, keep[0] ? keep : NULL);
+            }
             return zap_z_rc_fault(rc, "decompressing", keep[0] ? keep : NULL);
         }
     }

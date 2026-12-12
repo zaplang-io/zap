@@ -22,7 +22,8 @@ typedef struct {
     void *trace;
 } ZapTypeDesc;
 
-enum { ZAP_TD_ATOMIC, ZAP_EXC_ZLIB_ERROR, ZAP_EXC_MEMORY_ERROR };
+enum { ZAP_TD_ATOMIC, ZAP_EXC_ZLIB_ERROR, ZAP_EXC_MEMORY_ERROR,
+       ZAP_EXC_GZIP_BAD_FILE, ZAP_EXC_EOF_ERROR };
 static ZapStr *strings[256];
 static size_t string_count;
 static jmp_buf thrown;
@@ -127,7 +128,7 @@ static void test_members(void) {
     same_bytes(zap_gzip_decompress(many), zap_str_new("abcd", 4));
     same_bytes(zap_gzip_decompress(zap_str_new("", 0)), zap_str_new("", 0));
     many->data[many->len - 1] = 'x';
-    EXPECT_ERROR(zap_gzip_decompress(many), ZAP_EXC_ZLIB_ERROR, "header");
+    EXPECT_ERROR(zap_gzip_decompress(many), ZAP_EXC_GZIP_BAD_FILE, "Not a gzipped file");
     ZapStr *z = zap_zlib_compress(zap_str_new("z", 1), 6, 15);
     ZapStr *trailing = zap_str_alloc(z->len + cd->len);
     memcpy(trailing->data, z->data, (size_t)z->len);
@@ -135,10 +136,28 @@ static void test_members(void) {
     same_bytes(zap_zlib_decompress(trailing, 15, 0), zap_str_new("z", 1));
 }
 
+static void test_errors(void) {
+    ZapStr *blob = zap_gzip_compress(zap_str_new("abc", 3), 0);
+    ZapStr *truncated = zap_str_new(blob->data, blob->len - 1);
+    EXPECT_ERROR(zap_gzip_decompress(truncated), ZAP_EXC_EOF_ERROR, "end-of-stream");
+    blob->data[2] = 7;
+    EXPECT_ERROR(zap_gzip_decompress(blob), ZAP_EXC_GZIP_BAD_FILE, "compression method");
+    blob->data[2] = 8;
+    blob->data[10] = 7; /* reserved DEFLATE BTYPE */
+    EXPECT_ERROR(zap_gzip_decompress(blob), ZAP_EXC_ZLIB_ERROR, "invalid block type");
+    blob->data[10] = 1;
+    blob->data[blob->len - 8] ^= 1;
+    EXPECT_ERROR(zap_gzip_decompress(blob), ZAP_EXC_GZIP_BAD_FILE, "CRC check failed");
+    blob->data[blob->len - 8] ^= 1;
+    blob->data[blob->len - 4] ^= 1;
+    EXPECT_ERROR(zap_gzip_decompress(blob), ZAP_EXC_GZIP_BAD_FILE, "Incorrect length");
+}
+
 int main(void) {
     test_chunks();
     test_levels();
     test_members();
+    test_errors();
     for (size_t i = 0; i < string_count; i++) free(strings[i]);
     return 0;
 }

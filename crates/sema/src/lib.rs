@@ -1247,6 +1247,7 @@ fn is_os_error_type(name: &str) -> bool {
             | "gaierror"
             | "ItimerError"
             | "signal.ItimerError"
+            | "gzip.BadGzipFile"
             // #2014: the TLS error subtree is ⊂ OSError (CPython ssl.SSLError ⊂
             // OSError), so `except OSError` catches it and the `$os_error$`
             // marker enables `e.errno` / `e.strerror`.
@@ -1319,6 +1320,7 @@ fn is_exception_type(name: &str) -> bool {
             // #2102: `zlib.error` (CPython spelling) — a module-qualified
             // built-in exception, flat ⊂ Exception, raised by zlib/gzip faults.
             | "zlib.error"
+            | "gzip.BadGzipFile"
             // #2139: `linalg.LinAlgError` (⊂ ValueError) — a module-qualified
             // built-in exception for linear-algebra failures, mirroring
             // numpy.linalg.LinAlgError.

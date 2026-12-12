@@ -1249,6 +1249,7 @@ enum {
      * `ssl.SSLWantReadError` / `ssl.SSLWantWriteError`. */
     ZAP_EXC_SSL_WANT_READ_ERROR = 44,
     ZAP_EXC_SSL_WANT_WRITE_ERROR = 45,
+    ZAP_EXC_GZIP_BAD_FILE = 46,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1392,7 +1393,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_CONNECTION_ERROR: case ZAP_EXC_GAI_ERROR:
     /* #2014: tls.SSLError is a direct child of OSError (CPython ssl model). */
     case ZAP_EXC_SSL_ERROR:
-    case ZAP_EXC_ITIMER_ERROR:
+    case ZAP_EXC_ITIMER_ERROR: case ZAP_EXC_GZIP_BAD_FILE:
         return ZAP_EXC_OS_ERROR;
     /* #2014/#2026: the TLS error leaves all sit under tls.SSLError. */
     case ZAP_EXC_SSL_CERT_VERIFICATION_ERROR: case ZAP_EXC_SSL_EOF_ERROR:
