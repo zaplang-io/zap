@@ -938,9 +938,18 @@ static void zap_crypto_fill_random(uint8_t *buf, size_t n) {
     }
 }
 
+/* A negative count is rejected with a catchable ValueError (#1945), matching
+ * Python's secrets.token_bytes(-1)/token_hex(-1) and crypto.token_urlsafe. The
+ * old code clamped a negative count to 0, silently yielding an empty key, salt,
+ * or token from a miscomputed length. `0` still returns an empty value. Both
+ * entry points already lower through an invoke (the CSPRNG OSError path, #1580),
+ * so the unwind edge is in place. */
 void *zap_crypto_random_bytes(int64_t n) {
-    if (n < 0)
-        n = 0;
+    if (n < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("crypto.random_bytes: nbytes must be non-negative",
+                                    sizeof("crypto.random_bytes: nbytes must be non-negative") - 1));
+    }
     ZapStr *s = zap_str_alloc(n);
     if (n > 0)
         zap_crypto_fill_random((uint8_t *)s->data, (size_t)n);
@@ -948,8 +957,11 @@ void *zap_crypto_random_bytes(int64_t n) {
 }
 
 void *zap_crypto_token_hex(int64_t n) {
-    if (n < 0)
-        n = 0;
+    if (n < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("crypto.token_hex: nbytes must be non-negative",
+                                    sizeof("crypto.token_hex: nbytes must be non-negative") - 1));
+    }
     uint8_t *rnd = (uint8_t *)zap_buf(n > 0 ? n : 1);
     if (n > 0)
         zap_crypto_fill_random(rnd, (size_t)n);

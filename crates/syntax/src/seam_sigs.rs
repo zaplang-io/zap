@@ -545,6 +545,98 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "hmac_update", &["h", "data"]),
     ("crypto", "hmac_hexdigest", &["h"]),
     ("crypto", "hmac_digest", &["h"]),
+    // ---- crypto (#1941): keyword-binding rows for the remaining functions.
+    // Every one previously kept the positional-only path, so a keyword name was
+    // silently discarded and arguments bound by position — a swap of two
+    // same-typed arguments (key/msg, pem/data/sig, the eight RSA CRT components)
+    // was accepted without error. With a row the names bind, reorder, and an
+    // unknown keyword is ZAP4023. Parameter names follow each function's own
+    // arity-error message and the Python `hmac`/`secrets`/`cryptography` names:
+    // `nbytes` (secrets), `exclusive_upper_bound` (secrets.randbelow). The
+    // `hex`/`unhex`/`b64url_*` data/decode parameter is spelled `data` to match
+    // the existing `hex.encode`/`hex.decode` rows (one consistent name across the
+    // hex-codec surface).
+    ("crypto", "hmac_sha256", &["key", "msg"]),
+    ("crypto", "hmac_sha512", &["key", "msg"]),
+    ("crypto", "hmac_sha256_raw", &["key", "msg"]),
+    ("crypto", "random_bytes", &["nbytes"]),
+    ("crypto", "token_hex", &["nbytes"]),
+    ("crypto", "token_urlsafe", &["nbytes"]),
+    ("crypto", "randbelow", &["exclusive_upper_bound"]),
+    ("crypto", "choice", &["seq"]),
+    ("crypto", "unhex", &["data"]),
+    ("crypto", "b64url_encode", &["data"]),
+    ("crypto", "b64url_decode", &["data"]),
+    ("crypto", "key_info", &["pem"]),
+    ("crypto", "rsa_sha1_sign", &["pem_key", "data"]),
+    ("crypto", "rsa_sha256_sign", &["pem_key", "data"]),
+    ("crypto", "rsa_sha384_sign", &["pem_key", "data"]),
+    ("crypto", "rsa_sha512_sign", &["pem_key", "data"]),
+    ("crypto", "rsa_pss_sha256_sign", &["pem_key", "data"]),
+    ("crypto", "rsa_pss_sha384_sign", &["pem_key", "data"]),
+    ("crypto", "rsa_pss_sha512_sign", &["pem_key", "data"]),
+    (
+        "crypto",
+        "rsa_sha256_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_sha384_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_sha512_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha256_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha384_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha512_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    ("crypto", "p256_sha256_sign", &["private_pem", "msg"]),
+    ("crypto", "p384_sha384_sign", &["private_pem", "msg"]),
+    ("crypto", "p521_sha512_sign", &["private_pem", "msg"]),
+    ("crypto", "ed25519_sign", &["private_pem", "msg"]),
+    (
+        "crypto",
+        "p256_sha256_verify",
+        &["public_pem", "msg", "sig"],
+    ),
+    (
+        "crypto",
+        "p384_sha384_verify",
+        &["public_pem", "msg", "sig"],
+    ),
+    (
+        "crypto",
+        "p521_sha512_verify",
+        &["public_pem", "msg", "sig"],
+    ),
+    ("crypto", "ed25519_verify", &["public_pem", "msg", "sig"]),
+    ("crypto", "rsa_public_key_pem", &["n", "e"]),
+    ("crypto", "p256_public_key_pem", &["x", "y"]),
+    ("crypto", "p384_public_key_pem", &["x", "y"]),
+    ("crypto", "p521_public_key_pem", &["x", "y"]),
+    ("crypto", "ed25519_public_key_pem", &["x"]),
+    (
+        "crypto",
+        "rsa_private_key_pem",
+        &["n", "e", "d", "p", "q", "dp", "dq", "qi"],
+    ),
+    ("crypto", "p256_private_key_pem", &["d"]),
+    ("crypto", "ed25519_private_key_pem", &["d"]),
     // ---- os (ticket #97): environment + filesystem path helpers ----
     // (getpid/getcwd take no args, so no row.) These keyword names are newly
     // introduced (the seam checker used positional arity only) — reviewable.

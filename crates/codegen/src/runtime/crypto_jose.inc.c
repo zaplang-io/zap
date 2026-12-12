@@ -92,6 +92,40 @@ __attribute__((noreturn)) static void zap_crypto_kdf_raise(const char *msg) {
     abort(); /* unreachable: zap_panic_typed unwinds */
 }
 
+/* An allocation failure of a KDF/AEAD scratch buffer is a catchable MemoryError
+ * (#1943), aligning with #1581/#1600: the buffer is a sized, bounded libc
+ * allocation, and these entry points lower through an invoke, so a
+ * try/except MemoryError catches it. Previously they raised a ValueError. */
+__attribute__((noreturn)) static void zap_crypto_kdf_oom(const char *msg) {
+    zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(msg, (int64_t)strlen(msg)));
+    abort(); /* unreachable: zap_panic_typed unwinds */
+}
+
+/* Range-check an int64 byte length or count before the (int) cast OpenSSL's
+ * byte-oriented KDF/AEAD APIs require (#1943). OpenSSL takes a C `int` for these
+ * lengths, so a value above INT32_MAX would wrap when cast: a truncated PBKDF2
+ * iteration count silently weakens the derived key to the low-order remainder,
+ * a truncated key length derives only a prefix (the tail reading uninitialized
+ * memory), and a truncated AEAD plaintext/AAD drops or de-authenticates the
+ * bytes past the wrap. Python's hashlib/cryptography raise OverflowError for the
+ * same inputs; Zap raises a catchable ValueError (checked BEFORE any allocation,
+ * so a hostile length cannot first reserve gigabytes). A negative value — which
+ * cannot occur for a real length but can for a wrapped uint64 count coerced to
+ * i64 (#1946) — is rejected too. `what` names the offending parameter. The
+ * value is returned as an `int` for the call site once it is known to fit. */
+static int zap_crypto_int_len(int64_t v, const char *what) {
+    if (v < 0 || v > (int64_t)INT32_MAX) {
+        char buf[192];
+        int m = snprintf(buf, sizeof buf,
+                         "crypto: %s must be between 0 and %d bytes (a larger value would "
+                         "truncate when passed to OpenSSL)",
+                         what, (int)INT32_MAX);
+        size_t len = (m > 0 && (size_t)m < sizeof buf) ? (size_t)m : sizeof buf - 1;
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(buf, (int64_t)len));
+    }
+    return (int)v;
+}
+
 /* crypto.pbkdf2_hmac(hash_name, password, salt, iterations, dklen) -> bytes.
  * Mirrors Python hashlib.pbkdf2_hmac. `dklen == 0` means the backing hash's
  * native digest length. `iterations <= 0`, `dklen < 0`, or an unknown hash name
@@ -109,20 +143,28 @@ void *zap_crypto_pbkdf2_hmac(void *hash_name, void *password, void *salt,
     if (dklen < 0) {
         zap_crypto_kdf_raise("crypto.pbkdf2_hmac: dklen must be non-negative");
     }
+    // Range-check the iteration count and key length before deriving (#1943):
+    // a count above INT32_MAX would wrap to a different (smaller) value and
+    // silently produce a weakened or truncated key.
+    int c_iterations = zap_crypto_int_len(iterations, "pbkdf2_hmac iterations");
+    int c_keylen = zap_crypto_int_len(dklen, "pbkdf2_hmac dklen");
     size_t keylen = (size_t)dklen;
     if (keylen == 0) {
         int dl = EVP_MD_get_size(md);
         keylen = dl > 0 ? (size_t)dl : 0;
+        c_keylen = (int)keylen;
     }
     const ZapStr *p = (const ZapStr *)password;
     const ZapStr *s = (const ZapStr *)salt;
+    int c_plen = zap_crypto_int_len(p->len, "pbkdf2_hmac password length");
+    int c_slen = zap_crypto_int_len(s->len, "pbkdf2_hmac salt length");
     uint8_t *out = (uint8_t *)malloc(keylen ? keylen : 1);
     if (!out) {
-        zap_crypto_kdf_raise("crypto.pbkdf2_hmac: out of memory");
+        zap_crypto_kdf_oom("crypto.pbkdf2_hmac: out of memory");
     }
-    int ok = PKCS5_PBKDF2_HMAC(p->data, (int)p->len,
-                               (const unsigned char *)s->data, (int)s->len,
-                               (int)iterations, md, (int)keylen, out) == 1;
+    int ok = PKCS5_PBKDF2_HMAC(p->data, c_plen,
+                               (const unsigned char *)s->data, c_slen,
+                               c_iterations, md, c_keylen, out) == 1;
     if (!ok) {
         free(out);
         zap_crypto_kdf_raise("crypto.pbkdf2_hmac: derivation failed");
@@ -166,19 +208,24 @@ void *zap_crypto_hkdf(void *hash_name, void *ikm, int64_t length, void *salt,
         salt_len = hashlen;
     }
 
+    // Range-check the ikm / salt / info byte lengths before the (int) casts
+    // OpenSSL's HKDF API requires (#1943): a length above INT32_MAX would wrap.
+    int c_salt_len = zap_crypto_int_len((int64_t)salt_len, "hkdf salt length");
+    int c_ikm_len = zap_crypto_int_len(k->len, "hkdf ikm length");
+    int c_info_len = zap_crypto_int_len(inf->len, "hkdf info length");
     size_t outlen = (size_t)length;
     uint8_t *out = (uint8_t *)malloc(outlen ? outlen : 1);
     if (!out) {
-        zap_crypto_kdf_raise("crypto.hkdf: out of memory");
+        zap_crypto_kdf_oom("crypto.hkdf: out of memory");
     }
     EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
     int ok = pctx && EVP_PKEY_derive_init(pctx) == 1 &&
              EVP_PKEY_CTX_set_hkdf_md(pctx, md) == 1 &&
-             EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt_ptr, (int)salt_len) == 1 &&
+             EVP_PKEY_CTX_set1_hkdf_salt(pctx, salt_ptr, c_salt_len) == 1 &&
              EVP_PKEY_CTX_set1_hkdf_key(pctx, (const unsigned char *)k->data,
-                                        (int)k->len) == 1 &&
+                                        c_ikm_len) == 1 &&
              EVP_PKEY_CTX_add1_hkdf_info(pctx, (const unsigned char *)inf->data,
-                                         (int)inf->len) == 1 &&
+                                         c_info_len) == 1 &&
              EVP_PKEY_derive(pctx, out, &outlen) == 1 && outlen == (size_t)length;
     if (pctx) {
         EVP_PKEY_CTX_free(pctx);
@@ -212,12 +259,18 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
     if (dklen <= 0) {
         zap_crypto_kdf_raise("crypto.scrypt: dklen must be positive");
     }
+    // Cap dklen at INT32_MAX (#1943), matching Python's hashlib.scrypt, which
+    // raises ValueError for a dklen of 2**31 or more. OpenSSL's EVP_PBE_scrypt
+    // takes a size_t key length, so an over-large dklen does not wrap here, but
+    // it would attempt a multi-gigabyte derivation whose tail was never written;
+    // rejecting before the allocation matches CPython and the PBKDF2 behaviour.
+    (void)zap_crypto_int_len(dklen, "scrypt dklen");
     const ZapStr *pw = (const ZapStr *)password;
     const ZapStr *s = (const ZapStr *)salt;
     size_t keylen = (size_t)dklen;
     uint8_t *out = (uint8_t *)malloc(keylen);
     if (!out) {
-        zap_crypto_kdf_raise("crypto.scrypt: out of memory");
+        zap_crypto_kdf_oom("crypto.scrypt: out of memory");
     }
     int ok = EVP_PBE_scrypt(pw->data, (size_t)pw->len,
                             (const unsigned char *)s->data, (size_t)s->len,
@@ -257,10 +310,16 @@ static void *zap_crypto_aead_seal(const EVP_CIPHER *cipher, void *key, void *non
     if (nn->len != ZAP_AEAD_NONCE_LEN) {
         zap_crypto_kdf_raise("crypto AEAD: nonce must be 12 bytes");
     }
+    // Range-check the plaintext and AAD byte lengths before the (int) casts
+    // EVP_EncryptUpdate requires (#1943): a length above INT32_MAX would wrap,
+    // dropping or de-authenticating every byte past the wrap. cryptography raises
+    // OverflowError here; Zap raises a catchable ValueError before allocating.
+    int c_ptlen = zap_crypto_int_len(pt->len, "AEAD plaintext length");
+    int c_adlen = zap_crypto_int_len(ad->len, "AEAD associated-data length");
     size_t ptlen = (size_t)pt->len;
     uint8_t *out = (uint8_t *)malloc(ptlen + ZAP_AEAD_TAG_LEN);
     if (!out) {
-        zap_crypto_kdf_raise("crypto AEAD: out of memory");
+        zap_crypto_kdf_oom("crypto AEAD: out of memory");
     }
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int outl = 0, tmpl = 0;
@@ -272,11 +331,11 @@ static void *zap_crypto_aead_seal(const EVP_CIPHER *cipher, void *key, void *non
                                 (const unsigned char *)nn->data) == 1;
     if (ok && ad->len > 0) {
         ok = EVP_EncryptUpdate(ctx, NULL, &outl, (const unsigned char *)ad->data,
-                               (int)ad->len) == 1;
+                               c_adlen) == 1;
     }
     if (ok && ptlen > 0) {
         ok = EVP_EncryptUpdate(ctx, out, &outl, (const unsigned char *)pt->data,
-                               (int)ptlen) == 1;
+                               c_ptlen) == 1;
     }
     if (ok) {
         /* GCM / Poly1305 are stream ciphers: Final emits no extra bytes. */
@@ -313,9 +372,15 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     }
     size_t ctlen = (size_t)ct->len - ZAP_AEAD_TAG_LEN;
     const unsigned char *tag = (const unsigned char *)ct->data + ctlen;
+    // Range-check the ciphertext and AAD byte lengths before the (int) casts
+    // EVP_DecryptUpdate requires (#1943): a wrap would leave the bytes past it
+    // unauthenticated. ctlen is ct->len minus the tag, so the check names the
+    // full ciphertext length.
+    int c_ctlen = zap_crypto_int_len((int64_t)ctlen, "AEAD ciphertext length");
+    int c_adlen = zap_crypto_int_len(ad->len, "AEAD associated-data length");
     uint8_t *out = (uint8_t *)malloc(ctlen ? ctlen : 1);
     if (!out) {
-        zap_crypto_kdf_raise("crypto AEAD: out of memory");
+        zap_crypto_kdf_oom("crypto AEAD: out of memory");
     }
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     int outl = 0, tmpl = 0;
@@ -327,11 +392,11 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
                                 (const unsigned char *)nn->data) == 1;
     if (ok && ad->len > 0) {
         ok = EVP_DecryptUpdate(ctx, NULL, &outl, (const unsigned char *)ad->data,
-                               (int)ad->len) == 1;
+                               c_adlen) == 1;
     }
     if (ok && ctlen > 0) {
         ok = EVP_DecryptUpdate(ctx, out, &outl, (const unsigned char *)ct->data,
-                               (int)ctlen) == 1;
+                               c_ctlen) == 1;
     }
     if (ok) {
         ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, ZAP_AEAD_TAG_LEN,
@@ -394,6 +459,12 @@ static int zap_crypto_is_rsa_key(EVP_PKEY *pkey) {
     return pkey && EVP_PKEY_base_id(pkey) == EVP_PKEY_RSA;
 }
 
+/* Zero-returning passphrase callback (defined with the key-management section
+ * below): makes an encrypted PEM key fail deterministically instead of
+ * prompting on the controlling terminal. Forward-declared so the RSA signer and
+ * verifier below install it on PEM_read_bio_* (#1944). */
+static int zap_crypto_no_pw(char *buf, int size, int rwflag, void *u);
+
 static int zap_crypto_rsa_init(EVP_MD_CTX *ctx, EVP_PKEY *pkey,
                               const EVP_MD *md, int signing) {
     EVP_PKEY_CTX *pctx = NULL; /* owned by ctx */
@@ -421,7 +492,13 @@ static void *zap_crypto_rsa_sign(const EVP_MD *md, void *pem, void *data) {
     ZapStr *k = (ZapStr *)pem;
     ZapStr *d = (ZapStr *)data;
     BIO *bio = BIO_new_mem_buf(k->data, (int)k->len);
-    EVP_PKEY *pkey = bio ? PEM_read_bio_PrivateKey(bio, NULL, NULL, NULL) : NULL;
+    /* Never prompt on an encrypted key (#1944): install the zero-returning
+     * passphrase callback, as every other signer does. With a NULL callback
+     * OpenSSL's default handler ran, printing "Enter PEM pass phrase:" on the
+     * terminal and blocking (or consuming stdin). An encrypted key now fails
+     * deterministically with the catchable ValueError below. */
+    EVP_PKEY *pkey =
+        bio ? PEM_read_bio_PrivateKey(bio, NULL, zap_crypto_no_pw, NULL) : NULL;
     if (bio) {
         BIO_free(bio);
     }
@@ -475,7 +552,11 @@ int64_t zap_crypto_rsa_sha256_verify(void *pem, void *data, void *sig) {
     ZapStr *d = (ZapStr *)data;
     ZapStr *s = (ZapStr *)sig;
     BIO *bio = BIO_new_mem_buf(k->data, (int)k->len);
-    EVP_PKEY *pkey = bio ? PEM_read_bio_PUBKEY(bio, NULL, NULL, NULL) : NULL;
+    /* Install the zero-returning passphrase callback for consistency with the
+     * other loaders (#1944): a public-key PEM is never passphrase-protected, so
+     * this only guarantees no prompt can ever appear on this path. */
+    EVP_PKEY *pkey =
+        bio ? PEM_read_bio_PUBKEY(bio, NULL, zap_crypto_no_pw, NULL) : NULL;
     if (bio) {
         BIO_free(bio);
     }
@@ -624,13 +705,26 @@ void *zap_crypto_key_kind(void *pem) {
                         "rejected)"));
     }
     const char *kind = NULL;
+    int unsupported_curve = 0;
     switch (EVP_PKEY_base_id(pkey)) {
     case EVP_PKEY_RSA:
         kind = "RSA";
         break;
-    case EVP_PKEY_EC:
-        kind = "EC";
+    case EVP_PKEY_EC: {
+        /* Only P-256 / P-384 / P-521 are supported (#1944, D-0126): no signer or
+         * verifier in the module works with any other curve, so `key_info` must
+         * reject it (a catchable ValueError) rather than report, say,
+         * `secp256k1` or `secp224r1` as a usable EC key. `key_kind` is the
+         * validating gate, so rejecting here rejects the whole `key_info`. */
+        int nid = zap_crypto_ec_curve_nid(pkey);
+        if (nid == NID_X9_62_prime256v1 || nid == NID_secp384r1 ||
+            nid == NID_secp521r1) {
+            kind = "EC";
+        } else {
+            unsupported_curve = 1;
+        }
         break;
+    }
     case EVP_PKEY_ED25519:
         kind = "Ed25519";
         break;
@@ -638,6 +732,12 @@ void *zap_crypto_key_kind(void *pem) {
         break;
     }
     EVP_PKEY_free(pkey);
+    if (unsupported_curve) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.key_info: unsupported EC curve (only P-256, "
+                        "P-384, and P-521 are supported)"));
+    }
     if (!kind) {
         zap_panic_typed(
             ZAP_EXC_VALUE_ERROR,
@@ -676,11 +776,13 @@ void *zap_crypto_key_curve(void *pem) {
         case NID_undef:
             curve = "";
             break;
-        default: {
-            const char *sn = OBJ_nid2sn(zap_crypto_ec_curve_nid(pkey));
-            curve = sn ? sn : "";
+        default:
+            /* An unsupported curve is already rejected by `key_kind` (#1944),
+             * the validating gate `key_info` runs first, so this getter never
+             * reaches here for a real `key_info` call. Report "" rather than the
+             * OpenSSL short name so an unsupported curve can never leak out. */
+            curve = "";
             break;
-        }
         }
     }
     void *out = zap_str_new(curve, (int64_t)strlen(curve));

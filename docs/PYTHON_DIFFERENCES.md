@@ -518,7 +518,12 @@ read-only byte window corresponding to a Python `memoryview`).
 `ValueError` on malformed hex.
 
 `crypto.token_hex` and `crypto.token_urlsafe` match
-`secrets.token_hex` and `secrets.token_urlsafe`.
+`secrets.token_hex` and `secrets.token_urlsafe`, including a negative count:
+`crypto.random_bytes`, `crypto.token_hex` and `crypto.token_urlsafe` all raise a
+catchable `ValueError` for a negative byte count (#1945), as Python's
+`secrets.token_bytes` / `token_hex` / `token_urlsafe` do; `0` returns an empty
+value. (A per-call size is still required — the Python default of 32 bytes when
+the count is omitted is tracked separately in #1948.)
 
 ### `signal` (#2083)
 

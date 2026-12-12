@@ -1175,6 +1175,211 @@ fn crypto_hmac_unknown_keyword_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// crypto (#1941): keyword binding for the remaining HMAC / secrets / signature
+// / key functions. Each previously kept the positional-only path, so a keyword
+// name was discarded and arguments bound by position — a swap of two same-typed
+// arguments was silently accepted. These tests are the walled garden for the
+// new rows: reordered keywords land in the right slots, and an unknown keyword
+// is ZAP4023. (Runtime value equivalence of the reorder is covered by the
+// golden fixtures; here we assert the binding type-checks / rejects.)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn crypto_hmac_oneshot_keyword_binding() {
+    // key/msg bind by name and reorder (positionally a swap would be silent).
+    for f in ["hmac_sha256", "hmac_sha512", "hmac_sha256_raw"] {
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{f}(key=\"k\", msg=\"m\")\n"
+        )));
+        assert_ok(&prog(&format!(
+            "    auto d = crypto.{f}(msg=\"m\", key=\"k\")\n"
+        )));
+        assert_code(
+            &prog(&format!(
+                "    auto d = crypto.{f}(key=\"k\", message=\"m\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+}
+
+#[test]
+fn crypto_secrets_keyword_binding() {
+    assert_ok(&prog("    auto b = crypto.random_bytes(nbytes=16)\n"));
+    assert_ok(&prog("    auto s = crypto.token_hex(nbytes=16)\n"));
+    assert_ok(&prog("    auto u = crypto.token_urlsafe(nbytes=16)\n"));
+    assert_ok(&prog(
+        "    auto n = crypto.randbelow(exclusive_upper_bound=10)\n",
+    ));
+    assert_ok(&prog("    auto c = crypto.choice(seq=[1, 2, 3])\n"));
+    // Unknown keyword on each is ZAP4023.
+    assert_code(&prog("    auto b = crypto.random_bytes(n=16)\n"), "ZAP4023");
+    assert_code(
+        &prog("    auto s = crypto.token_hex(count=16)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto n = crypto.randbelow(bound=10)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto c = crypto.choice(sequence=[1, 2, 3])\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_hex_codec_aliases_keyword_binding() {
+    assert_ok(&prog("    auto h = crypto.unhex(data=b\"61\")\n"));
+    assert_ok(&prog("    auto e = crypto.b64url_encode(data=b\"abc\")\n"));
+    assert_ok(&prog("    auto d = crypto.b64url_decode(data=\"YWJj\")\n"));
+    assert_code(&prog("    auto h = crypto.unhex(s=b\"61\")\n"), "ZAP4023");
+    assert_code(
+        &prog("    auto e = crypto.b64url_encode(input=b\"abc\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_rsa_signature_keyword_binding_and_reorder() {
+    // A positional swap of pem/data (or pem/data/sig) is exactly the silent
+    // footgun #1941 fixes; reordered keywords must land in the declared slots.
+    for f in [
+        "rsa_sha1_sign",
+        "rsa_sha256_sign",
+        "rsa_sha384_sign",
+        "rsa_sha512_sign",
+        "rsa_pss_sha256_sign",
+        "rsa_pss_sha384_sign",
+        "rsa_pss_sha512_sign",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto s = crypto.{f}(pem_key=b\"PEM\", data=b\"D\")\n"
+        )));
+        assert_ok(&prog(&format!(
+            "    auto s = crypto.{f}(data=b\"D\", pem_key=b\"PEM\")\n"
+        )));
+        assert_code(
+            &prog(&format!(
+                "    auto s = crypto.{f}(pem=b\"PEM\", data=b\"D\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+    for f in [
+        "rsa_sha256_verify",
+        "rsa_sha384_verify",
+        "rsa_sha512_verify",
+        "rsa_pss_sha256_verify",
+        "rsa_pss_sha384_verify",
+        "rsa_pss_sha512_verify",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto v = crypto.{f}(pem_pubkey=b\"PEM\", data=b\"D\", sig=b\"S\")\n"
+        )));
+        assert_ok(&prog(&format!(
+            "    auto v = crypto.{f}(sig=b\"S\", data=b\"D\", pem_pubkey=b\"PEM\")\n"
+        )));
+        assert_code(
+            &prog(&format!(
+                "    auto v = crypto.{f}(pem_pubkey=b\"PEM\", data=b\"D\", signature=b\"S\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+}
+
+#[test]
+fn crypto_ecdsa_eddsa_keyword_binding() {
+    for f in [
+        "p256_sha256_sign",
+        "p384_sha384_sign",
+        "p521_sha512_sign",
+        "ed25519_sign",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto s = crypto.{f}(private_pem=b\"PEM\", msg=b\"M\")\n"
+        )));
+        assert_ok(&prog(&format!(
+            "    auto s = crypto.{f}(msg=b\"M\", private_pem=b\"PEM\")\n"
+        )));
+    }
+    for f in [
+        "p256_sha256_verify",
+        "p384_sha384_verify",
+        "p521_sha512_verify",
+        "ed25519_verify",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto v = crypto.{f}(public_pem=b\"PEM\", msg=b\"M\", sig=b\"S\")\n"
+        )));
+        assert_ok(&prog(&format!(
+            "    auto v = crypto.{f}(sig=b\"S\", msg=b\"M\", public_pem=b\"PEM\")\n"
+        )));
+        assert_code(
+            &prog(&format!(
+                "    auto v = crypto.{f}(public_pem=b\"PEM\", msg=b\"M\", sgi=b\"S\")\n"
+            )),
+            "ZAP4023",
+        );
+    }
+}
+
+#[test]
+fn crypto_key_management_keyword_binding() {
+    assert_ok(&prog("    auto i = crypto.key_info(pem=b\"PEM\")\n"));
+    assert_code(
+        &prog("    auto i = crypto.key_info(key=b\"PEM\")\n"),
+        "ZAP4023",
+    );
+
+    assert_ok(&prog(
+        "    auto p = crypto.rsa_public_key_pem(n=b\"N\", e=b\"E\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto p = crypto.rsa_public_key_pem(e=b\"E\", n=b\"N\")\n",
+    ));
+    for f in [
+        "p256_public_key_pem",
+        "p384_public_key_pem",
+        "p521_public_key_pem",
+    ] {
+        assert_ok(&prog(&format!(
+            "    auto p = crypto.{f}(x=b\"X\", y=b\"Y\")\n"
+        )));
+        assert_ok(&prog(&format!(
+            "    auto p = crypto.{f}(y=b\"Y\", x=b\"X\")\n"
+        )));
+    }
+    assert_ok(&prog(
+        "    auto p = crypto.ed25519_public_key_pem(x=b\"X\")\n",
+    ));
+
+    // The eight RSA CRT components bind by name and reorder — a positional
+    // mistake across eight same-typed byte arguments is the strongest case for
+    // keyword binding.
+    assert_ok(&prog(
+        "    auto p = crypto.rsa_private_key_pem(n=b\"N\", e=b\"E\", d=b\"D\", p=b\"P\", q=b\"Q\", dp=b\"1\", dq=b\"2\", qi=b\"3\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto p = crypto.rsa_private_key_pem(qi=b\"3\", dq=b\"2\", dp=b\"1\", q=b\"Q\", p=b\"P\", d=b\"D\", e=b\"E\", n=b\"N\")\n",
+    ));
+    assert_code(
+        &prog(
+            "    auto p = crypto.rsa_private_key_pem(n=b\"N\", e=b\"E\", d=b\"D\", p=b\"P\", q=b\"Q\", dp=b\"1\", dq=b\"2\", iq=b\"3\")\n",
+        ),
+        "ZAP4023",
+    );
+    for f in ["p256_private_key_pem", "ed25519_private_key_pem"] {
+        assert_ok(&prog(&format!("    auto p = crypto.{f}(d=b\"D\")\n")));
+        assert_code(
+            &prog(&format!("    auto p = crypto.{f}(scalar=b\"D\")\n")),
+            "ZAP4023",
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // os / fs — environment + filesystem helpers.
 // ---------------------------------------------------------------------------
 
