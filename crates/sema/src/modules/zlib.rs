@@ -19,11 +19,11 @@
 //! (#2102). `gzip` (the RFC 1952 / CRC32 framing) is the sibling module `gzip`.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::{ModuleCheck, ModuleConst};
-use crate::{assignable, expr_span, Checker, Ty};
+use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "zlib",
@@ -66,15 +66,16 @@ fn const_ty(name: &str) -> Option<Ty> {
     }
 }
 
-/// A `str`/`bytes` value is required for the data argument (both share the
-/// `ZapStr` runtime layout). Infers the argument so it is still type-checked.
+/// Type-check compression buffers and the UTF-8 str extension.
 pub(super) fn expect_data(checker: &mut Checker, module: &str, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
+    if matches!(arg.value, Expr::None(_))
+        || !matches!(t, Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::BytesView | Ty::Unknown)
+    {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
-                "{module}.{func}() expects a str or bytes argument, found {}",
+                "{module}.{func}() expects bytes, bytearray, bytesview or str, found {}",
                 t.display()
             ),
             expr_span(&arg.value),
@@ -86,7 +87,7 @@ pub(super) fn expect_data(checker: &mut Checker, module: &str, func: &str, arg: 
 /// flush mode, …). Infers it so a wrong type is still reported.
 fn expect_int(checker: &mut Checker, module: &str, func: &str, what: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !t.is_int() && !matches!(t, Ty::Unknown) {
+    if matches!(arg.value, Expr::None(_)) || (!t.is_int() && !matches!(t, Ty::Unknown)) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(

@@ -4636,7 +4636,7 @@ fn compress_levels_require_integers() {
         assert_ok(&prog(&format!(
             "    {module}.compress(b\"x\", bigint(5))\n"
         )));
-        for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)"] {
+        for level in ["1.5", "float32(1.5)", "complex(1.0, 2.0)", "None"] {
             assert_code(
                 &prog(&format!("    {module}.compress(b\"x\", level={level})\n")),
                 "ZAP4024",
@@ -5835,4 +5835,23 @@ def main():
         "import sync\ndef main():\n    sync.wait(wg=sync.waitgroup())\n",
         "ZAP4023",
     );
+}
+
+#[test]
+fn compression_accepts_binary_buffer_inputs() {
+    for call in [
+        "gzip.compress",
+        "gzip.decompress",
+        "zlib.compress",
+        "zlib.decompress",
+        "zlib.crc32",
+        "zlib.adler32",
+    ] {
+        for data in ["b\"abc\"", "bytearray(b\"abc\")", "b\"xabcx\".view(1, 4)", "\"abc\""] {
+            assert_ok(&prog(&format!("    {call}({data})\n")));
+        }
+        for data in ["42", "None", "[1, 2]"] {
+            assert_code(&prog(&format!("    {call}({data})\n")), "ZAP4024");
+        }
+    }
 }

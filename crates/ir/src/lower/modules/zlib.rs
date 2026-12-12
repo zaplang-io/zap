@@ -132,7 +132,7 @@ fn data_or_empty(
     idx: usize,
 ) -> Result<Value, LowerError> {
     match args.get(idx) {
-        Some(a) => Ok(lowerer.expr(&a.value)?.0),
+        Some(a) => lower_zapstr_data(lowerer, a),
         None => Ok(empty_str(lowerer)),
     }
 }
@@ -148,7 +148,7 @@ pub(super) fn lower_compress(
     if args.is_empty() || args.len() > 2 {
         return Err(err("compress takes one or two arguments"));
     }
-    let (data, _) = lowerer.expr(&args[0].value)?;
+    let data = lower_zapstr_data(lowerer, &args[0])?;
     let level = level_or_default(lowerer, args.get(1))?;
     let d = lowerer.new_value(Ty::Bytes);
     lowerer.throwing_call(Some(d), func, vec![data, level]);
@@ -165,7 +165,7 @@ pub(super) fn lower_decompress(
     if args.len() != 1 {
         return Err(err("decompress takes exactly one argument"));
     }
-    let (data, _) = lowerer.expr(&args[0].value)?;
+    let data = lower_zapstr_data(lowerer, &args[0])?;
     let d = lowerer.new_value(Ty::Bytes);
     lowerer.throwing_call(Some(d), func, vec![data]);
     Ok((d, Ty::Bytes))
@@ -216,7 +216,7 @@ fn lower(
             if args.is_empty() || args.len() > 3 {
                 return Err(err("zlib.compress takes 1 to 3 arguments"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
             let level = level_or_default(lowerer, args.get(1))?;
             let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
             bytes_call(lowerer, "zap_zlib_compress", vec![data, level, wbits], true)
@@ -226,7 +226,7 @@ fn lower(
             if args.is_empty() || args.len() > 3 {
                 return Err(err("zlib.decompress takes 1 to 3 arguments"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
             let wbits = int_or(lowerer, args, 1, DEFAULT_WBITS)?;
             let bufsize = int_or(lowerer, args, 2, DEFAULT_BUFSIZE)?;
             bytes_call(
@@ -241,7 +241,7 @@ fn lower(
             if args.is_empty() || args.len() > 2 {
                 return Err(err("zlib.crc32/adler32 takes 1 or 2 arguments"));
             }
-            let (data, _) = lowerer.expr(&args[0].value)?;
+            let data = lower_zapstr_data(lowerer, &args[0])?;
             let default = if method == "adler32" { 1 } else { 0 };
             let value = int_or(lowerer, args, 1, default)?;
             let func = if method == "crc32" {
@@ -321,7 +321,7 @@ fn lower(
             let wbits = int_or(lowerer, args, 2, DEFAULT_WBITS)?;
             let mem_level = int_or(lowerer, args, 3, 8)?;
             let strategy = int_or(lowerer, args, 4, 0)?;
-            let (zdict, _) = lowerer.expr(&args[5].value)?;
+            let zdict = lower_zapstr_data(lowerer, &args[5])?;
             bytes_call(
                 lowerer,
                 "zap_zlib_compressobj_new",
@@ -334,7 +334,7 @@ fn lower(
                 return Err(err("zlib._decompressobj_new takes 2 arguments"));
             }
             let wbits = int_or(lowerer, args, 0, DEFAULT_WBITS)?;
-            let (zdict, _) = lowerer.expr(&args[1].value)?;
+            let zdict = lower_zapstr_data(lowerer, &args[1])?;
             bytes_call(
                 lowerer,
                 "zap_zlib_decompressobj_new",
@@ -344,7 +344,7 @@ fn lower(
         }
         "_compressobj_compress" => {
             let (h, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
             bytes_call(
                 lowerer,
                 "zap_zlib_compressobj_compress",
@@ -363,7 +363,7 @@ fn lower(
         }
         "_decompressobj_decompress" => {
             let (h, _) = lowerer.expr(&args[0].value)?;
-            let (data, _) = lowerer.expr(&args[1].value)?;
+            let data = lower_zapstr_data(lowerer, &args[1])?;
             let max_length = int_or(lowerer, args, 2, 0)?;
             bytes_call(
                 lowerer,
