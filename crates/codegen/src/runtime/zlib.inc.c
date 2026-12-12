@@ -161,6 +161,15 @@ static void zap_z_check_level(int64_t level) {
     }
 }
 
+static int zap_z_window_bits(int64_t wbits) {
+    if (wbits < INT_MIN || wbits > INT_MAX) {
+        char message[96];
+        snprintf(message, sizeof message, "Invalid window bits: %" PRId64, wbits);
+        zap_z_fault(message);
+    }
+    return (int)wbits;
+}
+
 static uint32_t zap_gzip_mtime(int64_t mtime, int64_t now) {
     if (now) {
         mtime = (int64_t)time(NULL);
@@ -334,10 +343,10 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize,
 
 /* --- zlib wrapper (RFC 1950, Adler-32); `wbits` selects the window/wrapper --- */
 void *zap_zlib_compress(void *data, int64_t level, int64_t wbits) {
-    return zap_z_compress((const ZapStr *)data, level, (int)wbits, NULL);
+    return zap_z_compress((const ZapStr *)data, level, zap_z_window_bits(wbits), NULL);
 }
 void *zap_zlib_decompress(void *data, int64_t wbits, int64_t bufsize) {
-    return zap_z_decompress((const ZapStr *)data, (int)wbits, bufsize, 0);
+    return zap_z_decompress((const ZapStr *)data, zap_z_window_bits(wbits), bufsize, 0);
 }
 
 /* --- gzip wrapper (RFC 1952, ISO CRC32, poly 0x04C11DB7); fixed window --- */
@@ -472,9 +481,9 @@ void *zap_zlib_compressobj_new(int64_t level, int64_t method, int64_t wbits,
                                int64_t memLevel, int64_t strategy, void *zdict) {
     zap_z_check_level(level);
     ZapZlibStream *z = zap_zlib_stream_alloc(1);
-    z->wbits = (int)wbits;
+    z->wbits = zap_z_window_bits(wbits);
     z->level = (int)level;
-    int irc = deflateInit2(&z->strm, (int)level, (int)method, (int)wbits,
+    int irc = deflateInit2(&z->strm, (int)level, (int)method, z->wbits,
                            (int)memLevel, (int)strategy);
     if (irc == Z_MEM_ERROR) {
         return zap_z_oom();
@@ -582,8 +591,8 @@ void *zap_zlib_compressobj_copy(void *handle) {
 
 void *zap_zlib_decompressobj_new(int64_t wbits, void *zdict) {
     ZapZlibStream *z = zap_zlib_stream_alloc(0);
-    z->wbits = (int)wbits;
-    int irc = inflateInit2(&z->strm, (int)wbits);
+    z->wbits = zap_z_window_bits(wbits);
+    int irc = inflateInit2(&z->strm, z->wbits);
     if (irc == Z_MEM_ERROR) {
         return zap_z_oom();
     }

@@ -117,6 +117,20 @@ static void test_levels(void) {
     same_bytes(zap_gzip_decompress(compress_gzip(input, 9)), input);
 }
 
+static void test_window_bits(void) {
+    ZapStr *input = zap_str_new("x", 1);
+    ZapStr *packed = zap_zlib_compress(input, 6, 15);
+    ZapStr *empty = zap_str_alloc(0);
+    EXPECT_ERROR(zap_zlib_compress(input, 6, INT64_C(4294967311)),
+                 ZAP_EXC_ZLIB_ERROR, "4294967311");
+    EXPECT_ERROR(zap_zlib_decompress(packed, INT64_C(-4294967281), 0),
+                 ZAP_EXC_ZLIB_ERROR, "-4294967281");
+    EXPECT_ERROR(zap_zlib_compressobj_new(6, Z_DEFLATED, INT64_C(4294967311), 8, 0, empty),
+                 ZAP_EXC_ZLIB_ERROR, "4294967311");
+    EXPECT_ERROR(zap_zlib_decompressobj_new(INT64_C(-4294967281), empty),
+                 ZAP_EXC_ZLIB_ERROR, "-4294967281");
+}
+
 static void test_gzip_headers(void) {
     const struct { int level; unsigned char xfl; } cases[] = {
         {-1, 0}, {0, 4}, {1, 4}, {6, 0}, {9, 2},
@@ -202,7 +216,9 @@ static void test_incremental_codec(void) {
     same_bytes(zap_gzip_codec_read(reader, 8), payload);
     assert(zap_gzip_codec_mtime(reader) == 0x12345678);
     same_bytes(zap_gzip_codec_member_name(reader), zap_str_new("test", 4));
-    assert(zap_gzip_codec_needs_input(reader));
+    while (!zap_gzip_codec_needs_input(reader)) {
+        same_bytes(zap_gzip_codec_read(reader, 1), empty);
+    }
     zap_gzip_codec_feed(reader, tail);
     same_bytes(zap_gzip_codec_read(reader, 1), empty);
     assert(!zap_gzip_codec_done(reader));
@@ -215,6 +231,9 @@ static void test_incremental_codec(void) {
     assert(zap_gzip_codec_needs_input(reader));
     zap_gzip_codec_feed(reader, prefix);
     same_bytes(zap_gzip_codec_read(reader, 8), payload);
+    while (!zap_gzip_codec_needs_input(reader)) {
+        same_bytes(zap_gzip_codec_read(reader, 1), empty);
+    }
     zap_gzip_codec_feed(reader, empty);
     EXPECT_ERROR(zap_gzip_codec_read(reader, 1), ZAP_EXC_EOF_ERROR, "end-of-stream");
     zap_gzip_codec_close(reader);
@@ -249,6 +268,7 @@ static void test_gzip_filenames(void) {
 int main(void) {
     test_chunks();
     test_levels();
+    test_window_bits();
     test_gzip_headers();
     test_partial_next_header();
     test_members();

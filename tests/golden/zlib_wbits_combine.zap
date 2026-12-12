@@ -3,6 +3,36 @@
 # constants. Every check vector agrees independently with CPython's zlib for the
 # same library build; compressed lengths are never asserted.
 
+def assert_wbits_does_not_wrap():
+    auto packed = zlib.compress(b"x")
+    auto rejected = 0
+    for window in [4294967311, -4294967281]:
+        try:
+            zlib.compress(b"x", wbits=window)
+        except zlib.error:
+            rejected += 1
+        try:
+            zlib.decompress(packed, wbits=window)
+        except zlib.error:
+            rejected += 1
+        try:
+            zlib.compressobj(wbits=window)
+        except zlib.error:
+            rejected += 1
+        try:
+            zlib.decompressobj(wbits=window)
+        except zlib.error:
+            rejected += 1
+    try:
+        zlib.compress(b"x", wbits=uint64(18446744073709551601))
+    except OverflowError:
+        rejected += 1
+    try:
+        zlib.decompress(packed, wbits=bigint("18446744073709551631"))
+    except OverflowError:
+        rejected += 1
+    assert rejected == 10
+
 def main():
     # Raw DEFLATE (no wrapper): negative wbits on both sides, no header bytes.
     auto raw = zlib.compress(b"hello", wbits=-15)
@@ -77,4 +107,5 @@ def main():
     assert zlib.Z_TREES == 6
     assert len(zlib.ZLIB_VERSION) > 0
     assert len(zlib.ZLIB_RUNTIME_VERSION) > 0
+    assert_wbits_does_not_wrap()
     print("zlib wbits / combine / constants: PASS")
