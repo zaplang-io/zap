@@ -17,6 +17,42 @@ def caught_as_exception(bytes data) -> bool:
     except Exception:
         return True
 
+struct CompressionScope:
+    list[int64] exits
+
+    def __enter__(self) -> CompressionScope:
+        return self
+
+    def __exit__(self):
+        self.exits.append(1)
+
+def assert_gzip_cleanup():
+    auto steps = [0]
+    try:
+        with CompressionScope(exits=steps) as scope:
+            try:
+                auto bad = gzip.decompress(b"not gzip")
+                steps.append(4)
+            finally:
+                steps.append(2)
+    except Exception:
+        steps.append(3)
+    assert steps == [0, 2, 1, 3]
+
+def assert_gzip_faults():
+    auto caught = 0
+    try:
+        auto bad = gzip.compress(b"x", 10)
+        assert False
+    except zlib.error:
+        caught += 1
+    auto good = gzip.compress(b"x")
+    try:
+        auto bad = gzip.decompress(good[:-1])
+    except Exception:
+        caught += 1
+    assert caught == 2
+
 def main():
     # A corrupt header / garbage input raises zlib.error.
     assert caught_as_zlib_error(b"not zlib data")
@@ -48,4 +84,6 @@ def main():
         saw_zero = True
     assert saw_zero
     assert not only_zlib
+    assert_gzip_cleanup()
+    assert_gzip_faults()
     print("zlib.error catchability: PASS")
