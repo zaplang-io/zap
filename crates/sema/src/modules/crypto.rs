@@ -36,9 +36,11 @@
 //! raw components; no raw OpenSSL state is exposed:
 //!   `crypto.key_info(pem) -> KeyInfo` — the built-in `KeyInfo` value struct
 //!     `{ str kind; int64 bits; str curve; bool is_private }`. `kind` is
-//!     `"RSA"`/`"EC"`/`"Ed25519"`; `bits` is the RSA modulus size (or 256 for
-//!     P-256/Ed25519); `curve` is `"P-256"` for EC (else `""`). Raises
-//!     `ValueError` on an unparseable / unsupported / encrypted key.
+//!     `"RSA"`/`"EC"`/`"Ed25519"`; `bits` is the RSA modulus size (or the EC
+//!     field size / 256 for Ed25519); `curve` is `"P-256"`, `"P-384"` or
+//!     `"P-521"` for a supported EC key (else `""`). The input is PEM only.
+//!     Raises `ValueError` on an unparseable / unsupported / encrypted key, and
+//!     on any EC curve other than P-256 / P-384 / P-521 (#1944).
 //!   `crypto.rsa_public_key_pem(n, e) -> bytes`,
 //!   `crypto.p256_public_key_pem(x, y) -> bytes`,
 //!   `crypto.ed25519_public_key_pem(x) -> bytes` — validated SubjectPublicKeyInfo
@@ -55,12 +57,22 @@
 //! mismatch or tamper, never a panic.
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::seam_sigs::scoped_hash_evp_name;
 use zapc_syntax::span::Span;
 
 use super::{expect_argc, ModuleCheck, ModuleConst};
-use crate::{assignable, expr_span, Checker, CryptoCtxKind, Ty};
+use crate::{expr_span, Checker, CryptoCtxKind, Ty};
+
+/// A literal `None` argument (#1946). `None` infers to `Ty::Unknown`, which the
+/// permissive assignability / inference checks below would otherwise accept —
+/// letting a `None` reach lowering, where it crashed with an unlocated
+/// `ZAP6001` ("not supported by codegen yet"). Detecting the AST literal lets a
+/// non-optional slot reject it with a located `ZAP4024`, and an optional slot
+/// (`salt`/`info`/`aad`/`dklen`) treat it as "use the default".
+fn is_none_literal(arg: &Arg) -> bool {
+    matches!(arg.value, Expr::None(_))
+}
 
 const HASH_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::Hash);
 pub(crate) const SCOPED_HASH_CTX: Ty = Ty::CryptoCtx(CryptoCtxKind::ScopedHash);
@@ -101,19 +113,35 @@ fn expect_text(checker: &mut Checker, func: &str, arg: &Arg) {
     }
 }
 
-/// A `str`/`bytes` value is required for data/key/message arguments (both share
-/// the `ZapStr` runtime layout). Infers the argument so it is still type-checked.
+/// A bytes-like value is required for data/key/message arguments. Accepts every
+/// type that shares (or normalizes into) the `ZapStr` byte layout the runtime
+/// reads: `str`, `bytes`, the mutable `bytearray`, and a borrowed `bytesview`
+/// (#1946 — `bytearray`/`bytesview` were previously rejected as `ZAP4024`
+/// although Python accepts any bytes-like). Lowering routes these through
+/// `lower_zapstr_data`, which converts a `bytearray`/`bytesview` to the shared
+/// layout. A literal `None` is rejected here with a located `ZAP4024` (it would
+/// otherwise infer `Unknown`, slip past the checks, and crash lowering). Infers
+/// the argument so it is still type-checked.
 fn expect_data(checker: &mut Checker, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !assignable(&t, &Ty::Str) && !assignable(&t, &Ty::Bytes) {
-        checker.error(
-            ErrorCode::ZAP4024,
-            format!(
-                "{func}() expects a str or bytes argument, found {}",
-                t.display()
-            ),
-            expr_span(&arg.value),
-        );
+    if is_none_literal(arg) || !matches!(t, Ty::Str | Ty::Bytes | Ty::ByteArray | Ty::BytesView) {
+        // `Unknown` (an upstream error, or an erased value) is tolerated so no
+        // cascade appears — but a literal `None` is always the real argument and
+        // is rejected even though it infers `Unknown`.
+        if is_none_literal(arg) || (t != Ty::Unknown || checker.errors.is_empty()) {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "{func}() expects a str, bytes, bytearray or bytesview argument, found {}",
+                    if is_none_literal(arg) {
+                        "None".to_string()
+                    } else {
+                        t.display()
+                    }
+                ),
+                expr_span(&arg.value),
+            );
+        }
     }
 }
 
@@ -133,16 +161,41 @@ pub(super) fn expect_digest_data(checker: &mut Checker, func: &str, arg: &Arg) {
 }
 
 /// An integer-valued argument (counts: iterations / dklen / length / nbytes).
-/// Infers the argument so it is still type-checked, and lowering coerces to i64.
+/// Accepts the whole signed tower and — new in #1946 — the unsigned tower:
+/// Python has one `int`, so a `uintN` count is a valid argument. Lowering
+/// coerces to `i64` (a `uint64` above `INT64_MAX` reinterprets to a negative
+/// `i64` and is caught by the runtime's range check, #1943, so a truncated or
+/// wrapped count can never silently weaken a key). A literal `None` is rejected
+/// with a located `ZAP4024` (it infers `Unknown` and would otherwise crash
+/// lowering). Infers the argument so it is still type-checked.
 fn expect_int(checker: &mut Checker, func: &str, arg: &Arg) {
     let t = checker.infer(&arg.value);
-    if !matches!(
-        t,
-        Ty::Int8 | Ty::Int16 | Ty::Int32 | Ty::Int64 | Ty::UntypedInt | Ty::Unknown
-    ) {
+    let ok = !is_none_literal(arg)
+        && matches!(
+            t,
+            Ty::Int8
+                | Ty::Int16
+                | Ty::Int32
+                | Ty::Int64
+                | Ty::Uint8
+                | Ty::Uint16
+                | Ty::Uint32
+                | Ty::Uint64
+                | Ty::Usize
+                | Ty::UntypedInt
+                | Ty::Unknown
+        );
+    if !ok {
         checker.error(
             ErrorCode::ZAP4024,
-            format!("{func}() expects an int argument, found {}", t.display()),
+            format!(
+                "{func}() expects an int argument, found {}",
+                if is_none_literal(arg) {
+                    "None".to_string()
+                } else {
+                    t.display()
+                }
+            ),
             expr_span(&arg.value),
         );
     }
@@ -463,8 +516,9 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Some(Ty::Bool)
         }
         // crypto.key_info(pem) -> KeyInfo (#643, D-0126): validated metadata for a
-        // supported PEM/DER asymmetric key. Raises ValueError on an unparseable,
-        // unsupported, or encrypted key.
+        // supported PEM asymmetric key (PEM only — the runtime does not parse
+        // DER). Raises ValueError on an unparseable, unsupported, or encrypted
+        // key, or an unsupported EC curve (#1944).
         "key_info" => {
             if args.len() != 1 {
                 checker.error(
@@ -642,8 +696,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_data(checker, method, &args[1]);
                 expect_data(checker, method, &args[2]);
                 expect_int(checker, method, &args[3]);
+                // `dklen=None` means "use the default" (#1946), matching
+                // Python's `pbkdf2_hmac(dklen=None)`; otherwise it is an int.
                 if let Some(dklen) = args.get(4) {
-                    expect_int(checker, method, dklen);
+                    if !is_none_literal(dklen) {
+                        expect_int(checker, method, dklen);
+                    }
                 }
             }
             Some(Ty::Bytes)
@@ -673,8 +731,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_int(checker, method, &args[2]);
                 expect_int(checker, method, &args[3]);
                 expect_int(checker, method, &args[4]);
+                // `dklen=None` means "use the default" (#1946).
                 if let Some(dklen) = args.get(5) {
-                    expect_int(checker, method, dklen);
+                    if !is_none_literal(dklen) {
+                        expect_int(checker, method, dklen);
+                    }
                 }
             }
             Some(Ty::Bytes)
@@ -705,8 +766,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_data(checker, method, &args[0]);
                 expect_data(checker, method, &args[1]);
                 expect_data(checker, method, &args[2]);
+                // `aad=None` means "no associated data" (#1946), matching
+                // Python's `AESGCM.encrypt(nonce, data, None)`.
                 if let Some(aad) = args.get(3) {
-                    expect_data(checker, method, aad);
+                    if !is_none_literal(aad) {
+                        expect_data(checker, method, aad);
+                    }
                 }
             }
             Some(Ty::Bytes)
@@ -733,11 +798,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_data(checker, method, &args[0]);
                 expect_data(checker, method, &args[1]);
                 expect_int(checker, method, &args[2]);
+                // `salt=None` / `info=None` mean "use the default" (#1946),
+                // matching Python's `HKDF(salt=None, info=None)`.
                 if let Some(salt) = args.get(3) {
-                    expect_data(checker, method, salt);
+                    if !is_none_literal(salt) {
+                        expect_data(checker, method, salt);
+                    }
                 }
                 if let Some(info) = args.get(4) {
-                    expect_data(checker, method, info);
+                    if !is_none_literal(info) {
+                        expect_data(checker, method, info);
+                    }
                 }
             }
             Some(Ty::Bytes)
@@ -879,14 +950,48 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             let ty = require_list(checker, "choice", args, span);
             Some(ty)
         }
-        // crypto.random_bytes(n) -> bytes: n cryptographically secure random bytes.
+        // crypto.random_bytes(nbytes) -> bytes: nbytes cryptographically secure
+        // random bytes. The count is type-checked (#1946): `expect_argc` inferred
+        // but never checked the argument, so a `str`/`float` reached the `int64`
+        // runtime parameter. A negative count raises a catchable ValueError in
+        // the runtime (#1945).
         "random_bytes" => {
-            expect_argc(checker, "crypto", "random_bytes", args, 1, span);
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.random_bytes(nbytes) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_int(checker, method, &args[0]);
+            }
             Some(Ty::Bytes)
         }
-        // crypto.token_hex(n) -> str: n secure random bytes as 2n lowercase hex chars.
+        // crypto.token_hex(nbytes) -> str: nbytes secure random bytes as 2*nbytes
+        // lowercase hex chars. The count is type-checked (#1946); a negative count
+        // raises a catchable ValueError in the runtime (#1945).
         "token_hex" => {
-            expect_argc(checker, "crypto", "token_hex", args, 1, span);
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.token_hex(nbytes) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_int(checker, method, &args[0]);
+            }
             Some(Ty::Str)
         }
         _ => None,
