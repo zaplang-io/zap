@@ -500,6 +500,12 @@ impl<'a> FnLower<'a> {
                     .field(sid, name)
                     .ok_or_else(|| err(format!("no field '{name}' on struct")))?;
                 let v = self.coerce(val, ty, fty);
+                let v = if matches!(fty, Ty::Struct(sid) if self.ctx.iid_of_fat_sid(sid).is_some())
+                {
+                    self.box_elem_for_store(v, fty)
+                } else {
+                    v
+                };
                 self.emit(Inst::FieldSet {
                     base: bv,
                     sid,

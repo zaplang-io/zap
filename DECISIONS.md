@@ -181,6 +181,11 @@ is added by **D-0051** (plain `struct` stays a reference type, D-0023). **Full O
 consideration.
 
 ## D-0016 — Interfaces: structural, compile-time checked
+
+Aggregate fields that retain an interface value own a traced heap copy of its
+`{data, itable}` pair (#2419). Copying the pair preserves the concrete object's
+identity across factory returns and field reassignment.
+
 **Status:** Locked
 Interfaces are **structural** and satisfied **implicitly** by any struct whose
 method set matches — but conformance is **checked at compile time**. Using a
