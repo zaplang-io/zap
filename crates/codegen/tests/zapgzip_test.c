@@ -117,6 +117,31 @@ static void test_levels(void) {
     same_bytes(zap_gzip_decompress(compress_gzip(input, 9)), input);
 }
 
+static void test_gzip_headers(void) {
+    const struct { int level; unsigned char xfl; } cases[] = {
+        {-1, 0}, {0, 4}, {1, 4}, {6, 0}, {9, 2},
+    };
+    ZapStr *input = zap_str_new("x", 1);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const unsigned char expected[] = {
+            0x1f, 0x8b, 8, 0, 0, 0, 0, 0, cases[i].xfl, 255,
+        };
+        ZapStr *member = compress_gzip(input, cases[i].level);
+        assert(member->len >= (int64_t)sizeof expected);
+        assert(memcmp(member->data, expected, sizeof expected) == 0);
+    }
+}
+
+static void test_partial_next_header(void) {
+    ZapStr *member = compress_gzip(zap_str_new("abc", 3), 6);
+    for (int64_t header_len = 2; header_len < 10; header_len++) {
+        ZapStr *partial = zap_str_alloc(member->len + header_len);
+        memcpy(partial->data, member->data, (size_t)member->len);
+        memcpy(partial->data + member->len, member->data, (size_t)header_len);
+        EXPECT_ERROR(zap_gzip_decompress(partial), ZAP_EXC_EOF_ERROR, "end-of-stream");
+    }
+}
+
 static void test_members(void) {
     ZapStr *ab = compress_gzip(zap_str_new("ab", 2), 6);
     ZapStr *empty = compress_gzip(zap_str_new("", 0), 6);
@@ -157,11 +182,79 @@ static void test_errors(void) {
     EXPECT_ERROR(zap_gzip_decompress(blob), ZAP_EXC_GZIP_BAD_FILE, "Incorrect length");
 }
 
+static void test_incremental_codec(void) {
+    ZapStr *payload = zap_str_new("abcdefgh", 8);
+    ZapStr *empty = zap_str_alloc(0);
+    void *writer = zap_gzip_codec_new(1, 6, zap_str_new("test.gz", 7), 0x12345678, 0);
+    ZapStr *head = zap_gzip_codec_write(writer, payload, Z_NO_FLUSH);
+    ZapStr *middle = zap_gzip_codec_write(writer, empty, Z_SYNC_FLUSH);
+    ZapStr *tail = zap_gzip_codec_write(writer, empty, Z_FINISH);
+    zap_gzip_codec_close(writer);
+    free(writer);
+
+    ZapStr *prefix = zap_str_alloc(head->len + middle->len);
+    memcpy(prefix->data, head->data, (size_t)head->len);
+    memcpy(prefix->data + head->len, middle->data, (size_t)middle->len);
+
+    void *reader = zap_gzip_codec_new(0, 6, empty, 0, 0);
+    assert(zap_gzip_codec_mtime(reader) == -1);
+    zap_gzip_codec_feed(reader, prefix);
+    same_bytes(zap_gzip_codec_read(reader, 8), payload);
+    assert(zap_gzip_codec_mtime(reader) == 0x12345678);
+    same_bytes(zap_gzip_codec_member_name(reader), zap_str_new("test", 4));
+    assert(zap_gzip_codec_needs_input(reader));
+    zap_gzip_codec_feed(reader, tail);
+    same_bytes(zap_gzip_codec_read(reader, 1), empty);
+    assert(!zap_gzip_codec_done(reader));
+    zap_gzip_codec_feed(reader, empty);
+    same_bytes(zap_gzip_codec_read(reader, 1), empty);
+    assert(zap_gzip_codec_done(reader));
+
+    zap_gzip_codec_rewind(reader);
+    assert(zap_gzip_codec_mtime(reader) == -1);
+    assert(zap_gzip_codec_needs_input(reader));
+    zap_gzip_codec_feed(reader, prefix);
+    same_bytes(zap_gzip_codec_read(reader, 8), payload);
+    zap_gzip_codec_feed(reader, empty);
+    EXPECT_ERROR(zap_gzip_codec_read(reader, 1), ZAP_EXC_EOF_ERROR, "end-of-stream");
+    zap_gzip_codec_close(reader);
+    free(reader);
+}
+
+static void test_gzip_filenames(void) {
+    const struct { const char *path; const char *fname; } cases[] = {
+        {"dir/caf\xc3\xa9-\xc2\x80\xc3\xbf.gz", "caf\xe9-\x80\xff"},
+        {"dir/caf\xc3\xa9-\xe9\x9b\xaa.gz", NULL}, /* U+96EA */
+        {"dir/\xc3" "z.gz", NULL}, /* invalid continuation */
+        {"dir/\xc2.gz", NULL}, /* incomplete encoding */
+        {"dir/.gz", NULL},
+    };
+    ZapStr *empty = zap_str_alloc(0);
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        const char *path = cases[i].path;
+        void *writer = zap_gzip_codec_new(1, 6, zap_str_new(path, (int64_t)strlen(path)), 0, 0);
+        ZapStr *member = zap_gzip_codec_write(writer, empty, Z_FINISH);
+        int fname = (member->data[3] & 8) != 0;
+        assert(fname == (cases[i].fname != NULL));
+        if (fname) {
+            size_t size = strlen(cases[i].fname) + 1;
+            assert(member->len >= (int64_t)(10 + size));
+            assert(memcmp(member->data + 10, cases[i].fname, size) == 0);
+        }
+        zap_gzip_codec_close(writer);
+        free(writer);
+    }
+}
+
 int main(void) {
     test_chunks();
     test_levels();
+    test_gzip_headers();
+    test_partial_next_header();
     test_members();
     test_errors();
+    test_incremental_codec();
+    test_gzip_filenames();
     for (size_t i = 0; i < string_count; i++) free(strings[i]);
     return 0;
 }

@@ -5915,3 +5915,35 @@ fn gzip_open_uses_literal_text_modes_and_keyword_only_text_options() {
     );
     assert_code(&prog("    gzip.open(mode=\"rt\")"), "ZAP4025");
 }
+
+#[test]
+fn gzip_file_accepts_structural_streams_and_named_constructor_arguments() {
+    let stream = r#"struct Memory:
+    def read(self, int64 n) -> bytes:
+        return b""
+    def write(self, bytes data) -> int64:
+        return len(data)
+    def flush(self):
+        pass
+    def seek(self, int64 offset, int64 whence) -> int64:
+        return 0
+    def seekable(self) -> bool:
+        return True
+
+"#;
+    let src = prog(
+        "    auto file = gzip.GzipFile(mtime=12, mode=\"wb\", fileobj=Memory())\n    auto same = gzip.open(Memory())\n    auto text = gzip.open(Memory(), \"rt\")\n    auto value = file.mtime\n    bool closed = file.closed\n",
+    );
+    assert_ok(&format!("{stream}{src}"));
+    for (call, code) in [
+        ("gzip.GzipFile()", "ZAP4025"),
+        ("gzip.GzipFile(mode=\"rb\")", "ZAP4025"),
+        ("gzip.GzipFile(fileobj=5)", "ZAP4024"),
+        ("gzip.GzipFile(fileobj=\"file.gz\")", "ZAP4024"),
+        ("gzip.GzipFile(\"file.gz\", mtime=1.5)", "ZAP4024"),
+        ("gzip.GzipFile(\"file.gz\", unknown=0)", "ZAP4023"),
+        ("gzip.open(None)", "ZAP4024"),
+    ] {
+        assert_code(&prog(&format!("    {call}\n")), code);
+    }
+}

@@ -2651,6 +2651,11 @@ is the **`@test`** annotation framework (§17), not an importable module.
 The `logging` module's typed emitter, logger, handler, and record contracts
 are defined in [the logging decision](decisions/stdlib/1897-logging-parity.md).
 
+The `gzip` module provides one-shot compression, concatenated-member
+decompression, and bounded binary and UTF-8 text file streams. A qualified
+`except gzip.BadGzipFile` handles malformed gzip framing. See the
+[gzip surface and stream contract](decisions/stdlib/2091-gzip-parity.md).
+
 **`datetime` formatting (#286).** A `DateTime` renders as ISO-8601 extended via
 `datetime.format(dt)`; `datetime.strftime(dt, fmt)` (equivalently the 2-arg
 `datetime.format(dt, fmt)`) renders a custom format with a Python-faithful

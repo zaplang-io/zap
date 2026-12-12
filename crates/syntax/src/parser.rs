@@ -5013,8 +5013,12 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    let source = format!("{PRELUDE_SRC}\n{}", include_str!("gzip_file.zap"));
-    let (mut module, perrs, lerrs) = parse_str(&source);
+    prelude_items_with_gzip(true)
+}
+
+fn prelude_items_with_gzip(gzip: bool) -> Vec<crate::ast::Item> {
+    let gzip_source = gzip.then(|| format!("{PRELUDE_SRC}\n{}", include_str!("gzip_file.zap")));
+    let (mut module, perrs, lerrs) = parse_str(gzip_source.as_deref().unwrap_or(PRELUDE_SRC));
     for item in &mut module.items {
         if let crate::ast::Item::Struct(s) = item {
             s.is_prelude = true;
@@ -5053,6 +5057,9 @@ pub fn threading_property_getter(wrapper: &str, name: &str) -> Option<&'static s
         ("Barrier", "parties") => Some("_get_parties"),
         ("Barrier", "n_waiting") => Some("_get_n_waiting"),
         ("Barrier", "broken") => Some("_get_broken"),
+        ("GzipFile", "closed") => Some("_get_closed"),
+        ("GzipFile", "mtime") => Some("_get_mtime"),
+        ("GzipFile", "member_name") => Some("_get_member_name"),
         ("Uuid", "hex") => Some("hex"),
         ("Uuid", "urn") => Some("urn"),
         ("Uuid", "version") => Some("version"),
@@ -5139,7 +5146,7 @@ pub fn signal_is_reserved(number: i64) -> bool {
 /// or scope-option key) — `"gc"` matches `Name("gc")` but not `Name("gc_total")`.
 /// A rare false positive (e.g. a string literal `"gc"`) only injects two unused
 /// declarations, which emit no code; it never changes observable behaviour.
-fn references_prelude(module: &Module) -> bool {
+fn references_prelude(module: &Module) -> (bool, bool) {
     const NEEDLES: &[&str] = &[
         "\"Signal\"",
         "\"MemStats\"",
@@ -5236,10 +5243,6 @@ fn references_prelude(module: &Module) -> bool {
         // for any program that names a constructor or a struct directly; a
         // `zlib.compress`-only program names none of these, so it stays
         // prelude-free (the unused structs emit no code anyway).
-        "\"GzipFile\"",
-        "\"GzipTextFile\"",
-        "\"GzipStream\"",
-        "\"gzip\"",
         "\"compressobj\"",
         "\"decompressobj\"",
         "\"Compress\"",
@@ -5391,7 +5394,15 @@ fn references_prelude(module: &Module) -> bool {
         "\"new_ordered_dict\"",
     ];
     let dbg = format!("{module:?}");
-    NEEDLES.iter().any(|n| dbg.contains(n))
+    let gzip = [
+        "\"gzip\"",
+        "\"GzipFile\"",
+        "\"GzipTextFile\"",
+        "\"GzipStream\"",
+    ]
+    .iter()
+    .any(|needle| dbg.contains(needle));
+    (gzip || NEEDLES.iter().any(|n| dbg.contains(n)), gzip)
 }
 
 /// Some built-in methods and exception attributes produce Optional without
@@ -5550,7 +5561,8 @@ pub fn with_prelude(module: &Module) -> Module {
     // its interface are present for sema/lowering. Inert while the prelude
     // registers no derivable (the default today).
     let wants_json_derive = references_prelude_derivable(module);
-    let full = references_prelude(module) || wants_json_derive;
+    let (references_prelude, gzip) = references_prelude(module);
+    let full = references_prelude || wants_json_derive;
     // `dict.get(key) -> Optional[V]` produces an `Optional` without the program
     // ever naming it. `references_implicit_optional` catches a parsed `.get(...)`
     // call (#497/#555); a `.get` that occurs only inside an f-string field is
@@ -5592,7 +5604,7 @@ pub fn with_prelude(module: &Module) -> Module {
             span: module.span,
         };
     }
-    let prelude = prelude_items();
+    let prelude = prelude_items_with_gzip(gzip);
     // Prelude *type* names the user has redefined (#689). A user type of the same
     // name shadows the prelude's (handled by the `Some(n)` arm below), but a
     // prelude helper *function* that references the shadowed type — e.g.

@@ -466,6 +466,11 @@ For grouped lowercase hex, use `hex.encode(data, sep=":", bytes_per_sep=2)`.
 `bytes`, `bytearray`, or `bytesview`. Use `bytes.fromhex("61 62")` or
 `bytearray.fromhex("61 62")` to decode hex with whitespace between byte pairs.
 
+Use `gzip.compress(data, compresslevel=6, mtime=0)` for a reproducible header
+or `gzip.decompress(data)` to read concatenated members. For large files, use
+`with gzip.open(path, "rb") as f:` and `f.read(n)` to bound reads, or select
+`"rt"` to read UTF-8 text. See the [gzip API and stream protocol](decisions/stdlib/2091-gzip-parity.md).
+
 Both RSA sign APIs return binary `bytes`, supporting indexing, slicing,
 concatenation, and equality on inferred signature variables.
 

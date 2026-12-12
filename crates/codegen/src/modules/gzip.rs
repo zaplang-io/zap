@@ -30,6 +30,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
+    cg.declare_rt("zap_gzip_codec_member_name", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_gzip_codec_feed", &[p.into(), p.into()], None);
     for symbol in [
         "zap_gzip_codec_done",

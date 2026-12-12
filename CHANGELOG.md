@@ -25,6 +25,11 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
+The gzip parity updates (#2091) add streamed binary and UTF-8 file access,
+borrowed file objects, concatenated members, typed errors, and portable
+compression headers. Gzip and zlib accept bytearrays and byte views and process
+large one-shot inputs and checksums in chunks.
+
 Sync handles have distinct nominal types and support methods and context
 managers. Sync waits cooperate with scope cancellation, and failed Once
 initializers can be retried. This release also adds writer-preferring

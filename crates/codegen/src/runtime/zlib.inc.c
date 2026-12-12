@@ -863,6 +863,7 @@ typedef struct {
     gz_header header;
     unsigned char input[ZAP_GZIP_BLOCK];
     unsigned char member_name[4096];
+    unsigned char last_member_name[4096];
     unsigned char *write_name;
     int writing;
     int inited;
@@ -870,6 +871,7 @@ typedef struct {
     int done;
     int at_header;
     int saw_member;
+    int recorded_header;
     int64_t mtime;
 } ZapGzipCodec;
 
@@ -911,10 +913,14 @@ static unsigned char *zap_gzip_filename(const ZapStr *path) {
     if (!name) {
         return zap_z_oom();
     }
+    /* FNAME is Latin-1. Every non-ASCII Latin-1 code point has a
+     * two-byte UTF-8 encoding led by C2 or C3. Omit the whole field if
+     * the basename contains a different code point or malformed UTF-8. */
     size_t out = 0;
     for (size_t i = start; i < end; i++) {
         unsigned char c = (unsigned char)path->data[i];
-        if ((c == 0xc2 || c == 0xc3) && i + 1 < end) {
+        if ((c == 0xc2 || c == 0xc3) && i + 1 < end &&
+            ((unsigned char)path->data[i + 1] & 0xc0) == 0x80) {
             unsigned char tail = (unsigned char)path->data[++i];
             c = (unsigned char)(((c & 3) << 6) | (tail & 63));
         } else if (c == 0 || c >= 128) {
@@ -930,6 +936,7 @@ static unsigned char *zap_gzip_filename(const ZapStr *path) {
 static int zap_gzip_codec_header(ZapGzipCodec *codec) {
     memset(&codec->header, 0, sizeof codec->header);
     codec->member_name[0] = 0;
+    codec->recorded_header = 0;
     codec->header.name = codec->member_name;
     codec->header.name_max = sizeof codec->member_name - 1;
     return inflateGetHeader(&codec->stream, &codec->header);
@@ -990,6 +997,12 @@ int64_t zap_gzip_codec_mtime(void *handle) {
     return ((ZapGzipCodec *)handle)->mtime;
 }
 
+void *zap_gzip_codec_member_name(void *handle) {
+    ZapGzipCodec *codec = handle;
+    const unsigned char *name = codec->writing ? codec->write_name : codec->last_member_name;
+    return name ? zap_z_finish_bytes(name, strlen((const char *)name)) : zap_str_alloc(0);
+}
+
 void zap_gzip_codec_feed(void *handle, void *data) {
     ZapGzipCodec *codec = handle;
     const ZapStr *bytes = data;
@@ -1018,6 +1031,7 @@ void zap_gzip_codec_rewind(void *handle) {
     codec->source_eof = codec->done = codec->saw_member = 0;
     codec->at_header = 1;
     codec->mtime = -1;
+    codec->last_member_name[0] = 0;
 }
 
 void *zap_gzip_codec_read(void *handle, int64_t count) {
@@ -1045,8 +1059,10 @@ void *zap_gzip_codec_read(void *handle, int64_t count) {
             codec->at_header = 0;
         }
         int rc = inflate(stream, Z_NO_FLUSH);
-        if (codec->header.done == 1) {
+        if (codec->header.done == 1 && !codec->recorded_header) {
             codec->mtime = (int64_t)codec->header.time;
+            memcpy(codec->last_member_name, codec->member_name, sizeof codec->last_member_name);
+            codec->recorded_header = 1;
         }
         if (rc == Z_STREAM_END) {
             codec->saw_member = codec->at_header = 1;
@@ -1274,6 +1290,10 @@ void *zap_gzip_codec_read(void *handle, int64_t count) {
 }
 void *zap_gzip_codec_write(void *handle, void *data, int64_t flush) {
     (void)handle; (void)data; (void)flush;
+    return zap_z_unavailable();
+}
+void *zap_gzip_codec_member_name(void *handle) {
+    (void)handle;
     return zap_z_unavailable();
 }
 #endif /* ZAP_NO_ZLIB */

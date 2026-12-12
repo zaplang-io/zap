@@ -94,9 +94,10 @@ stdlib surface uniformly keyword-capable instead, as it already did for
 - **Integer constants as immediates.** `MAX_WBITS`, `Z_FINISH`, … are fixed
   parts of the zlib API contract, identical across builds, so compile-time
   immediates are correct and cheapest; only the version strings vary by build.
-- **gzip left at two arguments.** gzip's own parity (its `compresslevel` /
-  `mtime` signature, streaming file object) is epic #2091; #2100 only shares the
-  `bytes`-result fix (#2101) and the `zlib.error` type (#2102) with it.
+- **gzip compatibility.** The later [gzip parity decision](2091-gzip-parity.md)
+  adds gzip's own keyword signature, timestamp and file APIs. The one-shot
+  entry points and checksums accept bytes-like buffers and split large inputs
+  into chunks before passing them to zlib.
 
 ## Consequences
 

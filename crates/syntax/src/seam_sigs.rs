@@ -91,6 +91,11 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ),
     ("zlib", "decompressobj", &["wbits", "zdict"]),
     ("gzip", "compress", &["data", "compresslevel", "mtime"]),
+    (
+        "gzip",
+        "GzipFile",
+        &["filename", "mode", "compresslevel", "fileobj", "mtime"],
+    ),
     ("gzip", "decompress", &["data"]),
     (
         "gzip",
@@ -1461,6 +1466,10 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // must default when a caller supplies only `wbits=` (`compress(data,
     // wbits=-15)`). `wbits` precedes the trailing `bufsize` in `decompress`.
     // The streaming constructors' options all precede the trailing `zdict`.
+    ("gzip", "GzipFile", "filename", SeamDefault::None),
+    ("gzip", "GzipFile", "mode", SeamDefault::None),
+    ("gzip", "GzipFile", "compresslevel", SeamDefault::Int("6")),
+    ("gzip", "GzipFile", "fileobj", SeamDefault::None),
     ("gzip", "open", "mode", SeamDefault::Str("rb")),
     ("gzip", "open", "compresslevel", SeamDefault::Int("6")),
     ("gzip", "open", "encoding", SeamDefault::None),

@@ -245,6 +245,11 @@ occupying a scheduler worker. The thread registry traces active wrapper objects 
 dedicated-thread local bindings. See
 [threading compatibility](../decisions/stdlib/2037-threading-parity.md).
 
+The `gzip` and `zlib` seams link system zlib when reached. Native gzip codec
+handles own bounded buffers and zlib state. The `gzip_file.zap` prelude holds
+the file wrappers, descriptor and borrowed stream dispatch, and text
+translation. See the [gzip parity decision](../decisions/stdlib/2091-gzip-parity.md).
+
 The bundled `queue` module lives in `crates/driver/stdlib_zap/queue.zap`. The
 module linker loads it as Zap code. It uses a typed deque and the sync
 condition lock for storage and synchronization.

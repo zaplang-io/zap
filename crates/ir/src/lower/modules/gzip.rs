@@ -62,34 +62,102 @@ fn factory(
     Ok(call_ret(lowerer, name, args, Ty::Struct(sid), true))
 }
 
+fn stream_value(lowerer: &mut FnLower, value: Value, ty: Ty) -> Result<Value, LowerError> {
+    let sid = lowerer
+        .ctx
+        .ifaces
+        .get("GzipStream")
+        .copied()
+        .ok_or_else(|| err("GzipStream missing from prelude"))?;
+    Ok(lowerer.coerce(value, ty, Ty::Struct(sid)))
+}
+
 fn open(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
-    let filename = lowerer
-        .expr(
-            &args
-                .first()
-                .ok_or_else(|| err("gzip.open requires filename"))?
-                .value,
-        )?
-        .0;
+    let (source, ty) = lowerer.expr(
+        &args
+            .first()
+            .ok_or_else(|| err("gzip.open requires filename"))?
+            .value,
+    )?;
     let text = args.get(1).and_then(|arg| gzip_text_mode(&arg.value));
     let mode = match text {
         Some(mode) => string(lowerer, mode),
         None => string_or(lowerer, args.get(1), "rb")?,
     };
     let level = level_or(lowerer, args.get(2))?;
+    let borrowed = ty != Ty::Ptr;
+    let source = if borrowed {
+        stream_value(lowerer, source, ty)?
+    } else {
+        source
+    };
     if text.is_some() {
         let encoding = string_or(lowerer, args.get(3), "utf-8")?;
         let errors = string_or(lowerer, args.get(4), "strict")?;
         let newline = string_or(lowerer, args.get(5), "universal")?;
+        let name = if borrowed {
+            "__gzip_text_stream"
+        } else {
+            "__gzip_text_path"
+        };
         factory(
             lowerer,
-            "__gzip_text_path",
+            name,
             "GzipTextFile",
-            vec![filename, mode, level, encoding, errors, newline],
+            vec![source, mode, level, encoding, errors, newline],
         )
     } else {
         let mtime = lowerer.iconst(Ty::I64, 0);
         let now = lowerer.iconst(Ty::I1, 1);
+        if borrowed {
+            let filename = string(lowerer, "");
+            factory(
+                lowerer,
+                "__gzip_stream",
+                "GzipFile",
+                vec![source, filename, mode, level, mtime, now],
+            )
+        } else {
+            factory(
+                lowerer,
+                "__gzip_path",
+                "GzipFile",
+                vec![source, mode, level, mtime, now],
+            )
+        }
+    }
+}
+
+fn gzip_file(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let filename = string_or(lowerer, args.first(), "")?;
+    let mode = string_or(lowerer, args.get(1), "rb")?;
+    let level = level_or(lowerer, args.get(2))?;
+    let stream = match args
+        .get(3)
+        .filter(|arg| !matches!(arg.value, Expr::None(_)))
+    {
+        Some(arg) => {
+            let (value, ty) = lowerer.expr(&arg.value)?;
+            Some(stream_value(lowerer, value, ty)?)
+        }
+        None => None,
+    };
+    let (mtime, now) = match args
+        .get(4)
+        .filter(|arg| !matches!(arg.value, Expr::None(_)))
+    {
+        Some(arg) => (checked_int(lowerer, arg)?, 0),
+        None => (lowerer.iconst(Ty::I64, 0), 1),
+    };
+    let now = lowerer.iconst(Ty::I1, now);
+    if let Some(stream) = stream {
+        factory(
+            lowerer,
+            "__gzip_stream",
+            "GzipFile",
+            vec![stream, filename, mode, level, mtime, now],
+        )
+    } else {
         factory(
             lowerer,
             "__gzip_path",
@@ -105,7 +173,7 @@ fn codec(
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     let ret = match method {
-        "_codec_new" | "_codec_read" | "_codec_write" => Ty::Bytes,
+        "_codec_new" | "_codec_read" | "_codec_write" | "_codec_member_name" => Ty::Bytes,
         "_codec_done" | "_codec_needs_input" => Ty::I1,
         "_codec_mtime" => Ty::I64,
         "_codec_feed" | "_codec_rewind" | "_codec_close" => Ty::I32,
@@ -114,7 +182,7 @@ fn codec(
     let mut operands = Vec::with_capacity(args.len());
     for arg in args {
         let (value, ty) = lowerer.expr(&arg.value)?;
-        operands.push(if ty == Ty::I1 || ty.int_width().is_some() {
+        operands.push(if ty.int_width().is_some() {
             lowerer.coerce(value, ty, Ty::I64)
         } else {
             value
@@ -161,6 +229,7 @@ fn lower(
             args,
         )?)),
         "open" => Ok(Some(open(lowerer, args)?)),
+        "GzipFile" => Ok(Some(gzip_file(lowerer, args)?)),
         _ => codec(lowerer, method, args),
     }
 }
