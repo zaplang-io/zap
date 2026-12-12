@@ -30,6 +30,8 @@
  * ======================================================================== */
 
 #if !defined(ZAP_NO_ZLIB)
+#include <inttypes.h>
+#include <limits.h>
 /* One inflate/deflate output step works on at most this many bytes, so zlib's
  * 32-bit `avail_out` never overflows regardless of total output size. */
 #define ZAP_Z_CHUNK ((uInt)(1u << 16))
@@ -177,7 +179,8 @@ static void *zap_z_compress(const ZapStr *in, int64_t level, int windowBits) {
  * initial output buffer size (CPython's `bufsize`; it never changes the
  * result). A bad `windowBits` fails `inflateInit2`; a corrupt/truncated stream
  * raises `zlib.error`; a `Z_MEM_ERROR` raises `MemoryError`. */
-static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize) {
+static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize,
+                              int gzip_members) {
     z_stream strm;
     memset(&strm, 0, sizeof strm);
     int irc = inflateInit2(&strm, windowBits);
@@ -196,13 +199,33 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize)
     }
     size_t total = 0;
     int rc;
+    int at_header = gzip_members;
+    int saw_member = 0;
     for (;;) {
+        zap_z_refill(&strm, in, &fed);
+        if (at_header) {
+            if (saw_member) {
+                while (strm.avail_in != 0 && *strm.next_in == 0) {
+                    strm.next_in++;
+                    strm.avail_in--;
+                    zap_z_refill(&strm, in, &fed);
+                }
+            }
+            if (strm.avail_in == 0) {
+                break; /* empty input or padding after the final member */
+            }
+            if (*strm.next_in != 0x1f) {
+                free(scratch);
+                inflateEnd(&strm);
+                return zap_z_rc_fault(Z_DATA_ERROR, "decompressing", "incorrect header check");
+            }
+            at_header = 0;
+        }
         if (total == cap && !zap_z_grow(&scratch, &cap)) {
             free(scratch);
             inflateEnd(&strm);
             return zap_z_oom();
         }
-        zap_z_refill(&strm, in, &fed);
         size_t room = cap - total;
         strm.next_out = scratch + total;
         strm.avail_out = room > ZAP_Z_CHUNK ? ZAP_Z_CHUNK : (uInt)room;
@@ -210,7 +233,14 @@ static void *zap_z_decompress(const ZapStr *in, int windowBits, int64_t bufsize)
         rc = inflate(&strm, Z_NO_FLUSH);
         total += (size_t)(before - strm.avail_out);
         if (rc == Z_STREAM_END) {
-            break;
+            if (!gzip_members) {
+                break;
+            }
+            rc = inflateReset(&strm);
+            if (rc == Z_OK) {
+                saw_member = at_header = 1;
+                continue;
+            }
         }
         if (rc == Z_OK) {
             continue; /* more to do; grow output on the next pass if needed */
@@ -252,7 +282,7 @@ void *zap_zlib_compress(void *data, int64_t level, int64_t wbits) {
     return zap_z_compress((const ZapStr *)data, level, (int)wbits);
 }
 void *zap_zlib_decompress(void *data, int64_t wbits, int64_t bufsize) {
-    return zap_z_decompress((const ZapStr *)data, (int)wbits, bufsize);
+    return zap_z_decompress((const ZapStr *)data, (int)wbits, bufsize, 0);
 }
 
 /* --- gzip wrapper (RFC 1952, ISO CRC32, poly 0x04C11DB7); fixed window --- */
@@ -260,7 +290,7 @@ void *zap_gzip_compress(void *data, int64_t level) {
     return zap_z_compress((const ZapStr *)data, level, MAX_WBITS + 16);
 }
 void *zap_gzip_decompress(void *data) {
-    return zap_z_decompress((const ZapStr *)data, MAX_WBITS + 16, 0);
+    return zap_z_decompress((const ZapStr *)data, MAX_WBITS + 16, 0, 1);
 }
 
 /* --- checksums (zlib's, unsigned 32-bit widened to i64) with a start value --- */

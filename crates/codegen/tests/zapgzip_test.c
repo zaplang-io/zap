@@ -112,9 +112,33 @@ static void test_levels(void) {
     same_bytes(zap_gzip_decompress(zap_gzip_compress(input, 9)), input);
 }
 
+static void test_members(void) {
+    ZapStr *ab = zap_gzip_compress(zap_str_new("ab", 2), 6);
+    ZapStr *empty = zap_gzip_compress(zap_str_new("", 0), 6);
+    ZapStr *cd = zap_gzip_compress(zap_str_new("cd", 2), 6);
+    ZapStr *many = zap_str_alloc(empty->len * 4 + ab->len + cd->len + 12);
+    memset(many->data, 0, (size_t)many->len);
+    char *out = many->data;
+    const ZapStr *members[] = {empty, ab, empty, empty, cd, empty};
+    for (size_t i = 0; i < sizeof members / sizeof members[0]; i++) {
+        memcpy(out, members[i]->data, (size_t)members[i]->len);
+        out += members[i]->len + 2;
+    }
+    same_bytes(zap_gzip_decompress(many), zap_str_new("abcd", 4));
+    same_bytes(zap_gzip_decompress(zap_str_new("", 0)), zap_str_new("", 0));
+    many->data[many->len - 1] = 'x';
+    EXPECT_ERROR(zap_gzip_decompress(many), ZAP_EXC_ZLIB_ERROR, "header");
+    ZapStr *z = zap_zlib_compress(zap_str_new("z", 1), 6, 15);
+    ZapStr *trailing = zap_str_alloc(z->len + cd->len);
+    memcpy(trailing->data, z->data, (size_t)z->len);
+    memcpy(trailing->data + z->len, cd->data, (size_t)cd->len);
+    same_bytes(zap_zlib_decompress(trailing, 15, 0), zap_str_new("z", 1));
+}
+
 int main(void) {
     test_chunks();
     test_levels();
+    test_members();
     for (size_t i = 0; i < string_count; i++) free(strings[i]);
     return 0;
 }

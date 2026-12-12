@@ -81,6 +81,26 @@ def assert_compression_levels():
         rejected += 1
     assert rejected == 10
 
+def assert_gzip_members():
+    auto empty = gzip.compress(b"")
+    auto first = gzip.compress(b"ab")
+    auto later = gzip.compress(b"cd")
+    assert gzip.decompress(b"") == b""
+    assert gzip.decompress(empty + b"\x00" + first + empty + later + empty + b"\x00\x00") == b"abcd"
+    auto many = empty
+    for i in range(30):
+        many = many + b"\x00" + first
+    assert gzip.decompress(many) == b"ab" * 30
+    auto z = zlib.compress(b"ab")
+    assert zlib.decompress(z + b"junk" + later) == b"ab"
+    auto rejected = 0
+    for tail in [b"x", b"junk", later[:1], later[:6], later[:11], later[:-1]]:
+        try:
+            auto bad = gzip.decompress(first + b"\x00" + tail)
+        except Exception:
+            rejected += 1
+    assert rejected == 6
+
 def main():
     # A corrupt header / garbage input raises zlib.error.
     assert caught_as_zlib_error(b"not zlib data")
@@ -115,4 +135,5 @@ def main():
     assert_compression_levels()
     assert_gzip_cleanup()
     assert_gzip_faults()
+    assert_gzip_members()
     print("zlib.error catchability: PASS")
