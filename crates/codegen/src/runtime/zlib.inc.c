@@ -477,14 +477,30 @@ static void zap_zlib_keep_zdict(ZapZlibStream *z, const ZapStr *zdict) {
     z->zdict_len = (size_t)zdict->len;
 }
 
+/* These options are native int parameters in zlib and CPython. Values
+ * within that range still go to deflateInit2 for domain validation. */
+static int zap_z_compressobj_option(int64_t value, const char *name) {
+    if (value < INT_MIN || value > INT_MAX) {
+        char message[112];
+        snprintf(message, sizeof message,
+                 "zlib.compressobj: %s value %" PRId64 " does not fit in a C int", name, value);
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+    }
+    return (int)value;
+}
+
 void *zap_zlib_compressobj_new(int64_t level, int64_t method, int64_t wbits,
                                int64_t memLevel, int64_t strategy, void *zdict) {
     zap_z_check_level(level);
+    int native_method = zap_z_compressobj_option(method, "method");
+    int native_wbits = zap_z_window_bits(wbits);
+    int native_mem_level = zap_z_compressobj_option(memLevel, "memLevel");
+    int native_strategy = zap_z_compressobj_option(strategy, "strategy");
     ZapZlibStream *z = zap_zlib_stream_alloc(1);
-    z->wbits = zap_z_window_bits(wbits);
+    z->wbits = native_wbits;
     z->level = (int)level;
-    int irc = deflateInit2(&z->strm, (int)level, (int)method, z->wbits,
-                           (int)memLevel, (int)strategy);
+    int irc = deflateInit2(&z->strm, z->level, native_method, z->wbits,
+                           native_mem_level, native_strategy);
     if (irc == Z_MEM_ERROR) {
         return zap_z_oom();
     }

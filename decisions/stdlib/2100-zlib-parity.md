@@ -56,7 +56,10 @@ divergence from CPython, which raises `TypeError`).
   `compress(data)`, `flush(mode=Z_FINISH)`, `copy()`, and
   `decompress(data, max_length=0)`, `flush(length=DEF_BUF_SIZE)`, `copy()`, plus
   the attributes `unused_data`, `unconsumed_tail`, `eof`; `memLevel`, `strategy`
-  and preset dictionaries are supported. The Zap types are `Compress` /
+  and preset dictionaries are supported. `compressobj` raises `OverflowError`
+  when `method`, `memLevel`, or `strategy` exceeds the native integer range.
+  Zlib validates representable values against its supported options (#2421).
+  The Zap types are `Compress` /
   `Decompress` (CPython's own `type().__name__`), prelude reference structs over
   an opaque, GC-finalized native `z_stream` handle; the handle runs
   `deflateEnd` / `inflateEnd` and frees its scratch when the collector proves it

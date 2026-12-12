@@ -131,6 +131,27 @@ static void test_window_bits(void) {
                  ZAP_EXC_ZLIB_ERROR, "-4294967281");
 }
 
+static void test_compressobj_options(void) {
+    ZapStr *empty = zap_str_alloc(0);
+    EXPECT_ERROR(zap_zlib_compressobj_new(6, INT64_C(4294967304), 15, 8, 0, empty),
+                 ZAP_EXC_OVERFLOW_ERROR, "method");
+    EXPECT_ERROR(zap_zlib_compressobj_new(6, Z_DEFLATED, 15, INT64_C(-4294967288), 0, empty),
+                 ZAP_EXC_OVERFLOW_ERROR, "memLevel");
+    EXPECT_ERROR(zap_zlib_compressobj_new(6, Z_DEFLATED, 15, 8, INT64_C(4294967296), empty),
+                 ZAP_EXC_OVERFLOW_ERROR, "strategy");
+
+    ZapStr *payload = zap_str_new("xy", 2);
+    ZapZlibStream *stream = zap_zlib_compressobj_new(1, Z_DEFLATED, 15, 1, Z_FIXED, empty);
+    ZapStr *head = zap_zlib_compressobj_compress(stream, payload);
+    ZapStr *tail = zap_zlib_compressobj_flush(stream, Z_FINISH);
+    ZapStr *member = zap_str_alloc(head->len + tail->len);
+    memcpy(member->data, head->data, (size_t)head->len);
+    memcpy(member->data + head->len, tail->data, (size_t)tail->len);
+    same_bytes(zap_zlib_decompress(member, 15, 0), payload);
+    zap_zlib_stream_finalize(stream, NULL);
+    free(stream);
+}
+
 static void test_gzip_headers(void) {
     const struct { int level; unsigned char xfl; } cases[] = {
         {-1, 0}, {0, 4}, {1, 4}, {6, 0}, {9, 2},
@@ -269,6 +290,7 @@ int main(void) {
     test_chunks();
     test_levels();
     test_window_bits();
+    test_compressobj_options();
     test_gzip_headers();
     test_partial_next_header();
     test_members();
