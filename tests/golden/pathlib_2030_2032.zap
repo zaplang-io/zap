@@ -80,7 +80,8 @@ def main():
     list[str] names = []
     for e in d.iterdir():
         names.append(e.name)
-    assert len(names) == 3
+    # d holds exactly `marker` and `a.txt` at this point.
+    assert len(names) == 2
 
     auto moved = f.rename(parent + "/out/moved")
     assert moved.exists()
