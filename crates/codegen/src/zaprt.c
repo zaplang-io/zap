@@ -22,6 +22,16 @@
  * compiler crates. With A1/A2/A3/A4/A5 and now the Immix GC port (I#218) landed,
  * it compiles and links on Windows under BOTH collectors; the `windows-runtime`
  * CI job proves this by building + running the integration harness under each. */
+/* The Darwin SDK gates its ucontext declarations on _XOPEN_SOURCE.
+ * Keep Darwin extensions available for the rest of the runtime. */
+#if defined(__APPLE__)
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 #if defined(_WIN32)
 #define ZAP_PLATFORM_WINDOWS 1
 #else
@@ -91,6 +101,7 @@
 #define GC_WIN32_PTHREADS
 #endif
 #include <gc.h>
+#include <gc/gc_mark.h>
 #else
 /* Precise Immix GC build (ticket #48, design/0008-precise-gc.md): no Boehm. The
  * scheduler's conservative-GC hooks below (thread registration, stack-bottom
@@ -122,6 +133,7 @@ static void *GC_get_my_stackbottom(struct GC_stack_base *sb) {
  * (zap_ctx_swap/zap_ctx_make, defined just before the scheduler section) wraps
  * it here and is replaced by a hand-written asm backend on Windows (I#195). */
 #if defined(ZAP_PLATFORM_POSIX)
+#include <sys/mman.h>
 #include <ucontext.h>
 #endif
 #include <stdio.h>
@@ -167,6 +179,7 @@ extern void (*zap_win_preempt_target)(void);
 extern int zap_win_preempt_try(void *hthread, uintptr_t lo, uintptr_t hi,
                                volatile int *no_preempt, volatile LONG *in_hijack);
 extern void (*zap_win_fault_describe)(char *buf, size_t n);
+extern void (*zap_win_stack_fault)(uintptr_t addr);
 extern void zap_win_install_fault_filter(void);
 extern void zap_win_fault_thread_init(void);
 extern int (*zap_win_console_deliver)(int signo);
@@ -430,6 +443,9 @@ void zap_profile_start(void);                 /* runtime.profile_start()        
 void zap_profile_stop(void);                  /* runtime.profile_stop()          */
 static void zap_profile_env_init(void);       /* parse ZAP_PROFILE* at main top  */
 static void zap_profile_env_maybe_start(void);/* auto-start once g_ms exists      */
+#if defined(ZAP_PLATFORM_POSIX)
+static void zap_install_fault_stack(void);
+#endif
 static void zap_profile_teardown(void);       /* final free (all workers joined) */
 
 /* Out-of-memory policy (D-0119, #697). A NULL result from the allocator means
@@ -6327,18 +6343,12 @@ void zap_array_axis_check(void *ap, int64_t axis) {
  *        Ms steal from other Ps and from a global run queue (load balance with
  *        no central lock on the hot path).
  *
- * Green-thread stacks and the Boehm interaction (design/0005 "Green-thread
- * stacks"): each G's stack is a `GC_MALLOC` object (non-atomic, pointer-bearing)
- * and its saved `ucontext_t` lives inside the GC-allocated `G`. So a *suspended*
- * G's stack and callee-saved registers are retained and conservatively scanned
- * *as heap* with no stack maps or safepoints — the key trick. Every live G is
- * additionally kept in the statically-rooted `g_all[]` registry, so a parked G
- * (otherwise reachable only from a Waiter on its own stack) is never collected.
- * A *running* G executes on its green stack on some M. Boehm scans a stopped
- * thread as `[sp, stack_end)`; to keep that from being a bogus cross-stack range
- * while a G runs, the runtime installs a `GC_set_sp_corrector` hook (see
- * `zap_sp_corrector`, I#885) and never moves `stack_end` off the M's native stack
- * top — the running G's stack is scanned as heap through its `G` instead.
+ * Each coroutine stack is a fixed virtual-memory mapping with a protected
+ * low guard page. Boehm scans the usable pages of live stacks as roots;
+ * Immix visits the saved shadow chain and never scans the machine stack.
+ * The g_all[] registry keeps every live coroutine and its saved registers
+ * reachable. On POSIX the Boehm SP corrector skips a native-stack scan when
+ * the captured SP is on a coroutine stack.
  *
  * Context switch (design/0005 "Interaction with exception unwinding"):
  * ucontext `swapcontext` saves/restores callee-saved regs + SP + IP. ARCH
@@ -6358,13 +6368,8 @@ void zap_array_axis_check(void *ap, int64_t axis) {
  * its M, re-queuing the G on readiness (see the "Netpoller" section below); it
  * reuses the `copark`/`coready` primitive here.
  *
- * DEFERRED (documented in the PR / OPEN-QUESTIONS; semantics unchanged): the
- * blocking-syscall P-handoff, preemption of long CPU loops (v1 is
- * cooperative — Gs yield only at channel ops), hardware guard pages and
- * growable/segmented stacks (a PROT_NONE guard page inside a GC_MALLOC object
- * would break conservative scanning; the spec ties real guard/growable stacks
- * to the precise-GC era, so v1 uses a fixed stack with a soft overflow check),
- * and the `sync` module / `scope:` / `select` surface still pending from #25.
+ * Growable and segmented stacks remain deferred. Fixed stacks fail before
+ * writing beyond their usable pages.
  * =========================================================================== */
 
 /* ===========================================================================
@@ -6426,14 +6431,15 @@ void zap_ctx_swap(zap_ctx_t *from, zap_ctx_t *to);
 /* Fixed green-thread stack size (design/0005: 64-256 KiB fixed, no growth in
  * v1). Overridable via ZAP_STACK_SIZE (KiB) for experimentation. */
 #define ZAP_STACK_DEFAULT (128 * 1024)
-#define ZAP_STACK_REDZONE 8192 /* soft overflow margin checked at park points */
+#define ZAP_STACK_REDZONE 8192 /* headroom for the fatal check and runtime calls */
 
 typedef enum { G_RUNNABLE, G_RUNNING, G_PARKED, G_DEAD } GState;
 
 typedef struct G {
     zap_ctx_t ctx;     /* saved callee-saved regs + SP + IP (scanned as heap);
                         * via the A1 seam (ucontext on POSIX, asm on Windows)  */
-    void *stack;       /* GC_MALLOC'd green stack buffer (scanned as heap)     */
+    void *stack;       /* low end of the usable, fixed coroutine stack */
+    uintptr_t stack_guard; /* low end of its protected mapping */
     size_t stack_size;
     void *fn;          /* trampoline `void *(*)(void *)` from zap_spawn        */
     void *arg;         /* closure passed to the trampoline                     */
@@ -6742,19 +6748,148 @@ static int64_t g_all_cap = 0;
 static pthread_mutex_t g_free_mu = PTHREAD_MUTEX_INITIALIZER;
 static G *g_free_head = NULL;
 
-static size_t zap_stack_size(void) {
-    static size_t sz = 0;
-    if (sz == 0) {
-        sz = ZAP_STACK_DEFAULT;
-        const char *e = getenv("ZAP_STACK_SIZE");
-        if (e) {
-            long kib = atol(e);
-            if (kib >= 32 && kib <= 8192) {
-                sz = (size_t)kib * 1024;
-            }
+static pthread_once_t zap_stack_config_once = PTHREAD_ONCE_INIT;
+static size_t zap_coroutine_stack_size;
+static size_t zap_stack_page_size;
+
+static void zap_stack_configure(void) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    SYSTEM_INFO info;
+    GetSystemInfo(&info);
+    zap_stack_page_size = info.dwPageSize;
+#else
+    long page = sysconf(_SC_PAGESIZE);
+    zap_stack_page_size = page > 0 ? (size_t)page : 4096;
+#endif
+    size_t usable = ZAP_STACK_DEFAULT;
+    const char *setting = getenv("ZAP_STACK_SIZE");
+    if (setting) {
+        long kib = atol(setting);
+        if (kib >= 32 && kib <= 8192) {
+            usable = (size_t)kib * 1024;
         }
     }
-    return sz;
+    zap_coroutine_stack_size = (usable + zap_stack_page_size - 1) /
+                               zap_stack_page_size * zap_stack_page_size;
+}
+
+static void zap_stack_allocate(G *g) {
+    zap_np_enter();
+    pthread_once(&zap_stack_config_once, zap_stack_configure);
+    size_t page = zap_stack_page_size;
+    size_t usable = zap_coroutine_stack_size;
+    size_t total = usable + page;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    char *base = VirtualAlloc(NULL, total, MEM_RESERVE, PAGE_NOACCESS);
+    if (!base || !VirtualAlloc(base + page, usable, MEM_COMMIT, PAGE_READWRITE)) {
+        if (base) VirtualFree(base, 0, MEM_RELEASE);
+        base = NULL;
+    }
+#else
+    char *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        base = NULL;
+    } else if (mprotect(base + page, usable, PROT_READ | PROT_WRITE) != 0) {
+        munmap(base, total);
+        base = NULL;
+    }
+#endif
+    if (!base) {
+        zap_np_leave();
+        const char msg[] = "could not allocate guarded coroutine stack";
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(msg, sizeof msg - 1));
+        return;
+    }
+    g->stack = base + page;
+    g->stack_guard = (uintptr_t)base;
+    g->stack_size = usable;
+    zap_np_leave();
+}
+
+static __thread uintptr_t zap_native_stack_floor;
+/* Volatile so the worker publishes the incoming limit before switching and
+ * every entry check reads the limit for the current OS thread. */
+static __thread volatile uintptr_t zap_active_stack_limit = UINTPTR_MAX;
+
+/* These bounds describe the fixed reservation rather than the committed
+ * portion of a grow-on-demand native stack. */
+static uintptr_t zap_native_stack_bottom(void) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery(&info, &info, sizeof(info))) {
+        return (uintptr_t)info.AllocationBase;
+    }
+#elif defined(__APPLE__)
+    return (uintptr_t)pthread_get_stackaddr_np(pthread_self()) -
+           pthread_get_stacksize_np(pthread_self());
+#elif defined(__linux__)
+    pthread_attr_t attrs;
+    if (pthread_getattr_np(pthread_self(), &attrs) == 0) {
+        void *base = NULL;
+        size_t size;
+        (void)pthread_attr_getstack(&attrs, &base, &size);
+        pthread_attr_destroy(&attrs);
+        return (uintptr_t)base;
+    }
+#endif
+    return 0;
+}
+
+static __attribute__((noreturn)) void zap_stack_overflow(void) {
+    static const char message[] = "zap fatal: stack overflow\n";
+    (void)write(2, message, sizeof message - 1);
+    _exit(70);
+}
+
+static void zap_init_native_stack_limit(void) {
+    uintptr_t floor = zap_native_stack_bottom();
+    zap_native_stack_floor = floor;
+    zap_active_stack_limit = floor ? floor + ZAP_STACK_REDZONE : 0;
+}
+
+static void zap_install_fault_thread(void) {
+    if (zap_active_stack_limit == UINTPTR_MAX) {
+        zap_init_native_stack_limit();
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    zap_win_fault_thread_init();
+#else
+    zap_install_fault_stack();
+#endif
+}
+
+void zap_stack_check(void) {
+    char probe;
+    uintptr_t sp = (uintptr_t)&probe;
+    uintptr_t limit = zap_active_stack_limit;
+    if (sp >= limit) {
+        return;
+    }
+    if (limit == UINTPTR_MAX) {
+        zap_init_native_stack_limit();
+        if (sp >= zap_active_stack_limit) {
+            return;
+        }
+    }
+    zap_stack_overflow();
+}
+
+static void zap_stack_guard_fault(uintptr_t addr) {
+    if (addr == 0) {
+        zap_stack_overflow();
+    }
+    M *m = cur_m;
+    G *g = m ? m->current : NULL;
+    if (g && addr >= g->stack_guard && addr < (uintptr_t)g->stack) {
+        zap_stack_overflow();
+    }
+    /* A native overflow can hit below the reserved boundary or the OS's
+     * final guard page. Only classify faults close to that thread's floor. */
+    uintptr_t floor = zap_native_stack_floor;
+    if (floor && addr >= floor - ZAP_STACK_REDZONE &&
+        addr < floor + ZAP_STACK_REDZONE) {
+        zap_stack_overflow();
+    }
 }
 
 /* ---- preemption no-preempt guard (ticket #172) ---------------------------- */
@@ -6788,7 +6923,7 @@ static void zap_np_unlock(pthread_mutex_t *mu) {
  * by the stop-the-world signal handler at whatever instruction the thread was on,
  * and `stack_end` is the thread's registered stack cold end. An M thread runs on
  * TWO kinds of stack — its native (scheduler) stack, and a coroutine's green stack
- * (a GC_MALLOC buffer) — so while a coroutine runs `sp` is on the green stack and
+ * (an OS mapping) — so while a coroutine runs `sp` is on the green stack and
  * a `stack_end` at the native top would make `[sp, stack_end)` a wild range
  * spanning unrelated mappings (a mark thread faults in the unmapped holes).
  *
@@ -6809,9 +6944,7 @@ static void zap_np_unlock(pthread_mutex_t *mu) {
  * bdwgc's `GC_set_sp_corrector` hook (documented for "a crude integration with
  * certain coroutine implementations"): a thread whose captured `sp` lies inside a
  * coroutine's stack buffer is mapped to an EMPTY range `[native_top, native_top)`.
- * Nothing is lost: a green stack is itself a GC_MALLOC object kept reachable
- * through its `G` (registered in `g_all`), so it is conservatively scanned in full
- * as heap — including the register snapshot / signal frame the stop-the-world
+ * The usable stack mapping is scanned as a conservative root — including the register snapshot / signal frame the stop-the-world
  * handler pushes on it, and the collecting thread's own spilled registers — and
  * the scheduler's native frames, which were not scanned while a G ran before
  * either, hold no GC pointers that are not also reachable from the `G`s. Under
@@ -6844,6 +6977,31 @@ static void zap_sp_corrector(void **sp_ptr, void *pthread_id) {
             return;
         }
     }
+}
+#endif
+
+#ifndef ZAP_GC_IMMIX
+static GC_push_other_roots_proc zap_scan_previous_roots;
+
+static void GC_CALLBACK zap_scan_live_stacks(void) {
+    if (zap_scan_previous_roots) {
+        zap_scan_previous_roots();
+    }
+    /* The collector has stopped the mutators. As in the SP engine above,
+     * published g_all entries are stable without taking the scheduler lock. */
+    for (int64_t i = 0; i < g_all_len; i++) {
+        G *g = g_all[i];
+        if (g) {
+            GC_push_all_eager(g->stack, (char *)g->stack + g->stack_size);
+        }
+    }
+}
+
+static void *zap_install_stack_scan(void *unused) {
+    (void)unused;
+    zap_scan_previous_roots = GC_get_push_other_roots();
+    GC_set_push_other_roots(zap_scan_live_stacks);
+    return NULL;
 }
 #endif
 
@@ -7119,7 +7277,12 @@ static void switch_to_g(M *m, G *g) {
      * flushed to g->shadow_head at a safepoint or here. */
     zap_shadow_head = g->shadow_head;
 #endif
+    /* This frame runs on the same M on both sides of the switch. A migrated
+     * coroutine sees the limit published by whichever M resumes it. */
+    uintptr_t native_limit = zap_active_stack_limit;
+    zap_active_stack_limit = (uintptr_t)g->stack + ZAP_STACK_REDZONE;
     zap_ctx_swap(&m->sched_ctx, &g->ctx);
+    zap_active_stack_limit = native_limit;
     /* I#889: the coroutine is stopped (it published its state and swapped out), so
      * end the no-preempt window it opened in `g_enter_switch_out`. */
     g->no_preempt = 0;
@@ -7244,12 +7407,12 @@ static P *m_park_for_p(M *m, P *release) {
 static void *worker_main(void *arg) {
     M *m = (M *)arg;
     cur_m = m;
+    zap_install_fault_thread();
 #if defined(ZAP_PLATFORM_WINDOWS)
     /* Preemption on Windows (#172 via the A3 hijack): the monitor needs a real,
      * full-access handle to this worker thread to SuspendThread/SetThreadContext
      * it. GetCurrentThread() is a pseudo-handle usable only by this thread, so
-     * duplicate it into a real one the monitor can use. Also give this thread the
-     * fault handler's stack headroom (the sigaltstack analogue; A3). */
+     * duplicate it into a real one the monitor can use. */
     {
         HANDLE real = NULL;
         if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
@@ -7260,7 +7423,6 @@ static void *worker_main(void *arg) {
             m->win_thread = real;
         }
         m->in_hijack = 0;
-        zap_win_fault_thread_init();
     }
 #else
     /* Ensure the async-preemption signal is deliverable to this worker (#172):
@@ -7502,7 +7664,6 @@ void zap_race_once_acquire(void *once);
 static void *zap_main_coctx;
 
 static G *galloc(void *fn, void *arg) {
-    size_t ss = zap_stack_size();
     G *g = NULL;
     zap_np_lock(&g_free_mu);
     if (g_free_head) {
@@ -7512,8 +7673,7 @@ static G *galloc(void *fn, void *arg) {
     zap_np_unlock(&g_free_mu);
     if (!g) {
         g = (G *)zap_obj(&zap_desc_gobj);
-        g->stack = zap_ptrbuf((int64_t)ss); /* Boehm: scanned as heap. Immix: atomic buffer kept alive via the G.stack precise field; roots come from the shadow chain, not stack scanning. */
-        g->stack_size = ss;
+        zap_stack_allocate(g);
     }
     g->fn = fn;
     g->arg = arg;
@@ -7958,9 +8118,8 @@ static void zap_preempt_handler(int sig, siginfo_t *info, void *uc) {
      * after STW began — #693/#213, D-0120). If STW nonetheless begins inside that
      * residual window, the swap is still GC-root-safe: the registers live at the
      * suspend are captured by bdwgc's STW register snapshot, and the coroutine's
-     * stack is its green stack — a GC_MALLOC object reachable through its `G` in
-     * g_all and so conservatively scanned as heap no matter which stack bottom the
-     * collector read (the same invariant that makes the lock-free switch-path
+     * green stack is scanned conservatively through g_all regardless of which
+     * stack bottom the collector read (the same invariant that makes the lock-free switch-path
      * bottom update safe, D-0117). The flag is thus a fairness belt-and-suspenders,
      * not a correctness lock. POSIX deliberately does NOT mirror Windows'
      * `g_preempt_stw_mu` here: `pthread_mutex_lock` is not async-signal-safe, and a
@@ -7972,7 +8131,7 @@ static void zap_preempt_handler(int sig, siginfo_t *info, void *uc) {
         char *sp = &probe;
         char *lo = (char *)g->stack;
         char *hi = lo + g->stack_size;
-        if (sp >= lo && sp < hi && g->no_preempt == 0 && zap_pc_in_program_text(uc) &&
+        if ((uintptr_t)sp >= (uintptr_t)lo + ZAP_STACK_REDZONE && sp < hi && g->no_preempt == 0 && zap_pc_in_program_text(uc) &&
             !__atomic_load_n(&g_boehm_in_stw, __ATOMIC_SEQ_CST)) {
             __atomic_store_n(&m->preempt, 0, __ATOMIC_RELAXED);
             copreempt();
@@ -7987,6 +8146,7 @@ static void zap_preempt_handler(int sig, siginfo_t *info, void *uc) {
  * GC_pthread_create so bdwgc accounts for it. */
 static void *zap_monitor_main(void *arg) {
     (void)arg;
+    zap_install_fault_thread();
 #if defined(ZAP_PLATFORM_POSIX)
     sigset_t block;
     sigemptyset(&block);
@@ -8085,8 +8245,8 @@ static void *zap_monitor_main(void *arg) {
                  * bdwgc's own SuspendThread (Q5). Skip pinned coroutines. */
                 G *g = m->current;
                 if (g && !g->locked_m && m->win_thread) {
-                    uintptr_t lo = (uintptr_t)g->stack;
-                    uintptr_t hi = lo + (uintptr_t)g->stack_size;
+                    uintptr_t lo = (uintptr_t)g->stack + ZAP_STACK_REDZONE;
+                    uintptr_t hi = (uintptr_t)g->stack + g->stack_size;
                     pthread_mutex_lock(&g_preempt_stw_mu);
                     zap_win_preempt_try(m->win_thread, lo, hi, &g->no_preempt,
                                         &m->in_hijack);
@@ -8173,15 +8333,12 @@ static int64_t g_ded_live = 0; /* dedicated Ms not yet torn down (join barrier) 
 static void *dedicated_worker_main(void *arg) {
     M *m = (M *)arg;
     cur_m = m;
+    zap_install_fault_thread();
     struct GC_stack_base sb;
     (void)GC_get_my_stackbottom(&sb);
     m->native_sb = sb;
     zap_mutator_register();
-#if defined(ZAP_PLATFORM_WINDOWS)
-    /* Give this thread the fault-handler stack headroom; a pinned coroutine owns
-     * its M and is never hijacked by the monitor (it is not in g_ms). */
-    zap_win_fault_thread_init();
-#else
+#if defined(ZAP_PLATFORM_POSIX)
     /* A pinned coroutine is not fairness-preempted, so keep SIGURG blocked on
      * the dedicated thread (it still participates in GC via safepoints). */
     sigset_t block;
@@ -10026,6 +10183,9 @@ int64_t zap_runtime_maxprocs(void) {
 }
 
 static void zap_sched_init_once(void) {
+#ifndef ZAP_GC_IMMIX
+    GC_call_with_alloc_lock(zap_install_stack_scan, NULL);
+#endif
 #if defined(ZAP_PLATFORM_POSIX) && !defined(ZAP_GC_IMMIX)
     /* I#885: before any worker can run a coroutine. See `zap_sp_corrector`. */
     GC_set_sp_corrector(zap_sp_corrector);
@@ -10268,9 +10428,8 @@ static void cosched(void) {
     }
     G *g = m->current;
     char probe;
-    if ((char *)&probe - (char *)g->stack < ZAP_STACK_REDZONE) {
-        zap_panic(zap_str_new("stack overflow", 14));
-        return;
+    if ((uintptr_t)&probe < (uintptr_t)g->stack + ZAP_STACK_REDZONE) {
+        zap_stack_overflow();
     }
     /* A yield is a safe point: any no-preempt window the caller opened ends here
      * (it holds no lock at a cooperative yield) — but the depth is cleared by
@@ -10999,17 +11158,15 @@ static void copark_impl(pthread_mutex_t *mu, Waiter *w, void (*overflow)(Waiter 
     M *m = cur_m;
     if (m && m->current) {
         G *g = m->current;
-        /* Soft stack-overflow guard at this scheduling point (no hardware guard
-         * page under conservative GC; see the section header). */
+        /* Leave headroom for the context-switch path. */
         char probe;
-        if ((char *)&probe - (char *)g->stack < ZAP_STACK_REDZONE) {
+        if ((uintptr_t)&probe < (uintptr_t)g->stack + ZAP_STACK_REDZONE) {
             if (overflow) {
                 overflow(w);
             } else {
                 pthread_mutex_unlock(mu);
             }
-            zap_panic(zap_str_new("stack overflow", 14));
-            return;
+            zap_stack_overflow();
         }
         g_enter_switch_out(g); /* I#889: non-preemptible from here to the swap */
         w->g = g;
@@ -12211,6 +12368,7 @@ static void np_expire_deadlines(void) {
 #if defined(ZAP_NETPOLL_EPOLL)
 static void *np_poller_main(void *arg) {
     (void)arg;
+    zap_install_fault_thread();
     struct epoll_event evs[64];
     for (;;) {
         int timeout = np_compute_timeout();
@@ -12281,6 +12439,7 @@ static void np_iocp_arm_needed(void) {
 
 static void *np_poller_main(void *arg) {
     (void)arg;
+    zap_install_fault_thread();
     zap_iocp_ready readies[64];
     for (;;) {
         np_iocp_arm_needed();
@@ -13156,6 +13315,7 @@ static void zap_sig_handler(int signo) {
 
 static void *zap_sig_thread_main(void *arg) {
     (void)arg;
+    zap_install_fault_thread();
     /* Accept process signals even when the parent masked them on the
      * thread that started the interpreter. Subscriber changes never modify
      * the caller's mask. */
@@ -13211,6 +13371,9 @@ static void zap_fault_handler(int signo, siginfo_t *info, void *uctx) {
     (void)uctx;
     char msg[256];
     void *addr = info ? info->si_addr : NULL;
+    if (addr && info->si_code > 0 && (signo == SIGSEGV || signo == SIGBUS)) {
+        zap_stack_guard_fault((uintptr_t)addr);
+    }
     M *m = cur_m;
     G *g = m ? m->current : NULL;
     int n = snprintf(msg, sizeof msg,
@@ -13250,13 +13413,17 @@ static void zap_fault_handler(int signo, siginfo_t *info, void *uctx) {
     raise(signo);
 }
 
-static char g_sig_altstack[ZAP_ALTSTACK_SIZE];
-static void zap_install_fault_handlers(void) {
+static __thread char g_sig_altstack[ZAP_ALTSTACK_SIZE];
+static void zap_install_fault_stack(void) {
     stack_t ss;
     ss.ss_sp = g_sig_altstack;
     ss.ss_size = sizeof g_sig_altstack;
     ss.ss_flags = 0;
     sigaltstack(&ss, NULL);
+}
+
+static void zap_install_fault_handlers(void) {
+    zap_install_fault_thread();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = zap_fault_handler;
@@ -13284,7 +13451,9 @@ static void zap_win_fault_describe_cb(char *buf, size_t n) {
     }
 }
 static void zap_install_fault_handlers(void) {
+    zap_install_fault_thread();
     zap_win_fault_describe = zap_win_fault_describe_cb;
+    zap_win_stack_fault = zap_stack_guard_fault;
     zap_win_install_fault_filter();
 }
 #endif /* ZAP_PLATFORM_POSIX fault handler */
@@ -14311,7 +14480,6 @@ int64_t zap_ffi_bytearray_len(void *ba) {
  * ========================================================================== */
 
 static const int32_t zap_off_gobj[] = {
-    (int32_t)offsetof(G, stack),
     (int32_t)offsetof(G, arg),
     (int32_t)offsetof(G, scope),
     (int32_t)offsetof(G, cancel_scope), /* #1398: innermost lexical cancel scope */
@@ -14372,7 +14540,7 @@ const ZapTypeDesc zap_desc_pyobj = {(int64_t)sizeof(ZapPy), ZAP_TD_ATOMIC, 0, NU
 const ZapTypeDesc zap_desc_strobj = {(int64_t)sizeof(ZapStr), ZAP_TD_ATOMIC, 0,
                                      NULL, 0, "str"};
 const ZapTypeDesc zap_desc_gobj =
-    {(int64_t)sizeof(G), ZAP_TD_PRECISE, 5, zap_off_gobj, 0, "G"};
+    {(int64_t)sizeof(G), ZAP_TD_PRECISE, 4, zap_off_gobj, 0, "G"};
 const ZapTypeDesc zap_desc_sigsub = {(int64_t)sizeof(SigSub), ZAP_TD_PRECISE, 2,
                                      zap_off_sigsub, 0, "SigSub"};
 const ZapTypeDesc zap_desc_ctxvar = {(int64_t)sizeof(ZapCtxVar), ZAP_TD_PRECISE, 2,

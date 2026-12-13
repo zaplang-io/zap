@@ -16,6 +16,11 @@
    example (or a recorded gap) fails CI. Edits here run in CI's host (no-LLVM)
    job, so keep the grammar well-formed and in step with the parser.
 
+   System module attributes such as sys.argv and sys.maxsize use the ordinary
+   attribute expression. sys.exit(code=None) and sys.flush(stream=sys.stdout)
+   use the existing keyword argument rule. The zap run -- separator belongs
+   to the command-line interface.
+
    Gzip (#2091) uses qualified calls and standard with and except syntax.
    For example, gzip.compress(data, compresslevel=6, mtime=0) uses the
    ordinary keyword argument rule. Seam binding makes mtime keyword-only.

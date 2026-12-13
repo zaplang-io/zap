@@ -9,8 +9,8 @@
  *
  * The model is the Boost.Context / libco "a context is a single saved stack
  * pointer" model, kept BYTE-COMPATIBLE with the GC invariant Zap relies on: the
- * green stack is a runtime-owned buffer (a `GC_MALLOC` object scanned as heap
- * under the conservative `gc-boehm` fallback), and the saved register file lives
+ * green stack is a runtime-owned mapping scanned under the conservative
+ * `gc-boehm` fallback, and the saved register file lives
  * ON that same stack, so a *suspended* coroutine's callee-saved roots are found
  * with no stack maps and no safepoints — exactly as the POSIX `ucontext_t`-in-G
  * arrangement did, and exactly what native Windows Fibers could NOT give us
@@ -36,11 +36,9 @@
  *      frame so the trampoline enters the user entry with a 32-byte home/shadow
  *      area and 16-byte-aligned rsp at the call site.
  *
- * Guard pages are deliberately NOT used (v1): a PROT_NONE / guard page inside a
- * GC-scanned buffer would break conservative boehm scanning (noted for Linux
- * too). Overflow is a soft redzone check at park points (ZAP_STACK_REDZONE in
- * zaprt.c); the TIB StackLimit we install is simply the low end of the fixed
- * buffer. Hardware/growable stacks remain deferred to the precise-GC era.
+ * The runtime reserves a protected page below the usable stack range.
+ * The switch's StackLimit refers to the usable base. Boehm scans the usable
+ * range, and the guard is outside the region passed to zap_ctx_make.
  *
  * SEH / exception unwinding across a green stack is A3/#197 (not A1): this file
  * provides no `.pdata`/`.xdata` unwind info for the switch itself, so an unwind
@@ -181,7 +179,7 @@ __asm__(
  * buffer [stack, stack+stack_size) identical to one zap_ctx_swap would save, so
  * the first swap-in restores a zeroed register set, installs this stack's TIB
  * bounds, and `ret`s into the trampoline (which calls entry on this stack).
- * `stack` is the LOW address (the GC_MALLOC base); `entry` is void(*)(void)
+ * `stack` is the LOW usable address; `entry` is void(*)(void)
  * (g_bootstrap in the runtime), matching the POSIX makecontext(c, entry, 0).
  * ------------------------------------------------------------------------- */
 void zap_ctx_make(zap_ctx_t *c, void *stack, size_t stack_size,

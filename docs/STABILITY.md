@@ -604,6 +604,11 @@ stable" is never a valid assumption.
 
 ### 4.4 The ratified 1.0 Stable set (#206)
 
+The `sys` process and stream accessors support read-only attribute syntax.
+`sys.exit` terminates after flushing output. Stack overflow is a fatal runtime
+condition and the byte limit depends on the executing stack. See
+[system behavior](PYTHON_DIFFERENCES.md#process-arguments-sysargv-1893).
+
 This is the **authoritative** Stable/Experimental/Internal classification for
 1.0, ratified by the spec-freeze audit (#206, epic Area D1) and recorded in
 **D-0076** (`design/0029-spec-freeze.md`, which carries the per-surface

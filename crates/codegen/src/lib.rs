@@ -1992,10 +1992,14 @@ pub fn build_executable(
     for o in &ffi_objs {
         cmd.arg(o);
     }
-    cmd.arg("-lstdc++")
-        // `-lm` provides libm `pow`/`floor`, used by the scalar `**` and `//`
-        // runtime helpers (ticket #19).
-        .arg("-lm");
+    cmd.arg(if triple_str.contains("apple") {
+        "-lc++"
+    } else {
+        "-lstdc++"
+    })
+    // `-lm` provides libm `pow`/`floor`, used by the scalar `**` and `//`
+    // runtime helpers (ticket #19).
+    .arg("-lm");
     // `-lpcre2-8` provides the 8-bit PCRE2 API the regex runtime wraps (ticket
     // #23); the dev container / CI provide `libpcre2-dev`. Linked only when the
     // program reaches the regex seam (#853); otherwise the runtime's regex entry
@@ -4709,6 +4713,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // element kind, exactly like the collection entry points. `zap_chan_new`
         // takes the buffer capacity (0 = unbuffered rendezvous). See `zaprt.c`.
         self.declare_rt("zap_spawn", &[p.into(), p.into()], None);
+        self.declare_rt("zap_stack_check", &[], None);
         self.declare_rt("zap_rt_join_all", &[], None);
         // Structured concurrency (ticket #50, D-0044/D-0045,
         // design/0005-concurrency.md): `scope:` blocks and `spawn detached`.
@@ -6149,6 +6154,21 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
 
     fn translate_fn(&mut self, f: &Func) -> Result<(), String> {
         let fv = self.fns[&f.name];
+        // Probes run in the native prologue, before a large frame can cross
+        // the guard. Windows uses the stack probes required by its ABI.
+        if !self
+            .module
+            .get_triple()
+            .as_str()
+            .to_string_lossy()
+            .contains("windows")
+        {
+            fv.add_attribute(
+                AttributeLoc::Function,
+                self.ctx
+                    .create_string_attribute("probe-stack", "inline-asm"),
+            );
+        }
 
         // Force asynchronous unwind tables (.eh_frame / CFI) on every function so
         // the unwinder can walk through frames that have no landing pad of their
@@ -6185,6 +6205,9 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // spilled into a stack slot there (the body addresses it through a
         // pointer). Later instructions for the entry block append after these.
         self.builder.position_at_end(blocks[0]);
+        self.builder
+            .build_call(self.fns["zap_stack_check"], &[], "")
+            .map_err(|e| e.to_string())?;
         for (i, slot) in vals.iter_mut().take(f.params.len()).enumerate() {
             let p = fv.get_nth_param(i as u32).unwrap();
             if p.is_struct_value() {

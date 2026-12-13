@@ -863,7 +863,7 @@ jobs:
         run: |
           set -eux
           cd crates/codegen/src
-          ./a4test.exe
+          _ZAP_INTERNAL_RUN_ARGV0=fixture.zap ./a4test.exe 'two words' '' -- '雪'
 
       # Same build + run under the DEFAULT precise Immix collector (I#218): add
       # -DZAP_GC_IMMIX (which `#include`s zapgc.inc.c at the bottom of zaprt.c) and
@@ -890,7 +890,7 @@ jobs:
         run: |
           set -eux
           cd crates/codegen/src
-          ./a4test_immix.exe
+          _ZAP_INTERNAL_RUN_ARGV0=fixture.zap ./a4test_immix.exe 'two words' '' -- '雪'
 
       # Compile at -O0. The harness raises its expected errors via longjmp, which
       # on Windows x64 performs a table-based SEH stack unwind (intrinsic_setjmpex

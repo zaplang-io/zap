@@ -539,29 +539,14 @@ The runtime multiplexes many coroutines (**G**) over a small pool of OS threads
 This is the load-bearing runtime decision, and the **conservative Boehm GC
 (D-0009) constrains it**.
 
-- **Stacks are GC-heap objects.**
-  Each coroutine gets its own contiguous stack allocated with `GC_malloc` (a
-  non-atomic, pointer-bearing allocation), together with a saved-context block
-  (callee-saved registers + SP + IP) also GC-allocated.
-  Because the stack region is an ordinary traced heap object, Boehm scans it
-  conservatively and so **retains everything reachable from a *suspended*
-  coroutine's stack**, with no new GC machinery.
-  This is the key trick: a parked coroutine is invisible to Boehm *as a thread*,
-  but its stack stays reachable *as heap*.
-- **Running coroutines.**
-  The M OS threads are registered with Boehm (via its pthread wrappers), so at a
-  collection the *running* coroutine's live registers and SP are scanned as part
-  of that thread's machine context; the stack it is running on is the same
-  GC-malloc'd object, scanned either way.
-- **No stack copying in v1.**
-  Conservative GC cannot tell a pointer from an integer, so it **cannot relocate
-  stacks** (it would have to rewrite interior pointers it cannot identify).
-  Therefore v1 does **not** use movable/segmented growable stacks: each
-  coroutine gets a fixed, reasonably large stack (e.g. 64–256 KiB) with a
-  **guard page**; overflow traps and raises `StackOverflowError` rather than
-  growing.
-  Cheap, Go-like growable stacks are deferred to the precise-GC era (open
-  issue), when stack maps let the runtime relocate safely.
+- **Fixed stacks are native mappings.**
+  The reserved mapping includes a protected low page. Boehm scans the readable
+  portions of live stacks through the coroutine registry. Immix traces the
+  shadow-stack chain. Saved registers remain in the coroutine context.
+- **Exhaustion is fatal.**
+  Generated machine prologues probe large frames. The runtime checks stack
+  headroom on function entry. See the
+  [guarded-stack decision](../decisions/runtime/1896-guarded-coroutine-stacks.md).
 - **Reuse.** Finished coroutines' stacks return to a size-classed free list for
   reuse, bounding allocation churn.
 
@@ -570,7 +555,7 @@ This is the load-bearing runtime decision, and the **conservative Boehm GC
 Under the default **Boehm** build:
 
 - No GC safepoints and no stack maps are needed for coroutines, because
-  suspended stacks are traced as heap and running stacks are traced as thread
+  suspended stacks are scanned as roots and running stacks are traced as thread
   context — exactly the property RUNTIME-ABI relies on.
 - Stop-the-world: Boehm suspends the **M** OS threads (which it knows about);
   coroutines not currently on an M are quiescent data.

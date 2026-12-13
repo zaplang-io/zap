@@ -1199,6 +1199,15 @@ more input from the same terminal.
 `OSError` on a failed flush. Other descriptors passed to `print(file=fd)`
 use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)`.
 
+### Recursion and stack limits (#1896)
+
+Zap guards native and coroutine stacks by byte usage. An overflow ends the
+process with a fatal diagnostic. `ZAP_STACK_SIZE` sets the usable stack size
+for each coroutine in KiB. The default is 128 KiB and the accepted range is
+32 through 8192 KiB, rounded up to the platform page size. Native threads use
+their OS stack limit. Zap omits Python's `RecursionError`,
+`sys.getrecursionlimit()`, and `sys.setrecursionlimit()`.
+
 ### Terminal I/O — `io.isatty`, `sys.getpass` (#1685, #1684; decisions/stdlib/1685-isatty-terminal-detection.md, decisions/stdlib/1684-getpass-hidden-input.md)
 
 - **`io.isatty(fd)` never raises (CPython `os.isatty` parity).** An invalid or

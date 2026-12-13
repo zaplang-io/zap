@@ -381,6 +381,39 @@ fn ir_dumps_without_llvm() {
     assert!(!out.stdout.is_empty(), "expected ZIR on stdout");
 }
 
+#[test]
+fn sys_metadata_streams_and_exit_lower_without_llvm() {
+    for (fixture, symbols) in [
+        (
+            "sys_streams.zap",
+            &[
+                "zap_sys_argv",
+                "zap_sys_platform",
+                "zap_sys_stdin",
+                "zap_sys_write",
+                "zap_sys_flush",
+                "zap_sys_executable",
+            ][..],
+        ),
+        ("sys_exit.zap", &["zap_sys_exit"][..]),
+    ] {
+        let output = zap()
+            .arg("ir")
+            .arg(golden_dir().join(fixture))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ir = String::from_utf8(output.stdout).unwrap();
+        for symbol in symbols {
+            assert!(ir.contains(symbol), "{fixture} missed {symbol}");
+        }
+    }
+}
+
 // --- LLVM-only: the real compile/run path. ---
 
 #[cfg(feature = "codegen")]
@@ -429,15 +462,12 @@ fn run_forwards_native_arguments_and_uses_the_source_as_argv_zero() {
         let output = command.output().unwrap();
         assert!(output.status.success(), "{:?}", output);
         let stdout = String::from_utf8(output.stdout).unwrap();
-        let mut expected = vec![entry, "two words", "", "--verbose", "--", "雪 🦀", "a\"b\\"];
+        let expected = [entry, "two words", "", "--verbose", "--", "雪 🦀", "a\"b\\"].into_iter();
         #[cfg(unix)]
-        expected.push("bad�byte");
+        let expected = expected.chain(["bad�byte"]);
         assert_eq!(
             stdout.lines().collect::<Vec<_>>(),
-            expected
-                .iter()
-                .map(|arg| format!("[{arg}]"))
-                .collect::<Vec<_>>(),
+            expected.map(|arg| format!("[{arg}]")).collect::<Vec<_>>(),
         );
     }
 }
@@ -610,6 +640,119 @@ def main():
     assert_eq!(child.wait().unwrap().code(), Some(120));
     assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"pending");
     assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"other");
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn recursion_respects_native_and_coroutine_stack_bounds() {
+    let dir = scratch("sys_stack");
+    let source = dir.join("stack.zap");
+    let exe = dir.join(if cfg!(windows) { "stack.exe" } else { "stack" });
+    // These values remain live across a call so the frame spans multiple pages.
+    let mut wide = String::from("def wide(int64 depth) -> int64:\n");
+    for index in 0..544 {
+        wide.push_str(&format!("    str word{index} = str(depth + {index})\n"));
+    }
+    wide.push_str("    int64 count = 0\n    if depth > 0:\n        count = wide(depth - 1)\n");
+    for index in 0..544 {
+        wide.push_str(&format!("    count += len(word{index})\n"));
+    }
+    wide.push_str("    return count\n");
+    std::fs::write(
+        &source,
+        r#"import runtime
+import sys
+
+def direct(int64 depth) -> int64:
+    if depth == 0:
+        return 0
+    return direct(depth - 1) * 31 % 1000003 + depth % 7
+
+def odd(int64 depth) -> int64:
+    if depth == 0:
+        return 0
+    return even(depth - 1) * 31 % 1000003 + depth % 7
+
+def even(int64 depth) -> int64:
+    if depth == 0:
+        return 0
+    return odd(depth - 1) * 31 % 1000003 + depth % 7
+
+# WIDE
+
+def exercise(str shape, int64 depth):
+    if shape == "direct":
+        print(direct(depth))
+    elif shape == "mutual":
+        print(even(depth))
+    else:
+        print(wide(depth))
+
+def exercise_on_dedicated_thread(str shape, int64 depth):
+    runtime.lock_os_thread()
+    exercise(shape, depth)
+    runtime.unlock_os_thread()
+
+def main():
+    str shape = sys.argv[1]
+    int64 depth = int(sys.argv[2])
+    if sys.argv[3] == "native":
+        exercise(shape, depth)
+    elif sys.argv[3] == "dedicated":
+        scope:
+            spawn exercise_on_dedicated_thread(shape, depth)
+    else:
+        scope:
+            spawn exercise(shape, depth)
+"#
+        .replace("# WIDE", &wide),
+    )
+    .unwrap();
+    let built = zap()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let shallow = (1..=30).fold(0, |result, n| result * 31 % 1000003 + n % 7);
+    let wide_shallow = (0..544).map(|n| n.to_string().len()).sum::<usize>();
+    for stack in ["native", "coroutine", "dedicated"] {
+        for (shape, depth, expected) in [
+            ("direct", "30", shallow),
+            ("mutual", "30", shallow),
+            ("wide", "0", wide_shallow),
+        ] {
+            for (depth, status) in [(depth, 0), ("1000000", 70)] {
+                let output = Command::new(&exe)
+                    .env("ZAP_STACK_SIZE", "32")
+                    .args([shape, depth, stack])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{stack}/{shape}/{depth}: {output:?}"
+                );
+                if status == 0 {
+                    assert_eq!(
+                        String::from_utf8(output.stdout).unwrap().trim_end(),
+                        expected.to_string()
+                    );
+                } else {
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains("stack overflow"),
+                        "{output:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "codegen")]

@@ -179,6 +179,10 @@ zap version           print the toolchain version
 zap help              print usage
 ```
 
+Arguments after `--` are available through `sys.argv`. Under `zap run`,
+the first entry is the source path. See the [system module notes](docs/PYTHON_DIFFERENCES.md#process-arguments-sysargv-1893)
+for compiler metadata, standard streams, and exit behavior.
+
 `zap fmt --check` checks formatting without changing files. On x86_64,
 `zap build`/`zap run` compile the bundled C runtime at `-O2` by default (the
 optimized "release" build); `--debug` compiles it at `-O0` instead for a faster

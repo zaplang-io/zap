@@ -25,6 +25,10 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
+The `sys` parity updates (#1888) add argument forwarding, process and compiler
+attributes, shared buffered input, explicit flushing, and the optional and
+text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.
+
 The gzip parity updates (#2091) add streamed binary and UTF-8 file access,
 borrowed file objects, concatenated members, typed errors, and portable
 compression headers. Gzip and zlib accept bytearrays and byte views and process
