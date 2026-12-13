@@ -1181,6 +1181,11 @@ const BUILTINS: &[&str] = &[
     // `tls.SSLError`.
     "tls.SSLWantReadError",
     "tls.SSLWantWriteError",
+    // #2016: the `shutil` copy error leaves, module-qualified like the above
+    // (`fs.SameFileError` / `fs.SpecialFileError`), both ⊂ OSError. Nameable in
+    // `except`.
+    "fs.SameFileError",
+    "fs.SpecialFileError",
     // Runtime-name attribute access over an `@reflect` type (#1731, ADR
     // `decisions/lang/1724-any-type.md` point 10): `getattr(obj, name)` /
     // `setattr(obj, name, value)` / `hasattr(obj, name)` where `name` is a
@@ -1260,6 +1265,11 @@ fn is_os_error_type(name: &str) -> bool {
             | "tls.SSLEOFError"
             | "tls.SSLWantReadError"
             | "tls.SSLWantWriteError"
+            // #2016: the shutil copy error leaves are ⊂ OSError and carry the
+            // `filename` / `filename2` slots, so `except fs.SameFileError as e:`
+            // exposes the same path metadata as `except OSError as e:`.
+            | "fs.SameFileError"
+            | "fs.SpecialFileError"
     )
 }
 
@@ -1341,6 +1351,11 @@ fn is_exception_type(name: &str) -> bool {
             // #2026: the memory-BIO want-more signals, also ⊂ tls.SSLError.
             | "tls.SSLWantReadError"
             | "tls.SSLWantWriteError"
+            // #2016: the shutil copy error leaves (⊂ OSError), module-qualified
+            // like the above, mirroring CPython's shutil.SameFileError /
+            // shutil.SpecialFileError.
+            | "fs.SameFileError"
+            | "fs.SpecialFileError"
     )
 }
 

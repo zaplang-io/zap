@@ -187,6 +187,62 @@ static void zap_sys_fail_path(const char *op, int err, const char *path) {
     zap_sys_fail_errno_paths(op, err, path, NULL);
 }
 
+/* Raise a typed error that carries one or two paths but no failing-syscall errno
+ * (#2016): the `shutil` copy error leaves `fs.SameFileError` /
+ * `fs.SpecialFileError` describe a refusal, not an OS failure, so the `errno`
+ * slot is 0 while `filename` / `filename2` still carry the offending paths — the
+ * same metadata shape an `except OSError as e:` handler reads. Never returns. */
+static void zap_fs_typed_paths_fail(int64_t type_id, const char *op,
+                                    const char *detail, const char *path,
+                                    const char *path2) {
+    void *description = zap_str_new(detail, (int64_t)strlen(detail));
+    void *message = zap_str_concat(
+        zap_str_concat(zap_str_new(op, (int64_t)strlen(op)), zap_str_new(": ", 2)),
+        description);
+    void *filename = path ? zap_str_new(path, (int64_t)strlen(path)) : NULL;
+    void *filename2 = path2 ? zap_str_new(path2, (int64_t)strlen(path2)) : NULL;
+    if (filename) {
+        message = zap_str_concat(zap_str_concat(message, zap_str_new(": ", 2)), filename);
+    }
+    if (filename2) {
+        message = zap_str_concat(zap_str_concat(message, zap_str_new(" -> ", 4)), filename2);
+    }
+    ZapException *exc = (ZapException *)zap_exception_new(type_id, message);
+    exc->os_errno = 0;
+    exc->os_strerror = description;
+    exc->filename = filename;
+    exc->filename2 = filename2;
+    zap_raise(exc);
+}
+
+/* fs.SameFileError: `src` and `dst` resolve to the same file (#2016). */
+static void zap_fs_same_file_fail(const char *op, const char *src, const char *dst) {
+    zap_fs_typed_paths_fail(ZAP_EXC_SAME_FILE_ERROR, op,
+                            "source and destination are the same file", src, dst);
+}
+
+/* fs.SpecialFileError: `path` is a fifo/socket/device `what` would stream (#2016). */
+static void zap_fs_special_file_fail(const char *op, const char *path, const char *what) {
+    char detail[160];
+    int n = snprintf(detail, sizeof detail, "`%s` is %s", path, what);
+    if (n < 0 || n >= (int)sizeof detail) {
+        snprintf(detail, sizeof detail, "a special file cannot be copied");
+    }
+    zap_fs_typed_paths_fail(ZAP_EXC_SPECIAL_FILE_ERROR, op, detail, path, NULL);
+}
+
+/* Raise a typed error from an already-built ZapStr message (no paths, no errno).
+ * Used for the aggregated `fs.copytree` failure (#2021), whose message lists
+ * every entry that could not be copied. Never returns. */
+static void zap_fs_typed_msg_fail(int64_t type_id, void *message) {
+    ZapException *exc = (ZapException *)zap_exception_new(type_id, message);
+    exc->os_errno = 0;
+    exc->os_strerror = NULL;
+    exc->filename = NULL;
+    exc->filename2 = NULL;
+    zap_raise(exc);
+}
+
 void *zap_os_strerror(int64_t code) {
     if (code < INT_MIN || code > INT_MAX) {
         zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.strerror", "error code is outside the native int range");
@@ -819,8 +875,10 @@ void *zap_fs_read_file(void *path_) {
 /* fs.write_file(path, data): create/truncate and write the whole string. */
 void zap_fs_write_file(void *path_, void *data_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_file");
+    /* #2018: a new file is created 0666 reduced by the umask (CPython / open(2)
+     * default), not a hard-coded 0644. The umask is applied by the OS. */
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
-                  0644);
+                  0666);
     if (fd < 0) {
         zap_sys_fail_path("fs.write_file", errno, path);
     }
@@ -1079,12 +1137,45 @@ void *zap_fs_gettempdir(void) {
 void zap_fs_write_atomic(void *path_, void *data_) {
     char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_atomic");
     ZapStr *data = (ZapStr *)data_;
+
+    /* #2018: when `path` is a symlink to an existing file, update the file the
+     * link points at (resolving it) so the LINK is preserved, not replaced by a
+     * regular file. A non-symlink (or an unresolvable link) writes `path`. */
+    char resolved[4096];
+    const char *target = path;
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    struct stat lst;
+    if (lstat(path, &lst) == 0 && S_ISLNK(lst.st_mode)) {
+        if (realpath(path, resolved) != NULL) {
+            target = resolved;
+        }
+    }
+#endif
+
+    /* #2018: preserve the existing target's permission bits; a NEW target gets
+     * the normal creation mode (0666 reduced by the umask), never the temp's
+     * owner-only 0600. */
+    int have_mode = 0;
+    int final_mode = 0666;
+    struct stat tst;
+    if (stat(target, &tst) == 0) {
+        final_mode = (int)(tst.st_mode & 07777);
+        have_mode = 1;
+    }
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (!have_mode) {
+        mode_t um = umask(0);
+        umask(um);
+        final_mode = 0666 & ~(int)um;
+    }
+#endif
+
     char tmpl[4096];
-    int base = snprintf(tmpl, sizeof tmpl, "%s.zaptmpXXXXXX", path);
+    int base = snprintf(tmpl, sizeof tmpl, "%s.zaptmpXXXXXX", target);
     if (base < 0 || base >= (int)sizeof tmpl) {
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "fs.write_atomic", "path too long");
     }
-    size_t xoff = strlen(path) + strlen(".zaptmp");
+    size_t xoff = strlen(target) + strlen(".zaptmp");
     int fd = zap_temp_create(tmpl, xoff, "fs.write_atomic");
     if (fd < 0) {
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "fs.write_atomic", "could not create a temp file");
@@ -1094,32 +1185,59 @@ void zap_fs_write_atomic(void *path_, void *data_) {
     while (left > 0) {
         ssize_t w = write(fd, p, (size_t)left);
         if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             int e = errno;
             close(fd);
             unlink(tmpl);
             errno = e;
-            zap_sys_fail_path("fs.write_atomic", errno, path);
+            zap_sys_fail_path("fs.write_atomic", errno, target);
         }
         p += w;
         left -= w;
     }
-#if !defined(ZAP_PLATFORM_WINDOWS)
-    /* Flush the bytes to disk before the rename makes them visible (durability;
-     * atomicity itself is the rename, independent of this). */
-    fsync(fd);
-#endif
-    close(fd);
+    /* Set the final mode on the temp BEFORE the rename, so the swapped-in file
+     * has the intended permissions atomically. */
 #if defined(ZAP_PLATFORM_WINDOWS)
-    if (!MoveFileExA(tmpl, path, MOVEFILE_REPLACE_EXISTING)) {
+    (void)have_mode;
+    _chmod(tmpl, final_mode);
+#else
+    if (fchmod(fd, (mode_t)final_mode) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(tmpl);
+        errno = e;
+        zap_sys_fail_path("fs.write_atomic", errno, target);
+    }
+    /* #2018/#2033: a failed fsync means the data did not reach disk; do NOT
+     * rename a possibly-incomplete file over the target — leave the old file and
+     * remove the temp. */
+    if (fsync(fd) != 0) {
+        int e = errno;
+        close(fd);
+        unlink(tmpl);
+        errno = e;
+        zap_sys_fail_path("fs.write_atomic", errno, target);
+    }
+#endif
+    if (close(fd) != 0) {
+        int e = errno;
+        unlink(tmpl);
+        errno = e;
+        zap_sys_fail_path("fs.write_atomic", errno, target);
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (!MoveFileExA(tmpl, target, MOVEFILE_REPLACE_EXISTING)) {
         unlink(tmpl);
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "fs.write_atomic", "rename onto target failed");
     }
 #else
-    if (rename(tmpl, path) != 0) {
+    if (rename(tmpl, target) != 0) {
         int e = errno;
         unlink(tmpl);
         errno = e;
-        zap_sys_fail_path("fs.write_atomic", errno, path);
+        zap_sys_fail_path("fs.write_atomic", errno, target);
     }
 #endif
 }
@@ -1315,73 +1433,420 @@ void zap_fs_rename(void *src_, void *dst_) {
     }
 }
 
-/* Copy a regular file `src` -> `dst` (create/truncate, 0644). Shared by
- * `fs.copy` and `fs.move`'s cross-device fallback. Returns 0 on success, or sets
- * errno and returns -1. */
-static int zap_fs_copy_file(const char *src, const char *dst) {
-    int in = open(src, O_RDONLY | ZAP_O_BINARY);
-    if (in < 0) {
+/* --- copy / copyfile / copy2 / copymode / copystat / move (#2016/#2018/#2021) -
+ * `zap_fs_copy_file2` is the shared, non-raising core: it validates the source,
+ * refuses a same-file or special-file copy, copies the contents, and preserves
+ * permission bits / timestamps per `flags`. It REPORTS the outcome as a
+ * `ZapCpStatus` rather than raising, so `fs.copytree` can collect per-entry
+ * failures and raise once at the end (shutil.Error semantics), while `fs.copy`
+ * maps the status straight to the right exception. */
+typedef enum {
+    ZAP_CP_OK = 0,
+    ZAP_CP_ERRNO,   /* an ordinary I/O failure; errno is set                     */
+    ZAP_CP_SAME,    /* src and dst resolve to the same file -> SameFileError      */
+    ZAP_CP_SPECIAL, /* src/dst is a fifo/socket/device -> SpecialFileError (*what)*/
+    ZAP_CP_ISDIR    /* src is a directory (errno set to EISDIR)                   */
+} ZapCpStatus;
+
+#define ZAP_CP_PRESERVE_MODE  1 /* copy the source's permission bits (shutil.copy)  */
+#define ZAP_CP_PRESERVE_TIMES 2 /* also copy atime/mtime (shutil.copy2)             */
+
+/* A short noun for a non-regular, non-directory file, or NULL for a regular file
+ * (or a directory, handled separately). A fifo/socket/device must not be
+ * streamed by `copy` (it would block or copy a device's whole backing). */
+static const char *zap_fs_special_kind(mode_t m) {
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (S_ISFIFO(m)) return "a named pipe";
+    if (S_ISSOCK(m)) return "a socket";
+    if (S_ISBLK(m)) return "a block device";
+    if (S_ISCHR(m)) return "a character device";
+#else
+    (void)m;
+#endif
+    return NULL;
+}
+
+/* The stable (device, inode) identity of an existing path, following symlinks.
+ * `stat(2)` gives no usable inode on Windows, so the file handle's volume serial
+ * + file index stands in. Returns 0 and fills in the device and node on
+ * success, -1 if the path cannot be opened/stat'd. */
+static int zap_fs_file_identity(const char *path, uint64_t *dev, uint64_t *node) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
         return -1;
     }
-    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY, 0644);
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(h, &info);
+    CloseHandle(h);
+    if (!ok) {
+        return -1;
+    }
+    *dev = info.dwVolumeSerialNumber;
+    *node = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+    return 0;
+#else
+    struct stat st;
+    if (stat(path, &st) != 0) {
+        return -1;
+    }
+    *dev = (uint64_t)st.st_dev;
+    *node = (uint64_t)st.st_ino;
+    return 0;
+#endif
+}
+
+/* 1 iff `a` and `b` name the same existing file through any spelling — relative
+ * vs absolute, a hard link, or a symlink to the other — by comparing their
+ * (device, inode) identity. A path that does not exist is not the same file. */
+static int zap_fs_same_file(const char *a, const char *b) {
+    uint64_t da, na, db, nb;
+    if (zap_fs_file_identity(a, &da, &na) != 0) {
+        return 0;
+    }
+    if (zap_fs_file_identity(b, &db, &nb) != 0) {
+        return 0;
+    }
+    return da == db && na == nb;
+}
+
+/* Copy the source's access/modification times onto `dst` with sub-second
+ * precision where the platform allows (shutil.copystat's time half). Returns 0,
+ * or -1 with errno set. */
+static int zap_fs_copy_times(const char *dst, const struct stat *src) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    struct _utimbuf tb;
+    tb.actime = src->st_atime;
+    tb.modtime = src->st_mtime;
+    return _utime(dst, &tb);
+#else
+    struct timespec ts[2];
+    ts[0].tv_sec = src->st_atime;
+    ts[0].tv_nsec = ZAP_NSEC_ATIM(src);
+    ts[1].tv_sec = src->st_mtime;
+    ts[1].tv_nsec = ZAP_NSEC_MTIM(src);
+    return utimensat(AT_FDCWD, dst, ts, 0);
+#endif
+}
+
+/* The shared, non-raising copy core (see the header above). `*what` is set only
+ * when ZAP_CP_SPECIAL is returned. */
+static ZapCpStatus zap_fs_copy_file2(const char *src, const char *dst, int flags,
+                                     const char **what) {
+    struct stat ss;
+    if (stat(src, &ss) != 0) { /* follows a symlink src to its target */
+        return ZAP_CP_ERRNO;
+    }
+    if (S_ISDIR(ss.st_mode)) {
+        errno = EISDIR;
+        return ZAP_CP_ISDIR;
+    }
+    const char *kind = zap_fs_special_kind(ss.st_mode);
+    if (kind) {
+        if (what) *what = kind;
+        return ZAP_CP_SPECIAL;
+    }
+    /* Refuse a same-file copy BEFORE the destination is opened/truncated. */
+    if (zap_fs_same_file(src, dst)) {
+        return ZAP_CP_SAME;
+    }
+    /* A destination that is itself a fifo/socket/device must not be streamed to. */
+    struct stat ds;
+    if (stat(dst, &ds) == 0) {
+        const char *dk = zap_fs_special_kind(ds.st_mode);
+        if (dk) {
+            if (what) *what = dk;
+            return ZAP_CP_SPECIAL;
+        }
+    }
+    int in = open(src, O_RDONLY | ZAP_O_BINARY);
+    if (in < 0) {
+        return ZAP_CP_ERRNO;
+    }
+    int create_mode = (flags & ZAP_CP_PRESERVE_MODE) ? (int)(ss.st_mode & 07777) : 0666;
+    int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY, create_mode);
     if (out < 0) {
         int e = errno;
         close(in);
         errno = e;
-        return -1;
+        return ZAP_CP_ERRNO;
     }
     char buf[65536];
     ssize_t r;
-    int rc = 0;
+    ZapCpStatus rc = ZAP_CP_OK;
+    int saved = 0;
     while ((r = read(in, buf, sizeof buf)) > 0) {
         ssize_t w = 0;
         while (w < r) {
             ssize_t k = write(out, buf + w, (size_t)(r - w));
             if (k < 0) {
-                rc = -1;
+                if (errno == EINTR) {
+                    continue;
+                }
+                saved = errno;
+                rc = ZAP_CP_ERRNO;
                 break;
             }
             w += k;
         }
-        if (rc != 0) {
+        if (rc != ZAP_CP_OK) {
             break;
         }
     }
-    if (r < 0) {
-        rc = -1;
-    }
-    int e = errno;
-    close(in);
-    close(out);
-    errno = e;
-    return rc;
-}
-
-/* fs.copy(src, dst): copy a regular file's contents. */
-void zap_fs_copy(void *src_, void *dst_) {
-    char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copy");
-    char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copy");
-    if (zap_fs_copy_file(src, dst) != 0) {
-        zap_sys_fail_errno_paths("fs.copy", errno, src, dst);
-    }
-}
-
-/* fs.move(src, dst): rename, falling back to copy+unlink across filesystems
- * (EXDEV) for a regular file (Python `shutil.move`, file case). */
-void zap_fs_move(void *src_, void *dst_) {
-    char *src = zap_sys_cstr((const ZapStr *)src_, "fs.move");
-    char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.move");
-    if (rename(src, dst) == 0) {
-        return;
+    if (rc == ZAP_CP_OK && r < 0) {
+        saved = errno;
+        rc = ZAP_CP_ERRNO;
     }
 #if !defined(ZAP_PLATFORM_WINDOWS)
-    if (errno == EXDEV) {
-        if (zap_fs_copy_file(src, dst) == 0 && unlink(src) == 0) {
-            return;
+    /* Honour the EXACT source permission bits (O_CREAT's mode is masked by the
+     * umask, and the destination may have pre-existed with other bits). */
+    if (rc == ZAP_CP_OK && (flags & ZAP_CP_PRESERVE_MODE)) {
+        if (fchmod(out, (mode_t)(ss.st_mode & 07777)) != 0) {
+            saved = errno;
+            rc = ZAP_CP_ERRNO;
         }
     }
 #endif
-    zap_sys_fail_errno_paths("fs.move", errno, src, dst);
+    /* A close() failure can be the first report of a write error (NFS, quota). */
+    if (close(out) != 0 && rc == ZAP_CP_OK) {
+        saved = errno;
+        rc = ZAP_CP_ERRNO;
+    }
+    close(in);
+    if (rc == ZAP_CP_OK && (flags & ZAP_CP_PRESERVE_TIMES)) {
+        if (zap_fs_copy_times(dst, &ss) != 0) {
+            saved = errno;
+            rc = ZAP_CP_ERRNO;
+        }
+    }
+    if (rc != ZAP_CP_OK) {
+        errno = saved;
+    }
+    return rc;
+}
+
+/* The last path component of `p` (its basename), as a fresh NUL-terminated
+ * buffer: a single trailing separator is ignored (`a/b/` -> `b`). Used to turn
+ * `copy(f, existing_dir)` into `copy(f, existing_dir/basename(f))`. */
+static char *zap_fs_basename_dup(const char *p) {
+    size_t len = strlen(p);
+    while (len > 1 && zap_path_is_sep(p[len - 1])) {
+        len--;
+    }
+    size_t start = len;
+    while (start > 0 && !zap_path_is_sep(p[start - 1])) {
+        start--;
+    }
+    size_t n = len - start;
+    char *out = (char *)zap_buf((int64_t)(n + 1));
+    memcpy(out, p + start, n);
+    out[n] = '\0';
+    return out;
+}
+
+/* 1 iff `path` is an existing directory (following symlinks). */
+static int zap_fs_isdir_cstr(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Map a non-OK copy status to the matching raise. `op` names the caller. */
+static void zap_fs_copy_status_fail(ZapCpStatus st, const char *op, const char *src,
+                                    const char *dst, const char *what) {
+    switch (st) {
+    case ZAP_CP_SAME:
+        zap_fs_same_file_fail(op, src, dst);
+        return;
+    case ZAP_CP_SPECIAL:
+        zap_fs_special_file_fail(op, src, what ? what : "a special file");
+        return;
+    case ZAP_CP_ISDIR:
+        zap_sys_fail_errno_paths(op, EISDIR, src, dst);
+        return;
+    default:
+        zap_sys_fail_errno_paths(op, errno, src, dst);
+        return;
+    }
+}
+
+/* Forward declarations: cross-device directory moves reuse the tree copy/remove
+ * helpers defined later in this file. `zap_fs_copytree_run` copies the whole
+ * tree, accumulating per-entry failures into `*accum` (a ZapStr message, left
+ * NULL when everything succeeds) and returning -1 if anything failed. */
+typedef struct ZapDirIdentity ZapDirIdentity;
+static int zap_fs_copytree_run(const char *src, const char *dst, int flags,
+                               int symlinks, int dirs_exist_ok, int ignore_dangling,
+                               void **accum);
+static void zap_fs_rmtree_cstr(const char *path, int ignore_errors, const char *op);
+/* Join `parent` and `name` with a single `/`; defined with the traversal
+ * helpers below but used here by copy-into-directory and the cross-device move. */
+static char *zap_fs_child_path(const char *parent, const char *name);
+/* makedirs core (path + missing parents); defined below, used by copytree. */
+static void zap_fs_makedirs_impl(void *path_, int64_t mode_, int64_t exist_ok,
+                                 const char *op);
+
+/* `fs.copy(src, dst)` -> the destination path (shutil.copy): copy a regular
+ * file's contents AND its permission bits. When `dst` is an existing directory,
+ * the file is copied into it as `dst/basename(src)` (shutil parity). Copying a
+ * file onto itself, or a special file, raises before anything is truncated. */
+void *zap_fs_copy(void *src_, void *dst_) {
+    char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copy");
+    char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copy");
+    if (zap_fs_isdir_cstr(dst)) {
+        dst = zap_fs_child_path(dst, zap_fs_basename_dup(src));
+    }
+    const char *what = NULL;
+    ZapCpStatus st = zap_fs_copy_file2(src, dst, ZAP_CP_PRESERVE_MODE, &what);
+    if (st != ZAP_CP_OK) {
+        zap_fs_copy_status_fail(st, "fs.copy", src, dst, what);
+    }
+    return zap_str_new(dst, (int64_t)strlen(dst));
+}
+
+/* `fs.copyfile(src, dst)` -> dst (shutil.copyfile): copy contents only, NOT the
+ * permission bits, and never treat `dst` as a directory (a directory dst is an
+ * error, as in CPython). Same-file / special-file are still refused. */
+void *zap_fs_copyfile(void *src_, void *dst_) {
+    char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copyfile");
+    char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copyfile");
+    const char *what = NULL;
+    ZapCpStatus st = zap_fs_copy_file2(src, dst, 0, &what);
+    if (st != ZAP_CP_OK) {
+        zap_fs_copy_status_fail(st, "fs.copyfile", src, dst, what);
+    }
+    return zap_str_new(dst, (int64_t)strlen(dst));
+}
+
+/* `fs.copy2(src, dst)` -> dst (shutil.copy2): like `copy`, and also preserves
+ * the access/modification timestamps. Copy-into-directory applies. */
+void *zap_fs_copy2(void *src_, void *dst_) {
+    char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copy2");
+    char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copy2");
+    if (zap_fs_isdir_cstr(dst)) {
+        dst = zap_fs_child_path(dst, zap_fs_basename_dup(src));
+    }
+    const char *what = NULL;
+    ZapCpStatus st =
+        zap_fs_copy_file2(src, dst, ZAP_CP_PRESERVE_MODE | ZAP_CP_PRESERVE_TIMES, &what);
+    if (st != ZAP_CP_OK) {
+        zap_fs_copy_status_fail(st, "fs.copy2", src, dst, what);
+    }
+    return zap_str_new(dst, (int64_t)strlen(dst));
+}
+
+/* `fs.copymode(src, dst)` (shutil.copymode): copy the permission bits of `src`
+ * onto `dst`, following symlinks on both. */
+void zap_fs_copymode(void *src_, void *dst_) {
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copymode");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copymode");
+    struct stat ss;
+    if (stat(src, &ss) != 0) {
+        zap_sys_fail_path("fs.copymode", errno, src);
+    }
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (chmod(dst, (mode_t)(ss.st_mode & 07777)) != 0) {
+        zap_sys_fail_path("fs.copymode", errno, dst);
+    }
+#else
+    if (_chmod(dst, (int)(ss.st_mode & 07777)) != 0) {
+        zap_sys_fail_path("fs.copymode", errno, dst);
+    }
+#endif
+}
+
+/* `fs.copystat(src, dst)` (shutil.copystat): copy the permission bits AND the
+ * access/modification timestamps of `src` onto `dst`. */
+void zap_fs_copystat(void *src_, void *dst_) {
+    const char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copystat");
+    const char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copystat");
+    struct stat ss;
+    if (stat(src, &ss) != 0) {
+        zap_sys_fail_path("fs.copystat", errno, src);
+    }
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (chmod(dst, (mode_t)(ss.st_mode & 07777)) != 0) {
+        zap_sys_fail_path("fs.copystat", errno, dst);
+    }
+#else
+    if (_chmod(dst, (int)(ss.st_mode & 07777)) != 0) {
+        zap_sys_fail_path("fs.copystat", errno, dst);
+    }
+#endif
+    if (zap_fs_copy_times(dst, &ss) != 0) {
+        zap_sys_fail_path("fs.copystat", errno, dst);
+    }
+}
+
+/* `fs.move(src, dst)` -> the final destination path (shutil.move). When `dst` is
+ * an existing directory the real destination is `dst/basename(src)`, and it must
+ * not already exist. A plain rename handles the common same-filesystem case
+ * (including a file onto itself, which `rename` makes a safe no-op). Across
+ * filesystems (EXDEV): a symlink is recreated as a symlink, a directory is
+ * tree-copied (preserving symlinks) then removed, and a regular file is copied
+ * (mode + times) then unlinked. */
+void *zap_fs_move(void *src_, void *dst_) {
+    char *src = zap_sys_cstr((const ZapStr *)src_, "fs.move");
+    char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.move");
+    char *real_dst = dst;
+    if (zap_fs_isdir_cstr(dst) && !zap_fs_same_file(src, dst)) {
+        real_dst = zap_fs_child_path(dst, zap_fs_basename_dup(src));
+        struct stat rst;
+        if (stat(real_dst, &rst) == 0) {
+            zap_sys_fail_errno_paths("fs.move", EEXIST, src, real_dst);
+        }
+    }
+    if (rename(src, real_dst) == 0) {
+        return zap_str_new(real_dst, (int64_t)strlen(real_dst));
+    }
+#if !defined(ZAP_PLATFORM_WINDOWS)
+    if (errno == EXDEV) {
+        struct stat ss;
+        if (lstat(src, &ss) != 0) {
+            zap_sys_fail_errno_paths("fs.move", errno, src, real_dst);
+        }
+        if (S_ISLNK(ss.st_mode)) {
+            char target[4096];
+            ssize_t tn = readlink(src, target, sizeof target - 1);
+            if (tn < 0) {
+                zap_sys_fail_errno_paths("fs.move", errno, src, real_dst);
+            }
+            target[tn] = '\0';
+            if (symlink(target, real_dst) != 0 || unlink(src) != 0) {
+                zap_sys_fail_errno_paths("fs.move", errno, src, real_dst);
+            }
+            return zap_str_new(real_dst, (int64_t)strlen(real_dst));
+        }
+        if (S_ISDIR(ss.st_mode)) {
+            void *accum = NULL;
+            if (zap_fs_copytree_run(src, real_dst,
+                                    ZAP_CP_PRESERVE_MODE | ZAP_CP_PRESERVE_TIMES,
+                                    /*symlinks=*/1, /*dirs_exist_ok=*/0,
+                                    /*ignore_dangling=*/0, &accum) != 0) {
+                void *message = zap_str_concat(
+                    zap_str_new("fs.move: could not copy the tree across devices:",
+                                (int64_t)strlen("fs.move: could not copy the tree across devices:")),
+                    accum ? accum : zap_str_new("", 0));
+                zap_fs_typed_msg_fail(ZAP_EXC_OS_ERROR, message);
+            }
+            zap_fs_rmtree_cstr(src, 0, "fs.move");
+            return zap_str_new(real_dst, (int64_t)strlen(real_dst));
+        }
+        const char *what = NULL;
+        ZapCpStatus st =
+            zap_fs_copy_file2(src, real_dst, ZAP_CP_PRESERVE_MODE | ZAP_CP_PRESERVE_TIMES, &what);
+        if (st != ZAP_CP_OK) {
+            zap_fs_copy_status_fail(st, "fs.move", src, real_dst, what);
+        }
+        if (unlink(src) != 0) {
+            zap_sys_fail_errno_paths("fs.move", errno, src, real_dst);
+        }
+        return zap_str_new(real_dst, (int64_t)strlen(real_dst));
+    }
+#endif
+    zap_sys_fail_errno_paths("fs.move", errno, src, real_dst);
+    return NULL; /* unreachable */
 }
 
 /* Directory mode is an octal POSIX mode, cast only after validation. */
@@ -1602,12 +2067,14 @@ static char *zap_fs_child_path(const char *parent, const char *name) {
 }
 
 /* Track the target identities on the current recursion chain. An alias into
- * another branch is allowed; an alias back into an ancestor is a cycle. */
-typedef struct ZapDirIdentity {
+ * another branch is allowed; an alias back into an ancestor is a cycle. The
+ * `ZapDirIdentity` typedef is forward-declared above the copy helpers (#2016),
+ * so this only fills in the struct body. */
+struct ZapDirIdentity {
     uint64_t device;
     uint64_t node;
     const struct ZapDirIdentity *parent;
-} ZapDirIdentity;
+};
 
 static int zap_fs_dir_identity(const char *path, ZapDirIdentity *id) {
 #if defined(ZAP_PLATFORM_WINDOWS)
@@ -1648,32 +2115,74 @@ static int zap_fs_dir_is_ancestor(const ZapDirIdentity *id) {
     return 0;
 }
 
-/* fs.rmtree(path): recursively remove a directory tree (Python `shutil.rmtree`).
- * A plain file is unlinked. */
-static void zap_fs_rmtree_cstr(const char *path) {
-    struct stat st;
-#if defined(ZAP_PLATFORM_WINDOWS)
-    DWORD attrs = GetFileAttributesA(path);
-    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        int rc = attrs & FILE_ATTRIBUTE_DIRECTORY ? _rmdir(path) : unlink(path);
-        if (rc != 0) zap_sys_fail_path("fs.rmtree", errno, path);
-        return;
+/* fs.rmtree(path, ignore_errors=False): recursively remove a directory tree
+ * (Python `shutil.rmtree`, #2023). A non-directory or a symbolic-link argument
+ * raises and removes nothing (shutil: `NotADirectoryError` for a file, `OSError`
+ * for a symlink). The traversal never follows a symlink or junction out of the
+ * tree; on POSIX it is anchored to open directory descriptors (openat/unlinkat/
+ * fstatat), so swapping a directory for a symlink mid-walk cannot redirect a
+ * delete. `ignore_errors` swallows every per-entry failure.
+ *
+ * `first` records the first non-ignored errno so the top-level call can raise a
+ * single representative OSError after attempting the whole tree. */
+#if !defined(ZAP_PLATFORM_WINDOWS)
+/* Remove the CONTENTS of the directory open on `dirfd` (ownership transferred —
+ * this closes it). Relative to `dirfd`, so no component is re-resolved by path. */
+static int zap_fs_rmtree_at(int dirfd, int ignore_errors, int *first) {
+    DIR *d = fdopendir(dirfd);
+    if (d == NULL) {
+        if (!ignore_errors && *first == 0) *first = errno;
+        close(dirfd);
+        return -1;
     }
-    if (stat(path, &st) != 0) {
-#else
-    if (lstat(path, &st) != 0) {
-#endif
-        zap_sys_fail_path("fs.rmtree", errno, path);
-    }
-    if (!S_ISDIR(st.st_mode)) {
-        if (unlink(path) != 0) {
-            zap_sys_fail_path("fs.rmtree", errno, path);
+    int rc = 0;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+            continue;
         }
-        return;
+        struct stat st;
+        if (fstatat(dirfd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (!ignore_errors && *first == 0) *first = errno;
+            rc = -1;
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            int cfd = openat(dirfd, e->d_name,
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (cfd < 0) {
+                if (!ignore_errors && *first == 0) *first = errno;
+                rc = -1;
+                continue;
+            }
+            if (zap_fs_rmtree_at(cfd, ignore_errors, first) != 0) {
+                rc = -1;
+            }
+            if (unlinkat(dirfd, e->d_name, AT_REMOVEDIR) != 0) {
+                if (!ignore_errors && *first == 0) *first = errno;
+                rc = -1;
+            }
+        } else {
+            /* A file, symlink, fifo, socket or device: unlink the entry itself,
+             * never following it (AT_SYMLINK_NOFOLLOW governed the stat above). */
+            if (unlinkat(dirfd, e->d_name, 0) != 0) {
+                if (!ignore_errors && *first == 0) *first = errno;
+                rc = -1;
+            }
+        }
     }
+    closedir(d); /* closes dirfd */
+    return rc;
+}
+#else
+/* Windows: path-based recursion that never descends through a reparse point
+ * (symlink / junction). A reparse-point entry is removed as a link. */
+static int zap_fs_rmtree_win(const char *path, int ignore_errors, int *first) {
+    int rc = 0;
     DIR *d = opendir(path);
     if (d == NULL) {
-        zap_sys_fail_path("fs.rmtree", errno, path);
+        if (!ignore_errors && *first == 0) *first = errno;
+        return -1;
     }
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
@@ -1687,16 +2196,91 @@ static void zap_fs_rmtree_cstr(const char *path) {
             zap_sys_oom("fs.rmtree");
         }
         snprintf(child, need, "%s/%s", path, e->d_name);
-        zap_fs_rmtree_cstr(child);
+        DWORD attrs = GetFileAttributesA(child);
+        int is_reparse = attrs != INVALID_FILE_ATTRIBUTES &&
+                         (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+        int is_dir = attrs != INVALID_FILE_ATTRIBUTES &&
+                     (attrs & FILE_ATTRIBUTE_DIRECTORY);
+        if (is_dir && !is_reparse) {
+            if (zap_fs_rmtree_win(child, ignore_errors, first) != 0) rc = -1;
+            if (_rmdir(child) != 0) {
+                if (!ignore_errors && *first == 0) *first = errno;
+                rc = -1;
+            }
+        } else {
+            int r = (is_dir && is_reparse) ? _rmdir(child) : unlink(child);
+            if (r != 0) {
+                if (!ignore_errors && *first == 0) *first = errno;
+                rc = -1;
+            }
+        }
         free(child);
     }
     closedir(d);
-    if (rmdir(path) != 0) {
-        zap_sys_fail_path("fs.rmtree", errno, path);
-    }
+    return rc;
 }
-void zap_fs_rmtree(void *path_) {
-    zap_fs_rmtree_cstr(zap_sys_cstr((const ZapStr *)path_, "fs.rmtree"));
+#endif
+
+static void zap_fs_rmtree_cstr(const char *path, int ignore_errors, const char *op) {
+    struct stat st;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        if (ignore_errors) return;
+        zap_sys_fail_path(op, zap_win_path_errno(GetLastError()), path);
+    }
+    /* A symlink / junction / non-directory argument raises and removes nothing. */
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        if (ignore_errors) return;
+        zap_fs_typed_paths_fail(ZAP_EXC_OS_ERROR, op,
+                                "cannot remove a symbolic link (not a directory)", path, NULL);
+    }
+    if (!(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (ignore_errors) return;
+        zap_sys_fail_path(op, ENOTDIR, path);
+    }
+    int first = 0;
+    int rc = zap_fs_rmtree_win(path, ignore_errors, &first);
+    if (_rmdir(path) != 0 && rc == 0) {
+        first = errno;
+        rc = -1;
+    }
+    if (rc != 0 && !ignore_errors) {
+        zap_sys_fail_path(op, first ? first : EIO, path);
+    }
+#else
+    if (lstat(path, &st) != 0) {
+        if (ignore_errors) return;
+        zap_sys_fail_path(op, errno, path);
+    }
+    if (S_ISLNK(st.st_mode)) {
+        if (ignore_errors) return;
+        zap_fs_typed_paths_fail(ZAP_EXC_OS_ERROR, op,
+                                "cannot remove a symbolic link (not a directory)", path, NULL);
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        if (ignore_errors) return;
+        zap_sys_fail_path(op, ENOTDIR, path);
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (ignore_errors) return;
+        zap_sys_fail_path(op, errno, path);
+    }
+    int first = 0;
+    int rc = zap_fs_rmtree_at(fd, ignore_errors, &first);
+    if (rmdir(path) != 0 && rc == 0) {
+        first = errno;
+        rc = -1;
+    }
+    if (rc != 0 && !ignore_errors) {
+        zap_sys_fail_path(op, first ? first : EIO, path);
+    }
+#endif
+}
+void zap_fs_rmtree(void *path_, int64_t ignore_errors) {
+    zap_fs_rmtree_cstr(zap_sys_cstr((const ZapStr *)path_, "fs.rmtree"),
+                       ignore_errors != 0, "fs.rmtree");
 }
 
 /* --- directory traversal: scandir / walk / copytree (#1032, D-0224) --------- *
@@ -1803,65 +2387,214 @@ static void zap_fs_dirrecs_free(ZapDirRec *arr, int64_t n) {
     free(arr);
 }
 
-/* fs.copytree(src, dst): recursively copy the tree rooted at `src` into `dst`
- * (Python `shutil.copytree`). `dst` and missing parents are created; an existing
- * `dst` is merged into (the `dirs_exist_ok=True` behaviour). Regular files are
- * copied with `zap_fs_copy_file`; a symlink is copied as the content of its
- * target (the file-copy policy of #968). */
-static int zap_fs_copytree_cstr(const char *src, const char *dst,
-                               const ZapDirIdentity *parents) {
-    struct stat st;
-    if (stat(src, &st) != 0) {
-        return -1;
+/* fs.copytree(src, dst, ...) — recursively copy the tree rooted at `src` into
+ * `dst` (Python `shutil.copytree`, #2021). The tree walk NEVER stops at the
+ * first failure: every entry is attempted and per-entry failures are collected
+ * into `ctx->accum` (a ZapStr message), so the caller can raise one aggregated
+ * error at the end (shutil.Error). A symlink is recreated as a symlink when
+ * `symlinks` is set, otherwise its target's content is copied (a dangling target
+ * errors unless `ignore_dangling`). The output directory, if it lives inside
+ * `src`, is excluded from the walk so a copy into a sub-path of the source does
+ * not recurse into its own output. Each file copy carries `flags` (mode + times
+ * for the copy2 default). */
+typedef struct {
+    int flags;           /* ZAP_CP_* bits applied to each file copy              */
+    int symlinks;        /* recreate symlinks as symlinks (else copy targets)    */
+    int ignore_dangling; /* skip a dangling symlink instead of recording an error*/
+    int dirs_exist_ok;   /* merge into existing directories                      */
+    int have_dst_id;     /* dst_dev/dst_node valid: skip the output dir in src    */
+    uint64_t dst_dev, dst_node;
+    void **accum;        /* ZapStr* message accumulator (NULL ZapStr until used) */
+} ZapCopyTreeCtx;
+
+static void zap_fs_copytree_record(ZapCopyTreeCtx *ctx, const char *cs, const char *cd,
+                                   const char *reason) {
+    void *line = zap_str_concat(
+        zap_str_concat(
+            zap_str_concat(zap_str_new("\n  ", 3), zap_str_new(cs, (int64_t)strlen(cs))),
+            zap_str_new(" -> ", 4)),
+        zap_str_concat(zap_str_new(cd, (int64_t)strlen(cd)),
+                       zap_str_concat(zap_str_new(": ", 2),
+                                      zap_str_new(reason, (int64_t)strlen(reason)))));
+    *ctx->accum = *ctx->accum ? zap_str_concat(*ctx->accum, line) : line;
+}
+
+static void zap_fs_copytree_record_status(ZapCopyTreeCtx *ctx, ZapCpStatus st,
+                                          const char *cs, const char *cd, const char *what) {
+    const char *reason;
+    switch (st) {
+    case ZAP_CP_SAME: reason = "source and destination are the same file"; break;
+    case ZAP_CP_SPECIAL: reason = what ? what : "a special file"; break;
+    case ZAP_CP_ISDIR: reason = "is a directory"; break;
+    default: reason = strerror(errno); break;
     }
-    if (!S_ISDIR(st.st_mode)) {
-        return zap_fs_copy_file(src, dst);
-    }
+    zap_fs_copytree_record(ctx, cs, cd, reason);
+}
+
+static int zap_fs_copytree_dir(const char *src, const char *dst,
+                               const ZapDirIdentity *parents, ZapCopyTreeCtx *ctx) {
     ZapDirIdentity id = {.parent = parents};
     if (zap_fs_dir_identity(src, &id) != 0) {
+        zap_fs_copytree_record(ctx, src, dst, strerror(errno));
         return -1;
     }
     if (zap_fs_dir_is_ancestor(&id)) {
-        errno = ELOOP;
+        zap_fs_copytree_record(ctx, src, dst, "directory copied into itself");
         return -1;
     }
     if (zap_fs_mkdir_one(dst, 0777) != 0) {
-        if (errno != EEXIST || stat(dst, &st) != 0) {
+        struct stat dstat;
+        int merge = errno == EEXIST && (ctx->dirs_exist_ok || parents == NULL) &&
+                    stat(dst, &dstat) == 0 && S_ISDIR(dstat.st_mode);
+        if (!merge) {
+            zap_fs_copytree_record(ctx, src, dst, strerror(errno));
             return -1;
         }
-        if (!S_ISDIR(st.st_mode)) {
-            errno = ENOTDIR;
-            return -1;
+    }
+    /* At the top directory, remember the output's identity so the walk below can
+     * skip it when `dst` lives inside `src` (#2016 copytree("d","d/copy")). */
+    if (parents == NULL && !ctx->have_dst_id) {
+        uint64_t dev, node;
+        if (zap_fs_file_identity(dst, &dev, &node) == 0) {
+            ctx->have_dst_id = 1;
+            ctx->dst_dev = dev;
+            ctx->dst_node = node;
         }
     }
     ZapDirRec *recs = NULL;
     int64_t n = 0;
     if (zap_fs_read_dir_sorted(src, "fs.copytree", &recs, &n) != 0) {
+        zap_fs_copytree_record(ctx, src, dst, strerror(errno));
         return -1;
     }
-    int err = 0;
+    int rc = 0;
     for (int64_t i = 0; i < n; i++) {
         char *cs = zap_fs_child_path(src, recs[i].name);
         char *cd = zap_fs_child_path(dst, recs[i].name);
-        if (zap_fs_copytree_cstr(cs, cd, &id) != 0) {
-            err = errno;
-            break;
+        if (ctx->have_dst_id) {
+            uint64_t cdev, cnode;
+            if (zap_fs_file_identity(cs, &cdev, &cnode) == 0 && cdev == ctx->dst_dev &&
+                cnode == ctx->dst_node) {
+                continue; /* this entry IS the output directory */
+            }
+        }
+        struct stat lst;
+#if defined(ZAP_PLATFORM_WINDOWS)
+        int lrc = stat(cs, &lst); /* no lstat on the MSVC CRT (symlink copy is a gap) */
+#else
+        int lrc = lstat(cs, &lst);
+#endif
+        if (lrc != 0) {
+            zap_fs_copytree_record(ctx, cs, cd, strerror(errno));
+            rc = -1;
+            continue;
+        }
+#if !defined(ZAP_PLATFORM_WINDOWS)
+        if (S_ISLNK(lst.st_mode)) {
+            if (ctx->symlinks) {
+                char target[4096];
+                ssize_t tn = readlink(cs, target, sizeof target - 1);
+                if (tn < 0) {
+                    zap_fs_copytree_record(ctx, cs, cd, strerror(errno));
+                    rc = -1;
+                    continue;
+                }
+                target[tn] = '\0';
+                if (symlink(target, cd) != 0) {
+                    zap_fs_copytree_record(ctx, cs, cd, strerror(errno));
+                    rc = -1;
+                }
+                continue;
+            }
+            struct stat tst;
+            if (stat(cs, &tst) != 0) { /* dangling symlink */
+                if (!ctx->ignore_dangling) {
+                    zap_fs_copytree_record(ctx, cs, cd, "dangling symbolic link");
+                    rc = -1;
+                }
+                continue;
+            }
+            if (S_ISDIR(tst.st_mode)) {
+                if (zap_fs_copytree_dir(cs, cd, &id, ctx) != 0) rc = -1;
+            } else {
+                const char *what = NULL;
+                ZapCpStatus st = zap_fs_copy_file2(cs, cd, ctx->flags, &what);
+                if (st != ZAP_CP_OK) {
+                    zap_fs_copytree_record_status(ctx, st, cs, cd, what);
+                    rc = -1;
+                }
+            }
+            continue;
+        }
+#endif
+        if (S_ISDIR(lst.st_mode)) {
+            if (zap_fs_copytree_dir(cs, cd, &id, ctx) != 0) rc = -1;
+        } else {
+            const char *what = NULL;
+            ZapCpStatus st = zap_fs_copy_file2(cs, cd, ctx->flags, &what);
+            if (st != ZAP_CP_OK) {
+                zap_fs_copytree_record_status(ctx, st, cs, cd, what);
+                rc = -1;
+            }
         }
     }
     zap_fs_dirrecs_free(recs, n);
-    if (err) {
-        errno = err;
-        return -1;
-    }
-    return 0;
+    return rc;
 }
 
-void zap_fs_copytree(void *src_, void *dst_) {
+static int zap_fs_copytree_run(const char *src, const char *dst, int flags, int symlinks,
+                               int dirs_exist_ok, int ignore_dangling, void **accum) {
+    ZapCopyTreeCtx ctx = {
+        .flags = flags,
+        .symlinks = symlinks,
+        .ignore_dangling = ignore_dangling,
+        .dirs_exist_ok = dirs_exist_ok,
+        .have_dst_id = 0,
+        .dst_dev = 0,
+        .dst_node = 0,
+        .accum = accum,
+    };
+    return zap_fs_copytree_dir(src, dst, NULL, &ctx);
+}
+
+/* fs.copytree(src, dst, symlinks=False, ignore_dangling_symlinks=False,
+ * dirs_exist_ok=False) -> the destination path. A file source raises
+ * `NotADirectoryError`; missing parents of `dst` are created; an already-existing
+ * `dst` raises `FileExistsError` unless `dirs_exist_ok` (#2021). The callable
+ * `ignore` / `copy_function` keywords of CPython are not provided (recorded in
+ * docs/PYTHON_DIFFERENCES.md). */
+void *zap_fs_copytree(void *src_, void *dst_, int64_t symlinks,
+                      int64_t ignore_dangling_symlinks, int64_t dirs_exist_ok) {
     const char *src = zap_sys_cstr((const ZapStr *)src_, "fs.copytree");
     const char *dst = zap_sys_cstr((const ZapStr *)dst_, "fs.copytree");
-    if (zap_fs_copytree_cstr(src, dst, NULL) != 0) {
-        zap_sys_fail_errno_paths("fs.copytree", errno, src, dst);
+    struct stat ss;
+    if (stat(src, &ss) != 0) {
+        zap_sys_fail_path("fs.copytree", errno, src);
     }
+    if (!S_ISDIR(ss.st_mode)) {
+        /* A regular-file source is a NotADirectoryError (shutil parity). */
+        zap_sys_fail_errno_paths("fs.copytree", ENOTDIR, src, dst);
+    }
+    struct stat ds;
+    if (stat(dst, &ds) == 0) {
+        if (!dirs_exist_ok) {
+            zap_sys_fail_errno_paths("fs.copytree", EEXIST, src, dst);
+        }
+    }
+    /* Create `dst` and any missing parents (shutil: os.makedirs(dst,
+     * exist_ok=dirs_exist_ok)). We already raised above if it pre-existed and
+     * dirs_exist_ok is false, so exist_ok=1 here is safe. */
+    zap_fs_makedirs_impl(dst_, 0777, 1, "fs.copytree");
+    void *accum = NULL;
+    (void)zap_fs_copytree_run(src, dst, ZAP_CP_PRESERVE_MODE | ZAP_CP_PRESERVE_TIMES,
+                              symlinks != 0, dirs_exist_ok != 0,
+                              ignore_dangling_symlinks != 0, &accum);
+    if (accum) {
+        const char *head = "fs.copytree: could not copy the following entries:";
+        void *message = zap_str_concat(zap_str_new(head, (int64_t)strlen(head)), accum);
+        zap_fs_typed_msg_fail(ZAP_EXC_OS_ERROR, message);
+    }
+    return zap_str_new(dst, (int64_t)strlen(dst));
 }
 
 /* fs.scandir(path) -> handle (Python `os.scandir`): read one directory level
@@ -2037,8 +2770,9 @@ void *zap_fs_read_bytes(void *path_) {
 /* fs.write_bytes(path, data): create/truncate and write all of `data` (bytes). */
 void zap_fs_write_bytes(void *path_, void *data_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_bytes");
+    /* #2018: 0666 & ~umask for a new file, as for fs.write_file. */
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
-                  0644);
+                  0666);
     if (fd < 0) {
         zap_sys_fail_path("fs.write_bytes", errno, path);
     }
@@ -2049,8 +2783,9 @@ void zap_fs_write_bytes(void *path_, void *data_) {
 /* fs.append(path, data): create if absent, append `data` at the end. */
 void zap_fs_append(void *path_, void *data_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.append");
+    /* #2018: 0666 & ~umask for a new file, as for fs.write_file. */
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | ZAP_O_BINARY,
-                  0644);
+                  0666);
     if (fd < 0) {
         zap_sys_fail_path("fs.append", errno, path);
     }

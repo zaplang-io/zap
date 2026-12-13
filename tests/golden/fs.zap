@@ -357,7 +357,8 @@ def c6_main():
         print(e.name)
 
     # 4) copytree into an EXISTING dst (merge): copy again; still one entry.
-    fs.copytree(sub, dst)
+    # dirs_exist_ok=True opts into the merge (the default is now False, #2021).
+    fs.copytree(sub, dst, dirs_exist_ok=True)
     print("copytree-existing:")
     print(str(len(fs.scandir(dst))))
 

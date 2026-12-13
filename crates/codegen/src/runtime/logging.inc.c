@@ -1284,6 +1284,10 @@ static const char *zap_log_exception_name(int64_t type) {
         [ZAP_EXC_CONNECTION_RESET_ERROR] = "ConnectionResetError",
         [ZAP_EXC_GAI_ERROR] = "gaierror",
         [ZAP_EXC_ITIMER_ERROR] = "ItimerError",
+        /* #2016: the shutil copy error leaves (displayed bare, like the errno
+         * subtree; source spelling is module-qualified `fs.SameFileError`). */
+        [ZAP_EXC_SAME_FILE_ERROR] = "SameFileError",
+        [ZAP_EXC_SPECIAL_FILE_ERROR] = "SpecialFileError",
         /* #1950: AEAD authentication failure (crypto.InvalidTag ⊂ ValueError). */
         [ZAP_EXC_INVALID_TAG] = "InvalidTag",
     };

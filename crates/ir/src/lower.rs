@@ -23642,7 +23642,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // #1950: `crypto.InvalidTag` ⊂ ValueError (AEAD authentication failure,
         // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
         // zap_exception_parent.
-        "crypto.InvalidTag" => 47,
+        "crypto.InvalidTag" => 49,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,
@@ -23666,6 +23666,11 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "tls.SSLWantReadError" => 44,
         "tls.SSLWantWriteError" => 45,
         "gzip.BadGzipFile" => 46,
+        // #2016: the shutil copy error leaves, module-qualified `fs.SameFileError`
+        // / `fs.SpecialFileError`, both ⊂ OSError. Must match the zaprt.c enum +
+        // zap_exception_parent.
+        "fs.SameFileError" => 47,
+        "fs.SpecialFileError" => 48,
         _ => return None,
     })
 }

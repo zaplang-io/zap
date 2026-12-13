@@ -741,7 +741,10 @@ def c9_main():
             fs.copytree(root, parent + "/cycle")
             assert False
         except OSError as e:
-            assert e.errno.is_some()
+            # #2021: copytree now continues past per-entry failures and raises one
+            # AGGREGATED OSError at the end (shutil.Error-style), which carries no
+            # single errno — unlike the old stop-at-first-failure behaviour.
+            assert e.errno.is_none()
 
     fs.rmtree(parent)
 
