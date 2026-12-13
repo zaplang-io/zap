@@ -7,6 +7,7 @@
 //! print a clear message naming the owning ticket, so the CLI surface is stable
 //! while those land.
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
@@ -31,9 +32,10 @@ pub enum DocFormat {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     /// `zap run [file] [-o out] [--target-feature f] [--portable] [--warnings-as-errors] [--debug]` — compile and
-    /// run a file or the project.
+    /// run a file or the project, forwarding arguments after `--`.
     Run {
         file: Option<String>,
+        program_args: Vec<OsString>,
         out: Option<String>,
         /// Compile-time CPU features for `when target.has(.f)` (I#139).
         features: Vec<String>,
@@ -246,8 +248,8 @@ pub enum ZenvCmd {
 }
 
 /// Entry point used by the `zap` binary.
-pub fn run(args: &[String]) -> ExitCode {
-    match parse(args) {
+pub fn run(args: &[OsString]) -> ExitCode {
+    match parse_os(args) {
         Ok(cmd) => execute(cmd),
         Err(msg) => {
             eprintln!("zap: {msg}");
@@ -258,10 +260,38 @@ pub fn run(args: &[String]) -> ExitCode {
 }
 
 /// Turn argv (without the program name) into a [`Command`].
-///
-/// Returns `Err(message)` for a usage error (missing verb, unknown verb,
-/// missing argument), which the caller reports with exit code 2.
 pub fn parse(args: &[String]) -> Result<Command, String> {
+    parse_os(args)
+}
+
+fn parse_os(args: &[impl AsRef<OsStr>]) -> Result<Command, String> {
+    let separator = args
+        .first()
+        .filter(|arg| arg.as_ref() == "run")
+        .and_then(|_| args.iter().position(|arg| arg.as_ref() == "--"));
+    let (options, program_args) = match separator {
+        Some(i) => (&args[..i], &args[i + 1..]),
+        None => (args, &[][..]),
+    };
+    let options = options
+        .iter()
+        .map(|arg| {
+            arg.as_ref()
+                .to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "command options must be valid UTF-8".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    parse_options(
+        &options,
+        program_args
+            .iter()
+            .map(|arg| arg.as_ref().to_owned())
+            .collect(),
+    )
+}
+
+fn parse_options(args: &[String], program_args: Vec<OsString>) -> Result<Command, String> {
     let Some(verb) = args.first().map(String::as_str) else {
         // No subcommand: show help, but signal misuse via the exit code.
         return Err("no subcommand given".to_string());
@@ -281,6 +311,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             } = parse_compile(rest)?;
             Ok(Command::Run {
                 file,
+                program_args,
                 out,
                 features,
                 portable,
@@ -1344,6 +1375,7 @@ pub fn execute(cmd: Command) -> ExitCode {
     match cmd {
         Command::Run {
             file,
+            program_args,
             out,
             features,
             portable,
@@ -1352,10 +1384,10 @@ pub fn execute(cmd: Command) -> ExitCode {
             debug,
             fp,
         } => match resolve_entry(file) {
-            Ok(f) => crate::compile_for(
+            Ok(f) => crate::compile_for_run(
                 &f,
                 out,
-                true,
+                Some(&program_args),
                 &features,
                 portable,
                 warnings_as_errors,
@@ -2035,7 +2067,9 @@ zap — the Zap toolchain (D-0053)
 usage: zap <command> [arguments]
 
 compile & run:
-  run [file] [-o out]   compile and run a file, or the project (via zap.toml)
+  run [file] [-o out] [-- args...]
+                        compile and run a file, or the project (via zap.toml)
+                        forward all arguments after -- to the program
   build [file] [-o out] build a native binary (default: target/<name>)
   ir [file]             dump ZIR (diagnostic)
   expand [file]         show decorator/@derive-generated code (D-0036)
@@ -2213,6 +2247,7 @@ mod tests {
             p(&["run", "a.zap"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2226,6 +2261,7 @@ mod tests {
             p(&["run", "-o", "bin/a", "a.zap"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: Some("bin/a".into()),
                 features: vec![],
                 portable: false,
@@ -2243,6 +2279,7 @@ mod tests {
             p(&["run"]).unwrap(),
             Command::Run {
                 file: None,
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2252,6 +2289,31 @@ mod tests {
                 fp: FpPolicy::default(),
             }
         );
+    }
+
+    #[test]
+    fn run_preserves_every_argument_after_the_separator() {
+        let expected = ["two words", "", "--verbose", "--", "λ", "雪"].map(OsString::from);
+        for options in [&["run", "--debug", "app.zap"][..], &["run"][..]] {
+            let args = options
+                .iter()
+                .copied()
+                .chain(["--"])
+                .chain(["two words", "", "--verbose", "--", "λ", "雪"])
+                .collect::<Vec<_>>();
+            let Command::Run {
+                program_args, file, ..
+            } = p(&args).unwrap()
+            else {
+                panic!("expected run");
+            };
+            assert_eq!(program_args, expected);
+            assert_eq!(file.as_deref(), options.get(2).copied());
+        }
+        assert!(p(&["run", "app.zap", "arg"]).is_err());
+        assert!(p(&["run", "app.zap", "--unknown"]).is_err());
+        assert!(p(&["build", "app.zap", "--", "arg"]).is_err());
+        assert!(p(&["run", "--"]).is_ok());
     }
 
     #[test]
@@ -2305,6 +2367,7 @@ mod tests {
             p(&["run", "a.zap", "--portable"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: true,
@@ -2352,6 +2415,7 @@ mod tests {
             p(&["run", "--debug", "a.zap"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2424,6 +2488,7 @@ mod tests {
             p(&["run", "a.zap", "--warnings-as-errors"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2482,6 +2547,7 @@ mod tests {
             p(&["run", "a.zap"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2502,6 +2568,7 @@ mod tests {
             p(&["run", "a.zap", "--race"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2562,6 +2629,7 @@ mod tests {
             p(&["run", "a.zap"]).unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec![],
                 portable: false,
@@ -2589,6 +2657,7 @@ mod tests {
             .unwrap(),
             Command::Run {
                 file: Some("a.zap".into()),
+                program_args: vec![],
                 out: None,
                 features: vec!["sse4_2".into(), "avx2".into()],
                 portable: false,

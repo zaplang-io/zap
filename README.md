@@ -156,7 +156,7 @@ while iterating, then run `make docker-test` for the full gate.
 `zap` is the one user-facing tool; it drives the internal `zapc` compiler.
 
 ```
-zap run [file]        compile + run a file, or the project (via zap.toml)
+zap run [file] [-- args...]  compile + run a file or project and forward arguments
 zap build [file]      build a native binary (default: target/<name>)
 zap ir [file]         dump ZIR (diagnostic)
 zap expand [file]     show decorator/@derive-generated code (D-0036)

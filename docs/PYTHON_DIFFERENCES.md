@@ -1134,6 +1134,15 @@ differs in a few places:
   Nonzero results from `process.check_run` raise `RuntimeError`. `IOError`
   maps to `OSError` through Python interop.
 
+### Process arguments (`sys.argv`, #1893)
+
+`zap run [file] [options] -- args...` forwards every argument after the first
+`--`, including empty arguments and any later `--`. Its `argv[0]` is the
+source path as supplied, or `src/main.zap` in project mode. A directly launched
+binary gets its original process arguments. Windows arguments use the Unicode
+command line. On POSIX, invalid UTF-8 is replaced with U+FFFD. Python instead
+preserves those bytes with surrogateescape.
+
 ### Terminal I/O — `io.isatty`, `sys.getpass` (#1685, #1684; decisions/stdlib/1685-isatty-terminal-detection.md, decisions/stdlib/1684-getpass-hidden-input.md)
 
 - **`io.isatty(fd)` never raises (CPython `os.isatty` parity).** An invalid or

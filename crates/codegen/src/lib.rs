@@ -2105,7 +2105,10 @@ pub fn build_executable(
         //     (`StackWalk64`/`SymFromAddr` for the A3/#197 fault backtrace). The
         //     linker ignores a listed library with no referenced symbols, so
         //     listing them now is harmless while the runtime is still stubbed.
-        cmd.arg("-lws2_32").arg("-lbcrypt").arg("-ldbghelp");
+        cmd.arg("-lws2_32")
+            .arg("-lbcrypt")
+            .arg("-ldbghelp")
+            .arg("-lshell32");
     } else if portable {
         // Portable link profile (I#287, D-0082): produce a self-contained binary
         // that runs on minimal / older-glibc distros — in particular Amazon Linux

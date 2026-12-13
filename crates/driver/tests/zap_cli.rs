@@ -402,6 +402,48 @@ fn run_compiles_and_runs_a_file() {
 
 #[cfg(feature = "codegen")]
 #[test]
+fn run_forwards_native_arguments_and_uses_the_source_as_argv_zero() {
+    let project = scratch("run_argv");
+    assert!(zap()
+        .arg("init")
+        .current_dir(&project)
+        .status()
+        .unwrap()
+        .success());
+    let entry = "src/main.zap";
+    std::fs::write(
+        project.join(entry),
+        "import sys\ndef main():\n    for arg in sys.argv():\n        print(\"[\" + arg + \"]\")\n",
+    )
+    .unwrap();
+
+    for source in [None, Some(entry)] {
+        let mut command = zap();
+        command.current_dir(&project).arg("run").args(source);
+        command.args(["--", "two words", "", "--verbose", "--", "雪 🦀", "a\"b\\"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            command.arg(std::ffi::OsStr::from_bytes(b"bad\xffbyte"));
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let mut expected = vec![entry, "two words", "", "--verbose", "--", "雪 🦀", "a\"b\\"];
+        #[cfg(unix)]
+        expected.push("bad�byte");
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            expected
+                .iter()
+                .map(|arg| format!("[{arg}]"))
+                .collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
 fn build_produces_a_runnable_binary() {
     let dir = scratch("build");
     let exe = dir.join("hello");

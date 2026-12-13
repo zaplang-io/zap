@@ -54,6 +54,7 @@
 #include <crt_externs.h> /* _NSGetArgc / _NSGetArgv */
 #endif
 #if defined(ZAP_PLATFORM_WINDOWS)
+#include <shellapi.h>  /* CommandLineToArgvW */
 #include <io.h>        /* _chmod / _access / _chsize / _umask (#1780/#1782)       */
 #include <sys/utime.h> /* _utime / struct _utimbuf: os.utime (#1780)              */
 #endif
@@ -677,11 +678,22 @@ void *zap_os_path_splitext_ext(void *path_) {
 static int zap_prog_argc(void) { return *_NSGetArgc(); }
 static char **zap_prog_argv(void) { return *_NSGetArgv(); }
 #elif defined(ZAP_PLATFORM_WINDOWS)
-/* The MSVCRT startup populates the __argc / __argv globals (declared by
- * <stdlib.h>) before main runs — the Windows analogue of the ELF init-array
- * (argc, argv) capture below. */
-static int zap_prog_argc(void) { return __argc; }
-static char **zap_prog_argv(void) { return __argv; }
+/* Captured before user code can change the environment or launch subprocesses. */
+static wchar_t *zap_run_argv0;
+__attribute__((constructor)) static void zap_capture_run_argv0(void) {
+    const wchar_t *key = L"_ZAP_INTERNAL_RUN_ARGV0";
+    DWORD n = GetEnvironmentVariableW(key, NULL, 0);
+    if (n == 0) {
+        return;
+    }
+    wchar_t *source = malloc((size_t)n * sizeof(*source));
+    if (source && GetEnvironmentVariableW(key, source, n) == n - 1) {
+        zap_run_argv0 = source;
+    } else {
+        free(source);
+    }
+    SetEnvironmentVariableW(key, NULL);
+}
 #else
 /* On ELF platforms the dynamic loader passes (argc, argv, envp) to init-array
  * constructors; capture them for sys.argv (there is no argv parameter on the
@@ -698,14 +710,31 @@ static int zap_prog_argc(void) { return zap_saved_argc; }
 static char **zap_prog_argv(void) { return zap_saved_argv; }
 #endif
 
+/* The replacement decoder is defined in bytes.inc.c. */
+static void *zap_utf8_decode_replace(const unsigned char *d, int64_t n);
+
 /* sys.argv() -> list[str]: the process arguments (argv[0] is the program). */
 void *zap_sys_argv(void) {
+    void *out = zap_list_new();
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int argc;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        return out;
+    }
+    for (int i = 0; i < argc; i++) {
+        const wchar_t *arg = i == 0 && zap_run_argv0 ? zap_run_argv0 : argv[i];
+        zap_list_push_ptr(out, zap_win_env_utf8(arg, (int)wcslen(arg)));
+    }
+    LocalFree(argv);
+#else
     int argc = zap_prog_argc();
     char **argv = zap_prog_argv();
-    void *out = zap_list_new();
     for (int i = 0; i < argc && argv != NULL && argv[i] != NULL; i++) {
-        zap_list_push_ptr(out, zap_str_new(argv[i], (int64_t)strlen(argv[i])));
+        zap_list_push_ptr(out, zap_utf8_decode_replace(
+            (const unsigned char *)argv[i], (int64_t)strlen(argv[i])));
     }
+#endif
     return out;
 }
 
