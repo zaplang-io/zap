@@ -1266,6 +1266,16 @@ enum {
      * / `zap_fs_special_file_fail`. */
     ZAP_EXC_SAME_FILE_ERROR = 47,
     ZAP_EXC_SPECIAL_FILE_ERROR = 48,
+    /* Raised when an AEAD decryption fails authentication — a tampered
+     * ciphertext, AAD, nonce, or wrong key (zaplang-io/zap#1950). A subtype of
+     * `ValueError` (`crypto.InvalidTag` ⊂ `ValueError` ⊂ `Exception`), mirroring
+     * `cryptography.exceptions.InvalidTag` (which is a plain `Exception` in that
+     * library, but Zap groups it under `ValueError` like the other
+     * module-qualified value faults `linalg.LinAlgError` / `RegexError`, so a
+     * pre-existing `except ValueError` keeps catching a decrypt failure while
+     * `except crypto.InvalidTag` distinguishes it from a bad key/nonce length —
+     * which stays a plain `ValueError`). Raised by the AEAD open path. */
+    ZAP_EXC_INVALID_TAG = 49,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1422,7 +1432,9 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_BROKEN_PIPE_ERROR: case ZAP_EXC_CONNECTION_ABORTED_ERROR:
     case ZAP_EXC_CONNECTION_REFUSED_ERROR: case ZAP_EXC_CONNECTION_RESET_ERROR:
         return ZAP_EXC_CONNECTION_ERROR;
-    case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR: return ZAP_EXC_VALUE_ERROR;
+    case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR:
+    case ZAP_EXC_INVALID_TAG:
+        return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
         return ZAP_EXC_ARITHMETIC_ERROR;

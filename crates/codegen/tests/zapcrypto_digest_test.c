@@ -23,7 +23,16 @@ typedef struct {
     int64_t len;
 } ZapList;
 
-enum { ZAP_EXC_VALUE_ERROR, ZAP_EXC_TYPE_ERROR, ZAP_EXC_MEMORY_ERROR, ZAP_EXC_OS_ERROR };
+enum {
+    ZAP_EXC_VALUE_ERROR,
+    ZAP_EXC_TYPE_ERROR,
+    ZAP_EXC_MEMORY_ERROR,
+    ZAP_EXC_OS_ERROR,
+    /* Added for the #1948 secrets entry points compiled in crypto.inc.c
+     * (choice_index raises IndexError; randbits raises OverflowError). */
+    ZAP_EXC_INDEX_ERROR,
+    ZAP_EXC_OVERFLOW_ERROR,
+};
 static void *allocations[512];
 static size_t allocation_count;
 static jmp_buf raised;
@@ -72,6 +81,36 @@ static _Noreturn void zap_sys_fail_path(const char *op, int error, const char *p
     (void)error;
     (void)path;
     zap_panic_typed(ZAP_EXC_OS_ERROR, NULL);
+}
+
+/* The #1948 secrets bigint entry points (randbits / randbelow) compiled into
+ * crypto.inc.c reference the arbitrary-precision integer runtime from zaprt.c.
+ * This isolation harness only exercises the self-contained digest core, so
+ * these are minimal stubs that let the fragment compile and link; the bigint
+ * entry points themselves are covered by the goldens. */
+typedef struct {
+    int32_t sign;
+    uint32_t n;
+    uint32_t limb[];
+} ZapBigInt;
+
+static void *zap_big_make(int sign, const uint32_t *limbs, uint32_t n) {
+    while (n && limbs[n - 1] == 0) {
+        n--;
+    }
+    ZapBigInt *v = zap_buf((int64_t)(sizeof(ZapBigInt) + (size_t)n * sizeof(uint32_t)));
+    v->sign = n ? (sign < 0 ? -1 : 1) : 0;
+    v->n = n;
+    if (n) {
+        memcpy(v->limb, limbs, (size_t)n * sizeof(uint32_t));
+    }
+    return v;
+}
+
+static int64_t zap_bigint_cmp(void *ap, void *bp) {
+    (void)ap;
+    (void)bp;
+    return 0;
 }
 
 #include "../src/runtime/crypto.inc.c"

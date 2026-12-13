@@ -9,11 +9,15 @@
 #
 # crypto.aes256gcm_encrypt/decrypt and crypto.chacha20poly1305_encrypt/decrypt
 # over OpenSSL EVP, mirroring Python's cryptography AESGCM / ChaCha20Poly1305.
-# Key is 32 bytes, nonce 12, and the 16-byte tag is appended (output =
-# ciphertext || tag). Verified against the NIST AES-256-GCM zero vector and the
-# RFC 8439 section 2.8.2 ChaCha20-Poly1305 vector; round-trips with/without AAD;
-# and every authentication failure or bad length raises a catchable ValueError
-# (decrypt never returns unauthenticated plaintext). KAT-backed walled garden.
+# AES-GCM accepts a 16/24/32-byte key and an 8..128-byte nonce (#1950);
+# ChaCha20-Poly1305 a 32-byte key and 12-byte nonce. The 16-byte tag is appended
+# (output = ciphertext || tag). Verified against the NIST AES-256-GCM zero vector
+# and the RFC 8439 section 2.8.2 ChaCha20-Poly1305 vector; round-trips
+# with/without AAD. A bad key/nonce length raises a plain ValueError; an
+# authentication failure raises crypto.InvalidTag (⊂ ValueError), so `except
+# ValueError` still catches it (decrypt never returns unauthenticated
+# plaintext). The AES-128/192, wide-nonce, generate_key and InvalidTag-typing
+# breadth is in crypto_pr2_aead. KAT-backed walled garden.
 
 def c0_main():
     auto zkey = crypto.unhex(
@@ -72,10 +76,11 @@ def c0_main():
         raised = True
     assert raised
 
-    # Bad nonce length.
+    # Bad nonce length (7 bytes, just below the 8-byte minimum — the 8..128-byte
+    # range is exercised in crypto_pr2_aead).
     raised = False
     try:
-        crypto.aes256gcm_encrypt(zkey, b"shortnonce", b"x")
+        crypto.aes256gcm_encrypt(zkey, b"shrtnon", b"x")
     except ValueError:
         raised = True
     assert raised
@@ -960,9 +965,12 @@ def c12_main():
 
 # === case: crypto_pbkdf2 ===
 # Golden fixture: PBKDF2-HMAC password-based key derivation (ticket #762,
-# D-0132). `crypto.pbkdf2_hmac(hash_name, password, salt, iterations, dklen=0)`
-# mirrors Python's hashlib.pbkdf2_hmac; `dklen == 0` means the backing hash's
-# native digest length. The derived key is `bytes`, printed here via hex.encode.
+# D-0132; dklen contract revised #1949). `crypto.pbkdf2_hmac(hash_name,
+# password, salt, iterations, dklen=None)` mirrors Python's hashlib.pbkdf2_hmac;
+# an omitted/None `dklen` means the backing hash's native digest length, and an
+# explicit `dklen == 0` is a ValueError ("key length must be greater than 0"),
+# matching CPython (this supersedes the earlier D-0132 `dklen == 0` ⇒ native
+# sentinel). The derived key is `bytes`, printed here via hex.encode.
 #
 # Known-answer vectors: RFC 6070 (PBKDF2-HMAC-SHA1) cases 1, 2, 3, 5 and 6 — the
 # iterations=16777216 case 4 is omitted on time grounds (RFC 6070 notes it is
@@ -1019,7 +1027,7 @@ def c13_main():
     # --- str and bytes inputs produce identical output ---
     assert crypto.pbkdf2_hmac("sha256", "password", "salt", 1, 20) == crypto.pbkdf2_hmac("sha256", b"password", b"salt", 1, 20)
 
-    # --- Native dklen (omitted / 0) equals explicit native length ---
+    # --- Native dklen (omitted) equals the explicit native length (#1949) ---
     assert crypto.pbkdf2_hmac("sha256", "password", "salt", 1) == crypto.pbkdf2_hmac("sha256", "password", "salt", 1, 32)
     assert len(crypto.pbkdf2_hmac("sha256", "password", "salt", 1)) == 32
     assert len(crypto.pbkdf2_hmac("sha512", "password", "salt", 1)) == 64
@@ -1059,6 +1067,15 @@ def c13_main():
     raised = False
     try:
         crypto.pbkdf2_hmac("sha256", "password", "salt", 1, -1)
+    except ValueError:
+        raised = True
+    assert raised
+
+    # --- dklen == 0 raises (#1949, CPython "key length must be greater than
+    #     0."); the omitted/None default still derives the native length above ---
+    raised = False
+    try:
+        crypto.pbkdf2_hmac("sha256", "password", "salt", 1, 0)
     except ValueError:
         raised = True
     assert raised

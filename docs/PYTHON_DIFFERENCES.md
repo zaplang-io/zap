@@ -1184,6 +1184,33 @@ differs in a few places:
 - **No `encoding=` parameter.** Zap `str` is UTF-8; the codec is fixed. `errors=`
   (`"strict"` / `"replace"` / `"ignore"`) is supported on the decoders.
 
+### `crypto` / `hmac` / `secrets` (epic #1940)
+
+- **The `hmac` module is distinct from `crypto.hmac_*`** (#1947,
+  decisions/stdlib/1947-hmac-module.md). `hmac.new(key, msg=None, digestmod)`
+  keeps Python's argument order and returns an opaque handle (not `bytes`), so
+  the key cannot be sliced or printed back out. `hmac.compare_digest` is strict,
+  as in Python (a mixed `str`/`bytes` call is a `TypeError`; a non-ASCII `str`
+  operand is a `TypeError`), whereas the lower-level `crypto.constant_time_eq`
+  stays lenient (D-0131).
+- **`secrets.randbits` / `secrets.randbelow` return `bigint`** (#1948,
+  decisions/stdlib/1948-secrets-module.md), not a fixed-width `int`, so a bound
+  or bit count above `2**64` is exact — matching Python's unbounded `int`.
+- **`secrets.choice` raises `IndexError` on an empty sequence** (Python's
+  behavior), while the lower-level list-only `crypto.choice` raises `ValueError`
+  (D-0133).
+- **`secrets.SystemRandom` is not provided** (#1948): use the `secrets`
+  module-level functions, which already draw from the OS CSPRNG.
+- **`crypto.pbkdf2_hmac(dklen=0)` raises `ValueError`** (#1949,
+  decisions/stdlib/1949-kdf-parity.md), as in CPython; an omitted / `None`
+  `dklen` derives the hash's native length. `crypto.scrypt` takes `maxmem`.
+- **An AEAD authentication failure raises `crypto.InvalidTag`** (#1950,
+  decisions/stdlib/1950-aead-parity.md), a subclass of `ValueError` (so `except
+  ValueError` still catches it) mirroring `cryptography.exceptions.InvalidTag`,
+  and distinct from the plain `ValueError` a bad key/nonce *length* raises. The
+  AEAD functions keep their `cryptography`-style names
+  (`crypto.aes256gcm_encrypt`, etc.) rather than class methods.
+
 ### `fs` (`shutil`) copy / move / remove (epic #2011; #2016, #2018, #2021, #2023)
 
 `fs.copy` / `fs.copyfile` / `fs.copy2` / `fs.copymode` / `fs.copystat` /
