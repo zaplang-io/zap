@@ -6,6 +6,7 @@
  */
 #if !defined(ZAP_NO_OPENSSL)
 #include <openssl/bn.h>
+#include <openssl/core_names.h> /* OSSL_MAC_PARAM_DIGEST: EVP_MAC HMAC (#1947)  */
 #include <openssl/crypto.h> /* CRYPTO_memcmp: constant-time compare (#729)     */
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
@@ -69,21 +70,35 @@ int64_t zap_crypto_constant_time_eq(void *a, void *b) {
  * value built last, after the OpenSSL objects are freed. No GC safepoint runs
  * across the derive calls. */
 
-/* Map a Zap hash name to an OpenSSL digest, or NULL if unsupported. Deliberately
- * excludes md5 (never appropriate for a KDF). */
+/* Map a Zap hash name to an OpenSSL digest, or NULL if unsupported (#1949).
+ * ASCII-case-folded, so "SHA256" and "sha256" both resolve (hashlib.new accepts
+ * either). The set matches Python's hashlib/cryptography KDF digests: the SHA-1,
+ * SHA-2 and SHA-3/BLAKE2 families plus md5. md5 is permitted because Python's
+ * pbkdf2_hmac/HKDF accept it (callers choosing a KDF digest already know the
+ * cost); it remains a poor choice, documented, not blocked. */
 static const EVP_MD *zap_crypto_kdf_md(const ZapStr *name) {
     size_t n = (size_t)name->len;
-    const char *s = name->data;
-    if (n == 6 && memcmp(s, "sha256", 6) == 0)
-        return EVP_sha256();
-    if (n == 6 && memcmp(s, "sha512", 6) == 0)
-        return EVP_sha512();
-    if (n == 6 && memcmp(s, "sha384", 6) == 0)
-        return EVP_sha384();
-    if (n == 6 && memcmp(s, "sha224", 6) == 0)
-        return EVP_sha224();
-    if (n == 4 && memcmp(s, "sha1", 4) == 0)
-        return EVP_sha1();
+    char low[16];
+    if (n == 0 || n >= sizeof low) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        low[i] = (char)c;
+    }
+    low[n] = '\0';
+    if (strcmp(low, "md5") == 0) return EVP_md5();
+    if (strcmp(low, "sha1") == 0) return EVP_sha1();
+    if (strcmp(low, "sha224") == 0) return EVP_sha224();
+    if (strcmp(low, "sha256") == 0) return EVP_sha256();
+    if (strcmp(low, "sha384") == 0) return EVP_sha384();
+    if (strcmp(low, "sha512") == 0) return EVP_sha512();
+    if (strcmp(low, "sha3_256") == 0) return EVP_sha3_256();
+    if (strcmp(low, "sha512_256") == 0) return EVP_sha512_256();
+    if (strcmp(low, "blake2b") == 0) return EVP_blake2b512();
     return NULL;
 }
 
@@ -127,32 +142,41 @@ static int zap_crypto_int_len(int64_t v, const char *what) {
 }
 
 /* crypto.pbkdf2_hmac(hash_name, password, salt, iterations, dklen) -> bytes.
- * Mirrors Python hashlib.pbkdf2_hmac. `dklen == 0` means the backing hash's
- * native digest length. `iterations <= 0`, `dklen < 0`, or an unknown hash name
- * raise ValueError. */
+ * Mirrors Python hashlib.pbkdf2_hmac. `dklen == INT64_MIN` is the "default"
+ * sentinel the lowering passes for an omitted/None `dklen` — it means the
+ * backing hash's native digest length (#1949, replacing the earlier D-0132
+ * `dklen == 0` sentinel). Any other non-positive `dklen` (0 or negative) is a
+ * ValueError, matching CPython's `ValueError: key length must be greater than
+ * 0.`. `iterations <= 0` or an unknown hash name also raise ValueError. */
 void *zap_crypto_pbkdf2_hmac(void *hash_name, void *password, void *salt,
                              int64_t iterations, int64_t dklen) {
     const EVP_MD *md = zap_crypto_kdf_md((const ZapStr *)hash_name);
     if (!md) {
         zap_crypto_kdf_raise(
-            "crypto.pbkdf2_hmac: unsupported hash_name (use sha1/sha224/sha256/sha384/sha512)");
+            "crypto.pbkdf2_hmac: unsupported hash_name (use md5/sha1/sha224/"
+            "sha256/sha384/sha512/sha3_256/sha512_256/blake2b)");
     }
     if (iterations <= 0) {
         zap_crypto_kdf_raise("crypto.pbkdf2_hmac: iterations must be positive");
     }
-    if (dklen < 0) {
-        zap_crypto_kdf_raise("crypto.pbkdf2_hmac: dklen must be non-negative");
-    }
-    // Range-check the iteration count and key length before deriving (#1943):
-    // a count above INT32_MAX would wrap to a different (smaller) value and
-    // silently produce a weakened or truncated key.
+    // Range-check the iteration count before deriving (#1943): a count above
+    // INT32_MAX would wrap to a different (smaller) value and silently produce a
+    // weakened key.
     int c_iterations = zap_crypto_int_len(iterations, "pbkdf2_hmac iterations");
-    int c_keylen = zap_crypto_int_len(dklen, "pbkdf2_hmac dklen");
-    size_t keylen = (size_t)dklen;
-    if (keylen == 0) {
+    size_t keylen;
+    int c_keylen;
+    if (dklen == INT64_MIN) {
+        // Omitted/None: the hash's native digest length.
         int dl = EVP_MD_get_size(md);
         keylen = dl > 0 ? (size_t)dl : 0;
         c_keylen = (int)keylen;
+    } else if (dklen <= 0) {
+        // An explicit 0 (or negative) key length is rejected (CPython: "key
+        // length must be greater than 0.").
+        zap_crypto_kdf_raise("crypto.pbkdf2_hmac: key length must be greater than 0");
+    } else {
+        c_keylen = zap_crypto_int_len(dklen, "pbkdf2_hmac dklen");
+        keylen = (size_t)dklen;
     }
     const ZapStr *p = (const ZapStr *)password;
     const ZapStr *s = (const ZapStr *)salt;
@@ -184,7 +208,8 @@ void *zap_crypto_hkdf(void *hash_name, void *ikm, int64_t length, void *salt,
     const EVP_MD *md = zap_crypto_kdf_md((const ZapStr *)hash_name);
     if (!md) {
         zap_crypto_kdf_raise(
-            "crypto.hkdf: unsupported hash_name (use sha1/sha224/sha256/sha384/sha512)");
+            "crypto.hkdf: unsupported hash_name (use md5/sha1/sha224/sha256/"
+            "sha384/sha512/sha3_256/sha512_256/blake2b)");
     }
     int dl = EVP_MD_get_size(md);
     size_t hashlen = dl > 0 ? (size_t)dl : 0;
@@ -239,14 +264,66 @@ void *zap_crypto_hkdf(void *hash_name, void *ikm, int64_t length, void *salt,
     return result;
 }
 
-/* crypto.scrypt(password, salt, n, r, p, dklen) -> bytes (ticket #775, D-0134).
- * OpenSSL EVP_PBE_scrypt, mirroring Python hashlib.scrypt. `n` must be a power
- * of two greater than 1; `r`, `p`, and `dklen` must be positive. maxmem is left
- * at OpenSSL's default (~32 MiB), which covers the common parameter ranges; a
- * bad parameter, an over-budget cost, or a derivation failure raises a catchable
- * ValueError. */
+/* crypto.hkdf_expand(hash_name, prk, length, info) -> bytes (#1949, RFC 5869
+ * §2.3 expand-only). Unlike crypto.hkdf (extract-and-expand), this takes an
+ * already-extracted pseudorandom key `prk` and runs only the expand step, so it
+ * mirrors `cryptography`'s HKDFExpand. `length` must be in 1..=255*HashLen; an
+ * unknown hash name or a derivation failure raises ValueError. */
+void *zap_crypto_hkdf_expand(void *hash_name, void *prk, int64_t length,
+                             void *info) {
+    const EVP_MD *md = zap_crypto_kdf_md((const ZapStr *)hash_name);
+    if (!md) {
+        zap_crypto_kdf_raise(
+            "crypto.hkdf_expand: unsupported hash_name (use md5/sha1/sha224/"
+            "sha256/sha384/sha512/sha3_256/sha512_256/blake2b)");
+    }
+    int dl = EVP_MD_get_size(md);
+    size_t hashlen = dl > 0 ? (size_t)dl : 0;
+    if (length <= 0) {
+        zap_crypto_kdf_raise("crypto.hkdf_expand: length must be positive");
+    }
+    if (hashlen == 0 || (size_t)length > 255u * hashlen) {
+        zap_crypto_kdf_raise("crypto.hkdf_expand: length too large (max 255*HashLen)");
+    }
+    const ZapStr *k = (const ZapStr *)prk;
+    const ZapStr *inf = (const ZapStr *)info;
+    int c_prk_len = zap_crypto_int_len(k->len, "hkdf_expand prk length");
+    int c_info_len = zap_crypto_int_len(inf->len, "hkdf_expand info length");
+    size_t outlen = (size_t)length;
+    uint8_t *out = (uint8_t *)malloc(outlen ? outlen : 1);
+    if (!out) {
+        zap_crypto_kdf_oom("crypto.hkdf_expand: out of memory");
+    }
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+    int ok = pctx && EVP_PKEY_derive_init(pctx) == 1 &&
+             EVP_PKEY_CTX_hkdf_mode(pctx, EVP_PKEY_HKDEF_MODE_EXPAND_ONLY) == 1 &&
+             EVP_PKEY_CTX_set_hkdf_md(pctx, md) == 1 &&
+             EVP_PKEY_CTX_set1_hkdf_key(pctx, (const unsigned char *)k->data,
+                                        c_prk_len) == 1 &&
+             EVP_PKEY_CTX_add1_hkdf_info(pctx, (const unsigned char *)inf->data,
+                                         c_info_len) == 1 &&
+             EVP_PKEY_derive(pctx, out, &outlen) == 1 && outlen == (size_t)length;
+    if (pctx) {
+        EVP_PKEY_CTX_free(pctx);
+    }
+    if (!ok) {
+        free(out);
+        zap_crypto_kdf_raise("crypto.hkdf_expand: derivation failed");
+    }
+    void *result = zap_str_new((const char *)out, (int64_t)length);
+    free(out);
+    return result;
+}
+
+/* crypto.scrypt(password, salt, n, r, p, dklen, maxmem) -> bytes (ticket #775,
+ * D-0134; maxmem added #1949). OpenSSL EVP_PBE_scrypt, mirroring Python
+ * hashlib.scrypt. `n` must be a power of two greater than 1; `r`, `p`, and
+ * `dklen` must be positive. `maxmem` is the memory-cost ceiling in bytes: 0
+ * selects OpenSSL's default (~32 MiB), a positive value raises or lowers it
+ * (Python's `maxmem`). A bad parameter, an over-budget cost, or a derivation
+ * failure raises a catchable ValueError. */
 void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
-                        int64_t p, int64_t dklen) {
+                        int64_t p, int64_t dklen, int64_t maxmem) {
     if (n <= 1 || (n & (n - 1)) != 0) {
         zap_crypto_kdf_raise("crypto.scrypt: n must be a power of two greater than 1");
     }
@@ -258,6 +335,9 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
     }
     if (dklen <= 0) {
         zap_crypto_kdf_raise("crypto.scrypt: dklen must be positive");
+    }
+    if (maxmem < 0) {
+        zap_crypto_kdf_raise("crypto.scrypt: maxmem must be non-negative");
     }
     // Cap dklen at INT32_MAX (#1943), matching Python's hashlib.scrypt, which
     // raises ValueError for a dklen of 2**31 or more. OpenSSL's EVP_PBE_scrypt
@@ -275,7 +355,7 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
     int ok = EVP_PBE_scrypt(pw->data, (size_t)pw->len,
                             (const unsigned char *)s->data, (size_t)s->len,
                             (uint64_t)n, (uint64_t)r, (uint64_t)p,
-                            0 /* maxmem: OpenSSL default */,
+                            (uint64_t)maxmem /* 0 => OpenSSL default (~32 MiB) */,
                             out, keylen) == 1;
     if (!ok) {
         free(out);
@@ -298,18 +378,55 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
 #define ZAP_AEAD_KEY_LEN 32
 #define ZAP_AEAD_NONCE_LEN 12
 
+/* AES-GCM accepts a 128/192/256-bit key (#1950); the cipher is chosen by key
+ * length. Returns NULL for any other length. */
+static const EVP_CIPHER *zap_crypto_aes_gcm_cipher(int64_t keylen) {
+    switch (keylen) {
+    case 16:
+        return EVP_aes_128_gcm();
+    case 24:
+        return EVP_aes_192_gcm();
+    case 32:
+        return EVP_aes_256_gcm();
+    default:
+        return NULL;
+    }
+}
+
+/* Validate an AES-GCM key/nonce (#1950): key 16/24/32 bytes, nonce 8..128 bytes
+ * (the range `cryptography` accepts). Resolves the key-length-specific cipher.
+ * A bad length raises a plain ValueError (distinct from the crypto.InvalidTag an
+ * authentication failure raises). */
+static const EVP_CIPHER *zap_crypto_aes_gcm_validate(const ZapStr *k, const ZapStr *nn) {
+    const EVP_CIPHER *cipher = zap_crypto_aes_gcm_cipher(k->len);
+    if (!cipher) {
+        zap_crypto_kdf_raise("crypto AES-GCM: key must be 16, 24, or 32 bytes");
+    }
+    if (nn->len < 8 || nn->len > 128) {
+        zap_crypto_kdf_raise("crypto AES-GCM: nonce must be between 8 and 128 bytes");
+    }
+    return cipher;
+}
+
+/* ChaCha20-Poly1305 requires a 32-byte key and 12-byte nonce (#1950, unchanged
+ * from D-0135; `cryptography` fixes both). */
+static void zap_crypto_chacha_validate(const ZapStr *k, const ZapStr *nn) {
+    if (k->len != ZAP_AEAD_KEY_LEN) {
+        zap_crypto_kdf_raise("crypto ChaCha20Poly1305: key must be 32 bytes");
+    }
+    if (nn->len != ZAP_AEAD_NONCE_LEN) {
+        zap_crypto_kdf_raise("crypto ChaCha20Poly1305: nonce must be 12 bytes");
+    }
+}
+
+/* Seal with a resolved cipher and the caller-validated key/nonce. The IV length
+ * is taken from the nonce (12 for ChaCha, 8..128 for AES-GCM). */
 static void *zap_crypto_aead_seal(const EVP_CIPHER *cipher, void *key, void *nonce,
                                   void *plaintext, void *aad) {
     const ZapStr *k = (const ZapStr *)key;
     const ZapStr *nn = (const ZapStr *)nonce;
     const ZapStr *pt = (const ZapStr *)plaintext;
     const ZapStr *ad = (const ZapStr *)aad;
-    if (k->len != ZAP_AEAD_KEY_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: key must be 32 bytes");
-    }
-    if (nn->len != ZAP_AEAD_NONCE_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: nonce must be 12 bytes");
-    }
     // Range-check the plaintext and AAD byte lengths before the (int) casts
     // EVP_EncryptUpdate requires (#1943): a length above INT32_MAX would wrap,
     // dropping or de-authenticating every byte past the wrap. cryptography raises
@@ -325,7 +442,7 @@ static void *zap_crypto_aead_seal(const EVP_CIPHER *cipher, void *key, void *non
     int outl = 0, tmpl = 0;
     int ok = ctx != NULL &&
              EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL) == 1 &&
-             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, ZAP_AEAD_NONCE_LEN,
+             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)nn->len,
                                  NULL) == 1 &&
              EVP_EncryptInit_ex(ctx, NULL, NULL, (const unsigned char *)k->data,
                                 (const unsigned char *)nn->data) == 1;
@@ -361,12 +478,6 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     const ZapStr *nn = (const ZapStr *)nonce;
     const ZapStr *ct = (const ZapStr *)ciphertext;
     const ZapStr *ad = (const ZapStr *)aad;
-    if (k->len != ZAP_AEAD_KEY_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: key must be 32 bytes");
-    }
-    if (nn->len != ZAP_AEAD_NONCE_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: nonce must be 12 bytes");
-    }
     if (ct->len < ZAP_AEAD_TAG_LEN) {
         zap_crypto_kdf_raise("crypto AEAD: ciphertext too short (missing tag)");
     }
@@ -386,7 +497,7 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     int outl = 0, tmpl = 0;
     int ok = ctx != NULL &&
              EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL) == 1 &&
-             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, ZAP_AEAD_NONCE_LEN,
+             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)nn->len,
                                  NULL) == 1 &&
              EVP_DecryptInit_ex(ctx, NULL, NULL, (const unsigned char *)k->data,
                                 (const unsigned char *)nn->data) == 1;
@@ -413,24 +524,51 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     }
     if (!authed) {
         free(out);
-        zap_crypto_kdf_raise("crypto AEAD: authentication failed (tag mismatch)");
+        /* #1950: an authentication failure (tampered ciphertext/AAD/nonce, or a
+         * wrong key) raises crypto.InvalidTag (⊂ ValueError), distinct from the
+         * plain ValueError a bad key/nonce LENGTH raises. (zap_crypto_cstr is
+         * defined later in this TU, so build the message with zap_str_new here.) */
+        {
+            const char *m = "crypto AEAD: authentication failed (tag mismatch)";
+            zap_panic_typed(ZAP_EXC_INVALID_TAG, zap_str_new(m, (int64_t)strlen(m)));
+        }
     }
     void *result = zap_str_new((const char *)out, (int64_t)ctlen);
     free(out);
     return result;
 }
 
+/* AES-GCM (#772, D-0135; key/nonce breadth #1950): the key length selects
+ * AES-128/192/256-GCM; the nonce is 8..128 bytes. */
 void *zap_crypto_aes256gcm_encrypt(void *key, void *nonce, void *pt, void *aad) {
-    return zap_crypto_aead_seal(EVP_aes_256_gcm(), key, nonce, pt, aad);
+    const EVP_CIPHER *cipher =
+        zap_crypto_aes_gcm_validate((const ZapStr *)key, (const ZapStr *)nonce);
+    return zap_crypto_aead_seal(cipher, key, nonce, pt, aad);
 }
 void *zap_crypto_aes256gcm_decrypt(void *key, void *nonce, void *ct, void *aad) {
-    return zap_crypto_aead_open(EVP_aes_256_gcm(), key, nonce, ct, aad);
+    const EVP_CIPHER *cipher =
+        zap_crypto_aes_gcm_validate((const ZapStr *)key, (const ZapStr *)nonce);
+    return zap_crypto_aead_open(cipher, key, nonce, ct, aad);
 }
 void *zap_crypto_chacha20poly1305_encrypt(void *key, void *nonce, void *pt, void *aad) {
+    zap_crypto_chacha_validate((const ZapStr *)key, (const ZapStr *)nonce);
     return zap_crypto_aead_seal(EVP_chacha20_poly1305(), key, nonce, pt, aad);
 }
 void *zap_crypto_chacha20poly1305_decrypt(void *key, void *nonce, void *ct, void *aad) {
+    zap_crypto_chacha_validate((const ZapStr *)key, (const ZapStr *)nonce);
     return zap_crypto_aead_open(EVP_chacha20_poly1305(), key, nonce, ct, aad);
+}
+
+/* AEAD key generation (#1950): AESGCM.generate_key(bit_length) and
+ * ChaCha20Poly1305.generate_key(). Both draw from the OS CSPRNG. */
+void *zap_crypto_aesgcm_generate_key(int64_t bit_length) {
+    if (bit_length != 128 && bit_length != 192 && bit_length != 256) {
+        zap_crypto_kdf_raise("crypto AES-GCM: generate_key bit_length must be 128, 192, or 256");
+    }
+    return zap_crypto_random_bytes(bit_length / 8);
+}
+void *zap_crypto_chacha20poly1305_generate_key(void) {
+    return zap_crypto_random_bytes(ZAP_AEAD_KEY_LEN);
 }
 
 /* ==========================================================================
@@ -1448,6 +1586,304 @@ int64_t zap_crypto_evp_hash_digest_size(void *handle) {
 
 int64_t zap_crypto_evp_hash_block_size(void *handle) {
     return EVP_MD_CTX_block_size(zap_crypto_evp_hash_live(handle)->ctx);
+}
+
+/* ===========================================================================
+ * crypto: the `hmac` module (zaplang-io/zap#1947) — OpenSSL EVP_MAC-backed HMAC.
+ * ---------------------------------------------------------------------------
+ * Python-parity `hmac`: hmac.new(key, msg, digestmod) returns a streaming
+ * handle with update/digest/hexdigest/copy methods and name/digest_size/
+ * block_size attributes; hmac.digest(key, msg, digestmod) is the one-shot raw
+ * digest; hmac.compare_digest(a, b) is the strict constant-time compare.
+ *
+ * Unlike the self-contained streaming HMAC (crypto.hmac_new, sha1/sha2 only),
+ * this routes through OpenSSL so every digest `cryptography`/`hashlib` expose is
+ * available — md5, sha1, sha224, sha256, sha384, sha512, sha3_256, sha512_256,
+ * blake2b. The handle owns an EVP_MAC_CTX* that lives outside the GC heap; it is
+ * freed by a GC finalizer (zap_gc_register_finalizer, the same mechanism FFI's
+ * ffi.on_finalize uses) when the handle becomes unreachable — so, unlike the
+ * scoped EVP hash handle, no `with` block is required. The finalize/digest paths
+ * dup the context (EVP_MAC_CTX_dup) so the handle stays usable (non-destructive).
+ * The handle payload is pointer-free apart from the out-of-heap ctx pointer the
+ * precise collector's out-of-heap guard skips: the digest name is stored inline
+ * (never a heap ZapStr that could be collected while the handle lives). */
+
+/* Map a Zap digestmod name (ASCII-case-folded) to the OpenSSL digest name the
+ * HMAC provider resolves, or NULL if unsupported. The returned string is also a
+ * valid EVP_get_digestbyname spelling (used for the block size). Mirrors the
+ * hashlib/cryptography names in the issue: blake2b is BLAKE2b-512. */
+static const char *zap_crypto_hmac_evp_digest(const ZapStr *name) {
+    size_t n = (size_t)name->len;
+    char low[16];
+    if (n == 0 || n >= sizeof low) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        low[i] = (char)c;
+    }
+    low[n] = '\0';
+    if (strcmp(low, "md5") == 0) return "MD5";
+    if (strcmp(low, "sha1") == 0) return "SHA1";
+    if (strcmp(low, "sha224") == 0) return "SHA224";
+    if (strcmp(low, "sha256") == 0) return "SHA256";
+    if (strcmp(low, "sha384") == 0) return "SHA384";
+    if (strcmp(low, "sha512") == 0) return "SHA512";
+    if (strcmp(low, "sha3_256") == 0) return "SHA3-256";
+    if (strcmp(low, "sha512_256") == 0) return "SHA512-256";
+    if (strcmp(low, "blake2b") == 0) return "BLAKE2B512";
+    return NULL;
+}
+
+#define ZAP_CRYPTO_EVP_HMAC_TAG UINT64_C(0x5a41504845564d01)
+
+/* The GC moves this wrapper as bytes. `ctx` points at an OpenSSL HMAC context
+ * outside the GC heap (skipped by the out-of-heap guard) and is freed by the
+ * registered finalizer. The digestmod name is stored inline so `.name` never
+ * dereferences a collected heap pointer. */
+typedef struct {
+    uint64_t tag;
+    EVP_MAC_CTX *ctx;
+    int32_t digest_size;
+    int32_t block_size;
+    uint8_t namelen;      /* length of the stored digestmod name */
+    char name[16];        /* the canonical lowercase digestmod name, inline */
+} ZapEvpHmac;
+
+static _Noreturn void zap_crypto_hmac_bad_name(void) {
+    zap_panic_typed(
+        ZAP_EXC_VALUE_ERROR,
+        zap_crypto_cstr("hmac: unsupported digestmod (use md5/sha1/sha224/sha256/"
+                        "sha384/sha512/sha3_256/sha512_256/blake2b)"));
+    abort();
+}
+
+static ZapEvpHmac *zap_crypto_evp_hmac_payload(void *handle) {
+    ZapEvpHmac *h = zap_crypto_context_payload(handle, sizeof(ZapEvpHmac),
+                                               ZAP_CRYPTO_EVP_HMAC_TAG);
+    if (!h->ctx) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: context is not initialized"));
+    }
+    return h;
+}
+
+/* Free the out-of-heap OpenSSL context when the handle is collected (#1947). */
+static void zap_crypto_evp_hmac_finalize(void *obj, void *cd) {
+    (void)obj;
+    EVP_MAC_CTX_free((EVP_MAC_CTX *)cd);
+}
+
+/* Lowercase the digestmod name into the inline buffer (caller guarantees it
+ * resolved via zap_crypto_hmac_evp_digest, so it fits). */
+static void zap_crypto_evp_hmac_store_name(ZapEvpHmac *h, const ZapStr *name) {
+    size_t n = (size_t)name->len;
+    if (n >= sizeof h->name) {
+        n = sizeof h->name - 1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        h->name[i] = (char)c;
+    }
+    h->namelen = (uint8_t)n;
+}
+
+/* hmac.new(key, msg, digestmod) backing: build the EVP_MAC HMAC context, feed
+ * the optional initial message, and arm the finalizer. */
+void *zap_crypto_evp_hmac_open(void *digestmod, void *key, void *msg) {
+    const ZapStr *dg = (const ZapStr *)digestmod;
+    const ZapStr *k = (const ZapStr *)key;
+    const ZapStr *m = (const ZapStr *)msg;
+    const char *ossl = zap_crypto_hmac_evp_digest(dg);
+    if (!ossl) {
+        zap_crypto_hmac_bad_name();
+    }
+    const EVP_MD *md = EVP_get_digestbyname(ossl);
+    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC_CTX *ctx = mac ? EVP_MAC_CTX_new(mac) : NULL;
+    if (mac) {
+        EVP_MAC_free(mac); /* ctx holds its own reference */
+    }
+    if (!ctx) {
+        zap_crypto_kdf_oom("hmac: cannot allocate context");
+    }
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)ossl, 0),
+        OSSL_PARAM_construct_end(),
+    };
+    if (EVP_MAC_init(ctx, (const unsigned char *)k->data, (size_t)k->len, params) != 1) {
+        EVP_MAC_CTX_free(ctx);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot initialize context"));
+    }
+    if (m->len > 0 && EVP_MAC_update(ctx, (const unsigned char *)m->data,
+                                     (size_t)m->len) != 1) {
+        EVP_MAC_CTX_free(ctx);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot update context"));
+    }
+    ZapStr *handle = zap_str_alloc((int64_t)sizeof(ZapEvpHmac));
+    ZapEvpHmac *h = (ZapEvpHmac *)(void *)handle->data;
+    memset(h, 0, sizeof(*h));
+    h->tag = ZAP_CRYPTO_EVP_HMAC_TAG;
+    h->ctx = ctx;
+    h->digest_size = (int32_t)EVP_MAC_CTX_get_mac_size(ctx);
+    h->block_size = md ? (int32_t)EVP_MD_get_block_size(md) : 0;
+    zap_crypto_evp_hmac_store_name(h, dg);
+    zap_gc_register_finalizer(handle, zap_crypto_evp_hmac_finalize, ctx);
+    return handle;
+}
+
+void zap_crypto_evp_hmac_update(void *handle, void *data) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    const ZapStr *d = (const ZapStr *)data;
+    if (d->len > 0 && EVP_MAC_update(h->ctx, (const unsigned char *)d->data,
+                                     (size_t)d->len) != 1) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot update context"));
+    }
+}
+
+/* Finalize a dup of the context so the handle stays usable (non-destructive,
+ * matching the streaming hash handle and Python's HMAC). */
+static size_t zap_crypto_evp_hmac_finalize_copy(ZapEvpHmac *h, unsigned char *out,
+                                                size_t cap) {
+    EVP_MAC_CTX *copy = EVP_MAC_CTX_dup(h->ctx);
+    if (!copy) {
+        zap_crypto_kdf_oom("hmac: cannot copy context");
+    }
+    size_t outlen = 0;
+    int ok = EVP_MAC_final(copy, out, &outlen, cap) == 1;
+    EVP_MAC_CTX_free(copy);
+    if (!ok) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot finalize context"));
+    }
+    return outlen;
+}
+
+void *zap_crypto_evp_hmac_digest(void *handle) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    size_t n = zap_crypto_evp_hmac_finalize_copy(h, out, sizeof out);
+    return zap_str_new((const char *)out, (int64_t)n);
+}
+
+void *zap_crypto_evp_hmac_hexdigest(void *handle) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    size_t n = zap_crypto_evp_hmac_finalize_copy(h, out, sizeof out);
+    return zap_crypto_hex_str(out, n);
+}
+
+void *zap_crypto_evp_hmac_copy(void *handle) {
+    ZapEvpHmac *src = zap_crypto_evp_hmac_payload(handle);
+    EVP_MAC_CTX *copy = EVP_MAC_CTX_dup(src->ctx);
+    if (!copy) {
+        zap_crypto_kdf_oom("hmac: cannot copy context");
+    }
+    ZapStr *out = zap_str_alloc((int64_t)sizeof(ZapEvpHmac));
+    ZapEvpHmac *h = (ZapEvpHmac *)(void *)out->data;
+    memcpy(h, src, sizeof(ZapEvpHmac));
+    h->ctx = copy;
+    zap_gc_register_finalizer(out, zap_crypto_evp_hmac_finalize, copy);
+    return out;
+}
+
+/* `.name` is Python's "hmac-<algo>" (lowercase), built fresh from the inline
+ * digestmod name — so no heap pointer is stored in the GC-bytes handle. */
+void *zap_crypto_evp_hmac_name(void *handle) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    char buf[32];
+    memcpy(buf, "hmac-", 5);
+    size_t n = h->namelen;
+    if (n > sizeof buf - 6) {
+        n = sizeof buf - 6;
+    }
+    memcpy(buf + 5, h->name, n);
+    return zap_str_new(buf, (int64_t)(5 + n));
+}
+
+int64_t zap_crypto_evp_hmac_digest_size(void *handle) {
+    return zap_crypto_evp_hmac_payload(handle)->digest_size;
+}
+
+int64_t zap_crypto_evp_hmac_block_size(void *handle) {
+    return zap_crypto_evp_hmac_payload(handle)->block_size;
+}
+
+/* hmac.digest(key, msg, digestmod) -> bytes: the one-shot raw HMAC. */
+void *zap_crypto_evp_hmac_oneshot(void *digestmod, void *key, void *msg) {
+    const ZapStr *dg = (const ZapStr *)digestmod;
+    const ZapStr *k = (const ZapStr *)key;
+    const ZapStr *m = (const ZapStr *)msg;
+    const char *ossl = zap_crypto_hmac_evp_digest(dg);
+    if (!ossl) {
+        zap_crypto_hmac_bad_name();
+    }
+    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC_CTX *ctx = mac ? EVP_MAC_CTX_new(mac) : NULL;
+    if (mac) {
+        EVP_MAC_free(mac);
+    }
+    if (!ctx) {
+        zap_crypto_kdf_oom("hmac: cannot allocate context");
+    }
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)ossl, 0),
+        OSSL_PARAM_construct_end(),
+    };
+    unsigned char out[EVP_MAX_MD_SIZE];
+    size_t outlen = 0;
+    int ok = EVP_MAC_init(ctx, (const unsigned char *)k->data, (size_t)k->len, params) == 1 &&
+             (m->len == 0 ||
+              EVP_MAC_update(ctx, (const unsigned char *)m->data, (size_t)m->len) == 1) &&
+             EVP_MAC_final(ctx, out, &outlen, sizeof out) == 1;
+    EVP_MAC_CTX_free(ctx);
+    if (!ok) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac.digest: computation failed"));
+    }
+    return zap_str_new((const char *)out, (int64_t)outlen);
+}
+
+/* hmac.compare_digest(a, b) -> bool: the strict Python compare. `is_str` is 1
+ * when both operands are statically `str` (sema guarantees both-str or
+ * both-bytes-like, never mixed); then any non-ASCII byte raises TypeError, as
+ * CPython does. The comparison is constant-time in the byte contents for
+ * equal-length inputs (CRYPTO_memcmp); a length difference returns false and is
+ * observable, matching hmac.compare_digest. */
+int64_t zap_crypto_compare_digest(void *a, void *b, int64_t is_str) {
+    const ZapStr *x = (const ZapStr *)a;
+    const ZapStr *y = (const ZapStr *)b;
+    if (is_str) {
+        for (int64_t i = 0; i < x->len; i++) {
+            if ((unsigned char)x->data[i] > 0x7f) {
+                goto non_ascii;
+            }
+        }
+        for (int64_t i = 0; i < y->len; i++) {
+            if ((unsigned char)y->data[i] > 0x7f) {
+                goto non_ascii;
+            }
+        }
+    }
+    if (x->len != y->len) {
+        return 0;
+    }
+    return CRYPTO_memcmp(x->data, y->data, (size_t)x->len) == 0 ? 1 : 0;
+non_ascii:
+    zap_panic_typed(
+        ZAP_EXC_TYPE_ERROR,
+        zap_crypto_cstr("hmac.compare_digest: comparing strings with non-ASCII "
+                        "characters is not supported"));
+    abort();
 }
 
 /* SHAKE lengths are counted in bytes before hex encoding. Bound the one-shot

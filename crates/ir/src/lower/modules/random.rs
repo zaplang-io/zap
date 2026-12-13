@@ -651,16 +651,16 @@ fn lower_seed(lowerer: &mut FnLower, rng: Value, arg: Option<&ast::Arg>) -> Resu
     Ok(())
 }
 
-struct Population {
+pub(super) struct Population {
     value: Value,
     ty: Ty,
-    element: Ty,
+    pub(super) element: Ty,
     fixed_tuple: Option<(u32, usize)>,
     span: zapc_syntax::span::Span,
 }
 
 impl Population {
-    fn lower(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<Self, LowerError> {
+    pub(super) fn lower(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<Self, LowerError> {
         let (value, ty) = lowerer.expr(&arg.value)?;
         let mut fixed_tuple = None;
         let element = match ty {
@@ -693,15 +693,15 @@ impl Population {
         })
     }
 
-    fn is_empty_tuple(&self) -> bool {
+    pub(super) fn is_empty_tuple(&self) -> bool {
         matches!(self.fixed_tuple, Some((_, 0)))
     }
 
-    fn len(&self, lowerer: &mut FnLower) -> Result<Value, LowerError> {
+    pub(super) fn len(&self, lowerer: &mut FnLower) -> Result<Value, LowerError> {
         Ok(lowerer.lower_len(self.value, self.ty, self.span)?.0)
     }
 
-    fn get(&self, lowerer: &mut FnLower, index: Value) -> Result<Value, LowerError> {
+    pub(super) fn get(&self, lowerer: &mut FnLower, index: Value) -> Result<Value, LowerError> {
         if let Some((sid, len)) = self.fixed_tuple {
             return Ok(super::support::fixed_tuple_element(
                 lowerer,

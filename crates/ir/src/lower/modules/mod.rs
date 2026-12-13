@@ -34,6 +34,7 @@ mod gzip;
 mod hash;
 mod heap;
 pub(super) mod hex;
+pub(super) mod hmac;
 mod http;
 mod io;
 mod json;
@@ -45,6 +46,7 @@ mod os;
 mod process;
 pub(super) mod random;
 mod runtime;
+pub(super) mod secrets;
 pub(super) mod signal;
 mod statistics;
 mod support;
@@ -88,6 +90,8 @@ pub(super) const MODULES: &[ModuleLower] = &[
     fs::MODULE,
     process::MODULE,
     crypto::MODULE,
+    hmac::MODULE,
+    secrets::MODULE,
     base64::MODULE,
     hex::MODULE,
     hash::MODULE,
@@ -145,6 +149,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     os::MODULE_CONST,
     uuid::MODULE_CONST,
     crypto::MODULE_CONST,
+    secrets::MODULE_CONST,
     zlib::MODULE_CONST,
     tls::MODULE_CONST,
     signal::MODULE_CONST,

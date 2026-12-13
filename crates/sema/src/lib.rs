@@ -1166,6 +1166,10 @@ const BUILTINS: &[&str] = &[
     "NullReferenceError",
     "RegexError",
     "AttributeError",
+    // #1950: `crypto.InvalidTag` (⊂ ValueError) — a module-qualified built-in
+    // exception raised when an AEAD decryption fails authentication, mirroring
+    // `cryptography.exceptions.InvalidTag`. Nameable in `except`.
+    "crypto.InvalidTag",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1325,6 +1329,9 @@ fn is_exception_type(name: &str) -> bool {
             // built-in exception for linear-algebra failures, mirroring
             // numpy.linalg.LinAlgError.
             | "linalg.LinAlgError"
+            // #1950: `crypto.InvalidTag` (⊂ ValueError) — AEAD authentication
+            // failure, mirroring cryptography.exceptions.InvalidTag.
+            | "crypto.InvalidTag"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -9218,11 +9225,19 @@ impl Checker {
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
-        if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&self.infer(base))
-        {
+        let base_ty = self.infer(base);
+        if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&base_ty) {
             self.error(
                 ErrorCode::ZAP4001,
                 format!("Hash.{name} is read-only"),
+                *span,
+            );
+            return true;
+        }
+        if modules::hmac::hmac_attr(name).is_some() && modules::hmac::is_hmac_evp(&base_ty) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!("hmac.{name} is read-only"),
                 *span,
             );
             return true;
@@ -10354,6 +10369,17 @@ impl Checker {
                     self.error(
                         ErrorCode::ZAP4065,
                         format!("Hash has no attribute '{name}'"),
+                        *span,
+                    );
+                    return Ty::Unknown;
+                }
+                if modules::hmac::is_hmac_evp(&b) {
+                    if let Some(ty) = modules::hmac::hmac_attr(name) {
+                        return ty;
+                    }
+                    self.error(
+                        ErrorCode::ZAP4065,
+                        format!("hmac object has no attribute '{name}'"),
                         *span,
                     );
                     return Ty::Unknown;
@@ -16280,6 +16306,9 @@ impl Checker {
             let bt = self.infer(base);
             if modules::crypto::is_hash(&bt) {
                 return modules::crypto::check_hash_method(self, &bt, name, args, span);
+            }
+            if modules::hmac::is_hmac_evp(&bt) {
+                return modules::hmac::check_hmac_method(self, name, args, span);
             }
             let span = attr_span;
             if modules::random::is_random_instance(&bt) {
