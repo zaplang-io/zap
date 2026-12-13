@@ -14,3 +14,12 @@ def main():
     sys.write(out, "\n")
     if n == 5:
         sys.write(out, "wrote-5\n")
+    assert sys.write(out, b"") == 0
+    try:
+        sys.write(b"not a stream", "correct payload")
+    except TypeError:
+        print("invalid stream")
+    try:
+        sys.write(sys.stdin(), "wrong direction")
+    except TypeError:
+        print("stdin is read-only")

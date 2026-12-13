@@ -5416,32 +5416,38 @@ void *zap_fs_glob(void *root_, void *pat_) {
  * Stream objects over the standard fds, so a program can pass "the input" or
  * "the output" around as a value instead of a bare fd. `stdin()` reuses the
  * #969 buffered reader over fd 0; `stdout()`/`stderr()` return an opaque writer
- * (a `bytes` handle whose buffer is just the pointer-free fd). Fresh per call —
- * bind the result once (`auto out = sys.stdout()`) rather than re-fetching it in
- * a loop (a fresh `stdin()` reader starts with an empty buffer). */
+ * (an opaque `bytes` token). The stdin reader still starts with an empty
+ * buffer on each call. */
 
-/* Opaque writer handle: a bytes value whose buffer is the int64 fd. */
-static void *zap_sys_writer_new(int64_t fd) {
-    ZapStr *h = zap_str_alloc((int64_t)sizeof(int64_t));
-    *(int64_t *)(void *)h->data = fd;
-    return h;
-}
+/* Canonical immutable writer tokens with the ZapStr header used by existing
+ * bytes-typed callers. Check identity before interpreting a stream as a writer. */
+static ZapStr zap_stdout_token = {0};
+static ZapStr zap_stderr_token = {0};
 
 void *zap_sys_stdin(void) {
     return zap_io_reader_new(0);
 }
 void *zap_sys_stdout(void) {
-    return zap_sys_writer_new(1);
+    return &zap_stdout_token;
 }
 void *zap_sys_stderr(void) {
-    return zap_sys_writer_new(2);
+    return &zap_stderr_token;
 }
 
-/* sys.write(stream, data) -> int64: write `data` to a writer stream, returning
- * the number of bytes written. Raises on an I/O error (via zap_io_write). */
-int64_t zap_sys_write(void *w_, void *data_) {
-    int64_t fd = *(int64_t *)(void *)((ZapStr *)w_)->data;
-    return zap_io_write(fd, data_);
+static int zap_sys_output_fd(void *stream, const char *op) {
+    if (stream == &zap_stdout_token) {
+        return 1;
+    }
+    if (stream == &zap_stderr_token) {
+        return 2;
+    }
+    zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, op, "expected sys.stdout or sys.stderr");
+    return -1;
+}
+
+/* sys.write(stream, data) -> int64: write `str` or `bytes` to stdout/stderr. */
+int64_t zap_sys_write(void *stream, void *data_) {
+    return zap_io_write(zap_sys_output_fd(stream, "sys.write"), data_);
 }
 
 /* ===========================================================================

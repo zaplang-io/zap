@@ -2,3 +2,5 @@ hello
 world
 abcde
 wrote-5
+invalid stream
+stdin is read-only

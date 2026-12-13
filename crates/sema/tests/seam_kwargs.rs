@@ -3389,6 +3389,51 @@ fn sys_write_keyword_and_positional() {
 }
 
 #[test]
+fn sys_rejects_values_that_do_not_match_the_native_abi() {
+    let locals = "    Optional[int] status = None\n    Optional[str] text = None\n    Optional[bytes] stream = None\n    bigint big = 2\n";
+    for (method, arg, value, tail) in [
+        ("exit", "code", "2.5", ""),
+        ("exit", "code", "[1]", ""),
+        ("exit", "code", "big", ""),
+        ("exit", "code", "uint64(1)", ""),
+        ("exit", "code", "usize(1)", ""),
+        ("exit", "code", "status", ""),
+        ("exit", "code", "b\"no\"", ""),
+        ("write", "stream", "1", ", data=\"x\""),
+        ("write", "stream", "\"stdout\"", ", data=\"x\""),
+        ("write", "stream", "stream", ", data=\"x\""),
+        ("write", "stream", "None", ", data=\"x\""),
+        ("write", "data", "5", ""),
+        ("write", "data", "[\"x\"]", ""),
+        ("write", "data", "text", ""),
+        ("write", "data", "None", ""),
+        ("cpu_has", "name", "5", ""),
+        ("cpu_has", "name", "b\"sve\"", ""),
+        ("cpu_has", "name", "text", ""),
+        ("cpu_has", "name", "None", ""),
+    ] {
+        let stream = if arg == "data" { "sys.stdout(), " } else { "" };
+        let positional_tail = if tail.is_empty() { "" } else { ", \"x\"" };
+        for (keyword, code) in [("", "ZAP4021"), (&format!("{arg}="), "ZAP4022")] {
+            let tail = if keyword.is_empty() {
+                positional_tail
+            } else {
+                tail
+            };
+            let program = prog(&format!(
+                "{locals}    sys.{method}({stream}{keyword}{value}{tail})"
+            ));
+            assert_code(&program, code);
+        }
+    }
+    assert_ok(&prog(
+        "    sys.exit(code=True)\n    sys.exit(int8(-3))\n    sys.exit(uint32(3))\n    sys.write(data=b\"raw\", stream=sys.stdout())\n    sys.cpu_has(name=\"sve\")\n",
+    ));
+    assert_code(&prog("    sys.cpu_has()"), "ZAP4025");
+    assert_code(&prog("    sys.cpu_has(feature=\"sve\")"), "ZAP4023");
+}
+
+#[test]
 fn datetime_arith_keyword_and_positional() {
     // Arithmetic / comparison / field helpers (#974, D-0221; add takes a
     // Duration since #1047, D-0227).

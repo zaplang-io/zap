@@ -45,10 +45,14 @@ fn lower(
         lowerer.throwing_call(Some(dest), "zap_sys_getpass", vec![prompt]);
         return Ok(Some((dest, Ty::Ptr)));
     }
+    if method == "exit" {
+        let (code, ty) = lowerer.expr(&args[0].value)?;
+        let code = lowerer.coerce(code, ty, Ty::I64);
+        return Ok(Some(call_void(lowerer, "zap_sys_exit", vec![code], false)));
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
         "argv" => call_ret(lowerer, "zap_sys_argv", a, Ty::List(Elem::Ptr), false),
-        "exit" => call_void(lowerer, "zap_sys_exit", a, false),
         "platform" => call_ret(lowerer, "zap_sys_platform", a, Ty::Ptr, false),
         // CPU-feature introspection (#943, epic #139). `cpu_has(name)` returns a
         // C int64 0/1 normalized to i1 via call_bool; the others are infallible.

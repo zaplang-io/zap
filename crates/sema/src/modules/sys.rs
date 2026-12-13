@@ -4,7 +4,7 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, expect_argc_range, ModuleCheck};
+use super::{expect_argc, expect_argc_range, expect_typed_args, expect_typed_choices, ModuleCheck};
 use crate::{assignable, expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "sys", check };
@@ -16,7 +16,24 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             Ty::List(Box::new(Ty::Str))
         }
         "exit" => {
-            expect_argc(checker, "sys", method, args, 1, span);
+            expect_typed_choices(
+                checker,
+                "sys",
+                method,
+                args,
+                1,
+                &[&[
+                    Ty::Int64,
+                    Ty::Int32,
+                    Ty::Int16,
+                    Ty::Int8,
+                    Ty::Uint32,
+                    Ty::Uint16,
+                    Ty::Uint8,
+                    Ty::Bool,
+                ]],
+                span,
+            );
             Ty::Unit
         }
         "platform" => {
@@ -37,14 +54,22 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // sys.write(stream, data) -> int64: bytes written to a writer stream.
         "write" => {
-            expect_argc(checker, "sys", method, args, 2, span);
+            expect_typed_choices(
+                checker,
+                "sys",
+                method,
+                args,
+                2,
+                &[&[Ty::Bytes], &[Ty::Str, Ty::Bytes]],
+                span,
+            );
             Ty::Int64
         }
         // CPU-feature introspection (#943, epic #139). Read-only, keyed by stable
         // documented NAMES — the internal bit taxonomy and dispatch stay hidden
         // (#920 c4). `cpu_has(name)` is false for an unknown or arch-foreign name.
         "cpu_has" => {
-            expect_argc(checker, "sys", method, args, 1, span);
+            expect_typed_args(checker, "sys", method, args, 1, &[Ty::Str], span);
             Ty::Bool
         }
         "cpu_source" => {
