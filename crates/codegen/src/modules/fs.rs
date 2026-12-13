@@ -72,12 +72,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     ] {
         cg.declare_rt(getter, &[p.into()], Some(i.into()));
     }
-    // Mutation: all return unit and may raise.
+    // Mutation (all may raise). `rename` / `copymode` / `copystat` return unit;
+    // `copy` / `copyfile` / `copy2` / `move` return the destination path (a str
+    // pointer, #2021). `rmtree` takes an `ignore_errors` bool as int64 (#2023).
     cg.declare_rt("zap_fs_rename", &[p.into(), p.into()], None);
-    cg.declare_rt("zap_fs_move", &[p.into(), p.into()], None);
-    cg.declare_rt("zap_fs_copy", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_fs_move", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_copy", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_copyfile", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_copy2", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_copymode", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_fs_copystat", &[p.into(), p.into()], None);
     cg.declare_rt("zap_fs_makedirs", &[p.into(), i.into(), i.into()], None);
-    cg.declare_rt("zap_fs_rmtree", &[p.into()], None);
+    cg.declare_rt("zap_fs_rmtree", &[p.into(), i.into()], None);
     // Binary I/O: read_bytes -> bytes (ptr); write_bytes/append take a bytes/str.
     cg.declare_rt("zap_fs_read_bytes", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_fs_write_bytes", &[p.into(), p.into()], None);
@@ -91,7 +97,13 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // walk return an opaque handle the lowering enumerates via count + indexed
     // getters (the req_headers pattern): the getters are infallible pointer /
     // int64 reads over the already-materialised handle.
-    cg.declare_rt("zap_fs_copytree", &[p.into(), p.into()], None);
+    // copytree(src, dst, symlinks, ignore_dangling_symlinks, dirs_exist_ok) ->
+    // the destination path (#2021); the three trailing bools flow as int64.
+    cg.declare_rt(
+        "zap_fs_copytree",
+        &[p.into(), p.into(), i.into(), i.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt("zap_fs_scandir", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_fs_scandir_count", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_scandir_name", &[p.into(), i.into()], Some(p.into()));

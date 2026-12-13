@@ -1,0 +1,44 @@
+== case: copy_into_directory ==
+report.txt
+True
+data
+== case: copy_preserves_mode ==
+True
+True
+== case: copy_same_file_error ==
+same
+8
+same-link
+8
+same-hard
+8
+same-as-oserror
+== case: copytree_create_parents ==
+True
+True
+== case: copytree_dirs_exist_ok ==
+exists
+True
+== case: copytree_nested_destination ==
+2
+== case: copytree_rejects_file_source ==
+notadir
+False
+== case: copytree_self ==
+exists
+A
+== case: copytree_symlinks_flag ==
+False
+R
+True
+== case: move_into_directory ==
+f.txt
+False
+m
+== case: write_atomic_preserves_mode ==
+True
+b
+True
+== case: write_atomic_through_symlink ==
+True
+new

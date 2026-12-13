@@ -1544,6 +1544,78 @@ fn fs_makedirs_modes_and_existence_keywords() {
     }
 }
 
+// #2021: copytree gains the shutil keyword surface (symlinks,
+// ignore_dangling_symlinks, dirs_exist_ok) and returns the destination path.
+#[test]
+fn fs_copytree_keywords_and_arg_types() {
+    assert_ok(&prog(
+        r#"    fs.copytree("a", "b")
+    fs.copytree("a", "b", True, False, True)
+    fs.copytree("a", "b", dirs_exist_ok=True)
+    fs.copytree("a", "b", symlinks=True, dirs_exist_ok=True)
+    fs.copytree(dst="b", src="a", ignore_dangling_symlinks=True)"#,
+    ));
+    for (call, code) in [
+        (r#"fs.copytree("a")"#, "ZAP4025"),
+        (r#"fs.copytree()"#, "ZAP4025"),
+        (r#"fs.copytree("a", "b", 1)"#, "ZAP4021"),
+        (r#"fs.copytree("a", "b", dirs_exist_ok=1)"#, "ZAP4022"),
+        (
+            r#"fs.copytree("a", "b", True, True, True, True)"#,
+            "ZAP4025",
+        ),
+        (r#"fs.copytree("a", "b", nope=True)"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+// #2023: rmtree gains the `ignore_errors` keyword.
+#[test]
+fn fs_rmtree_ignore_errors_keyword() {
+    assert_ok(&prog(
+        r#"    fs.rmtree("x")
+    fs.rmtree("x", True)
+    fs.rmtree("x", ignore_errors=True)
+    fs.rmtree(ignore_errors=False, path="x")"#,
+    ));
+    for (call, code) in [
+        (r#"fs.rmtree()"#, "ZAP4025"),
+        (r#"fs.rmtree("x", "y")"#, "ZAP4021"),
+        (r#"fs.rmtree("x", ignore_errors=1)"#, "ZAP4022"),
+        (r#"fs.rmtree("x", True, False)"#, "ZAP4025"),
+        (r#"fs.rmtree("x", bogus=True)"#, "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
+// #2021: copy / copyfile / copy2 / move / copytree return the destination path
+// (str); copymode / copystat return unit; all take two positional path args.
+#[test]
+fn fs_copy_variants_arity_and_return_type() {
+    assert_ok(&prog(
+        r#"    str a = fs.copy("x", "y")
+    str b = fs.copyfile("x", "y")
+    str c = fs.copy2("x", "y")
+    str d = fs.move("x", "y")
+    str e = fs.copytree("x", "y")
+    fs.copymode("x", "y")
+    fs.copystat("x", "y")"#,
+    ));
+    for (call, code) in [
+        (r#"int64 n = fs.copy("x", "y")"#, "ZAP4001"),
+        (r#"int64 n = fs.move("x", "y")"#, "ZAP4001"),
+        (r#"int64 n = fs.copytree("x", "y")"#, "ZAP4001"),
+        (r#"fs.copyfile("x")"#, "ZAP4025"),
+        (r#"fs.copy2("x", "y", "z")"#, "ZAP4025"),
+        (r#"fs.copymode("x")"#, "ZAP4025"),
+        (r#"fs.copystat("x", "y", "z")"#, "ZAP4025"),
+    ] {
+        assert_code(&prog(&format!("    {call}")), code);
+    }
+}
+
 #[test]
 fn fs_walk_options_and_root_types() {
     assert_ok(&prog(

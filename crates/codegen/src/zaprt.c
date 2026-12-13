@@ -1250,6 +1250,22 @@ enum {
     ZAP_EXC_SSL_WANT_READ_ERROR = 44,
     ZAP_EXC_SSL_WANT_WRITE_ERROR = 45,
     ZAP_EXC_GZIP_BAD_FILE = 46,
+    /* The `shutil` copy error leaves (zaplang-io/zap#2016, epic #2011),
+     * decisions/stdlib/2016-fs-copy-data-safety.md. Module-qualified in source
+     * as `fs.SameFileError` / `fs.SpecialFileError`, mirroring CPython's
+     * `shutil.SameFileError` / `shutil.SpecialFileError`. Both ⊂ `OSError`
+     * (CPython: `shutil.SameFileError` ⊂ `OSError`, `shutil.SpecialFileError` ⊂
+     * `OSError`), so `except OSError` / `except Exception` still catch a copy
+     * failure while the leaf selects just the same-file or special-file case.
+     * `SameFileError` is raised when `fs.copy` / `fs.copytree` would copy a file
+     * onto itself (same device+inode, through any spelling — relative/absolute,
+     * hard link or symlink); `SpecialFileError` when a source or destination is a
+     * named pipe, socket or device node that `copy` must not stream. Carry the
+     * `filename` / `filename2` slots (the two paths) like the errno subtree, but
+     * no `errno` (there is no failing syscall). Raised by `zap_fs_same_file_fail`
+     * / `zap_fs_special_file_fail`. */
+    ZAP_EXC_SAME_FILE_ERROR = 47,
+    ZAP_EXC_SPECIAL_FILE_ERROR = 48,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1394,6 +1410,9 @@ static int64_t zap_exception_parent(int64_t type_id) {
     /* #2014: tls.SSLError is a direct child of OSError (CPython ssl model). */
     case ZAP_EXC_SSL_ERROR:
     case ZAP_EXC_ITIMER_ERROR: case ZAP_EXC_GZIP_BAD_FILE:
+    /* #2016: the shutil copy error leaves are direct children of OSError
+     * (CPython shutil.SameFileError / SpecialFileError ⊂ OSError). */
+    case ZAP_EXC_SAME_FILE_ERROR: case ZAP_EXC_SPECIAL_FILE_ERROR:
         return ZAP_EXC_OS_ERROR;
     /* #2014/#2026: the TLS error leaves all sit under tls.SSLError. */
     case ZAP_EXC_SSL_CERT_VERIFICATION_ERROR: case ZAP_EXC_SSL_EOF_ERROR:

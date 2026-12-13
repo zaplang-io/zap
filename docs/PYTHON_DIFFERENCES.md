@@ -1184,6 +1184,28 @@ differs in a few places:
 - **No `encoding=` parameter.** Zap `str` is UTF-8; the codec is fixed. `errors=`
   (`"strict"` / `"replace"` / `"ignore"`) is supported on the decoders.
 
+### `fs` (`shutil`) copy / move / remove (epic #2011; #2016, #2018, #2021, #2023)
+
+`fs.copy` / `fs.copyfile` / `fs.copy2` / `fs.copymode` / `fs.copystat` /
+`fs.move` / `fs.copytree` / `fs.rmtree` match `shutil` for destinations, return
+values, metadata, same-file / special-file refusal and symlink-safe removal
+(decisions/stdlib/2016, 2018, 2021, 2023). Remaining differences:
+
+- **`copytree(..., copy_function=)` and `ignore=` / `ignore_patterns` are not
+  provided.** They take a first-class function value, which the module seam
+  cannot yet thread; filed as a follow-up. `symlinks`,
+  `ignore_dangling_symlinks` and `dirs_exist_ok` are supported.
+- **`rmtree(..., onexc=)` is not provided** for the same reason; `ignore_errors`
+  is supported.
+- **`copytree` raises a single aggregated `OSError`** listing every entry it
+  could not copy, rather than a `shutil.Error` carrying a structured list of
+  `(src, dst, why)` triples. The list form is deferred.
+- **The `SpecialFileError` (fifo / socket / device) refusal is a runtime guard**
+  that cannot be exercised from a golden (there is no `mkfifo` in the surface);
+  `fs.SameFileError` / `fs.SpecialFileError` are spelled module-qualified, like
+  CPython's `shutil.SameFileError` / `shutil.SpecialFileError`, and are `⊂
+  OSError`.
+
 ---
 
 ## Parity backlog

@@ -1,0 +1,14 @@
+== case: ignore_errors_missing ==
+ignored
+== case: rejects_file ==
+notadir
+True
+== case: rejects_symlink ==
+oserror
+True
+True
+== case: removes_tree ==
+False
+== case: symlink_inside_not_followed ==
+False
+True

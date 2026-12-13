@@ -699,8 +699,16 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("fs", "rename", &["src", "dst"]),
     ("fs", "move", &["src", "dst"]),
     ("fs", "copy", &["src", "dst"]),
+    // shutil copy variants (#2021): copyfile (contents only), copy2 (mode +
+    // times), copymode / copystat (metadata only). All positional (src, dst).
+    ("fs", "copyfile", &["src", "dst"]),
+    ("fs", "copy2", &["src", "dst"]),
+    ("fs", "copymode", &["src", "dst"]),
+    ("fs", "copystat", &["src", "dst"]),
     ("fs", "makedirs", &["path", "mode", "exist_ok"]),
-    ("fs", "rmtree", &["path"]),
+    // rmtree's `ignore_errors` is an optional trailing bool kwarg (#2023); it
+    // carries a SeamDefault::Bool(false) below for a keyword-with-a-hole call.
+    ("fs", "rmtree", &["path", "ignore_errors"]),
     ("fs", "read_bytes", &["path"]),
     ("fs", "write_bytes", &["path", "data"]),
     ("fs", "append", &["path", "data"]),
@@ -709,7 +717,20 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("fs", "open_reader", &["path"]),
     ("fs", "scandir", &["path"]),
     ("fs", "walk", &["root", "topdown", "followlinks"]),
-    ("fs", "copytree", &["src", "dst"]),
+    // copytree's three trailing bool kwargs (#2021), each with a
+    // SeamDefault::Bool(false) below so an interior hole (e.g.
+    // `fs.copytree(a, b, dirs_exist_ok=True)`) fills by name.
+    (
+        "fs",
+        "copytree",
+        &[
+            "src",
+            "dst",
+            "symlinks",
+            "ignore_dangling_symlinks",
+            "dirs_exist_ok",
+        ],
+    ),
     // Path matching (#1033, D-0216).
     ("fs", "fnmatch", &["name", "pattern"]),
     ("fs", "glob", &["root", "pattern"]),
@@ -1737,6 +1758,18 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("fs", "temp_file", "suffix", SeamDefault::Str("")),
     ("fs", "temp_file", "dir", SeamDefault::Str("")),
     ("fs", "temp_file", "delete", SeamDefault::Bool(true)),
+    // rmtree / copytree (#2023 / #2021): optional trailing bool kwargs, each
+    // defaulting to False so an interior hole (e.g. a `dirs_exist_ok=True` that
+    // skips `symlinks` / `ignore_dangling_symlinks`) fills by name.
+    ("fs", "rmtree", "ignore_errors", SeamDefault::Bool(false)),
+    ("fs", "copytree", "symlinks", SeamDefault::Bool(false)),
+    (
+        "fs",
+        "copytree",
+        "ignore_dangling_symlinks",
+        SeamDefault::Bool(false),
+    ),
+    ("fs", "copytree", "dirs_exist_ok", SeamDefault::Bool(false)),
     // `http` client verbs: `headers` sits before the trailing `timeout` (#986),
     // so it must default when a caller supplies only `timeout`.
     ("http", "get", "headers", SeamDefault::EmptyDict),

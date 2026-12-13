@@ -67,11 +67,24 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             walk_type()
         }
-        // fs.copytree(src, dst) -> unit: recursive directory copy (shutil.copytree,
-        // merging into an existing dst). Reuses the #968 file-copy primitives.
+        // fs.copytree(src, dst, symlinks=False, ignore_dangling_symlinks=False,
+        // dirs_exist_ok=False) -> str (the destination path) — recursive directory
+        // copy (shutil.copytree, #2021). A file source raises NotADirectoryError;
+        // missing parents of dst are created; an existing dst raises
+        // FileExistsError unless dirs_exist_ok. The callable `ignore` /
+        // `copy_function` keywords of CPython are not provided (recorded in
+        // docs/PYTHON_DIFFERENCES.md); data-safety fixes are #2016, metadata #2018.
         "copytree" => {
-            expect_argc(checker, "fs", method, args, 2, span);
-            Ty::Unit
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                2,
+                &[Ty::Str, Ty::Str, Ty::Bool, Ty::Bool, Ty::Bool],
+                span,
+            );
+            Ty::Str
         }
         // Path matching (#1033, D-0216).
         // fs.fnmatch(name, pattern) -> bool: shell-glob string match.
@@ -145,8 +158,22 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "fs", method, args, 1, span);
             Ty::Int64
         }
-        // Mutation (unit-returning).
-        "rename" | "move" | "copy" => {
+        // Mutation. `rename` is unit-returning; `copy` / `copyfile` / `copy2` /
+        // `move` return the DESTINATION path (shutil parity, #2021). When `dst`
+        // is an existing directory, `copy` / `copy2` / `move` place the file
+        // inside it as `dst/basename(src)`. `copy` preserves permission bits,
+        // `copy2` also timestamps (#2018); `copyfile` copies contents only.
+        "rename" => {
+            expect_argc(checker, "fs", method, args, 2, span);
+            Ty::Unit
+        }
+        "move" | "copy" | "copyfile" | "copy2" => {
+            expect_argc(checker, "fs", method, args, 2, span);
+            Ty::Str
+        }
+        // copymode / copystat (shutil): copy the permission bits (and, for
+        // copystat, the access/modification timestamps) of src onto dst.
+        "copymode" | "copystat" => {
             expect_argc(checker, "fs", method, args, 2, span);
             Ty::Unit
         }
@@ -162,8 +189,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Ty::Unit
         }
+        // fs.rmtree(path, ignore_errors=False) -> unit (shutil.rmtree, #2023). A
+        // non-directory or a symlink argument raises and removes nothing; the
+        // traversal never follows a symlink/junction out of the tree.
         "rmtree" => {
-            expect_argc(checker, "fs", method, args, 1, span);
+            expect_typed_args(checker, "fs", method, args, 1, &[Ty::Str, Ty::Bool], span);
             Ty::Unit
         }
         // Binary I/O.
