@@ -1786,6 +1786,34 @@ fn sys_getpass_keyword_and_unknown() {
 }
 
 #[test]
+fn sys_getpass_distinguishes_an_omitted_prompt_from_an_invalid_value() {
+    assert_ok(&prog(
+        "    sys.getpass()\n    sys.getpass(\"\")\n    sys.getpass(prompt=\"Password: \")\n",
+    ));
+    for value in ["None", "1", "True", "b\"x\"", "optional", "[\"x\"]"] {
+        let locals = "    Optional[str] optional = None\n";
+        assert_code(
+            &prog(&format!("{locals}    sys.getpass({value})\n")),
+            "ZAP4021",
+        );
+        assert_code(
+            &prog(&format!("{locals}    sys.getpass(prompt={value})\n")),
+            "ZAP4022",
+        );
+    }
+    assert_code(
+        "def f(pyobject prompt):\n    sys.getpass(prompt)\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f(pyobject prompt):\n    sys.getpass(prompt=prompt)\n",
+        "ZAP4022",
+    );
+    assert_code(&prog("    sys.getpass(\"a\", \"b\")"), "ZAP4025");
+    assert_code(&prog("    sys.getpass(\"a\", prompt=\"b\")"), "ZAP4023");
+}
+
+#[test]
 fn io_isatty_keyword_and_unknown() {
     // #1685: io.isatty(fd) binds `fd` by name and rejects an unknown keyword.
     assert_ok(&prog("    auto b = io.isatty(fd=1)\n"));

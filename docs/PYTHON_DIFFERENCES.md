@@ -1221,6 +1221,7 @@ their OS stack limit. Zap omits Python's `RecursionError`,
   a non-terminal stdin. Otherwise it mirrors `getpass.getpass`: a `"Password: "`
   default prompt written to stderr, echo suppressed and restored around the
   read, and an `EOFError` at end-of-input (where Zap's `input()` also raises).
+  An explicit prompt requires `str`. Omit the parameter to use the default.
 
 ### `url` (`urllib.parse`) (epic #1969, decisions/stdlib/1964-url-python-parity-additions.md)
 
