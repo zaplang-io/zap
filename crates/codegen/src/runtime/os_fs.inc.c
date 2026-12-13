@@ -52,6 +52,7 @@
 #endif
 #if defined(__APPLE__)
 #include <crt_externs.h> /* _NSGetArgc / _NSGetArgv */
+#include <mach-o/dyld.h> /* _NSGetExecutablePath */
 #endif
 #if defined(ZAP_PLATFORM_WINDOWS)
 #include <shellapi.h>  /* CommandLineToArgvW */
@@ -753,6 +754,54 @@ void *zap_sys_platform(void) {
 #else
     return zap_str_new("unknown", 7);
 #endif
+}
+
+/* The OS image path is independent of argv[0] and the current directory. */
+void *zap_sys_executable(void) {
+    const char *op = "sys.executable";
+#if defined(ZAP_PLATFORM_WINDOWS)
+    for (DWORD cap = 256; cap <= 32768; cap *= 2) {
+        wchar_t *path = (wchar_t *)zap_buf((int64_t)cap * sizeof(*path));
+        DWORD n = GetModuleFileNameW(NULL, path, cap);
+        if (n == 0) {
+            zap_sys_fail_errno(op, zap_win_path_errno(GetLastError()));
+        }
+        if (n < cap) {
+            return zap_win_env_utf8(path, (int)n);
+        }
+    }
+    zap_sys_fail_errno(op, ENAMETOOLONG);
+#elif defined(__APPLE__)
+    uint32_t cap = 0;
+    (void)_NSGetExecutablePath(NULL, &cap);
+    char *path = (char *)zap_buf(cap);
+    if (_NSGetExecutablePath(path, &cap) != 0) {
+        zap_sys_fail_errno(op, ENAMETOOLONG);
+    }
+    char *resolved = realpath(path, NULL);
+    if (!resolved) {
+        zap_sys_fail_errno(op, errno);
+    }
+    void *text = zap_utf8_decode_replace((const unsigned char *)resolved,
+                                         (int64_t)strlen(resolved));
+    free(resolved);
+    return text;
+#elif defined(__linux__)
+    for (size_t cap = 256; cap <= 1024 * 1024; cap *= 2) {
+        char *path = (char *)zap_buf((int64_t)cap);
+        ssize_t n = readlink("/proc/self/exe", path, cap);
+        if (n < 0) {
+            zap_sys_fail_errno(op, errno);
+        }
+        if ((size_t)n < cap) {
+            return zap_utf8_decode_replace((const unsigned char *)path, (int64_t)n);
+        }
+    }
+    zap_sys_fail_errno(op, ENAMETOOLONG);
+#else
+    zap_sys_fail_errno(op, ENOSYS);
+#endif
+    return NULL;
 }
 
 /* --- io: fd-based file I/O -------------------------------------------------- */

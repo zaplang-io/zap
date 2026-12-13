@@ -1153,6 +1153,21 @@ process descriptors. Use `print(file=fd)` to select a destination or pass a
 standard output handle to `sys.write` and `sys.flush`. Zap omits Python's
 stream reassignment and `sys.__stdin__`, `sys.__stdout__`, and `sys.__stderr__`.
 
+### System constants and executable (#1895)
+
+`sys.maxsize` is the maximum `int64`, `sys.maxunicode` is U+10FFFF, and
+`sys.byteorder` is the target's native byte order. `sys.version` is the Zap
+compiler's SemVer at build time. `sys.version_info` is a plain
+`(major, minor, micro, releaselevel, serial)` tuple. The release level for a
+stable compiler version is `"final"`; a Cargo `rc` maps to `"candidate"`.
+
+`sys.executable` is the absolute path of the process image. Under `zap run`
+it identifies the compiled binary, including a temporary binary when Zap
+chooses the output path. In the REPL it identifies the Zap toolchain process.
+An OS path lookup failure raises `OSError`. Zap omits Python's `hexversion`,
+`implementation`, `orig_argv`, `float_info`, `int_info`, and encoding
+queries.
+
 ### Standard input (#1891)
 
 `sys.stdin()`, `io.reader(0)`, `io.read(0, n)`, and `input()` share one

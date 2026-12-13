@@ -17,7 +17,9 @@ pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
 pub(crate) fn attribute(name: &str) -> Option<Ty> {
     Some(match name {
         "argv" => Ty::List(Box::new(Ty::Str)),
-        "platform" => Ty::Str,
+        "platform" | "byteorder" | "version" | "executable" => Ty::Str,
+        "maxsize" | "maxunicode" => Ty::Int64,
+        "version_info" => Ty::Tuple(vec![Ty::Int64, Ty::Int64, Ty::Int64, Ty::Str, Ty::Int64]),
         "stdin" | "stdout" | "stderr" => Ty::Bytes,
         _ => return None,
     })

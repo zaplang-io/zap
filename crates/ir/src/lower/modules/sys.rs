@@ -15,15 +15,58 @@ pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
 };
 
 fn attribute(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
-    let (symbol, ty) = match name {
-        "argv" => ("zap_sys_argv", Ty::List(Elem::Ptr)),
-        "platform" => ("zap_sys_platform", Ty::Ptr),
-        "stdin" => ("zap_sys_stdin", Ty::Bytes),
-        "stdout" => ("zap_sys_stdout", Ty::Bytes),
-        "stderr" => ("zap_sys_stderr", Ty::Bytes),
+    Some(match name {
+        "maxsize" => (lowerer.iconst(Ty::I64, i64::MAX), Ty::I64),
+        "maxunicode" => (lowerer.iconst(Ty::I64, 0x10ffff), Ty::I64),
+        "byteorder" => {
+            let order = if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            };
+            (lowerer.strconst(order), Ty::Ptr)
+        }
+        "version" => (lowerer.strconst(zapc_syntax::VERSION), Ty::Ptr),
+        "version_info" => version_info(lowerer),
+        "argv" => call_ret(lowerer, "zap_sys_argv", vec![], Ty::List(Elem::Ptr), false),
+        "platform" => call_ret(lowerer, "zap_sys_platform", vec![], Ty::Ptr, false),
+        "executable" => call_ret(lowerer, "zap_sys_executable", vec![], Ty::Ptr, true),
+        "stdin" => call_ret(lowerer, "zap_sys_stdin", vec![], Ty::Bytes, false),
+        "stdout" => call_ret(lowerer, "zap_sys_stdout", vec![], Ty::Bytes, false),
+        "stderr" => call_ret(lowerer, "zap_sys_stderr", vec![], Ty::Bytes, false),
         _ => return None,
-    };
-    Some(call_ret(lowerer, symbol, vec![], ty, false))
+    })
+}
+
+fn version_info(lowerer: &mut FnLower) -> (Value, Ty) {
+    let version = zapc_syntax::VERSION.split('+').next().unwrap();
+    let (core, pre) = version.split_once('-').unwrap_or((version, "final"));
+    let (level, serial) = pre.split_once('.').unwrap_or((pre, "0"));
+    let level = if level == "rc" { "candidate" } else { level };
+    let mut fields = core
+        .split('.')
+        .map(|digits| lowerer.iconst(Ty::I64, digits.parse().expect("Cargo version component")))
+        .collect::<Vec<_>>();
+    fields.push(lowerer.strconst(level));
+    fields.push(lowerer.iconst(Ty::I64, serial.parse().unwrap_or(0)));
+    let sid =
+        lowerer
+            .ctx
+            .tuples
+            .borrow_mut()
+            .intern(vec![Ty::I64, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64]);
+    let ty = Ty::Struct(sid);
+    let dest = lowerer.new_value(ty);
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in fields.into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, ty)
 }
 
 fn lower(

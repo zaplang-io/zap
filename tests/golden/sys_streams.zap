@@ -9,6 +9,11 @@ import io
 import gc
 
 
+const int64 MAX_INDEX = sys.maxsize
+
+def get_max_index(int64 limit = sys.maxsize) -> int64:
+    return limit
+
 def main():
     list[bytes] streams = [sys.stdout(), sys.stderr()]
     gc.collect()
@@ -39,3 +44,14 @@ def main():
     assert io.readn(system.stdin, 0) == ""
     assert sys.write(system.stdout, b"") == 0
     sys.flush(system.stderr)
+    assert MAX_INDEX == 9223372036854775807
+    assert get_max_index() == MAX_INDEX
+    assert sys.maxunicode == 1114111
+    assert sys.byteorder == "little" or sys.byteorder == "big"
+    assert len(sys.version) > 0
+    auto release = sys.version_info
+    assert release[0] >= 0 and release[1] >= 0 and release[2] >= 0
+    assert len(release[3]) > 0 and release[4] >= 0
+    assert len(sys.executable) > 0
+    list[int64] limits = [sys.maxsize for i in range(2)]
+    assert limits[0] == MAX_INDEX and limits[1] == MAX_INDEX

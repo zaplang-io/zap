@@ -444,6 +444,43 @@ fn run_forwards_native_arguments_and_uses_the_source_as_argv_zero() {
 
 #[cfg(feature = "codegen")]
 #[test]
+fn sys_executable_identifies_the_image_and_version_identifies_the_compiler() {
+    let dir = scratch("sys_executable");
+    let source = dir.join("identity.zap");
+    let exe = dir.join(if cfg!(windows) {
+        "identity.exe"
+    } else {
+        "identity"
+    });
+    std::fs::write(
+        &source,
+        "import sys\ndef main():\n    print(sys.executable)\n    print(sys.argv[0])\n    print(sys.version)\n",
+    )
+    .unwrap();
+    let output = zap()
+        .arg("run")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = String::from_utf8(output.stdout).unwrap();
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "{out}");
+    let image = Path::new(lines[0]);
+    assert!(image.is_absolute(), "{image:?}");
+    assert_eq!(image.canonicalize().unwrap(), exe.canonicalize().unwrap());
+    assert_eq!(Path::new(lines[1]), source);
+    assert_eq!(lines[2], env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(feature = "codegen")]
+#[test]
 fn build_produces_a_runnable_binary() {
     let dir = scratch("build");
     let exe = dir.join("hello");
