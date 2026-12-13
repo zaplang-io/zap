@@ -6823,6 +6823,14 @@ static uintptr_t zap_native_stack_bottom(void) {
     return (uintptr_t)pthread_get_stackaddr_np(pthread_self()) -
            pthread_get_stacksize_np(pthread_self());
 #elif defined(__linux__)
+    /* `pthread_getattr_np` is a glibc extension whose header declaration is gated
+     * behind `_GNU_SOURCE`, which this runtime deliberately does not define (see
+     * the local `struct ucred` / `memmem` notes in net_http.inc.c). The symbol is
+     * in libc regardless, so declare it locally rather than enabling `_GNU_SOURCE`
+     * for the whole TU. Without a prototype the call is left implicit: clang
+     * rejects that as a hard error on the LTO bitcode path, and an assumed `int`
+     * return corrupts the result on LP64, yielding a bogus stack floor. */
+    extern int pthread_getattr_np(pthread_t, pthread_attr_t *);
     pthread_attr_t attrs;
     if (pthread_getattr_np(pthread_self(), &attrs) == 0) {
         void *base = NULL;
