@@ -420,6 +420,10 @@ struct StructCtx {
     /// layout is defined and accessed only in the runtime.
     hash_ctx_sid: u32,
     scoped_hash_ctx_sid: u32,
+    /// Nominal reference type for the `hmac` module's OpenSSL-backed streaming
+    /// HMAC context handle (#1947). Opaque, like the hash contexts; its payload
+    /// is an OpenSSL `EVP_MAC_CTX*` freed by a GC finalizer.
+    hmac_evp_ctx_sid: u32,
     random_generator_sid: u32,
     random_state_sid: u32,
     random_instance_sid: u32,
@@ -1479,6 +1483,8 @@ pub fn lower_module_opts_with_types_located(
     names.push("$crypto_hash".to_string());
     let scoped_hash_ctx_sid = names.len() as u32;
     names.push("$crypto_scoped_hash".to_string());
+    let hmac_evp_ctx_sid = names.len() as u32;
+    names.push("$crypto_hmac_evp".to_string());
     let random_generator_sid = names.len() as u32;
     names.push("$random_generator".to_string());
     let random_state_sid = names.len() as u32;
@@ -2166,6 +2172,7 @@ pub fn lower_module_opts_with_types_located(
         type_sid,
         hash_ctx_sid,
         scoped_hash_ctx_sid,
+        hmac_evp_ctx_sid,
         random_generator_sid,
         random_state_sid,
         random_instance_sid,
@@ -11402,6 +11409,9 @@ impl<'a> FnLower<'a> {
                 {
                     return modules::crypto::lower_hash_attr(self, bv, bty, name);
                 }
+                if bty == Ty::Struct(self.ctx.hmac_evp_ctx_sid) {
+                    return modules::hmac::lower_hmac_attr(self, bv, name);
+                }
                 if bty == Ty::Struct(self.ctx.type_sid) && name == "name" {
                     let desc = self.type_handle_desc(bv);
                     let d = self.new_value(Ty::Ptr);
@@ -13750,6 +13760,9 @@ impl<'a> FnLower<'a> {
                 || bty == Ty::Struct(self.ctx.scoped_hash_ctx_sid)
             {
                 return modules::crypto::lower_hash_method(self, recv, bty, name, args);
+            }
+            if bty == Ty::Struct(self.ctx.hmac_evp_ctx_sid) {
+                return modules::hmac::lower_hmac_method(self, recv, name, args);
             }
             if bty == Ty::Struct(self.ctx.random_instance_sid)
                 || bty == Ty::Struct(self.ctx.random_system_sid)
@@ -23626,6 +23639,10 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "zlib.error" => 31,
         // #2139: `linalg.LinAlgError` ⊂ ValueError (numpy.linalg.LinAlgError).
         "linalg.LinAlgError" => 32,
+        // #1950: `crypto.InvalidTag` ⊂ ValueError (AEAD authentication failure,
+        // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
+        // zap_exception_parent.
+        "crypto.InvalidTag" => 49,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

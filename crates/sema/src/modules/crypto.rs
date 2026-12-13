@@ -713,11 +713,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // bad parameter (n not a power of two > 1, non-positive r/p/dklen) or a
         // derivation failure.
         "scrypt" => {
-            if args.len() != 5 && args.len() != 6 {
+            if !(5..=7).contains(&args.len()) {
                 checker.error(
                     ErrorCode::ZAP4025,
                     format!(
-                        "crypto.{method}(password, salt, n, r, p, dklen=64) takes 5 or 6 arguments, found {}",
+                        "crypto.{method}(password, salt, n, r, p, dklen=64, maxmem=0) takes 5 to 7 arguments, found {}",
                         args.len()
                     ),
                     span,
@@ -731,13 +731,75 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_int(checker, method, &args[2]);
                 expect_int(checker, method, &args[3]);
                 expect_int(checker, method, &args[4]);
-                // `dklen=None` means "use the default" (#1946).
+                // `dklen=None` means "use the default" (#1946); `maxmem=None`
+                // means "use OpenSSL's default cap" (#1949).
                 if let Some(dklen) = args.get(5) {
                     if !is_none_literal(dklen) {
                         expect_int(checker, method, dklen);
                     }
                 }
+                if let Some(maxmem) = args.get(6) {
+                    if !is_none_literal(maxmem) {
+                        expect_int(checker, method, maxmem);
+                    }
+                }
             }
+            Some(Ty::Bytes)
+        }
+        // crypto.hkdf_expand(hash_name, prk, length, info="") -> bytes (#1949,
+        // RFC 5869 expand-only, mirroring `cryptography`'s HKDFExpand). hash_name
+        // is a str; prk/info are str|bytes (info optional); length is an int.
+        // The runtime raises ValueError on a bad length / unknown hash_name.
+        "hkdf_expand" => {
+            if !(3..=4).contains(&args.len()) {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.{method}(hash_name, prk, length, info=\"\") takes 3 or 4 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+                expect_data(checker, method, &args[1]);
+                expect_int(checker, method, &args[2]);
+                if let Some(info) = args.get(3) {
+                    if !is_none_literal(info) {
+                        expect_data(checker, method, info);
+                    }
+                }
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.aesgcm_generate_key(bit_length) -> bytes (#1950): a fresh
+        // 128/192/256-bit AES key from the OS CSPRNG (cryptography
+        // AESGCM.generate_key). Runtime raises ValueError on a bad bit_length.
+        "aesgcm_generate_key" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.aesgcm_generate_key(bit_length) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_int(checker, method, &args[0]);
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.chacha20poly1305_generate_key() -> bytes (#1950): a fresh 32-byte
+        // key from the OS CSPRNG (cryptography ChaCha20Poly1305.generate_key).
+        "chacha20poly1305_generate_key" => {
+            expect_argc(checker, "crypto", method, args, 0, span);
             Some(Ty::Bytes)
         }
         // AEAD symmetric encryption (#772, D-0135): AES-256-GCM and

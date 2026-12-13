@@ -1179,3 +1179,75 @@ int64_t zap_crypto_list_index(void *l) {
     return zap_crypto_randbelow(list->len);
 }
 
+/* A uniformly random valid index into a sequence of length `len`, drawn from
+ * the OS CSPRNG (backs secrets.choice, #1948). Unlike crypto.choice's
+ * zap_crypto_list_index (which raises ValueError, D-0133), an empty sequence
+ * raises IndexError, matching Python's secrets.choice. */
+int64_t zap_crypto_choice_index(int64_t len) {
+    if (len <= 0) {
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR,
+                        zap_str_new("secrets.choice from an empty sequence",
+                                    sizeof("secrets.choice from an empty sequence") - 1));
+    }
+    return zap_crypto_randbelow(len);
+}
+
+/* secrets.randbits(k) -> int (#1948): a non-negative integer with `k` random
+ * bits, drawn from the OS CSPRNG. Mirrors random.getrandbits
+ * (zap_random_getrandbits) but sources the cryptographic CSPRNG instead of the
+ * Mersenne-Twister RNG, and returns an arbitrary-precision bigint so `k` may be
+ * far larger than 64. `k < 0` raises ValueError; `k == 0` returns 0. */
+void *zap_crypto_randbits(int64_t k) {
+    if (k < 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("secrets.randbits: k must be non-negative",
+                                    sizeof("secrets.randbits: k must be non-negative") - 1));
+    }
+    if (k == 0) {
+        return zap_big_make(0, NULL, 0);
+    }
+    uint64_t n = UINT64_C(1) + ((uint64_t)k - UINT64_C(1)) / 32;
+    if (n > UINT32_MAX || n > (SIZE_MAX - sizeof(ZapBigInt)) / sizeof(uint32_t)) {
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR,
+                        zap_str_new("secrets.randbits: k is too large",
+                                    sizeof("secrets.randbits: k is too large") - 1));
+    }
+    uint32_t *limbs = (uint32_t *)zap_buf((int64_t)(n * sizeof(uint32_t)));
+    zap_crypto_fill_random((uint8_t *)limbs, (size_t)(n * sizeof(uint32_t)));
+    /* Mask the most-significant limb down to the leftover high bits so the result
+     * has exactly `k` bits of entropy (and never exceeds 2**k - 1). */
+    int rem = (int)((uint64_t)k % 32);
+    if (rem != 0) {
+        limbs[n - 1] &= (uint32_t)((UINT32_C(1) << rem) - 1);
+    }
+    /* zap_big_make strips any high zero limbs (e.g. when the top limb drew 0). */
+    return zap_big_make(1, limbs, (uint32_t)n);
+}
+
+/* secrets.randbelow(n) -> int (#1948): a uniformly random integer in [0, n),
+ * drawn from the OS CSPRNG with rejection sampling (Python's _randbelow). Unlike
+ * crypto.randbelow (int64 bound), the bound is an arbitrary-precision bigint, so
+ * `secrets.randbelow(10**30)` is exact. `n <= 0` raises ValueError. */
+void *zap_crypto_randbelow_big(void *bound) {
+    const ZapBigInt *nb = (const ZapBigInt *)bound;
+    if (nb->sign <= 0) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new("secrets.randbelow: n must be positive",
+                                    sizeof("secrets.randbelow: n must be positive") - 1));
+    }
+    /* bit_length(nb): full limbs below the top, plus the bits in the top limb. */
+    uint32_t top = nb->limb[nb->n - 1];
+    int topbits = 0;
+    while (top) {
+        topbits++;
+        top >>= 1;
+    }
+    int64_t bits = 32 * (int64_t)(nb->n - 1) + topbits;
+    for (;;) {
+        void *r = zap_crypto_randbits(bits);
+        if (zap_bigint_cmp(r, bound) < 0) {
+            return r;
+        }
+    }
+}
+

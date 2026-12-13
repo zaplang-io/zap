@@ -508,13 +508,22 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     (
         "crypto",
         "scrypt",
-        &["password", "salt", "n", "r", "p", "dklen"],
+        &["password", "salt", "n", "r", "p", "dklen", "maxmem"],
     ),
     (
         "crypto",
         "hkdf",
         &["hash_name", "ikm", "length", "salt", "info"],
     ),
+    // HKDF expand-only (#1949): `info` is the trailing optional.
+    (
+        "crypto",
+        "hkdf_expand",
+        &["hash_name", "prk", "length", "info"],
+    ),
+    // AEAD key generation (#1950).
+    ("crypto", "aesgcm_generate_key", &["bit_length"]),
+    ("crypto", "chacha20poly1305_generate_key", &[]),
     ("crypto", "constant_time_eq", &["a", "b"]),
     (
         "crypto",
@@ -545,6 +554,25 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "hmac_update", &["h", "data"]),
     ("crypto", "hmac_hexdigest", &["h"]),
     ("crypto", "hmac_digest", &["h"]),
+    // ---- the `hmac` module (#1947): Python-parity surface. `hmac.new(key,
+    // msg=None, digestmod)` keeps Python's argument order; `msg` is an interior
+    // optional (SeamDefault::Str("") below) so `hmac.new(key, digestmod="...")`
+    // binds with an empty initial message. `digestmod` has no default — an
+    // omitted digestmod is rejected by the checker (Python requires it). The
+    // handle methods are the `Hmac` pseudo-type rows (like `Hash`). ----
+    ("hmac", "new", &["key", "msg", "digestmod"]),
+    ("hmac", "digest", &["key", "msg", "digest"]),
+    ("hmac", "compare_digest", &["a", "b"]),
+    ("Hmac", "update", &["data"]),
+    // ---- the `secrets` module (#1948): Python names. `token_*` take an
+    // optional `nbytes` (SeamDefault::None → the 32-byte default); `randbelow`'s
+    // parameter is Python's `exclusive_upper_bound`; `randbits` takes `k`. ----
+    ("secrets", "token_bytes", &["nbytes"]),
+    ("secrets", "token_hex", &["nbytes"]),
+    ("secrets", "token_urlsafe", &["nbytes"]),
+    ("secrets", "randbits", &["k"]),
+    ("secrets", "randbelow", &["exclusive_upper_bound"]),
+    ("secrets", "choice", &["seq"]),
     // ---- crypto (#1941): keyword-binding rows for the remaining functions.
     // Every one previously kept the positional-only path, so a keyword name was
     // silently discarded and arguments bound by position — a swap of two
@@ -1495,6 +1523,14 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    // hmac.new(key, msg=None, digestmod) (#1947): `msg` is an interior optional,
+    // so `hmac.new(key, digestmod="sha256")` fills it with an empty initial
+    // message (equivalent to Python's msg=None — no bytes fed at construction).
+    ("hmac", "new", "msg", SeamDefault::Str("")),
+    // crypto.scrypt(..., dklen=64, maxmem=0) (#1949): `dklen` became an interior
+    // optional when `maxmem` was appended, so `crypto.scrypt(pw, s, n, r, p,
+    // maxmem=...)` fills `dklen` with its 64-byte default.
+    ("crypto", "scrypt", "dklen", SeamDefault::Int("64")),
     // net (#2000): optional trailing keywords default when omitted so the
     // per-method checker always reads the full positional list. `recv`'s `peek`
     // (#1991) and `connect`'s `timeout_ms` (#1984).

@@ -80,7 +80,10 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_ed25519_sign"
         | "zap_crypto_pbkdf2_hmac"
         | "zap_crypto_hkdf"
+        | "zap_crypto_hkdf_expand"
         | "zap_crypto_scrypt"
+        | "zap_crypto_aesgcm_generate_key"
+        | "zap_crypto_chacha20poly1305_generate_key"
         | "zap_crypto_aes256gcm_encrypt"
         | "zap_crypto_aes256gcm_decrypt"
         | "zap_crypto_chacha20poly1305_encrypt"
@@ -173,7 +176,10 @@ fn call_crypto(
             | "zap_crypto_key_is_private"
             | "zap_crypto_pbkdf2_hmac"
             | "zap_crypto_hkdf"
+            | "zap_crypto_hkdf_expand"
             | "zap_crypto_scrypt"
+            | "zap_crypto_aesgcm_generate_key"
+            | "zap_crypto_chacha20poly1305_generate_key"
             | "zap_crypto_aes256gcm_encrypt"
             | "zap_crypto_aes256gcm_decrypt"
             | "zap_crypto_chacha20poly1305_encrypt"
@@ -654,12 +660,15 @@ fn lower(
             let salt = lower_zapstr_data(lowerer, &args[2])?;
             let (iter_v, iter_t) = lowerer.expr(&args[3].value)?;
             let iterations = lowerer.coerce(iter_v, iter_t, Ty::I64);
-            // `dklen=None` (or omitted) → 0, the hash's native digest length.
+            // `dklen=None` (or omitted) → the i64::MIN sentinel, which the runtime
+            // reads as "the hash's native digest length" (#1949). An explicit 0 is
+            // a distinct value the runtime rejects with ValueError. The sentinel
+            // cannot collide with a real length (a byte count is never i64::MIN).
             let dklen = if args.len() == 5 && !is_none_arg(&args[4]) {
                 let (dk_v, dk_t) = lowerer.expr(&args[4].value)?;
                 lowerer.coerce(dk_v, dk_t, Ty::I64)
             } else {
-                lowerer.iconst(Ty::I64, 0)
+                lowerer.iconst(Ty::I64, i64::MIN)
             };
             Ok(Some(call_crypto(
                 lowerer,
@@ -671,9 +680,9 @@ fn lower(
         // D-0134). n/r/p coerce to i64; an omitted dklen becomes 64 (Python's
         // default). The runtime raises a catchable ValueError on bad parameters.
         "scrypt" => {
-            if args.len() != 5 && args.len() != 6 {
+            if !(5..=7).contains(&args.len()) {
                 return Err(err(
-                    "crypto.scrypt takes 5 or 6 arguments (password, salt, n, r, p, dklen=64)",
+                    "crypto.scrypt takes 5 to 7 arguments (password, salt, n, r, p, dklen=64, maxmem=0)",
                 ));
             }
             let password = lower_zapstr_data(lowerer, &args[0])?;
@@ -685,16 +694,79 @@ fn lower(
             let (p_v, p_t) = lowerer.expr(&args[4].value)?;
             let p = lowerer.coerce(p_v, p_t, Ty::I64);
             // `dklen=None` (or omitted) → 64, Python's default.
-            let dklen = if args.len() == 6 && !is_none_arg(&args[5]) {
+            let dklen = if args.len() >= 6 && !is_none_arg(&args[5]) {
                 let (dk_v, dk_t) = lowerer.expr(&args[5].value)?;
                 lowerer.coerce(dk_v, dk_t, Ty::I64)
             } else {
                 lowerer.iconst(Ty::I64, 64)
             };
+            // `maxmem=None` (or omitted) → 0, OpenSSL's default (~32 MiB) (#1949).
+            let maxmem = if args.len() == 7 && !is_none_arg(&args[6]) {
+                let (mm_v, mm_t) = lowerer.expr(&args[6].value)?;
+                lowerer.coerce(mm_v, mm_t, Ty::I64)
+            } else {
+                lowerer.iconst(Ty::I64, 0)
+            };
             Ok(Some(call_crypto(
                 lowerer,
                 "zap_crypto_scrypt",
-                vec![password, salt, n, r, p, dklen],
+                vec![password, salt, n, r, p, dklen, maxmem],
+            )?))
+        }
+        // crypto.hkdf_expand(hash_name, prk, length, info="") -> bytes (#1949,
+        // RFC 5869 expand). `length` coerces to i64; an omitted `info` defaults
+        // to the empty string. Runtime raises ValueError on bad length / hash.
+        "hkdf_expand" => {
+            if !(3..=4).contains(&args.len()) {
+                return Err(err(
+                    "crypto.hkdf_expand takes 3 or 4 arguments (hash_name, prk, length, info=\"\")",
+                ));
+            }
+            let name = lower_zapstr_data(lowerer, &args[0])?;
+            let prk = lower_zapstr_data(lowerer, &args[1])?;
+            let (len_v, len_t) = lowerer.expr(&args[2].value)?;
+            let length = lowerer.coerce(len_v, len_t, Ty::I64);
+            let info = if args.len() == 4 && !is_none_arg(&args[3]) {
+                lower_zapstr_data(lowerer, &args[3])?
+            } else {
+                let d = lowerer.new_value(Ty::Ptr);
+                lowerer.emit(Inst::StrConst {
+                    dest: d,
+                    bytes: Vec::new(),
+                });
+                d
+            };
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_hkdf_expand",
+                vec![name, prk, length, info],
+            )?))
+        }
+        // crypto.aesgcm_generate_key(bit_length) -> bytes (#1950): count coerces
+        // to i64; the runtime raises ValueError on a bad bit_length.
+        "aesgcm_generate_key" => {
+            if args.len() != 1 {
+                return Err(err("crypto.aesgcm_generate_key takes exactly one argument"));
+            }
+            let (v, vt) = lowerer.expr(&args[0].value)?;
+            let bits = lowerer.coerce(v, vt, Ty::I64);
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_aesgcm_generate_key",
+                vec![bits],
+            )?))
+        }
+        // crypto.chacha20poly1305_generate_key() -> bytes (#1950).
+        "chacha20poly1305_generate_key" => {
+            if !args.is_empty() {
+                return Err(err(
+                    "crypto.chacha20poly1305_generate_key takes no arguments",
+                ));
+            }
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_chacha20poly1305_generate_key",
+                vec![],
             )?))
         }
         // AEAD (#772, D-0135): <alg>_encrypt/_decrypt(key, nonce, data, aad="").

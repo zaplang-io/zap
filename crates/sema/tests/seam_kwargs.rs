@@ -6314,3 +6314,119 @@ fn os_path_getmtime_is_float() {
     // get*time return float64 (sub-second), not the whole-second fs.mtime int.
     assert_ok("import os\ndef f():\n    float64 t = os.path_getmtime(\"x\")\n");
 }
+
+// ---------------------------------------------------------------------------
+// crypto PR2 (#1947/#1948/#1949/#1950): the hmac and secrets modules, and the
+// new crypto KDF/AEAD functions, with their keyword surface.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hmac_new_and_digest_keyword_binding() {
+    // All positional, Python order (key, msg, digestmod).
+    assert_ok(&prog("    auto h = hmac.new(b\"k\", b\"m\", \"sha256\")\n"));
+    // msg is an interior optional: omit it and name digestmod.
+    assert_ok(&prog(
+        "    auto h = hmac.new(b\"k\", digestmod=\"sha256\")\n",
+    ));
+    // Fully reordered keywords land in the right slots.
+    assert_ok(&prog(
+        "    auto h = hmac.new(digestmod=\"sha256\", key=b\"k\", msg=b\"m\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = hmac.digest(key=b\"k\", msg=b\"m\", digest=\"sha256\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = hmac.digest(digest=\"sha256\", key=b\"k\", msg=b\"m\")\n",
+    ));
+}
+
+#[test]
+fn hmac_new_requires_digestmod() {
+    // Omitting digesthmod entirely is rejected (Python requires digestmod).
+    assert_code(&prog("    auto h = hmac.new(b\"k\")\n"), "ZAP4025");
+    assert_code(&prog("    auto h = hmac.new(b\"k\", b\"m\")\n"), "ZAP4025");
+}
+
+#[test]
+fn hmac_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto h = hmac.new(b\"k\", b\"m\", digestmd=\"sha256\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto d = hmac.digest(b\"k\", b\"m\", algo=\"sha256\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn hmac_compare_digest_rejects_mixed_types() {
+    assert_ok(&prog("    auto e = hmac.compare_digest(b\"a\", b\"a\")\n"));
+    assert_ok(&prog("    auto e = hmac.compare_digest(\"a\", \"a\")\n"));
+    // Mixed str / bytes is a TypeError in Python → ZAP4024 here.
+    assert_code(
+        &prog("    auto e = hmac.compare_digest(\"a\", b\"a\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto e = hmac.compare_digest(b\"a\", \"a\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn secrets_keyword_binding_and_optionals() {
+    assert_ok(&prog("    auto t = secrets.token_bytes()\n"));
+    assert_ok(&prog("    auto t = secrets.token_bytes(nbytes=16)\n"));
+    assert_ok(&prog("    auto t = secrets.token_hex()\n"));
+    assert_ok(&prog("    auto t = secrets.token_urlsafe(nbytes=8)\n"));
+    assert_ok(&prog("    auto r = secrets.randbits(k=8)\n"));
+    assert_ok(&prog(
+        "    auto r = secrets.randbelow(exclusive_upper_bound=10)\n",
+    ));
+    assert_ok(&prog("    auto c = secrets.choice(seq=[1, 2, 3])\n"));
+}
+
+#[test]
+fn secrets_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto t = secrets.token_bytes(nbyte=16)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto r = secrets.randbelow(bound=10)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_scrypt_maxmem_and_hkdf_expand_keywords() {
+    // maxmem is the new trailing optional (#1949).
+    assert_ok(&prog(
+        "    auto k = crypto.scrypt(password=\"pw\", salt=\"s\", n=16384, r=8, p=1, maxmem=0)\n",
+    ));
+    assert_ok(&prog(
+        "    auto k = crypto.scrypt(\"pw\", \"s\", 16384, 8, 1, 64, 268435456)\n",
+    ));
+    // hkdf_expand(hash_name, prk, length, info="").
+    assert_ok(&prog(
+        "    auto k = crypto.hkdf_expand(hash_name=\"sha256\", prk=\"p\", length=32)\n",
+    ));
+    assert_ok(&prog(
+        "    auto k = crypto.hkdf_expand(length=32, hash_name=\"sha256\", prk=\"p\", info=\"ctx\")\n",
+    ));
+}
+
+#[test]
+fn crypto_generate_key_keywords() {
+    assert_ok(&prog(
+        "    auto k = crypto.aesgcm_generate_key(bit_length=128)\n",
+    ));
+    assert_ok(&prog(
+        "    auto k = crypto.chacha20poly1305_generate_key()\n",
+    ));
+    assert_code(
+        &prog("    auto k = crypto.aesgcm_generate_key(bits=128)\n"),
+        "ZAP4023",
+    );
+}
