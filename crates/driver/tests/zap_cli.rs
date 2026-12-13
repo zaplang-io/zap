@@ -1331,6 +1331,101 @@ fn sys_stdin_reads_lines() {
     assert_eq!(stdout.trim_end(), "[foo][bar]");
 }
 
+#[cfg(feature = "codegen")]
+#[test]
+fn stdin_shares_read_ahead_with_input_and_concurrent_readers() {
+    let dir = scratch("shared_stdin");
+    let source = dir.join("p.zap");
+    let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p" });
+    std::fs::write(
+        &source,
+        r#"import gc
+import io
+import sys
+
+def read_line(channel[str] done):
+    done <- io.readline(sys.stdin())
+
+def main():
+    list[bytes] readers = [sys.stdin()]
+    assert io.readline(readers[0]) == "first\n"
+    gc.collect()
+    gc.collect()
+    assert io.readline(readers[0]) == "second\n"
+    assert input() == ""
+    assert len(input()) == 20000
+    assert io.read(0, 1) == "x"
+    assert io.readn(io.reader(0), 2) == "yz"
+    assert input() == ""
+
+    auto done = channel[str]()
+    scope:
+        spawn read_line(done)
+        spawn read_line(done)
+        str a = <-done
+        str b = <-done
+        assert (a == "worker-a\n" and b == "worker-b\n") or (b == "worker-a\n" and a == "worker-b\n")
+    assert input() == "last"
+    assert io.readline(sys.stdin()) == ""
+    assert io.read(0, 2) == ""
+    try:
+        print(input())
+    except EOFError:
+        print("shared input")
+"#,
+    )
+    .unwrap();
+    let compiled = zap()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let data = format!(
+        "first\nsecond\n\r\n{}\r\nxyz\nworker-a\nworker-b\nlast",
+        "m".repeat(20000)
+    );
+    let redirected = dir.join("stdin.txt");
+    std::fs::write(&redirected, &data).unwrap();
+    let from_file = Command::new(&exe)
+        .stdin(std::fs::File::open(&redirected).unwrap())
+        .output()
+        .unwrap();
+
+    let mut child = Command::new(&exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(data.as_bytes())
+        .unwrap();
+    let from_pipe = child.wait_with_output().unwrap();
+
+    for output in [from_file, from_pipe] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            "shared input"
+        );
+    }
+}
+
 /// `sys.stdout()` / `sys.stderr()` are writer streams over fds 1 / 2:
 /// `sys.write` routes to the right descriptor.
 #[cfg(feature = "codegen")]
@@ -1535,6 +1630,34 @@ fn isatty_distinguishes_redirected_streams() {
     assert!(ok, "stdout:\n{stdout}");
     assert!(stdout.contains("in=True"), "stdout:\n{stdout}");
     assert!(stdout.contains("out=False"), "stdout:\n{stdout}");
+}
+
+#[cfg(all(unix, feature = "codegen"))]
+#[test]
+fn input_can_read_again_after_terminal_eof() {
+    let dir = scratch("stdin_terminal_eof");
+    let prog = dir.join("p.zap");
+    std::fs::write(
+        &prog,
+        r#"def main():
+    try:
+        input("First: ")
+        assert False
+    except EOFError:
+        print("caught EOF")
+    str next = input("Second: ")
+    print("recovered=" + next.upper())
+"#,
+    )
+    .unwrap();
+    let run = pty::run_scripted(
+        env!("CARGO_BIN_EXE_zap").as_ref(),
+        &prog,
+        &[("First: ", b"\x04"), ("Second: ", b"visible\n")],
+    );
+    assert!(run.ok, "transcript:\n{}", run.output);
+    assert!(run.output.contains("caught EOF"), "{}", run.output);
+    assert!(run.output.contains("recovered=VISIBLE"), "{}", run.output);
 }
 
 /// #1684 acceptance (the PTY test): the prompt is visible but the typed secret

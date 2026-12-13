@@ -1143,6 +1143,15 @@ binary gets its original process arguments. Windows arguments use the Unicode
 command line. On POSIX, invalid UTF-8 is replaced with U+FFFD. Python instead
 preserves those bytes with surrogateescape.
 
+### Standard input (#1891)
+
+`sys.stdin()`, `io.reader(0)`, `io.read(0, n)`, and `input()` share one
+buffered input cursor. Reads serialize on that cursor. Raw descriptor operations
+such as `os.read` and reads through duplicated descriptors bypass it. As in
+Python, `input()` strips line endings and raises `EOFError` when it reads no data.
+An EOF event on terminal stdin ends the current read. A later call can read
+more input from the same terminal.
+
 ### Standard output flushing (#1892)
 
 `print(..., flush=True)` flushes the selected standard stream after writing.

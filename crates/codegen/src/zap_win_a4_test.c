@@ -33,6 +33,8 @@
  * v1, so no `-lpython`. Exit 0 on success; any runtime fault/panic aborts (the
  * CI step fails), which is the intended pass/fail signal.
  * ========================================================================== */
+#include <fcntl.h>
+#include <io.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -65,6 +67,12 @@ extern int64_t zap_os_hasenv(void *name);
 extern void *zap_os_path_join(void *a, void *b);
 extern void *zap_os_listdir(void *path);
 extern void zap_os_replace(void *src, void *dst);
+/* sys streams */
+extern void *zap_sys_stdin(void);
+extern void *zap_io_reader_new(int64_t fd);
+extern void *zap_io_readline(void *reader);
+extern void *zap_input(void *prompt);
+extern void *zap_io_read(int64_t fd, int64_t n);
 /* fs / io */
 extern void *zap_fs_mkdtemp(void);
 extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
@@ -392,6 +400,25 @@ int main(void) {
     zap_rwmutex_wlock(rw);
     zap_rwmutex_wunlock(rw);
     puts("ok   - T13 RWMutex admits shared readers and a subsequent writer");
+
+    /* Exercise the runtime stdin path even when no Windows Zap compiler is built. */
+    int input_pipe[2];
+    if (_pipe(input_pipe, 4096, O_BINARY) != 0 ||
+        _dup2(input_pipe[0], 0) != 0) {
+        perror("prepare stdin pipe");
+        return 1;
+    }
+    if (input_pipe[0] != 0) _close(input_pipe[0]);
+    const char sample[] = "one\ntwo\r\nxyz";
+    CHECK(_write(input_pipe[1], sample, sizeof sample - 1) == sizeof sample - 1,
+          "T14 feed stdin");
+    _close(input_pipe[1]);
+    CHECK(zap_sys_stdin() == zap_io_reader_new(0), "T14 canonical stdin handle");
+    CHECK(streq(zap_io_readline(zap_sys_stdin()), "one\n"), "T14 readline");
+    CHECK(streq(zap_input(NULL), "two"), "T14 input sees buffered CRLF");
+    CHECK(streq(zap_io_read(0, 2), "xy"), "T14 descriptor read sees buffered tail");
+    CHECK(streq(zap_io_readline(zap_sys_stdin()), "z"), "T14 unterminated final line");
+    CHECK(streq(zap_io_readline(zap_sys_stdin()), ""), "T14 EOF");
 
     zap_rt_join_all();
 
