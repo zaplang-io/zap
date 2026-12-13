@@ -661,7 +661,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "remove", &["path"]),
     ("os", "rmdir", &["path"]),
     ("os", "listdir", &["path"]),
-    ("os", "path_join", &["a", "b"]),
+    // os.path_join is variadic (#2028, posixpath.join): positional-only, so no
+    // keyword row (extra positional args are not capped by the binder).
     ("os", "path_exists", &["path"]),
     ("os", "path_basename", &["path"]),
     ("os", "path_dirname", &["path"]),
@@ -673,8 +674,24 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "path_expanduser", &["path"]),
     ("os", "path_normpath", &["path"]),
     ("os", "path_abspath", &["path"]),
-    ("os", "path_realpath", &["path"]),
+    ("os", "path_realpath", &["path", "strict"]),
     ("os", "path_relpath", &["path", "start"]),
+    // os.path additions (#2029).
+    ("os", "path_isdir", &["path"]),
+    ("os", "path_isfile", &["path"]),
+    ("os", "path_islink", &["path"]),
+    ("os", "path_lexists", &["path"]),
+    ("os", "path_getsize", &["path"]),
+    ("os", "path_getmtime", &["path"]),
+    ("os", "path_getatime", &["path"]),
+    ("os", "path_getctime", &["path"]),
+    ("os", "path_samefile", &["path1", "path2"]),
+    ("os", "path_commonprefix", &["list"]),
+    ("os", "path_commonpath", &["paths"]),
+    ("os", "path_expandvars", &["path"]),
+    ("os", "path_normcase", &["s"]),
+    ("os", "path_splitdrive", &["path"]),
+    ("os", "path_splitroot", &["path"]),
     // system queries (#1784): cpu_count/process_cpu_count/uname/urandom are
     // zero-arg or positional-only in CPython, so no row. get_terminal_size takes
     // a named optional `fd`.
@@ -731,9 +748,15 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
             "dirs_exist_ok",
         ],
     ),
-    // Path matching (#1033, D-0216).
+    // Path matching (#1033, D-0216; code-point rewrite #2025, glob #2027).
     ("fs", "fnmatch", &["name", "pattern"]),
-    ("fs", "glob", &["root", "pattern"]),
+    ("fs", "fnmatchcase", &["name", "pattern"]),
+    ("fs", "filter", &["names", "pattern"]),
+    ("fs", "translate", &["pattern"]),
+    ("fs", "escape", &["pathname"]),
+    // glob's argument order follows CPython glob.glob; root_dir / include_hidden
+    // carry SeamDefaults below so a keyword-with-a-hole call binds.
+    ("fs", "glob", &["pattern", "root_dir", "include_hidden"]),
     // Tempfile (#979, D-0239). `mkstemp`'s three args are all optional str
     // kwargs; `prefix`/`suffix` carry a `SeamDefault::Str` below so an interior
     // hole (e.g. `fs.mkstemp(dir=…)`) fills by name. `gettempdir` takes no args
@@ -1671,6 +1694,11 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("os", "open", "mode", SeamDefault::Int("511")),
     ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
+    // os.path_realpath(path, strict=False) (#2028); fs.glob(pattern,
+    // root_dir=".", include_hidden=False) (#2027).
+    ("os", "path_realpath", "strict", SeamDefault::Bool(false)),
+    ("fs", "glob", "root_dir", SeamDefault::Str(".")),
+    ("fs", "glob", "include_hidden", SeamDefault::Bool(false)),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
     ("threading", "Barrier", "action", SeamDefault::None),
     ("base64", "b64decode", "altchars", SeamDefault::None),

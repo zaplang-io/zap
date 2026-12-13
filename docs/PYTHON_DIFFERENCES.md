@@ -1148,6 +1148,43 @@ differs in a few places:
   default prompt written to stderr, echo suppressed and restored around the
   read, and an `EOFError` at end-of-input (where Zap's `input()` also raises).
 
+### `fs` / `os.path` / `pathlib` — paths, matching and globbing (epic #2011, decisions/stdlib/2025, 2027, 2028, 2029, 2030, 2032)
+
+- **`fs.fnmatch` is case-sensitive on every platform** (#2025). It matches by
+  code point, `[!…]` is the only negation (`^` is a literal member), and it runs
+  in bounded time. On Zap's single-separator POSIX model `os.path` normcase is
+  the identity, so `fs.fnmatch` and `fs.fnmatchcase` are identical — there is no
+  platform case-folding. `fs.translate(pattern)` returns an anchored PCRE-style
+  regex string (`(?s:…)\Z`), but Zap's `=~` takes a regex **literal**, not a
+  string, so the result is informational / interop and its exact spelling is not
+  guaranteed byte-identical to CPython's.
+- **`fs.glob` follows symlinks like `glob.glob`, but is cycle-safe** (#2027). It
+  never re-enters a directory already on the current descent path, so a symlink
+  cycle yields a finite result; CPython's `**` walk is bounded only by the OS
+  `ELOOP` limit and can run far longer. The signature is
+  `fs.glob(pattern, root_dir=".", include_hidden=False)` — `recursive` is
+  implicit (`**` always spans directories) and results are root-relative and
+  sorted. `fs.iglob` (lazy) is deferred (needs the iterator protocol, #1031).
+- **There is no `os.path` submodule** (#2029). The `os.path` functions are flat
+  `os.path_*`; a bare `os.path` access reports that and names the flat functions
+  (and `pathlib`). `os.path_join` is variadic; `os.path_realpath(path,
+  strict=False)` does not raise on a missing path by default; `os.path_get*time`
+  return `float` (sub-second), unlike the whole-second `fs.mtime`. On the POSIX
+  model `os.path_splitdrive` is always `("", path)` and `os.path_normcase` is the
+  identity. `ismount`, `isjunction`, `isdevdrive`, `sameopenfile` and `samestat`
+  are **not provided**.
+- **`pathlib` has one path type, `PurePath`, POSIX-only** (#2030 / #2032). D-0211's
+  single `/` separator means there is **no `PureWindowsPath`**, and the pure and
+  concrete paths are unified (no separate `Path` subclass). The constructor is
+  `pathlib.Path(s)` (a normalizing factory; the type itself is
+  `pathlib.PurePath`). The scalar decompositions (`name`, `stem`, `suffix`,
+  `root`, `drive`, `anchor`) are **attributes**; `parts`, `suffixes`, `parent`
+  and the recombinations are **methods** (called with `()`). The `/` operator
+  takes a `str` on either side; join two paths with `a.joinpath(b.as_posix())`.
+  `match` is right-aligned per segment and does not interpret `**` (use
+  `full_match`); `as_uri` does no percent-encoding. `Path.walk` and the 3.14
+  `copy` / `move` / `open` helpers are deferred.
+
 ### `url` (`urllib.parse`) (epic #1969, decisions/stdlib/1964-url-python-parity-additions.md)
 
 `url` is a **WHATWG-flavoured layer on an RFC-3986 core**, not a line-for-line

@@ -181,11 +181,11 @@ def c6_main():
     except ValueError:
         print("walk:valueerror")
     try:
-        auto _matches = fs.glob(bad_dir, "*")
+        auto _matches = fs.glob("*", bad_dir)
     except ValueError:
         print("glob-root:valueerror")
     try:
-        auto _matches = fs.glob(root, "*\0")
+        auto _matches = fs.glob("*\0", root)
     except ValueError:
         print("glob-pattern:valueerror")
     try:
@@ -729,7 +729,7 @@ def c9_main():
             if path != root:
                 assert dirs == ["loop"]
         assert visited == [root, root + "/alias", subdir]
-        assert fs.glob(root, "**/item.txt") == ["sub/item.txt"]
+        assert fs.glob("**/item.txt", root) == ["alias/item.txt", "sub/item.txt"]
 
         try:
             fs.copytree(root, parent + "/copy")

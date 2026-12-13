@@ -1405,7 +1405,8 @@ fn os_arguments_match_user_function_type_diagnostics() {
         ("remove", &["path"]),
         ("rmdir", &["path"]),
         ("listdir", &["path"]),
-        ("path_join", &["a", "b"]),
+        // path_join is variadic now (#2028): positional-only, arg typing is
+        // #1785 — covered by os_path_join_is_variadic instead of this table.
         ("path_exists", &["path"]),
         ("path_basename", &["path"]),
         ("path_dirname", &["path"]),
@@ -3619,9 +3620,9 @@ fn fs_glob_fnmatch_keyword_and_positional() {
     ));
     assert_ok(&prog("    auto hit = fs.fnmatch(\"a.txt\", \"*.txt\")\n"));
     assert_ok(&prog(
-        "    auto ps = fs.glob(root=\"/tmp\", pattern=\"**/*.zap\")\n",
+        "    auto ps = fs.glob(root_dir=\"/tmp\", pattern=\"**/*.zap\")\n",
     ));
-    assert_ok(&prog("    auto ps = fs.glob(\"/tmp\", \"*.zap\")\n"));
+    assert_ok(&prog("    auto ps = fs.glob(\"*.zap\", \"/tmp\")\n"));
     assert_code(
         &prog("    auto hit = fs.fnmatch(name=\"a\", glob=\"*\")\n"),
         "ZAP4023",
@@ -6223,4 +6224,93 @@ fn gzip_file_accepts_structural_streams_and_named_constructor_arguments() {
     ] {
         assert_code(&prog(&format!("    {call}\n")), code);
     }
+}
+
+// ---------------------------------------------------------------------------
+// fs path & pattern layer (epic #2011 PR2: #2025 / #2027 / #2028 / #2029).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fs_glob_argument_order_and_defaults() {
+    // CPython glob.glob order: pattern, then optional root_dir / include_hidden.
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(\"*.txt\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", \"sub\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(pattern=\"*.txt\", root_dir=\"sub\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", include_hidden=True)\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(root_dir=\"sub\", pattern=\"*.txt\")\n");
+}
+
+#[test]
+fn fs_glob_unknown_keyword_rejected() {
+    assert_code(
+        "import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", recursive=True)\n",
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn fs_glob_wrong_type_keyword_checks() {
+    assert_code(
+        "import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", include_hidden=\"yes\")\n",
+        "ZAP4022",
+    );
+}
+
+#[test]
+fn fs_fnmatch_family_binds() {
+    assert_ok("import fs\ndef f():\n    auto a = fs.fnmatch(name=\"x\", pattern=\"*\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.fnmatchcase(\"x\", \"*\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.translate(pattern=\"*.py\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.escape(pathname=\"a*b\")\n");
+}
+
+#[test]
+fn fs_filter_takes_a_list_and_pattern() {
+    assert_ok(
+        "import fs\ndef f():\n    list[str] names = [\"a.txt\"]\n    auto a = fs.filter(names, \"*.txt\")\n",
+    );
+    assert_code(
+        "import fs\ndef f():\n    auto a = fs.filter(\"a.txt\", \"*.txt\")\n",
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn os_path_join_is_variadic() {
+    assert_ok("import os\ndef f():\n    auto a = os.path_join(\"a\", \"b\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_join(\"a\", \"b\", \"c\", \"d\")\n");
+    assert_code(
+        "import os\ndef f():\n    auto a = os.path_join(\"a\")\n",
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn os_path_realpath_strict_keyword() {
+    assert_ok("import os\ndef f():\n    auto a = os.path_realpath(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_realpath(\"x\", strict=True)\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_realpath(path=\"x\", strict=False)\n");
+}
+
+#[test]
+fn os_path_2029_additions_bind() {
+    assert_ok("import os\ndef f():\n    auto a = os.path_getsize(path=\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_isdir(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_islink(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_lexists(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_getmtime(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_samefile(\"a\", \"b\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_samefile(path1=\"a\", path2=\"b\")\n");
+    assert_ok("import os\ndef f():\n    list[str] ps = [\"a/b\", \"a/c\"]\n    auto a = os.path_commonpath(ps)\n");
+    assert_ok("import os\ndef f():\n    list[str] ps = [\"ab\", \"ac\"]\n    auto a = os.path_commonprefix(ps)\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_expandvars(\"$HOME/x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_normcase(\"X\")\n");
+    assert_ok("import os\ndef f():\n    auto a, b = os.path_splitdrive(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto d, r, t = os.path_splitroot(\"/x\")\n");
+}
+
+#[test]
+fn os_path_getmtime_is_float() {
+    // get*time return float64 (sub-second), not the whole-second fs.mtime int.
+    assert_ok("import os\ndef f():\n    float64 t = os.path_getmtime(\"x\")\n");
 }

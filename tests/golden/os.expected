@@ -152,7 +152,7 @@ a/b
 baz.txt
 /foo/bar
 plain
-.
+
 == case: os_walk_links ==
 2
 root

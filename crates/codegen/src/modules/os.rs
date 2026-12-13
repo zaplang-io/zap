@@ -11,6 +11,7 @@ use super::Cg;
 
 pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
+    let f = cg.ctx.f64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_os_getenv", &[p.into(), p.into()], Some(p.into()));
     cg.declare_rt("zap_os_unsetenv", &[p.into()], None);
@@ -52,8 +53,32 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_os_path_expanduser", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_path_normpath", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_os_path_abspath", &[p.into()], Some(p.into()));
-    cg.declare_rt("zap_os_path_realpath", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_os_path_realpath",
+        &[p.into(), i.into()],
+        Some(p.into()),
+    );
     cg.declare_rt("zap_os_path_relpath", &[p.into(), p.into()], Some(p.into()));
+    // os.path additions (#2029): predicates + metadata + common-path + expandvars
+    // + splitroot getters. normcase / splitdrive are identity / inline (no symbol).
+    cg.declare_rt("zap_os_path_isdir", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_path_isfile", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_path_islink", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_path_lexists", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_path_getsize", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_os_path_getmtime", &[p.into()], Some(f.into()));
+    cg.declare_rt("zap_os_path_getatime", &[p.into()], Some(f.into()));
+    cg.declare_rt("zap_os_path_getctime", &[p.into()], Some(f.into()));
+    cg.declare_rt(
+        "zap_os_path_samefile",
+        &[p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt("zap_os_path_commonprefix", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_path_commonpath", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_path_expandvars", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_path_splitroot_root", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_os_path_splitroot_tail", &[p.into()], Some(p.into()));
     // System queries (#1784). uname / get_terminal_size return an opaque handle
     // the lowerer reads into the prelude UnameResult / TerminalSize struct.
     cg.declare_rt("zap_os_cpu_count", &[], Some(i.into()));

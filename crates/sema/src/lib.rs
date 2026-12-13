@@ -10308,11 +10308,20 @@ impl Checker {
                         // constructible only in call position) keep their existing
                         // diagnostic — see modules::is_const_module.
                         if modules::is_const_module(module_name) {
-                            self.error(
-                                ErrorCode::ZAP3003,
-                                format!("module '{module_name}' has no attribute '{name}'"),
-                                *span,
-                            );
+                            // `os.path` is not a submodule in Zap (#2029): the
+                            // `os.path` functions are flat `os.path_*`, and a path
+                            // object lives in `pathlib`. Name both so the fix is
+                            // obvious rather than a bare "no attribute".
+                            let detail = if module_name == "os" && name == "path" {
+                                "module 'os' has no attribute 'path'; the os.path \
+                                 functions are flat os.path_* (e.g. os.path_join, \
+                                 os.path_basename), or `import pathlib` for a Path \
+                                 object"
+                                    .to_owned()
+                            } else {
+                                format!("module '{module_name}' has no attribute '{name}'")
+                            };
+                            self.error(ErrorCode::ZAP3003, detail, *span);
                             return Ty::Unknown;
                         }
                     }
