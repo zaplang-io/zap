@@ -23,3 +23,9 @@ handles, which the output verbs validate by identity. A failed flush raises
 `OSError`.
 
 See #1891 and #1892.
+
+The standard streams, platform and argument vector may be read as module
+attributes. The original call spelling remains valid. Each argv access
+returns a snapshot so its mutations are local to the caller. Stream handles
+stay tied to their process descriptors, so rebinding and the `__std*__`
+attributes are omitted. See #1894.

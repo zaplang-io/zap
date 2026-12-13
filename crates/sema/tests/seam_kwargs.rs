@@ -3434,6 +3434,30 @@ fn sys_rejects_values_that_do_not_match_the_native_abi() {
 }
 
 #[test]
+fn sys_attributes_keep_legacy_calls_and_reject_writes() {
+    assert_ok(
+        "import sys as system\ndef f():\n    list[str] a = system.argv\n    list[str] b = system.argv()\n    str p = system.platform\n    str q = system.platform()\n    io.readn(system.stdin, 0)\n    sys.write(system.stdout, b\"\")\n    sys.flush(system.stderr)\n",
+    );
+    for attr in ["missing", "cpu_has", "__stdout__"] {
+        let src = format!("import sys as system\ndef f():\n    print(system.{attr})\n");
+        let errs = sema_errors(&src);
+        assert!(
+            errs.iter().any(|(code, msg)| code == "ZAP3003"
+                && msg.contains(&format!("module 'sys' has no attribute '{attr}'"))),
+            "{errs:?}"
+        );
+    }
+    for stmt in [
+        "system.stdout = sys.stderr",
+        "sys.argv += []",
+        "sys.stderr = sys.stdout = sys.stderr",
+    ] {
+        let src = format!("import sys as system\ndef f():\n    {stmt}\n");
+        assert_code(&src, "ZAP4001");
+    }
+}
+
+#[test]
 fn sys_flush_checks_arity_and_stream_types() {
     assert_ok(&prog(
         "    sys.flush(sys.stdout())\n    sys.flush(stream=sys.stderr())\n",

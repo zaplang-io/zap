@@ -9,11 +9,25 @@ use crate::{assignable, expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "sys", check };
 
+pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
+    name: "sys",
+    const_ty: attribute,
+};
+
+pub(crate) fn attribute(name: &str) -> Option<Ty> {
+    Some(match name {
+        "argv" => Ty::List(Box::new(Ty::Str)),
+        "platform" => Ty::Str,
+        "stdin" | "stdout" | "stderr" => Ty::Bytes,
+        _ => return None,
+    })
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     Some(match method {
-        "argv" => {
+        "argv" | "platform" | "stdin" | "stdout" | "stderr" => {
             expect_argc(checker, "sys", method, args, 0, span);
-            Ty::List(Box::new(Ty::Str))
+            return attribute(method);
         }
         "exit" => {
             expect_typed_choices(
@@ -36,21 +50,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Ty::Unit
         }
-        "platform" => {
-            expect_argc(checker, "sys", method, args, 0, span);
-            Ty::Str
-        }
         // Standard stream fds (0/1/2); lowered as constants.
         "stdin_fd" | "stdout_fd" | "stderr_fd" => {
             expect_argc(checker, "sys", method, args, 0, span);
             Ty::Int64
-        }
-        // Standard streams as objects (#1035, D-0217). `stdin()` is a buffered
-        // reader (read with io.readline/readall/readn); `stdout()`/`stderr()`
-        // are writer handles (write with `sys.write`). All opaque handles.
-        "stdin" | "stdout" | "stderr" => {
-            expect_argc(checker, "sys", method, args, 0, span);
-            Ty::Bytes
         }
         // sys.write(stream, data) -> int64: bytes written to a writer stream.
         "write" => {

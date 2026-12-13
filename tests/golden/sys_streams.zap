@@ -4,10 +4,17 @@
 # tests (they need a piped stdin / a separate stderr capture the golden harness
 # does not provide).
 import sys
+import sys as system
+import io
+import gc
 
 
 def main():
-    auto out = sys.stdout()
+    list[bytes] streams = [sys.stdout(), sys.stderr()]
+    gc.collect()
+    gc.collect()
+    auto out = streams[0]
+    sys.flush(streams[1])
     sys.write(out, "hello\n")
     sys.write(out, "world\n")
     auto n = sys.write(out, "abcde")
@@ -23,3 +30,12 @@ def main():
         sys.write(sys.stdin(), "wrong direction")
     except TypeError:
         print("stdin is read-only")
+    assert system.platform == sys.platform()
+    list[str] args = system.argv
+    int64 count = len(args)
+    args.append("--local")
+    assert len(system.argv) == count
+    assert len(sys.argv()) == count
+    assert io.readn(system.stdin, 0) == ""
+    assert sys.write(system.stdout, b"") == 0
+    sys.flush(system.stderr)

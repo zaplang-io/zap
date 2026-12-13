@@ -5504,7 +5504,9 @@ void *zap_fs_glob(void *root_, void *pat_) {
  * (an opaque `bytes` token). stdin shares the process-wide input cursor. */
 
 /* Canonical immutable writer tokens with the ZapStr header used by existing
- * bytes-typed callers. Check identity before interpreting a stream as a writer. */
+ * bytes-typed callers. Like compiled string literals, these live outside the
+ * heap. Immix leaves non-heap references untouched, including container slots,
+ * so identity is stable across collections. */
 static ZapStr zap_stdout_token = {0};
 static ZapStr zap_stderr_token = {0};
 

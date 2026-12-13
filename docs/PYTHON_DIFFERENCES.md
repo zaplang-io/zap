@@ -1143,6 +1143,16 @@ binary gets its original process arguments. Windows arguments use the Unicode
 command line. On POSIX, invalid UTF-8 is replaced with U+FFFD. Python instead
 preserves those bytes with surrogateescape.
 
+### System attributes (#1894)
+
+`sys.argv`, `sys.platform`, `sys.stdin`, `sys.stdout`, and `sys.stderr` are
+read-only attributes. The legacy zero-argument calls remain available. Each
+`sys.argv` access returns its own list. To share edits, pass the edited list
+explicitly to the code that consumes it. Standard streams remain tied to the
+process descriptors. Use `print(file=fd)` to select a destination or pass a
+standard output handle to `sys.write` and `sys.flush`. Zap omits Python's
+stream reassignment and `sys.__stdin__`, `sys.__stdout__`, and `sys.__stderr__`.
+
 ### Standard input (#1891)
 
 `sys.stdin()`, `io.reader(0)`, `io.read(0, n)`, and `input()` share one

@@ -9,6 +9,23 @@ use crate::lower::{FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "sys", lower };
 
+pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
+    name: "sys",
+    lower: attribute,
+};
+
+fn attribute(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    let (symbol, ty) = match name {
+        "argv" => ("zap_sys_argv", Ty::List(Elem::Ptr)),
+        "platform" => ("zap_sys_platform", Ty::Ptr),
+        "stdin" => ("zap_sys_stdin", Ty::Bytes),
+        "stdout" => ("zap_sys_stdout", Ty::Bytes),
+        "stderr" => ("zap_sys_stderr", Ty::Bytes),
+        _ => return None,
+    };
+    Some(call_ret(lowerer, symbol, vec![], ty, false))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -50,26 +67,16 @@ fn lower(
         let code = lowerer.coerce(code, ty, Ty::I64);
         return Ok(Some(call_void(lowerer, "zap_sys_exit", vec![code], false)));
     }
+    if matches!(method, "argv" | "platform" | "stdin" | "stdout" | "stderr") {
+        return Ok(attribute(lowerer, method));
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "argv" => call_ret(lowerer, "zap_sys_argv", a, Ty::List(Elem::Ptr), false),
-        "platform" => call_ret(lowerer, "zap_sys_platform", a, Ty::Ptr, false),
         // CPU-feature introspection (#943, epic #139). `cpu_has(name)` returns a
         // C int64 0/1 normalized to i1 via call_bool; the others are infallible.
         "cpu_has" => call_bool(lowerer, "zap_sys_cpu_has", a),
         "cpu_source" => call_ret(lowerer, "zap_sys_cpu_source", a, Ty::Ptr, false),
         "cpu_sve_vl" => call_ret(lowerer, "zap_sys_cpu_sve_vl", a, Ty::I64, false),
-        // Standard streams as objects (#1035, D-0217). stdin -> reader handle,
-        // stdout/stderr -> writer handle; write -> bytes written (throwing: the
-        // backing zap_io_write raises on an I/O error).
-        // The standard-stream objects are opaque GC pointer handles sema types as
-        // `bytes` (D-0217); the IR agrees (`Ty::Bytes`, not a bare `str`
-        // `Ty::Ptr`) so a stream stored in a `bytes`-typed collection is not
-        // mis-rejected now that `bytes`/`str` are distinct `Elem` kinds (#1074,
-        // D-0241). `platform`/`cpu_source` return real `str`, so they stay `Ptr`.
-        "stdin" => call_ret(lowerer, "zap_sys_stdin", a, Ty::Bytes, false),
-        "stdout" => call_ret(lowerer, "zap_sys_stdout", a, Ty::Bytes, false),
-        "stderr" => call_ret(lowerer, "zap_sys_stderr", a, Ty::Bytes, false),
         "flush" => call_void(lowerer, "zap_sys_flush", a, true),
         "write" => call_ret(lowerer, "zap_sys_write", a, Ty::I64, true),
         _ => return Ok(None),

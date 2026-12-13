@@ -143,6 +143,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     logging::MODULE_CONST,
     threading::MODULE_CONST,
     os::MODULE_CONST,
+    sys::MODULE_CONST,
     uuid::MODULE_CONST,
     crypto::MODULE_CONST,
     zlib::MODULE_CONST,
