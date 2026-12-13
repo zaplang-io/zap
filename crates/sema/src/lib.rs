@@ -22057,17 +22057,19 @@ def main():
     fn fs_glob_fnmatch_type_check_and_arity() {
         ok(r#"def main():
     bool hit = fs.fnmatch("a.txt", "*.txt")
-    auto ps = fs.glob("/tmp", "**/*.zap")
+    auto ps = fs.glob("**/*.zap", "/tmp")
     str first = ps[0]
     print(first)
     if hit:
         print(len(ps))
 "#);
-        // Both take exactly two arguments (ZAP4025 otherwise).
+        // fnmatch takes exactly two arguments; glob takes one to three
+        // (pattern[, root_dir, include_hidden]) — ZAP4025 otherwise (#2027).
         for bad in [
             "fs.fnmatch(\"a\")",
             "fs.fnmatch(\"a\", \"b\", \"c\")",
-            "fs.glob(\"/tmp\")",
+            "fs.glob()",
+            "fs.glob(\"a\", \"b\", \"c\", \"d\")",
         ] {
             let e = errors(&format!("def main():\n    auto z = {bad}\n"));
             assert!(
