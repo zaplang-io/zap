@@ -106,9 +106,16 @@ fn lower(
         return Ok(Some((dest, Ty::Ptr)));
     }
     if method == "exit" {
-        let (code, ty) = lowerer.expr(&args[0].value)?;
-        let code = lowerer.coerce(code, ty, Ty::I64);
-        return Ok(Some(call_void(lowerer, "zap_sys_exit", vec![code], false)));
+        let (code, ty) = match args.first() {
+            Some(arg) if !matches!(arg.value, ast::Expr::None(_)) => lowerer.expr(&arg.value)?,
+            _ => (lowerer.iconst(Ty::I64, 0), Ty::I64),
+        };
+        return Ok(Some(if ty == Ty::Ptr {
+            call_void(lowerer, "zap_sys_exit_message", vec![code], false)
+        } else {
+            let code = lowerer.coerce(code, ty, Ty::I64);
+            call_void(lowerer, "zap_sys_exit", vec![code], false)
+        }));
     }
     if matches!(method, "argv" | "platform" | "stdin" | "stdout" | "stderr") {
         return Ok(attribute(lowerer, method));

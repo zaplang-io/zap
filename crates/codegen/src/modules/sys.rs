@@ -13,6 +13,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_sys_argv", &[], Some(p.into()));
     cg.declare_rt("zap_sys_exit", &[i.into()], None);
+    cg.declare_rt("zap_sys_exit_message", &[p.into()], None);
     cg.declare_rt("zap_sys_platform", &[], Some(p.into()));
     cg.declare_rt("zap_sys_executable", &[], Some(p.into()));
     // CPU-feature introspection (#943, epic #139). cpu_has takes a str (ptr) and

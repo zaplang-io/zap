@@ -32,13 +32,17 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             return attribute(method);
         }
         "exit" => {
+            if matches!(args, [arg] if matches!(arg.value, zapc_syntax::ast::Expr::None(_))) {
+                return Some(Ty::Unit);
+            }
             expect_typed_choices(
                 checker,
                 "sys",
                 method,
                 args,
-                1,
+                0,
                 &[&[
+                    Ty::Str,
                     Ty::Int64,
                     Ty::Int32,
                     Ty::Int16,

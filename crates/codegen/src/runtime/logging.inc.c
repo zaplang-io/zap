@@ -807,12 +807,12 @@ static int zap_log_write(int fd, const char *data, size_t len) {
         size_t chunk = len - off;
         if (chunk > INT_MAX) chunk = INT_MAX;
 
-        ZapPipeMask mask;
-        error = zap_pipe_mask_begin(&mask);
+        ZapPipeGuard guard;
+        error = zap_pipe_guard_begin(&guard, fd);
         if (error) break;
         ssize_t wrote = write(fd, data + off, chunk);
         error = wrote < 0 ? errno : 0;
-        zap_pipe_mask_end(&mask, error);
+        zap_pipe_guard_end(&guard, error);
 
         if (wrote > 0) {
             off += (size_t)wrote;

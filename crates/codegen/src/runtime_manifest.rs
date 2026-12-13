@@ -121,6 +121,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/pipe_write.inc.c",
+        text: include_str!("runtime/pipe_write.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/os_fs.inc.c",
         text: include_str!("runtime/os_fs.inc.c"),
         in_tu: true,

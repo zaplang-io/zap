@@ -20,7 +20,10 @@ Standard streams use stable runtime storage. `sys.write` accepts text or bytes
 and flushes before returning. `sys.flush(stream=...)` flushes the same output
 as `print(..., flush=True)`. Both standard output accessors return canonical
 handles, which the output verbs validate by identity. A failed flush raises
-`OSError`.
+`OSError`. On Darwin, guarded writes enable the descriptor's kernel-level
+SIGPIPE suppression. This setting is shared by duplicates of the same open
+file. On other POSIX targets the write temporarily blocks SIGPIPE on the
+calling thread and restores the original signal mask.
 
 See #1891 and #1892.
 

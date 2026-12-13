@@ -1,4 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#endif
 #define ZAP_PLATFORM_POSIX 1
 #include <assert.h>
 #include <errno.h>
@@ -99,6 +102,11 @@ static void *zap_obj(const ZapTypeDesc *desc) { return calloc(1, desc->size); }
 static void zap_gc_add_root(void **slot) { (void)slot; }
 static void zap_gc_write_barrier(void **slot) { (void)slot; }
 
+#if !defined(__APPLE__)
+static void zap_np_enter(void) {}
+static void zap_np_leave(void) {}
+#endif
+#include "../src/runtime/pipe_write.inc.c"
 #include "../src/runtime/logging.inc.c"
 #include "../src/runtime/logging_dispatch.inc.c"
 
@@ -227,7 +235,7 @@ static void test_nonblocking_stream(void) {
     memset(data, 'x', 256 * 1024);
     pthread_t reader;
     assert(pthread_create(&reader, NULL, drain_pipe, &fds[0]) == 0);
-    assert(zap_log_write(fds[1], data, 256 * 1024, NULL) == 0);
+    assert(zap_log_write(fds[1], data, 256 * 1024) == 0);
     free(data);
     assert(close(fds[1]) == 0);
     assert(pthread_join(reader, NULL) == 0);

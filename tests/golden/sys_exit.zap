@@ -2,6 +2,6 @@
 # not run (ticket #97).
 def main() -> int64:
     print("before")
-    sys.exit(3)
+    sys.exit(code=int8(3))
     print("after")
     return 0

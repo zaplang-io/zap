@@ -481,6 +481,139 @@ fn sys_executable_identifies_the_image_and_version_identifies_the_compiler() {
 
 #[cfg(feature = "codegen")]
 #[test]
+fn sys_exit_forms_flush_and_end_the_process() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = scratch("sys_exit_forms");
+    let source = dir.join("exit.zap");
+    let exe = dir.join(if cfg!(windows) { "exit.exe" } else { "exit" });
+    std::fs::write(
+        &source,
+        r#"import gc
+import io
+import os
+import sys
+
+def exit_from_worker():
+    sys.exit(29)
+
+def main():
+    str mode = sys.argv[1]
+    auto writer = io.writer(io.open("first.txt", "w"))
+    auto second = io.writer(io.open("second.txt", "w"))
+    writer.write("pending")
+    second.write("other")
+    gc.collect()
+    print("before", end="")
+    if mode == "closed-stdout":
+        sys.write(sys.stderr(), "ready to exit\n")
+        input()
+        sys.exit(23)
+    if mode == "raw":
+        os._exit(3)
+    try:
+        if mode == "absent":
+            sys.exit()
+        if mode == "none":
+            sys.exit(code=None)
+        if mode == "zero":
+            sys.exit(0)
+        if mode == "true":
+            sys.exit(code=True)
+        if mode == "false":
+            sys.exit(False)
+        if mode == "narrow":
+            sys.exit(int8(17))
+        if mode == "unsigned":
+            sys.exit(uint16(33))
+        if mode == "text":
+            sys.exit(code="bad config λ")
+        if mode == "empty":
+            sys.exit("")
+        if mode == "embedded":
+            sys.exit("a\x00b")
+        if mode == "spawn":
+            scope:
+                spawn exit_from_worker()
+    except BaseException:
+        print("caught")
+    finally:
+        print("cleanup")
+"#,
+    )
+    .unwrap();
+    let built = zap()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (mode, status, stderr) in [
+        ("absent", 0, ""),
+        ("none", 0, ""),
+        ("zero", 0, ""),
+        ("true", 1, ""),
+        ("false", 0, ""),
+        ("narrow", 17, ""),
+        ("unsigned", 33, ""),
+        ("text", 1, "bad config λ\n"),
+        ("empty", 1, "\n"),
+        ("embedded", 1, "a\0b\n"),
+        ("spawn", 29, ""),
+        ("raw", 3, ""),
+    ] {
+        let output = Command::new(&exe)
+            .current_dir(&dir)
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{mode}: {output:?}");
+        let stderr = if cfg!(windows) {
+            stderr.replace('\n', "\r\n")
+        } else {
+            stderr.to_owned()
+        };
+        assert_eq!(output.stderr, stderr.as_bytes(), "{mode}");
+        if mode == "raw" {
+            assert!(output.stdout.is_empty(), "{mode}");
+            assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"");
+            assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"");
+        } else {
+            assert_eq!(output.stdout, b"before", "{mode}");
+            assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"pending");
+            assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"other");
+        }
+    }
+
+    // Wait until stdout has buffered data, close the reader, then let sys.exit
+    // flush. The other two writers must still reach disk after stdout fails.
+    let mut child = Command::new(&exe)
+        .current_dir(&dir)
+        .arg("closed-stdout")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut ready = String::new();
+    stderr.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim_end(), "ready to exit");
+    drop(child.stdout.take().unwrap());
+    child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(120));
+    assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"pending");
+    assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"other");
+}
+
+#[cfg(feature = "codegen")]
+#[test]
 fn build_produces_a_runnable_binary() {
     let dir = scratch("build");
     let exe = dir.join("hello");

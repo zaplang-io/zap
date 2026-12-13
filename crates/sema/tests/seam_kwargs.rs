@@ -3434,6 +3434,16 @@ fn sys_rejects_values_that_do_not_match_the_native_abi() {
 }
 
 #[test]
+fn sys_exit_accepts_the_three_status_forms() {
+    assert_ok(&prog(
+        "    sys.exit()\n    sys.exit(None)\n    sys.exit(code=None)\n    sys.exit(\"message\")\n    sys.exit(code=\"message\")\n    sys.exit(code=7)\n",
+    ));
+    assert_code(&prog("    sys.exit(None, 2)"), "ZAP4025");
+    assert_code(&prog("    sys.exit(1, code=2)"), "ZAP4023");
+    assert_code(&prog("    sys.exit(status=None)"), "ZAP4023");
+}
+
+#[test]
 fn sys_attributes_keep_legacy_calls_and_reject_writes() {
     assert_ok(
         "import sys as system\ndef f():\n    list[str] a = system.argv\n    list[str] b = system.argv()\n    str p = system.platform\n    str q = system.platform()\n    io.readn(system.stdin, 0)\n    sys.write(system.stdout, b\"\")\n    sys.flush(system.stderr)\n",

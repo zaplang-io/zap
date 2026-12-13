@@ -739,9 +739,6 @@ void *zap_sys_argv(void) {
     return out;
 }
 
-/* sys.exit(code): terminate the process immediately with `code`. */
-void zap_sys_exit(int64_t code) { exit((int)code); }
-
 /* sys.platform() -> str. Mirrors CPython's sys.platform values ("win32" on all
  * Windows, 64-bit included, per Python convention). */
 void *zap_sys_platform(void) {
@@ -855,101 +852,6 @@ void *zap_io_read(int64_t fd, int64_t n) {
     return zap_str_new(buf, (int64_t)got);
 }
 
-/* Keep a broken pipe local to the write, preserving the caller's signal
- * mask and any SIGPIPE that was pending before this operation. A coroutine
- * cannot migrate while a temporary OS-thread signal mask is active. */
-typedef struct {
-#if defined(ZAP_PLATFORM_POSIX)
-    sigset_t blocked, previous;
-    int was_pending;
-#else
-    int unused;
-#endif
-} ZapPipeMask;
-
-static int zap_pipe_mask_begin(ZapPipeMask *mask) {
-#if defined(ZAP_PLATFORM_POSIX)
-    zap_np_enter();
-    sigemptyset(&mask->blocked);
-    sigaddset(&mask->blocked, SIGPIPE);
-    int error = pthread_sigmask(SIG_BLOCK, &mask->blocked, &mask->previous);
-    if (error) {
-        zap_np_leave();
-        return error;
-    }
-    sigset_t pending;
-    mask->was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
-#else
-    (void)mask;
-#endif
-    return 0;
-}
-
-static void zap_pipe_mask_end(ZapPipeMask *mask, int error) {
-#if defined(ZAP_PLATFORM_POSIX)
-    sigset_t pending;
-    if (error == EPIPE && !mask->was_pending && sigpending(&pending) == 0 &&
-        sigismember(&pending, SIGPIPE)) {
-        int signal_number;
-        (void)sigwait(&mask->blocked, &signal_number);
-    }
-    (void)pthread_sigmask(SIG_SETMASK, &mask->previous, NULL);
-    zap_np_leave();
-#else
-    (void)mask;
-    (void)error;
-#endif
-}
-
-static int zap_write_all(int fd, const char *data, size_t len) {
-    size_t off = 0;
-    while (off < len) {
-        size_t chunk = len - off;
-        if (chunk > INT_MAX) {
-            chunk = INT_MAX;
-        }
-        ssize_t wrote = write(fd, data + off, chunk);
-        if (wrote < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            return errno;
-        }
-        if (wrote == 0) {
-            return EIO;
-        }
-        off += (size_t)wrote;
-    }
-    return 0;
-}
-
-/* Use C stdio for standard outputs so buffered print and explicit fd/stream
- * operations see the same pending bytes. Ordinary descriptors are unbuffered. */
-static int zap_output(int fd, const ZapStr *text, int flush) {
-    ZapPipeMask mask;
-    int error = zap_pipe_mask_begin(&mask);
-    if (error) {
-        return error;
-    }
-    FILE *stream = fd == 1 ? stdout : fd == 2 ? stderr : NULL;
-    if (!stream) {
-        error = text ? zap_write_all(fd, text->data, (size_t)text->len) : 0;
-    } else {
-        if (text && text->len > 0 &&
-            fwrite(text->data, 1, (size_t)text->len, stream) != (size_t)text->len) {
-            error = errno ? errno : EIO;
-        }
-        if (!error && flush && fflush(stream) != 0) {
-            error = errno ? errno : EIO;
-        }
-        if (error) {
-            clearerr(stream);
-        }
-    }
-    zap_pipe_mask_end(&mask, error);
-    return error;
-}
-
 void zap_print_options(int64_t fd, void *data, int64_t flush) {
     int error = fd < 0 || fd > INT_MAX ? EBADF : zap_output((int)fd, data, flush != 0);
     if (error) {
@@ -963,11 +865,11 @@ int64_t zap_io_write(int64_t fd, void *data_) {
     if (fd < 0 || fd > INT_MAX) {
         zap_sys_fail_errno("io.write", EBADF);
     }
-    ZapPipeMask mask;
-    int error = zap_pipe_mask_begin(&mask);
+    ZapPipeGuard guard;
+    int error = zap_pipe_guard_begin(&guard, fd);
     if (!error) {
         error = zap_write_all((int)fd, s->data, (size_t)s->len);
-        zap_pipe_mask_end(&mask, error);
+        zap_pipe_guard_end(&guard, error);
     }
     if (error) {
         zap_sys_fail_errno("io.write", error);
@@ -5184,116 +5086,282 @@ int64_t zap_io_readn_into(void *h_, char *dst, int64_t cap) {
     return (int64_t)len;
 }
 
-/* Buffered writer over an fd — the write twin of zap_io_reader (#1071). All
- * fields are pointer-free, so the handle's ZapStr buffer is traced safely by the
- * precise collector (the crypto-streaming/D-0133 pattern). None of the writer
- * entry points allocates a Zap object, so the raw `w`/`s` pointers into GC
- * buffers stay valid across the blocking read/write syscalls (same discipline
- * as zap_io_reader_fill). */
+/* A writer's pending bytes live in native memory while the record is on the
+ * process exit list. The opaque ZapStr holds a registration ID. The list
+ * contains no GC objects and no caller-supplied native pointers. */
 #define ZAP_IO_WBUF 8192
+typedef struct ZapPendingWrite {
+    struct ZapPendingWrite *prev, *next;
+    uint64_t id;
+    int fd;
+    size_t len;
+    char data[ZAP_IO_WBUF];
+} ZapPendingWrite;
+
 typedef struct {
     int64_t fd;
-    int32_t len;    /* bytes currently buffered in buf (0..ZAP_IO_WBUF) */
-    int32_t closed; /* 1 once close() has run; write/flush then raise */
-    char buf[ZAP_IO_WBUF];
+    int closed;
+    uint64_t id;
 } zap_io_writer;
 
-/* io.writer(fd) -> handle: wrap an open, writable fd in an 8 KiB-buffered
- * writer. Only allocates the handle; never does I/O, so it cannot raise. */
+static pthread_mutex_t zap_pending_writes_mu = PTHREAD_MUTEX_INITIALIZER;
+static ZapPendingWrite *zap_pending_writes;
+static uint64_t zap_next_writer_id;
+
+#define ZAP_WRITER_LOCK_COUNT 64
+static pthread_mutex_t zap_writer_locks[ZAP_WRITER_LOCK_COUNT];
+static pthread_once_t zap_writer_locks_once = PTHREAD_ONCE_INIT;
+
+static void zap_writer_locks_init(void) {
+    for (size_t i = 0; i < ZAP_WRITER_LOCK_COUNT; i++) {
+        pthread_mutex_init(&zap_writer_locks[i], NULL);
+    }
+}
+
+static pthread_mutex_t *zap_io_writer_lock(zap_io_writer *w) {
+    zap_np_enter();
+    pthread_once(&zap_writer_locks_once, zap_writer_locks_init);
+    pthread_mutex_t *mu = &zap_writer_locks[(uint64_t)w->fd % ZAP_WRITER_LOCK_COUNT];
+    pthread_mutex_lock(mu);
+    return mu;
+}
+
+/* Called with the pending-list lock held. */
+static void zap_io_writer_enqueue(ZapPendingWrite *p) {
+    p->prev = NULL;
+    p->next = zap_pending_writes;
+    if (p->next) {
+        p->next->prev = p;
+    }
+    zap_pending_writes = p;
+}
+
 void *zap_io_writer_new(int64_t fd) {
     ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_writer));
     zap_io_writer *w = (zap_io_writer *)(void *)h->data;
     w->fd = fd;
-    w->len = 0;
     w->closed = 0;
+    w->id = __atomic_add_fetch(&zap_next_writer_id, 1, __ATOMIC_RELAXED);
     return h;
 }
 
-/* Write exactly `n` bytes from `p` to the fd, looping over short writes and
- * retrying on EINTR. Raises (RuntimeError) on a real error. Never allocates. */
-static void zap_io_write_full(zap_io_writer *w, const char *p, size_t n) {
-    size_t off = 0;
-    while (off < n) {
-        ssize_t got = write((int)w->fd, p + off, n - off);
-        if (got < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            zap_sys_fail_errno("io.writer", errno);
+static zap_io_writer *zap_io_writer_of(void *handle) {
+    ZapStr *h = handle;
+    if (!h || h->len != (int64_t)sizeof(zap_io_writer)) {
+        zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, "io.writer", "expected a writer");
+    }
+    return (zap_io_writer *)(void *)h->data;
+}
+
+static int zap_io_write_fd(int64_t fd, const char *s, size_t len, size_t *offset) {
+    if (fd < 0 || fd > INT_MAX) {
+        return EBADF;
+    }
+    ZapPipeGuard guard;
+    int error = zap_pipe_guard_begin(&guard, fd);
+    if (!error) {
+        error = zap_write_remaining((int)fd, s, len, offset);
+        zap_pipe_guard_end(&guard, error);
+    }
+    return error;
+}
+
+/* The list mutex covers lookup and mutation. The descriptor lock protects
+ * the record while it is detached for a write. */
+static ZapPendingWrite *zap_io_writer_pending(const zap_io_writer *w) {
+    for (ZapPendingWrite *p = zap_pending_writes; p; p = p->next) {
+        if (p->id == w->id && p->fd == w->fd) {
+            return p;
         }
-        off += (size_t)got;
     }
+    return NULL;
 }
 
-/* Drain any buffered bytes to the fd (no-op when empty). */
-static void zap_io_writer_drain(zap_io_writer *w) {
-    if (w->len > 0) {
-        zap_io_write_full(w, w->buf, (size_t)w->len);
-        w->len = 0;
+/* Detach before blocking so independent writers can use the list. Restore
+ * only the unsent bytes on error, including a partial nonblocking write. */
+static int zap_io_writer_drain(zap_io_writer *w) {
+    zap_np_lock(&zap_pending_writes_mu);
+    ZapPendingWrite *p = zap_io_writer_pending(w);
+    if (!p) {
+        zap_np_unlock(&zap_pending_writes_mu);
+        return 0;
     }
+    if (p->prev) {
+        p->prev->next = p->next;
+    } else {
+        zap_pending_writes = p->next;
+    }
+    if (p->next) {
+        p->next->prev = p->prev;
+    }
+    zap_np_unlock(&zap_pending_writes_mu);
+
+    size_t offset = 0;
+    int error = zap_io_write_fd(p->fd, p->data, p->len, &offset);
+    if (!error) {
+        free(p);
+    } else {
+        p->len -= offset;
+        memmove(p->data, p->data + offset, p->len);
+        zap_np_lock(&zap_pending_writes_mu);
+        zap_io_writer_enqueue(p);
+        zap_np_unlock(&zap_pending_writes_mu);
+    }
+    return error;
 }
 
-/* Raise ValueError on any write/flush after close (matches Python's
- * "I/O operation on closed file"). */
+/* Best effort for every buffered writer; one failing descriptor must not
+ * discard data queued on other descriptors. Regular writer operations raise
+ * outside these locks. */
+static int zap_io_writer_flush_for_exit(void) {
+    int failed = 0;
+    zap_np_lock(&zap_pending_writes_mu);
+    for (ZapPendingWrite *p = zap_pending_writes; p; p = p->next) {
+        size_t offset = 0;
+        if (zap_io_write_fd(p->fd, p->data, p->len, &offset)) {
+            failed = 1;
+        }
+        p->len -= offset;
+        memmove(p->data, p->data + offset, p->len);
+    }
+    zap_np_unlock(&zap_pending_writes_mu);
+    return failed;
+}
+
 static void zap_io_writer_closed_fail(void) {
     const char *m = "I/O operation on closed writer";
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
 
-/* io._writer_write(handle, data) -> int64: write `data`, returning the number
- * of bytes written (always len(data) once it returns). Buffered: bytes may sit
- * in the writer until a flush/close. A write at least as large as the buffer is
- * sent straight through (after draining, to keep output ordered) to avoid a
- * pointless copy. Raises ValueError on a closed writer, RuntimeError on I/O. */
 int64_t zap_io_writer_write(void *h_, void *data_) {
-    zap_io_writer *w = (zap_io_writer *)(void *)((ZapStr *)h_)->data;
-    if (w->closed) {
-        zap_io_writer_closed_fail();
-    }
-    ZapStr *s = (ZapStr *)data_;
+    zap_io_writer *w = zap_io_writer_of(h_);
+    ZapStr *s = data_;
     size_t n = (size_t)s->len;
-    if (n == 0) {
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
+    if (w->closed) {
+        zap_np_unlock(mu);
+        zap_io_writer_closed_fail();
         return 0;
     }
-    if (n >= (size_t)ZAP_IO_WBUF) {
-        zap_io_writer_drain(w);
-        zap_io_write_full(w, s->data, n);
-        return (int64_t)n;
+    if (n == 0) {
+        zap_np_unlock(mu);
+        return 0;
     }
-    if ((size_t)w->len + n > (size_t)ZAP_IO_WBUF) {
-        zap_io_writer_drain(w);
+    int error = 0;
+    zap_np_lock(&zap_pending_writes_mu);
+    ZapPendingWrite *pending = zap_io_writer_pending(w);
+    size_t buffered = pending ? pending->len : 0;
+    zap_np_unlock(&zap_pending_writes_mu);
+    if (n >= ZAP_IO_WBUF || n + buffered > ZAP_IO_WBUF) {
+        error = zap_io_writer_drain(w);
     }
-    memcpy(w->buf + w->len, s->data, n);
-    w->len += (int32_t)n;
+    if (!error && n >= ZAP_IO_WBUF) {
+        size_t offset = 0;
+        error = zap_io_write_fd(w->fd, s->data, n, &offset);
+    } else if (!error) {
+        if (w->fd < 0 || w->fd > INT_MAX) {
+            error = EBADF;
+        } else {
+            zap_np_lock(&zap_pending_writes_mu);
+            pending = zap_io_writer_pending(w);
+            if (!pending) {
+                pending = malloc(sizeof(*pending));
+                if (pending) {
+                    pending->id = w->id;
+                    pending->len = 0;
+                    pending->fd = (int)w->fd;
+                    zap_io_writer_enqueue(pending);
+                }
+            }
+            if (pending) {
+                memcpy(pending->data + pending->len, s->data, n);
+                pending->len += n;
+            }
+            zap_np_unlock(&zap_pending_writes_mu);
+            if (!pending) {
+                zap_np_unlock(mu);
+                zap_sys_oom("io.writer");
+                return 0;
+            }
+        }
+    }
+    zap_np_unlock(mu);
+    if (error) {
+        zap_sys_fail_errno("io.writer", error);
+    }
     return (int64_t)n;
 }
 
-/* io._writer_flush(handle): drain the buffer to the fd. Raises ValueError on a
- * closed writer, RuntimeError on I/O. */
 void zap_io_writer_flush(void *h_) {
-    zap_io_writer *w = (zap_io_writer *)(void *)((ZapStr *)h_)->data;
+    zap_io_writer *w = zap_io_writer_of(h_);
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
     if (w->closed) {
+        zap_np_unlock(mu);
         zap_io_writer_closed_fail();
-    }
-    zap_io_writer_drain(w);
-}
-
-/* io._writer_close(handle): flush any buffered bytes, then close the underlying
- * fd. Idempotent — a second close is a no-op, so the `with` __exit__ may always
- * call it even after an explicit close in the body. Raises RuntimeError if the
- * final flush or the close fails. Unlike the reader (which never touches the
- * fd), the writer owns the fd's lifetime once closed, matching Python's
- * file.close() and the resource release the `with` form and fs.temp_file need. */
-void zap_io_writer_close(void *h_) {
-    zap_io_writer *w = (zap_io_writer *)(void *)((ZapStr *)h_)->data;
-    if (w->closed) {
         return;
     }
-    zap_io_writer_drain(w); /* may raise; leave closed=0 so a retry can flush */
-    w->closed = 1;
-    if (close((int)w->fd) != 0) {
-        zap_sys_fail_errno("io.writer", errno);
+    int error = zap_io_writer_drain(w);
+    zap_np_unlock(mu);
+    if (error) {
+        zap_sys_fail_errno("io.writer", error);
     }
+}
+
+void zap_io_writer_close(void *h_) {
+    zap_io_writer *w = zap_io_writer_of(h_);
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
+    if (w->closed) {
+        zap_np_unlock(mu);
+        return;
+    }
+    int error = zap_io_writer_drain(w);
+    if (!error) {
+        w->closed = 1;
+        if (w->fd < 0 || w->fd > INT_MAX) {
+            error = EBADF;
+        } else if (close((int)w->fd) != 0) {
+            error = errno;
+        }
+    }
+    zap_np_unlock(mu);
+    if (error) {
+        zap_sys_fail_errno("io.writer", error);
+    }
+}
+
+/* This is process termination, with a best-effort flush before libc handlers.
+ * The status 120 identifies an exit-time I/O failure. */
+static void zap_sys_exit_finish(int64_t code, ZapStr *message) {
+    int failed = zap_output(1, NULL, 1) != 0;
+    if (zap_output(2, NULL, 1) != 0) {
+        failed = 1;
+    }
+    if (zap_io_writer_flush_for_exit()) {
+        failed = 1;
+    }
+    if (message) {
+        ZapStr *line = zap_str_concat(message, zap_str_new("\n", 1));
+        if (zap_output(2, line, 1) != 0) {
+            failed = 1;
+        }
+    }
+#if defined(ZAP_PLATFORM_POSIX) && !defined(__APPLE__)
+    if (failed) {
+        /* libc may retain unwritten stdio bytes and retry them during exit.
+         * Keep SIGPIPE blocked on this thread through that final flush. */
+        ZapPipeGuard exit_guard;
+        (void)zap_pipe_guard_begin(&exit_guard, 1);
+    }
+#endif
+    exit(failed ? 120 : (int)code);
+}
+
+void zap_sys_exit(int64_t code) {
+    zap_sys_exit_finish(code, NULL);
+}
+
+void zap_sys_exit_message(void *message) {
+    zap_sys_exit_finish(1, message);
 }
 
 /* fs.lines(path) -> list[str]: read the whole file and split into lines with the

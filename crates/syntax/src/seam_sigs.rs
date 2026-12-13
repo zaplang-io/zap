@@ -809,6 +809,7 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ),
     // ---- sys (ticket #97): the single-argument verbs (argv/platform/*_fd/
     // cpu_source/cpu_sve_vl take no args, so no row) ----
+    // The status is trailing optional (omitted or None defaults to zero).
     ("sys", "exit", &["code"]),
     ("sys", "cpu_has", &["name"]),
     // Standard-stream write (#1035, D-0217); stdin/stdout/stderr take no args.

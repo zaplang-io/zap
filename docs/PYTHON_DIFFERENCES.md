@@ -1168,6 +1168,19 @@ An OS path lookup failure raises `OSError`. Zap omits Python's `hexversion`,
 `implementation`, `orig_argv`, `float_info`, `int_info`, and encoding
 queries.
 
+### Process termination (#1890)
+
+`sys.exit()` and `sys.exit(None)` terminate the process with status zero.
+Fixed-width signed integers, unsigned integers through `uint32`, and booleans
+supply the native exit status. A text argument writes the message followed by a
+newline to stderr and uses status one. Exit flushes standard output and buffered
+`io.Writer` data. An exit-time flush failure sets status 120.
+
+Zap terminates the process immediately after flushing, including when called
+from a coroutine. Python raises `SystemExit`. Zap omits that exception and
+does not unwind `finally`, context managers, or scope bodies. `os._exit`
+terminates without flushing.
+
 ### Standard input (#1891)
 
 `sys.stdin()`, `io.reader(0)`, `io.read(0, n)`, and `input()` share one
