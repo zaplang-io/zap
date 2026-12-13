@@ -801,21 +801,124 @@ void *zap_io_read(int64_t fd, int64_t n) {
     return zap_str_new(buf, (int64_t)got);
 }
 
-/* io.write(fd, data) -> int64: bytes written (the full string). */
-int64_t zap_io_write(int64_t fd, void *data_) {
-    ZapStr *s = (ZapStr *)data_;
+/* Keep a broken pipe local to the write, preserving the caller's signal
+ * mask and any SIGPIPE that was pending before this operation. A coroutine
+ * cannot migrate while a temporary OS-thread signal mask is active. */
+typedef struct {
+#if defined(ZAP_PLATFORM_POSIX)
+    sigset_t blocked, previous;
+    int was_pending;
+#else
+    int unused;
+#endif
+} ZapPipeMask;
+
+static int zap_pipe_mask_begin(ZapPipeMask *mask) {
+#if defined(ZAP_PLATFORM_POSIX)
+    zap_np_enter();
+    sigemptyset(&mask->blocked);
+    sigaddset(&mask->blocked, SIGPIPE);
+    int error = pthread_sigmask(SIG_BLOCK, &mask->blocked, &mask->previous);
+    if (error) {
+        zap_np_leave();
+        return error;
+    }
+    sigset_t pending;
+    mask->was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
+#else
+    (void)mask;
+#endif
+    return 0;
+}
+
+static void zap_pipe_mask_end(ZapPipeMask *mask, int error) {
+#if defined(ZAP_PLATFORM_POSIX)
+    sigset_t pending;
+    if (error == EPIPE && !mask->was_pending && sigpending(&pending) == 0 &&
+        sigismember(&pending, SIGPIPE)) {
+        int signal_number;
+        (void)sigwait(&mask->blocked, &signal_number);
+    }
+    (void)pthread_sigmask(SIG_SETMASK, &mask->previous, NULL);
+    zap_np_leave();
+#else
+    (void)mask;
+    (void)error;
+#endif
+}
+
+static int zap_write_all(int fd, const char *data, size_t len) {
     size_t off = 0;
-    while (off < (size_t)s->len) {
-        ssize_t w = write((int)fd, s->data + off, (size_t)s->len - off);
-        if (w < 0) {
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > INT_MAX) {
+            chunk = INT_MAX;
+        }
+        ssize_t wrote = write(fd, data + off, chunk);
+        if (wrote < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            zap_sys_fail_errno("io.write", errno);
+            return errno;
         }
-        off += (size_t)w;
+        if (wrote == 0) {
+            return EIO;
+        }
+        off += (size_t)wrote;
     }
-    return (int64_t)off;
+    return 0;
+}
+
+/* Use C stdio for standard outputs so buffered print and explicit fd/stream
+ * operations see the same pending bytes. Ordinary descriptors are unbuffered. */
+static int zap_output(int fd, const ZapStr *text, int flush) {
+    ZapPipeMask mask;
+    int error = zap_pipe_mask_begin(&mask);
+    if (error) {
+        return error;
+    }
+    FILE *stream = fd == 1 ? stdout : fd == 2 ? stderr : NULL;
+    if (!stream) {
+        error = text ? zap_write_all(fd, text->data, (size_t)text->len) : 0;
+    } else {
+        if (text && text->len > 0 &&
+            fwrite(text->data, 1, (size_t)text->len, stream) != (size_t)text->len) {
+            error = errno ? errno : EIO;
+        }
+        if (!error && flush && fflush(stream) != 0) {
+            error = errno ? errno : EIO;
+        }
+        if (error) {
+            clearerr(stream);
+        }
+    }
+    zap_pipe_mask_end(&mask, error);
+    return error;
+}
+
+void zap_print_options(int64_t fd, void *data, int64_t flush) {
+    int error = fd < 0 || fd > INT_MAX ? EBADF : zap_output((int)fd, data, flush != 0);
+    if (error) {
+        zap_sys_fail_errno("print", error);
+    }
+}
+
+/* io.write(fd, data) -> int64: bytes written (the full string). */
+int64_t zap_io_write(int64_t fd, void *data_) {
+    ZapStr *s = (ZapStr *)data_;
+    if (fd < 0 || fd > INT_MAX) {
+        zap_sys_fail_errno("io.write", EBADF);
+    }
+    ZapPipeMask mask;
+    int error = zap_pipe_mask_begin(&mask);
+    if (!error) {
+        error = zap_write_all((int)fd, s->data, (size_t)s->len);
+        zap_pipe_mask_end(&mask, error);
+    }
+    if (error) {
+        zap_sys_fail_errno("io.write", error);
+    }
+    return s->len;
 }
 
 /* io.close(fd). */
@@ -5447,7 +5550,21 @@ static int zap_sys_output_fd(void *stream, const char *op) {
 
 /* sys.write(stream, data) -> int64: write `str` or `bytes` to stdout/stderr. */
 int64_t zap_sys_write(void *stream, void *data_) {
-    return zap_io_write(zap_sys_output_fd(stream, "sys.write"), data_);
+    int fd = zap_sys_output_fd(stream, "sys.write");
+    ZapStr *data = data_;
+    int error = zap_output(fd, data, 1);
+    if (error) {
+        zap_sys_fail_errno("sys.write", error);
+    }
+    return data->len;
+}
+
+void zap_sys_flush(void *stream) {
+    int fd = zap_sys_output_fd(stream, "sys.flush");
+    int error = zap_output(fd, NULL, 1);
+    if (error) {
+        zap_sys_fail_errno("sys.flush", error);
+    }
 }
 
 /* ===========================================================================

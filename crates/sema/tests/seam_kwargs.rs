@@ -3434,6 +3434,21 @@ fn sys_rejects_values_that_do_not_match_the_native_abi() {
 }
 
 #[test]
+fn sys_flush_checks_arity_and_stream_types() {
+    assert_ok(&prog(
+        "    sys.flush(sys.stdout())\n    sys.flush(stream=sys.stderr())\n",
+    ));
+    assert_code(&prog("    sys.flush()"), "ZAP4025");
+    assert_code(
+        &prog("    sys.flush(sys.stdout(), sys.stderr())"),
+        "ZAP4025",
+    );
+    assert_code(&prog("    sys.flush(file=sys.stderr())"), "ZAP4023");
+    assert_code(&prog("    sys.flush(1)"), "ZAP4021");
+    assert_code(&prog("    sys.flush(stream=None)"), "ZAP4022");
+}
+
+#[test]
 fn datetime_arith_keyword_and_positional() {
     // Arithmetic / comparison / field helpers (#974, D-0221; add takes a
     // Duration since #1047, D-0227).

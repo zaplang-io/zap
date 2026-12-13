@@ -14030,7 +14030,7 @@ impl Checker {
                     // print(*values, sep=" ", end="\n", file=stdout_fd, flush=False)
                     // (#1386). Positional values print space-joined by default;
                     // the keyword options tune the separator/terminator, redirect
-                    // to an int64 fd, and (no-op on the raw-fd path) flush.
+                    // to a file descriptor, and optionally flush standard output.
                     for a in args {
                         let t = self.infer(&a.value);
                         if let Some(name) = &a.name {

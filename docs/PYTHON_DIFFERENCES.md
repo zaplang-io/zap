@@ -1143,6 +1143,15 @@ binary gets its original process arguments. Windows arguments use the Unicode
 command line. On POSIX, invalid UTF-8 is replaced with U+FFFD. Python instead
 preserves those bytes with surrogateescape.
 
+### Standard output flushing (#1892)
+
+`print(..., flush=True)` flushes the selected standard stream after writing.
+`sys.flush(stream=...)` flushes `sys.stdout()` or `sys.stderr()` directly.
+`sys.write` writes and flushes the same output buffer, so earlier buffered
+`print` output is delivered first. Both explicit flushing paths raise
+`OSError` on a failed flush. Other descriptors passed to `print(file=fd)`
+use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)`.
+
 ### Terminal I/O — `io.isatty`, `sys.getpass` (#1685, #1684; decisions/stdlib/1685-isatty-terminal-detection.md, decisions/stdlib/1684-getpass-hidden-input.md)
 
 - **`io.isatty(fd)` never raises (CPython `os.isatty` parity).** An invalid or

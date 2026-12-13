@@ -70,6 +70,7 @@ fn lower(
         "stdin" => call_ret(lowerer, "zap_sys_stdin", a, Ty::Bytes, false),
         "stdout" => call_ret(lowerer, "zap_sys_stdout", a, Ty::Bytes, false),
         "stderr" => call_ret(lowerer, "zap_sys_stderr", a, Ty::Bytes, false),
+        "flush" => call_void(lowerer, "zap_sys_flush", a, true),
         "write" => call_ret(lowerer, "zap_sys_write", a, Ty::I64, true),
         _ => return Ok(None),
     }))

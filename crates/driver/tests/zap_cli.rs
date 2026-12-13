@@ -1178,6 +1178,99 @@ fn input_reads_lines_from_stdin_with_a_prompt() {
     assert_eq!(stdout, "Name: hi Alice\nlen=3\n");
 }
 
+/// The parent advances the child only after both pipes have produced their
+/// expected output. The child then checks the error from flushing a closed pipe.
+#[cfg(feature = "codegen")]
+#[test]
+fn print_and_sys_flush_publish_output_while_the_process_is_live() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = scratch("sys_flush");
+    let prog = dir.join("flush.zap");
+    std::fs::write(
+        &prog,
+        r#"import os
+import sys
+
+def main():
+    bool yes = len(sys.argv()) == 1
+    print("first", end="")
+    print("second", "third", sep=":", end="!\n", flush=True)
+    print("fd", "one", sep="-", file=1, flush=yes)
+    print("pending", end="", file=1, flush=False)
+    sys.flush(stream=sys.stdout())
+    print("!", file=1, flush=yes)
+    print("fd", "two", sep="-", file=2, flush=yes)
+    sys.flush(sys.stderr())
+    input()
+    try:
+        print("closed pipe", flush=yes)
+    except OSError:
+        sys.write(sys.stderr(), "flush failed\n")
+"#,
+    )
+    .unwrap();
+
+    let mut child = zap()
+        .arg("run")
+        .arg(&prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let read_out = std::thread::spawn(move || {
+        let lines = BufReader::new(stdout)
+            .lines()
+            .take(3)
+            .collect::<std::io::Result<Vec<_>>>();
+        // Consuming BufReader above closes stdout before the next read resumes.
+        tx.send(lines).ok();
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    let read_err = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            if err_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let timeout = Duration::from_secs(60);
+    let lines = rx.recv_timeout(timeout);
+    let before_close = if lines.is_ok() {
+        err_rx.recv_timeout(timeout)
+    } else {
+        Err(mpsc::RecvTimeoutError::Timeout)
+    };
+    if lines.is_err() || before_close.is_err() {
+        child.kill().ok();
+    } else {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"continue\n")
+            .unwrap();
+    }
+    let status = child.wait().unwrap();
+    read_out.join().unwrap();
+    read_err.join().unwrap();
+
+    assert_eq!(
+        lines.unwrap().unwrap(),
+        ["firstsecond:third!", "fd-one", "pending!"]
+    );
+    assert_eq!(before_close.unwrap().unwrap(), "fd-two");
+    assert_eq!(err_rx.try_recv().unwrap().unwrap(), "flush failed");
+    assert!(status.success(), "{status}");
+}
+
 /// At end-of-input with no bytes read, `input()` raises `EOFError` (#1036,
 /// D-0215), matching CPython. Uncaught, it aborts with a non-zero status and
 /// names the condition in the message.

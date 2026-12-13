@@ -65,6 +65,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Ty::Int64
         }
+        "flush" => {
+            expect_typed_args(checker, "sys", method, args, 1, &[Ty::Bytes], span);
+            Ty::Unit
+        }
         // CPU-feature introspection (#943, epic #139). Read-only, keyed by stable
         // documented NAMES — the internal bit taxonomy and dispatch stay hidden
         // (#920 c4). `cpu_has(name)` is false for an unknown or arch-foreign name.

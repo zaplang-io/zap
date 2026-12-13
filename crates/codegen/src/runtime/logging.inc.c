@@ -800,58 +800,44 @@ void zap_logging_set_format_fields(void *fmt_, void *fields) {
     zap_np_unlock(&g_log_mu);
 }
 
-/* Scope SIGPIPE suppression to the worker doing this write. An already
- * pending SIGPIPE belongs to the caller and must survive this operation. */
-static int zap_log_write(int fd, const char *data, size_t len, FILE *flush) {
-#if defined(ZAP_PLATFORM_POSIX)
-    sigset_t blocked, previous, pending;
-    sigemptyset(&blocked);
-    sigaddset(&blocked, SIGPIPE);
-    int mask_error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
-    if (mask_error) return mask_error;
-    int was_pending = sigpending(&pending) == 0 && sigismember(&pending, SIGPIPE);
-#endif
-    int error = 0;
-    if (flush && fflush(flush) != 0) error = errno;
+static int zap_log_write(int fd, const char *data, size_t len) {
+    int error = fd == 1 || fd == 2 ? zap_output(fd, NULL, 1) : 0;
     size_t off = 0;
     while (!error && off < len) {
         size_t chunk = len - off;
         if (chunk > INT_MAX) chunk = INT_MAX;
+
+        ZapPipeMask mask;
+        error = zap_pipe_mask_begin(&mask);
+        if (error) break;
         ssize_t wrote = write(fd, data + off, chunk);
+        error = wrote < 0 ? errno : 0;
+        zap_pipe_mask_end(&mask, error);
+
         if (wrote > 0) {
             off += (size_t)wrote;
-            continue;
-        }
-        if (wrote == 0) {
+        } else if (wrote == 0) {
             error = EIO;
-            break;
+        } else if (error == EINTR) {
+            error = 0;
         }
-        if (errno == EINTR) continue;
 #if defined(ZAP_PLATFORM_POSIX)
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        else if (error == EAGAIN || error == EWOULDBLOCK) {
+            /* Wait with the original thread signal mask restored. */
             struct pollfd p = {.fd = fd, .events = POLLOUT};
             int ready;
             do { ready = poll(&p, 1, -1); } while (ready < 0 && errno == EINTR);
-            if (ready > 0) continue;
+            error = ready > 0 ? 0 : errno;
         }
 #endif
-        error = errno;
     }
-#if defined(ZAP_PLATFORM_POSIX)
-    if (error == EPIPE && !was_pending && sigpending(&pending) == 0 &&
-        sigismember(&pending, SIGPIPE)) {
-        int signal_number;
-        sigwait(&blocked, &signal_number);
-    }
-    pthread_sigmask(SIG_SETMASK, &previous, NULL);
-#endif
     return error;
 }
 
 static void zap_log_write_error(void) {
     static const char message[] = "--- Logging error ---\n";
     /* A failure on stderr cannot be reported anywhere else. Do not recurse. */
-    (void)zap_log_write(2, message, sizeof(message) - 1, stderr);
+    (void)zap_log_write(2, message, sizeof(message) - 1);
 }
 
 enum { ZAP_LOG_STREAM, ZAP_LOG_FILE, ZAP_LOG_NULL, ZAP_LOG_CALLBACK };
@@ -1061,11 +1047,9 @@ static int zap_log_rotate(ZapLogHandler *handler, size_t incoming) {
     return ok && handler->file;
 }
 
-static FILE *zap_log_stdio(int fd) { return fd == 1 ? stdout : fd == 2 ? stderr : NULL; }
-
 static int zap_log_handler_write(ZapLogHandler *handler, ZapSB *line) {
     if (handler->kind == ZAP_LOG_STREAM) {
-        return zap_log_write(handler->fd, line->p, line->len, zap_log_stdio(handler->fd)) == 0;
+        return zap_log_write(handler->fd, line->p, line->len) == 0;
     }
     if (!handler->file) handler->file = zap_log_open(handler->path.data, 1);
     if (!handler->file || !zap_log_rotate(handler, line->len)) return 0;
@@ -1191,7 +1175,7 @@ void zap_logging_handler_flush(void *handler_) {
     ZapLogHandler *handler = handler_;
     zap_np_lock(&g_log_mu);
     if (!handler->closed && handler->kind == ZAP_LOG_STREAM) {
-        int error = zap_log_write(handler->fd, NULL, 0, zap_log_stdio(handler->fd));
+        int error = zap_log_write(handler->fd, NULL, 0);
         if (error) zap_log_write_error();
     } else if (handler->file && fflush(handler->file) != 0) {
         zap_log_write_error();
