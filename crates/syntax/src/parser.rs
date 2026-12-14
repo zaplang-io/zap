@@ -1559,6 +1559,20 @@ struct Decimal:
     def __eq__(self, Decimal other) -> bool:
         return self.__cmp__(other) == 0
 
+    def __hash__(self) -> int64:
+        if self.is_zero():
+            return (0).__hash__()
+        str full = str(self.coeff)
+        str digits = full.rstrip(\"0\")
+        int64 exp = self.exp + len(full) - len(digits)
+        if exp >= 0 and exp + len(digits) <= 21:
+            bigint integral = bigint(digits) * __dec_pow10(exp)
+            if integral >= bigint(-9223372036854775807 - 1) and integral <= bigint(9223372036854775807):
+                return int(integral).__hash__()
+            if integral >= bigint(0) and integral <= bigint(\"18446744073709551615\"):
+                return uint64(integral).__hash__()
+        return (digits + \"e\" + str(exp)).__hash__()
+
     def div(self, Decimal other, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
         return __dec_divide(self, other, prec, rounding)
 

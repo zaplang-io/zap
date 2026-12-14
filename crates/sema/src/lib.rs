@@ -7340,6 +7340,11 @@ impl Checker {
         val_ty: &Ty,
         val_span: Span,
     ) -> Ty {
+        if sname == "Decimal"
+            && self.reject_decimal_field_store(&Ty::Named(sname.to_string()), field, name_span)
+        {
+            return Ty::Unit;
+        }
         if is_value {
             self.error(
                 ErrorCode::ZAP4097,
@@ -8326,7 +8331,7 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else if !self.reject_hash_property_store(target) {
+                } else if !self.reject_readonly_property_store(target) {
                     self.infer(target);
                 }
             }
@@ -9236,11 +9241,23 @@ impl Checker {
         }
     }
 
-    fn reject_hash_property_store(&mut self, target: &Expr) -> bool {
+    fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
+        if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
+            self.error(ErrorCode::ZAP4001, format!("Decimal.{field} is read-only"), span);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reject_readonly_property_store(&mut self, target: &Expr) -> bool {
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
         let base_ty = self.infer(base);
+        if self.reject_decimal_field_store(&base_ty, name, *span) {
+            return true;
+        }
         if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&base_ty) {
             self.error(
                 ErrorCode::ZAP4001,
@@ -9261,7 +9278,7 @@ impl Checker {
     }
 
     fn check_builtin_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
-        if self.reject_hash_property_store(target) {
+        if self.reject_readonly_property_store(target) {
             return true;
         }
         let Expr::Attr { base, name, span } = target else {
@@ -16266,6 +16283,13 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
+                            if fname == "Decimal" && info.is_prelude && !self.in_internal_fn {
+                                self.error(ErrorCode::ZAP4025, "construct Decimal with decimal.Decimal()", span);
+                                for arg in args {
+                                    self.infer(&arg.value);
+                                }
+                                return Ty::Unknown;
+                            }
                             if info.is_prelude && zapc_syntax::seam::is_sync_type(fname) {
                                 self.error(
                                     ErrorCode::ZAP4025,

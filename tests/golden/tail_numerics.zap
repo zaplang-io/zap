@@ -632,6 +632,25 @@ def c2_main():
             print("caught decimal round scale")
 
 
+    auto first = decimal.Decimal("1.0")
+    auto same = decimal.Decimal("1.00")
+    auto minus = decimal.Decimal("-1.00")
+    dict[Decimal, str] ledger = {first: "credit", minus: "debit"}
+    ledger[same] = "updated"
+    set[Decimal] keys = {first, same, minus, decimal.Decimal("-1"), zero, decimal.Decimal("0E+5")}
+    print("decimal keys", len(ledger), ledger[decimal.Decimal(1)], ledger[decimal.Decimal(-1)], len(keys))
+    print("decimal contains", decimal.Decimal("0") in keys, decimal.Decimal("2") in keys)
+    print(
+        "decimal hashes",
+        first.__hash__() == (1).__hash__(),
+        minus.__hash__() == (-1).__hash__(),
+        decimal.Decimal(max_word).__hash__() == max_word.__hash__(),
+        decimal.Decimal("0E+1000000000").__hash__() == (0).__hash__(),
+        decimal.Decimal("1.0500").__hash__() == decimal.Decimal("1.05").__hash__(),
+        decimal.Decimal("1.00e1000000000").__hash__() == huge.__hash__(),
+    )
+
+
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
 # `except` and execution continues (EXC-3, D-0007). Both `//` and `%` by zero

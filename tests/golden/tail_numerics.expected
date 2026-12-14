@@ -200,6 +200,9 @@ caught decimal int64 overflow
 caught decimal int64 overflow
 caught decimal round scale
 caught decimal round scale
+decimal keys 2 updated debit 3
+decimal contains True False
+decimal hashes True True True True True True
 == case: divide_by_zero_caught ==
 before
 caught div

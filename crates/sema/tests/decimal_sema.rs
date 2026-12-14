@@ -227,3 +227,13 @@ fn decimal_conversion_builtin_types_and_rejections() {
         code(&format!("{IMP}def f(Decimal d):\n    print({call})\n"), "ZAP4024");
     }
 }
+
+#[test]
+fn decimal_is_hashable_but_its_representation_is_read_only() {
+    ok(&format!("{IMP}def f(Decimal d) -> int64:\n    dict[Decimal, int64] values = {{d: 1}}\n    set[Decimal] keys = {{d}}\n    return values[d] + len(keys)\n"));
+    for stmt in ["d.coeff = bigint(9)", "d.exp = 3", "d.exp += 1", "setattr(d, \"exp\", 1)", "d.exp = d.exp = 0"] {
+        code(&format!("{IMP}def f(Decimal d):\n    {stmt}\n"), "ZAP4001");
+    }
+    code(&format!("{IMP}def f():\n    print(Decimal(coeff=bigint(5), exp=0))\n"), "ZAP4025");
+    code(&format!("{IMP}def f():\n    print(Decimal(bigint(5), 0))\n"), "ZAP4025");
+}
