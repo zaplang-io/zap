@@ -86,16 +86,58 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             );
             Ty::Str
         }
-        // Path matching (#1033, D-0216).
-        // fs.fnmatch(name, pattern) -> bool: shell-glob string match.
-        "fnmatch" => {
+        // Path matching (#1033, D-0216; code-point rewrite #2025).
+        // fs.fnmatch(name, pattern) -> bool: shell-glob string match (whole name,
+        // one code point per `?`/class, bounded time). fs.fnmatchcase is the
+        // case-sensitive form (identical on Zap's single-separator POSIX model).
+        "fnmatch" | "fnmatchcase" => {
             expect_argc(checker, "fs", method, args, 2, span);
             Ty::Bool
         }
-        // fs.glob(root, pattern) -> list[str]: matching paths relative to root.
-        "glob" => {
-            expect_argc(checker, "fs", method, args, 2, span);
+        // fs.filter(names, pattern) -> list[str]: the matching sublist of `names`
+        // (CPython fnmatch.filter; input order preserved).
+        "filter" => {
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                2,
+                &[Ty::List(Box::new(Ty::Str)), Ty::Str],
+                span,
+            );
             Ty::List(Box::new(Ty::Str))
+        }
+        // fs.translate(pattern) -> str: the equivalent PCRE-style regex, anchored
+        // to a full match (CPython fnmatch.translate). Informational — Zap's `=~`
+        // takes a regex literal, not a string (see PYTHON_DIFFERENCES).
+        "translate" => {
+            expect_argc(checker, "fs", method, args, 1, span);
+            Ty::Str
+        }
+        // fs.glob(pattern, root_dir=".", include_hidden=False) -> list[str]
+        // (#2027): matching paths relative to `root_dir`, sorted. The argument
+        // order follows CPython `glob.glob`. `recursive` is implicit (`**` always
+        // spans directories). Literal `.`/`..` segments resolve, a trailing `/`
+        // matches directories only, and an absolute pattern returns absolute
+        // paths. Symlinked directories are followed (cycle-safe).
+        "glob" => {
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                1,
+                &[Ty::Str, Ty::Str, Ty::Bool],
+                span,
+            );
+            Ty::List(Box::new(Ty::Str))
+        }
+        // fs.escape(pathname) -> str: escape `glob` metacharacters (CPython
+        // glob.escape), so the result matches `pathname` literally.
+        "escape" => {
+            expect_argc(checker, "fs", method, args, 1, span);
+            Ty::Str
         }
         "mkdtemp" => {
             expect_argc(checker, "fs", method, args, 0, span);
@@ -134,6 +176,18 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "temp_file" => {
             expect_argc_range(checker, "fs", method, args, 0, 4, span);
             Ty::Named("TempFile".to_string())
+        }
+        // pathlib internal helpers (#2030). _purepath_norm(s) is the
+        // PurePosixPath lexical normalization (collapse separators, drop '.',
+        // keep '..'); _path_parts(s) returns the normalized parts (root first).
+        // Internal (leading underscore) — positional, no seam row.
+        "_purepath_norm" => {
+            expect_argc(checker, "fs", method, args, 1, span);
+            Ty::Str
+        }
+        "_path_parts" => {
+            expect_argc(checker, "fs", method, args, 1, span);
+            Ty::List(Box::new(Ty::Str))
         }
         // fs._unlink_quiet(path) -> unit (#1077): internal delete-on-close helper
         // for the prelude `TempFile.close_`; unlinks `path`, tolerating an

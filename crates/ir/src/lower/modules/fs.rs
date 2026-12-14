@@ -341,6 +341,9 @@ fn lower(
         "mkstemp" => lower_mkstemp(lowerer, a),
         "gettempdir" => call_ret(lowerer, "zap_fs_gettempdir", a, Ty::Ptr, false),
         "write_atomic" => call_void(lowerer, "zap_fs_write_atomic", a, true),
+        // pathlib internal helpers (#2030): pure string transforms, non-throwing.
+        "_purepath_norm" => call_ret(lowerer, "zap_fs_purepath_norm", a, Ty::Ptr, false),
+        "_path_parts" => call_ret(lowerer, "zap_fs_path_parts", a, Ty::List(Elem::Ptr), false),
         // temp_file's delete-on-close helper (#1077): unlink, tolerating an
         // already-gone file. A real error must reach try/except, so it is a
         // throwing void call (not a plain Call).
@@ -374,11 +377,39 @@ fn lower(
         "append" => call_void(lowerer, "zap_fs_append", a, true),
         // Line-oriented input (#969, D-0212): whole-file read split into lines.
         "lines" => call_ret(lowerer, "zap_fs_lines", a, Ty::List(Elem::Ptr), true),
-        // Path matching (#1033, D-0216). fnmatch works on length-aware strings.
-        // glob raises ValueError for embedded NUL in its root or pattern and
-        // yields no matches for an unreadable directory.
+        // Path matching (#1033, D-0216; #2025). fnmatch/fnmatchcase work on
+        // length-aware strings (code-point matching, bounded time). filter keeps
+        // the matching sublist; translate/escape are pure string transforms.
         "fnmatch" => call_bool(lowerer, "zap_fs_fnmatch", a),
-        "glob" => call_ret(lowerer, "zap_fs_glob", a, Ty::List(Elem::Ptr), true),
+        "fnmatchcase" => call_bool(lowerer, "zap_fs_fnmatchcase", a),
+        "filter" => call_ret(lowerer, "zap_fs_filter", a, Ty::List(Elem::Ptr), false),
+        "translate" => call_ret(lowerer, "zap_fs_translate", a, Ty::Ptr, false),
+        "escape" => call_ret(lowerer, "zap_fs_escape", a, Ty::Ptr, false),
+        // fs.glob(pattern, root_dir=".", include_hidden=False) (#2027): pad the
+        // optional root (".") and the include_hidden flag (0). Raises ValueError
+        // for an embedded NUL; an unreadable directory yields no matches.
+        "glob" => {
+            let pattern = a[0];
+            let root = a.get(1).copied().unwrap_or_else(|| {
+                let d = lowerer.new_value(Ty::Ptr);
+                lowerer.emit(Inst::StrConst {
+                    dest: d,
+                    bytes: vec![b'.'],
+                });
+                d
+            });
+            let hidden = a
+                .get(2)
+                .copied()
+                .unwrap_or_else(|| lowerer.iconst(Ty::I64, 0));
+            call_ret(
+                lowerer,
+                "zap_fs_glob",
+                vec![pattern, root, hidden],
+                Ty::List(Elem::Ptr),
+                true,
+            )
+        }
         // Directory traversal (#1032, D-0224). scandir / walk call the runtime for
         // an opaque handle, then enumerate it into a list[DirEntry] / list of
         // (dirpath, dirs, files) tuples (the req_headers pattern). copytree is a

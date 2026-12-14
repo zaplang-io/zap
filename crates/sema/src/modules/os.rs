@@ -134,6 +134,25 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         );
         return Some(Ty::Unit);
     }
+    // os.path_join is variadic (CPython posixpath.join): at least 2 str
+    // arguments, folded pairwise in lowering. Positional only — no seam row, so
+    // extra arguments are not capped by the keyword binder (#2028).
+    if method == "path_join" {
+        if args.len() < 2 {
+            checker.error(
+                ErrorCode::ZAP4025,
+                format!(
+                    "os.path_join() takes at least 2 argument(s), found {}",
+                    args.len()
+                ),
+                span,
+            );
+        }
+        for a in args {
+            checker.infer(&a.value);
+        }
+        return Some(Ty::Str);
+    }
     let (result, types, min): (Ty, &[Ty], usize) = match method {
         "strerror" => (Ty::Str, &[Ty::Int64], 1),
         "hasenv" => (Ty::Bool, &[Ty::Str], 1),
@@ -222,11 +241,25 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             0,
         ),
         "walk" => (super::fs::walk_type(), &[Ty::Str, Ty::Bool, Ty::Bool], 1),
-        "path_join" | "path_relpath" => (Ty::Str, &[Ty::Str, Ty::Str], 2),
+        "path_relpath" => (Ty::Str, &[Ty::Str, Ty::Str], 2),
         "path_exists" | "path_isabs" => (Ty::Bool, &[Ty::Str], 1),
-        "path_basename" | "path_dirname" | "path_expanduser" | "path_normpath" | "path_abspath"
-        | "path_realpath" => (Ty::Str, &[Ty::Str], 1),
-        "path_split" | "path_splitext" => (Ty::Tuple(vec![Ty::Str, Ty::Str]), &[Ty::Str], 1),
+        "path_basename" | "path_dirname" | "path_expanduser" | "path_normpath" | "path_abspath" => {
+            (Ty::Str, &[Ty::Str], 1)
+        }
+        // os.path_realpath(path, strict=False) (#2028): strict is an optional bool.
+        "path_realpath" => (Ty::Str, &[Ty::Str, Ty::Bool], 1),
+        "path_split" | "path_splitext" | "path_splitdrive" => {
+            (Ty::Tuple(vec![Ty::Str, Ty::Str]), &[Ty::Str], 1)
+        }
+        // os.path additions (#2029). Predicates return False (never raise) for a
+        // missing path; getsize/get{a,m,c}time/samefile raise OSError like Python.
+        "path_isdir" | "path_isfile" | "path_islink" | "path_lexists" => (Ty::Bool, &[Ty::Str], 1),
+        "path_getsize" => (Ty::Int64, &[Ty::Str], 1),
+        "path_getmtime" | "path_getatime" | "path_getctime" => (Ty::Float64, &[Ty::Str], 1),
+        "path_samefile" => (Ty::Bool, &[Ty::Str, Ty::Str], 2),
+        "path_commonprefix" | "path_commonpath" => (Ty::Str, &[Ty::List(Box::new(Ty::Str))], 1),
+        "path_expandvars" | "path_normcase" => (Ty::Str, &[Ty::Str], 1),
+        "path_splitroot" => (Ty::Tuple(vec![Ty::Str, Ty::Str, Ty::Str]), &[Ty::Str], 1),
         "environ" => (Ty::Dict(Box::new(Ty::Str), Box::new(Ty::Str)), &[], 0),
         // System queries (#1784). cpu_count/process_cpu_count take no argument
         // and return int64 (0 when indeterminable; Zap has no None scalar).

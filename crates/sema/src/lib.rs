@@ -10323,11 +10323,20 @@ impl Checker {
                         // constructible only in call position) keep their existing
                         // diagnostic — see modules::is_const_module.
                         if modules::is_const_module(module_name) {
-                            self.error(
-                                ErrorCode::ZAP3003,
-                                format!("module '{module_name}' has no attribute '{name}'"),
-                                *span,
-                            );
+                            // `os.path` is not a submodule in Zap (#2029): the
+                            // `os.path` functions are flat `os.path_*`, and a path
+                            // object lives in `pathlib`. Name both so the fix is
+                            // obvious rather than a bare "no attribute".
+                            let detail = if module_name == "os" && name == "path" {
+                                "module 'os' has no attribute 'path'; the os.path \
+                                 functions are flat os.path_* (e.g. os.path_join, \
+                                 os.path_basename), or `import pathlib` for a Path \
+                                 object"
+                                    .to_owned()
+                            } else {
+                                format!("module '{module_name}' has no attribute '{name}'")
+                            };
+                            self.error(ErrorCode::ZAP3003, detail, *span);
                             return Ty::Unknown;
                         }
                     }
@@ -22077,17 +22086,19 @@ def main():
     fn fs_glob_fnmatch_type_check_and_arity() {
         ok(r#"def main():
     bool hit = fs.fnmatch("a.txt", "*.txt")
-    auto ps = fs.glob("/tmp", "**/*.zap")
+    auto ps = fs.glob("**/*.zap", "/tmp")
     str first = ps[0]
     print(first)
     if hit:
         print(len(ps))
 "#);
-        // Both take exactly two arguments (ZAP4025 otherwise).
+        // fnmatch takes exactly two arguments; glob takes one to three
+        // (pattern[, root_dir, include_hidden]) — ZAP4025 otherwise (#2027).
         for bad in [
             "fs.fnmatch(\"a\")",
             "fs.fnmatch(\"a\", \"b\", \"c\")",
-            "fs.glob(\"/tmp\")",
+            "fs.glob()",
+            "fs.glob(\"a\", \"b\", \"c\", \"d\")",
         ] {
             let e = errors(&format!("def main():\n    auto z = {bad}\n"));
             assert!(
