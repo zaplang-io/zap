@@ -5809,6 +5809,17 @@ fn references_prelude(module: &Module) -> (bool, bool) {
         // names the struct directly (`fs` already covers the functions).
         "\"DiskUsage\"",
         "\"TemporaryDirectory\"",
+        // The `open()` built-in now returns the prelude `File` object (#1791), and
+        // the unnamed / spooled temp-file constructors are prelude functions
+        // (#2434). `open` is callable with no import, so inject PRELUDE_SRC for any
+        // program that calls `open`, names `File`, or calls a temp-file
+        // constructor. (`"fs"` / `"io"` already cover `fs.temp_file` / `io.open`;
+        // matching the method name `"open"` only over-injects harmlessly.)
+        "\"open\"",
+        "\"File\"",
+        "\"spooled_temp_file\"",
+        "\"temporary_file\"",
+        "\"SpooledTemporaryFile\"",
         // The `io.lines(reader)` / `fs.open_reader(path)` line iterator returns
         // the `LineReader` struct (#1031, D-0223): injected for any program that
         // names the `io` module, `open_reader`, or the struct (`fs` already

@@ -565,13 +565,13 @@ mod tests {
                 })
         };
         for symbol in [
-            "zap_fs_mkstemp",       // the O_EXCL create (throwing gate)
-            "zap_fs_mkstemp_fd",    // read the fd back
-            "zap_fs_mkstemp_path",  // read the path back (the TempFile `name`)
-            "zap_io_file_wrap_fd",  // #2434: wrap the fd in a read+write file handle
-            "zap_io_file_write",    // TempFile.write delegates here (text)
-            "zap_io_file_close",    // TempFile.close_ / __exit__
-            "zap_fs_unlink_quiet",  // TempFile.close_ delete-on-close branch
+            "zap_fs_mkstemp",      // the O_EXCL create (throwing gate)
+            "zap_fs_mkstemp_fd",   // read the fd back
+            "zap_fs_mkstemp_path", // read the path back (the TempFile `name`)
+            "zap_io_file_wrap_fd", // #2434: wrap the fd in a read+write file handle
+            "zap_io_file_write",   // TempFile.write delegates here (text)
+            "zap_io_file_close",   // TempFile.close_ / __exit__
+            "zap_fs_unlink_quiet", // TempFile.close_ delete-on-close branch
         ] {
             assert!(has(symbol), "missing lowered call to {symbol}");
         }
@@ -1591,12 +1591,16 @@ def main():
 
     #[test]
     fn with_general_context_manager_is_rejected() {
+        // A value with no `__enter__`/`__exit__` (here a bare int) is not a
+        // context manager and is rejected (ZAP6001). `open(...)` is NO LONGER an
+        // example of this since #1791 — it returns a `File`, which IS a context
+        // manager — so the non-CM example is a plain scalar.
         let (ast, _p, _l) =
-            parse_str("def main():\n    with open(\"f\") as fh:\n        print(1)\n");
+            parse_str("def main():\n    with 5 as fh:\n        print(1)\n");
         let (_m, errs) = lower_module(&ast);
         assert!(
             !errs.is_empty(),
-            "general `with` should be rejected for now"
+            "`with` on a non-context-manager value should be rejected"
         );
     }
 

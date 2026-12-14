@@ -666,28 +666,37 @@ fn repr_ascii_base_builtin_codes() {
 
 #[test]
 fn open_builtin_codes() {
-    // open(path[, mode]) (#1388) is prelude sugar over io.open: one or two
-    // positional str arguments. Wrong arity -> ZAP4025, a non-str argument ->
-    // ZAP4024, and a keyword argument (it is positional) -> ZAP4023.
-    assert_code("def main():\n    auto f = open()\n", "ZAP4025");
+    // open(path, mode="r", *, encoding, errors, newline) -> File (#1791, super-
+    // seding #1388). It is now a prelude function, so it uses the ordinary
+    // function-call diagnostics: too few args -> ZAP4020, a keyword-only option
+    // passed positionally -> ZAP4029, a wrong-typed positional -> ZAP4021, an
+    // unknown keyword -> ZAP4023, and a wrong-typed keyword -> ZAP4022.
+    assert_code("def main():\n    auto f = open()\n", "ZAP4020");
     assert_code(
         "def main():\n    auto f = open(\"a\", \"w\", \"x\")\n",
-        "ZAP4025",
+        "ZAP4029",
     );
-    assert_code("def main():\n    auto f = open(1)\n", "ZAP4024");
-    assert_code("def main():\n    auto f = open(\"a\", 2)\n", "ZAP4024");
+    assert_code("def main():\n    auto f = open(1)\n", "ZAP4021");
+    assert_code("def main():\n    auto f = open(\"a\", 2)\n", "ZAP4021");
     assert_code(
-        "def main():\n    auto f = open(\"a\", mode=\"w\")\n",
+        "def main():\n    auto f = open(\"a\", bogus=\"x\")\n",
         "ZAP4023",
     );
-    // The well-typed forms are clean: default mode and an explicit mode.
+    assert_code(
+        "def main():\n    auto f = open(\"a\", encoding=1)\n",
+        "ZAP4022",
+    );
+    // The well-typed forms are clean: default mode, an explicit mode, a mode by
+    // keyword, and the keyword-only text options. `open` returns a `File`, closed
+    // with `close_` (the reserved-word convention).
     let ok = check_source(
-        "import io\n\
-         def main():\n\
+        "def main():\n\
          \x20   auto a = open(\"data.txt\")\n\
-         \x20   io.close_fd(a)\n\
+         \x20   a.close_()\n\
          \x20   auto b = open(\"out.log\", \"w\")\n\
-         \x20   io.close_fd(b)\n",
+         \x20   b.close_()\n\
+         \x20   auto c = open(\"u.txt\", mode=\"r\", encoding=\"ascii\", errors=\"replace\")\n\
+         \x20   c.close_()\n",
     );
     assert!(ok.ok, "unexpected diagnostics: {:?}", ok.diagnostics);
 }
