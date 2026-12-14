@@ -538,6 +538,12 @@ def main():
     if mode == "closed-stdout":
         sys.write(sys.stderr(), "ready to exit\n")
         input()
+        # The reader is closed by the time input() returns (the parent closes it
+        # before sending the line). This write buffers but cannot drain, so the
+        # flush inside sys.exit fails deterministically and yields status 120 —
+        # unlike data written while the reader was still open, which may flush
+        # early and race.
+        print("after-close", end="")
         sys.exit(23)
     if mode == "raw":
         os._exit(3)
@@ -729,11 +735,36 @@ def main():
             ("wide", "0", wide_shallow),
         ] {
             for (depth, status) in [(depth, 0), ("1000000", 70)] {
-                let output = Command::new(&exe)
-                    .env("ZAP_STACK_SIZE", "32")
-                    .args([shape, depth, stack])
-                    .output()
-                    .unwrap();
+                let mut command = Command::new(&exe);
+                command.env("ZAP_STACK_SIZE", "32").args([shape, depth, stack]);
+                // Pin a small OS-thread stack so deep native and dedicated-thread
+                // recursion overflows deterministically, independent of the
+                // runner's `ulimit -s`. CI stacks are large enough that 1,000,000
+                // frames otherwise fit for the lighter `mutual` case (only
+                // `direct`, with bigger frames, overflowed). glibc sizes pthread
+                // stacks from RLIMIT_STACK, so this also bounds the `dedicated`
+                // worker thread; the `coroutine` case is bounded by its guard page
+                // via ZAP_STACK_SIZE. The shallow and wide-depth-0 frames stay far
+                // under the cap.
+                #[cfg(unix)]
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    command.pre_exec(|| {
+                        let mut limit = libc::rlimit {
+                            rlim_cur: 0,
+                            rlim_max: 0,
+                        };
+                        if libc::getrlimit(libc::RLIMIT_STACK, &mut limit) == 0 {
+                            let cap: libc::rlim_t = 4 * 1024 * 1024;
+                            if limit.rlim_max == libc::RLIM_INFINITY || limit.rlim_max > cap {
+                                limit.rlim_cur = cap;
+                                let _ = libc::setrlimit(libc::RLIMIT_STACK, &limit);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                let output = command.output().unwrap();
                 assert_eq!(
                     output.status.code(),
                     Some(status),
