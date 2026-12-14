@@ -736,7 +736,9 @@ def main():
         ] {
             for (depth, status) in [(depth, 0), ("1000000", 70)] {
                 let mut command = Command::new(&exe);
-                command.env("ZAP_STACK_SIZE", "32").args([shape, depth, stack]);
+                command
+                    .env("ZAP_STACK_SIZE", "32")
+                    .args([shape, depth, stack]);
                 // Pin a small OS-thread stack so deep native and dedicated-thread
                 // recursion overflows deterministically, independent of the
                 // runner's `ulimit -s`. CI stacks are large enough that 1,000,000
