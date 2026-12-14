@@ -12292,31 +12292,9 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(Some(dest), "zap_input", vec![prompt]);
                 return Ok((dest, Ty::Ptr));
             }
-            if fname == "open" {
-                // open(path[, mode]) -> int64 fd (#1388). Prelude sugar: forward
-                // to the same throwing `zap_io_open` that `io.open(path, mode)`
-                // lowers to, defaulting the mode to "r" when only the path is
-                // given. The handle type and the catchable open-failure behaviour
-                // are therefore identical to `io.open`.
-                if args.is_empty() || args.len() > 2 {
-                    return Err(err("open() takes one or two arguments (path[, mode])"));
-                }
-                let (path, _pt) = self.expr(&args[0].value)?;
-                let mode = if let Some(a) = args.get(1) {
-                    let (v, _) = self.expr(&a.value)?;
-                    v
-                } else {
-                    let m = self.new_value(Ty::Ptr);
-                    self.emit(Inst::StrConst {
-                        dest: m,
-                        bytes: b"r".to_vec(),
-                    });
-                    m
-                };
-                let dest = self.new_value(Ty::I64);
-                self.throwing_call(Some(dest), "zap_io_open", vec![path, mode]);
-                return Ok((dest, Ty::I64));
-            }
+            // `open` is no longer a built-in: it lowers as an ordinary call to
+            // the prelude `open` function returning a `File` (#1791, superseding
+            // D-0247/#1388). No special arm here.
             // REPL session-binding slot access (I#159, design/0025-repl.md). The
             // driver synthesizes these calls to persist `let` values across
             // entries: a load reads a slot (integer bindings via `_i64`, GC
@@ -23677,6 +23655,11 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
         // zap_exception_parent.
         "crypto.InvalidTag" => 49,
+        // #1796: `UnicodeDecodeError` ⊂ ValueError (strict text-decode fault);
+        // #1791: `UnsupportedOperation` ⊂ ValueError (wrong-direction file op).
+        // Must match the zaprt.c enum + zap_exception_parent.
+        "UnicodeDecodeError" => 50,
+        "UnsupportedOperation" | "io.UnsupportedOperation" => 51,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

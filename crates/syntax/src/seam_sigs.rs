@@ -796,7 +796,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "open", &["path", "flags", "mode"]),
     // ---- fs (ticket #97): file read/write + stat ----
     // (mkdtemp takes no args, so no row.)
-    ("fs", "read_file", &["path"]),
+    // #2433: read_file routes text through the shared io decode path — universal
+    // newlines by default plus keyword-only encoding / errors / newline.
+    (
+        "fs",
+        "read_file",
+        &["path", "encoding", "errors", "newline"],
+    ),
     ("fs", "write_file", &["path", "data"]),
     ("fs", "exists", &["path"]),
     ("fs", "is_dir", &["path"]),
@@ -872,7 +878,15 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // prefix/suffix/dir/delete carries a `SeamDefault` below so an interior hole
     // (e.g. `fs.temp_file(delete=False)`) fills by name. `_unlink_quiet` is the
     // internal 1-arg close helper — positional, so no row.
-    ("fs", "temp_file", &["prefix", "suffix", "dir", "delete"]),
+    // #2434: a 5th `binary` selects the raw-bytes surface + makes the temp file
+    // readable/seekable (binary read+write), matching NamedTemporaryFile.
+    (
+        "fs",
+        "temp_file",
+        &["prefix", "suffix", "dir", "delete", "binary"],
+    ),
+    // #2434: fs.temporary_file([binary]) -> File — unnamed auto-deleted temp file.
+    ("fs", "temporary_file", &["binary"]),
     // ---- time (ticket #99): sleeps + Duration constructors/accessors ----
     // (monotonic/monotonic_ns/time/time_ns take no args, so no row.)
     ("time", "sleep", &["seconds"]),
@@ -1820,6 +1834,17 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("os", "open", "mode", SeamDefault::Int("511")),
     ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
+    // #2433: fs.read_file(path, *, encoding="utf-8", errors="strict",
+    // newline=None). The newline sentinel stands for Python's `newline=None`
+    // (universal translation); see PRELUDE_SRC `open`.
+    ("fs", "read_file", "encoding", SeamDefault::Str("utf-8")),
+    ("fs", "read_file", "errors", SeamDefault::Str("strict")),
+    (
+        "fs",
+        "read_file",
+        "newline",
+        SeamDefault::Str("__zap_newline_default__"),
+    ),
     // os.path_realpath(path, strict=False) (#2028); fs.glob(pattern,
     // root_dir=".", include_hidden=False) (#2027).
     ("os", "path_realpath", "strict", SeamDefault::Bool(false)),
@@ -1922,6 +1947,10 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("fs", "temp_file", "suffix", SeamDefault::Str("")),
     ("fs", "temp_file", "dir", SeamDefault::Str("")),
     ("fs", "temp_file", "delete", SeamDefault::Bool(true)),
+    // #2434: temp_file binary (default False, text for back-compat); temporary_file
+    // binary (default True, CPython TemporaryFile's 'w+b').
+    ("fs", "temp_file", "binary", SeamDefault::Bool(false)),
+    ("fs", "temporary_file", "binary", SeamDefault::Bool(true)),
     // rmtree / copytree (#2023 / #2021): optional trailing bool kwargs, each
     // defaulting to False so an interior hole (e.g. a `dirs_exist_ok=True` that
     // skips `symlinks` / `ignore_dangling_symlinks`) fills by name.
@@ -2150,6 +2179,8 @@ pub fn seam_keyword_only_start(module: &str, method: &str) -> Option<usize> {
             "bisect",
             "bisect_left" | "bisect_right" | "bisect" | "insort_left" | "insort_right" | "insort",
         ) => Some(4),
+        // #2433: fs.read_file(path, *, encoding, errors, newline).
+        ("fs", "read_file") => Some(1),
         _ => None,
     }
 }

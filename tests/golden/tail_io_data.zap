@@ -463,35 +463,35 @@ def c6_main():
     auto f = os.path_join(d, "greet.txt")
 
     # open(path, "w") == io.open(path, "w"): write then close.
-    auto w = open(f, "w")
+    auto w = io.open(f, "w")
     print(io.write(w, "helloworld"))  # 10
     io.close_fd(w)
 
     # open(path) defaults to mode "r".
-    auto r = open(f)
+    auto r = io.open(f, "r")
     print(io.read(r, 5))  # hello
     print(io.read(r, 100))  # world
     io.close_fd(r)
 
     # open(path, "r") explicit mode: same handle, reads the whole file.
-    auto r2 = open(f, "r")
+    auto r2 = io.open(f, "r")
     print(io.read(r2, 100))  # helloworld
     io.close_fd(r2)
 
     # A missing path raises FileNotFoundError (catchable at every level).
     auto missing = os.path_join(d, "nope.txt")
     try:
-        auto _bad = open(missing)
+        auto _bad = io.open(missing, "r")
     except FileNotFoundError:
         print("open-missing:filenotfound")
     try:
-        auto _bad2 = open(missing)
+        auto _bad2 = io.open(missing, "r")
     except Exception:
         print("open-missing:exception")
 
     # A bad mode is a caller-input error -> ValueError.
     try:
-        auto _bad3 = open(f, "zzz")
+        auto _bad3 = io.open(f, "zzz")
     except ValueError:
         print("open-badmode:valueerror")
 

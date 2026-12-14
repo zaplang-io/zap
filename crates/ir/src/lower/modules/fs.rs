@@ -266,10 +266,20 @@ fn lower_temp_file(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, T
         }
         None => lowerer.iconst(Ty::I1, 1),
     };
+    // #2434: `binary` (default False) selects the raw-bytes read/write surface
+    // (read_bytes / write_bytes), matching NamedTemporaryFile's binary default;
+    // the text default (False) keeps the D-0242 str `write` for back-compat.
+    let binary = match args.get(4) {
+        Some(a) => {
+            let (v, vt) = lowerer.expr(&a.value)?;
+            lowerer.coerce(v, vt, Ty::I64)
+        }
+        None => lowerer.iconst(Ty::I64, 0),
+    };
 
     // Create the uniquely-named file (throwing: a bad dir / permission error
-    // must reach try/except), then wrap its fd in the buffered writer handle
-    // (allocation only — never does I/O, so a plain Call).
+    // must reach try/except), then wrap its read+write fd in a file handle
+    // (#2434: readable, unlike the old write-only Writer handle).
     let handle = lowerer.new_value(Ty::Ptr);
     lowerer.throwing_call(Some(handle), "zap_fs_mkstemp", vec![prefix, suffix, dir]);
     let fd = lowerer.new_value(Ty::I64);
@@ -284,18 +294,98 @@ fn lower_temp_file(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, T
         func: "zap_fs_mkstemp_path".to_string(),
         args: vec![handle],
     });
-    let writer = lowerer.new_value(Ty::Ptr);
+    let fh = lowerer.new_value(Ty::Ptr);
     lowerer.emit(Inst::Call {
-        dest: Some(writer),
-        func: "zap_io_writer_new".to_string(),
-        args: vec![fd],
+        dest: Some(fh),
+        func: "zap_io_file_wrap_fd".to_string(),
+        args: vec![fd, binary],
     });
 
-    // Build the prelude `TempFile`: _h(0) = writer handle, name(1) = path,
+    // Build the prelude `TempFile`: _h(0) = file handle, name(1) = path,
     // _delete(2) = the flag. The struct roots the handle and the path.
     let dest = lowerer.new_value(Ty::Struct(sid));
     lowerer.emit(Inst::StructNew { dest, sid });
-    for (idx, val) in [(0u32, writer), (1, path), (2, delete)] {
+    for (idx, val) in [(0u32, fh), (1, path), (2, delete)] {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx,
+            val,
+        });
+    }
+    Ok((dest, Ty::Struct(sid)))
+}
+
+/// `fs.temporary_file([binary])` -> `File` (#2434, CPython tempfile.TemporaryFile).
+/// An UNNAMED auto-deleted temp file: mkstemp, then unlink the path at once so
+/// only the open descriptor keeps the inode alive (the OS reclaims it on close).
+/// Returns a plain `File` (binary read+write by default, matching CPython) with
+/// an empty `name` — there is no path to expose.
+fn lower_temporary_file(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+) -> Result<(Value, Ty), LowerError> {
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get("File")
+        .ok_or_else(|| err("File struct unavailable (built-in prelude missing)"))?;
+    // binary: default True (CPython TemporaryFile default mode is 'w+b').
+    let binary = match args.first() {
+        Some(a) => {
+            let (v, vt) = lowerer.expr(&a.value)?;
+            lowerer.coerce(v, vt, Ty::I64)
+        }
+        None => lowerer.iconst(Ty::I64, 1),
+    };
+    let prefix = {
+        let d = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: d,
+            bytes: b"tmp".to_vec(),
+        });
+        d
+    };
+    let suffix = empty_str(lowerer);
+    let dir = empty_str(lowerer);
+    let handle = lowerer.new_value(Ty::Ptr);
+    lowerer.throwing_call(Some(handle), "zap_fs_mkstemp", vec![prefix, suffix, dir]);
+    let fd = lowerer.new_value(Ty::I64);
+    lowerer.emit(Inst::Call {
+        dest: Some(fd),
+        func: "zap_fs_mkstemp_fd".to_string(),
+        args: vec![handle],
+    });
+    let path = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(path),
+        func: "zap_fs_mkstemp_path".to_string(),
+        args: vec![handle],
+    });
+    // Unlink immediately: the fd keeps the file alive, and close reclaims it.
+    lowerer.emit(Inst::Call {
+        dest: None,
+        func: "zap_fs_unlink_quiet".to_string(),
+        args: vec![path],
+    });
+    let fh = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::Call {
+        dest: Some(fh),
+        func: "zap_io_file_wrap_fd".to_string(),
+        args: vec![fd, binary],
+    });
+    let name = empty_str(lowerer);
+    let mode = {
+        let d = lowerer.new_value(Ty::Ptr);
+        lowerer.emit(Inst::StrConst {
+            dest: d,
+            bytes: b"w+b".to_vec(),
+        });
+        d
+    };
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in [(0u32, fh), (1, name), (2, mode)] {
         lowerer.emit(Inst::FieldSet {
             base: dest,
             sid,
@@ -475,6 +565,11 @@ fn lower(
     if method == "temp_file" {
         return Ok(Some(lower_temp_file(lowerer, args)?));
     }
+    // #2434: temporary_file builds an unnamed auto-deleted `File` (mkstemp +
+    // unlink + file-handle wrap); its bool bypasses lower_args like temp_file.
+    if method == "temporary_file" {
+        return Ok(Some(lower_temporary_file(lowerer, args)?));
+    }
     // #2035/#2034: these pad optional args or build a prelude struct, so they take
     // the raw `&[ast::Arg]` (temp_dir/which keep a bool/int from being i64-coerced
     // the wrong way; disk_usage/temp_dir build a struct). mkdtemp pads its 3 str
@@ -493,7 +588,9 @@ fn lower(
     }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "read_file" => call_ret(lowerer, "zap_fs_read_file", a, Ty::Ptr, true),
+        // #2433: the binder fills encoding/errors/newline, so `a` is the 4-arg
+        // (path, encoding, errors, newline) list routed to the shared decode path.
+        "read_file" => call_ret(lowerer, "zap_fs_read_text", a, Ty::Ptr, true),
         // #2033: write_file/write_bytes/append now return the byte count (int64).
         "write_file" => call_ret(lowerer, "zap_fs_write_file", a, Ty::I64, true),
         "exists" => call_bool(lowerer, "zap_fs_exists", a),

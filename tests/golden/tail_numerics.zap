@@ -1069,10 +1069,10 @@ def c12_main():
     # --- print(file=fd): write to an int64 fd, read it back ---
     auto d = fs.mkdtemp()
     auto f = os.path_join(d, "p.txt")
-    auto w = open(f, "w")
+    auto w = io.open(f, "w")
     print("to-file", end="", file=w)
     io.close_fd(w)
-    auto r = open(f)
+    auto r = io.open(f, "r")
     print("file:" + io.read(r, 100))  # file:to-file
     io.close_fd(r)
     fs.rmtree(d)

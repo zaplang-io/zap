@@ -12,6 +12,13 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_fs_read_file", &[p.into()], Some(p.into()));
+    // #2433: fs.read_file(path, encoding, errors, newline) -> str via the shared
+    // io text decode path (universal newlines + encoding/errors).
+    cg.declare_rt(
+        "zap_fs_read_text",
+        &[p.into(), p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
     // #2033: write_file returns the byte count (int64), not unit.
     cg.declare_rt("zap_fs_write_file", &[p.into(), p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_exists", &[p.into()], Some(i.into()));

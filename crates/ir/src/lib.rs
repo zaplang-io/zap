@@ -536,12 +536,12 @@ mod tests {
 
     #[test]
     fn fs_temp_file_lowers_mkstemp_writer_and_delete_on_close() {
-        // fs.temp_file composes mkstemp (create → fd + path) + io.writer_new
-        // (wrap the fd) into a prelude `TempFile`, and close_ (reached via the
-        // `with` __exit__) flushes/closes the writer and, when delete is true,
-        // unlinks the path. Collect calls across ALL funcs: the create/wrap live
-        // in `main`, while the write/flush/close + unlink live in the lowered
-        // prelude `TempFile` methods.
+        // fs.temp_file composes mkstemp (create → fd + path) + io.file_wrap_fd
+        // (#2434: wrap the read+write fd in a file handle) into a prelude
+        // `TempFile`, and close_ (reached via the `with` __exit__) closes the
+        // file and, when delete is true, unlinks the path. Collect calls across
+        // ALL funcs: the create/wrap live in `main`, while the write/close +
+        // unlink live in the lowered prelude `TempFile` methods.
         let m = lower_ok(
             "def main():\n\
             \x20   with fs.temp_file(prefix=\"log-\", suffix=\".txt\") as t:\n\
@@ -565,13 +565,13 @@ mod tests {
                 })
         };
         for symbol in [
-            "zap_fs_mkstemp",      // the O_EXCL create (throwing gate)
-            "zap_fs_mkstemp_fd",   // read the fd back
-            "zap_fs_mkstemp_path", // read the path back (the TempFile `name`)
-            "zap_io_writer_new",   // wrap the fd in the buffered writer handle
-            "zap_io_writer_write", // TempFile.write delegates here
-            "zap_io_writer_close", // TempFile.close_ / __exit__
-            "zap_fs_unlink_quiet", // TempFile.close_ delete-on-close branch
+            "zap_fs_mkstemp",       // the O_EXCL create (throwing gate)
+            "zap_fs_mkstemp_fd",    // read the fd back
+            "zap_fs_mkstemp_path",  // read the path back (the TempFile `name`)
+            "zap_io_file_wrap_fd",  // #2434: wrap the fd in a read+write file handle
+            "zap_io_file_write",    // TempFile.write delegates here (text)
+            "zap_io_file_close",    // TempFile.close_ / __exit__
+            "zap_fs_unlink_quiet",  // TempFile.close_ delete-on-close branch
         ] {
             assert!(has(symbol), "missing lowered call to {symbol}");
         }

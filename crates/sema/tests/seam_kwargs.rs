@@ -4051,10 +4051,11 @@ fn fs_write_atomic_wrong_arity_rejected() {
     assert_code(&prog("    fs.write_atomic(\"out.txt\")\n"), "ZAP4025");
 }
 
-// temp_file (#1077): four optional args (prefix, suffix, dir, delete) — three
-// optional str kwargs plus a bool `delete`. Mirrors the mkstemp binding matrix,
-// and adds the bool `delete` slot (interior-hole fill when a later keyword is
-// supplied alone) and the prelude `TempFile` method / `with` surface.
+// temp_file (#1077, #2434): five optional args (prefix, suffix, dir, delete,
+// binary) — three optional str kwargs plus the bool `delete` and `binary` slots.
+// Mirrors the mkstemp binding matrix, and adds the bool slots (interior-hole
+// fill when a later keyword is supplied alone) and the prelude `TempFile`
+// method / `with` surface.
 
 #[test]
 fn fs_temp_file_no_args() {
@@ -4138,8 +4139,10 @@ fn fs_temp_file_duplicate_value_rejected() {
 
 #[test]
 fn fs_temp_file_too_many_args_rejected() {
+    // #2434: temp_file now takes five optionals (prefix, suffix, dir, delete,
+    // binary); a sixth positional is rejected.
     assert_code(
-        &prog("    auto t = fs.temp_file(\"a\", \"b\", \"c\", True, \"e\")\n"),
+        &prog("    auto t = fs.temp_file(\"a\", \"b\", \"c\", True, False, \"f\")\n"),
         "ZAP4025",
     );
 }
@@ -6904,4 +6907,77 @@ fn fs_write_bytes_and_append_return_byte_count() {
     assert_ok(&prog(
         "    int64 n = fs.write_bytes(\"a\", b\"xy\")\n    int64 m = fs.append(\"a\", \"z\")\n",
     ));
+}
+
+// ---------------------------------------------------------------------------
+// #2433 — fs.read_file keyword-only encoding / errors / newline (routed through
+// the shared io text decode path). path stays positional; the three options are
+// keyword-only (seam_keyword_only_start = 1).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fs_read_file_text_options_by_name() {
+    assert_ok(&prog(
+        "    str s = fs.read_file(\"a\", encoding=\"ascii\")\n",
+    ));
+    assert_ok(&prog(
+        "    str s = fs.read_file(\"a\", errors=\"replace\")\n",
+    ));
+    assert_ok(&prog("    str s = fs.read_file(\"a\", newline=\"\")\n"));
+    assert_ok(&prog(
+        "    str s = fs.read_file(\"a\", newline=\"\", errors=\"ignore\", encoding=\"latin-1\")\n",
+    ));
+}
+
+#[test]
+fn fs_read_file_bare_path_unchanged() {
+    assert_ok(&prog("    str s = fs.read_file(\"a\")\n"));
+}
+
+#[test]
+fn fs_read_file_options_are_keyword_only() {
+    // Passing an option positionally is rejected (keyword-only after path).
+    assert_code(
+        &prog("    str s = fs.read_file(\"a\", \"utf-8\")\n"),
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn fs_read_file_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    str s = fs.read_file(\"a\", enc=\"ascii\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn fs_read_file_wrong_type_option_rejected() {
+    assert_code(
+        &prog("    str s = fs.read_file(\"a\", encoding=1)\n"),
+        "ZAP4022",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #2434 — temp_file gains `binary`; temporary_file takes `binary`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fs_temp_file_binary_keyword() {
+    assert_ok(&prog("    auto t = fs.temp_file(binary=True)\n"));
+    assert_ok(&prog(
+        "    auto t = fs.temp_file(delete=False, binary=True)\n",
+    ));
+}
+
+#[test]
+fn fs_temp_file_binary_unknown_keyword_rejected() {
+    assert_code(&prog("    auto t = fs.temp_file(bin=True)\n"), "ZAP4023");
+}
+
+#[test]
+fn fs_temporary_file_binary_keyword() {
+    assert_ok(&prog("    auto t = fs.temporary_file(binary=False)\n"));
+    assert_ok(&prog("    auto t = fs.temporary_file()\n"));
 }
