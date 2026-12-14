@@ -14531,6 +14531,7 @@ int64_t zap_signal_selftest(void) {
 }
 
 #include "runtime/pipe_write.inc.c"
+#include "runtime/os_glob_path.inc.c"
 #include "runtime/os_fs.inc.c"
 #include "runtime/crypto.inc.c"
 /* uuid (#975, D-0232/D-0233): after crypto.inc.c — reuses its CSPRNG/MD5/SHA-1. */
