@@ -350,14 +350,16 @@ fn decimal_numeric_format_specs_type_check() {
             "{IMP}def f(Decimal d) -> str:\n    return format(d, \"{spec}\")\n"
         ));
     }
-    for spec in ["x", "d", "s", "#.2f"] {
+    for spec in ["x", "d", "s", "#.2f", "_.2f"] {
         code(
             &format!("{IMP}def f(Decimal d) -> str:\n    return format(d, \"{spec}\")\n"),
             "ZAP4026",
         );
     }
-    code(
-        "def f() -> str:\n    return format(1, \".2%\")\n",
-        "ZAP4026",
-    );
+    for (value, spec) in [("1", ".2%"), ("1000", ",d"), ("1234.5", ",.2f")] {
+        code(
+            &format!("def f() -> str:\n    return format({value}, \"{spec}\")\n"),
+            "ZAP4026",
+        );
+    }
 }

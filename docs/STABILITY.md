@@ -983,6 +983,9 @@ The ratified 1.0 matrix (#206, D-0076; `design/0016-platform-1.0.md`):
 | **aarch64-Linux** | **experimental** | Known issue #223 (multicore GC). Three faults are now fixed: the scheduler/allocator lock-ordering deadlock (D-0117), and the gc-boehm high-core-count hang + queue-node use-after-free, root-caused to the fairness monitor preempting a worker during stop-the-world and fixed by gating the preempt signal on `g_boehm_in_stw` (#710, D-0128; reproduces on x86_64 too, so not arch-specific). Box-level confirmation at scale on the high-core Graviton host (#650) is still pending. Stays experimental until that re-run passes. |
 | **WASM** | **post-1.0** | Fast-follow (epic #158); not a 1.0 target. |
 
+The WASM runtime subset tracks portability of the native Decimal engine to
+`wasm32-wasi`. [WASM target decision](../decisions/runtime/200-wasm-target-subset.md).
+
 - **Adding** a platform/architecture, or **graduating** a tier-2 platform to
   tier-1, is a backward-compatible **MINOR** change.
 - **Dropping** a platform/architecture from the supported matrix is **breaking**

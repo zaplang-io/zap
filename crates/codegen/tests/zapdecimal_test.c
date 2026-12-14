@@ -53,7 +53,13 @@ static void assert_text(ZapStr *actual, const char *expected) {
 static void check_format(const char *value, const char *format, const char *expected) {
     ZapStr *v = text(value);
     ZapStr *f = text(format);
-    assert_text(zap_decimal_format(v, f), expected);
+    if (!setjmp(exception)) {
+        ZapStr *result = zap_decimal_format(v, f);
+        assert(expected);
+        assert_text(result, expected);
+    } else {
+        assert(!expected && exception_type == ZAP_EXC_VALUE_ERROR);
+    }
     free(f);
     free(v);
 }
@@ -95,6 +101,20 @@ int main(void) {
     check_eval("divide", "-1", "Infinity", "", 28, even, "-0E-1000026", 0);
     check_eval("add", "sNaN7", "1", "", 28, even, NULL, ZAP_EXC_VALUE_ERROR);
     check_eval("compare_total", "-0", "0", "", 28, even, "-1", 0);
+    check_eval("exp", "-2500000000", "", "", 28, even, "0E-1000000027", 0);
+    check_eval("exp", "-2500000000", "", "", 3, "ROUND_DOWN", "0E-1000000002", 0);
+    check_eval("exp", "-2500000000", "", "", 3, "ROUND_UP", "1E-1000000002", 0);
+    check_eval("exp", "2500000000", "", "", 28, even, NULL, ZAP_EXC_OVERFLOW_ERROR);
+    check_eval("scaleb", "-1E-1000000000", "-50", "", 28, even, "-0E-1000000027", 0);
+    check_eval("scaleb", "1E-1000000000", "-2", "", 28, even, "1E-1000000002", 0);
+    check_eval("scaleb", "-1E-1000000000", "-50", "", 3, "ROUND_FLOOR", "-1E-1000000002", 0);
+    check_format("1E-10001", "f", NULL);
+    check_format("1E-10001", "F", NULL);
+    check_format("1E-10003", "%", NULL);
+    check_format("1E+9999", ".2%", NULL);
+    check_format("-1E-1000000000", ".2f", "-0.00");
+    check_format("1E-1000000000", ".2%", "0.00%");
+    check_format("1E-1000000000", "e", "1e-1000000000");
     puts("Decimal C bridge checks passed");
     return 0;
 }

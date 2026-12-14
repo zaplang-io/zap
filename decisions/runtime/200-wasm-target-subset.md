@@ -137,6 +137,10 @@ Area B.
   `TargetData`, so the layout flows through once the triple is threaded in.
   Audit `zaprt.c` for 64-bit-pointer assumptions and the Unix `Signal`
   discriminants.
+- **Decimal runtime:** the vendored libmpdec header and runtime adapter select
+  the native 64-bit backend. The `wasm32-wasi` runtime subset (#202) needs a
+  matching 32-bit libmpdec configuration and Decimal contract tests for the
+  exponent range, underflow, and formatting.
 - **Verification debt (flagged):** there is no WASM CI leg and no local
   `wasm-ld`/`wasmtime` in the current environment; standing up the toolchain and
   a `wasm32-wasi`-compile-and-run CI job is part of B2/B3, scaffolded

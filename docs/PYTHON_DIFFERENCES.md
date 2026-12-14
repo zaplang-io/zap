@@ -570,13 +570,23 @@ values, plus text with surrounding whitespace and ignored underscores.
   formatting and `as_tuple()`. Invalid operations raise `ValueError` and
   division-by-zero signals raise `ZeroDivisionError`. Nonfinite `as_tuple()`
   raises `ValueError` because its exponent slot is statically `int64`.
-  JSON serialization rejects nonfinite Decimal numbers.
-- **Resource limits.** The stored exponent range is −1,000,000,000 through
-  1,000,000,000. Alignment that materializes a power of ten is limited to
+  JSON serialization rejects nonfinite Decimal numbers. Like CPython, Zap
+  hashes quiet NaNs by object identity. Zap uses its stable `id()` registry,
+  so the numeric hash is implementation-specific.
+- **Resource limits.** Decimal text accepts stored exponents from −1,000,000,000
+  through 1,000,000,000. Rounded operations can return subnormals and signed
+  zeros with exponents as low as −1,000,000,000 minus `prec - 1`. Underflow
+  follows the call's rounding mode, and overflow raises `OverflowError`.
+  Alignment that materializes a power of ten is limited to
   10,000 decimal places and division precision to 1 through 10,000. Out-of-range
   inputs raise `ValueError`. Fractional powers round to 28 digits within the
   bounds in the decision. Comparisons work across distant exponents without
   expanding them.
+- **Numeric grouping.** A comma in `format()` or an f-string groups Decimal
+  digits only. Integer and binary-float formatting reject grouping, and the
+  format grammar rejects an underscore grouping flag. Decimal width, precision,
+  and exponent-driven fixed-point padding are limited to 10,000 places. An
+  explicit fractional precision allows small values to round to a short result.
 - **Conversions.** `Decimal.from_float(f)` and `decimal.from_float(f)` convert
   binary float through its shortest round-trip string. Integer arguments to
   either spelling stay exact. Passing a float to the main constructor is a

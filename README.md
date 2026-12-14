@@ -275,6 +275,8 @@ Integers of every width mix exactly with Decimal values. Division uses a
 per-call precision and rounding mode. See the
 [Decimal API and limits](decisions/stdlib/1849-decimal-parity.md).
 Numeric formatting such as `f"{total:,.2f}"` rounds the exact decimal digits.
+Rounded operations return subnormals or signed zero on underflow. Fixed-point
+formatting caps exponent-driven padding at 10,000 places.
 
 ### Priority queues
 

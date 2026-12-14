@@ -50,7 +50,10 @@ operand order. `//` truncates toward zero and `%` has the dividend's sign.
 `divmod` returns both results. `remainder_near(other)` uses the nearest quotient
 with ties to an even integer. Unary plus and `abs` preserve scale.
 
-The stored exponent is in `[-1000000000, 1000000000]`. Alignment can materialize
+Text construction accepts stored exponents in `[-1000000000, 1000000000]`.
+Rounded operations can return subnormals and signed zeros down to the minimum
+adjusted exponent minus `prec - 1`. Exact calculations can reuse these results,
+with a representation floor of −1,000,009,999. Alignment can materialize
 at most 10,000 decimal places before raising `ValueError`. Comparisons order
 adjusted exponents and compare significands without expanding distant scales.
 Division precision is 1 through 10,000, with 28 and half-even as the defaults.
@@ -79,7 +82,15 @@ directions. A Decimal-valued `key=` uses the same comparator.
 `prec=` and `rounding=` parameters. Their defaults are 28 significant digits
 and half-even. The engine evaluates `fma` with a single rounding. For directed
 transcendental rounding, it increases working precision until both bounds round
-to the same result. Domain errors are catchable, and precision remains bounded.
+to the same result. Underflow returns the rounded subnormal or signed zero.
+Invalid operations, division by zero, and overflow raise typed errors.
+
+Decimal format specifications support comma grouping. Grouping on integers and
+binary floats and the underscore grouping flag raise a format diagnostic.
+Decimal format width, precision, and exponent-driven fixed-point padding are
+limited to 10,000 places. Explicit fractional precision allows a tiny value to
+round before fixed-point rendering. Percent rendering checks the scale after
+shifting the decimal point two places.
 
 `quantize(exp, rounding=…)` uses the exemplar's exponent. The parameter is named
 `exp` for Python compatibility. The earlier `exemplar=` spelling remains available. `to_integral_value`, `to_integral` and

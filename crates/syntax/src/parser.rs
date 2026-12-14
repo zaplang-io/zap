@@ -1896,7 +1896,9 @@ struct Decimal:
 
 
 def __dec_math(Decimal value, str op, int64 prec, str rounding, str other=\"\", str third=\"\") -> Decimal:
-    return __decimal_parse(decimal._eval(op, __dec_to_str(value), other, third, prec, rounding))
+    # Rounded operations can return subnormals down to Emin - prec + 1.
+    auto result = decimal._eval(op, __dec_to_str(value), other, third, prec, rounding)
+    return __dec_parse(result, -1000000000 - (prec - 1))
 
 
 def __dec_native(Decimal value, str op, Decimal other) -> Decimal:
@@ -1923,8 +1925,9 @@ def __dec_gcd(bigint a, bigint b) -> bigint:
 
 
 def __dec_make(bigint coeff, int64 exp, bool negative=False) -> Decimal:
-    if exp < -1000000000 or exp > 1000000000:
-        raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
+    # The smallest supported quantum uses Emin=-1000000000 and prec=10000.
+    if exp < -1000009999 or exp > 1000000000:
+        raise ValueError(\"decimal: result exponent outside the supported range\")
     return Decimal(coeff=coeff, exp=exp, negative=negative and coeff == bigint(0))
 
 
@@ -1968,6 +1971,10 @@ def __decimal_from_float(float f) -> Decimal:
 
 
 def __decimal_parse(str raw) -> Decimal:
+    return __dec_parse(raw, -1000000000)
+
+
+def __dec_parse(str raw, int64 min_exp) -> Decimal:
     # Python whitespace is recognized only at the original input boundary.
     str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
     str s = raw.strip(whitespace).replace(\"_\", \"\")
@@ -2027,8 +2034,8 @@ def __decimal_parse(str raw) -> Decimal:
             str c = s[k:k + 1]
             if not c.isdigit():
                 raise ValueError(\"decimal: invalid exponent\")
-            if expv > (1000000000 + frac) // 10:
-                raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
+            if expv > (0 - min_exp + frac) // 10:
+                raise ValueError(\"decimal: input exponent outside the supported range\")
             expv = expv * 10 + int(c)
             edig = True
             k = k + 1
@@ -2038,7 +2045,10 @@ def __decimal_parse(str raw) -> Decimal:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
-    return __dec_make(coeff, expv - frac, neg)
+    int64 exp = expv - frac
+    if exp < min_exp or exp > 1000000000:
+        raise ValueError(\"decimal: input exponent outside the supported range\")
+    return __dec_make(coeff, exp, neg)
 
 
 def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, bool neg_flag, str mode) -> bool:

@@ -253,6 +253,8 @@ so this surface requires no platform-specific decimal library.
 Decimal numeric formatting passes the exact decimal digits to the vendored
 libmpdec engine. The static runtime enables the engine when the lowered
 program references it. The interactive runtime includes it directly.
+Both use libmpdec's 64-bit configuration. The 32-bit WASM runtime has a separate
+porting item. [WASM target decision](../decisions/runtime/200-wasm-target-subset.md).
 [Vendored libmpdec](../third_party/mpdecimal/README.md).
 
 The random seam selects its Python-style or NumPy signature before binding

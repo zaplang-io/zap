@@ -886,6 +886,17 @@ def c2_main():
         print(format(decimal.Decimal("1E+1000000000"), ".2f"))
     except ValueError:
         print("caught decimal format size")
+    auto tiny_format = decimal.Decimal("-1E-1000000000")
+    try:
+        print(format(tiny_format, "f"))
+    except ValueError:
+        print("caught decimal fractional expansion")
+    print(
+        "decimal bounded tiny formats",
+        f"{tiny_format:.2f}",
+        f"{tiny_format:.2%}",
+        f"{tiny_format:e}",
+    )
 
     auto two = decimal.Decimal(2)
     auto ten = decimal.Decimal(10)
@@ -918,6 +929,22 @@ def c2_main():
         decimal.Decimal("0.00123").logb(),
         decimal.Decimal("0.0000").sqrt(),
     )
+    auto exp_tiny = decimal.Decimal(-2500000000)
+    auto dec_tiny = decimal.Decimal("1E-1000000000")
+    auto subnormal = dec_tiny.scaleb(-two)
+    print(
+        "decimal underflow",
+        exp_tiny.exp(),
+        exp_tiny.exp(prec=3, rounding=decimal.ROUND_DOWN),
+        exp_tiny.exp(prec=3, rounding=decimal.ROUND_UP),
+        (-dec_tiny).scaleb(decimal.Decimal(-50)),
+        dec_tiny.scaleb(decimal.Decimal(-10020), prec=10000).exponent(),
+    )
+    print("decimal subnormal", subnormal, subnormal.exponent(), subnormal + subnormal)
+    try:
+        print((-exp_tiny).exp())
+    except OverflowError:
+        print("caught decimal math overflow")
     for op in ["sqrt", "ln", "log10", "scaleb", "precision", "rounding"]:
         try:
             auto negative = decimal.Decimal(-1)

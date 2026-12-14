@@ -21,6 +21,11 @@
 #include "../mpdecimal/sixstep.c"
 #include "../mpdecimal/transpose.c"
 
+/* Match the default Decimal exceptions. Underflow rounds to a subnormal
+ * value or signed zero, so it must not prevent the result from escaping. */
+static const uint32_t zap_decimal_errors = MPD_Errors | MPD_Overflow;
+static const mpd_ssize_t zap_decimal_format_limit = 10000;
+
 /* Temporary storage owned by libmpdec is released before a typed unwind. */
 static char *zap_decimal_text(const ZapStr *s) {
     char *copy = (char *)malloc((size_t)s->len + 1);
@@ -59,7 +64,7 @@ void *zap_decimal_format(void *value, void *spec) {
     char *format = zap_decimal_text((const ZapStr *)spec);
     mpd_spec_t parsed;
     if (!format || !mpd_parse_fmt_str(&parsed, format, 1) ||
-        parsed.min_width > 10000 || parsed.prec > 10000) {
+        parsed.min_width > zap_decimal_format_limit || parsed.prec > zap_decimal_format_limit) {
         status = format ? MPD_Invalid_operation : MPD_Malloc_error;
         free(format);
         zap_decimal_raise(status, "decimal: invalid or oversized format specification");
@@ -72,8 +77,13 @@ void *zap_decimal_format(void *value, void *spec) {
         mpd_context_t ctx;
         mpd_defaultcontext(&ctx);
         ctx.round = MPD_ROUND_HALF_EVEN;
-        if ((parsed.type == 'f' || parsed.type == 'F' || parsed.type == '%') &&
-            !mpd_isspecial(input) && input->exp > 10000) {
+        int fixed = parsed.type == 'f' || parsed.type == 'F' || parsed.type == '%';
+        mpd_ssize_t fixed_exp = input->exp + (parsed.type == '%' ? 2 : 0);
+        /* An explicit fractional precision bounds the small-value expansion.
+         * Include percent's two-place shift when checking the fixed scale. */
+        if (fixed && !mpd_isspecial(input) &&
+            (fixed_exp > zap_decimal_format_limit ||
+             (parsed.prec < 0 && fixed_exp < -zap_decimal_format_limit))) {
             status = MPD_Invalid_operation;
         } else {
             output = mpd_qformat_spec(input, &parsed, &ctx, &status);
@@ -112,9 +122,20 @@ static void zap_decimal_transcendental(ZapDecimalUnary fn, mpd_t *result,
         uint32_t step = 0;
         work.prec = ctx->prec + guard;
         fn(result, value, &work, &step);
-        if ((step & MPD_Traps) || mpd_isspecial(result) || !(step & MPD_Inexact)) {
+        if ((step & zap_decimal_errors) || mpd_isspecial(result) || !(step & MPD_Inexact)) {
             *status |= step;
-            if (!(*status & MPD_Traps)) mpd_qfinalize(result, ctx, status);
+            if (!(*status & zap_decimal_errors)) mpd_qfinalize(result, ctx, status);
+            mpd_del(upper);
+            return;
+        }
+        if ((step & MPD_Underflow) && mpd_iszero(result)) {
+            /* The exact value is nonzero and smaller than one work unit.
+             * Use a work unit with its sign so directed rounding can choose
+             * the smallest target subnormal instead of rounding exact zero. */
+            if (mpd_isnegative(result)) mpd_qnext_minus(result, result, &work, &step);
+            else mpd_qnext_plus(result, result, &work, &step);
+            mpd_qfinalize(result, ctx, &step);
+            *status |= step;
             mpd_del(upper);
             return;
         }
@@ -122,7 +143,7 @@ static void zap_decimal_transcendental(ZapDecimalUnary fn, mpd_t *result,
         mpd_qnext_minus(result, result, &work, &step);
         mpd_qfinalize(upper, ctx, &step);
         mpd_qfinalize(result, ctx, &step);
-        if (step & MPD_Traps || mpd_qcmp(result, upper, &step) == 0) {
+        if ((step & zap_decimal_errors) || mpd_qcmp(result, upper, &step) == 0) {
             *status |= step;
             mpd_del(upper);
             return;
@@ -218,7 +239,7 @@ void *zap_decimal_eval(void *operation, void *first, void *second, void *third,
             ctx.emin = -999999;
         }
         zap_decimal_dispatch(op, result, a, b, c, &ctx, &status);
-        if (!(status & MPD_Traps)) output = mpd_to_sci(result, 1);
+        if (!(status & zap_decimal_errors)) output = mpd_to_sci(result, 1);
     }
     free(op);
     if (a) mpd_del(a);
