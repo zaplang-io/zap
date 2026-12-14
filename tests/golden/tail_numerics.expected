@@ -224,6 +224,13 @@ decimal extrema methods 1.00 1.0 1.0 -1.0
 decimal sign methods 1.00 -1.0 -1.0 0.000 True False True True 10
 decimal integral methods -2 3 2.68
 caught exact integral mode
+decimal sums 6.00 9.00 0 4.00
+decimal positive exponent sum 100
+decimal extrema -1.0 3 2.00 2.00 4.00 5.00
+decimal sorted [Decimal('-1.0'), Decimal('2.00'), Decimal('2.0'), Decimal('3')] [Decimal('3'), Decimal('2.00'), Decimal('2.0'), Decimal('-1.0')]
+decimal sort in place [Decimal('3'), Decimal('2.00'), Decimal('2.0'), Decimal('-1.0')]
+decimal sort keys ['-3', '2.00', '2.0']
+caught empty decimal minimum
 == case: divide_by_zero_caught ==
 before
 caught div

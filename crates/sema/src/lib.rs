@@ -13274,7 +13274,10 @@ impl Checker {
                                 }
                             }
                             if let Some(st) = &start_ty {
-                                if !matches!(st, Ty::Unknown) && !self.coercible(st, &s) {
+                                if !matches!(st, Ty::Unknown)
+                                    && !self.coercible(st, &s)
+                                    && !(self.is_decimal(&s) && st.is_int())
+                                {
                                     self.error(
                                         ErrorCode::ZAP4024,
                                         format!(
@@ -13382,6 +13385,9 @@ impl Checker {
                         };
                         let tys: Vec<Ty> =
                             positionals.iter().map(|a| self.infer(&a.value)).collect();
+                        if tys.iter().all(|t| self.is_decimal(t)) {
+                            return tys[0].clone();
+                        }
                         if let Some(bad) = tys.iter().find(|t| !numeric_scalar(t)) {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -13504,6 +13510,11 @@ impl Checker {
                         // The default (returned for an empty list) must be
                         // assignable to the element type.
                         let dt = self.infer(&da.value);
+                        if elem_ty == Ty::Unknown
+                            && matches!(&positionals[0].value, Expr::List(items, _) if items.is_empty())
+                        {
+                            return dt;
+                        }
                         if !matches!(elem_ty, Ty::Unknown)
                             && !assignable(&dt, &elem_ty)
                             && !matches!(dt, Ty::Unknown)

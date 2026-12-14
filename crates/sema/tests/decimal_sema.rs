@@ -318,3 +318,23 @@ fn rounding_constants_are_strings_and_unknown_constants_fail() {
         "ZAP3001",
     );
 }
+
+#[test]
+fn decimal_reductions_have_decimal_type_and_reject_float_start() {
+    for expr in [
+        "sum(xs)",
+        "sum(xs, 2)",
+        "sum([], d)",
+        "min(d, d)",
+        "max(xs, default=d)",
+        "min([], default=d)",
+    ] {
+        ok(&format!(
+            "{IMP}def f(list[Decimal] xs, Decimal d) -> Decimal:\n    return {expr}\n"
+        ));
+    }
+    code(
+        &format!("{IMP}def f(list[Decimal] xs):\n    print(sum(xs, 1.5))\n"),
+        "ZAP4024",
+    );
+}

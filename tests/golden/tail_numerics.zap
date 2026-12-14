@@ -595,12 +595,23 @@ def c2_main():
             print("caught decimal operator", op)
 
     auto named_rounding = [
-        decimal.ROUND_HALF_EVEN, decimal.ROUND_HALF_UP, decimal.ROUND_HALF_DOWN,
-        decimal.ROUND_DOWN, decimal.ROUND_UP, decimal.ROUND_FLOOR,
-        decimal.ROUND_CEILING, decimal.ROUND_05UP,
+        decimal.ROUND_HALF_EVEN,
+        decimal.ROUND_HALF_UP,
+        decimal.ROUND_HALF_DOWN,
+        decimal.ROUND_DOWN,
+        decimal.ROUND_UP,
+        decimal.ROUND_FLOOR,
+        decimal.ROUND_CEILING,
+        decimal.ROUND_05UP,
     ]
     print("decimal rounding constants", named_rounding)
-    print("decimal named rounding", decimal.Decimal("2.5").quantize(exp=decimal.Decimal(1), rounding=decimal.ROUND_HALF_UP))
+    print(
+        "decimal named rounding",
+        decimal.Decimal("2.5").quantize(
+            exp=decimal.Decimal(1),
+            rounding=decimal.ROUND_HALF_UP,
+        ),
+    )
     try:
         print(decimal.Decimal(1).div(decimal.Decimal("0.00")))
     except ArithmeticError:
@@ -795,6 +806,42 @@ def c2_main():
     except ValueError:
         print("caught exact integral mode")
 
+    # #1858: exact reductions and stable sorting retain the first equal value.
+    auto items = [
+        decimal.Decimal("2.00"),
+        decimal.Decimal("-1.0"),
+        decimal.Decimal("2.0"),
+        decimal.Decimal("3"),
+    ]
+    list[Decimal] empty = []
+    print(
+        "decimal sums",
+        sum(items),
+        sum(items, 3),
+        sum(empty),
+        sum([], decimal.Decimal("4.00")),
+    )
+    print("decimal positive exponent sum", sum([decimal.Decimal("1E+2")]))
+    print(
+        "decimal extrema",
+        min(items),
+        max(items),
+        max(items[0], items[2]),
+        min(items[0], items[2]),
+        min(empty, default=decimal.Decimal("4.00")),
+        max([], default=decimal.Decimal("5.00")),
+    )
+    print("decimal sorted", sorted(items), sorted(items, reverse=True))
+    items.sort(reverse=True)
+    print("decimal sort in place", items)
+    print("decimal sort keys", sorted(["2.00", "2.0", "-3"], key=decimal_sort_key))
+    try:
+        print(min(empty))
+    except ValueError:
+        print("caught empty decimal minimum")
+
+def decimal_sort_key(str value) -> Decimal:
+    return decimal.Decimal(value)
 
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by

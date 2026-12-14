@@ -63,6 +63,11 @@ A zero divisor raises `ZeroDivisionError` (#1863). Invalid input and rounding
 tags continue to raise `ValueError`. The eight `decimal.ROUND_*` constants are
 strings with the same values as the supported rounding tags.
 
+Decimal sums start at a scale-zero decimal zero by default, including on an
+empty typed list. `min`, `max`, `sorted`, and `list.sort` compare Decimal values
+exactly. Reductions keep the first input on ties, and sorting is stable in both
+directions. A Decimal-valued `key=` uses the same comparator.
+
 ## Methods and conversions
 
 `quantize(exp, rounding=…)` uses the exemplar's exponent. The parameter is named

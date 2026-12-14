@@ -701,7 +701,7 @@ enum SortPlan {
     /// Order ordered-value-struct elements by their `__cmp__` comparator
     /// (D-0047) via `zap_list_sort_cmp`. `cmpfn` is the address of the element
     /// type's `__cmp__`, handed to the runtime as a comparator (#2329).
-    ByCmp { cmpfn: Value },
+    ByCmp { keys: Value, cmpfn: Value },
 }
 
 /// One construction-time field validation constraint (`@validate`/`@range`,
@@ -11911,6 +11911,11 @@ impl<'a> FnLower<'a> {
                 } else {
                     None
                 };
+                if matches!(&args[0].value, Expr::List(items, _) if items.is_empty())
+                    && start.is_some_and(|(_, ty)| self.decimal_receiver(ty).is_some())
+                {
+                    return Ok(start.expect("a Decimal start was checked"));
+                }
                 // An `array[T]` sums through its dedicated runtime reduction. A
                 // start value is not supported on the array path.
                 if let Ty::Array(d, _) = vt {
@@ -12563,6 +12568,24 @@ impl<'a> FnLower<'a> {
                     .iter()
                     .map(|a| self.expr(&a.value))
                     .collect::<Result<_, _>>()?;
+                if let Some(sid) = self.decimal_receiver(operands[0].1) {
+                    let ty = Ty::Struct(sid);
+                    let mut best = operands[0].0;
+                    let op = if is_max { AstBin::Gt } else { AstBin::Lt };
+                    for &(candidate, candidate_ty) in &operands[1..] {
+                        let (better, _) =
+                            self.struct_binop(op, sid, candidate, best, candidate_ty)?;
+                        let next = self.new_value(ty);
+                        self.emit(Inst::Select {
+                            dest: next,
+                            cond: better,
+                            a: candidate,
+                            b: best,
+                        });
+                        best = next;
+                    }
+                    return Ok((best, ty));
+                }
                 // The common type is uniform across the call (sema forbids mixing
                 // signed and unsigned): float if any operand is a float, else a
                 // 64-bit int whose signedness any unsigned operand selects.
@@ -22300,8 +22323,8 @@ impl<'a> FnLower<'a> {
             SortPlan::ByKeyWord { keys, kind } => {
                 self.throwing_call(None, "zap_list_sort_by", vec![lst, keys, kind, reverse]);
             }
-            SortPlan::ByCmp { cmpfn } => {
-                self.throwing_call(None, "zap_list_sort_cmp", vec![lst, cmpfn, reverse]);
+            SortPlan::ByCmp { keys, cmpfn } => {
+                self.throwing_call(None, "zap_list_sort_cmp", vec![lst, keys, cmpfn, reverse]);
             }
         }
     }
@@ -22389,11 +22412,18 @@ impl<'a> FnLower<'a> {
                     )));
                 };
                 let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
-                let kind = orderable_kind(
-                    elem_kind(ret, &self.ctx.nested)?,
-                    "the sort key's return value",
-                )?;
+                let key_elem = elem_kind(ret, &self.ctx.nested)?;
                 let param = self.ordering_key_param(sig_idx, elem, fname)?;
+                if let Elem::Struct(sid) = key_elem {
+                    if self.plain_tuple_fields(sid).is_some()
+                        || self.struct_has_dunder(sid, "__cmp__")
+                    {
+                        let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
+                        let cmpfn = self.heap_cmp_addr(sid)?;
+                        return Ok((SortPlan::ByCmp { keys, cmpfn }, reverse));
+                    }
+                }
+                let kind = orderable_kind(key_elem, "the sort key's return value")?;
                 let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
                 SortPlan::ByKeyWord {
                     keys,
@@ -22411,7 +22441,7 @@ impl<'a> FnLower<'a> {
                         || self.struct_has_dunder(sid, "__cmp__")
                     {
                         let cmpfn = self.heap_cmp_addr(sid)?;
-                        return Ok((SortPlan::ByCmp { cmpfn }, reverse));
+                        return Ok((SortPlan::ByCmp { keys: lst, cmpfn }, reverse));
                     }
                     // A NAMED value struct with no `__cmp__`: point at the fix
                     // (derive or define it) rather than only the `key=` escape
@@ -22907,6 +22937,14 @@ impl<'a> FnLower<'a> {
         key: Option<&Expr>,
         default: Option<&Expr>,
     ) -> Result<(Value, Ty), LowerError> {
+        if let Some(default) = default {
+            if matches!(seq, Expr::List(items, _) if items.is_empty()) {
+                if let Some(key) = key {
+                    self.expr(key)?;
+                }
+                return self.expr(default);
+            }
+        }
         let (xs, xt) = self.expr(seq)?;
         let (xs, xt) = self.snapshot_heap_operand(xs, xt);
         let Ty::List(elem) = xt else {
