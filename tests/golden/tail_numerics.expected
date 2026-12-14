@@ -114,6 +114,19 @@ cart_total 15.00
 caught_parse
 caught_divzero
 caught_badmode
+decimal truth True False
+decimal and/or False True True
+zero quotient 0.00 0E+3 0E+3 0.0000
+integral exponent 1E+3 -1.2E+2 0E+2 0
+ROUND_HALF_EVEN 2 -2
+ROUND_HALF_UP 3 -3
+ROUND_HALF_DOWN 2 -2
+ROUND_DOWN 2 -2
+ROUND_UP 3 -3
+ROUND_FLOOR 2 -3
+ROUND_CEILING 3 -2
+ROUND_05UP 2 -2
+caught integral rounding
 == case: divide_by_zero_caught ==
 before
 caught div

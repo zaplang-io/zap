@@ -1513,6 +1513,9 @@ struct Decimal:
         return __dec_quantize(self, exemplar.exp, rounding)
 
     def to_integral_value(self, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        if self.exp >= 0:
+            __dec_check_mode(rounding)
+            return self
         return __dec_quantize(self, 0, rounding)
 
     def exponent(self) -> int64:
@@ -1520,6 +1523,9 @@ struct Decimal:
 
     def is_zero(self) -> bool:
         return self.coeff == bigint(0)
+
+    def __bool__(self) -> bool:
+        return not self.is_zero()
 
     def to_int(self) -> int64:
         if self.exp >= 0:
@@ -1720,7 +1726,7 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
     if den.coeff == bigint(0):
         raise ValueError(\"decimal: division by zero\")
     if num.coeff == bigint(0):
-        return Decimal(coeff=bigint(0), exp=0)
+        return Decimal(coeff=bigint(0), exp=num.exp - den.exp)
     bool neg_flag = (num.coeff < bigint(0)) != (den.coeff < bigint(0))
     bigint a = num.coeff
     if a < bigint(0):

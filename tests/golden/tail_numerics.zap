@@ -401,6 +401,49 @@ def c2_main():
     except ValueError:
         print("caught_badmode")
 
+    # #1852: zero truthiness and preferred exponents are independent of scale.
+    auto zero = decimal.Decimal("0.000")
+    auto nonzero = decimal.Decimal("-0.01")
+    if zero:
+        print("unreached")
+    while nonzero:
+        print("decimal truth", not zero, not nonzero)
+        nonzero = zero
+    print("decimal and/or", (zero and True), (zero or True), (decimal.Decimal("-1") and True))
+    print(
+        "zero quotient",
+        str(zero / decimal.Decimal("-2.0")),
+        str(decimal.Decimal("0E+3") / decimal.Decimal(7)),
+        str(decimal.Decimal(0) / decimal.Decimal("0.001")),
+        str(decimal.Decimal("0E-4").div(decimal.Decimal(2), prec=1)),
+    )
+    print(
+        "integral exponent",
+        str(decimal.Decimal("1E+3").to_integral_value()),
+        str(decimal.Decimal("-12E+1").to_integral_value()),
+        str(decimal.Decimal("0E+2").to_integral_value()),
+        str(zero.to_integral_value()),
+    )
+    for mode in [
+        "ROUND_HALF_EVEN",
+        "ROUND_HALF_UP",
+        "ROUND_HALF_DOWN",
+        "ROUND_DOWN",
+        "ROUND_UP",
+        "ROUND_FLOOR",
+        "ROUND_CEILING",
+        "ROUND_05UP",
+    ]:
+        print(
+            mode,
+            str(decimal.Decimal("2.5").to_integral_value(rounding=mode)),
+            str(decimal.Decimal("-2.5").to_integral_value(rounding=mode)),
+        )
+    try:
+        print(decimal.Decimal("1E+3").to_integral_value(rounding="invalid"))
+    except ValueError:
+        print("caught integral rounding")
+
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
 # `except` and execution continues (EXC-3, D-0007). Both `//` and `%` by zero
