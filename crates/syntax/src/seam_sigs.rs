@@ -600,9 +600,21 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "rsa_sha256_sign", &["pem_key", "data"]),
     ("crypto", "rsa_sha384_sign", &["pem_key", "data"]),
     ("crypto", "rsa_sha512_sign", &["pem_key", "data"]),
-    ("crypto", "rsa_pss_sha256_sign", &["pem_key", "data"]),
-    ("crypto", "rsa_pss_sha384_sign", &["pem_key", "data"]),
-    ("crypto", "rsa_pss_sha512_sign", &["pem_key", "data"]),
+    (
+        "crypto",
+        "rsa_pss_sha256_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha384_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha512_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
     (
         "crypto",
         "rsa_sha256_verify",
@@ -665,6 +677,60 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ),
     ("crypto", "p256_private_key_pem", &["d"]),
     ("crypto", "ed25519_private_key_pem", &["d"]),
+    // ---- asymmetric key management (#1951) ----
+    ("crypto", "rsa_generate", &["bits"]),
+    ("crypto", "ec_generate", &["curve"]),
+    ("crypto", "ed25519_generate", &[]),
+    ("crypto", "ed448_generate", &[]),
+    ("crypto", "public_key_pem", &["private_pem"]),
+    ("crypto", "load_pem_private_key", &["data", "password"]),
+    ("crypto", "load_der_private_key", &["data", "password"]),
+    ("crypto", "load_der_public_key", &["data"]),
+    (
+        "crypto",
+        "encrypt_pem_private_key",
+        &["private_pem", "password"],
+    ),
+    ("crypto", "rsa_public_numbers", &["pem"]),
+    ("crypto", "rsa_private_numbers", &["pem"]),
+    ("crypto", "ec_public_numbers", &["pem"]),
+    ("crypto", "ec_private_value", &["pem"]),
+    ("crypto", "ed_public_bytes", &["pem"]),
+    ("crypto", "ed_private_bytes", &["pem"]),
+    ("crypto", "p384_private_key_pem", &["d"]),
+    ("crypto", "p521_private_key_pem", &["d"]),
+    ("crypto", "rsa_sha1_verify", &["pem_pubkey", "data", "sig"]),
+    // ---- signature interop (#1952) ----
+    ("crypto", "rsa_sha224_sign", &["pem_key", "data"]),
+    (
+        "crypto",
+        "rsa_sha224_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha224_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha224_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    ("crypto", "secp256k1_public_key_pem", &["x", "y"]),
+    ("crypto", "secp256k1_private_key_pem", &["d"]),
+    ("crypto", "secp256k1_sha256_sign", &["private_pem", "msg"]),
+    (
+        "crypto",
+        "secp256k1_sha256_verify",
+        &["public_pem", "msg", "sig"],
+    ),
+    ("crypto", "ed448_sign", &["private_pem", "msg"]),
+    ("crypto", "ed448_verify", &["public_pem", "msg", "sig"]),
+    ("crypto", "ed448_public_key_pem", &["x"]),
+    ("crypto", "ed448_private_key_pem", &["d"]),
+    ("crypto", "ecdsa_rs_to_der", &["sig", "curve"]),
+    ("crypto", "ecdsa_der_to_rs", &["sig", "curve"]),
     // ---- os (ticket #97): environment + filesystem path helpers ----
     // (getpid/getcwd take no args, so no row.) These keyword names are newly
     // introduced (the seam checker used positional arity only) — reviewable.
@@ -1450,6 +1516,18 @@ pub enum SeamDefault {
 /// constant lowering (which needs the value) so the two cannot drift. See
 /// `PYTHON_DIFFERENCES.md` for the divergence from Python's `ssl.TLSVersion` /
 /// `ssl.Purpose` enum classes.
+/// Integer value of a `crypto` module constant, or `None` if `name` is not one.
+/// RSA-PSS salt-length selectors (#1952): the stable Zap-level codes mapped by
+/// the runtime to the OpenSSL RSA_PSS_SALTLEN_* sentinels (DIGEST is the JOSE
+/// signing default, so `PSS_SALT_DIGEST` is 0).
+pub fn crypto_const_value(name: &str) -> Option<i64> {
+    Some(match name {
+        "PSS_SALT_DIGEST" => 0,
+        "PSS_SALT_MAX" => 1,
+        _ => return None,
+    })
+}
+
 pub fn tls_const_value(name: &str) -> Option<i64> {
     Some(match name {
         // Peer-verification mode (Python ssl.CERT_* numeric values).

@@ -6340,3 +6340,181 @@ fn crypto_generate_key_keywords() {
         "ZAP4023",
     );
 }
+
+// ---------------------------------------------------------------------------
+// crypto PR3 (#1951, #1952): key management + signature-interop kwargs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn crypto_pss_salt_length_keyword_and_reorder() {
+    // salt_length binds by name (the new optional 3rd arg), with the module-
+    // constant codes, and reorders ahead of the positional data/pem slots.
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha256_sign(\"pem\", \"d\", salt_length=crypto.PSS_SALT_MAX)\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha384_sign(salt_length=crypto.PSS_SALT_DIGEST, pem_key=\"pem\", data=\"d\")\n",
+    ));
+    // sha224 PSS gained the same optional salt_length.
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha224_sign(\"pem\", \"d\", salt_length=crypto.PSS_SALT_DIGEST)\n",
+    ));
+}
+
+#[test]
+fn crypto_pss_salt_length_omitted_is_two_args() {
+    // Existing 2-argument PSS calls are unchanged (salt_length defaults).
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha512_sign(\"pem\", \"d\")\n",
+    ));
+}
+
+#[test]
+fn crypto_pss_salt_length_wrong_type_type_checks() {
+    assert_code(
+        &prog("    auto s = crypto.rsa_pss_sha256_sign(\"pem\", \"d\", salt_length=\"max\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn crypto_pss_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto s = crypto.rsa_pss_sha256_sign(\"pem\", \"d\", bogus=1)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_pss_salt_constants_are_ints() {
+    // PSS_SALT_DIGEST / PSS_SALT_MAX are int module constants.
+    assert_ok(&prog(
+        "    int64 a = crypto.PSS_SALT_DIGEST\n    int64 b = crypto.PSS_SALT_MAX\n",
+    ));
+}
+
+#[test]
+fn crypto_load_private_key_password_keyword() {
+    assert_ok(&prog(
+        "    auto k = crypto.load_pem_private_key(\"pem\", password=\"pw\")\n",
+    ));
+    assert_ok(&prog("    auto k = crypto.load_pem_private_key(\"pem\")\n"));
+    assert_ok(&prog(
+        "    auto k = crypto.load_der_private_key(data=\"der\", password=\"pw\")\n",
+    ));
+    // password type-checks (an int is not bytes-like).
+    assert_code(
+        &prog("    auto k = crypto.load_pem_private_key(\"pem\", password=3)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn crypto_load_private_key_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto k = crypto.load_pem_private_key(\"pem\", pass=\"pw\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_rsa_generate_bits_keyword_and_omitted() {
+    assert_ok(&prog("    auto k = crypto.rsa_generate(bits=3072)\n"));
+    assert_ok(&prog("    auto k = crypto.rsa_generate()\n"));
+    assert_code(
+        &prog("    auto k = crypto.rsa_generate(bits=\"big\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto k = crypto.rsa_generate(size=2048)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_ec_generate_curve_keyword() {
+    assert_ok(&prog("    auto k = crypto.ec_generate(curve=\"P-256\")\n"));
+    assert_ok(&prog("    auto k = crypto.ec_generate(\"secp256k1\")\n"));
+    assert_code(
+        &prog("    auto k = crypto.ec_generate(name=\"P-256\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_encrypt_pem_private_key_keywords() {
+    assert_ok(&prog(
+        "    auto k = crypto.encrypt_pem_private_key(private_pem=\"pem\", password=\"pw\")\n",
+    ));
+    assert_code(
+        &prog("    auto k = crypto.encrypt_pem_private_key(\"pem\", pw=\"x\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_ecdsa_converter_curve_keyword() {
+    assert_ok(&prog(
+        "    auto d = crypto.ecdsa_rs_to_der(\"rs\", curve=\"P-256\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = crypto.ecdsa_der_to_rs(sig=\"der\", curve=\"secp256k1\")\n",
+    ));
+    assert_code(
+        &prog("    auto d = crypto.ecdsa_rs_to_der(\"rs\", curv=\"P-256\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_new_curve_sign_verify_keywords() {
+    assert_ok(&prog(
+        "    auto s = crypto.secp256k1_sha256_sign(private_pem=\"pem\", msg=\"m\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto v = crypto.secp256k1_sha256_verify(\"pem\", \"m\", sig=\"s\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = crypto.ed448_sign(\"pem\", msg=\"m\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto v = crypto.ed448_verify(public_pem=\"pem\", msg=\"m\", sig=\"s\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto v = crypto.rsa_sha1_verify(\"pem\", \"m\", \"s\")\n",
+    ));
+    assert_code(
+        &prog("    auto s = crypto.ed448_sign(\"pem\", message=\"m\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_jwk_export_returns_list_of_bytes() {
+    // rsa_public_numbers -> list[bytes]: an element is indexable as bytes.
+    assert_ok(&prog(
+        "    auto c = crypto.rsa_public_numbers(\"pem\")\n    bytes n = c[0]\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = crypto.ec_public_numbers(pem=\"pem\")\n    bytes x = c[0]\n",
+    ));
+    assert_ok(&prog("    bytes d = crypto.ec_private_value(\"pem\")\n"));
+    assert_code(
+        &prog("    auto c = crypto.rsa_public_numbers(key=\"pem\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_new_private_builders_keyword() {
+    assert_ok(&prog("    auto k = crypto.p384_private_key_pem(d=\"x\")\n"));
+    assert_ok(&prog("    auto k = crypto.p521_private_key_pem(\"x\")\n"));
+    assert_ok(&prog(
+        "    auto k = crypto.secp256k1_private_key_pem(d=\"x\")\n",
+    ));
+    assert_ok(&prog("    auto k = crypto.ed448_private_key_pem(\"x\")\n"));
+    assert_ok(&prog(
+        "    auto k = crypto.secp256k1_public_key_pem(x=\"x\", y=\"y\")\n",
+    ));
+    assert_ok(&prog("    auto k = crypto.ed448_public_key_pem(x=\"x\")\n"));
+}
