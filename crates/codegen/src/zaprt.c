@@ -38,6 +38,18 @@
 #define ZAP_PLATFORM_POSIX 1
 #endif
 
+/* AddressSanitizer detection, normalized to one macro. GCC defines
+ * __SANITIZE_ADDRESS__; clang exposes it only through __has_feature. The nested
+ * form is deliberate: a bare `__has_feature(...)` in a `#if` is a syntax error
+ * on compilers that do not define it, so it is reached only when it exists. */
+#if defined(__SANITIZE_ADDRESS__)
+#define ZAP_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define ZAP_ASAN 1
+#endif
+#endif
+
 /* Windows now builds under BOTH collectors. gc-boehm (the conservative fallback)
  * landed with A5/A1/A2/A3/A4; the precise Immix collector — Zap's DEFAULT — is
  * ported to Windows by I#218 (I#158/A-GC): its aligned-block heap in
@@ -6779,9 +6791,21 @@ static void zap_stack_allocate(G *g) {
     size_t page = zap_stack_page_size;
     size_t usable = zap_coroutine_stack_size;
     size_t total = usable + page;
-#if defined(ZAP_PLATFORM_WINDOWS)
+    size_t guard = page; /* usable stack sits `guard` bytes above the mapping base */
+#if defined(ZAP_ASAN)
+    /* Under AddressSanitizer the raw guard-page mapping (mmap PROT_NONE +
+     * mprotect, or VirtualAlloc reserve+commit) perturbs ASan's own
+     * address-space and secondary-allocator bookkeeping, which then aborts
+     * ("failed to deallocate ... unable to unmmap"). ASan detects stack-buffer
+     * overflows through its redzones and zap_stack_check is already a no-op under
+     * it, so allocate a plain unguarded buffer — the shape the pre-guard-page
+     * runtime used, which ran clean under ASan. */
+    (void)total;
+    guard = 0;
+    char *base = (char *)malloc(usable);
+#elif defined(ZAP_PLATFORM_WINDOWS)
     char *base = VirtualAlloc(NULL, total, MEM_RESERVE, PAGE_NOACCESS);
-    if (!base || !VirtualAlloc(base + page, usable, MEM_COMMIT, PAGE_READWRITE)) {
+    if (!base || !VirtualAlloc(base + guard, usable, MEM_COMMIT, PAGE_READWRITE)) {
         if (base) VirtualFree(base, 0, MEM_RELEASE);
         base = NULL;
     }
@@ -6789,7 +6813,7 @@ static void zap_stack_allocate(G *g) {
     char *base = mmap(NULL, total, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) {
         base = NULL;
-    } else if (mprotect(base + page, usable, PROT_READ | PROT_WRITE) != 0) {
+    } else if (mprotect(base + guard, usable, PROT_READ | PROT_WRITE) != 0) {
         munmap(base, total);
         base = NULL;
     }
@@ -6800,7 +6824,7 @@ static void zap_stack_allocate(G *g) {
         zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(msg, sizeof msg - 1));
         return;
     }
-    g->stack = base + page;
+    g->stack = base + guard;
     g->stack_guard = (uintptr_t)base;
     g->stack_size = usable;
     zap_np_leave();
@@ -6872,12 +6896,8 @@ void zap_stack_check(void) {
      * headroom comparison would false-positive on the very first call (every
      * instrumented program would abort as a spurious stack overflow). ASan has
      * its own stack-overflow detection, so skip the software probe under it. */
-#if defined(__SANITIZE_ADDRESS__)
+#if defined(ZAP_ASAN)
     return;
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-    return;
-#endif
 #endif
     char probe;
     uintptr_t sp = (uintptr_t)&probe;
