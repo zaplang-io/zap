@@ -24,6 +24,7 @@
 
 /* --- runtime constants this slice relies on (match zaprt.c) ----------------- */
 enum {
+    ZAP_EXC_VALUE_ERROR = 3,
     ZAP_EXC_ARITHMETIC_ERROR = 8,
     ZAP_EXC_OVERFLOW_ERROR = 25
 };
@@ -121,6 +122,58 @@ uint64_t zap_bigint_to_u64(void *p) {
     if (a->n > 1) mag |= (uint64_t)a->limb[1] << 32;
     return mag;
 }
+static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
+    int sign = 1;
+    int64_t i = 0;
+    if (i < len && (s[i] == '-' || s[i] == '+')) {
+        if (s[i++] == '-') sign = -1;
+    }
+    unsigned radix = 10;
+    if (i + 1 < len && s[i] == '0') {
+        if (s[i + 1] == 'x' || s[i + 1] == 'X') radix = 16;
+        else if (s[i + 1] == 'o' || s[i + 1] == 'O') radix = 8;
+        else if (s[i + 1] == 'b' || s[i + 1] == 'B') radix = 2;
+        if (radix != 10) i += 2;
+    }
+    uint32_t cap = (uint32_t)(len * 2 / 8 + 2);
+    uint32_t *limbs = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!limbs) abort();
+    uint32_t n = 0;
+    int saw_digit = 0;
+    for (; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '_') continue;
+        unsigned d = c >= '0' && c <= '9' ? c - '0'
+                   : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                   : c >= 'A' && c <= 'F' ? c - 'A' + 10 : radix;
+        if (d >= radix) {
+            free(limbs);
+            /* `bigint(str)` on a malformed string raises a catchable ValueError
+             * (#1657), like `int(str)`. The literal path is lexer-validated, so it
+             * never reaches here. */
+            zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                            zap_str_new("invalid literal for bigint", 26));
+            return NULL;
+        }
+        saw_digit = 1;
+        uint64_t carry = d;
+        for (uint32_t j = 0; j < n; j++) {
+            uint64_t x = (uint64_t)limbs[j] * radix + carry;
+            limbs[j] = (uint32_t)x;
+            carry = x >> 32;
+        }
+        if (carry && n < cap) limbs[n++] = (uint32_t)carry;
+    }
+    if (!saw_digit) {
+        free(limbs);
+        const char message[] = "invalid literal for bigint";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(message, sizeof message - 1));
+        return NULL;
+    }
+    ZapBigInt *v = zap_big_make(sign, limbs, n);
+    free(limbs);
+    return v;
+}
 /* ===================== end verbatim copies ================================ */
 
 /* --- assertion plumbing ----------------------------------------------------- */
@@ -198,8 +251,34 @@ static void check_to_i64_raises(void *b, const char *what) {
     }
 }
 
+static void check_parse_raises(const char *s) {
+    zb_code = -1;
+    zb_in_try = 1;
+    if (setjmp(zb_jmp) == 0) {
+        zap_big_parse_chars(s, (int64_t)strlen(s));
+        zb_in_try = 0;
+        CHECK(0, "bigint(%s) should raise ValueError", s);
+    } else {
+        zb_in_try = 0;
+        CHECK(zb_code == ZAP_EXC_VALUE_ERROR, "bigint(%s) raised %lld",
+              s, (long long)zb_code);
+    }
+}
+
 int main(void) {
     (void)zap_big_trim_unused;
+    const char *invalid[] = {"", "+", "-", "_", "-___", "0x", "+0x_", "0b", "-0o", "0b2"};
+    for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        check_parse_raises(invalid[i]);
+    }
+    const char *zeros[] = {"0", "-0", "+00", "0b0", "-0x_0", "0o00_"};
+    for (size_t i = 0; i < sizeof zeros / sizeof zeros[0]; ++i) {
+        const ZapBigInt *z = zap_big_parse_chars(zeros[i], (int64_t)strlen(zeros[i]));
+        CHECK(z->sign == 0 && z->n == 0, "bigint(%s) must be canonical zero", zeros[i]);
+    }
+    CHECK(zap_bigint_to_i64(zap_big_parse_chars("-0x_ff", 6)) == -255,
+          "a prefixed integer can include separators");
+
 
     /* from_u64 builds the TRUE magnitude across every boundary (the #2283 bug
      * reinterpreted uint64>INT64_MAX as a negative int64 via from_i64). */

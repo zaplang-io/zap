@@ -2014,6 +2014,7 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
     uint32_t *limbs = (uint32_t *)calloc(cap, sizeof(uint32_t));
     if (!limbs) abort();
     uint32_t n = 0;
+    int saw_digit = 0;
     for (; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '_') continue;
@@ -2029,6 +2030,7 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
                             zap_str_new("invalid literal for bigint", 26));
             return NULL;
         }
+        saw_digit = 1;
         uint64_t carry = d;
         for (uint32_t j = 0; j < n; j++) {
             uint64_t x = (uint64_t)limbs[j] * radix + carry;
@@ -2036,6 +2038,12 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
             carry = x >> 32;
         }
         if (carry && n < cap) limbs[n++] = (uint32_t)carry;
+    }
+    if (!saw_digit) {
+        free(limbs);
+        const char message[] = "invalid literal for bigint";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(message, sizeof message - 1));
+        return NULL;
     }
     ZapBigInt *v = zap_big_make(sign, limbs, n);
     free(limbs);

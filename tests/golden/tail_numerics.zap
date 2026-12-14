@@ -147,6 +147,13 @@ def c0_main():
     except ZeroDivisionError:
         print("divzero_r=caught")
 
+    print("bigint parse zero", bigint("0"), bigint("-0"), bigint("+0x0"), bigint("0b0_0"))
+    for s in ["", "+", "-", "___", "0x", "-0x_", "+0o", "0b", "0b2"]:
+        try:
+            print(bigint(s))
+        except ValueError:
+            print("caught bigint input", repr(s))
+
 # === case: bitfield_pack ===
 # Golden fixture: C-style bitfields on a value struct (I#173, D-0068).
 #

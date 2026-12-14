@@ -42,6 +42,16 @@ p2_off_r=18446744073709551361
 loop_sum=3000
 divzero_q=caught
 divzero_r=caught
+bigint parse zero 0 0 0 0
+caught bigint input ''
+caught bigint input '+'
+caught bigint input '-'
+caught bigint input '___'
+caught bigint input '0x'
+caught bigint input '-0x_'
+caught bigint input '+0o'
+caught bigint input '0b'
+caught bigint input '0b2'
 == case: bitfield_pack ==
 7
 -8
