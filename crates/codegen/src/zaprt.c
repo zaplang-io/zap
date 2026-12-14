@@ -6867,6 +6867,18 @@ static void zap_install_fault_thread(void) {
 }
 
 void zap_stack_check(void) {
+    /* AddressSanitizer relocates function frames onto a fake stack, so this
+     * probe's address bears no relation to the thread's real floor and the
+     * headroom comparison would false-positive on the very first call (every
+     * instrumented program would abort as a spurious stack overflow). ASan has
+     * its own stack-overflow detection, so skip the software probe under it. */
+#if defined(__SANITIZE_ADDRESS__)
+    return;
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+    return;
+#endif
+#endif
     char probe;
     uintptr_t sp = (uintptr_t)&probe;
     uintptr_t limit = zap_active_stack_limit;
