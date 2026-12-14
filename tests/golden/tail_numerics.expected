@@ -191,6 +191,15 @@ decimal mixed powers 4.0000 4
 decimal mixed pair (Decimal('0'), Decimal('2.00')) (Decimal('2'), Decimal('1.00'))
 decimal mixed compare True True True True True True True True True True True True True True True
 decimal mixed augmented 1
+decimal integer conversion -2 1000000000000000000000000000000 0 -9223372036854775808
+decimal truth cast False True
+decimal float cast 2.675 9007199254740992.0 9007199254740996.0 -0.0 inf
+decimal round 2 -4 1000000000000000000000000000000 2.68 2.68 -2E+1 2E+1
+caught decimal int64 overflow
+caught decimal int64 overflow
+caught decimal int64 overflow
+caught decimal round scale
+caught decimal round scale
 == case: divide_by_zero_caught ==
 before
 caught div

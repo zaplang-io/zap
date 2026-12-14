@@ -594,6 +594,44 @@ def c2_main():
     print("decimal mixed augmented", amount)
 
 
+    print(
+        "decimal integer conversion",
+        int(decimal.Decimal("-2.675")),
+        int(decimal.Decimal("1e30")),
+        int(decimal.Decimal("-1e-1000000000")),
+        decimal.Decimal("-9223372036854775808.9").to_int(),
+    )
+    print("decimal truth cast", bool(decimal.Decimal("0E+400")), bool(decimal.Decimal("-1E-400")))
+    print(
+        "decimal float cast",
+        float(decimal.Decimal("2.675")),
+        float(decimal.Decimal("9007199254740993")),
+        float(decimal.Decimal("9007199254740995")),
+        float(decimal.Decimal("-1e-1000000000")),
+        float(decimal.Decimal("1e1000000000")),
+    )
+    print(
+        "decimal round",
+        round(decimal.Decimal("2.5")),
+        round(decimal.Decimal("-3.5")),
+        round(decimal.Decimal("1e30")),
+        round(decimal.Decimal("2.675"), uint64(2)),
+        round(decimal.Decimal("2.685"), bigint(2)),
+        round(decimal.Decimal("-15"), -1),
+        round(decimal.Decimal("25"), -1),
+    )
+    for literal in ["9223372036854775808", "-9223372036854775809", "1e100000"]:
+        try:
+            print(decimal.Decimal(literal).to_int())
+        except OverflowError:
+            print("caught decimal int64 overflow")
+    for places in [bigint("9223372036854775808"), bigint("-9223372036854775809")]:
+        try:
+            print(round(decimal.Decimal("2.5"), places))
+        except ValueError:
+            print("caught decimal round scale")
+
+
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
 # `except` and execution continues (EXC-3, D-0007). Both `//` and `%` by zero

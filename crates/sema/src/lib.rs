@@ -11426,10 +11426,13 @@ impl Checker {
         }
     }
 
+    fn is_decimal(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name) if name == "Decimal")
+            && self.struct_info(ty).is_some_and(|s| s.is_prelude)
+    }
+
     fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
-        let is_decimal = |t: &Ty| matches!(t, Ty::Named(name) if name == "Decimal");
-        if self.sigs.contains_key("__decimal_from_int")
-            && ((is_decimal(l) && r.is_int()) || (l.is_int() && is_decimal(r)))
+        if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r))
         {
             Some(Ty::Named("Decimal".to_string()))
         } else {
@@ -13685,6 +13688,20 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
+                    if self.is_decimal(&t) {
+                        if let Some(a) = args.get(1) {
+                            let nt = self.infer(&a.value);
+                            if !nt.is_int() && nt != Ty::Unknown {
+                                self.error(
+                                    ErrorCode::ZAP4024,
+                                    format!("round() ndigits must be an integer, got {}", nt.display()),
+                                    expr_span(&a.value),
+                                );
+                            }
+                            return t;
+                        }
+                        return Ty::Bigint;
+                    }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
                         || (t.is_int() && !matches!(t, Ty::Bigint));
@@ -14971,12 +14988,16 @@ impl Checker {
                     } else if !matches!(at, Ty::Str | Ty::Char | Ty::Unknown | Ty::Py)
                         && (!at.is_numeric() || matches!(at, Ty::Complex))
                         && !self.is_tier1_enum(&at)
+                        && !self.is_decimal(&at)
                     {
                         self.error(
                             ErrorCode::ZAP4024,
                             format!("int() expects a str or number, found {}", at.display()),
                             expr_span(&args[0].value),
                         );
+                    }
+                    if args.len() == 1 && self.is_decimal(&at) {
+                        return Ty::Bigint;
                     }
                     return Ty::Int64;
                 }
@@ -14995,6 +15016,7 @@ impl Checker {
                         let at = self.infer(&a.value);
                         if !matches!(at, Ty::Str | Ty::Bool | Ty::Unknown | Ty::Py)
                             && (!at.is_numeric() || matches!(at, Ty::Complex))
+                            && !self.is_decimal(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -15021,6 +15043,7 @@ impl Checker {
                             at,
                             Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
                         ) && !at.is_numeric()
+                            && !self.is_decimal(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,

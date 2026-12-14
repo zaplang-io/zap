@@ -12846,6 +12846,14 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    if let Some(arg) = args.get(1) {
+                        let (digits, ty) = self.expr(&arg.value)?;
+                        let digits = self.coerce(digits, ty, Ty::Bigint);
+                        return self.call_dunder(sid, "__round_places", vec![(v, vt), (digits, Ty::Bigint)]);
+                    }
+                    return self.call_dunder(sid, "__round__", vec![(v, vt)]);
+                }
                 let is_float = matches!(vt, Ty::F32 | Ty::F64);
                 if args.len() == 1 {
                     if is_float {
@@ -13402,6 +13410,9 @@ impl<'a> FnLower<'a> {
                     return Ok((d, Ty::I64));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    return self.call_dunder(sid, "to_bigint", vec![(v, vt)]);
+                }
                 if vt == Ty::Ptr {
                     // A malformed string raises a catchable `ValueError` (#456),
                     // so this must be an unwinding `invoke` inside a `try` — a
@@ -13419,6 +13430,9 @@ impl<'a> FnLower<'a> {
                     return Err(err("float() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    return self.call_dunder(sid, "__float__", vec![(v, vt)]);
+                }
                 if vt == Ty::Ptr {
                     // A malformed string raises a catchable `ValueError`
                     // (zap_str_parse_float -> zap_panic, #741), so this must be
@@ -13437,6 +13451,9 @@ impl<'a> FnLower<'a> {
                     return Err(err("bool() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    return self.call_dunder(sid, "__bool__", vec![(v, vt)]);
+                }
                 return Ok((self.value_to_bool(v, vt)?, Ty::I1));
             }
             if fname == "format" {

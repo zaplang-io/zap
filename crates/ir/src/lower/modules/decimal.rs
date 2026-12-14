@@ -22,10 +22,16 @@ fn decimal_sid(lowerer: &FnLower) -> Result<u32, LowerError> {
         .ids
         .get("Decimal")
         .copied()
+        .filter(|id| lowerer.ctx.prelude_ids.contains(id))
         .ok_or_else(|| err("Decimal struct unavailable (built-in prelude missing)"))
 }
 
 impl FnLower<'_> {
+    pub(crate) fn decimal_receiver(&self, ty: Ty) -> Option<u32> {
+        let sid = decimal_sid(self).ok()?;
+        (ty == Ty::Struct(sid)).then_some(sid)
+    }
+
     /// Return Decimal operands in their original order when exactly one is an integer.
     pub(crate) fn promote_decimal_pair(
         &mut self,

@@ -212,3 +212,18 @@ fn integer_decimals_mix_without_general_coercion() {
     }
     code(&format!("{IMP}def f() -> Decimal:\n    return 1\n"), "ZAP6001");
 }
+
+#[test]
+fn decimal_conversion_builtin_types_and_rejections() {
+    for (result, call) in [
+        ("bigint", "int(d)"), ("bigint", "round(d)"),
+        ("float64", "float(d)"), ("bool", "bool(d)"),
+        ("Decimal", "round(d, 2)"), ("Decimal", "round(d, uint64(2))"),
+        ("Decimal", "round(d, bigint(2))"), ("bigint", "d.to_bigint()"),
+    ] {
+        ok(&format!("{IMP}def f(Decimal d) -> {result}:\n    return {call}\n"));
+    }
+    for call in ["int(d, 10)", "round(d, 1.0)", "round(d, True)"] {
+        code(&format!("{IMP}def f(Decimal d):\n    print({call})\n"), "ZAP4024");
+    }
+}

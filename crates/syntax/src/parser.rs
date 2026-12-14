@@ -1584,20 +1584,32 @@ struct Decimal:
         return not self.is_zero()
 
     def to_int(self) -> int64:
+        if not self.is_zero() and self.exp + __dec_ndigits(self.coeff) > 19:
+            raise OverflowError(\"decimal: value does not fit in int64\")
+        return int(self.to_bigint())
+
+    def to_bigint(self) -> bigint:
         if self.is_zero():
-            return 0
+            return bigint(0)
         if self.exp >= 0:
-            return int(self.coeff * __dec_pow10(self.exp))
+            return self.coeff * __dec_pow10(self.exp)
         if -self.exp >= __dec_ndigits(self.coeff):
-            return 0
-        bool neg = self.coeff < bigint(0)
-        bigint mag = self.coeff
-        if neg:
-            mag = bigint(0) - mag
-        mag = mag // __dec_pow10(0 - self.exp)
-        if neg:
-            mag = bigint(0) - mag
-        return int(mag)
+            return bigint(0)
+        bigint mag = __dec_abs_coeff(self.coeff) // __dec_pow10(-self.exp)
+        if self.coeff < bigint(0):
+            return bigint(0) - mag
+        return mag
+
+    def __float__(self) -> float:
+        return float(self.__str__())
+
+    def __round__(self) -> bigint:
+        return self.to_integral_value().to_bigint()
+
+    def __round_places(self, bigint ndigits) -> Decimal:
+        if ndigits < bigint(-1000000000) or ndigits > bigint(1000000000):
+            raise ValueError(\"decimal: round scale outside [-1000000000, 1000000000]\")
+        return __dec_quantize(self, -int(ndigits), \"ROUND_HALF_EVEN\")
 
     def __str__(self) -> str:
         return __dec_to_str(self)
