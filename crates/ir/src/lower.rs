@@ -12738,6 +12738,11 @@ impl<'a> FnLower<'a> {
                 }
                 let (l, lt) = self.expr(&args[0].value)?;
                 let (r, rt) = self.expr(&args[1].value)?;
+                let (l, lt, r, rt) = if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
+                    (l, Ty::Struct(sid), r, Ty::Struct(sid))
+                } else {
+                    (l, lt, r, rt)
+                };
                 // A struct left dispatches to its operator dunders (#2270):
                 // `divmod(a, b)` is `a.__divmod__(b)` when defined, otherwise the
                 // pair `(a.__floordiv__(b), a.__mod__(b))`. Must precede the

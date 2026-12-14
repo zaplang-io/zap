@@ -183,6 +183,14 @@ caught decimal operator near
 caught decimal operator negative power
 caught decimal operator zero power
 caught decimal operator fractional power
+decimal mixed add -1.00 -1.00 18446744073709551617.00 1000000000000000000000000000002.00
+decimal mixed subtract -1.00 1.00
+decimal mixed multiply 6.00 6.00
+decimal mixed divisions 0.50 0.5 0 2 2.00 1.00
+decimal mixed powers 4.0000 4
+decimal mixed pair (Decimal('0'), Decimal('2.00')) (Decimal('2'), Decimal('1.00'))
+decimal mixed compare True True True True True True True True True True True True True True True
+decimal mixed augmented 1
 == case: divide_by_zero_caught ==
 before
 caught div

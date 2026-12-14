@@ -192,3 +192,23 @@ fn decimal_remaining_operators_have_decimal_results() {
         code(&format!("{IMP}def f(Decimal a):\n    auto bad = a {op} \"2\"\n"), "ZAP4071");
     }
 }
+
+#[test]
+fn integer_decimals_mix_without_general_coercion() {
+    for ty in ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "usize", "bigint"] {
+        for op in ["+", "-", "*", "/", "//", "%", "**", "==", "!=", "<", "<=", ">", ">="] {
+            ok(&format!("{IMP}def f(Decimal a, {ty} b):\n    print(a {op} b, b {op} a)\n"));
+        }
+        for op in ["+=", "-=", "*=", "/=", "//=", "%=", "**="] {
+            ok(&format!("{IMP}def f(Decimal a, {ty} b):\n    a {op} b\n"));
+        }
+    }
+    for ty in ["float64", "str", "bool", "char"] {
+        for op in ["+", "**", "<"] {
+            code(&format!("{IMP}def f(Decimal a, {ty} b):\n    print(a {op} b)\n"), "ZAP4071");
+            let e = errors(&format!("{IMP}def f(Decimal a, {ty} b):\n    print(b {op} a)\n"));
+            assert!(!e.is_empty(), "{ty} {op} Decimal must be rejected");
+        }
+    }
+    code(&format!("{IMP}def f() -> Decimal:\n    return 1\n"), "ZAP6001");
+}

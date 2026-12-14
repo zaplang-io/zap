@@ -554,6 +554,46 @@ def c2_main():
             print("caught decimal operator", op)
 
 
+    # #1855: exact promotion in both operand orders, also for narrow and unsigned values.
+    auto amount = decimal.Decimal("2.00")
+    int8 narrow = -3
+    uint16 unsigned = 3
+    uint64 max_word = uint64(0) - uint64(1)
+    bigint large = bigint("1000000000000000000000000000000")
+    print("decimal mixed add", amount + narrow, narrow + amount, amount + max_word, large + amount)
+    print("decimal mixed subtract", amount - unsigned, unsigned - amount)
+    print("decimal mixed multiply", amount * unsigned, unsigned * amount)
+    print("decimal mixed divisions", amount / 4, 1 / amount, amount // 3, 5 // amount, amount % 3, 5 % amount)
+    print("decimal mixed powers", amount ** 2, 2 ** amount)
+    print("decimal mixed pair", divmod(amount, 3), divmod(5, amount))
+    print(
+        "decimal mixed compare",
+        amount == 2,
+        2 == amount,
+        amount != 3,
+        3 != amount,
+        amount < 3,
+        1 < amount,
+        amount <= 2,
+        2 <= amount,
+        amount > 1,
+        3 > amount,
+        amount >= 2,
+        2 >= amount,
+        1 < amount < 3,
+        max_word == decimal.Decimal("18446744073709551615.00"),
+        decimal.Decimal("1e30") == large,
+    )
+    amount += 3
+    amount -= 1
+    amount *= 2
+    amount /= 2
+    amount //= 3
+    amount %= 4
+    amount **= 2
+    print("decimal mixed augmented", amount)
+
+
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
 # `except` and execution continues (EXC-3, D-0007). Both `//` and `%` by zero

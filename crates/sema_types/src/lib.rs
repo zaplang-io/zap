@@ -1855,6 +1855,12 @@ pub fn is_overloadable_operator_dunder(name: &str) -> bool {
     )
 }
 
+/// Operators that permit exact integer promotion to the prelude Decimal.
+pub fn decimal_promotes_integer(op: BinOp) -> bool {
+    use BinOp::*;
+    matches!(op, Add | Sub | Mul | Div | FloorDiv | Mod | Pow | Eq | Ne | Lt | Le | Gt | Ge)
+}
+
 /// A registered structural interface (D-0016). The method set is the interface's
 /// declared signatures, in declaration order (which is the dispatch-table slot
 /// order a conforming struct is checked against and lowered to).

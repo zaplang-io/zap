@@ -11426,6 +11426,17 @@ impl Checker {
         }
     }
 
+    fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
+        let is_decimal = |t: &Ty| matches!(t, Ty::Named(name) if name == "Decimal");
+        if self.sigs.contains_key("__decimal_from_int")
+            && ((is_decimal(l) && r.is_int()) || (l.is_int() && is_decimal(r)))
+        {
+            Some(Ty::Named("Decimal".to_string()))
+        } else {
+            None
+        }
+    }
+
     /// Check a binary operator with a user-struct operand (D-0047), returning the
     /// result type, or `None` to fall back to the built-in-type rules.
     fn check_struct_binop(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Option<Ty> {
@@ -11436,6 +11447,11 @@ impl Checker {
                 span,
             );
             return Some(Ty::Unknown);
+        }
+        if decimal_promotes_integer(op) {
+            if let Some(ty) = self.decimal_integer_pair(l, r) {
+                return self.check_struct_binop(op, &ty, &ty, span);
+            }
         }
         use BinOp::*;
         // `x in a` dispatches on the container (right operand). A struct that
@@ -13555,6 +13571,11 @@ impl Checker {
                     }
                     let ta = self.infer(&args[0].value);
                     let tb = self.infer(&args[1].value);
+                    let (ta, tb) = if let Some(ty) = self.decimal_integer_pair(&ta, &tb) {
+                        (ty.clone(), ty)
+                    } else {
+                        (ta, tb)
+                    };
                     // A struct left dispatches to its operator dunders (#2270):
                     // `divmod(a, b)` is `a.__divmod__(b)` if defined, otherwise
                     // `(a.__floordiv__(b), a.__mod__(b))` — each component taking

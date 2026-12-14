@@ -26,6 +26,28 @@ fn decimal_sid(lowerer: &FnLower) -> Result<u32, LowerError> {
 }
 
 impl FnLower<'_> {
+    /// Return Decimal operands in their original order when exactly one is an integer.
+    pub(crate) fn promote_decimal_pair(
+        &mut self,
+        l: Value,
+        lt: Ty,
+        r: Value,
+        rt: Ty,
+    ) -> Option<(Value, Value, u32)> {
+        if !self.sigs.contains_key("__decimal_from_int") {
+            return None;
+        }
+        let sid = decimal_sid(self).ok()?;
+        let decimal = Ty::Struct(sid);
+        if lt == decimal && is_integer(rt) {
+            Some((l, self.decimal_from_integer(r, rt, sid), sid))
+        } else if rt == decimal && is_integer(lt) {
+            Some((self.decimal_from_integer(l, lt, sid), r, sid))
+        } else {
+            None
+        }
+    }
+
     /// Construct a Decimal from any integer width without narrowing.
     pub(crate) fn decimal_from_integer(&mut self, value: Value, ty: Ty, sid: u32) -> Value {
         let coeff = self.coerce(value, ty, Ty::Bigint);
@@ -37,6 +59,10 @@ impl FnLower<'_> {
         });
         dest
     }
+}
+
+fn is_integer(ty: Ty) -> bool {
+    matches!(ty, Ty::Bigint | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64)
 }
 
 fn lower(
@@ -58,7 +84,7 @@ fn lower(
     };
     let result = match ty {
         Ty::Struct(id) if id == sid && method == "Decimal" => value,
-        ty if ty == Ty::Bigint || (ty.int_width().is_some() && ty != Ty::Char && ty != Ty::I1) => {
+        ty if is_integer(ty) => {
             lowerer.decimal_from_integer(value, ty, sid)
         }
         Ty::Ptr if method == "Decimal" => {
