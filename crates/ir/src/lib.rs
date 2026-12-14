@@ -1595,8 +1595,7 @@ def main():
         // context manager and is rejected (ZAP6001). `open(...)` is NO LONGER an
         // example of this since #1791 — it returns a `File`, which IS a context
         // manager — so the non-CM example is a plain scalar.
-        let (ast, _p, _l) =
-            parse_str("def main():\n    with 5 as fh:\n        print(1)\n");
+        let (ast, _p, _l) = parse_str("def main():\n    with 5 as fh:\n        print(1)\n");
         let (_m, errs) = lower_module(&ast);
         assert!(
             !errs.is_empty(),
