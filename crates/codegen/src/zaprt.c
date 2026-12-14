@@ -13453,11 +13453,22 @@ static void zap_fault_handler(int signo, siginfo_t *info, void *uctx) {
     raise(signo);
 }
 
-static __thread char g_sig_altstack[ZAP_ALTSTACK_SIZE];
+/* Per-thread signal alternate stack. Heap-allocated (once per thread, never
+ * freed — bounded by the number of runtime threads) rather than a large
+ * `__thread` array: AddressSanitizer cannot cleanly deallocate a 64 KiB TLS
+ * block on thread teardown ("failed to deallocate 65536 bytes ... unable to
+ * unmmap"), and this keeps the per-thread altstack ASan-clean. */
+static __thread char *g_sig_altstack;
 static void zap_install_fault_stack(void) {
+    if (!g_sig_altstack) {
+        g_sig_altstack = (char *)malloc(ZAP_ALTSTACK_SIZE);
+        if (!g_sig_altstack) {
+            return; /* no altstack; the fault handler runs on the current stack */
+        }
+    }
     stack_t ss;
     ss.ss_sp = g_sig_altstack;
-    ss.ss_size = sizeof g_sig_altstack;
+    ss.ss_size = ZAP_ALTSTACK_SIZE;
     ss.ss_flags = 0;
     sigaltstack(&ss, NULL);
 }
