@@ -603,6 +603,17 @@ value struct Stat:
     int64 uid
     int64 gid
 
+# fs.disk_usage(path) -> DiskUsage (#2034, Python shutil.disk_usage): total, used
+# and free bytes of the filesystem containing the path, from one statvfs snapshot.
+# A value struct built in the lowering (StructNew + a FieldSet per field fed by a
+# zap_fs_disk_usage_<field> getter, the Stat pattern); the field order here IS the
+# lowering's FieldSet index order (0 total, 1 used, 2 free). `free` is a reserved
+# word in neither context here, so it keeps Python's name.
+value struct DiskUsage:
+    int64 total
+    int64 used
+    int64 free
+
 # One entry from fs.scandir (#1032, D-0224; extended for #1781): the entry name,
 # its cached type, its full `path` (the scandir argument joined with the name),
 # and whether the entry itself is a symlink — all from the one directory read (no
@@ -1400,6 +1411,28 @@ struct TempFile:
 
     def __exit__(self):
         self.close_()
+
+# TemporaryDirectory — a context-managed temporary directory (#2035), Zap's take
+# on Python's tempfile.TemporaryDirectory. fs.temp_dir(...) creates a uniquely-
+# named directory (mkdtemp, absolute path) under the temp dir and returns a
+# TemporaryDirectory whose `name` is that path. `with fs.temp_dir() as d:` binds
+# `d` to the path STRING (Python's __enter__ returns the name, not the object) and
+# removes the whole tree on scope exit (even on unwind) via the D-0069 protocol,
+# without following a symlink out of the tree (fs.rmtree semantics). cleanup()
+# does it explicitly and is idempotent: fs._rmtree_quiet tolerates an already-gone
+# root, so a second cleanup (or the with-exit after an explicit cleanup) is a
+# harmless no-op.
+struct TemporaryDirectory:
+    str name
+
+    def cleanup(self):
+        fs._rmtree_quiet(self.name)
+
+    def __enter__(self) -> str:
+        return self.name
+
+    def __exit__(self):
+        self.cleanup()
 
 # zlib streaming objects (#2104) — the compressor/decompressor returned by
 # zlib.compressobj()/zlib.decompressobj(). Each is a thin reference struct over
@@ -5529,6 +5562,11 @@ fn references_prelude(module: &Module) -> (bool, bool) {
         // for an `fs.read_file`-only program is harmless — the unused struct emits
         // no code.
         "\"TempFile\"",
+        // The `fs.disk_usage(path)` value struct and the `fs.temp_dir(...)`
+        // context-managed directory (#2034/#2035): injected for any program that
+        // names the struct directly (`fs` already covers the functions).
+        "\"DiskUsage\"",
+        "\"TemporaryDirectory\"",
         // The `io.lines(reader)` / `fs.open_reader(path)` line iterator returns
         // the `LineReader` struct (#1031, D-0223): injected for any program that
         // names the `io` module, `open_reader`, or the struct (`fs` already

@@ -12,12 +12,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     let i = cg.ctx.i64_type();
     let p = cg.ctx.ptr_type(AddressSpace::default());
     cg.declare_rt("zap_fs_read_file", &[p.into()], Some(p.into()));
-    cg.declare_rt("zap_fs_write_file", &[p.into(), p.into()], None);
+    // #2033: write_file returns the byte count (int64), not unit.
+    cg.declare_rt("zap_fs_write_file", &[p.into(), p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_exists", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_is_dir", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_is_file", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_fs_size", &[p.into()], Some(i.into()));
-    cg.declare_rt("zap_fs_mkdtemp", &[], Some(p.into()));
+    // #2035: mkdtemp now takes (prefix, suffix, dir) and returns an absolute path.
+    cg.declare_rt(
+        "zap_fs_mkdtemp",
+        &[p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
     // Tempfile (#979, D-0239). mkstemp returns an opaque handle the lowering
     // reads into an (fd, path) tuple via the two getters (the scandir/walk
     // handle pattern); gettempdir -> str; write_atomic -> unit (may raise).
@@ -36,6 +42,21 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // The fd is wrapped via `zap_io_writer_new` (declared by the `io` module,
     // whose `declare_rt` always runs before this one) — no redeclaration here.
     cg.declare_rt("zap_fs_unlink_quiet", &[p.into()], None);
+    // temp_dir cleanup helper (#2035): idempotent rmtree (tolerates a gone root);
+    // may raise on a real error, so the prelude calls it via a throwing call.
+    cg.declare_rt("zap_fs_rmtree_quiet", &[p.into()], None);
+    // shutil extras (#2034). which(cmd, mode, path) -> str|NULL (None niche);
+    // disk_usage builds the `DiskUsage` struct from an opaque handle + 3 getters
+    // (the Stat `*_open` pattern); the open call is the throwing/validating gate.
+    cg.declare_rt(
+        "zap_fs_which",
+        &[p.into(), i.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_fs_disk_usage_open", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_disk_usage_total", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_fs_disk_usage_used", &[p.into()], Some(i.into()));
+    cg.declare_rt("zap_fs_disk_usage_free", &[p.into()], Some(i.into()));
     // pathlib internal helpers (#2030): PurePosixPath normalization + parts.
     cg.declare_rt("zap_fs_purepath_norm", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_fs_path_parts", &[p.into()], Some(p.into()));
@@ -89,8 +110,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_fs_rmtree", &[p.into(), i.into()], None);
     // Binary I/O: read_bytes -> bytes (ptr); write_bytes/append take a bytes/str.
     cg.declare_rt("zap_fs_read_bytes", &[p.into()], Some(p.into()));
-    cg.declare_rt("zap_fs_write_bytes", &[p.into(), p.into()], None);
-    cg.declare_rt("zap_fs_append", &[p.into(), p.into()], None);
+    // #2033: write_bytes/append return the byte count (int64).
+    cg.declare_rt("zap_fs_write_bytes", &[p.into(), p.into()], Some(i.into()));
+    cg.declare_rt("zap_fs_append", &[p.into(), p.into()], Some(i.into()));
     // Line-oriented input (#969, D-0212): whole-file read split into lines.
     cg.declare_rt("zap_fs_lines", &[p.into()], Some(p.into()));
     // Path matching (#1033, D-0216): fnmatch -> int64 bool; glob -> list[str].

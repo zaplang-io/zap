@@ -81,12 +81,12 @@ extern void *zap_io_readline(void *reader);
 extern void *zap_input(void *prompt);
 extern void *zap_io_read(int64_t fd, int64_t n);
 /* fs / io */
-extern void *zap_fs_mkdtemp(void);
+extern void *zap_fs_mkdtemp(void *prefix, void *suffix, void *dir);
 extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
 extern int64_t zap_fs_is_dir(void *path);
 extern void *zap_fs_walk(void *root, int64_t topdown, int64_t followlinks);
 extern int64_t zap_fs_walk_count(void *handle);
-extern void zap_fs_write_file(void *path, void *data);
+extern int64_t zap_fs_write_file(void *path, void *data);
 extern void *zap_fs_read_file(void *path);
 extern int64_t zap_fs_size(void *path);
 extern int64_t zap_fs_is_file(void *path);
@@ -269,7 +269,7 @@ int main(int argc, char **argv) {
     printf("== Zap Windows A4 runtime smoke ==\n");
 
     /* T1 fs/io: temp dir, byte-exact write/read, size, predicates, listdir. */
-    void *dir = zap_fs_mkdtemp();
+    void *dir = zap_fs_mkdtemp(s("tmp"), s(""), s(""));
     CHECK(((ZapStr *)dir)->len > 0, "T1 mkdtemp returns a path");
     void *file = zap_os_path_join(dir, s("data.bin"));
     const char payload[] = "zap\r\nwin\x00\x01\x02tail"; /* embedded NUL + CRLF */

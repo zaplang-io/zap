@@ -1,0 +1,15 @@
+== case: disk_usage_fields ==
+True
+True
+True
+True
+== case: which_direct_path ==
+True
+True
+== case: which_found_on_path ==
+True
+mytool
+== case: which_not_executable ==
+False
+== case: which_not_found ==
+False

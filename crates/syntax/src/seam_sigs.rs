@@ -857,6 +857,17 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // (no row). `write_atomic`'s two args are required.
     ("fs", "mkstemp", &["prefix", "suffix", "dir"]),
     ("fs", "write_atomic", &["path", "data"]),
+    // mkdtemp / temp_dir (#2035): same three optional str kwargs as mkstemp;
+    // prefix/suffix carry a `SeamDefault::Str` below, dir is trailing (resolved
+    // to the temp dir at runtime when absent).
+    ("fs", "mkdtemp", &["prefix", "suffix", "dir"]),
+    ("fs", "temp_dir", &["prefix", "suffix", "dir"]),
+    // which (#2034): cmd is positional; `mode` (int) and `path` (str) are optional
+    // kwargs. `mode` carries a `SeamDefault::Int` below so `fs.which(cmd,
+    // path=…)` fills the interior hole; `path` is trailing. disk_usage has a
+    // single `path` arg (a row so `fs.disk_usage(path=…)` is accepted).
+    ("fs", "which", &["cmd", "mode", "path"]),
+    ("fs", "disk_usage", &["path"]),
     // temp_file (#1077): four optional args (all recommended keyword). Each of
     // prefix/suffix/dir/delete carries a `SeamDefault` below so an interior hole
     // (e.g. `fs.temp_file(delete=False)`) fills by name. `_unlink_quiet` is the
@@ -1893,6 +1904,16 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // is trailing — left absent when omitted, resolved to the temp dir at runtime.
     ("fs", "mkstemp", "prefix", SeamDefault::Str("tmp")),
     ("fs", "mkstemp", "suffix", SeamDefault::Str("")),
+    // mkdtemp / temp_dir (#2035): prefix/suffix defaults mirror mkstemp; `dir` is
+    // trailing (resolved at runtime when absent, no default row).
+    ("fs", "mkdtemp", "prefix", SeamDefault::Str("tmp")),
+    ("fs", "mkdtemp", "suffix", SeamDefault::Str("")),
+    ("fs", "temp_dir", "prefix", SeamDefault::Str("tmp")),
+    ("fs", "temp_dir", "suffix", SeamDefault::Str("")),
+    // which (#2034): `mode` defaults to os.F_OK | os.X_OK (= 1) so an interior
+    // hole (`fs.which(cmd, path=…)`) fills by name; `path` is trailing (empty =>
+    // $PATH at runtime).
+    ("fs", "which", "mode", SeamDefault::Int("1")),
     // temp_file (#1077): same prefix/suffix/dir defaults as mkstemp, plus
     // `delete` defaulting to True (Python's `NamedTemporaryFile` default). All
     // four carry a default so any later keyword (e.g. `delete=False`) fills the

@@ -6766,3 +6766,142 @@ fn crypto_new_private_builders_keyword() {
     ));
     assert_ok(&prog("    auto k = crypto.ed448_public_key_pem(x=\"x\")\n"));
 }
+
+// ---------------------------------------------------------------------------
+// fs tempfile + shutil extras (epic #2011, PR3: #2033/#2034/#2035).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fs_mkdtemp_no_args() {
+    assert_ok(&prog("    str d = fs.mkdtemp()\n"));
+}
+
+#[test]
+fn fs_mkdtemp_positional_prefix() {
+    assert_ok(&prog("    str d = fs.mkdtemp(\"build-\")\n"));
+}
+
+#[test]
+fn fs_mkdtemp_positional_all_three() {
+    assert_ok(&prog(
+        "    str d = fs.mkdtemp(\"build-\", \".d\", \"/tmp\")\n",
+    ));
+}
+
+#[test]
+fn fs_mkdtemp_keyword_prefix_only() {
+    assert_ok(&prog("    str d = fs.mkdtemp(prefix=\"build-\")\n"));
+}
+
+#[test]
+fn fs_mkdtemp_keyword_suffix_only_fills_prefix_hole() {
+    assert_ok(&prog("    str d = fs.mkdtemp(suffix=\".d\")\n"));
+}
+
+#[test]
+fn fs_mkdtemp_keyword_dir_only_fills_prefix_and_suffix_holes() {
+    assert_ok(&prog("    str d = fs.mkdtemp(dir=\"/var/tmp\")\n"));
+}
+
+#[test]
+fn fs_mkdtemp_all_keywords_reordered() {
+    assert_ok(&prog(
+        "    str d = fs.mkdtemp(dir=\"/tmp\", prefix=\"p\", suffix=\"s\")\n",
+    ));
+}
+
+#[test]
+fn fs_temp_dir_no_args_context_manager() {
+    // `with fs.temp_dir() as d:` binds `d` to the path STRING (Python parity).
+    assert_ok(&prog("    with fs.temp_dir() as d:\n        print(d)\n"));
+}
+
+#[test]
+fn fs_temp_dir_keyword_prefix_only() {
+    assert_ok(&prog(
+        "    with fs.temp_dir(prefix=\"t-\") as d:\n        print(d)\n",
+    ));
+}
+
+#[test]
+fn fs_temp_dir_keyword_dir_only_fills_holes() {
+    assert_ok(&prog(
+        "    with fs.temp_dir(dir=\"/var/tmp\") as d:\n        print(d)\n",
+    ));
+}
+
+#[test]
+fn fs_temp_dir_all_keywords_reordered() {
+    assert_ok(&prog(
+        "    with fs.temp_dir(dir=\"/tmp\", suffix=\"s\", prefix=\"p\") as d:\n        print(d)\n",
+    ));
+}
+
+#[test]
+fn fs_temp_dir_explicit_cleanup_and_name() {
+    assert_ok(&prog(
+        "    auto t = fs.temp_dir()\n    print(t.name)\n    t.cleanup()\n",
+    ));
+}
+
+#[test]
+fn fs_which_cmd_only_returns_optional() {
+    // `which` returns Optional[str]: usable with `is not None`.
+    assert_ok(&prog(
+        "    auto w = fs.which(\"sh\")\n    if w is not None:\n        print(w)\n",
+    ));
+}
+
+#[test]
+fn fs_which_positional_cmd_mode() {
+    assert_ok(&prog("    auto w = fs.which(\"sh\", 1)\n"));
+}
+
+#[test]
+fn fs_which_positional_all_three() {
+    assert_ok(&prog("    auto w = fs.which(\"sh\", 0, \"/usr/bin\")\n"));
+}
+
+#[test]
+fn fs_which_keyword_mode_only() {
+    assert_ok(&prog("    auto w = fs.which(\"sh\", mode=0)\n"));
+}
+
+#[test]
+fn fs_which_keyword_path_only_fills_mode_hole() {
+    // `mode` precedes the trailing `path`; it must default when only `path` is
+    // supplied by keyword.
+    assert_ok(&prog("    auto w = fs.which(\"sh\", path=\"/usr/bin\")\n"));
+}
+
+#[test]
+fn fs_which_all_keywords_reordered() {
+    assert_ok(&prog(
+        "    auto w = fs.which(\"sh\", path=\"/usr/bin\", mode=1)\n",
+    ));
+}
+
+#[test]
+fn fs_disk_usage_positional_fields() {
+    assert_ok(&prog(
+        "    auto u = fs.disk_usage(\".\")\n    print(u.total)\n    print(u.used)\n    print(u.free)\n",
+    ));
+}
+
+#[test]
+fn fs_disk_usage_keyword_path() {
+    assert_ok(&prog("    auto u = fs.disk_usage(path=\".\")\n"));
+}
+
+#[test]
+fn fs_write_file_returns_byte_count() {
+    // #2033: write_file/write_bytes/append now return int64.
+    assert_ok(&prog("    int64 n = fs.write_file(\"a\", \"b\")\n"));
+}
+
+#[test]
+fn fs_write_bytes_and_append_return_byte_count() {
+    assert_ok(&prog(
+        "    int64 n = fs.write_bytes(\"a\", b\"xy\")\n    int64 m = fs.append(\"a\", \"z\")\n",
+    ));
+}

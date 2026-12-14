@@ -1,0 +1,19 @@
+== case: gettempdir_usable ==
+True
+True
+== case: mkdtemp_absolute ==
+True
+True
+True
+True
+== case: mkstemp_absolute ==
+True
+True
+== case: temp_dir_cleanup ==
+True
+True
+True
+False
+== case: temp_dir_idempotent ==
+False
+ok
