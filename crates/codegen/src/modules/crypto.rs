@@ -334,19 +334,21 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), p.into(), p.into()],
         Some(i.into()),
     );
+    // RSA-PSS signers take a salt-length code (#1952): 0 = PSS_SALT_DIGEST
+    // (the JOSE default), 1 = PSS_SALT_MAX.
     cg.declare_rt(
         "zap_crypto_rsa_pss_sha256_sign",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
         "zap_crypto_rsa_pss_sha384_sign",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
         "zap_crypto_rsa_pss_sha512_sign",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
@@ -394,5 +396,135 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         "zap_crypto_p521_sha512_verify",
         &[p.into(), p.into(), p.into()],
         Some(i.into()),
+    );
+    // Asymmetric key management + signature interop (#1951, #1952).
+    // Key generation -> private PKCS#8 PEM bytes.
+    cg.declare_rt("zap_crypto_rsa_generate", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ec_generate", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed25519_generate", &[], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed448_generate", &[], Some(p.into()));
+    // Public-key derivation / normalization -> SPKI PEM bytes.
+    cg.declare_rt("zap_crypto_public_key_pem", &[p.into()], Some(p.into()));
+    // Password / DER key loading -> normalized PEM bytes.
+    cg.declare_rt(
+        "zap_crypto_load_pem_private_key",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_load_der_private_key",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_load_der_public_key",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_encrypt_pem_private_key",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    // JWK-component export -> list[bytes] (ptr) / single bytes.
+    cg.declare_rt("zap_crypto_rsa_public_numbers", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_rsa_private_numbers",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_crypto_ec_public_numbers", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ec_private_value", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed_public_bytes", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed_private_bytes", &[p.into()], Some(p.into()));
+    // Missing P-384 / P-521 private builders (#1951) + rsa_sha1_verify.
+    cg.declare_rt(
+        "zap_crypto_p384_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_p521_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_sha1_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    // RSA SHA-224 (PKCS#1 v1.5 + PSS) (#1952).
+    cg.declare_rt(
+        "zap_crypto_rsa_sha224_sign",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_sha224_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_pss_sha224_sign",
+        &[p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_pss_sha224_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    // secp256k1 (ES256K) (#1952).
+    cg.declare_rt(
+        "zap_crypto_secp256k1_public_key_pem",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_secp256k1_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_secp256k1_sha256_sign",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_secp256k1_sha256_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    // Ed448 (#1952).
+    cg.declare_rt(
+        "zap_crypto_ed448_sign",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ed448_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ed448_public_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ed448_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    // ECDSA r||s <-> DER conversion helpers (#1952).
+    cg.declare_rt(
+        "zap_crypto_ecdsa_rs_to_der",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ecdsa_der_to_rs",
+        &[p.into(), p.into()],
+        Some(p.into()),
     );
 }

@@ -4,9 +4,11 @@
 #      (the signer used a NULL passphrase callback, so OpenSSL's default handler
 #      prompted on the terminal / consumed stdin). An encrypted PKCS#8 and an
 #      encrypted PKCS#1 key now both raise an immediate, catchable ValueError.
-#   2. key_info rejects any EC curve other than P-256 / P-384 / P-521 with a
-#      ValueError (it used to accept e.g. secp256k1 / secp224r1 that no signer or
+#   2. key_info rejects an unsupported EC curve (e.g. secp224r1) with a
+#      ValueError (it used to accept any curve, including ones no signer or
 #      verifier in the module can use), and still reports the supported curves.
+#      Note: secp256k1 became a SUPPORTED curve in #1952, so key_info now accepts
+#      it (it used to be rejected here); secp224r1 remains unsupported.
 # Disposable keys generated with OpenSSL 3.5.0; encrypted keys use pass:secret.
 
 def expect_sign_rejected(str pem):
@@ -131,10 +133,16 @@ EIok3YRJCUfstdpjdKNuH4FcPK6aM0u1DyydilT3Vpzc7ge1KLcEtyI=
     expect_sign_rejected(enc_pkcs1)
     print("encrypted-key signing rejected")
 
-    # 2. Unsupported EC curves are rejected by key_info's validating gate.
-    expect_key_info_rejected(secp256k1)
+    # 2. An unsupported EC curve (secp224r1) is rejected by the validating gate.
+    #    secp256k1 is now supported (#1952), so it is no longer rejected here.
     expect_key_info_rejected(secp224r1)
     print("unsupported curves rejected")
+
+    # secp256k1 now validates and reports its metadata (#1952).
+    auto ik1 = crypto.key_info(secp256k1)
+    assert ik1.kind == "EC"
+    assert ik1.curve == "secp256k1"
+    assert ik1.is_private
 
     # Supported curves still validate and report the right metadata.
     auto i256 = crypto.key_info(p256_key)

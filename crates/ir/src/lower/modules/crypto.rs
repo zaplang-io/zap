@@ -35,6 +35,10 @@ const STREAM_HASH_NAMES: &[&str] = &["md5", "sha1", "sha224", "sha256", "sha384"
 pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
     name: "crypto",
     lower: |lowerer, name| {
+        // RSA-PSS salt-length codes (#1952): crypto.PSS_SALT_DIGEST / PSS_SALT_MAX.
+        if let Some(v) = zapc_syntax::seam_sigs::crypto_const_value(name) {
+            return Some((lowerer.iconst(Ty::I64, v), Ty::I64));
+        }
         if !matches!(name, "algorithms_guaranteed" | "algorithms_available") {
             return None;
         }
@@ -101,8 +105,38 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_ed25519_private_key_pem"
         | "zap_crypto_p384_sha384_sign"
         | "zap_crypto_p521_sha512_sign"
+        // Asymmetric key management + signature interop (#1951, #1952).
+        | "zap_crypto_rsa_generate"
+        | "zap_crypto_ec_generate"
+        | "zap_crypto_ed25519_generate"
+        | "zap_crypto_ed448_generate"
+        | "zap_crypto_public_key_pem"
+        | "zap_crypto_load_pem_private_key"
+        | "zap_crypto_load_der_private_key"
+        | "zap_crypto_load_der_public_key"
+        | "zap_crypto_encrypt_pem_private_key"
+        | "zap_crypto_ec_private_value"
+        | "zap_crypto_ed_public_bytes"
+        | "zap_crypto_ed_private_bytes"
+        | "zap_crypto_p384_private_key_pem"
+        | "zap_crypto_p521_private_key_pem"
+        | "zap_crypto_secp256k1_private_key_pem"
+        | "zap_crypto_secp256k1_public_key_pem"
+        | "zap_crypto_secp256k1_sha256_sign"
+        | "zap_crypto_ed448_sign"
+        | "zap_crypto_ed448_public_key_pem"
+        | "zap_crypto_ed448_private_key_pem"
+        | "zap_crypto_rsa_sha224_sign"
+        | "zap_crypto_rsa_pss_sha224_sign"
+        | "zap_crypto_ecdsa_rs_to_der"
+        | "zap_crypto_ecdsa_der_to_rs"
         | "zap_base64_decode"
         | "zap_crypto_random_bytes" => Ty::Bytes,
+        // JWK-component export returns list[bytes] (#1951). Lower a typed
+        // List(Elem::Ptr) so the elements read back as `bytes` under subscript.
+        "zap_crypto_rsa_public_numbers"
+        | "zap_crypto_rsa_private_numbers"
+        | "zap_crypto_ec_public_numbers" => Ty::List(Elem::Ptr),
         "zap_crypto_sha256"
         | "zap_crypto_sha512"
         | "zap_crypto_sha1"
@@ -140,6 +174,11 @@ fn result_type(lowerer: &FnLower, func: &str) -> Result<Ty, LowerError> {
         | "zap_crypto_p384_sha384_verify"
         | "zap_crypto_p521_sha512_verify"
         | "zap_crypto_ed25519_verify"
+        | "zap_crypto_rsa_sha1_verify"
+        | "zap_crypto_rsa_sha224_verify"
+        | "zap_crypto_rsa_pss_sha224_verify"
+        | "zap_crypto_secp256k1_sha256_verify"
+        | "zap_crypto_ed448_verify"
         | "zap_crypto_constant_time_eq" => Ty::I1,
         "zap_crypto_hash_digest_size"
         | "zap_crypto_hash_block_size"
@@ -233,6 +272,38 @@ fn call_crypto(
             | "zap_crypto_rsa_private_key_pem"
             | "zap_crypto_p256_private_key_pem"
             | "zap_crypto_ed25519_private_key_pem"
+            // Asymmetric key management + signature interop (#1951, #1952): all
+            // raise a catchable ValueError (generation / loading / export /
+            // conversion failures, bad components, wrong password, bad salt code,
+            // malformed DER). The verifiers return `false` and stay non-throwing,
+            // like every other crypto verifier.
+            | "zap_crypto_rsa_generate"
+            | "zap_crypto_ec_generate"
+            | "zap_crypto_ed25519_generate"
+            | "zap_crypto_ed448_generate"
+            | "zap_crypto_public_key_pem"
+            | "zap_crypto_load_pem_private_key"
+            | "zap_crypto_load_der_private_key"
+            | "zap_crypto_load_der_public_key"
+            | "zap_crypto_encrypt_pem_private_key"
+            | "zap_crypto_rsa_public_numbers"
+            | "zap_crypto_rsa_private_numbers"
+            | "zap_crypto_ec_public_numbers"
+            | "zap_crypto_ec_private_value"
+            | "zap_crypto_ed_public_bytes"
+            | "zap_crypto_ed_private_bytes"
+            | "zap_crypto_p384_private_key_pem"
+            | "zap_crypto_p521_private_key_pem"
+            | "zap_crypto_secp256k1_private_key_pem"
+            | "zap_crypto_secp256k1_public_key_pem"
+            | "zap_crypto_secp256k1_sha256_sign"
+            | "zap_crypto_ed448_sign"
+            | "zap_crypto_ed448_public_key_pem"
+            | "zap_crypto_ed448_private_key_pem"
+            | "zap_crypto_rsa_sha224_sign"
+            | "zap_crypto_rsa_pss_sha224_sign"
+            | "zap_crypto_ecdsa_rs_to_der"
+            | "zap_crypto_ecdsa_der_to_rs"
             | "zap_base64_decode"
     );
     Ok(match result_type(lowerer, func)? {
@@ -395,6 +466,31 @@ fn lower_key_info(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), 
     });
 
     Ok((dest, Ty::Struct(sid)))
+}
+
+/// RSA-PSS signing with an optional `salt_length` code (#1952): the trailing
+/// `salt_length` kwarg defaults to `crypto.PSS_SALT_DIGEST` (code 0, the JOSE
+/// convention) when omitted or `None`. The code coerces to i64 and the runtime
+/// maps it to the OpenSSL salt-length sentinel (rejecting any other value).
+fn lower_pss_sign(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+    func: &str,
+) -> Result<Option<(Value, Ty)>, LowerError> {
+    if args.len() != 2 && args.len() != 3 {
+        return Err(err(
+            "crypto.rsa_pss_*_sign takes 2 or 3 arguments (pem_key, data, salt_length=PSS_SALT_DIGEST)",
+        ));
+    }
+    let key = lower_zapstr_data(lowerer, &args[0])?;
+    let data = lower_zapstr_data(lowerer, &args[1])?;
+    let salt = if args.len() == 3 && !is_none_arg(&args[2]) {
+        let (v, vt) = lowerer.expr(&args[2].value)?;
+        lowerer.coerce(v, vt, Ty::I64)
+    } else {
+        lowerer.iconst(Ty::I64, 0)
+    };
+    Ok(Some(call_crypto(lowerer, func, vec![key, data, salt])?))
 }
 
 fn lower(
@@ -960,9 +1056,9 @@ fn lower(
         "rsa_sha512_sign" => data_refs(lowerer, "zap_crypto_rsa_sha512_sign", 2),
         "rsa_sha384_verify" => data_refs(lowerer, "zap_crypto_rsa_sha384_verify", 3),
         "rsa_sha512_verify" => data_refs(lowerer, "zap_crypto_rsa_sha512_verify", 3),
-        "rsa_pss_sha256_sign" => data_refs(lowerer, "zap_crypto_rsa_pss_sha256_sign", 2),
-        "rsa_pss_sha384_sign" => data_refs(lowerer, "zap_crypto_rsa_pss_sha384_sign", 2),
-        "rsa_pss_sha512_sign" => data_refs(lowerer, "zap_crypto_rsa_pss_sha512_sign", 2),
+        "rsa_pss_sha256_sign" => lower_pss_sign(lowerer, args, "zap_crypto_rsa_pss_sha256_sign"),
+        "rsa_pss_sha384_sign" => lower_pss_sign(lowerer, args, "zap_crypto_rsa_pss_sha384_sign"),
+        "rsa_pss_sha512_sign" => lower_pss_sign(lowerer, args, "zap_crypto_rsa_pss_sha512_sign"),
         "rsa_pss_sha256_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha256_verify", 3),
         "rsa_pss_sha384_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha384_verify", 3),
         "rsa_pss_sha512_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha512_verify", 3),
@@ -977,6 +1073,107 @@ fn lower(
         "rsa_private_key_pem" => data_refs(lowerer, "zap_crypto_rsa_private_key_pem", 8),
         "p256_private_key_pem" => data_refs(lowerer, "zap_crypto_p256_private_key_pem", 1),
         "ed25519_private_key_pem" => data_refs(lowerer, "zap_crypto_ed25519_private_key_pem", 1),
+        // ---- key management (#1951) ----
+        // rsa_generate(bits=2048): count coerces to i64; omitted / None -> 2048.
+        "rsa_generate" => {
+            if args.len() > 1 {
+                return Err(err("crypto.rsa_generate takes at most one argument"));
+            }
+            let bits = match args.first() {
+                Some(a) if !is_none_arg(a) => {
+                    let (v, vt) = lowerer.expr(&a.value)?;
+                    lowerer.coerce(v, vt, Ty::I64)
+                }
+                _ => lowerer.iconst(Ty::I64, 2048),
+            };
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_rsa_generate",
+                vec![bits],
+            )?))
+        }
+        "ec_generate" => data_refs(lowerer, "zap_crypto_ec_generate", 1),
+        "ed25519_generate" => {
+            if !args.is_empty() {
+                return Err(err("crypto.ed25519_generate takes no arguments"));
+            }
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_ed25519_generate",
+                vec![],
+            )?))
+        }
+        "ed448_generate" => {
+            if !args.is_empty() {
+                return Err(err("crypto.ed448_generate takes no arguments"));
+            }
+            Ok(Some(call_crypto(
+                lowerer,
+                "zap_crypto_ed448_generate",
+                vec![],
+            )?))
+        }
+        "public_key_pem" => data_refs(lowerer, "zap_crypto_public_key_pem", 1),
+        // Password / DER loading: (data, password="") -> normalized PEM. An
+        // omitted / None password lowers to the empty string (no password).
+        "load_pem_private_key" | "load_der_private_key" => {
+            if args.len() != 1 && args.len() != 2 {
+                return Err(err(
+                    "crypto.load_*_private_key takes 1 or 2 arguments (data, password=\"\")",
+                ));
+            }
+            let data = lower_zapstr_data(lowerer, &args[0])?;
+            let password = if args.len() == 2 && !is_none_arg(&args[1]) {
+                lower_zapstr_data(lowerer, &args[1])?
+            } else {
+                let d = lowerer.new_value(Ty::Ptr);
+                lowerer.emit(Inst::StrConst {
+                    dest: d,
+                    bytes: Vec::new(),
+                });
+                d
+            };
+            let func = if method == "load_pem_private_key" {
+                "zap_crypto_load_pem_private_key"
+            } else {
+                "zap_crypto_load_der_private_key"
+            };
+            Ok(Some(call_crypto(lowerer, func, vec![data, password])?))
+        }
+        "load_der_public_key" => data_refs(lowerer, "zap_crypto_load_der_public_key", 1),
+        "encrypt_pem_private_key" => data_refs(lowerer, "zap_crypto_encrypt_pem_private_key", 2),
+        // JWK-component export (#1951): list[bytes] / single bytes.
+        "rsa_public_numbers" => data_refs(lowerer, "zap_crypto_rsa_public_numbers", 1),
+        "rsa_private_numbers" => data_refs(lowerer, "zap_crypto_rsa_private_numbers", 1),
+        "ec_public_numbers" => data_refs(lowerer, "zap_crypto_ec_public_numbers", 1),
+        "ec_private_value" => data_refs(lowerer, "zap_crypto_ec_private_value", 1),
+        "ed_public_bytes" => data_refs(lowerer, "zap_crypto_ed_public_bytes", 1),
+        "ed_private_bytes" => data_refs(lowerer, "zap_crypto_ed_private_bytes", 1),
+        // Missing P-384 / P-521 private builders (#1951) + rsa_sha1_verify.
+        "p384_private_key_pem" => data_refs(lowerer, "zap_crypto_p384_private_key_pem", 1),
+        "p521_private_key_pem" => data_refs(lowerer, "zap_crypto_p521_private_key_pem", 1),
+        "rsa_sha1_verify" => data_refs(lowerer, "zap_crypto_rsa_sha1_verify", 3),
+        // ---- signature interop (#1952) ----
+        // RSA SHA-224 (PKCS#1 v1.5 + PSS).
+        "rsa_sha224_sign" => data_refs(lowerer, "zap_crypto_rsa_sha224_sign", 2),
+        "rsa_sha224_verify" => data_refs(lowerer, "zap_crypto_rsa_sha224_verify", 3),
+        "rsa_pss_sha224_sign" => lower_pss_sign(lowerer, args, "zap_crypto_rsa_pss_sha224_sign"),
+        "rsa_pss_sha224_verify" => data_refs(lowerer, "zap_crypto_rsa_pss_sha224_verify", 3),
+        // secp256k1 (ES256K).
+        "secp256k1_public_key_pem" => data_refs(lowerer, "zap_crypto_secp256k1_public_key_pem", 2),
+        "secp256k1_private_key_pem" => {
+            data_refs(lowerer, "zap_crypto_secp256k1_private_key_pem", 1)
+        }
+        "secp256k1_sha256_sign" => data_refs(lowerer, "zap_crypto_secp256k1_sha256_sign", 2),
+        "secp256k1_sha256_verify" => data_refs(lowerer, "zap_crypto_secp256k1_sha256_verify", 3),
+        // Ed448.
+        "ed448_sign" => data_refs(lowerer, "zap_crypto_ed448_sign", 2),
+        "ed448_verify" => data_refs(lowerer, "zap_crypto_ed448_verify", 3),
+        "ed448_public_key_pem" => data_refs(lowerer, "zap_crypto_ed448_public_key_pem", 1),
+        "ed448_private_key_pem" => data_refs(lowerer, "zap_crypto_ed448_private_key_pem", 1),
+        // ECDSA r||s <-> DER converters.
+        "ecdsa_rs_to_der" => data_refs(lowerer, "zap_crypto_ecdsa_rs_to_der", 2),
+        "ecdsa_der_to_rs" => data_refs(lowerer, "zap_crypto_ecdsa_der_to_rs", 2),
         // crypto.random_bytes(n) / crypto.token_hex(n): count coerces to i64.
         "random_bytes" | "token_hex" => {
             if args.len() != 1 {
