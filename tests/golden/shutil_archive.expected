@@ -1,0 +1,6 @@
+== case: c0_formats ==
+== case: c1_gztar ==
+== case: c2_tar ==
+== case: c3_traversal ==
+== case: c4_unavailable ==
+== case: c5_zip ==

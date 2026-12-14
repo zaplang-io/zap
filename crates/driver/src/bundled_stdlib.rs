@@ -25,6 +25,9 @@ pub fn bundled_source(name: &str) -> Option<&'static str> {
         "buildkit" => Some(include_str!("../stdlib_zap/buildkit.zap")),
         "queue" => Some(include_str!("../stdlib_zap/queue.zap")),
         "pathlib" => Some(include_str!("../stdlib_zap/pathlib.zap")),
+        "tarfile" => Some(include_str!("../stdlib_zap/tarfile.zap")),
+        "zipfile" => Some(include_str!("../stdlib_zap/zipfile.zap")),
+        "shutil" => Some(include_str!("../stdlib_zap/shutil.zap")),
         _ => None,
     }
 }
@@ -82,6 +85,43 @@ mod tests {
         assert!(src.contains("value struct PurePath:"));
         assert!(src.contains("def Path(str s) -> PurePath:"));
         assert!(src.contains("def __truediv__(self, str other) -> PurePath:"));
+    }
+
+    #[test]
+    fn tarfile_is_a_nonempty_bundled_module() {
+        // `tarfile` (zaplang-io/zap#2439): the ustar read/write container plus
+        // its `open` constructor and the `TarInfo` member type.
+        assert!(is_bundled("tarfile"));
+        let src = bundled_source("tarfile").expect("tarfile source embedded");
+        assert!(src.contains("struct TarFile:"));
+        assert!(src.contains("struct TarInfo:"));
+        assert!(src.contains("def open(str name, str mode"));
+        // `close` is a Zap keyword, so the method is `close_` (not `close`).
+        assert!(src.contains("def close_(self):"));
+    }
+
+    #[test]
+    fn zipfile_is_a_nonempty_bundled_module() {
+        // `zipfile` (zaplang-io/zap#2440): STORE + DEFLATE read/write with the
+        // `ZipFile` handle and `ZipInfo` member type.
+        assert!(is_bundled("zipfile"));
+        let src = bundled_source("zipfile").expect("zipfile source embedded");
+        assert!(src.contains("struct ZipFile:"));
+        assert!(src.contains("struct ZipInfo:"));
+        assert!(src.contains("const int64 STORED = 0"));
+        assert!(src.contains("const int64 DEFLATED = 8"));
+    }
+
+    #[test]
+    fn shutil_is_a_nonempty_bundled_module() {
+        // `shutil` (zaplang-io/zap#2432): the archive orchestration over
+        // `tarfile` + `zipfile`, matching CPython's `shutil.make_archive`.
+        assert!(is_bundled("shutil"));
+        let src = bundled_source("shutil").expect("shutil source embedded");
+        assert!(src.contains("def make_archive("));
+        assert!(src.contains("def unpack_archive(str filename"));
+        assert!(src.contains("def get_archive_formats() -> list[(str, str)]:"));
+        assert!(src.contains("def get_unpack_formats() -> list[(str, str)]:"));
     }
 
     #[test]
