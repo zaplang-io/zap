@@ -840,6 +840,39 @@ def c2_main():
     except ValueError:
         print("caught empty decimal minimum")
 
+    auto amount_format = decimal.Decimal("1234.5")
+    print(
+        "decimal fixed formats",
+        f"{amount_format:.2f}",
+        f"{decimal.Decimal('1234567.891'):,.2F}",
+        f"{amount_format:.2n}",
+    )
+    print(
+        "decimal exact formats",
+        f"{decimal.Decimal('0.1234'):.1%}",
+        f"{decimal.Decimal('12345'):.3e}",
+        f"{decimal.Decimal('0.0012345'):.3G}",
+    )
+    print(
+        "decimal format padding",
+        f"{decimal.Decimal('-12.345'):0=10.2f}",
+        f"{amount_format:*^12.2f}",
+        f"{amount_format:+.2f}",
+    )
+    print(
+        "decimal format large",
+        format(decimal.Decimal("123456789123456789123456.005"), ",.2f"),
+    )
+    print(
+        "decimal format ties",
+        format(decimal.Decimal("1.015"), ".2f"),
+        format(decimal.Decimal("0"), ".2E"),
+    )
+    try:
+        print(format(decimal.Decimal("1E+1000000000"), ".2f"))
+    except ValueError:
+        print("caught decimal format size")
+
 def decimal_sort_key(str value) -> Decimal:
     return decimal.Decimal(value)
 

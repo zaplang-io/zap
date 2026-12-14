@@ -9501,10 +9501,32 @@ impl Checker {
 
     /// Validate a format spec's presentation type against the value type.
     fn check_spec_type(&mut self, spec: &FormatSpec, ty: &Ty, span: Span) {
-        let Some(t) = spec.ty else { return };
         if matches!(ty, Ty::Unknown | Ty::Py) {
             return;
         }
+        if self.is_decimal(ty) {
+            if spec.alt
+                || spec
+                    .ty
+                    .is_some_and(|t| !FormatSpec::is_float_type(t) && !matches!(t, '%' | 'n'))
+            {
+                self.error(
+                    ErrorCode::ZAP4026,
+                    "invalid numeric format specification for Decimal",
+                    span,
+                );
+            }
+            return;
+        }
+        if spec.grouping || matches!(spec.ty, Some('%' | 'n')) {
+            self.error(
+                ErrorCode::ZAP4026,
+                "grouping, '%' and 'n' presentation require Decimal",
+                span,
+            );
+            return;
+        }
+        let Some(t) = spec.ty else { return };
         let ok = if FormatSpec::is_int_type(t) {
             // Integer presentation accepts integers, chars and bools.
             ty.is_int() || matches!(ty, Ty::Char | Ty::Bool)

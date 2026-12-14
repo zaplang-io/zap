@@ -338,3 +338,24 @@ fn decimal_reductions_have_decimal_type_and_reject_float_start() {
         "ZAP4024",
     );
 }
+
+#[test]
+fn decimal_numeric_format_specs_type_check() {
+    for spec in [
+        ".2f", ",.2F", ".3e", ".3E", ".3g", ".3G", ".2n", ".1%", "*^14.2f",
+    ] {
+        ok(&format!(
+            "{IMP}def f(Decimal d) -> str:\n    return format(d, \"{spec}\")\n"
+        ));
+    }
+    for spec in ["x", "d", "s", "#.2f"] {
+        code(
+            &format!("{IMP}def f(Decimal d) -> str:\n    return format(d, \"{spec}\")\n"),
+            "ZAP4026",
+        );
+    }
+    code(
+        "def f() -> str:\n    return format(1, \".2%\")\n",
+        "ZAP4026",
+    );
+}

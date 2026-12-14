@@ -1165,6 +1165,8 @@ pub(crate) struct BackendUse {
     /// C++ object(s), and pulls the C++ stdlib. Off ⇒ no C++ object and the
     /// accelerator seam falls through to the own introsort floor (#932).
     pub simdsort: bool,
+    /// Vendored libmpdec formatting and arithmetic.
+    pub decimal_engine: bool,
 }
 
 /// `zap_crypto_*` seams that are implemented in pure C (SHA-2 family, SHA-1,
@@ -1242,6 +1244,8 @@ pub(crate) fn program_backend_use(module: &AstModule, types: &TypeMap, race: boo
                     // seams. 1-D·1-D `dot` (`zap_array_dot{i,f}`) stays the scalar
                     // accumulator and never needs BLAS.
                     u.blas = true;
+                } else if callee.starts_with("zap_decimal_") {
+                    u.decimal_engine = true;
                 } else if callee.starts_with("zap_fft_") {
                     // #929: `import fft` is PocketFFT-backed; its transform lives
                     // in the C++ backend TU, so a program that reaches it compiles
@@ -1551,6 +1555,9 @@ pub fn build_executable(
     // wrapper to a native object linked below (the C++ stdlib is already on the
     // link line). The wrapper and the vendored PocketFFT header are written next
     // to the runtime so the `#include` resolves.
+    if backends.decimal_engine {
+        blas_defines.push("-DZAP_HAVE_DECIMAL_ENGINE".to_string());
+    }
     let fft_obj: Option<std::path::PathBuf> = if backends.fft {
         blas_defines.push("-DZAP_HAVE_FFT".to_string());
         let cpp_path = build_dir.join("zapfft.cpp");
@@ -3366,6 +3373,7 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // Comparator sort for ordered value-struct lists (#2329): `(list, __cmp__
         // fn ptr, reverse)`. Calls the element `__cmp__` back into compiled Zap,
         // unlike the word-compare `zap_list_sort_by`.
+        self.declare_rt("zap_decimal_format", &[p.into(), p.into()], Some(p.into()));
         self.declare_rt(
             "zap_list_sort_cmp",
             &[p.into(), p.into(), p.into(), i.into()],

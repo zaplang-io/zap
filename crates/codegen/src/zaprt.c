@@ -14863,3 +14863,7 @@ static int threading_check_timeout(double secs, int lock);
 #include "runtime/crypto_jose.inc.c"
 #include "runtime/threading.inc.c"
 #include "runtime/profile.inc.c"
+
+#ifdef ZAP_HAVE_DECIMAL_ENGINE
+#include "runtime/decimal_engine.inc.c"
+#endif

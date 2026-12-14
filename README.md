@@ -273,6 +273,7 @@ def main():
 Integers of every width mix exactly with Decimal values. Division uses a
 per-call precision and rounding mode. See the
 [Decimal API and limits](decisions/stdlib/1849-decimal-parity.md).
+Numeric formatting such as `f"{total:,.2f}"` rounds the exact decimal digits.
 
 ### Priority queues
 

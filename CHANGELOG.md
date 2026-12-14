@@ -29,6 +29,9 @@ The `sys` parity updates (#1888) add argument forwarding, process and compiler
 attributes, shared buffered input, explicit flushing, and the optional and
 text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.
 
+The Decimal follow-up adds exact numeric formatting, including grouped fixed
+point and percent output (#1860).
+
 The Decimal parity update (#1849) adds exact integer interoperability, checked
 exponents and precision, immutable dictionary and set keys, rounding conversions,
 and finite arithmetic, representation and sign methods. Bigint parsing rejects

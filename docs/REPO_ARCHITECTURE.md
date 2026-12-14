@@ -245,6 +245,11 @@ and a scale-independent hash. The existing bigint runtime supplies arithmetic,
 so this surface requires no platform-specific decimal library.
 [Decimal parity decision](../decisions/stdlib/1849-decimal-parity.md).
 
+Decimal numeric formatting passes the exact decimal digits to the vendored
+libmpdec engine. The static runtime enables the engine when the lowered
+program references it. The interactive runtime includes it directly.
+[Vendored libmpdec](../third_party/mpdecimal/README.md).
+
 The random seam selects its Python-style or NumPy signature before binding
 keywords. Its nominal handles carry GC-owned, pointer-free runtime state.
 `runtime/random_python.inc.c` implements xoshiro256** and OS-backed draws,

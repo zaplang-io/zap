@@ -286,7 +286,9 @@ fn build_runtime_dylib() -> Result<(PathBuf, PathBuf), String> {
 
     let cc = std::env::var("ZAP_CC").unwrap_or_else(|_| "cc".to_string());
     let mut cmd = Command::new(&cc);
-    cmd.arg("-shared").arg("-fPIC");
+    cmd.arg("-shared")
+        .arg("-fPIC")
+        .arg("-DZAP_HAVE_DECIMAL_ENGINE");
     cmd.arg(dir.join("zaprt.c")).arg("-o").arg(&lib);
     // Same collector + system libraries as the executable link (build_executable).
     #[cfg(feature = "gc-immix")]

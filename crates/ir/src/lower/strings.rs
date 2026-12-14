@@ -376,6 +376,16 @@ impl<'a> FnLower<'a> {
         vt: Ty,
         spec: &FormatSpec,
     ) -> Result<Value, LowerError> {
+        if self.decimal_receiver(vt).is_some() {
+            let text = self.render_str(v, vt)?;
+            let format = self.strconst(&spec.source);
+            let dest = self.new_value(Ty::Ptr);
+            self.throwing_call(Some(dest), "zap_decimal_format", vec![text, format]);
+            return Ok(dest);
+        }
+        if spec.grouping || matches!(spec.ty, Some('%' | 'n')) {
+            return Err(err("grouping, '%' and 'n' presentation require Decimal"));
+        }
         let align_code = match spec.align {
             Some(Align::Left) => '<' as i64,
             Some(Align::Right) => '>' as i64,
