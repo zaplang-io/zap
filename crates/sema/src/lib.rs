@@ -7513,9 +7513,8 @@ impl Checker {
             .collect();
         // Stdlib import aliases (#2078): a non-arch `import <stdlib> as <alias>`
         // binds `<alias>` to the module, so `<alias>.member` dispatches to the
-        // canonical module name. Only aliased stdlib imports survive the linker
-        // (D-0081), and the arch family is handled by `arch_imports` above, so it
-        // is excluded here to avoid a redundant entry.
+        // canonical module name. Bare imports also survive the linker for
+        // prelude discovery (#2445). `arch_imports` handles the arch family.
         self.module_aliases.clear();
         for item in &module.items {
             if let Item::Import(Import::Module {
@@ -9244,7 +9243,7 @@ impl Checker {
     }
 
     fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
-        if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
+        if matches!(field, "coeff" | "exp" | "special" | "negative") && self.is_decimal(ty) {
             self.error(
                 ErrorCode::ZAP4001,
                 format!("Decimal.{field} is read-only"),
@@ -9501,10 +9500,32 @@ impl Checker {
 
     /// Validate a format spec's presentation type against the value type.
     fn check_spec_type(&mut self, spec: &FormatSpec, ty: &Ty, span: Span) {
-        let Some(t) = spec.ty else { return };
         if matches!(ty, Ty::Unknown | Ty::Py) {
             return;
         }
+        if self.is_decimal(ty) {
+            if spec.alt
+                || spec
+                    .ty
+                    .is_some_and(|t| !FormatSpec::is_float_type(t) && !matches!(t, '%' | 'n'))
+            {
+                self.error(
+                    ErrorCode::ZAP4026,
+                    "invalid numeric format specification for Decimal",
+                    span,
+                );
+            }
+            return;
+        }
+        if spec.grouping || matches!(spec.ty, Some('%' | 'n')) {
+            self.error(
+                ErrorCode::ZAP4026,
+                "grouping, '%' and 'n' presentation require Decimal",
+                span,
+            );
+            return;
+        }
+        let Some(t) = spec.ty else { return };
         let ok = if FormatSpec::is_int_type(t) {
             // Integer presentation accepts integers, chars and bools.
             ty.is_int() || matches!(ty, Ty::Char | Ty::Bool)
@@ -13274,7 +13295,10 @@ impl Checker {
                                 }
                             }
                             if let Some(st) = &start_ty {
-                                if !matches!(st, Ty::Unknown) && !self.coercible(st, &s) {
+                                if !matches!(st, Ty::Unknown)
+                                    && !self.coercible(st, &s)
+                                    && !(self.is_decimal(&s) && st.is_int())
+                                {
                                     self.error(
                                         ErrorCode::ZAP4024,
                                         format!(
@@ -13382,6 +13406,9 @@ impl Checker {
                         };
                         let tys: Vec<Ty> =
                             positionals.iter().map(|a| self.infer(&a.value)).collect();
+                        if tys.iter().all(|t| self.is_decimal(t)) {
+                            return tys[0].clone();
+                        }
                         if let Some(bad) = tys.iter().find(|t| !numeric_scalar(t)) {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -13504,6 +13531,11 @@ impl Checker {
                         // The default (returned for an empty list) must be
                         // assignable to the element type.
                         let dt = self.infer(&da.value);
+                        if elem_ty == Ty::Unknown
+                            && matches!(&positionals[0].value, Expr::List(items, _) if items.is_empty())
+                        {
+                            return dt;
+                        }
                         if !matches!(elem_ty, Ty::Unknown)
                             && !assignable(&dt, &elem_ty)
                             && !matches!(dt, Ty::Unknown)

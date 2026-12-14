@@ -4341,6 +4341,19 @@ fn decimal_div_integral_and_extrema_bind_keywords() {
 }
 
 #[test]
+fn decimal_math_methods_accept_named_precision_and_rounding() {
+    assert_ok("import decimal\ndef f(Decimal d):\n    print(d.sqrt(rounding=decimal.ROUND_UP, prec=3), d.exp(prec=8), d.ln(prec=8), d.log10(prec=8), d.logb(prec=8))\n    print(d.fma(third=d, other=d, prec=5), d.scaleb(other=d, prec=4))\n");
+    assert_code(
+        "import decimal\ndef f(Decimal d):\n    print(d.sqrt(prec=\"5\"))\n",
+        "ZAP4022",
+    );
+    assert_code(
+        "import decimal\ndef f(Decimal d):\n    print(d.fma(third=3, other=d))\n",
+        "ZAP4022",
+    );
+}
+
+#[test]
 fn decimal_constructor_unknown_keyword_rejected() {
     assert_code(
         "import decimal\ndef f():\n    auto a = decimal.Decimal(val=\"1.50\")\n",

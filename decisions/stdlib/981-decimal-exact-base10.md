@@ -11,7 +11,7 @@ superseded-by:
 
 # stdlib `decimal` — exact base-10 `Decimal`, software over `bigint`
 
-**Status:** Locked. The [finite Decimal parity decision](1849-decimal-parity.md) extends this API and records current numeric limits.
+**Status:** Locked. The [finite Decimal parity decision](1849-decimal-parity.md) extends this API and records current numeric limits. #1865 supersedes the original finite-only representation.
 
 ## Decision
 
@@ -83,6 +83,9 @@ hazard the type removes. Making it a compile error with an explicit, greppable
 constructor.
 
 ## Consequences
+
+The follow-up for #1863 exposes named rounding strings and adopts the built-in
+zero-divisor exception. See the [current exception contract](1849-decimal-parity.md#arithmetic-and-limits).
 
 - **Divergences from Python** (also recorded in `docs/PYTHON_DIFFERENCES.md`): no
   global/thread-local context; no `Infinity`/`NaN` (finite-only — parsing one

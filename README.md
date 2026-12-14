@@ -259,7 +259,8 @@ See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
 ### Exact decimal arithmetic
 
-Use the immutable `Decimal` type for base-10 amounts and calculations.
+Use the immutable `Decimal` type for exact base-10 amounts and calculations.
+Decimal supports signed zero, infinities, and quiet and signaling NaN.
 
 ```zap
 import decimal
@@ -273,6 +274,9 @@ def main():
 Integers of every width mix exactly with Decimal values. Division uses a
 per-call precision and rounding mode. See the
 [Decimal API and limits](decisions/stdlib/1849-decimal-parity.md).
+Numeric formatting such as `f"{total:,.2f}"` rounds the exact decimal digits.
+Rounded operations return subnormals or signed zero on underflow. Fixed-point
+formatting caps exponent-driven padding at 10,000 places.
 
 ### Priority queues
 

@@ -29,6 +29,14 @@ The `sys` parity updates (#1888) add argument forwarding, process and compiler
 attributes, shared buffered input, explicit flushing, and the optional and
 text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.
 
+The Decimal follow-up adds exact numeric formatting, including grouped fixed
+point and percent output (#1860), rounded mathematical methods (#1861),
+and quiet and signaling NaN, infinities, and signed zero (#1865).
+Rounded Decimal math preserves subnormals and signed zero on underflow, and
+fixed-point formatting bounds expansion on both sides of the decimal point.
+F-strings can use imported prelude-backed modules directly in replacement
+fields (#2445).
+
 The Decimal parity update (#1849) adds exact integer interoperability, checked
 exponents and precision, immutable dictionary and set keys, rounding conversions,
 and finite arithmetic, representation and sign methods. Bigint parsing rejects

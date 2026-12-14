@@ -295,6 +295,8 @@ fn decimal_is_hashable_but_its_representation_is_read_only() {
         "d.coeff = bigint(9)",
         "d.exp = 3",
         "d.exp += 1",
+        "d.negative = True",
+        "setattr(d, \"special\", \"NaN\")",
         "setattr(d, \"exp\", 1)",
         "d.exp = d.exp = 0",
     ] {
@@ -308,4 +310,56 @@ fn decimal_is_hashable_but_its_representation_is_read_only() {
         &format!("{IMP}def f():\n    print(Decimal(bigint(5), 0))\n"),
         "ZAP4025",
     );
+}
+
+#[test]
+fn rounding_constants_are_strings_and_unknown_constants_fail() {
+    ok("import decimal as dec\ndef choose() -> str:\n    return dec.ROUND_HALF_EVEN\n");
+    code(
+        "import decimal\ndef f():\n    print(decimal.ROUND_UNKNOWN)\n",
+        "ZAP3003",
+    );
+}
+
+#[test]
+fn decimal_reductions_have_decimal_type_and_reject_float_start() {
+    for expr in [
+        "sum(xs)",
+        "sum(xs, 2)",
+        "sum([], d)",
+        "min(d, d)",
+        "max(xs, default=d)",
+        "min([], default=d)",
+    ] {
+        ok(&format!(
+            "{IMP}def f(list[Decimal] xs, Decimal d) -> Decimal:\n    return {expr}\n"
+        ));
+    }
+    code(
+        &format!("{IMP}def f(list[Decimal] xs):\n    print(sum(xs, 1.5))\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn decimal_numeric_format_specs_type_check() {
+    for spec in [
+        ".2f", ",.2F", ".3e", ".3E", ".3g", ".3G", ".2n", ".1%", "*^14.2f",
+    ] {
+        ok(&format!(
+            "{IMP}def f(Decimal d) -> str:\n    return format(d, \"{spec}\")\n"
+        ));
+    }
+    for spec in ["x", "d", "s", "#.2f", "_.2f"] {
+        code(
+            &format!("{IMP}def f(Decimal d) -> str:\n    return format(d, \"{spec}\")\n"),
+            "ZAP4026",
+        );
+    }
+    for (value, spec) in [("1", ".2%"), ("1000", ",d"), ("1234.5", ",.2f")] {
+        code(
+            &format!("def f() -> str:\n    return format({value}, \"{spec}\")\n"),
+            "ZAP4026",
+        );
+    }
 }

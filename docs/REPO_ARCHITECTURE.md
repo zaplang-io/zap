@@ -59,6 +59,11 @@ build/test on any host. Only `zapc_codegen` needs LLVM.
   `check` ([sema/lib.rs:92](../crates/sema/src/lib.rs)),
   `lower_module` ([ir/lower.rs:404](../crates/ir/src/lower.rs)); `mono` runs at
   the top of `lower_module`.
+- The module linker retains stdlib imports for alias resolution and prelude
+  discovery. This also covers a module used only in an f-string replacement
+  field, which sema and lowering parse from the literal's contents (#2445).
+  The REPL re-emits each item from a grouped import as a complete declaration
+  when it compiles a later entry.
 - Backend entry points: the `Backend` trait and
   `build_executable` ([codegen/lib.rs](../crates/codegen/src/lib.rs)); `jit.rs`
   provides an in-process JIT (used by the REPL/playground). `compile_object`
@@ -244,6 +249,13 @@ the integer to a `bigint` coefficient with zero exponent. Keys use value equalit
 and a scale-independent hash. The existing bigint runtime supplies arithmetic,
 so this surface requires no platform-specific decimal library.
 [Decimal parity decision](../decisions/stdlib/1849-decimal-parity.md).
+
+Decimal numeric formatting passes the exact decimal digits to the vendored
+libmpdec engine. The static runtime enables the engine when the lowered
+program references it. The interactive runtime includes it directly.
+Both use libmpdec's 64-bit configuration. The 32-bit WASM runtime has a separate
+porting item. [WASM target decision](../decisions/runtime/200-wasm-target-subset.md).
+[Vendored libmpdec](../third_party/mpdecimal/README.md).
 
 The random seam selects its Python-style or NumPy signature before binding
 keywords. Its nominal handles carry GC-owned, pointer-free runtime state.

@@ -552,26 +552,41 @@ variate on every call. `SystemRandom` uses the OS CSPRNG and raises `RuntimeErro
 
 ### `decimal.Decimal` (#981, #1849)
 
-Finite Decimal values use an exact bigint coefficient and are immutable.
+Decimal values are immutable. Finite values use an exact bigint coefficient.
 Signed, unsigned and arbitrary-precision integers mix exactly with Decimal.
 The constructor takes zero or one argument and accepts Decimal and integer
 values, plus text with surrounding whitespace and ignored underscores.
 
-- **Explicit rounding.** `+ - *` are exact. Division takes `prec` and
+- **Explicit rounding.** `+ - *` are exact, including coefficients longer than
+  the default division precision. Zap uses per-operation parameters; Python
+  applies the active arithmetic context. Zap exposes no context managers,
+  mutable trap configuration, or status flags (#1864). Division takes `prec` and
   `rounding` per call. `quantize(exp=…, rounding=…)` and integral methods take a
-  rounding tag. The eight `ROUND_*` names are passed as strings. `round` uses
+  rounding tag. The eight `decimal.ROUND_*` constants contain their existing string tags. `round` uses
   half-even. `to_integral_exact` uses the same rounding as
   `to_integral_value` because Zap has no context flags or traps.
-- **Finite values and unsigned zero.** Parsing an infinity or NaN, passing an
-  unknown rounding tag, or dividing by zero raises `ValueError`. Zero is false
-  and preserves the preferred exponent when divided. Its sign is always
-  unsigned, including under `copy_sign`.
-- **Resource limits.** The stored exponent range is −1,000,000,000 through
-  1,000,000,000. Alignment that materializes a power of ten is limited to
+- **Special values.** Decimal recognizes NaN, signaling NaN, infinities, and
+  signed zero. The sign of a zero and its exponent are available through
+  formatting and `as_tuple()`. Invalid operations raise `ValueError` and
+  division-by-zero signals raise `ZeroDivisionError`. Nonfinite `as_tuple()`
+  raises `ValueError` because its exponent slot is statically `int64`.
+  JSON serialization rejects nonfinite Decimal numbers. Like CPython, Zap
+  hashes quiet NaNs by object identity. Zap uses its stable `id()` registry,
+  so the numeric hash is implementation-specific.
+- **Resource limits.** Decimal text accepts stored exponents from −1,000,000,000
+  through 1,000,000,000. Rounded operations can return subnormals and signed
+  zeros with exponents as low as −1,000,000,000 minus `prec - 1`. Underflow
+  follows the call's rounding mode, and overflow raises `OverflowError`.
+  Alignment that materializes a power of ten is limited to
   10,000 decimal places and division precision to 1 through 10,000. Out-of-range
   inputs raise `ValueError`. Fractional powers round to 28 digits within the
   bounds in the decision. Comparisons work across distant exponents without
   expanding them.
+- **Numeric grouping.** A comma in `format()` or an f-string groups Decimal
+  digits only. Integer and binary-float formatting reject grouping, and the
+  format grammar rejects an underscore grouping flag. Decimal width, precision,
+  and exponent-driven fixed-point padding are limited to 10,000 places. An
+  explicit fractional precision allows small values to round to a short result.
 - **Conversions.** `Decimal.from_float(f)` and `decimal.from_float(f)` convert
   binary float through its shortest round-trip string. Integer arguments to
   either spelling stay exact. Passing a float to the main constructor is a
@@ -584,7 +599,7 @@ values, plus text with surrounding whitespace and ignored underscores.
   returns a plain `(int64, tuple[int64], int64)` carrying sign, digits and
   exponent. Zap uses ordinary constructor call syntax.
 
-See the [finite Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
+See the [Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
 
 ### `fractions.Fraction` (#982)
 

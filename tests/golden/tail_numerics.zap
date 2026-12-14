@@ -3,6 +3,8 @@
 # Strategy: bin-packed (no symbol rename).
 
 import decimal
+import fractions
+import json
 import datetime
 import time
 import fs
@@ -417,7 +419,7 @@ def c2_main():
     try:
         auto dz = decimal.Decimal(1) / decimal.Decimal(0)
         print("unreached")
-    except ValueError:
+    except ZeroDivisionError:
         print("caught_divzero")
     try:
         auto bm = decimal.Decimal("1").quantize(decimal.Decimal("0.1"), "ROUND_BOGUS")
@@ -439,7 +441,7 @@ def c2_main():
         decimal.Decimal("\t 1_000.5\n"),
         decimal.Decimal("\u00a0+_12e_+0_1\u3000"),
     )
-    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity"]:
+    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity42"]:
         try:
             print(decimal.Decimal(literal))
         except ValueError:
@@ -464,7 +466,7 @@ def c2_main():
     auto written_negative_zero = decimal.Decimal("-0E+3")
     auto divided_negative_zero = decimal.Decimal("-0.00") / decimal.Decimal(2)
     print(
-        "decimal unsigned zero",
+        "decimal signed zero",
         str(written_negative_zero),
         str(divided_negative_zero),
         written_negative_zero.is_signed(),
@@ -571,7 +573,8 @@ def c2_main():
         decimal.Decimal("0.00") ** decimal.Decimal(2),
         decimal.Decimal("0E+5") ** decimal.Decimal("0.5"),
     )
-    for op in ["//", "%", "divmod", "near", "negative power", "zero power", "fractional power"]:
+    print("decimal zero negative power", decimal.Decimal(0) ** decimal.Decimal(-1))
+    for op in ["//", "%", "divmod", "near", "zero power", "fractional power"]:
         try:
             auto one = decimal.Decimal(1)
             auto z = decimal.Decimal(0)
@@ -583,14 +586,37 @@ def c2_main():
                 print(divmod(one, z))
             elif op == "near":
                 print(one.remainder_near(z))
-            elif op == "negative power":
-                print(z ** (-one))
             elif op == "zero power":
                 print(z ** z)
             else:
                 print((-one) ** decimal.Decimal("0.5"))
+        except ZeroDivisionError:
+            print("caught decimal zero divisor", op)
         except ValueError:
             print("caught decimal operator", op)
+
+    auto named_rounding = [
+        decimal.ROUND_HALF_EVEN,
+        decimal.ROUND_HALF_UP,
+        decimal.ROUND_HALF_DOWN,
+        decimal.ROUND_DOWN,
+        decimal.ROUND_UP,
+        decimal.ROUND_FLOOR,
+        decimal.ROUND_CEILING,
+        decimal.ROUND_05UP,
+    ]
+    print("decimal rounding constants", named_rounding)
+    print(
+        "decimal named rounding",
+        decimal.Decimal("2.5").quantize(
+            exp=decimal.Decimal(1),
+            rounding=decimal.ROUND_HALF_UP,
+        ),
+    )
+    try:
+        print(decimal.Decimal(1).div(decimal.Decimal("0.00")))
+    except ArithmeticError:
+        print("caught decimal division as arithmetic error")
 
     # The reduced denominator is 256 at the limit and 320 for 0.003125.
     auto power_base = decimal.Decimal(27)
@@ -781,6 +807,283 @@ def c2_main():
     except ValueError:
         print("caught exact integral mode")
 
+    # #1858: exact reductions and stable sorting retain the first equal value.
+    auto items = [
+        decimal.Decimal("2.00"),
+        decimal.Decimal("-1.0"),
+        decimal.Decimal("2.0"),
+        decimal.Decimal("3"),
+    ]
+    list[Decimal] empty = []
+    print(
+        "decimal sums",
+        sum(items),
+        sum(items, 3),
+        sum(empty),
+        sum([], decimal.Decimal("4.00")),
+    )
+    print("decimal positive exponent sum", sum([decimal.Decimal("1E+2")]))
+    print(
+        "decimal extrema",
+        min(items),
+        max(items),
+        max(items[0], items[2]),
+        min(items[0], items[2]),
+        min(empty, default=decimal.Decimal("4.00")),
+        max([], default=decimal.Decimal("5.00")),
+    )
+    print("decimal sorted", sorted(items), sorted(items, reverse=True))
+    items.sort(reverse=True)
+    print("decimal sort in place", items)
+    print("decimal sort keys", sorted(["2.00", "2.0", "-3"], key=decimal_sort_key))
+    try:
+        print(min(empty))
+    except ValueError:
+        print("caught empty decimal minimum")
+
+    print(
+        "decimal exact operators",
+        decimal.Decimal("123456789012345678901234567890") + 1,
+    )
+    print(
+        "decimal explicit precision",
+        decimal.Decimal(1).div(decimal.Decimal(3), prec=3),
+    )
+    auto amount_format = decimal.Decimal("1234.5")
+    print(
+        "decimal fixed formats",
+        f"{amount_format:.2f}",
+        f"{decimal.Decimal('1234567.891'):,.2F}",
+        f"{amount_format:.2n}",
+    )
+    print(
+        "inline prelude formats",
+        f"{decimal.Decimal(2):.1f}",
+        f"{fractions.Fraction(1, 2)}",
+    )
+    print(
+        "decimal exact formats",
+        f"{decimal.Decimal('0.1234'):.1%}",
+        f"{decimal.Decimal('12345'):.3e}",
+        f"{decimal.Decimal('0.0012345'):.3G}",
+    )
+    print(
+        "decimal format padding",
+        f"{decimal.Decimal('-12.345'):0=10.2f}",
+        f"{amount_format:*^12.2f}",
+        f"{amount_format:+.2f}",
+    )
+    print(
+        "decimal format large",
+        format(decimal.Decimal("123456789123456789123456.005"), ",.2f"),
+    )
+    print(
+        "decimal format ties",
+        format(decimal.Decimal("1.015"), ".2f"),
+        format(decimal.Decimal("0"), ".2E"),
+    )
+    try:
+        print(format(decimal.Decimal("1E+1000000000"), ".2f"))
+    except ValueError:
+        print("caught decimal format size")
+    auto tiny_format = decimal.Decimal("-1E-1000000000")
+    try:
+        print(format(tiny_format, "f"))
+    except ValueError:
+        print("caught decimal fractional expansion")
+    print(
+        "decimal bounded tiny formats",
+        f"{tiny_format:.2f}",
+        f"{tiny_format:.2%}",
+        f"{tiny_format:e}",
+    )
+
+    auto two = decimal.Decimal(2)
+    auto ten = decimal.Decimal(10)
+    print(
+        "decimal elementary",
+        two.sqrt(),
+        decimal.Decimal(1).exp(),
+        ten.ln(),
+        decimal.Decimal(1000).log10(),
+    )
+    print(
+        "decimal explicit math precision",
+        two.sqrt(prec=3),
+        two.sqrt(prec=3, rounding=decimal.ROUND_UP),
+        ten.ln(prec=4),
+        decimal.Decimal(1).exp(prec=4),
+    )
+    print(
+        "decimal fused math",
+        two.fma(other=decimal.Decimal(3), third=decimal.Decimal(1)),
+        decimal.Decimal("9.999").fma(
+            decimal.Decimal("9.999"),
+            decimal.Decimal("-99.980001"),
+            prec=3,
+        ),
+    )
+    print(
+        "decimal scale math",
+        decimal.Decimal("1.5").scaleb(other=two),
+        decimal.Decimal("0.00123").logb(),
+        decimal.Decimal("0.0000").sqrt(),
+    )
+    auto exp_tiny = decimal.Decimal(-2500000000)
+    auto dec_tiny = decimal.Decimal("1E-1000000000")
+    auto subnormal = dec_tiny.scaleb(-two)
+    print(
+        "decimal underflow",
+        exp_tiny.exp(),
+        exp_tiny.exp(prec=3, rounding=decimal.ROUND_DOWN),
+        exp_tiny.exp(prec=3, rounding=decimal.ROUND_UP),
+        (-dec_tiny).scaleb(decimal.Decimal(-50)),
+        dec_tiny.scaleb(decimal.Decimal(-10020), prec=10000).exponent(),
+    )
+    print("decimal subnormal", subnormal, subnormal.exponent(), subnormal + subnormal)
+    try:
+        print((-exp_tiny).exp())
+    except OverflowError:
+        print("caught decimal math overflow")
+    for op in ["sqrt", "ln", "log10", "scaleb", "precision", "rounding"]:
+        try:
+            auto negative = decimal.Decimal(-1)
+            if op == "sqrt":
+                print(negative.sqrt())
+            elif op == "ln":
+                print(negative.ln())
+            elif op == "log10":
+                print(negative.log10())
+            elif op == "scaleb":
+                print(two.scaleb(decimal.Decimal("1.5")))
+            elif op == "precision":
+                print(two.sqrt(prec=0))
+            else:
+                print(two.sqrt(rounding="invalid"))
+        except ValueError:
+            print("caught decimal math", op)
+
+    auto nan = decimal.Decimal("-nAn00042")
+    auto snan = decimal.Decimal("sNaN007")
+    auto inf = decimal.Decimal("+Inf")
+    auto neginf = decimal.Decimal("-iNfInItY")
+    auto negzero = decimal.Decimal("-0.00")
+    auto zerod = decimal.Decimal("0.0")
+    print(
+        "decimal special values",
+        nan,
+        snan,
+        inf,
+        neginf,
+        decimal.from_float(math.inf),
+        decimal.from_float(math.nan),
+    )
+    print(
+        "decimal classification",
+        nan.is_qnan(),
+        nan.is_nan(),
+        snan.is_snan(),
+        snan.is_finite(),
+        inf.is_infinite(),
+        neginf.is_signed(),
+        negzero.is_zero(),
+        bool(nan),
+        bool(inf),
+    )
+    print(
+        "decimal zero signs",
+        negzero + negzero,
+        negzero + zerod,
+        negzero * decimal.Decimal(2),
+        negzero / decimal.Decimal(-2),
+        negzero.normalize(),
+        negzero.as_tuple(),
+    )
+    print(
+        "decimal zero copies",
+        zerod.copy_negate(),
+        negzero.copy_abs(),
+        zerod.copy_sign(neginf),
+        negzero.sqrt(),
+        decimal.Decimal("-0.01").quantize(exp=decimal.Decimal(1)),
+    )
+    print(
+        "decimal special arithmetic",
+        inf + two,
+        neginf - two,
+        inf * -two,
+        two / inf,
+        two // inf,
+        two % inf,
+        neginf.exp(),
+        zerod.ln(),
+    )
+    print(
+        "decimal special ordering",
+        nan == nan,
+        nan != nan,
+        neginf < two,
+        inf > two,
+        negzero == zerod,
+        negzero.compare_total(zerod),
+        nan.compare(two),
+        two.max(nan),
+    )
+    print(
+        "decimal special formatting",
+        f"{inf:+8F}",
+        f"{nan:>8f}",
+        repr(snan),
+        neginf.to_eng_string(),
+    )
+    print(
+        "decimal special scale",
+        inf.same_quantum(neginf),
+        nan.same_quantum(snan),
+        zerod.same_quantum(inf),
+    )
+    dict[Decimal, int64] nan_keys = {nan: 23}
+    print(
+        "decimal quiet NaN keys",
+        nan_keys[nan],
+        decimal.Decimal("-NaN42") in nan_keys,
+    )
+
+    for op in ["signaling arithmetic", "signaling equality", "unordered comparison", "infinite difference", "infinite product", "zero over zero", "invalid quantize", "nonfinite tuple", "nonfinite JSON"]:
+        try:
+            if op == "signaling arithmetic":
+                print(snan + two)
+            elif op == "signaling equality":
+                print(snan == nan)
+            elif op == "unordered comparison":
+                print(nan < two)
+            elif op == "infinite difference":
+                print(inf - inf)
+            elif op == "infinite product":
+                print(inf * zerod)
+            elif op == "zero over zero":
+                print(zerod / negzero)
+            elif op == "invalid quantize":
+                print(inf.quantize(exp=decimal.Decimal(1)))
+            elif op == "nonfinite tuple":
+                print(nan.as_tuple())
+            else:
+                print(json.dumps(JsonValue.Decimal(inf)))
+        except ValueError:
+            print("caught decimal special", op)
+
+    try:
+        print(int(inf))
+    except OverflowError:
+        print("caught infinite integer conversion")
+
+    try:
+        print(snan.__hash__())
+    except TypeError:
+        print("caught signaling NaN hash")
+
+def decimal_sort_key(str value) -> Decimal:
+    return decimal.Decimal(value)
 
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by

@@ -812,3 +812,41 @@ fn csprng_fill_split_into_nonraising_core_and_raising_wrapper_1600() {
         "#1600: zap_crypto_fill_random must delegate to the core and raise OSError on failure:\n{wrapper}"
     );
 }
+
+#[test]
+fn decimal_engine_compiles_and_checks_native_results() {
+    use std::process::Command;
+
+    let dir = std::env::temp_dir().join(format!("zap-decimal-engine-test-{}", std::process::id()));
+    runtime_manifest::write_tu_fragments(&dir).expect("write the Decimal runtime inputs");
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/zapdecimal_test.c");
+    let bin = dir.join(if cfg!(windows) {
+        "decimal.exe"
+    } else {
+        "decimal"
+    });
+    let compiler = std::env::var("ZAP_CC").unwrap_or_else(|_| "cc".to_string());
+    let build = Command::new(compiler)
+        .args(["-std=c11", "-O1", "-I"])
+        .arg(&dir)
+        .arg(src)
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .expect("run the C compiler");
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let result = Command::new(bin)
+        .output()
+        .expect("run the Decimal bridge tests");
+    let _ = std::fs::remove_dir_all(dir);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}

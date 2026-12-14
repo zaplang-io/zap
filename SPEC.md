@@ -1047,7 +1047,8 @@ not parse strings.
 
 For the immutable base-10 `Decimal` type (#1849), `int(d)` truncates into
 `bigint`, `float(d)` converts to `float64`, and `bool(d)` is false exactly at
-zero. `round(d)` returns a half-even `bigint`, and `round(d, ndigits)` returns
+zero of either sign. Integer conversion of infinity raises `OverflowError`,
+while conversion of NaN raises `ValueError`. `round(d)` returns a half-even `bigint`, and `round(d, ndigits)` returns
 a Decimal at the requested scale. See the
 [Decimal methods and bounds](decisions/stdlib/1849-decimal-parity.md).
 

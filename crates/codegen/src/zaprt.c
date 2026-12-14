@@ -3635,8 +3635,9 @@ __attribute__((noinline)) static uint64_t zap_key_hash(int64_t key, int keykind,
 
 static int zap_key_eq(int64_t a, int64_t b, int keykind, void *eqfn) {
     if (keykind == KEY_FN) {
-        /* User struct key: compare via the type's __eq__ (D-0047). */
-        return ((ZapEqFn)eqfn)((void *)(intptr_t)a, (void *)(intptr_t)b) ? 1 : 0;
+        /* Identical objects are the same collection key even when their value
+         * comparison is false, as for a quiet Decimal NaN. */
+        return a == b || ((ZapEqFn)eqfn)((void *)(intptr_t)a, (void *)(intptr_t)b);
     }
     if (keykind != KEY_STR) {
         return a == b;
@@ -3923,9 +3924,9 @@ void zap_list_sort_by(void *dstp, void *keysp, int64_t cmp_kind, int64_t reverse
 typedef int64_t (*ZapCmpFn)(void *, void *);
 
 /* Stable bottom-up merge of the index array `idx[0..n)` by `cmpfn` over
- * `dst->data[idx[.]]`, re-reading `dst->data` on every access so a relocation
+ * `keys->data[idx[.]]`, re-reading `dst->data` on every access so a relocation
  * during `cmpfn` is picked up. `tmp` is caller scratch of `n` words. */
-static void zap_sort_indices_cmp(int64_t *idx, int64_t *tmp, int64_t n, ZapList *dst,
+static void zap_sort_indices_cmp(int64_t *idx, int64_t *tmp, int64_t n, ZapList *keys,
                                  ZapCmpFn cmpfn, int64_t reverse) {
     for (int64_t width = 1; width < n; width *= 2) {
         for (int64_t lo = 0; lo < n; lo += 2 * width) {
@@ -3933,15 +3934,12 @@ static void zap_sort_indices_cmp(int64_t *idx, int64_t *tmp, int64_t n, ZapList 
             int64_t hi = lo + 2 * width < n ? lo + 2 * width : n;
             int64_t i = lo, j = mid, k = lo;
             while (i < mid && j < hi) {
-                /* Re-read dst->data each side: a cmpfn below may have relocated
+                /* Re-read keys->data each side: a cmpfn below may have relocated
                  * the backing buffer under a moving collector. */
-                void *a = (void *)(intptr_t)dst->data[idx[i]];
-                void *b = (void *)(intptr_t)dst->data[idx[j]];
+                void *a = (void *)(intptr_t)keys->data[idx[i]];
+                void *b = (void *)(intptr_t)keys->data[idx[j]];
                 int64_t c = cmpfn(a, b);
-                if (reverse) {
-                    c = -c;
-                }
-                if (c <= 0) {
+                if (reverse ? c >= 0 : c <= 0) {
                     tmp[k++] = idx[i++]; /* <= keeps the left (earlier) run first */
                 } else {
                     tmp[k++] = idx[j++];
@@ -3958,8 +3956,9 @@ static void zap_sort_indices_cmp(int64_t *idx, int64_t *tmp, int64_t n, ZapList 
     }
 }
 
-void zap_list_sort_cmp(void *dstp, void *cmpfnp, int64_t reverse) {
+void zap_list_sort_cmp(void *dstp, void *keysp, void *cmpfnp, int64_t reverse) {
     ZapList *dst = (ZapList *)dstp;
+    ZapList *keys = (ZapList *)keysp;
     ZapCmpFn cmpfn = (ZapCmpFn)cmpfnp;
     int64_t n = dst->len;
     if (n < 2) {
@@ -3980,7 +3979,7 @@ void zap_list_sort_cmp(void *dstp, void *cmpfnp, int64_t reverse) {
     for (int64_t i = 0; i < n; i++) {
         idx[i] = i;
     }
-    zap_sort_indices_cmp(idx, tmp, n, dst, cmpfn, reverse);
+    zap_sort_indices_cmp(idx, tmp, n, keys, cmpfn, reverse);
     /* Gather + write back: no callback runs here, so caching dst->data is safe
      * (its final post-sort address). Reading every element before overwriting
      * keeps the permutation correct. */
@@ -14865,3 +14864,7 @@ static int threading_check_timeout(double secs, int lock);
 #include "runtime/crypto_jose.inc.c"
 #include "runtime/threading.inc.c"
 #include "runtime/profile.inc.c"
+
+#ifdef ZAP_HAVE_DECIMAL_ENGINE
+#include "runtime/decimal_engine.inc.c"
+#endif

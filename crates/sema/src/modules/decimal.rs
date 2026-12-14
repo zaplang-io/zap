@@ -7,12 +7,21 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::ModuleCheck;
+use super::{ModuleCheck, ModuleConst};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "decimal",
     check,
+};
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "decimal",
+    const_ty: |name| {
+        zapc_syntax::seam_sigs::DECIMAL_ROUNDING_MODES
+            .contains(&name)
+            .then_some(Ty::Str)
+    },
 };
 
 /// The prelude `Decimal` reference struct type.
@@ -21,6 +30,37 @@ fn decimal_ty() -> Ty {
 }
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    if method == "_eval" {
+        if !checker.in_internal_fn {
+            return None;
+        }
+        if args.len() != 6 || args.iter().any(|arg| arg.name.is_some()) {
+            checker.error(
+                ErrorCode::ZAP4025,
+                "internal Decimal evaluation takes six positional arguments",
+                span,
+            );
+            return Some(Ty::Str);
+        }
+        for (arg, expected) in
+            args.iter()
+                .zip([Ty::Str, Ty::Str, Ty::Str, Ty::Str, Ty::Int64, Ty::Str])
+        {
+            let actual = checker.infer(&arg.value);
+            if !checker.coercible(&actual, &expected) {
+                checker.error(
+                    ErrorCode::ZAP4024,
+                    format!(
+                        "expected {}, found {}",
+                        expected.display(),
+                        actual.display()
+                    ),
+                    expr_span(&arg.value),
+                );
+            }
+        }
+        return Some(Ty::Str);
+    }
     let (min, max) = match method {
         "Decimal" => (0, 1),
         "from_float" => (1, 1),

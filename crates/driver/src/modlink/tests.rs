@@ -1155,8 +1155,7 @@ fn surviving_stdlib_aliases(m: &Module) -> Vec<(String, String)> {
 
 #[test]
 fn aliased_stdlib_import_survives_merge_single() {
-    // Defect 3: an aliased stdlib import survives the linker so sema can bind
-    // the alias (a bare stdlib import is still consumed).
+    // An aliased stdlib import survives the linker so sema can bind its alias.
     let p = Project::new("aliassurv");
     p.write(
         "src/main.zap",
@@ -1171,8 +1170,29 @@ fn aliased_stdlib_import_survives_merge_single() {
             ("dt".to_string(), "datetime".to_string()),
             ("m".to_string(), "math".to_string()),
         ],
-        "aliased stdlib imports survive; the bare `import os` does not"
+        "only explicit aliases are collected"
     );
+}
+
+#[test]
+fn stdlib_imports_enable_prelude_for_inline_fstring_calls() {
+    for (module, expression, prelude_type) in [
+        ("decimal", "decimal.Decimal(2):.1f", "Decimal"),
+        ("fractions", "fractions.Fraction(1, 2)", "Fraction"),
+    ] {
+        let p = Project::new(module);
+        p.write(
+            "src/main.zap",
+            &format!("import {module}\n\ndef main():\n    print(f\"{{{expression}}}\")\n"),
+        );
+        let linked = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+        let prelude = zapc_syntax::parser::with_prelude(&linked);
+        assert!(prelude.items.iter().any(
+            |item| matches!(item, Item::Struct(def) if def.is_prelude && def.name == prelude_type)
+        ));
+        let errors = zapc_sema::check(&linked);
+        assert!(errors.is_empty(), "{module}: {errors:?}");
+    }
 }
 
 #[test]

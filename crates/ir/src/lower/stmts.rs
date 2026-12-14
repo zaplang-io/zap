@@ -3201,6 +3201,15 @@ impl<'a> FnLower<'a> {
         // the first element (an empty iterable with no start raises ValueError —
         // there is no additive identity for an arbitrary struct). An empty
         // iterable WITH a start reduces to the start.
+        if let Some(sid) = self.decimal_receiver(elem_ty) {
+            let (seed, ty) = start.unwrap_or_else(|| (self.iconst(Ty::I64, 0), Ty::I64));
+            let seed = if ty == elem_ty {
+                seed
+            } else {
+                self.decimal_from_integer(seed, ty, sid)
+            };
+            return self.lower_sum_struct(v, vt, sid, elem_ty, Some((seed, elem_ty)));
+        }
         if let Ty::Struct(asid) = elem_ty {
             if self.struct_has_dunder(asid, "__add__") {
                 return self.lower_sum_struct(v, vt, asid, elem_ty, start);

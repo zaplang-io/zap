@@ -1494,57 +1494,78 @@ struct Decompress:
         )
 
 # Decimal — exact base-10 arithmetic (#981, #981, epic #966). A reference
-# struct over the arbitrary-precision `bigint`: value = coeff * 10**exp, the sign
-# carried by `coeff`. Built by the `decimal` module (`decimal.Decimal(str|int)` /
-# `decimal.from_float`), never lossily from a float literal. `+ - *` are exact;
-# `/` (`__truediv__` / `.div`) rounds to a per-call precision; rounding modes are
-# string tags (\"ROUND_HALF_EVEN\" default, the full GDAS set). No Inf/NaN, no
-# signed zero (documented divergences). Pure prelude Zap — no runtime C.
+# struct over an arbitrary-precision coefficient with a base-10 exponent.
+# Nonzero finite values carry their sign in the coefficient. Special values
+# and zero carry a separate sign. Finite +, - and * are exact.
 struct Decimal:
     bigint coeff
     int64 exp
+    str special = \"\"
+    bool negative = False
 
     def __add__(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"add\", other)
         int64 te = self.exp
         if other.exp < te:
             te = other.exp
         bigint a = __dec_at(self, te)
         bigint b = __dec_at(other, te)
-        return Decimal(coeff=a + b, exp=te)
+        return __dec_make(a + b, te, self.is_zero() and other.is_zero() and self.negative and other.negative)
 
     def __sub__(self, Decimal other) -> Decimal:
-        return self.__add__(other.__neg__())
+        if not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"subtract\", other)
+        return self.__add__(other.copy_negate())
 
     def __neg__(self) -> Decimal:
-        return Decimal(coeff=bigint(0) - self.coeff, exp=self.exp)
+        if not self.is_finite():
+            return __dec_math(self, \"minus\", 28, \"ROUND_HALF_EVEN\")
+        if self.is_zero():
+            return self.copy_abs()
+        return self.copy_negate()
 
     def __pos__(self) -> Decimal:
+        if not self.is_finite():
+            return __dec_math(self, \"plus\", 28, \"ROUND_HALF_EVEN\")
+        if self.is_zero():
+            return self.copy_abs()
         return self
 
     def __abs__(self) -> Decimal:
-        return Decimal(coeff=__dec_abs_coeff(self.coeff), exp=self.exp)
+        if not self.is_finite():
+            return __dec_math(self, \"abs\", 28, \"ROUND_HALF_EVEN\")
+        return self.copy_abs()
 
     def __floordiv__(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            return __dec_native(self, \"divide_int\", other)
         return self.__divmod__(other)[0]
 
     def __mod__(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            return __dec_native(self, \"remainder\", other)
         return self.__divmod__(other)[1]
 
     def __divmod__(self, Decimal other) -> (Decimal, Decimal):
-        if other.is_zero():
-            raise ValueError(\"decimal: division by zero\")
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            auto remainder = __dec_native(self, \"remainder\", other)
+            return (__dec_native(self, \"divide_int\", other), remainder)
         int64 target = min(self.exp, other.exp)
         bigint a = __dec_abs_coeff(__dec_at(self, target))
         bigint b = __dec_abs_coeff(__dec_at(other, target))
         bigint q = a // b
         bigint r = a % b
-        if (self.coeff < bigint(0)) != (other.coeff < bigint(0)):
+        bool neg_q = self.is_signed() != other.is_signed()
+        if neg_q:
             q = bigint(0) - q
-        if self.coeff < bigint(0):
+        if self.is_signed():
             r = bigint(0) - r
-        return (Decimal(coeff=q, exp=0), Decimal(coeff=r, exp=target))
+        return (__dec_make(q, 0, neg_q), __dec_make(r, target, self.is_signed()))
 
     def remainder_near(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            return __dec_native(self, \"remainder_near\", other)
         auto pair = self.__divmod__(other)
         auto remainder = pair[1]
         bigint b = __dec_abs_coeff(__dec_at(other, remainder.exp))
@@ -1556,12 +1577,28 @@ struct Decimal:
         return Decimal(coeff=remainder.coeff - b, exp=remainder.exp)
 
     def __pow__(self, Decimal other) -> Decimal:
+        if self.is_zero() or not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"power\", other)
         return __dec_power(self, other)
 
     def __mul__(self, Decimal other) -> Decimal:
-        return __dec_make(self.coeff * other.coeff, self.exp + other.exp)
+        if not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"multiply\", other)
+        return __dec_make(self.coeff * other.coeff, self.exp + other.exp, self.is_signed() != other.is_signed())
 
     def __cmp__(self, Decimal other) -> int64:
+        if self.is_nan() or other.is_nan():
+            raise ValueError(\"decimal: NaN is unordered\")
+        if self.is_infinite():
+            if other.is_infinite() and self.negative == other.negative:
+                return 0
+            if self.negative:
+                return -1
+            return 1
+        if other.is_infinite():
+            if other.negative:
+                return 1
+            return -1
         if self.coeff <= bigint(0) and other.coeff >= bigint(0):
             if self.is_zero() and other.is_zero():
                 return 0
@@ -1590,9 +1627,19 @@ struct Decimal:
         return 0
 
     def __eq__(self, Decimal other) -> bool:
+        if self.is_snan() or other.is_snan():
+            raise ValueError(\"decimal: signaling NaN\")
+        if self.is_qnan() or other.is_qnan():
+            return False
         return self.__cmp__(other) == 0
 
     def __hash__(self) -> int64:
+        if self.is_snan():
+            raise TypeError(\"decimal: signaling NaN is unhashable\")
+        if self.is_qnan():
+            return id(self).__hash__()
+        if self.is_infinite():
+            return self.__float__().__hash__()
         if self.is_zero():
             return (0).__hash__()
         str full = str(self.coeff)
@@ -1613,19 +1660,25 @@ struct Decimal:
         return __dec_divide(self, other, 28, \"ROUND_HALF_EVEN\")
 
     def quantize(self, Decimal exp, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        if not self.is_finite() or not exp.is_finite():
+            return __dec_math(self, \"quantize\", 28, rounding, str(exp))
         return __dec_quantize(self, exp.exp, rounding)
 
     def to_integral_value(self, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        if not self.is_finite():
+            return __dec_math(self, \"integral\", 28, rounding)
         if self.exp >= 0:
             __dec_check_mode(rounding)
             return self
         return __dec_quantize(self, 0, rounding)
 
     def exponent(self) -> int64:
+        if not self.is_finite():
+            raise ValueError(\"decimal: nonfinite values have no integer exponent\")
         return self.exp
 
     def is_zero(self) -> bool:
-        return self.coeff == bigint(0)
+        return self.is_finite() and self.coeff == bigint(0)
 
     def __bool__(self) -> bool:
         return not self.is_zero()
@@ -1636,6 +1689,10 @@ struct Decimal:
         return int(self.to_bigint())
 
     def to_bigint(self) -> bigint:
+        if self.is_infinite():
+            raise OverflowError(\"decimal: cannot convert Infinity to an integer\")
+        if self.is_nan():
+            raise ValueError(\"decimal: cannot convert NaN to an integer\")
         if self.is_zero():
             return bigint(0)
         if self.exp >= 0:
@@ -1648,6 +1705,12 @@ struct Decimal:
         return mag
 
     def __float__(self) -> float:
+        if self.is_snan():
+            raise ValueError(\"decimal: cannot convert signaling NaN to float\")
+        if self.is_qnan():
+            if self.negative:
+                return -math.nan
+            return math.nan
         return float(self.__str__())
 
     def __round__(self) -> bigint:
@@ -1659,8 +1722,10 @@ struct Decimal:
         return __dec_quantize(self, -int(ndigits), \"ROUND_HALF_EVEN\")
 
     def normalize(self) -> Decimal:
+        if not self.is_finite():
+            return __dec_math(self, \"normalize\", 28, \"ROUND_HALF_EVEN\")
         if self.is_zero():
-            return __decimal_from_int(bigint(0))
+            return __dec_make(bigint(0), 0, self.negative)
         str full = str(self.coeff)
         str digits = full.rstrip(\"0\")
         return __dec_make(bigint(digits), self.exp + len(full) - len(digits))
@@ -1669,9 +1734,13 @@ struct Decimal:
         return __dec_to_str(self, True)
 
     def adjusted(self) -> int64:
+        if not self.is_finite():
+            return 0
         return self.exp + __dec_ndigits(self.coeff) - 1
 
     def as_tuple(self) -> (int64, tuple[int64], int64):
+        if not self.is_finite():
+            raise ValueError(\"decimal: nonfinite tuple exponents are not integers\")
         int64 sign = 0
         if self.is_signed():
             sign = 1
@@ -1699,9 +1768,13 @@ struct Decimal:
         return self.to_integral_value(rounding)
 
     def compare(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"compare\", other)
         return __decimal_from_int(bigint(self.__cmp__(other)))
 
     def compare_signal(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            raise ValueError(\"decimal: NaN is unordered\")
         return self.compare(other)
 
     def compare_total(self, Decimal other) -> Decimal:
@@ -1711,16 +1784,22 @@ struct Decimal:
         return self.copy_abs().compare_total(other.copy_abs())
 
     def min(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"min\", other)
         if __dec_total_order(self, other) <= 0:
             return self
         return other
 
     def max(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"max\", other)
         if __dec_total_order(self, other) >= 0:
             return self
         return other
 
     def min_mag(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"min_mag\", other)
         int64 magnitudes = self.copy_abs().__cmp__(other.copy_abs())
         if magnitudes == 0:
             return self.min(other)
@@ -1729,6 +1808,8 @@ struct Decimal:
         return other
 
     def max_mag(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"max_mag\", other)
         int64 magnitudes = self.copy_abs().__cmp__(other.copy_abs())
         if magnitudes == 0:
             return self.max(other)
@@ -1737,24 +1818,42 @@ struct Decimal:
         return other
 
     def same_quantum(self, Decimal other) -> bool:
+        if not self.is_finite() or not other.is_finite():
+            return (self.is_nan() and other.is_nan()) or (self.is_infinite() and other.is_infinite())
         return self.exp == other.exp
 
     def copy_abs(self) -> Decimal:
-        return self.__abs__()
+        if self.is_signed():
+            return self.copy_negate()
+        return self
 
     def copy_negate(self) -> Decimal:
-        return self.__neg__()
+        if self.coeff == bigint(0):
+            return Decimal(coeff=self.coeff, exp=self.exp, special=self.special, negative=not self.negative)
+        return Decimal(coeff=bigint(0) - self.coeff, exp=self.exp)
 
     def copy_sign(self, Decimal other) -> Decimal:
         if self.is_signed() == other.is_signed():
             return self
-        return self.__neg__()
+        return self.copy_negate()
 
     def is_signed(self) -> bool:
-        return self.coeff < bigint(0)
+        return self.negative or self.coeff < bigint(0)
 
     def is_finite(self) -> bool:
-        return True
+        return self.special == \"\"
+
+    def is_nan(self) -> bool:
+        return self.is_qnan() or self.is_snan()
+
+    def is_qnan(self) -> bool:
+        return self.special.startswith(\"NaN\")
+
+    def is_snan(self) -> bool:
+        return self.special.startswith(\"sNaN\")
+
+    def is_infinite(self) -> bool:
+        return self.special == \"Infinity\"
 
     def is_canonical(self) -> bool:
         return True
@@ -1768,6 +1867,27 @@ struct Decimal:
     def radix(self) -> Decimal:
         return __decimal_from_int(bigint(10))
 
+    def sqrt(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"sqrt\", prec, rounding)
+
+    def exp(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"exp\", prec, rounding)
+
+    def ln(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"ln\", prec, rounding)
+
+    def log10(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"log10\", prec, rounding)
+
+    def logb(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"logb\", prec, rounding)
+
+    def fma(self, Decimal other, Decimal third, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"fma\", prec, rounding, str(other), str(third))
+
+    def scaleb(self, Decimal other, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"scaleb\", prec, rounding, str(other))
+
     def __str__(self) -> str:
         return __dec_to_str(self)
 
@@ -1775,7 +1895,19 @@ struct Decimal:
         return \"Decimal('\" + __dec_to_str(self) + \"')\"
 
 
+def __dec_math(Decimal value, str op, int64 prec, str rounding, str other=\"\", str third=\"\") -> Decimal:
+    # Rounded operations can return subnormals down to Emin - prec + 1.
+    auto result = decimal._eval(op, __dec_to_str(value), other, third, prec, rounding)
+    return __dec_parse(result, -1000000000 - (prec - 1))
+
+
+def __dec_native(Decimal value, str op, Decimal other) -> Decimal:
+    return __dec_math(value, op, 28, \"ROUND_HALF_EVEN\", str(other))
+
+
 def __dec_total_order(Decimal a, Decimal b) -> int64:
+    if not a.is_finite() or not b.is_finite() or (a.is_zero() and b.is_zero()):
+        return __dec_native(a, \"compare_total\", b).to_int()
     int64 value_order = a.__cmp__(b)
     if value_order != 0 or a.exp == b.exp:
         return value_order
@@ -1792,10 +1924,11 @@ def __dec_gcd(bigint a, bigint b) -> bigint:
     return a
 
 
-def __dec_make(bigint coeff, int64 exp) -> Decimal:
-    if exp < -1000000000 or exp > 1000000000:
-        raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
-    return Decimal(coeff=coeff, exp=exp)
+def __dec_make(bigint coeff, int64 exp, bool negative=False) -> Decimal:
+    # The smallest supported quantum uses Emin=-1000000000 and prec=10000.
+    if exp < -1000009999 or exp > 1000000000:
+        raise ValueError(\"decimal: result exponent outside the supported range\")
+    return Decimal(coeff=coeff, exp=exp, negative=negative and coeff == bigint(0))
 
 
 def __dec_pow10(int64 k) -> bigint:
@@ -1838,6 +1971,10 @@ def __decimal_from_float(float f) -> Decimal:
 
 
 def __decimal_parse(str raw) -> Decimal:
+    return __dec_parse(raw, -1000000000)
+
+
+def __dec_parse(str raw, int64 min_exp) -> Decimal:
     # Python whitespace is recognized only at the original input boundary.
     str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
     str s = raw.strip(whitespace).replace(\"_\", \"\")
@@ -1849,6 +1986,19 @@ def __decimal_parse(str raw) -> Decimal:
     if s[k:k + 1] == \"+\" or s[k:k + 1] == \"-\":
         neg = s[k:k + 1] == \"-\"
         k = k + 1
+    str text = s[k:m].lower()
+    if text == \"inf\" or text == \"infinity\":
+        return Decimal(coeff=bigint(0), exp=0, special=\"Infinity\", negative=neg)
+    if text.startswith(\"nan\") or text.startswith(\"snan\"):
+        str kind = \"NaN\"
+        int64 offset = 3
+        if text.startswith(\"snan\"):
+            kind = \"sNaN\"
+            offset = 4
+        str payload = text[offset:len(text)]
+        if payload != \"\" and not payload.isdigit():
+            raise ValueError(\"decimal: invalid NaN payload\")
+        return Decimal(coeff=bigint(0), exp=0, special=kind + payload.lstrip(\"0\"), negative=neg)
     int64 start = k
     int64 frac = 0
     bool seen_dot = False
@@ -1884,8 +2034,8 @@ def __decimal_parse(str raw) -> Decimal:
             str c = s[k:k + 1]
             if not c.isdigit():
                 raise ValueError(\"decimal: invalid exponent\")
-            if expv > (1000000000 + frac) // 10:
-                raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
+            if expv > (0 - min_exp + frac) // 10:
+                raise ValueError(\"decimal: input exponent outside the supported range\")
             expv = expv * 10 + int(c)
             edig = True
             k = k + 1
@@ -1895,7 +2045,10 @@ def __decimal_parse(str raw) -> Decimal:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
-    return __dec_make(coeff, expv - frac)
+    int64 exp = expv - frac
+    if exp < min_exp or exp > 1000000000:
+        raise ValueError(\"decimal: input exponent outside the supported range\")
+    return __dec_make(coeff, exp, neg)
 
 
 def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, bool neg_flag, str mode) -> bool:
@@ -1940,8 +2093,10 @@ def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, 
 
 def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
     __dec_check_mode(rounding)
+    if not d.is_finite():
+        return __dec_math(d, \"quantize\", 28, rounding, str(__dec_make(bigint(1), target)))
     if d.is_zero() or target <= d.exp:
-        return __dec_make(__dec_at(d, target), target)
+        return __dec_make(__dec_at(d, target), target, d.is_signed())
     int64 extra = target - d.exp
     bool neg_flag = d.coeff < bigint(0)
     bigint mag = __dec_abs_coeff(d.coeff)
@@ -1958,7 +2113,7 @@ def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
         kept = kept + bigint(1)
     if neg_flag:
         kept = bigint(0) - kept
-    return __dec_make(kept, target)
+    return __dec_make(kept, target, neg_flag)
 
 
 # Integral powers are exact, with the standard per-call division defaults for
@@ -1966,13 +2121,7 @@ def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
 # the exact root comparison at 28 digits; no intermediate binary float.
 def __dec_power(Decimal base, Decimal exponent) -> Decimal:
     if exponent.is_zero():
-        if base.is_zero():
-            raise ValueError(\"decimal: zero to the zero power\")
         return __decimal_from_int(bigint(1))
-    if base.is_zero():
-        if exponent.coeff < bigint(0):
-            raise ValueError(\"decimal: zero to a negative power\")
-        return __decimal_from_int(bigint(0))
     bigint numerator = exponent.coeff
     bigint denominator = bigint(1)
     if exponent.exp > 0:
@@ -2044,11 +2193,11 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
     __dec_check_mode(rounding)
     if prec < 1 or prec > 10000:
         raise ValueError(\"decimal: division precision must be in [1, 10000]\")
-    if den.coeff == bigint(0):
-        raise ValueError(\"decimal: division by zero\")
-    if num.coeff == bigint(0):
-        return __dec_make(bigint(0), num.exp - den.exp)
-    bool neg_flag = (num.coeff < bigint(0)) != (den.coeff < bigint(0))
+    if not num.is_finite() or not den.is_finite() or den.is_zero():
+        return __dec_math(num, \"divide\", prec, rounding, str(den))
+    bool neg_flag = num.is_signed() != den.is_signed()
+    if num.is_zero():
+        return __dec_make(bigint(0), num.exp - den.exp, neg_flag)
     bigint a = __dec_abs_coeff(num.coeff)
     bigint b = __dec_abs_coeff(den.coeff)
     int64 e0 = num.exp - den.exp
@@ -2088,16 +2237,16 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
             resexp = resexp + 1
     if neg_flag:
         kept = bigint(0) - kept
-    return __dec_make(kept, resexp)
+    return __dec_make(kept, resexp, neg_flag)
 
 
 def __dec_to_str(Decimal d, bool engineering=False) -> str:
     str sign = \"\"
-    bigint mag = d.coeff
-    if d.coeff < bigint(0):
+    if d.is_signed():
         sign = \"-\"
-        mag = bigint(0) - mag
-    str digits = str(mag)
+    if not d.is_finite():
+        return sign + d.special
+    str digits = str(__dec_abs_coeff(d.coeff))
     int64 nd = len(digits)
     int64 adj = d.exp + (nd - 1)
     str body = \"\"
@@ -2517,6 +2666,8 @@ def __json_dump(JsonValue v, list[str] out):
         case JsonValue.Float(f):
             out.append(json._f64_str(f))
         case JsonValue.Decimal(d):
+            if not d.is_finite():
+                raise ValueError(\"json.dumps: decimal value must be finite\")
             out.append(__dec_to_str(d))
         case JsonValue.Str(s):
             out.append(json._escape(s))

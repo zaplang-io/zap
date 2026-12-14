@@ -792,7 +792,13 @@ mod engine {
             let n = module.items.len();
             for (idx, item) in module.items.iter().enumerate() {
                 match item {
-                    Item::Import(i) => imports.push(src[rng(import_span(i))].trim().to_string()),
+                    Item::Import(ast::Import::Module { span, .. }) => {
+                        // A logical import's span covers one item in the list.
+                        imports.push(format!("import {}", src[rng(*span)].trim()));
+                    }
+                    Item::Import(ast::Import::Python { span, .. }) => {
+                        imports.push(src[rng(*span)].trim().to_string());
+                    }
                     Item::Function(f) => new_decls.push(DeclInfo {
                         name: f.name.clone(),
                         src: decl_src(f.span, &f.decorators),
@@ -1044,12 +1050,6 @@ mod engine {
             ));
         }
         Ok(module)
-    }
-
-    fn import_span(i: &ast::Import) -> Span {
-        match i {
-            ast::Import::Module { span, .. } | ast::Import::Python { span, .. } => *span,
-        }
     }
 
     fn type_span(t: &ast::Type) -> Span {
