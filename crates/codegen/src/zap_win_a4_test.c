@@ -221,6 +221,10 @@ static int check_print_flush(int fd, void *stream) {
         _close(saved);
         return 0;
     }
+    /* Drain any buffered output (the earlier `ok - ...` CHECK lines) to the real
+     * descriptor first. stdout is full-buffered when piped, so without this the
+     * pending bytes would be flushed into the capture pipe ahead of "one". */
+    fflush(NULL);
     int ok = _dup2(pipefd[1], fd) == 0;
     _close(pipefd[1]);
     if (ok) {
