@@ -1369,10 +1369,53 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
   file-object model (#1791) and are deferred there. `fs.temp_dir` (the
   `TemporaryDirectory` context manager) is provided; `with fs.temp_dir() as d:`
   binds `d` to the path string, as in Python.
-- **The `shutil` archive functions are not provided** (#2034): `make_archive`,
-  `unpack_archive`, `get_archive_formats` and `get_unpack_formats` need tar/zip
-  support the stdlib does not have yet, tracked as a follow-up of epic #2011. Any
-  future extraction must reject entries that escape the destination.
+- **The `shutil` archive functions live in a bundled `shutil` module** (epic
+  #2442; #2432), not under `fs` as the #2034/#2432 sketch (`fs.make_archive`)
+  suggested — see the archive section below. (#2034 originally deferred them;
+  they are now provided.)
+
+### `tarfile` / `zipfile` / `shutil` — archive formats (epic #2442; #2439, #2440, #2432, #2441)
+
+Pure-Zap bundled modules (`import tarfile` / `zipfile` / `shutil`, no `zap add`),
+built on the existing `gzip` / `zlib` and `fs` / `os` surface. Divergences from
+CPython:
+
+- **Home of the archive API.** The shutil archive functions are in a bundled
+  **`shutil`** module (`shutil.make_archive` / `unpack_archive` /
+  `get_archive_formats` / `get_unpack_formats`) — CPython's own spelling — while
+  the earlier shutil-derived *file* helpers stay under `fs` (`fs.copy` /
+  `fs.move` / `fs.rmtree` / `fs.which` / `fs.disk_usage`). CPython puts both
+  groups in `shutil`; Zap splits them because `fs` is a native module that cannot
+  call a bundled one, and the container logic is pure Zap (decisions/stdlib/2432).
+- **`close_`, not `close`.** `TarFile` / `ZipFile` finish with `tf.close_()`
+  because `close` is a Zap keyword (the stdlib Writer/TempFile convention). The
+  idiomatic form is the `with` block, which needs no explicit call.
+- **In-memory archives.** Archives are built in memory and flushed on `close_`
+  (so a very large archive is bounded by memory in v1); reads load the whole
+  archive. Streaming is a future refinement.
+- **`tarfile`:** POSIX `ustar` with **GNU** `L`/`K` long-name/long-link records
+  (not PAX) for names/links over 100 bytes; entry types regular/dir/symlink;
+  hard links and other special types are read-skipped; `:gz` modes via `gzip`;
+  `:bz2`/`:xz` raise (no bzip2/lzma, #2441). Mode and mtime round-trip.
+- **`zipfile`:** STORE + DEFLATE; CRC-32 validated on read; Unix mode round-trips
+  via `external_attr`. **mtime is not preserved** — entries carry a fixed
+  1980-01-01 MS-DOS timestamp (DOS time is 2-second, zoneless). **zip64 is
+  deferred** — entries/offsets > 4 GiB or > 65535 members raise a catchable
+  `BadZipFile`. `writestr(arcname, str)` takes text (UTF-8); raw bytes use
+  `writebytes(arcname, bytes)` (Zap has no str/bytes overload).
+- **`shutil`:** formats `zip`, `tar`, `gztar`. **`bztar` / `xztar` are deferred**
+  (#2441 — no bzip2/lzma compressor): they are omitted from
+  `get_archive_formats` / `get_unpack_formats` and raise a catchable
+  `ArchiveError` if requested. `get_*_formats()` return `list[(name,
+  description)]` (CPython's `get_unpack_formats` also lists each format's
+  extensions; Zap v1 returns the name/description pair).
+  `register_archive_format` / `register_unpack_format` (custom registries) are
+  not provided in this first cut.
+- **Security (all extract paths).** `extract` / `extractall` / `unpack_archive`
+  reject any member whose resolved path escapes the destination (`..`
+  traversal, absolute names, drive-letter names) and any tar symlink whose
+  target escapes; members are validated up front so a hostile entry writes
+  nothing (fail-closed).
 
 ---
 
