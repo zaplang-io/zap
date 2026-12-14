@@ -3375,6 +3375,12 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         // unlike the word-compare `zap_list_sort_by`.
         self.declare_rt("zap_decimal_format", &[p.into(), p.into()], Some(p.into()));
         self.declare_rt(
+            "zap_decimal_eval",
+            &[p.into(), p.into(), p.into(), p.into(), i.into(), p.into()],
+            Some(p.into()),
+        );
+
+        self.declare_rt(
             "zap_list_sort_cmp",
             &[p.into(), p.into(), p.into(), i.into()],
             None,

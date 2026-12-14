@@ -239,6 +239,16 @@ decimal format padding -000012.34 **1234.50*** +1234.50
 decimal format large 123,456,789,123,456,789,123,456.00
 decimal format ties 1.02 0.00E+2
 caught decimal format size
+decimal elementary 1.414213562373095048801688724 2.718281828459045235360287471 2.302585092994045684017991455 3
+decimal explicit math precision 1.41 1.42 2.303 2.718
+decimal fused math 7 0.000000
+decimal scale math 1.5E+2 -3 0.00
+caught decimal math sqrt
+caught decimal math ln
+caught decimal math log10
+caught decimal math scaleb
+caught decimal math precision
+caught decimal math rounding
 == case: divide_by_zero_caught ==
 before
 caught div

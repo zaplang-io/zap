@@ -1768,11 +1768,36 @@ struct Decimal:
     def radix(self) -> Decimal:
         return __decimal_from_int(bigint(10))
 
+    def sqrt(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"sqrt\", prec, rounding)
+
+    def exp(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"exp\", prec, rounding)
+
+    def ln(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"ln\", prec, rounding)
+
+    def log10(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"log10\", prec, rounding)
+
+    def logb(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"logb\", prec, rounding)
+
+    def fma(self, Decimal other, Decimal third, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"fma\", prec, rounding, str(other), str(third))
+
+    def scaleb(self, Decimal other, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"scaleb\", prec, rounding, str(other))
+
     def __str__(self) -> str:
         return __dec_to_str(self)
 
     def __repr__(self) -> str:
         return \"Decimal('\" + __dec_to_str(self) + \"')\"
+
+
+def __dec_math(Decimal value, str op, int64 prec, str rounding, str other=\"\", str third=\"\") -> Decimal:
+    return __decimal_parse(decimal._eval(op, __dec_to_str(value), other, third, prec, rounding))
 
 
 def __dec_total_order(Decimal a, Decimal b) -> int64:

@@ -75,6 +75,12 @@ directions. A Decimal-valued `key=` uses the same comparator.
 
 ## Methods and conversions
 
+`sqrt`, `exp`, `ln`, `log10`, `fma`, `logb` and `scaleb` accept named
+`prec=` and `rounding=` parameters. Their defaults are 28 significant digits
+and half-even. The engine evaluates `fma` with a single rounding. For directed
+transcendental rounding, it increases working precision until both bounds round
+to the same result. Domain errors are catchable, and precision remains bounded.
+
 `quantize(exp, rounding=…)` uses the exemplar's exponent. The parameter is named
 `exp` for Python compatibility. The earlier `exemplar=` spelling remains available. `to_integral_value`, `to_integral` and
 `to_integral_exact` preserve nonnegative exponents. All three use the same

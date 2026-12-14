@@ -881,6 +881,55 @@ def c2_main():
     except ValueError:
         print("caught decimal format size")
 
+    auto two = decimal.Decimal(2)
+    auto ten = decimal.Decimal(10)
+    print(
+        "decimal elementary",
+        two.sqrt(),
+        decimal.Decimal(1).exp(),
+        ten.ln(),
+        decimal.Decimal(1000).log10(),
+    )
+    print(
+        "decimal explicit math precision",
+        two.sqrt(prec=3),
+        two.sqrt(prec=3, rounding=decimal.ROUND_UP),
+        ten.ln(prec=4),
+        decimal.Decimal(1).exp(prec=4),
+    )
+    print(
+        "decimal fused math",
+        two.fma(other=decimal.Decimal(3), third=decimal.Decimal(1)),
+        decimal.Decimal("9.999").fma(
+            decimal.Decimal("9.999"),
+            decimal.Decimal("-99.980001"),
+            prec=3,
+        ),
+    )
+    print(
+        "decimal scale math",
+        decimal.Decimal("1.5").scaleb(other=two),
+        decimal.Decimal("0.00123").logb(),
+        decimal.Decimal("0.0000").sqrt(),
+    )
+    for op in ["sqrt", "ln", "log10", "scaleb", "precision", "rounding"]:
+        try:
+            auto negative = decimal.Decimal(-1)
+            if op == "sqrt":
+                print(negative.sqrt())
+            elif op == "ln":
+                print(negative.ln())
+            elif op == "log10":
+                print(negative.log10())
+            elif op == "scaleb":
+                print(two.scaleb(decimal.Decimal("1.5")))
+            elif op == "precision":
+                print(two.sqrt(prec=0))
+            else:
+                print(two.sqrt(rounding="invalid"))
+        except ValueError:
+            print("caught decimal math", op)
+
 def decimal_sort_key(str value) -> Decimal:
     return decimal.Decimal(value)
 

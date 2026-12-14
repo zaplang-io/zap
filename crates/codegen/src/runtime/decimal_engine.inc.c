@@ -88,3 +88,130 @@ void *zap_decimal_format(void *value, void *spec) {
     mpd_free(output);
     return result;
 }
+
+typedef void (*ZapDecimalUnary)(mpd_t *, const mpd_t *, const mpd_context_t *, uint32_t *);
+
+static void zap_decimal_transcendental(ZapDecimalUnary fn, mpd_t *result,
+                                      const mpd_t *value, const mpd_context_t *ctx,
+                                      uint32_t *status) {
+    if (ctx->round == MPD_ROUND_HALF_EVEN) {
+        fn(result, value, ctx, status);
+        return;
+    }
+    mpd_t *upper = mpd_qnew();
+    if (!upper) {
+        *status |= MPD_Malloc_error;
+        return;
+    }
+    mpd_context_t work = *ctx;
+    work.round = MPD_ROUND_HALF_EVEN;
+    /* The engine gives a properly rounded half-even result. The two adjacent
+     * values enclose the exact answer. Accept a directed rounding only when
+     * both ends round to the same value at the requested precision. */
+    for (int guard = 16; guard <= 8192; guard *= 2) {
+        uint32_t step = 0;
+        work.prec = ctx->prec + guard;
+        fn(result, value, &work, &step);
+        if ((step & MPD_Traps) || mpd_isspecial(result) || !(step & MPD_Inexact)) {
+            *status |= step;
+            if (!(*status & MPD_Traps)) mpd_qfinalize(result, ctx, status);
+            mpd_del(upper);
+            return;
+        }
+        mpd_qnext_plus(upper, result, &work, &step);
+        mpd_qnext_minus(result, result, &work, &step);
+        mpd_qfinalize(upper, ctx, &step);
+        mpd_qfinalize(result, ctx, &step);
+        if (step & MPD_Traps || mpd_qcmp(result, upper, &step) == 0) {
+            *status |= step;
+            mpd_del(upper);
+            return;
+        }
+    }
+    mpd_del(upper);
+    *status |= MPD_Invalid_operation;
+}
+
+static int zap_decimal_rounding(const ZapStr *mode) {
+    static const struct { const char *name; int tag; } modes[] = {
+        {"ROUND_HALF_EVEN", MPD_ROUND_HALF_EVEN}, {"ROUND_HALF_UP", MPD_ROUND_HALF_UP},
+        {"ROUND_HALF_DOWN", MPD_ROUND_HALF_DOWN}, {"ROUND_DOWN", MPD_ROUND_DOWN},
+        {"ROUND_UP", MPD_ROUND_UP}, {"ROUND_FLOOR", MPD_ROUND_FLOOR},
+        {"ROUND_CEILING", MPD_ROUND_CEILING}, {"ROUND_05UP", MPD_ROUND_05UP},
+    };
+    for (size_t i = 0; i < sizeof(modes) / sizeof(*modes); ++i) {
+        size_t len = strlen(modes[i].name);
+        if ((uint64_t)mode->len == len && !memcmp(mode->data, modes[i].name, len))
+            return modes[i].tag;
+    }
+    return -1;
+}
+
+typedef void (*ZapDecimalBinary)(mpd_t *, const mpd_t *, const mpd_t *,
+                                 const mpd_context_t *, uint32_t *);
+
+static void zap_decimal_dispatch(const char *op, mpd_t *result, const mpd_t *a,
+                                 const mpd_t *b, const mpd_t *c, const mpd_context_t *ctx,
+                                 uint32_t *status) {
+    static const struct { const char *name; ZapDecimalUnary fn; } transcendental[] = {
+        {"sqrt", mpd_qsqrt}, {"exp", mpd_qexp}, {"ln", mpd_qln}, {"log10", mpd_qlog10},
+    };
+    static const struct { const char *name; ZapDecimalBinary fn; } binary[] = {
+        {"scaleb", mpd_qscaleb},
+    };
+    for (size_t i = 0; i < sizeof(transcendental) / sizeof(*transcendental); ++i) {
+        if (!strcmp(op, transcendental[i].name)) {
+            zap_decimal_transcendental(transcendental[i].fn, result, a, ctx, status);
+            return;
+        }
+    }
+    for (size_t i = 0; b && i < sizeof(binary) / sizeof(*binary); ++i) {
+        if (!strcmp(op, binary[i].name)) {
+            binary[i].fn(result, a, b, ctx, status);
+            return;
+        }
+    }
+    if (!strcmp(op, "logb")) mpd_qlogb(result, a, ctx, status);
+    else if (b && c && !strcmp(op, "fma")) mpd_qfma(result, a, b, c, ctx, status);
+    else *status |= MPD_Invalid_operation;
+}
+
+void *zap_decimal_eval(void *operation, void *first, void *second, void *third,
+                       int64_t precision, void *rounding) {
+    const int mode = zap_decimal_rounding(rounding);
+    if (precision < 1 || precision > 10000 || mode < 0) {
+        zap_decimal_raise(0, "decimal: invalid precision or rounding mode");
+        return NULL;
+    }
+    uint32_t status = 0;
+    char *op = zap_decimal_text(operation);
+    mpd_t *a = zap_decimal_read(first, &status);
+    mpd_t *b = ((ZapStr *)second)->len ? zap_decimal_read(second, &status) : NULL;
+    mpd_t *c = ((ZapStr *)third)->len ? zap_decimal_read(third, &status) : NULL;
+    mpd_t *result = mpd_qnew();
+    char *output = NULL;
+    if (!op || !result) status |= MPD_Malloc_error;
+    if (!status) {
+        mpd_context_t ctx;
+        mpd_defaultcontext(&ctx);
+        ctx.prec = precision;
+        ctx.emax = 1000000000;
+        ctx.emin = -1000000000;
+        ctx.round = mode;
+        ctx.allcr = 1;
+        zap_decimal_dispatch(op, result, a, b, c, &ctx, &status);
+        if (!(status & MPD_Traps)) output = mpd_to_sci(result, 1);
+    }
+    free(op);
+    if (a) mpd_del(a);
+    if (b) mpd_del(b);
+    if (c) mpd_del(c);
+    if (result) mpd_del(result);
+    if (!output) {
+        zap_decimal_raise(status ? status : MPD_Malloc_error, "decimal: invalid mathematical result");
+        return NULL;
+    }
+    void *text = zap_str_new(output, (int64_t)strlen(output));
+    mpd_free(output);
+    return text;
+}
