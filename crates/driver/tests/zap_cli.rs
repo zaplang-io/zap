@@ -536,13 +536,18 @@ def main():
     gc.collect()
     print("before", end="")
     if mode == "closed-stdout":
+        # Flush "before" while the reader is still open. input() flushes stdout
+        # before reading (it writes an empty prompt with flush), so any bytes
+        # still buffered here would be pushed into the pipe at that point — and
+        # under load the parent may already have closed the read end, making
+        # input() itself raise a broken pipe. Draining first keeps input()'s
+        # flush a no-op.
+        sys.flush(sys.stdout())
         sys.write(sys.stderr(), "ready to exit\n")
         input()
         # The reader is closed by the time input() returns (the parent closes it
-        # before sending the line). This write buffers but cannot drain, so the
-        # flush inside sys.exit fails deterministically and yields status 120 —
-        # unlike data written while the reader was still open, which may flush
-        # early and race.
+        # before sending the line). This buffered write cannot drain, so only the
+        # flush inside sys.exit fails — deterministically yielding status 120.
         print("after-close", end="")
         sys.exit(23)
     if mode == "raw":
