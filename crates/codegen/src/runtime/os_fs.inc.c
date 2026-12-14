@@ -44,6 +44,7 @@
 #include <signal.h>       /* kill / SIGTERM / SIGKILL: process.run + os.kill     */
 #include <spawn.h>        /* posix_spawn: process.run + os.posix_spawn (POSIX)   */
 #include <sys/ioctl.h>    /* TIOCGWINSZ: os.get_terminal_size (#1784)            */
+#include <sys/statvfs.h>  /* statvfs: fs.disk_usage (#2034)                      */
 #include <sys/time.h>     /* utimes fallback: os.utime (#1780)                   */
 #include <sys/utsname.h>  /* uname: os.uname (#1784)                             */
 #include <sys/wait.h>     /* waitpid: os.waitpid (#1783)                         */
@@ -861,7 +862,101 @@ static void *zap_read_all_fd(int fd) {
     return zap_str_new(buf, got);
 }
 
-/* fs.read_file(path) -> str: the whole file. */
+/* Strict UTF-8 well-formedness (#2033): the RFC 3629 subset — rejects overlong
+ * encodings, UTF-16 surrogates (U+D800..U+DFFF) and code points above U+10FFFF.
+ * Self-contained here because os_fs.inc.c is #included into the translation unit
+ * AHEAD of bytes.inc.c, so bytes.inc.c's `zap_utf8_valid` (same RFC 3629 rules)
+ * is not yet in scope; the two are kept in step deliberately. #1796 will fold the
+ * fs text-read validation into the shared io decode path. */
+static int zap_fs_utf8_ok(const unsigned char *d, int64_t n) {
+    int64_t i = 0;
+    while (i < n) {
+        unsigned char c = d[i];
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        int w;
+        uint32_t cp;
+        uint32_t min;
+        if ((c & 0xE0) == 0xC0) {
+            w = 2;
+            cp = c & 0x1F;
+            min = 0x80;
+        } else if ((c & 0xF0) == 0xE0) {
+            w = 3;
+            cp = c & 0x0F;
+            min = 0x800;
+        } else if ((c & 0xF8) == 0xF0) {
+            w = 4;
+            cp = c & 0x07;
+            min = 0x10000;
+        } else {
+            return 0;
+        }
+        if (i + w > n) {
+            return 0;
+        }
+        for (int k = 1; k < w; k++) {
+            unsigned char cc = d[i + k];
+            if ((cc & 0xC0) != 0x80) {
+                return 0;
+            }
+            cp = (cp << 6) | (uint32_t)(cc & 0x3F);
+        }
+        if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return 0;
+        }
+        i += w;
+    }
+    return 1;
+}
+
+/* Validate a freshly-read whole-file buffer as text (#2033): a text read must
+ * never hand back an invalid `str`, so invalid UTF-8 raises a catchable
+ * ValueError (the same fault `str(bytes)` raises for ill-formed input), rather
+ * than returning a corrupt string. `s` is the ZapStr from `zap_read_all_fd`. */
+static void zap_fs_validate_text(void *s, const char *op) {
+    const ZapStr *str = (const ZapStr *)s;
+    if (!zap_fs_utf8_ok((const unsigned char *)str->data, str->len)) {
+        char msg[64];
+        int m = snprintf(msg, sizeof msg, "%s: invalid UTF-8", op);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_str_new(msg, (m > 0 && m < (int)sizeof msg) ? m : 0));
+    }
+}
+
+/* Write all of `data` to `fd`, then close `fd`, returning the number of bytes
+ * written (#2033). On ANY write or close error the fd is closed first (no
+ * descriptor leak on the error path — the bug where a raising write skipped the
+ * caller's `close`), then a catchable OSError is raised with `path` attached. A
+ * short write loops; EINTR retries. `close` failures (NFS / quota reported only
+ * at close) are surfaced, not swallowed. */
+static int64_t zap_fs_write_close(int fd, void *data_, const char *op, const char *path) {
+    const ZapStr *s = (const ZapStr *)data_;
+    const char *p = (const char *)s->data;
+    int64_t left = s->len;
+    while (left > 0) {
+        ssize_t w = write(fd, p, (size_t)left);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            int e = errno;
+            close(fd);
+            errno = e;
+            zap_sys_fail_path(op, errno, path);
+        }
+        p += w;
+        left -= w;
+    }
+    if (close(fd) != 0) {
+        zap_sys_fail_path(op, errno, path);
+    }
+    return s->len;
+}
+
+/* fs.read_file(path) -> str: the whole file, validated as UTF-8 (#2033). */
 void *zap_fs_read_file(void *path_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.read_file");
     int fd = open(path, O_RDONLY | ZAP_O_BINARY);
@@ -875,11 +970,14 @@ void *zap_fs_read_file(void *path_) {
     if (s == NULL) {
         zap_sys_fail_path("fs.read_file", err, path);
     }
+    zap_fs_validate_text(s, "fs.read_file");
     return s;
 }
 
-/* fs.write_file(path, data): create/truncate and write the whole string. */
-void zap_fs_write_file(void *path_, void *data_) {
+/* fs.write_file(path, data) -> int64: create/truncate and write the whole
+ * string; returns the number of bytes written (#2033). A close error is
+ * surfaced and the fd is never leaked on a write error (`zap_fs_write_close`). */
+int64_t zap_fs_write_file(void *path_, void *data_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_file");
     /* #2018: a new file is created 0666 reduced by the umask (CPython / open(2)
      * default), not a hard-coded 0644. The umask is applied by the OS. */
@@ -888,8 +986,7 @@ void zap_fs_write_file(void *path_, void *data_) {
     if (fd < 0) {
         zap_sys_fail_path("fs.write_file", errno, path);
     }
-    (void)zap_io_write((int64_t)fd, data_);
-    close(fd);
+    return zap_fs_write_close(fd, data_, "fs.write_file", path);
 }
 
 /* fs.exists(path) -> bool. */
@@ -938,27 +1035,114 @@ int64_t zap_fs_size(void *path_) {
     return (int64_t)st.st_size;
 }
 
-/* The temp directory: $TMPDIR else /tmp on POSIX (unchanged); $TMP / $TEMP else
- * the Windows default on Windows — the Python tempfile search order per platform.
- * '/' works as a separator on Windows too, so the "%s/zap..." templates below are
- * unchanged across platforms. */
+/* Is `dir` an existing, writable directory? (#2035 gettempdir usability check.)
+ * CPython's `tempfile.gettempdir` SKIPS a candidate that is not a usable temp
+ * dir — e.g. a `$TMPDIR` naming a missing path. We approximate CPython's
+ * create-write-unlink probe with a stat + `access(W_OK|X_OK)` (read/write on
+ * Windows): enough to skip a missing or unwritable candidate. The difference
+ * (no actual probe write) is recorded in docs/PYTHON_DIFFERENCES.md. */
+static int zap_tempdir_usable(const char *dir) {
+    if (dir == NULL || *dir == '\0') {
+        return 0;
+    }
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return _access(dir, 06) == 0 ? 1 : 0; /* 06 = read+write */
+#else
+    return access(dir, W_OK | X_OK) == 0 ? 1 : 0;
+#endif
+}
+
+/* The platform temp directory, in CPython `tempfile.gettempdir()` candidate
+ * order (#2035): the environment variables first (POSIX: TMPDIR, TEMP, TMP;
+ * Windows: TMP, TEMP, USERPROFILE), then the well-known system directories, then
+ * the current directory — the FIRST that is an existing writable directory wins
+ * (`zap_tempdir_usable`). A missing `$TMPDIR` is therefore skipped, and `$TEMP`
+ * is honoured on POSIX (the two pre-#2035 divergences). A last-resort fallback
+ * (`/tmp`, or the Windows default) is returned even when nothing probed usable,
+ * so temp creation still attempts a sensible path and then surfaces the real
+ * errno. Recomputed per call (cheap stat/access) rather than memoised, so a
+ * program that changes the environment sees the new value. '/' works as a
+ * separator on Windows too, so the "%s/zap..." templates below are unchanged
+ * across platforms. */
 static const char *zap_tempdir(void) {
 #if defined(ZAP_PLATFORM_WINDOWS)
-    const char *t = getenv("TMP");
-    if (t == NULL || *t == '\0') {
-        t = getenv("TEMP");
-    }
-    if (t == NULL || *t == '\0') {
-        t = "C:/Windows/Temp";
-    }
-    return t;
+    const char *cands[] = {getenv("TMP"), getenv("TEMP"), getenv("USERPROFILE"),
+                           "C:/Windows/Temp", "."};
+    const char *fallback = "C:/Windows/Temp";
 #else
-    const char *t = getenv("TMPDIR");
-    if (t == NULL || *t == '\0') {
-        t = "/tmp";
-    }
-    return t;
+    const char *cands[] = {getenv("TMPDIR"), getenv("TEMP"), getenv("TMP"),
+                           "/tmp",           "/var/tmp",     "/usr/tmp",
+                           "."};
+    const char *fallback = "/tmp";
 #endif
+    for (size_t i = 0; i < sizeof cands / sizeof cands[0]; i++) {
+        if (zap_tempdir_usable(cands[i])) {
+            return cands[i];
+        }
+    }
+    return fallback;
+}
+
+/* A 64-bit seed from the OS CSPRNG, read once per process (#2035: temp names
+ * must not be guessable from the pid and a counter alone, which let another user
+ * pre-create the 256 candidate names). POSIX reads /dev/urandom; Windows mixes
+ * QueryPerformanceCounter with the pid. A failed read falls back to a
+ * pid/time/address mix — still unique enough for the O_EXCL retry, which is what
+ * actually prevents clobbering. */
+static unsigned long long zap_temp_os_seed(void) {
+    unsigned long long r = 0;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    LARGE_INTEGER pc;
+    if (QueryPerformanceCounter(&pc)) {
+        r = (unsigned long long)pc.QuadPart;
+    }
+    r ^= (unsigned long long)GetCurrentProcessId() * 2654435761ULL;
+#else
+    int fd = open("/dev/urandom", O_RDONLY | ZAP_O_BINARY);
+    if (fd >= 0) {
+        if (read(fd, &r, sizeof r) != (ssize_t)sizeof r) {
+            r = 0;
+        }
+        close(fd);
+    }
+    if (r == 0) {
+        r = (unsigned long long)getpid();
+        r ^= (unsigned long long)time(NULL) << 20;
+    }
+#endif
+    r ^= (unsigned long long)(uintptr_t)&r;
+    if (r == 0) {
+        r = 0x9e3779b97f4a7c15ULL;
+    }
+    return r;
+}
+
+/* Make `in` absolute in `out` (#2035: mkstemp/mkdtemp return an absolute path
+ * even when `dir` was relative — a safe superset of CPython, which returns the
+ * join as-is). An already-absolute path is copied; a relative one is joined onto
+ * getcwd. No normalization beyond the join: the trailing component is our own
+ * X-template name, so there are no '..'/'.' segments to collapse. */
+static void zap_temp_abspath(const char *in, char *out, size_t cap) {
+    int absolute;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    absolute = (in[0] == '/' || in[0] == '\\' || (in[0] != '\0' && in[1] == ':'));
+#else
+    absolute = (in[0] == '/');
+#endif
+    if (absolute) {
+        snprintf(out, cap, "%s", in);
+        return;
+    }
+    char cwd[4096];
+    if (getcwd(cwd, sizeof cwd) == NULL) {
+        snprintf(out, cap, "%s", in);
+        return;
+    }
+    snprintf(out, cap, "%s/%s", cwd, in);
 }
 
 #if defined(ZAP_PLATFORM_WINDOWS)
@@ -969,7 +1153,13 @@ static void zap_win_fill_template(char *tmpl) {
     static const char cs[] = "abcdefghijklmnopqrstuvwxyz0123456789";
     size_t len = strlen(tmpl);
     static volatile LONG seq = 0;
-    unsigned long long r = (unsigned long long)GetCurrentProcessId();
+    /* #2035: fold in a one-time OS-random seed so the names are not a pure
+     * pid/tick sequence a watcher could predict. */
+    static unsigned long long base_seed = 0;
+    if (base_seed == 0) {
+        base_seed = zap_temp_os_seed();
+    }
+    unsigned long long r = base_seed;
     r ^= (unsigned long long)GetTickCount64();
     r ^= (unsigned long long)InterlockedIncrement(&seq) * 2654435761ULL;
     for (int i = 0; i < 6 && len >= 6; i++) {
@@ -994,35 +1184,7 @@ static int zap_win_mkstemp(char *tmpl) {
     return -1;
 }
 
-/* mkdtemp replacement: create a unique directory, returning tmpl or NULL. */
-static char *zap_win_mkdtemp(char *tmpl) {
-    for (int attempt = 0; attempt < 256; attempt++) {
-        zap_win_fill_template(tmpl);
-        if (_mkdir(tmpl) == 0) {
-            return tmpl;
-        }
-        if (errno != EEXIST) {
-            return NULL;
-        }
-    }
-    return NULL;
-}
 #endif /* ZAP_PLATFORM_WINDOWS */
-
-/* fs.mkdtemp() -> str: create a unique temp directory (under the platform temp
- * dir) and return its path. Powers hermetic temp-dir workflows (and the goldens). */
-void *zap_fs_mkdtemp(void) {
-    char tmpl[4096];
-    snprintf(tmpl, sizeof tmpl, "%s/zapXXXXXX", zap_tempdir());
-#if defined(ZAP_PLATFORM_WINDOWS)
-    if (zap_win_mkdtemp(tmpl) == NULL) {
-#else
-    if (mkdtemp(tmpl) == NULL) {
-#endif
-        zap_sys_fail_path("fs.mkdtemp", errno, tmpl);
-    }
-    return zap_str_new(tmpl, (int64_t)strlen(tmpl));
-}
 
 /* ===========================================================================
  * stdlib: fs tempfile (ticket #979, D-0239)
@@ -1039,21 +1201,25 @@ void *zap_fs_mkdtemp(void) {
 
 /* Fill the 6 bytes at `slot` with pseudo-random [a-z0-9]. The O_EXCL/EEXIST
  * retry in every caller is what makes a name collision harmless, so this need
- * only spread well, not be cryptographic. Entropy is the process id plus a
- * per-call atomic counter — monotonic within a process, so two temp names from
- * the same process never collide (no coarse-time dependence, unlike the #917
- * nanosecond-name flake), and cross-process names differ by pid. */
+ * only spread well, not be cryptographic. #2035: a one-time OS-random base seed
+ * (zap_temp_os_seed) makes the run unpredictable, not a pure pid+counter
+ * sequence a watcher could pre-create. The per-call atomic counter keeps names
+ * monotonic and distinct within a process (no coarse-time dependence, unlike the
+ * #917 nanosecond-name flake). */
 static void zap_temp_fill6(char *slot) {
     static const char cs[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+    static unsigned long long base_seed = 0;
+    if (base_seed == 0) {
+        base_seed = zap_temp_os_seed();
+    }
 #if defined(ZAP_PLATFORM_WINDOWS)
     static volatile LONG zap_temp_seq = 0;
-    unsigned long long r = (unsigned long long)GetCurrentProcessId();
+    unsigned long long r = base_seed;
     r ^= (unsigned long long)InterlockedIncrement(&zap_temp_seq) * 2654435761ULL;
 #else
     static unsigned long long zap_temp_seq = 0;
     unsigned long long n = __atomic_add_fetch(&zap_temp_seq, 1ULL, __ATOMIC_RELAXED);
-    unsigned long long r = (unsigned long long)getpid();
-    r ^= n * 2654435761ULL;
+    unsigned long long r = base_seed ^ (n * 2654435761ULL);
 #endif
     for (int i = 0; i < 6; i++) {
         slot[i] = cs[r % 36];
@@ -1061,14 +1227,27 @@ static void zap_temp_fill6(char *slot) {
     }
 }
 
+/* O_CLOEXEC equivalent for temp descriptors (#2035: mkstemp returns a
+ * close-on-exec fd — a child from exec* must not inherit it, matching CPython).
+ * POSIX O_CLOEXEC where available; Windows _O_NOINHERIT; 0 if neither exists
+ * (the descriptor is then merely inheritable, as before). */
+#if defined(ZAP_PLATFORM_WINDOWS)
+#define ZAP_O_CLOEXEC _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define ZAP_O_CLOEXEC O_CLOEXEC
+#else
+#define ZAP_O_CLOEXEC 0
+#endif
+
 /* Create a unique file `<dir>/<prefix>XXXXXX<suffix>` with O_EXCL (never
- * clobbers an existing name), returning its fd (open read+write) or -1 with
- * errno set. `tmpl` must already hold the full template; `xoff` is the offset
- * of the 6-char random run. 0600 perms (owner-only), binary mode on Windows. */
+ * clobbers an existing name), returning its fd (open read+write, close-on-exec)
+ * or -1 with errno set. `tmpl` must already hold the full template; `xoff` is the
+ * offset of the 6-char random run. 0600 perms (owner-only), binary mode on
+ * Windows. */
 static int zap_temp_create(char *tmpl, size_t xoff, const char *op) {
     for (int attempt = 0; attempt < 256; attempt++) {
         zap_temp_fill6(tmpl + xoff);
-        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL | ZAP_O_BINARY, 0600);
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL | ZAP_O_BINARY | ZAP_O_CLOEXEC, 0600);
         if (fd >= 0) {
             return fd;
         }
@@ -1078,6 +1257,58 @@ static int zap_temp_create(char *tmpl, size_t xoff, const char *op) {
     }
     errno = EEXIST;
     return -1;
+}
+
+/* Create a unique directory `<dir>/<prefix>XXXXXX<suffix>` (#2035: mkdtemp with
+ * prefix/suffix/dir). POSIX `mkdtemp(3)` requires the template to END in
+ * "XXXXXX", so it cannot place a `suffix` after the random run; this own mkdir +
+ * EEXIST retry loop (the directory twin of `zap_temp_create`) supports a suffix
+ * on every platform and keeps the create atomic — mkdir fails if the name
+ * already exists. 0700 perms (owner-only), matching `mkdtemp`. Returns 0, raises
+ * on a non-EEXIST error, or returns -1 (errno EEXIST) after 256 collisions. */
+static int zap_temp_mkdir(char *tmpl, size_t xoff, const char *op) {
+    for (int attempt = 0; attempt < 256; attempt++) {
+        zap_temp_fill6(tmpl + xoff);
+#if defined(ZAP_PLATFORM_WINDOWS)
+        int rc = _mkdir(tmpl);
+#else
+        int rc = mkdir(tmpl, 0700);
+#endif
+        if (rc == 0) {
+            return 0;
+        }
+        if (errno != EEXIST) {
+            zap_sys_fail_path(op, errno, tmpl);
+        }
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* fs.mkdtemp(prefix, suffix, dir) -> str: create a uniquely-named temp DIRECTORY
+ * `<dir>/<prefix>XXXXXX<suffix>` and return its ABSOLUTE path (#2035, Python
+ * `tempfile.mkdtemp`). `dir` empty => the platform temp dir. All three are
+ * optional trailing str kwargs (prefix defaults "tmp", suffix "", dir => the temp
+ * dir). The result is made absolute even when `dir` was relative
+ * (`zap_temp_abspath`) — a safe superset of CPython. */
+void *zap_fs_mkdtemp(void *prefix_, void *suffix_, void *dir_) {
+    char *prefix = zap_sys_cstr((const ZapStr *)prefix_, "fs.mkdtemp");
+    char *suffix = zap_sys_cstr((const ZapStr *)suffix_, "fs.mkdtemp");
+    char *dir = zap_sys_cstr((const ZapStr *)dir_, "fs.mkdtemp");
+    const char *d = (dir[0] != '\0') ? dir : zap_tempdir();
+    char tmpl[4096];
+    int base = snprintf(tmpl, sizeof tmpl, "%s/%sXXXXXX%s", d, prefix, suffix);
+    if (base < 0 || base >= (int)sizeof tmpl) {
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "fs.mkdtemp", "temp path too long");
+    }
+    size_t xoff = strlen(d) + 1 + strlen(prefix);
+    if (zap_temp_mkdir(tmpl, xoff, "fs.mkdtemp") != 0) {
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "fs.mkdtemp",
+                           "could not create a unique temp directory");
+    }
+    char abs[4096];
+    zap_temp_abspath(tmpl, abs, sizeof abs);
+    return zap_str_new(abs, (int64_t)strlen(abs));
 }
 
 /* fs.mkstemp(prefix, suffix, dir) -> handle {fd, path}: create a uniquely-named
@@ -1111,10 +1342,13 @@ void *zap_fs_mkstemp(void *prefix_, void *suffix_, void *dir_) {
     if (fd < 0) {
         zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "fs.mkstemp", "could not create a unique temp file");
     }
-    /* Build the path string before the handle so the handle's pointer field is
-     * never momentarily uninitialised (a runtime call takes no safepoint, so
-     * this is belt-and-braces over the scandir/walk ordering). */
-    void *pathstr = zap_str_new(tmpl, (int64_t)strlen(tmpl));
+    /* #2035: return an absolute path even when `dir` was relative. Build the path
+     * string before the handle so the handle's pointer field is never momentarily
+     * uninitialised (a runtime call takes no safepoint, so this is belt-and-braces
+     * over the scandir/walk ordering). */
+    char abs[4096];
+    zap_temp_abspath(tmpl, abs, sizeof abs);
+    void *pathstr = zap_str_new(abs, (int64_t)strlen(abs));
     ZapMkstemp *h = (ZapMkstemp *)zap_obj(&zap_desc_mkstemp);
     h->fd = (int64_t)fd;
     h->path = pathstr;
@@ -1124,8 +1358,10 @@ int64_t zap_fs_mkstemp_fd(void *h) { return ((ZapMkstemp *)h)->fd; }
 void *zap_fs_mkstemp_path(void *h) { return ((ZapMkstemp *)h)->path; }
 
 /* fs.gettempdir() -> str: the platform temp directory (Python
- * `tempfile.gettempdir` / Go `os.TempDir`). POSIX: $TMPDIR else /tmp; Windows:
- * $TMP / $TEMP else the system default — see `zap_tempdir`. */
+ * `tempfile.gettempdir` / Go `os.TempDir`), in CPython candidate order with a
+ * usability check — the first existing writable directory among the environment
+ * variables and the well-known dirs (see `zap_tempdir`), so a missing `$TMPDIR`
+ * is skipped and `$TEMP` is honoured on POSIX (#2035). */
 void *zap_fs_gettempdir(void) {
     const char *t = zap_tempdir();
     return zap_str_new(t, (int64_t)strlen(t));
@@ -2289,6 +2525,29 @@ void zap_fs_rmtree(void *path_, int64_t ignore_errors) {
                        ignore_errors != 0, "fs.rmtree");
 }
 
+/* fs._rmtree_quiet(path): the TemporaryDirectory cleanup helper (#2035). Removes
+ * the whole tree at `path`, but tolerates an already-gone root (ENOENT) so
+ * `TemporaryDirectory.cleanup()` and the `with`-exit after an explicit cleanup
+ * are idempotent no-ops. Any other failure raises (catchable). Uses the same
+ * no-symlink-follow rmtree as `fs.rmtree`, so a symlink inside the tree is
+ * removed as a link, never traversed out of the directory. Internal (leading
+ * underscore) — not a public surface. */
+void zap_fs_rmtree_quiet(void *path_) {
+    const char *p = zap_sys_cstr((const ZapStr *)path_, "fs.temp_dir");
+    struct stat st;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    if (stat(p, &st) != 0) {
+#else
+    if (lstat(p, &st) != 0) {
+#endif
+        if (errno == ENOENT) {
+            return; /* already removed: idempotent cleanup */
+        }
+        zap_sys_fail_path("fs.temp_dir", errno, p);
+    }
+    zap_fs_rmtree_cstr(p, 0, "fs.temp_dir");
+}
+
 /* --- directory traversal: scandir / walk / copytree (#1032, D-0224) --------- *
  * All three classify each entry as dir(1) / file(2) / other(0). The classifier
  * prefers readdir's `d_type` (no per-entry stat) and falls back to stat() only
@@ -2774,7 +3033,7 @@ void *zap_fs_read_bytes(void *path_) {
 }
 
 /* fs.write_bytes(path, data): create/truncate and write all of `data` (bytes). */
-void zap_fs_write_bytes(void *path_, void *data_) {
+int64_t zap_fs_write_bytes(void *path_, void *data_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.write_bytes");
     /* #2018: 0666 & ~umask for a new file, as for fs.write_file. */
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | ZAP_O_BINARY,
@@ -2782,12 +3041,13 @@ void zap_fs_write_bytes(void *path_, void *data_) {
     if (fd < 0) {
         zap_sys_fail_path("fs.write_bytes", errno, path);
     }
-    (void)zap_io_write((int64_t)fd, data_);
-    close(fd);
+    /* #2033: return the byte count; close error surfaced; no fd leak on error. */
+    return zap_fs_write_close(fd, data_, "fs.write_bytes", path);
 }
 
-/* fs.append(path, data): create if absent, append `data` at the end. */
-void zap_fs_append(void *path_, void *data_) {
+/* fs.append(path, data) -> int64: create if absent, append `data` at the end;
+ * returns the number of bytes written (#2033). */
+int64_t zap_fs_append(void *path_, void *data_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.append");
     /* #2018: 0666 & ~umask for a new file, as for fs.write_file. */
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | ZAP_O_BINARY,
@@ -2795,9 +3055,260 @@ void zap_fs_append(void *path_, void *data_) {
     if (fd < 0) {
         zap_sys_fail_path("fs.append", errno, path);
     }
-    (void)zap_io_write((int64_t)fd, data_);
-    close(fd);
+    return zap_fs_write_close(fd, data_, "fs.append", path);
 }
+
+/* ===========================================================================
+ * stdlib: shutil extras (ticket #2034)
+ * ---------------------------------------------------------------------------
+ * `fs.which` (locate an executable on PATH) and `fs.disk_usage` (filesystem
+ * space, total/used/free). The shutil ARCHIVE functions (make_archive /
+ * unpack_archive / get_archive_formats / get_unpack_formats) are deliberately
+ * NOT provided — there is no tar or zip support in the stdlib yet — and are
+ * tracked as a linked follow-up of the fs epic #2011, recorded in
+ * docs/PYTHON_DIFFERENCES.md.
+ * =========================================================================== */
+
+/* Does `path` name a non-directory that satisfies `mode` (#2034)? `mode` is the
+ * Python `shutil.which` mode bitmask built from os.F_OK (0) / X_OK (1) / W_OK (2)
+ * / R_OK (4). CPython's `_access_check` is `exists and os.access(fn, mode) and
+ * not isdir(fn)`; we mirror it. On Windows there is no execute bit, so a regular
+ * (non-directory) file that exists passes — the PATHEXT extension already
+ * selected an executable. */
+static int zap_which_ok(const char *path, int64_t mode) {
+    struct stat st;
+    if (stat(path, &st) != 0 || S_ISDIR(st.st_mode)) {
+        return 0;
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)mode;
+    return _access(path, 0) == 0 ? 1 : 0; /* existence; extension chose it */
+#else
+    int amode = F_OK;
+    if (mode & 1) {
+        amode |= X_OK;
+    }
+    if (mode & 2) {
+        amode |= W_OK;
+    }
+    if (mode & 4) {
+        amode |= R_OK;
+    }
+    return access(path, amode) == 0 ? 1 : 0;
+#endif
+}
+
+#if defined(ZAP_PLATFORM_WINDOWS)
+/* Try `base` with each PATHEXT extension in turn (plus `base` as-is), writing the
+ * first that passes into `out`. `apply_ext` is false when `cmd` already carries
+ * an extension (then only `base` itself is tried), matching cmd.exe. */
+static int zap_which_try(const char *base, int64_t mode, int apply_ext, char *out, size_t cap) {
+    if (zap_which_ok(base, mode)) {
+        snprintf(out, cap, "%s", base);
+        return 1;
+    }
+    if (!apply_ext) {
+        return 0;
+    }
+    const char *pe = getenv("PATHEXT");
+    if (pe == NULL || *pe == '\0') {
+        pe = ".COM;.EXE;.BAT;.CMD";
+    }
+    char cand[4096];
+    const char *s = pe;
+    while (*s) {
+        const char *semi = strchr(s, ';');
+        int n = semi ? (int)(semi - s) : (int)strlen(s);
+        snprintf(cand, sizeof cand, "%s%.*s", base, n, s);
+        if (zap_which_ok(cand, mode)) {
+            snprintf(out, cap, "%s", cand);
+            return 1;
+        }
+        if (!semi) {
+            break;
+        }
+        s = semi + 1;
+    }
+    return 0;
+}
+#else
+/* POSIX: no PATHEXT, so a single direct test. */
+static int zap_which_try(const char *base, int64_t mode, int apply_ext, char *out, size_t cap) {
+    (void)apply_ext;
+    if (zap_which_ok(base, mode)) {
+        snprintf(out, cap, "%s", base);
+        return 1;
+    }
+    return 0;
+}
+#endif
+
+/* Does `cmd` contain a path separator (so it names a path, not a bare command)? */
+static int zap_which_has_sep(const char *cmd) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return strchr(cmd, '/') != NULL || strchr(cmd, '\\') != NULL;
+#else
+    return strchr(cmd, '/') != NULL;
+#endif
+}
+
+/* Does the basename of `cmd` already carry a file extension (a '.' after the last
+ * separator)? Windows only — governs whether PATHEXT is appended. */
+#if defined(ZAP_PLATFORM_WINDOWS)
+static int zap_which_has_ext(const char *cmd) {
+    const char *slash = strrchr(cmd, '/');
+    const char *bslash = strrchr(cmd, '\\');
+    const char *base = cmd;
+    if (slash && slash + 1 > base) {
+        base = slash + 1;
+    }
+    if (bslash && bslash + 1 > base) {
+        base = bslash + 1;
+    }
+    return strchr(base, '.') != NULL;
+}
+#endif
+
+/* fs.which(cmd, mode, path) -> str | NULL: the full path of the first executable
+ * named `cmd`, or NULL (None) when none is found. Python `shutil.which`.
+ *  - `cmd` containing a path separator is tested directly, with NO PATH search.
+ *  - otherwise each directory of `path` (empty => $PATH, and $PATH unset =>
+ *    os.defpath) is tried in order; the first entry that exists, is not a
+ *    directory, and satisfies `mode` (os.F_OK | os.X_OK by default) wins.
+ *  - on Windows the current directory is searched first (cmd.exe semantics) and
+ *    the PATHEXT extensions are appended when `cmd` has no extension.
+ * An empty PATH entry means the current directory (CPython behaviour). The
+ * returned path is the matched candidate (dir joined with cmd), not forced
+ * absolute — matching CPython. */
+void *zap_fs_which(void *cmd_, int64_t mode, void *path_) {
+    const ZapStr *cmds = (const ZapStr *)cmd_;
+    if (cmds->len == 0 || zap_sys_has_nul(cmds)) {
+        return NULL;
+    }
+    char cmd[4096];
+    if ((size_t)cmds->len >= sizeof cmd) {
+        return NULL;
+    }
+    memcpy(cmd, cmds->data, (size_t)cmds->len);
+    cmd[cmds->len] = '\0';
+
+    char out[4096];
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int apply_ext = !zap_which_has_ext(cmd);
+#else
+    int apply_ext = 0;
+#endif
+
+    /* A command with a separator is a path: test it directly, no PATH search. */
+    if (zap_which_has_sep(cmd)) {
+        if (zap_which_try(cmd, mode, apply_ext, out, sizeof out)) {
+            return zap_str_new(out, (int64_t)strlen(out));
+        }
+        return NULL;
+    }
+
+    /* The search path: the `path` argument, else $PATH, else os.defpath. */
+    char *pathbuf = zap_sys_cstr((const ZapStr *)path_, "fs.which");
+    const char *path = (pathbuf[0] != '\0') ? pathbuf : getenv("PATH");
+    if (path == NULL) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+        path = ".";
+#else
+        path = ":/bin:/usr/bin"; /* os.defpath */
+#endif
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    const char sep = ';';
+    /* cmd.exe searches the current directory first. */
+    {
+        char cand[4096];
+        snprintf(cand, sizeof cand, "%s", cmd);
+        if (zap_which_try(cand, mode, apply_ext, out, sizeof out)) {
+            return zap_str_new(out, (int64_t)strlen(out));
+        }
+    }
+#else
+    const char sep = ':';
+#endif
+
+    const char *s = path;
+    for (;;) {
+        const char *e = strchr(s, sep);
+        size_t n = e ? (size_t)(e - s) : strlen(s);
+        char cand[4096];
+        if (n == 0) {
+            /* An empty entry means the current directory. */
+            snprintf(cand, sizeof cand, "%s", cmd);
+        } else if (n + 1 + strlen(cmd) + 1 < sizeof cand) {
+            snprintf(cand, sizeof cand, "%.*s/%s", (int)n, s, cmd);
+        } else {
+            cand[0] = '\0';
+        }
+        if (cand[0] != '\0' && zap_which_try(cand, mode, apply_ext, out, sizeof out)) {
+            return zap_str_new(out, (int64_t)strlen(out));
+        }
+        if (!e) {
+            break;
+        }
+        s = e + 1;
+    }
+    return NULL;
+}
+
+/* fs.disk_usage(path) -> handle {total, used, free}: total, used and free bytes
+ * of the filesystem containing `path` (#2034, Python `shutil.disk_usage`). A
+ * throwing/validating gate (a bad path raises a catchable error), then the three
+ * infallible getters read the cached fields back into the `DiskUsage` value
+ * struct (the Stat `*_open` + getter pattern). POSIX `statvfs`; Windows
+ * `GetDiskFreeSpaceExW`. `used` is `total - free_total` (counting space reserved
+ * for the superuser as used), matching CPython. */
+typedef struct {
+    int64_t total;
+    int64_t used;
+    int64_t free_;
+} ZapDiskUsage;
+static const ZapTypeDesc zap_desc_disk_usage = {(int64_t)sizeof(ZapDiskUsage), ZAP_TD_ATOMIC, 0,
+                                                NULL};
+
+void *zap_fs_disk_usage_open(void *path_) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.disk_usage");
+    int64_t total, used, free_;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int wlen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (wlen <= 0) {
+        zap_sys_fail_path("fs.disk_usage", EINVAL, path);
+    }
+    wchar_t *wpath = (wchar_t *)zap_buf((int64_t)wlen * (int64_t)sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wpath, wlen);
+    ULARGE_INTEGER avail, total_u, free_u;
+    if (!GetDiskFreeSpaceExW(wpath, &avail, &total_u, &free_u)) {
+        zap_sys_fail_path("fs.disk_usage", EIO, path);
+    }
+    total = (int64_t)total_u.QuadPart;
+    free_ = (int64_t)free_u.QuadPart;
+    used = total - free_;
+#else
+    struct statvfs sv;
+    if (statvfs(path, &sv) != 0) {
+        zap_sys_fail_path("fs.disk_usage", errno, path);
+    }
+    /* f_frsize is the fundamental block size; f_bsize may be a preferred I/O size.
+     * CPython uses f_frsize for all three. */
+    uint64_t frsize = sv.f_frsize ? sv.f_frsize : sv.f_bsize;
+    total = (int64_t)((uint64_t)sv.f_blocks * frsize);
+    free_ = (int64_t)((uint64_t)sv.f_bfree * frsize);
+    /* used counts the superuser-reserved blocks (total - free), matching shutil. */
+    used = (int64_t)(((uint64_t)sv.f_blocks - (uint64_t)sv.f_bfree) * frsize);
+#endif
+    ZapDiskUsage *h = (ZapDiskUsage *)zap_obj(&zap_desc_disk_usage);
+    h->total = total;
+    h->used = used;
+    h->free_ = free_;
+    return h;
+}
+int64_t zap_fs_disk_usage_total(void *h) { return ((ZapDiskUsage *)h)->total; }
+int64_t zap_fs_disk_usage_used(void *h) { return ((ZapDiskUsage *)h)->used; }
+int64_t zap_fs_disk_usage_free(void *h) { return ((ZapDiskUsage *)h)->free_; }
 
 #if defined(ZAP_PLATFORM_POSIX)
 /* Copy environ to a malloc-owned block of NUL-terminated entries, ending with

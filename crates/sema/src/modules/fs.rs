@@ -10,13 +10,21 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "fs", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     Some(match method {
+        // fs.read_file(path) -> str (#2033): the whole file, VALIDATED as UTF-8.
+        // Invalid input raises (ValueError) rather than producing an invalid str;
+        // fs.lines reads through the same path, so its elements are validated too.
+        // Universal-newline translation and the encoding/errors/newline keywords
+        // belong to the io file-object model (#1796/#1798) and are deferred there.
         "read_file" => {
             expect_argc(checker, "fs", method, args, 1, span);
             Ty::Str
         }
+        // fs.write_file(path, data) -> int64 (#2033): the number of bytes written
+        // (Python `Path.write_text`/`write_bytes` return the count). A close error
+        // is surfaced as OSError and the descriptor is not leaked on a write error.
         "write_file" => {
             expect_argc(checker, "fs", method, args, 2, span);
-            Ty::Unit
+            Ty::Int64
         }
         "exists" | "is_dir" | "is_file" => {
             expect_argc(checker, "fs", method, args, 1, span);
@@ -139,9 +147,67 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "fs", method, args, 1, span);
             Ty::Str
         }
+        // fs.mkdtemp([prefix, suffix, dir]) -> str (#2035): create a uniquely-named
+        // temp DIRECTORY and return its ABSOLUTE path (Python `tempfile.mkdtemp`).
+        // All three are optional trailing str kwargs — prefix defaults "tmp",
+        // suffix "", dir => the platform temp dir. (prefix/suffix/dir order matches
+        // the sibling `mkstemp`; Python's positional order is suffix/prefix/dir —
+        // a kwarg-only divergence recorded in docs/PYTHON_DIFFERENCES.md.)
         "mkdtemp" => {
-            expect_argc(checker, "fs", method, args, 0, span);
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                0,
+                &[Ty::Str, Ty::Str, Ty::Str],
+                span,
+            );
             Ty::Str
+        }
+        // fs.temp_dir([prefix, suffix, dir]) -> TemporaryDirectory (#2035): a
+        // context-managed temp directory (Python `tempfile.TemporaryDirectory`).
+        // Builds on `mkdtemp`; the returned prelude `TemporaryDirectory` has a
+        // public on-disk `name`, an idempotent `cleanup()`, and `with` support
+        // that removes the whole tree on scope exit (even on unwind), without
+        // following a symlink out of the tree. `with fs.temp_dir() as d:` binds
+        // `d` to the path string (Python parity). Same optional prefix/suffix/dir.
+        "temp_dir" => {
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                0,
+                &[Ty::Str, Ty::Str, Ty::Str],
+                span,
+            );
+            Ty::Named("TemporaryDirectory".to_string())
+        }
+        // fs.which(cmd, mode=os.F_OK|os.X_OK, path="") -> ?str (#2034): the full
+        // path of the first executable named `cmd`, or None when not found
+        // (Python `shutil.which`). Honours PATH (the `path` argument, else $PATH),
+        // the executable bit via `mode`, a `cmd` that contains a separator (tested
+        // directly), and PATHEXT on Windows. The NULL-returning runtime is wrapped
+        // in the niche `Optional[str]` (NULL <- None), like os.getenv.
+        "which" => {
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                1,
+                &[Ty::Str, Ty::Int64, Ty::Str],
+                span,
+            );
+            Ty::Optional(Box::new(Ty::Str))
+        }
+        // fs.disk_usage(path) -> DiskUsage (#2034): total / used / free bytes of
+        // the filesystem containing `path` (Python `shutil.disk_usage`). Returns
+        // the prelude `DiskUsage` value struct, built from one statvfs snapshot.
+        "disk_usage" => {
+            expect_argc(checker, "fs", method, args, 1, span);
+            Ty::Named("DiskUsage".to_string())
         }
         // Tempfile (#979, D-0239).
         // fs.mkstemp([prefix, suffix, dir]) -> (fd, path): create a uniquely-named
@@ -193,6 +259,14 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // for the prelude `TempFile.close_`; unlinks `path`, tolerating an
         // already-gone file so a repeated close is a no-op. Not a public surface.
         "_unlink_quiet" => {
+            expect_argc(checker, "fs", method, args, 1, span);
+            Ty::Unit
+        }
+        // fs._rmtree_quiet(path) -> unit (#2035): internal idempotent tree-removal
+        // helper for the prelude `TemporaryDirectory.cleanup`/`__exit__`; removes
+        // `path`, tolerating an already-gone root so a repeated cleanup is a no-op.
+        // Not a public surface.
+        "_rmtree_quiet" => {
             expect_argc(checker, "fs", method, args, 1, span);
             Ty::Unit
         }
@@ -255,9 +329,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "fs", method, args, 1, span);
             Ty::Bytes
         }
+        // fs.write_bytes(path, data) / fs.append(path, data) -> int64 (#2033): the
+        // number of bytes written. Same close-error / no-fd-leak guarantees as
+        // write_file.
         "write_bytes" | "append" => {
             expect_argc(checker, "fs", method, args, 2, span);
-            Ty::Unit
+            Ty::Int64
         }
         _ => return None,
     })

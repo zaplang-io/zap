@@ -13,7 +13,7 @@ use zapc_syntax::ast;
 use super::support::{call_bool, call_ret, call_void, empty_str, line_reader_wrap, lower_args};
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{err, FnLower, LowerError};
+use crate::lower::{err, gen_opt_some, optional_layout, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "fs", lower };
 
@@ -306,6 +306,156 @@ fn lower_temp_file(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, T
     Ok((dest, Ty::Struct(sid)))
 }
 
+/// Pad the optional `[prefix, suffix, dir]` str arguments shared by `mkdtemp`
+/// and `temp_dir` (#2035) to a fixed 3-word runtime call: an omitted `prefix`
+/// defaults to `"tmp"` (Python `tempfile`'s prefix), `suffix`/`dir` to `""` (an
+/// empty `dir` => the platform temp dir, resolved in the runtime). Mirrors the
+/// `mkstemp` padding.
+fn lower_temp_names(
+    lowerer: &mut FnLower,
+    args: &[ast::Arg],
+) -> Result<(Value, Value, Value), LowerError> {
+    let prefix = match args.first() {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => {
+            let d = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::StrConst {
+                dest: d,
+                bytes: b"tmp".to_vec(),
+            });
+            d
+        }
+    };
+    let suffix = match args.get(1) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => empty_str(lowerer),
+    };
+    let dir = match args.get(2) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => empty_str(lowerer),
+    };
+    Ok((prefix, suffix, dir))
+}
+
+/// `fs.mkdtemp([prefix, suffix, dir])` -> str (#2035): a uniquely-named temp
+/// directory, absolute path. Throwing (a bad dir / permission error must reach
+/// try/except). `zap_fs_mkdtemp(prefix, suffix, dir)`.
+fn lower_mkdtemp(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let (prefix, suffix, dir) = lower_temp_names(lowerer, args)?;
+    Ok(call_ret(
+        lowerer,
+        "zap_fs_mkdtemp",
+        vec![prefix, suffix, dir],
+        Ty::Ptr,
+        true,
+    ))
+}
+
+/// `fs.temp_dir([prefix, suffix, dir])` -> `TemporaryDirectory` (#2035): the
+/// context-managed temp directory (Python `tempfile.TemporaryDirectory`). Creates
+/// the directory via the throwing `zap_fs_mkdtemp` gate, then builds the prelude
+/// `TemporaryDirectory` (field 0 = the on-disk `name`), whose `with`/`cleanup`
+/// surface removes the tree on scope exit.
+fn lower_temp_dir(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let sid =
+        *lowerer.ctx.ids.get("TemporaryDirectory").ok_or_else(|| {
+            err("TemporaryDirectory struct unavailable (built-in prelude missing)")
+        })?;
+    let (prefix, suffix, dir) = lower_temp_names(lowerer, args)?;
+    let name = lowerer.new_value(Ty::Ptr);
+    lowerer.throwing_call(Some(name), "zap_fs_mkdtemp", vec![prefix, suffix, dir]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 0,
+        val: name,
+    });
+    Ok((dest, Ty::Struct(sid)))
+}
+
+/// `fs.which(cmd, mode=1, path="")` -> `?str` (#2034). Pads the optional `mode`
+/// (int, default `os.F_OK | os.X_OK` = 1) and `path` (str, default "" => $PATH),
+/// calls the NULL-returning runtime, and wraps the pointer in the niche
+/// `Optional[str]` (NULL <- None), exactly like `os.getenv`. Not throwing — a
+/// missing executable is None, not an error.
+fn lower_which(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
+    let cmd = lowerer
+        .expr(
+            &args
+                .first()
+                .ok_or_else(|| err("fs.which expects cmd"))?
+                .value,
+        )?
+        .0;
+    let mode = match args.get(1) {
+        Some(a) => {
+            let (v, vt) = lowerer.expr(&a.value)?;
+            lowerer.coerce(v, vt, Ty::I64)
+        }
+        None => lowerer.iconst(Ty::I64, 1),
+    };
+    let path = match args.get(2) {
+        Some(a) => lowerer.expr(&a.value)?.0,
+        None => empty_str(lowerer),
+    };
+    let (value, _) = call_ret(
+        lowerer,
+        "zap_fs_which",
+        vec![cmd, mode, path],
+        Ty::Ptr,
+        false,
+    );
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get("Optional$str")
+        .ok_or_else(|| err("fs.which requires the Optional[str] instance"))?;
+    let ty = Ty::Struct(sid);
+    let opt = optional_layout(lowerer.ctx, ty)
+        .filter(|opt| opt.niche)
+        .ok_or_else(|| err("fs.which requires the nullable Optional[str] layout"))?;
+    Ok((gen_opt_some(lowerer, &opt, value), ty))
+}
+
+/// `fs.disk_usage(path)` -> `DiskUsage` (#2034): build the prelude `DiskUsage`
+/// value struct from ONE statvfs snapshot. `zap_fs_disk_usage_open(path)` is the
+/// throwing/validating gate; the three infallible getters read total/used/free
+/// back (the `Stat` `*_open` + getter pattern). Field order (total, used, free)
+/// IS the `PRELUDE_SRC` `DiskUsage` layout.
+fn lower_disk_usage(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty), LowerError> {
+    let sid = *lowerer
+        .ctx
+        .ids
+        .get("DiskUsage")
+        .ok_or_else(|| err("DiskUsage struct unavailable (built-in prelude missing)"))?;
+    let path = lowerer.expr(&arg.value)?.0;
+    let handle = lowerer.new_value(Ty::Ptr);
+    lowerer.throwing_call(Some(handle), "zap_fs_disk_usage_open", vec![path]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, func) in [
+        (0u32, "zap_fs_disk_usage_total"),
+        (1, "zap_fs_disk_usage_used"),
+        (2, "zap_fs_disk_usage_free"),
+    ] {
+        let v = lowerer.new_value(Ty::I64);
+        lowerer.emit(Inst::Call {
+            dest: Some(v),
+            func: func.to_string(),
+            args: vec![handle],
+        });
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx,
+            val: v,
+        });
+    }
+    Ok((dest, Ty::Struct(sid)))
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -325,16 +475,32 @@ fn lower(
     if method == "temp_file" {
         return Ok(Some(lower_temp_file(lowerer, args)?));
     }
+    // #2035/#2034: these pad optional args or build a prelude struct, so they take
+    // the raw `&[ast::Arg]` (temp_dir/which keep a bool/int from being i64-coerced
+    // the wrong way; disk_usage/temp_dir build a struct). mkdtemp pads its 3 str
+    // args; temp_dir/disk_usage build their prelude value structs.
+    match method {
+        "mkdtemp" => return Ok(Some(lower_mkdtemp(lowerer, args)?)),
+        "temp_dir" => return Ok(Some(lower_temp_dir(lowerer, args)?)),
+        "which" => return Ok(Some(lower_which(lowerer, args)?)),
+        "disk_usage" => {
+            let arg = args
+                .first()
+                .ok_or_else(|| err("fs.disk_usage expects 1 argument"))?;
+            return Ok(Some(lower_disk_usage(lowerer, arg)?));
+        }
+        _ => {}
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
         "read_file" => call_ret(lowerer, "zap_fs_read_file", a, Ty::Ptr, true),
-        "write_file" => call_void(lowerer, "zap_fs_write_file", a, true),
+        // #2033: write_file/write_bytes/append now return the byte count (int64).
+        "write_file" => call_ret(lowerer, "zap_fs_write_file", a, Ty::I64, true),
         "exists" => call_bool(lowerer, "zap_fs_exists", a),
         "is_dir" => call_bool(lowerer, "zap_fs_is_dir", a),
         "is_file" => call_bool(lowerer, "zap_fs_is_file", a),
         "size" => call_ret(lowerer, "zap_fs_size", a, Ty::I64, true),
         "listdir" => call_ret(lowerer, "zap_os_listdir", a, Ty::List(Elem::Ptr), true),
-        "mkdtemp" => call_ret(lowerer, "zap_fs_mkdtemp", a, Ty::Ptr, true),
         // Tempfile (#979, D-0239). mkstemp pads/builds its (fd, path) tuple;
         // gettempdir never raises; write_atomic is a throwing void call (an I/O
         // error must reach try/except, so throwing_call/invoke, not plain Call).
@@ -348,6 +514,9 @@ fn lower(
         // already-gone file. A real error must reach try/except, so it is a
         // throwing void call (not a plain Call).
         "_unlink_quiet" => call_void(lowerer, "zap_fs_unlink_quiet", a, true),
+        // TemporaryDirectory cleanup helper (#2035): idempotent rmtree (tolerates a
+        // gone root). A real error must reach try/except, so a throwing void call.
+        "_rmtree_quiet" => call_void(lowerer, "zap_fs_rmtree_quiet", a, true),
         // Filesystem gaps (#968, D-0211); one-syscall snapshot + lstat (#1781).
         "stat" => {
             let follow = a
@@ -373,8 +542,9 @@ fn lower(
         "makedirs" => lower_makedirs(lowerer, a, "zap_fs_makedirs", true),
         "rmtree" => lower_rmtree(lowerer, a),
         "read_bytes" => call_ret(lowerer, "zap_fs_read_bytes", a, Ty::Bytes, true),
-        "write_bytes" => call_void(lowerer, "zap_fs_write_bytes", a, true),
-        "append" => call_void(lowerer, "zap_fs_append", a, true),
+        // #2033: write_bytes/append return the byte count (int64).
+        "write_bytes" => call_ret(lowerer, "zap_fs_write_bytes", a, Ty::I64, true),
+        "append" => call_ret(lowerer, "zap_fs_append", a, Ty::I64, true),
         // Line-oriented input (#969, D-0212): whole-file read split into lines.
         "lines" => call_ret(lowerer, "zap_fs_lines", a, Ty::List(Elem::Ptr), true),
         // Path matching (#1033, D-0216; #2025). fnmatch/fnmatchcase work on

@@ -1,0 +1,15 @@
+== case: append_count ==
+2
+3
+abcde
+== case: invalid_utf8_raises ==
+2
+read-file:valueerror
+lines:valueerror
+2
+== case: nul_bytes_valid ==
+4
+4
+== case: write_counts ==
+5
+3

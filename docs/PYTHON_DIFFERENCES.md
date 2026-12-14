@@ -1265,6 +1265,40 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
   CPython's `shutil.SameFileError` / `shutil.SpecialFileError`, and are `⊂
   OSError`.
 
+### `fs` text I/O, tempfile and `shutil` extras (epic #2011; #2033, #2034, #2035)
+
+- **Text reads validate UTF-8** (#2033). `fs.read_file` and `fs.lines` raise
+  `ValueError` on invalid UTF-8 rather than returning an invalid `str` (as
+  `str(bytes)` does); read binary data with `fs.read_bytes`. **No universal-newline
+  translation**: a `\r\n` is returned unchanged, not folded to `\n`, and the
+  `encoding` / `errors` / `newline` keywords are not accepted — all three belong
+  to the io file-object model (#1796 / #1798) and are deferred there.
+- **Writes return the byte count** (#2033). `fs.write_file`, `fs.write_bytes` and
+  `fs.append` return `int64` (the bytes written), like `Path.write_text` /
+  `write_bytes`. A `close` failure surfaces as `OSError`.
+- **`fs.which` returns the joined path, not forced absolute** (#2034), matching
+  CPython `shutil.which`: a `PATH` hit is `dir + "/" + cmd`, and a `cmd` with a
+  separator returns `cmd` itself. The result is `?str` (`None` when not found).
+- **tempfile keyword order** (#2035). `fs.mkdtemp`, `fs.temp_dir` and `fs.mkstemp`
+  take `(prefix, suffix, dir)` — consistent with each other — whereas Python's
+  positional order is `(suffix, prefix, dir)`. All are recommended **keyword**
+  arguments, so the difference only affects positional callers.
+- **`fs.mkstemp` / `fs.mkdtemp` return an absolute path** even when `dir` is
+  relative (#2035) — a safe superset of CPython, which returns the join as-is.
+- **`fs.gettempdir` usability probe** (#2035) approximates CPython's
+  create-write-unlink test with `stat` + `access(W_OK|X_OK)`: enough to skip a
+  missing `$TMPDIR` and honour `$TEMP` on POSIX, without actually writing a probe
+  file. The candidate order otherwise matches CPython.
+- **`fs.temp_file` is write-oriented** (D-0242): reading a temp file back, and
+  `tempfile.TemporaryFile` / `SpooledTemporaryFile`, need the io readable
+  file-object model (#1791) and are deferred there. `fs.temp_dir` (the
+  `TemporaryDirectory` context manager) is provided; `with fs.temp_dir() as d:`
+  binds `d` to the path string, as in Python.
+- **The `shutil` archive functions are not provided** (#2034): `make_archive`,
+  `unpack_archive`, `get_archive_formats` and `get_unpack_formats` need tar/zip
+  support the stdlib does not have yet, tracked as a follow-up of epic #2011. Any
+  future extraction must reject entries that escape the destination.
+
 ---
 
 ## Parity backlog
