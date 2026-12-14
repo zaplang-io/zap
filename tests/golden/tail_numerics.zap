@@ -444,6 +444,48 @@ def c2_main():
     except ValueError:
         print("caught integral rounding")
 
+    # #1853: comparable exponents can be far larger than an alignment shift.
+    auto huge = decimal.Decimal("1e1000000000")
+    auto tiny = decimal.Decimal("1e-1000000000")
+    print("extreme exponents", huge.exponent(), tiny.exponent())
+    print(
+        "extreme compare",
+        huge > decimal.Decimal(1),
+        tiny > zero,
+        -huge < decimal.Decimal(-1),
+        decimal.Decimal("1.000e1000000000") == huge,
+        tiny < decimal.Decimal("1.01e-1000000000"),
+        decimal.Decimal("0e1000000000") == zero,
+    )
+    print("extreme truncation", tiny.to_int(), tiny.to_integral_value(rounding="ROUND_UP"))
+    for s in [
+        "1e18446744073709551616",
+        "1e18446744073709551618",
+        "1e9223372036854775808",
+        "1e1000000001",
+        "1e-1000000001",
+        "1.0e-1000000000",
+    ]:
+        try:
+            print(decimal.Decimal(s))
+        except ValueError:
+            print("caught exponent range", s)
+    for prec in [0, -1, -5, 10001, 9223372036854775807]:
+        try:
+            print(decimal.Decimal(1).div(decimal.Decimal(3), prec=prec))
+        except ValueError:
+            print("caught precision range", prec)
+    print("alignment boundary", len(str(decimal.Decimal("1e10000") + decimal.Decimal(1))))
+    try:
+        print(decimal.Decimal("1e10001") + decimal.Decimal(1))
+    except ValueError:
+        print("caught alignment range")
+    try:
+        print(huge * decimal.Decimal("1e1"))
+    except ValueError:
+        print("caught result exponent")
+
+
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
 # `except` and execution continues (EXC-3, D-0007). Both `//` and `%` by zero

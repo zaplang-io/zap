@@ -127,6 +127,23 @@ ROUND_FLOOR 2 -3
 ROUND_CEILING 3 -2
 ROUND_05UP 2 -2
 caught integral rounding
+extreme exponents 1000000000 -1000000000
+extreme compare True True True True True True
+extreme truncation 0 1
+caught exponent range 1e18446744073709551616
+caught exponent range 1e18446744073709551618
+caught exponent range 1e9223372036854775808
+caught exponent range 1e1000000001
+caught exponent range 1e-1000000001
+caught exponent range 1.0e-1000000000
+caught precision range 0
+caught precision range -1
+caught precision range -5
+caught precision range 10001
+caught precision range 9223372036854775807
+alignment boundary 10001
+caught alignment range
+caught result exponent
 == case: divide_by_zero_caught ==
 before
 caught div
