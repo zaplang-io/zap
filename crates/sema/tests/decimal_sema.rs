@@ -309,3 +309,12 @@ fn decimal_is_hashable_but_its_representation_is_read_only() {
         "ZAP4025",
     );
 }
+
+#[test]
+fn rounding_constants_are_strings_and_unknown_constants_fail() {
+    ok("import decimal as dec\ndef choose() -> str:\n    return dec.ROUND_HALF_EVEN\n");
+    code(
+        "import decimal\ndef f():\n    print(decimal.ROUND_UNKNOWN)\n",
+        "ZAP3001",
+    );
+}

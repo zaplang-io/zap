@@ -59,6 +59,10 @@ denominator to 256. The coefficient and alignment limits bound intermediates.
 Zero to a nonpositive power and a negative base to a fractional power raise
 `ValueError`.
 
+A zero divisor raises `ZeroDivisionError` (#1863). Invalid input and rounding
+tags continue to raise `ValueError`. The eight `decimal.ROUND_*` constants are
+strings with the same values as the supported rounding tags.
+
 ## Methods and conversions
 
 `quantize(exp, rounding=…)` uses the exemplar's exponent. The parameter is named

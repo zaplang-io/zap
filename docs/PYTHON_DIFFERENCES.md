@@ -559,11 +559,12 @@ values, plus text with surrounding whitespace and ignored underscores.
 
 - **Explicit rounding.** `+ - *` are exact. Division takes `prec` and
   `rounding` per call. `quantize(exp=…, rounding=…)` and integral methods take a
-  rounding tag. The eight `ROUND_*` names are passed as strings. `round` uses
+  rounding tag. The eight `decimal.ROUND_*` constants contain their existing string tags. `round` uses
   half-even. `to_integral_exact` uses the same rounding as
   `to_integral_value` because Zap has no context flags or traps.
 - **Finite values and unsigned zero.** Parsing an infinity or NaN, passing an
-  unknown rounding tag, or dividing by zero raises `ValueError`. Zero is false
+  unknown rounding tag raises `ValueError`. A zero divisor raises
+  `ZeroDivisionError`. Zero is false
   and preserves the preferred exponent when divided. Its sign is always
   unsigned, including under `copy_sign`.
 - **Resource limits.** The stored exponent range is −1,000,000,000 through

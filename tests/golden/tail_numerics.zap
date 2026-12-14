@@ -417,7 +417,7 @@ def c2_main():
     try:
         auto dz = decimal.Decimal(1) / decimal.Decimal(0)
         print("unreached")
-    except ValueError:
+    except ZeroDivisionError:
         print("caught_divzero")
     try:
         auto bm = decimal.Decimal("1").quantize(decimal.Decimal("0.1"), "ROUND_BOGUS")
@@ -589,8 +589,22 @@ def c2_main():
                 print(z ** z)
             else:
                 print((-one) ** decimal.Decimal("0.5"))
+        except ZeroDivisionError:
+            print("caught decimal zero divisor", op)
         except ValueError:
             print("caught decimal operator", op)
+
+    auto named_rounding = [
+        decimal.ROUND_HALF_EVEN, decimal.ROUND_HALF_UP, decimal.ROUND_HALF_DOWN,
+        decimal.ROUND_DOWN, decimal.ROUND_UP, decimal.ROUND_FLOOR,
+        decimal.ROUND_CEILING, decimal.ROUND_05UP,
+    ]
+    print("decimal rounding constants", named_rounding)
+    print("decimal named rounding", decimal.Decimal("2.5").quantize(exp=decimal.Decimal(1), rounding=decimal.ROUND_HALF_UP))
+    try:
+        print(decimal.Decimal(1).div(decimal.Decimal("0.00")))
+    except ArithmeticError:
+        print("caught decimal division as arithmetic error")
 
     # The reduced denominator is 256 at the limit and 320 for 0.003125.
     auto power_base = decimal.Decimal(27)

@@ -84,6 +84,9 @@ constructor.
 
 ## Consequences
 
+The follow-up for #1863 exposes named rounding strings and adopts the built-in
+zero-divisor exception. See the [current exception contract](1849-decimal-parity.md#arithmetic-and-limits).
+
 - **Divergences from Python** (also recorded in `docs/PYTHON_DIFFERENCES.md`): no
   global/thread-local context; no `Infinity`/`NaN` (finite-only — parsing one
   raises `ValueError`); no signed zero (a zero result is always unsigned);

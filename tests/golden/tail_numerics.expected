@@ -179,13 +179,16 @@ decimal quotients 0 0.00 0 0.00 0.00
 decimal unary and augmented -2.50 2.50 1.00
 decimal powers 1024 -3.375000 0.125 1.581138830084189665999446772 0.5000000000000000000000000000 0.2000000000000000000000000000
 decimal zero powers 0 0
-caught decimal operator //
-caught decimal operator %
-caught decimal operator divmod
-caught decimal operator near
+caught decimal zero divisor //
+caught decimal zero divisor %
+caught decimal zero divisor divmod
+caught decimal zero divisor near
 caught decimal operator negative power
 caught decimal operator zero power
 caught decimal operator fractional power
+decimal rounding constants ['ROUND_HALF_EVEN', 'ROUND_HALF_UP', 'ROUND_HALF_DOWN', 'ROUND_DOWN', 'ROUND_UP', 'ROUND_FLOOR', 'ROUND_CEILING', 'ROUND_05UP']
+decimal named rounding 3
+caught decimal division as arithmetic error
 fractional power at limit 1.012957594166283246792504708
 caught fractional power limit 0.003125
 caught fractional power limit 0.3333333333

@@ -2121,6 +2121,18 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("url", "parse", "scheme", SeamDefault::Str("")),
 ];
 
+/// The shared spelling of the decimal rounding constants and their string tags.
+pub const DECIMAL_ROUNDING_MODES: &[&str] = &[
+    "ROUND_HALF_EVEN",
+    "ROUND_HALF_UP",
+    "ROUND_HALF_DOWN",
+    "ROUND_DOWN",
+    "ROUND_UP",
+    "ROUND_FLOOR",
+    "ROUND_CEILING",
+    "ROUND_05UP",
+];
+
 /// Normalize the originally documented quantize argument to the Python spelling.
 pub fn decimal_quantize_keyword(name: &str) -> &str {
     if name == "exemplar" {

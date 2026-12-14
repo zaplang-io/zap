@@ -7,12 +7,21 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::ModuleCheck;
+use super::{ModuleCheck, ModuleConst};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
     name: "decimal",
     check,
+};
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "decimal",
+    const_ty: |name| {
+        zapc_syntax::seam_sigs::DECIMAL_ROUNDING_MODES
+            .contains(&name)
+            .then_some(Ty::Str)
+    },
 };
 
 /// The prelude `Decimal` reference struct type.

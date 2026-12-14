@@ -179,6 +179,7 @@ pub(crate) struct ModuleConst {
 /// The registered modules that expose compile-time constants (ticket #98). Add
 /// a module: expose `pub(super) const MODULE_CONST: ModuleConst` and append it.
 pub(crate) const CONST_MODULES: &[ModuleConst] = &[
+    decimal::MODULE_CONST,
     math::MODULE_CONST,
     time::MODULE_CONST,
     logging::MODULE_CONST,

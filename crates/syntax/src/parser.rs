@@ -1532,7 +1532,7 @@ struct Decimal:
 
     def __divmod__(self, Decimal other) -> (Decimal, Decimal):
         if other.is_zero():
-            raise ValueError(\"decimal: division by zero\")
+            raise ZeroDivisionError(\"decimal: division by zero\")
         int64 target = min(self.exp, other.exp)
         bigint a = __dec_abs_coeff(__dec_at(self, target))
         bigint b = __dec_abs_coeff(__dec_at(other, target))
@@ -2045,7 +2045,7 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
     if prec < 1 or prec > 10000:
         raise ValueError(\"decimal: division precision must be in [1, 10000]\")
     if den.coeff == bigint(0):
-        raise ValueError(\"decimal: division by zero\")
+        raise ZeroDivisionError(\"decimal: division by zero\")
     if num.coeff == bigint(0):
         return __dec_make(bigint(0), num.exp - den.exp)
     bool neg_flag = (num.coeff < bigint(0)) != (den.coeff < bigint(0))
