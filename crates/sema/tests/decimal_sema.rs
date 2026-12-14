@@ -183,3 +183,12 @@ fn constructor_accepts_all_exact_integer_types_and_decimal() {
         code(&format!("{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"), "ZAP4024");
     }
 }
+
+#[test]
+fn decimal_remaining_operators_have_decimal_results() {
+    ok(&format!("{IMP}def f(Decimal a, Decimal b) -> Decimal:\n    a //= b\n    a %= b\n    a **= b\n    return +abs(a) + a.remainder_near(other=b)\n"));
+    ok(&format!("{IMP}def f(Decimal a, Decimal b) -> (Decimal, Decimal):\n    return divmod(a, b)\n"));
+    for op in ["//", "%", "**"] {
+        code(&format!("{IMP}def f(Decimal a):\n    auto bad = a {op} \"2\"\n"), "ZAP4071");
+    }
+}

@@ -511,6 +511,49 @@ def c2_main():
         print("caught result exponent")
 
 
+    # #1854: Decimal quotient truncates and its remainder follows the dividend.
+    for left in ["7.00", "-7.00", "5", "-5", "0.00"]:
+        for right in ["2.0", "-2.0"]:
+            auto x = decimal.Decimal(left)
+            auto y = decimal.Decimal(right)
+            auto pair = divmod(x, y)
+            print("decimal quotients", x // y, x % y, pair[0], pair[1], x.remainder_near(y))
+    auto changed = decimal.Decimal("-7.00")
+    changed //= decimal.Decimal(2)
+    changed %= decimal.Decimal("-2.0")
+    changed **= decimal.Decimal(2)
+    print("decimal unary and augmented", +decimal.Decimal("-2.50"), abs(decimal.Decimal("-2.50")), changed)
+    print(
+        "decimal powers",
+        decimal.Decimal(2) ** decimal.Decimal(10),
+        decimal.Decimal("-1.50") ** decimal.Decimal(3),
+        decimal.Decimal(2) ** decimal.Decimal(-3),
+        decimal.Decimal("2.5") ** decimal.Decimal("0.5"),
+        decimal.Decimal("32") ** decimal.Decimal("-0.2"),
+        decimal.Decimal("0.04") ** decimal.Decimal("0.5"),
+    )
+    for op in ["//", "%", "divmod", "near", "negative power", "zero power", "fractional power"]:
+        try:
+            auto one = decimal.Decimal(1)
+            auto z = decimal.Decimal(0)
+            if op == "//":
+                print(one // z)
+            elif op == "%":
+                print(one % z)
+            elif op == "divmod":
+                print(divmod(one, z))
+            elif op == "near":
+                print(one.remainder_near(z))
+            elif op == "negative power":
+                print(z ** -one)
+            elif op == "zero power":
+                print(z ** z)
+            else:
+                print((-one) ** decimal.Decimal("0.5"))
+        except ValueError:
+            print("caught decimal operator", op)
+
+
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
 # `except` and execution continues (EXC-3, D-0007). Both `//` and `%` by zero

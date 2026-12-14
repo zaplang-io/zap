@@ -1485,6 +1485,46 @@ struct Decimal:
     def __neg__(self) -> Decimal:
         return Decimal(coeff=bigint(0) - self.coeff, exp=self.exp)
 
+    def __pos__(self) -> Decimal:
+        return self
+
+    def __abs__(self) -> Decimal:
+        return Decimal(coeff=__dec_abs_coeff(self.coeff), exp=self.exp)
+
+    def __floordiv__(self, Decimal other) -> Decimal:
+        return self.__divmod__(other)[0]
+
+    def __mod__(self, Decimal other) -> Decimal:
+        return self.__divmod__(other)[1]
+
+    def __divmod__(self, Decimal other) -> (Decimal, Decimal):
+        if other.is_zero():
+            raise ValueError(\"decimal: division by zero\")
+        int64 target = min(self.exp, other.exp)
+        bigint a = __dec_abs_coeff(__dec_at(self, target))
+        bigint b = __dec_abs_coeff(__dec_at(other, target))
+        bigint q = a // b
+        bigint r = a % b
+        if (self.coeff < bigint(0)) != (other.coeff < bigint(0)):
+            q = bigint(0) - q
+        if self.coeff < bigint(0):
+            r = bigint(0) - r
+        return (Decimal(coeff=q, exp=0), Decimal(coeff=r, exp=target))
+
+    def remainder_near(self, Decimal other) -> Decimal:
+        auto pair = self.__divmod__(other)
+        auto remainder = pair[1]
+        bigint b = __dec_abs_coeff(__dec_at(other, remainder.exp))
+        bigint twice = __dec_abs_coeff(remainder.coeff) * bigint(2)
+        if twice < b or (twice == b and pair[0].coeff % bigint(2) == bigint(0)):
+            return remainder
+        if remainder.coeff < bigint(0):
+            return Decimal(coeff=remainder.coeff + b, exp=remainder.exp)
+        return Decimal(coeff=remainder.coeff - b, exp=remainder.exp)
+
+    def __pow__(self, Decimal other) -> Decimal:
+        return __dec_power(self, other)
+
     def __mul__(self, Decimal other) -> Decimal:
         return __dec_make(self.coeff * other.coeff, self.exp + other.exp)
 
@@ -1733,6 +1773,84 @@ def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
     if neg_flag:
         kept = bigint(0) - kept
     return __dec_make(kept, target)
+
+
+# Integral powers are exact, with the standard per-call division defaults for
+# reciprocals. A fractional power uses a reduced rational exponent and rounds
+# the exact root comparison at 28 digits; no intermediate binary float.
+def __dec_power(Decimal base, Decimal exponent) -> Decimal:
+    if exponent.is_zero():
+        if base.is_zero():
+            raise ValueError(\"decimal: zero to the zero power\")
+        return __decimal_from_int(bigint(1))
+    if base.is_zero():
+        if exponent.coeff < bigint(0):
+            raise ValueError(\"decimal: zero to a negative power\")
+        return base
+    bigint numerator = exponent.coeff
+    bigint denominator = bigint(1)
+    if exponent.exp > 0:
+        numerator = numerator * __dec_pow10(exponent.exp)
+    elif exponent.exp < 0:
+        denominator = __dec_pow10(-exponent.exp)
+        bigint a = __dec_abs_coeff(numerator)
+        bigint b = denominator
+        while b != bigint(0):
+            bigint r = a % b
+            a = b
+            b = r
+        numerator = numerator // a
+        denominator = denominator // a
+    bigint magnitude = __dec_abs_coeff(numerator)
+    if magnitude > bigint(10000) or denominator > bigint(256):
+        raise ValueError(\"decimal: power exceeds the numerator or root-degree limit\")
+    int64 power = int(magnitude)
+    if (__dec_ndigits(base.coeff) - 1) * power > 10000:
+        raise ValueError(\"decimal: power exceeds the coefficient size limit\")
+    if denominator == bigint(1):
+        auto result = __dec_make(base.coeff ** magnitude, base.exp * power)
+        if numerator < bigint(0):
+            return __dec_divide(__decimal_from_int(bigint(1)), result, 28, \"ROUND_HALF_EVEN\")
+        return result
+    if base.coeff < bigint(0):
+        raise ValueError(\"decimal: fractional power of a negative value\")
+    bigint top = base.coeff ** magnitude
+    bigint bottom = bigint(1)
+    int64 shift = base.exp * power
+    if numerator < bigint(0):
+        bottom = top
+        top = bigint(1)
+        shift = -shift
+    return __dec_root_ratio(top, bottom, shift, denominator)
+
+
+def __dec_root_ratio(bigint top, bigint bottom, int64 shift, bigint degree) -> Decimal:
+    int64 digits = __dec_ndigits(top) - __dec_ndigits(bottom)
+    if Decimal(coeff=top, exp=0) < Decimal(coeff=bottom, exp=digits):
+        digits = digits - 1
+    int64 order = int(degree)
+    int64 exp = (shift + digits) // order - 27
+    int64 scale = shift - exp * order
+    if scale >= 0:
+        top = top * __dec_pow10(scale)
+    else:
+        bottom = bottom * __dec_pow10(-scale)
+    bigint low = __dec_pow10(27)
+    bigint high = __dec_pow10(28)
+    while high - low > bigint(1):
+        bigint mid = (low + high) // bigint(2)
+        if (mid ** degree) * bottom <= top:
+            low = mid
+        else:
+            high = mid
+    bigint midpoint = (bigint(2) * low + bigint(1)) ** degree * bottom
+    bigint scaled = (bigint(2) ** degree) * top
+    if scaled > midpoint or (scaled == midpoint and low % bigint(2) != bigint(0)):
+        low = low + bigint(1)
+    if low == __dec_pow10(28):
+        low = low // bigint(10)
+        exp = exp + 1
+    return __dec_make(low, exp)
 
 
 def __dec_check_mode(str mode):
