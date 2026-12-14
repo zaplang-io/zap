@@ -3,6 +3,7 @@
 # Strategy: bin-packed (no symbol rename).
 
 import decimal
+import fractions
 import json
 import datetime
 import time
@@ -854,6 +855,11 @@ def c2_main():
         f"{amount_format:.2f}",
         f"{decimal.Decimal('1234567.891'):,.2F}",
         f"{amount_format:.2n}",
+    )
+    print(
+        "inline prelude formats",
+        f"{decimal.Decimal(2):.1f}",
+        f"{fractions.Fraction(1, 2)}",
     )
     print(
         "decimal exact formats",

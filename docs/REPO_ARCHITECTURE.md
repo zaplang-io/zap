@@ -59,6 +59,11 @@ build/test on any host. Only `zapc_codegen` needs LLVM.
   `check` ([sema/lib.rs:92](../crates/sema/src/lib.rs)),
   `lower_module` ([ir/lower.rs:404](../crates/ir/src/lower.rs)); `mono` runs at
   the top of `lower_module`.
+- The module linker retains stdlib imports for alias resolution and prelude
+  discovery. This also covers a module used only in an f-string replacement
+  field, which sema and lowering parse from the literal's contents (#2445).
+  The REPL re-emits each item from a grouped import as a complete declaration
+  when it compiles a later entry.
 - Backend entry points: the `Backend` trait and
   `build_executable` ([codegen/lib.rs](../crates/codegen/src/lib.rs)); `jit.rs`
   provides an in-process JIT (used by the REPL/playground). `compile_object`

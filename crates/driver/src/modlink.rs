@@ -684,29 +684,13 @@ impl<'t> Loader<'t> {
                 diags: &mut rw_diags,
             };
             for item in &m.ast.items {
-                // Zap `import` statements are consumed by the linker and do not
-                // survive into the merged module. `import python` is kept so
-                // sema still binds its aliases (D-0012/D-0028); stdlib
-                // `import <name>` is also a Zap `Import::Module` and is dropped
-                // (stdlib member access resolves by the literal base name, so
-                // the import line is not load-bearing — I#70/I#121).
-                //
-                // EXCEPTIONS — two kinds of stdlib `Import::Module` survive so
-                // sema can build the receiver-name → canonical-module-name map
-                // (lowering skips either like any import — it emits no code):
-                //   * an `arch.x86_64` / `arch.aarch64` intrinsics import (I#139
-                //     Tier 2, D-0199): its alias is the receiver a call
-                //     dispatches on (`x86.crc32c_u64`), with no literal module
-                //     name to fall back on;
-                //   * an *aliased* stdlib import (`import datetime as dt`,
-                //     #2078): the alias binds the module just like the literal
-                //     name does, so it must reach sema. A *bare* stdlib import
-                //     stays dropped (the literal name already resolves), as does
-                //     every non-stdlib Zap import (consumed by the linker).
-                if let Item::Import(Import::Module { path, alias, .. }) = item {
+                // The linker consumes imports of user modules. Keep Python,
+                // architecture and stdlib imports for alias resolution. Bare
+                // stdlib imports also drive prelude discovery when a module's
+                // only use is inside an f-string field (#2445).
+                if let Item::Import(Import::Module { path, .. }) = item {
                     let is_arch = zapc_syntax::arch::arch_submodule(path).is_some();
-                    let is_aliased_stdlib = alias.is_some() && zapc_sema::is_builtin_module(path);
-                    if !is_arch && !is_aliased_stdlib {
+                    if !is_arch && !zapc_sema::is_builtin_module(path) {
                         continue;
                     }
                 }

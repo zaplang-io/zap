@@ -7513,9 +7513,8 @@ impl Checker {
             .collect();
         // Stdlib import aliases (#2078): a non-arch `import <stdlib> as <alias>`
         // binds `<alias>` to the module, so `<alias>.member` dispatches to the
-        // canonical module name. Only aliased stdlib imports survive the linker
-        // (D-0081), and the arch family is handled by `arch_imports` above, so it
-        // is excluded here to avoid a redundant entry.
+        // canonical module name. Bare imports also survive the linker for
+        // prelude discovery (#2445). `arch_imports` handles the arch family.
         self.module_aliases.clear();
         for item in &module.items {
             if let Item::Import(Import::Module {

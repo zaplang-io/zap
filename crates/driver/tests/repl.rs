@@ -32,6 +32,19 @@ fn repl(script: &str) -> (String, String, i32) {
 }
 
 #[test]
+fn stdlib_imports_persist_for_inline_fstring_calls() {
+    let script = concat!(
+        "import (decimal as dec, fractions)\n",
+        "print(f\"{dec.Decimal(2):.1f}\")\n",
+        "print(f\"{fractions.Fraction(1, 2)}\")\n",
+    );
+    let (stdout, stderr, code) = repl(script);
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stderr.contains("error["), "{stderr}");
+    assert_eq!(stdout, "2.0\n1/2\n");
+}
+
+#[test]
 fn define_a_value_and_use_it_next_line() {
     let (stdout, _stderr, code) = repl("auto x = 41\nx + 1\n");
     assert_eq!(code, 0);

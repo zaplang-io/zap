@@ -2300,7 +2300,9 @@ visibility is already Stable).
   `build_executable` path. AOT stays a single LLVM module, so the [[D-0080]]
   JIT internal-linkage behavior (REPL MCJIT only) is not involved and
   monomorphized generics keep working. Separate-object linking is rejected for
-  v1 (would commit a cross-object symbol ABI).
+  v1 (would commit a cross-object symbol ABI). The merged AST keeps built-in
+  imports for alias resolution and prelude discovery, including for stdlib calls
+  that occur only inside f-string fields (#2445).
 - **Staging.** Stage A = intra-project local modules (closes the #283 repro);
   Stage B = cross-package dependency imports via `zenv` (reuses Stage A; most
   coupled to D-0052/D-0027). No IR-schema or runtime-ABI boundary is touched; no
