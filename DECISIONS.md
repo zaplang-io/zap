@@ -39,7 +39,7 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 
 | Governing (newer) | What it changes | Affected (older) |
 |---|---|---|
-| [#1849](decisions/stdlib/1849-decimal-parity.md) | Finite Decimal compatibility, exact integer promotion, immutable keys and bounded alignment | [#981](decisions/stdlib/981-decimal-exact-base10.md) |
+| [#1849](decisions/stdlib/1849-decimal-parity.md) | Decimal compatibility, exact integer promotion, immutable keys, bounded alignment and special values | [#981](decisions/stdlib/981-decimal-exact-base10.md) |
 | [#1814](decisions/stdlib/1814-random-parity.md) | Python-style random calls and instances, typed PCG64 overloads, and value-safe selection | D-0056, D-0133, D-0189 |
 | [#1881](decisions/stdlib/1881-time-parity.md) | Time clocks, sleep validation, durations, and calendar parity | D-0056 |
 | [#1897](decisions/stdlib/1897-logging-parity.md) | Typed logging, logger hierarchy, handlers, records, and configuration | D-0056 |

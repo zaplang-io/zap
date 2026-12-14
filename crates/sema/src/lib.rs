@@ -9244,7 +9244,7 @@ impl Checker {
     }
 
     fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
-        if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
+        if matches!(field, "coeff" | "exp" | "special" | "negative") && self.is_decimal(ty) {
             self.error(
                 ErrorCode::ZAP4001,
                 format!("Decimal.{field} is read-only"),

@@ -3635,8 +3635,9 @@ __attribute__((noinline)) static uint64_t zap_key_hash(int64_t key, int keykind,
 
 static int zap_key_eq(int64_t a, int64_t b, int keykind, void *eqfn) {
     if (keykind == KEY_FN) {
-        /* User struct key: compare via the type's __eq__ (D-0047). */
-        return ((ZapEqFn)eqfn)((void *)(intptr_t)a, (void *)(intptr_t)b) ? 1 : 0;
+        /* Identical objects are the same collection key even when their value
+         * comparison is false, as for a quiet Decimal NaN. */
+        return a == b || ((ZapEqFn)eqfn)((void *)(intptr_t)a, (void *)(intptr_t)b);
     }
     if (keykind != KEY_STR) {
         return a == b;

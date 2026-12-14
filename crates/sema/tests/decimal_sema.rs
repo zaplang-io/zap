@@ -295,6 +295,8 @@ fn decimal_is_hashable_but_its_representation_is_read_only() {
         "d.coeff = bigint(9)",
         "d.exp = 3",
         "d.exp += 1",
+        "d.negative = True",
+        "setattr(d, \"special\", \"NaN\")",
         "setattr(d, \"exp\", 1)",
         "d.exp = d.exp = 0",
     ] {
@@ -315,7 +317,7 @@ fn rounding_constants_are_strings_and_unknown_constants_fail() {
     ok("import decimal as dec\ndef choose() -> str:\n    return dec.ROUND_HALF_EVEN\n");
     code(
         "import decimal\ndef f():\n    print(decimal.ROUND_UNKNOWN)\n",
-        "ZAP3001",
+        "ZAP3003",
     );
 }
 

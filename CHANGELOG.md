@@ -30,7 +30,8 @@ attributes, shared buffered input, explicit flushing, and the optional and
 text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.
 
 The Decimal follow-up adds exact numeric formatting, including grouped fixed
-point and percent output (#1860).
+point and percent output (#1860), rounded mathematical methods (#1861),
+and quiet and signaling NaN, infinities, and signed zero (#1865).
 
 The Decimal parity update (#1849) adds exact integer interoperability, checked
 exponents and precision, immutable dictionary and set keys, rounding conversions,

@@ -259,7 +259,8 @@ See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
 ### Exact decimal arithmetic
 
-Use the immutable `Decimal` type for base-10 amounts and calculations.
+Use the immutable `Decimal` type for exact base-10 amounts and calculations.
+Decimal supports signed zero, infinities, and quiet and signaling NaN.
 
 ```zap
 import decimal

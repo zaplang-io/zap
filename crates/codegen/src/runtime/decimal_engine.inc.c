@@ -158,6 +158,11 @@ static void zap_decimal_dispatch(const char *op, mpd_t *result, const mpd_t *a,
     };
     static const struct { const char *name; ZapDecimalBinary fn; } binary[] = {
         {"scaleb", mpd_qscaleb},
+        {"add", mpd_qadd}, {"subtract", mpd_qsub}, {"multiply", mpd_qmul},
+        {"divide", mpd_qdiv}, {"divide_int", mpd_qdivint}, {"remainder", mpd_qrem},
+        {"remainder_near", mpd_qrem_near}, {"power", mpd_qpow}, {"quantize", mpd_qquantize},
+        {"min", mpd_qmin}, {"max", mpd_qmax}, {"min_mag", mpd_qmin_mag}, {"max_mag", mpd_qmax_mag},
+
     };
     for (size_t i = 0; i < sizeof(transcendental) / sizeof(*transcendental); ++i) {
         if (!strcmp(op, transcendental[i].name)) {
@@ -172,6 +177,14 @@ static void zap_decimal_dispatch(const char *op, mpd_t *result, const mpd_t *a,
         }
     }
     if (!strcmp(op, "logb")) mpd_qlogb(result, a, ctx, status);
+    else if (!strcmp(op, "plus")) mpd_qplus(result, a, ctx, status);
+    else if (!strcmp(op, "minus")) mpd_qminus(result, a, ctx, status);
+    else if (!strcmp(op, "abs")) mpd_qabs(result, a, ctx, status);
+    else if (!strcmp(op, "normalize")) mpd_qreduce(result, a, ctx, status);
+    else if (!strcmp(op, "integral")) mpd_qround_to_int(result, a, ctx, status);
+    else if (b && !strcmp(op, "compare")) mpd_qcompare(result, a, b, ctx, status);
+    else if (b && !strcmp(op, "compare_total")) mpd_compare_total(result, a, b);
+
     else if (b && c && !strcmp(op, "fma")) mpd_qfma(result, a, b, c, ctx, status);
     else *status |= MPD_Invalid_operation;
 }
@@ -199,6 +212,11 @@ void *zap_decimal_eval(void *operation, void *first, void *second, void *third,
         ctx.emin = -1000000000;
         ctx.round = mode;
         ctx.allcr = 1;
+        if (b && mpd_isinfinite(b) && !mpd_isspecial(a) && !strcmp(op, "divide")) {
+            /* Python's default preferred exponent for a finite value over
+             * Infinity is Etiny. Keep that scale for this special operation. */
+            ctx.emin = -999999;
+        }
         zap_decimal_dispatch(op, result, a, b, c, &ctx, &status);
         if (!(status & MPD_Traps)) output = mpd_to_sci(result, 1);
     }

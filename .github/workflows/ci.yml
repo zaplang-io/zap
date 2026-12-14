@@ -915,6 +915,20 @@ jobs:
           g++ fft_runtime.o fft_backend.o -o zapfft_test.exe
           ./zapfft_test.exe
 
+      - name: Run the Decimal runtime contract
+        shell: msys2 {0}
+        run: |
+          set -eux
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/runtime"
+          cp crates/codegen/src/runtime/decimal_engine.inc.c "$scratch/runtime/"
+          cp -R third_party/mpdecimal "$scratch/"
+          # Use the same optimization level as the exception harness above.
+          gcc -std=c11 -O0 -I"$scratch" \
+            crates/codegen/tests/zapdecimal_test.c -lm -o "$scratch/zapdecimal_test.exe"
+          "$scratch/zapdecimal_test.exe"
+
       - name: Run the heap runtime contract
         shell: msys2 {0}
         run: |

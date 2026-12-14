@@ -3,6 +3,7 @@
 # Strategy: bin-packed (no symbol rename).
 
 import decimal
+import json
 import datetime
 import time
 import fs
@@ -439,7 +440,7 @@ def c2_main():
         decimal.Decimal("\t 1_000.5\n"),
         decimal.Decimal("\u00a0+_12e_+0_1\u3000"),
     )
-    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity"]:
+    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity42"]:
         try:
             print(decimal.Decimal(literal))
         except ValueError:
@@ -464,7 +465,7 @@ def c2_main():
     auto written_negative_zero = decimal.Decimal("-0E+3")
     auto divided_negative_zero = decimal.Decimal("-0.00") / decimal.Decimal(2)
     print(
-        "decimal unsigned zero",
+        "decimal signed zero",
         str(written_negative_zero),
         str(divided_negative_zero),
         written_negative_zero.is_signed(),
@@ -571,7 +572,8 @@ def c2_main():
         decimal.Decimal("0.00") ** decimal.Decimal(2),
         decimal.Decimal("0E+5") ** decimal.Decimal("0.5"),
     )
-    for op in ["//", "%", "divmod", "near", "negative power", "zero power", "fractional power"]:
+    print("decimal zero negative power", decimal.Decimal(0) ** decimal.Decimal(-1))
+    for op in ["//", "%", "divmod", "near", "zero power", "fractional power"]:
         try:
             auto one = decimal.Decimal(1)
             auto z = decimal.Decimal(0)
@@ -583,8 +585,6 @@ def c2_main():
                 print(divmod(one, z))
             elif op == "near":
                 print(one.remainder_near(z))
-            elif op == "negative power":
-                print(z ** (-one))
             elif op == "zero power":
                 print(z ** z)
             else:
@@ -929,6 +929,125 @@ def c2_main():
                 print(two.sqrt(rounding="invalid"))
         except ValueError:
             print("caught decimal math", op)
+
+    auto nan = decimal.Decimal("-nAn00042")
+    auto snan = decimal.Decimal("sNaN007")
+    auto inf = decimal.Decimal("+Inf")
+    auto neginf = decimal.Decimal("-iNfInItY")
+    auto negzero = decimal.Decimal("-0.00")
+    auto zerod = decimal.Decimal("0.0")
+    print(
+        "decimal special values",
+        nan,
+        snan,
+        inf,
+        neginf,
+        decimal.from_float(math.inf),
+        decimal.from_float(math.nan),
+    )
+    print(
+        "decimal classification",
+        nan.is_qnan(),
+        nan.is_nan(),
+        snan.is_snan(),
+        snan.is_finite(),
+        inf.is_infinite(),
+        neginf.is_signed(),
+        negzero.is_zero(),
+        bool(nan),
+        bool(inf),
+    )
+    print(
+        "decimal zero signs",
+        negzero + negzero,
+        negzero + zerod,
+        negzero * decimal.Decimal(2),
+        negzero / decimal.Decimal(-2),
+        negzero.normalize(),
+        negzero.as_tuple(),
+    )
+    print(
+        "decimal zero copies",
+        zerod.copy_negate(),
+        negzero.copy_abs(),
+        zerod.copy_sign(neginf),
+        negzero.sqrt(),
+        decimal.Decimal("-0.01").quantize(exp=decimal.Decimal(1)),
+    )
+    print(
+        "decimal special arithmetic",
+        inf + two,
+        neginf - two,
+        inf * -two,
+        two / inf,
+        two // inf,
+        two % inf,
+        neginf.exp(),
+        zerod.ln(),
+    )
+    print(
+        "decimal special ordering",
+        nan == nan,
+        nan != nan,
+        neginf < two,
+        inf > two,
+        negzero == zerod,
+        negzero.compare_total(zerod),
+        nan.compare(two),
+        two.max(nan),
+    )
+    print(
+        "decimal special formatting",
+        f"{inf:+8F}",
+        f"{nan:>8f}",
+        repr(snan),
+        neginf.to_eng_string(),
+    )
+    print(
+        "decimal special scale",
+        inf.same_quantum(neginf),
+        nan.same_quantum(snan),
+        zerod.same_quantum(inf),
+    )
+    dict[Decimal, int64] nan_keys = {nan: 23}
+    print(
+        "decimal quiet NaN keys",
+        nan_keys[nan],
+        decimal.Decimal("-NaN42") in nan_keys,
+    )
+
+    for op in ["signaling arithmetic", "signaling equality", "unordered comparison", "infinite difference", "infinite product", "zero over zero", "invalid quantize", "nonfinite tuple", "nonfinite JSON"]:
+        try:
+            if op == "signaling arithmetic":
+                print(snan + two)
+            elif op == "signaling equality":
+                print(snan == nan)
+            elif op == "unordered comparison":
+                print(nan < two)
+            elif op == "infinite difference":
+                print(inf - inf)
+            elif op == "infinite product":
+                print(inf * zerod)
+            elif op == "zero over zero":
+                print(zerod / negzero)
+            elif op == "invalid quantize":
+                print(inf.quantize(exp=decimal.Decimal(1)))
+            elif op == "nonfinite tuple":
+                print(nan.as_tuple())
+            else:
+                print(json.dumps(JsonValue.Decimal(inf)))
+        except ValueError:
+            print("caught decimal special", op)
+
+    try:
+        print(int(inf))
+    except OverflowError:
+        print("caught infinite integer conversion")
+
+    try:
+        print(snan.__hash__())
+    except TypeError:
+        print("caught signaling NaN hash")
 
 def decimal_sort_key(str value) -> Decimal:
     return decimal.Decimal(value)

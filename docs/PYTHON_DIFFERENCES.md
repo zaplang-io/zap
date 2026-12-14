@@ -552,7 +552,7 @@ variate on every call. `SystemRandom` uses the OS CSPRNG and raises `RuntimeErro
 
 ### `decimal.Decimal` (#981, #1849)
 
-Finite Decimal values use an exact bigint coefficient and are immutable.
+Decimal values are immutable. Finite values use an exact bigint coefficient.
 Signed, unsigned and arbitrary-precision integers mix exactly with Decimal.
 The constructor takes zero or one argument and accepts Decimal and integer
 values, plus text with surrounding whitespace and ignored underscores.
@@ -565,11 +565,12 @@ values, plus text with surrounding whitespace and ignored underscores.
   rounding tag. The eight `decimal.ROUND_*` constants contain their existing string tags. `round` uses
   half-even. `to_integral_exact` uses the same rounding as
   `to_integral_value` because Zap has no context flags or traps.
-- **Finite values and unsigned zero.** Parsing an infinity or NaN, passing an
-  unknown rounding tag raises `ValueError`. A zero divisor raises
-  `ZeroDivisionError`. Zero is false
-  and preserves the preferred exponent when divided. Its sign is always
-  unsigned, including under `copy_sign`.
+- **Special values.** Decimal recognizes NaN, signaling NaN, infinities, and
+  signed zero. The sign of a zero and its exponent are available through
+  formatting and `as_tuple()`. Invalid operations raise `ValueError` and
+  division-by-zero signals raise `ZeroDivisionError`. Nonfinite `as_tuple()`
+  raises `ValueError` because its exponent slot is statically `int64`.
+  JSON serialization rejects nonfinite Decimal numbers.
 - **Resource limits.** The stored exponent range is −1,000,000,000 through
   1,000,000,000. Alignment that materializes a power of ten is limited to
   10,000 decimal places and division precision to 1 through 10,000. Out-of-range
@@ -588,7 +589,7 @@ values, plus text with surrounding whitespace and ignored underscores.
   returns a plain `(int64, tuple[int64], int64)` carrying sign, digits and
   exponent. Zap uses ordinary constructor call syntax.
 
-See the [finite Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
+See the [Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
 
 ### `fractions.Fraction` (#982)
 

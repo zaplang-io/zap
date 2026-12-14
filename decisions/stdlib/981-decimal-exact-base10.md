@@ -11,7 +11,7 @@ superseded-by:
 
 # stdlib `decimal` — exact base-10 `Decimal`, software over `bigint`
 
-**Status:** Locked. The [finite Decimal parity decision](1849-decimal-parity.md) extends this API and records current numeric limits.
+**Status:** Locked. The [finite Decimal parity decision](1849-decimal-parity.md) extends this API and records current numeric limits. #1865 supersedes the original finite-only representation.
 
 ## Decision
 

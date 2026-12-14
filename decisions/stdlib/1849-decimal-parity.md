@@ -1,5 +1,5 @@
 ---
-title: Finite Decimal compatibility and numeric bounds
+title: Decimal compatibility and numeric bounds
 status: Locked
 issue: 1849
 date: 2026-12-14
@@ -8,11 +8,11 @@ supersedes:
 superseded-by:
 ---
 
-# Finite Decimal compatibility and numeric bounds
+# Decimal compatibility and numeric bounds
 
 [The original Decimal decision](981-decimal-exact-base10.md) establishes exact
-base-10 values, explicit rounding, and the finite-only model. The parity work
-extends the API in that model.
+base-10 values and explicit rounding. #1865 extends the representation to
+special values and signed zero.
 
 ## Construction and representation
 
@@ -61,8 +61,8 @@ integral powers use the division defaults for the reciprocal. Fractional powers
 use an exact rational comparison for half-even rounding to 28 significant
 digits. The absolute exponent numerator is limited to 10,000 and the reduced
 denominator to 256. The coefficient and alignment limits bound intermediates.
-Zero to a nonpositive power and a negative base to a fractional power raise
-`ValueError`.
+Zero to the zero power and a negative finite base to a fractional power raise
+`ValueError`. Zero to a negative power follows Decimal infinity semantics.
 
 A zero divisor raises `ZeroDivisionError` (#1863). Invalid input and rounding
 tags continue to raise `ValueError`. The eight `decimal.ROUND_*` constants are
@@ -84,14 +84,13 @@ to the same result. Domain errors are catchable, and precision remains bounded.
 `quantize(exp, rounding=…)` uses the exemplar's exponent. The parameter is named
 `exp` for Python compatibility. The earlier `exemplar=` spelling remains available. `to_integral_value`, `to_integral` and
 `to_integral_exact` preserve nonnegative exponents. All three use the same
-rounding, with half-even by default. The finite model has no context flags.
+rounding, with half-even by default. The API has no context flags.
 `compare` and `compare_signal` return a Decimal −1, 0 or 1.
 `compare_total` and `compare_total_mag` additionally order equal values by
 representation. `min`, `max`, `min_mag`, `max_mag` and `same_quantum` use
 these numeric or representation rules.
 
-`copy_abs`, `copy_negate` and `copy_sign` preserve the scale. All zero values
-are unsigned and false. `canonical` and `conjugate` return the same value.
+`copy_abs`, `copy_negate` and `copy_sign` preserve the scale. Both signs of zero are false. `canonical` and `conjugate` return the same value.
 `radix` returns `Decimal(10)`.
 
 `int(d)` and `d.to_bigint()` truncate exactly into a `bigint`. `d.to_int()`
@@ -102,3 +101,27 @@ decimal digits to binary64. `round(d)` returns a half-even bigint, and
 Decimal constructors and methods keep the supplied parameter names available
 as keywords through the module seam and ordinary method binding. Built-in
 conversions and operators retain their positional conventions.
+
+## Special values and signed zero
+
+The constructor accepts `NaN`, `sNaN`, `Infinity` (or `inf`), and negative zero.
+Special names are case insensitive. A NaN can carry an ASCII-digit payload,
+and leading zeros are removed from the payload. The sign of zero is preserved
+when parsing and when an operation produces a signed zero.
+
+Quiet NaNs propagate through arithmetic, compare unequal, and are unordered.
+Signaling NaNs raise `ValueError` when used in a signaling operation and
+`TypeError` when hashed. Decimal's total ordering provides an order for NaNs
+and distinguishes the signs of zero. Ordinary equality and hashing consider
+the two signs of zero equal. A quiet NaN compares unequal even to itself.
+Dictionaries and sets can still recognize the identical object.
+
+Infinities participate in comparisons and arithmetic with the default
+General Decimal Arithmetic error rules. Zap reports invalid operations as
+`ValueError` and division-by-zero signals as `ZeroDivisionError`. Conversion
+of infinity to an integer raises `OverflowError`. The existing `exponent()`
+and `as_tuple()` return types require integral exponents and raise `ValueError`
+for nonfinite operands. JSON rejects a nonfinite Decimal number.
+
+The portable [libmpdec engine](../../third_party/mpdecimal/README.md) handles
+special arithmetic, numeric formatting, and rounded mathematical methods.
