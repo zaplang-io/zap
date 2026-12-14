@@ -68,7 +68,10 @@ impl FnLower<'_> {
 }
 
 fn is_integer(ty: Ty) -> bool {
-    matches!(ty, Ty::Bigint | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64)
+    matches!(
+        ty,
+        Ty::Bigint | Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64
+    )
 }
 
 fn lower(
@@ -90,9 +93,7 @@ fn lower(
     };
     let result = match ty {
         Ty::Struct(id) if id == sid && method == "Decimal" => value,
-        ty if is_integer(ty) => {
-            lowerer.decimal_from_integer(value, ty, sid)
-        }
+        ty if is_integer(ty) => lowerer.decimal_from_integer(value, ty, sid),
         Ty::Ptr if method == "Decimal" => {
             let dest = lowerer.new_value(result_ty);
             lowerer.throwing_call(Some(dest), "__decimal_parse", vec![value]);

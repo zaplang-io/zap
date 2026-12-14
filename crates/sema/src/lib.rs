@@ -9243,7 +9243,11 @@ impl Checker {
 
     fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
         if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
-            self.error(ErrorCode::ZAP4001, format!("Decimal.{field} is read-only"), span);
+            self.error(
+                ErrorCode::ZAP4001,
+                format!("Decimal.{field} is read-only"),
+                span,
+            );
             true
         } else {
             false
@@ -11449,8 +11453,7 @@ impl Checker {
     }
 
     fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
-        if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r))
-        {
+        if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r)) {
             Some(Ty::Named("Decimal".to_string()))
         } else {
             None
@@ -12516,7 +12519,8 @@ impl Checker {
                         .map(|s| (*s).to_string())
                         .or_else(|| self.module_aliases.get(tyname).cloned())
                         .unwrap_or_else(|| tyname.clone());
-                    let module_name = if tyname == "Decimal" && name == "from_float"
+                    let module_name = if tyname == "Decimal"
+                        && name == "from_float"
                         && self.sigs.contains_key("__decimal_from_int")
                     {
                         "decimal".to_string()
@@ -13711,7 +13715,10 @@ impl Checker {
                             if !nt.is_int() && nt != Ty::Unknown {
                                 self.error(
                                     ErrorCode::ZAP4024,
-                                    format!("round() ndigits must be an integer, got {}", nt.display()),
+                                    format!(
+                                        "round() ndigits must be an integer, got {}",
+                                        nt.display()
+                                    ),
                                     expr_span(&a.value),
                                 );
                             }
@@ -16284,7 +16291,11 @@ impl Checker {
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
                             if fname == "Decimal" && info.is_prelude && !self.in_internal_fn {
-                                self.error(ErrorCode::ZAP4025, "construct Decimal with decimal.Decimal()", span);
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    "construct Decimal with decimal.Decimal()",
+                                    span,
+                                );
                                 for arg in args {
                                     self.infer(&arg.value);
                                 }
@@ -16736,8 +16747,13 @@ impl Checker {
                     let aspan = expr_span(&a.value);
                     match &a.name {
                         Some(n) => {
+                            let n = if name == "quantize" && self.is_decimal(&bt) {
+                                zapc_syntax::seam_sigs::decimal_quantize_keyword(n)
+                            } else {
+                                n
+                            };
                             self.check_keyword_arg(&sig, &key, n, &at, aspan);
-                            keyword_tys.push((n.clone(), at, aspan));
+                            keyword_tys.push((n.to_string(), at, aspan));
                         }
                         None => {
                             if let Some(p) = sig.params.get(pidx + 1) {

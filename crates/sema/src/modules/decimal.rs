@@ -26,8 +26,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "from_float" => (1, 1),
         _ => return None,
     };
-    if args.len() < min || args.len() > max {
-        let arity = if min == 0 { "zero or one argument" } else { "one argument" };
+    if !(min..=max).contains(&args.len()) {
+        let arity = if min == 0 {
+            "zero or one argument"
+        } else {
+            "one argument"
+        };
         checker.error(
             ErrorCode::ZAP4025,
             format!("decimal.{method} takes {arity}, found {}", args.len()),

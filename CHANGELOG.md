@@ -25,6 +25,11 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
+The Decimal parity update (#1849) adds exact integer interoperability, checked
+exponents and precision, immutable dictionary and set keys, rounding conversions,
+and finite arithmetic, representation and sign methods. Bigint parsing rejects
+digitless text (#2428), and bigint exponentiation avoids unused squaring (#2429).
+
 The gzip parity updates (#2091) add streamed binary and UTF-8 file access,
 borrowed file objects, concatenated members, typed errors, and portable
 compression headers. Gzip and zlib accept bytearrays and byte views and process

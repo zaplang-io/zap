@@ -232,6 +232,13 @@ frequency bins and shifts. `zapfft.cpp` links as an optional native object
 and passes the contiguous buffers to vendored PocketFFT.
 [FFT parity decision](../decisions/stdlib/2141-fft-parity.md).
 
+Decimal arithmetic and representation live in the syntax prelude. The sema and
+lowering facets agree on the input forms, and mixed integer operators convert
+the integer to a `bigint` coefficient with zero exponent. Keys use value equality
+and a scale-independent hash. The existing bigint runtime supplies arithmetic,
+so this surface requires no platform-specific decimal library.
+[Decimal parity decision](../decisions/stdlib/1849-decimal-parity.md).
+
 The random seam selects its Python-style or NumPy signature before binding
 keywords. Its nominal handles carry GC-owned, pointer-free runtime state.
 `runtime/random_python.inc.c` implements xoshiro256** and OS-backed draws,

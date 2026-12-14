@@ -550,46 +550,41 @@ alongside `a=`. `randint` and `randrange` return signed `int64` and
 variate on every call. `SystemRandom` uses the OS CSPRNG and raises `RuntimeError` for state operations.
 [Random parity decision](../decisions/stdlib/1814-random-parity.md).
 
-### `decimal.Decimal` (#981, #981)
+### `decimal.Decimal` (#981, #1849)
 
-Zap's exact base-10 `Decimal` matches CPython's `decimal` for parsing,
-`str()` formatting (the General Decimal Arithmetic *to-scientific-string* rules),
-exact `+ - *`, division rounded to a precision, `quantize`, comparisons and the
-eight rounding modes (verified against CPython across a large battery). It
-deliberately differs in a few places:
+Finite Decimal values use an exact bigint coefficient and are immutable.
+Signed, unsigned and arbitrary-precision integers mix exactly with Decimal.
+The constructor takes zero or one argument and accepts Decimal and integer
+values, plus text with surrounding whitespace and ignored underscores.
 
-- **No global/thread-local context.** CPython keeps a mutable `getcontext()`
-  precision + rounding that `+ - *` *and* `/` consult. Zap has none: `+ - *` are
-  **always exact** (so `Decimal("1e30") + Decimal("1")` keeps every digit, where
-  CPython rounds to the context's 28), and the only operations that round —
-  `/` / `div` and `quantize` — take the precision/rounding **per call**
-  (`a.div(b, prec=28, rounding="ROUND_HALF_EVEN")`; the `/` operator uses those
-  same defaults). This removes hidden, concurrency-unsafe state.
-- **Rounding modes are string tags**, e.g. `rounding="ROUND_HALF_EVEN"`. The tag
-  *values* equal CPython's `decimal.ROUND_*` constant values, so the call reads
-  almost identically; Zap does not (yet) export named `ROUND_*` constants.
-- **No special values.** `Infinity` / `NaN` (and `sNaN`) are not modelled —
-  parsing one raises `ValueError`. Zap `Decimal` is finite-only.
-- **No signed zero.** A zero result is always unsigned: `Decimal("0") *
-  Decimal("-1")` is `0`, where CPython yields `-0`.
-- **Flat exception model.** CPython's `decimal.InvalidOperation` (malformed
-  literal, unknown rounding tag) and `decimal.DivisionByZero` both surface as
-  Zap's `ValueError` (these modules map errors onto the built-in hierarchy
-  rather than defining their own `@exception` family — the `statistics` /
-  `StatisticsError` precedent). Zap *does* support package-defined exception
-  families since #1278 (`@exception` / `@exception(Parent)`, a catch-family edge
-  only, not general subclassing); `decimal` deliberately stays flat.
-- **`quantize` never raises on precision.** CPython raises `InvalidOperation` if
-  the quantized result would exceed the context precision; with no context, Zap's
-  `quantize` always succeeds.
-- **`from_float` is shortest-round-trip, not exact-binary.** CPython's
-  `Decimal.from_float(0.1)` expands the full binary value
-  (`0.1000000000000000055…`); Zap's `decimal.from_float(0.1)` is `Decimal("0.1")`
-  (the float's shortest decimal string, matching Go's shopspring `NewFromFloat`).
-  Constructing a `Decimal` *directly* from a float is a compile error either way
-  — `from_float` is the explicit opt-in.
-- **No decimal literal.** There is no `1.50d` syntax; construct via
-  `decimal.Decimal("1.50")`. (A literal is a possible later grammar addition.)
+- **Explicit rounding.** `+ - *` are exact. Division takes `prec` and
+  `rounding` per call. `quantize(exp=…, rounding=…)` and integral methods take a
+  rounding tag. The eight `ROUND_*` names are passed as strings. `round` uses
+  half-even. `to_integral_exact` uses the same rounding as
+  `to_integral_value` because Zap has no context flags or traps.
+- **Finite values and unsigned zero.** Parsing an infinity or NaN, passing an
+  unknown rounding tag, or dividing by zero raises `ValueError`. Zero is false
+  and preserves the preferred exponent when divided. Its sign is always
+  unsigned, including under `copy_sign`.
+- **Resource limits.** The stored exponent range is −1,000,000,000 through
+  1,000,000,000. Alignment that materializes a power of ten is limited to
+  10,000 decimal places and division precision to 1 through 10,000. Out-of-range
+  inputs raise `ValueError`. Fractional powers round to 28 digits within the
+  bounds in the decision. Comparisons work across distant exponents without
+  expanding them.
+- **Conversions.** `Decimal.from_float(f)` and `decimal.from_float(f)` convert
+  binary float through its shortest round-trip string. Integer arguments to
+  either spelling stay exact. Passing a float to the main constructor is a
+  compile error. `int(d)` and one-argument `round(d)` return `bigint`.
+  `d.to_int()` returns `int64` and raises `OverflowError` on overflow.
+- **Static input types.** Decimal text accepts ASCII digits. Python's tuple and
+  bool constructor inputs are deferred. Mixed Decimal and binary-float
+  comparisons, including equality and inequality, are compile errors in either
+  operand order. `as_tuple`
+  returns a plain `(int64, tuple[int64], int64)` carrying sign, digits and
+  exponent. Zap uses ordinary constructor call syntax.
+
+See the [finite Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
 
 ### `fractions.Fraction` (#982)
 

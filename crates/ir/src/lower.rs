@@ -11786,7 +11786,8 @@ impl<'a> FnLower<'a> {
                         .map(|s| (*s).to_string())
                         .or_else(|| self.ctx.module_aliases.get(tyname).cloned())
                         .unwrap_or_else(|| tyname.clone());
-                    let module_name = if tyname == "Decimal" && name == "from_float"
+                    let module_name = if tyname == "Decimal"
+                        && name == "from_float"
                         && self.sigs.contains_key("__decimal_from_int")
                     {
                         "decimal".to_string()
@@ -12738,11 +12739,12 @@ impl<'a> FnLower<'a> {
                 }
                 let (l, lt) = self.expr(&args[0].value)?;
                 let (r, rt) = self.expr(&args[1].value)?;
-                let (l, lt, r, rt) = if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
-                    (l, Ty::Struct(sid), r, Ty::Struct(sid))
-                } else {
-                    (l, lt, r, rt)
-                };
+                let (l, lt, r, rt) =
+                    if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
+                        (l, Ty::Struct(sid), r, Ty::Struct(sid))
+                    } else {
+                        (l, lt, r, rt)
+                    };
                 // A struct left dispatches to its operator dunders (#2270):
                 // `divmod(a, b)` is `a.__divmod__(b)` when defined, otherwise the
                 // pair `(a.__floordiv__(b), a.__mod__(b))`. Must precede the
@@ -12850,7 +12852,11 @@ impl<'a> FnLower<'a> {
                     if let Some(arg) = args.get(1) {
                         let (digits, ty) = self.expr(&arg.value)?;
                         let digits = self.coerce(digits, ty, Ty::Bigint);
-                        return self.call_dunder(sid, "__round_places", vec![(v, vt), (digits, Ty::Bigint)]);
+                        return self.call_dunder(
+                            sid,
+                            "__round_places",
+                            vec![(v, vt), (digits, Ty::Bigint)],
+                        );
                     }
                     return self.call_dunder(sid, "__round__", vec![(v, vt)]);
                 }
@@ -13993,6 +13999,18 @@ impl<'a> FnLower<'a> {
                 );
             }
             let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
+            if name == "quantize"
+                && self.decimal_receiver(Ty::Struct(sid)).is_some()
+                && args.iter().any(|a| a.name.as_deref() == Some("exemplar"))
+            {
+                let mut normalized = args.to_vec();
+                for arg in &mut normalized {
+                    if let Some(name) = &mut arg.name {
+                        *name = zapc_syntax::seam_sigs::decimal_quantize_keyword(name).to_string();
+                    }
+                }
+                return self.call_resolved_method(recv, name, mangled, &normalized);
+            }
             self.call_resolved_method(recv, name, mangled, args)
         } else {
             // A function value produced by an arbitrary expression (I#163),

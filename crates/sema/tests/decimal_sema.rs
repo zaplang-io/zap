@@ -94,15 +94,21 @@ fn from_float_accepts_floats_and_integers_only() {
         &format!("{IMP}def f():\n    auto a = decimal.from_float(\"1.25\")\n"),
         "ZAP4024",
     );
-    ok(&format!("{IMP}def f() -> Decimal:\n    return decimal.from_float(1)\n"));
-    ok(&format!("{IMP}def f() -> Decimal:\n    return Decimal.from_float(f=bigint(12))\n"));
+    ok(&format!(
+        "{IMP}def f() -> Decimal:\n    return decimal.from_float(1)\n"
+    ));
+    ok(&format!(
+        "{IMP}def f() -> Decimal:\n    return Decimal.from_float(f=bigint(12))\n"
+    ));
 }
 
 // --- arity ----------------------------------------------------------------
 
 #[test]
 fn arity_is_enforced() {
-    ok(&format!("{IMP}def f() -> Decimal:\n    return decimal.Decimal()\n"));
+    ok(&format!(
+        "{IMP}def f() -> Decimal:\n    return decimal.Decimal()\n"
+    ));
     code(
         &format!("{IMP}def f():\n    auto a = decimal.Decimal(\"1\", \"2\")\n"),
         "ZAP4025",
@@ -176,28 +182,49 @@ fn list_of_decimals_totals() {
 
 #[test]
 fn constructor_accepts_all_exact_integer_types_and_decimal() {
-    for ty in ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "usize", "bigint", "Decimal"] {
-        ok(&format!("{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"));
+    for ty in [
+        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "usize",
+        "bigint", "Decimal",
+    ] {
+        ok(&format!(
+            "{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"
+        ));
     }
     for ty in ["bool", "char", "complex", "list[int64]"] {
-        code(&format!("{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"), "ZAP4024");
+        code(
+            &format!(
+                "{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"
+            ),
+            "ZAP4024",
+        );
     }
 }
 
 #[test]
 fn decimal_remaining_operators_have_decimal_results() {
     ok(&format!("{IMP}def f(Decimal a, Decimal b) -> Decimal:\n    a //= b\n    a %= b\n    a **= b\n    return +abs(a) + a.remainder_near(other=b)\n"));
-    ok(&format!("{IMP}def f(Decimal a, Decimal b) -> (Decimal, Decimal):\n    return divmod(a, b)\n"));
+    ok(&format!(
+        "{IMP}def f(Decimal a, Decimal b) -> (Decimal, Decimal):\n    return divmod(a, b)\n"
+    ));
     for op in ["//", "%", "**"] {
-        code(&format!("{IMP}def f(Decimal a):\n    auto bad = a {op} \"2\"\n"), "ZAP4071");
+        code(
+            &format!("{IMP}def f(Decimal a):\n    auto bad = a {op} \"2\"\n"),
+            "ZAP4071",
+        );
     }
 }
 
 #[test]
 fn integer_decimals_mix_without_general_coercion() {
-    for ty in ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "usize", "bigint"] {
-        for op in ["+", "-", "*", "/", "//", "%", "**", "==", "!=", "<", "<=", ">", ">="] {
-            ok(&format!("{IMP}def f(Decimal a, {ty} b):\n    print(a {op} b, b {op} a)\n"));
+    for ty in [
+        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "usize", "bigint",
+    ] {
+        for op in [
+            "+", "-", "*", "/", "//", "%", "**", "==", "!=", "<", "<=", ">", ">=",
+        ] {
+            ok(&format!(
+                "{IMP}def f(Decimal a, {ty} b):\n    print(a {op} b, b {op} a)\n"
+            ));
         }
         for op in ["+=", "-=", "*=", "/=", "//=", "%=", "**="] {
             ok(&format!("{IMP}def f(Decimal a, {ty} b):\n    a {op} b\n"));
@@ -205,35 +232,80 @@ fn integer_decimals_mix_without_general_coercion() {
     }
     for ty in ["float64", "str", "bool", "char"] {
         for op in ["+", "**", "<"] {
-            code(&format!("{IMP}def f(Decimal a, {ty} b):\n    print(a {op} b)\n"), "ZAP4071");
-            let e = errors(&format!("{IMP}def f(Decimal a, {ty} b):\n    print(b {op} a)\n"));
+            code(
+                &format!("{IMP}def f(Decimal a, {ty} b):\n    print(a {op} b)\n"),
+                "ZAP4071",
+            );
+            let e = errors(&format!(
+                "{IMP}def f(Decimal a, {ty} b):\n    print(b {op} a)\n"
+            ));
             assert!(!e.is_empty(), "{ty} {op} Decimal must be rejected");
         }
     }
-    code(&format!("{IMP}def f() -> Decimal:\n    return 1\n"), "ZAP6001");
+    code(
+        &format!("{IMP}def f() -> Decimal:\n    return 1\n"),
+        "ZAP4003",
+    );
+}
+
+#[test]
+fn decimal_equality_rejects_float_operands_in_either_order() {
+    for float in ["single", "double", "2.0"] {
+        for op in ["==", "!="] {
+            for (left, right) in [("d", float), (float, "d")] {
+                code(
+                    &format!(
+                        "{IMP}def f(Decimal d, float32 single, float64 double) -> bool:\n    return {left} {op} {right}\n"
+                    ),
+                    "ZAP4071",
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn decimal_conversion_builtin_types_and_rejections() {
     for (result, call) in [
-        ("bigint", "int(d)"), ("bigint", "round(d)"),
-        ("float64", "float(d)"), ("bool", "bool(d)"),
-        ("Decimal", "round(d, 2)"), ("Decimal", "round(d, uint64(2))"),
-        ("Decimal", "round(d, bigint(2))"), ("bigint", "d.to_bigint()"),
+        ("bigint", "int(d)"),
+        ("bigint", "round(d)"),
+        ("float64", "float(d)"),
+        ("bool", "bool(d)"),
+        ("Decimal", "round(d, 2)"),
+        ("Decimal", "round(d, uint64(2))"),
+        ("Decimal", "round(d, bigint(2))"),
+        ("bigint", "d.to_bigint()"),
     ] {
-        ok(&format!("{IMP}def f(Decimal d) -> {result}:\n    return {call}\n"));
+        ok(&format!(
+            "{IMP}def f(Decimal d) -> {result}:\n    return {call}\n"
+        ));
     }
     for call in ["int(d, 10)", "round(d, 1.0)", "round(d, True)"] {
-        code(&format!("{IMP}def f(Decimal d):\n    print({call})\n"), "ZAP4024");
+        code(
+            &format!("{IMP}def f(Decimal d):\n    print({call})\n"),
+            "ZAP4024",
+        );
     }
 }
 
 #[test]
 fn decimal_is_hashable_but_its_representation_is_read_only() {
     ok(&format!("{IMP}def f(Decimal d) -> int64:\n    dict[Decimal, int64] values = {{d: 1}}\n    set[Decimal] keys = {{d}}\n    return values[d] + len(keys)\n"));
-    for stmt in ["d.coeff = bigint(9)", "d.exp = 3", "d.exp += 1", "setattr(d, \"exp\", 1)", "d.exp = d.exp = 0"] {
+    for stmt in [
+        "d.coeff = bigint(9)",
+        "d.exp = 3",
+        "d.exp += 1",
+        "setattr(d, \"exp\", 1)",
+        "d.exp = d.exp = 0",
+    ] {
         code(&format!("{IMP}def f(Decimal d):\n    {stmt}\n"), "ZAP4001");
     }
-    code(&format!("{IMP}def f():\n    print(Decimal(coeff=bigint(5), exp=0))\n"), "ZAP4025");
-    code(&format!("{IMP}def f():\n    print(Decimal(bigint(5), 0))\n"), "ZAP4025");
+    code(
+        &format!("{IMP}def f():\n    print(Decimal(coeff=bigint(5), exp=0))\n"),
+        "ZAP4025",
+    );
+    code(
+        &format!("{IMP}def f():\n    print(Decimal(bigint(5), 0))\n"),
+        "ZAP4025",
+    );
 }
