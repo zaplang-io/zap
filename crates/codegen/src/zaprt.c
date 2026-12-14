@@ -2014,6 +2014,7 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
     uint32_t *limbs = (uint32_t *)calloc(cap, sizeof(uint32_t));
     if (!limbs) abort();
     uint32_t n = 0;
+    int saw_digit = 0;
     for (; i < len; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '_') continue;
@@ -2029,6 +2030,7 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
                             zap_str_new("invalid literal for bigint", 26));
             return NULL;
         }
+        saw_digit = 1;
         uint64_t carry = d;
         for (uint32_t j = 0; j < n; j++) {
             uint64_t x = (uint64_t)limbs[j] * radix + carry;
@@ -2036,6 +2038,12 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
             carry = x >> 32;
         }
         if (carry && n < cap) limbs[n++] = (uint32_t)carry;
+    }
+    if (!saw_digit) {
+        free(limbs);
+        const char message[] = "invalid literal for bigint";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(message, sizeof message - 1));
+        return NULL;
     }
     ZapBigInt *v = zap_big_make(sign, limbs, n);
     free(limbs);
@@ -2181,7 +2189,46 @@ static void zap_big_divmod_signed(const ZapBigInt*a,const ZapBigInt*b,ZapBigRaw*
 }
 void *zap_bigint_floordiv(void *ap,void *bp){const ZapBigInt*a=ap,*b=bp;ZapBigRaw q,r;int qs,rs;zap_big_divmod_signed(a,b,&q,&r,&qs,&rs);ZapBigInt*v=zap_big_make(qs,q.limb,q.n);free(q.limb);free(r.limb);return v;}
 void *zap_bigint_mod(void *ap,void *bp){const ZapBigInt*a=ap,*b=bp;ZapBigRaw q,r;int qs,rs;zap_big_divmod_signed(a,b,&q,&r,&qs,&rs);ZapBigInt*v=zap_big_make(rs,r.limb,r.n);free(q.limb);free(r.limb);return v;}
-void *zap_bigint_pow(void *bp,void *ep){const ZapBigInt*b=bp,*e=ep;if(e->sign<0){if(!b->sign)zap_panic(zap_str_new("zero cannot be raised to a negative power",41));if(b->n==1&&b->limb[0]==1)return zap_bigint_from_i64(b->sign<0&&(e->limb[0]&1)?-1:1);return zap_bigint_from_i64(b->sign<0&&(e->limb[0]&1)?-1:0);}ZapBigRaw acc={1,calloc(1,4)},base=zap_big_raw_copy(b);if(!acc.limb||!base.limb)abort();acc.limb[0]=1;for(uint32_t i=0;i<e->n;i++)for(uint32_t bit=0;bit<32;bit++){if((e->limb[i]>>bit)&1){ZapBigRaw m=zap_big_raw_mul(acc.limb,acc.n,base.limb,base.n);free(acc.limb);acc=m;}if(i+1<e->n||bit<31){ZapBigRaw m=zap_big_raw_mul(base.limb,base.n,base.limb,base.n);free(base.limb);base=m;}}ZapBigInt*v=zap_big_make(b->sign<0&&(e->n&&e->limb[0]&1)?-1:1,acc.limb,acc.n);free(acc.limb);free(base.limb);return v;}
+void *zap_bigint_pow(void *bp, void *ep) {
+    const ZapBigInt *b = bp;
+    const ZapBigInt *e = ep;
+    int negative = b->sign < 0 && e->n && (e->limb[0] & 1);
+    if (e->sign < 0) {
+        if (!b->sign) {
+            zap_panic(zap_str_new("zero cannot be raised to a negative power", 41));
+            return NULL;
+        }
+        if (b->n == 1 && b->limb[0] == 1) return zap_bigint_from_i64(negative ? -1 : 1);
+        return zap_bigint_from_i64(negative ? -1 : 0);
+    }
+    if (!e->sign) return zap_bigint_from_i64(1);
+    if (!b->sign || (b->n == 1 && b->limb[0] == 1)) {
+        return zap_bigint_from_i64(negative ? -1 : b->sign != 0);
+    }
+    ZapBigRaw acc = {1, calloc(1, sizeof(uint32_t))};
+    ZapBigRaw base = zap_big_raw_copy(b);
+    if (!acc.limb) abort();
+    acc.limb[0] = 1;
+    for (uint32_t i = 0; i < e->n; i++) {
+        uint32_t bits = e->limb[i];
+        for (uint32_t bit = 0; bit < 32; bit++) {
+            if (bits & 1) {
+                ZapBigRaw product = zap_big_raw_mul(acc.limb, acc.n, base.limb, base.n);
+                free(acc.limb);
+                acc = product;
+            }
+            bits >>= 1;
+            if (i + 1 == e->n && !bits) break;
+            ZapBigRaw squared = zap_big_raw_mul(base.limb, base.n, base.limb, base.n);
+            free(base.limb);
+            base = squared;
+        }
+    }
+    ZapBigInt *v = zap_big_make(negative ? -1 : 1, acc.limb, acc.n);
+    free(acc.limb);
+    free(base.limb);
+    return v;
+}
 int64_t zap_bigint_truthy(void*p){return ((ZapBigInt*)p)->sign!=0;}
 void *zap_bigint_to_str(void*p){const ZapBigInt*a=p;if(!a->sign)return zap_str_new("0",1);ZapBigRaw r=zap_big_raw_copy(a);uint32_t *chunks=(uint32_t*)calloc(r.n*2+1,4);if(!chunks)abort();uint32_t cn=0;while(r.n){uint64_t rem=0;for(uint32_t i=r.n;i;i--){uint64_t x=(rem<<32)|r.limb[i-1];r.limb[i-1]=(uint32_t)(x/1000000000u);rem=x%1000000000u;}zap_big_trim(&r);chunks[cn++]=(uint32_t)rem;}size_t cap=(size_t)cn*9+2;char*buf=(char*)malloc(cap);if(!buf)abort();size_t n=0;if(a->sign<0)buf[n++]='-';n+=(size_t)snprintf(buf+n,cap-n,"%u",chunks[cn-1]);for(uint32_t i=cn-1;i;i--)n+=(size_t)snprintf(buf+n,cap-n,"%09u",chunks[i-1]);void*s=zap_str_new(buf,(int64_t)n);free(buf);free(chunks);free(r.limb);return s;}
 

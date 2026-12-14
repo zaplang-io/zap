@@ -4179,7 +4179,43 @@ fn statistics_too_many_args_rejected() {
 fn decimal_constructor_keyword_binds() {
     assert_ok("import decimal\ndef f():\n    auto a = decimal.Decimal(value=\"1.50\")\n");
     assert_ok("import decimal\ndef f():\n    auto a = decimal.Decimal(value=42)\n");
+    assert_ok("import decimal\ndef f(Decimal x):\n    auto a = decimal.Decimal(value=x)\n");
+    assert_ok("import decimal\ndef f(uint64 x):\n    auto a = decimal.Decimal(value=x)\n");
+    assert_ok("import decimal\ndef f(bigint x):\n    auto a = Decimal.from_float(f=x)\n");
+
     assert_ok("import decimal\ndef f():\n    auto a = decimal.from_float(f=1.25)\n");
+}
+
+#[test]
+fn decimal_method_python_keywords_bind() {
+    assert_ok("import decimal\ndef f(Decimal a, Decimal b):\n    print(a.quantize(rounding=\"ROUND_DOWN\", exp=b), a.compare(other=b), a.copy_sign(other=b))\n");
+    assert_ok("import decimal\ndef f(Decimal a, Decimal b):\n    print(a.quantize(exemplar=b))\n");
+    assert_code(
+        "import decimal\ndef f(Decimal a, Decimal b):\n    print(a.quantize(exem=b))\n",
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn decimal_div_integral_and_extrema_bind_keywords() {
+    assert_ok(
+        "import decimal\ndef f(Decimal a, Decimal b):\n    print(a.div(rounding=\"ROUND_DOWN\", prec=5, other=b))\n    print(a.to_integral(rounding=\"ROUND_UP\"))\n    print(a.min(other=b), a.max(other=b))\n",
+    );
+    for (call, diagnostic) in [
+        ("a.div(b, precision=5)", "ZAP4023"),
+        ("a.to_integral(mode=\"ROUND_UP\")", "ZAP4023"),
+        ("a.min(value=b)", "ZAP4023"),
+        ("a.max(value=b)", "ZAP4023"),
+        ("a.div(b, prec=\"5\")", "ZAP4022"),
+        ("a.to_integral(rounding=1)", "ZAP4022"),
+        ("a.min(other=1)", "ZAP4022"),
+        ("a.max(other=1)", "ZAP4022"),
+    ] {
+        assert_code(
+            &format!("import decimal\ndef f(Decimal a, Decimal b):\n    print({call})\n"),
+            diagnostic,
+        );
+    }
 }
 
 #[test]

@@ -7340,6 +7340,11 @@ impl Checker {
         val_ty: &Ty,
         val_span: Span,
     ) -> Ty {
+        if sname == "Decimal"
+            && self.reject_decimal_field_store(&Ty::Named(sname.to_string()), field, name_span)
+        {
+            return Ty::Unit;
+        }
         if is_value {
             self.error(
                 ErrorCode::ZAP4097,
@@ -8326,7 +8331,7 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else if !self.reject_hash_property_store(target) {
+                } else if !self.reject_readonly_property_store(target) {
                     self.infer(target);
                 }
             }
@@ -9236,11 +9241,27 @@ impl Checker {
         }
     }
 
-    fn reject_hash_property_store(&mut self, target: &Expr) -> bool {
+    fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
+        if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!("Decimal.{field} is read-only"),
+                span,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reject_readonly_property_store(&mut self, target: &Expr) -> bool {
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
         let base_ty = self.infer(base);
+        if self.reject_decimal_field_store(&base_ty, name, *span) {
+            return true;
+        }
         if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&base_ty) {
             self.error(
                 ErrorCode::ZAP4001,
@@ -9261,7 +9282,7 @@ impl Checker {
     }
 
     fn check_builtin_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
-        if self.reject_hash_property_store(target) {
+        if self.reject_readonly_property_store(target) {
             return true;
         }
         let Expr::Attr { base, name, span } = target else {
@@ -11426,6 +11447,19 @@ impl Checker {
         }
     }
 
+    fn is_decimal(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name) if name == "Decimal")
+            && self.struct_info(ty).is_some_and(|s| s.is_prelude)
+    }
+
+    fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
+        if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r)) {
+            Some(Ty::Named("Decimal".to_string()))
+        } else {
+            None
+        }
+    }
+
     /// Check a binary operator with a user-struct operand (D-0047), returning the
     /// result type, or `None` to fall back to the built-in-type rules.
     fn check_struct_binop(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Option<Ty> {
@@ -11436,6 +11470,11 @@ impl Checker {
                 span,
             );
             return Some(Ty::Unknown);
+        }
+        if decimal_promotes_integer(op) {
+            if let Some(ty) = self.decimal_integer_pair(l, r) {
+                return self.check_struct_binop(op, &ty, &ty, span);
+            }
         }
         use BinOp::*;
         // `x in a` dispatches on the container (right operand). A struct that
@@ -12480,6 +12519,14 @@ impl Checker {
                         .map(|s| (*s).to_string())
                         .or_else(|| self.module_aliases.get(tyname).cloned())
                         .unwrap_or_else(|| tyname.clone());
+                    let module_name = if tyname == "Decimal"
+                        && name == "from_float"
+                        && self.sigs.contains_key("__decimal_from_int")
+                    {
+                        "decimal".to_string()
+                    } else {
+                        module_name
+                    };
                     if let Some(ty) =
                         modules::check_builtin_module_call(self, &module_name, name, args, span)
                     {
@@ -13548,6 +13595,11 @@ impl Checker {
                     }
                     let ta = self.infer(&args[0].value);
                     let tb = self.infer(&args[1].value);
+                    let (ta, tb) = if let Some(ty) = self.decimal_integer_pair(&ta, &tb) {
+                        (ty.clone(), ty)
+                    } else {
+                        (ta, tb)
+                    };
                     // A struct left dispatches to its operator dunders (#2270):
                     // `divmod(a, b)` is `a.__divmod__(b)` if defined, otherwise
                     // `(a.__floordiv__(b), a.__mod__(b))` — each component taking
@@ -13657,6 +13709,23 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
+                    if self.is_decimal(&t) {
+                        if let Some(a) = args.get(1) {
+                            let nt = self.infer(&a.value);
+                            if !nt.is_int() && nt != Ty::Unknown {
+                                self.error(
+                                    ErrorCode::ZAP4024,
+                                    format!(
+                                        "round() ndigits must be an integer, got {}",
+                                        nt.display()
+                                    ),
+                                    expr_span(&a.value),
+                                );
+                            }
+                            return t;
+                        }
+                        return Ty::Bigint;
+                    }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
                         || (t.is_int() && !matches!(t, Ty::Bigint));
@@ -14943,12 +15012,16 @@ impl Checker {
                     } else if !matches!(at, Ty::Str | Ty::Char | Ty::Unknown | Ty::Py)
                         && (!at.is_numeric() || matches!(at, Ty::Complex))
                         && !self.is_tier1_enum(&at)
+                        && !self.is_decimal(&at)
                     {
                         self.error(
                             ErrorCode::ZAP4024,
                             format!("int() expects a str or number, found {}", at.display()),
                             expr_span(&args[0].value),
                         );
+                    }
+                    if args.len() == 1 && self.is_decimal(&at) {
+                        return Ty::Bigint;
                     }
                     return Ty::Int64;
                 }
@@ -14967,6 +15040,7 @@ impl Checker {
                         let at = self.infer(&a.value);
                         if !matches!(at, Ty::Str | Ty::Bool | Ty::Unknown | Ty::Py)
                             && (!at.is_numeric() || matches!(at, Ty::Complex))
+                            && !self.is_decimal(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -14993,6 +15067,7 @@ impl Checker {
                             at,
                             Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
                         ) && !at.is_numeric()
+                            && !self.is_decimal(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -16215,6 +16290,17 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
+                            if fname == "Decimal" && info.is_prelude && !self.in_internal_fn {
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    "construct Decimal with decimal.Decimal()",
+                                    span,
+                                );
+                                for arg in args {
+                                    self.infer(&arg.value);
+                                }
+                                return Ty::Unknown;
+                            }
                             if info.is_prelude && zapc_syntax::seam::is_sync_type(fname) {
                                 self.error(
                                     ErrorCode::ZAP4025,
@@ -16661,8 +16747,13 @@ impl Checker {
                     let aspan = expr_span(&a.value);
                     match &a.name {
                         Some(n) => {
+                            let n = if name == "quantize" && self.is_decimal(&bt) {
+                                zapc_syntax::seam_sigs::decimal_quantize_keyword(n)
+                            } else {
+                                n
+                            };
                             self.check_keyword_arg(&sig, &key, n, &at, aspan);
-                            keyword_tys.push((n.clone(), at, aspan));
+                            keyword_tys.push((n.to_string(), at, aspan));
                         }
                         None => {
                             if let Some(p) = sig.params.get(pidx + 1) {

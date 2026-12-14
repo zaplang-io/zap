@@ -1163,11 +1163,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         "linear_regression",
         &["xs", "ys", "proportional"],
     ),
-    // ---- decimal (#981, #981): exact base-10 Decimal constructors ----
-    // Both take a single positional value, named for the keyword form
-    // (`decimal.Decimal(value="1.50")`). The `Decimal` arithmetic/`quantize`/
-    // `div` surface is prelude-struct methods (kwargs via method_param_info,
-    // I#481), not seam functions, so they carry no rows here.
+    // ---- Decimal constructors (#981, #1856) ----
+    // Omitting value constructs zero. Both names bind keywords; the
+    // Decimal.from_float associated spelling uses this same seam.
+    // Instance method keywords come from the declared prelude signatures.
     ("decimal", "Decimal", &["value"]),
     ("decimal", "from_float", &["f"]),
     // ---- fractions (#982): exact rational Fraction constructor ----
@@ -2098,6 +2097,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // url.parse(s, scheme="", allow_fragments=True) (#1968): same as split.
     ("url", "parse", "scheme", SeamDefault::Str("")),
 ];
+
+/// Normalize the originally documented quantize argument to the Python spelling.
+pub fn decimal_quantize_keyword(name: &str) -> &str {
+    if name == "exemplar" {
+        "exp"
+    } else {
+        name
+    }
+}
 
 /// The [`SeamDefault`] for `(module, method, param)`, or `None` when the
 /// parameter has no default (an interior hole there is an error, as before).

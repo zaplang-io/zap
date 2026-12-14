@@ -714,6 +714,12 @@ impl<'a> FnLower<'a> {
             return Ok((d, Ty::I1));
         }
 
+        if zapc_sema_types::decimal_promotes_integer(op) {
+            if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
+                return self.struct_binop(op, sid, l, r, Ty::Struct(sid));
+            }
+        }
+
         // Cross-type `==` / `!=` (#2179, part of #2171; spec #1211 scope-point 1):
         // Zap matches CPython — heterogeneous equality is permitted and NEVER
         // raises. Two operands whose value kinds cannot be equal (a number vs a
