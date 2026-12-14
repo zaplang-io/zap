@@ -6069,7 +6069,11 @@ static int zap_glob_isdir(const char *p) {
 }
 static int zap_glob_lexists(const char *p) {
     struct stat st;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return stat(p, &st) == 0; /* no lstat on the MSVC/MinGW CRT */
+#else
     return lstat(p, &st) == 0;
+#endif
 }
 static int zap_glob_has_magic(const char *s, int64_t n) {
     for (int64_t i = 0; i < n; i++) {
