@@ -1603,8 +1603,8 @@ def __dec_at(Decimal d, int64 target) -> bigint:
     return d.coeff * __dec_pow10(d.exp - target)
 
 
-def __decimal_from_int(int64 i) -> Decimal:
-    return Decimal(coeff=bigint(i), exp=0)
+def __decimal_from_int(bigint i) -> Decimal:
+    return Decimal(coeff=i, exp=0)
 
 
 def __decimal_from_float(float f) -> Decimal:
@@ -1612,14 +1612,9 @@ def __decimal_from_float(float f) -> Decimal:
 
 
 def __decimal_parse(str raw) -> Decimal:
-    int64 n = len(raw)
-    int64 i = 0
-    while i < n and (raw[i:i + 1] == \" \" or raw[i:i + 1] == \"\\t\"):
-        i = i + 1
-    int64 j = n
-    while j > i and (raw[j - 1:j] == \" \" or raw[j - 1:j] == \"\\t\"):
-        j = j - 1
-    str s = raw[i:j]
+    # Python whitespace is recognized only at the original input boundary.
+    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
+    str s = raw.strip(whitespace).replace(\"_\", \"\")
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"decimal: empty string\")

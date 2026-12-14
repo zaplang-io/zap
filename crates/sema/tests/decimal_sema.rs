@@ -86,7 +86,7 @@ fn float_rejection_message_points_to_from_float() {
 // --- from_float is the explicit opt-in; it wants a float -------------------
 
 #[test]
-fn from_float_accepts_float_rejects_others() {
+fn from_float_accepts_floats_and_integers_only() {
     ok(&format!(
         "{IMP}def f() -> Decimal:\n    return decimal.from_float(1.25)\n"
     ));
@@ -94,20 +94,15 @@ fn from_float_accepts_float_rejects_others() {
         &format!("{IMP}def f():\n    auto a = decimal.from_float(\"1.25\")\n"),
         "ZAP4024",
     );
-    code(
-        &format!("{IMP}def f():\n    auto a = decimal.from_float(1)\n"),
-        "ZAP4024",
-    );
+    ok(&format!("{IMP}def f() -> Decimal:\n    return decimal.from_float(1)\n"));
+    ok(&format!("{IMP}def f() -> Decimal:\n    return Decimal.from_float(f=bigint(12))\n"));
 }
 
 // --- arity ----------------------------------------------------------------
 
 #[test]
 fn arity_is_enforced() {
-    code(
-        &format!("{IMP}def f():\n    auto a = decimal.Decimal()\n"),
-        "ZAP4025",
-    );
+    ok(&format!("{IMP}def f() -> Decimal:\n    return decimal.Decimal()\n"));
     code(
         &format!("{IMP}def f():\n    auto a = decimal.Decimal(\"1\", \"2\")\n"),
         "ZAP4025",
@@ -177,4 +172,14 @@ fn list_of_decimals_totals() {
     ok(&format!(
         "{IMP}def total(list[Decimal] xs) -> Decimal:\n    Decimal acc = decimal.Decimal(0)\n    for x in xs:\n        acc = acc + x\n    return acc\n"
     ));
+}
+
+#[test]
+fn constructor_accepts_all_exact_integer_types_and_decimal() {
+    for ty in ["int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "usize", "bigint", "Decimal"] {
+        ok(&format!("{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"));
+    }
+    for ty in ["bool", "char", "complex", "list[int64]"] {
+        code(&format!("{IMP}def f({ty} value) -> Decimal:\n    return decimal.Decimal(value=value)\n"), "ZAP4024");
+    }
 }

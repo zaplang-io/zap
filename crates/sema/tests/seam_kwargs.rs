@@ -4179,6 +4179,10 @@ fn statistics_too_many_args_rejected() {
 fn decimal_constructor_keyword_binds() {
     assert_ok("import decimal\ndef f():\n    auto a = decimal.Decimal(value=\"1.50\")\n");
     assert_ok("import decimal\ndef f():\n    auto a = decimal.Decimal(value=42)\n");
+    assert_ok("import decimal\ndef f(Decimal x):\n    auto a = decimal.Decimal(value=x)\n");
+    assert_ok("import decimal\ndef f(uint64 x):\n    auto a = decimal.Decimal(value=x)\n");
+    assert_ok("import decimal\ndef f(bigint x):\n    auto a = Decimal.from_float(f=x)\n");
+
     assert_ok("import decimal\ndef f():\n    auto a = decimal.from_float(f=1.25)\n");
 }
 

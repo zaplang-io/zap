@@ -114,6 +114,14 @@ cart_total 15.00
 caught_parse
 caught_divzero
 caught_badmode
+decimal inputs 0 1.50 1000000000000000000000000000000 18446744073709551615 9007199254740993 1.25
+decimal text inputs 1000.5 1.2E+2
+caught decimal input
+caught decimal input
+caught decimal input
+caught decimal input
+caught decimal input
+caught decimal input
 decimal truth True False
 decimal and/or False True True
 zero quotient 0.00 0E+3 0E+3 0.0000

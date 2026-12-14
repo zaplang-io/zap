@@ -11786,6 +11786,13 @@ impl<'a> FnLower<'a> {
                         .map(|s| (*s).to_string())
                         .or_else(|| self.ctx.module_aliases.get(tyname).cloned())
                         .unwrap_or_else(|| tyname.clone());
+                    let module_name = if tyname == "Decimal" && name == "from_float"
+                        && self.sigs.contains_key("__decimal_from_int")
+                    {
+                        "decimal".to_string()
+                    } else {
+                        module_name
+                    };
                     if let Some(r) =
                         modules::lower_builtin_module_call(self, &module_name, name, args)?
                     {

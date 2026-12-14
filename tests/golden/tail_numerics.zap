@@ -401,6 +401,22 @@ def c2_main():
     except ValueError:
         print("caught_badmode")
 
+    print(
+        "decimal inputs",
+        decimal.Decimal(),
+        decimal.Decimal(value=decimal.Decimal("1.50")),
+        decimal.Decimal(1000000000000000000000000000000),
+        decimal.Decimal(uint64(0) - uint64(1)),
+        decimal.from_float(bigint("9007199254740993")),
+        Decimal.from_float(f=1.25),
+    )
+    print("decimal text inputs", decimal.Decimal("\t 1_000.5\n"), decimal.Decimal("\u00a0+_12e_+0_1\u3000"))
+    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity"]:
+        try:
+            print(decimal.Decimal(literal))
+        except ValueError:
+            print("caught decimal input")
+
     # #1852: zero truthiness and preferred exponents are independent of scale.
     auto zero = decimal.Decimal("0.000")
     auto nonzero = decimal.Decimal("-0.01")
