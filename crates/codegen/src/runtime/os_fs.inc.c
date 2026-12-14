@@ -53,8 +53,10 @@
 #endif
 #if defined(__APPLE__)
 #include <crt_externs.h> /* _NSGetArgc / _NSGetArgv */
+#include <mach-o/dyld.h> /* _NSGetExecutablePath */
 #endif
 #if defined(ZAP_PLATFORM_WINDOWS)
+#include <shellapi.h>  /* CommandLineToArgvW */
 #include <io.h>        /* _chmod / _access / _chsize / _umask (#1780/#1782)       */
 #include <sys/utime.h> /* _utime / struct _utimbuf: os.utime (#1780)              */
 #endif
@@ -683,11 +685,22 @@ void *zap_os_path_splitext_ext(void *path_) {
 static int zap_prog_argc(void) { return *_NSGetArgc(); }
 static char **zap_prog_argv(void) { return *_NSGetArgv(); }
 #elif defined(ZAP_PLATFORM_WINDOWS)
-/* The MSVCRT startup populates the __argc / __argv globals (declared by
- * <stdlib.h>) before main runs — the Windows analogue of the ELF init-array
- * (argc, argv) capture below. */
-static int zap_prog_argc(void) { return __argc; }
-static char **zap_prog_argv(void) { return __argv; }
+/* Captured before user code can change the environment or launch subprocesses. */
+static wchar_t *zap_run_argv0;
+__attribute__((constructor)) static void zap_capture_run_argv0(void) {
+    const wchar_t *key = L"_ZAP_INTERNAL_RUN_ARGV0";
+    DWORD n = GetEnvironmentVariableW(key, NULL, 0);
+    if (n == 0) {
+        return;
+    }
+    wchar_t *source = malloc((size_t)n * sizeof(*source));
+    if (source && GetEnvironmentVariableW(key, source, n) == n - 1) {
+        zap_run_argv0 = source;
+    } else {
+        free(source);
+    }
+    SetEnvironmentVariableW(key, NULL);
+}
 #else
 /* On ELF platforms the dynamic loader passes (argc, argv, envp) to init-array
  * constructors; capture them for sys.argv (there is no argv parameter on the
@@ -704,19 +717,33 @@ static int zap_prog_argc(void) { return zap_saved_argc; }
 static char **zap_prog_argv(void) { return zap_saved_argv; }
 #endif
 
+/* The replacement decoder is defined in bytes.inc.c. */
+static void *zap_utf8_decode_replace(const unsigned char *d, int64_t n);
+
 /* sys.argv() -> list[str]: the process arguments (argv[0] is the program). */
 void *zap_sys_argv(void) {
+    void *out = zap_list_new();
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int argc;
+    wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) {
+        return out;
+    }
+    for (int i = 0; i < argc; i++) {
+        const wchar_t *arg = i == 0 && zap_run_argv0 ? zap_run_argv0 : argv[i];
+        zap_list_push_ptr(out, zap_win_env_utf8(arg, (int)wcslen(arg)));
+    }
+    LocalFree(argv);
+#else
     int argc = zap_prog_argc();
     char **argv = zap_prog_argv();
-    void *out = zap_list_new();
     for (int i = 0; i < argc && argv != NULL && argv[i] != NULL; i++) {
-        zap_list_push_ptr(out, zap_str_new(argv[i], (int64_t)strlen(argv[i])));
+        zap_list_push_ptr(out, zap_utf8_decode_replace(
+            (const unsigned char *)argv[i], (int64_t)strlen(argv[i])));
     }
+#endif
     return out;
 }
-
-/* sys.exit(code): terminate the process immediately with `code`. */
-void zap_sys_exit(int64_t code) { exit((int)code); }
 
 /* sys.platform() -> str. Mirrors CPython's sys.platform values ("win32" on all
  * Windows, 64-bit included, per Python convention). */
@@ -730,6 +757,54 @@ void *zap_sys_platform(void) {
 #else
     return zap_str_new("unknown", 7);
 #endif
+}
+
+/* The OS image path is independent of argv[0] and the current directory. */
+void *zap_sys_executable(void) {
+    const char *op = "sys.executable";
+#if defined(ZAP_PLATFORM_WINDOWS)
+    for (DWORD cap = 256; cap <= 32768; cap *= 2) {
+        wchar_t *path = (wchar_t *)zap_buf((int64_t)cap * sizeof(*path));
+        DWORD n = GetModuleFileNameW(NULL, path, cap);
+        if (n == 0) {
+            zap_sys_fail_errno(op, zap_win_path_errno(GetLastError()));
+        }
+        if (n < cap) {
+            return zap_win_env_utf8(path, (int)n);
+        }
+    }
+    zap_sys_fail_errno(op, ENAMETOOLONG);
+#elif defined(__APPLE__)
+    uint32_t cap = 0;
+    (void)_NSGetExecutablePath(NULL, &cap);
+    char *path = (char *)zap_buf(cap);
+    if (_NSGetExecutablePath(path, &cap) != 0) {
+        zap_sys_fail_errno(op, ENAMETOOLONG);
+    }
+    char *resolved = realpath(path, NULL);
+    if (!resolved) {
+        zap_sys_fail_errno(op, errno);
+    }
+    void *text = zap_utf8_decode_replace((const unsigned char *)resolved,
+                                         (int64_t)strlen(resolved));
+    free(resolved);
+    return text;
+#elif defined(__linux__)
+    for (size_t cap = 256; cap <= 1024 * 1024; cap *= 2) {
+        char *path = (char *)zap_buf((int64_t)cap);
+        ssize_t n = readlink("/proc/self/exe", path, cap);
+        if (n < 0) {
+            zap_sys_fail_errno(op, errno);
+        }
+        if ((size_t)n < cap) {
+            return zap_utf8_decode_replace((const unsigned char *)path, (int64_t)n);
+        }
+    }
+    zap_sys_fail_errno(op, ENAMETOOLONG);
+#else
+    zap_sys_fail_errno(op, ENOSYS);
+#endif
+    return NULL;
 }
 
 /* --- io: fd-based file I/O -------------------------------------------------- */
@@ -762,8 +837,13 @@ int64_t zap_io_open(void *path_, void *mode_) {
     return (int64_t)fd;
 }
 
+static void *zap_stdin_read_once(int64_t n);
+
 /* io.read(fd, n) -> str: up to `n` bytes ("" at EOF). */
 void *zap_io_read(int64_t fd, int64_t n) {
+    if (fd == 0) {
+        return zap_stdin_read_once(n);
+    }
     if (n < 0) {
         n = 0;
     }
@@ -778,21 +858,29 @@ void *zap_io_read(int64_t fd, int64_t n) {
     return zap_str_new(buf, (int64_t)got);
 }
 
+void zap_print_options(int64_t fd, void *data, int64_t flush) {
+    int error = fd < 0 || fd > INT_MAX ? EBADF : zap_output((int)fd, data, flush != 0);
+    if (error) {
+        zap_sys_fail_errno("print", error);
+    }
+}
+
 /* io.write(fd, data) -> int64: bytes written (the full string). */
 int64_t zap_io_write(int64_t fd, void *data_) {
     ZapStr *s = (ZapStr *)data_;
-    size_t off = 0;
-    while (off < (size_t)s->len) {
-        ssize_t w = write((int)fd, s->data + off, (size_t)s->len - off);
-        if (w < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            zap_sys_fail_errno("io.write", errno);
-        }
-        off += (size_t)w;
+    if (fd < 0 || fd > INT_MAX) {
+        zap_sys_fail_errno("io.write", EBADF);
     }
-    return (int64_t)off;
+    ZapPipeGuard guard;
+    int error = zap_pipe_guard_begin(&guard, fd);
+    if (!error) {
+        error = zap_write_all((int)fd, s->data, (size_t)s->len);
+        zap_pipe_guard_end(&guard, error);
+    }
+    if (error) {
+        zap_sys_fail_errno("io.write", error);
+    }
+    return s->len;
 }
 
 /* io.close(fd). */
@@ -4487,75 +4575,7 @@ void zap_popen_signal(int64_t h_, int64_t sig) {
  * into a fresh ZapStr before return, so no raw pointer is held across an
  * allocation that the GC could observe. */
 
-/* input([prompt]) -> str: write the optional prompt to stdout (no trailing
- * newline), then read one line from stdin (fd 0). The returned string excludes
- * the trailing '\n' and a preceding '\r' (CRLF). At end-of-input with no bytes
- * read it raises EOFError (#1036, D-0215), matching CPython's `input()`. Reads a
- * byte at a time so it never consumes past
- * the newline, which keeps the fd positioned for a following reader. */
-void *zap_input(void *prompt_) {
-    if (prompt_) {
-        ZapStr *p = (ZapStr *)prompt_;
-        size_t off = 0;
-        while (off < (size_t)p->len) {
-            ssize_t w = write(1, p->data + off, (size_t)p->len - off);
-            if (w < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                zap_sys_fail_errno("input", errno);
-            }
-            off += (size_t)w;
-        }
-    }
-    size_t cap = 128, len = 0;
-    char *buf = (char *)malloc(cap);
-    if (!buf) {
-        zap_sys_oom("input");
-    }
-    int saw_any = 0;
-    for (;;) {
-        char c;
-        ssize_t got;
-        do {
-            got = read(0, &c, 1);
-        } while (got < 0 && errno == EINTR);
-        if (got < 0) {
-            free(buf);
-            zap_sys_fail_errno("input", errno);
-        }
-        if (got == 0) {
-            break; /* EOF */
-        }
-        saw_any = 1;
-        if (c == '\n') {
-            break;
-        }
-        if (len + 1 > cap) {
-            cap *= 2;
-            char *nb = (char *)realloc(buf, cap);
-            if (!nb) {
-                free(buf);
-                zap_sys_oom("input");
-            }
-            buf = nb;
-        }
-        buf[len++] = c;
-    }
-    if (!saw_any) {
-        free(buf);
-        const char *msg = "EOF when reading a line";
-        zap_panic_typed(ZAP_EXC_EOF_ERROR,
-                        zap_str_new(msg, (int64_t)strlen(msg)));
-        return NULL; /* unreachable */
-    }
-    if (len > 0 && buf[len - 1] == '\r') {
-        len--; /* strip a CRLF carriage return */
-    }
-    void *s = zap_str_new(buf, (int64_t)len);
-    free(buf);
-    return s;
-}
+/* input([prompt]) is implemented with the process-wide reader below. */
 
 /* --- sys.getpass: hidden line input (#1684) -------------------------------- *
  *
@@ -4913,8 +4933,28 @@ typedef struct {
     char buf[ZAP_IO_RBUF];
 } zap_io_reader;
 
+/* The input token and its buffer have stable C storage for the process.
+ * Neither object contains GC roots or can move across a blocking syscall. */
+static ZapStr zap_stdin_token = {0};
+static zap_io_reader zap_stdin_reader = {.fd = 0, .mode = ZAP_IO_MODE_FD};
+static pthread_mutex_t zap_stdin_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static zap_io_reader *zap_io_reader_of(void *handle) {
+    if (handle == &zap_stdin_token) {
+        return &zap_stdin_reader;
+    }
+    ZapStr *h = handle;
+    if (!h || h->len != (int64_t)sizeof(zap_io_reader)) {
+        zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, "io.reader", "expected a reader");
+    }
+    return (zap_io_reader *)(void *)h->data;
+}
+
 /* io.reader(fd) -> handle: wrap an open fd in an 8 KiB-buffered reader. */
 void *zap_io_reader_new(int64_t fd) {
+    if (fd == 0) {
+        return &zap_stdin_token;
+    }
     ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_reader));
     zap_io_reader *r = (zap_io_reader *)(void *)h->data;
     r->fd = fd;
@@ -4964,14 +5004,14 @@ void *zap_io_reader_new_cb(zap_io_fill_fn fill_cb, zap_io_fin_fn fin_cb, void *c
  * does not own its fd (the caller opened it), so this is a no-op there; a cb
  * reader runs its fin_cb once (freeing the transport). Safe to call repeatedly. */
 void zap_io_reader_close(void *h_) {
-    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    zap_io_reader *r = zap_io_reader_of(h_);
     if (r->mode == ZAP_IO_MODE_CB && r->cb) {
         zap_io_cbreader_finish((zap_io_cbreader *)r->cb);
     }
 }
 
-/* Ensure buffered bytes are available; returns the count unread in buf (0 at
- * EOF). Never allocates, so the caller's `r` pointer stays valid across it. */
+/* Return the buffered count, zero for EOF, or a negative errno. The shared
+ * stdin reader must leave its lock and rejoin the mutator before raising. */
 static int32_t zap_io_reader_fill(zap_io_reader *r) {
     if (r->pos < r->fill) {
         return r->fill - r->pos;
@@ -4984,124 +5024,141 @@ static int32_t zap_io_reader_fill(zap_io_reader *r) {
         got = read((int)r->fd, r->buf, ZAP_IO_RBUF);
     } while (got < 0 && errno == EINTR);
     if (got < 0) {
-        zap_sys_fail_errno("io.reader", errno);
+        return -errno;
     }
     r->pos = 0;
     r->fill = (int32_t)got;
-    if (got == 0) {
-        r->eof = 1;
-        return 0;
-    }
+    /* A terminal EOF (for example Ctrl-D) ends this read. The next call
+     * can read another line from the same terminal. */
+    r->eof = got == 0 && (r != &zap_stdin_reader || !zap_io_isatty(r->fd));
     return r->fill;
 }
 
-/* io.readline(reader) -> str: the next line INCLUDING its trailing '\n'; "" at
- * EOF. Keeping the newline lets a `while line != ""` loop distinguish a blank
- * line from end-of-input. */
+static void zap_io_read_begin(zap_io_reader *r) {
+    if (r == &zap_stdin_reader) {
+        zap_np_enter();
+        zap_enter_blocking();
+        pthread_mutex_lock(&zap_stdin_lock);
+    }
+}
+
+static void zap_io_read_end(zap_io_reader *r) {
+    if (r == &zap_stdin_reader) {
+        pthread_mutex_unlock(&zap_stdin_lock);
+        zap_leave_blocking();
+        zap_np_leave();
+    }
+}
+
+typedef enum { ZAP_READ_LINE, ZAP_READ_EXACT, ZAP_READ_ONCE } ZapFdRead;
+
+/* Collect a line or up to a requested bound. The scratch space is native
+ * memory, so waiting for stdin never holds a movable interior pointer. */
+static void *zap_io_read_fd(zap_io_reader *r, ZapFdRead mode, int64_t limit,
+                            int input, const char *op) {
+    char *out = NULL;
+    size_t cap = 0, len = 0;
+    int error = 0;
+    zap_io_read_begin(r);
+    while (len < (size_t)limit) {
+        int32_t avail = zap_io_reader_fill(r);
+        if (avail <= 0) {
+            error = -avail;
+            break;
+        }
+        const char *start = r->buf + r->pos;
+        size_t take = (size_t)avail;
+        if (take > (size_t)limit - len) {
+            take = (size_t)limit - len;
+        }
+        const char *nl = mode == ZAP_READ_LINE ? memchr(start, '\n', take) : NULL;
+        if (nl) {
+            take = (size_t)(nl - start) + 1;
+        }
+        if (len + take > cap) {
+            size_t next = cap < 128 ? 128 : cap * 2;
+            if (next < len + take || next > (size_t)limit) {
+                next = len + take;
+            }
+            char *buf = realloc(out, next);
+            if (!buf) {
+                error = ENOMEM;
+                break;
+            }
+            out = buf;
+            cap = next;
+        }
+        memcpy(out + len, start, take);
+        len += take;
+        r->pos += (int32_t)take;
+        if (nl || mode == ZAP_READ_ONCE) {
+            break;
+        }
+    }
+    zap_io_read_end(r);
+    if (error) {
+        free(out);
+        zap_sys_fail_errno(op, error);
+        return NULL;
+    }
+    if (input) {
+        if (len == 0) {
+            const char msg[] = "EOF when reading a line";
+            zap_panic_typed(ZAP_EXC_EOF_ERROR, zap_str_new(msg, sizeof msg - 1));
+            return NULL;
+        }
+        if (out[len - 1] == '\n') {
+            len--;
+        }
+        if (len > 0 && out[len - 1] == '\r') {
+            len--;
+        }
+    }
+    void *text = zap_str_new(out ? out : "", (int64_t)len);
+    free(out);
+    return text;
+}
+
+void *zap_input(void *prompt) {
+    if (prompt) {
+        int error = zap_output(1, prompt, 1);
+        if (error) {
+            zap_sys_fail_errno("input", error);
+        }
+    }
+    return zap_io_read_fd(&zap_stdin_reader, ZAP_READ_LINE, INT64_MAX, 1, "input");
+}
+
+static void *zap_stdin_read_once(int64_t n) {
+    return zap_io_read_fd(&zap_stdin_reader, ZAP_READ_ONCE, n > 0 ? n : 0, 0, "io.read");
+}
+
+/* io.readline retains the newline. An empty string identifies EOF. */
 void *zap_io_readline(void *h_) {
-    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    zap_io_reader *r = zap_io_reader_of(h_);
     if (r->mode == ZAP_IO_MODE_CB) {
         return zap_io_cbreader_readline((zap_io_cbreader *)r->cb);
     }
-    size_t cap = 128, len = 0;
-    char *out = (char *)malloc(cap);
-    if (!out) {
-        zap_sys_oom("io.readline");
-    }
-    for (;;) {
-        if (zap_io_reader_fill(r) == 0) {
-            break; /* EOF */
-        }
-        char *start = r->buf + r->pos;
-        int32_t avail = r->fill - r->pos;
-        char *nl = (char *)memchr(start, '\n', (size_t)avail);
-        int32_t take = nl ? (int32_t)(nl - start) + 1 : avail;
-        if (len + (size_t)take > cap) {
-            while (len + (size_t)take > cap) {
-                cap *= 2;
-            }
-            char *nb = (char *)realloc(out, cap);
-            if (!nb) {
-                free(out);
-                zap_sys_oom("io.readline");
-            }
-            out = nb;
-        }
-        memcpy(out + len, start, (size_t)take);
-        len += (size_t)take;
-        r->pos += take;
-        if (nl) {
-            break; /* found the line terminator */
-        }
-    }
-    void *s = zap_str_new(out, (int64_t)len);
-    free(out);
-    return s;
+    return zap_io_read_fd(r, ZAP_READ_LINE, INT64_MAX, 0, "io.readline");
 }
 
-/* io.readall(reader) -> str: the remainder of the stream as one string. */
 void *zap_io_readall(void *h_) {
-    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    zap_io_reader *r = zap_io_reader_of(h_);
     if (r->mode == ZAP_IO_MODE_CB) {
         return zap_io_cbreader_readall((zap_io_cbreader *)r->cb);
     }
-    size_t cap = ZAP_IO_RBUF, len = 0;
-    char *out = (char *)malloc(cap);
-    if (!out) {
-        zap_sys_oom("io.readall");
-    }
-    for (;;) {
-        if (zap_io_reader_fill(r) == 0) {
-            break; /* EOF */
-        }
-        int32_t avail = r->fill - r->pos;
-        if (len + (size_t)avail > cap) {
-            while (len + (size_t)avail > cap) {
-                cap *= 2;
-            }
-            char *nb = (char *)realloc(out, cap);
-            if (!nb) {
-                free(out);
-                zap_sys_oom("io.readall");
-            }
-            out = nb;
-        }
-        memcpy(out + len, r->buf + r->pos, (size_t)avail);
-        len += (size_t)avail;
-        r->pos = r->fill;
-    }
-    void *s = zap_str_new(out, (int64_t)len);
-    free(out);
-    return s;
+    return zap_io_read_fd(r, ZAP_READ_EXACT, INT64_MAX, 0, "io.readall");
 }
 
-/* io.readn(reader, n) -> str: up to `n` bytes (fewer at EOF, "" once drained). */
 void *zap_io_readn(void *h_, int64_t n) {
     if (n <= 0) {
         return zap_str_new("", 0);
     }
-    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    zap_io_reader *r = zap_io_reader_of(h_);
     if (r->mode == ZAP_IO_MODE_CB) {
         return zap_io_cbreader_readn((zap_io_cbreader *)r->cb, n);
     }
-    char *out = (char *)malloc((size_t)n);
-    if (!out) {
-        zap_sys_oom("io.readn");
-    }
-    size_t len = 0;
-    while (len < (size_t)n) {
-        if (zap_io_reader_fill(r) == 0) {
-            break; /* EOF */
-        }
-        size_t avail = (size_t)(r->fill - r->pos);
-        size_t take = avail < (size_t)n - len ? avail : (size_t)n - len;
-        memcpy(out + len, r->buf + r->pos, take);
-        len += take;
-        r->pos += (int32_t)take;
-    }
-    void *s = zap_str_new(out, (int64_t)len);
-    free(out);
-    return s;
+    return zap_io_read_fd(r, ZAP_READ_EXACT, n, 0, "io.readn");
 }
 
 /* Read up to `cap` bytes from a reader into a raw caller buffer, returning the
@@ -5112,7 +5169,7 @@ int64_t zap_io_readn_into(void *h_, char *dst, int64_t cap) {
     if (cap <= 0) {
         return 0;
     }
-    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)h_)->data;
+    zap_io_reader *r = zap_io_reader_of(h_);
     size_t len = 0;
     if (r->mode == ZAP_IO_MODE_CB) {
         zap_io_cbreader *cr = (zap_io_cbreader *)r->cb;
@@ -5128,129 +5185,303 @@ int64_t zap_io_readn_into(void *h_, char *dst, int64_t cap) {
         }
         return (int64_t)len;
     }
+    int error = 0;
+    zap_io_read_begin(r);
     while (len < (size_t)cap) {
-        if (zap_io_reader_fill(r) == 0) {
+        int32_t available = zap_io_reader_fill(r);
+        if (available <= 0) {
+            error = -available;
             break;
         }
-        size_t avail = (size_t)(r->fill - r->pos);
+        size_t avail = (size_t)available;
         size_t take = avail < (size_t)cap - len ? avail : (size_t)cap - len;
         memcpy(dst + len, r->buf + r->pos, take);
         len += take;
         r->pos += (int32_t)take;
     }
+    zap_io_read_end(r);
+    if (error) {
+        zap_sys_fail_errno("io.reader", error);
+    }
     return (int64_t)len;
 }
 
-/* Buffered writer over an fd — the write twin of zap_io_reader (#1071). All
- * fields are pointer-free, so the handle's ZapStr buffer is traced safely by the
- * precise collector (the crypto-streaming/D-0133 pattern). None of the writer
- * entry points allocates a Zap object, so the raw `w`/`s` pointers into GC
- * buffers stay valid across the blocking read/write syscalls (same discipline
- * as zap_io_reader_fill). */
+/* A writer's pending bytes live in native memory while the record is on the
+ * process exit list. The opaque ZapStr holds a registration ID. The list
+ * contains no GC objects and no caller-supplied native pointers. */
 #define ZAP_IO_WBUF 8192
+typedef struct ZapPendingWrite {
+    struct ZapPendingWrite *prev, *next;
+    uint64_t id;
+    int fd;
+    size_t len;
+    char data[ZAP_IO_WBUF];
+} ZapPendingWrite;
+
 typedef struct {
     int64_t fd;
-    int32_t len;    /* bytes currently buffered in buf (0..ZAP_IO_WBUF) */
-    int32_t closed; /* 1 once close() has run; write/flush then raise */
-    char buf[ZAP_IO_WBUF];
+    int closed;
+    uint64_t id;
 } zap_io_writer;
 
-/* io.writer(fd) -> handle: wrap an open, writable fd in an 8 KiB-buffered
- * writer. Only allocates the handle; never does I/O, so it cannot raise. */
+static pthread_mutex_t zap_pending_writes_mu = PTHREAD_MUTEX_INITIALIZER;
+static ZapPendingWrite *zap_pending_writes;
+static uint64_t zap_next_writer_id;
+
+#define ZAP_WRITER_LOCK_COUNT 64
+static pthread_mutex_t zap_writer_locks[ZAP_WRITER_LOCK_COUNT];
+static pthread_once_t zap_writer_locks_once = PTHREAD_ONCE_INIT;
+
+static void zap_writer_locks_init(void) {
+    for (size_t i = 0; i < ZAP_WRITER_LOCK_COUNT; i++) {
+        pthread_mutex_init(&zap_writer_locks[i], NULL);
+    }
+}
+
+static pthread_mutex_t *zap_io_writer_lock(zap_io_writer *w) {
+    zap_np_enter();
+    pthread_once(&zap_writer_locks_once, zap_writer_locks_init);
+    pthread_mutex_t *mu = &zap_writer_locks[(uint64_t)w->fd % ZAP_WRITER_LOCK_COUNT];
+    pthread_mutex_lock(mu);
+    return mu;
+}
+
+/* Called with the pending-list lock held. */
+static void zap_io_writer_enqueue(ZapPendingWrite *p) {
+    p->prev = NULL;
+    p->next = zap_pending_writes;
+    if (p->next) {
+        p->next->prev = p;
+    }
+    zap_pending_writes = p;
+}
+
 void *zap_io_writer_new(int64_t fd) {
     ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_writer));
     zap_io_writer *w = (zap_io_writer *)(void *)h->data;
     w->fd = fd;
-    w->len = 0;
     w->closed = 0;
+    w->id = __atomic_add_fetch(&zap_next_writer_id, 1, __ATOMIC_RELAXED);
     return h;
 }
 
-/* Write exactly `n` bytes from `p` to the fd, looping over short writes and
- * retrying on EINTR. Raises (RuntimeError) on a real error. Never allocates. */
-static void zap_io_write_full(zap_io_writer *w, const char *p, size_t n) {
-    size_t off = 0;
-    while (off < n) {
-        ssize_t got = write((int)w->fd, p + off, n - off);
-        if (got < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            zap_sys_fail_errno("io.writer", errno);
+static zap_io_writer *zap_io_writer_of(void *handle) {
+    ZapStr *h = handle;
+    if (!h || h->len != (int64_t)sizeof(zap_io_writer)) {
+        zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, "io.writer", "expected a writer");
+    }
+    return (zap_io_writer *)(void *)h->data;
+}
+
+static int zap_io_write_fd(int64_t fd, const char *s, size_t len, size_t *offset) {
+    if (fd < 0 || fd > INT_MAX) {
+        return EBADF;
+    }
+    ZapPipeGuard guard;
+    int error = zap_pipe_guard_begin(&guard, fd);
+    if (!error) {
+        error = zap_write_remaining((int)fd, s, len, offset);
+        zap_pipe_guard_end(&guard, error);
+    }
+    return error;
+}
+
+/* The list mutex covers lookup and mutation. The descriptor lock protects
+ * the record while it is detached for a write. */
+static ZapPendingWrite *zap_io_writer_pending(const zap_io_writer *w) {
+    for (ZapPendingWrite *p = zap_pending_writes; p; p = p->next) {
+        if (p->id == w->id && p->fd == w->fd) {
+            return p;
         }
-        off += (size_t)got;
     }
+    return NULL;
 }
 
-/* Drain any buffered bytes to the fd (no-op when empty). */
-static void zap_io_writer_drain(zap_io_writer *w) {
-    if (w->len > 0) {
-        zap_io_write_full(w, w->buf, (size_t)w->len);
-        w->len = 0;
+/* Detach before blocking so independent writers can use the list. Restore
+ * only the unsent bytes on error, including a partial nonblocking write. */
+static int zap_io_writer_drain(zap_io_writer *w) {
+    zap_np_lock(&zap_pending_writes_mu);
+    ZapPendingWrite *p = zap_io_writer_pending(w);
+    if (!p) {
+        zap_np_unlock(&zap_pending_writes_mu);
+        return 0;
     }
+    if (p->prev) {
+        p->prev->next = p->next;
+    } else {
+        zap_pending_writes = p->next;
+    }
+    if (p->next) {
+        p->next->prev = p->prev;
+    }
+    zap_np_unlock(&zap_pending_writes_mu);
+
+    size_t offset = 0;
+    int error = zap_io_write_fd(p->fd, p->data, p->len, &offset);
+    if (!error) {
+        free(p);
+    } else {
+        p->len -= offset;
+        memmove(p->data, p->data + offset, p->len);
+        zap_np_lock(&zap_pending_writes_mu);
+        zap_io_writer_enqueue(p);
+        zap_np_unlock(&zap_pending_writes_mu);
+    }
+    return error;
 }
 
-/* Raise ValueError on any write/flush after close (matches Python's
- * "I/O operation on closed file"). */
+/* Best effort for every buffered writer; one failing descriptor must not
+ * discard data queued on other descriptors. Regular writer operations raise
+ * outside these locks. */
+static int zap_io_writer_flush_for_exit(void) {
+    int failed = 0;
+    zap_np_lock(&zap_pending_writes_mu);
+    for (ZapPendingWrite *p = zap_pending_writes; p; p = p->next) {
+        size_t offset = 0;
+        if (zap_io_write_fd(p->fd, p->data, p->len, &offset)) {
+            failed = 1;
+        }
+        p->len -= offset;
+        memmove(p->data, p->data + offset, p->len);
+    }
+    zap_np_unlock(&zap_pending_writes_mu);
+    return failed;
+}
+
 static void zap_io_writer_closed_fail(void) {
     const char *m = "I/O operation on closed writer";
     zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
 
-/* io._writer_write(handle, data) -> int64: write `data`, returning the number
- * of bytes written (always len(data) once it returns). Buffered: bytes may sit
- * in the writer until a flush/close. A write at least as large as the buffer is
- * sent straight through (after draining, to keep output ordered) to avoid a
- * pointless copy. Raises ValueError on a closed writer, RuntimeError on I/O. */
 int64_t zap_io_writer_write(void *h_, void *data_) {
-    zap_io_writer *w = (zap_io_writer *)(void *)((ZapStr *)h_)->data;
-    if (w->closed) {
-        zap_io_writer_closed_fail();
-    }
-    ZapStr *s = (ZapStr *)data_;
+    zap_io_writer *w = zap_io_writer_of(h_);
+    ZapStr *s = data_;
     size_t n = (size_t)s->len;
-    if (n == 0) {
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
+    if (w->closed) {
+        zap_np_unlock(mu);
+        zap_io_writer_closed_fail();
         return 0;
     }
-    if (n >= (size_t)ZAP_IO_WBUF) {
-        zap_io_writer_drain(w);
-        zap_io_write_full(w, s->data, n);
-        return (int64_t)n;
+    if (n == 0) {
+        zap_np_unlock(mu);
+        return 0;
     }
-    if ((size_t)w->len + n > (size_t)ZAP_IO_WBUF) {
-        zap_io_writer_drain(w);
+    int error = 0;
+    zap_np_lock(&zap_pending_writes_mu);
+    ZapPendingWrite *pending = zap_io_writer_pending(w);
+    size_t buffered = pending ? pending->len : 0;
+    zap_np_unlock(&zap_pending_writes_mu);
+    if (n >= ZAP_IO_WBUF || n + buffered > ZAP_IO_WBUF) {
+        error = zap_io_writer_drain(w);
     }
-    memcpy(w->buf + w->len, s->data, n);
-    w->len += (int32_t)n;
+    if (!error && n >= ZAP_IO_WBUF) {
+        size_t offset = 0;
+        error = zap_io_write_fd(w->fd, s->data, n, &offset);
+    } else if (!error) {
+        if (w->fd < 0 || w->fd > INT_MAX) {
+            error = EBADF;
+        } else {
+            zap_np_lock(&zap_pending_writes_mu);
+            pending = zap_io_writer_pending(w);
+            if (!pending) {
+                pending = malloc(sizeof(*pending));
+                if (pending) {
+                    pending->id = w->id;
+                    pending->len = 0;
+                    pending->fd = (int)w->fd;
+                    zap_io_writer_enqueue(pending);
+                }
+            }
+            if (pending) {
+                memcpy(pending->data + pending->len, s->data, n);
+                pending->len += n;
+            }
+            zap_np_unlock(&zap_pending_writes_mu);
+            if (!pending) {
+                zap_np_unlock(mu);
+                zap_sys_oom("io.writer");
+                return 0;
+            }
+        }
+    }
+    zap_np_unlock(mu);
+    if (error) {
+        zap_sys_fail_errno("io.writer", error);
+    }
     return (int64_t)n;
 }
 
-/* io._writer_flush(handle): drain the buffer to the fd. Raises ValueError on a
- * closed writer, RuntimeError on I/O. */
 void zap_io_writer_flush(void *h_) {
-    zap_io_writer *w = (zap_io_writer *)(void *)((ZapStr *)h_)->data;
+    zap_io_writer *w = zap_io_writer_of(h_);
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
     if (w->closed) {
+        zap_np_unlock(mu);
         zap_io_writer_closed_fail();
-    }
-    zap_io_writer_drain(w);
-}
-
-/* io._writer_close(handle): flush any buffered bytes, then close the underlying
- * fd. Idempotent — a second close is a no-op, so the `with` __exit__ may always
- * call it even after an explicit close in the body. Raises RuntimeError if the
- * final flush or the close fails. Unlike the reader (which never touches the
- * fd), the writer owns the fd's lifetime once closed, matching Python's
- * file.close() and the resource release the `with` form and fs.temp_file need. */
-void zap_io_writer_close(void *h_) {
-    zap_io_writer *w = (zap_io_writer *)(void *)((ZapStr *)h_)->data;
-    if (w->closed) {
         return;
     }
-    zap_io_writer_drain(w); /* may raise; leave closed=0 so a retry can flush */
-    w->closed = 1;
-    if (close((int)w->fd) != 0) {
-        zap_sys_fail_errno("io.writer", errno);
+    int error = zap_io_writer_drain(w);
+    zap_np_unlock(mu);
+    if (error) {
+        zap_sys_fail_errno("io.writer", error);
     }
+}
+
+void zap_io_writer_close(void *h_) {
+    zap_io_writer *w = zap_io_writer_of(h_);
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
+    if (w->closed) {
+        zap_np_unlock(mu);
+        return;
+    }
+    int error = zap_io_writer_drain(w);
+    if (!error) {
+        w->closed = 1;
+        if (w->fd < 0 || w->fd > INT_MAX) {
+            error = EBADF;
+        } else if (close((int)w->fd) != 0) {
+            error = errno;
+        }
+    }
+    zap_np_unlock(mu);
+    if (error) {
+        zap_sys_fail_errno("io.writer", error);
+    }
+}
+
+/* This is process termination, with a best-effort flush before libc handlers.
+ * The status 120 identifies an exit-time I/O failure. */
+static void zap_sys_exit_finish(int64_t code, ZapStr *message) {
+    int failed = zap_output(1, NULL, 1) != 0;
+    if (zap_output(2, NULL, 1) != 0) {
+        failed = 1;
+    }
+    if (zap_io_writer_flush_for_exit()) {
+        failed = 1;
+    }
+    if (message) {
+        ZapStr *line = zap_str_concat(message, zap_str_new("\n", 1));
+        if (zap_output(2, line, 1) != 0) {
+            failed = 1;
+        }
+    }
+#if defined(ZAP_PLATFORM_POSIX) && !defined(__APPLE__)
+    if (failed) {
+        /* libc may retain unwritten stdio bytes and retry them during exit.
+         * Keep SIGPIPE blocked on this thread through that final flush. */
+        ZapPipeGuard exit_guard;
+        (void)zap_pipe_guard_begin(&exit_guard, 1);
+    }
+#endif
+    exit(failed ? 120 : (int)code);
+}
+
+void zap_sys_exit(int64_t code) {
+    zap_sys_exit_finish(code, NULL);
+}
+
+void zap_sys_exit_message(void *message) {
+    zap_sys_exit_finish(1, message);
 }
 
 /* fs.lines(path) -> list[str]: read the whole file and split into lines with the
@@ -6365,32 +6596,53 @@ void *zap_fs_glob(void *pat_, void *root_, int64_t include_hidden) {
  * Stream objects over the standard fds, so a program can pass "the input" or
  * "the output" around as a value instead of a bare fd. `stdin()` reuses the
  * #969 buffered reader over fd 0; `stdout()`/`stderr()` return an opaque writer
- * (a `bytes` handle whose buffer is just the pointer-free fd). Fresh per call —
- * bind the result once (`auto out = sys.stdout()`) rather than re-fetching it in
- * a loop (a fresh `stdin()` reader starts with an empty buffer). */
+ * (an opaque `bytes` token). stdin shares the process-wide input cursor. */
 
-/* Opaque writer handle: a bytes value whose buffer is the int64 fd. */
-static void *zap_sys_writer_new(int64_t fd) {
-    ZapStr *h = zap_str_alloc((int64_t)sizeof(int64_t));
-    *(int64_t *)(void *)h->data = fd;
-    return h;
-}
+/* Canonical immutable writer tokens with the ZapStr header used by existing
+ * bytes-typed callers. Like compiled string literals, these live outside the
+ * heap. Immix leaves non-heap references untouched, including container slots,
+ * so identity is stable across collections. */
+static ZapStr zap_stdout_token = {0};
+static ZapStr zap_stderr_token = {0};
 
 void *zap_sys_stdin(void) {
     return zap_io_reader_new(0);
 }
 void *zap_sys_stdout(void) {
-    return zap_sys_writer_new(1);
+    return &zap_stdout_token;
 }
 void *zap_sys_stderr(void) {
-    return zap_sys_writer_new(2);
+    return &zap_stderr_token;
 }
 
-/* sys.write(stream, data) -> int64: write `data` to a writer stream, returning
- * the number of bytes written. Raises on an I/O error (via zap_io_write). */
-int64_t zap_sys_write(void *w_, void *data_) {
-    int64_t fd = *(int64_t *)(void *)((ZapStr *)w_)->data;
-    return zap_io_write(fd, data_);
+static int zap_sys_output_fd(void *stream, const char *op) {
+    if (stream == &zap_stdout_token) {
+        return 1;
+    }
+    if (stream == &zap_stderr_token) {
+        return 2;
+    }
+    zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, op, "expected sys.stdout or sys.stderr");
+    return -1;
+}
+
+/* sys.write(stream, data) -> int64: write `str` or `bytes` to stdout/stderr. */
+int64_t zap_sys_write(void *stream, void *data_) {
+    int fd = zap_sys_output_fd(stream, "sys.write");
+    ZapStr *data = data_;
+    int error = zap_output(fd, data, 1);
+    if (error) {
+        zap_sys_fail_errno("sys.write", error);
+    }
+    return data->len;
+}
+
+void zap_sys_flush(void *stream) {
+    int fd = zap_sys_output_fd(stream, "sys.flush");
+    int error = zap_output(fd, NULL, 1);
+    if (error) {
+        zap_sys_fail_errno("sys.flush", error);
+    }
 }
 
 /* ===========================================================================

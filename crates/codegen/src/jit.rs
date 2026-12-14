@@ -293,7 +293,7 @@ fn build_runtime_dylib() -> Result<(PathBuf, PathBuf), String> {
     cmd.arg("-DZAP_GC_IMMIX");
     #[cfg(not(feature = "gc-immix"))]
     cmd.arg("-lgc");
-    cmd.arg("-lstdc++")
+    cmd.arg(if is_macos { "-lc++" } else { "-lstdc++" })
         .arg("-lm")
         .arg("-lpcre2-8")
         .arg("-lz")

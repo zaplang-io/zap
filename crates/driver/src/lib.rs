@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -473,6 +474,31 @@ pub fn compile_for(
     debug: bool,
     fp: FpPolicy,
 ) -> ExitCode {
+    compile_for_run(
+        file,
+        out,
+        run_after.then_some(&[]),
+        features,
+        portable,
+        warnings_as_errors,
+        race,
+        debug,
+        fp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_for_run(
+    file: &str,
+    out: Option<String>,
+    program_args: Option<&[OsString]>,
+    features: &[String],
+    portable: bool,
+    warnings_as_errors: bool,
+    race: bool,
+    debug: bool,
+    fp: FpPolicy,
+) -> ExitCode {
     let (mut module, types) =
         match front_end_program(file, &build_target(features), warnings_as_errors) {
             Ok(mt) => mt,
@@ -492,7 +518,15 @@ pub fn compile_for(
         );
     }
     backend(
-        &module, &types, file, out, run_after, portable, race, debug, fp,
+        &module,
+        &types,
+        file,
+        out,
+        program_args,
+        portable,
+        race,
+        debug,
+        fp,
     )
 }
 
@@ -543,7 +577,7 @@ fn backend(
     types: &zapc_sema::TypeMap,
     file: &str,
     out: Option<String>,
-    run_after: bool,
+    program_args: Option<&[OsString]>,
     portable: bool,
     race: bool,
     debug: bool,
@@ -551,6 +585,7 @@ fn backend(
 ) -> ExitCode {
     use std::process::Command;
 
+    let run_after = program_args.is_some();
     // The binary path, plus the throwaway temp dir we own and must remove (only
     // for `zap run` without an explicit `-o`; see [`default_out`]).
     let (exe, temp_dir): (PathBuf, Option<PathBuf>) = match out {
@@ -621,8 +656,19 @@ fn backend(
         return ExitCode::from(1);
     }
 
-    if run_after {
-        let code = match Command::new(&exe).status() {
+    if let Some(args) = program_args {
+        let mut command = Command::new(&exe);
+        command.args(args);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.arg0(file);
+        }
+        // Windows CreateProcess gets the image separately but Rust supplies its
+        // name as the first command-line token. Pass the source to the runtime.
+        #[cfg(windows)]
+        command.env("_ZAP_INTERNAL_RUN_ARGV0", file);
+        let code = match command.status() {
             Ok(status) => ExitCode::from(status.code().unwrap_or(1) as u8),
             Err(e) => {
                 eprintln!("zap: failed to run {}: {e}", exe.display());
@@ -644,7 +690,7 @@ fn backend(
     _types: &zapc_sema::TypeMap,
     file: &str,
     _out: Option<String>,
-    _run_after: bool,
+    program_args: Option<&[OsString]>,
     _portable: bool,
     _race: bool,
     _debug: bool,
@@ -652,7 +698,7 @@ fn backend(
 ) -> ExitCode {
     // Keep the default-output logic exercised so it does not warn as dead code
     // on the no-LLVM host build.
-    let _ = default_out(file, _run_after);
+    let _ = default_out(file, program_args.is_some());
     eprintln!("{file}: front-end OK, but this build has no codegen");
     eprintln!("(rebuild with --features zapc/llvm, which requires an LLVM toolchain)");
     ExitCode::from(1)

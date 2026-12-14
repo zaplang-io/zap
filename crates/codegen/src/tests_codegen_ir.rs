@@ -42,6 +42,13 @@ fn llvm_ir(src: &str) -> String {
     llmod.print_to_string().to_string()
 }
 
+#[test]
+fn generated_functions_use_stack_probes_and_check_headroom() {
+    let ir = llvm_ir("def main():\n    print(1)\n");
+    assert!(ir.contains("call void @zap_stack_check()"), "{ir}");
+    assert!(ir.contains(r#""probe-stack"="inline-asm""#), "{ir}");
+}
+
 /// Like [`llvm_ir`], but runs the real middle-end optimization pipeline
 /// ([`run_opt_pipeline`], the exact code path `compile_object` takes before
 /// object emission) and returns the optimized IR text. Used by the #857

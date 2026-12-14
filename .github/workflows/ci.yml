@@ -852,7 +852,7 @@ jobs:
           gcc -O2 -Wall -o a4test.exe \
             zap_win_a4_test.c zaprt.c zap_ctx_win_x64.c zap_win_a3.c zap_np_iocp.c \
             -lstdc++ -lm -lpcre2-8 -lz -lssl -lcrypto -lpthread -lgc \
-            -lws2_32 -lbcrypt -ldbghelp
+            -lws2_32 -lbcrypt -ldbghelp -lshell32
 
       # Run it: byte-exact fs, env, path_join, CSPRNG, a Winsock listener, and a
       # coroutine/channel round-trip through the scheduler — Zap's runtime running
@@ -863,7 +863,7 @@ jobs:
         run: |
           set -eux
           cd crates/codegen/src
-          ./a4test.exe
+          _ZAP_INTERNAL_RUN_ARGV0=fixture.zap ./a4test.exe 'two words' '' -- '雪'
 
       # Same build + run under the DEFAULT precise Immix collector (I#218): add
       # -DZAP_GC_IMMIX (which `#include`s zapgc.inc.c at the bottom of zaprt.c) and
@@ -883,14 +883,14 @@ jobs:
           gcc -O2 -Wall -DZAP_GC_IMMIX -o a4test_immix.exe \
             zap_win_a4_test.c zaprt.c zap_ctx_win_x64.c zap_win_a3.c zap_np_iocp.c \
             -lstdc++ -lm -lpcre2-8 -lz -lssl -lcrypto -lpthread \
-            -lws2_32 -lbcrypt -ldbghelp
+            -lws2_32 -lbcrypt -ldbghelp -lshell32
 
       - name: Run the A4 integration harness (gc-immix, DEFAULT)
         shell: msys2 {0}
         run: |
           set -eux
           cd crates/codegen/src
-          ./a4test_immix.exe
+          _ZAP_INTERNAL_RUN_ARGV0=fixture.zap ./a4test_immix.exe 'two words' '' -- '雪'
 
       # Compile at -O0. The harness raises its expected errors via longjmp, which
       # on Windows x64 performs a table-based SEH stack unwind (intrinsic_setjmpex

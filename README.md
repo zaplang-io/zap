@@ -156,7 +156,7 @@ while iterating, then run `make docker-test` for the full gate.
 `zap` is the one user-facing tool; it drives the internal `zapc` compiler.
 
 ```
-zap run [file]        compile + run a file, or the project (via zap.toml)
+zap run [file] [-- args...]  compile + run a file or project and forward arguments
 zap build [file]      build a native binary (default: target/<name>)
 zap ir [file]         dump ZIR (diagnostic)
 zap expand [file]     show decorator/@derive-generated code (D-0036)
@@ -178,6 +178,10 @@ zap explain <code>    explain a ZAP diagnostic code
 zap version           print the toolchain version
 zap help              print usage
 ```
+
+Arguments after `--` are available through `sys.argv`. Under `zap run`,
+the first entry is the source path. See the [system module notes](docs/PYTHON_DIFFERENCES.md#process-arguments-sysargv-1893)
+for compiler metadata, standard streams, and exit behavior.
 
 `zap fmt --check` checks formatting without changing files. On x86_64,
 `zap build`/`zap run` compile the bundled C runtime at `-O2` by default (the

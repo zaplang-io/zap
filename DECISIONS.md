@@ -10991,6 +10991,9 @@ Relates to [[D-0211]] (the fs gaps this extends), [[D-0213]] (seam rows), epic
 
 ## D-0217 — stdlib sys: standard streams as objects — stdin / stdout / stderr (#1035 / epic #966)
 
+The shared stdin cursor and canonical output handles supersede the per-call
+handle allocation described below. See [the sys stream decision](decisions/stdlib/1888-sys-streams.md).
+
 **Context.** The standard streams were reachable only as raw fds
 (`sys.stdin_fd`/`stdout_fd`/`stderr_fd` → 0/1/2, used with `io.*(fd, …)`). A
 program could not pass "the output" around as a value or wrap stdin in the #969

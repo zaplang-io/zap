@@ -32,6 +32,9 @@ Compiler pipeline (mirrors Go): **lex/parse → type-check → typed IR →
 
 ## Phase 2 — Core language + runtime
 
+- Fixed coroutine stacks have guard pages under both collectors (#1896).
+  Growable stacks and a catchable recursion limit remain outside this contract.
+
 - Boehm GC integration (object layout + GC hooks) — **runtime ABI frozen here.**
 - `str` (immutable UTF-8, D-0025), `bytes`, `bool`, `f64`, `char`.
 - Python-named Base16, Base32, Base64 and Base85-family codecs (#1923),

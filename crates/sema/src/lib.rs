@@ -8331,7 +8331,9 @@ impl Checker {
                             *span,
                         ),
                     }
-                } else if !self.reject_readonly_property_store(target) {
+                } else if !self.reject_sys_attribute_store(target)
+                    && !self.reject_readonly_property_store(target)
+                {
                     self.infer(target);
                 }
             }
@@ -9281,8 +9283,33 @@ impl Checker {
         false
     }
 
+    fn reject_sys_attribute_store(&mut self, target: &Expr) -> bool {
+        let Expr::Attr { base, name, span } = target else {
+            return false;
+        };
+        let Expr::Name(receiver, _) = base.as_ref() else {
+            return false;
+        };
+        let module = self
+            .module_aliases
+            .get(receiver)
+            .map_or(receiver.as_str(), String::as_str);
+        if module != "sys"
+            || self.lookup(receiver).is_some()
+            || modules::sys::attribute(name).is_none()
+        {
+            return false;
+        }
+        self.error(
+            ErrorCode::ZAP4001,
+            format!("sys.{name} is read-only"),
+            *span,
+        );
+        true
+    }
+
     fn check_builtin_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
-        if self.reject_readonly_property_store(target) {
+        if self.reject_sys_attribute_store(target) || self.reject_readonly_property_store(target) {
             return true;
         }
         let Expr::Attr { base, name, span } = target else {
@@ -14134,7 +14161,7 @@ impl Checker {
                     // print(*values, sep=" ", end="\n", file=stdout_fd, flush=False)
                     // (#1386). Positional values print space-joined by default;
                     // the keyword options tune the separator/terminator, redirect
-                    // to an int64 fd, and (no-op on the raw-fd path) flush.
+                    // to a file descriptor, and optionally flush standard output.
                     for a in args {
                         let t = self.infer(&a.value);
                         if let Some(name) = &a.name {

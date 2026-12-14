@@ -9,6 +9,66 @@ use crate::lower::{FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "sys", lower };
 
+pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
+    name: "sys",
+    lower: attribute,
+};
+
+fn attribute(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    Some(match name {
+        "maxsize" => (lowerer.iconst(Ty::I64, i64::MAX), Ty::I64),
+        "maxunicode" => (lowerer.iconst(Ty::I64, 0x10ffff), Ty::I64),
+        "byteorder" => {
+            let order = if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            };
+            (lowerer.strconst(order), Ty::Ptr)
+        }
+        "version" => (lowerer.strconst(zapc_syntax::VERSION), Ty::Ptr),
+        "version_info" => version_info(lowerer),
+        "argv" => call_ret(lowerer, "zap_sys_argv", vec![], Ty::List(Elem::Ptr), false),
+        "platform" => call_ret(lowerer, "zap_sys_platform", vec![], Ty::Ptr, false),
+        "executable" => call_ret(lowerer, "zap_sys_executable", vec![], Ty::Ptr, true),
+        "stdin" => call_ret(lowerer, "zap_sys_stdin", vec![], Ty::Bytes, false),
+        "stdout" => call_ret(lowerer, "zap_sys_stdout", vec![], Ty::Bytes, false),
+        "stderr" => call_ret(lowerer, "zap_sys_stderr", vec![], Ty::Bytes, false),
+        _ => return None,
+    })
+}
+
+fn version_info(lowerer: &mut FnLower) -> (Value, Ty) {
+    let version = zapc_syntax::VERSION.split('+').next().unwrap();
+    let (core, pre) = version.split_once('-').unwrap_or((version, "final"));
+    let (level, serial) = pre.split_once('.').unwrap_or((pre, "0"));
+    let level = if level == "rc" { "candidate" } else { level };
+    let mut fields = core
+        .split('.')
+        .map(|digits| lowerer.iconst(Ty::I64, digits.parse().expect("Cargo version component")))
+        .collect::<Vec<_>>();
+    fields.push(lowerer.strconst(level));
+    fields.push(lowerer.iconst(Ty::I64, serial.parse().unwrap_or(0)));
+    let sid =
+        lowerer
+            .ctx
+            .tuples
+            .borrow_mut()
+            .intern(vec![Ty::I64, Ty::I64, Ty::I64, Ty::Ptr, Ty::I64]);
+    let ty = Ty::Struct(sid);
+    let dest = lowerer.new_value(ty);
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in fields.into_iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val,
+        });
+    }
+    (dest, ty)
+}
+
 fn lower(
     lowerer: &mut FnLower,
     method: &str,
@@ -45,27 +105,29 @@ fn lower(
         lowerer.throwing_call(Some(dest), "zap_sys_getpass", vec![prompt]);
         return Ok(Some((dest, Ty::Ptr)));
     }
+    if method == "exit" {
+        let (code, ty) = match args.first() {
+            Some(arg) if !matches!(arg.value, ast::Expr::None(_)) => lowerer.expr(&arg.value)?,
+            _ => (lowerer.iconst(Ty::I64, 0), Ty::I64),
+        };
+        return Ok(Some(if ty == Ty::Ptr {
+            call_void(lowerer, "zap_sys_exit_message", vec![code], false)
+        } else {
+            let code = lowerer.coerce(code, ty, Ty::I64);
+            call_void(lowerer, "zap_sys_exit", vec![code], false)
+        }));
+    }
+    if matches!(method, "argv" | "platform" | "stdin" | "stdout" | "stderr") {
+        return Ok(attribute(lowerer, method));
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "argv" => call_ret(lowerer, "zap_sys_argv", a, Ty::List(Elem::Ptr), false),
-        "exit" => call_void(lowerer, "zap_sys_exit", a, false),
-        "platform" => call_ret(lowerer, "zap_sys_platform", a, Ty::Ptr, false),
         // CPU-feature introspection (#943, epic #139). `cpu_has(name)` returns a
         // C int64 0/1 normalized to i1 via call_bool; the others are infallible.
         "cpu_has" => call_bool(lowerer, "zap_sys_cpu_has", a),
         "cpu_source" => call_ret(lowerer, "zap_sys_cpu_source", a, Ty::Ptr, false),
         "cpu_sve_vl" => call_ret(lowerer, "zap_sys_cpu_sve_vl", a, Ty::I64, false),
-        // Standard streams as objects (#1035, D-0217). stdin -> reader handle,
-        // stdout/stderr -> writer handle; write -> bytes written (throwing: the
-        // backing zap_io_write raises on an I/O error).
-        // The standard-stream objects are opaque GC pointer handles sema types as
-        // `bytes` (D-0217); the IR agrees (`Ty::Bytes`, not a bare `str`
-        // `Ty::Ptr`) so a stream stored in a `bytes`-typed collection is not
-        // mis-rejected now that `bytes`/`str` are distinct `Elem` kinds (#1074,
-        // D-0241). `platform`/`cpu_source` return real `str`, so they stay `Ptr`.
-        "stdin" => call_ret(lowerer, "zap_sys_stdin", a, Ty::Bytes, false),
-        "stdout" => call_ret(lowerer, "zap_sys_stdout", a, Ty::Bytes, false),
-        "stderr" => call_ret(lowerer, "zap_sys_stderr", a, Ty::Bytes, false),
+        "flush" => call_void(lowerer, "zap_sys_flush", a, true),
         "write" => call_ret(lowerer, "zap_sys_write", a, Ty::I64, true),
         _ => return Ok(None),
     }))

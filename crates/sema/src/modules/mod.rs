@@ -88,7 +88,7 @@ pub(super) mod secrets;
 pub(crate) mod signal;
 mod statistics;
 pub(super) mod sync;
-mod sys;
+pub(crate) mod sys;
 mod threading;
 pub(crate) use threading::is_threading_wrapper;
 mod time;
@@ -184,6 +184,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     logging::MODULE_CONST,
     threading::MODULE_CONST,
     os::MODULE_CONST,
+    sys::MODULE_CONST,
     uuid::MODULE_CONST,
     crypto::MODULE_CONST,
     secrets::MODULE_CONST,
@@ -244,7 +245,7 @@ pub(crate) fn check_builtin_module_call(
                 params,
                 args,
                 span,
-                matches!(module, "os" | "fs" | "logging"),
+                matches!(module, "os" | "fs" | "logging" | "sys"),
             );
             &bound[..]
         }
@@ -513,13 +514,58 @@ pub(super) fn expect_typed_args(
     types: &[Ty],
     span: Span,
 ) -> Ty {
-    check_seam_arity(checker, module, method, args.len(), min, types.len(), span);
+    expect_arg_types(
+        checker,
+        module,
+        method,
+        args,
+        min,
+        types.len(),
+        span,
+        |index| types.get(index).map(std::slice::from_ref),
+    )
+}
+
+/// Check a seam signature where a parameter admits more than one ABI-safe type.
+pub(super) fn expect_typed_choices(
+    checker: &mut Checker,
+    module: &str,
+    method: &str,
+    args: &[Arg],
+    min: usize,
+    choices: &[&[Ty]],
+    span: Span,
+) {
+    expect_arg_types(
+        checker,
+        module,
+        method,
+        args,
+        min,
+        choices.len(),
+        span,
+        |index| choices.get(index).copied(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn expect_arg_types<'a>(
+    checker: &mut Checker,
+    module: &str,
+    method: &str,
+    args: &[Arg],
+    min: usize,
+    max: usize,
+    span: Span,
+    accepted: impl Fn(usize) -> Option<&'a [Ty]>,
+) -> Ty {
+    check_seam_arity(checker, module, method, args.len(), min, max, span);
     let params = zapc_syntax::seam_sigs::seam_method_params(module, method);
     let mut last = Ty::Unknown;
     for (index, arg) in args.iter().enumerate() {
         last = checker.infer(&arg.value);
         let actual = &last;
-        let Some(expected) = types.get(index) else {
+        let Some(choices) = accepted(index) else {
             continue;
         };
         let keyword = arg.name.as_deref();
@@ -528,13 +574,13 @@ pub(super) fn expect_typed_args(
             continue;
         }
         let is_none = matches!(arg.value, Expr::None(_));
-        if actual == expected
-            || (*actual == Ty::Unknown && !is_none)
-            || matches!(expected, Ty::Optional(inner) if is_none || inner.as_ref() == actual)
-            || (expected.is_numeric()
-                && matches!(actual, Ty::UntypedInt | Ty::UntypedFloat)
-                && checker.coercible(actual, expected))
-        {
+        if (*actual == Ty::Unknown && !is_none) || choices.iter().any(|expected| {
+            actual == expected
+                || matches!(expected, Ty::Optional(inner) if is_none || inner.as_ref() == actual)
+                || (expected.is_numeric()
+                    && matches!(actual, Ty::UntypedInt | Ty::UntypedFloat)
+                    && checker.coercible(actual, expected))
+        }) {
             continue;
         }
         let (code, label) = match keyword {
@@ -550,7 +596,11 @@ pub(super) fn expect_typed_args(
                 } else {
                     actual.display()
                 },
-                expected.display(),
+                choices
+                    .iter()
+                    .map(Ty::display)
+                    .collect::<Vec<_>>()
+                    .join(" or "),
             ),
             expr_span(&arg.value),
         );

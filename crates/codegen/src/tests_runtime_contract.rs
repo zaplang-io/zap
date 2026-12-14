@@ -488,7 +488,29 @@ fn runtime_thread_locals_are_reached_only_through_fresh_accessors() {
     // never migrates; on a synchronous callback the M reads it straight-line
     // before running the callback. Deliberately a plain `__thread`, like the REPL
     // catch state.
-    let allowed_other = ["zap_repl_catch", "zap_repl_exc", "zap_cb_we_registered"];
+    //
+    // Stack-guard thread-locals (I#1896): none is reached through an address cached
+    // across a coroutine park, so the stale-TLS-address hazard (I#891) does not
+    // apply and they stay plain `__thread`.
+    //   * `g_sig_altstack` — the per-thread signal alternate stack. Its address is
+    //     handed to `sigaltstack` once at thread init; thereafter only the kernel
+    //     touches it, during signal delivery on that same thread.
+    //   * `zap_native_stack_floor` — the running OS thread's own stack floor, set
+    //     once per thread and read in the native branch of `zap_stack_check` and in
+    //     the fault handler, always for the thread it belongs to.
+    //   * `zap_active_stack_limit` — the running context's stack limit. It is read
+    //     once at function entry by `zap_stack_check`, before that function can
+    //     park, and written by `switch_to_g` on the resuming M around the swap
+    //     (both reads/writes recompute the thread pointer; it is `volatile` so the
+    //     value is never cached either). No frame carries its address across a park.
+    let allowed_other = [
+        "zap_repl_catch",
+        "zap_repl_exc",
+        "zap_cb_we_registered",
+        "g_sig_altstack",
+        "zap_native_stack_floor",
+        "zap_active_stack_limit",
+    ];
     let both = format!(
         "{}\n{}",
         strip_c_comments(RUNTIME_C),

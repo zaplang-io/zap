@@ -224,6 +224,7 @@ int zap_win_preempt_try(void *hthread, uintptr_t lo, uintptr_t hi,
  * [state]\n" or "main/native thread\n") into `buf`; it mirrors the POSIX fault
  * handler's middle line. Default: the standalone case has no scheduler. */
 void (*zap_win_fault_describe)(char *buf, size_t n) = NULL;
+void (*zap_win_stack_fault)(uintptr_t addr) = NULL;
 
 static const char *zap_win_exc_name(DWORD code) {
     switch (code) {
@@ -257,6 +258,12 @@ static LONG WINAPI zap_win_fault_filter(EXCEPTION_POINTERS *ep) {
     if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) &&
         er->NumberParameters >= 2) {
         addr = (void *)er->ExceptionInformation[1];
+        if (addr && zap_win_stack_fault) {
+            zap_win_stack_fault((uintptr_t)addr);
+        }
+    }
+    if (code == EXCEPTION_STACK_OVERFLOW && zap_win_stack_fault) {
+        zap_win_stack_fault(0);
     }
     char line[256];
     int n = snprintf(line, sizeof line,

@@ -381,6 +381,39 @@ fn ir_dumps_without_llvm() {
     assert!(!out.stdout.is_empty(), "expected ZIR on stdout");
 }
 
+#[test]
+fn sys_metadata_streams_and_exit_lower_without_llvm() {
+    for (fixture, symbols) in [
+        (
+            "sys_streams.zap",
+            &[
+                "zap_sys_argv",
+                "zap_sys_platform",
+                "zap_sys_stdin",
+                "zap_sys_write",
+                "zap_sys_flush",
+                "zap_sys_executable",
+            ][..],
+        ),
+        ("sys_exit.zap", &["zap_sys_exit"][..]),
+    ] {
+        let output = zap()
+            .arg("ir")
+            .arg(golden_dir().join(fixture))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ir = String::from_utf8(output.stdout).unwrap();
+        for symbol in symbols {
+            assert!(ir.contains(symbol), "{fixture} missed {symbol}");
+        }
+    }
+}
+
 // --- LLVM-only: the real compile/run path. ---
 
 #[cfg(feature = "codegen")]
@@ -398,6 +431,366 @@ fn run_compiles_and_runs_a_file() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(stdout.trim_end(), "Hello, Zap\ndone");
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn run_forwards_native_arguments_and_uses_the_source_as_argv_zero() {
+    let project = scratch("run_argv");
+    assert!(zap()
+        .arg("init")
+        .current_dir(&project)
+        .status()
+        .unwrap()
+        .success());
+    let entry = "src/main.zap";
+    std::fs::write(
+        project.join(entry),
+        "import sys\ndef main():\n    for arg in sys.argv():\n        print(\"[\" + arg + \"]\")\n",
+    )
+    .unwrap();
+
+    for source in [None, Some(entry)] {
+        let mut command = zap();
+        command.current_dir(&project).arg("run").args(source);
+        command.args(["--", "two words", "", "--verbose", "--", "雪 🦀", "a\"b\\"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            command.arg(std::ffi::OsStr::from_bytes(b"bad\xffbyte"));
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{:?}", output);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = [entry, "two words", "", "--verbose", "--", "雪 🦀", "a\"b\\"].into_iter();
+        #[cfg(unix)]
+        let expected = expected.chain(["bad�byte"]);
+        assert_eq!(
+            stdout.lines().collect::<Vec<_>>(),
+            expected.map(|arg| format!("[{arg}]")).collect::<Vec<_>>(),
+        );
+    }
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn sys_executable_identifies_the_image_and_version_identifies_the_compiler() {
+    let dir = scratch("sys_executable");
+    let source = dir.join("identity.zap");
+    let exe = dir.join(if cfg!(windows) {
+        "identity.exe"
+    } else {
+        "identity"
+    });
+    std::fs::write(
+        &source,
+        "import sys\ndef main():\n    print(sys.executable)\n    print(sys.argv[0])\n    print(sys.version)\n",
+    )
+    .unwrap();
+    let output = zap()
+        .arg("run")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let out = String::from_utf8(output.stdout).unwrap();
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 3, "{out}");
+    let image = Path::new(lines[0]);
+    assert!(image.is_absolute(), "{image:?}");
+    assert_eq!(image.canonicalize().unwrap(), exe.canonicalize().unwrap());
+    assert_eq!(Path::new(lines[1]), source);
+    assert_eq!(lines[2], env!("CARGO_PKG_VERSION"));
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn sys_exit_forms_flush_and_end_the_process() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = scratch("sys_exit_forms");
+    let source = dir.join("exit.zap");
+    let exe = dir.join(if cfg!(windows) { "exit.exe" } else { "exit" });
+    std::fs::write(
+        &source,
+        r#"import gc
+import io
+import os
+import sys
+
+def exit_from_worker():
+    sys.exit(29)
+
+def main():
+    str mode = sys.argv[1]
+    auto writer = io.writer(io.open("first.txt", "w"))
+    auto second = io.writer(io.open("second.txt", "w"))
+    writer.write("pending")
+    second.write("other")
+    gc.collect()
+    print("before", end="")
+    if mode == "closed-stdout":
+        # Flush "before" while the reader is still open. input() flushes stdout
+        # before reading (it writes an empty prompt with flush), so any bytes
+        # still buffered here would be pushed into the pipe at that point — and
+        # under load the parent may already have closed the read end, making
+        # input() itself raise a broken pipe. Draining first keeps input()'s
+        # flush a no-op.
+        sys.flush(sys.stdout())
+        sys.write(sys.stderr(), "ready to exit\n")
+        input()
+        # The reader is closed by the time input() returns (the parent closes it
+        # before sending the line). This buffered write cannot drain, so only the
+        # flush inside sys.exit fails — deterministically yielding status 120.
+        print("after-close", end="")
+        sys.exit(23)
+    if mode == "raw":
+        os._exit(3)
+    try:
+        if mode == "absent":
+            sys.exit()
+        if mode == "none":
+            sys.exit(code=None)
+        if mode == "zero":
+            sys.exit(0)
+        if mode == "true":
+            sys.exit(code=True)
+        if mode == "false":
+            sys.exit(False)
+        if mode == "narrow":
+            sys.exit(int8(17))
+        if mode == "unsigned":
+            sys.exit(uint16(33))
+        if mode == "text":
+            sys.exit(code="bad config λ")
+        if mode == "empty":
+            sys.exit("")
+        if mode == "embedded":
+            sys.exit("a\x00b")
+        if mode == "spawn":
+            scope:
+                spawn exit_from_worker()
+    except BaseException:
+        print("caught")
+    finally:
+        print("cleanup")
+"#,
+    )
+    .unwrap();
+    let built = zap()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (mode, status, stderr) in [
+        ("absent", 0, ""),
+        ("none", 0, ""),
+        ("zero", 0, ""),
+        ("true", 1, ""),
+        ("false", 0, ""),
+        ("narrow", 17, ""),
+        ("unsigned", 33, ""),
+        ("text", 1, "bad config λ\n"),
+        ("empty", 1, "\n"),
+        ("embedded", 1, "a\0b\n"),
+        ("spawn", 29, ""),
+        ("raw", 3, ""),
+    ] {
+        let output = Command::new(&exe)
+            .current_dir(&dir)
+            .arg(mode)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{mode}: {output:?}");
+        let stderr = if cfg!(windows) {
+            stderr.replace('\n', "\r\n")
+        } else {
+            stderr.to_owned()
+        };
+        assert_eq!(output.stderr, stderr.as_bytes(), "{mode}");
+        if mode == "raw" {
+            assert!(output.stdout.is_empty(), "{mode}");
+            assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"");
+            assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"");
+        } else {
+            assert_eq!(output.stdout, b"before", "{mode}");
+            assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"pending");
+            assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"other");
+        }
+    }
+
+    // Wait until stdout has buffered data, close the reader, then let sys.exit
+    // flush. The other two writers must still reach disk after stdout fails.
+    let mut child = Command::new(&exe)
+        .current_dir(&dir)
+        .arg("closed-stdout")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap());
+    let mut ready = String::new();
+    stderr.read_line(&mut ready).unwrap();
+    assert_eq!(ready.trim_end(), "ready to exit");
+    drop(child.stdout.take().unwrap());
+    child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(120));
+    assert_eq!(std::fs::read(dir.join("first.txt")).unwrap(), b"pending");
+    assert_eq!(std::fs::read(dir.join("second.txt")).unwrap(), b"other");
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn recursion_respects_native_and_coroutine_stack_bounds() {
+    let dir = scratch("sys_stack");
+    let source = dir.join("stack.zap");
+    let exe = dir.join(if cfg!(windows) { "stack.exe" } else { "stack" });
+    // These values remain live across a call so the frame spans multiple pages.
+    let mut wide = String::from("def wide(int64 depth) -> int64:\n");
+    for index in 0..544 {
+        wide.push_str(&format!("    str word{index} = str(depth + {index})\n"));
+    }
+    wide.push_str("    int64 count = 0\n    if depth > 0:\n        count = wide(depth - 1)\n");
+    for index in 0..544 {
+        wide.push_str(&format!("    count += len(word{index})\n"));
+    }
+    wide.push_str("    return count\n");
+    std::fs::write(
+        &source,
+        r#"import runtime
+import sys
+
+def direct(int64 depth) -> int64:
+    if depth == 0:
+        return 0
+    return direct(depth - 1) * 31 % 1000003 + depth % 7
+
+def odd(int64 depth) -> int64:
+    if depth == 0:
+        return 0
+    return even(depth - 1) * 31 % 1000003 + depth % 7
+
+def even(int64 depth) -> int64:
+    if depth == 0:
+        return 0
+    return odd(depth - 1) * 31 % 1000003 + depth % 7
+
+# WIDE
+
+def exercise(str shape, int64 depth):
+    if shape == "direct":
+        print(direct(depth))
+    elif shape == "mutual":
+        print(even(depth))
+    else:
+        print(wide(depth))
+
+def exercise_on_dedicated_thread(str shape, int64 depth):
+    runtime.lock_os_thread()
+    exercise(shape, depth)
+    runtime.unlock_os_thread()
+
+def main():
+    str shape = sys.argv[1]
+    int64 depth = int(sys.argv[2])
+    if sys.argv[3] == "native":
+        exercise(shape, depth)
+    elif sys.argv[3] == "dedicated":
+        scope:
+            spawn exercise_on_dedicated_thread(shape, depth)
+    else:
+        scope:
+            spawn exercise(shape, depth)
+"#
+        .replace("# WIDE", &wide),
+    )
+    .unwrap();
+    let built = zap()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let shallow = (1..=30).fold(0, |result, n| result * 31 % 1000003 + n % 7);
+    let wide_shallow = (0..544).map(|n| n.to_string().len()).sum::<usize>();
+    for stack in ["native", "coroutine", "dedicated"] {
+        for (shape, depth, expected) in [
+            ("direct", "30", shallow),
+            ("mutual", "30", shallow),
+            ("wide", "0", wide_shallow),
+        ] {
+            for (depth, status) in [(depth, 0), ("1000000", 70)] {
+                let mut command = Command::new(&exe);
+                command
+                    .env("ZAP_STACK_SIZE", "32")
+                    .args([shape, depth, stack]);
+                // Pin a small OS-thread stack so deep native and dedicated-thread
+                // recursion overflows deterministically, independent of the
+                // runner's `ulimit -s`. CI stacks are large enough that 1,000,000
+                // frames otherwise fit for the lighter `mutual` case (only
+                // `direct`, with bigger frames, overflowed). glibc sizes pthread
+                // stacks from RLIMIT_STACK, so this also bounds the `dedicated`
+                // worker thread; the `coroutine` case is bounded by its guard page
+                // via ZAP_STACK_SIZE. The shallow and wide-depth-0 frames stay far
+                // under the cap.
+                #[cfg(unix)]
+                unsafe {
+                    use std::os::unix::process::CommandExt;
+                    command.pre_exec(|| {
+                        let mut limit = libc::rlimit {
+                            rlim_cur: 0,
+                            rlim_max: 0,
+                        };
+                        if libc::getrlimit(libc::RLIMIT_STACK, &mut limit) == 0 {
+                            let cap: libc::rlim_t = 4 * 1024 * 1024;
+                            if limit.rlim_max == libc::RLIM_INFINITY || limit.rlim_max > cap {
+                                limit.rlim_cur = cap;
+                                let _ = libc::setrlimit(libc::RLIMIT_STACK, &limit);
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                let output = command.output().unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(status),
+                    "{stack}/{shape}/{depth}: {output:?}"
+                );
+                if status == 0 {
+                    assert_eq!(
+                        String::from_utf8(output.stdout).unwrap().trim_end(),
+                        expected.to_string()
+                    );
+                } else {
+                    assert!(
+                        String::from_utf8_lossy(&output.stderr).contains("stack overflow"),
+                        "{output:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "codegen")]
@@ -1136,6 +1529,99 @@ fn input_reads_lines_from_stdin_with_a_prompt() {
     assert_eq!(stdout, "Name: hi Alice\nlen=3\n");
 }
 
+/// The parent advances the child only after both pipes have produced their
+/// expected output. The child then checks the error from flushing a closed pipe.
+#[cfg(feature = "codegen")]
+#[test]
+fn print_and_sys_flush_publish_output_while_the_process_is_live() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = scratch("sys_flush");
+    let prog = dir.join("flush.zap");
+    std::fs::write(
+        &prog,
+        r#"import os
+import sys
+
+def main():
+    bool yes = len(sys.argv()) == 1
+    print("first", end="")
+    print("second", "third", sep=":", end="!\n", flush=True)
+    print("fd", "one", sep="-", file=1, flush=yes)
+    print("pending", end="", file=1, flush=False)
+    sys.flush(stream=sys.stdout())
+    print("!", file=1, flush=yes)
+    print("fd", "two", sep="-", file=2, flush=yes)
+    sys.flush(sys.stderr())
+    input()
+    try:
+        print("closed pipe", flush=yes)
+    except OSError:
+        sys.write(sys.stderr(), "flush failed\n")
+"#,
+    )
+    .unwrap();
+
+    let mut child = zap()
+        .arg("run")
+        .arg(&prog)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let read_out = std::thread::spawn(move || {
+        let lines = BufReader::new(stdout)
+            .lines()
+            .take(3)
+            .collect::<std::io::Result<Vec<_>>>();
+        // Consuming BufReader above closes stdout before the next read resumes.
+        tx.send(lines).ok();
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    let read_err = std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            if err_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let timeout = Duration::from_secs(60);
+    let lines = rx.recv_timeout(timeout);
+    let before_close = if lines.is_ok() {
+        err_rx.recv_timeout(timeout)
+    } else {
+        Err(mpsc::RecvTimeoutError::Timeout)
+    };
+    if lines.is_err() || before_close.is_err() {
+        child.kill().ok();
+    } else {
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"continue\n")
+            .unwrap();
+    }
+    let status = child.wait().unwrap();
+    read_out.join().unwrap();
+    read_err.join().unwrap();
+
+    assert_eq!(
+        lines.unwrap().unwrap(),
+        ["firstsecond:third!", "fd-one", "pending!"]
+    );
+    assert_eq!(before_close.unwrap().unwrap(), "fd-two");
+    assert_eq!(err_rx.try_recv().unwrap().unwrap(), "flush failed");
+    assert!(status.success(), "{status}");
+}
+
 /// At end-of-input with no bytes read, `input()` raises `EOFError` (#1036,
 /// D-0215), matching CPython. Uncaught, it aborts with a non-zero status and
 /// names the condition in the message.
@@ -1194,6 +1680,101 @@ fn sys_stdin_reads_lines() {
     let (ok, stdout, stderr) = run_with_stdin(&prog, b"foo\nbar\n");
     assert!(ok, "stderr:\n{stderr}");
     assert_eq!(stdout.trim_end(), "[foo][bar]");
+}
+
+#[cfg(feature = "codegen")]
+#[test]
+fn stdin_shares_read_ahead_with_input_and_concurrent_readers() {
+    let dir = scratch("shared_stdin");
+    let source = dir.join("p.zap");
+    let exe = dir.join(if cfg!(windows) { "p.exe" } else { "p" });
+    std::fs::write(
+        &source,
+        r#"import gc
+import io
+import sys
+
+def read_line(channel[str] done):
+    done <- io.readline(sys.stdin())
+
+def main():
+    list[bytes] readers = [sys.stdin()]
+    assert io.readline(readers[0]) == "first\n"
+    gc.collect()
+    gc.collect()
+    assert io.readline(readers[0]) == "second\n"
+    assert input() == ""
+    assert len(input()) == 20000
+    assert io.read(0, 1) == "x"
+    assert io.readn(io.reader(0), 2) == "yz"
+    assert input() == ""
+
+    auto done = channel[str]()
+    scope:
+        spawn read_line(done)
+        spawn read_line(done)
+        str a = <-done
+        str b = <-done
+        assert (a == "worker-a\n" and b == "worker-b\n") or (b == "worker-a\n" and a == "worker-b\n")
+    assert input() == "last"
+    assert io.readline(sys.stdin()) == ""
+    assert io.read(0, 2) == ""
+    try:
+        print(input())
+    except EOFError:
+        print("shared input")
+"#,
+    )
+    .unwrap();
+    let compiled = zap()
+        .arg("build")
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+
+    let data = format!(
+        "first\nsecond\n\r\n{}\r\nxyz\nworker-a\nworker-b\nlast",
+        "m".repeat(20000)
+    );
+    let redirected = dir.join("stdin.txt");
+    std::fs::write(&redirected, &data).unwrap();
+    let from_file = Command::new(&exe)
+        .stdin(std::fs::File::open(&redirected).unwrap())
+        .output()
+        .unwrap();
+
+    let mut child = Command::new(&exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(data.as_bytes())
+        .unwrap();
+    let from_pipe = child.wait_with_output().unwrap();
+
+    for output in [from_file, from_pipe] {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim_end(),
+            "shared input"
+        );
+    }
 }
 
 /// `sys.stdout()` / `sys.stderr()` are writer streams over fds 1 / 2:
@@ -1400,6 +1981,34 @@ fn isatty_distinguishes_redirected_streams() {
     assert!(ok, "stdout:\n{stdout}");
     assert!(stdout.contains("in=True"), "stdout:\n{stdout}");
     assert!(stdout.contains("out=False"), "stdout:\n{stdout}");
+}
+
+#[cfg(all(unix, feature = "codegen"))]
+#[test]
+fn input_can_read_again_after_terminal_eof() {
+    let dir = scratch("stdin_terminal_eof");
+    let prog = dir.join("p.zap");
+    std::fs::write(
+        &prog,
+        r#"def main():
+    try:
+        input("First: ")
+        assert False
+    except EOFError:
+        print("caught EOF")
+    str next = input("Second: ")
+    print("recovered=" + next.upper())
+"#,
+    )
+    .unwrap();
+    let run = pty::run_scripted(
+        env!("CARGO_BIN_EXE_zap").as_ref(),
+        &prog,
+        &[("First: ", b"\x04"), ("Second: ", b"visible\n")],
+    );
+    assert!(run.ok, "transcript:\n{}", run.output);
+    assert!(run.output.contains("caught EOF"), "{}", run.output);
+    assert!(run.output.contains("recovered=VISIBLE"), "{}", run.output);
 }
 
 /// #1684 acceptance (the PTY test): the prompt is visible but the typed secret

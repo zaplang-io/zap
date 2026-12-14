@@ -12106,21 +12106,15 @@ impl<'a> FnLower<'a> {
                 return Ok((copy, Ty::List(elem)));
             }
             if fname == "print" {
-                // print(..., sep=, end=, file=, flush=) (#1386). With no keyword
-                // options this stays on the fast `Inst::Print` path (space-joined,
-                // newline-terminated, buffered stdout). Any keyword option switches
-                // to a manual build: render each positional to a `str`, join with
-                // `sep` (default " "), append `end` (default "\n"), then write to
-                // the `file=` fd via `zap_io_write` (raw) or to stdout via
-                // `zap_print_str` (the same buffered FILE* `Inst::Print` uses).
-                // `flush=` is evaluated for its side effects but is a no-op on the
-                // unbuffered raw-fd path.
+                // Print with keyword options joins the rendered arguments,
+                // then writes and optionally flushes the selected output.
                 let has_kwargs = args.iter().any(|a| a.name.is_some());
                 if has_kwargs {
                     let mut rendered: Vec<Value> = Vec::new();
                     let mut sep_v: Option<Value> = None;
                     let mut end_v: Option<Value> = None;
                     let mut file_v: Option<Value> = None;
+                    let mut flush_v: Option<Value> = None;
                     for a in args {
                         if let Some(name) = &a.name {
                             let (v, vt) = self.expr(&a.value)?;
@@ -12128,7 +12122,7 @@ impl<'a> FnLower<'a> {
                                 "sep" => sep_v = Some(v),
                                 "end" => end_v = Some(v),
                                 "file" => file_v = Some(self.coerce(v, vt, Ty::I64)),
-                                "flush" => {} // evaluated above; no-op on the raw path
+                                "flush" => flush_v = Some(self.coerce(v, vt, Ty::I64)),
                                 _ => return Err(err("print() got an unexpected keyword argument")),
                             }
                             continue;
@@ -12187,16 +12181,9 @@ impl<'a> FnLower<'a> {
                         acc = concat(self, acc, v);
                     }
                     acc = concat(self, acc, end);
-                    if let Some(fd) = file_v {
-                        let d = self.new_value(Ty::I64);
-                        self.throwing_call(Some(d), "zap_io_write", vec![fd, acc]);
-                    } else {
-                        self.emit(Inst::Call {
-                            dest: None,
-                            func: "zap_print_str".to_string(),
-                            args: vec![acc],
-                        });
-                    }
+                    let fd = file_v.unwrap_or_else(|| self.iconst(Ty::I64, 1));
+                    let flush = flush_v.unwrap_or_else(|| self.iconst(Ty::I64, 0));
+                    self.throwing_call(None, "zap_print_options", vec![fd, acc, flush]);
                     return Ok((self.iconst(Ty::I32, 0), Ty::I32));
                 }
                 let mut vals = Vec::new();

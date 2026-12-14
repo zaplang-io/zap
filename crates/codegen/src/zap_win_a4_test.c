@@ -33,6 +33,8 @@
  * v1, so no `-lpython`. Exit 0 on success; any runtime fault/panic aborts (the
  * CI step fails), which is the intended pass/fail signal.
  * ========================================================================== */
+#include <fcntl.h>
+#include <io.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -65,6 +67,19 @@ extern int64_t zap_os_hasenv(void *name);
 extern void *zap_os_path_join(void *a, void *b);
 extern void *zap_os_listdir(void *path);
 extern void zap_os_replace(void *src, void *dst);
+/* sys metadata and streams */
+extern void *zap_sys_argv(void);
+extern void *zap_sys_executable(void);
+extern void *zap_sys_stdout(void);
+extern void *zap_sys_stderr(void);
+extern void zap_sys_flush(void *stream);
+extern void zap_print_options(int64_t fd, void *data, int64_t flush);
+extern void *zap_list_get_ptr(void *list, int64_t i);
+extern void *zap_sys_stdin(void);
+extern void *zap_io_reader_new(int64_t fd);
+extern void *zap_io_readline(void *reader);
+extern void *zap_input(void *prompt);
+extern void *zap_io_read(int64_t fd, int64_t n);
 /* fs / io */
 extern void *zap_fs_mkdtemp(void);
 extern void zap_fs_makedirs(void *path, int64_t mode, int64_t exist_ok);
@@ -183,7 +198,74 @@ static void *timed_waiter(void *ch) {
     return NULL;
 }
 
-int main(void) {
+/* Inspect the reserved page through the installed Windows stack bounds. */
+static void *check_coroutine_guard(void *result) {
+    NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
+    const char *usable = tib->StackLimit;
+    MEMORY_BASIC_INFORMATION guard, stack;
+    int good = usable && VirtualQuery(usable - 1, &guard, sizeof guard) &&
+               VirtualQuery(usable, &stack, sizeof stack) &&
+               guard.State == MEM_RESERVE && stack.State == MEM_COMMIT &&
+               guard.AllocationBase == stack.AllocationBase;
+    zap_chan_send_i64(result, good);
+    return NULL;
+}
+
+static int check_print_flush(int fd, void *stream) {
+    int pipefd[2];
+    int saved = _dup(fd);
+    if (saved < 0) {
+        return 0;
+    }
+    if (_pipe(pipefd, 4096, O_BINARY) != 0) {
+        _close(saved);
+        return 0;
+    }
+    /* Drain any buffered output (the earlier `ok - ...` CHECK lines) to the real
+     * descriptor first. stdout is full-buffered when piped, so without this the
+     * pending bytes would be flushed into the capture pipe ahead of "one". */
+    fflush(NULL);
+    int ok = _dup2(pipefd[1], fd) == 0;
+    _close(pipefd[1]);
+    if (ok) {
+        zap_print_options(fd, s("one"), 1);
+        zap_sys_flush(stream);
+        if (_dup2(saved, fd) == 0) {
+            char text[3];
+            ok = _read(pipefd[0], text, sizeof text) == sizeof text &&
+                 memcmp(text, "one", sizeof text) == 0;
+        } else {
+            ok = 0;
+        }
+    }
+    _close(saved);
+    _close(pipefd[0]);
+    return ok;
+}
+
+int main(int argc, char **argv) {
+    (void)argv;
+    if (argc > 1) {
+        void *args = zap_sys_argv();
+        CHECK(zap_list_len(args) == 5, "T0 Windows argv count");
+        if (zap_list_len(args) == 5) {
+            CHECK(streq(zap_list_get_ptr(args, 0), "fixture.zap"), "T0 run source path");
+            CHECK(streq(zap_list_get_ptr(args, 1), "two words"), "T0 spaces in argv");
+            CHECK(streq(zap_list_get_ptr(args, 2), ""), "T0 empty argv");
+            CHECK(streq(zap_list_get_ptr(args, 3), "--"), "T0 literal separator");
+            CHECK(streq(zap_list_get_ptr(args, 4), "\xe9\x9b\xaa"), "T0 Unicode argv");
+        }
+        CHECK(GetEnvironmentVariableW(L"_ZAP_INTERNAL_RUN_ARGV0", NULL, 0) == 0,
+              "T0 launch metadata consumed");
+    }
+    ZapStr *image = zap_sys_executable();
+    CHECK(image->len > 4 && memcmp(image->data + image->len - 4, ".exe", 4) == 0,
+          "T0 executable identifies the Windows image");
+    CHECK(image->len > 3 && (image->data[1] == ':' || image->data[0] == '\\'),
+          "T0 Windows executable path is absolute");
+    CHECK(check_print_flush(1, zap_sys_stdout()), "T0 flush stdout to pipe");
+    CHECK(check_print_flush(2, zap_sys_stderr()), "T0 flush stderr to pipe");
+
     printf("== Zap Windows A4 runtime smoke ==\n");
 
     /* T1 fs/io: temp dir, byte-exact write/read, size, predicates, listdir. */
@@ -392,6 +474,29 @@ int main(void) {
     zap_rwmutex_wlock(rw);
     zap_rwmutex_wunlock(rw);
     puts("ok   - T13 RWMutex admits shared readers and a subsequent writer");
+
+    /* Exercise the runtime stdin path even when no Windows Zap compiler is built. */
+    int input_pipe[2];
+    if (_pipe(input_pipe, 4096, O_BINARY) != 0 ||
+        _dup2(input_pipe[0], 0) != 0) {
+        perror("prepare stdin pipe");
+        return 1;
+    }
+    if (input_pipe[0] != 0) _close(input_pipe[0]);
+    const char sample[] = "one\ntwo\r\nxyz";
+    CHECK(_write(input_pipe[1], sample, sizeof sample - 1) == sizeof sample - 1,
+          "T14 feed stdin");
+    _close(input_pipe[1]);
+    CHECK(zap_sys_stdin() == zap_io_reader_new(0), "T14 canonical stdin handle");
+    CHECK(streq(zap_io_readline(zap_sys_stdin()), "one\n"), "T14 readline");
+    CHECK(streq(zap_input(NULL), "two"), "T14 input sees buffered CRLF");
+    CHECK(streq(zap_io_read(0, 2), "xy"), "T14 descriptor read sees buffered tail");
+    CHECK(streq(zap_io_readline(zap_sys_stdin()), "z"), "T14 unterminated final line");
+    CHECK(streq(zap_io_readline(zap_sys_stdin()), ""), "T14 EOF");
+
+    void *guard_result = zap_chan_new(1);
+    zap_spawn(check_coroutine_guard, guard_result);
+    CHECK(zap_chan_recv_i64(guard_result) == 1, "T15 guard lies outside readable stack pages");
 
     zap_rt_join_all();
 

@@ -107,6 +107,12 @@ it drives. Both share the pipeline in the `driver` lib. CLI subcommands
 
 ## Runtime & GC
 
+Coroutine stacks are native mappings with a protected page below the usable
+range. Boehm scans the usable portion through the live coroutine registry.
+Immix traces the shadow stack. Generated functions check remaining stack space
+and use prologue probes for large frames.
+See [guarded stacks](../decisions/runtime/1896-guarded-coroutine-stacks.md).
+
 The C runtime lives **inside the codegen crate** at `crates/codegen/src/` and is
 compiled and linked by the backend. Its contract with compiled code (value
 representation, object layout, calling convention, entry points) is

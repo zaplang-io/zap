@@ -1787,6 +1787,34 @@ fn sys_getpass_keyword_and_unknown() {
 }
 
 #[test]
+fn sys_getpass_distinguishes_an_omitted_prompt_from_an_invalid_value() {
+    assert_ok(&prog(
+        "    sys.getpass()\n    sys.getpass(\"\")\n    sys.getpass(prompt=\"Password: \")\n",
+    ));
+    for value in ["None", "1", "True", "b\"x\"", "optional", "[\"x\"]"] {
+        let locals = "    Optional[str] optional = None\n";
+        assert_code(
+            &prog(&format!("{locals}    sys.getpass({value})\n")),
+            "ZAP4021",
+        );
+        assert_code(
+            &prog(&format!("{locals}    sys.getpass(prompt={value})\n")),
+            "ZAP4022",
+        );
+    }
+    assert_code(
+        "def f(pyobject prompt):\n    sys.getpass(prompt)\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f(pyobject prompt):\n    sys.getpass(prompt=prompt)\n",
+        "ZAP4022",
+    );
+    assert_code(&prog("    sys.getpass(\"a\", \"b\")"), "ZAP4025");
+    assert_code(&prog("    sys.getpass(\"a\", prompt=\"b\")"), "ZAP4023");
+}
+
+#[test]
 fn io_isatty_keyword_and_unknown() {
     // #1685: io.isatty(fd) binds `fd` by name and rejects an unknown keyword.
     assert_ok(&prog("    auto b = io.isatty(fd=1)\n"));
@@ -3387,6 +3415,100 @@ fn sys_write_keyword_and_positional() {
         &prog("    auto out = sys.stdout()\n    auto n = sys.write(stream=out, payload=\"hi\")\n"),
         "ZAP4023",
     );
+}
+
+#[test]
+fn sys_rejects_values_that_do_not_match_the_native_abi() {
+    let locals = "    Optional[int] status = None\n    Optional[str] text = None\n    Optional[bytes] stream = None\n    bigint big = 2\n";
+    for (method, arg, value, tail) in [
+        ("exit", "code", "2.5", ""),
+        ("exit", "code", "[1]", ""),
+        ("exit", "code", "big", ""),
+        ("exit", "code", "uint64(1)", ""),
+        ("exit", "code", "usize(1)", ""),
+        ("exit", "code", "status", ""),
+        ("exit", "code", "b\"no\"", ""),
+        ("write", "stream", "1", ", data=\"x\""),
+        ("write", "stream", "\"stdout\"", ", data=\"x\""),
+        ("write", "stream", "stream", ", data=\"x\""),
+        ("write", "stream", "None", ", data=\"x\""),
+        ("write", "data", "5", ""),
+        ("write", "data", "[\"x\"]", ""),
+        ("write", "data", "text", ""),
+        ("write", "data", "None", ""),
+        ("cpu_has", "name", "5", ""),
+        ("cpu_has", "name", "b\"sve\"", ""),
+        ("cpu_has", "name", "text", ""),
+        ("cpu_has", "name", "None", ""),
+    ] {
+        let stream = if arg == "data" { "sys.stdout(), " } else { "" };
+        let positional_tail = if tail.is_empty() { "" } else { ", \"x\"" };
+        for (keyword, code) in [("", "ZAP4021"), (&format!("{arg}="), "ZAP4022")] {
+            let tail = if keyword.is_empty() {
+                positional_tail
+            } else {
+                tail
+            };
+            let program = prog(&format!(
+                "{locals}    sys.{method}({stream}{keyword}{value}{tail})"
+            ));
+            assert_code(&program, code);
+        }
+    }
+    assert_ok(&prog(
+        "    sys.exit(code=True)\n    sys.exit(int8(-3))\n    sys.exit(uint32(3))\n    sys.write(data=b\"raw\", stream=sys.stdout())\n    sys.cpu_has(name=\"sve\")\n",
+    ));
+    assert_code(&prog("    sys.cpu_has()"), "ZAP4025");
+    assert_code(&prog("    sys.cpu_has(feature=\"sve\")"), "ZAP4023");
+}
+
+#[test]
+fn sys_exit_accepts_the_three_status_forms() {
+    assert_ok(&prog(
+        "    sys.exit()\n    sys.exit(None)\n    sys.exit(code=None)\n    sys.exit(\"message\")\n    sys.exit(code=\"message\")\n    sys.exit(code=7)\n",
+    ));
+    assert_code(&prog("    sys.exit(None, 2)"), "ZAP4025");
+    assert_code(&prog("    sys.exit(1, code=2)"), "ZAP4023");
+    assert_code(&prog("    sys.exit(status=None)"), "ZAP4023");
+}
+
+#[test]
+fn sys_attributes_keep_legacy_calls_and_reject_writes() {
+    assert_ok(
+        "import sys as system\ndef f():\n    list[str] a = system.argv\n    list[str] b = system.argv()\n    str p = system.platform\n    str q = system.platform()\n    io.readn(system.stdin, 0)\n    sys.write(system.stdout, b\"\")\n    sys.flush(system.stderr)\n",
+    );
+    for attr in ["missing", "cpu_has", "__stdout__"] {
+        let src = format!("import sys as system\ndef f():\n    print(system.{attr})\n");
+        let errs = sema_errors(&src);
+        assert!(
+            errs.iter().any(|(code, msg)| code == "ZAP3003"
+                && msg.contains(&format!("module 'sys' has no attribute '{attr}'"))),
+            "{errs:?}"
+        );
+    }
+    for stmt in [
+        "system.stdout = sys.stderr",
+        "sys.argv += []",
+        "sys.stderr = sys.stdout = sys.stderr",
+    ] {
+        let src = format!("import sys as system\ndef f():\n    {stmt}\n");
+        assert_code(&src, "ZAP4001");
+    }
+}
+
+#[test]
+fn sys_flush_checks_arity_and_stream_types() {
+    assert_ok(&prog(
+        "    sys.flush(sys.stdout())\n    sys.flush(stream=sys.stderr())\n",
+    ));
+    assert_code(&prog("    sys.flush()"), "ZAP4025");
+    assert_code(
+        &prog("    sys.flush(sys.stdout(), sys.stderr())"),
+        "ZAP4025",
+    );
+    assert_code(&prog("    sys.flush(file=sys.stderr())"), "ZAP4023");
+    assert_code(&prog("    sys.flush(1)"), "ZAP4021");
+    assert_code(&prog("    sys.flush(stream=None)"), "ZAP4022");
 }
 
 #[test]

@@ -1129,6 +1129,80 @@ differs in a few places:
   Nonzero results from `process.check_run` raise `RuntimeError`. `IOError`
   maps to `OSError` through Python interop.
 
+### Process arguments (`sys.argv`, #1893)
+
+`zap run [file] [options] -- args...` forwards every argument after the first
+`--`, including empty arguments and any later `--`. Its `argv[0]` is the
+source path as supplied, or `src/main.zap` in project mode. A directly launched
+binary gets its original process arguments. Windows arguments use the Unicode
+command line. On POSIX, invalid UTF-8 is replaced with U+FFFD. Python instead
+preserves those bytes with surrogateescape.
+
+### System attributes (#1894)
+
+`sys.argv`, `sys.platform`, `sys.stdin`, `sys.stdout`, and `sys.stderr` are
+read-only attributes. The legacy zero-argument calls remain available. Each
+`sys.argv` access returns its own list. To share edits, pass the edited list
+explicitly to the code that consumes it. Standard streams remain tied to the
+process descriptors. Use `print(file=fd)` to select a destination or pass a
+standard output handle to `sys.write` and `sys.flush`. Zap omits Python's
+stream reassignment and `sys.__stdin__`, `sys.__stdout__`, and `sys.__stderr__`.
+
+### System constants and executable (#1895)
+
+`sys.maxsize` is the maximum `int64`, `sys.maxunicode` is U+10FFFF, and
+`sys.byteorder` is the target's native byte order. `sys.version` is the Zap
+compiler's SemVer at build time. `sys.version_info` is a plain
+`(major, minor, micro, releaselevel, serial)` tuple. The release level for a
+stable compiler version is `"final"`; a Cargo `rc` maps to `"candidate"`.
+
+`sys.executable` is the absolute path of the process image. Under `zap run`
+it identifies the compiled binary, including a temporary binary when Zap
+chooses the output path. In the REPL it identifies the Zap toolchain process.
+An OS path lookup failure raises `OSError`. Zap omits Python's `hexversion`,
+`implementation`, `orig_argv`, `float_info`, `int_info`, and encoding
+queries.
+
+### Process termination (#1890)
+
+`sys.exit()` and `sys.exit(None)` terminate the process with status zero.
+Fixed-width signed integers, unsigned integers through `uint32`, and booleans
+supply the native exit status. A text argument writes the message followed by a
+newline to stderr and uses status one. Exit flushes standard output and buffered
+`io.Writer` data. An exit-time flush failure sets status 120.
+
+Zap terminates the process immediately after flushing, including when called
+from a coroutine. Python raises `SystemExit`. Zap omits that exception and
+does not unwind `finally`, context managers, or scope bodies. `os._exit`
+terminates without flushing.
+
+### Standard input (#1891)
+
+`sys.stdin()`, `io.reader(0)`, `io.read(0, n)`, and `input()` share one
+buffered input cursor. Reads serialize on that cursor. Raw descriptor operations
+such as `os.read` and reads through duplicated descriptors bypass it. As in
+Python, `input()` strips line endings and raises `EOFError` when it reads no data.
+An EOF event on terminal stdin ends the current read. A later call can read
+more input from the same terminal.
+
+### Standard output flushing (#1892)
+
+`print(..., flush=True)` flushes the selected standard stream after writing.
+`sys.flush(stream=...)` flushes `sys.stdout()` or `sys.stderr()` directly.
+`sys.write` writes and flushes the same output buffer, so earlier buffered
+`print` output is delivered first. Both explicit flushing paths raise
+`OSError` on a failed flush. Other descriptors passed to `print(file=fd)`
+use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)`.
+
+### Recursion and stack limits (#1896)
+
+Zap guards native and coroutine stacks by byte usage. An overflow ends the
+process with a fatal diagnostic. `ZAP_STACK_SIZE` sets the usable stack size
+for each coroutine in KiB. The default is 128 KiB and the accepted range is
+32 through 8192 KiB, rounded up to the platform page size. Native threads use
+their OS stack limit. Zap omits Python's `RecursionError`,
+`sys.getrecursionlimit()`, and `sys.setrecursionlimit()`.
+
 ### Terminal I/O — `io.isatty`, `sys.getpass` (#1685, #1684; decisions/stdlib/1685-isatty-terminal-detection.md, decisions/stdlib/1684-getpass-hidden-input.md)
 
 - **`io.isatty(fd)` never raises (CPython `os.isatty` parity).** An invalid or
@@ -1142,6 +1216,7 @@ differs in a few places:
   a non-terminal stdin. Otherwise it mirrors `getpass.getpass`: a `"Password: "`
   default prompt written to stderr, echo suppressed and restored around the
   read, and an `EOFError` at end-of-input (where Zap's `input()` also raises).
+  An explicit prompt requires `str`. Omit the parameter to use the default.
 
 ### `fs` / `os.path` / `pathlib` — paths, matching and globbing (epic #2011, decisions/stdlib/2025, 2027, 2028, 2029, 2030, 2032)
 
