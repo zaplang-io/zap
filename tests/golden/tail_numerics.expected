@@ -231,6 +231,8 @@ decimal sorted [Decimal('-1.0'), Decimal('2.00'), Decimal('2.0'), Decimal('3')] 
 decimal sort in place [Decimal('3'), Decimal('2.00'), Decimal('2.0'), Decimal('-1.0')]
 decimal sort keys ['-3', '2.00', '2.0']
 caught empty decimal minimum
+decimal exact operators 123456789012345678901234567891
+decimal explicit precision 0.333
 decimal fixed formats 1234.50 1,234,567.89 1.2e+3
 decimal exact formats 12.3% 1.234e+4 0.00123
 decimal format padding -000012.34 **1234.50*** +1234.50

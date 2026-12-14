@@ -557,7 +557,10 @@ Signed, unsigned and arbitrary-precision integers mix exactly with Decimal.
 The constructor takes zero or one argument and accepts Decimal and integer
 values, plus text with surrounding whitespace and ignored underscores.
 
-- **Explicit rounding.** `+ - *` are exact. Division takes `prec` and
+- **Explicit rounding.** `+ - *` are exact, including coefficients longer than
+  the default division precision. Zap uses per-operation parameters; Python
+  applies the active arithmetic context. Zap exposes no context managers,
+  mutable trap configuration, or status flags (#1864). Division takes `prec` and
   `rounding` per call. `quantize(exp=…, rounding=…)` and integral methods take a
   rounding tag. The eight `decimal.ROUND_*` constants contain their existing string tags. `round` uses
   half-even. `to_integral_exact` uses the same rounding as

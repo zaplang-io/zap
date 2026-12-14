@@ -840,6 +840,14 @@ def c2_main():
     except ValueError:
         print("caught empty decimal minimum")
 
+    print(
+        "decimal exact operators",
+        decimal.Decimal("123456789012345678901234567890") + 1,
+    )
+    print(
+        "decimal explicit precision",
+        decimal.Decimal(1).div(decimal.Decimal(3), prec=3),
+    )
     auto amount_format = decimal.Decimal("1234.5")
     print(
         "decimal fixed formats",

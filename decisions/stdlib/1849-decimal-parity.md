@@ -38,6 +38,11 @@ numerator and positive bigint denominator.
 
 ## Arithmetic and limits
 
+Zap retains exact `+ - *` regardless of operand length. Division and other
+rounded operations take precision or rounding explicitly at their call sites.
+The API has no implicit mutable context, context managers, traps, or status
+flags. This resolves #1864 as an intentional divergence from CPython.
+
 Arithmetic and all six comparisons promote signed, unsigned and bigint operands
 exactly in either order. Mixed Decimal and binary-float arithmetic and
 comparisons, including equality and inequality, are compile errors in either
