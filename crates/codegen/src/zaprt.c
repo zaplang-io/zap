@@ -6851,18 +6851,7 @@ static void zap_stack_allocate(G *g) {
     size_t usable = zap_coroutine_stack_size;
     size_t total = usable + page;
     size_t guard = page; /* usable stack sits `guard` bytes above the mapping base */
-#if defined(ZAP_ASAN)
-    /* Under AddressSanitizer the raw guard-page mapping (mmap PROT_NONE +
-     * mprotect, or VirtualAlloc reserve+commit) perturbs ASan's own
-     * address-space and secondary-allocator bookkeeping, which then aborts
-     * ("failed to deallocate ... unable to unmmap"). ASan detects stack-buffer
-     * overflows through its redzones and zap_stack_check is already a no-op under
-     * it, so allocate a plain unguarded buffer — the shape the pre-guard-page
-     * runtime used, which ran clean under ASan. */
-    (void)total;
-    guard = 0;
-    char *base = (char *)malloc(usable);
-#elif defined(ZAP_PLATFORM_WINDOWS)
+#if defined(ZAP_PLATFORM_WINDOWS)
     char *base = VirtualAlloc(NULL, total, MEM_RESERVE, PAGE_NOACCESS);
     if (!base || !VirtualAlloc(base + guard, usable, MEM_COMMIT, PAGE_READWRITE)) {
         if (base) VirtualFree(base, 0, MEM_RELEASE);
@@ -13512,22 +13501,21 @@ static void zap_fault_handler(int signo, siginfo_t *info, void *uctx) {
     raise(signo);
 }
 
-/* Per-thread signal alternate stack. Heap-allocated (once per thread, never
- * freed — bounded by the number of runtime threads) rather than a large
- * `__thread` array: AddressSanitizer cannot cleanly deallocate a 64 KiB TLS
- * block on thread teardown ("failed to deallocate 65536 bytes ... unable to
- * unmmap"), and this keeps the per-thread altstack ASan-clean. */
-static __thread char *g_sig_altstack;
+/* Per-thread signal alternate stack, so a stack-overflow fault on any runtime
+ * thread is handled on fresh memory rather than the exhausted stack. */
+static __thread char g_sig_altstack[ZAP_ALTSTACK_SIZE];
 static void zap_install_fault_stack(void) {
-    if (!g_sig_altstack) {
-        g_sig_altstack = (char *)malloc(ZAP_ALTSTACK_SIZE);
-        if (!g_sig_altstack) {
-            return; /* no altstack; the fault handler runs on the current stack */
-        }
-    }
+#if defined(ZAP_ASAN)
+    /* AddressSanitizer installs and reclaims its own per-thread alternate signal
+     * stack. Installing ours over it makes ASan's thread teardown
+     * (UnsetAlternateSignalStack) munmap our buffer instead of its own mapping
+     * and abort ("unable to unmmap"). Our SA_ONSTACK fault handler is happy to
+     * run on ASan's altstack, so leave it in place under ASan. */
+    return;
+#endif
     stack_t ss;
     ss.ss_sp = g_sig_altstack;
-    ss.ss_size = ZAP_ALTSTACK_SIZE;
+    ss.ss_size = sizeof g_sig_altstack;
     ss.ss_flags = 0;
     sigaltstack(&ss, NULL);
 }
