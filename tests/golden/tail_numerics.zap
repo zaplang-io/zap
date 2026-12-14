@@ -147,6 +147,8 @@ def c0_main():
     except ZeroDivisionError:
         print("divzero_r=caught")
 
+    print("bigint powers", bigint(10) ** bigint(1), bigint(-3) ** bigint(5), bigint(2) ** bigint(100))
+    print("bigint special powers", bigint(0) ** bigint(0), bigint(-1) ** 18446744073709551617)
     print("bigint parse zero", bigint("0"), bigint("-0"), bigint("+0x0"), bigint("0b0_0"))
     for s in ["", "+", "-", "___", "0x", "-0x_", "+0o", "0b", "0b2"]:
         try:

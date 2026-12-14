@@ -73,8 +73,6 @@ typedef struct {
     uint32_t limb[];
 } ZapBigInt;
 
-static void zap_big_trim_unused(void) { /* raw_trim is only used via make */ }
-
 static ZapBigInt *zap_big_make(int sign, const uint32_t *limbs, uint32_t n) {
     while (n && limbs[n - 1] == 0) n--;
     ZapBigInt *v = (ZapBigInt *)zap_buf((int64_t)(sizeof(ZapBigInt) + n * sizeof(uint32_t)));
@@ -174,6 +172,98 @@ static ZapBigInt *zap_big_parse_chars(const char *s, int64_t len) {
     free(limbs);
     return v;
 }
+typedef struct {
+    uint32_t n;
+    uint32_t *limb;
+} ZapBigRaw;
+
+static void zap_big_trim(ZapBigRaw *a) {
+    while (a->n && a->limb[a->n - 1] == 0) a->n--;
+}
+static int zap_big_cmp_abs(const ZapBigInt *a, const ZapBigInt *b) {
+    if (a->n != b->n) return a->n < b->n ? -1 : 1;
+    for (uint32_t i = a->n; i; i--) {
+        if (a->limb[i - 1] != b->limb[i - 1])
+            return a->limb[i - 1] < b->limb[i - 1] ? -1 : 1;
+    }
+    return 0;
+}
+static ZapBigRaw zap_big_raw_copy(const ZapBigInt *a) {
+    ZapBigRaw r = {a->n, NULL};
+    if (r.n) {
+        r.limb = (uint32_t *)calloc(r.n, sizeof(uint32_t));
+        if (!r.limb) abort();
+        memcpy(r.limb, a->limb, r.n * sizeof(uint32_t));
+    }
+    return r;
+}
+static ZapBigRaw zap_big_raw_mul(const uint32_t *a, uint32_t an,
+                                const uint32_t *b, uint32_t bn) {
+    ZapBigRaw r = {an + bn, NULL};
+    r.limb = (uint32_t *)calloc(r.n ? r.n : 1, sizeof(uint32_t));
+    if (!r.limb) abort();
+    for (uint32_t i = 0; i < an; i++) {
+        uint64_t carry = 0;
+        for (uint32_t j = 0; j < bn; j++) {
+            uint64_t x = (uint64_t)a[i] * b[j] + r.limb[i + j] + carry;
+            r.limb[i + j] = (uint32_t)x;
+            carry = x >> 32;
+        }
+        uint32_t k = i + bn;
+        while (carry && k < r.n) {
+            uint64_t x = (uint64_t)r.limb[k] + carry;
+            r.limb[k++] = (uint32_t)x;
+            carry = x >> 32;
+        }
+    }
+    zap_big_trim(&r);
+    return r;
+}
+
+static void zap_panic(void *message) {
+    zap_panic_typed(ZAP_EXC_ARITHMETIC_ERROR, message);
+}
+
+void *zap_bigint_pow(void *bp, void *ep) {
+    const ZapBigInt *b = bp;
+    const ZapBigInt *e = ep;
+    int negative = b->sign < 0 && e->n && (e->limb[0] & 1);
+    if (e->sign < 0) {
+        if (!b->sign) {
+            zap_panic(zap_str_new("zero cannot be raised to a negative power", 41));
+            return NULL;
+        }
+        if (b->n == 1 && b->limb[0] == 1) return zap_bigint_from_i64(negative ? -1 : 1);
+        return zap_bigint_from_i64(negative ? -1 : 0);
+    }
+    if (!e->sign) return zap_bigint_from_i64(1);
+    if (!b->sign || (b->n == 1 && b->limb[0] == 1)) {
+        return zap_bigint_from_i64(negative ? -1 : b->sign != 0);
+    }
+    ZapBigRaw acc = {1, calloc(1, sizeof(uint32_t))};
+    ZapBigRaw base = zap_big_raw_copy(b);
+    if (!acc.limb) abort();
+    acc.limb[0] = 1;
+    for (uint32_t i = 0; i < e->n; i++) {
+        uint32_t bits = e->limb[i];
+        for (uint32_t bit = 0; bit < 32; bit++) {
+            if (bits & 1) {
+                ZapBigRaw product = zap_big_raw_mul(acc.limb, acc.n, base.limb, base.n);
+                free(acc.limb);
+                acc = product;
+            }
+            bits >>= 1;
+            if (i + 1 == e->n && !bits) break;
+            ZapBigRaw squared = zap_big_raw_mul(base.limb, base.n, base.limb, base.n);
+            free(base.limb);
+            base = squared;
+        }
+    }
+    ZapBigInt *v = zap_big_make(negative ? -1 : 1, acc.limb, acc.n);
+    free(acc.limb);
+    free(base.limb);
+    return v;
+}
 /* ===================== end verbatim copies ================================ */
 
 /* --- assertion plumbing ----------------------------------------------------- */
@@ -266,7 +356,22 @@ static void check_parse_raises(const char *s) {
 }
 
 int main(void) {
-    (void)zap_big_trim_unused;
+    CHECK(zap_bigint_to_i64(zap_bigint_pow(zap_bigint_from_i64(10), zap_bigint_from_i64(1))) == 10,
+          "a one-bit exponent should not square its base past the result");
+    CHECK(zap_bigint_to_i64(zap_bigint_pow(zap_bigint_from_i64(-3), zap_bigint_from_i64(5))) == -243,
+          "negative base and odd exponent");
+    CHECK(zap_bigint_to_i64(zap_bigint_pow(zap_bigint_from_i64(-3), zap_bigint_from_i64(4))) == 81,
+          "negative base and even exponent");
+    const ZapBigInt *power = zap_bigint_pow(zap_bigint_from_i64(2), zap_bigint_from_i64(100));
+    CHECK(power->n == 4 && power->limb[3] == 16 && power->limb[2] == 0 &&
+              power->limb[1] == 0 && power->limb[0] == 0,
+          "2^100 must have exactly bit 100 set");
+    const uint32_t multilimbs[] = {1, 0, 1};
+    CHECK(zap_bigint_to_i64(zap_bigint_pow(zap_bigint_from_i64(-1),
+              zap_big_make(1, multilimbs, 3))) == -1, "multi-limb odd exponent");
+    CHECK(zap_bigint_to_i64(zap_bigint_pow(zap_bigint_from_i64(0), zap_bigint_from_i64(0))) == 1,
+          "zero to the zero power remains one for bigint");
+
     const char *invalid[] = {"", "+", "-", "_", "-___", "0x", "+0x_", "0b", "-0o", "0b2"};
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
         check_parse_raises(invalid[i]);
