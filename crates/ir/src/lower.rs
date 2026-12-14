@@ -420,6 +420,10 @@ struct StructCtx {
     /// layout is defined and accessed only in the runtime.
     hash_ctx_sid: u32,
     scoped_hash_ctx_sid: u32,
+    /// Nominal reference type for the `hmac` module's OpenSSL-backed streaming
+    /// HMAC context handle (#1947). Opaque, like the hash contexts; its payload
+    /// is an OpenSSL `EVP_MAC_CTX*` freed by a GC finalizer.
+    hmac_evp_ctx_sid: u32,
     random_generator_sid: u32,
     random_state_sid: u32,
     random_instance_sid: u32,
@@ -1479,6 +1483,8 @@ pub fn lower_module_opts_with_types_located(
     names.push("$crypto_hash".to_string());
     let scoped_hash_ctx_sid = names.len() as u32;
     names.push("$crypto_scoped_hash".to_string());
+    let hmac_evp_ctx_sid = names.len() as u32;
+    names.push("$crypto_hmac_evp".to_string());
     let random_generator_sid = names.len() as u32;
     names.push("$random_generator".to_string());
     let random_state_sid = names.len() as u32;
@@ -2166,6 +2172,7 @@ pub fn lower_module_opts_with_types_located(
         type_sid,
         hash_ctx_sid,
         scoped_hash_ctx_sid,
+        hmac_evp_ctx_sid,
         random_generator_sid,
         random_state_sid,
         random_instance_sid,
@@ -11402,6 +11409,9 @@ impl<'a> FnLower<'a> {
                 {
                     return modules::crypto::lower_hash_attr(self, bv, bty, name);
                 }
+                if bty == Ty::Struct(self.ctx.hmac_evp_ctx_sid) {
+                    return modules::hmac::lower_hmac_attr(self, bv, name);
+                }
                 if bty == Ty::Struct(self.ctx.type_sid) && name == "name" {
                     let desc = self.type_handle_desc(bv);
                     let d = self.new_value(Ty::Ptr);
@@ -11776,6 +11786,14 @@ impl<'a> FnLower<'a> {
                         .map(|s| (*s).to_string())
                         .or_else(|| self.ctx.module_aliases.get(tyname).cloned())
                         .unwrap_or_else(|| tyname.clone());
+                    let module_name = if tyname == "Decimal"
+                        && name == "from_float"
+                        && self.sigs.contains_key("__decimal_from_int")
+                    {
+                        "decimal".to_string()
+                    } else {
+                        module_name
+                    };
                     if let Some(r) =
                         modules::lower_builtin_module_call(self, &module_name, name, args)?
                     {
@@ -12708,6 +12726,12 @@ impl<'a> FnLower<'a> {
                 }
                 let (l, lt) = self.expr(&args[0].value)?;
                 let (r, rt) = self.expr(&args[1].value)?;
+                let (l, lt, r, rt) =
+                    if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
+                        (l, Ty::Struct(sid), r, Ty::Struct(sid))
+                    } else {
+                        (l, lt, r, rt)
+                    };
                 // A struct left dispatches to its operator dunders (#2270):
                 // `divmod(a, b)` is `a.__divmod__(b)` when defined, otherwise the
                 // pair `(a.__floordiv__(b), a.__mod__(b))`. Must precede the
@@ -12811,6 +12835,18 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    if let Some(arg) = args.get(1) {
+                        let (digits, ty) = self.expr(&arg.value)?;
+                        let digits = self.coerce(digits, ty, Ty::Bigint);
+                        return self.call_dunder(
+                            sid,
+                            "__round_places",
+                            vec![(v, vt), (digits, Ty::Bigint)],
+                        );
+                    }
+                    return self.call_dunder(sid, "__round__", vec![(v, vt)]);
+                }
                 let is_float = matches!(vt, Ty::F32 | Ty::F64);
                 if args.len() == 1 {
                     if is_float {
@@ -13367,6 +13403,9 @@ impl<'a> FnLower<'a> {
                     return Ok((d, Ty::I64));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    return self.call_dunder(sid, "to_bigint", vec![(v, vt)]);
+                }
                 if vt == Ty::Ptr {
                     // A malformed string raises a catchable `ValueError` (#456),
                     // so this must be an unwinding `invoke` inside a `try` — a
@@ -13384,6 +13423,9 @@ impl<'a> FnLower<'a> {
                     return Err(err("float() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    return self.call_dunder(sid, "__float__", vec![(v, vt)]);
+                }
                 if vt == Ty::Ptr {
                     // A malformed string raises a catchable `ValueError`
                     // (zap_str_parse_float -> zap_panic, #741), so this must be
@@ -13402,6 +13444,9 @@ impl<'a> FnLower<'a> {
                     return Err(err("bool() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Some(sid) = self.decimal_receiver(vt) {
+                    return self.call_dunder(sid, "__bool__", vec![(v, vt)]);
+                }
                 return Ok((self.value_to_bool(v, vt)?, Ty::I1));
             }
             if fname == "format" {
@@ -13738,6 +13783,9 @@ impl<'a> FnLower<'a> {
             {
                 return modules::crypto::lower_hash_method(self, recv, bty, name, args);
             }
+            if bty == Ty::Struct(self.ctx.hmac_evp_ctx_sid) {
+                return modules::hmac::lower_hmac_method(self, recv, name, args);
+            }
             if bty == Ty::Struct(self.ctx.random_instance_sid)
                 || bty == Ty::Struct(self.ctx.random_system_sid)
             {
@@ -13938,6 +13986,18 @@ impl<'a> FnLower<'a> {
                 );
             }
             let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
+            if name == "quantize"
+                && self.decimal_receiver(Ty::Struct(sid)).is_some()
+                && args.iter().any(|a| a.name.as_deref() == Some("exemplar"))
+            {
+                let mut normalized = args.to_vec();
+                for arg in &mut normalized {
+                    if let Some(name) = &mut arg.name {
+                        *name = zapc_syntax::seam_sigs::decimal_quantize_keyword(name).to_string();
+                    }
+                }
+                return self.call_resolved_method(recv, name, mangled, &normalized);
+            }
             self.call_resolved_method(recv, name, mangled, args)
         } else {
             // A function value produced by an arbitrary expression (I#163),
@@ -23613,6 +23673,10 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "zlib.error" => 31,
         // #2139: `linalg.LinAlgError` ⊂ ValueError (numpy.linalg.LinAlgError).
         "linalg.LinAlgError" => 32,
+        // #1950: `crypto.InvalidTag` ⊂ ValueError (AEAD authentication failure,
+        // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
+        // zap_exception_parent.
+        "crypto.InvalidTag" => 49,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

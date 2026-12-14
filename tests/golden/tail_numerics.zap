@@ -147,6 +147,30 @@ def c0_main():
     except ZeroDivisionError:
         print("divzero_r=caught")
 
+    print(
+        "bigint powers",
+        bigint(10) ** bigint(1),
+        bigint(-3) ** bigint(5),
+        bigint(2) ** bigint(100),
+    )
+    print(
+        "bigint special powers",
+        bigint(0) ** bigint(0),
+        bigint(-1) ** 18446744073709551617,
+    )
+    print(
+        "bigint parse zero",
+        bigint("0"),
+        bigint("-0"),
+        bigint("+0x0"),
+        bigint("0b0_0"),
+    )
+    for s in ["", "+", "-", "___", "0x", "-0x_", "+0o", "0b", "0b2"]:
+        try:
+            print(bigint(s))
+        except ValueError:
+            print("caught bigint input", repr(s))
+
 # === case: bitfield_pack ===
 # Golden fixture: C-style bitfields on a value struct (I#173, D-0068).
 #
@@ -400,6 +424,363 @@ def c2_main():
         print("unreached")
     except ValueError:
         print("caught_badmode")
+
+    print(
+        "decimal inputs",
+        decimal.Decimal(),
+        decimal.Decimal(value=decimal.Decimal("1.50")),
+        decimal.Decimal(1000000000000000000000000000000),
+        decimal.Decimal(uint64(0) - uint64(1)),
+        decimal.from_float(bigint("9007199254740993")),
+        Decimal.from_float(f=1.25),
+    )
+    print(
+        "decimal text inputs",
+        decimal.Decimal("\t 1_000.5\n"),
+        decimal.Decimal("\u00a0+_12e_+0_1\u3000"),
+    )
+    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity"]:
+        try:
+            print(decimal.Decimal(literal))
+        except ValueError:
+            print("caught decimal input")
+
+    # #1852: zero truthiness and preferred exponents are independent of scale.
+    auto zero = decimal.Decimal("0.000")
+    auto nonzero = decimal.Decimal("-0.01")
+    if zero:
+        print("unreached")
+    while nonzero:
+        print("decimal truth", not zero, not nonzero)
+        nonzero = zero
+    print("decimal and/or", zero and True, zero or True, decimal.Decimal("-1") and True)
+    print(
+        "zero quotient",
+        str(zero / decimal.Decimal("-2.0")),
+        str(decimal.Decimal("0E+3") / decimal.Decimal(7)),
+        str(decimal.Decimal(0) / decimal.Decimal("0.001")),
+        str(decimal.Decimal("0E-4").div(decimal.Decimal(2), prec=1)),
+    )
+    auto written_negative_zero = decimal.Decimal("-0E+3")
+    auto divided_negative_zero = decimal.Decimal("-0.00") / decimal.Decimal(2)
+    print(
+        "decimal unsigned zero",
+        str(written_negative_zero),
+        str(divided_negative_zero),
+        written_negative_zero.is_signed(),
+        divided_negative_zero.is_signed(),
+    )
+    print(
+        "integral exponent",
+        str(decimal.Decimal("1E+3").to_integral_value()),
+        str(decimal.Decimal("-12E+1").to_integral_value()),
+        str(decimal.Decimal("0E+2").to_integral_value()),
+        str(zero.to_integral_value()),
+    )
+    for mode in ["ROUND_HALF_EVEN", "ROUND_HALF_UP", "ROUND_HALF_DOWN", "ROUND_DOWN", "ROUND_UP", "ROUND_FLOOR", "ROUND_CEILING", "ROUND_05UP"]:
+        print(
+            mode,
+            str(decimal.Decimal("2.5").to_integral_value(rounding=mode)),
+            str(decimal.Decimal("-2.5").to_integral_value(rounding=mode)),
+        )
+    try:
+        print(decimal.Decimal("1E+3").to_integral_value(rounding="invalid"))
+    except ValueError:
+        print("caught integral rounding")
+
+    # #1853: comparable exponents can be far larger than an alignment shift.
+    auto huge = decimal.Decimal("1e1000000000")
+    auto tiny = decimal.Decimal("1e-1000000000")
+    print("extreme exponents", huge.exponent(), tiny.exponent())
+    print(
+        "extreme compare",
+        huge > decimal.Decimal(1),
+        tiny > zero,
+        -huge < decimal.Decimal(-1),
+        decimal.Decimal("1.000e1000000000") == huge,
+        tiny < decimal.Decimal("101e-1000000000"),
+        decimal.Decimal("0e1000000000") == zero,
+    )
+    print(
+        "extreme truncation",
+        tiny.to_int(),
+        tiny.to_integral_value(rounding="ROUND_UP"),
+    )
+    for s in ["1e18446744073709551616", "1e18446744073709551618", "1e9223372036854775808", "1e1000000001", "1e-1000000001", "1.0e-1000000000"]:
+        try:
+            print(decimal.Decimal(s))
+        except ValueError:
+            print("caught exponent range", s)
+    for prec in [0, -1, -5, 10001, 9223372036854775807]:
+        try:
+            print(decimal.Decimal(1).div(decimal.Decimal(3), prec=prec))
+        except ValueError:
+            print("caught precision range", prec)
+    print(
+        "division precision boundary",
+        len(str(decimal.Decimal(1).div(decimal.Decimal(19), prec=10000))),
+    )
+    print(
+        "alignment boundary",
+        len(str(decimal.Decimal("1e10000") + decimal.Decimal(1))),
+    )
+    try:
+        print(decimal.Decimal("1e10001") + decimal.Decimal(1))
+    except ValueError:
+        print("caught alignment range")
+    try:
+        print(huge * decimal.Decimal("1e1"))
+    except ValueError:
+        print("caught result exponent")
+
+    # #1854: Decimal quotient truncates and its remainder follows the dividend.
+    for left in ["7.00", "-7.00", "5", "-5", "0.00"]:
+        for right in ["2.0", "-2.0"]:
+            auto x = decimal.Decimal(left)
+            auto y = decimal.Decimal(right)
+            auto pair = divmod(x, y)
+            print(
+                "decimal quotients",
+                x // y,
+                x % y,
+                pair[0],
+                pair[1],
+                x.remainder_near(y),
+            )
+    auto changed = decimal.Decimal("-7.00")
+    changed //= decimal.Decimal(2)
+    changed %= decimal.Decimal("-2.0")
+    changed **= decimal.Decimal(2)
+    print(
+        "decimal unary and augmented",
+        +decimal.Decimal("-2.50"),
+        abs(decimal.Decimal("-2.50")),
+        changed,
+    )
+    print(
+        "decimal powers",
+        decimal.Decimal(2) ** decimal.Decimal(10),
+        decimal.Decimal("-1.50") ** decimal.Decimal(3),
+        decimal.Decimal(2) ** decimal.Decimal(-3),
+        decimal.Decimal("2.5") ** decimal.Decimal("0.5"),
+        decimal.Decimal("32") ** decimal.Decimal("-0.2"),
+        decimal.Decimal("0.04") ** decimal.Decimal("0.5"),
+    )
+    print(
+        "decimal zero powers",
+        decimal.Decimal("0.00") ** decimal.Decimal(2),
+        decimal.Decimal("0E+5") ** decimal.Decimal("0.5"),
+    )
+    for op in ["//", "%", "divmod", "near", "negative power", "zero power", "fractional power"]:
+        try:
+            auto one = decimal.Decimal(1)
+            auto z = decimal.Decimal(0)
+            if op == "//":
+                print(one // z)
+            elif op == "%":
+                print(one % z)
+            elif op == "divmod":
+                print(divmod(one, z))
+            elif op == "near":
+                print(one.remainder_near(z))
+            elif op == "negative power":
+                print(z ** (-one))
+            elif op == "zero power":
+                print(z ** z)
+            else:
+                print((-one) ** decimal.Decimal("0.5"))
+        except ValueError:
+            print("caught decimal operator", op)
+
+    # The reduced denominator is 256 at the limit and 320 for 0.003125.
+    auto power_base = decimal.Decimal(27)
+    print("fractional power at limit", power_base ** decimal.Decimal("0.00390625"))
+    for exponent in ["0.003125", "0.3333333333"]:
+        try:
+            print(power_base ** decimal.Decimal(exponent))
+        except ValueError:
+            print("caught fractional power limit", exponent)
+
+    # #1855: exact promotion in both operand orders, also for narrow and unsigned values.
+    auto amount = decimal.Decimal("2.00")
+    int8 narrow = -3
+    uint16 unsigned = 3
+    uint64 max_word = uint64(0) - uint64(1)
+    bigint large = bigint("1000000000000000000000000000000")
+    print(
+        "decimal mixed add",
+        amount + narrow,
+        narrow + amount,
+        amount + max_word,
+        large + amount,
+    )
+    print("decimal mixed subtract", amount - unsigned, unsigned - amount)
+    print("decimal mixed multiply", amount * unsigned, unsigned * amount)
+    print(
+        "decimal mixed divisions",
+        amount / 4,
+        1 / amount,
+        amount // 3,
+        5 // amount,
+        amount % 3,
+        5 % amount,
+    )
+    print("decimal mixed powers", amount ** 2, 2 ** amount)
+    print("decimal mixed pair", divmod(amount, 3), divmod(5, amount))
+    print(
+        "decimal mixed compare",
+        amount == 2,
+        2 == amount,
+        amount != 3,
+        3 != amount,
+        amount < 3,
+        1 < amount,
+        amount <= 2,
+        2 <= amount,
+        amount > 1,
+        3 > amount,
+        amount >= 2,
+        2 >= amount,
+        1 < amount < 3,
+        max_word == decimal.Decimal("18446744073709551615.00"),
+        decimal.Decimal("1e30") == large,
+    )
+    amount += 3
+    amount -= 1
+    amount *= 2
+    amount /= 2
+    amount //= 3
+    amount %= 4
+    amount **= 2
+    print("decimal mixed augmented", amount)
+
+    print(
+        "decimal integer conversion",
+        int(decimal.Decimal("-2.675")),
+        int(decimal.Decimal("1e30")),
+        int(decimal.Decimal("-1e-1000000000")),
+        decimal.Decimal("-9223372036854775808.9").to_int(),
+    )
+    print(
+        "decimal truth cast",
+        bool(decimal.Decimal("0E+400")),
+        bool(decimal.Decimal("-1E-400")),
+    )
+    print(
+        "decimal float cast",
+        float(decimal.Decimal("2.675")),
+        float(decimal.Decimal("9007199254740993")),
+        float(decimal.Decimal("9007199254740995")),
+        float(decimal.Decimal("-1e-1000000000")),
+        float(decimal.Decimal("1e1000000000")),
+    )
+    print(
+        "decimal round",
+        round(decimal.Decimal("2.5")),
+        round(decimal.Decimal("-3.5")),
+        round(decimal.Decimal("1e30")),
+        round(decimal.Decimal("2.675"), uint64(2)),
+        round(decimal.Decimal("2.685"), bigint(2)),
+        round(decimal.Decimal("-15"), -1),
+        round(decimal.Decimal("25"), -1),
+    )
+    for literal in ["9223372036854775808", "-9223372036854775809", "1e100000"]:
+        try:
+            print(decimal.Decimal(literal).to_int())
+        except OverflowError:
+            print("caught decimal int64 overflow")
+    for places in ["9223372036854775808", "-9223372036854775809"]:
+        try:
+            print(round(decimal.Decimal("2.5"), bigint(places)))
+        except ValueError:
+            print("caught decimal round scale")
+
+    auto first = decimal.Decimal("1.0")
+    auto same = decimal.Decimal("1.00")
+    auto minus = decimal.Decimal("-1.00")
+    dict[Decimal, str] ledger = {first: "credit", minus: "debit"}
+    ledger[same] = "updated"
+    set[Decimal] keys = {
+        first,
+        same,
+        minus,
+        decimal.Decimal("-1"),
+        zero,
+        decimal.Decimal("0E+5"),
+    }
+    print(
+        "decimal keys",
+        len(ledger),
+        ledger[decimal.Decimal(1)],
+        ledger[decimal.Decimal(-1)],
+        len(keys),
+    )
+    print(
+        "decimal contains",
+        decimal.Decimal("0") in keys,
+        decimal.Decimal("2") in keys,
+    )
+    print(
+        "decimal hashes",
+        first.__hash__() == int64(1).__hash__(),
+        minus.__hash__() == int64(-1).__hash__(),
+        decimal.Decimal(max_word).__hash__() == max_word.__hash__(),
+        decimal.Decimal("0E+1000000000").__hash__() == int64(0).__hash__(),
+        decimal.Decimal("1.0500").__hash__() == decimal.Decimal("1.05").__hash__(),
+        decimal.Decimal("1.00e1000000000").__hash__() == huge.__hash__(),
+    )
+
+    for literal in ["-1.50", "100", "1.23E+4", "0E+1", "0E-7", "0.000001", "1.03E-7"]:
+        auto d = decimal.Decimal(literal)
+        print(
+            "decimal repr methods",
+            d.normalize(),
+            d.to_eng_string(),
+            d.adjusted(),
+            d.as_tuple(),
+            d.as_integer_ratio(),
+        )
+    auto negs = decimal.Decimal("-1.0")
+    print(
+        "decimal compare methods",
+        first.compare(other=decimal.Decimal(2)),
+        first.compare_signal(same),
+        first.compare_total(same),
+        negs.compare_total(minus),
+        negs.compare_total_mag(minus),
+        first.same_quantum(negs),
+        first.same_quantum(same),
+    )
+    print(
+        "decimal extrema methods",
+        first.min(same),
+        first.max(same),
+        first.max_mag(negs),
+        first.min_mag(negs),
+    )
+    print(
+        "decimal sign methods",
+        minus.copy_abs(),
+        first.copy_negate(),
+        first.copy_sign(other=negs),
+        zero.copy_sign(negs),
+        minus.is_signed(),
+        zero.is_signed(),
+        minus.is_finite(),
+        minus.is_canonical(),
+        minus.radix(),
+    )
+    print(
+        "decimal integral methods",
+        decimal.Decimal("-2.9").to_integral(rounding="ROUND_CEILING"),
+        decimal.Decimal("2.5").to_integral_exact(rounding="ROUND_UP"),
+        decimal.Decimal("2.675").quantize(exp=decimal.Decimal("0.00")),
+    )
+    try:
+        print(first.to_integral_exact(rounding="invalid"))
+    except ValueError:
+        print("caught exact integral mode")
+
 
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by

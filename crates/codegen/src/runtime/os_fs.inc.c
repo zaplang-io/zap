@@ -40,6 +40,7 @@
 #include <sys/stat.h>
 #if defined(ZAP_PLATFORM_POSIX)
 #include <poll.h>         /* poll: process streaming no-netpoller fallback       */
+#include <pwd.h>          /* getpwnam / getpwuid: os.path_expanduser (#2028)     */
 #include <signal.h>       /* kill / SIGTERM / SIGKILL: process.run + os.kill     */
 #include <spawn.h>        /* posix_spawn: process.run + os.posix_spawn (POSIX)   */
 #include <sys/ioctl.h>    /* TIOCGWINSZ: os.get_terminal_size (#1784)            */
@@ -555,38 +556,43 @@ int64_t zap_os_path_exists(void *path_) {
     return access(zap_sys_cstr_copy(path), F_OK) == 0 ? 1 : 0;
 }
 
-/* os.path_basename(path): the final component ("" for a trailing-slash path). */
+/* os.path_basename(path): the final component, == posixpath.basename and the
+ * tail of os.path_split (#2028 aligns these: new ADR superseding D-0219's
+ * "POSIX-command" split). "" for a trailing-slash path, the whole string when
+ * there is no '/'. */
 void *zap_os_path_basename(void *path_) {
-    ZapStr *p = (ZapStr *)path_;
+    const ZapStr *p = (const ZapStr *)path_;
     int64_t i = p->len;
-    while (i > 0 && p->data[i - 1] == '/') {
-        i--; /* ignore trailing slashes, like POSIX basename of "a/" -> "a" */
-    }
-    int64_t end = i;
     while (i > 0 && p->data[i - 1] != '/') {
-        i--;
+        i--; /* i = index just past the last '/', or 0 when there is none */
     }
-    return zap_str_new(p->data + i, end - i);
+    return zap_str_new(p->data + i, p->len - i);
 }
 
-/* os.path_dirname(path): everything up to the last '/' (no trailing slash);
- * "." when there is no '/'. */
+/* os.path_dirname(path): everything up to the last '/', == posixpath.dirname and
+ * the head of os.path_split (#2028). The trailing separator is stripped unless
+ * the head is all separators; "" (not ".") when there is no '/', "//" preserved
+ * for a double-slash root. */
 void *zap_os_path_dirname(void *path_) {
-    ZapStr *p = (ZapStr *)path_;
+    const ZapStr *p = (const ZapStr *)path_;
     int64_t i = p->len;
-    while (i > 0 && p->data[i - 1] == '/') {
-        i--;
-    }
     while (i > 0 && p->data[i - 1] != '/') {
         i--;
     }
-    while (i > 1 && p->data[i - 1] == '/') {
-        i--; /* collapse the trailing separator(s), keeping a lone leading "/" */
+    int64_t hlen = i;
+    int all_slash = 1;
+    for (int64_t k = 0; k < hlen; k++) {
+        if (p->data[k] != '/') {
+            all_slash = 0;
+            break;
+        }
     }
-    if (i == 0) {
-        return zap_str_new(".", 1);
+    if (hlen > 0 && !all_slash) {
+        while (hlen > 0 && p->data[hlen - 1] == '/') {
+            hlen--;
+        }
     }
-    return zap_str_new(p->data, i);
+    return zap_str_new(p->data, hlen);
 }
 
 /* --- path split / splitext (#1030, D-0219) ---------------------------------
@@ -2960,27 +2966,69 @@ int64_t zap_os_path_isabs(void *path_) {
     return zap_path_is_abs((const ZapStr *)path_) ? 1 : 0;
 }
 
-/* os.path_expanduser(path): a leading "~" (alone or before a '/') expands to
- * $HOME; "~user" and a HOME-less environment are left unchanged. */
+/* os.path_expanduser(path) (#2028, posixpath.expanduser): a leading "~" (alone
+ * or before a '/') expands to $HOME, falling back to the password database when
+ * HOME is unset; "~user" expands to that user's home from the password database.
+ * An unknown user, or a lookup with neither HOME nor a passwd entry, is left
+ * unchanged. The home directory's trailing slashes are stripped before the
+ * remainder is appended (so "~/x" with HOME="/h/" is "/h/x", not "/h//x"). */
 void *zap_os_path_expanduser(void *path_) {
     const ZapStr *p = (const ZapStr *)path_;
     if (p->len == 0 || p->data[0] != '~') {
         return zap_str_new(p->data, p->len);
     }
-    if (p->len > 1 && p->data[1] != '/') {
-        return zap_str_new(p->data, p->len); /* "~user" — unsupported, verbatim */
+    /* i = index of the first '/' after the '~', or len when there is none. */
+    int64_t i = 1;
+    while (i < p->len && p->data[i] != '/') {
+        i++;
     }
-    const char *home = getenv("HOME");
-    if (home == NULL) {
-        return zap_str_new(p->data, p->len);
+    const char *home = NULL;
+    if (i == 1) {
+        home = getenv("HOME");
+#if defined(ZAP_PLATFORM_POSIX)
+        if (home == NULL) {
+            struct passwd *pw = getpwuid(getuid());
+            if (pw != NULL) {
+                home = pw->pw_dir;
+            }
+        }
+#endif
+        if (home == NULL) {
+            return zap_str_new(p->data, p->len);
+        }
+    } else {
+#if defined(ZAP_PLATFORM_POSIX)
+        int64_t nlen = i - 1;
+        char *name = (char *)malloc((size_t)nlen + 1);
+        if (!name) {
+            const char *m = "out of memory";
+            zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+        memcpy(name, p->data + 1, (size_t)nlen);
+        name[nlen] = '\0';
+        struct passwd *pw = getpwnam(name);
+        free(name);
+        if (pw == NULL) {
+            return zap_str_new(p->data, p->len); /* unknown user: unchanged */
+        }
+        home = pw->pw_dir;
+#else
+        return zap_str_new(p->data, p->len); /* "~user" unsupported off POSIX */
+#endif
     }
     int64_t hlen = (int64_t)strlen(home);
-    int64_t rest = p->len - 1; /* everything after '~' (includes the '/') */
+    while (hlen > 0 && home[hlen - 1] == '/') {
+        hlen--; /* userhome.rstrip('/') */
+    }
+    int64_t rest = p->len - i; /* path[i:] — begins with '/' or is empty */
     int64_t total = hlen + rest;
-    char *buf = (char *)zap_buf(total > 0 ? total : 1);
+    if (total == 0) {
+        return zap_str_new("/", 1); /* (userhome + path[i:]) or root */
+    }
+    char *buf = (char *)zap_buf(total);
     memcpy(buf, home, (size_t)hlen);
     if (rest > 0) {
-        memcpy(buf + hlen, p->data + 1, (size_t)rest);
+        memcpy(buf + hlen, p->data + i, (size_t)rest);
     }
     return zap_str_adopt(buf, total);
 }
@@ -2991,9 +3039,16 @@ void *zap_os_path_expanduser(void *path_) {
  * `os.path.normpath`); it does NOT touch the filesystem. */
 static int64_t zap_path_norm_bytes(const char *in, int64_t n, char *out) {
     int abs = (n > 0 && in[0] == '/');
+    /* POSIX: a path beginning with exactly two slashes keeps both (an
+     * implementation-defined root); three or more collapse to one (#2028). */
+    int dslash = (n >= 2 && in[0] == '/' && in[1] == '/' && (n == 2 || in[2] != '/'));
+    int64_t root_len = dslash ? 2 : (abs ? 1 : 0);
     /* component offsets into `out`, tracked as a stack over the output buffer. */
     int64_t o = 0;
     if (abs) {
+        out[o++] = '/';
+    }
+    if (dslash) {
         out[o++] = '/';
     }
     int64_t seg_count = 0;
@@ -3022,13 +3077,13 @@ static int64_t zap_path_norm_bytes(const char *in, int64_t n, char *out) {
                  * segment's start `j`, and if it is not itself a preserved
                  * "..", pop it AND the separator that preceded it. */
                 int64_t j = o;
-                while (j > (abs ? 1 : 0) && out[j - 1] != '/') {
+                while (j > root_len && out[j - 1] != '/') {
                     j--;
                 }
                 int is_dotdot = (o - j == 2 && out[j] == '.' && out[j + 1] == '.');
                 if (!is_dotdot) {
                     o = j;
-                    if (o > (abs ? 1 : 0) && out[o - 1] == '/') {
+                    if (o > root_len && out[o - 1] == '/') {
                         o--; /* drop the separator before the popped segment */
                     }
                     seg_count--;
@@ -3040,7 +3095,7 @@ static int64_t zap_path_norm_bytes(const char *in, int64_t n, char *out) {
             }
             /* relative: keep the ".." */
         }
-        if (o > (abs ? 1 : 0)) {
+        if (o > root_len) {
             out[o++] = '/';
         }
         memcpy(out + o, in + s, (size_t)len);
@@ -3083,22 +3138,83 @@ void *zap_os_path_abspath(void *path_) {
     return zap_str_adopt(out, len);
 }
 
-/* os.path_realpath(path): canonical absolute path with symlinks resolved
- * (libc realpath). Raises if the path cannot be resolved. */
-void *zap_os_path_realpath(void *path_) {
+/* os.path_realpath(path, strict=False): canonical absolute path with symlinks
+ * resolved (#2028, posixpath.realpath). strict=True raises if the path cannot be
+ * fully resolved (a missing component). strict=False (the default) never raises:
+ * it resolves the longest existing prefix and appends the remaining — possibly
+ * non-existent — components lexically, like CPython. */
+void *zap_os_path_realpath(void *path_, int64_t strict) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "os.path_realpath");
 #if defined(ZAP_PLATFORM_WINDOWS)
     char buf[4096];
     if (_fullpath(buf, path, sizeof buf) == NULL) {
-        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "os.path_realpath", "cannot resolve path");
+        if (strict) {
+            zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "os.path_realpath", "cannot resolve path");
+        }
+        return zap_os_path_abspath(path_); /* best-effort lexical form */
     }
     return zap_str_new(buf, (int64_t)strlen(buf));
 #else
     char buf[4096];
-    if (realpath(path, buf) == NULL) {
+    if (realpath(path, buf) != NULL) {
+        return zap_str_new(buf, (int64_t)strlen(buf));
+    }
+    if (strict) {
         zap_sys_fail_path("os.path_realpath", errno, path);
     }
-    return zap_str_new(buf, (int64_t)strlen(buf));
+    /* Non-strict: work on the absolute, lexically-normalized form, then resolve
+     * the longest existing prefix and re-append the missing remainder. */
+    void *abs = zap_os_path_abspath(path_);
+    const ZapStr *A = (const ZapStr *)abs;
+    int64_t n = A->len;
+    if (n >= 4096) {
+        return abs; /* pathological length: give back the lexical absolute form */
+    }
+    char work[4096];
+    memcpy(work, A->data, (size_t)n);
+    work[n] = '\0';
+    int64_t split = 1; /* "/" always resolves */
+    char resolved[4096];
+    resolved[0] = '/';
+    resolved[1] = '\0';
+    for (int64_t k = n; k > 1; k--) {
+        if (k == n || work[k] == '/') {
+            char c = work[k];
+            work[k] = '\0';
+            char tmp[4096];
+            int ok = realpath(work, tmp) != NULL;
+            work[k] = c;
+            if (ok) {
+                split = k;
+                size_t tl = strlen(tmp);
+                if (tl >= sizeof resolved) {
+                    tl = sizeof resolved - 1;
+                }
+                memcpy(resolved, tmp, tl);
+                resolved[tl] = '\0';
+                break;
+            }
+        }
+    }
+    int64_t rstart = split;
+    while (rstart < n && work[rstart] == '/') {
+        rstart++;
+    }
+    int64_t rlen = n - rstart;
+    int64_t reslen = (int64_t)strlen(resolved);
+    int need_sep = rlen > 0 && !(reslen > 0 && resolved[reslen - 1] == '/');
+    int64_t total = reslen + (need_sep ? 1 : 0) + rlen;
+    char *out = (char *)zap_buf(total > 0 ? total : 1);
+    memcpy(out, resolved, (size_t)reslen);
+    int64_t o = reslen;
+    if (need_sep) {
+        out[o++] = '/';
+    }
+    if (rlen > 0) {
+        memcpy(out + o, work + rstart, (size_t)rlen);
+        o += rlen;
+    }
+    return zap_str_adopt(out, o);
 #endif
 }
 
@@ -3106,6 +3222,10 @@ void *zap_os_path_realpath(void *path_) {
  * (Python `os.path.relpath`), computed lexically on the normalized absolute
  * forms. Returns "." when they are equal. */
 void *zap_os_path_relpath(void *path_, void *start_) {
+    /* posixpath.relpath raises ValueError on an empty path (#2028). */
+    if (((const ZapStr *)path_)->len == 0) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.path_relpath", "no path specified");
+    }
     void *pa = zap_os_path_abspath(path_);
     void *sa = zap_os_path_abspath(start_);
     const ZapStr *P = (const ZapStr *)pa;
@@ -5378,71 +5498,741 @@ void *zap_fs_lines(void *path_) {
  * which is why `glob` applies it per path segment), `?` any single byte,
  * `[seq]` / `[!seq]` a byte class with `a-z` ranges. Recursive with `*`
  * backtracking; patterns are short, so the O(n*m) worst case is fine. */
-static int zap_fnmatch_core(const char *s, int64_t ns, const char *p, int64_t np) {
-    if (np == 0) {
-        return ns == 0;
-    }
-    if (p[0] == '*') {
-        int64_t k = 0;
-        while (k < np && p[k] == '*') {
-            k++; /* collapse consecutive stars */
+/* --- fnmatch (#2025): code-point shell-glob matching -----------------------
+ *
+ * CPython `fnmatch` semantics (fnmatch.translate), case-sensitive like
+ * `fnmatchcase`. On Zap's single-separator POSIX model `fnmatch` == `fnmatchcase`
+ * on every platform (os.path.normcase is identity), so there is one matcher.
+ *   `*`        matches any run of zero or more code points (including '/').
+ *   `?`        matches exactly one code point.
+ *   `[seq]`    matches one code point in the set; a range `a-z` compares by code
+ *              point. `[!seq]` is the only negation; a leading `^` is a literal
+ *              member (D-0216). A `]` immediately after `[` or `[!` is a member.
+ *              A `-` at the start or end of the set is a literal. An unterminated
+ *              `[` (no closing `]`) is a literal `[`.
+ *   any other code point matches itself.
+ * The WHOLE name must match. Matching is bounded O(ns * ntok) by a two-pointer
+ * greedy scan with one star-backtracking point, so a pattern of many stars never
+ * backtracks exponentially (the #2025 stall). */
+
+enum { ZAP_FNM_LIT = 0, ZAP_FNM_QUESTION = 1, ZAP_FNM_STAR = 2, ZAP_FNM_CLASS = 3 };
+
+typedef struct {
+    int kind;       /* ZAP_FNM_* */
+    int neg;        /* CLASS: negated ([!...]) */
+    int32_t lit;    /* LIT: the literal code point */
+    int64_t cs, ce; /* CLASS: [cs, ce) byte range of the set body in the pattern */
+} zap_fnm_tok;
+
+/* Does code point `cp` fall in the class body `p[cs .. ce)` (brackets and any
+ * leading '!' already stripped)? Members and range bounds are decoded as code
+ * points; a '-' between two members is a range, a '-' at the edge is literal. */
+static int zap_fnm_class_has(const char *p, int64_t cs, int64_t ce, int32_t cp) {
+    const unsigned char *d = (const unsigned char *)p;
+    int64_t k = cs;
+    while (k < ce) {
+        int wlo = zap_utf8_width(d[k]);
+        if (k + wlo > ce) {
+            wlo = 1;
         }
-        if (k == np) {
-            return 1; /* trailing star(s) match the rest */
-        }
-        for (int64_t i = 0; i <= ns; i++) {
-            if (zap_fnmatch_core(s + i, ns - i, p + k, np - k)) {
+        int32_t lo = zap_utf8_decode(d, k, wlo);
+        int64_t after = k + wlo;
+        if (after < ce && p[after] == '-' && after + 1 < ce) {
+            int64_t hstart = after + 1;
+            int whi = zap_utf8_width(d[hstart]);
+            if (hstart + whi > ce) {
+                whi = 1;
+            }
+            int32_t hi = zap_utf8_decode(d, hstart, whi);
+            if (cp >= lo && cp <= hi) {
                 return 1;
             }
-        }
-        return 0;
-    }
-    if (ns == 0) {
-        return 0;
-    }
-    if (p[0] == '?') {
-        return zap_fnmatch_core(s + 1, ns - 1, p + 1, np - 1);
-    }
-    if (p[0] == '[') {
-        int64_t j = 1;
-        int neg = 0;
-        if (j < np && (p[j] == '!' || p[j] == '^')) {
-            neg = 1;
-            j++;
-        }
-        int matched = 0;
-        int64_t first = j;
-        while (j < np && (p[j] != ']' || j == first)) {
-            if (j + 2 < np && p[j + 1] == '-' && p[j + 2] != ']') {
-                unsigned char c = (unsigned char)s[0];
-                if (c >= (unsigned char)p[j] && c <= (unsigned char)p[j + 2]) {
-                    matched = 1;
-                }
-                j += 3;
-            } else {
-                if (s[0] == p[j]) {
-                    matched = 1;
-                }
-                j++;
+            k = hstart + whi;
+        } else {
+            if (cp == lo) {
+                return 1;
             }
+            k = after;
         }
-        if (j >= np) {
-            /* no closing ']': treat '[' as a literal */
-            return s[0] == '[' ? zap_fnmatch_core(s + 1, ns - 1, p + 1, np - 1) : 0;
-        }
-        if (matched != neg) {
-            return zap_fnmatch_core(s + 1, ns - 1, p + j + 1, np - (j + 1));
-        }
-        return 0;
     }
-    return s[0] == p[0] ? zap_fnmatch_core(s + 1, ns - 1, p + 1, np - 1) : 0;
+    return 0;
 }
 
-/* fs.fnmatch(name, pattern) -> bool: whole-string shell-glob match. */
+/* Tokenise pattern `p[0 .. np)` into `toks` (capacity >= np + 1). Returns the
+ * token count. */
+static int64_t zap_fnm_tokenize(const char *p, int64_t np, zap_fnm_tok *toks) {
+    const unsigned char *d = (const unsigned char *)p;
+    int64_t ntok = 0;
+    int64_t i = 0;
+    while (i < np) {
+        char c = p[i];
+        if (c == '*') {
+            toks[ntok].kind = ZAP_FNM_STAR;
+            ntok++;
+            i++;
+        } else if (c == '?') {
+            toks[ntok].kind = ZAP_FNM_QUESTION;
+            ntok++;
+            i++;
+        } else if (c == '[') {
+            int64_t j = i + 1;
+            int neg = 0;
+            if (j < np && p[j] == '!') {
+                neg = 1;
+                j++;
+            }
+            int64_t body = j;
+            if (j < np && p[j] == ']') {
+                j++; /* a leading ']' is a member, not the terminator */
+            }
+            while (j < np && p[j] != ']') {
+                j++;
+            }
+            if (j >= np) {
+                /* no closing ']': the '[' is a literal code point */
+                toks[ntok].kind = ZAP_FNM_LIT;
+                toks[ntok].lit = (int32_t)(unsigned char)'[';
+                ntok++;
+                i++;
+            } else {
+                toks[ntok].kind = ZAP_FNM_CLASS;
+                toks[ntok].neg = neg;
+                toks[ntok].cs = body;
+                toks[ntok].ce = j;
+                ntok++;
+                i = j + 1;
+            }
+        } else {
+            int w = zap_utf8_width(d[i]);
+            if (i + w > np) {
+                w = 1;
+            }
+            toks[ntok].kind = ZAP_FNM_LIT;
+            toks[ntok].lit = zap_utf8_decode(d, i, w);
+            ntok++;
+            i += w;
+        }
+    }
+    return ntok;
+}
+
+static int zap_fnm_tok_matches(const char *p, const zap_fnm_tok *t, int32_t cp) {
+    switch (t->kind) {
+    case ZAP_FNM_QUESTION:
+        return 1;
+    case ZAP_FNM_LIT:
+        return cp == t->lit;
+    case ZAP_FNM_CLASS: {
+        int in = zap_fnm_class_has(p, t->cs, t->ce, cp);
+        return t->neg ? !in : in;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Decode `s[0 .. ns)` into a freshly-allocated code-point array `*out`; returns
+ * the count. Invalid lead bytes decode as the raw byte (zap_utf8_* convention). */
+static int64_t zap_fnm_decode(const char *s, int64_t ns, int32_t **out) {
+    const unsigned char *d = (const unsigned char *)s;
+    int32_t *cps = (int32_t *)malloc((size_t)(ns + 1) * sizeof(int32_t));
+    if (!cps) {
+        const char *m = "out of memory";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    int64_t count = 0;
+    int64_t i = 0;
+    while (i < ns) {
+        int w = zap_utf8_width(d[i]);
+        if (i + w > ns) {
+            w = 1;
+        }
+        cps[count++] = zap_utf8_decode(d, i, w);
+        i += w;
+    }
+    *out = cps;
+    return count;
+}
+
+/* The bounded two-pointer matcher: whole-name code-point match of `s` against
+ * `p`. O(ns * ntok). */
+static int zap_fnmatch_core(const char *s, int64_t ns, const char *p, int64_t np) {
+    int32_t *cps = NULL;
+    int64_t ncp = zap_fnm_decode(s, ns, &cps);
+    zap_fnm_tok *toks = (zap_fnm_tok *)malloc((size_t)(np + 1) * sizeof(zap_fnm_tok));
+    if (!toks) {
+        free(cps);
+        const char *m = "out of memory";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    int64_t ntok = zap_fnm_tokenize(p, np, toks);
+    int64_t si = 0, ti = 0;
+    int64_t star = -1, sstar = 0;
+    while (si < ncp) {
+        if (ti < ntok && toks[ti].kind == ZAP_FNM_STAR) {
+            star = ti;
+            sstar = si;
+            ti++;
+        } else if (ti < ntok && zap_fnm_tok_matches(p, &toks[ti], cps[si])) {
+            ti++;
+            si++;
+        } else if (star != -1) {
+            ti = star + 1;
+            sstar++;
+            si = sstar;
+        } else {
+            free(cps);
+            free(toks);
+            return 0;
+        }
+    }
+    while (ti < ntok && toks[ti].kind == ZAP_FNM_STAR) {
+        ti++;
+    }
+    int ok = ti == ntok;
+    free(cps);
+    free(toks);
+    return ok;
+}
+
+/* fs.fnmatch(name, pattern) -> bool: whole-string shell-glob match (#2025:
+ * code-point, bounded time). fs.fnmatchcase is identical on Zap's POSIX model. */
 int64_t zap_fs_fnmatch(void *name_, void *pat_) {
     const ZapStr *n = (const ZapStr *)name_;
     const ZapStr *p = (const ZapStr *)pat_;
     return zap_fnmatch_core(n->data, n->len, p->data, p->len) ? 1 : 0;
+}
+
+/* fs.fnmatchcase(name, pattern) -> bool: case-sensitive whole-string match.
+ * Zap's single-separator POSIX model makes this identical to fs.fnmatch. */
+int64_t zap_fs_fnmatchcase(void *name_, void *pat_) {
+    return zap_fs_fnmatch(name_, pat_);
+}
+
+/* fs.filter(names, pattern) -> list[str]: the sublist of `names` matching
+ * `pattern` (CPython fnmatch.filter; order preserved). */
+void *zap_fs_filter(void *names_, void *pat_) {
+    const ZapStr *p = (const ZapStr *)pat_;
+    void *out = zap_list_new();
+    int64_t n = zap_list_len(names_);
+    for (int64_t i = 0; i < n; i++) {
+        void *item = zap_list_get_ptr(names_, i);
+        const ZapStr *name = (const ZapStr *)item;
+        if (zap_fnmatch_core(name->data, name->len, p->data, p->len)) {
+            zap_list_push_ptr(out, item);
+        }
+    }
+    return out;
+}
+
+/* Append `n` bytes of `src` to the growable buffer (*buf, *len, *cap). */
+static void zap_fnm_buf_append(char **buf, size_t *len, size_t *cap, const char *src, size_t n) {
+    if (*len + n + 1 > *cap) {
+        size_t want = (*cap ? *cap * 2 : 64);
+        while (want < *len + n + 1) {
+            want *= 2;
+        }
+        char *nb = (char *)realloc(*buf, want);
+        if (!nb) {
+            const char *m = "out of memory";
+            zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+        *buf = nb;
+        *cap = want;
+    }
+    memcpy(*buf + *len, src, n);
+    *len += n;
+}
+
+/* fs.translate(pattern) -> str: the equivalent regular expression, PCRE-style
+ * and anchored to a full match, in the form `(?s:BODY)\Z` (CPython
+ * fnmatch.translate's modern shape). Zap has no string-to-regex compile (the
+ * `=~` operator takes a regex literal), so the result is informational /
+ * interop — documented in PYTHON_DIFFERENCES. `*` -> `.*`, `?` -> `.`, classes
+ * map to `[...]` / `[^...]`, and every other code point is regex-escaped. */
+void *zap_fs_translate(void *pat_) {
+    const ZapStr *p = (const ZapStr *)pat_;
+    const char *d = p->data;
+    int64_t np = p->len;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    zap_fnm_buf_append(&buf, &len, &cap, "(?s:", 4);
+    zap_fnm_tok *toks = (zap_fnm_tok *)malloc((size_t)(np + 1) * sizeof(zap_fnm_tok));
+    if (!toks) {
+        free(buf);
+        const char *m = "out of memory";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    int64_t ntok = zap_fnm_tokenize(d, np, toks);
+    for (int64_t i = 0; i < ntok; i++) {
+        const zap_fnm_tok *t = &toks[i];
+        if (t->kind == ZAP_FNM_STAR) {
+            zap_fnm_buf_append(&buf, &len, &cap, ".*", 2);
+        } else if (t->kind == ZAP_FNM_QUESTION) {
+            zap_fnm_buf_append(&buf, &len, &cap, ".", 1);
+        } else if (t->kind == ZAP_FNM_CLASS) {
+            zap_fnm_buf_append(&buf, &len, &cap, "[", 1);
+            if (t->neg) {
+                zap_fnm_buf_append(&buf, &len, &cap, "^", 1);
+            }
+            for (int64_t k = t->cs; k < t->ce; k++) {
+                char c = d[k];
+                /* escape the regex-special set delimiters inside a class */
+                if (c == '\\' || c == ']' || c == '^') {
+                    zap_fnm_buf_append(&buf, &len, &cap, "\\", 1);
+                }
+                zap_fnm_buf_append(&buf, &len, &cap, &c, 1);
+            }
+            zap_fnm_buf_append(&buf, &len, &cap, "]", 1);
+        } else {
+            /* literal code point, regex-escaped if special */
+            char enc[4];
+            int w = zap_utf8_encode(t->lit, enc);
+            if (w == 1) {
+                char c = enc[0];
+                if (strchr("\\^$.|?*+()[]{}", c) != NULL) {
+                    zap_fnm_buf_append(&buf, &len, &cap, "\\", 1);
+                }
+            }
+            zap_fnm_buf_append(&buf, &len, &cap, enc, (size_t)w);
+        }
+    }
+    zap_fnm_buf_append(&buf, &len, &cap, ")\\Z", 3);
+    free(toks);
+    void *out = zap_str_new(buf, (int64_t)len);
+    free(buf);
+    return out;
+}
+
+/* fs.escape(pathname) -> str (#2027): wrap each glob metacharacter so the
+ * result matches `pathname` literally (CPython glob.escape). `*` -> `[*]`,
+ * `?` -> `[?]`, `[` -> `[[]`; every other byte is copied through. */
+void *zap_fs_escape(void *path_) {
+    const ZapStr *p = (const ZapStr *)path_;
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    for (int64_t i = 0; i < p->len; i++) {
+        char c = p->data[i];
+        if (c == '*' || c == '?' || c == '[') {
+            char box[3] = {'[', c, ']'};
+            zap_fnm_buf_append(&buf, &len, &cap, box, 3);
+        } else {
+            zap_fnm_buf_append(&buf, &len, &cap, &c, 1);
+        }
+    }
+    void *out = zap_str_new(buf ? buf : "", (int64_t)len);
+    free(buf);
+    return out;
+}
+
+/* --- os.path additions (#2029) --------------------------------------------- */
+
+/* Predicates follow Python: a missing path is False, never an error. isdir /
+ * isfile follow symlinks (stat); islink is an lstat test; lexists is an lstat
+ * existence test (a dangling symlink is True). */
+int64_t zap_os_path_isdir(void *path_) {
+    const ZapStr *p = (const ZapStr *)path_;
+    if (zap_sys_has_nul(p)) {
+        return 0;
+    }
+    struct stat st;
+    return (stat(zap_sys_cstr_copy(p), &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+}
+int64_t zap_os_path_isfile(void *path_) {
+    const ZapStr *p = (const ZapStr *)path_;
+    if (zap_sys_has_nul(p)) {
+        return 0;
+    }
+    struct stat st;
+    return (stat(zap_sys_cstr_copy(p), &st) == 0 && S_ISREG(st.st_mode)) ? 1 : 0;
+}
+int64_t zap_os_path_islink(void *path_) {
+#if defined(ZAP_PLATFORM_WINDOWS)
+    (void)path_;
+    return 0; /* no lstat on the MSVC CRT (matches fs.stat is_symlink) */
+#else
+    const ZapStr *p = (const ZapStr *)path_;
+    if (zap_sys_has_nul(p)) {
+        return 0;
+    }
+    struct stat st;
+    return (lstat(zap_sys_cstr_copy(p), &st) == 0 && S_ISLNK(st.st_mode)) ? 1 : 0;
+#endif
+}
+int64_t zap_os_path_lexists(void *path_) {
+    const ZapStr *p = (const ZapStr *)path_;
+    if (zap_sys_has_nul(p)) {
+        return 0;
+    }
+    struct stat st;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return stat(zap_sys_cstr_copy(p), &st) == 0 ? 1 : 0;
+#else
+    return lstat(zap_sys_cstr_copy(p), &st) == 0 ? 1 : 0;
+#endif
+}
+
+/* os.path_getsize(path) -> int64: raises OSError on a missing path (Python). */
+int64_t zap_os_path_getsize(void *path_) {
+    struct stat st;
+    zap_fs_do_stat(path_, &st, "os.path_getsize");
+    return (int64_t)st.st_size;
+}
+
+/* Float timestamps with sub-second precision (#2029). Raise on a missing path,
+ * like Python's os.path.get{a,m,c}time. `which`: 0 mtime, 1 atime, 2 ctime. */
+static double zap_os_path_time(void *path_, const char *op, int which) {
+    struct stat st;
+    zap_fs_do_stat(path_, &st, op);
+    time_t sec;
+    long ns;
+    if (which == 1) {
+        sec = st.st_atime;
+        ns = ZAP_NSEC_ATIM(&st);
+    } else if (which == 2) {
+        sec = st.st_ctime;
+        ns = ZAP_NSEC_CTIM(&st);
+    } else {
+        sec = st.st_mtime;
+        ns = ZAP_NSEC_MTIM(&st);
+    }
+    return (double)sec + (double)ns / 1e9;
+}
+double zap_os_path_getmtime(void *path_) { return zap_os_path_time(path_, "os.path_getmtime", 0); }
+double zap_os_path_getatime(void *path_) { return zap_os_path_time(path_, "os.path_getatime", 1); }
+double zap_os_path_getctime(void *path_) { return zap_os_path_time(path_, "os.path_getctime", 2); }
+
+/* os.path_samefile(a, b) -> bool: do both refer to the same file (same device
+ * and inode)? Raises OSError if either path cannot be stat'd (Python). */
+int64_t zap_os_path_samefile(void *a_, void *b_) {
+    struct stat sa, sb;
+    zap_fs_do_stat(a_, &sa, "os.path_samefile");
+    zap_fs_do_stat(b_, &sb, "os.path_samefile");
+    return (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) ? 1 : 0;
+}
+
+/* os.path_commonprefix(paths) -> str: the longest common leading substring
+ * (CPython's deliberately character-wise, non-path-aware helper). Empty list ->
+ * "". Compared byte-wise, then backed off to a UTF-8 lead boundary so the result
+ * is never a split multi-byte sequence. */
+void *zap_os_path_commonprefix(void *paths_) {
+    int64_t n = zap_list_len(paths_);
+    if (n == 0) {
+        return zap_str_new("", 0);
+    }
+    const ZapStr *first = (const ZapStr *)zap_list_get_ptr(paths_, 0);
+    int64_t common = first->len;
+    for (int64_t i = 1; i < n; i++) {
+        const ZapStr *s = (const ZapStr *)zap_list_get_ptr(paths_, i);
+        int64_t m = common < s->len ? common : s->len;
+        int64_t k = 0;
+        while (k < m && first->data[k] == s->data[k]) {
+            k++;
+        }
+        common = k;
+    }
+    /* do not cut inside a UTF-8 sequence */
+    while (common > 0 && ((unsigned char)first->data[common] & 0xC0) == 0x80) {
+        common--;
+    }
+    return zap_str_new(first->data, common);
+}
+
+/* Advance `*pos` over `d[0 .. len)` to the next real path component (skipping
+ * '/' separators and '.' segments, keeping '..'); write its [start, start+clen)
+ * and return 1, or return 0 at the end. */
+static int zap_path_next_component(const char *d, int64_t len, int64_t *pos, int64_t *start,
+                                   int64_t *clen) {
+    int64_t i = *pos;
+    while (1) {
+        while (i < len && d[i] == '/') {
+            i++;
+        }
+        int64_t s = i;
+        while (i < len && d[i] != '/') {
+            i++;
+        }
+        int64_t l = i - s;
+        if (l == 0) {
+            *pos = i;
+            return 0; /* end */
+        }
+        if (l == 1 && d[s] == '.') {
+            continue; /* skip "." */
+        }
+        *start = s;
+        *clen = l;
+        *pos = i;
+        return 1;
+    }
+}
+
+/* os.path_commonpath(paths) -> str: the longest common sub-path (CPython
+ * posixpath.commonpath). Raises ValueError on an empty list or a mix of
+ * absolute and relative paths. '.' segments are ignored; '..' is NOT resolved
+ * (lexical, like Python). */
+void *zap_os_path_commonpath(void *paths_) {
+    int64_t n = zap_list_len(paths_);
+    if (n == 0) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.path_commonpath",
+                           "commonpath() arg is an empty sequence");
+    }
+    const ZapStr *p0 = (const ZapStr *)zap_list_get_ptr(paths_, 0);
+    int is_abs = p0->len > 0 && p0->data[0] == '/';
+    for (int64_t i = 1; i < n; i++) {
+        const ZapStr *s = (const ZapStr *)zap_list_get_ptr(paths_, i);
+        int a = s->len > 0 && s->data[0] == '/';
+        if (a != is_abs) {
+            zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "os.path_commonpath",
+                               "can't mix absolute and relative paths");
+        }
+    }
+    int64_t *pos = (int64_t *)calloc((size_t)n, sizeof(int64_t));
+    if (!pos) {
+        const char *m = "out of memory";
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    char *buf = NULL;
+    size_t blen = 0, bcap = 0;
+    if (is_abs) {
+        zap_fnm_buf_append(&buf, &blen, &bcap, "/", 1);
+    }
+    int first_comp = 1;
+    while (1) {
+        int64_t s0 = 0, l0 = 0;
+        if (!zap_path_next_component(p0->data, p0->len, &pos[0], &s0, &l0)) {
+            break;
+        }
+        int match = 1;
+        for (int64_t i = 1; i < n; i++) {
+            const ZapStr *s = (const ZapStr *)zap_list_get_ptr(paths_, i);
+            int64_t sk = 0, lk = 0;
+            if (!zap_path_next_component(s->data, s->len, &pos[i], &sk, &lk)) {
+                match = 0;
+                break;
+            }
+            if (lk != l0 || memcmp(p0->data + s0, s->data + sk, (size_t)l0) != 0) {
+                match = 0;
+                break;
+            }
+        }
+        if (!match) {
+            break;
+        }
+        if (!first_comp) {
+            zap_fnm_buf_append(&buf, &blen, &bcap, "/", 1);
+        }
+        zap_fnm_buf_append(&buf, &blen, &bcap, p0->data + s0, (size_t)l0);
+        first_comp = 0;
+    }
+    free(pos);
+    void *out = zap_str_new(buf ? buf : "", (int64_t)blen);
+    free(buf);
+    return out;
+}
+
+/* os.path_expandvars(s) -> str (#2029, posixpath.expandvars): substitute $name
+ * and ${name} from the environment; an unset or malformed reference is left
+ * verbatim. Variable-name characters are [A-Za-z0-9_]. */
+static int zap_path_var_char(char c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+void *zap_os_path_expandvars(void *s_) {
+    const ZapStr *s = (const ZapStr *)s_;
+    const char *d = s->data;
+    int64_t n = s->len;
+    char *buf = NULL;
+    size_t blen = 0, bcap = 0;
+    int64_t i = 0;
+    while (i < n) {
+        if (d[i] != '$') {
+            zap_fnm_buf_append(&buf, &blen, &bcap, &d[i], 1);
+            i++;
+            continue;
+        }
+        if (i + 1 < n && d[i + 1] == '{') {
+            int64_t j = i + 2;
+            while (j < n && d[j] != '}') {
+                j++;
+            }
+            if (j >= n) {
+                /* no closing brace: copy "${" and continue after it */
+                zap_fnm_buf_append(&buf, &blen, &bcap, "${", 2);
+                i += 2;
+                continue;
+            }
+            int64_t name_len = j - (i + 2);
+            char *name = (char *)malloc((size_t)name_len + 1);
+            if (!name) {
+                const char *m = "out of memory";
+                zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+            }
+            memcpy(name, d + i + 2, (size_t)name_len);
+            name[name_len] = '\0';
+            const char *val = getenv(name);
+            free(name);
+            if (val != NULL) {
+                zap_fnm_buf_append(&buf, &blen, &bcap, val, strlen(val));
+            } else {
+                zap_fnm_buf_append(&buf, &blen, &bcap, d + i, (size_t)(j - i + 1));
+            }
+            i = j + 1;
+        } else if (i + 1 < n && zap_path_var_char(d[i + 1])) {
+            int64_t j = i + 1;
+            while (j < n && zap_path_var_char(d[j])) {
+                j++;
+            }
+            int64_t name_len = j - (i + 1);
+            char *name = (char *)malloc((size_t)name_len + 1);
+            if (!name) {
+                const char *m = "out of memory";
+                zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+            }
+            memcpy(name, d + i + 1, (size_t)name_len);
+            name[name_len] = '\0';
+            const char *val = getenv(name);
+            free(name);
+            if (val != NULL) {
+                zap_fnm_buf_append(&buf, &blen, &bcap, val, strlen(val));
+            } else {
+                zap_fnm_buf_append(&buf, &blen, &bcap, d + i, (size_t)(j - i));
+            }
+            i = j;
+        } else {
+            zap_fnm_buf_append(&buf, &blen, &bcap, "$", 1);
+            i++;
+        }
+    }
+    void *out = zap_str_new(buf ? buf : "", (int64_t)blen);
+    free(buf);
+    return out;
+}
+
+/* os.path_splitroot(path) root/tail getters (#2029, posixpath.splitroot). On
+ * Zap's POSIX model the drive is always "" (built in the lowerer). root is "/",
+ * "//" (exactly two leading slashes) or ""; tail is the remainder. */
+void *zap_os_path_splitroot_root(void *path_) {
+    const ZapStr *p = (const ZapStr *)path_;
+    if (p->len == 0 || p->data[0] != '/') {
+        return zap_str_new("", 0);
+    }
+    if (p->len >= 2 && p->data[1] == '/' && (p->len == 2 || p->data[2] != '/')) {
+        return zap_str_new("//", 2);
+    }
+    return zap_str_new("/", 1);
+}
+void *zap_os_path_splitroot_tail(void *path_) {
+    const ZapStr *p = (const ZapStr *)path_;
+    if (p->len == 0 || p->data[0] != '/') {
+        return zap_str_new(p->data, p->len); /* relative: whole thing is the tail */
+    }
+    int64_t cut;
+    if (p->len >= 2 && p->data[1] == '/' && (p->len == 2 || p->data[2] != '/')) {
+        cut = 2; /* exactly "//" */
+    } else {
+        cut = 1; /* "/" or "///..." */
+    }
+    return zap_str_new(p->data + cut, p->len - cut);
+}
+
+/* --- pathlib internal helpers (#2030): PurePosixPath lexical normalization ---
+ *
+ * `fs._purepath_norm(s)` is pathlib's `_parse_path`: collapse redundant
+ * separators, drop "." and empty segments, KEEP ".." (unlike os.path_normpath),
+ * and preserve the POSIX root ("" / "/" / "//"). An empty result is ".".
+ * `fs._path_parts(s)` returns the same split as a list[str], the root (when any)
+ * first — pathlib's `.parts`. Both are internal (leading underscore). */
+
+/* Compute the root length of `s` (0, 1 for "/", 2 for exactly "//") and whether
+ * the root is the double-slash form. */
+static int64_t zap_purepath_root(const char *d, int64_t n, int *dslash) {
+    *dslash = 0;
+    if (n == 0 || d[0] != '/') {
+        return 0;
+    }
+    if (n >= 2 && d[1] == '/' && (n == 2 || d[2] != '/')) {
+        *dslash = 1;
+        return 2;
+    }
+    return 1;
+}
+
+void *zap_fs_purepath_norm(void *s_) {
+    const ZapStr *p = (const ZapStr *)s_;
+    const char *d = p->data;
+    int64_t n = p->len;
+    int dslash = 0;
+    int64_t root = zap_purepath_root(d, n, &dslash);
+    char *buf = NULL;
+    size_t blen = 0, bcap = 0;
+    if (root == 2) {
+        zap_fnm_buf_append(&buf, &blen, &bcap, "//", 2);
+    } else if (root == 1) {
+        zap_fnm_buf_append(&buf, &blen, &bcap, "/", 1);
+    }
+    int64_t first = root > 0 ? root : 0;
+    int wrote = 0;
+    int64_t i = first;
+    while (i < n) {
+        while (i < n && d[i] == '/') {
+            i++;
+        }
+        int64_t s = i;
+        while (i < n && d[i] != '/') {
+            i++;
+        }
+        int64_t l = i - s;
+        if (l == 0) {
+            continue;
+        }
+        if (l == 1 && d[s] == '.') {
+            continue; /* drop "." */
+        }
+        if (wrote) {
+            zap_fnm_buf_append(&buf, &blen, &bcap, "/", 1);
+        }
+        zap_fnm_buf_append(&buf, &blen, &bcap, d + s, (size_t)l);
+        wrote = 1;
+    }
+    if (blen == 0) {
+        void *out = zap_str_new(".", 1);
+        free(buf);
+        return out;
+    }
+    void *out = zap_str_new(buf, (int64_t)blen);
+    free(buf);
+    return out;
+}
+
+void *zap_fs_path_parts(void *s_) {
+    const ZapStr *p = (const ZapStr *)s_;
+    const char *d = p->data;
+    int64_t n = p->len;
+    int dslash = 0;
+    int64_t root = zap_purepath_root(d, n, &dslash);
+    void *out = zap_list_new();
+    if (root > 0) {
+        zap_list_push_ptr(out, zap_str_new(d, root));
+    }
+    int64_t i = root;
+    while (i < n) {
+        while (i < n && d[i] == '/') {
+            i++;
+        }
+        int64_t s = i;
+        while (i < n && d[i] != '/') {
+            i++;
+        }
+        int64_t l = i - s;
+        if (l == 0) {
+            continue;
+        }
+        if (l == 1 && d[s] == '.') {
+            continue;
+        }
+        zap_list_push_ptr(out, zap_str_new(d + s, l));
+    }
+    return out;
 }
 
 /* Growable array of NUL-terminated result paths (relative to the glob root). */
@@ -5476,9 +6266,13 @@ static void zap_glob_push(zap_glob_acc *a, const char *s) {
     a->items[a->len++] = zap_glob_dup(s, strlen(s));
 }
 
-/* Join `a`/`b` with a '/', or just `b` when `a` is empty. Caller frees. */
+/* Join `a`/`b` with a '/', or just `b` when `a` is empty or `b` is absolute
+ * (os.path.join semantics). Caller frees. */
 static char *zap_glob_join(const char *a, const char *b) {
     size_t la = strlen(a), lb = strlen(b);
+    if (lb > 0 && b[0] == '/') {
+        return zap_glob_dup(b, lb); /* an absolute `b` resets the join */
+    }
     if (la == 0) {
         return zap_glob_dup(b, lb);
     }
@@ -5489,116 +6283,301 @@ static char *zap_glob_join(const char *a, const char *b) {
     return out;
 }
 
-static int zap_glob_is_dir(const char *p) {
+/* --- glob (#2027): CPython `glob.glob`-faithful, but cycle-safe --------------
+ *
+ * Mirrors CPython's `_iglob`/`_glob0`/`_glob1`/`_glob2`/`_rlistdir`. `*`/`?`/
+ * `[seq]` match within one segment (the #2025 matcher); `**` spans directories;
+ * literal `.`/`..` segments resolve for traversal yet appear in the result; a
+ * trailing `/` matches directories only; an absolute pattern searches from `/`
+ * and returns absolute paths. Symlinked directories ARE followed, but a
+ * directory already on the current descent path is not re-entered, so a symlink
+ * cycle yields a finite result (the documented divergence from CPython, whose
+ * `**` walk is bounded only by ELOOP). Results are root-relative and sorted. */
+
+static int zap_glob_isdir(const char *p) {
     struct stat st;
     return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
 }
+static int zap_glob_lexists(const char *p) {
+    struct stat st;
+#if defined(ZAP_PLATFORM_WINDOWS)
+    return stat(p, &st) == 0; /* no lstat on the MSVC/MinGW CRT */
+#else
+    return lstat(p, &st) == 0;
+#endif
+}
+static int zap_glob_has_magic(const char *s, int64_t n) {
+    for (int64_t i = 0; i < n; i++) {
+        if (s[i] == '*' || s[i] == '?' || s[i] == '[') {
+            return 1;
+        }
+    }
+    return 0;
+}
+static int zap_glob_is_recursive(const char *s) {
+    return s[0] == '*' && s[1] == '*' && s[2] == '\0';
+}
 
-/* Match `segs[i..]` against the tree rooted at `dir`; `prefix` is the matched
- * path so far relative to the glob root. `**` matches zero or more directory
- * levels. A leading-dot entry is skipped unless its segment also starts with
- * '.', matching CPython's `glob` dotfile rule. */
-static void zap_glob_rec(const char *dir, const char *prefix, char **segs, int nseg,
-                         int i, zap_glob_acc *acc) {
-    if (i == nseg) {
-        if (prefix[0] != '\0') {
-            zap_glob_push(acc, prefix);
-        }
-        return;
+/* posixpath.split of the NUL-terminated `p`: *dn / *bn are freshly allocated. */
+static void zap_glob_split(const char *p, char **dn, char **bn) {
+    int64_t len = (int64_t)strlen(p);
+    int64_t i = len;
+    while (i > 0 && p[i - 1] != '/') {
+        i--;
     }
-    const char *seg = segs[i];
-    int is_dstar = strcmp(seg, "**") == 0;
-    int last = i == nseg - 1;
-    if (is_dstar) {
-        /* zero directories: advance past `**` in the same directory */
-        zap_glob_rec(dir, prefix, segs, nseg, i + 1, acc);
-        /* one or more: descend into each subdirectory, keeping `**` */
-        DIR *d = opendir(dir);
-        if (!d) {
-            return;
+    *bn = zap_glob_dup(p + i, (size_t)(len - i));
+    int64_t hlen = i;
+    int all_slash = 1;
+    for (int64_t k = 0; k < hlen; k++) {
+        if (p[k] != '/') {
+            all_slash = 0;
+            break;
         }
-        struct dirent *e;
-        while ((e = readdir(d)) != NULL) {
-            if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
-                continue;
-            }
-            if (e->d_name[0] == '.') {
-                continue; /* `**` never descends into dotted directories */
-            }
-            char *full = zap_glob_join(dir, e->d_name);
-            if (zap_glob_is_dir(full) && !zap_fs_is_link(full)) {
-                char *np = zap_glob_join(prefix, e->d_name);
-                zap_glob_rec(full, np, segs, nseg, i, acc);
-                free(np);
-            }
-            free(full);
-        }
-        closedir(d);
-        return;
     }
+    if (hlen > 0 && !all_slash) {
+        while (hlen > 0 && p[hlen - 1] == '/') {
+            hlen--;
+        }
+    }
+    *dn = zap_glob_dup(p, (size_t)hlen);
+}
+
+/* A cycle-guard stack of the (dev, ino) of directories on the current descent. */
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+} zap_glob_id;
+typedef struct {
+    zap_glob_id *ids;
+    size_t len, cap;
+} zap_glob_stack;
+
+static int zap_glob_stack_has(const zap_glob_stack *s, dev_t dev, ino_t ino) {
+    for (size_t i = 0; i < s->len; i++) {
+        if (s->ids[i].dev == dev && s->ids[i].ino == ino) {
+            return 1;
+        }
+    }
+    return 0;
+}
+static void zap_glob_stack_push(zap_glob_stack *s, dev_t dev, ino_t ino) {
+    if (s->len == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 8;
+        s->ids = (zap_glob_id *)realloc(s->ids, s->cap * sizeof(zap_glob_id));
+        if (!s->ids) {
+            const char *m = "out of memory";
+            zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+    }
+    s->ids[s->len].dev = dev;
+    s->ids[s->len].ino = ino;
+    s->len++;
+}
+
+/* CPython `_rlistdir`: push every descendant of `dir` as a path relative to
+ * `rel`, following symlinked directories but never re-entering a directory on
+ * the current descent path (cycle-safe). `dironly` keeps only directory entries;
+ * `include_hidden` keeps dot entries. */
+static void zap_glob_rlistdir(const char *dir, const char *rel, int include_hidden, int dironly,
+                              zap_glob_stack *stack, zap_glob_acc *acc) {
     DIR *d = opendir(dir);
     if (!d) {
-        return; /* unreadable / missing directory: no matches, not an error */
+        return;
     }
-    int seg_dot = seg[0] == '.';
     struct dirent *e;
     while ((e = readdir(d)) != NULL) {
         if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
             continue;
         }
-        if (e->d_name[0] == '.' && !seg_dot) {
-            continue; /* dotfile rule */
+        if (!include_hidden && e->d_name[0] == '.') {
+            continue;
         }
-        if (zap_fnmatch_core(e->d_name, (int64_t)strlen(e->d_name), seg,
-                             (int64_t)strlen(seg))) {
-            char *np = zap_glob_join(prefix, e->d_name);
-            if (last) {
-                zap_glob_push(acc, np);
-            } else {
-                char *full = zap_glob_join(dir, e->d_name);
-                if (zap_glob_is_dir(full)) {
-                    zap_glob_rec(full, np, segs, nseg, i + 1, acc);
-                }
-                free(full);
-            }
+        char *full = zap_glob_join(dir, e->d_name);
+        int isdir = zap_glob_isdir(full);
+        if (!dironly || isdir) {
+            char *np = zap_glob_join(rel, e->d_name);
+            zap_glob_push(acc, np);
             free(np);
         }
+        if (isdir) {
+            struct stat st;
+            if (stat(full, &st) == 0 && !zap_glob_stack_has(stack, st.st_dev, st.st_ino)) {
+                char *np = zap_glob_join(rel, e->d_name);
+                zap_glob_stack_push(stack, st.st_dev, st.st_ino);
+                zap_glob_rlistdir(full, np, include_hidden, dironly, stack, acc);
+                stack->len--; /* pop */
+                free(np);
+            }
+        }
+        free(full);
     }
     closedir(d);
+}
+
+/* CPython `_glob2`: the `**` segment. Push the dir itself (prefix + '/') unless
+ * this is the outermost bare `**` (is_top), then every descendant. */
+static void zap_glob_glob2(const char *base_dir, const char *prefix, int include_hidden,
+                           int dironly, int is_top, zap_glob_acc *acc) {
+    if (!is_top) {
+        char *self = zap_glob_join(prefix, "");
+        zap_glob_push(acc, self);
+        free(self);
+    }
+    zap_glob_stack stack = {NULL, 0, 0};
+    struct stat st;
+    if (stat(base_dir, &st) == 0) {
+        zap_glob_stack_push(&stack, st.st_dev, st.st_ino);
+    }
+    zap_glob_rlistdir(base_dir, prefix, include_hidden, dironly, &stack, acc);
+    free(stack.ids);
+}
+
+/* CPython `_glob1`: entries of `base_dir` matching `pattern`, pushed under
+ * `prefix`. Dot entries are skipped unless include_hidden or the pattern itself
+ * starts with '.'. `dironly` keeps only directories. */
+static void zap_glob_glob1(const char *base_dir, const char *prefix, const char *pattern,
+                           int include_hidden, int dironly, zap_glob_acc *acc) {
+    DIR *d = opendir(base_dir);
+    if (!d) {
+        return;
+    }
+    int keep_hidden = include_hidden || pattern[0] == '.';
+    int64_t plen = (int64_t)strlen(pattern);
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) {
+            continue;
+        }
+        if (!keep_hidden && e->d_name[0] == '.') {
+            continue;
+        }
+        if (!zap_fnmatch_core(e->d_name, (int64_t)strlen(e->d_name), pattern, plen)) {
+            continue;
+        }
+        if (dironly) {
+            char *full = zap_glob_join(base_dir, e->d_name);
+            int isdir = zap_glob_isdir(full);
+            free(full);
+            if (!isdir) {
+                continue;
+            }
+        }
+        char *np = zap_glob_join(prefix, e->d_name);
+        zap_glob_push(acc, np);
+        free(np);
+    }
+    closedir(d);
+}
+
+/* CPython `_glob0`: a literal basename under `prefix` (filesystem dir base_dir).
+ * An empty basename (trailing-slash pattern) matches the directory itself. */
+static void zap_glob_glob0(const char *base_dir, const char *prefix, const char *basename,
+                           zap_glob_acc *acc) {
+    if (basename[0] == '\0') {
+        if (zap_glob_isdir(base_dir)) {
+            char *np = zap_glob_join(prefix, "");
+            zap_glob_push(acc, np);
+            free(np);
+        }
+        return;
+    }
+    char *full = zap_glob_join(base_dir, basename);
+    int ok = zap_glob_lexists(full);
+    free(full);
+    if (ok) {
+        char *np = zap_glob_join(prefix, basename);
+        zap_glob_push(acc, np);
+        free(np);
+    }
+}
+
+/* Dispatch the final component `bn` within the result-prefix `d` (filesystem
+ * base root/d). */
+static void zap_glob_in_dir(const char *root, const char *d, const char *bn, int include_hidden,
+                            int dironly, zap_glob_acc *acc) {
+    char *base_dir = zap_glob_join(root, d);
+    if (bn[0] == '*' && bn[1] == '*' && bn[2] == '\0') {
+        zap_glob_glob2(base_dir, d, include_hidden, dironly, 0, acc);
+    } else if (zap_glob_has_magic(bn, (int64_t)strlen(bn))) {
+        zap_glob_glob1(base_dir, d, bn, include_hidden, dironly, acc);
+    } else {
+        zap_glob_glob0(base_dir, d, bn, acc);
+    }
+    free(base_dir);
+}
+
+/* CPython `_iglob`: push into `acc` the pattern-relative matches of `pattern`
+ * under filesystem base `root`. `is_top` drops the single leading "" when the
+ * whole pattern is "**". */
+static void zap_glob_iglob(const char *root, const char *pattern, int include_hidden, int dironly,
+                           int is_top, zap_glob_acc *acc) {
+    int64_t plen = (int64_t)strlen(pattern);
+    char *dn = NULL;
+    char *bn = NULL;
+    zap_glob_split(pattern, &dn, &bn);
+    if (!zap_glob_has_magic(pattern, plen)) {
+        if (bn[0] != '\0') {
+            char *full = zap_glob_join(root, pattern);
+            if (zap_glob_lexists(full)) {
+                zap_glob_push(acc, pattern);
+            }
+            free(full);
+        } else {
+            /* a trailing-slash literal: the directory itself */
+            char *full = zap_glob_join(root, dn);
+            if (zap_glob_isdir(full)) {
+                zap_glob_push(acc, pattern);
+            }
+            free(full);
+        }
+        free(dn);
+        free(bn);
+        return;
+    }
+    if (dn[0] == '\0') {
+        char *base_dir = zap_glob_join(root, "");
+        if (zap_glob_is_recursive(bn)) {
+            zap_glob_glob2(base_dir, "", include_hidden, dironly, is_top, acc);
+        } else {
+            zap_glob_glob1(base_dir, "", bn, include_hidden, dironly, acc);
+        }
+        free(base_dir);
+        free(dn);
+        free(bn);
+        return;
+    }
+    if (strcmp(dn, pattern) != 0 && zap_glob_has_magic(dn, (int64_t)strlen(dn))) {
+        zap_glob_acc dirs = {NULL, 0, 0};
+        zap_glob_iglob(root, dn, include_hidden, 1 /* dironly */, 0, &dirs);
+        for (size_t k = 0; k < dirs.len; k++) {
+            zap_glob_in_dir(root, dirs.items[k], bn, include_hidden, dironly, acc);
+            free(dirs.items[k]);
+        }
+        free(dirs.items);
+    } else {
+        zap_glob_in_dir(root, dn, bn, include_hidden, dironly, acc);
+    }
+    free(dn);
+    free(bn);
 }
 
 static int zap_glob_cmp(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-/* fs.glob(root, pattern) -> list[str]: paths under `root` matching the '/'-split
- * glob `pattern`, returned RELATIVE to `root` and sorted. `*`/`?`/`[seq]` match
- * within a path segment; `**` matches across directory levels. Dotfiles are
- * skipped unless the segment starts with '.' (CPython `glob` semantics). */
-void *zap_fs_glob(void *root_, void *pat_) {
-    char *root = zap_sys_cstr((const ZapStr *)root_, "fs.glob");
+/* fs.glob(pattern, root_dir=".", include_hidden=False) -> list[str] (#2027):
+ * CPython glob.glob-faithful, root-relative, sorted. An empty root_dir means the
+ * current directory. */
+void *zap_fs_glob(void *pat_, void *root_, int64_t include_hidden) {
     const ZapStr *pat = (const ZapStr *)pat_;
     zap_sys_check_nul(pat, "fs.glob");
-    /* Split the pattern into non-empty '/'-separated segments. */
-    char *pbuf = zap_glob_dup(pat->data, pat->len);
-    char **segs = (char **)malloc((pat->len + 1) * sizeof(char *) + sizeof(char *));
-    if (!segs) {
-        const char *m = "out of memory";
-        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    const char *root = zap_sys_cstr((const ZapStr *)root_, "fs.glob");
+    if (root[0] == '\0') {
+        root = "."; /* empty root_dir => current directory (CPython) */
     }
-    int nseg = 0;
-    char *cur = pbuf;
-    for (int64_t k = 0; k <= pat->len; k++) {
-        if (pbuf[k] == '/' || pbuf[k] == '\0') {
-            pbuf[k] = '\0';
-            if (*cur != '\0') {
-                segs[nseg++] = cur;
-            }
-            cur = pbuf + k + 1;
-        }
-    }
+    char *pattern = zap_glob_dup(pat->data, pat->len);
     zap_glob_acc acc = {NULL, 0, 0};
-    zap_glob_rec(root, "", segs, nseg, 0, &acc);
+    zap_glob_iglob(root, pattern, include_hidden ? 1 : 0, 0, 1 /* is_top */, &acc);
     if (acc.len > 1) {
         qsort(acc.items, acc.len, sizeof(char *), zap_glob_cmp);
     }
@@ -5608,8 +6587,7 @@ void *zap_fs_glob(void *root_, void *pat_) {
         free(acc.items[j]);
     }
     free(acc.items);
-    free(segs);
-    free(pbuf);
+    free(pattern);
     return out;
 }
 

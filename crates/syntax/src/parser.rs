@@ -1485,23 +1485,93 @@ struct Decimal:
     def __neg__(self) -> Decimal:
         return Decimal(coeff=bigint(0) - self.coeff, exp=self.exp)
 
+    def __pos__(self) -> Decimal:
+        return self
+
+    def __abs__(self) -> Decimal:
+        return Decimal(coeff=__dec_abs_coeff(self.coeff), exp=self.exp)
+
+    def __floordiv__(self, Decimal other) -> Decimal:
+        return self.__divmod__(other)[0]
+
+    def __mod__(self, Decimal other) -> Decimal:
+        return self.__divmod__(other)[1]
+
+    def __divmod__(self, Decimal other) -> (Decimal, Decimal):
+        if other.is_zero():
+            raise ValueError(\"decimal: division by zero\")
+        int64 target = min(self.exp, other.exp)
+        bigint a = __dec_abs_coeff(__dec_at(self, target))
+        bigint b = __dec_abs_coeff(__dec_at(other, target))
+        bigint q = a // b
+        bigint r = a % b
+        if (self.coeff < bigint(0)) != (other.coeff < bigint(0)):
+            q = bigint(0) - q
+        if self.coeff < bigint(0):
+            r = bigint(0) - r
+        return (Decimal(coeff=q, exp=0), Decimal(coeff=r, exp=target))
+
+    def remainder_near(self, Decimal other) -> Decimal:
+        auto pair = self.__divmod__(other)
+        auto remainder = pair[1]
+        bigint b = __dec_abs_coeff(__dec_at(other, remainder.exp))
+        bigint twice = __dec_abs_coeff(remainder.coeff) * bigint(2)
+        if twice < b or (twice == b and pair[0].coeff % bigint(2) == bigint(0)):
+            return remainder
+        if remainder.coeff < bigint(0):
+            return Decimal(coeff=remainder.coeff + b, exp=remainder.exp)
+        return Decimal(coeff=remainder.coeff - b, exp=remainder.exp)
+
+    def __pow__(self, Decimal other) -> Decimal:
+        return __dec_power(self, other)
+
     def __mul__(self, Decimal other) -> Decimal:
-        return Decimal(coeff=self.coeff * other.coeff, exp=self.exp + other.exp)
+        return __dec_make(self.coeff * other.coeff, self.exp + other.exp)
 
     def __cmp__(self, Decimal other) -> int64:
-        int64 te = self.exp
-        if other.exp < te:
-            te = other.exp
-        bigint a = __dec_at(self, te)
-        bigint b = __dec_at(other, te)
-        if a < b:
-            return 0 - 1
-        if a > b:
+        if self.coeff <= bigint(0) and other.coeff >= bigint(0):
+            if self.is_zero() and other.is_zero():
+                return 0
+            return -1
+        if self.coeff >= bigint(0) and other.coeff <= bigint(0):
             return 1
+        str a = str(__dec_abs_coeff(self.coeff))
+        str b = str(__dec_abs_coeff(other.coeff))
+        int64 a_adj = self.exp + len(a)
+        int64 b_adj = other.exp + len(b)
+        int64 sign = 1
+        if self.coeff < bigint(0):
+            sign = -1
+        if a_adj < b_adj:
+            return -sign
+        if a_adj > b_adj:
+            return sign
+        # At equal adjusted exponents, dropping right-hand zeros makes a
+        # string comparison equivalent to comparing zero-padded significands.
+        a = a.rstrip(\"0\")
+        b = b.rstrip(\"0\")
+        if a < b:
+            return -sign
+        if a > b:
+            return sign
         return 0
 
     def __eq__(self, Decimal other) -> bool:
         return self.__cmp__(other) == 0
+
+    def __hash__(self) -> int64:
+        if self.is_zero():
+            return (0).__hash__()
+        str full = str(self.coeff)
+        str digits = full.rstrip(\"0\")
+        int64 exp = self.exp + len(full) - len(digits)
+        if exp >= 0 and exp + len(digits) <= 21:
+            bigint integral = bigint(digits) * __dec_pow10(exp)
+            if integral >= bigint(-9223372036854775807 - 1) and integral <= bigint(9223372036854775807):
+                return int(integral).__hash__()
+            if integral >= bigint(0) and integral <= bigint(\"18446744073709551615\"):
+                return uint64(integral).__hash__()
+        return (digits + \"e\" + str(exp)).__hash__()
 
     def div(self, Decimal other, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
         return __dec_divide(self, other, prec, rounding)
@@ -1509,10 +1579,13 @@ struct Decimal:
     def __truediv__(self, Decimal other) -> Decimal:
         return __dec_divide(self, other, 28, \"ROUND_HALF_EVEN\")
 
-    def quantize(self, Decimal exemplar, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
-        return __dec_quantize(self, exemplar.exp, rounding)
+    def quantize(self, Decimal exp, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_quantize(self, exp.exp, rounding)
 
     def to_integral_value(self, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        if self.exp >= 0:
+            __dec_check_mode(rounding)
+            return self
         return __dec_quantize(self, 0, rounding)
 
     def exponent(self) -> int64:
@@ -1521,17 +1594,146 @@ struct Decimal:
     def is_zero(self) -> bool:
         return self.coeff == bigint(0)
 
+    def __bool__(self) -> bool:
+        return not self.is_zero()
+
     def to_int(self) -> int64:
+        if not self.is_zero() and self.exp + __dec_ndigits(self.coeff) > 19:
+            raise OverflowError(\"decimal: value does not fit in int64\")
+        return int(self.to_bigint())
+
+    def to_bigint(self) -> bigint:
+        if self.is_zero():
+            return bigint(0)
         if self.exp >= 0:
-            return int(self.coeff * __dec_pow10(self.exp))
-        bool neg = self.coeff < bigint(0)
-        bigint mag = self.coeff
-        if neg:
-            mag = bigint(0) - mag
-        mag = mag // __dec_pow10(0 - self.exp)
-        if neg:
-            mag = bigint(0) - mag
-        return int(mag)
+            return self.coeff * __dec_pow10(self.exp)
+        if -self.exp >= __dec_ndigits(self.coeff):
+            return bigint(0)
+        bigint mag = __dec_abs_coeff(self.coeff) // __dec_pow10(-self.exp)
+        if self.coeff < bigint(0):
+            return bigint(0) - mag
+        return mag
+
+    def __float__(self) -> float:
+        return float(self.__str__())
+
+    def __round__(self) -> bigint:
+        return self.to_integral_value().to_bigint()
+
+    def __round_places(self, bigint ndigits) -> Decimal:
+        if ndigits < bigint(-1000000000) or ndigits > bigint(1000000000):
+            raise ValueError(\"decimal: round scale outside [-1000000000, 1000000000]\")
+        return __dec_quantize(self, -int(ndigits), \"ROUND_HALF_EVEN\")
+
+    def normalize(self) -> Decimal:
+        if self.is_zero():
+            return __decimal_from_int(bigint(0))
+        str full = str(self.coeff)
+        str digits = full.rstrip(\"0\")
+        return __dec_make(bigint(digits), self.exp + len(full) - len(digits))
+
+    def to_eng_string(self) -> str:
+        return __dec_to_str(self, True)
+
+    def adjusted(self) -> int64:
+        return self.exp + __dec_ndigits(self.coeff) - 1
+
+    def as_tuple(self) -> (int64, tuple[int64], int64):
+        int64 sign = 0
+        if self.is_signed():
+            sign = 1
+        str text = str(__dec_abs_coeff(self.coeff))
+        list[int64] digits = []
+        for i in range(len(text)):
+            digits.append(int(text[i:i + 1]))
+        return (sign, tuple(digits), self.exp)
+
+    def as_integer_ratio(self) -> (bigint, bigint):
+        if self.is_zero() or self.exp >= 0:
+            return (self.to_bigint(), bigint(1))
+        auto reduced = self.normalize()
+        if reduced.exp >= 0:
+            return (reduced.to_bigint(), bigint(1))
+        bigint denominator = __dec_pow10(-reduced.exp)
+        bigint divisor = __dec_gcd(__dec_abs_coeff(reduced.coeff), denominator)
+        return (reduced.coeff // divisor, denominator // divisor)
+
+    def to_integral(self, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return self.to_integral_value(rounding)
+
+    # Finite-only arithmetic has no Inexact/Rounded status flags.
+    def to_integral_exact(self, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return self.to_integral_value(rounding)
+
+    def compare(self, Decimal other) -> Decimal:
+        return __decimal_from_int(bigint(self.__cmp__(other)))
+
+    def compare_signal(self, Decimal other) -> Decimal:
+        return self.compare(other)
+
+    def compare_total(self, Decimal other) -> Decimal:
+        return __decimal_from_int(bigint(__dec_total_order(self, other)))
+
+    def compare_total_mag(self, Decimal other) -> Decimal:
+        return self.copy_abs().compare_total(other.copy_abs())
+
+    def min(self, Decimal other) -> Decimal:
+        if __dec_total_order(self, other) <= 0:
+            return self
+        return other
+
+    def max(self, Decimal other) -> Decimal:
+        if __dec_total_order(self, other) >= 0:
+            return self
+        return other
+
+    def min_mag(self, Decimal other) -> Decimal:
+        int64 magnitudes = self.copy_abs().__cmp__(other.copy_abs())
+        if magnitudes == 0:
+            return self.min(other)
+        if magnitudes < 0:
+            return self
+        return other
+
+    def max_mag(self, Decimal other) -> Decimal:
+        int64 magnitudes = self.copy_abs().__cmp__(other.copy_abs())
+        if magnitudes == 0:
+            return self.max(other)
+        if magnitudes > 0:
+            return self
+        return other
+
+    def same_quantum(self, Decimal other) -> bool:
+        return self.exp == other.exp
+
+    def copy_abs(self) -> Decimal:
+        return self.__abs__()
+
+    def copy_negate(self) -> Decimal:
+        return self.__neg__()
+
+    def copy_sign(self, Decimal other) -> Decimal:
+        if self.is_signed() == other.is_signed():
+            return self
+        return self.__neg__()
+
+    def is_signed(self) -> bool:
+        return self.coeff < bigint(0)
+
+    def is_finite(self) -> bool:
+        return True
+
+    def is_canonical(self) -> bool:
+        return True
+
+    def canonical(self) -> Decimal:
+        return self
+
+    def conjugate(self) -> Decimal:
+        return self
+
+    def radix(self) -> Decimal:
+        return __decimal_from_int(bigint(10))
 
     def __str__(self) -> str:
         return __dec_to_str(self)
@@ -1540,28 +1742,43 @@ struct Decimal:
         return \"Decimal('\" + __dec_to_str(self) + \"')\"
 
 
+def __dec_total_order(Decimal a, Decimal b) -> int64:
+    int64 value_order = a.__cmp__(b)
+    if value_order != 0 or a.exp == b.exp:
+        return value_order
+    if (a.exp > b.exp) != a.is_signed():
+        return 1
+    return -1
+
+
+def __dec_gcd(bigint a, bigint b) -> bigint:
+    while b != bigint(0):
+        bigint r = a % b
+        a = b
+        b = r
+    return a
+
+
+def __dec_make(bigint coeff, int64 exp) -> Decimal:
+    if exp < -1000000000 or exp > 1000000000:
+        raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
+    return Decimal(coeff=coeff, exp=exp)
+
+
 def __dec_pow10(int64 k) -> bigint:
-    bigint r = bigint(1)
-    bigint ten = bigint(10)
-    int64 i = 0
-    while i < k:
-        r = r * ten
-        i = i + 1
-    return r
+    if k < 0 or k > 10000:
+        raise ValueError(\"decimal: power of ten exceeds the 10000-digit alignment limit\")
+    return bigint(10) ** bigint(k)
+
+
+def __dec_abs_coeff(bigint n) -> bigint:
+    if n < bigint(0):
+        return bigint(0) - n
+    return n
 
 
 def __dec_ndigits(bigint a) -> int64:
-    bigint m = a
-    if m < bigint(0):
-        m = bigint(0) - m
-    if m == bigint(0):
-        return 1
-    bigint ten = bigint(10)
-    int64 n = 0
-    while m > bigint(0):
-        m = m // ten
-        n = n + 1
-    return n
+    return len(str(__dec_abs_coeff(a)))
 
 
 def __dec_zeros(int64 n) -> str:
@@ -1574,11 +1791,13 @@ def __dec_zeros(int64 n) -> str:
 
 
 def __dec_at(Decimal d, int64 target) -> bigint:
+    if d.is_zero() or d.exp == target:
+        return d.coeff
     return d.coeff * __dec_pow10(d.exp - target)
 
 
-def __decimal_from_int(int64 i) -> Decimal:
-    return Decimal(coeff=bigint(i), exp=0)
+def __decimal_from_int(bigint i) -> Decimal:
+    return Decimal(coeff=i, exp=0)
 
 
 def __decimal_from_float(float f) -> Decimal:
@@ -1586,14 +1805,9 @@ def __decimal_from_float(float f) -> Decimal:
 
 
 def __decimal_parse(str raw) -> Decimal:
-    int64 n = len(raw)
-    int64 i = 0
-    while i < n and (raw[i:i + 1] == \" \" or raw[i:i + 1] == \"\\t\"):
-        i = i + 1
-    int64 j = n
-    while j > i and (raw[j - 1:j] == \" \" or raw[j - 1:j] == \"\\t\"):
-        j = j - 1
-    str s = raw[i:j]
+    # Python whitespace is recognized only at the original input boundary.
+    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
+    str s = raw.strip(whitespace).replace(\"_\", \"\")
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"decimal: empty string\")
@@ -1602,8 +1816,7 @@ def __decimal_parse(str raw) -> Decimal:
     if s[k:k + 1] == \"+\" or s[k:k + 1] == \"-\":
         neg = s[k:k + 1] == \"-\"
         k = k + 1
-    bigint coeff = bigint(0)
-    bigint ten = bigint(10)
+    int64 start = k
     int64 frac = 0
     bool seen_dot = False
     bool seen_digit = False
@@ -1619,13 +1832,13 @@ def __decimal_parse(str raw) -> Decimal:
             break
         if not c.isdigit():
             raise ValueError(\"decimal: invalid character in literal\")
-        coeff = coeff * ten + bigint(int(c))
         seen_digit = True
         if seen_dot:
             frac = frac + 1
         k = k + 1
     if not seen_digit:
         raise ValueError(\"decimal: no digits in literal\")
+    bigint coeff = bigint(s[start:k].replace(\".\", \"\"))
     int64 expv = 0
     if k < m and (s[k:k + 1] == \"e\" or s[k:k + 1] == \"E\"):
         k = k + 1
@@ -1638,6 +1851,8 @@ def __decimal_parse(str raw) -> Decimal:
             str c = s[k:k + 1]
             if not c.isdigit():
                 raise ValueError(\"decimal: invalid exponent\")
+            if expv > (1000000000 + frac) // 10:
+                raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
             expv = expv * 10 + int(c)
             edig = True
             k = k + 1
@@ -1647,7 +1862,7 @@ def __decimal_parse(str raw) -> Decimal:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
-    return Decimal(coeff=coeff, exp=expv - frac)
+    return __dec_make(coeff, expv - frac)
 
 
 def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, bool neg_flag, str mode) -> bool:
@@ -1692,21 +1907,98 @@ def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, 
 
 def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
     __dec_check_mode(rounding)
-    if target <= d.exp:
-        return Decimal(coeff=d.coeff * __dec_pow10(d.exp - target), exp=target)
+    if d.is_zero() or target <= d.exp:
+        return __dec_make(__dec_at(d, target), target)
     int64 extra = target - d.exp
-    bigint divisor10 = __dec_pow10(extra)
     bool neg_flag = d.coeff < bigint(0)
-    bigint mag = d.coeff
-    if neg_flag:
-        mag = bigint(0) - mag
-    bigint kept = mag // divisor10
-    bigint dropped = mag % divisor10
+    bigint mag = __dec_abs_coeff(d.coeff)
+    bigint kept = bigint(0)
+    # When the magnitude is strictly below one tenth of the target unit,
+    # these sentinels preserve its nonzero, below-half rounding category.
+    bigint divisor10 = bigint(10)
+    bigint dropped = bigint(1)
+    if extra <= __dec_ndigits(mag):
+        divisor10 = __dec_pow10(extra)
+        kept = mag // divisor10
+        dropped = mag % divisor10
     if __dec_round_inc(kept, dropped, divisor10, False, neg_flag, rounding):
         kept = kept + bigint(1)
     if neg_flag:
         kept = bigint(0) - kept
-    return Decimal(coeff=kept, exp=target)
+    return __dec_make(kept, target)
+
+
+# Integral powers are exact, with the standard per-call division defaults for
+# reciprocals. A fractional power uses a reduced rational exponent and rounds
+# the exact root comparison at 28 digits; no intermediate binary float.
+def __dec_power(Decimal base, Decimal exponent) -> Decimal:
+    if exponent.is_zero():
+        if base.is_zero():
+            raise ValueError(\"decimal: zero to the zero power\")
+        return __decimal_from_int(bigint(1))
+    if base.is_zero():
+        if exponent.coeff < bigint(0):
+            raise ValueError(\"decimal: zero to a negative power\")
+        return __decimal_from_int(bigint(0))
+    bigint numerator = exponent.coeff
+    bigint denominator = bigint(1)
+    if exponent.exp > 0:
+        numerator = numerator * __dec_pow10(exponent.exp)
+    elif exponent.exp < 0:
+        denominator = __dec_pow10(-exponent.exp)
+        bigint divisor = __dec_gcd(__dec_abs_coeff(numerator), denominator)
+        numerator = numerator // divisor
+        denominator = denominator // divisor
+    bigint magnitude = __dec_abs_coeff(numerator)
+    if magnitude > bigint(10000) or denominator > bigint(256):
+        raise ValueError(\"decimal: power exceeds the numerator or root-degree limit\")
+    int64 power = int(magnitude)
+    if (__dec_ndigits(base.coeff) - 1) * power > 10000:
+        raise ValueError(\"decimal: power exceeds the coefficient size limit\")
+    if denominator == bigint(1):
+        auto result = __dec_make(base.coeff ** magnitude, base.exp * power)
+        if numerator < bigint(0):
+            return __dec_divide(__decimal_from_int(bigint(1)), result, 28, \"ROUND_HALF_EVEN\")
+        return result
+    if base.coeff < bigint(0):
+        raise ValueError(\"decimal: fractional power of a negative value\")
+    bigint top = base.coeff ** magnitude
+    bigint bottom = bigint(1)
+    int64 shift = base.exp * power
+    if numerator < bigint(0):
+        bottom = top
+        top = bigint(1)
+        shift = -shift
+    return __dec_root_ratio(top, bottom, shift, denominator)
+
+
+def __dec_root_ratio(bigint top, bigint bottom, int64 shift, bigint degree) -> Decimal:
+    int64 digits = __dec_ndigits(top) - __dec_ndigits(bottom)
+    if Decimal(coeff=top, exp=0) < Decimal(coeff=bottom, exp=digits):
+        digits = digits - 1
+    int64 order = int(degree)
+    int64 exp = (shift + digits) // order - 27
+    int64 scale = shift - exp * order
+    if scale >= 0:
+        top = top * __dec_pow10(scale)
+    else:
+        bottom = bottom * __dec_pow10(-scale)
+    bigint low = __dec_pow10(27)
+    bigint high = __dec_pow10(28)
+    while high - low > bigint(1):
+        bigint mid = (low + high) // bigint(2)
+        if (mid ** degree) * bottom <= top:
+            low = mid
+        else:
+            high = mid
+    bigint midpoint = (bigint(2) * low + bigint(1)) ** degree * bottom
+    bigint scaled = (bigint(2) ** degree) * top
+    if scaled > midpoint or (scaled == midpoint and low % bigint(2) != bigint(0)):
+        low = low + bigint(1)
+    if low == __dec_pow10(28):
+        low = low // bigint(10)
+        exp = exp + 1
+    return __dec_make(low, exp)
 
 
 def __dec_check_mode(str mode):
@@ -1717,27 +2009,28 @@ def __dec_check_mode(str mode):
 
 def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
     __dec_check_mode(rounding)
+    if prec < 1 or prec > 10000:
+        raise ValueError(\"decimal: division precision must be in [1, 10000]\")
     if den.coeff == bigint(0):
         raise ValueError(\"decimal: division by zero\")
     if num.coeff == bigint(0):
-        return Decimal(coeff=bigint(0), exp=0)
+        return __dec_make(bigint(0), num.exp - den.exp)
     bool neg_flag = (num.coeff < bigint(0)) != (den.coeff < bigint(0))
-    bigint a = num.coeff
-    if a < bigint(0):
-        a = bigint(0) - a
-    bigint b = den.coeff
-    if b < bigint(0):
-        b = bigint(0) - b
+    bigint a = __dec_abs_coeff(num.coeff)
+    bigint b = __dec_abs_coeff(den.coeff)
     int64 e0 = num.exp - den.exp
     int64 da = __dec_ndigits(a)
     int64 db = __dec_ndigits(b)
     int64 sh = prec + db - da + 2
     bigint aS = a
     bigint bS = b
+    # This shift is bounded by the number of input coefficient digits
+    # plus the requested precision and two guard digits. It never depends
+    # on the operand exponents.
     if sh >= 0:
-        aS = a * __dec_pow10(sh)
+        aS = a * (bigint(10) ** bigint(sh))
     else:
-        bS = b * __dec_pow10(0 - sh)
+        bS = b * (bigint(10) ** bigint(-sh))
     bigint q = aS // bS
     bigint r = aS % bS
     int64 dq = __dec_ndigits(q)
@@ -1762,10 +2055,10 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
             resexp = resexp + 1
     if neg_flag:
         kept = bigint(0) - kept
-    return Decimal(coeff=kept, exp=resexp)
+    return __dec_make(kept, resexp)
 
 
-def __dec_to_str(Decimal d) -> str:
+def __dec_to_str(Decimal d, bool engineering=False) -> str:
     str sign = \"\"
     bigint mag = d.coeff
     if d.coeff < bigint(0):
@@ -1785,19 +2078,31 @@ def __dec_to_str(Decimal d) -> str:
             else:
                 body = digits[0:dotpos] + \".\" + digits[dotpos:nd]
     else:
-        str mant = \"\"
-        if nd == 1:
-            mant = digits
-        else:
-            mant = digits[0:1] + \".\" + digits[1:nd]
         int64 e = adj
+        int64 places = 1
+        if engineering:
+            if d.is_zero():
+                e = -( (-d.exp) // 3) * 3
+            else:
+                e = (adj // 3) * 3
+                places = adj - e + 1
+        str mant = digits
+        if places > nd:
+            mant = digits + __dec_zeros(places - nd)
+        elif places < nd:
+            mant = digits[0:places] + \".\" + digits[places:nd]
+        if engineering and d.is_zero() and e > d.exp:
+            mant = \"0.\" + __dec_zeros(e - d.exp)
+        if engineering and e == 0:
+            return sign + mant
         str esign = \"+\"
         int64 ea = e
         if e < 0:
             esign = \"-\"
-            ea = 0 - e
+            ea = -e
         body = mant + \"E\" + esign + str(ea)
     return sign + body
+
 
 # Fraction — exact rational arithmetic (#982, epic #966). A reference struct
 # over the arbitrary-precision `bigint`: value = num / den, ALWAYS stored in

@@ -32,6 +32,12 @@ pub enum CryptoCtxKind {
     HashScope,
     /// A streaming HMAC context.
     Hmac,
+    /// An OpenSSL-backed streaming HMAC context (#1947): the `hmac` module's
+    /// handle, distinct from the self-contained [`Hmac`] (`crypto.hmac_new`) so
+    /// the two cannot be mixed. Backs the full Python `digestmod` breadth
+    /// (md5/sha3_256/sha512_256/blake2b) and the `update`/`digest`/`hexdigest`/
+    /// `copy` methods + `name`/`digest_size`/`block_size` attributes.
+    HmacEvp,
 }
 
 /// The distinct kinds of opaque `net` socket handle (#1977). A `net` socket is
@@ -638,6 +644,7 @@ impl Ty {
             Ty::CryptoCtx(CryptoCtxKind::ScopedHash) => "scoped hash context handle".into(),
             Ty::CryptoCtx(CryptoCtxKind::HashScope) => "hash context manager".into(),
             Ty::CryptoCtx(CryptoCtxKind::Hmac) => "HMAC context handle".into(),
+            Ty::CryptoCtx(CryptoCtxKind::HmacEvp) => "hmac context handle".into(),
             // The opaque socket handles (#1977) name their source spelling, so a
             // rejection diagnostic reads "found net.Listener" / "found net.Socket".
             Ty::NetHandle(NetHandleKind::Socket) => "net.Socket".into(),
@@ -1845,6 +1852,15 @@ pub fn is_overloadable_operator_dunder(name: &str) -> bool {
             | "__rxor__"
             | "__rlshift__"
             | "__rrshift__"
+    )
+}
+
+/// Operators that permit exact integer promotion to the prelude Decimal.
+pub fn decimal_promotes_integer(op: BinOp) -> bool {
+    use BinOp::*;
+    matches!(
+        op,
+        Add | Sub | Mul | Div | FloorDiv | Mod | Pow | Eq | Ne | Lt | Le | Gt | Ge
     )
 }
 

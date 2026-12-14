@@ -6,6 +6,7 @@
  */
 #if !defined(ZAP_NO_OPENSSL)
 #include <openssl/bn.h>
+#include <openssl/core_names.h> /* OSSL_MAC_PARAM_DIGEST: EVP_MAC HMAC (#1947)  */
 #include <openssl/crypto.h> /* CRYPTO_memcmp: constant-time compare (#729)     */
 #include <openssl/ec.h>
 #include <openssl/ecdsa.h>
@@ -69,21 +70,35 @@ int64_t zap_crypto_constant_time_eq(void *a, void *b) {
  * value built last, after the OpenSSL objects are freed. No GC safepoint runs
  * across the derive calls. */
 
-/* Map a Zap hash name to an OpenSSL digest, or NULL if unsupported. Deliberately
- * excludes md5 (never appropriate for a KDF). */
+/* Map a Zap hash name to an OpenSSL digest, or NULL if unsupported (#1949).
+ * ASCII-case-folded, so "SHA256" and "sha256" both resolve (hashlib.new accepts
+ * either). The set matches Python's hashlib/cryptography KDF digests: the SHA-1,
+ * SHA-2 and SHA-3/BLAKE2 families plus md5. md5 is permitted because Python's
+ * pbkdf2_hmac/HKDF accept it (callers choosing a KDF digest already know the
+ * cost); it remains a poor choice, documented, not blocked. */
 static const EVP_MD *zap_crypto_kdf_md(const ZapStr *name) {
     size_t n = (size_t)name->len;
-    const char *s = name->data;
-    if (n == 6 && memcmp(s, "sha256", 6) == 0)
-        return EVP_sha256();
-    if (n == 6 && memcmp(s, "sha512", 6) == 0)
-        return EVP_sha512();
-    if (n == 6 && memcmp(s, "sha384", 6) == 0)
-        return EVP_sha384();
-    if (n == 6 && memcmp(s, "sha224", 6) == 0)
-        return EVP_sha224();
-    if (n == 4 && memcmp(s, "sha1", 4) == 0)
-        return EVP_sha1();
+    char low[16];
+    if (n == 0 || n >= sizeof low) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        low[i] = (char)c;
+    }
+    low[n] = '\0';
+    if (strcmp(low, "md5") == 0) return EVP_md5();
+    if (strcmp(low, "sha1") == 0) return EVP_sha1();
+    if (strcmp(low, "sha224") == 0) return EVP_sha224();
+    if (strcmp(low, "sha256") == 0) return EVP_sha256();
+    if (strcmp(low, "sha384") == 0) return EVP_sha384();
+    if (strcmp(low, "sha512") == 0) return EVP_sha512();
+    if (strcmp(low, "sha3_256") == 0) return EVP_sha3_256();
+    if (strcmp(low, "sha512_256") == 0) return EVP_sha512_256();
+    if (strcmp(low, "blake2b") == 0) return EVP_blake2b512();
     return NULL;
 }
 
@@ -127,32 +142,41 @@ static int zap_crypto_int_len(int64_t v, const char *what) {
 }
 
 /* crypto.pbkdf2_hmac(hash_name, password, salt, iterations, dklen) -> bytes.
- * Mirrors Python hashlib.pbkdf2_hmac. `dklen == 0` means the backing hash's
- * native digest length. `iterations <= 0`, `dklen < 0`, or an unknown hash name
- * raise ValueError. */
+ * Mirrors Python hashlib.pbkdf2_hmac. `dklen == INT64_MIN` is the "default"
+ * sentinel the lowering passes for an omitted/None `dklen` — it means the
+ * backing hash's native digest length (#1949, replacing the earlier D-0132
+ * `dklen == 0` sentinel). Any other non-positive `dklen` (0 or negative) is a
+ * ValueError, matching CPython's `ValueError: key length must be greater than
+ * 0.`. `iterations <= 0` or an unknown hash name also raise ValueError. */
 void *zap_crypto_pbkdf2_hmac(void *hash_name, void *password, void *salt,
                              int64_t iterations, int64_t dklen) {
     const EVP_MD *md = zap_crypto_kdf_md((const ZapStr *)hash_name);
     if (!md) {
         zap_crypto_kdf_raise(
-            "crypto.pbkdf2_hmac: unsupported hash_name (use sha1/sha224/sha256/sha384/sha512)");
+            "crypto.pbkdf2_hmac: unsupported hash_name (use md5/sha1/sha224/"
+            "sha256/sha384/sha512/sha3_256/sha512_256/blake2b)");
     }
     if (iterations <= 0) {
         zap_crypto_kdf_raise("crypto.pbkdf2_hmac: iterations must be positive");
     }
-    if (dklen < 0) {
-        zap_crypto_kdf_raise("crypto.pbkdf2_hmac: dklen must be non-negative");
-    }
-    // Range-check the iteration count and key length before deriving (#1943):
-    // a count above INT32_MAX would wrap to a different (smaller) value and
-    // silently produce a weakened or truncated key.
+    // Range-check the iteration count before deriving (#1943): a count above
+    // INT32_MAX would wrap to a different (smaller) value and silently produce a
+    // weakened key.
     int c_iterations = zap_crypto_int_len(iterations, "pbkdf2_hmac iterations");
-    int c_keylen = zap_crypto_int_len(dklen, "pbkdf2_hmac dklen");
-    size_t keylen = (size_t)dklen;
-    if (keylen == 0) {
+    size_t keylen;
+    int c_keylen;
+    if (dklen == INT64_MIN) {
+        // Omitted/None: the hash's native digest length.
         int dl = EVP_MD_get_size(md);
         keylen = dl > 0 ? (size_t)dl : 0;
         c_keylen = (int)keylen;
+    } else if (dklen <= 0) {
+        // An explicit 0 (or negative) key length is rejected (CPython: "key
+        // length must be greater than 0.").
+        zap_crypto_kdf_raise("crypto.pbkdf2_hmac: key length must be greater than 0");
+    } else {
+        c_keylen = zap_crypto_int_len(dklen, "pbkdf2_hmac dklen");
+        keylen = (size_t)dklen;
     }
     const ZapStr *p = (const ZapStr *)password;
     const ZapStr *s = (const ZapStr *)salt;
@@ -184,7 +208,8 @@ void *zap_crypto_hkdf(void *hash_name, void *ikm, int64_t length, void *salt,
     const EVP_MD *md = zap_crypto_kdf_md((const ZapStr *)hash_name);
     if (!md) {
         zap_crypto_kdf_raise(
-            "crypto.hkdf: unsupported hash_name (use sha1/sha224/sha256/sha384/sha512)");
+            "crypto.hkdf: unsupported hash_name (use md5/sha1/sha224/sha256/"
+            "sha384/sha512/sha3_256/sha512_256/blake2b)");
     }
     int dl = EVP_MD_get_size(md);
     size_t hashlen = dl > 0 ? (size_t)dl : 0;
@@ -239,14 +264,66 @@ void *zap_crypto_hkdf(void *hash_name, void *ikm, int64_t length, void *salt,
     return result;
 }
 
-/* crypto.scrypt(password, salt, n, r, p, dklen) -> bytes (ticket #775, D-0134).
- * OpenSSL EVP_PBE_scrypt, mirroring Python hashlib.scrypt. `n` must be a power
- * of two greater than 1; `r`, `p`, and `dklen` must be positive. maxmem is left
- * at OpenSSL's default (~32 MiB), which covers the common parameter ranges; a
- * bad parameter, an over-budget cost, or a derivation failure raises a catchable
- * ValueError. */
+/* crypto.hkdf_expand(hash_name, prk, length, info) -> bytes (#1949, RFC 5869
+ * §2.3 expand-only). Unlike crypto.hkdf (extract-and-expand), this takes an
+ * already-extracted pseudorandom key `prk` and runs only the expand step, so it
+ * mirrors `cryptography`'s HKDFExpand. `length` must be in 1..=255*HashLen; an
+ * unknown hash name or a derivation failure raises ValueError. */
+void *zap_crypto_hkdf_expand(void *hash_name, void *prk, int64_t length,
+                             void *info) {
+    const EVP_MD *md = zap_crypto_kdf_md((const ZapStr *)hash_name);
+    if (!md) {
+        zap_crypto_kdf_raise(
+            "crypto.hkdf_expand: unsupported hash_name (use md5/sha1/sha224/"
+            "sha256/sha384/sha512/sha3_256/sha512_256/blake2b)");
+    }
+    int dl = EVP_MD_get_size(md);
+    size_t hashlen = dl > 0 ? (size_t)dl : 0;
+    if (length <= 0) {
+        zap_crypto_kdf_raise("crypto.hkdf_expand: length must be positive");
+    }
+    if (hashlen == 0 || (size_t)length > 255u * hashlen) {
+        zap_crypto_kdf_raise("crypto.hkdf_expand: length too large (max 255*HashLen)");
+    }
+    const ZapStr *k = (const ZapStr *)prk;
+    const ZapStr *inf = (const ZapStr *)info;
+    int c_prk_len = zap_crypto_int_len(k->len, "hkdf_expand prk length");
+    int c_info_len = zap_crypto_int_len(inf->len, "hkdf_expand info length");
+    size_t outlen = (size_t)length;
+    uint8_t *out = (uint8_t *)malloc(outlen ? outlen : 1);
+    if (!out) {
+        zap_crypto_kdf_oom("crypto.hkdf_expand: out of memory");
+    }
+    EVP_PKEY_CTX *pctx = EVP_PKEY_CTX_new_id(EVP_PKEY_HKDF, NULL);
+    int ok = pctx && EVP_PKEY_derive_init(pctx) == 1 &&
+             EVP_PKEY_CTX_hkdf_mode(pctx, EVP_PKEY_HKDEF_MODE_EXPAND_ONLY) == 1 &&
+             EVP_PKEY_CTX_set_hkdf_md(pctx, md) == 1 &&
+             EVP_PKEY_CTX_set1_hkdf_key(pctx, (const unsigned char *)k->data,
+                                        c_prk_len) == 1 &&
+             EVP_PKEY_CTX_add1_hkdf_info(pctx, (const unsigned char *)inf->data,
+                                         c_info_len) == 1 &&
+             EVP_PKEY_derive(pctx, out, &outlen) == 1 && outlen == (size_t)length;
+    if (pctx) {
+        EVP_PKEY_CTX_free(pctx);
+    }
+    if (!ok) {
+        free(out);
+        zap_crypto_kdf_raise("crypto.hkdf_expand: derivation failed");
+    }
+    void *result = zap_str_new((const char *)out, (int64_t)length);
+    free(out);
+    return result;
+}
+
+/* crypto.scrypt(password, salt, n, r, p, dklen, maxmem) -> bytes (ticket #775,
+ * D-0134; maxmem added #1949). OpenSSL EVP_PBE_scrypt, mirroring Python
+ * hashlib.scrypt. `n` must be a power of two greater than 1; `r`, `p`, and
+ * `dklen` must be positive. `maxmem` is the memory-cost ceiling in bytes: 0
+ * selects OpenSSL's default (~32 MiB), a positive value raises or lowers it
+ * (Python's `maxmem`). A bad parameter, an over-budget cost, or a derivation
+ * failure raises a catchable ValueError. */
 void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
-                        int64_t p, int64_t dklen) {
+                        int64_t p, int64_t dklen, int64_t maxmem) {
     if (n <= 1 || (n & (n - 1)) != 0) {
         zap_crypto_kdf_raise("crypto.scrypt: n must be a power of two greater than 1");
     }
@@ -258,6 +335,9 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
     }
     if (dklen <= 0) {
         zap_crypto_kdf_raise("crypto.scrypt: dklen must be positive");
+    }
+    if (maxmem < 0) {
+        zap_crypto_kdf_raise("crypto.scrypt: maxmem must be non-negative");
     }
     // Cap dklen at INT32_MAX (#1943), matching Python's hashlib.scrypt, which
     // raises ValueError for a dklen of 2**31 or more. OpenSSL's EVP_PBE_scrypt
@@ -275,7 +355,7 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
     int ok = EVP_PBE_scrypt(pw->data, (size_t)pw->len,
                             (const unsigned char *)s->data, (size_t)s->len,
                             (uint64_t)n, (uint64_t)r, (uint64_t)p,
-                            0 /* maxmem: OpenSSL default */,
+                            (uint64_t)maxmem /* 0 => OpenSSL default (~32 MiB) */,
                             out, keylen) == 1;
     if (!ok) {
         free(out);
@@ -298,18 +378,55 @@ void *zap_crypto_scrypt(void *password, void *salt, int64_t n, int64_t r,
 #define ZAP_AEAD_KEY_LEN 32
 #define ZAP_AEAD_NONCE_LEN 12
 
+/* AES-GCM accepts a 128/192/256-bit key (#1950); the cipher is chosen by key
+ * length. Returns NULL for any other length. */
+static const EVP_CIPHER *zap_crypto_aes_gcm_cipher(int64_t keylen) {
+    switch (keylen) {
+    case 16:
+        return EVP_aes_128_gcm();
+    case 24:
+        return EVP_aes_192_gcm();
+    case 32:
+        return EVP_aes_256_gcm();
+    default:
+        return NULL;
+    }
+}
+
+/* Validate an AES-GCM key/nonce (#1950): key 16/24/32 bytes, nonce 8..128 bytes
+ * (the range `cryptography` accepts). Resolves the key-length-specific cipher.
+ * A bad length raises a plain ValueError (distinct from the crypto.InvalidTag an
+ * authentication failure raises). */
+static const EVP_CIPHER *zap_crypto_aes_gcm_validate(const ZapStr *k, const ZapStr *nn) {
+    const EVP_CIPHER *cipher = zap_crypto_aes_gcm_cipher(k->len);
+    if (!cipher) {
+        zap_crypto_kdf_raise("crypto AES-GCM: key must be 16, 24, or 32 bytes");
+    }
+    if (nn->len < 8 || nn->len > 128) {
+        zap_crypto_kdf_raise("crypto AES-GCM: nonce must be between 8 and 128 bytes");
+    }
+    return cipher;
+}
+
+/* ChaCha20-Poly1305 requires a 32-byte key and 12-byte nonce (#1950, unchanged
+ * from D-0135; `cryptography` fixes both). */
+static void zap_crypto_chacha_validate(const ZapStr *k, const ZapStr *nn) {
+    if (k->len != ZAP_AEAD_KEY_LEN) {
+        zap_crypto_kdf_raise("crypto ChaCha20Poly1305: key must be 32 bytes");
+    }
+    if (nn->len != ZAP_AEAD_NONCE_LEN) {
+        zap_crypto_kdf_raise("crypto ChaCha20Poly1305: nonce must be 12 bytes");
+    }
+}
+
+/* Seal with a resolved cipher and the caller-validated key/nonce. The IV length
+ * is taken from the nonce (12 for ChaCha, 8..128 for AES-GCM). */
 static void *zap_crypto_aead_seal(const EVP_CIPHER *cipher, void *key, void *nonce,
                                   void *plaintext, void *aad) {
     const ZapStr *k = (const ZapStr *)key;
     const ZapStr *nn = (const ZapStr *)nonce;
     const ZapStr *pt = (const ZapStr *)plaintext;
     const ZapStr *ad = (const ZapStr *)aad;
-    if (k->len != ZAP_AEAD_KEY_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: key must be 32 bytes");
-    }
-    if (nn->len != ZAP_AEAD_NONCE_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: nonce must be 12 bytes");
-    }
     // Range-check the plaintext and AAD byte lengths before the (int) casts
     // EVP_EncryptUpdate requires (#1943): a length above INT32_MAX would wrap,
     // dropping or de-authenticating every byte past the wrap. cryptography raises
@@ -325,7 +442,7 @@ static void *zap_crypto_aead_seal(const EVP_CIPHER *cipher, void *key, void *non
     int outl = 0, tmpl = 0;
     int ok = ctx != NULL &&
              EVP_EncryptInit_ex(ctx, cipher, NULL, NULL, NULL) == 1 &&
-             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, ZAP_AEAD_NONCE_LEN,
+             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)nn->len,
                                  NULL) == 1 &&
              EVP_EncryptInit_ex(ctx, NULL, NULL, (const unsigned char *)k->data,
                                 (const unsigned char *)nn->data) == 1;
@@ -361,12 +478,6 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     const ZapStr *nn = (const ZapStr *)nonce;
     const ZapStr *ct = (const ZapStr *)ciphertext;
     const ZapStr *ad = (const ZapStr *)aad;
-    if (k->len != ZAP_AEAD_KEY_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: key must be 32 bytes");
-    }
-    if (nn->len != ZAP_AEAD_NONCE_LEN) {
-        zap_crypto_kdf_raise("crypto AEAD: nonce must be 12 bytes");
-    }
     if (ct->len < ZAP_AEAD_TAG_LEN) {
         zap_crypto_kdf_raise("crypto AEAD: ciphertext too short (missing tag)");
     }
@@ -386,7 +497,7 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     int outl = 0, tmpl = 0;
     int ok = ctx != NULL &&
              EVP_DecryptInit_ex(ctx, cipher, NULL, NULL, NULL) == 1 &&
-             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, ZAP_AEAD_NONCE_LEN,
+             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_IVLEN, (int)nn->len,
                                  NULL) == 1 &&
              EVP_DecryptInit_ex(ctx, NULL, NULL, (const unsigned char *)k->data,
                                 (const unsigned char *)nn->data) == 1;
@@ -413,24 +524,51 @@ static void *zap_crypto_aead_open(const EVP_CIPHER *cipher, void *key, void *non
     }
     if (!authed) {
         free(out);
-        zap_crypto_kdf_raise("crypto AEAD: authentication failed (tag mismatch)");
+        /* #1950: an authentication failure (tampered ciphertext/AAD/nonce, or a
+         * wrong key) raises crypto.InvalidTag (⊂ ValueError), distinct from the
+         * plain ValueError a bad key/nonce LENGTH raises. (zap_crypto_cstr is
+         * defined later in this TU, so build the message with zap_str_new here.) */
+        {
+            const char *m = "crypto AEAD: authentication failed (tag mismatch)";
+            zap_panic_typed(ZAP_EXC_INVALID_TAG, zap_str_new(m, (int64_t)strlen(m)));
+        }
     }
     void *result = zap_str_new((const char *)out, (int64_t)ctlen);
     free(out);
     return result;
 }
 
+/* AES-GCM (#772, D-0135; key/nonce breadth #1950): the key length selects
+ * AES-128/192/256-GCM; the nonce is 8..128 bytes. */
 void *zap_crypto_aes256gcm_encrypt(void *key, void *nonce, void *pt, void *aad) {
-    return zap_crypto_aead_seal(EVP_aes_256_gcm(), key, nonce, pt, aad);
+    const EVP_CIPHER *cipher =
+        zap_crypto_aes_gcm_validate((const ZapStr *)key, (const ZapStr *)nonce);
+    return zap_crypto_aead_seal(cipher, key, nonce, pt, aad);
 }
 void *zap_crypto_aes256gcm_decrypt(void *key, void *nonce, void *ct, void *aad) {
-    return zap_crypto_aead_open(EVP_aes_256_gcm(), key, nonce, ct, aad);
+    const EVP_CIPHER *cipher =
+        zap_crypto_aes_gcm_validate((const ZapStr *)key, (const ZapStr *)nonce);
+    return zap_crypto_aead_open(cipher, key, nonce, ct, aad);
 }
 void *zap_crypto_chacha20poly1305_encrypt(void *key, void *nonce, void *pt, void *aad) {
+    zap_crypto_chacha_validate((const ZapStr *)key, (const ZapStr *)nonce);
     return zap_crypto_aead_seal(EVP_chacha20_poly1305(), key, nonce, pt, aad);
 }
 void *zap_crypto_chacha20poly1305_decrypt(void *key, void *nonce, void *ct, void *aad) {
+    zap_crypto_chacha_validate((const ZapStr *)key, (const ZapStr *)nonce);
     return zap_crypto_aead_open(EVP_chacha20_poly1305(), key, nonce, ct, aad);
+}
+
+/* AEAD key generation (#1950): AESGCM.generate_key(bit_length) and
+ * ChaCha20Poly1305.generate_key(). Both draw from the OS CSPRNG. */
+void *zap_crypto_aesgcm_generate_key(int64_t bit_length) {
+    if (bit_length != 128 && bit_length != 192 && bit_length != 256) {
+        zap_crypto_kdf_raise("crypto AES-GCM: generate_key bit_length must be 128, 192, or 256");
+    }
+    return zap_crypto_random_bytes(bit_length / 8);
+}
+void *zap_crypto_chacha20poly1305_generate_key(void) {
+    return zap_crypto_random_bytes(ZAP_AEAD_KEY_LEN);
 }
 
 /* ==========================================================================
@@ -718,7 +856,9 @@ void *zap_crypto_key_kind(void *pem) {
          * validating gate, so rejecting here rejects the whole `key_info`. */
         int nid = zap_crypto_ec_curve_nid(pkey);
         if (nid == NID_X9_62_prime256v1 || nid == NID_secp384r1 ||
-            nid == NID_secp521r1) {
+            nid == NID_secp521r1 || nid == NID_secp256k1) {
+            /* secp256k1 (#1952) joins the three NIST curves as a supported EC
+             * curve, now that the module has secp256k1 sign/verify. */
             kind = "EC";
         } else {
             unsupported_curve = 1;
@@ -727,6 +867,9 @@ void *zap_crypto_key_kind(void *pem) {
     }
     case EVP_PKEY_ED25519:
         kind = "Ed25519";
+        break;
+    case EVP_PKEY_ED448:
+        kind = "Ed448";
         break;
     default:
         break;
@@ -772,6 +915,9 @@ void *zap_crypto_key_curve(void *pem) {
             break;
         case NID_secp521r1:
             curve = "P-521";
+            break;
+        case NID_secp256k1:
+            curve = "secp256k1";
             break;
         case NID_undef:
             curve = "";
@@ -1450,6 +1596,304 @@ int64_t zap_crypto_evp_hash_block_size(void *handle) {
     return EVP_MD_CTX_block_size(zap_crypto_evp_hash_live(handle)->ctx);
 }
 
+/* ===========================================================================
+ * crypto: the `hmac` module (zaplang-io/zap#1947) — OpenSSL EVP_MAC-backed HMAC.
+ * ---------------------------------------------------------------------------
+ * Python-parity `hmac`: hmac.new(key, msg, digestmod) returns a streaming
+ * handle with update/digest/hexdigest/copy methods and name/digest_size/
+ * block_size attributes; hmac.digest(key, msg, digestmod) is the one-shot raw
+ * digest; hmac.compare_digest(a, b) is the strict constant-time compare.
+ *
+ * Unlike the self-contained streaming HMAC (crypto.hmac_new, sha1/sha2 only),
+ * this routes through OpenSSL so every digest `cryptography`/`hashlib` expose is
+ * available — md5, sha1, sha224, sha256, sha384, sha512, sha3_256, sha512_256,
+ * blake2b. The handle owns an EVP_MAC_CTX* that lives outside the GC heap; it is
+ * freed by a GC finalizer (zap_gc_register_finalizer, the same mechanism FFI's
+ * ffi.on_finalize uses) when the handle becomes unreachable — so, unlike the
+ * scoped EVP hash handle, no `with` block is required. The finalize/digest paths
+ * dup the context (EVP_MAC_CTX_dup) so the handle stays usable (non-destructive).
+ * The handle payload is pointer-free apart from the out-of-heap ctx pointer the
+ * precise collector's out-of-heap guard skips: the digest name is stored inline
+ * (never a heap ZapStr that could be collected while the handle lives). */
+
+/* Map a Zap digestmod name (ASCII-case-folded) to the OpenSSL digest name the
+ * HMAC provider resolves, or NULL if unsupported. The returned string is also a
+ * valid EVP_get_digestbyname spelling (used for the block size). Mirrors the
+ * hashlib/cryptography names in the issue: blake2b is BLAKE2b-512. */
+static const char *zap_crypto_hmac_evp_digest(const ZapStr *name) {
+    size_t n = (size_t)name->len;
+    char low[16];
+    if (n == 0 || n >= sizeof low) {
+        return NULL;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        low[i] = (char)c;
+    }
+    low[n] = '\0';
+    if (strcmp(low, "md5") == 0) return "MD5";
+    if (strcmp(low, "sha1") == 0) return "SHA1";
+    if (strcmp(low, "sha224") == 0) return "SHA224";
+    if (strcmp(low, "sha256") == 0) return "SHA256";
+    if (strcmp(low, "sha384") == 0) return "SHA384";
+    if (strcmp(low, "sha512") == 0) return "SHA512";
+    if (strcmp(low, "sha3_256") == 0) return "SHA3-256";
+    if (strcmp(low, "sha512_256") == 0) return "SHA512-256";
+    if (strcmp(low, "blake2b") == 0) return "BLAKE2B512";
+    return NULL;
+}
+
+#define ZAP_CRYPTO_EVP_HMAC_TAG UINT64_C(0x5a41504845564d01)
+
+/* The GC moves this wrapper as bytes. `ctx` points at an OpenSSL HMAC context
+ * outside the GC heap (skipped by the out-of-heap guard) and is freed by the
+ * registered finalizer. The digestmod name is stored inline so `.name` never
+ * dereferences a collected heap pointer. */
+typedef struct {
+    uint64_t tag;
+    EVP_MAC_CTX *ctx;
+    int32_t digest_size;
+    int32_t block_size;
+    uint8_t namelen;      /* length of the stored digestmod name */
+    char name[16];        /* the canonical lowercase digestmod name, inline */
+} ZapEvpHmac;
+
+static _Noreturn void zap_crypto_hmac_bad_name(void) {
+    zap_panic_typed(
+        ZAP_EXC_VALUE_ERROR,
+        zap_crypto_cstr("hmac: unsupported digestmod (use md5/sha1/sha224/sha256/"
+                        "sha384/sha512/sha3_256/sha512_256/blake2b)"));
+    abort();
+}
+
+static ZapEvpHmac *zap_crypto_evp_hmac_payload(void *handle) {
+    ZapEvpHmac *h = zap_crypto_context_payload(handle, sizeof(ZapEvpHmac),
+                                               ZAP_CRYPTO_EVP_HMAC_TAG);
+    if (!h->ctx) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: context is not initialized"));
+    }
+    return h;
+}
+
+/* Free the out-of-heap OpenSSL context when the handle is collected (#1947). */
+static void zap_crypto_evp_hmac_finalize(void *obj, void *cd) {
+    (void)obj;
+    EVP_MAC_CTX_free((EVP_MAC_CTX *)cd);
+}
+
+/* Lowercase the digestmod name into the inline buffer (caller guarantees it
+ * resolved via zap_crypto_hmac_evp_digest, so it fits). */
+static void zap_crypto_evp_hmac_store_name(ZapEvpHmac *h, const ZapStr *name) {
+    size_t n = (size_t)name->len;
+    if (n >= sizeof h->name) {
+        n = sizeof h->name - 1;
+    }
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name->data[i];
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c - 'A' + 'a');
+        }
+        h->name[i] = (char)c;
+    }
+    h->namelen = (uint8_t)n;
+}
+
+/* hmac.new(key, msg, digestmod) backing: build the EVP_MAC HMAC context, feed
+ * the optional initial message, and arm the finalizer. */
+void *zap_crypto_evp_hmac_open(void *digestmod, void *key, void *msg) {
+    const ZapStr *dg = (const ZapStr *)digestmod;
+    const ZapStr *k = (const ZapStr *)key;
+    const ZapStr *m = (const ZapStr *)msg;
+    const char *ossl = zap_crypto_hmac_evp_digest(dg);
+    if (!ossl) {
+        zap_crypto_hmac_bad_name();
+    }
+    const EVP_MD *md = EVP_get_digestbyname(ossl);
+    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC_CTX *ctx = mac ? EVP_MAC_CTX_new(mac) : NULL;
+    if (mac) {
+        EVP_MAC_free(mac); /* ctx holds its own reference */
+    }
+    if (!ctx) {
+        zap_crypto_kdf_oom("hmac: cannot allocate context");
+    }
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)ossl, 0),
+        OSSL_PARAM_construct_end(),
+    };
+    if (EVP_MAC_init(ctx, (const unsigned char *)k->data, (size_t)k->len, params) != 1) {
+        EVP_MAC_CTX_free(ctx);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot initialize context"));
+    }
+    if (m->len > 0 && EVP_MAC_update(ctx, (const unsigned char *)m->data,
+                                     (size_t)m->len) != 1) {
+        EVP_MAC_CTX_free(ctx);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot update context"));
+    }
+    ZapStr *handle = zap_str_alloc((int64_t)sizeof(ZapEvpHmac));
+    ZapEvpHmac *h = (ZapEvpHmac *)(void *)handle->data;
+    memset(h, 0, sizeof(*h));
+    h->tag = ZAP_CRYPTO_EVP_HMAC_TAG;
+    h->ctx = ctx;
+    h->digest_size = (int32_t)EVP_MAC_CTX_get_mac_size(ctx);
+    h->block_size = md ? (int32_t)EVP_MD_get_block_size(md) : 0;
+    zap_crypto_evp_hmac_store_name(h, dg);
+    zap_gc_register_finalizer(handle, zap_crypto_evp_hmac_finalize, ctx);
+    return handle;
+}
+
+void zap_crypto_evp_hmac_update(void *handle, void *data) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    const ZapStr *d = (const ZapStr *)data;
+    if (d->len > 0 && EVP_MAC_update(h->ctx, (const unsigned char *)d->data,
+                                     (size_t)d->len) != 1) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot update context"));
+    }
+}
+
+/* Finalize a dup of the context so the handle stays usable (non-destructive,
+ * matching the streaming hash handle and Python's HMAC). */
+static size_t zap_crypto_evp_hmac_finalize_copy(ZapEvpHmac *h, unsigned char *out,
+                                                size_t cap) {
+    EVP_MAC_CTX *copy = EVP_MAC_CTX_dup(h->ctx);
+    if (!copy) {
+        zap_crypto_kdf_oom("hmac: cannot copy context");
+    }
+    size_t outlen = 0;
+    int ok = EVP_MAC_final(copy, out, &outlen, cap) == 1;
+    EVP_MAC_CTX_free(copy);
+    if (!ok) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac: cannot finalize context"));
+    }
+    return outlen;
+}
+
+void *zap_crypto_evp_hmac_digest(void *handle) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    size_t n = zap_crypto_evp_hmac_finalize_copy(h, out, sizeof out);
+    return zap_str_new((const char *)out, (int64_t)n);
+}
+
+void *zap_crypto_evp_hmac_hexdigest(void *handle) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    size_t n = zap_crypto_evp_hmac_finalize_copy(h, out, sizeof out);
+    return zap_crypto_hex_str(out, n);
+}
+
+void *zap_crypto_evp_hmac_copy(void *handle) {
+    ZapEvpHmac *src = zap_crypto_evp_hmac_payload(handle);
+    EVP_MAC_CTX *copy = EVP_MAC_CTX_dup(src->ctx);
+    if (!copy) {
+        zap_crypto_kdf_oom("hmac: cannot copy context");
+    }
+    ZapStr *out = zap_str_alloc((int64_t)sizeof(ZapEvpHmac));
+    ZapEvpHmac *h = (ZapEvpHmac *)(void *)out->data;
+    memcpy(h, src, sizeof(ZapEvpHmac));
+    h->ctx = copy;
+    zap_gc_register_finalizer(out, zap_crypto_evp_hmac_finalize, copy);
+    return out;
+}
+
+/* `.name` is Python's "hmac-<algo>" (lowercase), built fresh from the inline
+ * digestmod name — so no heap pointer is stored in the GC-bytes handle. */
+void *zap_crypto_evp_hmac_name(void *handle) {
+    ZapEvpHmac *h = zap_crypto_evp_hmac_payload(handle);
+    char buf[32];
+    memcpy(buf, "hmac-", 5);
+    size_t n = h->namelen;
+    if (n > sizeof buf - 6) {
+        n = sizeof buf - 6;
+    }
+    memcpy(buf + 5, h->name, n);
+    return zap_str_new(buf, (int64_t)(5 + n));
+}
+
+int64_t zap_crypto_evp_hmac_digest_size(void *handle) {
+    return zap_crypto_evp_hmac_payload(handle)->digest_size;
+}
+
+int64_t zap_crypto_evp_hmac_block_size(void *handle) {
+    return zap_crypto_evp_hmac_payload(handle)->block_size;
+}
+
+/* hmac.digest(key, msg, digestmod) -> bytes: the one-shot raw HMAC. */
+void *zap_crypto_evp_hmac_oneshot(void *digestmod, void *key, void *msg) {
+    const ZapStr *dg = (const ZapStr *)digestmod;
+    const ZapStr *k = (const ZapStr *)key;
+    const ZapStr *m = (const ZapStr *)msg;
+    const char *ossl = zap_crypto_hmac_evp_digest(dg);
+    if (!ossl) {
+        zap_crypto_hmac_bad_name();
+    }
+    EVP_MAC *mac = EVP_MAC_fetch(NULL, "HMAC", NULL);
+    EVP_MAC_CTX *ctx = mac ? EVP_MAC_CTX_new(mac) : NULL;
+    if (mac) {
+        EVP_MAC_free(mac);
+    }
+    if (!ctx) {
+        zap_crypto_kdf_oom("hmac: cannot allocate context");
+    }
+    OSSL_PARAM params[2] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, (char *)ossl, 0),
+        OSSL_PARAM_construct_end(),
+    };
+    unsigned char out[EVP_MAX_MD_SIZE];
+    size_t outlen = 0;
+    int ok = EVP_MAC_init(ctx, (const unsigned char *)k->data, (size_t)k->len, params) == 1 &&
+             (m->len == 0 ||
+              EVP_MAC_update(ctx, (const unsigned char *)m->data, (size_t)m->len) == 1) &&
+             EVP_MAC_final(ctx, out, &outlen, sizeof out) == 1;
+    EVP_MAC_CTX_free(ctx);
+    if (!ok) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("hmac.digest: computation failed"));
+    }
+    return zap_str_new((const char *)out, (int64_t)outlen);
+}
+
+/* hmac.compare_digest(a, b) -> bool: the strict Python compare. `is_str` is 1
+ * when both operands are statically `str` (sema guarantees both-str or
+ * both-bytes-like, never mixed); then any non-ASCII byte raises TypeError, as
+ * CPython does. The comparison is constant-time in the byte contents for
+ * equal-length inputs (CRYPTO_memcmp); a length difference returns false and is
+ * observable, matching hmac.compare_digest. */
+int64_t zap_crypto_compare_digest(void *a, void *b, int64_t is_str) {
+    const ZapStr *x = (const ZapStr *)a;
+    const ZapStr *y = (const ZapStr *)b;
+    if (is_str) {
+        for (int64_t i = 0; i < x->len; i++) {
+            if ((unsigned char)x->data[i] > 0x7f) {
+                goto non_ascii;
+            }
+        }
+        for (int64_t i = 0; i < y->len; i++) {
+            if ((unsigned char)y->data[i] > 0x7f) {
+                goto non_ascii;
+            }
+        }
+    }
+    if (x->len != y->len) {
+        return 0;
+    }
+    return CRYPTO_memcmp(x->data, y->data, (size_t)x->len) == 0 ? 1 : 0;
+non_ascii:
+    zap_panic_typed(
+        ZAP_EXC_TYPE_ERROR,
+        zap_crypto_cstr("hmac.compare_digest: comparing strings with non-ASCII "
+                        "characters is not supported"));
+    abort();
+}
+
 /* SHAKE lengths are counted in bytes before hex encoding. Bound the one-shot
  * allocation so very large requests fail before allocating or entering EVP. */
 enum { ZAP_CRYPTO_SHAKE_MAX_OUTPUT = 16 * 1024 * 1024 };
@@ -1503,8 +1947,30 @@ void *zap_crypto_shake_256(void *data, int64_t length) {
  * raises a catchable ValueError on failure; verification returns a plain
  * boolean, false on any mismatch/tamper, never a panic. For PSS the salt length
  * is the digest length and MGF1 uses the same hash (the JOSE convention). */
-static void *zap_crypto_rsa_sign_ex(const EVP_MD *md, int padding, void *pem,
-                                    void *data, const char *fname) {
+/* Translate the stable Zap-level salt-length code (crypto.PSS_SALT_DIGEST = 0,
+ * crypto.PSS_SALT_MAX = 1) to the OpenSSL RSA_PSS_SALTLEN_* sentinel. Keeping a
+ * stable code here means the OpenSSL negative sentinels never leak into the
+ * language ABI, and the signing default stays the JOSE DIGEST convention
+ * (D-0133). Any other code is a catchable ValueError (#1952). */
+static int zap_crypto_pss_saltlen(int64_t code, const char *fname) {
+    if (code == 0) {
+        return RSA_PSS_SALTLEN_DIGEST;
+    }
+    if (code == 1) {
+        return RSA_PSS_SALTLEN_MAX;
+    }
+    char msg[96];
+    snprintf(msg, sizeof(msg),
+             "%s: salt_length must be crypto.PSS_SALT_DIGEST or "
+             "crypto.PSS_SALT_MAX",
+             fname);
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    return RSA_PSS_SALTLEN_DIGEST; /* unreachable: zap_panic_typed does not return */
+}
+
+static void *zap_crypto_rsa_sign_ex(const EVP_MD *md, int padding,
+                                    int pss_saltlen, void *pem, void *data,
+                                    const char *fname) {
     ZapStr *k = (ZapStr *)pem;
     ZapStr *d = (ZapStr *)data;
     BIO *bio = BIO_new_mem_buf(k->data, (int)k->len);
@@ -1532,7 +1998,7 @@ static void *zap_crypto_rsa_sign_ex(const EVP_MD *md, int padding, void *pem,
     int ok = ctx && EVP_DigestSignInit(ctx, &pctx, md, NULL, pkey) == 1 && pctx &&
              EVP_PKEY_CTX_set_rsa_padding(pctx, padding) == 1;
     if (ok && padding == RSA_PKCS1_PSS_PADDING) {
-        ok = EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1 &&
+        ok = EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, pss_saltlen) == 1 &&
              EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) == 1;
     }
     ok = ok &&
@@ -1580,7 +2046,13 @@ static int64_t zap_crypto_rsa_verify_ex(const EVP_MD *md, int padding, void *pem
     int init = ctx && EVP_DigestVerifyInit(ctx, &pctx, md, NULL, pkey) == 1 &&
                pctx && EVP_PKEY_CTX_set_rsa_padding(pctx, padding) == 1;
     if (init && padding == RSA_PKCS1_PSS_PADDING) {
-        init = EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1 &&
+        /* Auto-detect the salt length on verify (#1952): RSA_PSS_SALTLEN_AUTO
+         * recovers the salt length from the encoded signature, so a signature
+         * made with the JOSE DIGEST salt (the signing default) AND one made with
+         * the maximum salt both verify. This is strictly more permissive than the
+         * former DIGEST-only check, so every existing JOSE signature still
+         * verifies and the goldens are unchanged. */
+        init = EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_AUTO) == 1 &&
                EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) == 1;
     }
     int64_t ok = 0;
@@ -1596,11 +2068,13 @@ static int64_t zap_crypto_rsa_verify_ex(const EVP_MD *md, int padding, void *pem
 }
 
 void *zap_crypto_rsa_sha384_sign(void *pem, void *data) {
-    return zap_crypto_rsa_sign_ex(EVP_sha384(), RSA_PKCS1_PADDING, pem, data,
+    return zap_crypto_rsa_sign_ex(EVP_sha384(), RSA_PKCS1_PADDING,
+                                  RSA_PSS_SALTLEN_DIGEST, pem, data,
                                   "crypto.rsa_sha384_sign");
 }
 void *zap_crypto_rsa_sha512_sign(void *pem, void *data) {
-    return zap_crypto_rsa_sign_ex(EVP_sha512(), RSA_PKCS1_PADDING, pem, data,
+    return zap_crypto_rsa_sign_ex(EVP_sha512(), RSA_PKCS1_PADDING,
+                                  RSA_PSS_SALTLEN_DIGEST, pem, data,
                                   "crypto.rsa_sha512_sign");
 }
 int64_t zap_crypto_rsa_sha384_verify(void *pem, void *data, void *sig) {
@@ -1611,17 +2085,51 @@ int64_t zap_crypto_rsa_sha512_verify(void *pem, void *data, void *sig) {
     return zap_crypto_rsa_verify_ex(EVP_sha512(), RSA_PKCS1_PADDING, pem, data,
                                     sig, "crypto.rsa_sha512_verify failed");
 }
-void *zap_crypto_rsa_pss_sha256_sign(void *pem, void *data) {
-    return zap_crypto_rsa_sign_ex(EVP_sha256(), RSA_PKCS1_PSS_PADDING, pem, data,
-                                  "crypto.rsa_pss_sha256_sign");
+/* RSA PKCS#1 v1.5 SHA-1 verify (#1951): the verifier counterpart to the existing
+ * `rsa_sha1_sign` (used for CloudFront signed URLs). SHA-1 PKCS#1 v1.5 is legacy;
+ * exposed only to round-trip / verify legacy signatures. */
+int64_t zap_crypto_rsa_sha1_verify(void *pem, void *data, void *sig) {
+    return zap_crypto_rsa_verify_ex(EVP_sha1(), RSA_PKCS1_PADDING, pem, data, sig,
+                                    "crypto.rsa_sha1_verify failed");
 }
-void *zap_crypto_rsa_pss_sha384_sign(void *pem, void *data) {
-    return zap_crypto_rsa_sign_ex(EVP_sha384(), RSA_PKCS1_PSS_PADDING, pem, data,
-                                  "crypto.rsa_pss_sha384_sign");
+/* RSA PKCS#1 v1.5 / PSS SHA-224 (#1952): completes the SHA-2 family for RSA
+ * signatures; SHA-224 was the one missing hash. */
+void *zap_crypto_rsa_sha224_sign(void *pem, void *data) {
+    return zap_crypto_rsa_sign_ex(EVP_sha224(), RSA_PKCS1_PADDING,
+                                  RSA_PSS_SALTLEN_DIGEST, pem, data,
+                                  "crypto.rsa_sha224_sign");
 }
-void *zap_crypto_rsa_pss_sha512_sign(void *pem, void *data) {
-    return zap_crypto_rsa_sign_ex(EVP_sha512(), RSA_PKCS1_PSS_PADDING, pem, data,
-                                  "crypto.rsa_pss_sha512_sign");
+int64_t zap_crypto_rsa_sha224_verify(void *pem, void *data, void *sig) {
+    return zap_crypto_rsa_verify_ex(EVP_sha224(), RSA_PKCS1_PADDING, pem, data,
+                                    sig, "crypto.rsa_sha224_verify failed");
+}
+void *zap_crypto_rsa_pss_sha224_sign(void *pem, void *data, int64_t salt_code) {
+    return zap_crypto_rsa_sign_ex(
+        EVP_sha224(), RSA_PKCS1_PSS_PADDING,
+        zap_crypto_pss_saltlen(salt_code, "crypto.rsa_pss_sha224_sign"), pem, data,
+        "crypto.rsa_pss_sha224_sign");
+}
+int64_t zap_crypto_rsa_pss_sha224_verify(void *pem, void *data, void *sig) {
+    return zap_crypto_rsa_verify_ex(EVP_sha224(), RSA_PKCS1_PSS_PADDING, pem, data,
+                                    sig, "crypto.rsa_pss_sha224_verify failed");
+}
+void *zap_crypto_rsa_pss_sha256_sign(void *pem, void *data, int64_t salt_code) {
+    return zap_crypto_rsa_sign_ex(
+        EVP_sha256(), RSA_PKCS1_PSS_PADDING,
+        zap_crypto_pss_saltlen(salt_code, "crypto.rsa_pss_sha256_sign"), pem, data,
+        "crypto.rsa_pss_sha256_sign");
+}
+void *zap_crypto_rsa_pss_sha384_sign(void *pem, void *data, int64_t salt_code) {
+    return zap_crypto_rsa_sign_ex(
+        EVP_sha384(), RSA_PKCS1_PSS_PADDING,
+        zap_crypto_pss_saltlen(salt_code, "crypto.rsa_pss_sha384_sign"), pem, data,
+        "crypto.rsa_pss_sha384_sign");
+}
+void *zap_crypto_rsa_pss_sha512_sign(void *pem, void *data, int64_t salt_code) {
+    return zap_crypto_rsa_sign_ex(
+        EVP_sha512(), RSA_PKCS1_PSS_PADDING,
+        zap_crypto_pss_saltlen(salt_code, "crypto.rsa_pss_sha512_sign"), pem, data,
+        "crypto.rsa_pss_sha512_sign");
 }
 int64_t zap_crypto_rsa_pss_sha256_verify(void *pem, void *data, void *sig) {
     return zap_crypto_rsa_verify_ex(EVP_sha256(), RSA_PKCS1_PSS_PADDING, pem, data,
@@ -1812,6 +2320,737 @@ void *zap_crypto_p521_sha512_sign(void *pem, void *msg) {
 int64_t zap_crypto_p521_sha512_verify(void *pem, void *msg, void *sig) {
     return zap_crypto_ecdsa_verify_jose(NID_secp521r1, 66, EVP_sha512(), pem, msg,
                                         sig, "crypto.p521_sha512_verify failed");
+}
+
+/* ==========================================================================
+ * crypto: asymmetric key management + signature interop
+ * (tickets #1951, #1952; epic #1940, D-0126 amended per decisions/stdlib)
+ * --------------------------------------------------------------------------
+ * Key generation (RSA/EC/Ed25519/Ed448), public-key derivation, password- and
+ * DER-encoded key loading, JWK-component export, the missing P-384/P-521 private
+ * builders and rsa_sha1_verify (#1951); plus r||s<->DER ECDSA conversion
+ * helpers, secp256k1 (ES256K), Ed448 and SHA-224 (#1952). Everything stays
+ * PEM/raw-component based and exposes no raw OpenSSL state (D-0126); DER is only
+ * surfaced through the explicit ecdsa_*_der helpers and the DER load functions.
+ * Portable across OpenSSL 1.1.1+/3.x (the keygen/raw-key/d2i APIs used here are
+ * all present on both). Key loading never prompts: encrypted keys without a
+ * password fail deterministically through the zero-returning callback, and a
+ * supplied password is fed through zap_crypto_pw_cb. */
+
+#define ZAP_CRYPTO_ED448_KEY_LEN 57
+#define ZAP_CRYPTO_ED448_SIG_LEN 114
+
+/* Resolve a JWK/JOSE curve name to its OpenSSL NID and fixed coordinate width.
+ * Returns 1 for a supported curve (P-256, P-384, P-521, secp256k1), else 0. */
+static int zap_crypto_curve_from_name(const ZapStr *name, int *nid,
+                                      size_t *coord) {
+    const struct {
+        const char *name;
+        int nid;
+        size_t coord;
+    } table[] = {
+        {"P-256", NID_X9_62_prime256v1, 32},
+        {"P-384", NID_secp384r1, 48},
+        {"P-521", NID_secp521r1, 66},
+        {"secp256k1", NID_secp256k1, 32},
+    };
+    for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
+        size_t l = strlen(table[i].name);
+        if ((size_t)name->len == l && memcmp(name->data, table[i].name, l) == 0) {
+            *nid = table[i].nid;
+            *coord = table[i].coord;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Coordinate width of a supported EC curve NID, or 0 for an unsupported one. */
+static size_t zap_crypto_ec_coord(int nid) {
+    switch (nid) {
+    case NID_X9_62_prime256v1:
+    case NID_secp256k1:
+        return 32;
+    case NID_secp384r1:
+        return 48;
+    case NID_secp521r1:
+        return 66;
+    default:
+        return 0;
+    }
+}
+
+/* A caller-supplied passphrase for an encrypted private key. Unlike
+ * zap_crypto_no_pw (which always returns 0, so encrypted keys fail), this copies
+ * the password the caller passed in `u`. Never prompts. */
+struct zap_crypto_pwbuf {
+    const char *data;
+    int len;
+};
+static int zap_crypto_pw_cb(char *buf, int size, int rwflag, void *u) {
+    (void)rwflag;
+    struct zap_crypto_pwbuf *pw = (struct zap_crypto_pwbuf *)u;
+    if (!pw || pw->len <= 0 || pw->len > size) {
+        return 0;
+    }
+    memcpy(buf, pw->data, (size_t)pw->len);
+    return pw->len;
+}
+
+/* A BIGNUM as a minimal-length big-endian GC `bytes` (JWK integer encoding). */
+static void *zap_crypto_bn_to_bytes(const BIGNUM *bn) {
+    int len = bn ? BN_num_bytes(bn) : 0;
+    unsigned char *buf = (unsigned char *)malloc(len ? (size_t)len : 1);
+    if (!buf) {
+        zap_panic_typed(
+            ZAP_EXC_MEMORY_ERROR,
+            zap_crypto_cstr("crypto: out of memory building a key component"));
+    }
+    if (len) {
+        BN_bn2bin(bn, buf);
+    }
+    void *out = zap_str_new((const char *)buf, (int64_t)len);
+    free(buf);
+    return out;
+}
+
+/* A BIGNUM as a fixed-width big-endian GC `bytes` (JWK EC coordinate / scalar,
+ * left-padded to the curve width). Raises ValueError if it will not fit. */
+static void *zap_crypto_bn_to_fixed(const BIGNUM *bn, size_t width) {
+    unsigned char buf[80]; /* >= 66 (P-521) */
+    if (!bn || width > sizeof(buf) ||
+        BN_bn2binpad(bn, buf, (int)width) != (int)width) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto: could not encode an EC key component"));
+    }
+    return zap_str_new((const char *)buf, (int64_t)width);
+}
+
+/* ---- key generation (#1951): fresh private key, PKCS#8 PEM out ---- */
+
+/* RSA key generation with the standard public exponent 65537. `bits` is bounded
+ * to [512, 16384] (a weaker key is rejected; a larger one is impractical). */
+void *zap_crypto_rsa_generate(int64_t bits) {
+    if (bits < 512 || bits > 16384) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("crypto.rsa_generate: bits must be between "
+                                        "512 and 16384"));
+    }
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    EVP_PKEY *pkey = NULL;
+    int ok = ctx && EVP_PKEY_keygen_init(ctx) == 1 &&
+             EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, (int)bits) == 1 &&
+             EVP_PKEY_keygen(ctx, &pkey) == 1;
+    EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+        EVP_PKEY_free(pkey);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("crypto.rsa_generate: key generation failed"));
+    }
+    return zap_crypto_pkey_to_priv_pem(
+        pkey, "crypto.rsa_generate: PEM serialization failed");
+}
+
+/* EC key generation on a named curve (P-256/P-384/P-521/secp256k1). The named
+ * curve is encoded (not explicit parameters), so the PEM is interoperable. */
+void *zap_crypto_ec_generate(void *curve) {
+    int nid = NID_undef;
+    size_t coord = 0;
+    if (!zap_crypto_curve_from_name((ZapStr *)curve, &nid, &coord)) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("crypto.ec_generate: unsupported curve "
+                                        "(expected P-256, P-384, P-521, or "
+                                        "secp256k1)"));
+    }
+    EC_KEY *ec = EC_KEY_new_by_curve_name(nid);
+    int ok = ec && EC_KEY_generate_key(ec) == 1;
+    if (ok) {
+        EC_KEY_set_asn1_flag(ec, OPENSSL_EC_NAMED_CURVE);
+    }
+    EVP_PKEY *pkey = ok ? EVP_PKEY_new() : NULL;
+    if (!ok || !pkey || EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+        EC_KEY_free(ec);
+        EVP_PKEY_free(pkey);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("crypto.ec_generate: key generation failed"));
+    }
+    return zap_crypto_pkey_to_priv_pem(
+        pkey, "crypto.ec_generate: PEM serialization failed");
+}
+
+/* Ed25519 / Ed448 generation (raw EdDSA key types). */
+static void *zap_crypto_ed_generate(int type, const char *fname) {
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(type, NULL);
+    EVP_PKEY *pkey = NULL;
+    int ok = ctx && EVP_PKEY_keygen_init(ctx) == 1 &&
+             EVP_PKEY_keygen(ctx, &pkey) == 1;
+    EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+        EVP_PKEY_free(pkey);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "%s: key generation failed", fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    }
+    return zap_crypto_pkey_to_priv_pem(pkey, fname);
+}
+void *zap_crypto_ed25519_generate(void) {
+    return zap_crypto_ed_generate(EVP_PKEY_ED25519, "crypto.ed25519_generate");
+}
+void *zap_crypto_ed448_generate(void) {
+    return zap_crypto_ed_generate(EVP_PKEY_ED448, "crypto.ed448_generate");
+}
+
+/* ---- public-key derivation (#1951) ---- */
+
+/* The SubjectPublicKeyInfo PEM for the key in `pem` (a private key yields its
+ * public half; a public PEM is normalized). Raises ValueError on a bad key. */
+void *zap_crypto_public_key_pem(void *pem) {
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    if (!pkey) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.public_key_pem: could not parse a key from PEM"));
+    }
+    return zap_crypto_pkey_to_pub_pem(
+        pkey, "crypto.public_key_pem: PEM serialization failed");
+}
+
+/* ---- password / DER key loading (#1951): normalize to PEM ---- */
+
+/* Load a (possibly encrypted) private-key PEM and re-emit it as an unencrypted
+ * PKCS#8 PEM. A non-empty password decrypts; an empty password never prompts
+ * (an encrypted key then fails with a catchable ValueError). */
+void *zap_crypto_load_pem_private_key(void *data, void *password) {
+    ZapStr *d = (ZapStr *)data;
+    ZapStr *pw = (ZapStr *)password;
+    BIO *bio = BIO_new_mem_buf(d->data, (int)d->len);
+    EVP_PKEY *pkey = NULL;
+    if (bio) {
+        if (pw->len > 0) {
+            struct zap_crypto_pwbuf p = {pw->data, (int)pw->len};
+            pkey = PEM_read_bio_PrivateKey(bio, NULL, zap_crypto_pw_cb, &p);
+        } else {
+            pkey = PEM_read_bio_PrivateKey(bio, NULL, zap_crypto_no_pw, NULL);
+        }
+        BIO_free(bio);
+    }
+    if (!pkey) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.load_pem_private_key: could not parse the "
+                            "private key (wrong password, or an unsupported or "
+                            "encrypted key)"));
+    }
+    return zap_crypto_pkey_to_priv_pem(
+        pkey, "crypto.load_pem_private_key: PEM serialization failed");
+}
+
+/* Load a DER-encoded private key (PKCS#8, possibly encrypted; or a traditional
+ * SEC1/PKCS#1 key) and re-emit it as an unencrypted PKCS#8 PEM. */
+void *zap_crypto_load_der_private_key(void *data, void *password) {
+    ZapStr *d = (ZapStr *)data;
+    ZapStr *pw = (ZapStr *)password;
+    EVP_PKEY *pkey = NULL;
+    BIO *bio = BIO_new_mem_buf(d->data, (int)d->len);
+    if (bio) {
+        struct zap_crypto_pwbuf p = {pw->data, (int)pw->len};
+        pkey = d2i_PKCS8PrivateKey_bio(
+            bio, NULL, (pw->len > 0) ? zap_crypto_pw_cb : zap_crypto_no_pw,
+            (pw->len > 0) ? (void *)&p : NULL);
+        BIO_free(bio);
+    }
+    if (!pkey) {
+        /* Fallback for an unencrypted traditional (SEC1 EC / PKCS#1 RSA) DER. */
+        const unsigned char *pp = (const unsigned char *)d->data;
+        pkey = d2i_AutoPrivateKey(NULL, &pp, (long)d->len);
+    }
+    if (!pkey) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.load_der_private_key: could not parse the "
+                            "private key (wrong password or unsupported DER)"));
+    }
+    return zap_crypto_pkey_to_priv_pem(
+        pkey, "crypto.load_der_private_key: PEM serialization failed");
+}
+
+/* Load a DER-encoded SubjectPublicKeyInfo public key and re-emit it as PEM. */
+void *zap_crypto_load_der_public_key(void *data) {
+    ZapStr *d = (ZapStr *)data;
+    const unsigned char *pp = (const unsigned char *)d->data;
+    EVP_PKEY *pkey = d2i_PUBKEY(NULL, &pp, (long)d->len);
+    if (!pkey) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.load_der_public_key: could not parse an SPKI "
+                            "public key from DER"));
+    }
+    return zap_crypto_pkey_to_pub_pem(
+        pkey, "crypto.load_der_public_key: PEM serialization failed");
+}
+
+/* Re-emit a private-key PEM as a password-encrypted PKCS#8 PEM (AES-256-CBC).
+ * The password must not be empty. Complements the loaders for round trips. */
+void *zap_crypto_encrypt_pem_private_key(void *pem, void *password) {
+    ZapStr *pw = (ZapStr *)password;
+    if (pw->len <= 0) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.encrypt_pem_private_key: password must not be "
+                            "empty"));
+    }
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    if (!pkey || !is_priv) {
+        if (pkey) {
+            EVP_PKEY_free(pkey);
+        }
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.encrypt_pem_private_key: a private-key PEM is "
+                            "required"));
+    }
+    BIO *bio = BIO_new(BIO_s_mem());
+    int ok = bio && PEM_write_bio_PrivateKey(bio, pkey, EVP_aes_256_cbc(),
+                                             (unsigned char *)pw->data,
+                                             (int)pw->len, NULL, NULL) == 1;
+    void *out = ok ? zap_crypto_bio_to_bytes(bio) : NULL;
+    if (bio) {
+        BIO_free(bio);
+    }
+    EVP_PKEY_free(pkey);
+    if (!ok) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.encrypt_pem_private_key: PEM serialization "
+                            "failed"));
+    }
+    return out;
+}
+
+/* ---- JWK-component export (#1951): list[bytes] of big-endian integers ---- */
+
+void *zap_crypto_rsa_public_numbers(void *pem) {
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    const RSA *rsa = pkey ? EVP_PKEY_get0_RSA(pkey) : NULL;
+    if (!rsa) {
+        if (pkey) {
+            EVP_PKEY_free(pkey);
+        }
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.rsa_public_numbers: an RSA key is required"));
+    }
+    const BIGNUM *n = NULL;
+    const BIGNUM *e = NULL;
+    RSA_get0_key(rsa, &n, &e, NULL);
+    void *out = zap_list_new();
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(n));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(e));
+    EVP_PKEY_free(pkey);
+    return out;
+}
+
+void *zap_crypto_rsa_private_numbers(void *pem) {
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    const RSA *rsa = pkey ? EVP_PKEY_get0_RSA(pkey) : NULL;
+    const BIGNUM *n = NULL;
+    const BIGNUM *e = NULL;
+    const BIGNUM *d = NULL;
+    const BIGNUM *p = NULL;
+    const BIGNUM *q = NULL;
+    const BIGNUM *dp = NULL;
+    const BIGNUM *dq = NULL;
+    const BIGNUM *qi = NULL;
+    if (rsa) {
+        RSA_get0_key(rsa, &n, &e, &d);
+        RSA_get0_factors(rsa, &p, &q);
+        RSA_get0_crt_params(rsa, &dp, &dq, &qi);
+    }
+    if (!rsa || !d || !p || !q || !dp || !dq || !qi) {
+        if (pkey) {
+            EVP_PKEY_free(pkey);
+        }
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.rsa_private_numbers: an RSA private key with "
+                            "CRT parameters is required"));
+    }
+    void *out = zap_list_new();
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(n));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(e));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(d));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(p));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(q));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(dp));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(dq));
+    zap_list_push_ptr(out, zap_crypto_bn_to_bytes(qi));
+    EVP_PKEY_free(pkey);
+    return out;
+}
+
+void *zap_crypto_ec_public_numbers(void *pem) {
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    int nid = pkey ? zap_crypto_ec_curve_nid(pkey) : NID_undef;
+    size_t coord = zap_crypto_ec_coord(nid);
+    const EC_KEY *ec = (pkey && coord) ? EVP_PKEY_get0_EC_KEY(pkey) : NULL;
+    const EC_POINT *point = ec ? EC_KEY_get0_public_key(ec) : NULL;
+    const EC_GROUP *group = ec ? EC_KEY_get0_group(ec) : NULL;
+    BIGNUM *x = BN_new();
+    BIGNUM *y = BN_new();
+    BN_CTX *bctx = BN_CTX_new();
+    int ok = point && group && x && y && bctx &&
+             EC_POINT_get_affine_coordinates(group, point, x, y, bctx) == 1;
+    void *out = NULL;
+    if (ok) {
+        out = zap_list_new();
+        zap_list_push_ptr(out, zap_crypto_bn_to_fixed(x, coord));
+        zap_list_push_ptr(out, zap_crypto_bn_to_fixed(y, coord));
+    }
+    BN_free(x);
+    BN_free(y);
+    BN_CTX_free(bctx);
+    if (pkey) {
+        EVP_PKEY_free(pkey);
+    }
+    if (!ok) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ec_public_numbers: a supported EC key is "
+                            "required"));
+    }
+    return out;
+}
+
+void *zap_crypto_ec_private_value(void *pem) {
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    int nid = pkey ? zap_crypto_ec_curve_nid(pkey) : NID_undef;
+    size_t coord = zap_crypto_ec_coord(nid);
+    const EC_KEY *ec = (pkey && coord) ? EVP_PKEY_get0_EC_KEY(pkey) : NULL;
+    const BIGNUM *d = ec ? EC_KEY_get0_private_key(ec) : NULL;
+    if (!d) {
+        if (pkey) {
+            EVP_PKEY_free(pkey);
+        }
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ec_private_value: a supported EC private key "
+                            "is required"));
+    }
+    void *out = zap_crypto_bn_to_fixed(d, coord);
+    EVP_PKEY_free(pkey);
+    return out;
+}
+
+static void *zap_crypto_ed_raw(void *pem, int want_private, const char *fname) {
+    int is_priv = 0;
+    EVP_PKEY *pkey = zap_crypto_pem_to_pkey((ZapStr *)pem, &is_priv);
+    int base = pkey ? EVP_PKEY_base_id(pkey) : 0;
+    if (!pkey || (base != EVP_PKEY_ED25519 && base != EVP_PKEY_ED448) ||
+        (want_private && !is_priv)) {
+        if (pkey) {
+            EVP_PKEY_free(pkey);
+        }
+        char msg[80];
+        snprintf(msg, sizeof(msg), "%s: an EdDSA %s key is required", fname,
+                 want_private ? "private" : "public or private");
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    }
+    unsigned char buf[ZAP_CRYPTO_ED448_KEY_LEN];
+    size_t len = 0;
+    int ok = (want_private
+                  ? EVP_PKEY_get_raw_private_key(pkey, NULL, &len)
+                  : EVP_PKEY_get_raw_public_key(pkey, NULL, &len)) == 1 &&
+             len > 0 && len <= sizeof(buf) &&
+             (want_private ? EVP_PKEY_get_raw_private_key(pkey, buf, &len)
+                           : EVP_PKEY_get_raw_public_key(pkey, buf, &len)) == 1;
+    EVP_PKEY_free(pkey);
+    if (!ok) {
+        char msg[64];
+        snprintf(msg, sizeof(msg), "%s: could not read the raw key", fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    }
+    return zap_str_new((const char *)buf, (int64_t)len);
+}
+void *zap_crypto_ed_public_bytes(void *pem) {
+    return zap_crypto_ed_raw(pem, 0, "crypto.ed_public_bytes");
+}
+void *zap_crypto_ed_private_bytes(void *pem) {
+    return zap_crypto_ed_raw(pem, 1, "crypto.ed_private_bytes");
+}
+
+/* ---- missing private-key builders (#1951) + new curves (#1952) ---- */
+
+/* Generic EC private-key PEM builder from a raw scalar `d` (the parameterized
+ * form of the existing zap_crypto_p256_private_key_pem), reused for P-384,
+ * P-521 (#1951) and secp256k1 (#1952). `d` must lie in [1, n-1]; the public
+ * point is derived and the pair validated. */
+static void *zap_crypto_ec_private_key_pem(int nid, size_t coord, void *d_bytes,
+                                           const char *fname) {
+    ZapStr *d = (ZapStr *)d_bytes;
+    if ((size_t)d->len != coord) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "%s: scalar d must be exactly %zu bytes", fname,
+                 coord);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    }
+    EC_KEY *ec = EC_KEY_new_by_curve_name(nid);
+    BIGNUM *bd = BN_bin2bn((const unsigned char *)d->data, (int)d->len, NULL);
+    const EC_GROUP *grp = ec ? EC_KEY_get0_group(ec) : NULL;
+    BIGNUM *order = BN_new();
+    BN_CTX *ctx = BN_CTX_new();
+    EC_POINT *pub = grp ? EC_POINT_new(grp) : NULL;
+    int ok = ec && bd && grp && order && ctx && pub &&
+             EC_GROUP_get_order(grp, order, ctx) == 1 && !BN_is_zero(bd) &&
+             BN_cmp(bd, order) < 0 && EC_KEY_set_private_key(ec, bd) == 1 &&
+             EC_POINT_mul(grp, pub, bd, NULL, NULL, ctx) == 1 &&
+             EC_KEY_set_public_key(ec, pub) == 1 && EC_KEY_check_key(ec) == 1;
+    if (ok) {
+        EC_KEY_set_asn1_flag(ec, OPENSSL_EC_NAMED_CURVE);
+    }
+    BN_free(bd);
+    BN_free(order);
+    BN_CTX_free(ctx);
+    EC_POINT_free(pub);
+    if (!ok) {
+        EC_KEY_free(ec);
+        char msg[80];
+        snprintf(msg, sizeof(msg), "%s: invalid private scalar", fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    }
+    EVP_PKEY *pkey = EVP_PKEY_new();
+    if (!pkey || EVP_PKEY_assign_EC_KEY(pkey, ec) != 1) {
+        EC_KEY_free(ec);
+        EVP_PKEY_free(pkey);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "%s: key assembly failed", fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(msg));
+    }
+    return zap_crypto_pkey_to_priv_pem(pkey, fname);
+}
+void *zap_crypto_p384_private_key_pem(void *d_bytes) {
+    return zap_crypto_ec_private_key_pem(NID_secp384r1, 48, d_bytes,
+                                         "crypto.p384_private_key_pem");
+}
+void *zap_crypto_p521_private_key_pem(void *d_bytes) {
+    return zap_crypto_ec_private_key_pem(NID_secp521r1, 66, d_bytes,
+                                         "crypto.p521_private_key_pem");
+}
+void *zap_crypto_secp256k1_private_key_pem(void *d_bytes) {
+    return zap_crypto_ec_private_key_pem(NID_secp256k1, 32, d_bytes,
+                                         "crypto.secp256k1_private_key_pem");
+}
+void *zap_crypto_secp256k1_public_key_pem(void *x_bytes, void *y_bytes) {
+    return zap_crypto_ec_public_key_pem(NID_secp256k1, 32, x_bytes, y_bytes,
+                                        "crypto.secp256k1_public_key_pem");
+}
+/* secp256k1 ECDSA (ES256K): SHA-256, 64-byte JOSE r||s (#1952). */
+void *zap_crypto_secp256k1_sha256_sign(void *pem, void *msg) {
+    return zap_crypto_ecdsa_sign_jose(NID_secp256k1, 32, EVP_sha256(), pem, msg,
+                                      "crypto.secp256k1_sha256_sign");
+}
+int64_t zap_crypto_secp256k1_sha256_verify(void *pem, void *msg, void *sig) {
+    return zap_crypto_ecdsa_verify_jose(NID_secp256k1, 32, EVP_sha256(), pem, msg,
+                                        sig,
+                                        "crypto.secp256k1_sha256_verify failed");
+}
+
+/* ---- Ed448 (#1952), the generic EdDSA path (also backs Ed25519's twin) ---- */
+static void *zap_crypto_ed_sign(int type, size_t siglen, void *pem, void *msg,
+                                const char *fname) {
+    ZapStr *k = (ZapStr *)pem;
+    ZapStr *m = (ZapStr *)msg;
+    BIO *bio = BIO_new_mem_buf(k->data, (int)k->len);
+    EVP_PKEY *pkey =
+        bio ? PEM_read_bio_PrivateKey(bio, NULL, zap_crypto_no_pw, NULL) : NULL;
+    if (bio) {
+        BIO_free(bio);
+    }
+    if (!pkey) {
+        char e[80];
+        snprintf(e, sizeof(e), "%s: could not parse the private key from PEM",
+                 fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(e));
+    }
+    if (EVP_PKEY_base_id(pkey) != type) {
+        EVP_PKEY_free(pkey);
+        char e[80];
+        snprintf(e, sizeof(e), "%s: a matching private key is required", fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(e));
+    }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    unsigned char sig[ZAP_CRYPTO_ED448_SIG_LEN];
+    size_t sl = sizeof(sig);
+    int ok = ctx && EVP_DigestSignInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
+             EVP_DigestSign(ctx, sig, &sl, (const unsigned char *)m->data,
+                            (size_t)m->len) == 1 &&
+             sl == siglen;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    if (!ok) {
+        char e[64];
+        snprintf(e, sizeof(e), "%s: signing failed", fname);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_crypto_cstr(e));
+    }
+    return zap_str_new((const char *)sig, (int64_t)siglen);
+}
+static int64_t zap_crypto_ed_verify(int type, size_t siglen, void *pem, void *msg,
+                                    void *sig, const char *reason) {
+    ZapStr *k = (ZapStr *)pem;
+    ZapStr *m = (ZapStr *)msg;
+    ZapStr *s = (ZapStr *)sig;
+    BIO *bio = BIO_new_mem_buf(k->data, (int)k->len);
+    EVP_PKEY *pkey =
+        bio ? PEM_read_bio_PUBKEY(bio, NULL, zap_crypto_no_pw, NULL) : NULL;
+    if (bio) {
+        BIO_free(bio);
+    }
+    if (!pkey) {
+        return zap_crypto_rsa_verify_reject(reason);
+    }
+    if (EVP_PKEY_base_id(pkey) != type || (size_t)s->len != siglen) {
+        EVP_PKEY_free(pkey);
+        return zap_crypto_rsa_verify_reject(reason);
+    }
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    int64_t ok = (ctx && EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, pkey) == 1 &&
+                  EVP_DigestVerify(ctx, (const unsigned char *)s->data,
+                                   (size_t)s->len, (const unsigned char *)m->data,
+                                   (size_t)m->len) == 1)
+                     ? 1
+                     : 0;
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    return ok ? 1 : zap_crypto_rsa_verify_reject(reason);
+}
+void *zap_crypto_ed448_sign(void *pem, void *msg) {
+    return zap_crypto_ed_sign(EVP_PKEY_ED448, ZAP_CRYPTO_ED448_SIG_LEN, pem, msg,
+                              "crypto.ed448_sign");
+}
+int64_t zap_crypto_ed448_verify(void *pem, void *msg, void *sig) {
+    return zap_crypto_ed_verify(EVP_PKEY_ED448, ZAP_CRYPTO_ED448_SIG_LEN, pem, msg,
+                                sig, "crypto.ed448_verify failed");
+}
+void *zap_crypto_ed448_public_key_pem(void *x_bytes) {
+    ZapStr *x = (ZapStr *)x_bytes;
+    if (x->len != ZAP_CRYPTO_ED448_KEY_LEN) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("crypto.ed448_public_key_pem: public key "
+                                        "must be exactly 57 bytes"));
+    }
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_public_key(
+        EVP_PKEY_ED448, NULL, (const unsigned char *)x->data, (size_t)x->len);
+    if (!pkey) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ed448_public_key_pem: invalid Ed448 public "
+                            "key"));
+    }
+    return zap_crypto_pkey_to_pub_pem(
+        pkey, "crypto.ed448_public_key_pem: PEM serialization failed");
+}
+void *zap_crypto_ed448_private_key_pem(void *d_bytes) {
+    ZapStr *d = (ZapStr *)d_bytes;
+    if (d->len != ZAP_CRYPTO_ED448_KEY_LEN) {
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR,
+                        zap_crypto_cstr("crypto.ed448_private_key_pem: seed must "
+                                        "be exactly 57 bytes"));
+    }
+    EVP_PKEY *pkey = EVP_PKEY_new_raw_private_key(
+        EVP_PKEY_ED448, NULL, (const unsigned char *)d->data, (size_t)d->len);
+    if (!pkey) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ed448_private_key_pem: invalid Ed448 seed"));
+    }
+    return zap_crypto_pkey_to_priv_pem(
+        pkey, "crypto.ed448_private_key_pem: PEM serialization failed");
+}
+
+/* ---- ECDSA r||s <-> DER conversion helpers (#1952, D-0126 amended) ---- */
+
+/* JOSE fixed-width r||s -> DER-encoded ECDSA-Sig-Value. `curve` names the curve
+ * (for the coordinate width). Raises ValueError on a wrong length. */
+void *zap_crypto_ecdsa_rs_to_der(void *rs_bytes, void *curve) {
+    ZapStr *rs = (ZapStr *)rs_bytes;
+    int nid = NID_undef;
+    size_t coord = 0;
+    if (!zap_crypto_curve_from_name((ZapStr *)curve, &nid, &coord)) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ecdsa_rs_to_der: unsupported curve"));
+    }
+    if ((size_t)rs->len != 2 * coord) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ecdsa_rs_to_der: r||s length does not match "
+                            "the curve"));
+    }
+    ECDSA_SIG *es = ECDSA_SIG_new();
+    BIGNUM *r = BN_bin2bn((const unsigned char *)rs->data, (int)coord, NULL);
+    BIGNUM *s = BN_bin2bn((const unsigned char *)rs->data + coord, (int)coord, NULL);
+    unsigned char *der = NULL;
+    int derlen = 0;
+    int built = es && r && s && ECDSA_SIG_set0(es, r, s) == 1;
+    if (built) {
+        derlen = i2d_ECDSA_SIG(es, &der);
+    } else {
+        BN_free(r);
+        BN_free(s);
+    }
+    void *out =
+        (built && derlen > 0) ? zap_str_new((const char *)der, (int64_t)derlen)
+                              : NULL;
+    OPENSSL_free(der);
+    ECDSA_SIG_free(es);
+    if (!out) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ecdsa_rs_to_der: conversion failed"));
+    }
+    return out;
+}
+
+/* DER-encoded ECDSA-Sig-Value -> JOSE fixed-width r||s. The DER must be fully
+ * consumed (no trailing bytes) and r/s must fit the curve width. */
+void *zap_crypto_ecdsa_der_to_rs(void *der_bytes, void *curve) {
+    ZapStr *d = (ZapStr *)der_bytes;
+    int nid = NID_undef;
+    size_t coord = 0;
+    if (!zap_crypto_curve_from_name((ZapStr *)curve, &nid, &coord)) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ecdsa_der_to_rs: unsupported curve"));
+    }
+    const unsigned char *pp = (const unsigned char *)d->data;
+    ECDSA_SIG *es = d2i_ECDSA_SIG(NULL, &pp, (long)d->len);
+    unsigned char jose[132]; /* 2 * 66 (P-521) upper bound */
+    int ok = 0;
+    if (es) {
+        if (pp == (const unsigned char *)d->data + d->len) {
+            const BIGNUM *r = NULL;
+            const BIGNUM *s = NULL;
+            ECDSA_SIG_get0(es, &r, &s);
+            if (BN_bn2binpad(r, jose, (int)coord) == (int)coord &&
+                BN_bn2binpad(s, jose + coord, (int)coord) == (int)coord) {
+                ok = 1;
+            }
+        }
+        ECDSA_SIG_free(es);
+    }
+    if (!ok) {
+        zap_panic_typed(
+            ZAP_EXC_VALUE_ERROR,
+            zap_crypto_cstr("crypto.ecdsa_der_to_rs: malformed DER signature, or a "
+                            "value too large for the curve"));
+    }
+    return zap_str_new((const char *)jose, (int64_t)(2 * coord));
 }
 
 /* OpenSSL's stock socket BIO calls write/send without MSG_NOSIGNAL. A peer

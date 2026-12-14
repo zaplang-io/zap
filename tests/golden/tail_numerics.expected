@@ -42,6 +42,18 @@ p2_off_r=18446744073709551361
 loop_sum=3000
 divzero_q=caught
 divzero_r=caught
+bigint powers 10 -243 1267650600228229401496703205376
+bigint special powers 1 -1
+bigint parse zero 0 0 0 0
+caught bigint input ''
+caught bigint input '+'
+caught bigint input '-'
+caught bigint input '___'
+caught bigint input '0x'
+caught bigint input '-0x_'
+caught bigint input '+0o'
+caught bigint input '0b'
+caught bigint input '0b2'
 == case: bitfield_pack ==
 7
 -8
@@ -114,6 +126,101 @@ cart_total 15.00
 caught_parse
 caught_divzero
 caught_badmode
+decimal inputs 0 1.50 1000000000000000000000000000000 18446744073709551615 9007199254740993 1.25
+decimal text inputs 1000.5 1.2E+2
+caught decimal input
+caught decimal input
+caught decimal input
+caught decimal input
+caught decimal input
+caught decimal input
+decimal truth True False
+decimal and/or False True True
+zero quotient 0.00 0E+3 0E+3 0.0000
+decimal unsigned zero 0E+3 0.00 False False
+integral exponent 1E+3 -1.2E+2 0E+2 0
+ROUND_HALF_EVEN 2 -2
+ROUND_HALF_UP 3 -3
+ROUND_HALF_DOWN 2 -2
+ROUND_DOWN 2 -2
+ROUND_UP 3 -3
+ROUND_FLOOR 2 -3
+ROUND_CEILING 3 -2
+ROUND_05UP 2 -2
+caught integral rounding
+extreme exponents 1000000000 -1000000000
+extreme compare True True True True True True
+extreme truncation 0 1
+caught exponent range 1e18446744073709551616
+caught exponent range 1e18446744073709551618
+caught exponent range 1e9223372036854775808
+caught exponent range 1e1000000001
+caught exponent range 1e-1000000001
+caught exponent range 1.0e-1000000000
+caught precision range 0
+caught precision range -1
+caught precision range -5
+caught precision range 10001
+caught precision range 9223372036854775807
+division precision boundary 10003
+alignment boundary 10001
+caught alignment range
+caught result exponent
+decimal quotients 3 1.00 3 1.00 -1.00
+decimal quotients -3 1.00 -3 1.00 -1.00
+decimal quotients -3 -1.00 -3 -1.00 1.00
+decimal quotients 3 -1.00 3 -1.00 1.00
+decimal quotients 2 1.0 2 1.0 1.0
+decimal quotients -2 1.0 -2 1.0 1.0
+decimal quotients -2 -1.0 -2 -1.0 -1.0
+decimal quotients 2 -1.0 2 -1.0 -1.0
+decimal quotients 0 0.00 0 0.00 0.00
+decimal quotients 0 0.00 0 0.00 0.00
+decimal unary and augmented -2.50 2.50 1.00
+decimal powers 1024 -3.375000 0.125 1.581138830084189665999446772 0.5000000000000000000000000000 0.2000000000000000000000000000
+decimal zero powers 0 0
+caught decimal operator //
+caught decimal operator %
+caught decimal operator divmod
+caught decimal operator near
+caught decimal operator negative power
+caught decimal operator zero power
+caught decimal operator fractional power
+fractional power at limit 1.012957594166283246792504708
+caught fractional power limit 0.003125
+caught fractional power limit 0.3333333333
+decimal mixed add -1.00 -1.00 18446744073709551617.00 1000000000000000000000000000002.00
+decimal mixed subtract -1.00 1.00
+decimal mixed multiply 6.00 6.00
+decimal mixed divisions 0.50 0.5 0 2 2.00 1.00
+decimal mixed powers 4.0000 4
+decimal mixed pair (Decimal('0'), Decimal('2.00')) (Decimal('2'), Decimal('1.00'))
+decimal mixed compare True True True True True True True True True True True True True True True
+decimal mixed augmented 1
+decimal integer conversion -2 1000000000000000000000000000000 0 -9223372036854775808
+decimal truth cast False True
+decimal float cast 2.675 9007199254740992.0 9007199254740996.0 -0.0 inf
+decimal round 2 -4 1000000000000000000000000000000 2.68 2.68 -2E+1 2E+1
+caught decimal int64 overflow
+caught decimal int64 overflow
+caught decimal int64 overflow
+caught decimal round scale
+caught decimal round scale
+decimal keys 2 updated debit 3
+decimal contains True False
+decimal hashes True True True True True True
+decimal repr methods -1.5 -1.50 0 (1, (1, 5, 0), -2) (-3, 2)
+decimal repr methods 1E+2 100 2 (0, (1, 0, 0), 0) (100, 1)
+decimal repr methods 1.23E+4 12.3E+3 4 (0, (1, 2, 3), 2) (12300, 1)
+decimal repr methods 0 0.00E+3 1 (0, (0,), 1) (0, 1)
+decimal repr methods 0 0.0E-6 -7 (0, (0,), -7) (0, 1)
+decimal repr methods 0.000001 0.000001 -6 (0, (1,), -6) (1, 1000000)
+decimal repr methods 1.03E-7 103E-9 -7 (0, (1, 0, 3), -9) (103, 1000000000)
+decimal compare methods -1 0 1 -1 1 True False
+decimal extrema methods 1.00 1.0 1.0 -1.0
+decimal sign methods 1.00 -1.0 -1.0 0.000 True False True True 10
+decimal integral methods -2 3 2.68
+caught exact integral mode
 == case: divide_by_zero_caught ==
 before
 caught div

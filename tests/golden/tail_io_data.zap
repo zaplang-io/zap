@@ -314,24 +314,24 @@ def c3_main():
     print(fs.fnmatch("ac", "[!x]c"))  # True
 
     # glob: single-level *.txt (a.txt, b.txt).
-    auto g1 = fs.glob(d, "*.txt")
+    auto g1 = fs.glob("*.txt", d)
     print(len(g1))  # 2
     for i in range(0, len(g1)):
         print(g1[i])
 
     # glob: recursive **/*.txt across directory levels.
-    auto g2 = fs.glob(d, "**/*.txt")
+    auto g2 = fs.glob("**/*.txt", d)
     print(len(g2))  # 4
     for i in range(0, len(g2)):
         print(g2[i])
 
     # glob: an explicit segment (sub/*.log).
-    auto g3 = fs.glob(d, "sub/*.log")
+    auto g3 = fs.glob("sub/*.log", d)
     print(len(g3))  # 1
     print(g3[0])
 
     # no match -> empty list.
-    print(len(fs.glob(d, "*.md")))  # 0
+    print(len(fs.glob("*.md", d)))  # 0
 
     fs.rmtree(d)
 

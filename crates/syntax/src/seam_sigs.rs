@@ -508,13 +508,22 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     (
         "crypto",
         "scrypt",
-        &["password", "salt", "n", "r", "p", "dklen"],
+        &["password", "salt", "n", "r", "p", "dklen", "maxmem"],
     ),
     (
         "crypto",
         "hkdf",
         &["hash_name", "ikm", "length", "salt", "info"],
     ),
+    // HKDF expand-only (#1949): `info` is the trailing optional.
+    (
+        "crypto",
+        "hkdf_expand",
+        &["hash_name", "prk", "length", "info"],
+    ),
+    // AEAD key generation (#1950).
+    ("crypto", "aesgcm_generate_key", &["bit_length"]),
+    ("crypto", "chacha20poly1305_generate_key", &[]),
     ("crypto", "constant_time_eq", &["a", "b"]),
     (
         "crypto",
@@ -545,6 +554,25 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "hmac_update", &["h", "data"]),
     ("crypto", "hmac_hexdigest", &["h"]),
     ("crypto", "hmac_digest", &["h"]),
+    // ---- the `hmac` module (#1947): Python-parity surface. `hmac.new(key,
+    // msg=None, digestmod)` keeps Python's argument order; `msg` is an interior
+    // optional (SeamDefault::Str("") below) so `hmac.new(key, digestmod="...")`
+    // binds with an empty initial message. `digestmod` has no default — an
+    // omitted digestmod is rejected by the checker (Python requires it). The
+    // handle methods are the `Hmac` pseudo-type rows (like `Hash`). ----
+    ("hmac", "new", &["key", "msg", "digestmod"]),
+    ("hmac", "digest", &["key", "msg", "digest"]),
+    ("hmac", "compare_digest", &["a", "b"]),
+    ("Hmac", "update", &["data"]),
+    // ---- the `secrets` module (#1948): Python names. `token_*` take an
+    // optional `nbytes` (SeamDefault::None → the 32-byte default); `randbelow`'s
+    // parameter is Python's `exclusive_upper_bound`; `randbits` takes `k`. ----
+    ("secrets", "token_bytes", &["nbytes"]),
+    ("secrets", "token_hex", &["nbytes"]),
+    ("secrets", "token_urlsafe", &["nbytes"]),
+    ("secrets", "randbits", &["k"]),
+    ("secrets", "randbelow", &["exclusive_upper_bound"]),
+    ("secrets", "choice", &["seq"]),
     // ---- crypto (#1941): keyword-binding rows for the remaining functions.
     // Every one previously kept the positional-only path, so a keyword name was
     // silently discarded and arguments bound by position — a swap of two
@@ -572,9 +600,21 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("crypto", "rsa_sha256_sign", &["pem_key", "data"]),
     ("crypto", "rsa_sha384_sign", &["pem_key", "data"]),
     ("crypto", "rsa_sha512_sign", &["pem_key", "data"]),
-    ("crypto", "rsa_pss_sha256_sign", &["pem_key", "data"]),
-    ("crypto", "rsa_pss_sha384_sign", &["pem_key", "data"]),
-    ("crypto", "rsa_pss_sha512_sign", &["pem_key", "data"]),
+    (
+        "crypto",
+        "rsa_pss_sha256_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha384_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha512_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
     (
         "crypto",
         "rsa_sha256_verify",
@@ -637,6 +677,60 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ),
     ("crypto", "p256_private_key_pem", &["d"]),
     ("crypto", "ed25519_private_key_pem", &["d"]),
+    // ---- asymmetric key management (#1951) ----
+    ("crypto", "rsa_generate", &["bits"]),
+    ("crypto", "ec_generate", &["curve"]),
+    ("crypto", "ed25519_generate", &[]),
+    ("crypto", "ed448_generate", &[]),
+    ("crypto", "public_key_pem", &["private_pem"]),
+    ("crypto", "load_pem_private_key", &["data", "password"]),
+    ("crypto", "load_der_private_key", &["data", "password"]),
+    ("crypto", "load_der_public_key", &["data"]),
+    (
+        "crypto",
+        "encrypt_pem_private_key",
+        &["private_pem", "password"],
+    ),
+    ("crypto", "rsa_public_numbers", &["pem"]),
+    ("crypto", "rsa_private_numbers", &["pem"]),
+    ("crypto", "ec_public_numbers", &["pem"]),
+    ("crypto", "ec_private_value", &["pem"]),
+    ("crypto", "ed_public_bytes", &["pem"]),
+    ("crypto", "ed_private_bytes", &["pem"]),
+    ("crypto", "p384_private_key_pem", &["d"]),
+    ("crypto", "p521_private_key_pem", &["d"]),
+    ("crypto", "rsa_sha1_verify", &["pem_pubkey", "data", "sig"]),
+    // ---- signature interop (#1952) ----
+    ("crypto", "rsa_sha224_sign", &["pem_key", "data"]),
+    (
+        "crypto",
+        "rsa_sha224_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha224_sign",
+        &["pem_key", "data", "salt_length"],
+    ),
+    (
+        "crypto",
+        "rsa_pss_sha224_verify",
+        &["pem_pubkey", "data", "sig"],
+    ),
+    ("crypto", "secp256k1_public_key_pem", &["x", "y"]),
+    ("crypto", "secp256k1_private_key_pem", &["d"]),
+    ("crypto", "secp256k1_sha256_sign", &["private_pem", "msg"]),
+    (
+        "crypto",
+        "secp256k1_sha256_verify",
+        &["public_pem", "msg", "sig"],
+    ),
+    ("crypto", "ed448_sign", &["private_pem", "msg"]),
+    ("crypto", "ed448_verify", &["public_pem", "msg", "sig"]),
+    ("crypto", "ed448_public_key_pem", &["x"]),
+    ("crypto", "ed448_private_key_pem", &["d"]),
+    ("crypto", "ecdsa_rs_to_der", &["sig", "curve"]),
+    ("crypto", "ecdsa_der_to_rs", &["sig", "curve"]),
     // ---- os (ticket #97): environment + filesystem path helpers ----
     // (getpid/getcwd take no args, so no row.) These keyword names are newly
     // introduced (the seam checker used positional arity only) — reviewable.
@@ -661,7 +755,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "remove", &["path"]),
     ("os", "rmdir", &["path"]),
     ("os", "listdir", &["path"]),
-    ("os", "path_join", &["a", "b"]),
+    // os.path_join is variadic (#2028, posixpath.join): positional-only, so no
+    // keyword row (extra positional args are not capped by the binder).
     ("os", "path_exists", &["path"]),
     ("os", "path_basename", &["path"]),
     ("os", "path_dirname", &["path"]),
@@ -673,8 +768,24 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("os", "path_expanduser", &["path"]),
     ("os", "path_normpath", &["path"]),
     ("os", "path_abspath", &["path"]),
-    ("os", "path_realpath", &["path"]),
+    ("os", "path_realpath", &["path", "strict"]),
     ("os", "path_relpath", &["path", "start"]),
+    // os.path additions (#2029).
+    ("os", "path_isdir", &["path"]),
+    ("os", "path_isfile", &["path"]),
+    ("os", "path_islink", &["path"]),
+    ("os", "path_lexists", &["path"]),
+    ("os", "path_getsize", &["path"]),
+    ("os", "path_getmtime", &["path"]),
+    ("os", "path_getatime", &["path"]),
+    ("os", "path_getctime", &["path"]),
+    ("os", "path_samefile", &["path1", "path2"]),
+    ("os", "path_commonprefix", &["list"]),
+    ("os", "path_commonpath", &["paths"]),
+    ("os", "path_expandvars", &["path"]),
+    ("os", "path_normcase", &["s"]),
+    ("os", "path_splitdrive", &["path"]),
+    ("os", "path_splitroot", &["path"]),
     // system queries (#1784): cpu_count/process_cpu_count/uname/urandom are
     // zero-arg or positional-only in CPython, so no row. get_terminal_size takes
     // a named optional `fd`.
@@ -731,9 +842,15 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
             "dirs_exist_ok",
         ],
     ),
-    // Path matching (#1033, D-0216).
+    // Path matching (#1033, D-0216; code-point rewrite #2025, glob #2027).
     ("fs", "fnmatch", &["name", "pattern"]),
-    ("fs", "glob", &["root", "pattern"]),
+    ("fs", "fnmatchcase", &["name", "pattern"]),
+    ("fs", "filter", &["names", "pattern"]),
+    ("fs", "translate", &["pattern"]),
+    ("fs", "escape", &["pathname"]),
+    // glob's argument order follows CPython glob.glob; root_dir / include_hidden
+    // carry SeamDefaults below so a keyword-with-a-hole call binds.
+    ("fs", "glob", &["pattern", "root_dir", "include_hidden"]),
     // Tempfile (#979, D-0239). `mkstemp`'s three args are all optional str
     // kwargs; `prefix`/`suffix` carry a `SeamDefault::Str` below so an interior
     // hole (e.g. `fs.mkstemp(dir=…)`) fills by name. `gettempdir` takes no args
@@ -1048,11 +1165,10 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
         "linear_regression",
         &["xs", "ys", "proportional"],
     ),
-    // ---- decimal (#981, #981): exact base-10 Decimal constructors ----
-    // Both take a single positional value, named for the keyword form
-    // (`decimal.Decimal(value="1.50")`). The `Decimal` arithmetic/`quantize`/
-    // `div` surface is prelude-struct methods (kwargs via method_param_info,
-    // I#481), not seam functions, so they carry no rows here.
+    // ---- Decimal constructors (#981, #1856) ----
+    // Omitting value constructs zero. Both names bind keywords; the
+    // Decimal.from_float associated spelling uses this same seam.
+    // Instance method keywords come from the declared prelude signatures.
     ("decimal", "Decimal", &["value"]),
     ("decimal", "from_float", &["f"]),
     // ---- fractions (#982): exact rational Fraction constructor ----
@@ -1424,6 +1540,18 @@ pub enum SeamDefault {
 /// constant lowering (which needs the value) so the two cannot drift. See
 /// `PYTHON_DIFFERENCES.md` for the divergence from Python's `ssl.TLSVersion` /
 /// `ssl.Purpose` enum classes.
+/// Integer value of a `crypto` module constant, or `None` if `name` is not one.
+/// RSA-PSS salt-length selectors (#1952): the stable Zap-level codes mapped by
+/// the runtime to the OpenSSL RSA_PSS_SALTLEN_* sentinels (DIGEST is the JOSE
+/// signing default, so `PSS_SALT_DIGEST` is 0).
+pub fn crypto_const_value(name: &str) -> Option<i64> {
+    Some(match name {
+        "PSS_SALT_DIGEST" => 0,
+        "PSS_SALT_MAX" => 1,
+        _ => return None,
+    })
+}
+
 pub fn tls_const_value(name: &str) -> Option<i64> {
     Some(match name {
         // Peer-verification mode (Python ssl.CERT_* numeric values).
@@ -1474,6 +1602,14 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    // hmac.new(key, msg=None, digestmod) (#1947): `msg` is an interior optional,
+    // so `hmac.new(key, digestmod="sha256")` fills it with an empty initial
+    // message (equivalent to Python's msg=None — no bytes fed at construction).
+    ("hmac", "new", "msg", SeamDefault::Str("")),
+    // crypto.scrypt(..., dklen=64, maxmem=0) (#1949): `dklen` became an interior
+    // optional when `maxmem` was appended, so `crypto.scrypt(pw, s, n, r, p,
+    // maxmem=...)` fills `dklen` with its 64-byte default.
+    ("crypto", "scrypt", "dklen", SeamDefault::Int("64")),
     // net (#2000): optional trailing keywords default when omitted so the
     // per-method checker always reads the full positional list. `recv`'s `peek`
     // (#1991) and `connect`'s `timeout_ms` (#1984).
@@ -1673,6 +1809,11 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("os", "open", "mode", SeamDefault::Int("511")),
     ("fs", "walk", "topdown", SeamDefault::Bool(true)),
     ("fs", "makedirs", "mode", SeamDefault::Int("511")),
+    // os.path_realpath(path, strict=False) (#2028); fs.glob(pattern,
+    // root_dir=".", include_hidden=False) (#2027).
+    ("os", "path_realpath", "strict", SeamDefault::Bool(false)),
+    ("fs", "glob", "root_dir", SeamDefault::Str(".")),
+    ("fs", "glob", "include_hidden", SeamDefault::Bool(false)),
     ("threading", "Thread", "daemon", SeamDefault::Bool(false)),
     ("threading", "Barrier", "action", SeamDefault::None),
     ("base64", "b64decode", "altchars", SeamDefault::None),
@@ -1958,6 +2099,15 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     // url.parse(s, scheme="", allow_fragments=True) (#1968): same as split.
     ("url", "parse", "scheme", SeamDefault::Str("")),
 ];
+
+/// Normalize the originally documented quantize argument to the Python spelling.
+pub fn decimal_quantize_keyword(name: &str) -> &str {
+    if name == "exemplar" {
+        "exp"
+    } else {
+        name
+    }
+}
 
 /// The [`SeamDefault`] for `(module, method, param)`, or `None` when the
 /// parameter has no default (an interior hole there is an error, as before).

@@ -211,7 +211,8 @@ back and raise an overflow error when the value does not fit. `float64(x)`
 converts to the nearest representable binary floating-point value. `+`, `-`,
 `*`, `//`, `%`, and `**` preserve arbitrary precision; `/` returns `float64`.
 Comparisons are exact. Negative `//` and `%` follow Python floor-division
-semantics (the remainder has the divisor's sign).
+semantics (the remainder has the divisor's sign). Text passed to `bigint()` must
+contain at least one digit after any sign, base prefix and separators.
 
 **`complex`.** `2j` and `3.5j` are imaginary literals. `complex()` is zero;
 `complex(x)` converts a real numeric value (or copies a complex value), and
@@ -1043,6 +1044,12 @@ Value ⇄ string conversion builtins (#285/#282, D-0026):
 to `float64`. `int`/`float` are the string-**parsing** conversions; the
 width-specific numeric casts (`int32`/`int64`/`float32`/`float64`, D-0020) do
 not parse strings.
+
+For the immutable base-10 `Decimal` type (#1849), `int(d)` truncates into
+`bigint`, `float(d)` converts to `float64`, and `bool(d)` is false exactly at
+zero. `round(d)` returns a half-even `bigint`, and `round(d, ndigits)` returns
+a Decimal at the requested scale. See the
+[Decimal methods and bounds](decisions/stdlib/1849-decimal-parity.md).
 
 > `len(s)` currently returns the **byte** length (it equals the codepoint count
 > for ASCII). A codepoint-based `len(str)` is pending the `str`/`bytes`

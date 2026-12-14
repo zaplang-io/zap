@@ -98,7 +98,8 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
     name: "crypto",
     const_ty: |name| match name {
         "algorithms_guaranteed" | "algorithms_available" => Some(Ty::Set(Box::new(Ty::Str))),
-        _ => None,
+        // RSA-PSS salt-length codes (#1952): crypto.PSS_SALT_DIGEST / PSS_SALT_MAX.
+        _ => zapc_syntax::seam_sigs::crypto_const_value(name).map(|_| Ty::Int64),
     },
 };
 
@@ -461,13 +462,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // CloudFront base64 variant is applied by the caller, not here (#628).
         // Added (#768): RSA PKCS#1 v1.5 SHA-384/512 (RS384/RS512) and RSA-PSS
         // (PS256/384/512) signing — all (pem_key, data) -> bytes.
-        "rsa_sha1_sign"
-        | "rsa_sha256_sign"
-        | "rsa_sha384_sign"
-        | "rsa_sha512_sign"
-        | "rsa_pss_sha256_sign"
-        | "rsa_pss_sha384_sign"
-        | "rsa_pss_sha512_sign" => {
+        "rsa_sha1_sign" | "rsa_sha256_sign" | "rsa_sha224_sign" | "rsa_sha384_sign"
+        | "rsa_sha512_sign" => {
             if args.len() != 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -486,16 +482,51 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Bytes)
         }
+        // RSA-PSS signing: crypto.rsa_pss_<hash>_sign(pem_key, data,
+        // salt_length=crypto.PSS_SALT_DIGEST) -> bytes (#1952). `salt_length` is
+        // an optional int code (PSS_SALT_DIGEST = 0, the JOSE default, or
+        // PSS_SALT_MAX = 1). An omitted / None salt_length uses the DIGEST
+        // default, so existing 2-argument calls are unchanged.
+        "rsa_pss_sha256_sign"
+        | "rsa_pss_sha384_sign"
+        | "rsa_pss_sha512_sign"
+        | "rsa_pss_sha224_sign" => {
+            if args.len() != 2 && args.len() != 3 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.{method}(pem_key, data, salt_length=crypto.PSS_SALT_DIGEST) takes 2 or 3 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+                expect_data(checker, method, &args[1]);
+                if let Some(salt) = args.get(2) {
+                    if !is_none_literal(salt) {
+                        expect_int(checker, method, salt);
+                    }
+                }
+            }
+            Some(Ty::Bytes)
+        }
         // crypto.rsa_sha256_verify(pem_pubkey, data, sig) -> bool: true iff `sig`
         // is a valid RSA-SHA256 PKCS#1 v1.5 signature over `data` (#628).
         // Added (#768): matching RSA SHA-384/512 and RSA-PSS verifiers —
         // (pem_pubkey, data, sig) -> bool.
-        "rsa_sha256_verify"
+        "rsa_sha1_verify"
+        | "rsa_sha256_verify"
+        | "rsa_sha224_verify"
         | "rsa_sha384_verify"
         | "rsa_sha512_verify"
         | "rsa_pss_sha256_verify"
         | "rsa_pss_sha384_verify"
-        | "rsa_pss_sha512_verify" => {
+        | "rsa_pss_sha512_verify"
+        | "rsa_pss_sha224_verify" => {
             if args.len() != 3 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -544,7 +575,8 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "rsa_public_key_pem"
         | "p256_public_key_pem"
         | "p384_public_key_pem"
-        | "p521_public_key_pem" => {
+        | "p521_public_key_pem"
+        | "secp256k1_public_key_pem" => {
             if args.len() != 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -565,7 +597,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // crypto.ed25519_public_key_pem(x_bytes) -> bytes (#643): build a
         // validated SPKI PEM public key from the 32-byte Ed25519 public key.
-        "ed25519_public_key_pem" => {
+        "ed25519_public_key_pem" | "ed448_public_key_pem" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -611,7 +643,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // -> bytes (#778, D-0136): PKCS#8 PEM private key from the 32-byte P-256
         // scalar / Ed25519 seed. The runtime derives the public key and validates
         // (out-of-range / invalid → catchable ValueError).
-        "p256_private_key_pem" | "ed25519_private_key_pem" => {
+        "p256_private_key_pem"
+        | "ed25519_private_key_pem"
+        | "p384_private_key_pem"
+        | "p521_private_key_pem"
+        | "secp256k1_private_key_pem"
+        | "ed448_private_key_pem" => {
             if args.len() != 1 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -629,7 +666,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // crypto.p256_sha256_sign(private_pem, msg) -> bytes (#643, ES256): the
         // 64-byte JOSE r||s signature. crypto.ed25519_sign(private_pem, msg) ->
         // bytes: the 64-byte pure-Ed25519 signature over the original message.
-        "p256_sha256_sign" | "ed25519_sign" | "p384_sha384_sign" | "p521_sha512_sign" => {
+        "p256_sha256_sign"
+        | "ed25519_sign"
+        | "p384_sha384_sign"
+        | "p521_sha512_sign"
+        | "secp256k1_sha256_sign"
+        | "ed448_sign" => {
             if args.len() != 2 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -652,7 +694,12 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // `sig` is a valid 64-byte JOSE ES256 signature. crypto.ed25519_verify
         // (public_pem, msg, sig) -> bool: pure-Ed25519 verification. A bad key or
         // any verification failure is a plain `false`, never a panic.
-        "p256_sha256_verify" | "ed25519_verify" | "p384_sha384_verify" | "p521_sha512_verify" => {
+        "p256_sha256_verify"
+        | "ed25519_verify"
+        | "p384_sha384_verify"
+        | "p521_sha512_verify"
+        | "secp256k1_sha256_verify"
+        | "ed448_verify" => {
             if args.len() != 3 {
                 checker.error(
                     ErrorCode::ZAP4025,
@@ -713,11 +760,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // bad parameter (n not a power of two > 1, non-positive r/p/dklen) or a
         // derivation failure.
         "scrypt" => {
-            if args.len() != 5 && args.len() != 6 {
+            if !(5..=7).contains(&args.len()) {
                 checker.error(
                     ErrorCode::ZAP4025,
                     format!(
-                        "crypto.{method}(password, salt, n, r, p, dklen=64) takes 5 or 6 arguments, found {}",
+                        "crypto.{method}(password, salt, n, r, p, dklen=64, maxmem=0) takes 5 to 7 arguments, found {}",
                         args.len()
                     ),
                     span,
@@ -731,13 +778,75 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_int(checker, method, &args[2]);
                 expect_int(checker, method, &args[3]);
                 expect_int(checker, method, &args[4]);
-                // `dklen=None` means "use the default" (#1946).
+                // `dklen=None` means "use the default" (#1946); `maxmem=None`
+                // means "use OpenSSL's default cap" (#1949).
                 if let Some(dklen) = args.get(5) {
                     if !is_none_literal(dklen) {
                         expect_int(checker, method, dklen);
                     }
                 }
+                if let Some(maxmem) = args.get(6) {
+                    if !is_none_literal(maxmem) {
+                        expect_int(checker, method, maxmem);
+                    }
+                }
             }
+            Some(Ty::Bytes)
+        }
+        // crypto.hkdf_expand(hash_name, prk, length, info="") -> bytes (#1949,
+        // RFC 5869 expand-only, mirroring `cryptography`'s HKDFExpand). hash_name
+        // is a str; prk/info are str|bytes (info optional); length is an int.
+        // The runtime raises ValueError on a bad length / unknown hash_name.
+        "hkdf_expand" => {
+            if !(3..=4).contains(&args.len()) {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.{method}(hash_name, prk, length, info=\"\") takes 3 or 4 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+                expect_data(checker, method, &args[1]);
+                expect_int(checker, method, &args[2]);
+                if let Some(info) = args.get(3) {
+                    if !is_none_literal(info) {
+                        expect_data(checker, method, info);
+                    }
+                }
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.aesgcm_generate_key(bit_length) -> bytes (#1950): a fresh
+        // 128/192/256-bit AES key from the OS CSPRNG (cryptography
+        // AESGCM.generate_key). Runtime raises ValueError on a bad bit_length.
+        "aesgcm_generate_key" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.aesgcm_generate_key(bit_length) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_int(checker, method, &args[0]);
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.chacha20poly1305_generate_key() -> bytes (#1950): a fresh 32-byte
+        // key from the OS CSPRNG (cryptography ChaCha20Poly1305.generate_key).
+        "chacha20poly1305_generate_key" => {
+            expect_argc(checker, "crypto", method, args, 0, span);
             Some(Ty::Bytes)
         }
         // AEAD symmetric encryption (#772, D-0135): AES-256-GCM and
@@ -993,6 +1102,164 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 expect_int(checker, method, &args[0]);
             }
             Some(Ty::Str)
+        }
+        // ---- asymmetric key management (#1951) ----
+        // crypto.rsa_generate(bits=2048) -> bytes: a fresh RSA private key
+        // (PKCS#8 PEM), public exponent 65537. `bits` is an optional int
+        // (omitted / None -> 2048). The runtime raises ValueError on a bits value
+        // outside [512, 16384] or a generation failure.
+        "rsa_generate" => {
+            match args {
+                [] => {}
+                [bits] => {
+                    if !is_none_literal(bits) {
+                        expect_int(checker, method, bits);
+                    }
+                }
+                _ => super::expect_argc_range(checker, "crypto", method, args, 0, 1, span),
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.ec_generate(curve) -> bytes: a fresh EC private key (PKCS#8 PEM)
+        // on the named curve ("P-256"/"P-384"/"P-521"/"secp256k1"). The runtime
+        // raises ValueError on an unsupported curve.
+        "ec_generate" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.ec_generate(curve) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.ed25519_generate() / crypto.ed448_generate() -> bytes: a fresh
+        // EdDSA private key (PKCS#8 PEM).
+        "ed25519_generate" | "ed448_generate" => {
+            expect_argc(checker, "crypto", method, args, 0, span);
+            Some(Ty::Bytes)
+        }
+        // crypto.public_key_pem(private_pem) -> bytes: the SubjectPublicKeyInfo
+        // PEM for the key (a private key yields its public half; a public PEM is
+        // normalized). Raises ValueError on an unparseable key.
+        "public_key_pem"
+        | "load_der_public_key"
+        | "ec_private_value"
+        | "ed_public_bytes"
+        | "ed_private_bytes" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.{method}(pem) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.load_pem_private_key(data, password="") /
+        // crypto.load_der_private_key(data, password="") -> bytes: load a
+        // (possibly password-encrypted) private key and return an unencrypted
+        // PKCS#8 PEM. `password` is optional (str|bytes); None / omitted means no
+        // password (never prompts). Raises ValueError on a wrong password or an
+        // unsupported key (#1951).
+        "load_pem_private_key" | "load_der_private_key" => {
+            match args {
+                [data] => expect_data(checker, method, data),
+                [data, password] => {
+                    expect_data(checker, method, data);
+                    if !is_none_literal(password) {
+                        expect_data(checker, method, password);
+                    }
+                }
+                _ => super::expect_argc_range(checker, "crypto", method, args, 1, 2, span),
+            }
+            Some(Ty::Bytes)
+        }
+        // crypto.encrypt_pem_private_key(private_pem, password) -> bytes: re-emit a
+        // private key as a password-encrypted PKCS#8 PEM (AES-256-CBC). The
+        // password must not be empty (ValueError otherwise) (#1951).
+        "encrypt_pem_private_key" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.encrypt_pem_private_key(private_pem, password) takes 2 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+                expect_data(checker, method, &args[1]);
+            }
+            Some(Ty::Bytes)
+        }
+        // JWK-component export (#1951): crypto.rsa_public_numbers(pem) -> [n, e];
+        // rsa_private_numbers(pem) -> [n, e, d, p, q, dp, dq, qi];
+        // ec_public_numbers(pem) -> [x, y]. Each component is big-endian bytes.
+        // Raises ValueError on a wrong family or (for the private exports) a
+        // public key.
+        "rsa_public_numbers" | "rsa_private_numbers" | "ec_public_numbers" => {
+            if args.len() != 1 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.{method}(pem) takes 1 argument, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+            }
+            Some(Ty::List(Box::new(Ty::Bytes)))
+        }
+        // ---- signature interop (#1952) ----
+        // ECDSA r||s <-> DER conversion helpers (D-0126 amended: DER is surfaced
+        // only through these explicit helpers). crypto.ecdsa_rs_to_der(rs, curve)
+        // / crypto.ecdsa_der_to_rs(der, curve) -> bytes; `curve` names the curve
+        // for the coordinate width. Raises ValueError on a bad length or
+        // malformed DER.
+        "ecdsa_rs_to_der" | "ecdsa_der_to_rs" => {
+            if args.len() != 2 {
+                checker.error(
+                    ErrorCode::ZAP4025,
+                    format!(
+                        "crypto.{method}(sig, curve) takes 2 arguments, found {}",
+                        args.len()
+                    ),
+                    span,
+                );
+                for a in args {
+                    checker.infer(&a.value);
+                }
+            } else {
+                expect_data(checker, method, &args[0]);
+                expect_data(checker, method, &args[1]);
+            }
+            Some(Ty::Bytes)
         }
         _ => None,
     }

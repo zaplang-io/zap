@@ -36,6 +36,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     // The fd is wrapped via `zap_io_writer_new` (declared by the `io` module,
     // whose `declare_rt` always runs before this one) — no redeclaration here.
     cg.declare_rt("zap_fs_unlink_quiet", &[p.into()], None);
+    // pathlib internal helpers (#2030): PurePosixPath normalization + parts.
+    cg.declare_rt("zap_fs_purepath_norm", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_path_parts", &[p.into()], Some(p.into()));
     // Filesystem gaps (#968, D-0211). Stat getters (one per `Stat` field):
     // str -> int64 (size/mtime/ctime/mode) or int64 bool (is_dir/is_file/
     // is_symlink); `size`/`is_symlink` and friends raise on a bad path.
@@ -92,7 +95,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_fs_lines", &[p.into()], Some(p.into()));
     // Path matching (#1033, D-0216): fnmatch -> int64 bool; glob -> list[str].
     cg.declare_rt("zap_fs_fnmatch", &[p.into(), p.into()], Some(i.into()));
-    cg.declare_rt("zap_fs_glob", &[p.into(), p.into()], Some(p.into()));
+    // Code-point matcher surface (#2025): fnmatchcase (== fnmatch on POSIX);
+    // filter(names, pattern) -> list[str]; translate(pattern) -> regex str.
+    cg.declare_rt("zap_fs_fnmatchcase", &[p.into(), p.into()], Some(i.into()));
+    cg.declare_rt("zap_fs_filter", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_translate", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_fs_escape", &[p.into()], Some(p.into()));
+    // glob (#2027): (pattern, root_dir, include_hidden) -> list[str].
+    cg.declare_rt(
+        "zap_fs_glob",
+        &[p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
     // Directory traversal (#1032, D-0224). copytree may raise (unit). scandir /
     // walk return an opaque handle the lowering enumerates via count + indexed
     // getters (the req_headers pattern): the getters are infallible pointer /

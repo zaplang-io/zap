@@ -2,7 +2,7 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_bool, call_ret, call_void, lower_args};
+use super::support::{call_bool, call_bool_throwing, call_ret, call_void, lower_args};
 use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, gen_opt_some, optional_layout, FnLower, LowerError};
@@ -184,6 +184,38 @@ fn build_i64_pair(lowerer: &mut FnLower, handle: Value, first: &str, second: &st
     (dest, Ty::Struct(sid))
 }
 
+/// Build a tuple of `str` (pointer-word) fields from already-lowered values —
+/// the `process.run` aggregate shape (intern + StructNew + FieldSet), so codegen
+/// needs no special handling. Used by `os.path_splitdrive` / `path_splitroot`
+/// (#2029), whose POSIX drive is an empty-string constant.
+fn build_ptr_tuple(lowerer: &mut FnLower, vals: &[Value]) -> (Value, Ty) {
+    let sid = lowerer
+        .ctx
+        .tuples
+        .borrow_mut()
+        .intern(vec![Ty::Ptr; vals.len()]);
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    for (idx, val) in vals.iter().enumerate() {
+        lowerer.emit(Inst::FieldSet {
+            base: dest,
+            sid,
+            idx: idx as u32,
+            val: *val,
+        });
+    }
+    (dest, Ty::Struct(sid))
+}
+
+fn os_empty_str(lowerer: &mut FnLower) -> Value {
+    let d = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::StrConst {
+        dest: d,
+        bytes: Vec::new(),
+    });
+    d
+}
+
 fn lower_getenv(lowerer: &mut FnLower, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
     let (key, _) = lowerer.expr(&args[0].value)?;
     let (fallback, has_string_default) = match args.get(1) {
@@ -278,7 +310,21 @@ fn lower(
         "remove" | "unlink" => call_void(lowerer, "zap_os_remove", a, true),
         "rmdir" => call_void(lowerer, "zap_os_rmdir", a, true),
         "listdir" => call_ret(lowerer, "zap_os_listdir", a, Ty::List(Elem::Ptr), true),
-        "path_join" => call_ret(lowerer, "zap_os_path_join", a, Ty::Ptr, false),
+        // os.path_join is variadic (#2028): fold left pairwise through the binary
+        // runtime join (an absolute later operand resets, matching posixpath).
+        "path_join" => {
+            let mut acc = a[0];
+            for &next in &a[1..] {
+                let r = lowerer.new_value(Ty::Ptr);
+                lowerer.emit(Inst::Call {
+                    dest: Some(r),
+                    func: "zap_os_path_join".to_string(),
+                    args: vec![acc, next],
+                });
+                acc = r;
+            }
+            (acc, Ty::Ptr)
+        }
         "path_exists" => call_bool(lowerer, "zap_os_path_exists", a),
         "path_basename" => call_ret(lowerer, "zap_os_path_basename", a, Ty::Ptr, false),
         "path_dirname" => call_ret(lowerer, "zap_os_path_dirname", a, Ty::Ptr, false),
@@ -296,7 +342,13 @@ fn lower(
         "path_expanduser" => call_ret(lowerer, "zap_os_path_expanduser", a, Ty::Ptr, false),
         "path_normpath" => call_ret(lowerer, "zap_os_path_normpath", a, Ty::Ptr, false),
         "path_abspath" => call_ret(lowerer, "zap_os_path_abspath", a, Ty::Ptr, true),
-        "path_realpath" => call_ret(lowerer, "zap_os_path_realpath", a, Ty::Ptr, true),
+        // os.path_realpath(path, strict=False) (#2028): pad the strict flag.
+        "path_realpath" => {
+            if a.len() == 1 {
+                a.push(lowerer.iconst(Ty::I64, 0));
+            }
+            call_ret(lowerer, "zap_os_path_realpath", a, Ty::Ptr, true)
+        }
         "path_relpath" => call_ret(lowerer, "zap_os_path_relpath", a, Ty::Ptr, true),
         // Tuple-returning decomposition (#1030, D-0219).
         "path_split" => build_path_pair(
@@ -311,6 +363,44 @@ fn lower(
             "zap_os_path_splitext_root",
             "zap_os_path_splitext_ext",
         ),
+        // os.path additions (#2029). Predicates never raise; getsize/get*time/
+        // samefile take the throwing path (they raise OSError on a missing path).
+        "path_isdir" => call_bool(lowerer, "zap_os_path_isdir", a),
+        "path_isfile" => call_bool(lowerer, "zap_os_path_isfile", a),
+        "path_islink" => call_bool(lowerer, "zap_os_path_islink", a),
+        "path_lexists" => call_bool(lowerer, "zap_os_path_lexists", a),
+        "path_getsize" => call_ret(lowerer, "zap_os_path_getsize", a, Ty::I64, true),
+        "path_getmtime" => call_ret(lowerer, "zap_os_path_getmtime", a, Ty::F64, true),
+        "path_getatime" => call_ret(lowerer, "zap_os_path_getatime", a, Ty::F64, true),
+        "path_getctime" => call_ret(lowerer, "zap_os_path_getctime", a, Ty::F64, true),
+        "path_samefile" => call_bool_throwing(lowerer, "zap_os_path_samefile", a),
+        "path_commonprefix" => call_ret(lowerer, "zap_os_path_commonprefix", a, Ty::Ptr, false),
+        "path_commonpath" => call_ret(lowerer, "zap_os_path_commonpath", a, Ty::Ptr, true),
+        "path_expandvars" => call_ret(lowerer, "zap_os_path_expandvars", a, Ty::Ptr, false),
+        // normcase is identity on Zap's POSIX model — reuse the input value.
+        "path_normcase" => (a[0], Ty::Ptr),
+        // splitdrive is always ("", path) on POSIX; splitroot reads root/tail
+        // from the runtime, with an empty-string drive.
+        "path_splitdrive" => {
+            let empty = os_empty_str(lowerer);
+            build_ptr_tuple(lowerer, &[empty, a[0]])
+        }
+        "path_splitroot" => {
+            let empty = os_empty_str(lowerer);
+            let root = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::Call {
+                dest: Some(root),
+                func: "zap_os_path_splitroot_root".to_string(),
+                args: vec![a[0]],
+            });
+            let tail = lowerer.new_value(Ty::Ptr);
+            lowerer.emit(Inst::Call {
+                dest: Some(tail),
+                func: "zap_os_path_splitroot_tail".to_string(),
+                args: vec![a[0]],
+            });
+            build_ptr_tuple(lowerer, &[empty, root, tail])
+        }
         // Permission / ownership / link / timestamp (#1780).
         "chmod" => call_void(lowerer, "zap_os_chmod", a, true),
         // access never raises — any failure (bad path included) is False.

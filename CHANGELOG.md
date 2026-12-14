@@ -29,6 +29,11 @@ The `sys` parity updates (#1888) add argument forwarding, process and compiler
 attributes, shared buffered input, explicit flushing, and the optional and
 text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.
 
+The Decimal parity update (#1849) adds exact integer interoperability, checked
+exponents and precision, immutable dictionary and set keys, rounding conversions,
+and finite arithmetic, representation and sign methods. Bigint parsing rejects
+digitless text (#2428), and bigint exponentiation avoids unused squaring (#2429).
+
 The gzip parity updates (#2091) add streamed binary and UTF-8 file access,
 borrowed file objects, concatenated members, typed errors, and portable
 compression headers. Gzip and zlib accept bytearrays and byte views and process

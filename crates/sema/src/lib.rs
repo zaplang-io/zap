@@ -1166,6 +1166,10 @@ const BUILTINS: &[&str] = &[
     "NullReferenceError",
     "RegexError",
     "AttributeError",
+    // #1950: `crypto.InvalidTag` (⊂ ValueError) — a module-qualified built-in
+    // exception raised when an AEAD decryption fails authentication, mirroring
+    // `cryptography.exceptions.InvalidTag`. Nameable in `except`.
+    "crypto.InvalidTag",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1335,6 +1339,9 @@ fn is_exception_type(name: &str) -> bool {
             // built-in exception for linear-algebra failures, mirroring
             // numpy.linalg.LinAlgError.
             | "linalg.LinAlgError"
+            // #1950: `crypto.InvalidTag` (⊂ ValueError) — AEAD authentication
+            // failure, mirroring cryptography.exceptions.InvalidTag.
+            | "crypto.InvalidTag"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -7333,6 +7340,11 @@ impl Checker {
         val_ty: &Ty,
         val_span: Span,
     ) -> Ty {
+        if sname == "Decimal"
+            && self.reject_decimal_field_store(&Ty::Named(sname.to_string()), field, name_span)
+        {
+            return Ty::Unit;
+        }
         if is_value {
             self.error(
                 ErrorCode::ZAP4097,
@@ -8320,7 +8332,7 @@ impl Checker {
                         ),
                     }
                 } else if !self.reject_sys_attribute_store(target)
-                    && !self.reject_hash_property_store(target)
+                    && !self.reject_readonly_property_store(target)
                 {
                     self.infer(target);
                 }
@@ -9231,15 +9243,39 @@ impl Checker {
         }
     }
 
-    fn reject_hash_property_store(&mut self, target: &Expr) -> bool {
+    fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
+        if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!("Decimal.{field} is read-only"),
+                span,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reject_readonly_property_store(&mut self, target: &Expr) -> bool {
         let Expr::Attr { base, name, span } = target else {
             return false;
         };
-        if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&self.infer(base))
-        {
+        let base_ty = self.infer(base);
+        if self.reject_decimal_field_store(&base_ty, name, *span) {
+            return true;
+        }
+        if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&base_ty) {
             self.error(
                 ErrorCode::ZAP4001,
                 format!("Hash.{name} is read-only"),
+                *span,
+            );
+            return true;
+        }
+        if modules::hmac::hmac_attr(name).is_some() && modules::hmac::is_hmac_evp(&base_ty) {
+            self.error(
+                ErrorCode::ZAP4001,
+                format!("hmac.{name} is read-only"),
                 *span,
             );
             return true;
@@ -9273,7 +9309,7 @@ impl Checker {
     }
 
     fn check_builtin_property_store(&mut self, target: &Expr, value: &Expr, ty: &Ty) -> bool {
-        if self.reject_sys_attribute_store(target) || self.reject_hash_property_store(target) {
+        if self.reject_sys_attribute_store(target) || self.reject_readonly_property_store(target) {
             return true;
         }
         let Expr::Attr { base, name, span } = target else {
@@ -10335,11 +10371,20 @@ impl Checker {
                         // constructible only in call position) keep their existing
                         // diagnostic — see modules::is_const_module.
                         if modules::is_const_module(module_name) {
-                            self.error(
-                                ErrorCode::ZAP3003,
-                                format!("module '{module_name}' has no attribute '{name}'"),
-                                *span,
-                            );
+                            // `os.path` is not a submodule in Zap (#2029): the
+                            // `os.path` functions are flat `os.path_*`, and a path
+                            // object lives in `pathlib`. Name both so the fix is
+                            // obvious rather than a bare "no attribute".
+                            let detail = if module_name == "os" && name == "path" {
+                                "module 'os' has no attribute 'path'; the os.path \
+                                 functions are flat os.path_* (e.g. os.path_join, \
+                                 os.path_basename), or `import pathlib` for a Path \
+                                 object"
+                                    .to_owned()
+                            } else {
+                                format!("module '{module_name}' has no attribute '{name}'")
+                            };
+                            self.error(ErrorCode::ZAP3003, detail, *span);
                             return Ty::Unknown;
                         }
                     }
@@ -10396,6 +10441,17 @@ impl Checker {
                     self.error(
                         ErrorCode::ZAP4065,
                         format!("Hash has no attribute '{name}'"),
+                        *span,
+                    );
+                    return Ty::Unknown;
+                }
+                if modules::hmac::is_hmac_evp(&b) {
+                    if let Some(ty) = modules::hmac::hmac_attr(name) {
+                        return ty;
+                    }
+                    self.error(
+                        ErrorCode::ZAP4065,
+                        format!("hmac object has no attribute '{name}'"),
                         *span,
                     );
                     return Ty::Unknown;
@@ -11418,6 +11474,19 @@ impl Checker {
         }
     }
 
+    fn is_decimal(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name) if name == "Decimal")
+            && self.struct_info(ty).is_some_and(|s| s.is_prelude)
+    }
+
+    fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
+        if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r)) {
+            Some(Ty::Named("Decimal".to_string()))
+        } else {
+            None
+        }
+    }
+
     /// Check a binary operator with a user-struct operand (D-0047), returning the
     /// result type, or `None` to fall back to the built-in-type rules.
     fn check_struct_binop(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Option<Ty> {
@@ -11428,6 +11497,11 @@ impl Checker {
                 span,
             );
             return Some(Ty::Unknown);
+        }
+        if decimal_promotes_integer(op) {
+            if let Some(ty) = self.decimal_integer_pair(l, r) {
+                return self.check_struct_binop(op, &ty, &ty, span);
+            }
         }
         use BinOp::*;
         // `x in a` dispatches on the container (right operand). A struct that
@@ -12472,6 +12546,14 @@ impl Checker {
                         .map(|s| (*s).to_string())
                         .or_else(|| self.module_aliases.get(tyname).cloned())
                         .unwrap_or_else(|| tyname.clone());
+                    let module_name = if tyname == "Decimal"
+                        && name == "from_float"
+                        && self.sigs.contains_key("__decimal_from_int")
+                    {
+                        "decimal".to_string()
+                    } else {
+                        module_name
+                    };
                     if let Some(ty) =
                         modules::check_builtin_module_call(self, &module_name, name, args, span)
                     {
@@ -13540,6 +13622,11 @@ impl Checker {
                     }
                     let ta = self.infer(&args[0].value);
                     let tb = self.infer(&args[1].value);
+                    let (ta, tb) = if let Some(ty) = self.decimal_integer_pair(&ta, &tb) {
+                        (ty.clone(), ty)
+                    } else {
+                        (ta, tb)
+                    };
                     // A struct left dispatches to its operator dunders (#2270):
                     // `divmod(a, b)` is `a.__divmod__(b)` if defined, otherwise
                     // `(a.__floordiv__(b), a.__mod__(b))` — each component taking
@@ -13649,6 +13736,23 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
+                    if self.is_decimal(&t) {
+                        if let Some(a) = args.get(1) {
+                            let nt = self.infer(&a.value);
+                            if !nt.is_int() && nt != Ty::Unknown {
+                                self.error(
+                                    ErrorCode::ZAP4024,
+                                    format!(
+                                        "round() ndigits must be an integer, got {}",
+                                        nt.display()
+                                    ),
+                                    expr_span(&a.value),
+                                );
+                            }
+                            return t;
+                        }
+                        return Ty::Bigint;
+                    }
                     let numeric_scalar = matches!(t, Ty::Unknown)
                         || matches!(t, Ty::Float64 | Ty::Float32 | Ty::UntypedFloat)
                         || (t.is_int() && !matches!(t, Ty::Bigint));
@@ -14935,12 +15039,16 @@ impl Checker {
                     } else if !matches!(at, Ty::Str | Ty::Char | Ty::Unknown | Ty::Py)
                         && (!at.is_numeric() || matches!(at, Ty::Complex))
                         && !self.is_tier1_enum(&at)
+                        && !self.is_decimal(&at)
                     {
                         self.error(
                             ErrorCode::ZAP4024,
                             format!("int() expects a str or number, found {}", at.display()),
                             expr_span(&args[0].value),
                         );
+                    }
+                    if args.len() == 1 && self.is_decimal(&at) {
+                        return Ty::Bigint;
                     }
                     return Ty::Int64;
                 }
@@ -14959,6 +15067,7 @@ impl Checker {
                         let at = self.infer(&a.value);
                         if !matches!(at, Ty::Str | Ty::Bool | Ty::Unknown | Ty::Py)
                             && (!at.is_numeric() || matches!(at, Ty::Complex))
+                            && !self.is_decimal(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -14985,6 +15094,7 @@ impl Checker {
                             at,
                             Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
                         ) && !at.is_numeric()
+                            && !self.is_decimal(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -16207,6 +16317,17 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
+                            if fname == "Decimal" && info.is_prelude && !self.in_internal_fn {
+                                self.error(
+                                    ErrorCode::ZAP4025,
+                                    "construct Decimal with decimal.Decimal()",
+                                    span,
+                                );
+                                for arg in args {
+                                    self.infer(&arg.value);
+                                }
+                                return Ty::Unknown;
+                            }
                             if info.is_prelude && zapc_syntax::seam::is_sync_type(fname) {
                                 self.error(
                                     ErrorCode::ZAP4025,
@@ -16322,6 +16443,9 @@ impl Checker {
             let bt = self.infer(base);
             if modules::crypto::is_hash(&bt) {
                 return modules::crypto::check_hash_method(self, &bt, name, args, span);
+            }
+            if modules::hmac::is_hmac_evp(&bt) {
+                return modules::hmac::check_hmac_method(self, name, args, span);
             }
             let span = attr_span;
             if modules::random::is_random_instance(&bt) {
@@ -16650,8 +16774,13 @@ impl Checker {
                     let aspan = expr_span(&a.value);
                     match &a.name {
                         Some(n) => {
+                            let n = if name == "quantize" && self.is_decimal(&bt) {
+                                zapc_syntax::seam_sigs::decimal_quantize_keyword(n)
+                            } else {
+                                n
+                            };
                             self.check_keyword_arg(&sig, &key, n, &at, aspan);
-                            keyword_tys.push((n.clone(), at, aspan));
+                            keyword_tys.push((n.to_string(), at, aspan));
                         }
                         None => {
                             if let Some(p) = sig.params.get(pidx + 1) {
@@ -22075,17 +22204,19 @@ def main():
     fn fs_glob_fnmatch_type_check_and_arity() {
         ok(r#"def main():
     bool hit = fs.fnmatch("a.txt", "*.txt")
-    auto ps = fs.glob("/tmp", "**/*.zap")
+    auto ps = fs.glob("**/*.zap", "/tmp")
     str first = ps[0]
     print(first)
     if hit:
         print(len(ps))
 "#);
-        // Both take exactly two arguments (ZAP4025 otherwise).
+        // fnmatch takes exactly two arguments; glob takes one to three
+        // (pattern[, root_dir, include_hidden]) — ZAP4025 otherwise (#2027).
         for bad in [
             "fs.fnmatch(\"a\")",
             "fs.fnmatch(\"a\", \"b\", \"c\")",
-            "fs.glob(\"/tmp\")",
+            "fs.glob()",
+            "fs.glob(\"a\", \"b\", \"c\", \"d\")",
         ] {
             let e = errors(&format!("def main():\n    auto z = {bad}\n"));
             assert!(

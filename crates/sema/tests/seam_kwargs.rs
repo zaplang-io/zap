@@ -1405,7 +1405,8 @@ fn os_arguments_match_user_function_type_diagnostics() {
         ("remove", &["path"]),
         ("rmdir", &["path"]),
         ("listdir", &["path"]),
-        ("path_join", &["a", "b"]),
+        // path_join is variadic now (#2028): positional-only, arg typing is
+        // #1785 — covered by os_path_join_is_variadic instead of this table.
         ("path_exists", &["path"]),
         ("path_basename", &["path"]),
         ("path_dirname", &["path"]),
@@ -3741,9 +3742,9 @@ fn fs_glob_fnmatch_keyword_and_positional() {
     ));
     assert_ok(&prog("    auto hit = fs.fnmatch(\"a.txt\", \"*.txt\")\n"));
     assert_ok(&prog(
-        "    auto ps = fs.glob(root=\"/tmp\", pattern=\"**/*.zap\")\n",
+        "    auto ps = fs.glob(root_dir=\"/tmp\", pattern=\"**/*.zap\")\n",
     ));
-    assert_ok(&prog("    auto ps = fs.glob(\"/tmp\", \"*.zap\")\n"));
+    assert_ok(&prog("    auto ps = fs.glob(\"*.zap\", \"/tmp\")\n"));
     assert_code(
         &prog("    auto hit = fs.fnmatch(name=\"a\", glob=\"*\")\n"),
         "ZAP4023",
@@ -4300,7 +4301,43 @@ fn statistics_too_many_args_rejected() {
 fn decimal_constructor_keyword_binds() {
     assert_ok("import decimal\ndef f():\n    auto a = decimal.Decimal(value=\"1.50\")\n");
     assert_ok("import decimal\ndef f():\n    auto a = decimal.Decimal(value=42)\n");
+    assert_ok("import decimal\ndef f(Decimal x):\n    auto a = decimal.Decimal(value=x)\n");
+    assert_ok("import decimal\ndef f(uint64 x):\n    auto a = decimal.Decimal(value=x)\n");
+    assert_ok("import decimal\ndef f(bigint x):\n    auto a = Decimal.from_float(f=x)\n");
+
     assert_ok("import decimal\ndef f():\n    auto a = decimal.from_float(f=1.25)\n");
+}
+
+#[test]
+fn decimal_method_python_keywords_bind() {
+    assert_ok("import decimal\ndef f(Decimal a, Decimal b):\n    print(a.quantize(rounding=\"ROUND_DOWN\", exp=b), a.compare(other=b), a.copy_sign(other=b))\n");
+    assert_ok("import decimal\ndef f(Decimal a, Decimal b):\n    print(a.quantize(exemplar=b))\n");
+    assert_code(
+        "import decimal\ndef f(Decimal a, Decimal b):\n    print(a.quantize(exem=b))\n",
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn decimal_div_integral_and_extrema_bind_keywords() {
+    assert_ok(
+        "import decimal\ndef f(Decimal a, Decimal b):\n    print(a.div(rounding=\"ROUND_DOWN\", prec=5, other=b))\n    print(a.to_integral(rounding=\"ROUND_UP\"))\n    print(a.min(other=b), a.max(other=b))\n",
+    );
+    for (call, diagnostic) in [
+        ("a.div(b, precision=5)", "ZAP4023"),
+        ("a.to_integral(mode=\"ROUND_UP\")", "ZAP4023"),
+        ("a.min(value=b)", "ZAP4023"),
+        ("a.max(value=b)", "ZAP4023"),
+        ("a.div(b, prec=\"5\")", "ZAP4022"),
+        ("a.to_integral(rounding=1)", "ZAP4022"),
+        ("a.min(other=1)", "ZAP4022"),
+        ("a.max(other=1)", "ZAP4022"),
+    ] {
+        assert_code(
+            &format!("import decimal\ndef f(Decimal a, Decimal b):\n    print({call})\n"),
+            diagnostic,
+        );
+    }
 }
 
 #[test]
@@ -6345,4 +6382,387 @@ fn gzip_file_accepts_structural_streams_and_named_constructor_arguments() {
     ] {
         assert_code(&prog(&format!("    {call}\n")), code);
     }
+}
+
+// ---------------------------------------------------------------------------
+// fs path & pattern layer (epic #2011 PR2: #2025 / #2027 / #2028 / #2029).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn fs_glob_argument_order_and_defaults() {
+    // CPython glob.glob order: pattern, then optional root_dir / include_hidden.
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(\"*.txt\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", \"sub\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(pattern=\"*.txt\", root_dir=\"sub\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", include_hidden=True)\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.glob(root_dir=\"sub\", pattern=\"*.txt\")\n");
+}
+
+#[test]
+fn fs_glob_unknown_keyword_rejected() {
+    assert_code(
+        "import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", recursive=True)\n",
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn fs_glob_wrong_type_keyword_checks() {
+    assert_code(
+        "import fs\ndef f():\n    auto a = fs.glob(\"*.txt\", include_hidden=\"yes\")\n",
+        "ZAP4022",
+    );
+}
+
+#[test]
+fn fs_fnmatch_family_binds() {
+    assert_ok("import fs\ndef f():\n    auto a = fs.fnmatch(name=\"x\", pattern=\"*\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.fnmatchcase(\"x\", \"*\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.translate(pattern=\"*.py\")\n");
+    assert_ok("import fs\ndef f():\n    auto a = fs.escape(pathname=\"a*b\")\n");
+}
+
+#[test]
+fn fs_filter_takes_a_list_and_pattern() {
+    assert_ok(
+        "import fs\ndef f():\n    list[str] names = [\"a.txt\"]\n    auto a = fs.filter(names, \"*.txt\")\n",
+    );
+    assert_code(
+        "import fs\ndef f():\n    auto a = fs.filter(\"a.txt\", \"*.txt\")\n",
+        "ZAP4021",
+    );
+}
+
+#[test]
+fn os_path_join_is_variadic() {
+    assert_ok("import os\ndef f():\n    auto a = os.path_join(\"a\", \"b\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_join(\"a\", \"b\", \"c\", \"d\")\n");
+    assert_code(
+        "import os\ndef f():\n    auto a = os.path_join(\"a\")\n",
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn os_path_realpath_strict_keyword() {
+    assert_ok("import os\ndef f():\n    auto a = os.path_realpath(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_realpath(\"x\", strict=True)\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_realpath(path=\"x\", strict=False)\n");
+}
+
+#[test]
+fn os_path_2029_additions_bind() {
+    assert_ok("import os\ndef f():\n    auto a = os.path_getsize(path=\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_isdir(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_islink(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_lexists(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_getmtime(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_samefile(\"a\", \"b\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_samefile(path1=\"a\", path2=\"b\")\n");
+    assert_ok("import os\ndef f():\n    list[str] ps = [\"a/b\", \"a/c\"]\n    auto a = os.path_commonpath(ps)\n");
+    assert_ok("import os\ndef f():\n    list[str] ps = [\"ab\", \"ac\"]\n    auto a = os.path_commonprefix(ps)\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_expandvars(\"$HOME/x\")\n");
+    assert_ok("import os\ndef f():\n    auto a = os.path_normcase(\"X\")\n");
+    assert_ok("import os\ndef f():\n    auto a, b = os.path_splitdrive(\"x\")\n");
+    assert_ok("import os\ndef f():\n    auto d, r, t = os.path_splitroot(\"/x\")\n");
+}
+
+#[test]
+fn os_path_getmtime_is_float() {
+    // get*time return float64 (sub-second), not the whole-second fs.mtime int.
+    assert_ok("import os\ndef f():\n    float64 t = os.path_getmtime(\"x\")\n");
+}
+
+// ---------------------------------------------------------------------------
+// crypto PR2 (#1947/#1948/#1949/#1950): the hmac and secrets modules, and the
+// new crypto KDF/AEAD functions, with their keyword surface.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hmac_new_and_digest_keyword_binding() {
+    // All positional, Python order (key, msg, digestmod).
+    assert_ok(&prog("    auto h = hmac.new(b\"k\", b\"m\", \"sha256\")\n"));
+    // msg is an interior optional: omit it and name digestmod.
+    assert_ok(&prog(
+        "    auto h = hmac.new(b\"k\", digestmod=\"sha256\")\n",
+    ));
+    // Fully reordered keywords land in the right slots.
+    assert_ok(&prog(
+        "    auto h = hmac.new(digestmod=\"sha256\", key=b\"k\", msg=b\"m\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = hmac.digest(key=b\"k\", msg=b\"m\", digest=\"sha256\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto d = hmac.digest(digest=\"sha256\", key=b\"k\", msg=b\"m\")\n",
+    ));
+}
+
+#[test]
+fn hmac_new_requires_digestmod() {
+    // Omitting digesthmod entirely is rejected (Python requires digestmod).
+    assert_code(&prog("    auto h = hmac.new(b\"k\")\n"), "ZAP4025");
+    assert_code(&prog("    auto h = hmac.new(b\"k\", b\"m\")\n"), "ZAP4025");
+}
+
+#[test]
+fn hmac_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto h = hmac.new(b\"k\", b\"m\", digestmd=\"sha256\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto d = hmac.digest(b\"k\", b\"m\", algo=\"sha256\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn hmac_compare_digest_rejects_mixed_types() {
+    assert_ok(&prog("    auto e = hmac.compare_digest(b\"a\", b\"a\")\n"));
+    assert_ok(&prog("    auto e = hmac.compare_digest(\"a\", \"a\")\n"));
+    // Mixed str / bytes is a TypeError in Python → ZAP4024 here.
+    assert_code(
+        &prog("    auto e = hmac.compare_digest(\"a\", b\"a\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto e = hmac.compare_digest(b\"a\", \"a\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn secrets_keyword_binding_and_optionals() {
+    assert_ok(&prog("    auto t = secrets.token_bytes()\n"));
+    assert_ok(&prog("    auto t = secrets.token_bytes(nbytes=16)\n"));
+    assert_ok(&prog("    auto t = secrets.token_hex()\n"));
+    assert_ok(&prog("    auto t = secrets.token_urlsafe(nbytes=8)\n"));
+    assert_ok(&prog("    auto r = secrets.randbits(k=8)\n"));
+    assert_ok(&prog(
+        "    auto r = secrets.randbelow(exclusive_upper_bound=10)\n",
+    ));
+    assert_ok(&prog("    auto c = secrets.choice(seq=[1, 2, 3])\n"));
+}
+
+#[test]
+fn secrets_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto t = secrets.token_bytes(nbyte=16)\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto r = secrets.randbelow(bound=10)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_scrypt_maxmem_and_hkdf_expand_keywords() {
+    // maxmem is the new trailing optional (#1949).
+    assert_ok(&prog(
+        "    auto k = crypto.scrypt(password=\"pw\", salt=\"s\", n=16384, r=8, p=1, maxmem=0)\n",
+    ));
+    assert_ok(&prog(
+        "    auto k = crypto.scrypt(\"pw\", \"s\", 16384, 8, 1, 64, 268435456)\n",
+    ));
+    // hkdf_expand(hash_name, prk, length, info="").
+    assert_ok(&prog(
+        "    auto k = crypto.hkdf_expand(hash_name=\"sha256\", prk=\"p\", length=32)\n",
+    ));
+    assert_ok(&prog(
+        "    auto k = crypto.hkdf_expand(length=32, hash_name=\"sha256\", prk=\"p\", info=\"ctx\")\n",
+    ));
+}
+
+#[test]
+fn crypto_generate_key_keywords() {
+    assert_ok(&prog(
+        "    auto k = crypto.aesgcm_generate_key(bit_length=128)\n",
+    ));
+    assert_ok(&prog(
+        "    auto k = crypto.chacha20poly1305_generate_key()\n",
+    ));
+    assert_code(
+        &prog("    auto k = crypto.aesgcm_generate_key(bits=128)\n"),
+        "ZAP4023",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// crypto PR3 (#1951, #1952): key management + signature-interop kwargs.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn crypto_pss_salt_length_keyword_and_reorder() {
+    // salt_length binds by name (the new optional 3rd arg), with the module-
+    // constant codes, and reorders ahead of the positional data/pem slots.
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha256_sign(\"pem\", \"d\", salt_length=crypto.PSS_SALT_MAX)\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha384_sign(salt_length=crypto.PSS_SALT_DIGEST, pem_key=\"pem\", data=\"d\")\n",
+    ));
+    // sha224 PSS gained the same optional salt_length.
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha224_sign(\"pem\", \"d\", salt_length=crypto.PSS_SALT_DIGEST)\n",
+    ));
+}
+
+#[test]
+fn crypto_pss_salt_length_omitted_is_two_args() {
+    // Existing 2-argument PSS calls are unchanged (salt_length defaults).
+    assert_ok(&prog(
+        "    auto s = crypto.rsa_pss_sha512_sign(\"pem\", \"d\")\n",
+    ));
+}
+
+#[test]
+fn crypto_pss_salt_length_wrong_type_type_checks() {
+    assert_code(
+        &prog("    auto s = crypto.rsa_pss_sha256_sign(\"pem\", \"d\", salt_length=\"max\")\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn crypto_pss_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto s = crypto.rsa_pss_sha256_sign(\"pem\", \"d\", bogus=1)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_pss_salt_constants_are_ints() {
+    // PSS_SALT_DIGEST / PSS_SALT_MAX are int module constants.
+    assert_ok(&prog(
+        "    int64 a = crypto.PSS_SALT_DIGEST\n    int64 b = crypto.PSS_SALT_MAX\n",
+    ));
+}
+
+#[test]
+fn crypto_load_private_key_password_keyword() {
+    assert_ok(&prog(
+        "    auto k = crypto.load_pem_private_key(\"pem\", password=\"pw\")\n",
+    ));
+    assert_ok(&prog("    auto k = crypto.load_pem_private_key(\"pem\")\n"));
+    assert_ok(&prog(
+        "    auto k = crypto.load_der_private_key(data=\"der\", password=\"pw\")\n",
+    ));
+    // password type-checks (an int is not bytes-like).
+    assert_code(
+        &prog("    auto k = crypto.load_pem_private_key(\"pem\", password=3)\n"),
+        "ZAP4024",
+    );
+}
+
+#[test]
+fn crypto_load_private_key_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto k = crypto.load_pem_private_key(\"pem\", pass=\"pw\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_rsa_generate_bits_keyword_and_omitted() {
+    assert_ok(&prog("    auto k = crypto.rsa_generate(bits=3072)\n"));
+    assert_ok(&prog("    auto k = crypto.rsa_generate()\n"));
+    assert_code(
+        &prog("    auto k = crypto.rsa_generate(bits=\"big\")\n"),
+        "ZAP4024",
+    );
+    assert_code(
+        &prog("    auto k = crypto.rsa_generate(size=2048)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_ec_generate_curve_keyword() {
+    assert_ok(&prog("    auto k = crypto.ec_generate(curve=\"P-256\")\n"));
+    assert_ok(&prog("    auto k = crypto.ec_generate(\"secp256k1\")\n"));
+    assert_code(
+        &prog("    auto k = crypto.ec_generate(name=\"P-256\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_encrypt_pem_private_key_keywords() {
+    assert_ok(&prog(
+        "    auto k = crypto.encrypt_pem_private_key(private_pem=\"pem\", password=\"pw\")\n",
+    ));
+    assert_code(
+        &prog("    auto k = crypto.encrypt_pem_private_key(\"pem\", pw=\"x\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_ecdsa_converter_curve_keyword() {
+    assert_ok(&prog(
+        "    auto d = crypto.ecdsa_rs_to_der(\"rs\", curve=\"P-256\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = crypto.ecdsa_der_to_rs(sig=\"der\", curve=\"secp256k1\")\n",
+    ));
+    assert_code(
+        &prog("    auto d = crypto.ecdsa_rs_to_der(\"rs\", curv=\"P-256\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_new_curve_sign_verify_keywords() {
+    assert_ok(&prog(
+        "    auto s = crypto.secp256k1_sha256_sign(private_pem=\"pem\", msg=\"m\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto v = crypto.secp256k1_sha256_verify(\"pem\", \"m\", sig=\"s\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto s = crypto.ed448_sign(\"pem\", msg=\"m\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto v = crypto.ed448_verify(public_pem=\"pem\", msg=\"m\", sig=\"s\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto v = crypto.rsa_sha1_verify(\"pem\", \"m\", \"s\")\n",
+    ));
+    assert_code(
+        &prog("    auto s = crypto.ed448_sign(\"pem\", message=\"m\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_jwk_export_returns_list_of_bytes() {
+    // rsa_public_numbers -> list[bytes]: an element is indexable as bytes.
+    assert_ok(&prog(
+        "    auto c = crypto.rsa_public_numbers(\"pem\")\n    bytes n = c[0]\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = crypto.ec_public_numbers(pem=\"pem\")\n    bytes x = c[0]\n",
+    ));
+    assert_ok(&prog("    bytes d = crypto.ec_private_value(\"pem\")\n"));
+    assert_code(
+        &prog("    auto c = crypto.rsa_public_numbers(key=\"pem\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn crypto_new_private_builders_keyword() {
+    assert_ok(&prog("    auto k = crypto.p384_private_key_pem(d=\"x\")\n"));
+    assert_ok(&prog("    auto k = crypto.p521_private_key_pem(\"x\")\n"));
+    assert_ok(&prog(
+        "    auto k = crypto.secp256k1_private_key_pem(d=\"x\")\n",
+    ));
+    assert_ok(&prog("    auto k = crypto.ed448_private_key_pem(\"x\")\n"));
+    assert_ok(&prog(
+        "    auto k = crypto.secp256k1_public_key_pem(x=\"x\", y=\"y\")\n",
+    ));
+    assert_ok(&prog("    auto k = crypto.ed448_public_key_pem(x=\"x\")\n"));
 }

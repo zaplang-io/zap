@@ -257,6 +257,23 @@ semaphores, barriers, timers, and typed `threading.local[T]()`. Capture worker
 arguments with `threading.Thread(target=lambda: worker(7))`.
 See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
+### Exact decimal arithmetic
+
+Use the immutable `Decimal` type for base-10 amounts and calculations.
+
+```zap
+import decimal
+
+def main():
+    auto subtotal = decimal.Decimal("19.995")
+    auto total = (subtotal + 2).quantize(exp=decimal.Decimal("0.01"))
+    print(total)  # 22.00
+```
+
+Integers of every width mix exactly with Decimal values. Division uses a
+per-call precision and rounding mode. See the
+[Decimal API and limits](decisions/stdlib/1849-decimal-parity.md).
+
 ### Priority queues
 
 Use `heap[T]` for a min-heap, or pass `cmp="max"` for a max-heap. Tuples order

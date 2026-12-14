@@ -193,10 +193,25 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), p.into(), i.into(), p.into(), p.into()],
         Some(p.into()),
     );
-    // scrypt(password, salt, n, r, p, dklen) -> bytes (RFC 7914, #775).
+    // scrypt(password, salt, n, r, p, dklen, maxmem) -> bytes (RFC 7914, #775;
+    // maxmem added #1949).
     cg.declare_rt(
         "zap_crypto_scrypt",
-        &[p.into(), p.into(), i.into(), i.into(), i.into(), i.into()],
+        &[
+            p.into(),
+            p.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+            i.into(),
+        ],
+        Some(p.into()),
+    );
+    // hkdf_expand(hash_name, prk, length, info) -> bytes (RFC 5869 expand, #1949).
+    cg.declare_rt(
+        "zap_crypto_hkdf_expand",
+        &[p.into(), p.into(), i.into(), p.into()],
         Some(p.into()),
     );
     // AEAD (#772): <alg>_encrypt/_decrypt(key, nonce, data, aad) -> bytes.
@@ -212,6 +227,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
             Some(p.into()),
         );
     }
+    // AEAD key generation (#1950): AESGCM.generate_key(bit_length) -> bytes;
+    // ChaCha20Poly1305.generate_key() -> bytes.
+    cg.declare_rt(
+        "zap_crypto_aesgcm_generate_key",
+        &[i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_chacha20poly1305_generate_key",
+        &[],
+        Some(p.into()),
+    );
     // Secure random / secrets.
     cg.declare_rt("zap_crypto_random_bytes", &[i.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_token_hex", &[i.into()], Some(p.into()));
@@ -228,6 +255,46 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_crypto_hmac_update", &[p.into(), p.into()], None);
     cg.declare_rt("zap_crypto_hmac_hexdigest", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_hmac_digest", &[p.into()], Some(p.into()));
+    // The `hmac` module (#1947): OpenSSL EVP_MAC-backed streaming HMAC with full
+    // digestmod breadth. open(digestmod, key, msg) -> handle; update(h, data);
+    // digest/hexdigest(h); copy(h) -> handle; name(h) -> str; digest_size/
+    // block_size(h) -> int; oneshot(digestmod, key, msg) -> bytes (hmac.digest).
+    cg.declare_rt(
+        "zap_crypto_evp_hmac_open",
+        &[p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_crypto_evp_hmac_update", &[p.into(), p.into()], None);
+    cg.declare_rt("zap_crypto_evp_hmac_digest", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_evp_hmac_hexdigest", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_evp_hmac_copy", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_evp_hmac_name", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_evp_hmac_digest_size",
+        &[p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_evp_hmac_block_size",
+        &[p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_evp_hmac_oneshot",
+        &[p.into(), p.into(), p.into()],
+        Some(p.into()),
+    );
+    // hmac.compare_digest(a, b, is_str) -> i64 (0/1); strict Python compare.
+    cg.declare_rt(
+        "zap_crypto_compare_digest",
+        &[p.into(), p.into(), i.into()],
+        Some(i.into()),
+    );
+    // secrets.randbits(k) -> bigint; secrets.randbelow(n: bigint) -> bigint (#1948).
+    cg.declare_rt("zap_crypto_randbits", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_randbelow_big", &[p.into()], Some(p.into()));
+    // secrets.choice index over any sequence length -> i64 (IndexError on empty).
+    cg.declare_rt("zap_crypto_choice_index", &[i.into()], Some(i.into()));
     // SHA-3 / BLAKE2 one-shot hex (#770), OpenSSL-backed: data -> hex str.
     cg.declare_rt("zap_crypto_sha3_224", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_crypto_sha3_384", &[p.into()], Some(p.into()));
@@ -267,19 +334,21 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         &[p.into(), p.into(), p.into()],
         Some(i.into()),
     );
+    // RSA-PSS signers take a salt-length code (#1952): 0 = PSS_SALT_DIGEST
+    // (the JOSE default), 1 = PSS_SALT_MAX.
     cg.declare_rt(
         "zap_crypto_rsa_pss_sha256_sign",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
         "zap_crypto_rsa_pss_sha384_sign",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
         "zap_crypto_rsa_pss_sha512_sign",
-        &[p.into(), p.into()],
+        &[p.into(), p.into(), i.into()],
         Some(p.into()),
     );
     cg.declare_rt(
@@ -327,5 +396,135 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         "zap_crypto_p521_sha512_verify",
         &[p.into(), p.into(), p.into()],
         Some(i.into()),
+    );
+    // Asymmetric key management + signature interop (#1951, #1952).
+    // Key generation -> private PKCS#8 PEM bytes.
+    cg.declare_rt("zap_crypto_rsa_generate", &[i.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ec_generate", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed25519_generate", &[], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed448_generate", &[], Some(p.into()));
+    // Public-key derivation / normalization -> SPKI PEM bytes.
+    cg.declare_rt("zap_crypto_public_key_pem", &[p.into()], Some(p.into()));
+    // Password / DER key loading -> normalized PEM bytes.
+    cg.declare_rt(
+        "zap_crypto_load_pem_private_key",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_load_der_private_key",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_load_der_public_key",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_encrypt_pem_private_key",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    // JWK-component export -> list[bytes] (ptr) / single bytes.
+    cg.declare_rt("zap_crypto_rsa_public_numbers", &[p.into()], Some(p.into()));
+    cg.declare_rt(
+        "zap_crypto_rsa_private_numbers",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt("zap_crypto_ec_public_numbers", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ec_private_value", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed_public_bytes", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_crypto_ed_private_bytes", &[p.into()], Some(p.into()));
+    // Missing P-384 / P-521 private builders (#1951) + rsa_sha1_verify.
+    cg.declare_rt(
+        "zap_crypto_p384_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_p521_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_sha1_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    // RSA SHA-224 (PKCS#1 v1.5 + PSS) (#1952).
+    cg.declare_rt(
+        "zap_crypto_rsa_sha224_sign",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_sha224_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_pss_sha224_sign",
+        &[p.into(), p.into(), i.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_rsa_pss_sha224_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    // secp256k1 (ES256K) (#1952).
+    cg.declare_rt(
+        "zap_crypto_secp256k1_public_key_pem",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_secp256k1_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_secp256k1_sha256_sign",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_secp256k1_sha256_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    // Ed448 (#1952).
+    cg.declare_rt(
+        "zap_crypto_ed448_sign",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ed448_verify",
+        &[p.into(), p.into(), p.into()],
+        Some(i.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ed448_public_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ed448_private_key_pem",
+        &[p.into()],
+        Some(p.into()),
+    );
+    // ECDSA r||s <-> DER conversion helpers (#1952).
+    cg.declare_rt(
+        "zap_crypto_ecdsa_rs_to_der",
+        &[p.into(), p.into()],
+        Some(p.into()),
+    );
+    cg.declare_rt(
+        "zap_crypto_ecdsa_der_to_rs",
+        &[p.into(), p.into()],
+        Some(p.into()),
     );
 }

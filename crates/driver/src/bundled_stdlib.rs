@@ -24,6 +24,7 @@ pub fn bundled_source(name: &str) -> Option<&'static str> {
         "serde" => Some(include_str!("../stdlib_zap/serde.zap")),
         "buildkit" => Some(include_str!("../stdlib_zap/buildkit.zap")),
         "queue" => Some(include_str!("../stdlib_zap/queue.zap")),
+        "pathlib" => Some(include_str!("../stdlib_zap/pathlib.zap")),
         _ => None,
     }
 }
@@ -70,6 +71,17 @@ mod tests {
         let src = bundled_source("buildkit").expect("buildkit source embedded");
         assert!(src.contains("struct BuildCtx:"));
         assert!(src.contains("def probe_pkg_config(self, str name) -> ProbeResult:"));
+    }
+
+    #[test]
+    fn pathlib_is_a_nonempty_bundled_module() {
+        // `pathlib` (zaplang-io/zap#2030 / #2032): the PurePath object path type
+        // plus its `Path` / `cwd` / `home` constructors.
+        assert!(is_bundled("pathlib"));
+        let src = bundled_source("pathlib").expect("pathlib source embedded");
+        assert!(src.contains("value struct PurePath:"));
+        assert!(src.contains("def Path(str s) -> PurePath:"));
+        assert!(src.contains("def __truediv__(self, str other) -> PurePath:"));
     }
 
     #[test]
