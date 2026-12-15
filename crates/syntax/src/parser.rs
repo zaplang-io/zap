@@ -2345,22 +2345,52 @@ struct Fraction:
         return self.den
 
     def to_float(self) -> float64:
-        return float(self.num) / float(self.den)
+        # Locate the exponent of the exact quotient. Clamp to the normal
+        # exponent floor so subnormals use the fixed quantum 2**-1074.
+        if self.num == bigint(0):
+            return 0.0
+        bigint n = self.num
+        bool negative = n < bigint(0)
+        if negative:
+            n = -n
+        if n >= self.den * __frac_pow2(1024):
+            raise OverflowError(\"fractions: quotient exceeds float64 range\")
+        int64 low = -1022
+        int64 high = 1024
+        while high - low > 1:
+            int64 mid = (low + high) // 2
+            bool at_least = False
+            if mid < 0:
+                at_least = n * __frac_pow2(-mid) >= self.den
+            else:
+                at_least = n >= self.den * __frac_pow2(mid)
+            if at_least:
+                low = mid
+            else:
+                high = mid
+        int64 shift = 52 - low
+        bigint d = self.den
+        if shift >= 0:
+            n = n * __frac_pow2(shift)
+        else:
+            d = d * __frac_pow2(-shift)
+        bigint significand = __frac_round_ratio(n, d)
+        if low == 1023 and significand == bigint(9007199254740992):
+            raise OverflowError(\"fractions: rounded quotient exceeds float64 range\")
+        float64 rounded = math.ldexp(float(significand), -shift)
+        if negative:
+            return -rounded
+        return rounded
 
     def limit_denominator(self, int64 max_denominator=1000000) -> Fraction:
-        # Closest fraction to self with denominator at most `max_denominator`,
-        # via the continued-fraction convergents (CPython's algorithm). Work on
-        # the magnitude so `//` only ever sees non-negative operands, then
-        # reapply the sign.
+        # Use signed floor quotients so a half-way tie between integers
+        # selects the smaller integer, including on the negative side.
         if max_denominator < 1:
             raise ValueError(\"fractions: max_denominator must be at least 1\")
         bigint maxd = bigint(max_denominator)
         if self.den <= maxd:
             return self
-        bool neg = self.num < bigint(0)
         bigint n = self.num
-        if neg:
-            n = bigint(0) - n
         bigint d = self.den
         bigint p0 = bigint(0)
         bigint q0 = bigint(1)
@@ -2383,17 +2413,11 @@ struct Fraction:
         bigint k = (maxd - q0) // q1
         Fraction bound1 = __frac_make(p0 + k * p1, q0 + k * q1)
         Fraction bound2 = __frac_make(p1, q1)
-        Fraction target = self
-        if neg:
-            target = Fraction(num=bigint(0) - self.num, den=self.den)
-        Fraction diff1 = __frac_abs(bound1.__sub__(target))
-        Fraction diff2 = __frac_abs(bound2.__sub__(target))
-        Fraction chosen = bound1
-        if diff2.__cmp__(diff1) <= 0:
-            chosen = bound2
-        if neg:
-            return Fraction(num=bigint(0) - chosen.num, den=chosen.den)
-        return chosen
+        Fraction diff1 = __frac_abs(bound1 - self)
+        Fraction diff2 = __frac_abs(bound2 - self)
+        if diff2 <= diff1:
+            return bound2
+        return bound1
 
     def __str__(self) -> str:
         if self.den == bigint(1):
@@ -2419,6 +2443,20 @@ def __frac_abs(Fraction f) -> Fraction:
     if f.num < bigint(0):
         return Fraction(num=bigint(0) - f.num, den=f.den)
     return f
+
+
+def __frac_pow2(int64 k) -> bigint:
+    return bigint(2) ** bigint(k)
+
+
+def __frac_round_ratio(bigint n, bigint d) -> bigint:
+    # Round to the nearest integer. A positive denominator means floor
+    # division leaves a positive remainder even for a negative numerator.
+    bigint q = n // d
+    bigint twice = bigint(2) * (n - q * d)
+    if twice > d or (twice == d and q % bigint(2) != bigint(0)):
+        return q + bigint(1)
+    return q
 
 
 def __frac_pow10(int64 k) -> bigint:

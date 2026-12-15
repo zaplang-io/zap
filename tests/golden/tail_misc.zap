@@ -6,6 +6,7 @@ import bisect
 import crypto
 import decimal
 import fractions
+import math
 import random
 
 # === case: assert_catch ===
@@ -270,7 +271,60 @@ def c5_ordering():
     auto tagged_heap = heap[FractionPriority](tagged)
     assert tagged_heap.pop().priority == 1
 
+def c5_closest():
+    assert fractions.Fraction(-1, 2).limit_denominator(1) == fractions.Fraction(-1)
+    assert fractions.Fraction(-3, 2).limit_denominator(1) == fractions.Fraction(-2)
+    assert fractions.Fraction(1, 2).limit_denominator(1) == fractions.Fraction(0)
+    for n in range(-7, 8):
+        for d in range(1, 8):
+            auto target = fractions.Fraction(n, d)
+            for bound in range(1, 5):
+                auto best = fractions.Fraction(n // d)
+                auto distance = c5_distance(best, target)
+                for q in range(1, bound + 1):
+                    int64 floor = n * q // d
+                    for p in range(floor, floor + 2):
+                        auto candidate = fractions.Fraction(p, q)
+                        auto delta = c5_distance(candidate, target)
+                        if delta < distance or delta == distance and (candidate.denominator() < best.denominator() or candidate.denominator() == best.denominator() and candidate < best):
+                            best = candidate
+                            distance = delta
+                assert target.limit_denominator(bound) == best
+    for cap in [0, -1]:
+        try:
+            auto value = fractions.Fraction(1, 2).limit_denominator(cap)
+            assert False
+        except ValueError:
+            pass
+
+def c5_distance(Fraction left, Fraction right) -> Fraction:
+    if left < right:
+        return right - left
+    return left - right
+
+def c5_float_rounding():
+    auto one = fractions.Fraction(1)
+    auto big = fractions.Fraction("1e400")
+    assert ((big + one) / big).to_float() == 1.0
+    assert fractions.Fraction(12345678901234567, 100).to_float() == 123456789012345.67
+    assert fractions.Fraction("9007199254740993/9007199254740992").to_float() == 1.0
+    assert fractions.Fraction("9007199254740995/9007199254740992").to_float() == 1.0000000000000004
+    auto smallest = fractions.Fraction("5e-324")
+    assert smallest.to_float() == 5e-324
+    auto tiny = fractions.Fraction("1e-400")
+    assert tiny.to_float() == 0.0
+    assert math.copysign(1.0, (-tiny).to_float()) == -1.0
+    assert fractions.Fraction("1.7976931348623157e308").to_float() == math.ldexp(9007199254740991.0, 971)
+    for out_of_range in [big, -big, fractions.Fraction("1.7976931348623159e308")]:
+        try:
+            auto value = out_of_range.to_float()
+            assert False
+        except OverflowError:
+            pass
+
 def c5_main():
+    c5_closest()
+    c5_float_rounding()
     c5_ordering()
     c5_parse()
     c5_truth_and_hash()
