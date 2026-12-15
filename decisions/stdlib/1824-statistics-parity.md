@@ -61,7 +61,9 @@ Geometric and harmonic means accept zero and reject negative data. Zap
 continues validating harmonic-mean input after seeing zero, so a subsequent
 negative value still raises. Geometric mean returns NaN for a sample
 containing both zero and positive infinity. NaN propagates through the means
-except when a zero contributes the harmonic-mean result. Mode counting
+except when a zero contributes the harmonic-mean result. A harmonic mean
+whose reciprocals all vanish — every value infinite — raises
+`StatisticsError` rather than matching CPython's result. Mode counting
 treats each NaN occurrence as distinct. Signed zeros count together and the
 first selected element retains its sign.
 
