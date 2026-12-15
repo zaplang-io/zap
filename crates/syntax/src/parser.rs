@@ -1976,8 +1976,7 @@ def __decimal_parse(str raw) -> Decimal:
 
 def __dec_parse(str raw, int64 min_exp) -> Decimal:
     # Python whitespace is recognized only at the original input boundary.
-    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
-    str s = raw.strip(whitespace).replace(\"_\", \"\")
+    str s = __strip_numeric_whitespace(raw).replace(\"_\", \"\")
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"decimal: empty string\")
@@ -2037,6 +2036,8 @@ def __dec_parse(str raw, int64 min_exp) -> Decimal:
             if expv > (0 - min_exp + frac) // 10:
                 raise ValueError(\"decimal: input exponent outside the supported range\")
             expv = expv * 10 + int(c)
+            if expv > 10000:
+                raise ValueError(\"fractions: decimal exponent exceeds 10000\")
             edig = True
             k = k + 1
         if not edig:
@@ -2414,13 +2415,7 @@ def __frac_abs(Fraction f) -> Fraction:
 
 
 def __frac_pow10(int64 k) -> bigint:
-    bigint r = bigint(1)
-    bigint ten = bigint(10)
-    int64 i = 0
-    while i < k:
-        r = r * ten
-        i = i + 1
-    return r
+    return bigint(10) ** bigint(k)
 
 
 def __frac_make(bigint n, bigint d) -> Fraction:
@@ -2448,6 +2443,11 @@ def __fraction_from_int(int64 i) -> Fraction:
 
 def __fraction_from_pair(int64 n, int64 d) -> Fraction:
     return __frac_make(bigint(n), bigint(d))
+
+
+def __strip_numeric_whitespace(str raw) -> str:
+    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
+    return raw.strip(whitespace)
 
 
 def __frac_parse_int(str s) -> bigint:
@@ -2531,6 +2531,8 @@ def __frac_parse_decimal(str s) -> Fraction:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
+    if frac > expv + 10000:
+        raise ValueError(\"fractions: decimal scale exceeds 10000\")
     int64 e = expv - frac
     if e >= 0:
         return __frac_make(coeff * __frac_pow10(e), bigint(1))
@@ -2538,19 +2540,18 @@ def __frac_parse_decimal(str s) -> Fraction:
 
 
 def __fraction_parse(str raw) -> Fraction:
-    # Strip surrounding ASCII whitespace.
-    int64 n0 = len(raw)
-    int64 i = 0
-    while i < n0 and (raw[i:i + 1] == \" \" or raw[i:i + 1] == \"\\t\"):
-        i = i + 1
-    int64 j = n0
-    while j > i and (raw[j - 1:j] == \" \" or raw[j - 1:j] == \"\\t\"):
-        j = j - 1
-    str s = raw[i:j]
+    str s = __strip_numeric_whitespace(raw)
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"fractions: empty string\")
-    # A ratio `num/den` (both plain signed integers), or a decimal literal.
+    # A separator is legal only between two digits, in every component.
+    for i in range(m):
+        if s[i:i + 1] == \"_\":
+            if i == 0 or i + 1 == m or not s[i - 1:i].isdigit() or not s[i + 1:i + 2].isdigit():
+                raise ValueError(\"fractions: underscore must separate digits\")
+    s = s.replace(\"_\", \"\")
+    m = len(s)
+    # A ratio `num/den` or a decimal literal.
     int64 slash = 0 - 1
     int64 p = 0
     while p < m:
@@ -2559,12 +2560,12 @@ def __fraction_parse(str raw) -> Fraction:
             break
         p = p + 1
     if slash >= 0:
-        str dens = s[slash + 1:m]
+        str dens = __strip_numeric_whitespace(s[slash + 1:m])
         # Like CPython: a sign is allowed only on the numerator; the
         # denominator of a `num/den` ratio is unsigned.
         if len(dens) > 0 and (dens[0:1] == \"+\" or dens[0:1] == \"-\"):
             raise ValueError(\"fractions: signed denominator in ratio literal\")
-        bigint pn = __frac_parse_int(s[0:slash])
+        bigint pn = __frac_parse_int(__strip_numeric_whitespace(s[0:slash]))
         bigint pd = __frac_parse_int(dens)
         return __frac_make(pn, pd)
     return __frac_parse_decimal(s)

@@ -620,6 +620,10 @@ places:
   rejects a float argument (`ZAP4024`) and steers to the `str` form, so
   `Fraction("0.1")` is exactly `1/10` — the value the author meant. There is no
   `from_float` classmethod; a decimal `str` is the exact path.
+- Fraction text accepts ASCII digits, Unicode boundary whitespace, whitespace
+  around the slash and single underscores between digits. CPython also accepts
+  Unicode decimal digits. Zap raises `ValueError` when the written exponent or
+  effective decimal scale lies outside `[-10000, 10000]`.
 - **A signed denominator in a ratio literal is rejected.** Like CPython's own
   grammar (the numerator may carry a sign, the denominator is digits only),
   `Fraction("1/-2")` raises `ValueError`; write `Fraction("-1/2")`.

@@ -180,7 +180,21 @@ def c4_main():
 # (mix via Fraction(k)); a signed denominator in a ratio literal is rejected
 # (like CPython).
 
+def c5_parse():
+    assert fractions.Fraction("\u00a0\r-1_000 \t/ 4_0\n\u3000") == fractions.Fraction(-25)
+    assert fractions.Fraction("+1_2.3_4E-0_2") == fractions.Fraction(617, 5000)
+    assert fractions.Fraction(".5") == fractions.Fraction(1, 2)
+    assert fractions.Fraction("12.") == fractions.Fraction(12)
+    assert fractions.Fraction("1e+10000") * fractions.Fraction("1e-10000") == fractions.Fraction(1)
+    for text in ["", " ", ".", "+", "e1", "1e", "1e+", "1e2e3", "1e+_2", "1e18446744073709551616", "1e18446744073709551617", "1e9223372036854775808", "1e10001", "1e-10001", ".1e-10000", "1e-9223372036854775808", "_1", "1_", "1__0", "1_.2", "1._2", "1_ / 2", "1/_2", "1 2", "1/ +2", "1/ -2", "1//2", "1/2/3", "/2", "1/", "１/２"]:
+        try:
+            auto parsed = fractions.Fraction(text)
+            assert False, "invalid Fraction text was accepted"
+        except ValueError:
+            pass
+
 def c5_main():
+    c5_parse()
     # --- auto-reduction to lowest terms ---
     print("reduce", str(fractions.Fraction(2, 4)), str(fractions.Fraction(100, 25)))
 
