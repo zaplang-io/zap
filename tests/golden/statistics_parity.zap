@@ -218,8 +218,43 @@ def statistics_errors_and_edges():
         pass
 
 
+def extreme_values():
+    assert statistics.mean([math.inf, 1.0]) == math.inf
+    assert statistics.mean([-math.inf, 1.0]) == -math.inf
+    assert math.isnan(statistics.mean([math.inf, -math.inf]))
+    assert math.isnan(statistics.mean([math.nan, 5.0]))
+    assert statistics.mean([1e308, 1e308]) == 1e308
+    assert statistics.mean([1e308, 3.0, -1e308]) == 1.0
+    assert statistics.geometric_mean([math.inf, 1.0]) == math.inf
+    assert math.isnan(statistics.geometric_mean([0.0, math.inf]))
+    assert statistics.harmonic_mean([1e-320, 1.0]) == 0.0
+    assert statistics.harmonic_mean([1e-320]) == 1e-320
+    assert statistics.harmonic_mean([math.inf, 1.0]) == 2.0
+    assert statistics.variance([math.inf, 1.0]) == math.inf
+    assert statistics.pvariance([-math.inf, 1.0]) == -math.inf
+    assert math.isnan(statistics.stdev([math.nan, 1.0]))
+    assert statistics.pstdev([-math.inf, 1.0]) == math.inf
+    assert statistics.stdev([1e200, -1e200]) == 1.414213562373095e200
+    assert statistics.pstdev([1e200, -1e200]) == 1e200
+    assert statistics.stdev([1e-200, 2e-200]) == 7.071067811865475e-201
+    assert statistics.pstdev([1e-200, 2e-200]) == 5e-201
+    assert math.isclose(statistics.correlation([1e100, 2e100, 3e100], [1e100, 2e100, 3e100]), 1.0)
+    assert math.isclose(statistics.correlation([1e-100, 2e-100, 3e-100], [3e-100, 2e-100, 1e-100]), -1.0)
+    try:
+        print(statistics.variance([1e200, -1e200]))
+        assert False
+    except OverflowError:
+        pass
+    try:
+        print(statistics.pvariance([1e200, -1e200]))
+        assert False
+    except OverflowError:
+        pass
+
+
 def main():
     supplied_centres()
+    extreme_values()
     mode_counts()
     selection_types()
     statistics_errors_and_edges()
