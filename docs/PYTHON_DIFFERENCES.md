@@ -333,8 +333,24 @@ preserve the element type. Strings iterate as `char` values. The module
 accepts Zap's historical `xs=` and `ys=` keywords as aliases. Zap validates
 every harmonic-mean input for negatives, including values after a zero.
 Variance preserves non-finite inputs as in CPython, while standard deviation
-propagates NaN and uses positive infinity for infinite spread. The regression
-result remains an unpackable two-element tuple.
+propagates NaN and uses positive infinity for infinite spread.
+
+`Fraction` and `Decimal` data keep their type through `mean`, `median`,
+`median_low`, `median_high`, `variance`, `pvariance`, `mode`, `multimode` and
+`harmonic_mean`; `fmean` and `geometric_mean` convert to `float64`. As in
+CPython, `stdev`/`pstdev` over `Fraction` return `float64`. `median_grouped`,
+weighted `fmean`/`harmonic_mean` and ranked `correlation` match CPython.
+`linear_regression` returns a `LinearRegression` value with `.slope` /
+`.intercept` that still unpacks as `(slope, intercept)` — a named value struct
+destructures by declared field order.
+
+`NormalDist` matches CPython's members and operator forms. Zap spells its class
+method `NormalDist.from_samples(data)` rather than
+`statistics.NormalDist.from_samples(data)`. `NormalDist.samples(seed=...)` and
+`kde_random(seed=...)` are deterministic within Zap but do not reproduce
+CPython's random stream (D-0056). `NormalDist`'s `cdf` / `pdf` / `inv_cdf` /
+`overlap` / `quantiles` and `kde` call the platform `libm`, so their last-bit
+results can differ across platforms (the goldens use `math.isclose`).
 See the [statistics decision](../decisions/stdlib/1824-statistics-parity.md).
 
 

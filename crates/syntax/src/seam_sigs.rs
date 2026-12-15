@@ -1171,10 +1171,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // ---- statistics (#980, D-0243): descriptive stats over a scalar list ----
     // Means + order statistics take one list; the iterable arg is named `data`.
     ("statistics", "mean", &["data"]),
-    ("statistics", "fmean", &["data"]),
+    // `fmean` / `harmonic_mean` take an optional trailing `weights` list (#1828).
+    ("statistics", "fmean", &["data", "weights"]),
     ("statistics", "geometric_mean", &["data"]),
-    ("statistics", "harmonic_mean", &["data"]),
+    ("statistics", "harmonic_mean", &["data", "weights"]),
     ("statistics", "median", &["data"]),
+    // `median_grouped(data, interval=1.0)` (#1828); `interval` is trailing.
+    ("statistics", "median_grouped", &["data", "interval"]),
     ("statistics", "median_low", &["data"]),
     ("statistics", "median_high", &["data"]),
     ("statistics", "mode", &["data"]),
@@ -1191,12 +1194,20 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("statistics", "quantiles", &["data", "n", "method"]),
     // Two-list relationships; `proportional` is a trailing optional.
     ("statistics", "covariance", &["x", "y"]),
-    ("statistics", "correlation", &["x", "y"]),
+    // `correlation(x, y, *, method='linear')` (#1828); `method` is trailing.
+    ("statistics", "correlation", &["x", "y", "method"]),
     (
         "statistics",
         "linear_regression",
         &["x", "y", "proportional"],
     ),
+    // NormalDist / kde / kde_random (#1829/#1830). `mu` carries a SeamDefault
+    // below (it precedes `sigma`); `kernel` carries one in `kde`/`kde_random`
+    // (it precedes `cumulative`/`seed`). The other optionals are trailing and
+    // filled in lowering.
+    ("statistics", "NormalDist", &["mu", "sigma"]),
+    ("statistics", "kde", &["data", "h", "kernel", "cumulative"]),
+    ("statistics", "kde_random", &["data", "h", "kernel", "seed"]),
     // ---- Decimal constructors (#981, #1856) ----
     // Omitting value constructs zero. Both names bind keywords; the
     // Decimal.from_float associated spelling uses this same seam.
@@ -2029,6 +2040,39 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
         "quantiles",
         "method",
         SeamDefault::Str("exclusive"),
+    ),
+    // NormalDist(mu=0.0, sigma=1.0): `mu` precedes `sigma`, so it defaults when a
+    // caller supplies only `sigma=` (#1829). `sigma` is trailing (lowering).
+    ("statistics", "NormalDist", "mu", SeamDefault::Float("0.0")),
+    (
+        "statistics",
+        "NormalDist",
+        "sigma",
+        SeamDefault::Float("1.0"),
+    ),
+    // kde / kde_random `kernel` precedes `cumulative` / `seed`, so it defaults
+    // for a `cumulative=`- / `seed=`-only call (#1830). The trailing optionals
+    // are filled in lowering.
+    ("statistics", "kde", "kernel", SeamDefault::Str("normal")),
+    (
+        "statistics",
+        "kde_random",
+        "kernel",
+        SeamDefault::Str("normal"),
+    ),
+    // median_grouped's trailing `interval` (listed for symmetry; lowering fills).
+    (
+        "statistics",
+        "median_grouped",
+        "interval",
+        SeamDefault::Float("1.0"),
+    ),
+    // correlation's trailing `method` (listed for symmetry; lowering fills).
+    (
+        "statistics",
+        "correlation",
+        "method",
+        SeamDefault::Str("linear"),
     ),
     // `process.run(cmd, env={}, cwd="", timeout=0.0, input="",
     // capture_output=True, merge_stderr=False)` and its `check_run` / `run_shell`

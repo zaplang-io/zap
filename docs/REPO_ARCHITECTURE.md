@@ -175,8 +175,16 @@ The `statistics` front end checks types in the sema facet and lowers supported
 iterables through the ordinary iteration protocol. Native kernels use list
 words and the shared stable sorting helpers. The exact byte-width-independent
 arithmetic lives in [the statistics runtime](../crates/codegen/src/runtime/statistics_exact.inc.c).
-The C tests exercise native kernels and the merged `tail_numerics` fixture covers
-the compiler and exception unwinder end to end.
+The epic-finish surface — `Fraction`/`Decimal` reductions (#1827), the weighted
+/ grouped / ranked APIs (#1828), `NormalDist` (#1829) and `kde` / `kde_random`
+(#1830) — is pure Zap in
+[`stats_prelude.zap`](../crates/syntax/src/stats_prelude.zap), gated into the
+prelude by a `statistics` needle and bound by the seam; the seam widens numeric
+inputs with the runtime `zap_stats_f64_list` helper and dispatches Fraction /
+Decimal element types to the exact helpers. The named `LinearRegression`
+regression result relies on a value struct destructuring by declared field
+order. The C tests exercise native kernels and the merged `tail_numerics`
+fixture covers the compiler and exception unwinder end to end.
 
 [The system runtime fragment](../crates/codegen/src/runtime/os_fs.inc.c)
 validates length-prefixed strings before passing them to native APIs and

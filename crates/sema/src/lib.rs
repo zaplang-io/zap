@@ -9141,6 +9141,19 @@ impl Checker {
             }
             BindTarget::Tuple(elems, tspan) => match ty {
                 Ty::Tuple(ts) => self.bind_tuple(elems, ts, is_decl, *tspan),
+                // A named struct destructures by its declared field order
+                // (#1828): this is how `statistics.linear_regression(...)`'s
+                // `LinearRegression` result stays unpackable as `(slope,
+                // intercept)` while also offering `.slope` / `.intercept`. It
+                // generalizes to any struct whose fields are named here.
+                Ty::Named(name) if self.structs.contains_key(name) => {
+                    let field_tys: Vec<Ty> = self.structs[name]
+                        .fields
+                        .iter()
+                        .map(|f| f.ty.clone())
+                        .collect();
+                    self.bind_tuple(elems, &field_tys, is_decl, *tspan);
+                }
                 Ty::Unknown => {
                     // The value type is unknown (e.g. a Python handle): bind every
                     // leaf loosely rather than cascading errors.

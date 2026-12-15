@@ -939,11 +939,16 @@ jobs:
             crates/codegen/tests/zapheap_test.c -o zapheap_test.exe
           ./zapheap_test.exe
 
+      # Compile at -O0, like the PocketFFT and Decimal contracts above: this
+      # harness also raises its expected errors via longjmp (EXPECT_ERROR), so it
+      # hits the same MinGW GCC optimizer/unwind-info bug on Windows x64 (segfault
+      # under -O1/-O2). Do NOT raise the optimization level here — see
+      # zaplang-io/zap#2383.
       - name: Run the statistics runtime contract
         shell: msys2 {0}
         run: |
           set -eux
-          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+          gcc -std=c11 -O0 -Wall -Wextra -Werror \
             crates/codegen/tests/zapstatistics_test.c -lm -o zapstatistics_test.exe
           ./zapstatistics_test.exe
 

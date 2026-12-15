@@ -1,4 +1,4 @@
-# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 23 cases,
+# Merged golden fixtures (zaplang-io/zap#2206 Tier 3): 24 cases,
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
@@ -2106,6 +2106,182 @@ def c22_main():
     print(mn // neg1)  # -2147483648  (INT32_MIN // -1 wraps to INT32_MIN)
     print(mn % neg1)  # 0
 
+# === case: statistics_parity_finish ===
+# Golden fixture: the statistics epic finish (#1824) — Fraction/Decimal inputs
+# (#1827), median_grouped / weighted means / ranked correlation / the named
+# LinearRegression result (#1828), NormalDist (#1829) and kde / kde_random
+# (#1830). Transcendental results use math.isclose against CPython 3.13.3 values
+# (libm differs across platforms); exact Fraction/Decimal results print directly.
+def c23_main():
+    # --- NormalDist (#1829) ---
+    auto nd = statistics.NormalDist(mu=100.0, sigma=15.0)
+    if math.isclose(nd.cdf(130.0), 0.9772498680518208):
+        print("nd_cdf_ok")
+    if math.isclose(nd.inv_cdf(0.99), 134.8952181106126):
+        print("nd_invcdf_ok")
+    if math.isclose(nd.pdf(100.0), 0.02659615202676218):
+        print("nd_pdf_ok")
+    print("nd_zscore", nd.zscore(130.0))
+    if math.isclose(nd.overlap(statistics.NormalDist(110.0, 15.0)), 0.7388826803635273):
+        print("nd_overlap_ok")
+    auto q = nd.quantiles(4)
+    if math.isclose(q[0], 89.88265374705878) and math.isclose(q[1], 100.0) and math.isclose(q[2], 110.11734625294122):
+        print("nd_quantiles_ok")
+    print(nd * 2.0 + 10.0)
+    print("nd_eq", nd == statistics.NormalDist(100.0, 15.0))
+    print("nd_variance", nd.variance())
+    auto fs = NormalDist.from_samples([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0])
+    if math.isclose(fs.mean(), 5.0):
+        print("nd_from_samples_ok")
+    auto smp1 = nd.samples(3, seed=42)
+    auto smp2 = nd.samples(3, seed=42)
+    print("nd_samples", len(smp1), smp1[0] == smp2[0])
+    try:
+        auto e0 = statistics.NormalDist(mu=0.0, sigma=-1.0)
+        print(e0)
+    except StatisticsError:
+        print("nd_neg_sigma")
+    try:
+        print(statistics.NormalDist(0.0, 0.0).cdf(1.0))
+    except StatisticsError:
+        print("nd_zero_sigma_cdf")
+    try:
+        print(nd.inv_cdf(1.0))
+    except StatisticsError:
+        print("nd_invcdf_oob")
+
+    # --- kde / kde_random (#1830): density across every kernel ---
+    auto data = [-2.1, -1.3, -0.4, 1.9, 5.1, 6.2]
+    if math.isclose(statistics.kde(data, h=1.5)(2.5), 0.06193585517784234):
+        print("kde_normal_ok")
+    if math.isclose(statistics.kde(data, 1.5, "logistic")(2.5), 0.0734509929267654):
+        print("kde_logistic_ok")
+    if math.isclose(statistics.kde(data, 1.5, "sigmoid")(2.5), 0.06968727577259677):
+        print("kde_sigmoid_ok")
+    if math.isclose(statistics.kde(data, 1.5, "rectangular")(2.5), 0.05555555555555555):
+        print("kde_rectangular_ok")
+    if math.isclose(statistics.kde(data, 1.5, "triangular")(2.5), 0.06666666666666665):
+        print("kde_triangular_ok")
+    if math.isclose(statistics.kde(data, 1.5, "parabolic")(2.5), 0.07):
+        print("kde_parabolic_ok")
+    if math.isclose(statistics.kde(data, 1.5, "quartic")(2.5), 0.07349999999999998):
+        print("kde_quartic_ok")
+    if math.isclose(statistics.kde(data, 1.5, "triweight")(2.5), 0.07202999999999998):
+        print("kde_triweight_ok")
+    if math.isclose(statistics.kde(data, 1.5, "cosine")(2.5), 0.07060005128215638):
+        print("kde_cosine_ok")
+    if math.isclose(statistics.kde(data, 1.5, "normal", cumulative=True)(2.5), 0.611738296051886):
+        print("kde_cdf_normal_ok")
+    if math.isclose(statistics.kde(data, 1.5, "cosine", cumulative=True)(2.5), 0.6323154376910395):
+        print("kde_cdf_cosine_ok")
+    auto d1 = statistics.kde_random(data, 1.5, "normal", seed=8675309)
+    auto d2 = statistics.kde_random(data, 1.5, "normal", seed=8675309)
+    print("kde_random_det", d1() == d2())
+    list[float64] edata = []
+    try:
+        print(statistics.kde(edata, 1.5)(0.0))
+    except StatisticsError:
+        print("kde_empty")
+    try:
+        print(statistics.kde(data, 0.0)(0.0))
+    except StatisticsError:
+        print("kde_badh")
+    try:
+        print(statistics.kde(data, 1.5, "bogus")(0.0))
+    except StatisticsError:
+        print("kde_badkernel")
+
+    # --- median_grouped / weighted means / ranked correlation / regression (#1828) ---
+    if math.isclose(statistics.median_grouped([1, 2, 2, 3, 4, 4, 4, 4, 4, 5], interval=1.0), 3.7):
+        print("median_grouped_ok")
+    if math.isclose(statistics.fmean([85.0, 92.0, 83.0, 91.0], weights=[0.2, 0.2, 0.3, 0.3]), 87.6):
+        print("fmean_weighted_ok")
+    if math.isclose(statistics.harmonic_mean([40.0, 60.0], weights=[5.0, 30.0]), 56.0):
+        print("hmean_weighted_ok")
+    if math.isclose(statistics.correlation([1.0, 2.0, 3.0, 4.0, 5.0], [1.0, 4.0, 9.0, 16.0, 100.0], method="ranked"), 1.0):
+        print("corr_ranked_ok")
+    if math.isclose(statistics.correlation([1.0, 2.0, 2.0, 3.0], [10.0, 20.0, 20.0, 40.0], method="ranked"), 1.0):
+        print("corr_ranked_tie_ok")
+    auto fit = statistics.linear_regression([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])
+    print("linreg", fit.slope, fit.intercept)
+    auto sl, ic = fit
+    print("linreg_unpack", sl, ic)
+    try:
+        print(statistics.median_grouped(edata))
+    except StatisticsError:
+        print("mg_empty")
+    try:
+        print(statistics.fmean([1.0, 2.0], weights=[1.0]))
+    except ValueError:
+        print("fmean_wlen")
+    try:
+        print(statistics.harmonic_mean([1.0, -2.0], weights=[1.0, 1.0]))
+    except StatisticsError:
+        print("hmean_neg")
+    try:
+        print(statistics.correlation([1.0, 2.0], [1.0, 2.0], method="bogus"))
+    except ValueError:
+        print("corr_badmethod")
+
+    # --- Fraction inputs: exact rational results (#1827) ---
+    auto fr = [
+        fractions.Fraction(3, 7),
+        fractions.Fraction(1, 21),
+        fractions.Fraction(5, 3),
+        fractions.Fraction(1, 3),
+    ]
+    print("frac_mean", statistics.mean(fr))
+    print("frac_pvar", statistics.pvariance(fr))
+    print(
+        "frac_var",
+        statistics.variance(
+            [
+                fractions.Fraction(1, 6),
+                fractions.Fraction(1, 2),
+                fractions.Fraction(5, 3),
+            ],
+        ),
+    )
+    print("frac_median", statistics.median(fr))
+    if math.isclose(statistics.stdev(fr), 0.7169263359134105):
+        print("frac_stdev_ok")
+    print("frac_hmean", statistics.harmonic_mean(fr))
+    print(
+        "frac_mode",
+        statistics.mode(
+            [
+                fractions.Fraction(1, 2),
+                fractions.Fraction(1, 2),
+                fractions.Fraction(1, 3),
+            ],
+        ),
+    )
+    auto mm = statistics.multimode(
+        [fractions.Fraction(1, 2), fractions.Fraction(1, 2), fractions.Fraction(1, 3)],
+    )
+    print("frac_mmode", len(mm), mm[0])
+    list[Fraction] fempty = []
+    try:
+        print(statistics.mean(fempty))
+    except StatisticsError:
+        print("frac_mean_empty")
+
+    # --- Decimal inputs: active-context results (#1827) ---
+    auto de = [
+        decimal.Decimal("0.5"),
+        decimal.Decimal("0.75"),
+        decimal.Decimal("0.625"),
+        decimal.Decimal("0.375"),
+    ]
+    print("dec_mean", statistics.mean(de))
+    print("dec_var", statistics.variance(de))
+    print("dec_stdev", statistics.stdev(de))
+    print(
+        "dec_median",
+        statistics.median([decimal.Decimal("1.5"), decimal.Decimal("2.5")]),
+    )
+
+
 def main():
     print("== case: bigint_division ==")
     c0_main()
@@ -2147,6 +2323,8 @@ def main():
     c18_main()
     print("== case: statistics_module ==")
     c19_main()
+    print("== case: statistics_parity_finish ==")
+    c23_main()
     print("== case: unsigned_index ==")
     c20_main()
     print("== case: unsigned_ints ==")
