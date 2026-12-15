@@ -139,6 +139,7 @@ def main():
     od["one"] -= 1
     assert od["one"] == 0
     exercise_augmented_index()
+    exercise_truthiness()
 
 struct IndexAccess:
     list[str] trace
@@ -169,3 +170,40 @@ def exercise_augmented_index():
     operand(target)[subscript(target)] += increment(target)
     assert target.trace == ["base", "index", "key", "rhs", "key"]
     assert target.value == 7
+
+struct Counted:
+    int64 count
+
+    def __len__(self) -> int64:
+        return self.count
+
+struct ExplicitTruth:
+    def __len__(self) -> int64:
+        return 3
+
+    def __bool__(self) -> bool:
+        return False
+
+def exercise_truthiness():
+    auto empty = Counted(count=0)
+    auto full = Counted(count=1)
+    assert not empty
+    assert bool(full)
+    assert not bool(ExplicitTruth())
+    if empty:
+        assert False
+    while empty:
+        assert False
+    assert (1 if full else 0) == 1
+    assert bool(empty or full)
+    assert not bool(full and empty)
+    collections.Counter[str] c = collections.Counter()
+    collections.defaultdict[str, int64] d = collections.defaultdict(zero)
+    collections.OrderedDict[str, int64] o = collections.OrderedDict()
+    auto q = deque[int64]()
+    assert not (bool(c) or bool(d) or bool(o) or bool(q))
+    c["a"] = 0
+    d["a"] = 0
+    o["a"] = 0
+    q.append(0)
+    assert bool(c) and bool(d) and bool(o) and bool(q)

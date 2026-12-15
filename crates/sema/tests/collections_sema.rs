@@ -242,3 +242,9 @@ fn collections_unknown_function_is_an_error() {
         "ZAP3003",
     );
 }
+
+#[test]
+fn bool_accepts_user_structs_and_deques() {
+    ok("struct Bag:\n    def __len__(self) -> int64:\n        return 0\ndef f():\n    bool empty = bool(Bag())\n    bool queued = bool(deque[str]())\n");
+    code("def f():\n    bool invalid = bool(1, 2)\n", "ZAP4025");
+}

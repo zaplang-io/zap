@@ -15185,15 +15185,16 @@ impl Checker {
                         let at = self.infer(&a.value);
                         if !matches!(
                             at,
-                            Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
-                        ) && !at.is_numeric()
+                            Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Deque(_) | Ty::Unknown | Ty::Py
+                        ) && self.struct_info(&at).is_none()
+                            && !at.is_numeric()
                             && !self.is_decimal(&at)
                             && !self.is_fraction(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
-                                    "bool() expects a str, char, number, bool or heap, found {}",
+                                    "bool() cannot convert a value of type {}",
                                     at.display()
                                 ),
                                 expr_span(&a.value),

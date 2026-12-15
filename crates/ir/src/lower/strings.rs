@@ -205,7 +205,7 @@ impl<'a> FnLower<'a> {
     pub(super) fn value_to_bool(&mut self, v: Value, vt: Ty) -> Result<Value, LowerError> {
         match vt {
             Ty::I1 => Ok(v),
-            Ty::Heap(_) => Ok(self.truthy(v, vt)),
+            Ty::Heap(_) | Ty::Deque(_) | Ty::Struct(_) => Ok(self.truthy(v, vt)),
             // Unsigned integers are falsey at zero exactly like signed ones; the
             // `!= 0` test is sign-agnostic (#552).
             Ty::I8
