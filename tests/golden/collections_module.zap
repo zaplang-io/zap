@@ -120,3 +120,13 @@ def main():
     assert len(left.most_common(0)) == 0
     assert len(left.most_common()) == 4
     assert len(left.most_common(100)) == 4
+
+    collections.Counter[bool] flags = collections.Counter([True, True, False])
+    assert flags[True] == 2
+    assert flags.most_common(1)[0] == (True, 2)
+    assert len(flags.elements()) == 3
+    list[char] letters = list("éaé")
+    collections.Counter[char] chars = collections.Counter(letters)
+    assert chars[letters[0]] == 2
+    assert chars.most_common(1)[0] == (letters[0], 2)
+    assert len(chars.elements()) == 3

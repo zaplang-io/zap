@@ -1,0 +1,32 @@
+//! Host-side regressions for the collections parity epic (#1753).
+
+use zapc_ir::lower_module;
+use zapc_syntax::parser::parse_str;
+
+#[track_caller]
+fn lower_ok(src: &str) {
+    let (module, parse, lex) = parse_str(src);
+    assert!(parse.is_empty(), "{parse:?}");
+    assert!(lex.is_empty(), "{lex:?}");
+    let (_, errors) = lower_module(&module);
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn dict_items_preserves_boolean_and_character_fields() {
+    lower_ok(
+        r#"
+def main():
+    dict[char, bool] first = {}
+    dict[bool, char] second = {}
+    list[char] chars = []
+    list[bool] flags = []
+    for key, value in first.items():
+        chars.append(key)
+        flags.append(value)
+    for key, value in second.items():
+        flags.append(key)
+        chars.append(value)
+"#,
+    );
+}

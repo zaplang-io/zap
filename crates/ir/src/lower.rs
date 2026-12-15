@@ -17222,8 +17222,8 @@ impl<'a> FnLower<'a> {
         // The tuple's field types are the key/value *full* types (#625) so a
         // nested-collection value (`dict[str, list[int64]].items()`) binds `v` as
         // its real `list`/`dict`/... rather than a `str` pointer.
-        let kty = self.elem_ty(kk);
-        let vty = self.elem_ty(vk);
+        let kty = self.elem_read_ty(kk);
+        let vty = self.elem_read_ty(vk);
         let tuple_sid = self.ctx.tuples.borrow_mut().intern(vec![kty, vty]);
         let out_elem = Elem::Struct(tuple_sid);
         // keys snapshot, result list, and the struct-key function pointers.
@@ -17272,13 +17272,13 @@ impl<'a> FnLower<'a> {
         });
         self.position(body_bb);
         let i = self.load(idx, Ty::I64);
-        let key = self.new_value(kty);
+        let key = self.new_value(self.elem_ty(kk));
         self.emit(Inst::Call {
             dest: Some(key),
             func: format!("zap_list_get_{}", kk.val_suffix()),
             args: vec![keys, i],
         });
-        let val = self.new_value(vty);
+        let val = self.new_value(self.elem_ty(vk));
         let mut gargs = vec![recv, key];
         gargs.extend_from_slice(&kfns);
         self.emit(Inst::Call {
@@ -17286,6 +17286,8 @@ impl<'a> FnLower<'a> {
             func: get_fn,
             args: gargs,
         });
+        let (key, _) = self.narrow_read_elem(key, kk);
+        let (val, _) = self.narrow_read_elem(val, vk);
         let tup = self.new_value(Ty::Struct(tuple_sid));
         self.emit(Inst::StructNew {
             dest: tup,
