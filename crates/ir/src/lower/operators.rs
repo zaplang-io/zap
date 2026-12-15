@@ -961,7 +961,17 @@ impl<'a> FnLower<'a> {
             return Ok((d, Ty::Complex));
         }
 
-        if (lt == Ty::Bigint || rt == Ty::Bigint) && !lt.is_float() && !rt.is_float() {
+        // A `bigint` operand drives bigint arithmetic, but only between numeric
+        // operands. A struct operand owns the operator through its dunder (sema
+        // committed to it, e.g. `Fraction.__pow__(self, bigint)`); coercing the
+        // struct to `bigint` here would reinterpret it, so defer a struct
+        // operand to the operator-overload dispatch below (D-0047/#1200).
+        if (lt == Ty::Bigint || rt == Ty::Bigint)
+            && !lt.is_float()
+            && !rt.is_float()
+            && !matches!(lt, Ty::Struct(_))
+            && !matches!(rt, Ty::Struct(_))
+        {
             if matches!(op, Div) {
                 let lf = self.as_f64(l, lt);
                 let rf = self.as_f64(r, rt);

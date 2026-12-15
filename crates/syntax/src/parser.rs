@@ -2036,8 +2036,6 @@ def __dec_parse(str raw, int64 min_exp) -> Decimal:
             if expv > (0 - min_exp + frac) // 10:
                 raise ValueError(\"decimal: input exponent outside the supported range\")
             expv = expv * 10 + int(c)
-            if expv > 10000:
-                raise ValueError(\"fractions: decimal exponent exceeds 10000\")
             edig = True
             k = k + 1
         if not edig:
@@ -2650,6 +2648,8 @@ def __frac_parse_decimal(str s) -> Fraction:
             if not c.isdigit():
                 raise ValueError(\"fractions: invalid exponent\")
             expv = expv * 10 + int(c)
+            if expv > 10000:
+                raise ValueError(\"fractions: exponent magnitude exceeds 10000\")
             edig = True
             k = k + 1
         if not edig:
