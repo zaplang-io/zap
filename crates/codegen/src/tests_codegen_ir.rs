@@ -117,9 +117,15 @@ fn aot_program_functions_have_internal_linkage_2454() {
         );
     }
     for l in ir.lines().filter(|l| l.starts_with("define ")) {
-        // The only externally visible DEFINITION is the C entry point.
+        // The only externally visible DEFINITIONS are the C entry point and
+        // codegen-synthesized helpers in the reserved `__zap` namespace (e.g. the
+        // `__zap_thunk_<fn>` spawn thunks), which no C symbol can share — never a
+        // program function under its bare Zap name.
         if !l.starts_with("define internal ") && !l.starts_with("define private ") {
-            assert!(l.contains("@main("), "unexpected external definition: {l}");
+            assert!(
+                l.contains("@main(") || l.contains("@__zap"),
+                "unexpected external definition: {l}"
+            );
         }
     }
     let main = define_line(&ir, "main");
