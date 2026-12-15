@@ -113,10 +113,9 @@ fn str_in_pair_form_is_rejected() {
 
 #[test]
 fn arity_is_enforced() {
-    code(
-        &format!("{IMP}def f():\n    auto a = fractions.Fraction()\n"),
-        "ZAP4025",
-    );
+    ok(&format!(
+        "{IMP}def f() -> Fraction:\n    return fractions.Fraction()\n"
+    ));
     code(
         &format!("{IMP}def f():\n    auto a = fractions.Fraction(1, 2, 3)\n"),
         "ZAP4025",
@@ -297,6 +296,27 @@ fn variadic_min_max_requires_one_ordered_struct_type() {
     ] {
         code(
             &format!("{IMP}import decimal\nstruct Unordered:\n    int64 value\n\ndef f(Fraction q):\n    print({expression})\n"),
+            "ZAP4024",
+        );
+    }
+}
+
+#[test]
+fn exact_constructor_operand_families() {
+    ok(&format!(
+        "{IMP}import decimal\ndef f(Fraction q, Decimal d, uint64 u, bigint n) -> Fraction:\n    return Fraction.from_decimal(dec=d) + fractions.Fraction(n, u) + fractions.Fraction(q, True) + fractions.Fraction(d) + fractions.from_float(f=1.5) + q.limit_denominator(n)\n"
+    ));
+    for expression in [
+        "fractions.from_float(\"1.5\")",
+        "fractions.from_decimal(1.5)",
+        "fractions.Fraction(d, 2)",
+        "fractions.Fraction(None)",
+        "fractions.Fraction(None, 2)",
+        "fractions.from_float(None)",
+        "fractions.from_decimal(None)",
+    ] {
+        code(
+            &format!("{IMP}import decimal\ndef f(Decimal d):\n    print({expression})\n"),
             "ZAP4024",
         );
     }

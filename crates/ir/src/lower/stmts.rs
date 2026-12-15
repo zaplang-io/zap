@@ -3204,12 +3204,7 @@ impl<'a> FnLower<'a> {
         if let Some(sid) = self.fraction_receiver(elem_ty) {
             let start = start.unwrap_or_else(|| {
                 let zero = self.iconst(Ty::I64, 0);
-                let seed = self.new_value(elem_ty);
-                self.emit(Inst::Call {
-                    dest: Some(seed),
-                    func: "__fraction_from_int".to_string(),
-                    args: vec![zero],
-                });
+                let seed = self.fraction_from_integer(zero, Ty::I64, sid);
                 (seed, elem_ty)
             });
             return self.lower_sum_struct(v, vt, sid, elem_ty, Some(start));

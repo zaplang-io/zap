@@ -12576,6 +12576,11 @@ impl Checker {
                         && self.sigs.contains_key("__decimal_from_int")
                     {
                         "decimal".to_string()
+                    } else if tyname == "Fraction"
+                        && matches!(name.as_str(), "from_float" | "from_decimal")
+                        && self.is_fraction(&Ty::Named(tyname.clone()))
+                    {
+                        "fractions".to_string()
                     } else {
                         module_name
                     };

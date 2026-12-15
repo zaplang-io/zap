@@ -169,19 +169,9 @@ def c4_main():
     print("done")
 
 # === case: fractions_module ===
-# Golden fixture: the `fractions` module (#982, epic #966) — the exact rational
-# `Fraction` type. A rational over the prelude `bigint` (numerator + positive
-# denominator) kept ALWAYS in lowest terms with a normalized sign, so it is pure
-# prelude Zap with no runtime C. The headline guarantee is exactness:
-# `Fraction(1, 3) + Fraction(1, 3) + Fraction(1, 3) == Fraction(1)` (binary
-# float cannot). `+ - * /` are exact; dividing by a zero fraction raises
-# `ValueError`. Construction is from two ints, one int, or a str ("3/4" ratio /
-# "0.25" decimal) — a float argument is a compile error. Every expected value
-# here is cross-checked against CPython's `fractions.Fraction`.
-#
-# Divergences exercised: no implicit int -> Fraction promotion for operators
-# (mix via Fraction(k)); a signed denominator in a ratio literal is rejected
-# (like CPython).
+# Fraction arithmetic, construction and protocols share this fixture.
+# The positive cases exercise exact values and binary64 boundaries. Typed
+# arithmetic errors and malformed Fraction text take separate exception paths.
 
 def c5_parse():
     assert fractions.Fraction("\u00a0\r-1_000 \t/ 4_0\n\u3000") == fractions.Fraction(-25)
@@ -322,7 +312,72 @@ def c5_float_rounding():
         except OverflowError:
             pass
 
+def c5_constructors():
+    auto zero = fractions.Fraction()
+    auto one = fractions.Fraction(True)
+    assert zero == fractions.Fraction(False)
+    assert zero == fractions.Fraction(denominator=3)
+    assert one == fractions.Fraction(1)
+    assert fractions.Fraction(numerator="3/4", denominator=None) == fractions.Fraction(3, 4)
+    auto original = fractions.Fraction("123456789012345678901234567890/7")
+    assert original == fractions.Fraction(original.numerator(), original.denominator())
+    assert original == fractions.Fraction(original)
+    assert fractions.Fraction(100000000000000000000, 3) == fractions.Fraction("100000000000000000000/3")
+    uint64 high = uint64(bigint("18446744073709551615"))
+    assert fractions.Fraction(high, uint8(2)) == fractions.Fraction("18446744073709551615/2")
+    assert fractions.Fraction(int8(-7), int16(2)) == fractions.Fraction(-7, 2)
+    assert fractions.Fraction(int32(3), uint32(4)) == fractions.Fraction(3, 4)
+    assert fractions.Fraction(usize(4), uint16(3)) == fractions.Fraction(4, 3)
+    assert fractions.Fraction(int64(-7), True) == fractions.Fraction(-7)
+    assert fractions.Fraction(one, fractions.Fraction(2, 3)) == fractions.Fraction(3, 2)
+    assert fractions.Fraction(fractions.Fraction(2, 3), 2) == fractions.Fraction(1, 3)
+    assert original.limit_denominator(bigint(10)) == original
+    auto input = decimal.Decimal("-1.50")
+    assert fractions.Fraction(input) == fractions.Fraction(-3, 2)
+    assert fractions.from_decimal(dec=input) == fractions.Fraction(input)
+    assert Fraction.from_decimal(dec=decimal.Decimal("1e40")) == fractions.Fraction("1e40")
+    assert Fraction.from_float(f=0.1) == fractions.Fraction("3602879701896397/36028797018963968")
+    assert fractions.from_float(f=-1.5) == fractions.Fraction(-3, 2)
+    assert fractions.from_float(high) == fractions.Fraction(high)
+    assert fractions.from_float(-0.0) == zero
+    auto subnormal = math.ldexp(1.0, -1074)
+    auto min_binary = fractions.from_float(subnormal)
+    assert min_binary.to_float() == subnormal
+    assert (min_binary / fractions.Fraction(2)).to_float() == 0.0
+    assert (-min_binary / fractions.Fraction(2)).to_float() == 0.0
+    assert math.copysign(1.0, (-min_binary / fractions.Fraction(2)).to_float()) == -1.0
+    assert (min_binary * fractions.Fraction(3, 2)).to_float() == math.ldexp(2.0, -1074)
+    auto max_binary = fractions.from_float(math.ldexp(9007199254740991.0, 971))
+    auto overflow_midpoint = max_binary + fractions.from_float(math.ldexp(1.0, 970))
+    assert (overflow_midpoint - one).to_float() == max_binary.to_float()
+    try:
+        auto q = overflow_midpoint.to_float()
+        assert False
+    except OverflowError:
+        pass
+    try:
+        auto q = fractions.from_float(math.inf)
+        assert False
+    except OverflowError:
+        pass
+    try:
+        auto q = fractions.from_decimal(decimal.Decimal("Infinity"))
+        assert False
+    except OverflowError:
+        pass
+    try:
+        auto q = fractions.from_float(math.nan)
+        assert False
+    except ValueError:
+        pass
+    try:
+        auto q = fractions.Fraction(decimal.Decimal("NaN"))
+        assert False
+    except ValueError:
+        pass
+
 def c5_main():
+    c5_constructors()
     c5_closest()
     c5_float_rounding()
     c5_ordering()

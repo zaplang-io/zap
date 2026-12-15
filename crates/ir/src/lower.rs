@@ -11791,6 +11791,11 @@ impl<'a> FnLower<'a> {
                         && self.sigs.contains_key("__decimal_from_int")
                     {
                         "decimal".to_string()
+                    } else if tyname == "Fraction"
+                        && matches!(name.as_str(), "from_float" | "from_decimal")
+                        && self.sigs.contains_key("__fraction_from_int")
+                    {
+                        "fractions".to_string()
                     } else {
                         module_name
                     };

@@ -4391,6 +4391,16 @@ fn fractions_constructor_keyword_binds() {
 }
 
 #[test]
+fn fractions_conversion_keywords_bind() {
+    assert_ok("import decimal\nimport fractions\ndef f():\n    auto a = fractions.from_float(f=0.1)\n    auto b = Fraction.from_decimal(dec=decimal.Decimal(\"0.1\"))\n    auto c = fractions.Fraction(denominator=7)\n");
+    assert_code(
+        "import fractions\ndef f():\n    auto a = fractions.from_float(value=1.5)\n",
+        "ZAP4023",
+    );
+    assert_code("import decimal\nimport fractions\ndef f():\n    auto a = fractions.from_decimal(value=decimal.Decimal(1))\n", "ZAP4023");
+}
+
+#[test]
 fn fractions_constructor_unknown_keyword_rejected() {
     assert_code(
         "import fractions\ndef f():\n    auto a = fractions.Fraction(num=3, den=4)\n",

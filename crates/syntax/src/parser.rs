@@ -2287,15 +2287,10 @@ def __dec_to_str(Decimal d, bool engineering=False) -> str:
     return sign + body
 
 
-# Fraction — exact rational arithmetic (#982, epic #966). A reference struct
-# over the arbitrary-precision `bigint`: value = num / den, ALWAYS stored in
-# lowest terms with a normalized sign (den > 0; zero is 0/1). Built by the
-# `fractions` module (`fractions.Fraction(num, den)` / `Fraction(int)` /
-# `Fraction(str)` such as \"3/4\" or \"0.25\"), never lossily from a float literal.
-# `+ - * /` are exact; division by a zero fraction raises `ZeroDivisionError`. Pure
-# prelude Zap over `bigint` — no runtime C. Operators are Fraction-on-Fraction:
-# Zap performs no implicit int -> Fraction promotion (a documented divergence
-# from Python, matching `Decimal`), so mix with an int via `Fraction(k)`.
+# Exact immutable rational over bigint, normalized to a positive denominator.
+# Construction and explicit conversions use the fractions seam. Mixed rational
+# operators require explicit construction of the other operand. Integral powers
+# use a bigint exponent. See decisions/stdlib/1838-fractions-parity.md.
 struct Fraction:
     bigint num
     bigint den
@@ -2382,13 +2377,12 @@ struct Fraction:
             return -rounded
         return rounded
 
-    def limit_denominator(self, int64 max_denominator=1000000) -> Fraction:
+    def limit_denominator(self, bigint max_denominator=1000000) -> Fraction:
         # Use signed floor quotients so a half-way tie between integers
         # selects the smaller integer, including on the negative side.
-        if max_denominator < 1:
+        if max_denominator < bigint(1):
             raise ValueError(\"fractions: max_denominator must be at least 1\")
-        bigint maxd = bigint(max_denominator)
-        if self.den <= maxd:
+        if self.den <= max_denominator:
             return self
         bigint n = self.num
         bigint d = self.den
@@ -2399,7 +2393,7 @@ struct Fraction:
         while True:
             bigint a = n // d
             bigint q2 = q0 + a * q1
-            if q2 > maxd:
+            if q2 > max_denominator:
                 break
             bigint np1 = p0 + a * p1
             p0 = p1
@@ -2410,7 +2404,7 @@ struct Fraction:
             bigint nd = n - a * d
             n = nn
             d = nd
-        bigint k = (maxd - q0) // q1
+        bigint k = (max_denominator - q0) // q1
         Fraction bound1 = __frac_make(p0 + k * p1, q0 + k * q1)
         Fraction bound2 = __frac_make(p1, q1)
         Fraction diff1 = __frac_abs(bound1 - self)
@@ -2482,12 +2476,30 @@ def __frac_make(bigint n, bigint d) -> Fraction:
     return Fraction(num=num // g, den=den // g)
 
 
-def __fraction_from_int(int64 i) -> Fraction:
-    return Fraction(num=bigint(i), den=bigint(1))
+def __fraction_from_int(bigint i) -> Fraction:
+    return Fraction(num=i, den=bigint(1))
 
 
-def __fraction_from_pair(int64 n, int64 d) -> Fraction:
-    return __frac_make(bigint(n), bigint(d))
+def __fraction_from_decimal(Decimal dec) -> Fraction:
+    auto n, d = dec.as_integer_ratio()
+    return __frac_make(n, d)
+
+
+def __fraction_from_float(float64 value) -> Fraction:
+    if math.isnan(value):
+        raise ValueError(\"fractions: cannot convert NaN to Fraction\")
+    if math.isinf(value):
+        raise OverflowError(\"fractions: cannot convert infinity to Fraction\")
+    if value == 0.0:
+        return __fraction_from_int(bigint(0))
+    auto mantissa, exponent = math.frexp(value)
+    # Move the exact binary64 significand into an integer. The correction
+    # accounts for the same power of two on the other side of the ratio.
+    bigint numerator = bigint(math.ldexp(mantissa, 53))
+    int64 shift = exponent - 53
+    if shift >= 0:
+        return __fraction_from_int(numerator * __frac_pow2(shift))
+    return __frac_make(numerator, __frac_pow2(-shift))
 
 
 def __strip_numeric_whitespace(str raw) -> str:
