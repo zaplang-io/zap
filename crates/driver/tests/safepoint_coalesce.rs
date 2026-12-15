@@ -38,8 +38,9 @@ use std::process::Command;
 
 /// A GC-free, call-free tight loop in a NAMED function (`spin`), so the loop — and
 /// its back-edge safepoint poll — lands in `spin`'s own disassembly region rather
-/// than being inlined anonymously into `main`. User functions are external in the
-/// AOT path, so `spin` survives the `-O2` pipeline standalone. This is the
+/// than being inlined anonymously into `main`. User functions are module-private
+/// (#2454) but on Linux carry the exported `__zap.fn.spin` symbolication alias,
+/// which keeps `spin` standalone through the `-O2` pipeline. This is the
 /// `loop_sum` / `perf.rs` `tight_loop` shape the issue disassembled.
 const HOT_LOOP_SRC: &str = "\
 def spin(int64 n) -> int64:
