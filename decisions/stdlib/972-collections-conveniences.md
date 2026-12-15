@@ -6,12 +6,12 @@ pr:
 date: 2026-11-19
 domain: stdlib
 supersedes:
-superseded-by:
+superseded-by: 1753
 ---
 
 # stdlib `collections` — `Counter` / `defaultdict` / `OrderedDict`
 
-**Status:** Locked
+**Status:** Historical. See [collections parity](1753-collections-parity.md) for the current surface.
 
 ## Decision
 

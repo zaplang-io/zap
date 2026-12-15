@@ -417,6 +417,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/deque.inc.c",
+        text: include_str!("runtime/deque.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/logging.inc.c",
         text: include_str!("runtime/logging.inc.c"),
         in_tu: true,

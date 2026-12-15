@@ -102,6 +102,8 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
         "__concurrent_as_completed",
         "",
     ),
+    ("collections", "deque", "deque", "deque"),
+    ("collections", "ChainMap", "new_chain_map", "ChainMap"),
     ("collections", "Counter", "new_counter", "CounterMap"),
     (
         "collections",

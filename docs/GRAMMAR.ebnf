@@ -1183,6 +1183,11 @@ dotted_name   ::= IDENT { "." IDENT } ;
                  `heap[(int64, str)]`, `deque[(int64, str)]`, and
                  `queue.PriorityQueue[(int64, str)]()` use fixed-tuple
                  type syntax.
+                 `collections.deque[T](iterable, maxlen=n)` is an alias for
+                 `deque[T](iterable, maxlen=n)`. The element argument may also
+                 come from the iterable or binding. Collections mapping
+                 constructors and `ChainMap(m1, m2, …)` use ordinary call
+                 arguments, with an optional type-argument subscript.
                  Python-facing scalar synonyms: `int` is the name for the 64-bit
                  signed integer (= int64/i64, I#581 / PR #582) and `float` the
                  name for the 64-bit double (= float64/f64), just as Python's

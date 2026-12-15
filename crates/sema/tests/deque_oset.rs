@@ -171,3 +171,42 @@ fn old_deque_module_api_is_gone() {
 fn old_oset_module_api_is_gone() {
     assert_some_error("def f():\n    auto s = oset.new()\n");
 }
+
+#[test]
+fn deque_iterable_constructor_and_operators() {
+    assert_ok("def f():\n    deque[int64] q = deque()\n    auto a = deque([1, 2], maxlen=2)\n    q.extend(a)\n    q[-1] = 4\n    del q[0]\n    int64 size = q.maxlen.unwrap_or(0)\n    auto b = 2 * (q + a)\n    bool has = 4 in b\n");
+    assert_code(
+        "def f():\n    auto d = deque[int64]([\"wrong\"])\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f():\n    auto d = deque[int64]()\n    d.extend([\"wrong\"])\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f():\n    auto d = deque[int64]()\n    d.rotate(\"wrong\")\n",
+        "ZAP4025",
+    );
+}
+
+#[test]
+fn deque_augmented_assignment_extends_and_repeats_in_place() {
+    // `q += iterable` accepts any iterable of the element type (CPython's
+    // `deque.__iadd__`), and `q *= n` any integer (#1753).
+    assert_ok(
+        "def f():\n    auto q = deque[int64]()\n    q += [1, 2]\n    q += deque([3])\n\
+         \x20   q += range(2)\n    q += {4}\n    q += q\n    q *= 2\n    q *= 0\n",
+    );
+    assert_code(
+        "def f():\n    auto q = deque[int64]()\n    q += [\"x\"]\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f():\n    auto q = deque[int64]()\n    q *= 1.5\n",
+        "ZAP4012",
+    );
+    assert_code(
+        "def f():\n    auto q = deque[int64]()\n    q -= [1]\n",
+        "ZAP4012",
+    );
+}

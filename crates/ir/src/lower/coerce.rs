@@ -491,15 +491,30 @@ impl<'a> FnLower<'a> {
         if self.exc_view_class(t).is_some() {
             return self.iconst(Ty::I1, 1);
         }
-        // Truthiness overloading on user structs (D-0047): `if a:` / `not a` /
-        // `a and b` call `a.__bool__()` when defined. A struct with no `__bool__`
-        // is a non-null object, so it is truthy.
+        // Truthiness prefers __bool__, then compares a declared __len__ to zero.
         if let Ty::Struct(sid) = t {
-            let mangled = format!("{}__{}", self.ctx.names[sid as usize], "__bool__");
-            if self.sigs.contains_key(&mangled) {
-                let d = self.new_value(Ty::I1);
-                self.throwing_call(Some(d), &mangled, vec![v]);
-                return d;
+            if let Some(name) = self.ctx.names.get(sid as usize) {
+                let bool_fn = format!("{name}____bool__");
+                if self
+                    .sigs
+                    .get(&bool_fn)
+                    .is_some_and(|(params, ret)| params.as_slice() == [t] && *ret == Ty::I1)
+                {
+                    let result = self.new_value(Ty::I1);
+                    self.throwing_call(Some(result), &bool_fn, vec![v]);
+                    return result;
+                }
+                let len_fn = format!("{name}____len__");
+                if let Some((_, ty)) = self
+                    .sigs
+                    .get(&len_fn)
+                    .filter(|(params, ret)| params.as_slice() == [t] && ret.int_width().is_some())
+                {
+                    let ty = *ty;
+                    let len = self.new_value(ty);
+                    self.throwing_call(Some(len), &len_fn, vec![v]);
+                    return self.truthy(len, ty);
+                }
             }
             return self.iconst(Ty::I1, 1);
         }

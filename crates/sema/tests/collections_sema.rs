@@ -242,3 +242,241 @@ fn collections_unknown_function_is_an_error() {
         "ZAP3003",
     );
 }
+
+#[test]
+fn bool_accepts_user_structs_and_deques() {
+    ok("struct Bag:\n    def __len__(self) -> int64:\n        return 0\ndef f():\n    bool empty = bool(Bag())\n    bool queued = bool(deque[str]())\n");
+    code("def f():\n    bool invalid = bool(1, 2)\n", "ZAP4025");
+}
+
+// ---------------------------------------------------------------------------
+// #1753 review follow-ups: the shapes sema can check without the receiver's
+// type arguments (generic struct instances are `Named` without arguments, so a
+// wrong KEY type is rejected — located — by lowering instead).
+// ---------------------------------------------------------------------------
+
+/// A program prefix with one value of every collections mapping, so each case
+/// below exercises exactly one call.
+fn with_mappings(body: &str) -> String {
+    format!(
+        "import collections\n\n\
+         def zero() -> int64:\n    return 0\n\n\
+         def main():\n\
+         \x20   collections.Counter[str] c = collections.Counter([\"a\"])\n\
+         \x20   collections.Counter[str] other = collections.Counter([\"b\"])\n\
+         \x20   collections.defaultdict[str, int64] d = collections.defaultdict(zero)\n\
+         \x20   collections.OrderedDict[str, int64] o = collections.OrderedDict([(\"a\", 1)])\n\
+         \x20   dict[str, int64] plain = {{\"a\": 1}}\n\
+         \x20   auto chain = collections.ChainMap(plain)\n\
+         {body}"
+    )
+}
+
+#[test]
+fn counter_constructor_rejects_every_mapping_instead_of_tallying_its_keys() {
+    // Python would read these as counts; tallying their keys would silently
+    // give every key a count of one, so each is a compile error (#972, #1753).
+    for arg in ["other", "d", "o", "chain", "plain", "{\"a\": 2}"] {
+        let src = with_mappings(&format!("    auto bad = collections.Counter({arg})\n"));
+        let e = errors(&src);
+        assert!(
+            e.iter()
+                .any(|(c, m)| c == "ZAP4021" && m.contains("Counter() of a mapping")),
+            "Counter({arg}): {e:?}"
+        );
+    }
+    // Iterables (including a key snapshot of a mapping) still tally.
+    for arg in [
+        "[\"a\", \"a\"]",
+        "o.keys()",
+        "list(chain)",
+        "{\"x\", \"y\"}",
+    ] {
+        ok(&with_mappings(&format!(
+            "    auto good = collections.Counter({arg})\n"
+        )));
+    }
+    ok(&with_mappings("    auto copied = c.copy()\n"));
+}
+
+#[test]
+fn counter_update_and_subtract_accept_every_python_shape() {
+    for call in [
+        "c.update()",
+        "c.update([\"a\", \"b\"])",
+        "c.update({\"a\", \"b\"})",
+        "c.update((k for k in [\"a\"]))",
+        "c.update(other)",
+        "c.update(plain)",
+        "c.update(d)",
+        "c.update(o)",
+        "c.update(chain)",
+        "c.subtract()",
+        "c.subtract(\"a\")",
+        "c.subtract(\"a\", 2)",
+        "c.subtract(key=\"a\", n=2)",
+        "c.subtract(\"a\", n=2)",
+        "c.subtract([\"a\", \"b\"])",
+        "c.subtract(other)",
+        "c.subtract(plain)",
+        "c.subtract(o)",
+    ] {
+        ok(&with_mappings(&format!("    {call}\n")));
+    }
+}
+
+#[test]
+fn counter_update_and_subtract_reject_malformed_calls_at_the_argument() {
+    for (call, want, needle) in [
+        ("c.update(5)", "ZAP4021", "expects an iterable or a mapping"),
+        (
+            "c.update(True)",
+            "ZAP4021",
+            "expects an iterable or a mapping",
+        ),
+        ("c.update([\"a\"], [\"b\"])", "ZAP4025", "at most one"),
+        (
+            "c.update(iterable=[\"a\"])",
+            "ZAP4023",
+            "no parameter named 'iterable'",
+        ),
+        ("c.update(n=1)", "ZAP4023", "no parameter named 'n'"),
+        (
+            "c.subtract(\"a\", \"b\")",
+            "ZAP4021",
+            "count must be an integer",
+        ),
+        (
+            "c.subtract(\"a\", n=1.5)",
+            "ZAP4021",
+            "count must be an integer",
+        ),
+        ("c.subtract(\"a\", 1, 2)", "ZAP4025", "a key and a count"),
+        (
+            "c.subtract(count=1)",
+            "ZAP4023",
+            "no parameter named 'count'",
+        ),
+    ] {
+        let e = errors(&with_mappings(&format!("    {call}\n")));
+        assert!(
+            e.iter().any(|(c, m)| c == want && m.contains(needle)),
+            "{call}: expected {want} containing {needle:?}, got {e:?}"
+        );
+    }
+}
+
+#[test]
+fn mapping_equality_is_accepted_between_like_mappings_only() {
+    for (l, r) in [("d", "d"), ("o", "o"), ("chain", "chain"), ("c", "other")] {
+        ok(&with_mappings(&format!(
+            "    bool same = {l} == {r}\n    bool differ = {l} != {r}\n"
+        )));
+    }
+    // Different mapping kinds never compare (no implicit dict view).
+    for (l, r) in [("d", "o"), ("o", "chain"), ("chain", "d")] {
+        let e = errors(&with_mappings(&format!("    bool mixed = {l} == {r}\n")));
+        assert!(!e.is_empty(), "{l} == {r} should be rejected");
+    }
+    // A value type without `__eq__` still instantiates every mapping (#1753):
+    // equality is expanded only where it is used.
+    ok(
+        "import collections\n\nstruct P:\n    int64 v\n\ndef mk() -> P:\n    return P(v=0)\n\n\
+        def main():\n\
+        \x20   collections.OrderedDict[str, P] o = collections.OrderedDict()\n\
+        \x20   collections.defaultdict[str, P] d = collections.defaultdict(mk)\n\
+        \x20   dict[str, P] base = {}\n\
+        \x20   auto chain = collections.ChainMap(base)\n",
+    );
+}
+
+#[test]
+fn mapping_arguments_follow_cpython_positional_and_keyword_names() {
+    for (call, want) in [
+        ("auto x = collections.defaultdict(factory=zero)", "ZAP4034"),
+        (
+            "auto x = collections.defaultdict(zero, base={\"a\": 1})",
+            "ZAP4034",
+        ),
+        (
+            "auto x = collections.OrderedDict(items=[(\"a\", 1)])",
+            "ZAP4034",
+        ),
+        ("int64 x = c.get(\"a\", fallback=1)", "ZAP4034"),
+        ("int64 x = o.get(\"a\", fallback=1)", "ZAP4034"),
+        ("int64 x = chain.get(\"a\", fallback=1)", "ZAP4034"),
+        ("auto x = chain.new_child(first={\"b\": 2})", "ZAP4023"),
+    ] {
+        code(&with_mappings(&format!("    {call}\n")), want);
+    }
+    for call in [
+        "auto x = collections.defaultdict(zero, {\"a\": 1})",
+        "auto x = collections.OrderedDict([(\"a\", 1)])",
+        "int64 x = c.get(\"a\", 1)",
+        "int64 x = o.get(\"a\", 1)",
+        "auto x = chain.new_child(m={\"b\": 2})",
+        "auto x = chain.new_child({\"b\": 2})",
+        "auto x = chain.new_child()",
+        "auto x = c.most_common(None)",
+        "auto x = c.most_common(2)",
+        "auto x = c.most_common()",
+        "auto x = c.most_common(n=1)",
+    ] {
+        ok(&with_mappings(&format!("    {call}\n")));
+    }
+}
+
+#[test]
+fn chain_map_exposes_the_mutable_mapping_surface() {
+    ok(&with_mappings(
+        "    list[int64] vs = chain.values()\n\
+         \x20   int64 popped = chain.pop(\"a\")\n\
+         \x20   (str, int64) item = chain.popitem()\n\
+         \x20   chain.clear()\n\
+         \x20   int64 kept = chain.setdefault(\"z\", 3)\n\
+         \x20   chain.update({\"y\": 4})\n\
+         \x20   auto copy = chain.copy()\n\
+         \x20   str shown = repr(chain)\n\
+         \x20   bool empty = not chain\n",
+    ));
+}
+
+#[test]
+fn get_redirect_to_optional_is_limited_to_collections_mappings() {
+    // A user struct that happens to define both `get` and `get_optional` keeps
+    // its own one-argument `get` (#1753): only the collections mappings map
+    // `get(key)` to the Optional-returning read.
+    ok("struct Store:\n    dict[str, int64] d\n\n\
+        \x20   def get(self, str k) -> int64:\n        return self.d.get(k, 7)\n\n\
+        \x20   def get_optional(self, str k) -> Optional[int64]:\n        return None\n\n\
+        def main():\n    Store s = Store(d={})\n    int64 v = s.get(\"a\")\n");
+    ok(&with_mappings(
+        "    Optional[int64] a = d.get(\"a\")\n\
+         \x20   Optional[int64] b = o.get(\"a\")\n\
+         \x20   Optional[int64] e = chain.get(\"a\")\n\
+         \x20   int64 n = c.get(\"a\")\n",
+    ));
+}
+
+#[test]
+fn rich_comparisons_reflect_onto_the_right_operand() {
+    let structs = "struct P:\n    int64 v\n\n\
+                   \x20   def __lt__(self, P o) -> bool:\n        return self.v < o.v\n\n\
+                   \x20   def __le__(self, P o) -> bool:\n        return self.v <= o.v\n\n\
+                   struct Q:\n    int64 v\n\n\
+                   \x20   def __gt__(self, P o) -> bool:\n        return self.v > o.v\n\n";
+    // `a > b` reflects to `b.__lt__(a)`, `a >= b` to `b.__le__(a)`.
+    ok(&format!(
+        "{structs}def main():\n    P a = P(v=1)\n    P b = P(v=2)\n\
+         \x20   bool x = b > a\n    bool y = b >= a\n    bool z = a < b\n    bool w = a <= b\n"
+    ));
+    // `p < q`: P.__lt__ rejects a Q, so Q's mirror `__gt__(P)` handles it.
+    ok(&format!(
+        "{structs}def main():\n    P p = P(v=1)\n    Q q = Q(v=2)\n    bool x = p < q\n"
+    ));
+    // No forward and no applicable mirror: still an error.
+    code(
+        &format!("{structs}def main():\n    P p = P(v=1)\n    Q q = Q(v=2)\n    bool x = q < p\n"),
+        "ZAP4071",
+    );
+}
