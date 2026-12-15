@@ -23758,6 +23758,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
         // zap_exception_parent.
         "crypto.InvalidTag" => 49,
+        "StatisticsError" | "statistics.StatisticsError" => 50,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

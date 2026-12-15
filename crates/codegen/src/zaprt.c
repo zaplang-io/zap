@@ -1304,6 +1304,7 @@ enum {
      * `except crypto.InvalidTag` distinguishes it from a bad key/nonce length —
      * which stays a plain `ValueError`). Raised by the AEAD open path. */
     ZAP_EXC_INVALID_TAG = 49,
+    ZAP_EXC_STATISTICS_ERROR = 50,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1461,7 +1462,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_CONNECTION_REFUSED_ERROR: case ZAP_EXC_CONNECTION_RESET_ERROR:
         return ZAP_EXC_CONNECTION_ERROR;
     case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR:
-    case ZAP_EXC_INVALID_TAG:
+    case ZAP_EXC_INVALID_TAG: case ZAP_EXC_STATISTICS_ERROR:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:

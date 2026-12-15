@@ -14,7 +14,7 @@
 
 /* Raise the StatisticsError-equivalent (ValueError) with a fixed message. */
 static void zap_stats_err(const char *m) {
-    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    zap_panic_typed(ZAP_EXC_STATISTICS_ERROR, zap_str_new(m, (int64_t)strlen(m)));
 }
 
 /* Read the i-th element word of `l` as a double (int64 word, or f64 bits). */
@@ -198,59 +198,78 @@ double zap_stats_fmean(void *lp, int64_t is_float) {
     return s / (double)n;
 }
 
-/* geometric_mean(xs): exp(mean(log(x))). Requires every value > 0 (a value
- * <= 0 raises, as in Python). Empty raises. */
+/* geometric_mean: exp(mean(log(x))) for strictly positive finite data.
+ * Inspect the whole input so a negative value always raises. */
 double zap_stats_geometric_mean(void *lp, int64_t is_float) {
-    ZapList *l = (ZapList *)lp;
-    if (l->len < 1) {
+    ZapList *l = lp;
+    int64_t n = l->len;
+    if (n == 0) {
         zap_stats_err("statistics.geometric_mean(): no data points");
     }
-    int64_t n = l->len;
-    double acc = 0.0; /* sum of logs (Neumaier inline) */
-    double comp = 0.0;
+    double sum = 0.0;
+    double correction = 0.0;
+    int have_zero = 0, have_nan = 0, have_inf = 0;
     for (int64_t i = 0; i < n; i++) {
         double x = zap_stats_at(l, i, is_float);
-        if (!(x > 0.0)) {
-            zap_stats_err("statistics.geometric_mean(): data must be all positive");
+        if (x < 0.0) {
+            zap_stats_err("statistics.geometric_mean(): data must be nonnegative");
         }
-        double lx = log(x);
-        double t = acc + lx;
-        if (fabs(acc) >= fabs(lx)) {
-            comp += (acc - t) + lx;
-        } else {
-            comp += (lx - t) + acc;
+        if (x == 0.0 || !isfinite(x)) {
+            have_zero |= x == 0.0;
+            have_nan |= isnan(x);
+            have_inf |= isinf(x);
+            continue;
         }
-        acc = t;
+        double term = log(x);
+        double next = sum + term;
+        correction += fabs(sum) >= fabs(term) ? (sum - next) + term : (term - next) + sum;
+        sum = next;
     }
-    return exp((acc + comp) / (double)n);
+    if (have_nan || (have_inf && have_zero)) {
+        return NAN;
+    }
+    if (have_zero || have_inf) {
+        return have_zero ? 0.0 : INFINITY;
+    }
+    return exp((sum + correction) / (double)n);
 }
 
-/* harmonic_mean(xs): n / sum(1/x). Requires every value > 0 (D-0243: stricter
- * than Python, which maps a zero to a 0.0 result — here a non-positive value
- * raises, matching geometric_mean). Empty raises. */
+/* harmonic_mean: n / sum(1/x). A zero produces zero after validation. */
 double zap_stats_harmonic_mean(void *lp, int64_t is_float) {
-    ZapList *l = (ZapList *)lp;
-    if (l->len < 1) {
+    ZapList *l = lp;
+    int64_t n = l->len;
+    if (n == 0) {
         zap_stats_err("statistics.harmonic_mean(): no data points");
     }
-    int64_t n = l->len;
-    double acc = 0.0; /* sum of reciprocals (Neumaier inline) */
-    double comp = 0.0;
+    double sum = 0.0;
+    double correction = 0.0;
+    int have_zero = 0, have_nan = 0, have_overflow = 0;
     for (int64_t i = 0; i < n; i++) {
         double x = zap_stats_at(l, i, is_float);
-        if (!(x > 0.0)) {
-            zap_stats_err("statistics.harmonic_mean(): data must be all positive");
+        if (x < 0.0) {
+            zap_stats_err("statistics.harmonic_mean(): data must be nonnegative");
         }
-        double r = 1.0 / x;
-        double t = acc + r;
-        if (fabs(acc) >= fabs(r)) {
-            comp += (acc - t) + r;
-        } else {
-            comp += (r - t) + acc;
+        have_zero |= x == 0.0;
+        have_nan |= isnan(x);
+        if (x == 0.0 || !isfinite(x) || have_overflow) {
+            continue;
         }
-        acc = t;
+        double term = 1.0 / x;
+        double next = sum + term;
+        if (!isfinite(next)) {
+            have_overflow = 1;
+            continue;
+        }
+        correction += (sum - next) + term;
+        sum = next;
     }
-    return (double)n / (acc + comp);
+    if (have_zero) {
+        return 0.0;
+    }
+    if (have_nan) {
+        return NAN;
+    }
+    return have_overflow ? 0.0 : (double)n / (sum + correction);
 }
 
 /* --- order statistics ----------------------------------------------------- */
@@ -499,11 +518,11 @@ double zap_stats_pstdev(void *lp, int64_t is_float, int64_t has_mu, double mu) {
 void *zap_stats_quantiles(void *lp, int64_t is_float, int64_t nq, void *method_sp) {
     ZapList *l = (ZapList *)lp;
     int64_t ld = l->len;
-    if (ld < 2) {
-        zap_stats_err("statistics.quantiles(): must have at least two data points");
-    }
     if (nq < 1) {
         zap_stats_err("statistics.quantiles(): n must be at least 1");
+    }
+    if (ld == 0) {
+        zap_stats_err("statistics.quantiles(): must have at least one data point");
     }
     ZapStr *ms = (ZapStr *)method_sp;
     int inclusive;
@@ -515,10 +534,17 @@ void *zap_stats_quantiles(void *lp, int64_t is_float, int64_t nq, void *method_s
         zap_stats_err("statistics.quantiles(): method must be 'exclusive' or 'inclusive'");
         return NULL; /* unreachable */
     }
+    void *out = zap_list_new();
+    if (ld == 1) {
+        double value = zap_stats_at(l, 0, is_float);
+        for (int64_t i = 1; i < nq; i++) {
+            zap_list_push_f64(out, value);
+        }
+        return out;
+    }
     int64_t n;
     double *data = zap_stats_copy(l, is_float, &n);
     qsort(data, (size_t)n, sizeof(double), zap_stats_dcmp);
-    void *out = zap_list_new();
     if (inclusive) {
         int64_t m = ld - 1;
         for (int64_t i = 1; i < nq; i++) {

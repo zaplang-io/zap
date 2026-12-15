@@ -34,6 +34,7 @@ enum { ZAP_EXC_BASE = 1, ZAP_EXC_EXCEPTION = 2, ZAP_EXC_VALUE_ERROR = 3, ZAP_EXC
     ZAP_EXC_SPECIAL_FILE_ERROR = 48,
     /* #1950: AEAD authentication failure, also indexed by that table. */
     ZAP_EXC_INVALID_TAG = 49,
+    ZAP_EXC_STATISTICS_ERROR = 50,
 };
 
 typedef struct { int64_t len; int64_t *data; } ZapList;

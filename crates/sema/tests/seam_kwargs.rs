@@ -4245,6 +4245,20 @@ fn statistics_selection_preserves_element_type() {
 }
 
 #[test]
+fn statistics_error_supports_bare_and_qualified_constructors() {
+    assert_ok(&prog(
+        "    try:\n\
+         \x20       raise statistics.StatisticsError(\"bad data\")\n\
+         \x20   except StatisticsError:\n\
+         \x20       pass\n\
+         \x20   try:\n\
+         \x20       raise StatisticsError(\"bad data\")\n\
+         \x20   except ValueError:\n\
+         \x20       pass\n",
+    ));
+}
+
+#[test]
 fn statistics_spread_optional_centre_keyword() {
     // `variance`/`stdev` bind their optional `xbar`; `pvariance`/`pstdev` bind `mu`.
     assert_ok(&prog("    auto a = statistics.variance([1.0, 2.0, 3.0])\n"));

@@ -93,10 +93,136 @@ def selection_types():
     assert len(statistics.multimode(empty)) == 0
 
 
+def statistics_errors_and_edges():
+    list[float64] empty = []
+    assert statistics.quantiles([5.0]) == [5.0, 5.0, 5.0]
+    assert statistics.quantiles([5], method="inclusive", n=2) == [5.0]
+    assert len(statistics.quantiles([5], n=1)) == 0
+    assert statistics.harmonic_mean([0.0, 1.0]) == 0.0
+    assert statistics.geometric_mean([0.0, 1.0]) == 0.0
+    assert math.isnan(statistics.harmonic_mean([math.nan, 1.0]))
+    assert math.isnan(statistics.geometric_mean([math.nan, 1.0]))
+    assert math.isnan(statistics.mode([math.nan, 1.0]))
+    auto most = statistics.multimode([1.0, math.nan, math.nan])
+    assert len(most) == 3
+    assert most[0] == 1.0
+    assert math.isnan(most[1])
+    assert math.isnan(most[2])
+    try:
+        print(statistics.mean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.fmean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.geometric_mean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.harmonic_mean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.median(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.median_low(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.median_high(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.mode(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.variance([1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.stdev([1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.pvariance(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.pstdev(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.quantiles(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.quantiles([1, 2], n=0))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.quantiles([1, 2], method="invalid"))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.covariance([1], [1, 2]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.correlation([1, 1], [1, 2]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.linear_regression([1, 1], [1, 2]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.geometric_mean([0, -1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.harmonic_mean([0, -1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        raise statistics.StatisticsError("test")
+    except StatisticsError:
+        pass
+    try:
+        raise StatisticsError("test")
+    except ValueError:
+        pass
+
+
 def main():
     supplied_centres()
     mode_counts()
     selection_types()
+    statistics_errors_and_edges()
     iterable_data()
     optional_centres(None, 1.0)
     optional_centres(Optional.Some(0.0), 7.0)

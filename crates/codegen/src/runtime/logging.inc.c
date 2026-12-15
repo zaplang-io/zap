@@ -1274,6 +1274,7 @@ static const char *zap_log_exception_name(int64_t type) {
         [ZAP_EXC_SPECIAL_FILE_ERROR] = "SpecialFileError",
         /* #1950: AEAD authentication failure (crypto.InvalidTag ⊂ ValueError). */
         [ZAP_EXC_INVALID_TAG] = "InvalidTag",
+        [ZAP_EXC_STATISTICS_ERROR] = "StatisticsError",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";
