@@ -202,7 +202,8 @@ impl<'a> FnLower<'a> {
             // `ZAP4021` type error — the same code a normal argument/parameter
             // mismatch produces — instead of a silent `coerce` word reinterpret.
             if matches!(dunder, "__getitem__" | "__setitem__" | "__delitem__" | "__contains__")
-                && !self.arg_repr_compatible(vt, target)
+                && (!self.arg_repr_compatible(vt, target)
+                    || (vt.is_ptr() && target == Ty::Ptr && vt != Ty::Ptr && !matches!(vt, Ty::Py)))
             {
                 return Err(LowerError {
                     code: zapc_diag::ErrorCode::ZAP4021,

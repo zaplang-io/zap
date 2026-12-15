@@ -73,3 +73,68 @@ def main():
 "#,
     );
 }
+
+#[test]
+fn specialized_method_arguments_and_results_reject_wrong_representations() {
+    let common = r#"
+import collections
+
+struct Box[T]:
+    list[T] values
+
+    def add(self, T value):
+        self.values.append(value)
+
+    def first(self) -> T:
+        return self.values[0]
+
+def zero() -> int64:
+    return 0
+
+def main():
+    list[str] names = ["sample"]
+    Box[str] box = Box(values=names)
+    collections.Counter[str] counter = collections.Counter(["a"])
+    collections.defaultdict[str, int64] defaults = collections.defaultdict(zero)
+"#;
+    for bad in [
+        "box.add(1)",
+        "box.add(value=1)",
+        "box.add([1])",
+        "int64 number = box.first()",
+        "counter.add(1)",
+        "print(1 in counter)",
+        "print(counter.get(1))",
+        "print(defaults.get(\"a\", \"bad\"))",
+        "str name = defaults[\"a\"]",
+    ] {
+        let (module, parse, lex) = parse_str(&format!("{common}    {bad}\n"));
+        assert!(parse.is_empty(), "{bad}: {parse:?}");
+        assert!(lex.is_empty(), "{bad}: {lex:?}");
+        let (_, errors) = lower_module(&module);
+        assert!(
+            errors.iter().any(|error| matches!(error.code.to_string().as_str(), "ZAP4001" | "ZAP4021")),
+            "{bad}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn specialized_method_arguments_and_results_allow_widening() {
+    lower_ok(
+        r#"
+struct Box[T]:
+    T value
+
+    def replace(self, T value) -> T:
+        self.value = value
+        return self.value
+
+def main():
+    Box[int64] box = Box(value=2)
+    int32 small = 3
+    int64 large = box.replace(value=small)
+    assert large == 3
+"#,
+    );
+}

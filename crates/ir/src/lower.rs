@@ -15220,6 +15220,19 @@ impl<'a> FnLower<'a> {
         if let Ty::Func(t_idx) = target {
             self.check_fn_coercion(&vt, t_idx, mismatch_code)?;
         }
+        if !self.arg_repr_compatible(vt, target)
+            || (vt.is_ptr() && target == Ty::Ptr && vt != Ty::Ptr && !matches!(vt, Ty::Py))
+        {
+            return Err(LowerError {
+                code: mismatch_code,
+                message: format!(
+                    "value has type `{}`, expected `{}`",
+                    self.render_ty(&vt),
+                    self.render_ty(&target),
+                ),
+                derive: None,
+            });
+        }
         Ok(self.coerce(v, vt, target))
     }
 
