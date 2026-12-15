@@ -30,7 +30,7 @@ static double *zap_stats_copy(ZapList *l, int64_t is_float, int64_t *n_out) {
     double *buf = (double *)malloc(slots * sizeof(double));
     if (buf == NULL) {
         zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
-                        zap_str_new("statistics: out of memory", 26));
+                        zap_str_new("statistics: out of memory", 25));
     }
     for (int64_t i = 0; i < n; i++) {
         buf[i] = zap_stats_at(l, i, is_float);
@@ -88,7 +88,7 @@ static double zap_stats_fsum(const double *a, int64_t n) {
                         free(partials);
                     }
                     zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
-                                    zap_str_new("statistics: out of memory", 26));
+                                    zap_str_new("statistics: out of memory", 25));
                 }
                 memcpy(nb, partials, (size_t)np * sizeof(double));
                 if (on_heap) {
@@ -151,7 +151,8 @@ static int zap_stats_dcmp(const void *pa, const void *pb) {
     return 0;
 }
 
-#include "statistics_exact.inc.c"
+/* `statistics_exact.inc.c` (the exact-arithmetic bignum helpers) is `#include`d
+ * ahead of this fragment by `zaprt.c`, and by the standalone C test harness. */
 
 typedef struct {
     ZapStatsInt sum;

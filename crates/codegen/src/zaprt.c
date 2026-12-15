@@ -14797,7 +14797,10 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/random_python.inc.c"
 /* statistics (#980, D-0243): descriptive stats over scalar lists. Included
  * after math_random so it reuses the ZapList/ZapStr helpers and libm, and the
- * Shewchuk-sum pattern from `zap_math_fsum`. */
+ * Shewchuk-sum pattern from `zap_math_fsum`. The exact-arithmetic bignum helpers
+ * are a self-contained fragment (stdint/math only) and come first so
+ * `statistics.inc.c` sees `ZapStatsInt` and friends. */
+#include "runtime/statistics_exact.inc.c"
 #include "runtime/statistics.inc.c"
 /* NumPy-compatible bit-exact PCG64 `Generator` surface (#930/#931, D-0189).
  * Included here, after the ZapArray helpers (array construction/access) and the

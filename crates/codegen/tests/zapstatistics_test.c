@@ -116,6 +116,7 @@ static void zap_sort_indices(int64_t *indices, int64_t *scratch, int64_t n,
     }
 }
 
+#include "../src/runtime/statistics_exact.inc.c"
 #include "../src/runtime/statistics.inc.c"
 
 #define WORDS(...) \
