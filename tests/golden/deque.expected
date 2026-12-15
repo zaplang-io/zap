@@ -35,3 +35,4 @@ c
 y
 z
 2
+deque(['a', 'b'], maxlen=2)

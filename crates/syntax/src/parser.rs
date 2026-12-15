@@ -5498,6 +5498,18 @@ def __argparse_interp(str text, str default, str prog) -> str:
 # the Python name `Counter` does not collide with the already-shipped lock-free
 # `concurrent.Counter` (D-0078) — a user never spells the backing name.
 
+# A fresh iterator over a snapshot of the mapping's keys.
+struct CollectionKeyIterator[K]:
+    list[K] entries
+    int64 position
+
+    def __next__(self) -> K:
+        if self.position == len(self.entries):
+            raise StopIteration(\"\")
+        K key = self.entries[self.position]
+        self.position += 1
+        return key
+
 # Counter[K] — a multiset / tally over `dict[K, int64]`. Missing keys read as 0.
 # Iteration order of the underlying dict is unspecified and per-run seeded
 # (D-0235), so `most_common`'s order among EQUAL counts is unspecified (a
@@ -5506,6 +5518,16 @@ def __argparse_interp(str text, str default, str prog) -> str:
 # ordering of `most_common` are fully deterministic.
 struct CounterMap[K]:
     dict[K, int64] counts
+
+    def __repr__(self) -> str:
+        if len(self.counts) == 0:
+            return \"Counter()\"
+        str text = \"Counter({\"
+        str separator = \"\"
+        for key, count in self.most_common():
+            text += separator + repr(key) + \": \" + repr(count)
+            separator = \", \"
+        return text + \"})\"
 
     # Counter[key] — the count of `key`, or 0 if absent (never raises).
     def __getitem__(self, K key) -> int64:
@@ -5523,9 +5545,10 @@ struct CounterMap[K]:
     def __len__(self) -> int64:
         return len(self.counts)
 
-    # get(key) — the count of `key`, or 0 (the `dict.get(k, 0)` tally idiom).
-    def get(self, K key) -> int64:
-        return self.counts.get(key, 0)
+    # get(key, default=0) is read-only; like `dict.get` its arguments are
+    # positional-only (CPython rejects `get(key, default=...)`).
+    def get(self, K key, int64 fallback = 0, /) -> int64:
+        return self.counts.get(key, fallback)
 
     # add(key, n=1) — increment the count of `key` by `n` (Counter[key] += n).
     def add(self, K key, int64 n = 1):
@@ -5538,9 +5561,37 @@ struct CounterMap[K]:
         self.counts[key] = self.counts.get(key, 0) - n
 
     # update(items) — tally every element of the iterable into self (+1 each).
-    def update(self, list[K] items):
+    def update(self, list[K] items = []):
         for it in items:
             self.counts[it] = self.counts.get(it, 0) + 1
+
+    def update_counts(self, dict[K, int64] mapping):
+        for key, count in mapping.items():
+            self.add(key, count)
+
+    # A mapping's (key, count) pairs (OrderedDict / defaultdict / ChainMap
+    # values), added as counts like Python's update(mapping).
+    def update_pairs(self, list[(K, int64)] pairs):
+        for key, count in pairs:
+            self.add(key, count)
+
+    def subtract_pairs(self, list[(K, int64)] pairs):
+        for key, count in pairs:
+            self.subtract(key, count)
+
+    def update_counter(self, CounterMap[K] other):
+        self.update_counts(other.counts)
+
+    def subtract_items(self, list[K] items = []):
+        for key in items:
+            self.subtract(key)
+
+    def subtract_counts(self, dict[K, int64] mapping):
+        for key, count in mapping.items():
+            self.subtract(key, count)
+
+    def subtract_counter(self, CounterMap[K] other):
+        self.subtract_counts(other.counts)
 
     # total() — the sum of all counts (Python 3.10+ Counter.total()).
     def total(self) -> int64:
@@ -5553,13 +5604,53 @@ struct CounterMap[K]:
     def keys(self) -> list[K]:
         return self.counts.keys()
 
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def items(self) -> list[(K, int64)]:
+        return self.counts.items()
+
+    def values(self) -> list[int64]:
+        return self.counts.values()
+
+    def __delitem__(self, K key):
+        del self.counts[key]
+
+    def pop(self, K key) -> int64:
+        int64 value = self.counts[key]
+        del self.counts[key]
+        return value
+
+    def setdefault(self, K key, int64 value) -> int64:
+        if not (key in self.counts):
+            self.counts[key] = value
+        return self.counts[key]
+
+    def copy(self) -> CounterMap[K]:
+        return CounterMap(counts=self.counts.copy())
+
+    def clear(self):
+        self.counts = {}
+
+    def __eq__(self, CounterMap[K] other) -> bool:
+        for key, count in self.counts.items():
+            if count != other.counts.get(key, 0):
+                return False
+        for key, count in other.counts.items():
+            if count != self.counts.get(key, 0):
+                return False
+        return True
+
     # most_common(n) — the (key, count) pairs ordered by count DESCENDING; `n`
-    # omitted (or < 0) returns all. The ordering among EQUAL counts is
+    # omitted returns all, and n <= 0 returns none. The ordering among EQUAL counts is
     # unspecified (D-0235). Sorted with a manual insertion sort by count so no
     # Ord capability is required of `K` (keys are only hashed/compared for
     # equality by the dict, never ordered).
-    def most_common(self, int64 n = 0 - 1) -> list[(K, int64)]:
+    def most_common(self, Optional[int64] n = None) -> list[(K, int64)]:
+        int64 limit = n.unwrap_or(9223372036854775807)
         list[(K, int64)] pairs = []
+        if limit <= 0:
+            return pairs
         for k, v in self.counts.items():
             pairs.append((k, v))
         int64 i = 1
@@ -5571,11 +5662,11 @@ struct CounterMap[K]:
                 j = j - 1
             pairs[j + 1] = cur
             i = i + 1
-        if n < 0:
+        if limit >= len(pairs):
             return pairs
         list[(K, int64)] out = []
         int64 taken = 0
-        while taken < n and taken < len(pairs):
+        while taken < limit and taken < len(pairs):
             out.append(pairs[taken])
             taken = taken + 1
         return out
@@ -5595,31 +5686,92 @@ struct CounterMap[K]:
     def __add__(self, CounterMap[K] other) -> CounterMap[K]:
         dict[K, int64] d = {}
         for k, v in self.counts.items():
-            if v > 0:
-                d[k] = v
+            int64 count = v + other.counts.get(k, 0)
+            if count > 0:
+                d[k] = count
         for k, v in other.counts.items():
-            int64 sum = d.get(k, 0) + v
-            if sum > 0:
-                d[k] = sum
-            else:
-                if k in d:
-                    del d[k]
+            if v > 0 and not (k in self.counts):
+                d[k] = v
         return CounterMap(counts=d)
 
     # self - other — subtract counts, keeping only strictly-positive results.
     def __sub__(self, CounterMap[K] other) -> CounterMap[K]:
         dict[K, int64] d = {}
         for k, v in self.counts.items():
-            if v > 0:
-                d[k] = v
+            int64 count = v - other.counts.get(k, 0)
+            if count > 0:
+                d[k] = count
         for k, v in other.counts.items():
-            int64 diff = d.get(k, 0) - v
-            if diff > 0:
-                d[k] = diff
-            else:
-                if k in d:
-                    del d[k]
+            if v < 0 and not (k in self.counts):
+                d[k] = 0 - v
         return CounterMap(counts=d)
+
+    def __and__(self, CounterMap[K] other) -> CounterMap[K]:
+        dict[K, int64] result = {}
+        for key, count in self.counts.items():
+            int64 combined = min(count, other.counts.get(key, 0))
+            if combined > 0:
+                result[key] = combined
+        return CounterMap(counts=result)
+
+    def __or__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = +self
+        for key, count in other.counts.items():
+            if count > result.counts.get(key, 0):
+                result.counts[key] = count
+        return result
+
+    def __pos__(self) -> CounterMap[K]:
+        dict[K, int64] result = {}
+        for key, count in self.counts.items():
+            if count > 0:
+                result[key] = count
+        return CounterMap(counts=result)
+
+    def __neg__(self) -> CounterMap[K]:
+        dict[K, int64] result = {}
+        for key, count in self.counts.items():
+            if count < 0:
+                result[key] = 0 - count
+        return CounterMap(counts=result)
+
+    def __le__(self, CounterMap[K] other) -> bool:
+        for key, count in self.counts.items():
+            if count > other.counts.get(key, 0):
+                return False
+        for key, count in other.counts.items():
+            if self.counts.get(key, 0) > count:
+                return False
+        return True
+
+    def __lt__(self, CounterMap[K] other) -> bool:
+        return self.__le__(other) and not self.__eq__(other)
+
+    def __ge__(self, CounterMap[K] other) -> bool:
+        return other.__le__(self)
+
+    def __gt__(self, CounterMap[K] other) -> bool:
+        return other.__lt__(self)
+
+    def __iadd__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self + other
+        self.counts = result.counts
+        return self
+
+    def __isub__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self - other
+        self.counts = result.counts
+        return self
+
+    def __iand__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self & other
+        self.counts = result.counts
+        return self
+
+    def __ior__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self | other
+        self.counts = result.counts
+        return self
 
 # Build a Counter from an iterable (the `collections.Counter(items)` surface) or
 # empty (`collections.Counter()` — `items` defaults to the empty list, element
@@ -5637,6 +5789,9 @@ def new_counter[K](list[K] items = []) -> CounterMap[K]:
 struct DefaultDict[K, V]:
     dict[K, V] store
     fn() -> V factory
+
+    def __repr__(self) -> str:
+        return \"defaultdict(<factory>, \" + repr(self.store) + \")\"
 
     # d[key] — return the stored value, or create it from the factory, store it,
     # and return it (Python's __missing__ autovivification). The returned value
@@ -5663,101 +5818,391 @@ struct DefaultDict[K, V]:
 
     # get(key, fallback) — read-only: the stored value or `fallback`, never
     # creating the key (Python's dict.get on a defaultdict).
-    def get(self, K key, V fallback) -> V:
+    def get(self, K key, V fallback, /) -> V:
         return self.store.get(key, fallback)
 
     # keys() — the keys present, in unspecified order (D-0235).
     def keys(self) -> list[K]:
         return self.store.keys()
 
-# Build an empty defaultdict backed by `factory` (`collections.defaultdict(f)`).
-def new_defaultdict[K, V](fn() -> V factory) -> DefaultDict[K, V]:
-    dict[K, V] d = {}
-    return DefaultDict(store=d, factory=factory)
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
 
-# OrderedDict[K, V] — an insertion-ordered map. Because the built-in `dict`
-# iteration order is unspecified and per-run seeded (D-0235), this is a genuine
-# capability gap, NOT redundant: it composes the built-in `dict` (O(1) lookup)
-# with a `list[K]` recording insertion order (the same compose-from-existing
-# trick that shipped `oset`). `keys`/`values`/`items` iterate in insertion
-# order; re-assigning an existing key keeps its original position (Python).
+    def items(self) -> list[(K, V)]:
+        return self.store.items()
+
+    def values(self) -> list[V]:
+        return self.store.values()
+
+    def get_optional(self, K key) -> Optional[V]:
+        return self.store.get(key)
+
+    def __delitem__(self, K key):
+        V value = self.store[key]
+        del self.store[key]
+
+    def pop(self, K key) -> V:
+        V value = self.store[key]
+        del self.store[key]
+        return value
+
+    def setdefault(self, K key, V value) -> V:
+        if not (key in self.store):
+            self.store[key] = value
+        return self.store[key]
+
+    def update(self, dict[K, V] values):
+        for key, value in values.items():
+            self.store[key] = value
+
+    def copy(self) -> DefaultDict[K, V]:
+        return DefaultDict(store=self.store.copy(), factory=self.factory)
+
+    def clear(self):
+        self.store = {}
+
+    # The entries as a plain dict, for `==` (#1753). Equality is expanded by
+    # lowering where it is used, comparing these dicts, so an uncompared value
+    # type needs no `__eq__`.
+    def _mapping(self) -> dict[K, V]:
+        return self.store
+
+# Like CPython's `defaultdict(default_factory, mapping)`, both arguments are
+# positional-only.
+def new_defaultdict[K, V](fn() -> V factory, dict[K, V] base = {}, /) -> DefaultDict[K, V]:
+    return DefaultDict(store=base.copy(), factory=factory)
+
+# Both ends and each entry are reachable directly. The linked order uses slot
+# indices, leaving key identity and lookup to the typed dictionaries.
+struct OrderedLink[K]:
+    K key
+    int64 prev
+    int64 next
+
 struct OrderedMap[K, V]:
     dict[K, V] store
-    list[K] order
+    dict[K, int64] positions
+    dict[int64, OrderedLink[K]] links
+    list[int64] available
+    int64 head
+    int64 tail
 
-    # d[key] — the stored value. A missing key reads as the built-in dict's
-    # zero/default word today (a real KeyError is a language-wide follow-up,
-    # #22); use `get(key, fallback)` for an explicit default. Unlike defaultdict
-    # this never inserts.
+    def __repr__(self) -> str:
+        if len(self.store) == 0:
+            return \"OrderedDict()\"
+        str text = \"OrderedDict({\"
+        str separator = \"\"
+        for key in self.keys():
+            text += separator + repr(key) + \": \" + repr(self.store[key])
+            separator = \", \"
+        return text + \"})\"
+
     def __getitem__(self, K key) -> V:
         return self.store[key]
 
-    # d[key] = value — insert or update, preserving first-insertion position.
     def __setitem__(self, K key, V val):
-        if not (key in self.store):
-            self.order.append(key)
+        if not (key in self.positions):
+            int64 index = len(self.links)
+            if len(self.available) > 0:
+                index = self.available.pop()
+            OrderedLink[K] node = OrderedLink(key=key, prev=-1, next=-1)
+            self.links[index] = node
+            self.positions[key] = index
+            self.link(index, True)
         self.store[key] = val
 
-    # `key in d` — membership.
     def __contains__(self, K key) -> bool:
         return key in self.store
 
-    # len(d) — the number of entries.
     def __len__(self) -> int64:
         return len(self.store)
 
-    # get(key, fallback) — the stored value or `fallback` (never raises).
-    def get(self, K key, V fallback) -> V:
+    def get(self, K key, V fallback, /) -> V:
         return self.store.get(key, fallback)
 
-    # keys() — the keys in insertion order (a fresh list; the internal order
-    # list is not exposed).
     def keys(self) -> list[K]:
         list[K] out = []
-        for k in self.order:
-            out.append(k)
+        int64 index = self.head
+        while index >= 0:
+            OrderedLink[K] node = self.links[index]
+            out.append(node.key)
+            index = node.next
         return out
 
-    # values() — the values in insertion order.
+    def __reversed__(self) -> list[K]:
+        list[K] out = []
+        int64 index = self.tail
+        while index >= 0:
+            OrderedLink[K] node = self.links[index]
+            out.append(node.key)
+            index = node.prev
+        return out
+
     def values(self) -> list[V]:
         list[V] out = []
-        for k in self.order:
-            out.append(self.store[k])
+        for key in self.keys():
+            out.append(self.store[key])
         return out
 
-    # items() — the (key, value) pairs in insertion order.
     def items(self) -> list[(K, V)]:
         list[(K, V)] out = []
-        for k in self.order:
-            out.append((k, self.store[k]))
+        for key in self.keys():
+            out.append((key, self.store[key]))
         return out
 
-    # delete(key) — remove `key` if present, compacting the order list (O(n)).
+
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def get_optional(self, K key) -> Optional[V]:
+        return self.store.get(key)
+
+    def __delitem__(self, K key):
+        self.delete(key)
+
+    def pop(self, K key) -> V:
+        V value = self.store[key]
+        self.delete(key)
+        return value
+
+    def setdefault(self, K key, V value) -> V:
+        if not (key in self.store):
+            self[key] = value
+        return self.store[key]
+
+    def update(self, dict[K, V] values):
+        for key, value in values.items():
+            self[key] = value
+
+    def copy(self) -> OrderedMap[K, V]:
+        return new_ordered_dict(self.items())
+
+    def clear(self):
+        self.store = {}
+        self.positions = {}
+        self.links = {}
+        self.available = []
+        self.head = -1
+        self.tail = -1
+
+    def unlink(self, int64 index):
+        OrderedLink[K] node = self.links[index]
+        if node.prev < 0:
+            self.head = node.next
+        else:
+            OrderedLink[K] previous = self.links[node.prev]
+            previous.next = node.next
+        if node.next < 0:
+            self.tail = node.prev
+        else:
+            OrderedLink[K] following = self.links[node.next]
+            following.prev = node.prev
+
+    def link(self, int64 index, bool last):
+        OrderedLink[K] node = self.links[index]
+        if self.head < 0:
+            node.prev = -1
+            node.next = -1
+            self.head = index
+            self.tail = index
+        elif last:
+            OrderedLink[K] tail = self.links[self.tail]
+            tail.next = index
+            node.prev = self.tail
+            node.next = -1
+            self.tail = index
+        else:
+            OrderedLink[K] head = self.links[self.head]
+            head.prev = index
+            node.prev = -1
+            node.next = self.head
+            self.head = index
+
     def delete(self, K key):
-        if key in self.store:
-            del self.store[key]
-            list[K] keep = []
-            for k in self.order:
-                if not (k == key):
-                    keep.append(k)
-            self.order = keep
+        int64 index = self.positions[key]
+        self.unlink(index)
+        del self.links[index]
+        del self.positions[key]
+        del self.store[key]
+        self.available.append(index)
 
-    # move_to_end(key) — move an existing `key` to the most-recent position
-    # (Python's OrderedDict.move_to_end(last=True)). A no-op if absent.
-    def move_to_end(self, K key):
-        if key in self.store:
-            list[K] keep = []
-            for k in self.order:
-                if not (k == key):
-                    keep.append(k)
-            keep.append(key)
-            self.order = keep
+    def move_to_end(self, K key, bool last = True):
+        int64 index = self.positions[key]
+        if (last and index == self.tail) or (not last and index == self.head):
+            return
+        self.unlink(index)
+        self.link(index, last)
 
-# Build an empty OrderedDict (`collections.OrderedDict()`).
-def new_ordered_dict[K, V]() -> OrderedMap[K, V]:
+    def popitem(self, bool last = True) -> (K, V):
+        int64 index = self.head
+        if last:
+            index = self.tail
+        if index < 0:
+            raise KeyError(\"dictionary is empty\")
+        K key = self.links[index].key
+        V value = self.store[key]
+        self.delete(key)
+        return (key, value)
+
+# The pairs are positional-only: in CPython a keyword argument would become an
+# entry, so `OrderedDict(items=...)` is rejected rather than read differently.
+def new_ordered_dict[K, V](list[(K, V)] items = [], /) -> OrderedMap[K, V]:
     dict[K, V] d = {}
-    list[K] ks = []
-    return OrderedMap(store=d, order=ks)
+    dict[K, int64] positions = {}
+    dict[int64, OrderedLink[K]] links = {}
+    list[int64] available = []
+    OrderedMap[K, V] result = OrderedMap(store=d, positions=positions, links=links, available=available, head=-1, tail=-1)
+    for key, value in items:
+        result[key] = value
+    return result
+
+# ChainMap holds live references to its input dictionaries. Lookup walks from
+# the first layer to the last; all mutations through the view target layer zero.
+struct ChainMap[K, V]:
+    list[dict[K, V]] maps
+
+    def __getitem__(self, K key) -> V:
+        for layer in self.maps:
+            if key in layer:
+                return layer[key]
+        raise KeyError(repr(key))
+
+    def __setitem__(self, K key, V value):
+        self.maps[0][key] = value
+
+    def __delitem__(self, K key):
+        dict[K, V] first = self.maps[0]
+        if not (key in first):
+            raise KeyError(repr(key))
+        del first[key]
+
+    def __contains__(self, K key) -> bool:
+        for layer in self.maps:
+            if key in layer:
+                return True
+        return False
+
+    def __len__(self) -> int64:
+        return len(self.keys())
+
+    def get(self, K key, V fallback, /) -> V:
+        for layer in self.maps:
+            if key in layer:
+                return layer[key]
+        return fallback
+
+    def get_optional(self, K key) -> Optional[V]:
+        for layer in self.maps:
+            if key in layer:
+                return layer.get(key)
+        return None
+
+    def keys(self) -> list[K]:
+        # Python scans the layers from last to first when iterating keys.
+        # Within each layer Zap's ordinary dict iteration order applies.
+        set[K] seen = set[K]()
+        list[K] keys = []
+        for layer in reversed(self.maps):
+            for key in layer:
+                if not (key in seen):
+                    seen.add(key)
+                    keys.append(key)
+        return keys
+
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def items(self) -> list[(K, V)]:
+        list[(K, V)] entries = []
+        for key in self.keys():
+            entries.append((key, self[key]))
+        return entries
+
+    def values(self) -> list[V]:
+        list[V] entries = []
+        for key in self.keys():
+            entries.append(self[key])
+        return entries
+
+    # Every mutation below targets the first layer only, which stays the
+    # caller's own dict (a live view, never a copy).
+    def pop(self, K key) -> V:
+        dict[K, V] first = self.maps[0]
+        if not (key in first):
+            raise KeyError(\"Key not found in the first mapping: \" + repr(key))
+        V value = first[key]
+        del first[key]
+        return value
+
+    def popitem(self) -> (K, V):
+        dict[K, V] first = self.maps[0]
+        for key in first.keys():
+            V value = first[key]
+            del first[key]
+            return (key, value)
+        raise KeyError(\"No keys found in the first mapping.\")
+
+    def clear(self):
+        dict[K, V] first = self.maps[0]
+        for key in first.keys():
+            del first[key]
+
+    def setdefault(self, K key, V value) -> V:
+        if not (key in self):
+            self.maps[0][key] = value
+        return self[key]
+
+    def update(self, dict[K, V] values):
+        dict[K, V] first = self.maps[0]
+        for key, value in values.items():
+            first[key] = value
+
+    # A new view whose first layer is a shallow copy; the parents are shared,
+    # as in CPython's `ChainMap.copy()`.
+    def copy(self) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = [self.maps[0].copy()]
+        int64 index = 1
+        while index < len(self.maps):
+            layers.append(self.maps[index])
+            index += 1
+        return ChainMap(maps=layers)
+
+    # The flattened view as a fresh dict, for `==` (#1753): equality compares
+    # the merged mappings like `Mapping.__eq__`, and is expanded by lowering
+    # where it is used.
+    def _mapping(self) -> dict[K, V]:
+        dict[K, V] merged = {}
+        for key in self.keys():
+            merged[key] = self[key]
+        return merged
+
+    def __repr__(self) -> str:
+        str text = \"ChainMap(\"
+        str separator = \"\"
+        for layer in self.maps:
+            text += separator + repr(layer)
+            separator = \", \"
+        return text + \")\"
+
+    # `m` is CPython's parameter name; the default is a fresh dict per call.
+    def new_child(self, dict[K, V] m = {}) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = [m]
+        layers.extend(self.maps)
+        return ChainMap(maps=layers)
+
+    def parents(self) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = self.maps[1:]
+        if len(layers) == 0:
+            dict[K, V] empty = {}
+            layers.append(empty)
+        return ChainMap(maps=layers)
+
+def new_chain_map[K, V](dict[K, V]... maps) -> ChainMap[K, V]:
+    if len(maps) == 0:
+        dict[K, V] empty = {}
+        maps.append(empty)
+    return ChainMap(maps=maps)
+
 ";
 
 /// The operator-capability interfaces (D-0047 / #1199): each binary operator is
@@ -6477,7 +6922,8 @@ pub fn with_prelude(module: &Module) -> Module {
     // hidden in the literal's text (re-parsed only at lowering), so also inject
     // for any program that uses a dict (#498). Either way only the generic
     // `Optional[T]` enum is added, and an unused injection emits no code.
-    let optional_only = !full && (references_implicit_optional(module) || uses_dict(module));
+    let optional_only =
+        !full && (references_implicit_optional(module) || uses_implicit_optional_container(module));
     // The operator-capability interfaces (#1199) are injected only when a type
     // parameter is actually bounded by one (`[T: RMul[f64, T]]`). The trigger is
     // a PRECISE structural scan of bounds — not a Debug-substring needle — so a
@@ -6601,14 +7047,14 @@ pub fn with_prelude(module: &Module) -> Module {
     }
 }
 
-/// Does `module` use a `dict` in any form (typed binding/param/field, literal,
-/// or comprehension)? Used to make `Optional[T]` available for `dict.get`'s
-/// implicit `Optional[V]` result (#498). Like [`references_prelude`], this is a
-/// coarse scan over the AST's `Debug`; a false positive only injects the unused
-/// generic, which emits no code.
-fn uses_dict(module: &Module) -> bool {
+/// Recognize built-in container uses with optional-valued accessors, including
+/// access inside an f-string field that is reparsed in later passes.
+fn uses_implicit_optional_container(module: &Module) -> bool {
     let dbg = format!("{module:?}");
-    dbg.contains("\"dict\"") || dbg.contains("Dict(") || dbg.contains("DictComp")
+    dbg.contains("\"dict\"")
+        || dbg.contains("Dict(")
+        || dbg.contains("DictComp")
+        || (dbg.contains("deque") && dbg.contains("maxlen"))
 }
 
 struct Parser {

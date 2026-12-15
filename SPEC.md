@@ -2646,14 +2646,17 @@ A curated **"Go-plus"** standard library in three tiers.
 container types incl. **`heap`**; enums; structs + `@derive`. String operations
 are **methods on `str`** (there is no `strings` module), regex is built-in
 **operator** syntax (`=~`/`!~`/`~=`, §14 — not a module), and the core
-containers (`list`/`dict`/`set`/`heap`) are built-in (there is no `collections`
-module — the collection *extras* ship as the `deque`/`bisect`/`oset` modules).
+containers (`list`/`dict`/`set`/`heap`/`deque`/`oset`) are built in.
+The `collections` module provides `Counter`, `defaultdict`, `OrderedDict`,
+and `ChainMap` and exposes the same built-in deque as `collections.deque`.
+See [the collections decision](decisions/stdlib/1753-collections-parity.md)
+for constructor, mutation, iteration, and error contracts.
 
 **Bundled std** imported whole by flat short name (`import datetime`; there is
 **no `from X import Y`**). The modules shipped today
 (`crates/sema/src/modules/`): `io`, `fs`, `os`, `sys`, `process`, `math`,
-`random`, `time`, `datetime`, `json`, `logging`, `argparse`, `deque`, `bisect`,
-`oset`, `sync`, `signal`, `gc`, `runtime` — **Stable**; `crypto`, `base64`,
+`random`, `time`, `datetime`, `json`, `logging`, `argparse`, `collections`,
+`bisect`, `sync`, `signal`, `gc`, `runtime` — **Stable**; `crypto`, `base64`,
 `hex`, `net`, `http`, `tls`, `zlib`, `gzip`, `yaml`, `threading`, `concurrent`,
 `url` — **Experimental**
 (STABILITY.md §4.4). The `concurrent` module (D-0078) adds a lock-free `Counter`

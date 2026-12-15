@@ -1287,6 +1287,23 @@ pub struct SourceLoc<'a> {
     pub src: &'a str,
 }
 
+/// A lowering error's message, prefixed with `file:line:col` when both the
+/// error's span and the source are known (#1753). The build path reports
+/// lowering failures as one joined string, so the location is folded into the
+/// text rather than rendered with a caret.
+pub fn located_lower_message(e: &LowerError, loc: Option<SourceLoc>) -> String {
+    match (e.span, loc) {
+        (Some(span), Some(loc)) => {
+            let start = (span.start as usize).min(loc.src.len());
+            let before = loc.src.get(..start).unwrap_or("");
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("{}:{line}:{col}: {}", loc.file, e.message)
+        }
+        _ => e.message.clone(),
+    }
+}
+
 /// Owned per-module location context stored in [`StructCtx`]: the entry file
 /// name plus a line index over its source, so a span's 1-based line is an
 /// `O(log lines)` lookup rather than a rescan at every deref site.
@@ -4124,6 +4141,7 @@ fn err(m: impl Into<String>) -> LowerError {
         code: zapc_diag::ErrorCode::ZAP6001,
         message: m.into(),
         derive: None,
+        span: None,
     }
 }
 
@@ -4192,6 +4210,7 @@ fn err_code(code: zapc_diag::ErrorCode, m: impl Into<String>) -> LowerError {
         code,
         message: m.into(),
         derive: None,
+        span: None,
     }
 }
 
@@ -8202,6 +8221,8 @@ struct FnLower<'a> {
     func: Func,
     cur: BlockId,
     scopes: Vec<HashMap<String, (Value, Ty)>>,
+    /// Results whose concrete types were erased before monomorphization.
+    specialized_results: HashSet<Value>,
     loops: Vec<LoopFrame>,
     term_set: HashSet<BlockId>, // blocks with a real terminator
     /// Stack of pending cleanups (innermost last), one per active `with`
@@ -8396,6 +8417,7 @@ impl<'a> FnLower<'a> {
             func,
             cur: 0,
             scopes: vec![HashMap::new()],
+            specialized_results: HashSet::new(),
             loops: Vec::new(),
             cleanups: Vec::new(),
             active_exc: Vec::new(),
@@ -9211,9 +9233,23 @@ impl<'a> FnLower<'a> {
     /// value-struct copy-on-pass (D-0051) is taken here, at the point the
     /// expression is evaluated.
     fn lower_arg_expr(&mut self, e: &Expr, target: Option<Ty>) -> Result<Value, LowerError> {
+        self.lower_arg_expr_with_contract(e, target, false)
+    }
+
+    fn lower_arg_expr_with_contract(
+        &mut self,
+        e: &Expr,
+        target: Option<Ty>,
+        specialized: bool,
+    ) -> Result<Value, LowerError> {
         match target {
             Some(target) => {
-                let v = self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
+                let v = self.expr_coerced_with_contract(
+                    e,
+                    target,
+                    zapc_diag::ErrorCode::ZAP4021,
+                    specialized,
+                )?;
                 Ok(self.copy_for_pass(v, target, e))
             }
             None => {
@@ -9246,6 +9282,7 @@ impl<'a> FnLower<'a> {
         plan: &[ArgSlot],
         pinfo: &[ParamInfo],
         args: &[ast::Arg],
+        specialized: bool,
         pty_at: impl Fn(usize) -> Option<Ty>,
     ) -> Result<Vec<Value>, LowerError> {
         let mut results: Vec<Option<Value>> = (0..plan.len()).map(|_| None).collect();
@@ -9260,7 +9297,7 @@ impl<'a> FnLower<'a> {
             .collect();
         given.sort_unstable_by_key(|&(j, _)| j);
         for (j, i) in given {
-            let v = self.lower_arg_expr(&args[j].value, pty_at(i))?;
+            let v = self.lower_arg_expr_with_contract(&args[j].value, pty_at(i), specialized)?;
             results[i] = Some(v);
         }
         // Omitted defaults, evaluated after every explicit argument (D-0038), in
@@ -9268,7 +9305,7 @@ impl<'a> FnLower<'a> {
         for (i, slot) in plan.iter().enumerate() {
             if let ArgSlot::Default(p) = slot {
                 let def = pinfo[*p].default.as_ref().unwrap();
-                let v = self.lower_arg_expr(def, pty_at(i))?;
+                let v = self.lower_arg_expr_with_contract(def, pty_at(i), specialized)?;
                 results[i] = Some(v);
             }
         }
@@ -11560,6 +11597,20 @@ impl<'a> FnLower<'a> {
                         "exception '{class}' has no attribute '{name}'"
                     )));
                 }
+                if matches!(bty, Ty::Deque(_)) && name == "maxlen" {
+                    return self.lower_deque_maxlen(bv);
+                }
+                if let Ty::Struct(sid) = bty {
+                    if name == "parents"
+                        && self
+                            .ctx
+                            .names
+                            .get(sid as usize)
+                            .is_some_and(|n| n.starts_with("ChainMap$"))
+                    {
+                        return self.call_dunder(sid, "parents", vec![(bv, bty)]);
+                    }
+                }
                 // `t.name` on a `Type` handle (#1730): read the `$desc` word and
                 // ask the runtime for the type's human name (`ZapTypeDesc.name`,
                 // #1726). Intercepted before the generic struct-field path, since
@@ -12238,7 +12289,15 @@ impl<'a> FnLower<'a> {
                 // that. A `list` is copied first so the caller's list is left
                 // unchanged. Either way `copy` is a fresh, owned `list[elem]`.
                 let (copy, elem) = match lt {
+                    Ty::Struct(sid) if self.is_collection_mapping(sid) => {
+                        let (keys, ty) = self.call_dunder(sid, "keys", vec![(lst, lt)])?;
+                        let Ty::List(elem) = ty else {
+                            return Err(err("mapping keys() must return a list"));
+                        };
+                        (keys, elem)
+                    }
                     Ty::Heap(elem) => (self.heap_snapshot(lst, elem), elem),
+                    Ty::Deque(elem) => (self.deque_snapshot(lst, elem), elem),
                     Ty::List(elem) => {
                         let copy = self.new_value(Ty::List(elem));
                         self.emit(Inst::Call {
@@ -12403,6 +12462,7 @@ impl<'a> FnLower<'a> {
                             | Ty::Set(_)
                             | Ty::VarTuple(_)
                             | Ty::Heap(_)
+                            | Ty::Deque(_)
                             | Ty::Bytes
                     ) || vt == Ty::Complex
                         || vt == Ty::Bigint
@@ -13193,7 +13253,7 @@ impl<'a> FnLower<'a> {
                 }
                 let is_all = fname == "all";
                 let (v, vt) = self.expr(&args[0].value)?;
-                let (v, vt) = self.snapshot_heap_operand(v, vt);
+                let (v, vt) = self.snapshot_list_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("any()/all() expects a list"));
                 };
@@ -13226,7 +13286,14 @@ impl<'a> FnLower<'a> {
                     return Err(err("reversed() takes exactly one positional list argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                let (v, vt) = self.snapshot_heap_operand(v, vt);
+                if let Ty::Struct(sid) = vt {
+                    if self.ctx.names.get(sid as usize).is_some_and(|owner| {
+                        self.sigs.contains_key(&format!("{owner}____reversed__"))
+                    }) {
+                        return self.call_dunder(sid, "__reversed__", vec![(v, vt)]);
+                    }
+                }
+                let (v, vt) = self.snapshot_list_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("reversed() expects a list"));
                 };
@@ -13889,8 +13956,8 @@ impl<'a> FnLower<'a> {
                     // its written position (D-0051). An omitted parameter's
                     // default is lowered fresh (recomputed per call — D-0038),
                     // after every explicit argument.
-                    let vals =
-                        self.lower_plan_argvals(&plan, pinfo, args, |i| ptys.get(i).copied())?;
+                    let vals = self
+                        .lower_plan_argvals(&plan, pinfo, args, false, |i| ptys.get(i).copied())?;
                     argvals.extend(vals);
                 } else if let Some(vi) = ctx
                     .call_params
@@ -14283,6 +14350,17 @@ impl<'a> FnLower<'a> {
                     *span,
                 );
             }
+            let name = if name == "get"
+                && args.len() == 1
+                && self.is_collection_mapping(sid)
+                && self
+                    .sigs
+                    .contains_key(&format!("{}__get_optional", self.ctx.names[sid as usize]))
+            {
+                "get_optional"
+            } else {
+                name
+            };
             let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
             if name == "quantize"
                 && self.decimal_receiver(Ty::Struct(sid)).is_some()
@@ -14339,6 +14417,8 @@ impl<'a> FnLower<'a> {
             .get(&mangled)
             .cloned()
             .ok_or_else(|| err(format!("no method '{name}' on that value")))?;
+        let specialized = matches!(ptys.first(), Some(Ty::Struct(sid))
+            if self.ctx.names.get(*sid as usize).is_some_and(|owner| owner.contains('$')));
         let ctx = self.ctx;
         // A method call carrying `*`/`**` spreads (#597), or whose callee has a
         // variadic `TYPE... args` (#1218, D-0038) or a `V **name` keyword
@@ -14355,7 +14435,11 @@ impl<'a> FnLower<'a> {
             .get(&mangled)
             .is_some_and(|pi| pi.iter().any(|p| p.variadic || p.kwargs));
         if has_spread || callee_collects {
-            return self.lower_call_assembled(&mangled, Some(recv), &ptys, ret, args);
+            let result = self.lower_call_assembled(&mangled, Some(recv), &ptys, ret, args)?;
+            if specialized && ret != Ty::Void {
+                self.specialized_results.insert(result.0);
+            }
+            return Ok(result);
         }
         // `self` is passed first (by reference for a struct receiver, by value for
         // a tier-1 enum's backing integer); the remaining arguments are copied
@@ -14384,7 +14468,9 @@ impl<'a> FnLower<'a> {
             // is parameter type `ptys[i + 1]` (the recorded metadata drops the
             // implicit `self`). Omitted defaults run fresh after every explicit
             // argument (D-0038).
-            let vals = self.lower_plan_argvals(&plan, pinfo, args, |i| ptys.get(i + 1).copied())?;
+            let vals = self.lower_plan_argvals(&plan, pinfo, args, specialized, |i| {
+                ptys.get(i + 1).copied()
+            })?;
             argvals.extend(vals);
         } else {
             for (i, a) in args.iter().enumerate() {
@@ -14401,6 +14487,9 @@ impl<'a> FnLower<'a> {
             Some(self.new_value(ret))
         };
         self.throwing_call(dest, &mangled, argvals);
+        if let Some(value) = dest.filter(|_| specialized) {
+            self.specialized_results.insert(value);
+        }
         let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
         Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }))
     }
@@ -15352,6 +15441,16 @@ impl<'a> FnLower<'a> {
         target: Ty,
         mismatch_code: zapc_diag::ErrorCode,
     ) -> Result<Value, LowerError> {
+        self.expr_coerced_with_contract(e, target, mismatch_code, false)
+    }
+
+    fn expr_coerced_with_contract(
+        &mut self,
+        e: &Expr,
+        target: Ty,
+        mismatch_code: zapc_diag::ErrorCode,
+        specialized: bool,
+    ) -> Result<Value, LowerError> {
         if let (Expr::Lambda { params, body, .. }, Ty::Func(idx)) = (e, target) {
             // A `lambda` takes its parameter types from the expected signature,
             // so it matches `target` by construction (`lower_lambda` checks the
@@ -15382,7 +15481,67 @@ impl<'a> FnLower<'a> {
         if let Ty::Func(t_idx) = target {
             self.check_fn_coercion(&vt, t_idx, mismatch_code)?;
         }
+        if (specialized || self.specialized_results.contains(&v))
+            && !self.specialized_arg_compatible(vt, target)
+        {
+            // Name both sides in source spelling and point at the expression
+            // (#1753): the receiver's type arguments were substituted by
+            // monomorphization, so this is where the mismatch first becomes
+            // visible, and the user must see which argument/result is wrong.
+            let span = expr_span(e);
+            let found = self
+                .ctx
+                .types
+                .type_at(span)
+                .filter(|t| !matches!(t, crate::mono::SemaTy::Unknown))
+                .map(|t| t.display())
+                .unwrap_or_else(|| self.source_ty_name(&vt));
+            return Err(LowerError {
+                code: mismatch_code,
+                message: format!(
+                    "value of type `{found}` does not match the specialized type `{}`",
+                    self.source_ty_name(&target),
+                ),
+                derive: None,
+                span: Some(span),
+            });
+        }
         Ok(self.coerce(v, vt, target))
+    }
+
+    /// A lowering type in its source spelling, for diagnostics that a user
+    /// reads (#1753). A monomorphized struct `Box$str` renders as `Box[str]`; an
+    /// element kind renders through its read-back type.
+    fn source_ty_name(&self, t: &Ty) -> String {
+        let elem = |s: &Self, e: Elem| s.source_ty_name(&s.elem_read_ty(e));
+        match *t {
+            Ty::I1 => "bool".into(),
+            Ty::I8 => "int8".into(),
+            Ty::I16 => "int16".into(),
+            Ty::I32 => "int32".into(),
+            Ty::I64 => "int64".into(),
+            Ty::U8 => "uint8".into(),
+            Ty::U16 => "uint16".into(),
+            Ty::U32 => "uint32".into(),
+            Ty::U64 => "uint64".into(),
+            Ty::F32 => "float32".into(),
+            Ty::F64 => "float64".into(),
+            Ty::Ptr => "str".into(),
+            Ty::List(e) => format!("list[{}]", elem(self, e)),
+            Ty::Set(e) => format!("set[{}]", elem(self, e)),
+            Ty::Deque(e) => format!("deque[{}]", elem(self, e)),
+            Ty::Heap(e) => format!("heap[{}]", elem(self, e)),
+            Ty::OSet(e) => format!("oset[{}]", elem(self, e)),
+            Ty::Dict(k, v) => format!("dict[{}, {}]", elem(self, k), elem(self, v)),
+            Ty::Struct(sid) => match self.ctx.names.get(sid as usize) {
+                Some(name) => match name.split_once('$') {
+                    Some((base, args)) => format!("{base}[{}]", args.replace('$', ", ")),
+                    None => name.clone(),
+                },
+                None => self.render_ty(t),
+            },
+            _ => self.render_ty(t),
+        }
     }
 
     /// Reject coercing a **function value with a known signature** to a
@@ -15434,6 +15593,7 @@ impl<'a> FnLower<'a> {
                     self.render_ty(from)
                 ),
                 derive: None,
+                span: None,
             });
         };
         if *from_idx == to_idx {
@@ -15477,6 +15637,7 @@ impl<'a> FnLower<'a> {
             code,
             message,
             derive: None,
+            span: None,
         })
     }
 
@@ -16928,6 +17089,17 @@ impl<'a> FnLower<'a> {
 
     /// dict(...) (#1460): `dict(k=v, ...)` -> a str-keyed dict; `dict(other_dict)`
     /// -> a copy; `dict(pairs)` -> a dict from an iterable of 2-tuples (K, V).
+    fn is_collection_mapping(&self, sid: u32) -> bool {
+        self.ctx.names.get(sid as usize).is_some_and(|owner| {
+            owner.split_once('$').is_some_and(|(base, _)| {
+                matches!(
+                    base,
+                    "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"
+                )
+            })
+        })
+    }
+
     fn lower_dict_from_call(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
         let dict = self.new_value(Ty::Dict(Elem::I64, Elem::I64));
         self.emit(Inst::Call {
@@ -16985,6 +17157,12 @@ impl<'a> FnLower<'a> {
             return Err(err("dict(iterable) takes exactly one positional argument"));
         }
         let (src, st) = self.expr(&args[0].value)?;
+        let (src, st) = match st {
+            Ty::Struct(sid) if self.is_collection_mapping(sid) => {
+                self.call_dunder(sid, "items", vec![(src, st)])?
+            }
+            _ => (src, st),
+        };
         if let Ty::Dict(skk, svk) = st {
             // dict(other_dict): copy every entry.
             self.merge_dict_into(dict, src, skk, svk)?;
@@ -17418,8 +17596,8 @@ impl<'a> FnLower<'a> {
         // The tuple's field types are the key/value *full* types (#625) so a
         // nested-collection value (`dict[str, list[int64]].items()`) binds `v` as
         // its real `list`/`dict`/... rather than a `str` pointer.
-        let kty = self.elem_ty(kk);
-        let vty = self.elem_ty(vk);
+        let kty = self.elem_read_ty(kk);
+        let vty = self.elem_read_ty(vk);
         let tuple_sid = self.ctx.tuples.borrow_mut().intern(vec![kty, vty]);
         let out_elem = Elem::Struct(tuple_sid);
         // keys snapshot, result list, and the struct-key function pointers.
@@ -17468,13 +17646,13 @@ impl<'a> FnLower<'a> {
         });
         self.position(body_bb);
         let i = self.load(idx, Ty::I64);
-        let key = self.new_value(kty);
+        let key = self.new_value(self.elem_ty(kk));
         self.emit(Inst::Call {
             dest: Some(key),
             func: format!("zap_list_get_{}", kk.val_suffix()),
             args: vec![keys, i],
         });
-        let val = self.new_value(vty);
+        let val = self.new_value(self.elem_ty(vk));
         let mut gargs = vec![recv, key];
         gargs.extend_from_slice(&kfns);
         self.emit(Inst::Call {
@@ -17482,6 +17660,8 @@ impl<'a> FnLower<'a> {
             func: get_fn,
             args: gargs,
         });
+        let (key, _) = self.narrow_read_elem(key, kk);
+        let (val, _) = self.narrow_read_elem(val, vk);
         let tup = self.new_value(Ty::Struct(tuple_sid));
         self.emit(Inst::StructNew {
             dest: tup,
@@ -18458,9 +18638,10 @@ impl<'a> FnLower<'a> {
     }
 
     /// Builtins with list-backed implementations can read a heap snapshot.
-    fn snapshot_heap_operand(&mut self, value: Value, ty: Ty) -> (Value, Ty) {
+    fn snapshot_list_operand(&mut self, value: Value, ty: Ty) -> (Value, Ty) {
         match ty {
             Ty::Heap(elem) => (self.heap_snapshot(value, elem), Ty::List(elem)),
+            Ty::Deque(elem) => (self.deque_snapshot(value, elem), Ty::List(elem)),
             _ => (value, ty),
         }
     }
@@ -18990,41 +19171,34 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let ety = resolve_ty(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let elem = value_elem_kind(ety, &self.ctx.nested)?;
-        if !matches!(elem, Elem::Struct(sid) if self.ctx.tuples.borrow().is_tuple(sid)) {
-            Self::reject_nonprimitive_elem(elem, "deque")?;
-        }
-        let mut maxlen: Option<Value> = None;
+        let mut iterable = None;
+        let mut maxlen = None;
         for a in args {
             match a.name.as_deref() {
-                Some("maxlen") => {
-                    let (m, mt) = self.expr(&a.value)?;
-                    maxlen = Some(self.coerce(m, mt, Ty::I64));
+                None if iterable.is_none() && maxlen.is_none() => {
+                    iterable = Some(self.expr_collection_context(&a.value, Ty::List(elem))?);
                 }
-                Some(other) => {
-                    return Err(err(format!(
-                        "deque[T](...) has no keyword argument '{other}' (only 'maxlen')"
-                    )))
+                None | Some("maxlen") if maxlen.is_none() => {
+                    if !matches!(a.value, Expr::None(_)) {
+                        let (value, ty) = self.expr(&a.value)?;
+                        maxlen = Some(self.coerce_index(value, ty));
+                    }
                 }
-                None => {
-                    return Err(err(
-                        "deque[T](...) takes only the keyword argument 'maxlen' (e.g. maxlen=8)",
-                    ))
-                }
+                _ => return Err(err("deque() takes an iterable and an optional maxlen")),
             }
         }
         let kind = self.iconst(Ty::I64, deque_elem_tag(elem));
         let d = self.new_value(Ty::Deque(elem));
         match maxlen {
-            Some(m) => self.emit(Inst::Call {
-                dest: Some(d),
-                func: "zap_deque_bounded".to_string(),
-                args: vec![m, kind],
-            }),
+            Some(m) => self.throwing_call(Some(d), "zap_deque_bounded", vec![m, kind]),
             None => self.emit(Inst::Call {
                 dest: Some(d),
                 func: "zap_deque_new".to_string(),
                 args: vec![kind],
             }),
+        }
+        if let Some((src, ty)) = iterable {
+            self.extend_deque(d, elem, src, ty, false)?;
         }
         Ok((d, Ty::Deque(elem)))
     }
@@ -19045,12 +19219,7 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err(format!("{name}() takes exactly one argument")));
                 }
-                let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem {
-                    return Err(err(format!("{name}() value has the wrong element type")));
-                }
-                let v = self.coerce(v, vt, elem.ty());
-                let v = self.box_deque_item(v, elem);
+                let v = self.lower_deque_item(&args[0].value, elem)?;
                 self.emit(Inst::Call {
                     dest: None,
                     func: format!("zap_deque_{name}_{suffix}"),
@@ -19064,10 +19233,7 @@ impl<'a> FnLower<'a> {
                 };
                 let (i, it) = self.expr(&index.value)?;
                 let i = self.coerce(i, it, Ty::I64);
-                let expected = self.elem_read_ty(elem);
-                let v = self.expr_coerced(&value.value, expected, zapc_diag::ErrorCode::ZAP4021)?;
-                let v = self.coerce(v, expected, elem.ty());
-                let v = self.box_deque_item(v, elem);
+                let v = self.lower_deque_item(&value.value, elem)?;
                 self.throwing_call(
                     None,
                     &format!("zap_deque_insert_{suffix}"),
@@ -19079,11 +19245,11 @@ impl<'a> FnLower<'a> {
                 if !args.is_empty() {
                     return Err(err(format!("{name}() takes no arguments")));
                 }
-                let d = self.new_value(elem.ty());
+                let d = self.new_value(self.elem_ty(elem));
                 // `pop`/`popleft` on an empty deque raise a catchable
                 // `IndexError` (#1566), so they carry an unwind edge here.
                 self.throwing_call(Some(d), &format!("zap_deque_{name}_{suffix}"), vec![recv]);
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
             }
             "get" => {
                 if args.len() != 1 {
@@ -19091,10 +19257,56 @@ impl<'a> FnLower<'a> {
                 }
                 let (i, it) = self.expr(&args[0].value)?;
                 let i = self.coerce(i, it, Ty::I64);
-                let d = self.new_value(elem.ty());
+                let d = self.new_value(self.elem_ty(elem));
                 // Out-of-range raises a catchable `IndexError` (#1566).
                 self.throwing_call(Some(d), &format!("zap_deque_get_{suffix}"), vec![recv, i]);
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
+            }
+            "extend" | "extendleft" => {
+                let [arg] = args else {
+                    return Err(err(format!("deque.{name}() takes one iterable")));
+                };
+                let (src, ty) = self.expr_collection_context(&arg.value, Ty::List(elem))?;
+                self.extend_deque(recv, elem, src, ty, name == "extendleft")?;
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
+            }
+            "count" | "index" | "remove" => {
+                let snapshot = self.deque_snapshot(recv, elem);
+                let operation = if name == "remove" { "index" } else { name };
+                let (result, ty) = self.lower_list_method(snapshot, elem, operation, args)?;
+                if name == "remove" {
+                    self.throwing_call(None, "zap_deque_del", vec![recv, result]);
+                    return Ok((self.iconst(NONE_TY, 0), NONE_TY));
+                }
+                Ok((result, ty))
+            }
+            "copy" | "reverse" if args.is_empty() => {
+                if name == "copy" {
+                    let ty = Ty::Deque(elem);
+                    let dest = self.new_value(ty);
+                    self.throwing_call(Some(dest), "zap_deque_copy", vec![recv]);
+                    return Ok((dest, ty));
+                }
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_deque_reverse".into(),
+                    args: vec![recv],
+                });
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
+            }
+            "rotate" if args.len() <= 1 => {
+                let n = if let Some(arg) = args.first() {
+                    let (v, ty) = self.expr(&arg.value)?;
+                    self.coerce_index(v, ty)
+                } else {
+                    self.iconst(Ty::I64, 1)
+                };
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_deque_rotate".into(),
+                    args: vec![recv, n],
+                });
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "clear" => {
                 if !args.is_empty() {
@@ -19114,12 +19326,87 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// A fixed tuple passed by value may be backed by a callee's stack slot.
-    /// A deque owns a traced heap copy of each fixed tuple it stores.
-    fn box_deque_item(&mut self, value: Value, elem: Elem) -> Value {
-        match elem {
-            Elem::Struct(sid) => self.copy_value_struct(value, sid),
-            _ => value,
+    fn extend_deque(
+        &mut self,
+        recv: Value,
+        elem: Elem,
+        src: Value,
+        ty: Ty,
+        left: bool,
+    ) -> Result<(), LowerError> {
+        let end = if left { "appendleft" } else { "append" };
+        let function = format!("zap_deque_{end}_{}", elem.val_suffix());
+        self.iterate_value(src, ty, |s, value, actual| {
+            s.check_index_value(actual, elem, true)?;
+            let expected = s.elem_read_ty(elem);
+            let value = s.coerce(value, actual, expected);
+            let word = s.deque_item_word(value, expected, elem);
+            s.throwing_call(None, &function, vec![recv, word]);
+            Ok(())
+        })
+    }
+
+    fn lower_deque_maxlen(&mut self, deque: Value) -> Result<(Value, Ty), LowerError> {
+        let sid = *self
+            .ctx
+            .ids
+            .get("Optional$int64")
+            .ok_or_else(|| err("missing Optional[int64] layout for deque.maxlen"))?;
+        let ty = Ty::Struct(sid);
+        let opt = optional_layout(self.ctx, ty)
+            .ok_or_else(|| err("invalid Optional[int64] layout for deque.maxlen"))?;
+        let raw = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(raw),
+            func: "zap_deque_maxlen".into(),
+            args: vec![deque],
+        });
+        let unbounded = self.new_block();
+        let bounded = self.new_block();
+        let done = self.new_block();
+        let result = self.alloca(ty);
+        let minus_one = self.iconst(Ty::I64, -1);
+        let is_unbounded = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: is_unbounded,
+            pred: CmpPred::Eq,
+            lhs: raw,
+            rhs: minus_one,
+        });
+        self.set_term(Term::BrIf {
+            cond: is_unbounded,
+            then_bb: unbounded,
+            else_bb: bounded,
+        });
+        self.position(unbounded);
+        let none = gen_opt_none(self, &opt);
+        self.store(result, none);
+        self.set_term(Term::Br(done));
+        self.position(bounded);
+        let some = gen_opt_some(self, &opt, raw);
+        self.store(result, some);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        Ok((self.load(result, ty), ty))
+    }
+
+    fn lower_deque_item(&mut self, item: &Expr, elem: Elem) -> Result<Value, LowerError> {
+        let ty = self.elem_read_ty(elem);
+        let value = self.expr_coerced(item, ty, zapc_diag::ErrorCode::ZAP4021)?;
+        Ok(self.deque_item_word(value, ty, elem))
+    }
+
+    fn deque_item_word(&mut self, value: Value, ty: Ty, elem: Elem) -> Value {
+        let value = self.box_deque_item(value, ty);
+        self.coerce(value, ty, self.elem_ty(elem))
+    }
+
+    fn box_deque_item(&mut self, value: Value, ty: Ty) -> Value {
+        match ty {
+            Ty::Struct(sid) if self.ctx.tuples.borrow().is_tuple(sid) => {
+                self.copy_value_struct(value, sid)
+            }
+            _ => self.box_elem_for_store(value, ty),
         }
     }
 
@@ -21099,7 +21386,7 @@ impl<'a> FnLower<'a> {
                     &format!("zap_deque_get_{}", elem.val_suffix()),
                     vec![bv, iv],
                 );
-                Ok((d, ety))
+                Ok(self.narrow_read_elem(d, elem))
             }
             Ty::Dict(kk, vk) => {
                 // Key type as expected context, so a bare `None` index
@@ -21541,6 +21828,17 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
+            Ty::Deque(elem) => {
+                let (index, ty) = self.expr(index)?;
+                let index = self.coerce_index(index, ty);
+                let word = self.lower_deque_item(value, elem)?;
+                self.throwing_call(
+                    None,
+                    &format!("zap_deque_set_{}", elem.val_suffix()),
+                    vec![bv, index, word],
+                );
+                Ok(())
+            }
             Ty::Struct(sid) => {
                 // A fixed tuple is immutable (#2059): `t[i] = v` is rejected
                 // cleanly rather than dispatching to a non-existent `__setitem__`
@@ -21600,6 +21898,24 @@ impl<'a> FnLower<'a> {
                 _ => return Err(err("bytearray `+=` expects bytes, bytearray, or list[int]")),
             }
             return Ok((cur, Ty::ByteArray));
+        }
+        // `q += iterable` / `q *= n` mutate the deque IN PLACE (#1753, CPython's
+        // `deque.__iadd__` / `__imul__`): every alias of `q` sees the change,
+        // and the store-back rebinds the same object. `q += q` extends from a
+        // snapshot, so it doubles rather than looping.
+        if let Ty::Deque(elem) = ty {
+            match op {
+                AstBin::Add => {
+                    self.extend_deque(cur, elem, rhs, rt, false)?;
+                    return Ok((cur, ty));
+                }
+                AstBin::Mul if rt.int_width().is_some() => {
+                    let count = self.coerce_index(rhs, rt);
+                    self.throwing_call(None, "zap_deque_imul", vec![cur, count]);
+                    return Ok((cur, ty));
+                }
+                _ => {}
+            }
         }
         match (ty, inplace_op_dunder(op)) {
             (Ty::Struct(sid), Some(dunder))
@@ -21706,18 +22022,34 @@ impl<'a> FnLower<'a> {
                 let cur = self.new_value(d.ty());
                 // `a[i] OP= v`: an out-of-range slot raises a catchable
                 // `IndexError` on either the read or the write (#1566).
-                self.throwing_call(Some(cur), &format!("zap_array_get_{}", d.suffix()), vec![view, last]);
+                self.throwing_call(
+                    Some(cur),
+                    &format!("zap_array_get_{}", d.suffix()),
+                    vec![view, last],
+                );
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, d.ty(), rhs, rt)?;
                 if rty.int_width().is_none() && !rty.is_float() {
                     return Err(err("array element assignment requires a numeric scalar"));
                 }
                 let res = self.coerce(res, rty, d.ty());
-                self.throwing_call(None, &format!("zap_array_set_{}", d.suffix()), vec![view, last, res]);
+                self.throwing_call(
+                    None,
+                    &format!("zap_array_set_{}", d.suffix()),
+                    vec![view, last, res],
+                );
+                Ok(())
+            }
+            Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
+                let (iv, it) = self.expr(index)?;
+                let (cur, ty) = self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
+                let (rhs, rt) = self.expr(value)?;
+                let (res, rty) = self.aug_combine(op, cur, ty, rhs, rt)?;
+                self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (res, rty)])?;
                 Ok(())
             }
             _ => Err(err(
-                "augmented assignment to a subscript is only supported on list, dict, and array values",
+                "augmented subscript assignment requires a mutable collection or index dunders",
             )),
         }
     }
@@ -21935,6 +22267,20 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
+            Ty::Deque(elem) => {
+                let (index, ty) = self.expr(index)?;
+                let index = self.coerce_index(index, ty);
+                self.check_index_value(vt, elem, true)?;
+                let expected = self.elem_read_ty(elem);
+                let v = self.coerce(v, vt, expected);
+                let word = self.deque_item_word(v, expected, elem);
+                self.throwing_call(
+                    None,
+                    &format!("zap_deque_set_{}", elem.val_suffix()),
+                    vec![bv, index, word],
+                );
+                Ok(())
+            }
             Ty::Struct(sid) => {
                 let (iv, it) = self.expr(index)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
@@ -21982,6 +22328,17 @@ impl<'a> FnLower<'a> {
                 // A float key canonicalizes + NaN-rejects in the runtime (#803), so
                 // `del d[k]` may raise a catchable ValueError on a NaN key.
                 self.key_rt_call(None, format!("zap_dict_del_{}", kk.key_suffix()), cargs, kk);
+                Ok(())
+            }
+            Ty::Deque(_) => {
+                let (index, ty) = self.expr(index)?;
+                let index = self.coerce_index(index, ty);
+                self.throwing_call(None, "zap_deque_del", vec![bv, index]);
+                Ok(())
+            }
+            Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
+                let (key, key_ty) = self.expr(index)?;
+                self.call_dunder(sid, "__delitem__", vec![(bv, bty), (key, key_ty)])?;
                 Ok(())
             }
             _ => Err(err(
@@ -23023,7 +23380,7 @@ impl<'a> FnLower<'a> {
         let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len() - 1);
         for (a, param) in args[1..].iter().zip(&sig.params) {
             let (lv, lt) = self.expr(&a.value)?;
-            let (lv, lt) = self.snapshot_heap_operand(lv, lt);
+            let (lv, lt) = self.snapshot_list_operand(lv, lt);
             let Ty::List(e) = lt else {
                 return Err(err("map() expects lists or heaps"));
             };
@@ -23158,7 +23515,7 @@ impl<'a> FnLower<'a> {
             ));
         };
         let (lv, lt) = self.expr(&args[1].value)?;
-        let (lv, lt) = self.snapshot_heap_operand(lv, lt);
+        let (lv, lt) = self.snapshot_list_operand(lv, lt);
         let Ty::List(elem) = lt else {
             return Err(err("filter() expects a list or heap"));
         };
@@ -23259,7 +23616,7 @@ impl<'a> FnLower<'a> {
             }
         }
         let (xs, xt) = self.expr(seq)?;
-        let (xs, xt) = self.snapshot_heap_operand(xs, xt);
+        let (xs, xt) = self.snapshot_list_operand(xs, xt);
         let Ty::List(elem) = xt else {
             return Err(err("min()/max() iterable form expects a list"));
         };

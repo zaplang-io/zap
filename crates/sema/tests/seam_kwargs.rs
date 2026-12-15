@@ -7405,3 +7405,51 @@ fn lzma_compress_unknown_keyword_rejected() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn collections_parity_constructor_and_ordering_keywords_bind() {
+    assert_ok(
+        r#"
+import collections
+
+def zero() -> int64:
+    return 0
+
+def main():
+    auto deque_value = collections.deque[str](["a"], maxlen=3)
+    auto defaults = collections.defaultdict[str, int64](zero, {"a": 1})
+    auto ordered = collections.OrderedDict[str, int64]([("a", 1)])
+    ordered.move_to_end(key="a", last=False)
+    ordered.popitem(last=False)
+    auto chain = collections.ChainMap({"a": 1})
+    auto child = chain.new_child(m={"b": 2})
+    collections.Counter[str] counter = collections.Counter(["a"])
+    auto top = counter.most_common(n=1)
+    counter.subtract(key="a", n=2)
+"#,
+    );
+}
+
+/// CPython takes `defaultdict(default_factory, mapping)`, `OrderedDict(pairs)`
+/// and `dict.get(key, default)` positionally only (a keyword would become an
+/// entry or a TypeError), and names `ChainMap.new_child`'s parameter `m`. The
+/// prelude matches, so the former Zap-only names are rejected (#1753).
+#[test]
+fn collections_parity_positional_only_arguments_reject_keywords() {
+    let prefix = "import collections\n\ndef zero() -> int64:\n    return 0\n\ndef main():\n";
+    for (body, want) in [
+        ("    auto d = collections.defaultdict(factory=zero)\n", "ZAP4034"),
+        ("    auto d = collections.defaultdict(zero, base={\"a\": 1})\n", "ZAP4034"),
+        ("    auto o = collections.OrderedDict(items=[(\"a\", 1)])\n", "ZAP4034"),
+        (
+            "    auto c = collections.Counter([\"a\"])\n    int64 n = c.get(\"a\", fallback=0)\n",
+            "ZAP4034",
+        ),
+        (
+            "    auto m = collections.ChainMap({\"a\": 1})\n    auto k = m.new_child(first={\"b\": 2})\n",
+            "ZAP4023",
+        ),
+    ] {
+        assert_code(&format!("{prefix}{body}"), want);
+    }
+}

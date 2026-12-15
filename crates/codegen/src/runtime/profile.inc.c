@@ -222,10 +222,16 @@ static void zap_prof_resolve_config(void) {
 }
 
 /* ---- folded-stack output (stop path, normal context: may malloc) ---------- */
+/* Program functions have internal linkage (zaplang-io/zap#2454), so the name
+ * `.dynsym` carries for a Zap function `f` is its exported symbolication alias
+ * `__zap.fn.f` (PROGRAM_SYMBOL_ALIAS_PREFIX in codegen lib.rs — keep in
+ * lockstep). The folded profile prints the bare Zap name. */
+#define ZAP_PROF_SYM_PREFIX "__zap.fn."
+
 /* Extract a short frame name from a glibc backtrace_symbols() string, which is
  * "module(symbol+0xoff) [0xaddr]" (symbol present only with -rdynamic). Prefer
- * the symbol; else the "module+0xoff" form; else the raw string. Writes into
- * `dst` (NUL-terminated, truncated to cap). */
+ * the symbol (minus ZAP_PROF_SYM_PREFIX); else the "module+0xoff" form; else
+ * the raw string. Writes into `dst` (NUL-terminated, truncated to cap). */
 static void zap_prof_frame_name(const char *sym, char *dst, size_t cap) {
     if (!sym || cap == 0) {
         if (cap) {
@@ -236,6 +242,9 @@ static void zap_prof_frame_name(const char *sym, char *dst, size_t cap) {
     const char *open = strchr(sym, '(');
     if (open) {
         const char *name = open + 1;
+        if (strncmp(name, ZAP_PROF_SYM_PREFIX, sizeof(ZAP_PROF_SYM_PREFIX) - 1) == 0) {
+            name += sizeof(ZAP_PROF_SYM_PREFIX) - 1;
+        }
         const char *plus = strchr(name, '+');
         const char *close = strchr(name, ')');
         const char *end = plus ? plus : close;

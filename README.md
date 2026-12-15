@@ -332,6 +332,25 @@ def main():
 merges already sorted inputs and accepts `key=` and `reverse=`.
 See the [heap parity decision](decisions/stdlib/1873-heap-parity.md).
 
+### Collections
+
+```zap
+import collections
+
+def main():
+    collections.Counter[str] counts = collections.Counter(["red", "blue", "red"])
+    counts["blue"] += 1
+    auto work = collections.deque(["first", "second"], maxlen=4)
+    work.appendleft("urgent")
+    print(work.popleft(), counts["blue"])
+```
+
+`collections.defaultdict` groups or tallies values with a typed factory.
+`collections.OrderedDict` preserves key order and can move or pop either
+endpoint. `collections.ChainMap` layers live dictionaries. The
+[collections decision](decisions/stdlib/1753-collections-parity.md) describes
+the APIs and compatibility choices.
+
 ### Logging
 
 Configure the root once, then log under an explicit component name.
