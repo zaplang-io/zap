@@ -1,0 +1,72 @@
+== submit ==
+49
+49
+side ran
+None
+75
+== bounded workers ==
+running 2
+pending True True
+== timeout ==
+TimeoutError; still running True
+[0, 1, 2, 3]
+== failure ==
+ValueError boom
+9
+scope not cancelled
+== max_workers ==
+ValueError max_workers must be greater than 0
+default ok
+== cancel ==
+False True
+True True True
+result: CancelledError
+exception: CancelledError
+10 True False False
+== exception() ==
+True
+True boom
+exception(timeout): TimeoutError
+1
+== callbacks ==
+True True
+cb1 x
+cb3 True
+late cb x
+InvalidStateError
+InvalidStateError
+x
+KeyError k
+True False
+InvalidStateError on cancelled
+== broken ==
+BrokenThreadPool
+submit: BrokenExecutor
+== shutdown ==
+7 True
+RuntimeError cannot schedule new futures after shutdown
+second shutdown ok
+== with ==
+True True True True
+1 4 9
+block error propagates block failed True 81
+== map ==
+[1, 4, 9, 16]
+v3
+v1
+v2
+[]
+10
+ZeroDivisionError at position 2
+map: TimeoutError
+== as_completed ==
+[3, 2, 1, 0]
+0
+TimeoutError 1 (of 1) futures unfinished
+== wait ==
+2 0
+1 1
+1 1 True
+2 0
+1 1 True
+1

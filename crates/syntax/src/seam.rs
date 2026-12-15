@@ -69,6 +69,39 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
     // match Python; the backing prelude structs are renamed so `Counter` does
     // not collide with `concurrent.Counter` (D-0078) and so the whole set is
     // uniform.
+    // `concurrent.futures` (#2072-#2076, epic #2068): the executor, the future
+    // and the two module functions, each a prelude factory / generic function
+    // over the `Futures*` prelude structs (renamed so the Python names stay
+    // free for user types). `concurrent.Executor` names the executor type (an
+    // alias of the thread pool). `wait` / `as_completed` are functions, not
+    // types, so they carry no bare type (empty: never an annotation). The
+    // Python spelling `concurrent.futures.X` is canonicalized to `concurrent.X`
+    // by the module linker.
+    (
+        "concurrent",
+        "Future",
+        "__concurrent_future",
+        "FuturesFuture",
+    ),
+    (
+        "concurrent",
+        "ThreadPoolExecutor",
+        "__concurrent_executor",
+        "FuturesThreadPoolExecutor",
+    ),
+    (
+        "concurrent",
+        "Executor",
+        "__concurrent_executor",
+        "FuturesThreadPoolExecutor",
+    ),
+    ("concurrent", "wait", "__concurrent_wait", ""),
+    (
+        "concurrent",
+        "as_completed",
+        "__concurrent_as_completed",
+        "",
+    ),
     ("collections", "deque", "deque", "deque"),
     ("collections", "ChainMap", "new_chain_map", "ChainMap"),
     ("collections", "Counter", "new_counter", "CounterMap"),
@@ -94,8 +127,20 @@ pub fn seam_generic_bare_type(dotted: &str) -> Option<&'static str> {
     let (module, ty) = dotted.split_once('.')?;
     SEAM_GENERIC_CTORS
         .iter()
-        .find(|(m, t, _, _)| *m == module && *t == ty)
+        .find(|(m, t, _, bare)| *m == module && *t == ty && !bare.is_empty())
         .map(|(_, _, _, bare)| *bare)
+}
+
+/// The Python spelling `concurrent.futures.<rest>` of the `concurrent` futures
+/// surface (#2072): `Some("concurrent.<rest>")` for a dotted type or attribute
+/// path under `concurrent.futures`, else `None`. The module linker rewrites the
+/// Python spelling to the flat one, so the rest of the compiler sees only
+/// `concurrent.X`.
+pub fn canonical_futures_path(dotted: &str) -> Option<String> {
+    dotted
+        .strip_prefix("concurrent.futures.")
+        .filter(|rest| !rest.is_empty() && !rest.contains('.'))
+        .map(|rest| format!("concurrent.{rest}"))
 }
 
 /// If `module.ty` names a seam generic, its bare prelude free constructor

@@ -24403,6 +24403,14 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // Must match the zaprt.c enum + zap_exception_parent.
         "UnicodeDecodeError" => 51,
         "UnsupportedOperation" | "io.UnsupportedOperation" => 52,
+        // #2073: the `concurrent.futures` failure types (module-qualified; the
+        // Python `concurrent.futures.X` spelling is canonicalized to
+        // `concurrent.X` by the module linker). Must match the zaprt.c enum +
+        // zap_exception_parent.
+        "concurrent.CancelledError" => 53,
+        "concurrent.InvalidStateError" => 54,
+        "concurrent.BrokenExecutor" => 55,
+        "concurrent.BrokenThreadPool" => 56,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

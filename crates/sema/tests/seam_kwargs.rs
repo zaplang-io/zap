@@ -3174,6 +3174,49 @@ fn concurrent_queue_user_type_collision_is_located() {
     }
 }
 
+// #2072/#2076: the futures seam constructors / functions bind keywords by
+// their prelude signatures (Python names), with defaults.
+#[test]
+fn concurrent_executor_keywords_and_defaults() {
+    assert_ok(&prog("    auto ex = concurrent.ThreadPoolExecutor()\n"));
+    assert_ok(&prog(
+        "    auto ex = concurrent.ThreadPoolExecutor(max_workers=3)\n",
+    ));
+    assert_ok(&prog(
+        "    auto ex = concurrent.ThreadPoolExecutor(thread_name_prefix=\"p\", max_workers=3)\n",
+    ));
+    assert_code(
+        &prog("    auto ex = concurrent.ThreadPoolExecutor(max_worker=3)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn concurrent_wait_and_as_completed_keywords() {
+    let fs = "    auto ex = concurrent.ThreadPoolExecutor()\n    list[concurrent.Future[int64]] fs = [ex.submit(lambda: 1)]\n";
+    assert_ok(&prog(&format!(
+        "{fs}    auto r = concurrent.wait(fs=fs, timeout=1.0, return_when=concurrent.ALL_COMPLETED)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{fs}    auto r = concurrent.wait(fs, return_when=concurrent.FIRST_EXCEPTION, timeout=None)\n"
+    )));
+    assert_ok(&prog(&format!(
+        "{fs}    for f in concurrent.as_completed(fs=fs, timeout=2.0):\n        print(f.done())\n"
+    )));
+    assert_code(
+        &prog(&format!(
+            "{fs}    auto r = concurrent.wait(fs, when=concurrent.ALL_COMPLETED)\n"
+        )),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog(&format!(
+            "{fs}    auto r = concurrent.as_completed(fs, deadline=1.0)\n"
+        )),
+        "ZAP4023",
+    );
+}
+
 #[test]
 fn concurrent_user_counter_alone_still_works() {
     // A user `Counter` without the module-qualified spelling is an ordinary

@@ -444,6 +444,10 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "fs.SpecialFileError",
     "UnicodeDecodeError",
     "UnsupportedOperation",
+    "concurrent.CancelledError",
+    "concurrent.InvalidStateError",
+    "concurrent.BrokenExecutor",
+    "concurrent.BrokenThreadPool",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -482,7 +486,8 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "StatisticsError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation" => "ValueError",
-        "BrokenBarrierError" => "RuntimeError",
+        "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",
+        "concurrent.BrokenThreadPool" => "concurrent.BrokenExecutor",
         "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
         _ => "Exception",
     })

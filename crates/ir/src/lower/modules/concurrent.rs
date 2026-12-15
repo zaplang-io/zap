@@ -24,6 +24,26 @@ use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
+/// `concurrent.FIRST_COMPLETED` / `FIRST_EXCEPTION` / `ALL_COMPLETED` (#2076):
+/// members of the prelude tier-1 enum `FuturesReturnWhen`.
+pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
+    name: "concurrent",
+    lower: constant,
+};
+
+fn constant(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    if !matches!(
+        name,
+        "FIRST_COMPLETED" | "FIRST_EXCEPTION" | "ALL_COMPLETED"
+    ) {
+        return None;
+    }
+    let info = lowerer.ctx.enums.get("FuturesReturnWhen")?;
+    let ty = Ty::Enum(info.enum_id);
+    let member = info.members.iter().find(|(n, _)| n == name)?.1;
+    Some((lowerer.iconst(ty, member), ty))
+}
+
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "concurrent",
     lower,
