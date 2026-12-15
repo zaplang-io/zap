@@ -584,7 +584,7 @@ impl Ty {
             Ty::Complex => "complex".into(),
             Ty::UntypedInt => "int".into(),
             Ty::UntypedFloat => "float".into(),
-            Ty::Unit => "()".into(),
+            Ty::Unit => "None".into(),
             Ty::Func(sig) => {
                 let ps = sig
                     .params

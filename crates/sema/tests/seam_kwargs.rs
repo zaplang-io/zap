@@ -3054,6 +3054,144 @@ fn concurrent_positional_unchanged() {
     assert_ok(&prog("    auto c = concurrent.Counter(5)\n"));
 }
 
+// #2069: `start` is an `int64` parameter, checked exactly like an ordinary
+// user-function `int64` parameter, positional (ZAP4021) and keyword (ZAP4022).
+#[test]
+fn concurrent_counter_rejects_wrong_start_type_positional() {
+    for arg in [
+        "\"x\"", "2.9", "[1, 2]", "None", "True", "b\"x\"", "'c'", "{1: 2}",
+    ] {
+        assert_code(
+            &prog(&format!("    auto c = concurrent.Counter({arg})\n")),
+            "ZAP4021",
+        );
+    }
+}
+
+#[test]
+fn concurrent_counter_rejects_wrong_start_type_keyword() {
+    for arg in ["\"x\"", "2.9", "None", "True", "[1]"] {
+        assert_code(
+            &prog(&format!("    auto c = concurrent.Counter(start={arg})\n")),
+            "ZAP4022",
+        );
+    }
+}
+
+#[test]
+fn concurrent_counter_rejects_wrong_start_typed_variables() {
+    for (decl, ty) in [
+        ("bigint v = 123456789012345678901234567890", "bigint"),
+        ("uint64 v = 7", "uint64"),
+        ("float64 v = 1.5", "float"),
+        ("str v = \"s\"", "str"),
+        ("bool v = True", "bool"),
+    ] {
+        let errs = sema_errors(&prog(&format!(
+            "    {decl}\n    auto c = concurrent.Counter(v)\n"
+        )));
+        assert!(
+            errs.iter()
+                .any(|(c, m)| c == "ZAP4021" && m.contains(ty) && m.contains("int64")),
+            "{decl}: expected ZAP4021 naming {ty}, got {errs:?}"
+        );
+        let errs = sema_errors(&prog(&format!(
+            "    {decl}\n    auto c = concurrent.Counter(start=v)\n"
+        )));
+        assert!(
+            errs.iter()
+                .any(|(c, m)| c == "ZAP4022" && m.contains("'start'")),
+            "{decl}: expected keyword ZAP4022, got {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_counter_accepts_int64_compatible_start() {
+    for (decl, arg) in [
+        ("", "0"),
+        ("", "-5"),
+        ("int64 v = 3", "v"),
+        ("int32 v = 3", "v"),
+        ("int16 v = 3", "v"),
+        ("int8 v = 3", "v"),
+    ] {
+        let decl = if decl.is_empty() {
+            String::new()
+        } else {
+            format!("    {decl}\n")
+        };
+        assert_ok(&prog(&format!(
+            "{decl}    auto c = concurrent.Counter({arg})\n"
+        )));
+        assert_ok(&prog(&format!(
+            "{decl}    auto c = concurrent.Counter(start={arg})\n"
+        )));
+    }
+}
+
+#[test]
+fn concurrent_counter_extra_argument_still_arity_error() {
+    assert_code(&prog("    auto c = concurrent.Counter(1, 2)\n"), "ZAP4025");
+}
+
+// #2069: a user type that shadows the prelude `Counter` / `Queue` makes the
+// module-qualified constructor a located diagnostic naming the collision, not
+// a silent miscompile (Counter) or an internal-name error (Queue).
+#[test]
+fn concurrent_counter_user_type_collision_is_located() {
+    let src = "import concurrent\n\nstruct Counter:\n    int64 n\n\ndef main():\n    auto c = concurrent.Counter(5)\n    print(c.n)\n";
+    let errs = sema_errors(src);
+    assert!(
+        errs.iter().any(|(c, m)| c == "ZAP3003"
+            && m.contains("concurrent.Counter is unavailable")
+            && m.contains("'Counter'")),
+        "got {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|(_, m)| m.contains("__concurrent_counter")),
+        "internal name leaked: {errs:?}"
+    );
+}
+
+#[test]
+fn concurrent_queue_user_type_collision_is_located() {
+    for ctor in ["concurrent.Queue()", "concurrent.Queue[int64]()"] {
+        let src = format!(
+            "import concurrent\n\nstruct Queue:\n    int64 n\n\ndef main():\n    auto q = {ctor}\n"
+        );
+        let errs = sema_errors(&src);
+        assert!(
+            errs.iter().any(|(c, m)| c == "ZAP3003"
+                && m.contains("concurrent.Queue is unavailable")
+                && m.contains("'Queue'")),
+            "{ctor}: got {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|(_, m)| m.contains("new_queue")),
+            "{ctor}: internal name leaked: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_user_counter_alone_still_works() {
+    // A user `Counter` without the module-qualified spelling is an ordinary
+    // user type (#689 regression guard).
+    assert_ok(
+        "struct Counter:\n    int64 n\n\ndef main():\n    Counter c = Counter(5)\n    print(c.n)\n",
+    );
+}
+
+#[test]
+fn concurrent_queue_unshadowed_and_sync_atomic_unaffected() {
+    assert_ok(&prog(
+        "    concurrent.Queue[int64] q = concurrent.Queue()\n    q.push(1)\n",
+    ));
+    assert_ok(&prog("    auto q = concurrent.Queue[str]()\n"));
+    assert_ok(&prog("    auto a = sync.Atomic[int64](0)\n"));
+}
+
 // ---------------------------------------------------------------------------
 // bisect — binary search over a sorted list; Python names (a / x).
 // ---------------------------------------------------------------------------

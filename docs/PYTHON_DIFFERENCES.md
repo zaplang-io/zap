@@ -303,6 +303,20 @@ These read and behave as in Python and need no translation:
   `RuntimeError: No active exception to re-raise`; Zap tracks the active
   exception lexically and so does not implement Python's dynamic,
   cross-call-frame re-raise (#657, D-0116).
+- **Exception values** (#2070) — exceptions are first-class: `except E as e`
+  binds the exception object, which can be stored, passed, put in a list or
+  channel and raised again (`raise e` keeps its type, fields and cause), and
+  `ValueError("m")` builds one without raising. **Divergences:** an exception
+  value also stands for its message wherever text is expected (`str s = e`,
+  `"x" in e`, `e.startswith(...)`, `e == "msg"`) — compatibility with the
+  earlier message-only binding; `.cause` is the cause's message; `repr(e)`
+  names the static class (`Exception('m')` for a `ValueError` held as
+  `Exception`); two exception values compare by identity with `==` as in
+  Python, but an exception cannot yet be a dict key or set member.
+- **The unit type** (#2071) — `None` is usable as a type (`-> None`,
+  `None x = f()`, `list[None]`, `Future[None]`), and a generic `fn() -> T`
+  parameter binds `T = None` from a function that returns nothing. Type
+  arguments are inferred from lambda bodies (`call(lambda: square(n))`).
 - **`except*`** (SPEC §10.1; #605/D-0129) matches Python 3.11 group handling —
   all-`except`-or-all-`except*`, every matching clause runs, each binds a
   sub-`ExceptionGroup`. **Divergence:** the auto-re-raised remainder follows

@@ -403,17 +403,33 @@ fn binary_arg_does_not_mask_unresolvable_param() {
 }
 
 #[test]
-fn unmodeled_operand_keeps_binary_unknown() {
-    // Fail-closed boundary (the companion #1132): a built-in call's return type
-    // is not modelled by the inferer, so `len(xs)` is "unknown"; the fix must
-    // not invent a type for `len(xs) - 5`, so this still fails to infer rather
-    // than mis-inferring. (When #1132 teaches the inferer built-in returns, this
-    // becomes an `lower_ok` — but until then the boundary is pinned here.)
-    lower_err_contains(
+fn builtin_operand_types_binary() {
+    // Formerly the fail-closed boundary (companion of #1132): a built-in call's
+    // return type was not modelled, so `len(xs) - 5` could not infer. The
+    // inferer now types the built-in conversions/queries whose result does not
+    // depend on the argument (`len` -> int64, `str` -> str, ...; #2071, so a
+    // lambda body such as `str(x)` binds a generic result), so this infers
+    // `Optional[int64]`.
+    lower_ok(
         "def main():\n\
         \x20   list[int64] xs = [1, 2]\n\
         \x20   auto value = Optional.Some(len(xs) - 5)\n\
         \x20   print(value.is_some())\n",
-        "cannot infer type argument",
+    );
+}
+
+#[test]
+fn shadowed_builtin_name_is_not_typed_as_builtin() {
+    // A user function named like a built-in keeps its own declared result: a
+    // user `len` returning `str` makes `Optional.Some(len(xs))` an
+    // `Optional[str]`, never the built-in `int64`.
+    lower_ok(
+        "def len(list[int64] xs) -> str:\n\
+        \x20   return \"n\"\n\
+        def main():\n\
+        \x20   list[int64] xs = [1, 2]\n\
+        \x20   auto value = Optional.Some(len(xs))\n\
+        \x20   str s = value.unwrap()\n\
+        \x20   print(s)\n",
     );
 }

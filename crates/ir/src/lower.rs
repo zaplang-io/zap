@@ -75,6 +75,8 @@ mod strmethods;
 
 /// Numeric-array lowering lives in lower/arrays.rs (#1124).
 mod arrays;
+// First-class exception values (#2070).
+mod exceptions;
 
 /// Interns anonymous tuple layouts (D-0049). A tuple is a by-value aggregate laid
 /// out like an anonymous struct (positional order), so it reuses the struct
@@ -96,6 +98,16 @@ struct TupleInterner {
     /// The reserved id for the borrowed `bytesview` aggregate `(backing: bytes,
     /// byte_off: int64, byte_len: int64)` (#1082 follow-up), like `strview_sid`.
     bytesview_sid: Option<u32>,
+    /// Exception value types (#2070): one opaque reference layout per exception
+    /// class used as a value type (`ValueError err = ...`, a `list[Exception]`
+    /// element, a caught `except E as e` binding). A value of such a type is the
+    /// runtime exception object itself (`ZapException*`, precisely traced through
+    /// its own descriptor), so the layout has no fields and is never allocated as
+    /// a struct; the id only carries the static class so lowering can render it,
+    /// read `@exception` payload fields off it, and raise it again unchanged.
+    /// Allocated on first use, never deduplicated with a tuple.
+    exc_views: HashMap<String, u32>,
+    exc_view_names: HashMap<u32, String>,
 }
 
 impl TupleInterner {
@@ -106,7 +118,26 @@ impl TupleInterner {
             map: HashMap::new(),
             strview_sid: None,
             bytesview_sid: None,
+            exc_views: HashMap::new(),
+            exc_view_names: HashMap::new(),
         }
+    }
+
+    /// The exception value type of class `name` (#2070), allocated on first use.
+    fn exc_view_sid(&mut self, name: &str) -> u32 {
+        if let Some(&sid) = self.exc_views.get(name) {
+            return sid;
+        }
+        let sid = self.push_layout(Vec::new());
+        self.exc_views.insert(name.to_string(), sid);
+        self.exc_view_names.insert(sid, name.to_string());
+        sid
+    }
+
+    /// The exception class of an exception value type, if `sid` is one (pure
+    /// read: never allocates).
+    fn exc_view_name(&self, sid: u32) -> Option<&str> {
+        self.exc_view_names.get(&sid).map(String::as_str)
     }
 
     /// The reserved `strview` layout id (#1082), allocated on first use. Uses
@@ -171,12 +202,14 @@ impl TupleInterner {
 
     /// Whether `sid` names a tuple layout (vs a user struct / tier-3 enum).
     fn is_tuple(&self, sid: u32) -> bool {
-        sid >= self.base && ((sid - self.base) as usize) < self.layouts.len()
+        sid >= self.base
+            && ((sid - self.base) as usize) < self.layouts.len()
+            && !self.exc_view_names.contains_key(&sid)
     }
 
     /// The element types of tuple `sid`, if it is one.
     fn fields(&self, sid: u32) -> Option<Vec<Ty>> {
-        if sid < self.base {
+        if sid < self.base || self.exc_view_names.contains_key(&sid) {
             return None;
         }
         self.layouts.get((sid - self.base) as usize).cloned()
@@ -343,6 +376,10 @@ struct TyEnv<'a> {
     /// that is itself a collection resolves to `Elem::Nested(id)`, preserving its
     /// full type for read-back dispatch.
     nested: &'a RefCell<NestedInterner>,
+    /// Names of the program's `@exception` structs (#2070): such a name used as
+    /// a value type is an exception value (see [`TupleInterner::exc_views`]),
+    /// not the bare payload struct.
+    exception_structs: &'a HashSet<String>,
 }
 
 /// A callback's resolved signature `(parameter types, return type)` — the inner
@@ -381,6 +418,8 @@ struct StructCtx {
     /// of straight to the built-in `Exception`. Empty when no `@exception(Parent)`
     /// edge exists.
     exception_parents: Vec<(i64, i64)>,
+    /// Names of the `@exception` structs (#2070); see [`TyEnv::exception_structs`].
+    exception_structs: HashSet<String>,
     /// Registered enums (tier-1 and tier-3), keyed by type name.
     enums: HashMap<String, EnumLow>,
     /// Python import aliases (ticket #27, D-0012): the in-scope name
@@ -1021,6 +1060,7 @@ impl StructCtx {
             tuples: &self.tuples,
             fn_sigs: &self.fn_sigs,
             nested: &self.nested,
+            exception_structs: &self.exception_structs,
         }
     }
 
@@ -1360,6 +1400,23 @@ pub fn lower_module_opts_with_types_located(
     };
     let module = &module;
     let mut errors = Vec::new();
+    // The program's `@exception` structs (#2070), whose names are exception
+    // value types (an exception object) rather than plain payload structs.
+    let exception_structs: HashSet<String> = module
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ast::Item::Struct(st)
+                if st
+                    .decorators
+                    .iter()
+                    .any(|d| d.name == zapc_syntax::EXCEPTION_MARKER) =>
+            {
+                Some(st.name.clone())
+            }
+            _ => None,
+        })
+        .collect();
 
     // Collect struct ids and tier-3-enum tagged-struct ids (a tier-3 enum is
     // lowered as a struct, D-0046), then resolve field types. Multiple passes so
@@ -1634,6 +1691,7 @@ pub fn lower_module_opts_with_types_located(
                                     tuples: &tuples,
                                     fn_sigs: &fn_sigs,
                                     nested: &nested,
+                                    exception_structs: &exception_structs,
                                 },
                             )
                             .unwrap_or(Ty::Ptr);
@@ -1715,6 +1773,7 @@ pub fn lower_module_opts_with_types_located(
             tuples: &tuples,
             fn_sigs: &fn_sigs,
             nested: &nested,
+            exception_structs: &exception_structs,
         };
         for item in &module.items {
             if let ast::Item::Struct(s) = item {
@@ -1831,6 +1890,7 @@ pub fn lower_module_opts_with_types_located(
             tuples: &tuples,
             fn_sigs: &fn_sigs,
             nested: &nested,
+            exception_structs: &exception_structs,
         };
         for item in &module.items {
             if let ast::Item::Interface(i) = item {
@@ -1855,7 +1915,7 @@ pub fn lower_module_opts_with_types_located(
                         let ret = m
                             .ret
                             .as_ref()
-                            .map(|t| resolve_ty(t, &tyenv).unwrap_or(Ty::Void))
+                            .map(|t| resolve_ret_ty(t, &tyenv).unwrap_or(Ty::Void))
                             .unwrap_or(Ty::Void);
                         IfaceMethodLow {
                             name: m.name.clone(),
@@ -2179,6 +2239,7 @@ pub fn lower_module_opts_with_types_located(
         repr_c_ids,
         scoped_structs,
         exception_parents,
+        exception_structs,
         enums,
         py,
         arch_imports,
@@ -2288,7 +2349,7 @@ pub fn lower_module_opts_with_types_located(
                     let ret = ef
                         .ret
                         .as_ref()
-                        .map(|t| resolve_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
+                        .map(|t| resolve_ret_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
                         .unwrap_or(Ty::Void);
                     call_params.insert(
                         ef.name.clone(),
@@ -2342,7 +2403,7 @@ pub fn lower_module_opts_with_types_located(
                 } else {
                     f.ret
                         .as_ref()
-                        .map(|t| resolve_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
+                        .map(|t| resolve_ret_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
                         .unwrap_or(Ty::Void)
                 };
                 sigs.insert(f.name.clone(), (params, ret));
@@ -2372,7 +2433,7 @@ pub fn lower_module_opts_with_types_located(
                         m.ret
                             .as_ref()
                             .map(|t| {
-                                resolve_ty(&subst_self(t, &s.name), &ctx.tyenv())
+                                resolve_ret_ty(&subst_self(t, &s.name), &ctx.tyenv())
                                     .unwrap_or(Ty::Void)
                             })
                             .unwrap_or(Ty::Void)
@@ -2418,7 +2479,7 @@ pub fn lower_module_opts_with_types_located(
                             m.ret
                                 .as_ref()
                                 .map(|t| {
-                                    resolve_ty(&subst_self(t, &e.name), &ctx.tyenv())
+                                    resolve_ret_ty(&subst_self(t, &e.name), &ctx.tyenv())
                                         .unwrap_or(Ty::Void)
                                 })
                                 .unwrap_or(Ty::Void)
@@ -2450,7 +2511,7 @@ pub fn lower_module_opts_with_types_located(
                             .ret
                             .as_ref()
                             .map(|t| {
-                                resolve_ty(&subst_self(t, &e.name), &ctx.tyenv())
+                                resolve_ret_ty(&subst_self(t, &e.name), &ctx.tyenv())
                                     .unwrap_or(Ty::Void)
                             })
                             .unwrap_or(Ty::Void);
@@ -2628,7 +2689,7 @@ pub fn lower_module_opts_with_types_located(
                 let ret = ef
                     .ret
                     .as_ref()
-                    .map(|t| resolve_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
+                    .map(|t| resolve_ret_ty(t, &ctx.tyenv()).unwrap_or(Ty::Void))
                     .unwrap_or(Ty::Void);
                 out.extern_fns.push(zapc_ir_core::ExternSig {
                     name: ef.name.clone(),
@@ -2880,9 +2941,16 @@ pub fn lower_module_opts_with_types_located(
     // ids were handed out as `base + index` with `base == out.structs.len()`
     // here, so they line up positionally. A tuple is laid out exactly like an
     // anonymous struct, so codegen needs no tuple-specific path.
-    for elems in ctx.tuples.borrow().layouts.iter() {
+    for (i, elems) in ctx.tuples.borrow().layouts.iter().enumerate() {
+        let sid = ctx.tuples.borrow().base + i as u32;
+        let name = match ctx.tuples.borrow().exc_view_name(sid) {
+            // An exception value type (#2070): an opaque reference to the
+            // runtime exception object, never allocated as a struct.
+            Some(class) => format!("$exc:{class}"),
+            None => "(tuple)".to_string(),
+        };
         out.structs.push(StructLayout {
-            name: "(tuple)".to_string(),
+            name,
             fields: elems.clone(),
             is_value: false,
             inline: false, // set in the post-pass below
@@ -3035,7 +3103,7 @@ fn cfn_inner_sig(t: &ast::Type, env: &TyEnv) -> Option<CfnTargetSig> {
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     let r = match ret {
-        Some(r) => resolve_ty(r, env).ok()?,
+        Some(r) => resolve_ret_ty(r, env).ok()?,
         Option::None => Ty::Void,
     };
     Some((ps, r))
@@ -3239,6 +3307,23 @@ fn stmt_uses_capability(s: &ast::Stmt) -> bool {
     }
 }
 
+/// The IR type of the unit type `None` (#2071) when it is held as a **value**
+/// (a local, a field, a collection element, a generic `T` bound to `None`). It
+/// is a tier-1-enum-shaped `i64` whose only value is `0`; the sentinel id names
+/// no user enum, so codegen (which maps every `Ty::Enum(_)` to `i64` without a
+/// lookup) needs nothing, and lowering renders it as `None`.
+pub(crate) const NONE_TY: Ty = Ty::Enum(u32::MAX);
+
+/// Resolve a **return** type annotation. `-> None` (written, or produced by a
+/// generic `-> T` with `T = None`) is the same as no annotation: a function
+/// that returns nothing (#2071).
+fn resolve_ret_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
+    match resolve_ty(t, env)? {
+        NONE_TY => Ok(Ty::Void),
+        other => Ok(other),
+    }
+}
+
 fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
     match t {
         ast::Type::Named { name, args, .. }
@@ -3250,6 +3335,16 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
                 .copied()
                 .map(Ty::Struct)
                 .ok_or_else(|| err(format!("missing builtin synchronization type {name}")))
+        }
+        // An exception class used as a value type (#2070): a built-in exception
+        // (unless a user type of that name shadows it) or an `@exception`
+        // struct. The value is the runtime exception object.
+        ast::Type::Named { name, args, .. }
+            if args.is_empty()
+                && (env.exception_structs.contains(name)
+                    || (exception_type_id_name(name).is_some() && !env.ids.contains_key(name))) =>
+        {
+            Ok(Ty::Struct(env.tuples.borrow_mut().exc_view_sid(name)))
         }
         ast::Type::Named { name, args, .. } => match name.as_str() {
             "int" | "int64" | "i64" => Ok(Ty::I64),
@@ -3273,6 +3368,8 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             "uint64" | "u64" => Ok(Ty::U64),
             "usize" => Ok(Ty::U64),
             "bool" => Ok(Ty::I1),
+            // The unit type `None` held as a value (#2071).
+            "None" if args.is_empty() => Ok(NONE_TY),
             // `char` is a distinct IR type (#709): physically an `i32` codepoint,
             // but kept apart from `int32` so the value layer can render it
             // Python-style.
@@ -3547,7 +3644,7 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
                 .map(|p| resolve_ty(p, env))
                 .collect::<Result<Vec<_>, _>>()?;
             let rty = match ret {
-                Some(r) => resolve_ty(r, env)?,
+                Some(r) => resolve_ret_ty(r, env)?,
                 None => Ty::Void,
             };
             Ok(Ty::Func(env.fn_sigs.borrow_mut().intern(ptys, rty)))
@@ -9465,8 +9562,8 @@ impl<'a> FnLower<'a> {
             Some(self.new_value(ret))
         };
         self.throwing_call(dest, fname, argvals);
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
-        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
+        Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }))
     }
 
     /// Build the variadic parameter's `list` (#597): push the overflow
@@ -9882,6 +9979,51 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         if args.len() != 2 {
             return Err(err("isinstance() takes exactly two arguments"));
+        }
+        // An exception value against an exception class (#2070): a runtime test
+        // of the object's dynamic class through the exception hierarchy (the
+        // same walk an `except` clause does, user `@exception` families
+        // included).
+        let target_class = match &args[1].value {
+            Expr::Name(n, _) if self.lookup(n).is_none() => Some(n.clone()),
+            Expr::Attr { base, name, .. } => match base.as_ref() {
+                Expr::Name(m, _) if self.lookup(m).is_none() => Some(format!("{m}.{name}")),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(class) = target_class.filter(|c| {
+            self.ctx.exception_structs.contains(c)
+                || (exception_type_id_name(c).is_some() && !self.ctx.ids.contains_key(c))
+        }) {
+            let probe = match &args[0].value {
+                Expr::Name(n, _) => self.lookup(n).map(|(_, t)| t),
+                _ => None,
+            };
+            if probe.map_or(true, |t| self.exc_view_class(t).is_some()) {
+                let (v, vt) = self.expr(&args[0].value)?;
+                if self.exc_view_class(vt).is_some() {
+                    let id = self.iconst(Ty::I64, self.exception_class_type_id(&class));
+                    let raw = self.new_value(Ty::I64);
+                    self.emit(Inst::Call {
+                        dest: Some(raw),
+                        func: "zap_exception_is_a".to_string(),
+                        args: vec![v, id],
+                    });
+                    let zero = self.iconst(Ty::I64, 0);
+                    let d = self.new_value(Ty::I1);
+                    self.emit(Inst::ICmp {
+                        dest: d,
+                        pred: CmpPred::Ne,
+                        lhs: raw,
+                        rhs: zero,
+                    });
+                    return Ok((d, Ty::I1));
+                }
+                return Err(err(
+                    "isinstance() against an exception class needs an exception value",
+                ));
+            }
         }
         // Static receiver + INTERFACE target (#2189): an interface has no
         // canonical descriptor to compare, so whether the receiver's static
@@ -11242,7 +11384,15 @@ impl<'a> FnLower<'a> {
                 self.position(join_bb);
                 Ok((self.load(slot, Ty::I1), Ty::I1))
             }
-            Expr::Call { callee, args, .. } => self.call(callee, args),
+            Expr::Call { callee, args, .. } => {
+                // An exception constructor in value position (#2070):
+                // `ValueError("bad")`, `MyErr("m", 3)` build the exception object
+                // without raising it.
+                if let Some(r) = self.lower_exception_ctor_value(e)? {
+                    return Ok(r);
+                }
+                self.call(callee, args)
+            }
             Expr::RegexMatch {
                 subject,
                 pattern,
@@ -11435,6 +11585,18 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 let (bv, bty) = self.expr(base)?;
+                // An attribute of an exception value (#2070): `.cause`,
+                // `.exceptions`, an `@exception` payload field, OS/TLS error
+                // metadata. Any other attribute reads off the message string
+                // (compatibility: an exception value stands for its message).
+                if let Some(class) = self.exc_view_class(bty) {
+                    if let Some(r) = self.lower_exc_attr(bv, &class, name)? {
+                        return Ok(r);
+                    }
+                    return Err(err(format!(
+                        "exception '{class}' has no attribute '{name}'"
+                    )));
+                }
                 if matches!(bty, Ty::Deque(_)) && name == "maxlen" {
                     return self.lower_deque_maxlen(bv);
                 }
@@ -12253,7 +12415,7 @@ impl<'a> FnLower<'a> {
                     let fd = file_v.unwrap_or_else(|| self.iconst(Ty::I64, 1));
                     let flush = flush_v.unwrap_or_else(|| self.iconst(Ty::I64, 0));
                     self.throwing_call(None, "zap_print_options", vec![fd, acc, flush]);
-                    return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                    return Ok((self.iconst(NONE_TY, 0), NONE_TY));
                 }
                 let mut vals = Vec::new();
                 for a in args {
@@ -12338,7 +12500,7 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 self.emit(Inst::Print { args: vals });
-                return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             if fname == "input" {
                 // input([prompt]) -> str (#969, D-0212). Write the optional
@@ -12511,7 +12673,7 @@ impl<'a> FnLower<'a> {
                     func: rt.to_string(),
                     args: vec![idx, val],
                 });
-                return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             if fname == "range" {
                 let [first, tail @ ..] = args else {
@@ -12546,7 +12708,7 @@ impl<'a> FnLower<'a> {
                     return Err(err("close() expects a channel"));
                 }
                 self.throwing_call(None, "zap_chan_close", vec![v]);
-                return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             // `checkpoint()` (D-0044): a cooperative cancellation point for long
             // CPU-bound loops. It yields the coroutine and, if its owning `scope:`
@@ -12556,7 +12718,7 @@ impl<'a> FnLower<'a> {
                     return Err(err("checkpoint() takes no arguments"));
                 }
                 self.throwing_call(None, "zap_checkpoint", vec![]);
-                return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             // `__netpoll_selftest()` (ticket #80): internal netpoller
             // integration-test hook; returns the number of sub-checks that
@@ -12628,7 +12790,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_signal_raise".to_string(),
                     args: vec![n],
                 });
-                return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             // `__signal_drain()` (ticket #77): block until the signal thread has
             // dispatched everything raised so far (deterministic goldens).
@@ -12641,7 +12803,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_signal_drain".to_string(),
                     args: vec![],
                 });
-                return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             if fname == "len" {
                 if args.len() != 1 {
@@ -13871,8 +14033,8 @@ impl<'a> FnLower<'a> {
                     Some(self.new_value(ret))
                 };
                 self.throwing_call(dest, fname, argvals);
-                let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
-                return Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }));
+                let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
+                return Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }));
             }
             // (First-class function-value locals and callable-struct locals that
             // shadow a global of the same name were already handled above, before
@@ -13912,6 +14074,24 @@ impl<'a> FnLower<'a> {
         } else if let Expr::Attr { base, name, span } = callee {
             // Method call: `recv.method(args)`.
             let (recv, bty) = self.expr(base)?;
+            // A method on an exception value (#2070): an `@exception` class's
+            // own method runs on its payload struct (`err.describe()`); any other
+            // method is a `str` method of its message (`e.startswith("bad")`),
+            // for handlers written when the binding was the message.
+            let (recv, bty) = match self.exc_view_class(bty) {
+                Some(class) => match self.exc_payload_method_sid(&class) {
+                    Some(sid)
+                        if self.sigs.contains_key(&format!(
+                            "{}__{}",
+                            self.ctx.names[sid as usize], name
+                        )) =>
+                    {
+                        (self.exc_payload(recv, sid), Ty::Struct(sid))
+                    }
+                    _ => (self.exc_message(recv), Ty::Ptr),
+                },
+                None => (recv, bty),
+            };
             // A method call on a null built-in reference (`str`/`list`/`dict`/…)
             // raises a located `NullReferenceError` instead of a SIGSEGV
             // (#1489/#1493): the receiver is dereferenced to read its object
@@ -14310,8 +14490,8 @@ impl<'a> FnLower<'a> {
         if let Some(value) = dest.filter(|_| specialized) {
             self.specialized_results.insert(value);
         }
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
-        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
+        Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }))
     }
 
     /// Lower an **indirect call** through a first-class function value (I#163):
@@ -14356,11 +14536,11 @@ impl<'a> FnLower<'a> {
             ret: sig.ret,
             unwind,
         });
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
         Ok((
             rv,
             if sig.ret == Ty::Void {
-                Ty::I32
+                NONE_TY
             } else {
                 sig.ret
             },
@@ -14497,6 +14677,15 @@ impl<'a> FnLower<'a> {
         // index/key assignment, so `list[Optional[T]] = [None]` no longer bails.
         if matches!(e, Expr::None(_)) {
             return Ok((self.lower_none_expr(target)?, target));
+        }
+        // An exception value of a subclass stored where a base-class exception
+        // value is expected (#2070) is the same object, re-typed.
+        if self.exc_view_class(target).is_some() {
+            let (v, vt) = self.expr(e)?;
+            if vt != target && self.exc_view_class(vt).is_some() {
+                return Ok((self.retype_ptr(v, target), target));
+            }
+            return Ok((v, vt));
         }
         // A bare payload value in an `Optional[T]` position auto-wraps to
         // `Some(payload)` (#1262) — the symmetric partner of the bare-`None`
@@ -14666,6 +14855,10 @@ impl<'a> FnLower<'a> {
     ///
     /// Only call this when the expression is `Expr::None`.
     fn lower_none_expr(&mut self, target: Ty) -> Result<Value, LowerError> {
+        // `None` is the one value of the unit type (#2071).
+        if target == NONE_TY {
+            return Ok(self.iconst(NONE_TY, 0));
+        }
         if target.is_ptr() {
             if let Some(opt) = optional_layout(self.ctx, target) {
                 return Ok(gen_opt_none(self, &opt));
@@ -14830,8 +15023,8 @@ impl<'a> FnLower<'a> {
             func: "zap_exitsyscall".to_string(),
             args: vec![],
         });
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
-        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
+        Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }))
     }
 
     /// Evaluate an `extern "c"` call's arguments to boundary-ready values, in the
@@ -15223,8 +15416,8 @@ impl<'a> FnLower<'a> {
             self.set_term(Term::Unreachable);
         }
         self.position(cont_bb);
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
-        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
+        Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }))
     }
 
     /// Sign-extend an integer `v` of type `ty` to `i64` (for the returned-code
@@ -15536,11 +15729,11 @@ impl<'a> FnLower<'a> {
                 args: argvals,
             });
         }
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
         Ok((
             rv,
             if msig.ret == Ty::Void {
-                Ty::I32
+                NONE_TY
             } else {
                 msig.ret
             },
@@ -16024,7 +16217,7 @@ impl<'a> FnLower<'a> {
                     func: format!("zap_atomicarray_store_{suffix}"),
                     args: vec![recv, i, val],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "compare_and_swap" => {
                 if args.len() != 3 {
@@ -16175,7 +16368,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_ctxvar_reset".to_string(),
                     args: vec![t],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             other => Err(err(format!(
                 "ContextVar has no method '{other}' (supported: get, set, reset)"
@@ -16301,7 +16494,10 @@ impl<'a> FnLower<'a> {
                     // interface and the value structurally conforms (#829):
                     // `coerce` boxes it into the `{data, itable}` fat pointer
                     // below. Any other mismatch is still a representation error.
-                    if actual != e && !s.conforms_to_iface_elem(t, e, actual) {
+                    if actual != e
+                        && !s.conforms_to_iface_elem(t, e, actual)
+                        && !s.exc_elem_compatible(t, e)
+                    {
                         return Err(err(format!(
                             "list element expects `{}`, found `{}`",
                             s.render_ty(&s.elem_ty(e)),
@@ -17068,7 +17264,7 @@ impl<'a> FnLower<'a> {
                     cargs,
                     elem,
                 );
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // `reserve(n)` (#1083): pre-size the SoA table for ~n more adds. One
             // positional integer arg; sema (loose for sets) is backed by this
@@ -17087,7 +17283,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_set_reserve".to_string(),
                     args: vec![recv, n],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             other => Err(err(format!(
                 "set has no method '{other}' (supported: add, reserve)"
@@ -17131,7 +17327,7 @@ impl<'a> FnLower<'a> {
                 func: "zap_dict_reserve".to_string(),
                 args: vec![recv, n],
             });
-            return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+            return Ok((self.iconst(NONE_TY, 0), NONE_TY));
         }
         if !args.is_empty() {
             return Err(err(format!("dict.{name}() takes no arguments")));
@@ -18536,13 +18732,13 @@ impl<'a> FnLower<'a> {
                         func: "zap_heap_clear".into(),
                         args: vec![recv],
                     });
-                    Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                    Ok((self.iconst(NONE_TY, 0), NONE_TY))
                 }
             }
             "remove" if args.len() == 1 => {
                 let (value, ty) = self.expr(&args[0].value)?;
                 self.heap_probe(recv, elem, value, ty, true)?;
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "extend" if args.len() == 1 => {
                 let input = &args[0].value;
@@ -18558,7 +18754,7 @@ impl<'a> FnLower<'a> {
                     return Err(err("heap.extend() element type does not match the heap"));
                 }
                 self.throwing_call(None, "zap_heap_extend", vec![recv, values]);
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
 
             "push" => {
@@ -18588,7 +18784,7 @@ impl<'a> FnLower<'a> {
                         args: vec![recv, v],
                     });
                 }
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "pop" => {
                 if !args.is_empty() {
@@ -19029,7 +19225,7 @@ impl<'a> FnLower<'a> {
                     func: format!("zap_deque_{name}_{suffix}"),
                     args: vec![recv, v],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "insert" => {
                 let [index, value] = args else {
@@ -19043,7 +19239,7 @@ impl<'a> FnLower<'a> {
                     &format!("zap_deque_insert_{suffix}"),
                     vec![recv, i, v],
                 );
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "pop" | "popleft" => {
                 if !args.is_empty() {
@@ -19072,7 +19268,7 @@ impl<'a> FnLower<'a> {
                 };
                 let (src, ty) = self.expr_collection_context(&arg.value, Ty::List(elem))?;
                 self.extend_deque(recv, elem, src, ty, name == "extendleft")?;
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "count" | "index" | "remove" => {
                 let snapshot = self.deque_snapshot(recv, elem);
@@ -19080,7 +19276,7 @@ impl<'a> FnLower<'a> {
                 let (result, ty) = self.lower_list_method(snapshot, elem, operation, args)?;
                 if name == "remove" {
                     self.throwing_call(None, "zap_deque_del", vec![recv, result]);
-                    return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                    return Ok((self.iconst(NONE_TY, 0), NONE_TY));
                 }
                 Ok((result, ty))
             }
@@ -19096,7 +19292,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_deque_reverse".into(),
                     args: vec![recv],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "rotate" if args.len() <= 1 => {
                 let n = if let Some(arg) = args.first() {
@@ -19110,7 +19306,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_deque_rotate".into(),
                     args: vec![recv, n],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "clear" => {
                 if !args.is_empty() {
@@ -19121,7 +19317,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_deque_clear".to_string(),
                     args: vec![recv],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             other => Err(err(format!(
                 "deque has no method '{other}' (supported: append, appendleft, pop, \
@@ -19290,7 +19486,7 @@ impl<'a> FnLower<'a> {
                     func: format!("zap_oset_add_{suffix}"),
                     args: vec![recv, v],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "contains" => {
                 if args.len() != 1 {
@@ -21010,6 +21206,11 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_len(&mut self, v: Value, vt: Ty, span: Span) -> Result<(Value, Ty), LowerError> {
+        // `len(e)` on an exception value (#2070) is the length of its message.
+        if self.exc_view_class(vt).is_some() {
+            let m = self.exc_message(v);
+            return self.lower_len(m, Ty::Ptr, span);
+        }
         // `len(n)` on a null built-in reference (a non-`Optional`
         // `str`/`list`/`dict`/… field left unset) raises a located
         // `NullReferenceError` instead of a SIGSEGV (#1489/#1493): `len`
@@ -21864,6 +22065,7 @@ impl<'a> FnLower<'a> {
         span: Span,
     ) -> Result<(), LowerError> {
         let (bv, bty) = self.expr(base)?;
+        let (bv, bty) = self.exc_field_target(bv, bty);
         let Ty::Struct(sid) = bty else {
             return Err(err("field augmented assignment on a non-struct value"));
         };
@@ -21920,6 +22122,7 @@ impl<'a> FnLower<'a> {
             Ok(())
         } else if let Expr::Attr { base, name, span } = target {
             let (bv, bty) = self.expr(base)?;
+            let (bv, bty) = self.exc_field_target(bv, bty);
             let Ty::Struct(sid) = bty else {
                 return Err(err("field assignment on a non-struct value"));
             };
@@ -22236,7 +22439,7 @@ impl<'a> FnLower<'a> {
                 let v = self.coerce(v, vt, Ty::I64);
                 // A byte outside 0..=255 raises a catchable ValueError.
                 self.throwing_call(None, "zap_bytearray_append", vec![recv, v]);
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "extend" => {
                 if args.len() != 1 {
@@ -22268,7 +22471,7 @@ impl<'a> FnLower<'a> {
                         ))
                     }
                 }
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             other => Err(err(format!(
                 "bytearray has no method '{other}' (supported: append, extend)"
@@ -22303,13 +22506,13 @@ impl<'a> FnLower<'a> {
                     func: format!("zap_list_push_{}", elem.val_suffix()),
                     args: vec![recv, v],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // `xs.sort(key=..., reverse=...)` — stable, in place (ticket #336).
             "sort" => {
                 let (plan, reverse) = self.prepare_sort(recv, elem, "sort", args)?;
                 self.emit_sort(recv, plan, reverse);
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // clear(): drop every element in place (#977).
             "clear" => {
@@ -22321,7 +22524,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_list_clear".to_string(),
                     args: vec![recv],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // extend(other): append every element of another list[elem] (#977).
             "extend" => {
@@ -22338,7 +22541,7 @@ impl<'a> FnLower<'a> {
                     });
                     Ok(())
                 })?;
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // insert(index, value): shift-insert at a (saturating) index (#977).
             "insert" => {
@@ -22355,7 +22558,7 @@ impl<'a> FnLower<'a> {
                     func: format!("zap_list_insert_{}", elem.val_suffix()),
                     args: vec![recv, idx, v],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // count(x) -> int64: number of equal elements. A linear scan whose
             // per-element equality routes through `binop(Eq, ..)`, so it matches
@@ -22544,7 +22747,7 @@ impl<'a> FnLower<'a> {
                     self.set_term(Term::Unreachable);
                 }
                 self.position(done_bb);
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // pop([i]) -> elem (#1095): remove and return the element at index
             // `i`, or the LAST element (O(1)) with no argument. A negative index
@@ -22682,7 +22885,7 @@ impl<'a> FnLower<'a> {
                     func: "zap_list_reverse".to_string(),
                     args: vec![recv],
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             // copy() -> list[elem] (#1095): a shallow copy — a new list with the
             // same element words (shared referents), so mutating the copy's
@@ -23613,11 +23816,11 @@ impl<'a> FnLower<'a> {
             ret: sig.ret,
             unwind,
         });
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
         Ok((
             rv,
             if sig.ret == Ty::Void {
-                Ty::I32
+                NONE_TY
             } else {
                 sig.ret
             },
@@ -23675,7 +23878,7 @@ impl<'a> FnLower<'a> {
                     elem,
                     order,
                 });
-                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
             "swap" => {
                 let v = one_arg(self, args)?;

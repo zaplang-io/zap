@@ -9668,6 +9668,9 @@ impl Parser {
 
     fn looks_like_type_start(&self) -> bool {
         match self.peek() {
+            // `None x = …` declares a local of the unit type (#2071); a bare
+            // `None` expression statement is never followed by a name.
+            TokenKind::Keyword(Keyword::None) => matches!(self.peek2(), TokenKind::Ident(_)),
             TokenKind::Keyword(k) => k.is_type(),
             TokenKind::Ident(_) => true,
             // A leading `(` MAY begin a tuple-typed declaration, `(T, U) name =
@@ -9753,6 +9756,15 @@ impl Parser {
             };
         }
         let (mut name, dotted_ok) = match self.peek() {
+            // `None` in type position names the unit type (#2071): the result of
+            // a function that returns nothing (`def f() -> None`, `fn() -> None`)
+            // and the type a generic parameter binds to when it is instantiated
+            // from such a function (`Future[None]`). `-> None` is the same as no
+            // return annotation.
+            TokenKind::Keyword(Keyword::None) => {
+                self.bump();
+                ("None".to_string(), false)
+            }
             TokenKind::Keyword(k) if k.is_type() => {
                 let s = k.as_str().to_string();
                 self.bump();

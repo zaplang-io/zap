@@ -569,7 +569,7 @@ mod tests {
         harness_needs_sema_types(
             "@test\ndef builtin_result():\n\
              \x20   list[int64] xs = [1, 2, 3]\n\
-             \x20   auto value = Optional.Some(len(xs))\n\
+             \x20   auto value = Optional.Some(sum(xs))\n\
              \x20   assert value.is_some()\n",
         );
     }
@@ -578,7 +578,7 @@ mod tests {
     fn harness_infers_generic_reflected_operator_over_builtin_result() {
         // #1310's shape, self-contained: a generic reflected operator
         // (`Delta.__radd__[T]`) whose left operand is a built-in call's result
-        // (`len(xs)`). The mono inferer loses the built-in result type and bails
+        // (`sum(xs)`; `len` is modelled since #2071). The mono inferer loses the built-in result type and bails
         // with the issue's exact "cannot infer type argument 'T' of operator
         // method '__radd__'"; sema's `TypeMap` pins `T = int64`. (The datetime
         // `date + Delta(1)` form the issue cites is the same mechanism over an
@@ -590,8 +590,8 @@ mod tests {
              \x20       return x\n\n\
              @test\ndef reflected_over_builtin():\n\
              \x20   list[int64] xs = [1, 2, 3]\n\
-             \x20   auto result = len(xs) + Delta(1)\n\
-             \x20   assert result == 3\n",
+             \x20   auto result = sum(xs) + Delta(1)\n\
+             \x20   assert result == 6\n",
         );
     }
 

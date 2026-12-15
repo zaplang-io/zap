@@ -125,6 +125,32 @@ impl<'a> FnLower<'a> {
             // renderer always quotes its own fields, so the ambient `mode` does
             // not matter here.
             Ty::Struct(sid) => {
+                // An exception value (#2070): `str(e)` / `print(e)` / an f-string
+                // render its message (Python's `str(exc)`); `repr(e)` renders
+                // `Class('message')`.
+                if let Some(class) = self.exc_view_class(Ty::Struct(sid)) {
+                    let msg = self.exc_message(v);
+                    if !matches!(mode, RenderMode::Repr) {
+                        return Ok(msg);
+                    }
+                    let quoted = self.render_value(msg, Ty::Ptr, RenderMode::Repr)?;
+                    let short = class.rsplit('.').next().unwrap_or(&class).to_string();
+                    let open = self.strconst(&format!("{short}("));
+                    let close = self.strconst(")");
+                    let a = self.new_value(Ty::Ptr);
+                    self.emit(Inst::Call {
+                        dest: Some(a),
+                        func: "zap_str_concat".to_string(),
+                        args: vec![open, quoted],
+                    });
+                    let b = self.new_value(Ty::Ptr);
+                    self.emit(Inst::Call {
+                        dest: Some(b),
+                        func: "zap_str_concat".to_string(),
+                        args: vec![a, close],
+                    });
+                    return Ok(b);
+                }
                 if let Some(iid) = self.ctx.iid_of_fat_sid(sid) {
                     return self.render_iface_value(v, iid);
                 }
@@ -133,6 +159,8 @@ impl<'a> FnLower<'a> {
             // A tier-1 enum (D-0018): the qualified canonical variant name,
             // `EnumName.VARIANT`, reusing the `.name` discriminant→name chain. An
             // unknown discriminant raises, exactly as `.name` does.
+            // The unit value (#2071) renders as Python's `None`, in every mode.
+            crate::lower::NONE_TY => return Ok(self.strconst("None")),
             Ty::Enum(id) => {
                 let ename = self
                     .ctx
