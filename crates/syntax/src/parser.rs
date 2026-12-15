@@ -3292,7 +3292,9 @@ def __concurrent_counter(int64 start) -> Counter:
 # over `sync.Condition`: workers are detached coroutines on the M:N scheduler,
 # so a task never cancels its siblings or the submitter's `scope:`, and every
 # blocking wait parks the calling coroutine, not the scheduler worker. The
-# backing names are `Futures*` so the Python names (`Future`, `Executor`) stay
+# backing names are `Futures*` (and the condition is built with the
+# lowercase `sync.condition()`, so a user type named `Condition` does not
+# shadow-drop this code) so the Python names (`Future`, `Executor`) stay
 # free for user types; `concurrent.X` reaches them through seam sugar.
 
 # `return_when` of `concurrent.wait` (`concurrent.FIRST_COMPLETED`, ...).
@@ -3497,7 +3499,7 @@ struct FuturesFuture[T]:
 # `set_exception`), e.g. to bridge a callback or channel API.
 def __concurrent_future[T]() -> FuturesFuture[T]:
     return FuturesFuture[T](
-        _cond=sync.Condition(),
+        _cond=sync.condition(),
         _state=0,
         _result=None,
         _exception=None,
@@ -3657,7 +3659,7 @@ def __concurrent_executor(
         if workers <= 0:
             raise ValueError(\"max_workers must be greater than 0\")
     return FuturesThreadPoolExecutor(
-        _cond=sync.Condition(),
+        _cond=sync.condition(),
         _max_workers=workers,
         _thread_name_prefix=thread_name_prefix,
         _initializer=initializer,
@@ -3694,7 +3696,7 @@ def __concurrent_wait[T](
 ) -> (list[FuturesFuture[T]], list[FuturesFuture[T]]):
     list[FuturesFuture[T]] uniq = __futures_unique(fs)
     auto deadline = __futures_deadline(timeout)
-    FuturesWaiter w = FuturesWaiter(_cond=sync.Condition(), _events=0)
+    FuturesWaiter w = FuturesWaiter(_cond=sync.condition(), _events=0)
     for f in uniq:
         f._add_waiter(w)
     list[FuturesFuture[T]] done = []
@@ -3794,7 +3796,7 @@ def __concurrent_as_completed[T](
     Optional[float64] timeout = None,
 ) -> FuturesAsCompleted[T]:
     list[FuturesFuture[T]] uniq = __futures_unique(fs)
-    FuturesWaiter w = FuturesWaiter(_cond=sync.Condition(), _events=0)
+    FuturesWaiter w = FuturesWaiter(_cond=sync.condition(), _events=0)
     for f in uniq:
         f._add_waiter(w)
     return FuturesAsCompleted[T](

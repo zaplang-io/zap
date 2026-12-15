@@ -1053,7 +1053,9 @@ fn dotted_stdlib_submodule_is_a_located_error_single() {
         "import os.path\n\ndef main():\n    print(1)\n",
         "import collections.abc\n\ndef main():\n    print(1)\n",
         "import xml.etree.ElementTree\n\ndef main():\n    print(1)\n",
-        "import concurrent.futures\n\ndef main():\n    print(1)\n",
+        // `import concurrent.futures` is valid since #2072 (the Python spelling
+        // of `concurrent`); any other `concurrent.*` submodule is not.
+        "import concurrent.nonsense\n\ndef main():\n    print(1)\n",
     ] {
         let msg = expect_zap3010("dotstd", body);
         assert!(

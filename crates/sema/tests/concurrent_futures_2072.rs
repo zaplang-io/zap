@@ -264,3 +264,13 @@ fn user_type_named_future_does_not_break_the_surface() {
          def main():\n    Future mine = Future(1)\n    auto ex = concurrent.ThreadPoolExecutor()\n    concurrent.Future[int64] f = ex.submit(lambda: mine.n)\n    print(f.result())\n"
     ));
 }
+
+#[test]
+fn user_types_named_like_sync_wrappers_do_not_drop_the_futures_prelude() {
+    for name in ["Condition", "Lock", "Event", "Semaphore", "Thread"] {
+        assert_ok(&format!(
+            "{LIB}struct {name}:\n    int64 n\n\n\
+             def main():\n    {name} mine = {name}(1)\n    auto ex = concurrent.ThreadPoolExecutor()\n    concurrent.Future[int64] f = ex.submit(lambda: mine.n)\n    print(f.result())\n    ex.shutdown()\n"
+        ));
+    }
+}
