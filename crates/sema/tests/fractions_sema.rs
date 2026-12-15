@@ -284,3 +284,20 @@ fn fraction_sum_requires_a_compatible_start() {
         );
     }
 }
+
+#[test]
+fn variadic_min_max_requires_one_ordered_struct_type() {
+    ok(&format!(
+        "{IMP}def f(Fraction a, Fraction b) -> Fraction:\n    return max(a, min(a, b))\n"
+    ));
+    for expression in [
+        "min(q, 1)",
+        "max(q, decimal.Decimal(1))",
+        "min(Unordered(1), Unordered(2))",
+    ] {
+        code(
+            &format!("{IMP}import decimal\nstruct Unordered:\n    int64 value\n\ndef f(Fraction q):\n    print({expression})\n"),
+            "ZAP4024",
+        );
+    }
+}

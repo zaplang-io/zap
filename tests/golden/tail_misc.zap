@@ -2,7 +2,9 @@
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
+import bisect
 import crypto
+import decimal
 import fractions
 import random
 
@@ -225,7 +227,51 @@ def c5_truth_and_hash():
     assert len(values) == 3
     assert values[large] == 4 and values[same_half] == 2 and values[fractions.Fraction(0)] == 3
 
+struct FractionPriority:
+    int64 priority
+    str tag
+
+    def __cmp__(self, FractionPriority other) -> int64:
+        return self.priority - other.priority
+
+def c5_ordering():
+    auto low = fractions.Fraction(1)
+    auto high = fractions.Fraction("100000000000000000001/100000000000000000000")
+    auto negative = -high
+    list[Fraction] xs = [high, negative, low, low]
+    assert sorted(xs) == [negative, low, low, high]
+    assert sorted(xs, reverse=True) == [high, low, low, negative]
+    xs.sort(reverse=True)
+    assert xs[0] == high and xs[3] == negative
+    assert min(xs) == negative and max(xs) == high
+    assert min(high, low, negative) == negative and max(low, high) == high
+    auto queue = heap[Fraction](xs)
+    assert queue.pop() == negative and queue.pop() == low
+    assert queue.pop() == low and queue.pop() == high
+    xs.sort()
+    assert bisect.bisect_left(xs, low) == 1
+    assert bisect.bisect_right(xs, low) == 3
+    bisect.insort(xs, high)
+    assert xs[3] == high and xs[4] == high
+    auto one = decimal.Decimal("1.0000000000000000000")
+    auto next = decimal.Decimal("1.0000000000000000001")
+    auto decimals = heap[Decimal]([next, one])
+    assert decimals.pop() == one
+    assert bisect.bisect_right([one, next], one) == 1
+    auto first = FractionPriority(1, "first")
+    auto second = FractionPriority(1, "second")
+    auto third = FractionPriority(2, "third")
+    assert min(first, second, third).tag == "first"
+    assert max(first, second).tag == "first"
+    auto tagged = [third, second, first]
+    tagged.sort()
+    assert tagged[0].tag == "second"
+    assert bisect.bisect_right(tagged, first) == 2
+    auto tagged_heap = heap[FractionPriority](tagged)
+    assert tagged_heap.pop().priority == 1
+
 def c5_main():
+    c5_ordering()
     c5_parse()
     c5_truth_and_hash()
     # --- auto-reduction to lowest terms ---

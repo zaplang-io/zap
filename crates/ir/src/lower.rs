@@ -12568,13 +12568,19 @@ impl<'a> FnLower<'a> {
                     .iter()
                     .map(|a| self.expr(&a.value))
                     .collect::<Result<_, _>>()?;
-                if let Some(sid) = self.decimal_receiver(operands[0].1) {
+                if let Ty::Struct(sid) = operands[0].1 {
                     let ty = Ty::Struct(sid);
+                    if operands.iter().any(|&(_, operand_ty)| operand_ty != ty) {
+                        return Err(err("min()/max() needs values of one ordered struct type"));
+                    }
                     let mut best = operands[0].0;
-                    let op = if is_max { AstBin::Gt } else { AstBin::Lt };
-                    for &(candidate, candidate_ty) in &operands[1..] {
-                        let (better, _) =
-                            self.struct_binop(op, sid, candidate, best, candidate_ty)?;
+                    for &(candidate, _) in &operands[1..] {
+                        let (left, right) = if is_max {
+                            (best, candidate)
+                        } else {
+                            (candidate, best)
+                        };
+                        let better = self.emit_order_lt(left, right, Elem::Struct(sid))?;
                         let next = self.new_value(ty);
                         self.emit(Inst::Select {
                             dest: next,

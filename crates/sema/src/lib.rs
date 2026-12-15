@@ -13410,15 +13410,18 @@ impl Checker {
                         };
                         let tys: Vec<Ty> =
                             positionals.iter().map(|a| self.infer(&a.value)).collect();
-                        if tys.iter().all(|t| self.is_decimal(t)) {
-                            return tys[0].clone();
+                        let first = &tys[0];
+                        if self.forward_dunder_ret(first, "__cmp__", first) == Some(Ty::Int64)
+                            && tys.iter().all(|t| t == first || *t == Ty::Unknown)
+                        {
+                            return first.clone();
                         }
                         if let Some(bad) = tys.iter().find(|t| !numeric_scalar(t)) {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
-                                    "{fname}() takes numeric scalar arguments (int, \
-                                     uint, or float), got {} (str/bigint are follow-ups)",
+                                    "{fname}() takes numeric scalar arguments (int, uint, or float) \
+                                     or values of one type with __cmp__; got {}",
                                     bad.display()
                                 ),
                                 span,
