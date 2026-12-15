@@ -80,7 +80,9 @@ static int64_t zap_deque_pop_word(ZapDeque *d) {
         const char *m = "pop from an empty deque";
         zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
-    int64_t v = d->data[(d->head + d->len - 1) % d->cap];
+    int64_t slot = (d->head + d->len - 1) % d->cap;
+    int64_t v = d->data[slot];
+    d->data[slot] = 0;
     d->len--;
     return v;
 }
@@ -91,6 +93,7 @@ static int64_t zap_deque_popleft_word(ZapDeque *d) {
         zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(m, (int64_t)strlen(m)));
     }
     int64_t v = d->data[d->head];
+    d->data[d->head] = 0;
     d->head = (d->head + 1) % d->cap;
     d->len--;
     return v;
@@ -184,6 +187,9 @@ double zap_deque_get_f64(void *dp, int64_t i) {
 
 void zap_deque_clear(void *dp) {
     ZapDeque *d = (ZapDeque *)dp;
+    for (int64_t i = 0; i < d->len; ++i) {
+        d->data[(d->head + i) % d->cap] = 0;
+    }
     d->head = 0;
     d->len = 0;
 }

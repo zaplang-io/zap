@@ -151,6 +151,7 @@ def main():
     c3_main()
     check_tuple_items()
     check_deque_index_and_repr()
+    check_deque_element_types()
 
 def check_deque_index_and_repr():
     auto d = deque[str](maxlen=2)
@@ -174,3 +175,34 @@ def check_deque_index_and_repr():
         assert False
     except ValueError:
         pass
+
+struct DequePayload:
+    str name
+
+value struct DequeValue:
+    str name
+
+def enqueue_payloads(deque[DequePayload] refs, deque[DequeValue] values, deque[list[str]] lists, deque[Optional[int64]] options):
+    refs.append(DequePayload(name=str(17)))
+    DequeValue value = DequeValue(name=str(23))
+    values.append(value)
+    lists.append([str(31)])
+    options.append(35)
+    options.appendleft(None)
+
+def check_deque_element_types():
+    auto refs = deque[DequePayload]()
+    auto values = deque[DequeValue]()
+    auto lists = deque[list[str]]()
+    auto options = deque[Optional[int64]]()
+    enqueue_payloads(refs, values, lists, options)
+    gc.collect()
+    assert refs[0].name == "17"
+    assert values.pop().name == "23"
+    assert lists.get(0)[0] == "31"
+    assert options.popleft().is_none()
+    assert options.popleft().unwrap_or(0) == 35
+    auto flags = deque[bool]()
+    flags.append(True)
+    flags.append(flags[0])
+    assert flags.pop() and flags.pop()

@@ -18137,7 +18137,7 @@ impl Checker {
     fn check_deque_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
-            if !assignable(&vt, elem) && !matches!(vt, Ty::Unknown) {
+            if !s.coercible(&vt, elem) && !matches!(vt, Ty::Unknown) {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!(

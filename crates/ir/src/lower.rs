@@ -18797,9 +18797,6 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let ety = resolve_ty(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let elem = value_elem_kind(ety, &self.ctx.nested)?;
-        if !matches!(elem, Elem::Struct(sid) if self.ctx.tuples.borrow().is_tuple(sid)) {
-            Self::reject_nonprimitive_elem(elem, "deque")?;
-        }
         let mut maxlen: Option<Value> = None;
         for a in args {
             match a.name.as_deref() {
@@ -18848,12 +18845,7 @@ impl<'a> FnLower<'a> {
                 if args.len() != 1 {
                     return Err(err(format!("{name}() takes exactly one argument")));
                 }
-                let (v, vt) = self.expr(&args[0].value)?;
-                if value_elem_kind(vt, &self.ctx.nested)? != elem {
-                    return Err(err(format!("{name}() value has the wrong element type")));
-                }
-                let v = self.coerce(v, vt, elem.ty());
-                let v = self.box_deque_item(v, elem);
+                let v = self.lower_deque_item(&args[0].value, elem)?;
                 self.emit(Inst::Call {
                     dest: None,
                     func: format!("zap_deque_{name}_{suffix}"),
@@ -18867,10 +18859,7 @@ impl<'a> FnLower<'a> {
                 };
                 let (i, it) = self.expr(&index.value)?;
                 let i = self.coerce(i, it, Ty::I64);
-                let expected = self.elem_read_ty(elem);
-                let v = self.expr_coerced(&value.value, expected, zapc_diag::ErrorCode::ZAP4021)?;
-                let v = self.coerce(v, expected, elem.ty());
-                let v = self.box_deque_item(v, elem);
+                let v = self.lower_deque_item(&value.value, elem)?;
                 self.throwing_call(
                     None,
                     &format!("zap_deque_insert_{suffix}"),
@@ -18882,11 +18871,11 @@ impl<'a> FnLower<'a> {
                 if !args.is_empty() {
                     return Err(err(format!("{name}() takes no arguments")));
                 }
-                let d = self.new_value(elem.ty());
+                let d = self.new_value(self.elem_ty(elem));
                 // `pop`/`popleft` on an empty deque raise a catchable
                 // `IndexError` (#1566), so they carry an unwind edge here.
                 self.throwing_call(Some(d), &format!("zap_deque_{name}_{suffix}"), vec![recv]);
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
             }
             "get" => {
                 if args.len() != 1 {
@@ -18894,10 +18883,10 @@ impl<'a> FnLower<'a> {
                 }
                 let (i, it) = self.expr(&args[0].value)?;
                 let i = self.coerce(i, it, Ty::I64);
-                let d = self.new_value(elem.ty());
+                let d = self.new_value(self.elem_ty(elem));
                 // Out-of-range raises a catchable `IndexError` (#1566).
                 self.throwing_call(Some(d), &format!("zap_deque_get_{suffix}"), vec![recv, i]);
-                Ok((d, elem.ty()))
+                Ok(self.narrow_read_elem(d, elem))
             }
             "clear" => {
                 if !args.is_empty() {
@@ -18917,12 +18906,23 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    /// A fixed tuple passed by value may be backed by a callee's stack slot.
-    /// A deque owns a traced heap copy of each fixed tuple it stores.
-    fn box_deque_item(&mut self, value: Value, elem: Elem) -> Value {
-        match elem {
-            Elem::Struct(sid) => self.copy_value_struct(value, sid),
-            _ => value,
+    fn lower_deque_item(&mut self, item: &Expr, elem: Elem) -> Result<Value, LowerError> {
+        let ty = self.elem_read_ty(elem);
+        let value = self.expr_coerced(item, ty, zapc_diag::ErrorCode::ZAP4021)?;
+        Ok(self.deque_item_word(value, ty, elem))
+    }
+
+    fn deque_item_word(&mut self, value: Value, ty: Ty, elem: Elem) -> Value {
+        let value = self.box_deque_item(value, ty);
+        self.coerce(value, ty, self.elem_ty(elem))
+    }
+
+    fn box_deque_item(&mut self, value: Value, ty: Ty) -> Value {
+        match ty {
+            Ty::Struct(sid) if self.ctx.tuples.borrow().is_tuple(sid) => {
+                self.copy_value_struct(value, sid)
+            }
+            _ => self.box_elem_for_store(value, ty),
         }
     }
 
@@ -20897,7 +20897,7 @@ impl<'a> FnLower<'a> {
                     &format!("zap_deque_get_{}", elem.val_suffix()),
                     vec![bv, iv],
                 );
-                Ok((d, ety))
+                Ok(self.narrow_read_elem(d, elem))
             }
             Ty::Dict(kk, vk) => {
                 // Key type as expected context, so a bare `None` index
