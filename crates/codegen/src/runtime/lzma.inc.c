@@ -45,39 +45,73 @@ void *zap_lzma_compress(void *data_, int64_t preset) {
     return r;
 }
 
-/* lzma.decompress(data) -> bytes. The decompressed size is unknown, so grow the
- * output buffer and retry on LZMA_BUF_ERROR. */
+/* lzma.decompress(data) -> bytes. The decompressed size is unknown up front, so
+ * we use the STREAMING decoder and grow the output buffer as it fills. The
+ * one-shot `lzma_stream_buffer_decode` cannot be used safely here: it returns
+ * LZMA_BUF_ERROR for BOTH "output buffer too small" and "input truncated/corrupt"
+ * without a reliable way to tell them apart (it does not advance *out_pos on the
+ * too-small case), so a grow-and-retry loop over it spins until malloc fails on
+ * corrupt input (a spurious MemoryError) — exactly the #2441 bug. The streaming
+ * decoder disambiguates cleanly: an exhausted output buffer is LZMA_OK with
+ * avail_out == 0 (grow and continue), whereas malformed/truncated input is a
+ * data/format/buf error (raise a catchable ValueError). */
 void *zap_lzma_decompress(void *data_) {
     const ZapStr *s = (const ZapStr *)data_;
+    lzma_stream strm = LZMA_STREAM_INIT;
+    if (lzma_stream_decoder(&strm, UINT64_MAX, 0) != LZMA_OK) {
+        zap_lzma_fail("lzma.decompress: decoder init failed");
+    }
     size_t cap = s->len > 0 ? (size_t)s->len * 4 : 256;
+    uint8_t *out = (uint8_t *)malloc(cap ? cap : 1);
+    if (!out) {
+        lzma_end(&strm);
+        zap_sys_oom("lzma.decompress");
+    }
+    strm.next_in = (const uint8_t *)s->data;
+    strm.avail_in = (size_t)s->len;
+    strm.next_out = out;
+    strm.avail_out = cap;
     for (;;) {
-        uint8_t *out = (uint8_t *)malloc(cap ? cap : 1);
-        if (!out) {
-            zap_sys_oom("lzma.decompress");
-        }
-        size_t in_pos = 0;
-        size_t out_pos = 0;
-        uint64_t memlimit = UINT64_MAX;
-        lzma_ret rc = lzma_stream_buffer_decode(&memlimit, 0, NULL,
-                                                (const uint8_t *)s->data, &in_pos,
-                                                (size_t)s->len, out, &out_pos, cap);
-        if (rc == LZMA_OK) {
-            void *r = zap_str_new((const char *)out, (int64_t)out_pos);
+        lzma_ret rc = lzma_code(&strm, LZMA_FINISH);
+        if (rc == LZMA_STREAM_END) {
+            size_t produced = cap - strm.avail_out;
+            void *r = zap_str_new((const char *)out, (int64_t)produced);
             free(out);
+            lzma_end(&strm);
             return r;
         }
-        free(out);
-        /* LZMA_BUF_ERROR is ambiguous: it means EITHER the output buffer was too
-         * small OR the input is truncated/corrupt. Only grow-and-retry when the
-         * output buffer was actually filled to the brim (out_pos == cap), which
-         * is the genuine "need more room" signal; otherwise the decoder stopped
-         * early on malformed input and growing the buffer would loop until malloc
-         * fails (a spurious MemoryError on corrupt data). A truncated stream that
-         * happens to fill exactly `cap` costs at most one extra grow before
-         * out_pos < cap settles it. */
-        if (rc == LZMA_BUF_ERROR && out_pos == cap && cap < (SIZE_MAX / 2)) {
-            cap *= 2;
+        if (rc == LZMA_OK) {
+            /* Keep decoding. If the output buffer is exhausted, grow it first;
+             * otherwise the decoder simply needs another `lzma_code` call. With
+             * all input supplied up front and LZMA_FINISH, LZMA_OK always makes
+             * progress (a genuinely truncated stream reports LZMA_BUF_ERROR), so
+             * this never spins. */
+            if (strm.avail_out == 0) {
+                if (cap >= SIZE_MAX / 2) {
+                    free(out);
+                    lzma_end(&strm);
+                    zap_lzma_fail("lzma.decompress: decompressed data too large");
+                }
+                size_t newcap = cap * 2;
+                uint8_t *nout = (uint8_t *)realloc(out, newcap);
+                if (!nout) {
+                    free(out);
+                    lzma_end(&strm);
+                    zap_sys_oom("lzma.decompress");
+                }
+                out = nout;
+                strm.next_out = out + cap; /* buffer was full: produced == cap */
+                strm.avail_out = newcap - cap;
+                cap = newcap;
+            }
             continue;
+        }
+        /* Anything else — LZMA_DATA_ERROR / LZMA_FORMAT_ERROR / a truncated-input
+         * LZMA_BUF_ERROR under LZMA_FINISH — is malformed input. */
+        free(out);
+        lzma_end(&strm);
+        if (rc == LZMA_MEM_ERROR) {
+            zap_sys_oom("lzma.decompress");
         }
         zap_lzma_fail("lzma.decompress: corrupt or truncated input");
     }
