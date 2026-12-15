@@ -1259,6 +1259,8 @@ static const char *zap_log_exception_name(int64_t type) {
         [ZAP_EXC_FILE_EXISTS_ERROR] = "FileExistsError", [ZAP_EXC_PERMISSION_ERROR] = "PermissionError",
         [ZAP_EXC_IS_A_DIRECTORY_ERROR] = "IsADirectoryError", [ZAP_EXC_NOT_A_DIRECTORY_ERROR] = "NotADirectoryError",
         [ZAP_EXC_ZLIB_ERROR] = "ZlibError", [ZAP_EXC_LINALG_ERROR] = "LinAlgError",
+        [ZAP_EXC_UNICODE_DECODE_ERROR] = "UnicodeDecodeError",
+        [ZAP_EXC_UNSUPPORTED_OPERATION] = "UnsupportedOperation",
         [ZAP_EXC_HTTP_ERROR] = "HTTPError",
         /* #2394: the connection-error subtree + resolver error. */
         [ZAP_EXC_CONNECTION_ERROR] = "ConnectionError",

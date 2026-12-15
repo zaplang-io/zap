@@ -1378,31 +1378,160 @@ struct Writer:
     def __exit__(self):
         io._writer_close(self._h)
 
-# TempFile — a named temporary file (#1077, D-0242), Zap's take on Python's
-# tempfile.NamedTemporaryFile. fs.temp_file(...) creates a uniquely-named file
-# (mkstemp's O_EXCL no-clobber create) under the temp dir and wraps its fd in an
-# io buffered writer handle, so the object has the same write / flush / close_
-# surface as Writer plus the on-disk path in `name`. A reference struct over the
-# opaque writer handle (like Writer / LineReader wrap theirs). `delete` (true by
-# default, matching Python) makes close_ unlink the file after closing the fd.
-# close_ is idempotent: io._writer_close early-returns once closed, and
+# File — a buffered file object over a single fd (#1791 #1796 #1798 #1794),
+# returned by the `open` function (superseding D-0247/#1388's int64-fd sugar) and
+# by fs.temp_file / tempfile.TemporaryFile. A text file (the default) reads and
+# writes `str`, validating bytes against the file's encoding and translating
+# universal newlines; a binary file (a 'b' in the mode) carries raw `bytes` via
+# read_bytes / write_bytes. A wrong-direction call (text read on a binary file,
+# a write on a read-only file, ...) raises io.UnsupportedOperation; any call on a
+# closed file raises ValueError (\"I/O operation on closed file\"). `close` is a
+# reserved word (channel close), so the method is `close_` — the trailing-
+# underscore convention Writer / Event use. `with open(...) as f:` auto-closes on
+# scope exit (even on unwind) via the D-0069 protocol, and `for line in f:`
+# streams text lines through the D-0048 iterator protocol.
+struct File:
+    bytes _h
+    str name
+    str mode
+
+    # Read up to `size` characters (text); the rest of the file when size < 0.
+    def read(self, int64 size = -1) -> str:
+        return io._file_read(self._h, size)
+
+    # One line including its trailing '\\n' (\"\" at end of file). A size >= 0
+    # caps the characters returned.
+    def readline(self, int64 size = -1) -> str:
+        return io._file_readline(self._h, size)
+
+    # Every remaining line. `hint` >= 0 stops once that many characters are read.
+    def readlines(self, int64 hint = -1) -> list[str]:
+        auto out = list[str]()
+        int64 total = 0
+        while True:
+            auto line = io._file_readline(self._h, -1)
+            if line == \"\":
+                break
+            out.append(line)
+            total = total + len(line)
+            if hint >= 0 and total >= hint:
+                break
+        return out
+
+    # Read up to `size` bytes (binary); the rest of the file when size < 0.
+    def read_bytes(self, int64 size = -1) -> bytes:
+        return io._file_read_bytes(self._h, size)
+
+    # Write text; returns the number of characters written.
+    def write(self, str data) -> int64:
+        return io._file_write(self._h, data)
+
+    # Write bytes; returns the number of bytes written.
+    def write_bytes(self, bytes data) -> int64:
+        return io._file_write_bytes(self._h, data)
+
+    def writelines(self, list[str] lines):
+        for line in lines:
+            io._file_write(self._h, line)
+
+    # Reposition. whence: 0 = start, 1 = current, 2 = end. Returns the new offset.
+    def seek(self, int64 offset, int64 whence = 0) -> int64:
+        return io._file_seek(self._h, offset, whence)
+
+    def tell(self) -> int64:
+        return io._file_tell(self._h)
+
+    def flush(self):
+        io._file_flush(self._h)
+
+    def close_(self):
+        io._file_close(self._h)
+
+    def closed(self) -> bool:
+        return io._file_closed(self._h)
+
+    def fileno(self) -> int64:
+        return io._file_fileno(self._h)
+
+    def isatty(self) -> bool:
+        return io._file_isatty(self._h)
+
+    def __iter__(self) -> File:
+        return self
+
+    def __next__(self) -> (str, bool):
+        auto line = io._file_readline(self._h, -1)
+        if line == \"\":
+            return (\"\", False)
+        return (line, True)
+
+    def __enter__(self) -> File:
+        return self
+
+    def __exit__(self):
+        io._file_close(self._h)
+
+# __zap_open — the factory behind the `open(...)` BUILT-IN (#1791). `open` is a
+# built-in rather than a prelude `def open` on purpose: a top-level prelude
+# function named `open` is emitted as a global `open` symbol that interposes
+# libc `open()`, so any program that links OpenSSL (or otherwise opens a file in
+# C) crashes when its call lands in Zap's `open`. The built-in (sema/lower)
+# applies the `open(path, mode=\"r\", *, encoding=\"utf-8\", errors=\"strict\",
+# newline=None)` surface and forwards all five arguments here positionally.
+# The text/binary split, universal-newline translation and encoding/errors
+# policy are applied by the shared io decode path (`io._file_*`). `encoding` is
+# one of utf-8, ascii or latin-1; `errors` is strict, replace or ignore;
+# `newline` is the sentinel \"__zap_newline_default__\" (Python's newline=None,
+# universal), \"\", \"\\n\", \"\\r\\n\" or \"\\r\".
+def __zap_open(str path, str mode, str encoding, str errors, str newline) -> File:
+    auto h = io._file_open(path, mode, encoding, errors, newline)
+    return File(_h=h, name=path, mode=mode)
+
+# TempFile — a named temporary file (#1077, D-0242; #2434 made it readable),
+# Zap's take on Python's tempfile.NamedTemporaryFile. fs.temp_file(...) creates a
+# uniquely-named file (mkstemp's O_EXCL no-clobber create, opened read+write)
+# under the temp dir and wraps its fd in an io FILE handle (#2434), so the object
+# has read-back and seek on top of the write / flush / close_ surface, plus the
+# on-disk path in `name`. A reference struct over the opaque file handle (like
+# File / Writer wrap theirs). A text temp file (binary=False, the default) uses
+# str `write` / `read`; a binary one (binary=True) uses `write_bytes` /
+# `read_bytes` — the wrong-surface call raises io.UnsupportedOperation. `delete`
+# (true by default, matching Python) makes close_ unlink the file after closing
+# the fd. close_ is idempotent: io._file_close early-returns once closed, and
 # _unlink_quiet tolerates an already-gone file, so a second close_ or the
-# with-exit after an explicit close_ is a harmless no-op. The
-# `with fs.temp_file() as t:` form auto-closes (and auto-deletes) on scope exit,
-# even on unwind, via the D-0069 protocol.
+# with-exit after an explicit close_ is a harmless no-op. `with fs.temp_file()
+# as t:` auto-closes (and auto-deletes) on scope exit, even on unwind (D-0069).
 struct TempFile:
     bytes _h
     str name
     bool _delete
 
     def write(self, str data) -> int64:
-        return io._writer_write(self._h, data)
+        return io._file_write(self._h, data)
+
+    def write_bytes(self, bytes data) -> int64:
+        return io._file_write_bytes(self._h, data)
+
+    def read(self, int64 size = -1) -> str:
+        return io._file_read(self._h, size)
+
+    def readline(self, int64 size = -1) -> str:
+        return io._file_readline(self._h, size)
+
+    def read_bytes(self, int64 size = -1) -> bytes:
+        return io._file_read_bytes(self._h, size)
+
+    def seek(self, int64 offset, int64 whence = 0) -> int64:
+        return io._file_seek(self._h, offset, whence)
+
+    def tell(self) -> int64:
+        return io._file_tell(self._h)
 
     def flush(self):
-        io._writer_flush(self._h)
+        io._file_flush(self._h)
 
     def close_(self):
-        io._writer_close(self._h)
+        io._file_close(self._h)
         if self._delete:
             fs._unlink_quiet(self.name)
 
@@ -1411,6 +1540,123 @@ struct TempFile:
 
     def __exit__(self):
         self.close_()
+
+# SpooledTemporaryFile — an in-memory temp file that spills to disk once it grows
+# past `max_size` bytes (#2434), Zap's take on Python's
+# tempfile.SpooledTemporaryFile. Binary only (bytes), matching CPython's default.
+# While spooled, `_file` is None and the data lives in a growable bytearray with
+# an independent read cursor `_pos`; `rollover` (or crossing the threshold on a
+# write) materialises an unnamed on-disk File (fs.temporary_file) into `_file` and
+# copies the buffer across, after which every op delegates to that File. Built by
+# `spooled_temp_file(max_size)`.
+struct SpooledTemporaryFile:
+    int64 _max
+    bytearray _buf
+    int64 _pos
+    Optional[File] _file
+
+    # True once the data has spilled to disk. Uses `match` (not `if x is not
+    # None`) because Optional flow-narrowing is unreliable inside the prelude —
+    # the sema TypeMap is span-keyed and prelude code shares the user offset
+    # space (#2234), so a narrowed type can be dropped at lowering; a `match`
+    # pattern binds a fresh File with a concrete type and is robust.
+    def rolled(self) -> bool:
+        match self._file:
+            case Optional.Some(_):
+                return True
+            case _:
+                return False
+
+    # Materialise the on-disk file and copy the spooled bytes across (idempotent).
+    def rollover(self):
+        match self._file:
+            case Optional.Some(_):
+                return
+            case _:
+                auto nf = fs.temporary_file(binary=True)
+                if len(self._buf) > 0:
+                    nf.write_bytes(bytes(self._buf))
+                self._file = Optional.Some(nf)
+
+    def write_bytes(self, bytes data) -> int64:
+        match self._file:
+            case Optional.Some(f):
+                return f.write_bytes(data)
+            case _:
+                if len(self._buf) + len(data) > self._max:
+                    self.rollover()
+                    match self._file:
+                        case Optional.Some(g):
+                            return g.write_bytes(data)
+                        case _:
+                            return 0
+                for b in data:
+                    self._buf.append(b)
+                self._pos = len(self._buf)
+                return len(data)
+
+    def read_bytes(self, int64 size = -1) -> bytes:
+        match self._file:
+            case Optional.Some(f):
+                return f.read_bytes(size)
+            case _:
+                int64 start = self._pos
+                int64 stop = len(self._buf)
+                if size >= 0 and start + size < stop:
+                    stop = start + size
+                auto out = bytearray()
+                int64 i = start
+                while i < stop:
+                    out.append(self._buf[i])
+                    i = i + 1
+                self._pos = stop
+                return bytes(out)
+
+    def seek(self, int64 offset, int64 whence = 0) -> int64:
+        match self._file:
+            case Optional.Some(f):
+                return f.seek(offset, whence)
+            case _:
+                int64 base = 0
+                if whence == 1:
+                    base = self._pos
+                elif whence == 2:
+                    base = len(self._buf)
+                self._pos = base + offset
+                return self._pos
+
+    def tell(self) -> int64:
+        match self._file:
+            case Optional.Some(f):
+                return f.tell()
+            case _:
+                return self._pos
+
+    def flush(self):
+        match self._file:
+            case Optional.Some(f):
+                f.flush()
+            case _:
+                pass
+
+    def close_(self):
+        match self._file:
+            case Optional.Some(f):
+                f.close_()
+            case _:
+                pass
+
+    def __enter__(self) -> SpooledTemporaryFile:
+        return self
+
+    def __exit__(self):
+        self.close_()
+
+# spooled_temp_file(max_size=65536) -> SpooledTemporaryFile (#2434). An in-memory
+# binary temp file that spills to an unnamed on-disk file once it exceeds
+# `max_size` bytes.
+def spooled_temp_file(int64 max_size = 65536) -> SpooledTemporaryFile:
+    return SpooledTemporaryFile(_max=max_size, _buf=bytearray(), _pos=0, _file=None)
 
 # TemporaryDirectory — a context-managed temporary directory (#2035), Zap's take
 # on Python's tempfile.TemporaryDirectory. fs.temp_dir(...) creates a uniquely-
@@ -5846,6 +6092,17 @@ fn references_prelude(module: &Module) -> (bool, bool) {
         // names the struct directly (`fs` already covers the functions).
         "\"DiskUsage\"",
         "\"TemporaryDirectory\"",
+        // The `open()` built-in now returns the prelude `File` object (#1791), and
+        // the unnamed / spooled temp-file constructors are prelude functions
+        // (#2434). `open` is callable with no import, so inject PRELUDE_SRC for any
+        // program that calls `open`, names `File`, or calls a temp-file
+        // constructor. (`"fs"` / `"io"` already cover `fs.temp_file` / `io.open`;
+        // matching the method name `"open"` only over-injects harmlessly.)
+        "\"open\"",
+        "\"File\"",
+        "\"spooled_temp_file\"",
+        "\"temporary_file\"",
+        "\"SpooledTemporaryFile\"",
         // The `io.lines(reader)` / `fs.open_reader(path)` line iterator returns
         // the `LineReader` struct (#1031, D-0223): injected for any program that
         // names the `io` module, `open_reader`, or the struct (`fs` already

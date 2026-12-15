@@ -5960,6 +5960,850 @@ void zap_io_writer_close(void *h_) {
     }
 }
 
+/* --- io: unified file object (#1791 #1796 #1798 #1794) ---------------------
+ *
+ * One handle backing both reads and writes over a single fd, giving the prelude
+ * `File` / `BinaryFile` structs the full read/write/seek/tell/close surface a
+ * raw fd lacks. Design (decisions/stdlib/1791-io-file-object.md):
+ *
+ *  - Reads are buffered through an 8 KiB buffer held INSIDE the handle object
+ *    (pointer-free, so the atomic string descriptor traces it safely, exactly
+ *    like `zap_io_reader`). Writes are write-through (a full `write(2)` per call)
+ *    so no separate write buffer can desynchronise from the read position on an
+ *    update-mode (`r+` / `w+` / `a+`) file; `flush` is therefore a no-op beyond
+ *    the closed-file check.
+ *  - Text reads validate per `encoding` (utf-8 default, ascii, latin-1) and
+ *    apply the `errors` policy (strict -> UnicodeDecodeError, replace -> U+FFFD,
+ *    ignore -> drop); a code point is never split across the buffer boundary.
+ *    Universal-newline translation (newline=None) folds CRLF and lone CR to LF,
+ *    carrying a pending CR across read calls via `swallow_lf`.
+ *  - EOF is NOT sticky: an empty `read(2)` ends the current read but a later
+ *    read retries the descriptor, so a follow (tail -f) loop works (#1798).
+ *  - Binary reads/writes carry raw bytes with no validation or translation.
+ *  - A wrong-direction op (write on a read-only file, text read on a binary
+ *    file, ...) raises io.UnsupportedOperation; any op on a closed file raises
+ *    ValueError, matching CPython's "I/O operation on closed file".
+ */
+#define ZAP_FILE_READ 1
+#define ZAP_FILE_WRITE 2
+#define ZAP_FILE_APPEND 4
+#define ZAP_FILE_BINARY 8
+
+#define ZAP_ENC_UTF8 0
+#define ZAP_ENC_ASCII 1
+#define ZAP_ENC_LATIN1 2
+
+#define ZAP_ERRS_STRICT 0
+#define ZAP_ERRS_REPLACE 1
+#define ZAP_ERRS_IGNORE 2
+
+#define ZAP_NL_UNIVERSAL 0 /* newline=None: translate CRLF / CR -> LF on read   */
+#define ZAP_NL_NONE 1      /* newline="": no translation                        */
+#define ZAP_NL_LF 2        /* newline="\n"                                       */
+#define ZAP_NL_CRLF 3      /* newline="\r\n"                                     */
+#define ZAP_NL_CR 4        /* newline="\r"                                       */
+
+typedef struct {
+    int64_t fd;
+    int32_t flags;      /* ZAP_FILE_* bits                                       */
+    int32_t closed;     /* 1 once close ran                                      */
+    int32_t enc;        /* ZAP_ENC_*                                             */
+    int32_t errs;       /* ZAP_ERRS_*                                            */
+    int32_t nlmode;     /* ZAP_NL_*                                              */
+    int32_t fill;       /* bytes valid in buf                                    */
+    int32_t pos;        /* index of next unread byte in buf                      */
+    int32_t swallow_lf; /* universal NL: a '\r' emitted a '\n'; swallow next '\n' */
+    char buf[ZAP_IO_RBUF];
+} zap_io_file;
+
+static zap_io_file *zap_io_file_of(void *handle) {
+    ZapStr *h = handle;
+    if (!h || h->len != (int64_t)sizeof(zap_io_file)) {
+        zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, "io.file", "expected a file object");
+    }
+    return (zap_io_file *)(void *)h->data;
+}
+
+/* Raise ValueError on a closed file (CPython: "I/O operation on closed file"). */
+static void zap_io_file_closed_fail(void) {
+    const char *m = "I/O operation on closed file";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
+static void zap_io_file_unsupported(const char *what) {
+    zap_sys_fail_typed(ZAP_EXC_UNSUPPORTED_OPERATION, "io.file", what);
+}
+
+static void zap_io_file_check_open(const zap_io_file *f) {
+    if (f->closed) {
+        zap_io_file_closed_fail();
+    }
+}
+
+/* Refill the read buffer when drained. Returns the byte count now available
+ * (0 at EOF) or a negative errno. EOF is not latched, so a later call retries. */
+static int32_t zap_io_file_fill(zap_io_file *f) {
+    if (f->pos < f->fill) {
+        return f->fill - f->pos;
+    }
+    ssize_t got;
+    do {
+        got = read((int)f->fd, f->buf, ZAP_IO_RBUF);
+    } while (got < 0 && errno == EINTR);
+    if (got < 0) {
+        return (int32_t)-errno;
+    }
+    f->pos = 0;
+    f->fill = (int32_t)got;
+    return f->fill;
+}
+
+/* Next raw byte: 0..255, -1 at EOF, or -2 with *err set to the errno. */
+static int zap_io_file_getc(zap_io_file *f, int *err) {
+    int32_t avail = zap_io_file_fill(f);
+    if (avail < 0) {
+        *err = -avail;
+        return -2;
+    }
+    if (avail == 0) {
+        return -1;
+    }
+    return (unsigned char)f->buf[f->pos++];
+}
+
+/* Discard any buffered read-ahead, rewinding the descriptor so the kernel
+ * offset matches the logical read position (needed before a write on an
+ * update-mode file, and after a seek). */
+static void zap_io_file_drop_buffer(zap_io_file *f) {
+    int32_t unread = f->fill - f->pos;
+    if (unread > 0 && !(f->flags & ZAP_FILE_APPEND)) {
+        lseek((int)f->fd, -(off_t)unread, SEEK_CUR);
+    }
+    f->fill = 0;
+    f->pos = 0;
+}
+
+/* Decode one code point from the stream per `enc`/`errs`. Returns 1 with *cp
+ * set, 0 at EOF, or -1 with *error set (>0 errno, or -1 for a decode fault that
+ * must surface as UnicodeDecodeError under the strict policy). */
+static int zap_io_file_decode(zap_io_file *f, int32_t *cp, int *error) {
+    for (;;) {
+        int err = 0;
+        int b = zap_io_file_getc(f, &err);
+        if (b == -2) {
+            *error = err;
+            return -1;
+        }
+        if (b == -1) {
+            return 0;
+        }
+        if (f->enc == ZAP_ENC_LATIN1) {
+            *cp = (int32_t)b;
+            return 1;
+        }
+        if (b < 0x80) {
+            *cp = (int32_t)b;
+            return 1;
+        }
+        if (f->enc == ZAP_ENC_ASCII) {
+            if (f->errs == ZAP_ERRS_STRICT) {
+                *error = -1;
+                return -1;
+            }
+            if (f->errs == ZAP_ERRS_REPLACE) {
+                *cp = 0xFFFD;
+                return 1;
+            }
+            continue; /* ignore: drop and decode the next byte */
+        }
+        /* utf-8 multibyte */
+        int len;
+        int32_t acc, lo;
+        if ((b & 0xE0) == 0xC0) {
+            len = 1;
+            acc = b & 0x1F;
+            lo = 0x80;
+        } else if ((b & 0xF0) == 0xE0) {
+            len = 2;
+            acc = b & 0x0F;
+            lo = 0x800;
+        } else if ((b & 0xF8) == 0xF0) {
+            len = 3;
+            acc = b & 0x07;
+            lo = 0x10000;
+        } else {
+            len = -1;
+            acc = 0;
+            lo = 0;
+        }
+        int bad = (len < 0);
+        for (int i = 0; !bad && i < len; i++) {
+            int cb = zap_io_file_getc(f, &err);
+            if (cb == -2) {
+                *error = err;
+                return -1;
+            }
+            if (cb == -1 || (cb & 0xC0) != 0x80) {
+                bad = 1;
+                break;
+            }
+            acc = (acc << 6) | (int32_t)(cb & 0x3F);
+        }
+        if (!bad && (acc < lo || acc > 0x10FFFF || (acc >= 0xD800 && acc <= 0xDFFF))) {
+            bad = 1;
+        }
+        if (bad) {
+            if (f->errs == ZAP_ERRS_STRICT) {
+                *error = -1;
+                return -1;
+            }
+            if (f->errs == ZAP_ERRS_REPLACE) {
+                *cp = 0xFFFD;
+                return 1;
+            }
+            continue; /* ignore */
+        }
+        *cp = acc;
+        return 1;
+    }
+}
+
+/* Append one code point to a growable native buffer as UTF-8. */
+static int zap_io_file_put_cp(char **out, size_t *cap, size_t *len, int32_t cp) {
+    char enc[4];
+    int n;
+    if (cp < 0x80) {
+        enc[0] = (char)cp;
+        n = 1;
+    } else if (cp < 0x800) {
+        enc[0] = (char)(0xC0 | (cp >> 6));
+        enc[1] = (char)(0x80 | (cp & 0x3F));
+        n = 2;
+    } else if (cp < 0x10000) {
+        enc[0] = (char)(0xE0 | (cp >> 12));
+        enc[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        enc[2] = (char)(0x80 | (cp & 0x3F));
+        n = 3;
+    } else {
+        enc[0] = (char)(0xF0 | (cp >> 18));
+        enc[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        enc[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        enc[3] = (char)(0x80 | (cp & 0x3F));
+        n = 4;
+    }
+    if (*len + (size_t)n > *cap) {
+        size_t next = *cap < 128 ? 128 : *cap * 2;
+        if (next < *len + (size_t)n) {
+            next = *len + (size_t)n;
+        }
+        char *g = (char *)realloc(*out, next);
+        if (!g) {
+            return ENOMEM;
+        }
+        *out = g;
+        *cap = next;
+    }
+    memcpy(*out + *len, enc, (size_t)n);
+    *len += (size_t)n;
+    return 0;
+}
+
+/* Shared text read: up to `limit` code points (<0 = to EOF); `line` stops after
+ * the first LF (post-translation). Returns a validated `str`. */
+static void *zap_io_file_text_read(zap_io_file *f, int64_t limit, int line) {
+    char *out = NULL;
+    size_t cap = 0, len = 0;
+    int64_t chars = 0;
+    int error = 0;
+    for (;;) {
+        if (limit >= 0 && chars >= limit) {
+            break;
+        }
+        int32_t cp;
+        int st = zap_io_file_decode(f, &cp, &error);
+        if (st <= 0) {
+            break;
+        }
+        if (f->nlmode == ZAP_NL_UNIVERSAL) {
+            if (f->swallow_lf) {
+                f->swallow_lf = 0;
+                if (cp == '\n') {
+                    continue;
+                }
+            }
+            if (cp == '\r') {
+                cp = '\n';
+                f->swallow_lf = 1;
+            }
+        }
+        error = zap_io_file_put_cp(&out, &cap, &len, cp);
+        if (error) {
+            break;
+        }
+        chars++;
+        if (line && cp == '\n') {
+            break;
+        }
+    }
+    if (error) {
+        free(out);
+        if (error == -1) {
+            const char *m = "invalid bytes for the file encoding";
+            zap_panic_typed(ZAP_EXC_UNICODE_DECODE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+        zap_sys_fail_errno("io.read", error);
+        return NULL;
+    }
+    void *s = zap_str_new(out ? out : "", (int64_t)len);
+    free(out);
+    return s;
+}
+
+/* Shared binary read: up to `limit` bytes (<0 = to EOF). Returns raw bytes. */
+static void *zap_io_file_bin_read(zap_io_file *f, int64_t limit) {
+    char *out = NULL;
+    size_t cap = 0, len = 0;
+    int error = 0;
+    while (limit < 0 || (int64_t)len < limit) {
+        int32_t avail = zap_io_file_fill(f);
+        if (avail < 0) {
+            error = -avail;
+            break;
+        }
+        if (avail == 0) {
+            break;
+        }
+        size_t take = (size_t)avail;
+        if (limit >= 0 && take > (size_t)limit - len) {
+            take = (size_t)limit - len;
+        }
+        if (len + take > cap) {
+            size_t next = cap < 128 ? 128 : cap * 2;
+            if (next < len + take) {
+                next = len + take;
+            }
+            char *g = (char *)realloc(out, next);
+            if (!g) {
+                error = ENOMEM;
+                break;
+            }
+            out = g;
+            cap = next;
+        }
+        memcpy(out + len, f->buf + f->pos, take);
+        len += take;
+        f->pos += (int32_t)take;
+    }
+    if (error) {
+        free(out);
+        zap_sys_fail_errno("io.read", error);
+        return NULL;
+    }
+    void *b = zap_str_new(out ? out : "", (int64_t)len);
+    free(out);
+    return b;
+}
+
+/* Map the encoding / errors / newline option strings to their internal codes,
+ * shared by the file-object open path and fs.read_text (#2433). A NULL argument,
+ * the empty string, or the newline sentinel selects the default. */
+static int zap_io_parse_enc(void *encoding_, const char *op) {
+    if (!encoding_) {
+        return ZAP_ENC_UTF8;
+    }
+    const char *e = zap_sys_cstr((const ZapStr *)encoding_, op);
+    if (*e == '\0' || strcmp(e, "utf-8") == 0 || strcmp(e, "utf8") == 0 ||
+        strcmp(e, "UTF-8") == 0) {
+        return ZAP_ENC_UTF8;
+    }
+    if (strcmp(e, "ascii") == 0 || strcmp(e, "us-ascii") == 0) {
+        return ZAP_ENC_ASCII;
+    }
+    if (strcmp(e, "latin-1") == 0 || strcmp(e, "latin1") == 0 ||
+        strcmp(e, "iso-8859-1") == 0 || strcmp(e, "L1") == 0) {
+        return ZAP_ENC_LATIN1;
+    }
+    zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op,
+                       "unsupported encoding (want utf-8, ascii or latin-1)");
+    return ZAP_ENC_UTF8; /* unreachable */
+}
+
+static int zap_io_parse_errs(void *errors_, const char *op) {
+    if (!errors_) {
+        return ZAP_ERRS_STRICT;
+    }
+    const char *er = zap_sys_cstr((const ZapStr *)errors_, op);
+    if (*er == '\0' || strcmp(er, "strict") == 0) {
+        return ZAP_ERRS_STRICT;
+    }
+    if (strcmp(er, "replace") == 0) {
+        return ZAP_ERRS_REPLACE;
+    }
+    if (strcmp(er, "ignore") == 0) {
+        return ZAP_ERRS_IGNORE;
+    }
+    zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op,
+                       "unsupported errors policy (want strict, replace or ignore)");
+    return ZAP_ERRS_STRICT; /* unreachable */
+}
+
+static int zap_io_parse_nlmode(void *newline_, const char *op) {
+    if (!newline_) {
+        return ZAP_NL_UNIVERSAL;
+    }
+    const char *nl = zap_sys_cstr((const ZapStr *)newline_, op);
+    if (strcmp(nl, "__zap_newline_default__") == 0) {
+        return ZAP_NL_UNIVERSAL; /* newline=None (the prelude default) */
+    }
+    if (strcmp(nl, "") == 0) {
+        return ZAP_NL_NONE;
+    }
+    if (strcmp(nl, "\n") == 0) {
+        return ZAP_NL_LF;
+    }
+    if (strcmp(nl, "\r\n") == 0) {
+        return ZAP_NL_CRLF;
+    }
+    if (strcmp(nl, "\r") == 0) {
+        return ZAP_NL_CR;
+    }
+    zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op,
+                       "illegal newline value (want None, empty, LF, CRLF or CR)");
+    return ZAP_NL_UNIVERSAL; /* unreachable */
+}
+
+/* io._file_open(path, mode, encoding, errors, newline) -> handle.
+ * `mode` is the stdio-style string (r/w/a with optional + and b). encoding /
+ * errors / newline are str or the empty string for "use the default". */
+void *zap_io_file_open(void *path_, void *mode_, void *encoding_, void *errors_,
+                       void *newline_) {
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "open");
+    const char *mode = zap_sys_cstr((const ZapStr *)mode_, "open");
+    int flags = 0;
+    int fflags = 0;
+    int base = -1;
+    int plus = 0;
+    for (const char *p = mode; *p; p++) {
+        switch (*p) {
+        case 'r':
+            base = 'r';
+            break;
+        case 'w':
+            base = 'w';
+            break;
+        case 'a':
+            base = 'a';
+            break;
+        case '+':
+            plus = 1;
+            break;
+        case 'b':
+            fflags |= ZAP_FILE_BINARY;
+            break;
+        case 't':
+            break; /* text is the default */
+        default:
+            base = -2;
+            break;
+        }
+    }
+    if (base == 'r') {
+        flags = plus ? O_RDWR : O_RDONLY;
+        fflags |= plus ? (ZAP_FILE_READ | ZAP_FILE_WRITE) : ZAP_FILE_READ;
+    } else if (base == 'w') {
+        flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
+        fflags |= plus ? (ZAP_FILE_READ | ZAP_FILE_WRITE) : ZAP_FILE_WRITE;
+    } else if (base == 'a') {
+        flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
+        fflags |= ZAP_FILE_APPEND | (plus ? (ZAP_FILE_READ | ZAP_FILE_WRITE) : ZAP_FILE_WRITE);
+    } else {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "open",
+                           "invalid mode (want r/w/a with optional + and b)");
+        return NULL; /* unreachable */
+    }
+    int enc = zap_io_parse_enc(encoding_, "open");
+    int errs = zap_io_parse_errs(errors_, "open");
+    int nlmode = zap_io_parse_nlmode(newline_, "open");
+    /* #2018: a new file is 0666 reduced by the umask; #1794: close-on-exec so a
+     * child process never inherits the descriptor. */
+    int fd = open(path, flags | ZAP_O_BINARY | ZAP_O_CLOEXEC, 0666);
+    if (fd < 0) {
+        zap_sys_fail_path("open", errno, path);
+    }
+    /* #1794: opening a directory raises IsADirectoryError from open, not at the
+     * first read. */
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        close(fd);
+        zap_sys_fail_errno_paths("open", EISDIR, path, NULL);
+    }
+    /* #1794: a / a+ start positioned at end of file for reads. O_APPEND already
+     * forces writes to the end on every platform. */
+    if ((fflags & ZAP_FILE_APPEND) && (fflags & ZAP_FILE_READ)) {
+        lseek(fd, 0, SEEK_END);
+    }
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_file));
+    zap_io_file *f = (zap_io_file *)(void *)h->data;
+    f->fd = fd;
+    f->flags = fflags;
+    f->closed = 0;
+    f->enc = (int32_t)enc;
+    f->errs = (int32_t)errs;
+    f->nlmode = (int32_t)nlmode;
+    f->fill = 0;
+    f->pos = 0;
+    f->swallow_lf = 0;
+    return h;
+}
+
+/* Wrap an already-open read+write fd in a file handle (#2434). Used by the temp
+ * file constructors, whose fd comes from mkstemp (O_RDWR). `binary` selects the
+ * raw-bytes surface; text wrapping uses the utf-8 / strict / universal defaults. */
+void *zap_io_file_wrap_fd(int64_t fd, int64_t binary) {
+    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_file));
+    zap_io_file *f = (zap_io_file *)(void *)h->data;
+    f->fd = fd;
+    f->flags = ZAP_FILE_READ | ZAP_FILE_WRITE | (binary ? ZAP_FILE_BINARY : 0);
+    f->closed = 0;
+    f->enc = ZAP_ENC_UTF8;
+    f->errs = ZAP_ERRS_STRICT;
+    f->nlmode = ZAP_NL_UNIVERSAL;
+    f->fill = 0;
+    f->pos = 0;
+    f->swallow_lf = 0;
+    return h;
+}
+
+void *zap_io_file_read(void *h_, int64_t size) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    if (!(f->flags & ZAP_FILE_READ)) {
+        zap_io_file_unsupported("not open for reading");
+    }
+    if (f->flags & ZAP_FILE_BINARY) {
+        zap_io_file_unsupported("binary file: use read_bytes");
+    }
+    return zap_io_file_text_read(f, size < 0 ? -1 : size, 0);
+}
+
+void *zap_io_file_readline(void *h_, int64_t size) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    if (!(f->flags & ZAP_FILE_READ)) {
+        zap_io_file_unsupported("not open for reading");
+    }
+    if (f->flags & ZAP_FILE_BINARY) {
+        zap_io_file_unsupported("binary file: use read_bytes");
+    }
+    return zap_io_file_text_read(f, size < 0 ? -1 : size, 1);
+}
+
+void *zap_io_file_read_bytes(void *h_, int64_t size) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    if (!(f->flags & ZAP_FILE_READ)) {
+        zap_io_file_unsupported("not open for reading");
+    }
+    if (!(f->flags & ZAP_FILE_BINARY)) {
+        zap_io_file_unsupported("text file: use read");
+    }
+    return zap_io_file_bin_read(f, size < 0 ? -1 : size);
+}
+
+/* Reposition for a write on an update-mode file, then write every byte. */
+static void zap_io_file_write_raw(zap_io_file *f, const char *data, size_t n) {
+    zap_io_file_drop_buffer(f);
+    if (n == 0) {
+        return;
+    }
+    if (f->fd < 0 || f->fd > INT_MAX) {
+        zap_sys_fail_errno("io.write", EBADF);
+    }
+    int error = zap_write_all((int)f->fd, data, n);
+    if (error) {
+        zap_sys_fail_errno("io.write", error);
+    }
+}
+
+/* Count the code points in a validated utf-8 str (its byte lead count). */
+static int64_t zap_io_file_count_cp(const char *s, int64_t n) {
+    int64_t c = 0;
+    for (int64_t i = 0; i < n; i++) {
+        if (((unsigned char)s[i] & 0xC0) != 0x80) {
+            c++;
+        }
+    }
+    return c;
+}
+
+int64_t zap_io_file_write(void *h_, void *data_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    if (!(f->flags & ZAP_FILE_WRITE)) {
+        zap_io_file_unsupported("not open for writing");
+    }
+    if (f->flags & ZAP_FILE_BINARY) {
+        zap_io_file_unsupported("binary file: use write_bytes");
+    }
+    ZapStr *s = (ZapStr *)data_;
+    int64_t chars = zap_io_file_count_cp(s->data, s->len);
+    /* Translate '\n' per the newline policy. UNIVERSAL / NONE / LF write '\n'
+     * verbatim (deterministic across platforms, a documented divergence from
+     * CPython's os.linesep on Windows); CRLF / CR expand it. */
+    if ((f->nlmode == ZAP_NL_CRLF || f->nlmode == ZAP_NL_CR) && s->len > 0) {
+        const char *rep = f->nlmode == ZAP_NL_CRLF ? "\r\n" : "\r";
+        size_t replen = strlen(rep);
+        char *out = NULL;
+        size_t cap = 0, len = 0;
+        int error = 0;
+        for (int64_t i = 0; i < s->len; i++) {
+            const char *seg = &s->data[i];
+            size_t seglen = 1;
+            if (s->data[i] == '\n') {
+                seg = rep;
+                seglen = replen;
+            }
+            if (len + seglen > cap) {
+                size_t next = cap < 128 ? 128 : cap * 2;
+                if (next < len + seglen) {
+                    next = len + seglen;
+                }
+                char *g = (char *)realloc(out, next);
+                if (!g) {
+                    error = ENOMEM;
+                    break;
+                }
+                out = g;
+                cap = next;
+            }
+            memcpy(out + len, seg, seglen);
+            len += seglen;
+        }
+        if (error) {
+            free(out);
+            zap_sys_oom("io.write");
+        }
+        zap_io_file_write_raw(f, out ? out : "", len);
+        free(out);
+    } else {
+        zap_io_file_write_raw(f, s->data, (size_t)s->len);
+    }
+    return chars;
+}
+
+int64_t zap_io_file_write_bytes(void *h_, void *data_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    if (!(f->flags & ZAP_FILE_WRITE)) {
+        zap_io_file_unsupported("not open for writing");
+    }
+    if (!(f->flags & ZAP_FILE_BINARY)) {
+        zap_io_file_unsupported("text file: use write");
+    }
+    ZapStr *s = (ZapStr *)data_;
+    zap_io_file_write_raw(f, s->data, (size_t)s->len);
+    return s->len;
+}
+
+int64_t zap_io_file_seek(void *h_, int64_t offset, int64_t whence) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    int w = whence == 1 ? SEEK_CUR : (whence == 2 ? SEEK_END : SEEK_SET);
+    /* A pending SEEK_CUR must account for the buffered read-ahead that has not
+     * been handed to the caller yet. */
+    if (w == SEEK_CUR) {
+        int32_t unread = f->fill - f->pos;
+        offset -= unread;
+    }
+    off_t p = lseek((int)f->fd, (off_t)offset, w);
+    if (p < 0) {
+        zap_sys_fail_errno("io.seek", errno);
+    }
+    f->fill = 0;
+    f->pos = 0;
+    f->swallow_lf = 0;
+    return (int64_t)p;
+}
+
+int64_t zap_io_file_tell(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    off_t p = lseek((int)f->fd, 0, SEEK_CUR);
+    if (p < 0) {
+        zap_sys_fail_errno("io.tell", errno);
+    }
+    int32_t unread = f->fill - f->pos;
+    return (int64_t)p - unread;
+}
+
+void zap_io_file_flush(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    /* Writes are write-through, so there is nothing buffered to drain. */
+}
+
+void zap_io_file_close(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    if (f->closed) {
+        return;
+    }
+    f->closed = 1;
+    if (close((int)f->fd) != 0) {
+        zap_sys_fail_errno("io.close", errno);
+    }
+}
+
+int64_t zap_io_file_closed(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    return f->closed ? 1 : 0;
+}
+
+int64_t zap_io_file_fileno(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    return f->fd;
+}
+
+int64_t zap_io_file_isatty(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    /* Infallible, like CPython's os.isatty: a closed / non-terminal descriptor
+     * reads as false rather than raising. */
+    return zap_io_isatty(f->fd);
+}
+
+/* Decode a whole byte buffer to a validated `str` using the shared io text model
+ * (#2433): the `enc` codec, the `errs` policy, and universal-newline translation
+ * per `nlmode`. Raises UnicodeDecodeError under the strict policy on invalid
+ * input. This is the buffer twin of the handle-streaming decoder, so a text read
+ * on the fs surface and on an open File agree byte-for-byte. */
+static void *zap_io_decode_buf(const unsigned char *data, int64_t n, int enc,
+                               int errs, int nlmode) {
+    char *out = NULL;
+    size_t cap = 0, len = 0;
+    int error = 0;
+    int swallow_lf = 0;
+    int64_t i = 0;
+    while (i < n) {
+        int32_t cp;
+        unsigned char b = data[i++];
+        if (enc == ZAP_ENC_LATIN1) {
+            cp = (int32_t)b;
+        } else if (b < 0x80) {
+            cp = (int32_t)b;
+        } else if (enc == ZAP_ENC_ASCII) {
+            if (errs == ZAP_ERRS_STRICT) {
+                error = -1;
+                break;
+            }
+            if (errs == ZAP_ERRS_IGNORE) {
+                continue;
+            }
+            cp = 0xFFFD; /* replace */
+        } else {
+            int clen;
+            int32_t acc, lo;
+            if ((b & 0xE0) == 0xC0) {
+                clen = 1;
+                acc = b & 0x1F;
+                lo = 0x80;
+            } else if ((b & 0xF0) == 0xE0) {
+                clen = 2;
+                acc = b & 0x0F;
+                lo = 0x800;
+            } else if ((b & 0xF8) == 0xF0) {
+                clen = 3;
+                acc = b & 0x07;
+                lo = 0x10000;
+            } else {
+                clen = -1;
+                acc = 0;
+                lo = 0;
+            }
+            int bad = (clen < 0);
+            for (int k = 0; !bad && k < clen; k++) {
+                if (i >= n || (data[i] & 0xC0) != 0x80) {
+                    bad = 1;
+                    break;
+                }
+                acc = (acc << 6) | (int32_t)(data[i++] & 0x3F);
+            }
+            if (!bad && (acc < lo || acc > 0x10FFFF || (acc >= 0xD800 && acc <= 0xDFFF))) {
+                bad = 1;
+            }
+            if (bad) {
+                if (errs == ZAP_ERRS_STRICT) {
+                    error = -1;
+                    break;
+                }
+                if (errs == ZAP_ERRS_IGNORE) {
+                    continue;
+                }
+                cp = 0xFFFD; /* replace */
+            } else {
+                cp = acc;
+            }
+        }
+        if (nlmode == ZAP_NL_UNIVERSAL) {
+            if (swallow_lf) {
+                swallow_lf = 0;
+                if (cp == '\n') {
+                    continue;
+                }
+            }
+            if (cp == '\r') {
+                cp = '\n';
+                swallow_lf = 1;
+            }
+        }
+        error = zap_io_file_put_cp(&out, &cap, &len, cp);
+        if (error) {
+            break;
+        }
+    }
+    if (error) {
+        free(out);
+        if (error == -1) {
+            const char *m = "invalid bytes for the text encoding";
+            zap_panic_typed(ZAP_EXC_UNICODE_DECODE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        }
+        zap_sys_oom("fs.read_file");
+    }
+    void *s = zap_str_new(out ? out : "", (int64_t)len);
+    free(out);
+    return s;
+}
+
+/* fs.read_file(path, encoding, errors, newline) -> str (#2433): the whole file
+ * decoded as text through the shared io decode path. Universal-newline
+ * translation (newline=None) by default; the encoding / errors / newline options
+ * route to the same model `open()` uses. Invalid input under the strict default
+ * raises UnicodeDecodeError (a ValueError, so a pre-existing `except ValueError`
+ * from #2033 still catches it). The descriptor is closed before any decode fault
+ * is raised, so there is no leak on the error path. */
+void *zap_fs_read_text(void *path_, void *encoding_, void *errors_, void *newline_) {
+    int enc = zap_io_parse_enc(encoding_, "fs.read_file");
+    int errs = zap_io_parse_errs(errors_, "fs.read_file");
+    int nlmode = zap_io_parse_nlmode(newline_, "fs.read_file");
+    const char *path = zap_sys_cstr((const ZapStr *)path_, "fs.read_file");
+    int fd = open(path, O_RDONLY | ZAP_O_BINARY | ZAP_O_CLOEXEC);
+    if (fd < 0) {
+        zap_sys_fail_path("fs.read_file", errno, path);
+    }
+    struct stat st;
+    if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
+        close(fd);
+        zap_sys_fail_errno_paths("fs.read_file", EISDIR, path, NULL);
+    }
+    void *raw = zap_read_all_fd(fd);
+    int err = errno;
+    close(fd);
+    if (raw == NULL) {
+        zap_sys_fail_path("fs.read_file", err, path);
+    }
+    const ZapStr *rs = (const ZapStr *)raw;
+    return zap_io_decode_buf((const unsigned char *)rs->data, rs->len, enc, errs, nlmode);
+}
+
 /* This is process termination, with a best-effort flush before libc handlers.
  * The status 120 identifies an exit-time I/O failure. */
 static void zap_sys_exit_finish(int64_t code, ZapStr *message) {

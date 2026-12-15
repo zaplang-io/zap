@@ -1305,6 +1305,18 @@ enum {
      * which stays a plain `ValueError`). Raised by the AEAD open path. */
     ZAP_EXC_INVALID_TAG = 49,
     ZAP_EXC_STATISTICS_ERROR = 50,
+    /* #1796: raised when a text read decodes bytes that are invalid for the
+     * file's encoding under the strict errors policy. A subtype of `ValueError`
+     * (CPython: `UnicodeDecodeError` ⊂ `UnicodeError` ⊂ `ValueError`; Zap flattens
+     * the intermediate `UnicodeError`), so a pre-existing `except ValueError`
+     * keeps catching a decode fault while `except UnicodeDecodeError` selects it. */
+    ZAP_EXC_UNICODE_DECODE_ERROR = 51,
+    /* #1791/#1796: raised by a file operation in the wrong direction — reading a
+     * write-only file, a text read on a binary file, writing a read-only file,
+     * and so on. CPython's `io.UnsupportedOperation` is both an `OSError` and a
+     * `ValueError`; Zap's single-parent model places it under `ValueError`
+     * (the `except ValueError` relied on for closed-file / wrong-mode faults). */
+    ZAP_EXC_UNSUPPORTED_OPERATION = 52,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1463,6 +1475,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
         return ZAP_EXC_CONNECTION_ERROR;
     case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR:
     case ZAP_EXC_INVALID_TAG: case ZAP_EXC_STATISTICS_ERROR:
+    case ZAP_EXC_UNICODE_DECODE_ERROR: case ZAP_EXC_UNSUPPORTED_OPERATION:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
@@ -14851,6 +14864,8 @@ static const char *zap_log_task_name(void) {
 #include "runtime/csv.inc.c"
 #include "runtime/yaml.inc.c"
 #include "runtime/zlib.inc.c"
+#include "runtime/bz2.inc.c"
+#include "runtime/lzma.inc.c"
 static Waiter *threading_q_pop(Waiter **head, Waiter **tail);
 static void threading_coready(Waiter *w);
 typedef enum {

@@ -293,8 +293,11 @@ value struct PurePath:
     def readlink(self) -> PurePath:
         return _mk(os.readlink(self._s))
 
-    def read_text(self) -> str:
-        return fs.read_file(self._s)
+    # #2433: text read through the shared io decode path — universal newlines by
+    # default plus keyword-only encoding / errors / newline, forwarded to
+    # fs.read_file. The newline sentinel stands for Python's newline=None.
+    def read_text(self, *, str encoding = "utf-8", str errors = "strict", str newline = "__zap_newline_default__") -> str:
+        return fs.read_file(self._s, encoding=encoding, errors=errors, newline=newline)
 
     def write_text(self, str data):
         fs.write_file(self._s, data)

@@ -378,6 +378,8 @@ fn lto_runtime_bitcode(
     no_cpython: bool,
     no_regex: bool,
     no_zlib: bool,
+    no_bz2: bool,
+    no_lzma: bool,
     no_openssl: bool,
     blas_defines: &[String],
 ) -> Result<std::path::PathBuf, String> {
@@ -408,6 +410,8 @@ fn lto_runtime_bitcode(
     no_cpython.hash(&mut h);
     no_regex.hash(&mut h);
     no_zlib.hash(&mut h);
+    no_bz2.hash(&mut h);
+    no_lzma.hash(&mut h);
     no_openssl.hash(&mut h);
     py_cflags.hash(&mut h);
     blas_defines.hash(&mut h);
@@ -472,6 +476,12 @@ fn lto_runtime_bitcode(
     }
     if no_zlib {
         rc.arg("-DZAP_NO_ZLIB");
+    }
+    if no_bz2 {
+        rc.arg("-DZAP_NO_BZ2");
+    }
+    if no_lzma {
+        rc.arg("-DZAP_NO_LZMA");
     }
     if no_openssl {
         rc.arg("-DZAP_NO_OPENSSL");
@@ -548,6 +558,8 @@ fn native_runtime_object(
     no_cpython: bool,
     no_regex: bool,
     no_zlib: bool,
+    no_bz2: bool,
+    no_lzma: bool,
     no_openssl: bool,
     blas_defines: &[String],
 ) -> Result<std::path::PathBuf, String> {
@@ -575,6 +587,8 @@ fn native_runtime_object(
     no_cpython.hash(&mut h);
     no_regex.hash(&mut h);
     no_zlib.hash(&mut h);
+    no_bz2.hash(&mut h);
+    no_lzma.hash(&mut h);
     no_openssl.hash(&mut h);
     py_cflags.hash(&mut h);
     blas_defines.hash(&mut h);
@@ -622,6 +636,12 @@ fn native_runtime_object(
     }
     if no_zlib {
         rc.arg("-DZAP_NO_ZLIB");
+    }
+    if no_bz2 {
+        rc.arg("-DZAP_NO_BZ2");
+    }
+    if no_lzma {
+        rc.arg("-DZAP_NO_LZMA");
     }
     if no_openssl {
         rc.arg("-DZAP_NO_OPENSSL");
@@ -1132,6 +1152,12 @@ pub(crate) struct BackendUse {
     /// zlib/gzip DEFLATE (`-lz`): the program calls a `zap_zlib_*`/`zap_gzip_*`
     /// seam. Independent of `http` — the net/http runtime does not use zlib.
     pub zlib: bool,
+    /// bzip2 (`-lbz2`, #2441): the program calls a `zap_bz2_*` seam (the `bz2`
+    /// module or a `bztar` shutil archive). Gates `-DZAP_NO_BZ2`.
+    pub bz2: bool,
+    /// xz/lzma (`-llzma`, #2441): the program calls a `zap_lzma_*` seam (the
+    /// `lzma` module or an `xztar` shutil archive). Gates `-DZAP_NO_LZMA`.
+    pub lzma: bool,
     /// OpenSSL (`-lssl -lcrypto`): the program calls a `zap_tls_*` (TLS), a
     /// `zap_http_*` (the http client embeds the OpenSSL `https://` path inline,
     /// so any http use is treated as needing OpenSSL — conservative but sound),
@@ -1227,6 +1253,10 @@ pub(crate) fn program_backend_use(module: &AstModule, types: &TypeMap, race: boo
                     u.regex = true;
                 } else if callee.starts_with("zap_zlib_") || callee.starts_with("zap_gzip_") {
                     u.zlib = true;
+                } else if callee.starts_with("zap_bz2_") {
+                    u.bz2 = true;
+                } else if callee.starts_with("zap_lzma_") {
+                    u.lzma = true;
                 } else if callee.starts_with("zap_tls_")
                     || callee.starts_with("zap_http_")
                     || (callee.starts_with("zap_crypto_")
@@ -1537,6 +1567,8 @@ pub fn build_executable(
     };
     let no_regex = !backends.regex;
     let no_zlib = !backends.zlib;
+    let no_bz2 = !backends.bz2;
+    let no_lzma = !backends.lzma;
     let no_openssl = !backends.openssl;
     // Numeric accelerator (#912): resolve the provider's build flags only for a
     // program that reaches a `zap_accel_*` seam (the matmul/accel dispatch, #904)
@@ -1790,6 +1822,8 @@ pub fn build_executable(
             no_cpython,
             no_regex,
             no_zlib,
+            no_bz2,
+            no_lzma,
             no_openssl,
             &blas_defines,
         ) {
@@ -1938,6 +1972,8 @@ pub fn build_executable(
                 no_cpython,
                 no_regex,
                 no_zlib,
+                no_bz2,
+                no_lzma,
                 no_openssl,
                 &blas_defines,
             ) {
@@ -1973,6 +2009,12 @@ pub fn build_executable(
     }
     if no_zlib {
         cmd.arg("-DZAP_NO_ZLIB");
+    }
+    if no_bz2 {
+        cmd.arg("-DZAP_NO_BZ2");
+    }
+    if no_lzma {
+        cmd.arg("-DZAP_NO_LZMA");
     }
     if no_openssl {
         cmd.arg("-DZAP_NO_OPENSSL");
@@ -2020,6 +2062,17 @@ pub fn build_executable(
     // (#853); otherwise those entry points are `-DZAP_NO_ZLIB` stubs.
     if !no_zlib {
         cmd.arg("-lz");
+    }
+    // `-lbz2` / `-llzma` back the `bz2` / `lzma` modules (#2441; the bztar/xztar
+    // shutil archive formats). Linked only when the program reaches a
+    // `zap_bz2_*` / `zap_lzma_*` seam; otherwise those entry points are
+    // `-DZAP_NO_BZ2` / `-DZAP_NO_LZMA` stubs. The CI toolchain image must carry
+    // `libbz2-dev` / `liblzma-dev` (and the Windows mingw `bzip2` / `xz`).
+    if !no_bz2 {
+        cmd.arg("-lbz2");
+    }
+    if !no_lzma {
+        cmd.arg("-llzma");
     }
     // `-lssl -lcrypto` provide the system OpenSSL/LibreSSL backing the `tls`
     // module, the OpenSSL-backed `crypto` primitives, and the `http` `https://`

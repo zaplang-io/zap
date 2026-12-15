@@ -1372,14 +1372,39 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
   CPython's `shutil.SameFileError` / `shutil.SpecialFileError`, and are `⊂
   OSError`.
 
+### `io` file objects — `open()` returns a `File` (#1791, #1796, #1798, #1794)
+
+- **`open()` returns a `File` object**, not a raw fd (superseding #1388). It has
+  `with`, `for line in f`, `read`/`readline`/`readlines`/`write`/`writelines`
+  (text, `str`), `seek`/`tell`/`flush`/`close_`/`closed`/`fileno`/`isatty`/
+  `name`/`mode`. The low-level `io.open` still returns an `int64` fd. `close` is a
+  reserved word, so the method is **`close_`**.
+- **Text vs binary is a method split, not two types.** A `File` has a text
+  surface (`read`/`write`, `str`) and a binary surface (`read_bytes`/
+  `write_bytes`, `bytes`); `open`'s mode is a runtime string, so one static type
+  serves both and the wrong-surface call raises `io.UnsupportedOperation`. CPython
+  instead returns different object types and uses `read`/`write` for both.
+- **`io.UnsupportedOperation` is a `ValueError`** only (CPython makes it both
+  `OSError` and `ValueError`; Zap's single-parent model picks `ValueError`).
+  **`UnicodeDecodeError` is a direct `ValueError`** (CPython inserts
+  `UnicodeError` between). Both stay catchable as `ValueError`.
+- **Supported text encodings are `utf-8` / `ascii` / `latin-1`** for v1; other
+  codecs are a follow-up. **`errors`** is `strict` / `replace` / `ignore`.
+- **Text `tell`/`seek` use raw byte offsets**, not CPython's opaque cookies.
+- **On write, `newline=None` writes `\n` verbatim** (it does not apply
+  `os.linesep`), for deterministic cross-platform output.
+
 ### `fs` text I/O, tempfile and `shutil` extras (epic #2011; #2033, #2034, #2035)
 
-- **Text reads validate UTF-8** (#2033). `fs.read_file` and `fs.lines` raise
-  `ValueError` on invalid UTF-8 rather than returning an invalid `str` (as
-  `str(bytes)` does); read binary data with `fs.read_bytes`. **No universal-newline
-  translation**: a `\r\n` is returned unchanged, not folded to `\n`, and the
-  `encoding` / `errors` / `newline` keywords are not accepted — all three belong
-  to the io file-object model (#1796 / #1798) and are deferred there.
+- **Text reads validate UTF-8 and translate universal newlines** (#2033, #2433).
+  `fs.read_file` / `pathlib.Path.read_text` route text through the shared io
+  decode path (#1791): `\r\n` and lone `\r` fold to `\n` by default (pass
+  `newline=""` to disable), and the keyword-only `encoding` (`utf-8` default,
+  `ascii`, `latin-1`), `errors` (`strict` default, `replace`, `ignore`) and
+  `newline` options are honoured. Invalid input under the strict default raises
+  `UnicodeDecodeError` (a `ValueError`); read binary data with `fs.read_bytes`.
+  Only `utf-8`/`ascii`/`latin-1` are supported for v1 (other codecs are a
+  follow-up); `fs.lines` keeps its byte-validated whole-file split.
 - **Writes return the byte count** (#2033). `fs.write_file`, `fs.write_bytes` and
   `fs.append` return `int64` (the bytes written), like `Path.write_text` /
   `write_bytes`. A `close` failure surfaces as `OSError`.
@@ -1396,11 +1421,18 @@ values, metadata, same-file / special-file refusal and symlink-safe removal
   create-write-unlink test with `stat` + `access(W_OK|X_OK)`: enough to skip a
   missing `$TMPDIR` and honour `$TEMP` on POSIX, without actually writing a probe
   file. The candidate order otherwise matches CPython.
-- **`fs.temp_file` is write-oriented** (D-0242): reading a temp file back, and
-  `tempfile.TemporaryFile` / `SpooledTemporaryFile`, need the io readable
-  file-object model (#1791) and are deferred there. `fs.temp_dir` (the
-  `TemporaryDirectory` context manager) is provided; `with fs.temp_dir() as d:`
-  binds `d` to the path string, as in Python.
+- **Readable temp files** (#2434, on the io file-object model #1791).
+  `fs.temp_file(...)` is now backed by a read+write file handle, so it can be
+  read back and sought (`read`/`readline`/`seek`/`tell`), and `binary=True`
+  switches to `read_bytes`/`write_bytes` (binary read+write, matching
+  `NamedTemporaryFile`). **Divergence:** `fs.temp_file` defaults to **text**
+  (`binary=False`, for back-compat with D-0242's str `write`), whereas CPython's
+  `NamedTemporaryFile` defaults to binary; pass `binary=True` to match.
+  `fs.temporary_file([binary])` is an unnamed auto-deleted temp file
+  (`tempfile.TemporaryFile`, binary by default), and `spooled_temp_file(max_size)`
+  is an in-memory binary temp file that spills to disk past the threshold
+  (`tempfile.SpooledTemporaryFile`). `fs.temp_dir` (the `TemporaryDirectory`
+  context manager) is unchanged.
 - **The `shutil` archive functions live in a bundled `shutil` module** (epic
   #2442; #2432), not under `fs` as the #2034/#2432 sketch (`fs.make_archive`)
   suggested — see the archive section below. (#2034 originally deferred them;
@@ -1427,22 +1459,27 @@ CPython:
   archive. Streaming is a future refinement.
 - **`tarfile`:** POSIX `ustar` with **GNU** `L`/`K` long-name/long-link records
   (not PAX) for names/links over 100 bytes; entry types regular/dir/symlink;
-  hard links and other special types are read-skipped; `:gz` modes via `gzip`;
-  `:bz2`/`:xz` raise (no bzip2/lzma, #2441). Mode and mtime round-trip.
+  hard links and other special types are read-skipped; `:gz` modes via `gzip`,
+  `:bz2` via the `bz2` module (libbz2) and `:xz` via `lzma` (liblzma) (#2441).
+  Mode and mtime round-trip.
 - **`zipfile`:** STORE + DEFLATE; CRC-32 validated on read; Unix mode round-trips
   via `external_attr`. **mtime is not preserved** — entries carry a fixed
   1980-01-01 MS-DOS timestamp (DOS time is 2-second, zoneless). **zip64 is
   deferred** — entries/offsets > 4 GiB or > 65535 members raise a catchable
   `BadZipFile`. `writestr(arcname, str)` takes text (UTF-8); raw bytes use
   `writebytes(arcname, bytes)` (Zap has no str/bytes overload).
-- **`shutil`:** formats `zip`, `tar`, `gztar`. **`bztar` / `xztar` are deferred**
-  (#2441 — no bzip2/lzma compressor): they are omitted from
-  `get_archive_formats` / `get_unpack_formats` and raise a catchable
-  `ArchiveError` if requested. `get_*_formats()` return `list[(name,
-  description)]` (CPython's `get_unpack_formats` also lists each format's
-  extensions; Zap v1 returns the name/description pair).
-  `register_archive_format` / `register_unpack_format` (custom registries) are
-  not provided in this first cut.
+- **`shutil`:** formats `zip`, `tar`, `gztar`, and (since #2441) `bztar`
+  (tar+bzip2) and `xztar` (tar+lzma) — all in `get_archive_formats` /
+  `get_unpack_formats`. `get_*_formats()` return `list[(name, description)]`
+  (CPython's `get_unpack_formats` also lists each format's extensions; Zap v1
+  returns the name/description pair). `register_archive_format` /
+  `register_unpack_format` (custom registries) are not provided in this first cut.
+- **`bz2` / `lzma` (#2441).** One-shot `bz2.compress(data, compresslevel=9)` /
+  `bz2.decompress(data)` and `lzma.compress(data, preset=6)` / `lzma.decompress(
+  data)`, over libbz2 / liblzma. Divergences: a corrupt / truncated stream raises
+  `ValueError` (not CPython's `OSError` / `lzma.LZMAError`); v1 is one-shot only
+  (no `BZ2Compressor` / `LZMAFile` streaming objects, no `bz2.open`); a bz2 buffer
+  over 4 GiB is unsupported (libbz2's 32-bit one-shot API).
 - **Security (all extract paths).** `extract` / `extractall` / `unpack_archive`
   reject any member whose resolved path escapes the destination (`..`
   traversal, absolute names, drive-letter names) and any tar symlink whose

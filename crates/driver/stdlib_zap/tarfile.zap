@@ -30,6 +30,8 @@
 import fs
 import os
 import gzip
+import bz2
+import lzma
 
 # ustar typeflag byte values (the ASCII codes of the one-character flags).
 const int64 REGTYPE = 48  # '0' — regular file. A NUL (0) typeflag also means regular.
@@ -76,7 +78,7 @@ struct TarInfo:
 struct TarFile:
     str _path
     bool _write
-    bool _gz
+    str _codec = ""  # "" = plain, "gz" = gzip, "bz2" = bzip2, "xz" = lzma/xz
     bool _closed = False
     list[TarInfo] _members = []
     bytearray _buf = bytearray()
@@ -222,8 +224,12 @@ struct TarFile:
         if self._write:
             self._buf.extend(bytearray(1024))
             bytes blob = bytes(self._buf)
-            if self._gz:
+            if self._codec == "gz":
                 blob = gzip.compress(blob)
+            elif self._codec == "bz2":
+                blob = bz2.compress(blob)
+            elif self._codec == "xz":
+                blob = lzma.compress(blob)
             fs.write_bytes(self._path, blob)
 
     def __enter__(self) -> TarFile:
@@ -506,32 +512,43 @@ def _extract_member(str dest, TarInfo member):
         os.utime(target, member.mtime, member.mtime)
         return
 
-# Open a tar archive. `mode` is "r" / "w" (plain) or "r:gz" / "w:gz" (gzip).
+# Open a tar archive. `mode` is "r" / "w" (plain), "r:gz" / "w:gz" (gzip),
+# "r:bz2" / "w:bz2" (bzip2, #2441) or "r:xz" / "w:xz" (lzma/xz, #2441).
 def open(str name, str mode = "r") -> TarFile:
     bool write = False
-    bool gz = False
+    str codec = ""
     if mode == "r" or mode == "r:":
         write = False
     elif mode == "r:gz":
-        gz = True
+        codec = "gz"
+    elif mode == "r:bz2":
+        codec = "bz2"
+    elif mode == "r:xz":
+        codec = "xz"
     elif mode == "w" or mode == "w:":
         write = True
     elif mode == "w:gz":
         write = True
-        gz = True
-    elif mode == "w:bz2" or mode == "r:bz2" or mode == "w:xz" or mode == "r:xz":
-        raise TarError(
-            "tarfile compression not supported: " + mode + " (bzip2/lzma unavailable)",
-        )
+        codec = "gz"
+    elif mode == "w:bz2":
+        write = True
+        codec = "bz2"
+    elif mode == "w:xz":
+        write = True
+        codec = "xz"
     else:
         raise TarError("unknown tarfile mode: " + mode)
     if write:
-        return TarFile(_path=name, _write=True, _gz=gz)
+        return TarFile(_path=name, _write=True, _codec=codec)
     bytes blob = fs.read_bytes(name)
-    if gz:
+    if codec == "gz":
         blob = gzip.decompress(blob)
+    elif codec == "bz2":
+        blob = bz2.decompress(blob)
+    elif codec == "xz":
+        blob = lzma.decompress(blob)
     auto members = _parse(blob)
-    return TarFile(_path=name, _write=False, _gz=gz, _members=members)
+    return TarFile(_path=name, _write=False, _codec=codec, _members=members)
 
 # Parse an in-memory tar image into its members (used by shutil's gztar path and
 # handy for tests). `data` is the raw (already-decompressed) tar bytes.

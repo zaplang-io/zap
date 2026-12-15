@@ -21,10 +21,9 @@
 # `fs` where they already shipped natively; this split is recorded in
 # PYTHON_DIFFERENCES.md.
 #
-# Supported formats: `zip`, `tar`, `gztar`. `bztar` / `xztar` are DEFERRED (no
-# bzip2 / lzma compressor in the stdlib, #2441): they are omitted from
-# get_archive_formats / get_unpack_formats and raise a catchable error if
-# requested. `shutil.register_archive_format` / `register_unpack_format` (custom
+# Supported formats: `zip`, `tar`, `gztar`, and (since #2441) `bztar` (tar+bzip2,
+# via the `bz2` module / libbz2) and `xztar` (tar+lzma, via the `lzma` module /
+# liblzma). `shutil.register_archive_format` / `register_unpack_format` (custom
 # registries) are out of scope for this first cut.
 
 import fs
@@ -65,10 +64,16 @@ def make_archive(
         with tarfile.open(archive, "w:gz") as tf:
             tf.add(src, arcname=bd)
         return archive
-    if format == "bztar" or format == "xztar":
-        raise ArchiveError(
-            "archive format '" + format + "' is unavailable (needs bzip2/lzma; see #2441)",
-        )
+    if format == "bztar":
+        str archive = base_name + ".tar.bz2"
+        with tarfile.open(archive, "w:bz2") as tf:
+            tf.add(src, arcname=bd)
+        return archive
+    if format == "xztar":
+        str archive = base_name + ".tar.xz"
+        with tarfile.open(archive, "w:xz") as tf:
+            tf.add(src, arcname=bd)
+        return archive
     raise ArchiveError("unknown archive format: " + format)
 
 # Recursively add `src`'s tree to the open zip `zf`, with member names taken
@@ -107,10 +112,14 @@ def unpack_archive(str filename, str extract_dir = "", str format = ""):
         with tarfile.open(filename, "r:gz") as tf:
             tf.extractall(dest)
         return
-    if fmt == "bztar" or fmt == "xztar":
-        raise ArchiveError(
-            "archive format '" + fmt + "' is unavailable (needs bzip2/lzma; see #2441)",
-        )
+    if fmt == "bztar":
+        with tarfile.open(filename, "r:bz2") as tf:
+            tf.extractall(dest)
+        return
+    if fmt == "xztar":
+        with tarfile.open(filename, "r:xz") as tf:
+            tf.extractall(dest)
+        return
     raise ArchiveError("unknown archive format: " + fmt)
 
 # Detect an archive format from `filename`'s extension.
@@ -119,25 +128,33 @@ def _detect_format(str filename) -> str:
         return "zip"
     if filename.endswith(".tar.gz") or filename.endswith(".tgz"):
         return "gztar"
+    if filename.endswith(".tar.bz2") or filename.endswith(".tbz2"):
+        return "bztar"
+    if filename.endswith(".tar.xz") or filename.endswith(".txz"):
+        return "xztar"
     if filename.endswith(".tar"):
         return "tar"
     raise ArchiveError("cannot determine archive format from filename: " + filename)
 
 # The archive formats `make_archive` can create, each as a (name, description)
-# pair. bztar/xztar are deliberately absent (deferred, #2441).
+# pair, including bztar/xztar (#2441).
 def get_archive_formats() -> list[(str, str)]:
     return [
+        ("bztar", "bzip2'ed tar-file"),
         ("gztar", "gzip'ed tar-file"),
         ("tar", "uncompressed tar file"),
+        ("xztar", "xz'ed tar-file"),
         ("zip", "ZIP file"),
     ]
 
 # The archive formats `unpack_archive` can read, each as a (name, description)
 # pair. (CPython also reports each format's extension list; Zap v1 reports the
-# name/description pair — see PYTHON_DIFFERENCES.) bztar/xztar are absent.
+# name/description pair — see PYTHON_DIFFERENCES.) Includes bztar/xztar (#2441).
 def get_unpack_formats() -> list[(str, str)]:
     return [
+        ("bztar", "bzip2'ed tar-file"),
         ("gztar", "gzip'ed tar-file"),
         ("tar", "uncompressed tar file"),
+        ("xztar", "xz'ed tar-file"),
         ("zip", "ZIP file"),
     ]

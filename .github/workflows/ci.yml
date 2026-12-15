@@ -837,6 +837,8 @@ jobs:
             mingw-w64-ucrt-x86_64-gc
             mingw-w64-ucrt-x86_64-pcre2
             mingw-w64-ucrt-x86_64-zlib
+            mingw-w64-ucrt-x86_64-bzip2
+            mingw-w64-ucrt-x86_64-xz
             mingw-w64-ucrt-x86_64-openssl
 
       # Compile + link the shipping runtime (zaprt.c + the A1/A2/A3 Windows TUs)
@@ -851,7 +853,7 @@ jobs:
           cd crates/codegen/src
           gcc -O2 -Wall -o a4test.exe \
             zap_win_a4_test.c zaprt.c zap_ctx_win_x64.c zap_win_a3.c zap_np_iocp.c \
-            -lstdc++ -lm -lpcre2-8 -lz -lssl -lcrypto -lpthread -lgc \
+            -lstdc++ -lm -lpcre2-8 -lz -lbz2 -llzma -lssl -lcrypto -lpthread -lgc \
             -lws2_32 -lbcrypt -ldbghelp -lshell32
 
       # Run it: byte-exact fs, env, path_join, CSPRNG, a Winsock listener, and a
@@ -882,7 +884,7 @@ jobs:
           cd crates/codegen/src
           gcc -O2 -Wall -DZAP_GC_IMMIX -o a4test_immix.exe \
             zap_win_a4_test.c zaprt.c zap_ctx_win_x64.c zap_win_a3.c zap_np_iocp.c \
-            -lstdc++ -lm -lpcre2-8 -lz -lssl -lcrypto -lpthread \
+            -lstdc++ -lm -lpcre2-8 -lz -lbz2 -llzma -lssl -lcrypto -lpthread \
             -lws2_32 -lbcrypt -ldbghelp -lshell32
 
       - name: Run the A4 integration harness (gc-immix, DEFAULT)

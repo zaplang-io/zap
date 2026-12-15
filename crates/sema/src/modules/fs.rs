@@ -10,13 +10,24 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "fs", check };
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     Some(match method {
-        // fs.read_file(path) -> str (#2033): the whole file, VALIDATED as UTF-8.
-        // Invalid input raises (ValueError) rather than producing an invalid str;
-        // fs.lines reads through the same path, so its elements are validated too.
-        // Universal-newline translation and the encoding/errors/newline keywords
-        // belong to the io file-object model (#1796/#1798) and are deferred there.
+        // fs.read_file(path, *, encoding, errors, newline) -> str (#2033, #2433):
+        // the whole file decoded as text through the shared io decode path —
+        // universal-newline translation (newline=None) by default, the
+        // encoding/errors/newline keywords, and UTF-8 validation (invalid input
+        // under the strict default raises UnicodeDecodeError ⊂ ValueError, so a
+        // pre-existing `except ValueError` still catches it). The binder fills the
+        // keyword-only optionals, so the checker always sees 1..=4 args.
         "read_file" => {
-            expect_argc(checker, "fs", method, args, 1, span);
+            // path + keyword-only encoding/errors/newline, all str; 1 required.
+            expect_typed_args(
+                checker,
+                "fs",
+                method,
+                args,
+                1,
+                &[Ty::Str, Ty::Str, Ty::Str, Ty::Str],
+                span,
+            );
             Ty::Str
         }
         // fs.write_file(path, data) -> int64 (#2033): the number of bytes written
@@ -239,9 +250,19 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // default) unlinks the file on close. All four arguments are optional
         // (recommended keyword): prefix defaults "tmp", suffix "", dir => the
         // platform temp dir, delete True.
+        // #2434: a 5th optional `binary` (default False) selects the raw-bytes
+        // surface (read_bytes/write_bytes) and makes the file readable + seekable
+        // (binary read+write), matching NamedTemporaryFile. The text default keeps
+        // the D-0242 str `write` for back-compat.
         "temp_file" => {
-            expect_argc_range(checker, "fs", method, args, 0, 4, span);
+            expect_argc_range(checker, "fs", method, args, 0, 5, span);
             Ty::Named("TempFile".to_string())
+        }
+        // fs.temporary_file([binary]) -> File (#2434, CPython tempfile.Temporary-
+        // File): an UNNAMED auto-deleted temp file (binary read+write by default).
+        "temporary_file" => {
+            expect_argc_range(checker, "fs", method, args, 0, 1, span);
+            Ty::Named("File".to_string())
         }
         // pathlib internal helpers (#2030). _purepath_norm(s) is the
         // PurePosixPath lexical normalization (collapse separators, drop '.',

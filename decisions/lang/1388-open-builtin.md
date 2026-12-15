@@ -1,17 +1,19 @@
 ---
 title: open() prelude built-in as sugar over io.open
-status: Locked
+status: Superseded
 issue: 1388
 pr:
 date: 2026-11-24
 domain: lang
 supersedes:
-superseded-by:
+superseded-by: 1791-io-file-object
 ---
 
 # Built-in `open(path[, mode])`
 
-**Status:** Locked
+**Status:** Superseded by [1791-io-file-object](1791-io-file-object.md) — `open`
+now returns a `File` object, not an `int64` fd. The raw-fd behaviour this ADR
+described moved to `io.open`.
 
 ## Decision
 

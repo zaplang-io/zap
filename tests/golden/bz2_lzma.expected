@@ -1,0 +1,10 @@
+bz2:roundtrip
+bz2:level1
+lzma:roundtrip
+lzma:preset0
+5
+5
+bz2:smaller
+lzma:smaller
+bz2:corrupt:yes
+lzma:corrupt:yes

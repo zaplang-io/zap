@@ -66,6 +66,24 @@ fn lower(
         "_writer_write" => call_ret(lowerer, "zap_io_writer_write", a, Ty::I64, true),
         "_writer_flush" => call_void(lowerer, "zap_io_writer_flush", a, true),
         "_writer_close" => call_void(lowerer, "zap_io_writer_close", a, true),
+        // Unified file object (#1791 #1796 #1798 #1794). All do I/O and can raise
+        // (open failure, decode fault, closed-file / wrong-direction op, I/O
+        // error), so they are throwing calls — except `_file_closed`, a pure
+        // query. `_file_read`/`_file_readline` return `str` (Ty::Ptr);
+        // `_file_read_bytes` returns `bytes` (Ty::Bytes, #1074).
+        "_file_open" => call_ret(lowerer, "zap_io_file_open", a, Ty::Bytes, true),
+        "_file_read" => call_ret(lowerer, "zap_io_file_read", a, Ty::Ptr, true),
+        "_file_readline" => call_ret(lowerer, "zap_io_file_readline", a, Ty::Ptr, true),
+        "_file_read_bytes" => call_ret(lowerer, "zap_io_file_read_bytes", a, Ty::Bytes, true),
+        "_file_write" => call_ret(lowerer, "zap_io_file_write", a, Ty::I64, true),
+        "_file_write_bytes" => call_ret(lowerer, "zap_io_file_write_bytes", a, Ty::I64, true),
+        "_file_seek" => call_ret(lowerer, "zap_io_file_seek", a, Ty::I64, true),
+        "_file_tell" => call_ret(lowerer, "zap_io_file_tell", a, Ty::I64, true),
+        "_file_flush" => call_void(lowerer, "zap_io_file_flush", a, true),
+        "_file_close" => call_void(lowerer, "zap_io_file_close", a, true),
+        "_file_closed" => call_bool(lowerer, "zap_io_file_closed", a),
+        "_file_fileno" => call_ret(lowerer, "zap_io_file_fileno", a, Ty::I64, true),
+        "_file_isatty" => call_bool(lowerer, "zap_io_file_isatty", a),
         _ => return Ok(None),
     }))
 }

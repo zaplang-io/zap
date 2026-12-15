@@ -969,9 +969,15 @@ const GENEXPR_ITER_TYPE: &str = "$genexpr";
 const BUILTINS: &[&str] = &[
     "print",
     "input",
-    // open(path[, mode]) (#1388): prelude sugar forwarding to io.open with mode
-    // defaulting to "r"; returns the same int64 fd handle, same catchable
-    // failure. `input` is already a built-in above.
+    // `open(path, mode?, *, encoding?, errors?, newline?)` -> File (#1791,
+    // superseding D-0247/#1388's int64-fd sugar). Kept a BUILT-IN (not a prelude
+    // `def open`) on purpose: a top-level prelude function named `open` is
+    // emitted as a global `open` symbol that INTERPOSES libc `open()`, so any
+    // program linking OpenSSL (or anything else that opens a file) crashes when
+    // its C call lands in Zap's `open`. The built-in desugars to the prelude
+    // factory `__zap_open`, which wraps the `io._file_*` fd in a `File` — so no
+    // `open` symbol is ever emitted. (Hardening the general case — a *user*
+    // `def open` still collides — is tracked separately.)
     "open",
     "range",
     "len",
@@ -1136,6 +1142,12 @@ const BUILTINS: &[&str] = &[
     "NullReferenceError",
     "RegexError",
     "AttributeError",
+    // #1796: `UnicodeDecodeError` (⊂ ValueError) — a strict text-decode fault.
+    // #1791: `UnsupportedOperation` (⊂ ValueError) — a wrong-direction file op
+    // (also spellable `io.UnsupportedOperation`). Nameable in `except`.
+    "UnicodeDecodeError",
+    "UnsupportedOperation",
+    "io.UnsupportedOperation",
     // #1950: `crypto.InvalidTag` (⊂ ValueError) — a module-qualified built-in
     // exception raised when an AEAD decryption fails authentication, mirroring
     // `cryptography.exceptions.InvalidTag`. Nameable in `except`.
@@ -1303,6 +1315,11 @@ fn is_exception_type(name: &str) -> bool {
             | "NullReferenceError"
             | "RegexError"
             | "AttributeError"
+            // #1796/#1791: text-decode fault + wrong-direction file op, both
+            // ⊂ ValueError (`io.UnsupportedOperation` is also spellable).
+            | "UnicodeDecodeError"
+            | "UnsupportedOperation"
+            | "io.UnsupportedOperation"
             // #2102: `zlib.error` (CPython spelling) — a module-qualified
             // built-in exception, flat ⊂ Exception, raised by zlib/gzip faults.
             | "zlib.error"
@@ -14322,40 +14339,65 @@ impl Checker {
                     }
                     return Ty::Str;
                 }
+                // open(path, mode="r", *, encoding="utf-8", errors="strict",
+                // newline=None) -> File (#1791). A built-in desugaring to the
+                // prelude factory `__zap_open` (see BUILTINS for why it is not a
+                // prelude `def open`). `path`/`mode` are positional; `encoding`,
+                // `errors` and `newline` are keyword-only (like Python's). Every
+                // argument is a `str`. The returned `File` is a text or binary
+                // file object; a failed open raises a catchable `OSError`.
                 "open" => {
-                    // open(path[, mode]) (#1388): prelude sugar forwarding to
-                    // io.open with mode defaulting to "r". Positional, like
-                    // io.open; returns the int64 fd handle and raises a catchable
-                    // error on failure (lowering emits the throwing zap_io_open).
-                    if args.is_empty() || args.len() > 2 {
-                        self.error(
-                            ErrorCode::ZAP4025,
-                            format!(
-                                "open() takes one or two arguments (path[, mode]), found {}",
-                                args.len()
-                            ),
-                            span,
-                        );
-                    }
-                    for (i, a) in args.iter().enumerate() {
-                        if a.name.is_some() {
-                            self.error(
-                                ErrorCode::ZAP4023,
-                                "open() arguments are positional: open(path[, mode])".to_string(),
-                                expr_span(&a.value),
-                            );
-                        }
+                    let mut positional = 0usize;
+                    let mut have_path = false;
+                    for a in args {
                         let t = self.infer(&a.value);
+                        let what = match a.name.as_deref() {
+                            Some(n) => n,
+                            None if positional == 0 => "path",
+                            None => "mode",
+                        };
                         if !matches!(t, Ty::Str | Ty::Unknown) {
-                            let what = if i == 0 { "path" } else { "mode" };
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!("open() {what} must be a str, found {}", t.display()),
                                 expr_span(&a.value),
                             );
                         }
+                        // `path` and `mode` are positional-or-keyword (like
+                        // Python's open); `encoding`/`errors`/`newline` are
+                        // keyword-only. Any other name is unknown.
+                        match a.name.as_deref() {
+                            None => {
+                                if positional == 0 {
+                                    have_path = true;
+                                }
+                                positional += 1;
+                            }
+                            Some("path") => have_path = true,
+                            Some("mode") | Some("encoding") | Some("errors") | Some("newline") => {}
+                            Some(other) => {
+                                self.error(
+                                    ErrorCode::ZAP4023,
+                                    format!(
+                                        "open() has no keyword argument '{other}' \
+                                         (expected mode, encoding, errors or newline)"
+                                    ),
+                                    expr_span(&a.value),
+                                );
+                            }
+                        }
                     }
-                    return Ty::Int64;
+                    if positional > 2 || !have_path {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!(
+                                "open() takes a path and at most one more positional \
+                                 argument (path[, mode]), found {positional} positional"
+                            ),
+                            span,
+                        );
+                    }
+                    return Ty::Named("File".to_string());
                 }
                 // REPL session-binding slot intrinsics (I#159, design/0025-repl.md).
                 // Synthesized only by the `zap repl` driver, never written by

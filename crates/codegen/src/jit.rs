@@ -295,6 +295,15 @@ fn build_runtime_dylib() -> Result<(PathBuf, PathBuf), String> {
     cmd.arg("-DZAP_GC_IMMIX");
     #[cfg(not(feature = "gc-immix"))]
     cmd.arg("-lgc");
+    // #2441: the JIT compiles the full runtime in one shot (no per-program
+    // BackendUse gating). bz2 / lzma are the only backends whose dev headers are
+    // not guaranteed on every host, so gate them OFF here (`-DZAP_NO_BZ2` /
+    // `-DZAP_NO_LZMA` stubs) — the JIT is a dev tool (REPL, the compute-only
+    // `build.zap` worker) that never needs compression, and this keeps the JIT
+    // runtime compiling without <bzlib.h> / <lzma.h> and without linking
+    // -lbz2 / -llzma. The AOT path links them on demand for a program that uses
+    // them (see `codegen::lib`).
+    cmd.arg("-DZAP_NO_BZ2").arg("-DZAP_NO_LZMA");
     cmd.arg(if is_macos { "-lc++" } else { "-lstdc++" })
         .arg("-lm")
         .arg("-lpcre2-8")

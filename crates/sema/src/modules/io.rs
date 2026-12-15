@@ -90,6 +90,44 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "io", method, args, 1, span);
             Ty::Unit
         }
+        // --- Unified file object (#1791 #1796 #1798 #1794) ------------------
+        // Flat entry points backing the prelude `File` struct. `_file_open`
+        // builds the native handle from (path, mode, encoding, errors, newline);
+        // the read/write/seek/tell/close ops take that handle. Text reads return
+        // `str` (validated, newline-translated); `_file_read_bytes` returns
+        // `bytes` (raw); the writers return the count written.
+        "_file_open" => {
+            expect_argc(checker, "io", method, args, 5, span);
+            Ty::Bytes
+        }
+        "_file_read" | "_file_readline" => {
+            expect_argc(checker, "io", method, args, 2, span);
+            Ty::Str
+        }
+        "_file_read_bytes" => {
+            expect_argc(checker, "io", method, args, 2, span);
+            Ty::Bytes
+        }
+        "_file_write" | "_file_write_bytes" => {
+            expect_argc(checker, "io", method, args, 2, span);
+            Ty::Int64
+        }
+        "_file_seek" => {
+            expect_argc(checker, "io", method, args, 3, span);
+            Ty::Int64
+        }
+        "_file_tell" | "_file_fileno" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Int64
+        }
+        "_file_flush" | "_file_close" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Unit
+        }
+        "_file_closed" | "_file_isatty" => {
+            expect_argc(checker, "io", method, args, 1, span);
+            Ty::Bool
+        }
         _ => return None,
     })
 }
