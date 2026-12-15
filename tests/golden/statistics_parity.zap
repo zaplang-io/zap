@@ -1,0 +1,36 @@
+import math
+import statistics
+
+
+def supplied_centres():
+    auto floats = [1.0, 2.0, 3.0]
+    auto ints = [1, 2, 3]
+    assert statistics.variance(floats, xbar=0.0) == 7.0
+    assert statistics.stdev(floats, xbar=0.0) == math.sqrt(7.0)
+    assert statistics.pvariance(floats, mu=0.0) == 14.0 / 3.0
+    assert math.isclose(statistics.pstdev(floats, mu=0.0), math.sqrt(14.0 / 3.0))
+    assert statistics.variance(ints, 0) == 7.0
+    assert statistics.stdev(ints, 0) == math.sqrt(7.0)
+    assert statistics.pvariance(ints, 0) == 14.0 / 3.0
+    assert math.isclose(statistics.pstdev(ints, 0), math.sqrt(14.0 / 3.0))
+    assert statistics.variance(floats, 2.0) == statistics.variance(floats)
+    assert statistics.stdev(ints, 2) == statistics.stdev(ints)
+    assert statistics.pvariance(floats, 2.0) == statistics.pvariance(floats)
+    assert statistics.pstdev(ints, 2) == statistics.pstdev(ints)
+    assert statistics.pvariance([5], 0.0) == 25.0
+    assert statistics.pstdev([5.0], -1.0) == 6.0
+    try:
+        print(statistics.variance([5], 0.0))
+        assert False
+    except ValueError:
+        pass
+    try:
+        print(statistics.stdev([5.0], 0.0))
+        assert False
+    except ValueError:
+        pass
+
+
+def main():
+    supplied_centres()
+    print("statistics parity ok")

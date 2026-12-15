@@ -423,8 +423,10 @@ static double zap_stats_ss(ZapList *l, int64_t is_float, int64_t has_c, double c
         sq[i] = d * d;
     }
     double sxx = zap_stats_neumaier(sq, n);
-    double sd = zap_stats_neumaier(dev, n);
-    sxx -= sd * sd / (double)n;
+    if (!has_c) {
+        double sd = zap_stats_neumaier(dev, n);
+        sxx -= sd * sd / (double)n;
+    }
     if (sxx < 0.0) {
         sxx = 0.0; /* a tiny negative from rounding is clamped to zero */
     }
