@@ -2311,6 +2311,27 @@ struct Fraction:
         # a/b / c/d = a*d / b*c; a zero divisor drives den to 0.
         return __frac_make(self.num * other.den, self.den * other.num)
 
+    def __pos__(self) -> Fraction:
+        return self
+
+    def __abs__(self) -> Fraction:
+        return __frac_abs(self)
+
+    def __pow__(self, bigint exponent) -> Fraction:
+        if exponent < bigint(0):
+            return __frac_make(self.den ** -exponent, self.num ** -exponent)
+        return Fraction(num=self.num ** exponent, den=self.den ** exponent)
+
+    def __floordiv__(self, Fraction other) -> bigint:
+        return (self.num * other.den) // (self.den * other.num)
+
+    def __mod__(self, Fraction other) -> Fraction:
+        return self.__divmod__(other)[1]
+
+    def __divmod__(self, Fraction other) -> (bigint, Fraction):
+        bigint quotient = self // other
+        return (quotient, self - __fraction_from_int(quotient) * other)
+
     def __cmp__(self, Fraction other) -> int64:
         # den > 0 for both, so cross-multiplication preserves the sign.
         bigint lhs = self.num * other.den
@@ -2338,6 +2359,55 @@ struct Fraction:
 
     def denominator(self) -> bigint:
         return self.den
+
+    def as_integer_ratio(self) -> (bigint, bigint):
+        return (self.num, self.den)
+
+    def is_integer(self) -> bool:
+        return self.den == bigint(1)
+
+    def real(self) -> Fraction:
+        return self
+
+    def imag(self) -> bigint:
+        return bigint(0)
+
+    def conjugate(self) -> Fraction:
+        return self
+
+    def __floor__(self) -> bigint:
+        return self.num // self.den
+
+    def __ceil__(self) -> bigint:
+        return -((-self.num) // self.den)
+
+    def to_bigint(self) -> bigint:
+        if self.num < bigint(0):
+            return self.__ceil__()
+        return self.__floor__()
+
+    def __round__(self) -> bigint:
+        return __frac_round_ratio(self.num, self.den)
+
+    def __round_places(self, bigint ndigits) -> Fraction:
+        if ndigits < bigint(-10000) or ndigits > bigint(10000):
+            raise ValueError(\"fractions: round places must be in [-10000, 10000]\")
+        int64 places = int(ndigits)
+        if places >= 0:
+            bigint scale = __frac_pow10(places)
+            return __frac_make(__frac_round_ratio(self.num * scale, self.den), scale)
+        bigint unit = __frac_pow10(-places)
+        return __fraction_from_int(__frac_round_ratio(self.num, self.den * unit) * unit)
+
+    def __fixed_text(self, int64 places) -> str:
+        bigint q = __frac_round_ratio(self.num * __frac_pow10(places), self.den)
+        str coeff = str(q)
+        if q == bigint(0) and self.num < bigint(0):
+            coeff = \"-0\"
+        return coeff + \"e-\" + str(places)
+
+    def __float__(self) -> float64:
+        return self.to_float()
 
     def to_float(self) -> float64:
         # Locate the exponent of the exact quotient. Clamp to the normal

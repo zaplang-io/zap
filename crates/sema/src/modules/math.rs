@@ -250,6 +250,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             expect_argc(checker, "math", method, args, 1, span);
             let t = args.first().map(|a| checker.infer(&a.value));
             match t {
+                Some(t)
+                    if matches!(method, "floor" | "ceil" | "trunc") && checker.is_fraction(&t) =>
+                {
+                    Some(Ty::Bigint)
+                }
                 Some(Ty::Unknown) => Some(Ty::Unknown), // inference gap
                 // A numeric `array` maps element-wise and yields an **array**
                 // (#505, #2291): shape is preserved, so the result stays array-

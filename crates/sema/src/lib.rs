@@ -9516,6 +9516,25 @@ impl Checker {
             }
             return;
         }
+        if self.is_fraction(ty) {
+            if spec.precision.is_some_and(|precision| precision > 10000) {
+                self.error(
+                    ErrorCode::ZAP4026,
+                    "Fraction format precision exceeds 10000",
+                    span,
+                );
+                return;
+            }
+            if spec.source.is_empty() || matches!(spec.ty, Some('f' | 'F' | '%')) && !spec.alt {
+                return;
+            }
+            self.error(
+                ErrorCode::ZAP4026,
+                "Fraction formatting supports an empty spec or f, F and % presentation",
+                span,
+            );
+            return;
+        }
         if spec.grouping || matches!(spec.ty, Some('%' | 'n')) {
             self.error(
                 ErrorCode::ZAP4026,
@@ -13780,7 +13799,7 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
-                    if self.is_decimal(&t) {
+                    if self.is_decimal(&t) || self.is_fraction(&t) {
                         if let Some(a) = args.get(1) {
                             let nt = self.infer(&a.value);
                             if !nt.is_int() && nt != Ty::Unknown {
@@ -15084,6 +15103,7 @@ impl Checker {
                         && (!at.is_numeric() || matches!(at, Ty::Complex))
                         && !self.is_tier1_enum(&at)
                         && !self.is_decimal(&at)
+                        && !self.is_fraction(&at)
                     {
                         self.error(
                             ErrorCode::ZAP4024,
@@ -15091,7 +15111,7 @@ impl Checker {
                             expr_span(&args[0].value),
                         );
                     }
-                    if args.len() == 1 && self.is_decimal(&at) {
+                    if args.len() == 1 && (self.is_decimal(&at) || self.is_fraction(&at)) {
                         return Ty::Bigint;
                     }
                     return Ty::Int64;
@@ -15112,6 +15132,7 @@ impl Checker {
                         if !matches!(at, Ty::Str | Ty::Bool | Ty::Unknown | Ty::Py)
                             && (!at.is_numeric() || matches!(at, Ty::Complex))
                             && !self.is_decimal(&at)
+                            && !self.is_fraction(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,

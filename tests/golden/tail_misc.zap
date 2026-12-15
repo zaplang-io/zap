@@ -376,7 +376,76 @@ def c5_constructors():
     except ValueError:
         pass
 
+def c5_numeric():
+    auto a = fractions.Fraction(-7, 2)
+    auto one = fractions.Fraction(1)
+    auto zero = fractions.Fraction(0)
+    auto third = fractions.Fraction(1, 3)
+    assert a ** 2 == fractions.Fraction(49, 4)
+    assert a ** (-3) == fractions.Fraction(-8, 343)
+    assert zero ** 0 == one
+    assert third ** bigint(3) == fractions.Fraction(1, 27)
+    assert a // one == bigint(-4)
+    assert a % one == fractions.Fraction(1, 2)
+    assert one // a == bigint(-1)
+    assert one % a == fractions.Fraction(-5, 2)
+    auto quotient, remainder = divmod(a, one)
+    assert quotient == bigint(-4) and remainder == fractions.Fraction(1, 2)
+    assert abs(a) == -a and abs(zero) == zero and +a == a
+    assert float(a) == -3.5 and float(zero) == 0.0
+    assert int(a) == bigint(-3) and int(third) == bigint(0)
+    assert math.floor(a) == bigint(-4) and math.ceil(a) == bigint(-3)
+    assert math.trunc(a) == bigint(-3) and math.ceil(third) == bigint(1)
+    assert round(a) == bigint(-4)
+    assert round(fractions.Fraction(-5, 2)) == bigint(-2)
+    assert round(fractions.Fraction(5, 2)) == bigint(2)
+    assert round(fractions.Fraction(7, 2)) == bigint(4)
+    assert round(a, 1) == a and round(third, 2) == fractions.Fraction(33, 100)
+    assert round(fractions.Fraction(15), -1) == fractions.Fraction(20)
+    assert round(fractions.Fraction(-25), bigint(-1)) == fractions.Fraction(-20)
+    assert one.is_integer() and zero.is_integer() and not a.is_integer()
+    auto n, d = a.as_integer_ratio()
+    assert n == bigint(-7) and d == bigint(2)
+    assert a.real() == a and a.imag() == bigint(0) and a.conjugate() == a
+    auto large = fractions.Fraction("100000000000000000001/2")
+    assert int(large) == bigint("50000000000000000000")
+    assert math.ceil(large) == bigint("50000000000000000001")
+    assert round(large) == int(large)
+    assert format(large, ",.2F") == "50,000,000,000,000,000,000.50"
+    assert format(a, ".2f") == "-3.50" and f"{a:.2f}" == "-3.50"
+    assert format(third, "f") == "0.333333"
+    assert format(third, ".1%") == "33.3%"
+    assert format(fractions.Fraction(2675, 1000), ".2f") == "2.68"
+    assert format(fractions.Fraction("-0.0001"), ".2f") == "-0.00"
+    assert format(a, "") == "-7/2"
+    try:
+        auto result = zero ** (-1)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = a // zero
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = a % zero
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = divmod(a, zero)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = round(a, bigint("100000000000000000000"))
+        assert False
+    except ValueError:
+        pass
+
 def c5_main():
+    c5_numeric()
     c5_constructors()
     c5_closest()
     c5_float_rounding()

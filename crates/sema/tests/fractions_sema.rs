@@ -321,3 +321,23 @@ fn exact_constructor_operand_families() {
         );
     }
 }
+
+#[test]
+fn exact_numeric_protocol_result_types() {
+    ok(&format!(
+        "{IMP}import math\ndef q(Fraction x, Fraction y) -> (bigint, Fraction):\n    return divmod(x, y)\ndef i(Fraction x) -> bigint:\n    return int(x) + round(x) + math.floor(x) + math.ceil(x) + math.trunc(x)\ndef f(Fraction x) -> Fraction:\n    return round(abs(+x ** -2), bigint(1))\ndef render(Fraction x) -> str:\n    return f\"{{x:.2f}}\" + format(x, \".3%\")\n"
+    ));
+    for (expression, diagnostic) in [
+        ("x ** 0.5", "ZAP4071"),
+        ("x // 2", "ZAP4071"),
+        ("divmod(x, 1)", "ZAP4024"),
+        ("round(x, 2.5)", "ZAP4024"),
+        ("math.sqrt(x)", "ZAP4024"),
+        ("format(x, \".2e\")", "ZAP4026"),
+    ] {
+        code(
+            &format!("{IMP}import math\ndef f(Fraction x):\n    print({expression})\n"),
+            diagnostic,
+        );
+    }
+}

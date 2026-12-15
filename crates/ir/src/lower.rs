@@ -12869,7 +12869,10 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
+                if let Some(sid) = self
+                    .decimal_receiver(vt)
+                    .or_else(|| self.fraction_receiver(vt))
+                {
                     if let Some(arg) = args.get(1) {
                         let (digits, ty) = self.expr(&arg.value)?;
                         let digits = self.coerce(digits, ty, Ty::Bigint);
@@ -13437,7 +13440,10 @@ impl<'a> FnLower<'a> {
                     return Ok((d, Ty::I64));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
+                if let Some(sid) = self
+                    .decimal_receiver(vt)
+                    .or_else(|| self.fraction_receiver(vt))
+                {
                     return self.call_dunder(sid, "to_bigint", vec![(v, vt)]);
                 }
                 if vt == Ty::Ptr {
@@ -13457,7 +13463,10 @@ impl<'a> FnLower<'a> {
                     return Err(err("float() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
+                if let Some(sid) = self
+                    .decimal_receiver(vt)
+                    .or_else(|| self.fraction_receiver(vt))
+                {
                     return self.call_dunder(sid, "__float__", vec![(v, vt)]);
                 }
                 if vt == Ty::Ptr {
