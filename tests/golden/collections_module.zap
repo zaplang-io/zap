@@ -130,3 +130,42 @@ def main():
     assert chars[letters[0]] == 2
     assert chars.most_common(1)[0] == (letters[0], 2)
     assert len(chars.elements()) == 3
+
+    flags[True] += 3
+    assert flags[True] == 5
+    tally["new"] += 4
+    tally["new"] *= 2
+    assert tally["new"] == 8
+    od["one"] -= 1
+    assert od["one"] == 0
+    exercise_augmented_index()
+
+struct IndexAccess:
+    list[str] trace
+    int64 value
+
+    def __getitem__(self, str key) -> int64:
+        self.trace.append(key)
+        return self.value
+
+    def __setitem__(self, str key, int64 value):
+        self.trace.append(key)
+        self.value = value
+
+def operand(IndexAccess target) -> IndexAccess:
+    target.trace.append("base")
+    return target
+
+def subscript(IndexAccess target) -> str:
+    target.trace.append("index")
+    return "key"
+
+def increment(IndexAccess target) -> int64:
+    target.trace.append("rhs")
+    return 2
+
+def exercise_augmented_index():
+    IndexAccess target = IndexAccess(trace=[], value=5)
+    operand(target)[subscript(target)] += increment(target)
+    assert target.trace == ["base", "index", "key", "rhs", "key"]
+    assert target.value == 7

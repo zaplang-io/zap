@@ -21517,8 +21517,17 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(None, &format!("zap_array_set_{}", d.suffix()), vec![view, last, res]);
                 Ok(())
             }
+            Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
+                let (iv, it) = self.expr(index)?;
+                let (cur, ty) =
+                    self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
+                let (rhs, rt) = self.expr(value)?;
+                let (res, rty) = self.aug_combine(op, cur, ty, rhs, rt)?;
+                self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (res, rty)])?;
+                Ok(())
+            }
             _ => Err(err(
-                "augmented assignment to a subscript is only supported on list, dict, and array values",
+                "augmented subscript assignment requires a mutable collection or index dunders",
             )),
         }
     }

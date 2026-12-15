@@ -30,3 +30,25 @@ def main():
 "#,
     );
 }
+
+#[test]
+fn aug_index_requires_a_writer() {
+    let (module, parse, lex) = parse_str(
+        r#"
+struct Reader:
+    def __getitem__(self, int64 key) -> int64:
+        return key
+
+def main():
+    auto view = Reader()
+    view[0] += 1
+"#,
+    );
+    assert!(parse.is_empty(), "{parse:?}");
+    assert!(lex.is_empty(), "{lex:?}");
+    let (_, errors) = lower_module(&module);
+    assert!(
+        errors.iter().any(|error| error.message.contains("__setitem__")),
+        "{errors:?}"
+    );
+}
