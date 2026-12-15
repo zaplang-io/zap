@@ -5642,13 +5642,18 @@ impl<'a> FnLower<'a> {
         elem: Elem,
         body: &ast::Block,
     ) -> Result<(), LowerError> {
+        let items = self.deque_snapshot(deque_val, elem);
+        self.lower_for_list(target, items, elem, body)
+    }
+
+    pub(super) fn deque_snapshot(&mut self, deque: Value, elem: Elem) -> Value {
         let items = self.new_value(Ty::List(elem));
         self.emit(Inst::Call {
             dest: Some(items),
             func: "zap_deque_items".to_string(),
-            args: vec![deque_val],
+            args: vec![deque],
         });
-        self.lower_for_list(target, items, elem, body)
+        items
     }
 
     /// `for x in <oset>` (#983): iterate an insertion-order snapshot list.

@@ -150,3 +150,27 @@ def main():
     print("== case: deque_str ==")
     c3_main()
     check_tuple_items()
+    check_deque_index_and_repr()
+
+def check_deque_index_and_repr():
+    auto d = deque[str](maxlen=2)
+    d.append("old")
+    d.append("a")
+    d.append("b")
+    assert d[-1] == "b"
+    assert d.get(-2) == "a"
+    assert repr(d) == "deque(['a', 'b'], maxlen=2)"
+    assert str(d) == f"{d}"
+    assert repr(deque[str]()) == "deque([])"
+    assert repr(deque[str](maxlen=0)) == "deque([], maxlen=0)"
+    print(d)
+    try:
+        d.get(-3)
+        assert False
+    except IndexError:
+        pass
+    try:
+        auto bad = deque[int64](maxlen=-1)
+        assert False
+    except ValueError:
+        pass

@@ -9462,7 +9462,7 @@ impl Checker {
                 | Ty::Named(_)
                 | Ty::Tuple(_)
                 | Ty::List(_)
-                    | Ty::Heap(_)
+                    | Ty::Heap(_) | Ty::Deque(_)
                 | Ty::Dict(_, _)
                 | Ty::Set(_)
                 // A numeric array renders through the Display protocol, exactly

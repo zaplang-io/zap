@@ -12241,6 +12241,7 @@ impl<'a> FnLower<'a> {
                             | Ty::Set(_)
                             | Ty::VarTuple(_)
                             | Ty::Heap(_)
+                            | Ty::Deque(_)
                             | Ty::Bytes
                     ) || vt == Ty::Complex
                         || vt == Ty::Bigint
@@ -18821,11 +18822,7 @@ impl<'a> FnLower<'a> {
         let kind = self.iconst(Ty::I64, deque_elem_tag(elem));
         let d = self.new_value(Ty::Deque(elem));
         match maxlen {
-            Some(m) => self.emit(Inst::Call {
-                dest: Some(d),
-                func: "zap_deque_bounded".to_string(),
-                args: vec![m, kind],
-            }),
+            Some(m) => self.throwing_call(Some(d), "zap_deque_bounded", vec![m, kind]),
             None => self.emit(Inst::Call {
                 dest: Some(d),
                 func: "zap_deque_new".to_string(),

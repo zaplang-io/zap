@@ -48,6 +48,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_deque_popleft_ptr", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_deque_popleft_f64", &[p.into()], Some(f.into()));
     // len / get / clear / items.
+    cg.declare_rt("zap_deque_maxlen", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_deque_len", &[p.into()], Some(i.into()));
     cg.declare_rt("zap_deque_get_i64", &[p.into(), i.into()], Some(i.into()));
     cg.declare_rt("zap_deque_get_ptr", &[p.into(), i.into()], Some(p.into()));
