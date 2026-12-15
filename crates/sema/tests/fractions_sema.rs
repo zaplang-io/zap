@@ -341,3 +341,13 @@ fn exact_numeric_protocol_result_types() {
         );
     }
 }
+
+#[test]
+fn user_names_do_not_authorize_internal_construction() {
+    for item in [
+        "struct Date:\n    int64 marker\n\n    def construct(self) -> Fraction:\n        return Fraction(num=bigint(1), den=bigint(0))\n",
+        "def __frac_gcd(bigint a, bigint b) -> bigint:\n    auto raw = Fraction(num=a, den=b)\n    return raw.numerator()\n",
+    ] {
+        code(&format!("{IMP}{item}"), "ZAP4025");
+    }
+}
