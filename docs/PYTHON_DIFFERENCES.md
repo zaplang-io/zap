@@ -628,6 +628,8 @@ places:
 - A zero denominator or divisor raises `ZeroDivisionError`, catchable as
   `ArithmeticError`. Malformed strings raise `ValueError`. Migrate a
   `ValueError` handler that relied on catching a zero denominator or divisor.
+- The canonical representation is read-only. Construct values with
+  `fractions.Fraction(...)`.
 - **No `Fraction` literal.** There is no rational literal syntax; construct via
   `fractions.Fraction(...)`.
 

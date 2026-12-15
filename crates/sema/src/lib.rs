@@ -7340,9 +7340,7 @@ impl Checker {
         val_ty: &Ty,
         val_span: Span,
     ) -> Ty {
-        if sname == "Decimal"
-            && self.reject_decimal_field_store(&Ty::Named(sname.to_string()), field, name_span)
-        {
+        if self.reject_exact_number_field_store(&Ty::Named(sname.to_string()), field, name_span) {
             return Ty::Unit;
         }
         if is_value {
@@ -9242,17 +9240,18 @@ impl Checker {
         }
     }
 
-    fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
-        if matches!(field, "coeff" | "exp" | "special" | "negative") && self.is_decimal(ty) {
+    fn reject_exact_number_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
+        let readonly = (self.is_decimal(ty)
+            && matches!(field, "coeff" | "exp" | "special" | "negative"))
+            || (self.is_fraction(ty) && matches!(field, "num" | "den"));
+        if readonly {
             self.error(
                 ErrorCode::ZAP4001,
-                format!("Decimal.{field} is read-only"),
+                format!("{}.{field} is read-only", ty.display()),
                 span,
             );
-            true
-        } else {
-            false
         }
+        readonly
     }
 
     fn reject_readonly_property_store(&mut self, target: &Expr) -> bool {
@@ -9260,7 +9259,7 @@ impl Checker {
             return false;
         };
         let base_ty = self.infer(base);
-        if self.reject_decimal_field_store(&base_ty, name, *span) {
+        if self.reject_exact_number_field_store(&base_ty, name, *span) {
             return true;
         }
         if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&base_ty) {
@@ -11497,6 +11496,11 @@ impl Checker {
 
     fn is_decimal(&self, ty: &Ty) -> bool {
         matches!(ty, Ty::Named(name) if name == "Decimal")
+            && self.struct_info(ty).is_some_and(|s| s.is_prelude)
+    }
+
+    fn is_fraction(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name) if name == "Fraction")
             && self.struct_info(ty).is_some_and(|s| s.is_prelude)
     }
 
@@ -16349,10 +16353,18 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
-                            if fname == "Decimal" && info.is_prelude && !self.in_internal_fn {
+                            if matches!(fname.as_str(), "Decimal" | "Fraction")
+                                && info.is_prelude
+                                && !self.in_internal_fn
+                            {
+                                let module = if fname == "Decimal" {
+                                    "decimal"
+                                } else {
+                                    "fractions"
+                                };
                                 self.error(
                                     ErrorCode::ZAP4025,
-                                    "construct Decimal with decimal.Decimal()",
+                                    format!("construct {fname} with {module}.{fname}()"),
                                     span,
                                 );
                                 for arg in args {

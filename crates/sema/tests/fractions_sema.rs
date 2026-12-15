@@ -202,3 +202,34 @@ fn constructor_keyword_binding() {
         "{IMP}def f() -> Fraction:\n    return fractions.Fraction(denominator=4, numerator=3)\n"
     ));
 }
+
+#[test]
+fn canonical_representation_cannot_be_overwritten() {
+    for field in ["num", "den"] {
+        for statement in [
+            format!("q.{field} = bigint(0)"),
+            format!("q.{field} += bigint(1)"),
+            format!("setattr(q, \"{field}\", bigint(0))"),
+        ] {
+            code(
+                &format!("{IMP}def f(Fraction q):\n    {statement}\n"),
+                "ZAP4001",
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_module_can_construct_a_fraction() {
+    for expression in [
+        "Fraction()",
+        "Fraction(bigint(1), bigint(2))",
+        "Fraction(num=bigint(2), den=bigint(-4))",
+    ] {
+        code(
+            &format!("{IMP}def f():\n    auto q = {expression}\n"),
+            "ZAP4025",
+        );
+    }
+    ok("struct Fraction:\n    int64 den\n\ndef f():\n    auto q = Fraction(1)\n    q.den = 0\n");
+}
