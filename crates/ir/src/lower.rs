@@ -11911,10 +11911,10 @@ impl<'a> FnLower<'a> {
                 } else {
                     None
                 };
-                if matches!(&args[0].value, Expr::List(items, _) if items.is_empty())
-                    && start.is_some_and(|(_, ty)| self.decimal_receiver(ty).is_some())
-                {
-                    return Ok(start.expect("a Decimal start was checked"));
+                if matches!(&args[0].value, Expr::List(items, _) if items.is_empty()) {
+                    if let Some((_, Ty::Struct(_))) = start {
+                        return Ok(start.expect("a struct start was checked"));
+                    }
                 }
                 // An `array[T]` sums through its dedicated runtime reduction. A
                 // start value is not supported on the array path.

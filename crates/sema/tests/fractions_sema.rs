@@ -271,3 +271,16 @@ fn fraction_comparison_with_none_uses_reference_nullability() {
         "{IMP}def f(Fraction q) -> bool:\n    return q != None and None != q\n"
     ));
 }
+
+#[test]
+fn fraction_sum_requires_a_compatible_start() {
+    ok(&format!(
+        "{IMP}def f(list[Fraction] values, Fraction start) -> Fraction:\n    return sum(values, start) + sum(values) + sum([], start)\n"
+    ));
+    for other in ["1", "\"x\"", "decimal.Decimal(1)"] {
+        code(
+            &format!("{IMP}import decimal\ndef f(list[Fraction] values):\n    print(sum(values, {other}))\n"),
+            "ZAP4024",
+        );
+    }
+}

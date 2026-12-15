@@ -308,6 +308,13 @@ def c5_main():
     for x in xs:
         total = total + x
     print("list_total", str(total))
+    list[Fraction] empty = []
+    assert sum(xs) == total
+    assert sum(empty) == fractions.Fraction(0)
+    assert sum(xs, fractions.Fraction(1, 3)) == fractions.Fraction(4, 3)
+    assert sum(empty, third) == third
+    assert sum([], third) == third
+    assert sum([fractions.Fraction(-7, 2), third]) == fractions.Fraction(-19, 6)
 
     # --- typed arithmetic and syntax errors ---
     try:
