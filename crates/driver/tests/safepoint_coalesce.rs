@@ -135,12 +135,18 @@ fn nm_symbols(bin: &std::path::Path) -> std::collections::HashSet<String> {
 
 /// The disassembly lines of the function whose label is `<sym>:`, from the label
 /// up to (not including) the next `<...>:` function label. Empty if not found.
+///
+/// A Zap program function is module-private and, on Linux, also carries the
+/// exported symbolication alias `__zap.fn.<sym>` at the same address
+/// (zaplang-io/zap#2454); objdump prefers the global symbol when labelling, so
+/// the function may be headed by either name.
 fn fn_region<'a>(disasm: &'a str, sym: &str) -> Vec<&'a str> {
     let label = format!("<{sym}>:");
+    let alias_label = format!("<__zap.fn.{sym}>:");
     let mut out = Vec::new();
     let mut inside = false;
     for line in disasm.lines() {
-        if line.contains(&label) {
+        if line.contains(&label) || line.contains(&alias_label) {
             inside = true;
             continue;
         }

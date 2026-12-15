@@ -87,8 +87,13 @@ None besides `main`:
 - Any Zap name is safe, including every libc/POSIX entry point; there is no
   diagnostic because there is nothing to diagnose.
 - Function symbol names were never a stability promise (STABILITY §1.5); the change
-  is invisible to Zap code. gdb/`perf`/`addr2line` still see the bare names through
-  `.symtab`; `.dynsym` carries the `__zap.fn.` aliases instead.
+  is invisible to Zap code. `.symtab` keeps the bare names as LOCAL symbols and
+  `.dynsym` carries the `__zap.fn.` aliases instead. Tools that pick one symbol per
+  address and prefer globals (`objdump -d` labels, gdb without debug info) show
+  `__zap.fn.<name>`; the folded CPU profile strips the prefix. Box-verified on
+  x86_64/LLVM 18: the #2454 golden segfaults (rc 139) before the fix with
+  `open`/`read`/`write`/`getenv`/… as global `T` symbols, and passes after it
+  (default, `ZAP_LTO=1` and `--portable` links) with them as local `t`.
 - Internal linkage lets the optimizer drop an unreferenced private function, but on
   Linux the alias keeps every function alive exactly as external linkage did, so
   code size and codegen are unchanged there.

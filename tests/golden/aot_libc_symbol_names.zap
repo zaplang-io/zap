@@ -27,6 +27,10 @@ extern "c":
 
 # --- Zap functions deliberately named like libc / POSIX entry points ---
 
+# Defined (and emitted as a program function named `open`) but not called by
+# name: a call `open(...)` still resolves to the builtin io.open, not to this def
+# (zaplang-io/zap#2458). Its emitted symbol alone was enough to hijack libc
+# `open` before #2454.
 def open(str path) -> int64:
     return len(path) + 1000
 
@@ -59,7 +63,6 @@ def apply(fn(int64) -> int64 f, int64 x) -> int64:
 
 def case_direct_calls():
     print("== case: direct_calls ==")
-    print(open("abc"))
     print(read(21))
     print(write(1, "hello"))
     print(socket(1, 2, 3))
