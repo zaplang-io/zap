@@ -132,6 +132,33 @@ pub fn is_sensitive(path: &Path) -> bool {
     path.with_extension("serial").exists()
 }
 
+/// The RUN-phase timeout for a fixture. Defaults to `default` (the tight 60s
+/// ceiling that catches a true program hang without masking a `cc`/`ld` slowdown,
+/// zaplang-io/zap#1113), but an optional `<fixture>.run_timeout` sidecar — one
+/// integer number of seconds — raises it for a fixture whose *program* is
+/// legitimately slow or timing-fragile even in the conservative lane. The lane
+/// width (`is_sensitive` / `.serial`) reduces CPU contention; this sidecar is the
+/// orthogonal lever for a fixture whose own wall-clock timeouts sit near the
+/// default ceiling (e.g. `tls_sensitive`, whose per-read timeout is 120s, so a
+/// starved-but-correct run can exceed 60s). A missing / malformed sidecar, or a
+/// value below the default, keeps the default — the sidecar only ever raises it.
+pub fn run_timeout_for(path: &Path, default: std::time::Duration) -> std::time::Duration {
+    // The first non-blank, non-comment (`#`) line that parses as an integer
+    // number of seconds — the same comment-tolerant convention as `.skip_arch`.
+    let secs = std::fs::read_to_string(path.with_extension("run_timeout"))
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .find_map(|l| l.parse::<u64>().ok())
+        });
+    match secs {
+        Some(s) if std::time::Duration::from_secs(s) > default => std::time::Duration::from_secs(s),
+        _ => default,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-fixture outcome.
 // ---------------------------------------------------------------------------

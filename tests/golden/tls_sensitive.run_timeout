@@ -1,0 +1,8 @@
+# Raise the RUN-phase golden ceiling for tls_sensitive (zaplang-io/zap#1113).
+# This fixture's reads use a 120s per-park timeout (net.set_read_timeout 120000),
+# so a correct-but-CPU-starved run in the merge queue can exceed the 60s default
+# and be misreported as a hang — even though it is already pinned to the
+# conservative lane (tls_sensitive.serial). 180s clears its internal 120s wall
+# with margin; a genuine deadlock still fails, just later. First line (an
+# integer number of seconds) is read; comment lines are ignored.
+180
