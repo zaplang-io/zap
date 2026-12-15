@@ -1976,8 +1976,7 @@ def __decimal_parse(str raw) -> Decimal:
 
 def __dec_parse(str raw, int64 min_exp) -> Decimal:
     # Python whitespace is recognized only at the original input boundary.
-    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
-    str s = raw.strip(whitespace).replace(\"_\", \"\")
+    str s = __strip_numeric_whitespace(raw).replace(\"_\", \"\")
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"decimal: empty string\")
@@ -2037,6 +2036,8 @@ def __dec_parse(str raw, int64 min_exp) -> Decimal:
             if expv > (0 - min_exp + frac) // 10:
                 raise ValueError(\"decimal: input exponent outside the supported range\")
             expv = expv * 10 + int(c)
+            if expv > 10000:
+                raise ValueError(\"fractions: decimal exponent exceeds 10000\")
             edig = True
             k = k + 1
         if not edig:
@@ -2286,15 +2287,10 @@ def __dec_to_str(Decimal d, bool engineering=False) -> str:
     return sign + body
 
 
-# Fraction — exact rational arithmetic (#982, epic #966). A reference struct
-# over the arbitrary-precision `bigint`: value = num / den, ALWAYS stored in
-# lowest terms with a normalized sign (den > 0; zero is 0/1). Built by the
-# `fractions` module (`fractions.Fraction(num, den)` / `Fraction(int)` /
-# `Fraction(str)` such as \"3/4\" or \"0.25\"), never lossily from a float literal.
-# `+ - * /` are exact; division by a zero fraction raises `ValueError`. Pure
-# prelude Zap over `bigint` — no runtime C. Operators are Fraction-on-Fraction:
-# Zap performs no implicit int -> Fraction promotion (a documented divergence
-# from Python, matching `Decimal`), so mix with an int via `Fraction(k)`.
+# Exact immutable rational over bigint, normalized to a positive denominator.
+# Construction and explicit conversions use the fractions seam. Mixed rational
+# operators require explicit construction of the other operand. Integral powers
+# use a bigint exponent. See decisions/stdlib/1838-fractions-parity.md.
 struct Fraction:
     bigint num
     bigint den
@@ -2312,8 +2308,29 @@ struct Fraction:
         return __frac_make(self.num * other.num, self.den * other.den)
 
     def __truediv__(self, Fraction other) -> Fraction:
-        # a/b / c/d = a*d / b*c; a zero divisor drives den to 0 -> ValueError.
+        # a/b / c/d = a*d / b*c; a zero divisor drives den to 0.
         return __frac_make(self.num * other.den, self.den * other.num)
+
+    def __pos__(self) -> Fraction:
+        return self
+
+    def __abs__(self) -> Fraction:
+        return __frac_abs(self)
+
+    def __pow__(self, bigint exponent) -> Fraction:
+        if exponent < bigint(0):
+            return __frac_make(self.den ** -exponent, self.num ** -exponent)
+        return Fraction(num=self.num ** exponent, den=self.den ** exponent)
+
+    def __floordiv__(self, Fraction other) -> bigint:
+        return (self.num * other.den) // (self.den * other.num)
+
+    def __mod__(self, Fraction other) -> Fraction:
+        return self.__divmod__(other)[1]
+
+    def __divmod__(self, Fraction other) -> (bigint, Fraction):
+        bigint quotient = self // other
+        return (quotient, self - __fraction_from_int(quotient) * other)
 
     def __cmp__(self, Fraction other) -> int64:
         # den > 0 for both, so cross-multiplication preserves the sign.
@@ -2330,29 +2347,114 @@ struct Fraction:
         # is value equality.
         return self.num == other.num and self.den == other.den
 
+    def __bool__(self) -> bool:
+        return self.num != bigint(0)
+
+    def __hash__(self) -> int64:
+        # Canonical components give every equal Fraction the same text and hash.
+        return self.__str__().__hash__()
+
     def numerator(self) -> bigint:
         return self.num
 
     def denominator(self) -> bigint:
         return self.den
 
-    def to_float(self) -> float64:
-        return float(self.num) / float(self.den)
+    def as_integer_ratio(self) -> (bigint, bigint):
+        return (self.num, self.den)
 
-    def limit_denominator(self, int64 max_denominator=1000000) -> Fraction:
-        # Closest fraction to self with denominator at most `max_denominator`,
-        # via the continued-fraction convergents (CPython's algorithm). Work on
-        # the magnitude so `//` only ever sees non-negative operands, then
-        # reapply the sign.
-        if max_denominator < 1:
-            raise ValueError(\"fractions: max_denominator must be at least 1\")
-        bigint maxd = bigint(max_denominator)
-        if self.den <= maxd:
-            return self
-        bool neg = self.num < bigint(0)
+    def is_integer(self) -> bool:
+        return self.den == bigint(1)
+
+    def real(self) -> Fraction:
+        return self
+
+    def imag(self) -> bigint:
+        return bigint(0)
+
+    def conjugate(self) -> Fraction:
+        return self
+
+    def __floor__(self) -> bigint:
+        return self.num // self.den
+
+    def __ceil__(self) -> bigint:
+        return -((-self.num) // self.den)
+
+    def to_bigint(self) -> bigint:
+        if self.num < bigint(0):
+            return self.__ceil__()
+        return self.__floor__()
+
+    def __round__(self) -> bigint:
+        return __frac_round_ratio(self.num, self.den)
+
+    def __round_places(self, bigint ndigits) -> Fraction:
+        if ndigits < bigint(-10000) or ndigits > bigint(10000):
+            raise ValueError(\"fractions: round places must be in [-10000, 10000]\")
+        int64 places = int(ndigits)
+        if places >= 0:
+            bigint scale = __frac_pow10(places)
+            return __frac_make(__frac_round_ratio(self.num * scale, self.den), scale)
+        bigint unit = __frac_pow10(-places)
+        return __fraction_from_int(__frac_round_ratio(self.num, self.den * unit) * unit)
+
+    def __fixed_text(self, int64 places) -> str:
+        bigint q = __frac_round_ratio(self.num * __frac_pow10(places), self.den)
+        str coeff = str(q)
+        if q == bigint(0) and self.num < bigint(0):
+            coeff = \"-0\"
+        return coeff + \"e-\" + str(places)
+
+    def __float__(self) -> float64:
+        return self.to_float()
+
+    def to_float(self) -> float64:
+        # Locate the exponent of the exact quotient. Clamp to the normal
+        # exponent floor so subnormals use the fixed quantum 2**-1074.
+        if self.num == bigint(0):
+            return 0.0
         bigint n = self.num
-        if neg:
-            n = bigint(0) - n
+        bool negative = n < bigint(0)
+        if negative:
+            n = -n
+        if n >= self.den * __frac_pow2(1024):
+            raise OverflowError(\"fractions: quotient exceeds float64 range\")
+        int64 low = -1022
+        int64 high = 1024
+        while high - low > 1:
+            int64 mid = (low + high) // 2
+            bool at_least = False
+            if mid < 0:
+                at_least = n * __frac_pow2(-mid) >= self.den
+            else:
+                at_least = n >= self.den * __frac_pow2(mid)
+            if at_least:
+                low = mid
+            else:
+                high = mid
+        int64 shift = 52 - low
+        bigint d = self.den
+        if shift >= 0:
+            n = n * __frac_pow2(shift)
+        else:
+            d = d * __frac_pow2(-shift)
+        bigint significand = __frac_round_ratio(n, d)
+        if low == 1023 and significand == bigint(9007199254740992):
+            raise OverflowError(\"fractions: rounded quotient exceeds float64 range\")
+        float64 rounded = math.ldexp(float(significand), -shift)
+        if negative:
+            return -rounded
+        return rounded
+
+    def limit_denominator(self, bigint max_denominator=1000000) -> Fraction:
+        # Use signed floor quotients so a half-way tie between integers
+        # selects the smaller integer, including on the negative side.
+        if max_denominator < bigint(1):
+            raise ValueError(\"fractions: max_denominator must be at least 1\")
+        if self.den <= max_denominator:
+            return self
+        bigint n = self.num
         bigint d = self.den
         bigint p0 = bigint(0)
         bigint q0 = bigint(1)
@@ -2361,7 +2463,7 @@ struct Fraction:
         while True:
             bigint a = n // d
             bigint q2 = q0 + a * q1
-            if q2 > maxd:
+            if q2 > max_denominator:
                 break
             bigint np1 = p0 + a * p1
             p0 = p1
@@ -2372,20 +2474,14 @@ struct Fraction:
             bigint nd = n - a * d
             n = nn
             d = nd
-        bigint k = (maxd - q0) // q1
+        bigint k = (max_denominator - q0) // q1
         Fraction bound1 = __frac_make(p0 + k * p1, q0 + k * q1)
         Fraction bound2 = __frac_make(p1, q1)
-        Fraction target = self
-        if neg:
-            target = Fraction(num=bigint(0) - self.num, den=self.den)
-        Fraction diff1 = __frac_abs(bound1.__sub__(target))
-        Fraction diff2 = __frac_abs(bound2.__sub__(target))
-        Fraction chosen = bound1
-        if diff2.__cmp__(diff1) <= 0:
-            chosen = bound2
-        if neg:
-            return Fraction(num=bigint(0) - chosen.num, den=chosen.den)
-        return chosen
+        Fraction diff1 = __frac_abs(bound1 - self)
+        Fraction diff2 = __frac_abs(bound2 - self)
+        if diff2 <= diff1:
+            return bound2
+        return bound1
 
     def __str__(self) -> str:
         if self.den == bigint(1):
@@ -2413,21 +2509,29 @@ def __frac_abs(Fraction f) -> Fraction:
     return f
 
 
+def __frac_pow2(int64 k) -> bigint:
+    return bigint(2) ** bigint(k)
+
+
+def __frac_round_ratio(bigint n, bigint d) -> bigint:
+    # Round to the nearest integer. A positive denominator means floor
+    # division leaves a positive remainder even for a negative numerator.
+    bigint q = n // d
+    bigint twice = bigint(2) * (n - q * d)
+    if twice > d or (twice == d and q % bigint(2) != bigint(0)):
+        return q + bigint(1)
+    return q
+
+
 def __frac_pow10(int64 k) -> bigint:
-    bigint r = bigint(1)
-    bigint ten = bigint(10)
-    int64 i = 0
-    while i < k:
-        r = r * ten
-        i = i + 1
-    return r
+    return bigint(10) ** bigint(k)
 
 
 def __frac_make(bigint n, bigint d) -> Fraction:
     # Normalize to lowest terms with den > 0, zero as 0/1. A zero denominator
-    # raises (throwing lowering -> catchable ValueError).
+    # raises a catchable arithmetic error.
     if d == bigint(0):
-        raise ValueError(\"fractions: denominator must not be zero\")
+        raise ZeroDivisionError(\"fractions: denominator must not be zero\")
     bigint num = n
     bigint den = d
     if den < bigint(0):
@@ -2442,12 +2546,35 @@ def __frac_make(bigint n, bigint d) -> Fraction:
     return Fraction(num=num // g, den=den // g)
 
 
-def __fraction_from_int(int64 i) -> Fraction:
-    return Fraction(num=bigint(i), den=bigint(1))
+def __fraction_from_int(bigint i) -> Fraction:
+    return Fraction(num=i, den=bigint(1))
 
 
-def __fraction_from_pair(int64 n, int64 d) -> Fraction:
-    return __frac_make(bigint(n), bigint(d))
+def __fraction_from_decimal(Decimal dec) -> Fraction:
+    auto n, d = dec.as_integer_ratio()
+    return __frac_make(n, d)
+
+
+def __fraction_from_float(float64 value) -> Fraction:
+    if math.isnan(value):
+        raise ValueError(\"fractions: cannot convert NaN to Fraction\")
+    if math.isinf(value):
+        raise OverflowError(\"fractions: cannot convert infinity to Fraction\")
+    if value == 0.0:
+        return __fraction_from_int(bigint(0))
+    auto mantissa, exponent = math.frexp(value)
+    # Move the exact binary64 significand into an integer. The correction
+    # accounts for the same power of two on the other side of the ratio.
+    bigint numerator = bigint(math.ldexp(mantissa, 53))
+    int64 shift = exponent - 53
+    if shift >= 0:
+        return __fraction_from_int(numerator * __frac_pow2(shift))
+    return __frac_make(numerator, __frac_pow2(-shift))
+
+
+def __strip_numeric_whitespace(str raw) -> str:
+    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
+    return raw.strip(whitespace)
 
 
 def __frac_parse_int(str s) -> bigint:
@@ -2531,6 +2658,8 @@ def __frac_parse_decimal(str s) -> Fraction:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
+    if frac > expv + 10000:
+        raise ValueError(\"fractions: decimal scale exceeds 10000\")
     int64 e = expv - frac
     if e >= 0:
         return __frac_make(coeff * __frac_pow10(e), bigint(1))
@@ -2538,19 +2667,18 @@ def __frac_parse_decimal(str s) -> Fraction:
 
 
 def __fraction_parse(str raw) -> Fraction:
-    # Strip surrounding ASCII whitespace.
-    int64 n0 = len(raw)
-    int64 i = 0
-    while i < n0 and (raw[i:i + 1] == \" \" or raw[i:i + 1] == \"\\t\"):
-        i = i + 1
-    int64 j = n0
-    while j > i and (raw[j - 1:j] == \" \" or raw[j - 1:j] == \"\\t\"):
-        j = j - 1
-    str s = raw[i:j]
+    str s = __strip_numeric_whitespace(raw)
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"fractions: empty string\")
-    # A ratio `num/den` (both plain signed integers), or a decimal literal.
+    # A separator is legal only between two digits, in every component.
+    for i in range(m):
+        if s[i:i + 1] == \"_\":
+            if i == 0 or i + 1 == m or not s[i - 1:i].isdigit() or not s[i + 1:i + 2].isdigit():
+                raise ValueError(\"fractions: underscore must separate digits\")
+    s = s.replace(\"_\", \"\")
+    m = len(s)
+    # A ratio `num/den` or a decimal literal.
     int64 slash = 0 - 1
     int64 p = 0
     while p < m:
@@ -2559,12 +2687,12 @@ def __fraction_parse(str raw) -> Fraction:
             break
         p = p + 1
     if slash >= 0:
-        str dens = s[slash + 1:m]
+        str dens = __strip_numeric_whitespace(s[slash + 1:m])
         # Like CPython: a sign is allowed only on the numerator; the
         # denominator of a `num/den` ratio is unsigned.
         if len(dens) > 0 and (dens[0:1] == \"+\" or dens[0:1] == \"-\"):
             raise ValueError(\"fractions: signed denominator in ratio literal\")
-        bigint pn = __frac_parse_int(s[0:slash])
+        bigint pn = __frac_parse_int(__strip_numeric_whitespace(s[0:slash]))
         bigint pd = __frac_parse_int(dens)
         return __frac_make(pn, pd)
     return __frac_parse_decimal(s)

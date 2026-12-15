@@ -257,6 +257,14 @@ Both use libmpdec's 64-bit configuration. The 32-bit WASM runtime has a separate
 porting item. [WASM target decision](../decisions/runtime/200-wasm-target-subset.md).
 [Vendored libmpdec](../third_party/mpdecimal/README.md).
 
+Fraction normalization, arithmetic, and binary64 rounding use the bigint
+runtime through prelude methods. The seam binds named constructors and
+conversions. Fixed-point formatting passes a coefficient rounded by exact
+integer division to the shared Decimal formatter. Collection ordering uses
+the element's validated comparison method, and the checker reserves the
+raw field constructor for compiler-injected code.
+[Fraction compatibility decision](../decisions/stdlib/1838-fractions-parity.md).
+
 The random seam selects its Python-style or NumPy signature before binding
 keywords. Its nominal handles carry GC-owned, pointer-free runtime state.
 `runtime/random_python.inc.c` implements xoshiro256** and OS-backed draws,

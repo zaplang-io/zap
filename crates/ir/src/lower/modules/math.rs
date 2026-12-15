@@ -215,6 +215,17 @@ fn unary_or_array(
         .first()
         .ok_or_else(|| err(format!("math.{method} missing its argument")))?;
     let (v, t) = lowerer.expr(&arg.value)?;
+    if let Some(sid) = lowerer.fraction_receiver(t) {
+        let exact = match method {
+            "floor" => Some("__floor__"),
+            "ceil" => Some("__ceil__"),
+            "trunc" => Some("to_bigint"),
+            _ => None,
+        };
+        if let Some(dunder) = exact {
+            return lowerer.call_dunder(sid, dunder, vec![(v, t)]);
+        }
+    }
     if let Ty::Array(dt, ndim) = t {
         let op = array_op.ok_or_else(|| {
             err(format!(

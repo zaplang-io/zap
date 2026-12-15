@@ -1191,6 +1191,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // prelude-struct methods (kwargs via method_param_info, I#481), not seam
     // functions, so they carry no rows here.
     ("fractions", "Fraction", &["numerator", "denominator"]),
+    ("fractions", "from_float", &["f"]),
+    ("fractions", "from_decimal", &["dec"]),
     // ---- net (ticket #104): plaintext TCP over opaque socket handles ----
     // The two bounded dials use `deadline_ns` for the absolute monotonic-ns
     // budget (#1158, settling the name #559/#1138 reserved).
@@ -1613,6 +1615,7 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("fractions", "Fraction", "numerator", SeamDefault::Int("0")),
     // hmac.new(key, msg=None, digestmod) (#1947): `msg` is an interior optional,
     // so `hmac.new(key, digestmod="sha256")` fills it with an empty initial
     // message (equivalent to Python's msg=None — no bytes fed at construction).

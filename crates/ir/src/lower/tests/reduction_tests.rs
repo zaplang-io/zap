@@ -172,3 +172,25 @@ fn positional_arg_to_a_reduction_is_rejected() {
 fn unknown_keyword_to_a_reduction_is_rejected() {
     lower_fails("def main():\n    auto a = array[i64]([1, 2])\n    print(a.sum(dim=0))\n");
 }
+
+#[test]
+fn ordered_collections_reject_mismatched_comparator_abis() {
+    for signature in [
+        "def __cmp__(self, int64 other) -> int64:\n        return 0",
+        "def __cmp__(self, Item other, int64 extra) -> int64:\n        return 0",
+        "def __cmp__(self, Item other) -> bool:\n        return True",
+    ] {
+        for use_order in [
+            "sorted(xs)",
+            "xs.sort()",
+            "min(xs)",
+            "max(xs[0], xs[1])",
+            "heap[Item](xs)",
+            "bisect.bisect_left(xs, xs[0])",
+        ] {
+            lower_fails(&format!(
+                "import bisect\nstruct Item:\n    int64 v\n\n    {signature}\n\ndef main():\n    list[Item] xs = [Item(1), Item(2)]\n    {use_order}\n"
+            ));
+        }
+    }
+}
