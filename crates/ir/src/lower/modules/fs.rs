@@ -164,6 +164,54 @@ fn lower_open_reader(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Ty
 /// create is the throwing/validating call (a bad `dir`, no permission, etc.
 /// raises a catchable error); the two getters then read the handle's fd and path
 /// back into an `(int64, str)` tuple (the scandir/walk handle pattern, #1032).
+/// Emit a `str` constant value (a pointer word).
+fn str_const(lowerer: &mut FnLower, bytes: &[u8]) -> Value {
+    let d = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::StrConst {
+        dest: d,
+        bytes: bytes.to_vec(),
+    });
+    d
+}
+
+/// `fs.read_file(path, *, encoding="utf-8", errors="strict", newline=None)` -> str
+/// (#2433), routed through the shared io text decode path `zap_fs_read_text`.
+///
+/// The seam binder reorders keyword arguments and fills *interior* holes, but it
+/// deliberately leaves *trailing* omitted optionals absent (see
+/// `reorder_seam_args`). `zap_fs_read_text` is a fixed 4-arg runtime function, so
+/// `fs.read_file(path)` / `read_file(path, encoding=…)` would otherwise reach
+/// codegen under-supplied and produce an invalid LLVM module ("Incorrect number
+/// of arguments"). Pad the trailing `encoding`/`errors`/`newline` with their
+/// string defaults here; the `newline` sentinel stands for Python's
+/// `newline=None` (universal translation). The call can raise (open failure,
+/// decode fault), so it is throwing.
+fn lower_read_file(lowerer: &mut FnLower, a: Vec<Value>) -> Result<(Value, Ty), LowerError> {
+    let path = a
+        .first()
+        .copied()
+        .ok_or_else(|| err("fs.read_file expects a path argument"))?;
+    let encoding = a
+        .get(1)
+        .copied()
+        .unwrap_or_else(|| str_const(lowerer, b"utf-8"));
+    let errors = a
+        .get(2)
+        .copied()
+        .unwrap_or_else(|| str_const(lowerer, b"strict"));
+    let newline = a
+        .get(3)
+        .copied()
+        .unwrap_or_else(|| str_const(lowerer, b"__zap_newline_default__"));
+    let dest = lowerer.new_value(Ty::Ptr);
+    lowerer.throwing_call(
+        Some(dest),
+        "zap_fs_read_text",
+        vec![path, encoding, errors, newline],
+    );
+    Ok((dest, Ty::Ptr))
+}
+
 fn lower_mkstemp(lowerer: &mut FnLower, a: Vec<Value>) -> (Value, Ty) {
     let prefix = match a.first().copied() {
         Some(v) => v,
@@ -588,9 +636,9 @@ fn lower(
     }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        // #2433: the binder fills encoding/errors/newline, so `a` is the 4-arg
-        // (path, encoding, errors, newline) list routed to the shared decode path.
-        "read_file" => call_ret(lowerer, "zap_fs_read_text", a, Ty::Ptr, true),
+        // #2433: the binder fills only interior holes, so pad the trailing
+        // encoding/errors/newline defaults to the fixed 4-arg runtime signature.
+        "read_file" => lower_read_file(lowerer, a)?,
         // #2033: write_file/write_bytes/append now return the byte count (int64).
         "write_file" => call_ret(lowerer, "zap_fs_write_file", a, Ty::I64, true),
         "exists" => call_bool(lowerer, "zap_fs_exists", a),
