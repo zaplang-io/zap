@@ -26,8 +26,6 @@
  * runtime convention (ticket #22).
  * ========================================================================== */
 
-#include "deque.inc.c"
-
 /* ---- oset: insertion-ordered set = list (order) + set (membership) -------
  * Generic over any `Hashable` element (#983): i64 or pointer/string (floats are
  * not Hashable, as for `set`). `kind` selects the backing set/list entry points;

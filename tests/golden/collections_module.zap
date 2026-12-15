@@ -146,6 +146,7 @@ def main():
     exercise_mapping_protocol()
     exercise_chain_map()
     exercise_multisets()
+    exercise_review_followups()
 
 struct IndexAccess:
     list[str] trace
@@ -327,7 +328,7 @@ def exercise_mapping_protocol():
         pass
 
     dict[str, int64] base = {"a": 11}
-    collections.defaultdict[str, int64] d = collections.defaultdict(zero, base=base)
+    collections.defaultdict[str, int64] d = collections.defaultdict(zero, base)
     base["a"] = 99
     assert list(d) == ["a"]
     assert d.get("a").unwrap_or(-1) == 11
@@ -431,3 +432,206 @@ def exercise_multisets():
     assert alias == a and not "a" in alias
     a -= b
     assert alias == a and not "c" in alias
+
+# --- #1753 review follow-ups -------------------------------------------------
+
+struct Tally:
+    list[str] trace
+    dict[str, int64] counts
+
+    def __getitem__(self, str key) -> int64:
+        self.trace.append("get")
+        return self.counts.get(key, 0)
+
+    def __setitem__(self, str key, int64 value):
+        self.trace.append("set")
+        self.counts[key] = value
+
+struct FactoryLog:
+    int64 calls
+
+FactoryLog factory_log = FactoryLog(calls=0)
+
+def counted_zero() -> int64:
+    factory_log.calls += 1
+    return 0
+
+def exercise_augmented_index_factory_and_builtins():
+    # The factory runs exactly once for a missing key, never for a present one.
+    collections.defaultdict[str, int64] d = collections.defaultdict(counted_zero)
+    d["a"] += 1
+    assert factory_log.calls == 1 and d["a"] == 1
+    d["a"] += 5
+    assert factory_log.calls == 1 and d["a"] == 6
+    d["b"] -= 2
+    assert factory_log.calls == 2 and d["b"] == -2
+    # A struct receiver reads once and writes once per `+=`.
+    Tally t = Tally(trace=[], counts={})
+    t["k"] += 3
+    t["k"] *= 2
+    assert t.trace == ["get", "set", "get", "set"] and t.counts["k"] == 6
+    # Built-in containers keep their own paths (no dunder detour).
+    dict[str, int64] plain = {"a": 1}
+    plain["a"] += 1
+    plain["a"] <<= 2
+    list[int64] xs = [1, 2, 3]
+    xs[0] += 10
+    xs[-1] *= 3
+    assert plain["a"] == 8 and xs == [11, 2, 9]
+    # Nested receivers: the base expression is evaluated once.
+    collections.defaultdict[str, collections.Counter[str]] nested = collections.defaultdict(
+        make_counter,
+    )
+    nested["x"]["y"] += 2
+    nested["x"]["y"] += 3
+    assert nested["x"]["y"] == 5 and len(nested) == 1
+
+struct Opaque:
+    int64 v
+
+def make_opaque() -> Opaque:
+    return Opaque(v=7)
+
+def exercise_mappings_of_opaque_values():
+    # A value type without `__eq__` still instantiates every mapping: their
+    # equality is expanded only where `==` is used.
+    collections.OrderedDict[str, Opaque] o = collections.OrderedDict()
+    o["a"] = Opaque(v=1)
+    o["b"] = Opaque(v=2)
+    assert o.popitem()[1].v == 2
+    collections.defaultdict[str, Opaque] d = collections.defaultdict(make_opaque)
+    assert d["new"].v == 7
+    dict[str, Opaque] base = {"x": Opaque(v=3)}
+    auto chain = collections.ChainMap(base)
+    assert chain["x"].v == 3 and len(chain.values()) == 1
+
+def exercise_mapping_equality():
+    collections.OrderedDict[str, int64] ab = collections.OrderedDict(
+        [("a", 1), ("b", 2)],
+    )
+    collections.OrderedDict[str, int64] ba = collections.OrderedDict(
+        [("b", 2), ("a", 1)],
+    )
+    assert ab == ab.copy() and ab != ba
+    ba.move_to_end("b")
+    assert ab == ba
+    ba["b"] = 3
+    assert ab != ba
+    collections.defaultdict[str, int64] d1 = collections.defaultdict(zero)
+    collections.defaultdict[str, int64] d2 = collections.defaultdict(zero)
+    assert d1 == d2
+    d1["a"] = 1
+    d2["b"] = 0
+    assert d1 != d2
+    d2["a"] = 1
+    del d2["b"]
+    assert d1 == d2
+    dict[str, int64] front = {"a": 1}
+    dict[str, int64] back = {"a": 9, "b": 2}
+    auto layered = collections.ChainMap(front, back)
+    auto flat = collections.ChainMap({"a": 1, "b": 2})
+    assert layered == flat
+    front["b"] = 5
+    assert layered != flat
+
+def exercise_counter_from_mappings():
+    collections.OrderedDict[str, int64] o = collections.OrderedDict(
+        [("a", 5), ("b", -1)],
+    )
+    collections.defaultdict[str, int64] d = collections.defaultdict(zero)
+    d["a"] = 2
+    dict[str, int64] front = {"c": 4}
+    dict[str, int64] back = {"c": 100, "a": 1}
+    auto chain = collections.ChainMap(front, back)
+    collections.Counter[str] c = collections.Counter()
+    c.update(o)
+    assert c["a"] == 5 and c["b"] == -1
+    c.update(d)
+    assert c["a"] == 7
+    c.update(chain)
+    assert c["a"] == 8 and c["c"] == 4
+    c.subtract(o)
+    assert c["a"] == 3 and c["b"] == 0
+    c.update()
+    c.subtract()
+    assert c["a"] == 3 and len(c) == 3
+    auto copied = c.copy()
+    assert copied == c
+    assert len(c.most_common(None)) == 3 and len(c.most_common()) == 3
+    assert c.most_common(1)[0] == ("c", 4)
+    assert len(c.most_common(0)) == 0 and len(c.most_common(-5)) == 0
+
+def exercise_chain_map_surface():
+    dict[str, int64] front = {"a": 1}
+    dict[str, int64] back = {"a": 10, "b": 2}
+    auto chain = collections.ChainMap(front, back)
+    assert sorted(chain.values()) == [1, 2]
+    assert repr(collections.ChainMap(front)) == "ChainMap({'a': 1})"
+    assert chain.setdefault("a", 99) == 1 and chain.setdefault("b", 99) == 2
+    assert chain.setdefault("c", 3) == 3 and front["c"] == 3 and not "c" in back
+    chain.update({"d": 4, "a": 5})
+    assert front["d"] == 4 and front["a"] == 5 and back["a"] == 10
+    assert chain.pop("d") == 4 and not "d" in front
+    try:
+        chain.pop("b")
+        assert False
+    except KeyError:
+        pass
+    auto copy = chain.copy()
+    copy["fresh"] = 1
+    assert not "fresh" in front and not "fresh" in chain
+    back["shared"] = 6
+    assert copy["shared"] == 6
+    auto popped = chain.popitem()
+    assert not popped[0] in front
+    chain.clear()
+    assert len(front) == 0 and chain["a"] == 10 and len(back) == 3
+    try:
+        chain.popitem()
+        assert False
+    except KeyError:
+        pass
+    # Each new_child() gets its own fresh first layer.
+    auto left = chain.new_child()
+    auto right = chain.new_child()
+    left["only"] = 1
+    assert "only" in left and not "only" in right and not "only" in chain
+    auto explicit = chain.new_child(m={"m": 1})
+    assert explicit["m"] == 1 and explicit.parents["b"] == 2
+    collections.ChainMap[str, int64] blank = collections.ChainMap()
+    assert not blank and len(blank.maps) == 1
+
+struct Rank:
+    int64 v
+
+    def __lt__(self, Rank other) -> bool:
+        return self.v < other.v
+
+    def __le__(self, Rank other) -> bool:
+        return self.v <= other.v
+
+struct Store:
+    dict[str, int64] d
+
+    def get(self, str key) -> int64:
+        return self.d.get(key, 7)
+
+    def get_optional(self, str key) -> Optional[int64]:
+        return self.d.get(key)
+
+def exercise_reflection_and_user_get():
+    Rank low = Rank(v=1)
+    Rank high = Rank(v=2)
+    assert high > low and high >= low and low < high and low <= low
+    assert not low > high and not low >= high
+    Store s = Store(d={})
+    assert s.get("missing") == 7
+    assert s.get_optional("missing").is_none()
+
+def exercise_review_followups():
+    exercise_augmented_index_factory_and_builtins()
+    exercise_mappings_of_opaque_values()
+    exercise_mapping_equality()
+    exercise_counter_from_mappings()
+    exercise_chain_map_surface()
+    exercise_reflection_and_user_get()

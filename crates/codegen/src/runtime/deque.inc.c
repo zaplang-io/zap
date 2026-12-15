@@ -310,9 +310,14 @@ void *zap_deque_repeat(void *dp, int64_t count) {
     ZapDeque *out = zap_deque_empty_like(d);
     if (d->len == 0 || count <= 0) return out;
     if (d->maxlen >= 0) {
+        /* Only the last `maxlen` items survive: ceil(maxlen / len) copies of a
+         * period-`len` sequence leave exactly the same tail as any more. */
         int64_t whole = d->maxlen / d->len + (d->maxlen % d->len != 0);
         if (count > whole) count = whole;
-    } else if (count > (INT64_MAX / (int64_t)sizeof(int64_t)) / d->len) {
+    }
+    /* A huge bound (or none) cannot cap the work: refuse a result that could
+     * never be allocated instead of looping until the allocator gives up. */
+    if (count > (INT64_MAX / (int64_t)sizeof(int64_t)) / d->len) {
         const char message[] = "repeated deque is too large";
         zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(message, sizeof(message) - 1));
     }
@@ -320,4 +325,16 @@ void *zap_deque_repeat(void *dp, int64_t count) {
         zap_deque_append_ring(out, d);
     }
     return out;
+}
+
+/* `q *= n` (#1753): repeat IN PLACE, as CPython's `deque.__imul__` does, so
+ * every alias of `q` sees the result. Builds the repetition (same bound and
+ * MemoryError guard as `*`) and then adopts its ring. */
+void zap_deque_imul(void *dp, int64_t count) {
+    ZapDeque *d = dp;
+    ZapDeque *out = zap_deque_repeat(d, count);
+    d->data = out->data;
+    d->cap = out->cap;
+    d->head = out->head;
+    d->len = out->len;
 }

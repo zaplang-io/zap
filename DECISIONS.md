@@ -797,12 +797,6 @@ __xor__ __lshift__ __rshift__`), unary (`__neg__ __pos__ __invert__`), equality
 `__len__`), truthiness (`__bool__`), **call** (`__call__`), and repr (`__str__
 __repr__`). Iteration (`__iter__`) is out of scope here — it is issue #53.
 
-A struct can also define `__lt__`, `__le__`, `__gt__` and `__ge__` for
-a partial order. An applicable rich comparison takes precedence over
-`__cmp__`. Truthiness falls back to `__len__` after `__bool__`.
-For `x[k] OP= y`, evaluation calls both index dunders and evaluates `x`
-and `k` once. `del x[k]` calls `__delitem__` on user structs.
-
 **Derivation:** `!=` derives from `__eq__`; the four relational operators
 (`< <= > >=`) derive from `__cmp__`. Augmented assignment (`+=`, …) desugars
 from the binary operator by default.
@@ -10519,9 +10513,6 @@ Relates to D-0030 (slicing), D-0201 (the coverage gate that demanded this), epic
 #967, and #469/#374.
 
 ## D-0208 — re-skin `deque`/`oset`/`bisect` as capability-bounded generic collections (#983)
-
-The [collections parity decision for #1753](decisions/stdlib/1753-collections-parity.md)
-extends the deque API and element model described in this historical entry.
 
 **Status:** Locked (ratified by the user 2026-11-16). Epic #967 (language gaps),
 Discussion #965. Extends [[D-0139]] (the capability/bounds model for collection

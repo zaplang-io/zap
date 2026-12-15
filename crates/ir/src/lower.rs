@@ -1247,6 +1247,23 @@ pub struct SourceLoc<'a> {
     pub src: &'a str,
 }
 
+/// A lowering error's message, prefixed with `file:line:col` when both the
+/// error's span and the source are known (#1753). The build path reports
+/// lowering failures as one joined string, so the location is folded into the
+/// text rather than rendered with a caret.
+pub fn located_lower_message(e: &LowerError, loc: Option<SourceLoc>) -> String {
+    match (e.span, loc) {
+        (Some(span), Some(loc)) => {
+            let start = (span.start as usize).min(loc.src.len());
+            let before = loc.src.get(..start).unwrap_or("");
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+            format!("{}:{line}:{col}: {}", loc.file, e.message)
+        }
+        _ => e.message.clone(),
+    }
+}
+
 /// Owned per-module location context stored in [`StructCtx`]: the entry file
 /// name plus a line index over its source, so a span's 1-based line is an
 /// `O(log lines)` lookup rather than a rescan at every deref site.
@@ -4027,6 +4044,7 @@ fn err(m: impl Into<String>) -> LowerError {
         code: zapc_diag::ErrorCode::ZAP6001,
         message: m.into(),
         derive: None,
+        span: None,
     }
 }
 
@@ -4095,6 +4113,7 @@ fn err_code(code: zapc_diag::ErrorCode, m: impl Into<String>) -> LowerError {
         code,
         message: m.into(),
         derive: None,
+        span: None,
     }
 }
 
@@ -14153,6 +14172,7 @@ impl<'a> FnLower<'a> {
             }
             let name = if name == "get"
                 && args.len() == 1
+                && self.is_collection_mapping(sid)
                 && self
                     .sigs
                     .contains_key(&format!("{}__get_optional", self.ctx.names[sid as usize]))
@@ -15271,17 +15291,64 @@ impl<'a> FnLower<'a> {
         if (specialized || self.specialized_results.contains(&v))
             && !self.specialized_arg_compatible(vt, target)
         {
+            // Name both sides in source spelling and point at the expression
+            // (#1753): the receiver's type arguments were substituted by
+            // monomorphization, so this is where the mismatch first becomes
+            // visible, and the user must see which argument/result is wrong.
+            let span = expr_span(e);
+            let found = self
+                .ctx
+                .types
+                .type_at(span)
+                .filter(|t| !matches!(t, crate::mono::SemaTy::Unknown))
+                .map(|t| t.display())
+                .unwrap_or_else(|| self.source_ty_name(&vt));
             return Err(LowerError {
                 code: mismatch_code,
                 message: format!(
-                    "value has type `{}`, expected `{}`",
-                    self.render_ty(&vt),
-                    self.render_ty(&target),
+                    "value of type `{found}` does not match the specialized type `{}`",
+                    self.source_ty_name(&target),
                 ),
                 derive: None,
+                span: Some(span),
             });
         }
         Ok(self.coerce(v, vt, target))
+    }
+
+    /// A lowering type in its source spelling, for diagnostics that a user
+    /// reads (#1753). A monomorphized struct `Box$str` renders as `Box[str]`; an
+    /// element kind renders through its read-back type.
+    fn source_ty_name(&self, t: &Ty) -> String {
+        let elem = |s: &Self, e: Elem| s.source_ty_name(&s.elem_read_ty(e));
+        match *t {
+            Ty::I1 => "bool".into(),
+            Ty::I8 => "int8".into(),
+            Ty::I16 => "int16".into(),
+            Ty::I32 => "int32".into(),
+            Ty::I64 => "int64".into(),
+            Ty::U8 => "uint8".into(),
+            Ty::U16 => "uint16".into(),
+            Ty::U32 => "uint32".into(),
+            Ty::U64 => "uint64".into(),
+            Ty::F32 => "float32".into(),
+            Ty::F64 => "float64".into(),
+            Ty::Ptr => "str".into(),
+            Ty::List(e) => format!("list[{}]", elem(self, e)),
+            Ty::Set(e) => format!("set[{}]", elem(self, e)),
+            Ty::Deque(e) => format!("deque[{}]", elem(self, e)),
+            Ty::Heap(e) => format!("heap[{}]", elem(self, e)),
+            Ty::OSet(e) => format!("oset[{}]", elem(self, e)),
+            Ty::Dict(k, v) => format!("dict[{}, {}]", elem(self, k), elem(self, v)),
+            Ty::Struct(sid) => match self.ctx.names.get(sid as usize) {
+                Some(name) => match name.split_once('$') {
+                    Some((base, args)) => format!("{base}[{}]", args.replace('$', ", ")),
+                    None => name.clone(),
+                },
+                None => self.render_ty(t),
+            },
+            _ => self.render_ty(t),
+        }
     }
 
     /// Reject coercing a **function value with a known signature** to a
@@ -15333,6 +15400,7 @@ impl<'a> FnLower<'a> {
                     self.render_ty(from)
                 ),
                 derive: None,
+                span: None,
             });
         };
         if *from_idx == to_idx {
@@ -15376,6 +15444,7 @@ impl<'a> FnLower<'a> {
             code,
             message,
             derive: None,
+            span: None,
         })
     }
 
@@ -21628,6 +21697,24 @@ impl<'a> FnLower<'a> {
                 _ => return Err(err("bytearray `+=` expects bytes, bytearray, or list[int]")),
             }
             return Ok((cur, Ty::ByteArray));
+        }
+        // `q += iterable` / `q *= n` mutate the deque IN PLACE (#1753, CPython's
+        // `deque.__iadd__` / `__imul__`): every alias of `q` sees the change,
+        // and the store-back rebinds the same object. `q += q` extends from a
+        // snapshot, so it doubles rather than looping.
+        if let Ty::Deque(elem) = ty {
+            match op {
+                AstBin::Add => {
+                    self.extend_deque(cur, elem, rhs, rt, false)?;
+                    return Ok((cur, ty));
+                }
+                AstBin::Mul if rt.int_width().is_some() => {
+                    let count = self.coerce_index(rhs, rt);
+                    self.throwing_call(None, "zap_deque_imul", vec![cur, count]);
+                    return Ok((cur, ty));
+                }
+                _ => {}
+            }
         }
         match (ty, inplace_op_dunder(op)) {
             (Ty::Struct(sid), Some(dunder))

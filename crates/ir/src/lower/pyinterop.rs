@@ -254,6 +254,7 @@ impl<'a> FnLower<'a> {
                         self.render_ty(&target),
                     ),
                     derive: None,
+                    span: None,
                 });
             }
             argvals.push(self.coerce(v, vt, target));

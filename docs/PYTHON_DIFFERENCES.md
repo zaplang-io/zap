@@ -689,17 +689,32 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   equal counts in `Counter.most_common`. OrderedDict preserves key order.
   ChainMap traverses layers from last to first and uses each layer's dictionary
   order. Mapping and deque iteration use snapshots.
-- Counter's constructor accepts an iterable of keys. Pass a mapping to
-  `update` or `subtract` to combine its counts. Iterating a Zap string yields
-  `char`, so `Counter("aba")` has `char` keys. `add(key, n)` and
-  `subtract(key, n)` also support single-key adjustments. The optional fallback
-  in `Counter.get` defaults to zero.
+- Counter's constructor accepts an iterable of keys. A mapping argument
+  (a dict, Counter, OrderedDict, defaultdict or ChainMap) is a compile error
+  rather than a tally of its keys; use `copy()`, or `update(mapping)` on an
+  empty Counter. `update` and `subtract` combine a mapping's values as counts,
+  and with no argument they do nothing. Iterating a Zap string yields `char`,
+  so `Counter("aba")` has `char` keys. `add(key, n)` and `subtract(key, n)`
+  also support single-key adjustments; `subtract(x)` with an `x` of the key
+  type is that single-key form. The optional default in `Counter.get` is zero.
+  `most_common(None)` and `most_common()` both return every entry.
 - The defaultdict factory has type `fn() -> V`. A missing-key subscript calls
   it. `get` and membership stay read-only. Its representation uses
   `<factory>` for the callable.
 - The one-argument `get(key)` on defaultdict, OrderedDict and ChainMap
-  returns `Optional[V]`. Deque's `maxlen` attribute is `Optional[int64]`.
+  returns `Optional[V]`. As with `dict.get`, the arguments of `get` are
+  positional-only, as are `defaultdict(factory, mapping)` and
+  `OrderedDict(pairs)`. Deque's `maxlen` attribute is `Optional[int64]`.
   `reversed` produces a list.
+- Equality compares two mappings of the same kind: OrderedDicts compare in
+  order, defaultdicts and ChainMaps compare their entries. A mapping does not
+  compare equal to a plain `dict`; compare `dict(mapping)` instead. Values
+  need `==` only when the mappings are compared.
+- `q += iterable` and `q *= n` change a deque in place, so aliases see the
+  result; `q + other` and `q * n` build new deques.
+- A struct's `<`, `<=`, `>` and `>=` use `__lt__`, `__le__`, `__gt__` and
+  `__ge__` when defined, reflecting onto the right operand's mirror method
+  (`a > b` calls `b.__lt__(a)`) as Python does, before `__cmp__`.
 - The tally type lives in `collections.Counter`. The lock-free integer
   counter lives in `concurrent.Counter`.
 

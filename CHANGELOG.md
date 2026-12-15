@@ -25,11 +25,6 @@ The initial pre-1.0 toolchain. Summarised by surface rather than listed
 commit-by-commit; the authoritative per-feature record is `DECISIONS.md`
 (D-0001…D-0079) and the design docs under `design/`.
 
-Collections compatibility (#1753) adds mapping operations, live ChainMap
-views, ordered endpoints, Counter multiset operations, and deque construction
-and mutation over list-compatible elements. Generic collection fixes preserve
-typed dict item iteration, nested factory values, truthiness and indexed updates.
-
 The `sys` parity updates (#1888) add argument forwarding, process and compiler
 attributes, shared buffered input, explicit flushing, and the optional and
 text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.

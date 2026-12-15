@@ -14853,6 +14853,9 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/url.inc.c"
 #include "runtime/bisect.inc.c"
 #include "runtime/collections.inc.c"
+/* deque ring buffer (#983, #1765): its own fragment, after the collections
+ * fragment that it previously lived in. */
+#include "runtime/deque.inc.c"
 /* The scheduler's spawn target is a process-lifetime diagnostic name. */
 static const char *zap_log_task_name(void) {
     M *worker = cur_m;

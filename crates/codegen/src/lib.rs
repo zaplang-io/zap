@@ -697,9 +697,11 @@ pub(crate) fn build_llvm_module<'ctx>(
 ) -> Result<(LlvmModule<'ctx>, TargetMachine), String> {
     let (zir_module, errs) = lower_module_opts_with_types_located(module, race, types, loc);
     if !errs.is_empty() {
+        // A located lowering error (#1753) names its `file:line:col`, so a build
+        // failure points at the offending argument instead of only the message.
         return Err(errs
             .iter()
-            .map(|e| e.message.clone())
+            .map(|e| zapc_ir::located_lower_message(e, loc))
             .collect::<Vec<_>>()
             .join("; "));
     }

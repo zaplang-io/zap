@@ -54,6 +54,7 @@ fn ct_lower_error(ce: CtError) -> LowerError {
             instantiation_span: None,
             frames: Vec::new(),
         })),
+        span: None,
     }
 }
 

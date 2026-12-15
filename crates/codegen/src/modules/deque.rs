@@ -64,4 +64,5 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_deque_copy", &[p.into()], Some(p.into()));
     cg.declare_rt("zap_deque_concat", &[p.into(), p.into()], Some(p.into()));
     cg.declare_rt("zap_deque_repeat", &[p.into(), i.into()], Some(p.into()));
+    cg.declare_rt("zap_deque_imul", &[p.into(), i.into()], None);
 }

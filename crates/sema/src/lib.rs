@@ -8268,6 +8268,10 @@ impl Checker {
                                 && self.bytearray_extend_operand_ok(&vt)
                             {
                                 Ty::ByteArray
+                            } else if let Some(r) =
+                                self.check_deque_aug_assign(*op, &tt, &vt, value)
+                            {
+                                r
                             } else {
                                 match self.check_struct_aug_assign(*op, &tt, &vt, *span) {
                                     Some(ty) => ty,
@@ -11715,6 +11719,14 @@ impl Checker {
                     return Some(Ty::Bool);
                 }
             }
+            // CPython reflects a rich comparison onto the right operand's mirror
+            // (`a > b` -> `b.__lt__(a)`, `a <= b` -> `b.__ge__(a)`) when the left
+            // has no applicable forward method (#1753).
+            if let Some(sig) = self.lookup_dunder(r, mirror_rich_order(rich_order)) {
+                if self.forward_accepts(&sig, l) {
+                    return Some(Ty::Bool);
+                }
+            }
         }
         // Equality / relational (D-0047). The result is always `bool`, but the
         // operator is reflected the same way as arithmetic (#1198): the left
@@ -11724,6 +11736,13 @@ impl Checker {
         // sign of `left <=> self`, so the four relationals derive identically to
         // the forward `__cmp__`. Reflected is a fallback: it only occupies paths
         // that errored before, so no resolving comparison changes meaning.
+        // OrderedDict / defaultdict / ChainMap equality (#1753) is expanded by
+        // lowering only where `==` is used, never as an eagerly-instantiated
+        // `__eq__` method — that would demand `==` of every value type, even
+        // one (a struct without `__eq__`) that is never compared.
+        if matches!(op, Eq | Ne) && l == r && is_lazy_eq_mapping_name(l) {
+            return Some(Ty::Bool);
+        }
         if matches!(op, Eq | Ne | Lt | Le | Gt | Ge) {
             let (fwd, rfl, iface) = if matches!(op, Eq | Ne) {
                 ("__eq__", "__req__", "Eq")
@@ -11934,6 +11953,36 @@ impl Checker {
     /// assignment calls `a.__iOP__(b)` and is typed from that dunder's return
     /// type; otherwise it derives from the binary operator exactly like `a OP b`
     /// (so a struct with only `__add__` still supports `+=`).
+    /// `q += iterable` extends a deque IN PLACE and `q *= n` repeats it in
+    /// place (#1753), as CPython's `deque.__iadd__` / `__imul__` do — so an
+    /// alias of `q` sees the change, and any iterable (not just a deque) is
+    /// accepted. `None` when the target is not a deque or the operator is not
+    /// one of these two, leaving the ordinary rules in charge.
+    fn check_deque_aug_assign(&mut self, op: BinOp, l: &Ty, r: &Ty, value: &Expr) -> Option<Ty> {
+        let Ty::Deque(elem) = l else {
+            return None;
+        };
+        match op {
+            BinOp::Add => {
+                let item = self.iter_element(r, expr_span(value));
+                if !self.coercible(&item, elem) {
+                    self.error(
+                        ErrorCode::ZAP4021,
+                        format!(
+                            "deque += expects elements of type {}, found {}",
+                            elem.display(),
+                            item.display()
+                        ),
+                        expr_span(value),
+                    );
+                }
+                Some(l.clone())
+            }
+            BinOp::Mul if r.is_int() || matches!(r, Ty::Unknown) => Some(l.clone()),
+            _ => None,
+        }
+    }
+
     fn check_struct_aug_assign(&mut self, op: BinOp, l: &Ty, r: &Ty, span: Span) -> Option<Ty> {
         self.struct_info(l)?;
         if let Some(dunder) = inplace_op_dunder(op) {
@@ -12330,7 +12379,23 @@ impl Checker {
             for arg in &mut counter_args {
                 if !matches!(arg.value, Expr::List(..)) {
                     let ty = self.infer(&arg.value);
-                    if self.iterable_elem(&ty).is_none() || matches!(ty, Ty::Dict(..)) {
+                    if matches!(ty, Ty::Dict(..)) || is_collection_mapping_name(&ty) {
+                        // A mapping argument would mean "take these counts" in
+                        // Python; the mapping constructor is not provided (#972),
+                        // and tallying its keys would silently give every key a
+                        // count of one (#1753).
+                        self.error(
+                            ErrorCode::ZAP4021,
+                            format!(
+                                "Counter() of a mapping ({}) is not supported: build an \
+                                 empty Counter and call update(mapping), or use copy()",
+                                ty.display()
+                            ),
+                            expr_span(&arg.value),
+                        );
+                        return Ty::Unknown;
+                    }
+                    if self.iterable_elem(&ty).is_none() {
                         self.error(
                             ErrorCode::ZAP4021,
                             "Counter() expects an iterable of keys",
@@ -16898,13 +16963,15 @@ impl Checker {
             if matches!(&bt, Ty::Named(owner) if owner == "CounterMap")
                 && matches!(name.as_str(), "update" | "subtract")
             {
-                for arg in args {
-                    self.infer(&arg.value);
-                }
+                self.check_counter_update(name, args, *span);
                 return Ty::Unit;
             }
+            // `get(key)` without a fallback is the Optional-returning read on the
+            // collections mappings only (#1753); any other struct's own `get` is
+            // never redirected.
             let name = if name == "get"
                 && args.len() == 1
+                && is_collection_mapping_name(&bt)
                 && self.lookup_dunder(&bt, "get_optional").is_some()
             {
                 "get_optional"
@@ -18227,6 +18294,73 @@ impl Checker {
     ///   `clear()`                      (-> unit)
     /// Iteration (`for x in d`), `len(d)`, and `d[i]` are handled on the general
     /// paths; `maxlen` is set at construction.
+    /// `Counter.update(...)` / `Counter.subtract(...)` (#1753). The receiver's
+    /// key type is not visible here (a generic struct instance is `Named`
+    /// without arguments), so key/count mismatches are reported, located, by
+    /// lowering against the specialized method. Sema checks the shape:
+    /// `update(iterable_or_mapping)` / `update()`, and
+    /// `subtract(iterable_or_mapping)` / `subtract(key, n=1)` / `subtract()`.
+    fn check_counter_update(&mut self, name: &str, args: &[Arg], span: Span) {
+        let tys: Vec<Ty> = args.iter().map(|a| self.infer(&a.value)).collect();
+        for arg in args {
+            let allowed = name == "subtract" && matches!(arg.name.as_deref(), Some("key" | "n"));
+            if arg.name.is_some() && !allowed {
+                self.error(
+                    ErrorCode::ZAP4023,
+                    format!(
+                        "Counter.{name}() has no parameter named '{}'",
+                        arg.name.as_deref().unwrap_or_default()
+                    ),
+                    expr_span(&arg.value),
+                );
+                return;
+            }
+        }
+        let max = if name == "update" { 1 } else { 2 };
+        if args.len() > max {
+            self.error(
+                ErrorCode::ZAP4025,
+                if name == "update" {
+                    "Counter.update() takes at most one iterable or mapping".to_string()
+                } else {
+                    "Counter.subtract() takes an iterable, a mapping, or a key and a count"
+                        .to_string()
+                },
+                span,
+            );
+            return;
+        }
+        for (arg, ty) in args.iter().zip(&tys) {
+            let is_count = arg.name.as_deref() == Some("n")
+                || (args.len() == 2 && arg.name.is_none() && std::ptr::eq(arg, &args[1]));
+            if is_count {
+                if !ty.is_int() && !matches!(ty, Ty::Unknown) {
+                    self.error(
+                        ErrorCode::ZAP4021,
+                        format!(
+                            "Counter.subtract() count must be an integer, found {}",
+                            ty.display()
+                        ),
+                        expr_span(&arg.value),
+                    );
+                }
+            } else if name == "update"
+                && !is_collection_mapping_name(ty)
+                && self.iterable_elem(ty).is_none()
+                && !matches!(arg.value, Expr::GenExp { .. })
+            {
+                self.error(
+                    ErrorCode::ZAP4021,
+                    format!(
+                        "Counter.update() expects an iterable or a mapping, found {}",
+                        ty.display()
+                    ),
+                    expr_span(&arg.value),
+                );
+            }
+        }
+    }
+
     fn check_deque_ctor(&mut self, args: &[Arg], expected: Option<Ty>, span: Span) -> Ty {
         let mut elem = expected.unwrap_or(Ty::Unknown);
         let mut iterable = false;
@@ -20130,6 +20264,37 @@ fn is_on_error_policy(e: &Expr) -> bool {
 
 /// The element type an iterator's `__next__` yields (D-0048): the comma-ok form
 /// `-> (T, bool)` yields `T`; the plain `-> T` (StopIteration) form yields `T`.
+/// The rich comparison CPython tries on the RIGHT operand when the left one
+/// does not handle `op` (#1753): `<` and `>` swap, as do `<=` and `>=`.
+fn mirror_rich_order(dunder: &str) -> &'static str {
+    match dunder {
+        "__lt__" => "__gt__",
+        "__gt__" => "__lt__",
+        "__le__" => "__ge__",
+        _ => "__le__",
+    }
+}
+
+/// The collections mappings whose `==` lowering expands on demand (#1753):
+/// `defaultdict`, `OrderedDict` and `ChainMap`. (`Counter` keeps its `__eq__`
+/// method: its values are always `int64`.)
+fn is_lazy_eq_mapping_name(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Named(name) if matches!(name.as_str(), "DefaultDict" | "OrderedMap" | "ChainMap")
+    )
+}
+
+/// The collections prelude mappings (#1753): `Counter`, `defaultdict`,
+/// `OrderedDict` and `ChainMap`, by their backing struct names.
+fn is_collection_mapping_name(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Named(name)
+            if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap")
+    )
+}
+
 fn next_elem(ret: &Ty) -> Ty {
     if let Ty::Tuple(ts) = ret {
         if ts.len() == 2 && matches!(ts[1], Ty::Bool) {

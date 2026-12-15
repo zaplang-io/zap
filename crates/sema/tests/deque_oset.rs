@@ -188,3 +188,25 @@ fn deque_iterable_constructor_and_operators() {
         "ZAP4025",
     );
 }
+
+#[test]
+fn deque_augmented_assignment_extends_and_repeats_in_place() {
+    // `q += iterable` accepts any iterable of the element type (CPython's
+    // `deque.__iadd__`), and `q *= n` any integer (#1753).
+    assert_ok(
+        "def f():\n    auto q = deque[int64]()\n    q += [1, 2]\n    q += deque([3])\n\
+         \x20   q += range(2)\n    q += {4}\n    q += q\n    q *= 2\n    q *= 0\n",
+    );
+    assert_code(
+        "def f():\n    auto q = deque[int64]()\n    q += [\"x\"]\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f():\n    auto q = deque[int64]()\n    q *= 1.5\n",
+        "ZAP4012",
+    );
+    assert_code(
+        "def f():\n    auto q = deque[int64]()\n    q -= [1]\n",
+        "ZAP4012",
+    );
+}

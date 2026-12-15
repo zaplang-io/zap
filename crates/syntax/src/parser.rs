@@ -5545,8 +5545,9 @@ struct CounterMap[K]:
     def __len__(self) -> int64:
         return len(self.counts)
 
-    # get(key, fallback=0) is read-only.
-    def get(self, K key, int64 fallback = 0) -> int64:
+    # get(key, default=0) is read-only; like `dict.get` its arguments are
+    # positional-only (CPython rejects `get(key, default=...)`).
+    def get(self, K key, int64 fallback = 0, /) -> int64:
         return self.counts.get(key, fallback)
 
     # add(key, n=1) — increment the count of `key` by `n` (Counter[key] += n).
@@ -5560,7 +5561,7 @@ struct CounterMap[K]:
         self.counts[key] = self.counts.get(key, 0) - n
 
     # update(items) — tally every element of the iterable into self (+1 each).
-    def update(self, list[K] items):
+    def update(self, list[K] items = []):
         for it in items:
             self.counts[it] = self.counts.get(it, 0) + 1
 
@@ -5568,10 +5569,20 @@ struct CounterMap[K]:
         for key, count in mapping.items():
             self.add(key, count)
 
+    # A mapping's (key, count) pairs (OrderedDict / defaultdict / ChainMap
+    # values), added as counts like Python's update(mapping).
+    def update_pairs(self, list[(K, int64)] pairs):
+        for key, count in pairs:
+            self.add(key, count)
+
+    def subtract_pairs(self, list[(K, int64)] pairs):
+        for key, count in pairs:
+            self.subtract(key, count)
+
     def update_counter(self, CounterMap[K] other):
         self.update_counts(other.counts)
 
-    def subtract_items(self, list[K] items):
+    def subtract_items(self, list[K] items = []):
         for key in items:
             self.subtract(key)
 
@@ -5635,9 +5646,10 @@ struct CounterMap[K]:
     # unspecified (D-0235). Sorted with a manual insertion sort by count so no
     # Ord capability is required of `K` (keys are only hashed/compared for
     # equality by the dict, never ordered).
-    def most_common(self, int64 n = 9223372036854775807) -> list[(K, int64)]:
+    def most_common(self, Optional[int64] n = None) -> list[(K, int64)]:
+        int64 limit = n.unwrap_or(9223372036854775807)
         list[(K, int64)] pairs = []
-        if n <= 0:
+        if limit <= 0:
             return pairs
         for k, v in self.counts.items():
             pairs.append((k, v))
@@ -5650,11 +5662,11 @@ struct CounterMap[K]:
                 j = j - 1
             pairs[j + 1] = cur
             i = i + 1
-        if n >= len(pairs):
+        if limit >= len(pairs):
             return pairs
         list[(K, int64)] out = []
         int64 taken = 0
-        while taken < n and taken < len(pairs):
+        while taken < limit and taken < len(pairs):
             out.append(pairs[taken])
             taken = taken + 1
         return out
@@ -5806,7 +5818,7 @@ struct DefaultDict[K, V]:
 
     # get(key, fallback) — read-only: the stored value or `fallback`, never
     # creating the key (Python's dict.get on a defaultdict).
-    def get(self, K key, V fallback) -> V:
+    def get(self, K key, V fallback, /) -> V:
         return self.store.get(key, fallback)
 
     # keys() — the keys present, in unspecified order (D-0235).
@@ -5849,10 +5861,15 @@ struct DefaultDict[K, V]:
     def clear(self):
         self.store = {}
 
-    def __eq__(self, DefaultDict[K, V] other) -> bool:
-        return self.store == other.store
+    # The entries as a plain dict, for `==` (#1753). Equality is expanded by
+    # lowering where it is used, comparing these dicts, so an uncompared value
+    # type needs no `__eq__`.
+    def _mapping(self) -> dict[K, V]:
+        return self.store
 
-def new_defaultdict[K, V](fn() -> V factory, dict[K, V] base = {}) -> DefaultDict[K, V]:
+# Like CPython's `defaultdict(default_factory, mapping)`, both arguments are
+# positional-only.
+def new_defaultdict[K, V](fn() -> V factory, dict[K, V] base = {}, /) -> DefaultDict[K, V]:
     return DefaultDict(store=base.copy(), factory=factory)
 
 # Both ends and each entry are reachable directly. The linked order uses slot
@@ -5900,7 +5917,7 @@ struct OrderedMap[K, V]:
     def __len__(self) -> int64:
         return len(self.store)
 
-    def get(self, K key, V fallback) -> V:
+    def get(self, K key, V fallback, /) -> V:
         return self.store.get(key, fallback)
 
     def keys(self) -> list[K]:
@@ -5933,8 +5950,6 @@ struct OrderedMap[K, V]:
             out.append((key, self.store[key]))
         return out
 
-    def __eq__(self, OrderedMap[K, V] other) -> bool:
-        return self.keys() == other.keys() and self.store == other.store
 
     def __iter__(self) -> CollectionKeyIterator[K]:
         return CollectionKeyIterator(entries=self.keys(), position=0)
@@ -6023,13 +6038,15 @@ struct OrderedMap[K, V]:
         if last:
             index = self.tail
         if index < 0:
-            raise KeyError(\"OrderedDict is empty\")
+            raise KeyError(\"dictionary is empty\")
         K key = self.links[index].key
         V value = self.store[key]
         self.delete(key)
         return (key, value)
 
-def new_ordered_dict[K, V](list[(K, V)] items = []) -> OrderedMap[K, V]:
+# The pairs are positional-only: in CPython a keyword argument would become an
+# entry, so `OrderedDict(items=...)` is rejected rather than read differently.
+def new_ordered_dict[K, V](list[(K, V)] items = [], /) -> OrderedMap[K, V]:
     dict[K, V] d = {}
     dict[K, int64] positions = {}
     dict[int64, OrderedLink[K]] links = {}
@@ -6068,7 +6085,7 @@ struct ChainMap[K, V]:
     def __len__(self) -> int64:
         return len(self.keys())
 
-    def get(self, K key, V fallback) -> V:
+    def get(self, K key, V fallback, /) -> V:
         for layer in self.maps:
             if key in layer:
                 return layer[key]
@@ -6101,8 +6118,75 @@ struct ChainMap[K, V]:
             entries.append((key, self[key]))
         return entries
 
-    def new_child(self, dict[K, V] first = {}) -> ChainMap[K, V]:
-        list[dict[K, V]] layers = [first]
+    def values(self) -> list[V]:
+        list[V] entries = []
+        for key in self.keys():
+            entries.append(self[key])
+        return entries
+
+    # Every mutation below targets the first layer only, which stays the
+    # caller's own dict (a live view, never a copy).
+    def pop(self, K key) -> V:
+        dict[K, V] first = self.maps[0]
+        if not (key in first):
+            raise KeyError(\"Key not found in the first mapping: \" + repr(key))
+        V value = first[key]
+        del first[key]
+        return value
+
+    def popitem(self) -> (K, V):
+        dict[K, V] first = self.maps[0]
+        for key in first.keys():
+            V value = first[key]
+            del first[key]
+            return (key, value)
+        raise KeyError(\"No keys found in the first mapping.\")
+
+    def clear(self):
+        dict[K, V] first = self.maps[0]
+        for key in first.keys():
+            del first[key]
+
+    def setdefault(self, K key, V value) -> V:
+        if not (key in self):
+            self.maps[0][key] = value
+        return self[key]
+
+    def update(self, dict[K, V] values):
+        dict[K, V] first = self.maps[0]
+        for key, value in values.items():
+            first[key] = value
+
+    # A new view whose first layer is a shallow copy; the parents are shared,
+    # as in CPython's `ChainMap.copy()`.
+    def copy(self) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = [self.maps[0].copy()]
+        int64 index = 1
+        while index < len(self.maps):
+            layers.append(self.maps[index])
+            index += 1
+        return ChainMap(maps=layers)
+
+    # The flattened view as a fresh dict, for `==` (#1753): equality compares
+    # the merged mappings like `Mapping.__eq__`, and is expanded by lowering
+    # where it is used.
+    def _mapping(self) -> dict[K, V]:
+        dict[K, V] merged = {}
+        for key in self.keys():
+            merged[key] = self[key]
+        return merged
+
+    def __repr__(self) -> str:
+        str text = \"ChainMap(\"
+        str separator = \"\"
+        for layer in self.maps:
+            text += separator + repr(layer)
+            separator = \", \"
+        return text + \")\"
+
+    # `m` is CPython's parameter name; the default is a fresh dict per call.
+    def new_child(self, dict[K, V] m = {}) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = [m]
         layers.extend(self.maps)
         return ChainMap(maps=layers)
 

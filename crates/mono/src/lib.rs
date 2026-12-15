@@ -78,6 +78,11 @@ pub struct LowerError {
     /// which renders as the location-free `ZAP6xxx` header exactly as before.
     /// Boxed so an ordinary `LowerError` stays small.
     pub derive: Option<Box<DeriveErrorInfo>>,
+    /// The source span the error is about, when lowering knows one (#1753:
+    /// a value that does not fit a monomorphized method's parameter). Spans are
+    /// byte offsets into the entry file, like sema's. `None` renders as the
+    /// location-free `ZAP6xxx` header, exactly as before.
+    pub span: Option<Span>,
 }
 
 /// The data a comptime `@derive` failure carries up to the driver, where source
@@ -447,6 +452,7 @@ fn err(m: impl Into<String>) -> LowerError {
         code: zapc_diag::ErrorCode::ZAP6001,
         message: m.into(),
         derive: None,
+        span: None,
     }
 }
 
@@ -3741,6 +3747,7 @@ impl Mono<'_> {
                     name,
                 ),
                 derive: None,
+                span: None,
             });
         }
         Ok(())
@@ -5863,6 +5870,16 @@ impl Mono<'_> {
             {
                 if name == "CounterMap"
                     && matches!(variant.as_str(), "update" | "subtract")
+                    && nargs.is_empty()
+                {
+                    // Python's argument-less `update()` / `subtract()` is a no-op:
+                    // both iterable forms default to an empty list.
+                    if variant == "subtract" {
+                        method_name = "subtract_items".into();
+                    }
+                }
+                if name == "CounterMap"
+                    && matches!(variant.as_str(), "update" | "subtract")
                     && nargs.len() == 1
                 {
                     let (label, arg_ty) = &argpairs[0];
@@ -5881,6 +5898,27 @@ impl Mono<'_> {
                                 CTy::Ty(Type::Named { name, .. }) if name == "dict" => {
                                     method_name = format!("{variant}_counts");
                                     arg.name = None;
+                                }
+                                // The other collections mappings contribute their
+                                // VALUES as counts, as in Python (#1753) — never a
+                                // tally of their keys.
+                                CTy::Ty(Type::Named { name, .. })
+                                    if matches!(
+                                        name.as_str(),
+                                        "DefaultDict" | "OrderedMap" | "ChainMap"
+                                    ) =>
+                                {
+                                    method_name = format!("{variant}_pairs");
+                                    arg.name = None;
+                                    arg.value = Expr::Call {
+                                        callee: Box::new(Expr::Attr {
+                                            base: Box::new(arg.value.clone()),
+                                            name: "items".into(),
+                                            span: arg.span,
+                                        }),
+                                        args: Vec::new(),
+                                        span: arg.span,
+                                    };
                                 }
                                 _ if variant == "update"
                                     || matches!(self.iter_elem(arg_ty), CTy::Ty(_))
@@ -5902,6 +5940,7 @@ impl Mono<'_> {
                 }
                 if variant == "get"
                     && nargs.len() == 1
+                    && matches!(name.as_str(), "DefaultDict" | "OrderedMap" | "ChainMap")
                     && self.find_method(name, "get_optional").is_some()
                 {
                     method_name = "get_optional".into();
