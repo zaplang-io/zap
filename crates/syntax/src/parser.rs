@@ -1471,15 +1471,19 @@ struct File:
     def __exit__(self):
         io._file_close(self._h)
 
-# open(path, mode=\"r\", *, encoding, errors, newline) -> File (#1791). The text/
-# binary split, universal-newline translation and encoding/errors policy are
-# applied by the shared io decode path (`io._file_*`). `encoding` is one of
-# utf-8 (the default), ascii or latin-1; `errors` is strict (default), replace or
-# ignore; `newline` is None (the default, universal translation), \"\", \"\\n\",
-# \"\\r\\n\" or \"\\r\". The internal sentinel \"__zap_newline_default__\" stands
-# for the Python `newline=None` default (universal) since Zap has no bare None
-# here.
-def open(str path, str mode = \"r\", *, str encoding = \"utf-8\", str errors = \"strict\", str newline = \"__zap_newline_default__\") -> File:
+# __zap_open — the factory behind the `open(...)` BUILT-IN (#1791). `open` is a
+# built-in rather than a prelude `def open` on purpose: a top-level prelude
+# function named `open` is emitted as a global `open` symbol that interposes
+# libc `open()`, so any program that links OpenSSL (or otherwise opens a file in
+# C) crashes when its call lands in Zap's `open`. The built-in (sema/lower)
+# applies the `open(path, mode=\"r\", *, encoding=\"utf-8\", errors=\"strict\",
+# newline=None)` surface and forwards all five arguments here positionally.
+# The text/binary split, universal-newline translation and encoding/errors
+# policy are applied by the shared io decode path (`io._file_*`). `encoding` is
+# one of utf-8, ascii or latin-1; `errors` is strict, replace or ignore;
+# `newline` is the sentinel \"__zap_newline_default__\" (Python's newline=None,
+# universal), \"\", \"\\n\", \"\\r\\n\" or \"\\r\".
+def __zap_open(str path, str mode, str encoding, str errors, str newline) -> File:
     auto h = io._file_open(path, mode, encoding, errors, newline)
     return File(_h=h, name=path, mode=mode)
 

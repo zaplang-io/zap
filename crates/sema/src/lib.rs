@@ -969,8 +969,16 @@ const GENEXPR_ITER_TYPE: &str = "$genexpr";
 const BUILTINS: &[&str] = &[
     "print",
     "input",
-    // `open` is no longer a built-in: it is a prelude function returning a `File`
-    // object (#1791, superseding D-0247/#1388's int64-fd sugar). See PRELUDE_SRC.
+    // `open(path, mode?, *, encoding?, errors?, newline?)` -> File (#1791,
+    // superseding D-0247/#1388's int64-fd sugar). Kept a BUILT-IN (not a prelude
+    // `def open`) on purpose: a top-level prelude function named `open` is
+    // emitted as a global `open` symbol that INTERPOSES libc `open()`, so any
+    // program linking OpenSSL (or anything else that opens a file) crashes when
+    // its C call lands in Zap's `open`. The built-in desugars to the prelude
+    // factory `__zap_open`, which wraps the `io._file_*` fd in a `File` — so no
+    // `open` symbol is ever emitted. (Hardening the general case — a *user*
+    // `def open` still collides — is tracked separately.)
+    "open",
     "range",
     "len",
     // Fold one field hash into an accumulator for a hand-written `__hash__`
@@ -14330,6 +14338,66 @@ impl Checker {
                         }
                     }
                     return Ty::Str;
+                }
+                // open(path, mode="r", *, encoding="utf-8", errors="strict",
+                // newline=None) -> File (#1791). A built-in desugaring to the
+                // prelude factory `__zap_open` (see BUILTINS for why it is not a
+                // prelude `def open`). `path`/`mode` are positional; `encoding`,
+                // `errors` and `newline` are keyword-only (like Python's). Every
+                // argument is a `str`. The returned `File` is a text or binary
+                // file object; a failed open raises a catchable `OSError`.
+                "open" => {
+                    let mut positional = 0usize;
+                    let mut have_path = false;
+                    for a in args {
+                        let t = self.infer(&a.value);
+                        let what = match a.name.as_deref() {
+                            Some(n) => n,
+                            None if positional == 0 => "path",
+                            None => "mode",
+                        };
+                        if !matches!(t, Ty::Str | Ty::Unknown) {
+                            self.error(
+                                ErrorCode::ZAP4024,
+                                format!("open() {what} must be a str, found {}", t.display()),
+                                expr_span(&a.value),
+                            );
+                        }
+                        // `path` and `mode` are positional-or-keyword (like
+                        // Python's open); `encoding`/`errors`/`newline` are
+                        // keyword-only. Any other name is unknown.
+                        match a.name.as_deref() {
+                            None => {
+                                if positional == 0 {
+                                    have_path = true;
+                                }
+                                positional += 1;
+                            }
+                            Some("path") => have_path = true,
+                            Some("mode") | Some("encoding") | Some("errors") | Some("newline") => {}
+                            Some(other) => {
+                                self.error(
+                                    ErrorCode::ZAP4023,
+                                    format!(
+                                        "open() has no keyword argument '{other}' \
+                                         (expected mode, encoding, errors or newline)"
+                                    ),
+                                    expr_span(&a.value),
+                                );
+                            }
+                        }
+                    }
+                    if positional > 2 || !have_path {
+                        self.error(
+                            ErrorCode::ZAP4025,
+                            format!(
+                                "open() takes a path and at most one more positional \
+                                 argument (path[, mode]), found {positional} positional"
+                            ),
+                            span,
+                        );
+                    }
+                    return Ty::Named("File".to_string());
                 }
                 // REPL session-binding slot intrinsics (I#159, design/0025-repl.md).
                 // Synthesized only by the `zap repl` driver, never written by

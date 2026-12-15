@@ -27,6 +27,16 @@ Surface (closing #1791, #1796, #1798, #1794):
 - **`open(path, mode="r", *, encoding="utf-8", errors="strict", newline=None)`**
   returns a `File`. `mode` is the stdio-style string `r`/`w`/`a` with optional
   `+` (update) and `b` (binary). `encoding`/`errors`/`newline` are keyword-only.
+- **`open` is a built-in, not a prelude `def open`.** The sema/lower built-in
+  applies the surface above and forwards to a prelude *factory* function
+  `__zap_open(path, mode, encoding, errors, newline) -> File` (the same
+  delegation `zlib.compressobj` uses for `__zlib_compressobj`). This matters for
+  correctness, not just style: a top-level prelude function named `open` is
+  emitted as a global `open` symbol that **interposes libc `open()`**, so any
+  program that links OpenSSL (TLS, hashlib, …) or otherwise opens a file from C
+  crashes when that C call lands in Zap's `open`. Routing through `__zap_open`
+  means no `open` symbol is ever emitted. (A *user-defined* top-level `def open`
+  still collides with libc — a general codegen hazard tracked separately.)
 - **Text files** (no `b`) read and write `str`: `read(size=-1)`,
   `readline(size=-1)`, `readlines(hint=-1)`, `write(str) -> int` (character
   count), `writelines(list[str])`, and `for line in f`. Bytes are validated

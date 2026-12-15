@@ -667,24 +667,25 @@ fn repr_ascii_base_builtin_codes() {
 #[test]
 fn open_builtin_codes() {
     // open(path, mode="r", *, encoding, errors, newline) -> File (#1791, super-
-    // seding #1388). It is now a prelude function, so it uses the ordinary
-    // function-call diagnostics: too few args -> ZAP4020, a keyword-only option
-    // passed positionally -> ZAP4029, a wrong-typed positional -> ZAP4021, an
-    // unknown keyword -> ZAP4023, and a wrong-typed keyword -> ZAP4022.
-    assert_code("def main():\n    auto f = open()\n", "ZAP4020");
+    // seding #1388). It is a BUILT-IN (not a prelude `def open`, whose global
+    // `open` symbol would interpose libc `open()` — see PRELUDE_SRC / sema
+    // BUILTINS), so it uses the built-in diagnostics: wrong positional arity ->
+    // ZAP4025, a wrong-typed argument (positional or keyword) -> ZAP4024, and an
+    // unknown keyword -> ZAP4023.
+    assert_code("def main():\n    auto f = open()\n", "ZAP4025");
     assert_code(
         "def main():\n    auto f = open(\"a\", \"w\", \"x\")\n",
-        "ZAP4029",
+        "ZAP4025",
     );
-    assert_code("def main():\n    auto f = open(1)\n", "ZAP4021");
-    assert_code("def main():\n    auto f = open(\"a\", 2)\n", "ZAP4021");
+    assert_code("def main():\n    auto f = open(1)\n", "ZAP4024");
+    assert_code("def main():\n    auto f = open(\"a\", 2)\n", "ZAP4024");
     assert_code(
         "def main():\n    auto f = open(\"a\", bogus=\"x\")\n",
         "ZAP4023",
     );
     assert_code(
         "def main():\n    auto f = open(\"a\", encoding=1)\n",
-        "ZAP4022",
+        "ZAP4024",
     );
     // The well-typed forms are clean: default mode, an explicit mode, a mode by
     // keyword, and the keyword-only text options. `open` returns a `File`, closed

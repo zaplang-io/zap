@@ -12302,9 +12302,106 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(Some(dest), "zap_input", vec![prompt]);
                 return Ok((dest, Ty::Ptr));
             }
-            // `open` is no longer a built-in: it lowers as an ordinary call to
-            // the prelude `open` function returning a `File` (#1791, superseding
-            // D-0247/#1388). No special arm here.
+            if fname == "open" {
+                // open(path, mode="r", *, encoding="utf-8", errors="strict",
+                // newline=None) -> File (#1791). A built-in, NOT a prelude
+                // `def open`: a top-level prelude function named `open` is
+                // emitted as a global `open` symbol that interposes libc
+                // `open()`, so any program that links OpenSSL (or otherwise
+                // opens a file in C) crashes when its call lands in Zap's `open`.
+                // Instead desugar to the prelude factory
+                // `__zap_open(path, mode, encoding, errors, newline)` (same
+                // delegation pattern as `zlib.compressobj` -> `__zlib_compressobj`),
+                // which wraps the `io._file_open` fd in a `File`. The factory can
+                // raise (failed open / bad option), so the call is throwing.
+                let mut path: Option<Value> = None;
+                let mut mode: Option<Value> = None;
+                let mut encoding: Option<Value> = None;
+                let mut errors: Option<Value> = None;
+                let mut newline: Option<Value> = None;
+                for a in args {
+                    let (v, _) = self.expr(&a.value)?;
+                    match a.name.as_deref() {
+                        None => {
+                            if path.is_none() {
+                                path = Some(v);
+                            } else if mode.is_none() {
+                                mode = Some(v);
+                            } else {
+                                return Err(err(
+                                    "open() takes at most two positional arguments (path[, mode])",
+                                ));
+                            }
+                        }
+                        Some("path") => path = Some(v),
+                        Some("mode") => mode = Some(v),
+                        Some("encoding") => encoding = Some(v),
+                        Some("errors") => errors = Some(v),
+                        Some("newline") => newline = Some(v),
+                        Some(other) => {
+                            return Err(err(format!("open() has no keyword argument '{other}'")));
+                        }
+                    }
+                }
+                let path = path.ok_or_else(|| err("open() requires a path argument"))?;
+                let mode = match mode {
+                    Some(v) => v,
+                    None => {
+                        let d = self.new_value(Ty::Ptr);
+                        self.emit(Inst::StrConst {
+                            dest: d,
+                            bytes: b"r".to_vec(),
+                        });
+                        d
+                    }
+                };
+                let encoding = match encoding {
+                    Some(v) => v,
+                    None => {
+                        let d = self.new_value(Ty::Ptr);
+                        self.emit(Inst::StrConst {
+                            dest: d,
+                            bytes: b"utf-8".to_vec(),
+                        });
+                        d
+                    }
+                };
+                let errors = match errors {
+                    Some(v) => v,
+                    None => {
+                        let d = self.new_value(Ty::Ptr);
+                        self.emit(Inst::StrConst {
+                            dest: d,
+                            bytes: b"strict".to_vec(),
+                        });
+                        d
+                    }
+                };
+                let newline = match newline {
+                    Some(v) => v,
+                    None => {
+                        let d = self.new_value(Ty::Ptr);
+                        self.emit(Inst::StrConst {
+                            dest: d,
+                            bytes: b"__zap_newline_default__".to_vec(),
+                        });
+                        d
+                    }
+                };
+                let sid = self
+                    .ctx
+                    .ids
+                    .get("File")
+                    .copied()
+                    .ok_or_else(|| err("File unavailable (built-in prelude missing)"))?;
+                let dest = self.new_value(Ty::Struct(sid));
+                self.throwing_call(
+                    Some(dest),
+                    "__zap_open",
+                    vec![path, mode, encoding, errors, newline],
+                );
+                return Ok((dest, Ty::Struct(sid)));
+            }
             // REPL session-binding slot access (I#159, design/0025-repl.md). The
             // driver synthesizes these calls to persist `let` values across
             // entries: a load reads a slot (integer bindings via `_i64`, GC
