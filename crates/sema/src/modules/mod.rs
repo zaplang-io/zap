@@ -570,7 +570,10 @@ fn expect_arg_types<'a>(
             continue;
         };
         let keyword = arg.name.as_deref();
-        if keyword.is_some_and(|name| params.and_then(|p| p.get(index)) != Some(&name)) {
+        if keyword.is_some_and(|name| {
+            params.and_then(|p| zapc_syntax::seam_sigs::seam_param_index(module, method, p, name))
+                != Some(index)
+        }) {
             // The binder already diagnosed an invalid keyword or missing slot.
             continue;
         }

@@ -25,14 +25,32 @@ pub(super) const MODULE: ModuleLower = ModuleLower {
     lower,
 };
 
-/// Lower a numeric-list argument to `(list_ptr, is_float_flag)`: the handle
-/// value and an `i64` 1/0 selecting the element read. A non-list type (ruled
-/// out by sema) defaults to the integer read.
+/// Pass lists and frozen tuples through directly. Materialize other iterable
+/// kinds once, using the language's normal iteration protocol.
+fn data_list(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Elem), LowerError> {
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    match ty {
+        Ty::List(elem) | Ty::VarTuple(elem) => Ok((value, elem)),
+        Ty::Struct(sid) if lowerer.plain_tuple_fields(sid).is_some() => {
+            lowerer.tuple_to_iter_list(value, sid)
+        }
+        _ => {
+            let (list, ty) = lowerer.lower_list_from_iterable_value(value, ty)?;
+            let Ty::List(elem) = ty else {
+                return Err(err("statistics expects an iterable"));
+            };
+            Ok((list, elem))
+        }
+    }
+}
+
 fn list_and_flag(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Value), LowerError> {
-    let (v, t) = lowerer.expr(&arg.value)?;
-    let is_float = matches!(t, Ty::List(Elem::F64));
-    let flag = lowerer.iconst(Ty::I64, if is_float { 1 } else { 0 });
-    Ok((v, flag))
+    let (list, elem) = data_list(lowerer, arg)?;
+    if !matches!(elem, Elem::I64 | Elem::Bool | Elem::F64) {
+        return Err(err("statistics expects an iterable of real numbers"));
+    }
+    let flag = lowerer.iconst(Ty::I64, i64::from(elem == Elem::F64));
+    Ok((list, flag))
 }
 
 fn lower_centre(

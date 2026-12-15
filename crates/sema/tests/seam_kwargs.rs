@@ -4168,7 +4168,7 @@ fn fs_temp_file_methods_and_with_typecheck() {
 
 #[test]
 fn statistics_list_keyword_binds() {
-    // The single-list functions name their list `xs`.
+    // `data` is canonical. Existing `xs` calls remain valid.
     assert_ok(&prog("    auto a = statistics.mean(xs=[1.0, 2.0, 3.0])\n"));
     assert_ok(&prog(
         "    auto b = statistics.median(xs=[1.0, 2.0, 3.0])\n",
@@ -4187,9 +4187,35 @@ fn statistics_int_lists_accepted() {
 #[test]
 fn statistics_unknown_keyword_rejected() {
     assert_code(
-        &prog("    auto a = statistics.mean(data=[1.0, 2.0])\n"),
+        &prog("    auto a = statistics.mean(values=[1.0, 2.0])\n"),
         "ZAP4023",
     );
+}
+
+#[test]
+fn statistics_accepts_iterables_and_data_keywords() {
+    for call in [
+        "mean(data=(1, 2, 3))",
+        "median({1, 2, 3})",
+        "geometric_mean(range(1, 4))",
+        "variance(data=iter([1, 2, 3]))",
+        "fmean(x * 2 for x in [1, 2, 3])",
+        "mean([True, False])",
+        "quantiles(method=\"inclusive\", data=(1.0, 2.0))",
+        "covariance(y=range(3), x=(1, 2, 3))",
+    ] {
+        assert_ok(&prog(&format!("    auto a = statistics.{call}\n")));
+    }
+    for (call, code) in [
+        ("mean(data=1)", "ZAP4024"),
+        ("mean(data=None)", "ZAP4024"),
+        ("mean((1, \"two\"))", "ZAP4024"),
+        ("mean(iter([\"one\"]))", "ZAP4024"),
+        ("mean(data=[1], xs=[2])", "ZAP4023"),
+        ("covariance(x=[1, 2], xs=[1, 2], y=[1, 2])", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    auto a = statistics.{call}\n")), code);
+    }
 }
 
 #[test]
@@ -4253,7 +4279,7 @@ fn statistics_centres_accept_none_and_optional_float() {
         ("pstdev", "mu"),
     ] {
         assert_ok(&prog(&format!(
-            "    Optional[float64] centre = Some(0.0)\n\
+            "    Optional[float64] centre = Optional.Some(0.0)\n\
              \x20   auto a = statistics.{method}([1, 2], {keyword}=centre)\n\
              \x20   auto b = statistics.{method}([1, 2], None)\n\
              \x20   auto c = statistics.{method}([1, 2], {keyword}=None)\n"

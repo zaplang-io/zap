@@ -15,7 +15,7 @@
 //! numeric-array reductions (#505).
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::{expect_arg_types, expect_argc, ModuleCheck};
@@ -26,31 +26,41 @@ pub(super) const MODULE: ModuleCheck = ModuleCheck {
     check,
 };
 
-/// Infer `arg` and require it to be a numeric list (`list[int]` / `list[float]`).
-/// `Unknown` stays permissive so inference gaps do not cascade; any other type
-/// is reported with `ZAP4024`.
-fn check_num_list(checker: &mut Checker, method: &str, arg: &Arg) {
-    let t = checker.infer(&arg.value);
-    match &t {
-        Ty::List(elem) if elem.is_int() || matches!(**elem, Ty::Float64 | Ty::UntypedFloat) => {}
-        Ty::List(elem) if matches!(**elem, Ty::Unknown) => {}
-        Ty::Unknown => {}
-        Ty::List(elem) => checker.error(
-            ErrorCode::ZAP4024,
-            format!(
-                "statistics.{method}() needs a list of int or float, found list[{}]",
-                elem.display()
-            ),
-            expr_span(&arg.value),
+fn data_element(checker: &mut Checker, method: &str, arg: &Arg) -> Option<Ty> {
+    let ty = checker.infer(&arg.value);
+    if !matches!(ty, Ty::Array(..) | Ty::Py) && !matches!(arg.value, Expr::None(_)) {
+        if let Some(element) = checker.iterable_elem(&ty) {
+            return Some(element);
+        }
+    }
+    checker.error(
+        ErrorCode::ZAP4024,
+        format!(
+            "statistics.{method}() expects an iterable, found {}",
+            ty.display()
         ),
-        _ => checker.error(
-            ErrorCode::ZAP4024,
-            format!(
-                "statistics.{method}() expects a numeric list, found {}",
-                t.display()
-            ),
-            expr_span(&arg.value),
-        ),
+        expr_span(&arg.value),
+    );
+    None
+}
+
+fn check_numeric_data(checker: &mut Checker, method: &str, arg: &Arg) {
+    if let Some(elem) = data_element(checker, method, arg) {
+        if !(elem.is_signed_int()
+            || matches!(
+                elem,
+                Ty::Bool | Ty::UntypedInt | Ty::Float64 | Ty::UntypedFloat | Ty::Unknown
+            ))
+        {
+            checker.error(
+                ErrorCode::ZAP4024,
+                format!(
+                    "statistics.{method}() expects int, bool or float64 elements, found {}",
+                    elem.display()
+                ),
+                expr_span(&arg.value),
+            );
+        }
     }
 }
 
@@ -73,7 +83,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         | "median_high" | "mode" => {
             expect_argc(checker, "statistics", method, args, 1, span);
             if let Some(a) = args.first() {
-                check_num_list(checker, method, a);
+                check_numeric_data(checker, method, a);
             }
             Some(Ty::Float64)
         }
@@ -81,7 +91,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "multimode" => {
             expect_argc(checker, "statistics", method, args, 1, span);
             if let Some(a) = args.first() {
-                check_num_list(checker, method, a);
+                check_numeric_data(checker, method, a);
             }
             Some(Ty::List(Box::new(Ty::Float64)))
         }
@@ -97,7 +107,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 (index == 1).then_some(centres.as_slice())
             });
             if let Some(a) = args.first() {
-                check_num_list(checker, method, a);
+                check_numeric_data(checker, method, a);
             }
             Some(Ty::Float64)
         }
@@ -118,7 +128,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 },
             );
             if let Some(a) = args.first() {
-                check_num_list(checker, method, a);
+                check_numeric_data(checker, method, a);
             }
             Some(Ty::List(Box::new(Ty::Float64)))
         }
@@ -126,10 +136,10 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "covariance" | "correlation" => {
             expect_argc(checker, "statistics", method, args, 2, span);
             if let Some(a) = args.first() {
-                check_num_list(checker, method, a);
+                check_numeric_data(checker, method, a);
             }
             if let Some(b) = args.get(1) {
-                check_num_list(checker, method, b);
+                check_numeric_data(checker, method, b);
             }
             Some(Ty::Float64)
         }
@@ -139,7 +149,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 (index == 2).then_some(&[Ty::Bool])
             });
             for arg in args.iter().take(2) {
-                check_num_list(checker, method, arg);
+                check_numeric_data(checker, method, arg);
             }
             Some(Ty::Tuple(vec![Ty::Float64, Ty::Float64]))
         }

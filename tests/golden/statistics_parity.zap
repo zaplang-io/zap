@@ -49,11 +49,30 @@ def mode_counts():
     assert statistics.multimode([-0.0, 2.0, 0.0]) == [0.0]
 
 
+def iterable_data():
+    assert statistics.mean(data=(1, 2, 3)) == 2.0
+    assert statistics.mean(xs={1, 2, 3}) == 2.0
+    assert statistics.mean(data=range(1, 10, 2)) == 5.0
+    auto xs = [1.0, 2.0, 3.0]
+    assert statistics.fmean(x * 2.0 for x in xs) == 4.0
+    auto iterator = iter([4, 5, 6])
+    assert next(iterator) == 4
+    assert statistics.mean(iterator) == 5.5
+    assert statistics.mean([True, False, True]) == 2.0 / 3.0
+    assert statistics.covariance(x=(1, 2, 3), y=range(2, 8, 2)) == 2.0
+    try:
+        print(statistics.mean(iter(range(0))))
+        assert False
+    except ValueError:
+        pass
+
+
 def main():
     supplied_centres()
     mode_counts()
+    iterable_data()
     optional_centres(None, 1.0)
-    optional_centres(Some(0.0), 7.0)
+    optional_centres(Optional.Some(0.0), 7.0)
     assert statistics.pvariance([1, 1], mu=None) == 0.0
     assert statistics.stdev([1, 2, 3], None) == 1.0
     assert statistics.pstdev([1, 1], None) == 0.0
