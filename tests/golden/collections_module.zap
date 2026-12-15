@@ -143,6 +143,7 @@ def main():
     exercise_nested_defaults()
     exercise_collection_rendering()
     exercise_ordered_endpoints()
+    exercise_mapping_protocol()
 
 struct IndexAccess:
     list[str] trace
@@ -288,3 +289,60 @@ def exercise_ordered_endpoints():
         assert False
     except KeyError:
         pass
+
+def exercise_mapping_protocol():
+    collections.Counter[str] c = collections.Counter(["b", "a", "b"])
+    assert sorted(c) == ["a", "b"]
+    assert dict(c) == {"a": 1, "b": 2}
+    int64 total = 0
+    for key in c:
+        total += c[key]
+    assert total == 3
+    assert len(c.items()) == 2
+    assert len(c.values()) == 2
+    auto copy = c.copy()
+    assert copy == c
+    assert copy.pop("b") == 2
+    assert copy.setdefault("a", 99) == 1
+    del copy["missing"]
+    assert copy != c
+    copy.clear()
+    assert len(copy) == 0 and len(c) == 2
+    try:
+        copy.pop("missing")
+        assert False
+    except KeyError:
+        pass
+
+    dict[str, int64] base = {"a": 11}
+    collections.defaultdict[str, int64] d = collections.defaultdict(zero, base=base)
+    base["a"] = 99
+    assert list(d) == ["a"]
+    assert d.get("a").unwrap_or(-1) == 11
+    assert d.get("missing").is_none()
+    assert len(d) == 1
+    assert d.setdefault("b", 2) == 2
+    d.update({"b": 3, "c": 4})
+    auto dcopy = d.copy()
+    assert dcopy == d
+    del dcopy["c"]
+    assert "c" in d and not ("c" in dcopy)
+    assert dcopy.pop("b") == 3
+    dcopy.clear()
+    assert dcopy["a"] == 0
+
+    collections.OrderedDict[str, int64] o = collections.OrderedDict([("a", 1), ("b", 2)])
+    assert list(o) == ["a", "b"]
+    assert o.get("missing").is_none()
+    assert o.get("b").unwrap_or(0) == 2
+    auto ocopy = o.copy()
+    assert ocopy == o
+    ocopy.move_to_end("a")
+    assert ocopy != o
+    assert dict(ocopy) == dict(o)
+    del ocopy["b"]
+    assert ocopy.setdefault("c", 3) == 3
+    assert ocopy.pop("a") == 1
+    assert list(ocopy) == ["c"]
+    ocopy.clear()
+    assert len(ocopy) == 0

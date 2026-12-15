@@ -14220,6 +14220,11 @@ impl Checker {
                                 // `sorted(bytes)` sorts the byte values ascending
                                 // into a fresh `list[int64]` (#1355).
                                 Ty::Bytes => result = Ty::List(Box::new(Ty::Int64)),
+                                Ty::Named(name) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap") => {
+                                    if let Some(sig) = self.lookup_dunder(&at, "keys") {
+                                        result = sig.ret;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -15062,6 +15067,15 @@ impl Checker {
                         );
                     }
                     let at = self.infer(&args[0].value);
+                    if matches!(&at, Ty::Named(name) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap")) {
+                        if let Some(FnSig { ret: Ty::List(pair), .. }) = self.lookup_dunder(&at, "items") {
+                            if let Ty::Tuple(pair) = *pair {
+                                if let [key, value] = pair.as_slice() {
+                                    return Ty::Dict(Box::new(key.clone()), Box::new(value.clone()));
+                                }
+                            }
+                        }
+                    }
                     return match &at {
                         // dict(other_dict): a copy with the same key/value types.
                         Ty::Dict(k, v) => Ty::Dict(k.clone(), v.clone()),
@@ -16821,6 +16835,13 @@ impl Checker {
             // the built-in int64 bitwise rule. Args stay inferred but otherwise
             // unconstrained, matching the loose arity behavior other receiver paths
             // rely on. An unknown method keeps the former loose `Unknown` fallback.
+            let name = if name == "get" && args.len() == 1
+                && self.lookup_dunder(&bt, "get_optional").is_some()
+            {
+                "get_optional"
+            } else {
+                name
+            };
             if let Some(sig) = self
                 .struct_info(&bt)
                 .and_then(|i| i.methods.get(name))
@@ -16870,7 +16891,7 @@ impl Checker {
                 let key = if let Ty::Named(owner) = &bt {
                     format!("{owner}.{name}")
                 } else {
-                    name.clone()
+                    name.to_string()
                 };
                 let mut positional_tys: Vec<(Ty, Span)> = Vec::new();
                 let mut keyword_tys: Vec<(String, Ty, Span)> = Vec::new();

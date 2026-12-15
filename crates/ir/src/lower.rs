@@ -12076,6 +12076,13 @@ impl<'a> FnLower<'a> {
                 // that. A `list` is copied first so the caller's list is left
                 // unchanged. Either way `copy` is a fresh, owned `list[elem]`.
                 let (copy, elem) = match lt {
+                    Ty::Struct(sid) if self.is_collection_mapping(sid) => {
+                        let (keys, ty) = self.call_dunder(sid, "keys", vec![(lst, lt)])?;
+                        let Ty::List(elem) = ty else {
+                            return Err(err("mapping keys() must return a list"));
+                        };
+                        (keys, elem)
+                    }
                     Ty::Heap(elem) => (self.heap_snapshot(lst, elem), elem),
                     Ty::List(elem) => {
                         let copy = self.new_value(Ty::List(elem));
@@ -14111,6 +14118,13 @@ impl<'a> FnLower<'a> {
                     *span,
                 );
             }
+            let name = if name == "get" && args.len() == 1
+                && self.sigs.contains_key(&format!("{}__get_optional", self.ctx.names[sid as usize]))
+            {
+                "get_optional"
+            } else {
+                name
+            };
             let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
             if name == "quantize"
                 && self.decimal_receiver(Ty::Struct(sid)).is_some()
@@ -16740,6 +16754,14 @@ impl<'a> FnLower<'a> {
 
     /// dict(...) (#1460): `dict(k=v, ...)` -> a str-keyed dict; `dict(other_dict)`
     /// -> a copy; `dict(pairs)` -> a dict from an iterable of 2-tuples (K, V).
+    fn is_collection_mapping(&self, sid: u32) -> bool {
+        self.ctx.names.get(sid as usize).is_some_and(|owner| {
+            owner.split_once('$').is_some_and(|(base, _)| {
+                matches!(base, "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap")
+            })
+        })
+    }
+
     fn lower_dict_from_call(&mut self, args: &[ast::Arg]) -> Result<(Value, Ty), LowerError> {
         let dict = self.new_value(Ty::Dict(Elem::I64, Elem::I64));
         self.emit(Inst::Call {
@@ -16797,6 +16819,12 @@ impl<'a> FnLower<'a> {
             return Err(err("dict(iterable) takes exactly one positional argument"));
         }
         let (src, st) = self.expr(&args[0].value)?;
+        let (src, st) = match st {
+            Ty::Struct(sid) if self.is_collection_mapping(sid) => {
+                self.call_dunder(sid, "items", vec![(src, st)])?
+            }
+            _ => (src, st),
+        };
         if let Ty::Dict(skk, svk) = st {
             // dict(other_dict): copy every entry.
             self.merge_dict_into(dict, src, skk, svk)?;
@@ -21794,6 +21822,11 @@ impl<'a> FnLower<'a> {
                 // A float key canonicalizes + NaN-rejects in the runtime (#803), so
                 // `del d[k]` may raise a catchable ValueError on a NaN key.
                 self.key_rt_call(None, format!("zap_dict_del_{}", kk.key_suffix()), cargs, kk);
+                Ok(())
+            }
+            Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
+                let (key, key_ty) = self.expr(index)?;
+                self.call_dunder(sid, "__delitem__", vec![(bv, bty), (key, key_ty)])?;
                 Ok(())
             }
             _ => Err(err(

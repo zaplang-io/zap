@@ -201,7 +201,7 @@ impl<'a> FnLower<'a> {
             // (e.g. an `i64` index fed into a `str`/pointer key slot) is a clean
             // `ZAP4021` type error — the same code a normal argument/parameter
             // mismatch produces — instead of a silent `coerce` word reinterpret.
-            if matches!(dunder, "__getitem__" | "__setitem__")
+            if matches!(dunder, "__getitem__" | "__setitem__" | "__delitem__" | "__contains__")
                 && !self.arg_repr_compatible(vt, target)
             {
                 return Err(LowerError {

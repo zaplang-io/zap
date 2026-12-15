@@ -5498,6 +5498,18 @@ def __argparse_interp(str text, str default, str prog) -> str:
 # the Python name `Counter` does not collide with the already-shipped lock-free
 # `concurrent.Counter` (D-0078) — a user never spells the backing name.
 
+# A fresh iterator over a snapshot of the mapping's keys.
+struct CollectionKeyIterator[K]:
+    list[K] entries
+    int64 position
+
+    def __next__(self) -> K:
+        if self.position == len(self.entries):
+            raise StopIteration(\"\")
+        K key = self.entries[self.position]
+        self.position += 1
+        return key
+
 # Counter[K] — a multiset / tally over `dict[K, int64]`. Missing keys read as 0.
 # Iteration order of the underlying dict is unspecified and per-run seeded
 # (D-0235), so `most_common`'s order among EQUAL counts is unspecified (a
@@ -5509,13 +5521,13 @@ struct CounterMap[K]:
 
     def __repr__(self) -> str:
         if len(self.counts) == 0:
-            return "Counter()"
-        str text = "Counter({"
-        str separator = ""
+            return \"Counter()\"
+        str text = \"Counter({\"
+        str separator = \"\"
         for key, count in self.most_common():
-            text += separator + repr(key) + ": " + repr(count)
-            separator = ", "
-        return text + "})"
+            text += separator + repr(key) + \": \" + repr(count)
+            separator = \", \"
+        return text + \"})\"
 
     # Counter[key] — the count of `key`, or 0 if absent (never raises).
     def __getitem__(self, K key) -> int64:
@@ -5562,6 +5574,43 @@ struct CounterMap[K]:
     # keys() — the distinct keys, in unspecified order (D-0235).
     def keys(self) -> list[K]:
         return self.counts.keys()
+
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def items(self) -> list[(K, int64)]:
+        return self.counts.items()
+
+    def values(self) -> list[int64]:
+        return self.counts.values()
+
+    def __delitem__(self, K key):
+        del self.counts[key]
+
+    def pop(self, K key) -> int64:
+        int64 value = self.counts[key]
+        del self.counts[key]
+        return value
+
+    def setdefault(self, K key, int64 value) -> int64:
+        if not (key in self.counts):
+            self.counts[key] = value
+        return self.counts[key]
+
+    def copy(self) -> CounterMap[K]:
+        return CounterMap(counts=self.counts.copy())
+
+    def clear(self):
+        self.counts = {}
+
+    def __eq__(self, CounterMap[K] other) -> bool:
+        for key, count in self.counts.items():
+            if count != other.counts.get(key, 0):
+                return False
+        for key, count in other.counts.items():
+            if count != self.counts.get(key, 0):
+                return False
+        return True
 
     # most_common(n) — the (key, count) pairs ordered by count DESCENDING; `n`
     # omitted returns all, and n <= 0 returns none. The ordering among EQUAL counts is
@@ -5645,7 +5694,7 @@ struct DefaultDict[K, V]:
     fn() -> V factory
 
     def __repr__(self) -> str:
-        return "defaultdict(<factory>, " + repr(self.store) + ")"
+        return \"defaultdict(<factory>, \" + repr(self.store) + \")\"
 
     # d[key] — return the stored value, or create it from the factory, store it,
     # and return it (Python's __missing__ autovivification). The returned value
@@ -5679,10 +5728,47 @@ struct DefaultDict[K, V]:
     def keys(self) -> list[K]:
         return self.store.keys()
 
-# Build an empty defaultdict backed by `factory` (`collections.defaultdict(f)`).
-def new_defaultdict[K, V](fn() -> V factory) -> DefaultDict[K, V]:
-    dict[K, V] d = {}
-    return DefaultDict(store=d, factory=factory)
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def items(self) -> list[(K, V)]:
+        return self.store.items()
+
+    def values(self) -> list[V]:
+        return self.store.values()
+
+    def get_optional(self, K key) -> Optional[V]:
+        return self.store.get(key)
+
+    def __delitem__(self, K key):
+        V value = self.store[key]
+        del self.store[key]
+
+    def pop(self, K key) -> V:
+        V value = self.store[key]
+        del self.store[key]
+        return value
+
+    def setdefault(self, K key, V value) -> V:
+        if not (key in self.store):
+            self.store[key] = value
+        return self.store[key]
+
+    def update(self, dict[K, V] values):
+        for key, value in values.items():
+            self.store[key] = value
+
+    def copy(self) -> DefaultDict[K, V]:
+        return DefaultDict(store=self.store.copy(), factory=self.factory)
+
+    def clear(self):
+        self.store = {}
+
+    def __eq__(self, DefaultDict[K, V] other) -> bool:
+        return self.store == other.store
+
+def new_defaultdict[K, V](fn() -> V factory, dict[K, V] base = {}) -> DefaultDict[K, V]:
+    return DefaultDict(store=base.copy(), factory=factory)
 
 # Both ends and each entry are reachable directly. The linked order uses slot
 # indices, leaving key identity and lookup to the typed dictionaries.
@@ -5701,13 +5787,13 @@ struct OrderedMap[K, V]:
 
     def __repr__(self) -> str:
         if len(self.store) == 0:
-            return "OrderedDict()"
-        str text = "OrderedDict({"
-        str separator = ""
+            return \"OrderedDict()\"
+        str text = \"OrderedDict({\"
+        str separator = \"\"
         for key in self.keys():
-            text += separator + repr(key) + ": " + repr(self.store[key])
-            separator = ", "
-        return text + "})"
+            text += separator + repr(key) + \": \" + repr(self.store[key])
+            separator = \", \"
+        return text + \"})\"
 
     def __getitem__(self, K key) -> V:
         return self.store[key]
@@ -5765,6 +5851,40 @@ struct OrderedMap[K, V]:
     def __eq__(self, OrderedMap[K, V] other) -> bool:
         return self.keys() == other.keys() and self.store == other.store
 
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def get_optional(self, K key) -> Optional[V]:
+        return self.store.get(key)
+
+    def __delitem__(self, K key):
+        self.delete(key)
+
+    def pop(self, K key) -> V:
+        V value = self.store[key]
+        self.delete(key)
+        return value
+
+    def setdefault(self, K key, V value) -> V:
+        if not (key in self.store):
+            self[key] = value
+        return self.store[key]
+
+    def update(self, dict[K, V] values):
+        for key, value in values.items():
+            self[key] = value
+
+    def copy(self) -> OrderedMap[K, V]:
+        return new_ordered_dict(self.items())
+
+    def clear(self):
+        self.store = {}
+        self.positions = {}
+        self.links = {}
+        self.available = []
+        self.head = -1
+        self.tail = -1
+
     def unlink(self, int64 index):
         OrderedLink[K] node = self.links[index]
         if node.prev < 0:
@@ -5818,7 +5938,7 @@ struct OrderedMap[K, V]:
         if last:
             index = self.tail
         if index < 0:
-            raise KeyError("OrderedDict is empty")
+            raise KeyError(\"OrderedDict is empty\")
         K key = self.links[index].key
         V value = self.store[key]
         self.delete(key)
