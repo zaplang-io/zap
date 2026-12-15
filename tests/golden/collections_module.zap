@@ -141,6 +141,7 @@ def main():
     exercise_augmented_index()
     exercise_truthiness()
     exercise_nested_defaults()
+    exercise_collection_rendering()
 
 struct IndexAccess:
     list[str] trace
@@ -235,3 +236,18 @@ def exercise_nested_defaults():
     assert defaults["a"]["b"] == 3
     assert groups["a"][0]["b"] == 1
     assert len(counters["independent"]) == 0
+
+def exercise_collection_rendering():
+    collections.Counter[str] c = collections.Counter(["b", "a", "b"])
+    assert str(c) == "Counter({'b': 2, 'a': 1})"
+    assert repr(c) == f"{c}"
+    c["a"] = -1
+    assert repr(c) == "Counter({'b': 2, 'a': -1})"
+    collections.OrderedDict[str, int64] o = collections.OrderedDict()
+    o["b"] = 2
+    o["a"] = 1
+    assert repr(o) == "OrderedDict({'b': 2, 'a': 1})"
+    collections.defaultdict[str, int64] d = collections.defaultdict(zero)
+    assert str(d) == "defaultdict(<factory>, {})"
+    d["a"] = 42
+    assert str(d) == "defaultdict(<factory>, {'a': 42})"

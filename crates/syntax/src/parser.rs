@@ -5507,6 +5507,16 @@ def __argparse_interp(str text, str default, str prog) -> str:
 struct CounterMap[K]:
     dict[K, int64] counts
 
+    def __repr__(self) -> str:
+        if len(self.counts) == 0:
+            return "Counter()"
+        str text = "Counter({"
+        str separator = ""
+        for key, count in self.most_common():
+            text += separator + repr(key) + ": " + repr(count)
+            separator = ", "
+        return text + "})"
+
     # Counter[key] — the count of `key`, or 0 if absent (never raises).
     def __getitem__(self, K key) -> int64:
         return self.counts.get(key, 0)
@@ -5634,6 +5644,9 @@ struct DefaultDict[K, V]:
     dict[K, V] store
     fn() -> V factory
 
+    def __repr__(self) -> str:
+        return "defaultdict(<factory>, " + repr(self.store) + ")"
+
     # d[key] — return the stored value, or create it from the factory, store it,
     # and return it (Python's __missing__ autovivification). The returned value
     # is the stored object, so `d[key].append(x)` mutates it in place.
@@ -5680,6 +5693,16 @@ def new_defaultdict[K, V](fn() -> V factory) -> DefaultDict[K, V]:
 struct OrderedMap[K, V]:
     dict[K, V] store
     list[K] order
+
+    def __repr__(self) -> str:
+        if len(self.store) == 0:
+            return "OrderedDict()"
+        str text = "OrderedDict({"
+        str separator = ""
+        for key in self.order:
+            text += separator + repr(key) + ": " + repr(self.store[key])
+            separator = ", "
+        return text + "})"
 
     # d[key] — the stored value. A missing key reads as the built-in dict's
     # zero/default word today (a real KeyError is a language-wide follow-up,
