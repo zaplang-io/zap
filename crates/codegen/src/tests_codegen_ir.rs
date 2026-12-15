@@ -42,6 +42,199 @@ fn llvm_ir(src: &str) -> String {
     llmod.print_to_string().to_string()
 }
 
+/// [`llvm_ir`] with the module triple set first — exactly as [`build_module`]
+/// does before translation — so triple-dependent emission (the #2454 Linux
+/// symbolication aliases) is exercised. `jit` selects the REPL/JIT flavour.
+fn llvm_ir_for(src: &str, triple: &str, jit: bool) -> String {
+    let (ast, perrs, lerrs) = parse_str(src);
+    assert!(lerrs.is_empty(), "lex errors: {lerrs:?}");
+    assert!(perrs.is_empty(), "parse errors: {perrs:?}");
+    let (zir, errs) = lower_module(&ast);
+    assert!(errs.is_empty(), "lower errors: {errs:?}");
+    let ctx = Context::create();
+    let llmod = ctx.create_module("test");
+    llmod.set_triple(&inkwell::targets::TargetTriple::create(triple));
+    let builder = ctx.create_builder();
+    let mut cg = Cg::new(&ctx, &llmod, &builder, jit, zir::FpPolicy::default());
+    cg.translate(&zir).expect("translate");
+    llmod
+        .verify()
+        .map_err(|e| e.to_string())
+        .expect("valid LLVM module");
+    llmod.print_to_string().to_string()
+}
+
+/// The `define` line of function `@name` (quoted or bare) in `ir`.
+fn define_line<'a>(ir: &'a str, name: &str) -> &'a str {
+    let bare = format!("@{name}(");
+    let quoted = format!("@\"{name}\"(");
+    ir.lines()
+        .find(|l| l.starts_with("define ") && (l.contains(&bare) || l.contains(&quoted)))
+        .unwrap_or_else(|| panic!("no define for @{name} in:\n{ir}"))
+}
+
+/// Program functions named like libc entry points (#2454 repro shape).
+const LIBC_NAMED_PROGRAM: &str = "\
+def open(str p) -> int64:
+    return len(p)
+
+def read(int64 fd) -> int64:
+    return fd * 2
+
+def write(int64 fd, str s) -> int64:
+    return fd + len(s)
+
+def apply(fn(int64) -> int64 f, int64 x) -> int64:
+    return f(x)
+
+@multiversion(\"avx2\", \"sse4.2\", \"default\")
+def getenv(int64 n) -> int64:
+    return n + 1
+
+def main():
+    print(open(\"abc\"))
+    print(read(2))
+    print(write(1, \"x\"))
+    print(apply(read, 3))
+    print(getenv(4))
+";
+
+const LINUX_X86: &str = "x86_64-unknown-linux-gnu";
+
+#[test]
+fn aot_program_functions_have_internal_linkage_2454() {
+    // A Zap function named like a libc symbol must NOT be an external
+    // definition: externally visible, it captured the runtime's own libc calls
+    // at static link time and interposed libc for shared libraries (OpenSSL's
+    // `open()` landed in Zap code). Every non-`main` program function — user,
+    // prelude, `$fnval`/`$cfn` thunks, `@multiversion` clones — is internal.
+    let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, LINUX_X86, false);
+    for name in ["open", "read", "write", "apply", "read$fnval"] {
+        let line = define_line(&ir, name);
+        assert!(
+            line.starts_with("define internal "),
+            "@{name} not internal: {line}"
+        );
+    }
+    for l in ir.lines().filter(|l| l.starts_with("define ")) {
+        // The only externally visible DEFINITION is the C entry point.
+        if !l.starts_with("define internal ") && !l.starts_with("define private ") {
+            assert!(l.contains("@main("), "unexpected external definition: {l}");
+        }
+    }
+    let main = define_line(&ir, "main");
+    assert!(
+        !main.contains("internal"),
+        "main must stay external: {main}"
+    );
+}
+
+#[test]
+fn aot_multiversion_dispatcher_and_clones_are_internal_2454() {
+    // The dispatcher carries the user's public name (`getenv`), so it is as
+    // private as any other program function; its clones are internal too.
+    let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, LINUX_X86, false);
+    let disp = define_line(&ir, "getenv");
+    assert!(disp.starts_with("define internal "), "dispatcher: {disp}");
+    for clone in ["getenv$mv$avx2", "getenv$mv$sse4_2", "getenv$mv$default"] {
+        let line = define_line(&ir, clone);
+        assert!(line.starts_with("define internal "), "@{clone}: {line}");
+    }
+}
+
+#[test]
+fn aot_linux_publishes_dot_prefixed_symbolication_aliases_2454() {
+    // On Linux every private program function gets an EXTERNAL alias
+    // `__zap.fn.<name>` so `-rdynamic` + glibc `backtrace_symbols` (CPU
+    // profiler, fatal-signal backtrace) still resolve Zap names. The `.` makes
+    // the alias impossible to collide with any C symbol.
+    for triple in [LINUX_X86, "aarch64-unknown-linux-gnu"] {
+        assert_linux_aliases(&llvm_ir_for(LIBC_NAMED_PROGRAM, triple, false));
+    }
+}
+
+/// The symbol of an `@sym = alias …` line, with LLVM's optional quoting removed
+/// (`.` and `$` are legal in unquoted LLVM identifiers, so either form may print).
+fn alias_name(line: &str) -> Option<&str> {
+    let (lhs, _) = line.split_once(" = ")?;
+    if !line.contains(" alias ") {
+        return None;
+    }
+    let sym = lhs.strip_prefix('@')?;
+    Some(sym.trim_matches('"'))
+}
+
+fn assert_linux_aliases(ir: &str) {
+    let aliases: Vec<(&str, &str)> = ir
+        .lines()
+        .filter_map(|l| alias_name(l).map(|n| (n, l)))
+        .collect();
+    for name in [
+        "open",
+        "read",
+        "write",
+        "apply",
+        "getenv",
+        "getenv$mv$default",
+        "read$fnval",
+    ] {
+        let want = format!("{PROGRAM_SYMBOL_ALIAS_PREFIX}{name}");
+        let (_, line) = aliases
+            .iter()
+            .find(|(n, _)| *n == want)
+            .unwrap_or_else(|| panic!("no alias {want} in:\n{ir}"));
+        assert!(!line.contains("internal"), "alias must be external: {line}");
+        // The aliasee is the private function itself.
+        assert!(
+            line.ends_with(&format!("@{name}")) || line.ends_with(&format!("@\"{name}\"")),
+            "alias {want} must target @{name}: {line}"
+        );
+    }
+    // No alias for `main` (it is already external under its own name), and
+    // every alias carries the dotted prefix — never a bare (libc-like) name.
+    for (n, l) in &aliases {
+        assert!(n.starts_with(PROGRAM_SYMBOL_ALIAS_PREFIX), "{l}");
+        assert_ne!(*n, format!("{PROGRAM_SYMBOL_ALIAS_PREFIX}main"), "{l}");
+    }
+}
+
+#[test]
+fn aot_non_linux_emits_no_aliases_but_stays_internal_2454() {
+    // `backtrace_symbols` is the glibc path, so off Linux no alias is emitted;
+    // the interposition fix (internal linkage) is platform-independent.
+    for triple in [
+        "aarch64-apple-darwin",
+        "x86_64-w64-windows-gnu",
+        "wasm32-unknown-wasi",
+    ] {
+        let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, triple, false);
+        assert!(
+            !ir.contains(" = alias "),
+            "{triple}: unexpected alias:\n{ir}"
+        );
+        for name in ["open", "read", "write", "getenv"] {
+            let line = define_line(&ir, name);
+            assert!(
+                line.starts_with("define internal "),
+                "{triple} @{name}: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn jit_keeps_internal_linkage_and_emits_no_aliases_2454() {
+    // The REPL/JIT path keeps its I#252 internal linkage (now shared with AOT)
+    // and never emits aliases (re-emitted entry modules would collide on them).
+    let ir = llvm_ir_for(LIBC_NAMED_PROGRAM, LINUX_X86, true);
+    assert!(!ir.contains(" = alias "), "{ir}");
+    for name in ["open", "read", "getenv"] {
+        let line = define_line(&ir, name);
+        assert!(line.starts_with("define internal "), "@{name}: {line}");
+    }
+    assert!(!define_line(&ir, "main").contains("internal"));
+}
+
 #[test]
 fn generated_functions_use_stack_probes_and_check_headroom() {
     let ir = llvm_ir("def main():\n    print(1)\n");
@@ -176,7 +369,7 @@ fn inline_value_struct_uses_by_value_abi() {
     );
     // The by-value aggregate signature (small struct → registers).
     assert!(
-        ir.contains("define { double, double } @scale({ double, double }"),
+        ir.contains("define internal { double, double } @scale({ double, double }"),
         "a flat value struct should pass/return by value:\n{ir}"
     );
 }
@@ -191,7 +384,7 @@ fn reference_struct_keeps_pointer_abi() {
          def main():\n    auto a = Pt(x=1.0, y=2.0)\n    print(id(a).x)\n",
     );
     assert!(
-        ir.contains("define ptr @id(ptr"),
+        ir.contains("define internal ptr @id(ptr"),
         "a reference struct must pass/return as a pointer:\n{ir}"
     );
 }
@@ -205,7 +398,7 @@ fn tuple_return_uses_by_value_abi() {
          def main():\n    auto (q, r) = divmod(17, 5)\n    print(q)\n",
     );
     assert!(
-        ir.contains("define { i64, i64 } @divmod("),
+        ir.contains("define internal { i64, i64 } @divmod("),
         "a flat tuple should be returned by value:\n{ir}"
     );
 }

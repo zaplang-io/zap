@@ -108,7 +108,11 @@ every MAJOR, Zap makes **no promise** about:
 - the `zaprt` C runtime ABI, struct layouts, calling conventions, or the GC
   type-descriptor format;
 - generated-code layout, symbol names, or object-file compatibility between two
-  compiler versions;
+  compiler versions. (Since #2454 every program function except `main` is
+  emitted module-private — internal linkage — so no Zap function is reachable
+  from C *by name*; a C caller reaches Zap only through a `cfn` function
+  pointer, c-ffi.md §6. A Zap function may therefore share a name with any C
+  symbol (`def read`, `def open`, …) without capturing or interposing it.);
 - the on-disk/in-memory representation of any value (tagging, padding, pointer
   vs inline — e.g. D-0051/D-0067 value structs, D-0046 enum representation).
 
