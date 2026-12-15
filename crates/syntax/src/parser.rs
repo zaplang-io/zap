@@ -2291,7 +2291,7 @@ def __dec_to_str(Decimal d, bool engineering=False) -> str:
 # lowest terms with a normalized sign (den > 0; zero is 0/1). Built by the
 # `fractions` module (`fractions.Fraction(num, den)` / `Fraction(int)` /
 # `Fraction(str)` such as \"3/4\" or \"0.25\"), never lossily from a float literal.
-# `+ - * /` are exact; division by a zero fraction raises `ValueError`. Pure
+# `+ - * /` are exact; division by a zero fraction raises `ZeroDivisionError`. Pure
 # prelude Zap over `bigint` — no runtime C. Operators are Fraction-on-Fraction:
 # Zap performs no implicit int -> Fraction promotion (a documented divergence
 # from Python, matching `Decimal`), so mix with an int via `Fraction(k)`.
@@ -2312,7 +2312,7 @@ struct Fraction:
         return __frac_make(self.num * other.num, self.den * other.den)
 
     def __truediv__(self, Fraction other) -> Fraction:
-        # a/b / c/d = a*d / b*c; a zero divisor drives den to 0 -> ValueError.
+        # a/b / c/d = a*d / b*c; a zero divisor drives den to 0.
         return __frac_make(self.num * other.den, self.den * other.num)
 
     def __cmp__(self, Fraction other) -> int64:
@@ -2425,9 +2425,9 @@ def __frac_pow10(int64 k) -> bigint:
 
 def __frac_make(bigint n, bigint d) -> Fraction:
     # Normalize to lowest terms with den > 0, zero as 0/1. A zero denominator
-    # raises (throwing lowering -> catchable ValueError).
+    # raises a catchable arithmetic error.
     if d == bigint(0):
-        raise ValueError(\"fractions: denominator must not be zero\")
+        raise ZeroDivisionError(\"fractions: denominator must not be zero\")
     bigint num = n
     bigint den = d
     if den < bigint(0):

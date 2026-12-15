@@ -625,10 +625,9 @@ places:
   `Fraction("1/-2")` raises `ValueError`; write `Fraction("-1/2")`.
 - **`numerator` / `denominator` are methods, not properties**, and return
   `bigint` (arbitrary precision), not Python `int` — Zap has no properties.
-- **Flat exception model.** CPython's `ZeroDivisionError` (a zero denominator, or
-  dividing by a zero `Fraction`) and the `ValueError` of a malformed string both
-  surface as Zap's `ValueError` (Zap has no exception subclassing — the
-  `statistics` / `decimal` precedent).
+- A zero denominator or divisor raises `ZeroDivisionError`, catchable as
+  `ArithmeticError`. Malformed strings raise `ValueError`. Migrate a
+  `ValueError` handler that relied on catching a zero denominator or divisor.
 - **No `Fraction` literal.** There is no rational literal syntax; construct via
   `fractions.Fraction(...)`.
 

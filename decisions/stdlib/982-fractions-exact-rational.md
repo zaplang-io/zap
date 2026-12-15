@@ -13,6 +13,10 @@ superseded-by:
 
 **Status:** Locked
 
+The zero-division exception changed in #1845. Zero denominators and divisors
+now raise `ZeroDivisionError`, which is catchable as `ArithmeticError`.
+The exception mapping below describes the original release.
+
 ## Decision
 
 Add a `fractions` standard-library module exposing an exact rational `Fraction`

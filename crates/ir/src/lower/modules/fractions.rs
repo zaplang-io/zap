@@ -5,7 +5,7 @@
 //! like `decimal.Decimal → __decimal_*`. There is no runtime C symbol — all
 //! Fraction arithmetic is pure prelude Zap over `bigint`.
 //!
-//!   * `fractions.Fraction(n, d)` → `__fraction_from_pair(n, d)` (throwing: ValueError on d == 0)
+//!   * `fractions.Fraction(n, d)` → `__fraction_from_pair(n, d)` (throwing: ZeroDivisionError on d == 0)
 //!   * `fractions.Fraction(i)`    → `__fraction_from_int(i)`     (int, exact)
 //!   * `fractions.Fraction(s)`    → `__fraction_parse(s)`        (str, throwing: ValueError)
 //!

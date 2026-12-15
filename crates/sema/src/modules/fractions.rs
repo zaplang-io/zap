@@ -5,7 +5,7 @@
 //! constructor that builds it:
 //!
 //!   * `fractions.Fraction(num, den)` — a rational from two `int`s (a zero
-//!     denominator raises `ValueError`); auto-reduced to lowest terms.
+//!     denominator raises `ZeroDivisionError`); auto-reduced to lowest terms.
 //!   * `fractions.Fraction(num)` — one argument: an `int` (exact), or a `str`
 //!     such as `"3/4"` or `"0.25"` (parsed; malformed → `ValueError`).
 //!

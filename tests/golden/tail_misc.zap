@@ -261,17 +261,22 @@ def c5_main():
         total = total + x
     print("list_total", str(total))
 
-    # --- exception paths (flat model: all map to ValueError) ---
+    # --- typed arithmetic and syntax errors ---
     try:
         auto z = fractions.Fraction(1, 0)
         print("unreached")
-    except ValueError:
+    except ZeroDivisionError:
         print("caught_zeroden")
     try:
         auto dz = fractions.Fraction(1, 2) / fractions.Fraction(0)
         print("unreached")
-    except ValueError:
+    except ArithmeticError:
         print("caught_divzero")
+    try:
+        auto z = fractions.Fraction("0/0")
+        print("unreached")
+    except ZeroDivisionError:
+        print("caught_zero_ratio")
     try:
         auto bad = fractions.Fraction("1.2.3")
         print("unreached")

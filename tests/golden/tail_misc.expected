@@ -58,6 +58,7 @@ big 13717421001371742100137174210/109739369
 list_total 1
 caught_zeroden
 caught_divzero
+caught_zero_ratio
 caught_parse
 caught_signden
 == case: fstrings ==
