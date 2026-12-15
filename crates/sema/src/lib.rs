@@ -1188,6 +1188,11 @@ const BUILTINS: &[&str] = &[
     "UnicodeDecodeError",
     "UnsupportedOperation",
     "io.UnsupportedOperation",
+    // #2073: the `concurrent.futures` failure types.
+    "concurrent.CancelledError",
+    "concurrent.InvalidStateError",
+    "concurrent.BrokenExecutor",
+    "concurrent.BrokenThreadPool",
     // #1950: `crypto.InvalidTag` (⊂ ValueError) — a module-qualified built-in
     // exception raised when an AEAD decryption fails authentication, mirroring
     // `cryptography.exceptions.InvalidTag`. Nameable in `except`.
@@ -1360,6 +1365,11 @@ fn is_exception_type(name: &str) -> bool {
             | "UnicodeDecodeError"
             | "UnsupportedOperation"
             | "io.UnsupportedOperation"
+            // #2073: the `concurrent.futures` failure types.
+            | "concurrent.CancelledError"
+            | "concurrent.InvalidStateError"
+            | "concurrent.BrokenExecutor"
+            | "concurrent.BrokenThreadPool"
             // #2102: `zlib.error` (CPython spelling) — a module-qualified
             // built-in exception, flat ⊂ Exception, raised by zlib/gzip faults.
             | "zlib.error"
@@ -1397,11 +1407,23 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
     Some(match name {
         "BaseException" => return None,
         "Exception" | "Cancelled" => "BaseException",
-        "ValueError" | "TypeError" | "LookupError" | "ArithmeticError" | "RuntimeError"
-        | "StopIteration" | "ExceptionGroup" | "ScopeTimeout" | "AssertionError" | "EOFError"
-        | "MemoryError" | "OSError" | "NullReferenceError" | "AttributeError" | "zlib.error" => {
-            "Exception"
-        }
+        "ValueError"
+        | "TypeError"
+        | "LookupError"
+        | "ArithmeticError"
+        | "RuntimeError"
+        | "StopIteration"
+        | "ExceptionGroup"
+        | "ScopeTimeout"
+        | "AssertionError"
+        | "EOFError"
+        | "MemoryError"
+        | "OSError"
+        | "NullReferenceError"
+        | "AttributeError"
+        | "zlib.error"
+        | "concurrent.CancelledError"
+        | "concurrent.InvalidStateError" => "Exception",
         "IndexError" | "KeyError" => "LookupError",
         "FileNotFoundError"
         | "ResponseTooLargeError"
@@ -1435,7 +1457,8 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "UnicodeDecodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",
-        "BrokenBarrierError" => "RuntimeError",
+        "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",
+        "concurrent.BrokenThreadPool" => "concurrent.BrokenExecutor",
         "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
         _ => return None,
     })
@@ -12846,13 +12869,14 @@ impl Checker {
                     } else {
                         module_name
                     };
-                    if module_name == "statistics" && name == "StatisticsError" {
-                        self.check_builtin_exception_constructor(
-                            "statistics.StatisticsError",
-                            args,
-                            span,
-                        );
-                        return Ty::Unknown;
+                    // A module-qualified built-in exception constructor
+                    // (`statistics.StatisticsError("m")`,
+                    // `concurrent.CancelledError("m")`) builds an exception value
+                    // of that class (#2070).
+                    let qualified = format!("{module_name}.{name}");
+                    if is_exception_type(&qualified) {
+                        self.check_builtin_exception_constructor(&qualified, args, span);
+                        return Ty::Named(qualified);
                     }
                     if let Some(ty) =
                         modules::check_builtin_module_call(self, &module_name, name, args, span)
@@ -20604,6 +20628,15 @@ fn expr_type_arg(e: &Expr) -> Option<Type> {
                 span: *span,
             })
         }
+        // A module-qualified type name, `concurrent.CancelledError` (#2073).
+        Expr::Attr { base, name, span } => match base.as_ref() {
+            Expr::Name(m, _) => Some(Type::Named {
+                name: format!("{m}.{name}"),
+                args: Vec::new(),
+                span: *span,
+            }),
+            _ => None,
+        },
         _ => None,
     }
 }

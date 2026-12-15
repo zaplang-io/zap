@@ -1440,3 +1440,104 @@ fn link_invalid_system_name_rejected() {
         err.iter().map(|d| d.code).collect::<Vec<_>>()
     );
 }
+
+// --- #2072: `import concurrent.futures` is the Python spelling of `concurrent` --
+
+fn main_body(m: &Module) -> String {
+    let main_fn = m
+        .items
+        .iter()
+        .find_map(|it| match it {
+            Item::Function(f) if f.name == "main" => Some(f),
+            _ => None,
+        })
+        .expect("main");
+    format!("{main_fn:?}")
+}
+
+#[test]
+fn import_concurrent_futures_links_and_flattens_names() {
+    let p = Project::new("futures-flat");
+    p.write(
+        "src/main.zap",
+        "import concurrent.futures\n\n\
+         def main():\n\
+         \x20   with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:\n\
+         \x20       concurrent.futures.Future[int64] f = ex.submit(lambda: 6 * 7)\n\
+         \x20       try:\n\
+         \x20           print(f.result())\n\
+         \x20       except concurrent.futures.CancelledError as c:\n\
+         \x20           print(c)\n\
+         \x20   auto w = concurrent.futures.FIRST_COMPLETED\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let body = main_body(&m);
+    assert!(
+        !body.contains("\"futures\""),
+        "futures segment survived: {body}"
+    );
+    assert!(
+        !body.contains("concurrent.futures."),
+        "dotted type name survived: {body}"
+    );
+    assert!(body.contains("\"ThreadPoolExecutor\""), "{body}");
+    assert!(body.contains("concurrent.Future"), "{body}");
+    assert!(body.contains("concurrent.CancelledError"), "{body}");
+    // The import itself survives as the plain built-in `concurrent`.
+    assert!(m.items.iter().any(|it| matches!(
+        it,
+        Item::Import(Import::Module { path, alias: None, .. }) if path == "concurrent"
+    )));
+}
+
+#[test]
+fn import_concurrent_futures_alias_resolves_to_concurrent() {
+    let p = Project::new("futures-alias");
+    p.write(
+        "src/main.zap",
+        "import concurrent.futures as cf\n\n\
+         def main():\n\
+         \x20   auto ex = cf.ThreadPoolExecutor()\n\
+         \x20   cf.Future[str] f = cf.Future[str]()\n\
+         \x20   try:\n\
+         \x20       print(cf.wait([f], timeout=0.1, return_when=cf.FIRST_COMPLETED))\n\
+         \x20   except cf.InvalidStateError:\n\
+         \x20       pass\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let body = main_body(&m);
+    assert!(!body.contains("\"cf\""), "alias survived: {body}");
+    assert!(!body.contains("cf."), "aliased type survived: {body}");
+    assert!(body.contains("concurrent.Future"), "{body}");
+    assert!(body.contains("concurrent.InvalidStateError"), "{body}");
+}
+
+#[test]
+fn other_concurrent_submodules_are_still_rejected() {
+    let p = Project::new("futures-bad");
+    p.write(
+        "src/main.zap",
+        "import concurrent.nonsense\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(err.iter().any(|d| d.code == ErrorCode::ZAP3010));
+    let p2 = Project::new("futures-deeper");
+    p2.write(
+        "src/main.zap",
+        "import concurrent.futures.thread\n\ndef main():\n    print(1)\n",
+    );
+    let err = load_program(&p2.entry("src/main.zap"), &target()).unwrap_err();
+    assert!(err.iter().any(|d| d.code == ErrorCode::ZAP3010));
+}
+
+#[test]
+fn a_local_named_concurrent_is_not_rewritten() {
+    let p = Project::new("futures-local");
+    p.write(
+        "src/main.zap",
+        "struct Box:\n    int64 futures\n\ndef main():\n    Box concurrent = Box(1)\n    print(concurrent.futures)\n",
+    );
+    let m = load_program(&p.entry("src/main.zap"), &target()).expect("links");
+    let body = main_body(&m);
+    assert!(body.contains("\"futures\""), "{body}");
+}

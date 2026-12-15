@@ -196,6 +196,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     zlib::MODULE_CONST,
     tls::MODULE_CONST,
     signal::MODULE_CONST,
+    concurrent::MODULE_CONST,
 ];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered
@@ -216,7 +217,10 @@ pub fn is_builtin_module(name: &str) -> bool {
 /// is not a value — there "has no attribute" would misstate the feature, so the
 /// existing diagnostic is kept.
 pub fn is_const_module(name: &str) -> bool {
-    CONST_MODULES.iter().any(|m| m.name == name)
+    // `concurrent` exposes the `wait` constants (#2076) but is still a
+    // seam-sugar-call module first (`concurrent.Queue(...)`), so it keeps that
+    // diagnostic.
+    name != "concurrent" && CONST_MODULES.iter().any(|m| m.name == name)
 }
 
 /// Type-check a built-in `signal`/`gc`/`runtime`-style module call, returning the

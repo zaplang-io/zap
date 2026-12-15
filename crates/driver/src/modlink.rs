@@ -307,7 +307,11 @@ impl<'t> Loader<'t> {
         // name takes precedence over a same-named local file (D-0081), so when
         // such a file exists the message says so explicitly.
         if zapc_sema::is_builtin_module(first) {
-            if path == first {
+            // `import concurrent.futures` (#2072): the Python spelling of the
+            // `concurrent` futures surface. It is the built-in `concurrent`
+            // module; `concurrent.futures.X` is rewritten to `concurrent.X` when
+            // the module is linked (see `rewrite::Rewriter`).
+            if path == first || path == "concurrent.futures" {
                 return None;
             }
             let local: PathBuf = {
@@ -676,7 +680,19 @@ impl<'t> Loader<'t> {
                     .collect();
             }
             let own = top_level_symbols(&m.ast);
+            // `import concurrent.futures as <alias>` (#2072): resolve the alias in
+            // the rewriter, so `<alias>.X` reaches the flat `concurrent.X` surface
+            // (seam constructors and qualified exception types included).
+            let futures_alias: Option<String> = m.ast.items.iter().find_map(|it| match it {
+                Item::Import(Import::Module {
+                    path,
+                    alias: Some(a),
+                    ..
+                }) if path == "concurrent.futures" => Some(a.clone()),
+                _ => None,
+            });
             let mut rw = rewrite::Rewriter {
+                futures_alias: futures_alias.as_deref(),
                 prefix: &m.prefix,
                 own: &own,
                 aliases: &aliases,
@@ -690,11 +706,23 @@ impl<'t> Loader<'t> {
                 // only use is inside an f-string field (#2445).
                 if let Item::Import(Import::Module { path, .. }) = item {
                     let is_arch = zapc_syntax::arch::arch_submodule(path).is_some();
-                    if !is_arch && !zapc_sema::is_builtin_module(path) {
+                    if !is_arch
+                        && !zapc_sema::is_builtin_module(path)
+                        && path != "concurrent.futures"
+                    {
                         continue;
                     }
                 }
                 let mut it = item.clone();
+                // `import concurrent.futures [as cf]` is `import concurrent [as
+                // cf]` (#2072), so an alias binds through the ordinary stdlib
+                // alias machinery (#2078).
+                if let Item::Import(Import::Module { path, alias, .. }) = &mut it {
+                    if path == "concurrent.futures" {
+                        *path = "concurrent".to_string();
+                        *alias = None;
+                    }
+                }
                 rw.item(&mut it);
                 items.push(it);
             }

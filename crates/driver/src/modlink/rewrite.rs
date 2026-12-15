@@ -35,6 +35,9 @@ pub(super) struct Rewriter<'a> {
     pub aliases: &'a HashMap<String, &'a ModuleFacts>,
     pub file: &'a str,
     pub diags: &'a mut Vec<ModDiag>,
+    /// The alias of an `import concurrent.futures as <alias>` (#2072): every
+    /// `<alias>.X` (value or type) is rewritten to `concurrent.X`.
+    pub futures_alias: Option<&'a str>,
 }
 
 impl Rewriter<'_> {
@@ -573,6 +576,40 @@ impl Rewriter<'_> {
                 }
             }
             Expr::Attr { base, name, span } => {
+                // `concurrent.futures.X` is the Python spelling of `concurrent.X`
+                // (#2072): drop the `futures` segment (unless `concurrent` is a
+                // local or an imported user module).
+                let futures_base = match base.as_ref() {
+                    Expr::Attr {
+                        base: inner,
+                        name: seg,
+                        span: inner_span,
+                    } if seg == "futures" => match inner.as_ref() {
+                        Expr::Name(m, _)
+                            if m == "concurrent"
+                                && !locals.contains(m)
+                                && !self.aliases.contains_key(m) =>
+                        {
+                            Some(*inner_span)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(sp) = futures_base {
+                    **base = Expr::Name("concurrent".to_string(), sp);
+                    return;
+                }
+                let alias_hit = match (self.futures_alias, base.as_ref()) {
+                    (Some(alias), Expr::Name(a, sp)) if a == alias && !locals.contains(a) => {
+                        Some(*sp)
+                    }
+                    _ => None,
+                };
+                if let Some(sp) = alias_hit {
+                    **base = Expr::Name("concurrent".to_string(), sp);
+                    return;
+                }
                 // Cross-module qualified access `alias.member`. Decide before
                 // mutating `*e` so the match borrows are released first.
                 let module_access = match base.as_ref() {
@@ -727,6 +764,17 @@ impl Rewriter<'_> {
     fn ty(&mut self, t: &mut Type, tl: &HashSet<String>) {
         match t {
             Type::Named { name, args, span } => {
+                // `concurrent.futures.Future[T]` → `concurrent.Future[T]` (#2072).
+                if !self.aliases.contains_key("concurrent") {
+                    if let Some(flat) = zapc_syntax::seam::canonical_futures_path(name) {
+                        *name = flat;
+                    }
+                }
+                if let Some(alias) = self.futures_alias {
+                    if let Some(rest) = name.strip_prefix(&format!("{alias}.")) {
+                        *name = format!("concurrent.{rest}");
+                    }
+                }
                 if let Some((first, rest)) = name.split_once('.') {
                     // Module-qualified type `alias.Type` (no deeper nesting in A).
                     if let Some(facts) = self.aliases.get(first).copied() {

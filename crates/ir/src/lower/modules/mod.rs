@@ -159,6 +159,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     zlib::MODULE_CONST,
     tls::MODULE_CONST,
     signal::MODULE_CONST,
+    concurrent::MODULE_CONST,
 ];
 
 /// Lower a built-in `signal`/`gc`/`runtime`-style module call, or return

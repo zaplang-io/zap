@@ -3286,6 +3286,523 @@ struct Counter:
 def __concurrent_counter(int64 start) -> Counter:
     return Counter(_cell=Atomic(start))
 
+# ---- concurrent.futures (#2072-#2076, epic #2068) --------------------------
+# `concurrent.ThreadPoolExecutor` / `concurrent.Future[T]` / `concurrent.wait`
+# / `concurrent.as_completed` (also spelled `concurrent.futures.X`). Pure Zap
+# over `sync.Condition`: workers are detached coroutines on the M:N scheduler,
+# so a task never cancels its siblings or the submitter's `scope:`, and every
+# blocking wait parks the calling coroutine, not the scheduler worker. The
+# backing names are `Futures*` so the Python names (`Future`, `Executor`) stay
+# free for user types; `concurrent.X` reaches them through seam sugar.
+
+# `return_when` of `concurrent.wait` (`concurrent.FIRST_COMPLETED`, ...).
+enum FuturesReturnWhen:
+    FIRST_COMPLETED
+    FIRST_EXCEPTION
+    ALL_COMPLETED
+
+# One waiter shared by every future a `wait` / `as_completed` call watches: a
+# completing future bumps `_events` and wakes it.
+@shareable
+struct FuturesWaiter:
+    sync.Condition _cond
+    int64 _events
+
+    def _signal(self):
+        with self._cond:
+            self._events += 1
+            self._cond.notify_all()
+
+def __futures_deadline(Optional[float64] timeout) -> Optional[float64]:
+    if timeout.is_none():
+        return None
+    float64 seconds = timeout.unwrap()
+    if seconds < 0.0:
+        seconds = 0.0
+    return time.monotonic() + seconds
+
+def __futures_remaining(Optional[float64] deadline) -> float64:
+    return deadline.unwrap() - time.monotonic()
+
+# A done-callback that raises is reported and otherwise ignored: it changes
+# neither the future's outcome nor the callbacks after it.
+def __futures_invoke_callback(fn() cb):
+    try:
+        cb()
+    except Exception as e:
+        print(f\"exception calling callback for future: {e}\", file=2)
+
+# A future's states: 0 pending, 1 running, 2 cancelled, 3 finished.
+@shareable
+struct FuturesFuture[T]:
+    sync.Condition _cond
+    int64 _state
+    Optional[T] _result
+    Optional[Exception] _exception
+    list[fn()] _callbacks
+    list[FuturesWaiter] _waiters
+
+    def __str__(self) -> str:
+        return f\"<Future state={self._state_name()}>\"
+
+    def __repr__(self) -> str:
+        return f\"<Future state={self._state_name()}>\"
+
+    def _state_name(self) -> str:
+        with self._cond:
+            if self._state == 0:
+                return \"pending\"
+            if self._state == 1:
+                return \"running\"
+            if self._state == 2:
+                return \"cancelled\"
+            if self._exception.is_some():
+                return \"finished raised\"
+            return \"finished returned\"
+
+    # Wake the waiters and run the callbacks registered so far, outside the
+    # future's lock, in registration order.
+    def _finish(self):
+        list[FuturesWaiter] ws = []
+        list[fn()] cbs = []
+        with self._cond:
+            ws = list(self._waiters)
+            cbs = self._callbacks
+            self._callbacks = []
+        for w in ws:
+            w._signal()
+        for cb in cbs:
+            __futures_invoke_callback(cb)
+
+    def _add_waiter(self, FuturesWaiter w):
+        with self._cond:
+            self._waiters.append(w)
+
+    def _remove_waiter(self, FuturesWaiter w):
+        with self._cond:
+            list[FuturesWaiter] keep = []
+            for x in self._waiters:
+                if x is not w:
+                    keep.append(x)
+            self._waiters = keep
+
+    def cancel(self) -> bool:
+        with self._cond:
+            if self._state == 1 or self._state == 3:
+                return False
+            if self._state == 2:
+                return True
+            self._state = 2
+            self._cond.notify_all()
+        self._finish()
+        return True
+
+    def cancelled(self) -> bool:
+        with self._cond:
+            return self._state == 2
+
+    def running(self) -> bool:
+        with self._cond:
+            return self._state == 1
+
+    def done(self) -> bool:
+        with self._cond:
+            return self._state >= 2
+
+    # Wait (holding the lock) until the future is done; a timeout raises
+    # `TimeoutError` and leaves the task running.
+    def _wait_done(self, Optional[float64] timeout):
+        auto deadline = __futures_deadline(timeout)
+        while self._state < 2:
+            if deadline.is_some():
+                float64 remaining = __futures_remaining(deadline)
+                if remaining <= 0.0:
+                    raise TimeoutError(\"\")
+                self._cond.wait_timeout(remaining)
+            else:
+                self._cond.wait()
+
+    def result(self, Optional[float64] timeout = None) -> T:
+        with self._cond:
+            self._wait_done(timeout)
+            if self._state == 2:
+                raise concurrent.CancelledError(\"\")
+            if self._exception.is_some():
+                raise self._exception.unwrap()
+            return self._result.unwrap()
+
+    def exception(self, Optional[float64] timeout = None) -> Optional[Exception]:
+        with self._cond:
+            self._wait_done(timeout)
+            if self._state == 2:
+                raise concurrent.CancelledError(\"\")
+            return self._exception
+
+    def add_done_callback(self, fn(FuturesFuture[T]) f):
+        with self._cond:
+            if self._state < 2:
+                self._callbacks.append(lambda: f(self))
+                return
+        __futures_invoke_callback(lambda: f(self))
+
+    def set_running_or_notify_cancel(self) -> bool:
+        with self._cond:
+            if self._state == 2:
+                return False
+            if self._state == 0:
+                self._state = 1
+                return True
+        raise RuntimeError(\"Future in unexpected state\")
+
+    def set_result(self, T result):
+        with self._cond:
+            if self._state == 2:
+                raise concurrent.InvalidStateError(\"CANCELLED: the future was cancelled\")
+            if self._state == 3:
+                raise concurrent.InvalidStateError(\"FINISHED: the future is already done\")
+            self._result = Optional.Some(result)
+            self._state = 3
+            self._cond.notify_all()
+        self._finish()
+
+    def set_exception(self, Exception exception):
+        with self._cond:
+            if self._state == 2:
+                raise concurrent.InvalidStateError(\"CANCELLED: the future was cancelled\")
+            if self._state == 3:
+                raise concurrent.InvalidStateError(\"FINISHED: the future is already done\")
+            self._exception = Optional.Some(exception)
+            self._state = 3
+            self._cond.notify_all()
+        self._finish()
+
+    # A queued work item: mode 0 runs the task, 1 cancels it (shutdown with
+    # `cancel_futures=True`), 2 fails it with `BrokenThreadPool(message)`.
+    def _job(self, fn() -> T f, int64 mode, str message):
+        if mode == 1:
+            self.cancel()
+            return
+        if mode == 2:
+            if self.set_running_or_notify_cancel():
+                self.set_exception(concurrent.BrokenThreadPool(message))
+            return
+        if not self.set_running_or_notify_cancel():
+            return
+        try:
+            self.set_result(f())
+        except Exception as e:
+            self.set_exception(e)
+
+# `concurrent.Future[T]()`: a future completed by hand (`set_result` /
+# `set_exception`), e.g. to bridge a callback or channel API.
+def __concurrent_future[T]() -> FuturesFuture[T]:
+    return FuturesFuture[T](
+        _cond=sync.Condition(),
+        _state=0,
+        _result=None,
+        _exception=None,
+        _callbacks=[],
+        _waiters=[],
+    )
+
+# The lazy, ordered result iterator of `Executor.map`.
+struct FuturesMapIterator[U]:
+    list[FuturesFuture[U]] _futures
+    Optional[float64] _deadline
+    int64 _i
+
+    def __iter__(self) -> FuturesMapIterator[U]:
+        return self
+
+    def _cancel_rest(self):
+        while self._i < len(self._futures):
+            self._futures[self._i].cancel()
+            self._i += 1
+
+    def __next__(self) -> U:
+        if self._i >= len(self._futures):
+            raise StopIteration
+        FuturesFuture[U] fut = self._futures[self._i]
+        self._i += 1
+        try:
+            if self._deadline.is_some():
+                return fut.result(__futures_remaining(self._deadline))
+            return fut.result()
+        except Exception:
+            self._cancel_rest()
+            raise
+
+@shareable
+struct FuturesThreadPoolExecutor:
+    sync.Condition _cond
+    int64 _max_workers
+    str _thread_name_prefix
+    Optional[fn()] _initializer
+    list[fn(int64, str)] _work
+    int64 _workers
+    int64 _idle
+    bool _shutdown
+    Optional[str] _broken
+
+    def submit[T](self, fn() -> T fn_, /) -> FuturesFuture[T]:
+        FuturesFuture[T] fut = __concurrent_future[T]()
+        fn(int64, str) job = lambda mode, message: fut._job(fn_, mode, message)
+        with self._cond:
+            if self._broken.is_some():
+                raise concurrent.BrokenThreadPool(self._broken.unwrap())
+            if self._shutdown:
+                raise RuntimeError(\"cannot schedule new futures after shutdown\")
+            self._work.append(job)
+            if self._idle == 0 and self._workers < self._max_workers:
+                self._workers += 1
+                spawn detached __futures_worker(self)
+            self._cond.notify_all()
+        return fut
+
+    def _submit_call[T, U](self, fn(T) -> U fn_, T item) -> FuturesFuture[U]:
+        return self.submit(lambda: fn_(item))
+
+    def map[T, U](
+        self,
+        fn(T) -> U fn_,
+        list[T] iterable,
+        /,
+        *,
+        Optional[float64] timeout = None,
+        int64 chunksize = 1,
+    ) -> FuturesMapIterator[U]:
+        if chunksize < 1:
+            raise ValueError(\"chunksize must be >= 1.\")
+        auto deadline = __futures_deadline(timeout)
+        list[FuturesFuture[U]] fs = []
+        for item in iterable:
+            fs.append(self._submit_call(fn_, item))
+        return FuturesMapIterator[U](_futures=fs, _deadline=deadline, _i=0)
+
+    def shutdown(self, bool wait = True, *, bool cancel_futures = False):
+        list[fn(int64, str)] dropped = []
+        with self._cond:
+            self._shutdown = True
+            if cancel_futures:
+                dropped = self._work
+                self._work = []
+            self._cond.notify_all()
+        for job in dropped:
+            job(1, \"\")
+        if wait:
+            with self._cond:
+                while self._workers > 0:
+                    self._cond.wait()
+
+    def __enter__(self) -> FuturesThreadPoolExecutor:
+        return self
+
+    def __exit__(self):
+        self.shutdown(True)
+
+    # A worker's `initializer` failed: the pool is broken. Pending work fails
+    # with `BrokenThreadPool`, and later `submit` calls raise it.
+    def _break(self, str message):
+        list[fn(int64, str)] pending = []
+        with self._cond:
+            if self._broken.is_none():
+                self._broken = Optional.Some(message)
+            pending = self._work
+            self._work = []
+            self._cond.notify_all()
+        for job in pending:
+            job(2, message)
+
+def __futures_worker(FuturesThreadPoolExecutor ex):
+    if ex._initializer.is_some():
+        fn() init = ex._initializer.unwrap()
+        try:
+            init()
+        except Exception as e:
+            ex._break(f\"A thread initializer failed, the thread pool is not usable anymore: {e}\")
+            with ex._cond:
+                ex._workers -= 1
+                ex._cond.notify_all()
+            return
+    while True:
+        Optional[fn(int64, str)] next_job = None
+        with ex._cond:
+            while len(ex._work) == 0 and not ex._shutdown and ex._broken.is_none():
+                ex._idle += 1
+                ex._cond.wait()
+                ex._idle -= 1
+            if len(ex._work) == 0 or ex._broken.is_some():
+                ex._workers -= 1
+                ex._cond.notify_all()
+                return
+            next_job = Optional.Some(ex._work.pop(0))
+        fn(int64, str) job = next_job.unwrap()
+        job(0, \"\")
+
+# `concurrent.ThreadPoolExecutor(max_workers=None, thread_name_prefix=\"\",
+# initializer=None)`. Python's default worker count is min(32, cpus + 4).
+def __concurrent_executor(
+    Optional[int64] max_workers = None,
+    str thread_name_prefix = \"\",
+    Optional[fn()] initializer = None,
+) -> FuturesThreadPoolExecutor:
+    int64 workers = 0
+    if max_workers.is_none():
+        workers = min(32, os.cpu_count() + 4)
+    else:
+        workers = max_workers.unwrap()
+        if workers <= 0:
+            raise ValueError(\"max_workers must be greater than 0\")
+    return FuturesThreadPoolExecutor(
+        _cond=sync.Condition(),
+        _max_workers=workers,
+        _thread_name_prefix=thread_name_prefix,
+        _initializer=initializer,
+        _work=[],
+        _workers=0,
+        _idle=0,
+        _shutdown=False,
+        _broken=None,
+    )
+
+def __futures_unique[T](list[FuturesFuture[T]] fs) -> list[FuturesFuture[T]]:
+    list[FuturesFuture[T]] out = []
+    for f in fs:
+        bool seen = False
+        for g in out:
+            if g is f:
+                seen = True
+        if not seen:
+            out.append(f)
+    return out
+
+def __futures_failed[T](FuturesFuture[T] f) -> bool:
+    with f._cond:
+        return f._state == 3 and f._exception.is_some()
+
+# `concurrent.wait(fs, timeout=None, return_when=ALL_COMPLETED)`: the
+# (done, not_done) futures, each in input order, duplicates once. Never raises a
+# task's exception and never cancels; a timeout returns with the unfinished
+# futures in the second list.
+def __concurrent_wait[T](
+    list[FuturesFuture[T]] fs,
+    Optional[float64] timeout = None,
+    FuturesReturnWhen return_when = FuturesReturnWhen.ALL_COMPLETED,
+) -> (list[FuturesFuture[T]], list[FuturesFuture[T]]):
+    list[FuturesFuture[T]] uniq = __futures_unique(fs)
+    auto deadline = __futures_deadline(timeout)
+    FuturesWaiter w = FuturesWaiter(_cond=sync.Condition(), _events=0)
+    for f in uniq:
+        f._add_waiter(w)
+    list[FuturesFuture[T]] done = []
+    list[FuturesFuture[T]] not_done = []
+    while True:
+        int64 seen = 0
+        with w._cond:
+            seen = w._events
+        done = []
+        not_done = []
+        bool failed = False
+        for f in uniq:
+            if f.done():
+                done.append(f)
+                if __futures_failed(f):
+                    failed = True
+            else:
+                not_done.append(f)
+        if len(not_done) == 0:
+            break
+        if return_when == FuturesReturnWhen.FIRST_COMPLETED and len(done) > 0:
+            break
+        if return_when == FuturesReturnWhen.FIRST_EXCEPTION and failed:
+            break
+        bool timed_out = False
+        with w._cond:
+            if w._events == seen:
+                if deadline.is_some():
+                    float64 remaining = __futures_remaining(deadline)
+                    if remaining <= 0.0:
+                        timed_out = True
+                    else:
+                        w._cond.wait_timeout(remaining)
+                else:
+                    w._cond.wait()
+        if timed_out:
+            break
+    for f in uniq:
+        f._remove_waiter(w)
+    return (done, not_done)
+
+# The iterator of `concurrent.as_completed`.
+struct FuturesAsCompleted[T]:
+    list[FuturesFuture[T]] _all
+    list[FuturesFuture[T]] _pending
+    list[FuturesFuture[T]] _ready
+    FuturesWaiter _waiter
+    Optional[float64] _deadline
+    int64 _total
+
+    def __iter__(self) -> FuturesAsCompleted[T]:
+        return self
+
+    def _release(self):
+        for f in self._all:
+            f._remove_waiter(self._waiter)
+
+    def __next__(self) -> FuturesFuture[T]:
+        while True:
+            if len(self._ready) > 0:
+                return self._ready.pop(0)
+            if len(self._pending) == 0:
+                self._release()
+                raise StopIteration
+            int64 seen = 0
+            with self._waiter._cond:
+                seen = self._waiter._events
+            list[FuturesFuture[T]] still = []
+            for f in self._pending:
+                if f.done():
+                    self._ready.append(f)
+                else:
+                    still.append(f)
+            self._pending = still
+            if len(self._ready) > 0:
+                continue
+            bool timed_out = False
+            with self._waiter._cond:
+                if self._waiter._events == seen:
+                    if self._deadline.is_some():
+                        float64 remaining = __futures_remaining(self._deadline)
+                        if remaining <= 0.0:
+                            timed_out = True
+                        else:
+                            self._waiter._cond.wait_timeout(remaining)
+                    else:
+                        self._waiter._cond.wait()
+            if timed_out:
+                self._release()
+                raise TimeoutError(f\"{len(self._pending)} (of {self._total}) futures unfinished\")
+
+# `concurrent.as_completed(fs, timeout=None)`: the futures in completion order;
+# those already finished come first, a future listed twice is yielded once. The
+# timeout runs from this call and raises `TimeoutError` from the iterator.
+def __concurrent_as_completed[T](
+    list[FuturesFuture[T]] fs,
+    Optional[float64] timeout = None,
+) -> FuturesAsCompleted[T]:
+    list[FuturesFuture[T]] uniq = __futures_unique(fs)
+    FuturesWaiter w = FuturesWaiter(_cond=sync.Condition(), _events=0)
+    for f in uniq:
+        f._add_waiter(w)
+    return FuturesAsCompleted[T](
+        _all=uniq,
+        _pending=uniq,
+        _ready=[],
+        _waiter=w,
+        _deadline=__futures_deadline(timeout),
+        _total=len(uniq),
+    )
+
 # An internal node of the MPSC Queue. `value` is None only for the sentinel/stub
 # node; a live node carries Some(payload). `next` is an atomic nullable link
 # (None == no successor yet) — a genuine traced reference slot, so the moving

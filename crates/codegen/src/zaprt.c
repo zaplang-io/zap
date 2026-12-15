@@ -1317,6 +1317,17 @@ enum {
      * `ValueError`; Zap's single-parent model places it under `ValueError`
      * (the `except ValueError` relied on for closed-file / wrong-mode faults). */
     ZAP_EXC_UNSUPPORTED_OPERATION = 52,
+    /* #2073: the `concurrent.futures` failure types. `CancelledError` is what a
+     * caller gets from `Future.result()` / `exception()` on a cancelled future
+     * (an ordinary `Exception`, distinct from the coroutine-level `Cancelled`,
+     * which stays under `BaseException`). `InvalidStateError` is raised by
+     * `set_result` / `set_exception` on a finished future. `BrokenExecutor` ⊂
+     * `RuntimeError` (CPython) marks an executor that can no longer run work,
+     * with the thread-pool leaf `BrokenThreadPool` (a failed `initializer`). */
+    ZAP_EXC_CANCELLED_ERROR = 53,
+    ZAP_EXC_INVALID_STATE_ERROR = 54,
+    ZAP_EXC_BROKEN_EXECUTOR = 55,
+    ZAP_EXC_BROKEN_THREAD_POOL = 56,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1448,6 +1459,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_MEMORY_ERROR: case ZAP_EXC_OS_ERROR:
     case ZAP_EXC_NULL_REFERENCE_ERROR: case ZAP_EXC_ATTRIBUTE_ERROR:
     case ZAP_EXC_ZLIB_ERROR:
+    case ZAP_EXC_CANCELLED_ERROR: case ZAP_EXC_INVALID_STATE_ERROR:
         return ZAP_EXC_EXCEPTION;
     case ZAP_EXC_INDEX_ERROR: case ZAP_EXC_KEY_ERROR: return ZAP_EXC_LOOKUP_ERROR;
     /* TimeoutError ⊂ OSError (CPython parity; socket.timeout is an alias) and the
@@ -1477,7 +1489,9 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_INVALID_TAG: case ZAP_EXC_STATISTICS_ERROR:
     case ZAP_EXC_UNICODE_DECODE_ERROR: case ZAP_EXC_UNSUPPORTED_OPERATION:
         return ZAP_EXC_VALUE_ERROR;
-    case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
+    case ZAP_EXC_BROKEN_BARRIER_ERROR: case ZAP_EXC_BROKEN_EXECUTOR:
+        return ZAP_EXC_RUNTIME_ERROR;
+    case ZAP_EXC_BROKEN_THREAD_POOL: return ZAP_EXC_BROKEN_EXECUTOR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
         return ZAP_EXC_ARITHMETIC_ERROR;
     case ZAP_EXC_CANCELLED: return ZAP_EXC_BASE;

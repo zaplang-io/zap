@@ -1277,6 +1277,11 @@ static const char *zap_log_exception_name(int64_t type) {
         /* #1950: AEAD authentication failure (crypto.InvalidTag ⊂ ValueError). */
         [ZAP_EXC_INVALID_TAG] = "InvalidTag",
         [ZAP_EXC_STATISTICS_ERROR] = "StatisticsError",
+        /* #2073: concurrent.futures failure types. */
+        [ZAP_EXC_CANCELLED_ERROR] = "CancelledError",
+        [ZAP_EXC_INVALID_STATE_ERROR] = "InvalidStateError",
+        [ZAP_EXC_BROKEN_EXECUTOR] = "BrokenExecutor",
+        [ZAP_EXC_BROKEN_THREAD_POOL] = "BrokenThreadPool",
     };
     return type > 0 && (size_t)type < sizeof names / sizeof *names && names[type]
         ? names[type] : "Exception";

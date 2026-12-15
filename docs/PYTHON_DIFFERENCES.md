@@ -313,6 +313,22 @@ These read and behave as in Python and need no translation:
   names the static class (`Exception('m')` for a `ValueError` held as
   `Exception`); two exception values compare by identity with `==` as in
   Python, but an exception cannot yet be a dict key or set member.
+- **`concurrent.futures`** (#2072–#2076) — available as `import
+  concurrent.futures` (or the flat `concurrent.X`). **Divergences:** `submit`
+  takes a closure (`ex.submit(lambda: f(x, y))`, no `*args`/`**kwargs`);
+  `initializer` is a closure too (no `initargs`); `map` takes one iterable (use
+  `zip` for several) and `chunksize` is accepted but has no effect; `wait`
+  returns `(done, not_done)` **lists** in input order (Python: sets) and
+  `return_when` is the enum constant `concurrent.FIRST_COMPLETED` etc.;
+  `ThreadPoolExecutor` runs tasks on coroutines of the parallel scheduler (no
+  OS thread per worker, `thread_name_prefix` is informational);
+  `ProcessPoolExecutor` is not provided (no interpreter lock to escape); an
+  executor that is never shut down does not delay program exit (its workers are
+  detached) — use `with` or `shutdown()`; futures of one call share one result
+  type `T`; `Executor` names the thread-pool type rather than an abstract base;
+  the failure types follow Python (`BrokenExecutor` ⊂ `RuntimeError`, the
+  built-in `TimeoutError` ⊂ `OSError`); a raising done-callback is reported on
+  stderr (Python logs it).
 - **The unit type** (#2071) — `None` is usable as a type (`-> None`,
   `None x = f()`, `list[None]`, `Future[None]`), and a generic `fn() -> T`
   parameter binds `T = None` from a function that returns nothing. Type
