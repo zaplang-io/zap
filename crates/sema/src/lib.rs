@@ -12291,6 +12291,44 @@ impl Checker {
                 return Ty::Unknown;
             }
         }
+        // The seam factory is a prelude function; a user type that shadows the
+        // backing prelude type (a user `struct Queue`) drops it (#689), so the
+        // module-qualified spelling would otherwise report an internal name
+        // (`call to unknown function 'new_queue'`). Name the collision at the
+        // call instead (#2069).
+        if let Some(factory) = &desugared {
+            let base = match factory {
+                Expr::Index { base, .. } => base.as_ref(),
+                _ => factory,
+            };
+            if let (
+                Expr::Name(fname, _),
+                Expr::Attr {
+                    base: m, name: ty, ..
+                },
+            ) = (base, seam_callee_head(callee))
+            {
+                if !self.sigs.contains_key(fname)
+                    && !self.generic_fns.contains_key(fname)
+                    && !self.structs.contains_key(fname)
+                {
+                    if let Expr::Name(module, _) = m.as_ref() {
+                        self.error(
+                            ErrorCode::ZAP3003,
+                            format!(
+                                "{module}.{ty} is unavailable: a user type named '{ty}' \
+                                 shadows the built-in '{module}.{ty}' type; rename the user type"
+                            ),
+                            span,
+                        );
+                        for a in args {
+                            self.infer(&a.value);
+                        }
+                        return Ty::Unknown;
+                    }
+                }
+            }
+        }
         let callee = desugared.as_ref().unwrap_or(callee);
         // `reflect.<fn>(...)` — a comptime reflection builtin (E2/E3 surface,
         // #1298): `reflect.type_info(T)` (whose argument is a TYPE, not a value),
@@ -20140,6 +20178,15 @@ fn cfn_int_literal(e: &Expr) -> Option<i64> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The `module.Type` head of a seam constructor callee, looking through an
+/// explicit type-argument subscript (`concurrent.Queue[int64]`).
+fn seam_callee_head(callee: &Expr) -> &Expr {
+    match callee {
+        Expr::Index { base, .. } => base.as_ref(),
+        other => other,
     }
 }
 

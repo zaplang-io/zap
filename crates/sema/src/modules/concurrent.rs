@@ -25,7 +25,7 @@
 //! / runtime-C code (the central finding of the design, §4).
 
 use zapc_diag::ErrorCode;
-use zapc_syntax::ast::Arg;
+use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;
 
 use super::ModuleCheck;
@@ -52,8 +52,48 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     span,
                 );
             }
+            // `start` is an `int64` parameter: type-check it exactly like an
+            // ordinary `int64` parameter of a user function (same coercion
+            // rule, same ZAP4021/ZAP4022 codes), so a `str` / `float` /
+            // `uint64` / `None` start is a located compile error instead of a
+            // raw value reaching the `int64` ABI (#2069).
             for a in args {
-                checker.infer(&a.value);
+                let at = checker.infer(&a.value);
+                if matches!(at, Ty::Unknown) && !matches!(a.value, Expr::None(_)) {
+                    continue;
+                }
+                let ok = !matches!(a.value, Expr::None(_)) && checker.coercible(&at, &Ty::Int64);
+                if !ok {
+                    let shown = if matches!(a.value, Expr::None(_)) {
+                        "None".to_string()
+                    } else {
+                        at.display()
+                    };
+                    let (code, label) = match a.name.as_deref() {
+                        Some(n) => (ErrorCode::ZAP4022, format!("keyword argument '{n}'")),
+                        None => (ErrorCode::ZAP4021, "argument 1".to_string()),
+                    };
+                    checker.error(
+                        code,
+                        format!("{label} to 'concurrent.Counter' has type {shown}, expected int64"),
+                        crate::expr_span(&a.value),
+                    );
+                }
+            }
+            // A user type named `Counter` replaces the prelude `Counter` and
+            // drops its backing constructor (#689). The module-qualified
+            // spelling would then build the *user* type through a function
+            // that no longer exists, so report the collision here, located
+            // at the call (#2069).
+            if !checker.sigs.contains_key("__concurrent_counter") {
+                checker.error(
+                    ErrorCode::ZAP3003,
+                    "concurrent.Counter is unavailable: a user type named 'Counter' \
+                     shadows the built-in lock-free counter type; rename the user type"
+                        .to_string(),
+                    span,
+                );
+                return Some(Ty::Unknown);
             }
             Some(Ty::Named("Counter".to_string()))
         }
