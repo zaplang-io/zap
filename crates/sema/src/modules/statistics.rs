@@ -79,21 +79,50 @@ const FIXED_INTS: &[Ty] = &[
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
         // Means + order statistics: one numeric list -> float64.
-        "mean" | "fmean" | "geometric_mean" | "harmonic_mean" | "median" | "median_low"
-        | "median_high" | "mode" => {
+        "mean" | "fmean" | "geometric_mean" | "harmonic_mean" | "median" => {
             expect_argc(checker, "statistics", method, args, 1, span);
             if let Some(a) = args.first() {
                 check_numeric_data(checker, method, a);
             }
             Some(Ty::Float64)
         }
-        // `multimode(xs)` -> list[float64] (every value tied for the mode).
-        "multimode" => {
+        "mode" | "multimode" | "median_low" | "median_high" => {
             expect_argc(checker, "statistics", method, args, 1, span);
-            if let Some(a) = args.first() {
-                check_numeric_data(checker, method, a);
-            }
-            Some(Ty::List(Box::new(Ty::Float64)))
+            let elem = args
+                .first()
+                .and_then(|arg| {
+                    let elem = data_element(checker, method, arg)?;
+                    if !(elem.is_signed_int()
+                        || matches!(
+                            elem,
+                            Ty::Bool
+                                | Ty::Char
+                                | Ty::Str
+                                | Ty::Bytes
+                                | Ty::UntypedInt
+                                | Ty::Float64
+                                | Ty::UntypedFloat
+                                | Ty::Unknown
+                        ))
+                    {
+                        checker.error(
+                            ErrorCode::ZAP4024,
+                            format!(
+                                "statistics.{method}() does not support elements of type {}",
+                                elem.display()
+                            ),
+                            expr_span(&arg.value),
+                        );
+                    }
+                    Some(elem)
+                })
+                .unwrap_or(Ty::Unknown);
+            let elem = crate::default_type(elem);
+            Some(if method == "multimode" {
+                Ty::List(Box::new(elem))
+            } else {
+                elem
+            })
         }
         // Spread with an optional centre: `variance(xs[, xbar])` etc. -> float64.
         "variance" | "pvariance" | "stdev" | "pstdev" => {

@@ -108,8 +108,7 @@ fn lower(
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     match method {
         // Means + order statistics: `zap_stats_<method>(list, is_float) -> f64`.
-        "mean" | "fmean" | "geometric_mean" | "harmonic_mean" | "median" | "median_low"
-        | "median_high" | "mode" => {
+        "mean" | "fmean" | "geometric_mean" | "harmonic_mean" | "median" => {
             let arg = args
                 .first()
                 .ok_or_else(|| err(format!("statistics.{method} missing its list argument")))?;
@@ -122,19 +121,44 @@ fn lower(
                 true,
             )))
         }
-        // `multimode(xs)` -> list[float64] (empty -> []).
-        "multimode" => {
+        "mode" | "multimode" | "median_low" | "median_high" => {
             let arg = args
                 .first()
-                .ok_or_else(|| err("statistics.multimode missing its list argument"))?;
-            let (v, flag) = list_and_flag(lowerer, arg)?;
-            Ok(Some(call_ret(
+                .ok_or_else(|| err(format!("statistics.{method} missing data")))?;
+            let (list, elem) = data_list(lowerer, arg)?;
+            // Matches the runtime's ZAP_SORT_* tags.
+            let kind = lowerer.iconst(
+                Ty::I64,
+                match elem {
+                    Elem::I64 | Elem::Bool | Elem::Char => 0,
+                    Elem::Ptr | Elem::Bytes => 1,
+                    Elem::F64 => 2,
+                    _ => {
+                        return Err(err(format!(
+                            "statistics.{method} does not support this element type"
+                        )))
+                    }
+                },
+            );
+            let symbol = format!("zap_stats_{method}");
+            if method == "multimode" {
+                return Ok(Some(call_ret(
+                    lowerer,
+                    &symbol,
+                    vec![list, kind],
+                    Ty::List(elem),
+                    true,
+                )));
+            }
+            let (index, _) = call_ret(lowerer, &symbol, vec![list, kind], Ty::I64, true);
+            let (value, _) = call_ret(
                 lowerer,
-                "zap_stats_multimode",
-                vec![v, flag],
-                Ty::List(Elem::F64),
-                true,
-            )))
+                &format!("zap_list_get_{}", elem.val_suffix()),
+                vec![list, index],
+                lowerer.elem_ty(elem),
+                false,
+            );
+            Ok(Some(lowerer.narrow_read_elem(value, elem)))
         }
         // Spread with an optional centre: `(list, is_float, has_centre, centre)`.
         "variance" | "pvariance" | "stdev" | "pstdev" => {

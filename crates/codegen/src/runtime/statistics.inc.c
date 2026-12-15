@@ -274,38 +274,51 @@ double zap_stats_median(void *lp, int64_t is_float) {
     return r;
 }
 
-/* median_low(xs): the lower of the two middles for even n (else the middle). */
-double zap_stats_median_low(void *lp, int64_t is_float) {
-    ZapList *l = (ZapList *)lp;
-    if (l->len < 1) {
-        zap_stats_err("statistics.median_low(): no data points");
+/* Find the original index of the selected middle element. Using the same
+ * stable sort as sorted() preserves ties without mutating the input. */
+static int64_t zap_stats_middle_index(ZapList *l, int64_t kind, int64_t middle) {
+    int64_t n = l->len;
+    if (n == 1) {
+        return 0;
     }
-    int64_t n;
-    double *buf = zap_stats_copy(l, is_float, &n);
-    qsort(buf, (size_t)n, sizeof(double), zap_stats_dcmp);
-    double r = (n % 2 == 1) ? buf[n / 2] : buf[n / 2 - 1];
-    free(buf);
-    return r;
+    int64_t *indices = malloc((size_t)n * sizeof(*indices));
+    int64_t *scratch = malloc((size_t)n * sizeof(*scratch));
+    if (!indices || !scratch) {
+        free(indices);
+        free(scratch);
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
+                        zap_str_new("statistics: out of memory", 25));
+    }
+    for (int64_t i = 0; i < n; i++) {
+        indices[i] = i;
+    }
+    zap_sort_indices(indices, scratch, n, l->data, kind, 0);
+    int64_t index = indices[middle];
+    free(scratch);
+    free(indices);
+    return index;
 }
 
-/* median_high(xs): the higher of the two middles for even n (else the middle). */
-double zap_stats_median_high(void *lp, int64_t is_float) {
-    ZapList *l = (ZapList *)lp;
-    if (l->len < 1) {
+int64_t zap_stats_median_low(void *lp, int64_t kind) {
+    ZapList *l = lp;
+    if (l->len == 0) {
+        zap_stats_err("statistics.median_low(): no data points");
+    }
+    return zap_stats_middle_index(l, kind, (l->len - 1) / 2);
+}
+
+int64_t zap_stats_median_high(void *lp, int64_t kind) {
+    ZapList *l = lp;
+    if (l->len == 0) {
         zap_stats_err("statistics.median_high(): no data points");
     }
-    int64_t n;
-    double *buf = zap_stats_copy(l, is_float, &n);
-    qsort(buf, (size_t)n, sizeof(double), zap_stats_dcmp);
-    double r = buf[n / 2];
-    free(buf);
-    return r;
+    return zap_stats_middle_index(l, kind, l->len / 2);
 }
 
 /* Count at the first occurrence index, using an open-addressed index of
  * previously seen values. Keeping the counts in input order preserves ties
  * independently of the hash table's layout. Each NaN occurrence is distinct. */
-static int64_t *zap_stats_counts(ZapList *l, int64_t is_float, int64_t *maximum) {
+static int64_t *zap_stats_counts(ZapList *l, int64_t kind, int64_t *maximum) {
     size_t n = (size_t)l->len;
     size_t capacity = 1;
     while (capacity / 2 < n && capacity <= SIZE_MAX / 2) {
@@ -325,15 +338,24 @@ static int64_t *zap_stats_counts(ZapList *l, int64_t is_float, int64_t *maximum)
     }
     *maximum = 0;
     for (size_t i = 0; i < n; i++) {
-        double value = zap_stats_at(l, (int64_t)i, is_float);
+        int64_t word = l->data[i];
+        double real = kind == ZAP_SORT_F64 ? zap_f64_from_bits(word) : 0.0;
         size_t first = i;
-        if (!isnan(value)) {
+        if (!isnan(real)) {
             /* Equal zeros hash to the same slot, but the original sign is
              * retained in the output by using the first occurrence. */
-            uint64_t hash = zap_hash_i64(zap_f64_bits(value == 0.0 ? 0.0 : value));
+            int64_t key = kind == ZAP_SORT_F64 && real == 0.0 ? 0 : word;
+            uint64_t hash = kind == ZAP_SORT_STR
+                ? zap_hash_str((const ZapStr *)(intptr_t)word) : zap_hash_i64(key);
             size_t slot = (size_t)hash & (capacity - 1);
-            while (indices[slot] &&
-                   zap_stats_at(l, (int64_t)(indices[slot] - 1), is_float) != value) {
+            while (indices[slot]) {
+                int64_t previous = l->data[indices[slot] - 1];
+                int equal = kind == ZAP_SORT_F64
+                    ? zap_f64_from_bits(previous) == real
+                    : zap_sort_cmp(previous, word, kind) == 0;
+                if (equal) {
+                    break;
+                }
                 slot = (slot + 1) & (capacity - 1);
             }
             if (!indices[slot]) {
@@ -349,32 +371,36 @@ static int64_t *zap_stats_counts(ZapList *l, int64_t is_float, int64_t *maximum)
     return counts;
 }
 
-double zap_stats_mode(void *lp, int64_t is_float) {
+int64_t zap_stats_mode(void *lp, int64_t kind) {
     ZapList *l = (ZapList *)lp;
     if (l->len < 1) {
         zap_stats_err("statistics.mode(): no data points");
     }
     int64_t maximum;
-    int64_t *counts = zap_stats_counts(l, is_float, &maximum);
+    int64_t *counts = zap_stats_counts(l, kind, &maximum);
     int64_t first = 0;
     while (counts[first] != maximum) {
         first++;
     }
     free(counts);
-    return zap_stats_at(l, first, is_float);
+    return first;
 }
 
-void *zap_stats_multimode(void *lp, int64_t is_float) {
+void *zap_stats_multimode(void *lp, int64_t kind) {
     ZapList *l = (ZapList *)lp;
     void *out = zap_list_new();
     if (l->len == 0) {
         return out;
     }
     int64_t maximum;
-    int64_t *counts = zap_stats_counts(l, is_float, &maximum);
+    int64_t *counts = zap_stats_counts(l, kind, &maximum);
     for (int64_t i = 0; i < l->len; i++) {
         if (counts[i] == maximum) {
-            zap_list_push_f64(out, zap_stats_at(l, i, is_float));
+            if (kind == ZAP_SORT_STR) {
+                zap_list_push_ptr(out, (void *)(intptr_t)l->data[i]);
+            } else {
+                zap_list_push_i64(out, l->data[i]);
+            }
         }
     }
     free(counts);

@@ -39,13 +39,13 @@ def mode_counts():
     list[int] increasing = []
     for i in range(80000):
         increasing.append(i)
-    assert statistics.mode(increasing) == 0.0
+    assert statistics.mode(increasing) == 0
     auto modes = statistics.multimode(increasing)
     assert len(modes) == 80000
-    assert modes[0] == 0.0
-    assert modes[-1] == 79999.0
-    assert statistics.mode([9, 3, 3, 9]) == 9.0
-    assert statistics.multimode([9, 3, 3, 9, 4]) == [9.0, 3.0]
+    assert modes[0] == 0
+    assert modes[-1] == 79999
+    assert statistics.mode([9, 3, 3, 9]) == 9
+    assert statistics.multimode([9, 3, 3, 9, 4]) == [9, 3]
     assert statistics.multimode([-0.0, 2.0, 0.0]) == [0.0]
 
 
@@ -67,9 +67,36 @@ def iterable_data():
         pass
 
 
+def selection_types():
+    auto ids = [1700000000000000001, 1700000000000000002, 1700000000000000002, 7, 7, 7]
+    int64 most = statistics.mode(ids)
+    assert most == 7
+    list[int64] tied = statistics.multimode((1700000000000000001, 1700000000000000002))
+    assert tied == [1700000000000000001, 1700000000000000002]
+    int64 low = statistics.median_low([1700000000000000002, 1700000000000000001])
+    assert low == 1700000000000000001
+    assert statistics.median_high(ids) == 1700000000000000001
+    str word = statistics.mode(["red", "blue", "r" + "ed"])
+    assert word == "red"
+    assert statistics.median_low(["é", "b", "a", "c"]) == "b"
+    assert statistics.median_high(["é", "b", "a", "c"]) == "c"
+    assert statistics.median_low(("c", "a", "b")) == "b"
+    assert statistics.multimode(["b", "a", "b", "a", "c"]) == ["b", "a"]
+    assert statistics.multimode("aabbbbccddddeeffffgg") == list("bdf")
+    assert statistics.mode([False, True, True])
+    assert not statistics.median_low([True, False])
+    assert statistics.median_high([True, False])
+    assert statistics.mode([b"b", b"a", b"b"]) == b"b"
+    assert statistics.median_low([b"b", b"a"]) == b"a"
+    assert statistics.median_high([b"b", b"a"]) == b"b"
+    list[str] empty = []
+    assert len(statistics.multimode(empty)) == 0
+
+
 def main():
     supplied_centres()
     mode_counts()
+    selection_types()
     iterable_data()
     optional_centres(None, 1.0)
     optional_centres(Optional.Some(0.0), 7.0)

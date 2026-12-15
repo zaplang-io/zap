@@ -4228,6 +4228,23 @@ fn statistics_non_numeric_list_rejected() {
 }
 
 #[test]
+fn statistics_selection_preserves_element_type() {
+    assert_ok(&prog(
+        "    int64 lo = statistics.median_low(data=[1, 2])\n\
+         \x20   str hi = statistics.median_high((\"a\", \"b\"))\n\
+         \x20   list[str] modes = statistics.multimode([\"a\", \"b\"])\n\
+         \x20   char most = statistics.mode(\"abba\")\n\
+         \x20   bool selected = statistics.mode([True, False])\n",
+    ));
+    for method in ["mode", "multimode", "median_low", "median_high"] {
+        assert_code(
+            &prog(&format!("    auto a = statistics.{method}([[1], [2]])\n")),
+            "ZAP4024",
+        );
+    }
+}
+
+#[test]
 fn statistics_spread_optional_centre_keyword() {
     // `variance`/`stdev` bind their optional `xbar`; `pvariance`/`pstdev` bind `mu`.
     assert_ok(&prog("    auto a = statistics.variance([1.0, 2.0, 3.0])\n"));

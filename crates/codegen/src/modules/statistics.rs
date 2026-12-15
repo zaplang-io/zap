@@ -24,13 +24,18 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
         "zap_stats_geometric_mean",
         "zap_stats_harmonic_mean",
         "zap_stats_median",
+    ] {
+        cg.declare_rt(name, &[p.into(), i.into()], Some(f.into()));
+    }
+    // Scalar selections return an index, read back with the typed list getter.
+    for name in [
         "zap_stats_median_low",
         "zap_stats_median_high",
         "zap_stats_mode",
     ] {
-        cg.declare_rt(name, &[p.into(), i.into()], Some(f.into()));
+        cg.declare_rt(name, &[p.into(), i.into()], Some(i.into()));
     }
-    // `multimode(list, is_float) -> list[f64]` (ptr).
+    // `multimode(list, kind) -> list[T]` (ptr).
     cg.declare_rt("zap_stats_multimode", &[p.into(), i.into()], Some(p.into()));
     // Spread: `(list, is_float, has_centre, centre) -> f64`.
     for name in [
