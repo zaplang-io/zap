@@ -49,7 +49,7 @@ second shutdown ok
 == with ==
 True True True True
 1 4 9
-block error propagates k True 81
+block error propagates block failed True 81
 == map ==
 [1, 4, 9, 16]
 v3
