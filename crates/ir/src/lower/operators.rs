@@ -199,6 +199,29 @@ impl<'a> FnLower<'a> {
     /// matching dunder (D-0047). Equality/relational operators derive from
     /// `__eq__` / `__cmp__`; `and`/`or` use truthiness; the rest call their
     /// arithmetic/bitwise dunder directly and take its return type.
+    /// The backing name when `sid` is an OrderedDict / defaultdict / ChainMap
+    /// instance, whose `==` is expanded on demand (#1753).
+    fn lazy_eq_mapping(&self, sid: u32) -> Option<&'static str> {
+        let base = self.ctx.names.get(sid as usize)?.split_once('$')?.0;
+        ["DefaultDict", "OrderedMap", "ChainMap"]
+            .into_iter()
+            .find(|name| *name == base)
+    }
+
+    /// Whether struct `sid` defines the rich comparison `dunder` and its
+    /// parameter takes an `other` of type `other` (#1753).
+    fn rich_order_accepts(&self, sid: u32, dunder: &str, other: Ty) -> bool {
+        self.ctx
+            .names
+            .get(sid as usize)
+            .and_then(|name| self.sigs.get(&format!("{name}__{dunder}")))
+            .is_some_and(|(params, _)| {
+                params
+                    .get(1)
+                    .is_some_and(|&param| self.specialized_arg_compatible(other, param))
+            })
+    }
+
     pub(super) fn struct_binop(
         &mut self,
         op: AstBin,
@@ -219,6 +242,22 @@ impl<'a> FnLower<'a> {
             }
         }
         match op {
+            Eq | Ne if rt == lt && self.lazy_eq_mapping(sid).is_some() => {
+                // OrderedDict / defaultdict / ChainMap equality (#1753), expanded
+                // only here where `==` is used: an OrderedDict compares its
+                // ordered `items()` (order-sensitive, like CPython between two
+                // OrderedDicts); the others compare their entries as plain dicts.
+                let (lv, rv, ty) = if self.lazy_eq_mapping(sid) == Some("OrderedMap") {
+                    let (lv, ty) = self.call_dunder(sid, "items", vec![(l, lt)])?;
+                    let (rv, _) = self.call_dunder(sid, "items", vec![(r, rt)])?;
+                    (lv, rv, ty)
+                } else {
+                    let (lv, ty) = self.call_dunder(sid, "_mapping", vec![(l, lt)])?;
+                    let (rv, _) = self.call_dunder(sid, "_mapping", vec![(r, rt)])?;
+                    (lv, rv, ty)
+                };
+                self.binop(op, lv, ty, rv, ty)
+            }
             Eq | Ne => {
                 // Left `__eq__` by name wins; else reflected `__req__` on the
                 // right (`a == b` -> `b.__req__(a)`, symmetric), #1198.
@@ -247,6 +286,31 @@ impl<'a> FnLower<'a> {
                 }
             }
             Lt | Le | Gt | Ge => {
+                let rich_order = match op {
+                    Lt => "__lt__",
+                    Le => "__le__",
+                    Gt => "__gt__",
+                    Ge => "__ge__",
+                    _ => unreachable!(),
+                };
+                // A rich comparison wins over `__cmp__` when one applies to these
+                // operand types: the left's own method first, else CPython's
+                // reflection onto the right's mirror (`a > b` -> `b.__lt__(a)`),
+                // #1753. Both mirror sema's `forward_accepts` choice.
+                if self.rich_order_accepts(sid, rich_order, rt) {
+                    return self.call_dunder(sid, rich_order, vec![(l, lt), (r, rt)]);
+                }
+                let mirror = match op {
+                    Lt => "__gt__",
+                    Le => "__ge__",
+                    Gt => "__lt__",
+                    _ => "__le__",
+                };
+                if let Ty::Struct(rsid) = rt {
+                    if self.rich_order_accepts(rsid, mirror, lt) {
+                        return self.call_dunder(rsid, mirror, vec![(r, rt), (l, lt)]);
+                    }
+                }
                 // `a < b` -> `a.__cmp__(b) < 0`. Left `__cmp__` by name wins; else
                 // reflected `__rcmp__` on the right (`b.__rcmp__(a)`, which returns
                 // the sign of `a <=> b`, so the derivation is identical), #1198.
@@ -1293,6 +1357,30 @@ impl<'a> FnLower<'a> {
             return self.ordered_seq_cmp(op, dl, le, dr, re, "zap_oset_len", "zap_oset_get");
         }
 
+        if matches!(op, Add) && matches!((lt, rt), (Ty::Deque(_), Ty::Deque(_))) {
+            if lt != rt {
+                return Err(err(
+                    "cannot concatenate deques with different element types",
+                ));
+            }
+            let dest = self.new_value(lt);
+            self.throwing_call(Some(dest), "zap_deque_concat", vec![l, r]);
+            return Ok((dest, lt));
+        }
+        if matches!(op, Mul) {
+            let repeat = match (lt, rt) {
+                (Ty::Deque(_), t) if t.int_width().is_some() => Some((l, lt, r, rt)),
+                (t, Ty::Deque(_)) if t.int_width().is_some() => Some((r, rt, l, lt)),
+                _ => None,
+            };
+            if let Some((deque, ty, count, count_ty)) = repeat {
+                let count = self.coerce_index(count, count_ty);
+                let dest = self.new_value(ty);
+                self.throwing_call(Some(dest), "zap_deque_repeat", vec![deque, count]);
+                return Ok((dest, ty));
+            }
+        }
+
         // Structural `deque` equality (#1328): order-sensitive, length-sensitive,
         // element-wise (Python `collections.deque` semantics), rather than pointer
         // identity.
@@ -1379,6 +1467,12 @@ impl<'a> FnLower<'a> {
             }
         }
 
+        if let Ty::Deque(elem) = rt {
+            if matches!(op, In) {
+                let snapshot = self.deque_snapshot(r, elem);
+                return self.binop(op, l, lt, snapshot, Ty::List(elem));
+            }
+        }
         // Operator overloading on user structs (D-0047): `a op b` desugars to the
         // matching dunder method, resolved like any struct method call. `in`
         // dispatches on the right operand (`x in a` -> `a.__contains__(x)`); every

@@ -159,6 +159,7 @@ impl<'a> FnLower<'a> {
                 let list = self.heap_snapshot(v, elem);
                 return self.render_value(list, Ty::List(elem), mode);
             }
+            Ty::Deque(elem) => return self.render_deque(v, elem),
             Ty::List(_) | Ty::Dict(_, _) | Ty::Set(_) | Ty::VarTuple(_) => {
                 let f = self.container_repr_fn(vt)?;
                 let d = self.new_value(Ty::Ptr);
@@ -200,12 +201,67 @@ impl<'a> FnLower<'a> {
         Ok(d)
     }
 
+    fn render_deque(&mut self, deque: Value, elem: Elem) -> Result<Value, LowerError> {
+        let list = self.deque_snapshot(deque, elem);
+        let items = self.render_repr(list, Ty::List(elem))?;
+        let maxlen = self.new_value(Ty::I64);
+        self.emit(Inst::Call {
+            dest: Some(maxlen),
+            func: "zap_deque_maxlen".into(),
+            args: vec![deque],
+        });
+
+        let start = self.strconst("deque(");
+        let body = self.concat_rendered(start, items);
+        let unbounded = self.new_block();
+        let bounded = self.new_block();
+        let done = self.new_block();
+        let result = self.alloca(Ty::Ptr);
+        let minus_one = self.iconst(Ty::I64, -1);
+        let is_unbounded = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp {
+            dest: is_unbounded,
+            pred: CmpPred::Eq,
+            lhs: maxlen,
+            rhs: minus_one,
+        });
+        self.set_term(Term::BrIf {
+            cond: is_unbounded,
+            then_bb: unbounded,
+            else_bb: bounded,
+        });
+        self.position(unbounded);
+        self.store(result, body);
+        self.set_term(Term::Br(done));
+        self.position(bounded);
+        let label = self.strconst(", maxlen=");
+        let prefix = self.concat_rendered(body, label);
+        let limit = self.render_str(maxlen, Ty::I64)?;
+        let bounded_body = self.concat_rendered(prefix, limit);
+        self.store(result, bounded_body);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        let repr = self.load(result, Ty::Ptr);
+        let end = self.strconst(")");
+        Ok(self.concat_rendered(repr, end))
+    }
+
+    fn concat_rendered(&mut self, lhs: Value, rhs: Value) -> Value {
+        let dest = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(dest),
+            func: "zap_str_concat".into(),
+            args: vec![lhs, rhs],
+        });
+        dest
+    }
+
     /// Python-style truthiness: a number/char is falsey at zero, a str when
     /// empty, a bool is itself.
     pub(super) fn value_to_bool(&mut self, v: Value, vt: Ty) -> Result<Value, LowerError> {
         match vt {
             Ty::I1 => Ok(v),
-            Ty::Heap(_) => Ok(self.truthy(v, vt)),
+            Ty::Heap(_) | Ty::Deque(_) | Ty::Struct(_) => Ok(self.truthy(v, vt)),
             // Unsigned integers are falsey at zero exactly like signed ones; the
             // `!= 0` test is sign-agnostic (#552).
             Ty::I8

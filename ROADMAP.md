@@ -49,6 +49,8 @@ Compiler pipeline (mirrors Go): **lex/parse → type-check → typed IR →
 - Exceptions: `raise`, unwinding, `try`/`except`/`finally` + `with` (D-0007,
   D-0027, D-0029).
 - `list[T]`, `dict[K,V]`, tuples (runtime library behind the frozen ABI).
+- Collections parity (#1753) covers typed mapping operations, Counter
+  multisets, live ChainMap layers, and the deque ring buffer.
 - Structs + methods (D-0015); compile-time structural interfaces (D-0016);
   tier-1 enums (D-0018).
 - Front-end ergonomics: f-strings, comprehensions, `yield` generators, lambdas,

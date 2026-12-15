@@ -182,8 +182,8 @@ fn render_derive_failure(file: &str, src: Option<&str>, di: &zapc_ir::DeriveErro
 
 /// Print lowering errors to stderr: a `@derive` failure through
 /// [`render_derive_failure`] (with the entry source), and any ordinary lowering
-/// error as the location-free `ZAP6xxx` header exactly as before (lowering errors
-/// carry no span of their own). Returns whether anything was printed.
+/// error as the `ZAP6xxx` header — located when the error carries a span (#1753),
+/// otherwise location-free exactly as before.
 fn report_lower_errors(file: &str, errs: Vec<zapc_ir::LowerError>) {
     let mut sources = SourceMap::default();
     for e in errs {
@@ -196,9 +196,17 @@ fn report_lower_errors(file: &str, errs: Vec<zapc_ir::LowerError>) {
             };
             eprintln!("{rendered}");
         } else {
+            // A lowering error that knows its source span (#1753) renders with
+            // the caret line like a sema error; the rest stay location-free.
+            let span = e.span.map(|s| (s.start, s.end));
+            let src = if span.is_some() {
+                sources.source(file)
+            } else {
+                None
+            };
             eprintln!(
                 "{}",
-                zapc_diag::render::render_diagnostic(None, file, e.code, &e.message, None)
+                zapc_diag::render::render_diagnostic(src, file, e.code, &e.message, span)
             );
         }
     }
@@ -419,7 +427,7 @@ pub fn emit_ir_for(
     if !errs.is_empty() {
         // A `@derive` failure renders through the #1256 renderers with the entry
         // source (E3d, #1293, `ZAP7003` at the user's field); an ordinary lowering
-        // error stays the location-free header (it carries no span).
+        // error is located only when it carries a span (#1753).
         report_lower_errors(file, errs);
         return ExitCode::from(1);
     }

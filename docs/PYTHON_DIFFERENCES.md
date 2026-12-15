@@ -698,48 +698,41 @@ while adapting the hook shape to Zap's typed, fixed-variant DOM
   limitation tracked separately as #2283); the DOM `loads`→`dumps` round-trip of such a
   value is exact.
 
-### `collections` (#972)
+### Collections (#1753)
 
-Zap's `collections` conveniences — `Counter`, `defaultdict`, `OrderedDict` — are
-generic prelude structs over the built-in `dict`/`list`, and match CPython for
-the common operations: `Counter[k]` reads `0` for a missing key, `most_common`
-orders by count descending, `Counter.subtract` keeps non-positive counts while
-the `+`/`-` operators drop them, `defaultdict` autovivifies a missing key from
-its factory on `d[k]` (so `d[key].append(x)` works) while `k in d` and `get` do
-not create it, and `OrderedDict` iterates in insertion order. It deliberately
-differs in a few places:
-
-- **`namedtuple` is not provided.** Zap's `value struct` is a strict superset —
-  named, immutable, stack-resident, with `@derive(Eq, Ord, Repr)` and structural
-  hashing (so it is a dict/set key). Write `value struct Point: int64 x; int64 y`
-  instead of `namedtuple('Point', 'x y')`; for the anonymous positional case use
-  a tuple (`(a, b)` with `t[0]` access).
-- **`most_common` tie order is unspecified.** CPython breaks ties among equal
-  counts by first-insertion order. Zap's backing `dict` has no defined iteration
-  order (unspecified and per-run seeded, D-0235), so the order among **equal**
-  counts is unspecified; the count-descending order for distinct counts is
-  deterministic. Use `OrderedDict`, or sort the result, when a stable tie order
-  matters.
-- **`Counter` / `defaultdict` key iteration order is unspecified** (D-0235), as
-  for any `dict`. Use `OrderedDict`, `Counter.most_common`, or `sorted(...)` for
-  a deterministic order; `OrderedDict.keys()/values()/items()` are insertion
-  order.
-- **`Counter` is built from an iterable, not a mapping or `**kwargs`.**
-  `collections.Counter(items)` tallies an iterable (or `collections.Counter()`
-  empty, then `update`/`add`); there is no `Counter({'a': 2})` mapping form and
-  no `Counter(a=2)` keyword form (Zap is statically typed over a single element
-  type `K`).
-- **`defaultdict`'s factory is an explicit `fn() -> V`.** CPython takes a
-  callable or default class (`defaultdict(list)`, `defaultdict(int)`); Zap takes
-  a zero-argument function value returning `V` — e.g. a `def mk() -> list[int64]`
-  for grouping, or a `def zero() -> int64` for counting.
-- **A missing `OrderedDict[k]` read yields the dict's zero word**, not a
-  `KeyError` — a flat consequence of the built-in `dict` read pending a
-  language-wide `KeyError` (#22); use `get(k, fallback)` for an explicit default.
-- **The Python name `Counter` is served by two modules.**
-  `collections.Counter` is this multiset; `concurrent.Counter` is the pre-existing
-  lock-free integer counter (D-0078). They are distinct types (backed by distinct
-  prelude structs) and do not collide.
+- Use `value struct` or a fixed tuple for the role of `namedtuple`.
+- Counter and defaultdict key order is unspecified, as is the order among
+  equal counts in `Counter.most_common`. OrderedDict preserves key order.
+  ChainMap traverses layers from last to first and uses each layer's dictionary
+  order. Mapping and deque iteration use snapshots.
+- Counter's constructor accepts an iterable of keys. A mapping argument
+  (a dict, Counter, OrderedDict, defaultdict or ChainMap) is a compile error
+  rather than a tally of its keys; use `copy()`, or `update(mapping)` on an
+  empty Counter. `update` and `subtract` combine a mapping's values as counts,
+  and with no argument they do nothing. Iterating a Zap string yields `char`,
+  so `Counter("aba")` has `char` keys. `add(key, n)` and `subtract(key, n)`
+  also support single-key adjustments; `subtract(x)` with an `x` of the key
+  type is that single-key form. The optional default in `Counter.get` is zero.
+  `most_common(None)` and `most_common()` both return every entry.
+- The defaultdict factory has type `fn() -> V`. A missing-key subscript calls
+  it. `get` and membership stay read-only. Its representation uses
+  `<factory>` for the callable.
+- The one-argument `get(key)` on defaultdict, OrderedDict and ChainMap
+  returns `Optional[V]`. As with `dict.get`, the arguments of `get` are
+  positional-only, as are `defaultdict(factory, mapping)` and
+  `OrderedDict(pairs)`. Deque's `maxlen` attribute is `Optional[int64]`.
+  `reversed` produces a list.
+- Equality compares two mappings of the same kind: OrderedDicts compare in
+  order, defaultdicts and ChainMaps compare their entries. A mapping does not
+  compare equal to a plain `dict`; compare `dict(mapping)` instead. Values
+  need `==` only when the mappings are compared.
+- `q += iterable` and `q *= n` change a deque in place, so aliases see the
+  result; `q + other` and `q * n` build new deques.
+- A struct's `<`, `<=`, `>` and `>=` use `__lt__`, `__le__`, `__gt__` and
+  `__ge__` when defined, reflecting onto the right operand's mirror method
+  (`a > b` calls `b.__lt__(a)`) as Python does, before `__cmp__`.
+- The tally type lives in `collections.Counter`. The lock-free integer
+  counter lives in `concurrent.Counter`.
 
 ### `net` UDP sockets (#991, decisions/stdlib/991-udp-sockets.md)
 

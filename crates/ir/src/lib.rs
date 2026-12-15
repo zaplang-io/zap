@@ -16,7 +16,7 @@ pub mod lower;
 pub use zapc_mono as mono;
 
 pub use lower::{
-    lower_module, lower_module_opts, lower_module_opts_with_types,
+    located_lower_message, lower_module, lower_module_opts, lower_module_opts_with_types,
     lower_module_opts_with_types_located, SourceLoc,
 };
 pub use zapc_ir_core::{

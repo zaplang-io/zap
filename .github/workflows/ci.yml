@@ -931,13 +931,16 @@ jobs:
             crates/codegen/tests/zapdecimal_test.c -lm -o "$scratch/zapdecimal_test.exe"
           "$scratch/zapdecimal_test.exe"
 
-      - name: Run the heap runtime contract
+      - name: Run the heap and deque runtime contracts
         shell: msys2 {0}
         run: |
           set -eux
           gcc -std=c11 -O2 -Wall -Wextra -Werror \
             crates/codegen/tests/zapheap_test.c -o zapheap_test.exe
           ./zapheap_test.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            crates/codegen/tests/zapdeque_test.c -o zapdeque_test.exe
+          ./zapdeque_test.exe
 
       # Compile at -O0, like the PocketFFT and Decimal contracts above: this
       # harness also raises its expected errors via longjmp (EXPECT_ERROR), so it
