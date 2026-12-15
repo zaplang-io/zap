@@ -31,6 +31,15 @@ def supplied_centres():
         pass
 
 
+def optional_centres(Optional[float64] centre, float64 expected):
+    assert statistics.variance([1, 2, 3], xbar=centre) == expected
+
+
 def main():
     supplied_centres()
+    optional_centres(None, 1.0)
+    optional_centres(Some(0.0), 7.0)
+    assert statistics.pvariance([1, 1], mu=None) == 0.0
+    assert statistics.stdev([1, 2, 3], None) == 1.0
+    assert statistics.pstdev([1, 1], None) == 0.0
     print("statistics parity ok")

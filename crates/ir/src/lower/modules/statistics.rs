@@ -18,7 +18,7 @@ use zapc_syntax::ast;
 use super::support::call_ret;
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{err, FnLower, LowerError};
+use crate::lower::{err, gen_opt_is_none, gen_opt_payload, optional_layout, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "statistics",
@@ -33,6 +33,54 @@ fn list_and_flag(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Value)
     let is_float = matches!(t, Ty::List(Elem::F64));
     let flag = lowerer.iconst(Ty::I64, if is_float { 1 } else { 0 });
     Ok((v, flag))
+}
+
+fn lower_centre(
+    lowerer: &mut FnLower,
+    arg: Option<&ast::Arg>,
+) -> Result<(Value, Value), LowerError> {
+    let Some(arg) = arg.filter(|arg| !matches!(arg.value, ast::Expr::None(_))) else {
+        return Ok((lowerer.iconst(Ty::I64, 0), lowerer.fconst(Ty::F64, 0.0)));
+    };
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    let Some(layout) = optional_layout(lowerer.ctx, ty) else {
+        if !ty.is_float() && (ty == Ty::I1 || ty.int_width().is_none()) {
+            return Err(err(
+                "statistics centre must be a real number or Optional[float64]",
+            ));
+        }
+        return Ok((
+            lowerer.iconst(Ty::I64, 1),
+            lowerer.coerce(value, ty, Ty::F64),
+        ));
+    };
+
+    let is_none = gen_opt_is_none(lowerer, &layout, value);
+    let has_centre = lowerer.new_value(Ty::I64);
+    let zero = lowerer.iconst(Ty::I64, 0);
+    let one = lowerer.iconst(Ty::I64, 1);
+    lowerer.emit(Inst::Select {
+        dest: has_centre,
+        cond: is_none,
+        a: zero,
+        b: one,
+    });
+    let centre_slot = lowerer.alloca(Ty::F64);
+    let default = lowerer.fconst(Ty::F64, 0.0);
+    lowerer.store(centre_slot, default);
+    let some_bb = lowerer.new_block();
+    let end_bb = lowerer.new_block();
+    lowerer.set_term(Term::BrIf {
+        cond: is_none,
+        then_bb: end_bb,
+        else_bb: some_bb,
+    });
+    lowerer.position(some_bb);
+    let centre = gen_opt_payload(lowerer, &layout, value);
+    lowerer.store(centre_slot, centre);
+    lowerer.set_term(Term::Br(end_bb));
+    lowerer.position(end_bb);
+    Ok((has_centre, lowerer.load(centre_slot, Ty::F64)))
 }
 
 fn lower(
@@ -76,13 +124,7 @@ fn lower(
                 .first()
                 .ok_or_else(|| err(format!("statistics.{method} missing its list argument")))?;
             let (v, flag) = list_and_flag(lowerer, arg)?;
-            let (has_c, centre) = match args.get(1) {
-                Some(a) => {
-                    let (cv, ct) = lowerer.expr(&a.value)?;
-                    (lowerer.iconst(Ty::I64, 1), lowerer.coerce(cv, ct, Ty::F64))
-                }
-                None => (lowerer.iconst(Ty::I64, 0), lowerer.fconst(Ty::F64, 0.0)),
-            };
+            let (has_c, centre) = lower_centre(lowerer, args.get(1))?;
             Ok(Some(call_ret(
                 lowerer,
                 &format!("zap_stats_{method}"),
@@ -100,7 +142,18 @@ fn lower(
             let nq = match args.get(1) {
                 Some(a) => {
                     let (nv, nt) = lowerer.expr(&a.value)?;
-                    lowerer.coerce(nv, nt, Ty::I64)
+                    if nt == Ty::U64 {
+                        call_ret(
+                            lowerer,
+                            "zap_math_checked_u64_as_i64",
+                            vec![nv],
+                            Ty::I64,
+                            true,
+                        )
+                        .0
+                    } else {
+                        lowerer.coerce(nv, nt, Ty::I64)
+                    }
                 }
                 None => lowerer.iconst(Ty::I64, 4),
             };

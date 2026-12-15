@@ -4220,6 +4220,48 @@ fn statistics_spread_optional_centre_keyword() {
 }
 
 #[test]
+fn statistics_scalar_arguments_are_type_checked() {
+    for (call, code) in [
+        ("variance([1.0, 2.0], xbar=True)", "ZAP4022"),
+        ("variance([1.0, 2.0], \"x\")", "ZAP4021"),
+        ("pvariance([1, 2], mu=[1])", "ZAP4022"),
+        ("stdev([1, 2], xbar=False)", "ZAP4022"),
+        ("pstdev([1, 2], [1.0])", "ZAP4021"),
+        ("quantiles([1, 2], n=2.5)", "ZAP4022"),
+        ("quantiles([1, 2], 2.5)", "ZAP4021"),
+        ("quantiles([1, 2], n=True)", "ZAP4022"),
+        ("quantiles([1, 2], n=None)", "ZAP4022"),
+        ("quantiles([1, 2], n=\"4\")", "ZAP4022"),
+        ("quantiles([1, 2], method=7)", "ZAP4022"),
+        ("quantiles([1, 2], 4, 7)", "ZAP4021"),
+        (
+            "linear_regression([1, 2], [2, 4], proportional=\"no\")",
+            "ZAP4022",
+        ),
+        ("linear_regression([1, 2], [2, 4], 1)", "ZAP4021"),
+    ] {
+        assert_code(&prog(&format!("    auto a = statistics.{call}\n")), code);
+    }
+}
+
+#[test]
+fn statistics_centres_accept_none_and_optional_float() {
+    for (method, keyword) in [
+        ("variance", "xbar"),
+        ("pvariance", "mu"),
+        ("stdev", "xbar"),
+        ("pstdev", "mu"),
+    ] {
+        assert_ok(&prog(&format!(
+            "    Optional[float64] centre = Some(0.0)\n\
+             \x20   auto a = statistics.{method}([1, 2], {keyword}=centre)\n\
+             \x20   auto b = statistics.{method}([1, 2], None)\n\
+             \x20   auto c = statistics.{method}([1, 2], {keyword}=None)\n"
+        )));
+    }
+}
+
+#[test]
 fn statistics_variance_unknown_keyword_rejected() {
     assert_code(
         &prog("    auto a = statistics.variance([1.0, 2.0], centre=1.0)\n"),

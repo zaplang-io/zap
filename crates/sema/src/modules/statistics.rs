@@ -18,7 +18,7 @@ use zapc_diag::ErrorCode;
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, expect_argc_range, ModuleCheck};
+use super::{expect_arg_types, expect_argc, ModuleCheck};
 use crate::{expr_span, Checker, Ty};
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck {
@@ -54,11 +54,17 @@ fn check_num_list(checker: &mut Checker, method: &str, arg: &Arg) {
     }
 }
 
-/// Infer a trailing scalar argument so it is still type-checked (the optional
-/// `xbar`/`mu` centre, `quantiles`' `n`, `linear_regression`'s `proportional`).
-fn infer_scalar(checker: &mut Checker, arg: &Arg) {
-    let _ = checker.infer(&arg.value);
-}
+const FIXED_INTS: &[Ty] = &[
+    Ty::Int64,
+    Ty::Int32,
+    Ty::Int16,
+    Ty::Int8,
+    Ty::Uint64,
+    Ty::Uint32,
+    Ty::Uint16,
+    Ty::Uint8,
+    Ty::Usize,
+];
 
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
     match method {
@@ -81,26 +87,38 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // Spread with an optional centre: `variance(xs[, xbar])` etc. -> float64.
         "variance" | "pvariance" | "stdev" | "pstdev" => {
-            expect_argc_range(checker, "statistics", method, args, 1, 2, span);
+            let mut centres = FIXED_INTS.to_vec();
+            centres.extend([
+                Ty::Float64,
+                Ty::Float32,
+                Ty::Optional(Box::new(Ty::Float64)),
+            ]);
+            expect_arg_types(checker, "statistics", method, args, 1, 2, span, |index| {
+                (index == 1).then_some(centres.as_slice())
+            });
             if let Some(a) = args.first() {
                 check_num_list(checker, method, a);
-            }
-            if let Some(c) = args.get(1) {
-                infer_scalar(checker, c);
             }
             Some(Ty::Float64)
         }
         // `quantiles(xs[, n][, method])` -> list[float64] (n-1 cut points).
         "quantiles" => {
-            expect_argc_range(checker, "statistics", method, args, 1, 3, span);
+            expect_arg_types(
+                checker,
+                "statistics",
+                method,
+                args,
+                1,
+                3,
+                span,
+                |index| match index {
+                    1 => Some(FIXED_INTS),
+                    2 => Some(&[Ty::Str]),
+                    _ => None,
+                },
+            );
             if let Some(a) = args.first() {
                 check_num_list(checker, method, a);
-            }
-            if let Some(n) = args.get(1) {
-                infer_scalar(checker, n);
-            }
-            if let Some(m) = args.get(2) {
-                infer_scalar(checker, m);
             }
             Some(Ty::List(Box::new(Ty::Float64)))
         }
@@ -117,15 +135,11 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // `linear_regression(xs, ys[, proportional])` -> (slope, intercept).
         "linear_regression" => {
-            expect_argc_range(checker, "statistics", method, args, 2, 3, span);
-            if let Some(a) = args.first() {
-                check_num_list(checker, method, a);
-            }
-            if let Some(b) = args.get(1) {
-                check_num_list(checker, method, b);
-            }
-            if let Some(p) = args.get(2) {
-                infer_scalar(checker, p);
+            expect_arg_types(checker, "statistics", method, args, 2, 3, span, |index| {
+                (index == 2).then_some(&[Ty::Bool])
+            });
+            for arg in args.iter().take(2) {
+                check_num_list(checker, method, arg);
             }
             Some(Ty::Tuple(vec![Ty::Float64, Ty::Float64]))
         }

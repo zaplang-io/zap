@@ -246,7 +246,7 @@ pub(crate) fn check_builtin_module_call(
                 params,
                 args,
                 span,
-                matches!(module, "os" | "fs" | "logging" | "sys"),
+                matches!(module, "os" | "fs" | "logging" | "sys" | "statistics"),
             );
             &bound[..]
         }
