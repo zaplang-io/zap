@@ -225,7 +225,11 @@ impl<'a> FnLower<'a> {
             lhs: maxlen,
             rhs: minus_one,
         });
-        self.set_term(Term::BrIf { cond: is_unbounded, then_bb: unbounded, else_bb: bounded });
+        self.set_term(Term::BrIf {
+            cond: is_unbounded,
+            then_bb: unbounded,
+            else_bb: bounded,
+        });
         self.position(unbounded);
         self.store(result, body);
         self.set_term(Term::Br(done));

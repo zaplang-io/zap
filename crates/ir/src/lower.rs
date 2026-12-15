@@ -8105,6 +8105,8 @@ struct FnLower<'a> {
     func: Func,
     cur: BlockId,
     scopes: Vec<HashMap<String, (Value, Ty)>>,
+    /// Results whose concrete types were erased before monomorphization.
+    specialized_results: HashSet<Value>,
     loops: Vec<LoopFrame>,
     term_set: HashSet<BlockId>, // blocks with a real terminator
     /// Stack of pending cleanups (innermost last), one per active `with`
@@ -8299,6 +8301,7 @@ impl<'a> FnLower<'a> {
             func,
             cur: 0,
             scopes: vec![HashMap::new()],
+            specialized_results: HashSet::new(),
             loops: Vec::new(),
             cleanups: Vec::new(),
             active_exc: Vec::new(),
@@ -9114,9 +9117,23 @@ impl<'a> FnLower<'a> {
     /// value-struct copy-on-pass (D-0051) is taken here, at the point the
     /// expression is evaluated.
     fn lower_arg_expr(&mut self, e: &Expr, target: Option<Ty>) -> Result<Value, LowerError> {
+        self.lower_arg_expr_with_contract(e, target, false)
+    }
+
+    fn lower_arg_expr_with_contract(
+        &mut self,
+        e: &Expr,
+        target: Option<Ty>,
+        specialized: bool,
+    ) -> Result<Value, LowerError> {
         match target {
             Some(target) => {
-                let v = self.expr_coerced(e, target, zapc_diag::ErrorCode::ZAP4021)?;
+                let v = self.expr_coerced_with_contract(
+                    e,
+                    target,
+                    zapc_diag::ErrorCode::ZAP4021,
+                    specialized,
+                )?;
                 Ok(self.copy_for_pass(v, target, e))
             }
             None => {
@@ -9149,6 +9166,7 @@ impl<'a> FnLower<'a> {
         plan: &[ArgSlot],
         pinfo: &[ParamInfo],
         args: &[ast::Arg],
+        specialized: bool,
         pty_at: impl Fn(usize) -> Option<Ty>,
     ) -> Result<Vec<Value>, LowerError> {
         let mut results: Vec<Option<Value>> = (0..plan.len()).map(|_| None).collect();
@@ -9163,7 +9181,7 @@ impl<'a> FnLower<'a> {
             .collect();
         given.sort_unstable_by_key(|&(j, _)| j);
         for (j, i) in given {
-            let v = self.lower_arg_expr(&args[j].value, pty_at(i))?;
+            let v = self.lower_arg_expr_with_contract(&args[j].value, pty_at(i), specialized)?;
             results[i] = Some(v);
         }
         // Omitted defaults, evaluated after every explicit argument (D-0038), in
@@ -9171,7 +9189,7 @@ impl<'a> FnLower<'a> {
         for (i, slot) in plan.iter().enumerate() {
             if let ArgSlot::Default(p) = slot {
                 let def = pinfo[*p].default.as_ref().unwrap();
-                let v = self.lower_arg_expr(def, pty_at(i))?;
+                let v = self.lower_arg_expr_with_contract(def, pty_at(i), specialized)?;
                 results[i] = Some(v);
             }
         }
@@ -11402,7 +11420,13 @@ impl<'a> FnLower<'a> {
                     return self.lower_deque_maxlen(bv);
                 }
                 if let Ty::Struct(sid) = bty {
-                    if name == "parents" && self.ctx.names.get(sid as usize).is_some_and(|n| n.starts_with("ChainMap$")) {
+                    if name == "parents"
+                        && self
+                            .ctx
+                            .names
+                            .get(sid as usize)
+                            .is_some_and(|n| n.starts_with("ChainMap$"))
+                    {
                         return self.call_dunder(sid, "parents", vec![(bv, bty)]);
                     }
                 }
@@ -13751,8 +13775,8 @@ impl<'a> FnLower<'a> {
                     // its written position (D-0051). An omitted parameter's
                     // default is lowered fresh (recomputed per call — D-0038),
                     // after every explicit argument.
-                    let vals =
-                        self.lower_plan_argvals(&plan, pinfo, args, |i| ptys.get(i).copied())?;
+                    let vals = self
+                        .lower_plan_argvals(&plan, pinfo, args, false, |i| ptys.get(i).copied())?;
                     argvals.extend(vals);
                 } else if let Some(vi) = ctx
                     .call_params
@@ -14127,8 +14151,11 @@ impl<'a> FnLower<'a> {
                     *span,
                 );
             }
-            let name = if name == "get" && args.len() == 1
-                && self.sigs.contains_key(&format!("{}__get_optional", self.ctx.names[sid as usize]))
+            let name = if name == "get"
+                && args.len() == 1
+                && self
+                    .sigs
+                    .contains_key(&format!("{}__get_optional", self.ctx.names[sid as usize]))
             {
                 "get_optional"
             } else {
@@ -14190,6 +14217,8 @@ impl<'a> FnLower<'a> {
             .get(&mangled)
             .cloned()
             .ok_or_else(|| err(format!("no method '{name}' on that value")))?;
+        let specialized = matches!(ptys.first(), Some(Ty::Struct(sid))
+            if self.ctx.names.get(*sid as usize).is_some_and(|owner| owner.contains('$')));
         let ctx = self.ctx;
         // A method call carrying `*`/`**` spreads (#597), or whose callee has a
         // variadic `TYPE... args` (#1218, D-0038) or a `V **name` keyword
@@ -14206,7 +14235,11 @@ impl<'a> FnLower<'a> {
             .get(&mangled)
             .is_some_and(|pi| pi.iter().any(|p| p.variadic || p.kwargs));
         if has_spread || callee_collects {
-            return self.lower_call_assembled(&mangled, Some(recv), &ptys, ret, args);
+            let result = self.lower_call_assembled(&mangled, Some(recv), &ptys, ret, args)?;
+            if specialized && ret != Ty::Void {
+                self.specialized_results.insert(result.0);
+            }
+            return Ok(result);
         }
         // `self` is passed first (by reference for a struct receiver, by value for
         // a tier-1 enum's backing integer); the remaining arguments are copied
@@ -14235,7 +14268,9 @@ impl<'a> FnLower<'a> {
             // is parameter type `ptys[i + 1]` (the recorded metadata drops the
             // implicit `self`). Omitted defaults run fresh after every explicit
             // argument (D-0038).
-            let vals = self.lower_plan_argvals(&plan, pinfo, args, |i| ptys.get(i + 1).copied())?;
+            let vals = self.lower_plan_argvals(&plan, pinfo, args, specialized, |i| {
+                ptys.get(i + 1).copied()
+            })?;
             argvals.extend(vals);
         } else {
             for (i, a) in args.iter().enumerate() {
@@ -14252,6 +14287,9 @@ impl<'a> FnLower<'a> {
             Some(self.new_value(ret))
         };
         self.throwing_call(dest, &mangled, argvals);
+        if let Some(value) = dest.filter(|_| specialized) {
+            self.specialized_results.insert(value);
+        }
         let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
         Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
     }
@@ -15190,6 +15228,16 @@ impl<'a> FnLower<'a> {
         target: Ty,
         mismatch_code: zapc_diag::ErrorCode,
     ) -> Result<Value, LowerError> {
+        self.expr_coerced_with_contract(e, target, mismatch_code, false)
+    }
+
+    fn expr_coerced_with_contract(
+        &mut self,
+        e: &Expr,
+        target: Ty,
+        mismatch_code: zapc_diag::ErrorCode,
+        specialized: bool,
+    ) -> Result<Value, LowerError> {
         if let (Expr::Lambda { params, body, .. }, Ty::Func(idx)) = (e, target) {
             // A `lambda` takes its parameter types from the expected signature,
             // so it matches `target` by construction (`lower_lambda` checks the
@@ -15220,8 +15268,8 @@ impl<'a> FnLower<'a> {
         if let Ty::Func(t_idx) = target {
             self.check_fn_coercion(&vt, t_idx, mismatch_code)?;
         }
-        if !self.arg_repr_compatible(vt, target)
-            || (vt.is_ptr() && target == Ty::Ptr && vt != Ty::Ptr && !matches!(vt, Ty::Py))
+        if (specialized || self.specialized_results.contains(&v))
+            && !self.specialized_arg_compatible(vt, target)
         {
             return Err(LowerError {
                 code: mismatch_code,
@@ -16779,7 +16827,10 @@ impl<'a> FnLower<'a> {
     fn is_collection_mapping(&self, sid: u32) -> bool {
         self.ctx.names.get(sid as usize).is_some_and(|owner| {
             owner.split_once('$').is_some_and(|(base, _)| {
-                matches!(base, "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap")
+                matches!(
+                    base,
+                    "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"
+                )
             })
         })
     }
@@ -18971,7 +19022,11 @@ impl<'a> FnLower<'a> {
                     self.throwing_call(Some(dest), "zap_deque_copy", vec![recv]);
                     return Ok((dest, ty));
                 }
-                self.emit(Inst::Call { dest: None, func: "zap_deque_reverse".into(), args: vec![recv] });
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_deque_reverse".into(),
+                    args: vec![recv],
+                });
                 Ok((self.iconst(Ty::I32, 0), Ty::I32))
             }
             "rotate" if args.len() <= 1 => {
@@ -18981,7 +19036,11 @@ impl<'a> FnLower<'a> {
                 } else {
                     self.iconst(Ty::I64, 1)
                 };
-                self.emit(Inst::Call { dest: None, func: "zap_deque_rotate".into(), args: vec![recv, n] });
+                self.emit(Inst::Call {
+                    dest: None,
+                    func: "zap_deque_rotate".into(),
+                    args: vec![recv, n],
+                });
                 Ok((self.iconst(Ty::I32, 0), Ty::I32))
             }
             "clear" => {
@@ -19002,7 +19061,14 @@ impl<'a> FnLower<'a> {
         }
     }
 
-    fn extend_deque(&mut self, recv: Value, elem: Elem, src: Value, ty: Ty, left: bool) -> Result<(), LowerError> {
+    fn extend_deque(
+        &mut self,
+        recv: Value,
+        elem: Elem,
+        src: Value,
+        ty: Ty,
+        left: bool,
+    ) -> Result<(), LowerError> {
         let end = if left { "appendleft" } else { "append" };
         let function = format!("zap_deque_{end}_{}", elem.val_suffix());
         self.iterate_value(src, ty, |s, value, actual| {
@@ -19016,21 +19082,37 @@ impl<'a> FnLower<'a> {
     }
 
     fn lower_deque_maxlen(&mut self, deque: Value) -> Result<(Value, Ty), LowerError> {
-        let sid = *self.ctx.ids.get("Optional$int64")
+        let sid = *self
+            .ctx
+            .ids
+            .get("Optional$int64")
             .ok_or_else(|| err("missing Optional[int64] layout for deque.maxlen"))?;
         let ty = Ty::Struct(sid);
         let opt = optional_layout(self.ctx, ty)
             .ok_or_else(|| err("invalid Optional[int64] layout for deque.maxlen"))?;
         let raw = self.new_value(Ty::I64);
-        self.emit(Inst::Call { dest: Some(raw), func: "zap_deque_maxlen".into(), args: vec![deque] });
+        self.emit(Inst::Call {
+            dest: Some(raw),
+            func: "zap_deque_maxlen".into(),
+            args: vec![deque],
+        });
         let unbounded = self.new_block();
         let bounded = self.new_block();
         let done = self.new_block();
         let result = self.alloca(ty);
         let minus_one = self.iconst(Ty::I64, -1);
         let is_unbounded = self.new_value(Ty::I1);
-        self.emit(Inst::ICmp { dest: is_unbounded, pred: CmpPred::Eq, lhs: raw, rhs: minus_one });
-        self.set_term(Term::BrIf { cond: is_unbounded, then_bb: unbounded, else_bb: bounded });
+        self.emit(Inst::ICmp {
+            dest: is_unbounded,
+            pred: CmpPred::Eq,
+            lhs: raw,
+            rhs: minus_one,
+        });
+        self.set_term(Term::BrIf {
+            cond: is_unbounded,
+            then_bb: unbounded,
+            else_bb: bounded,
+        });
         self.position(unbounded);
         let none = gen_opt_none(self, &opt);
         self.store(result, none);
@@ -21480,7 +21562,11 @@ impl<'a> FnLower<'a> {
                 let (index, ty) = self.expr(index)?;
                 let index = self.coerce_index(index, ty);
                 let word = self.lower_deque_item(value, elem)?;
-                self.throwing_call(None, &format!("zap_deque_set_{}", elem.val_suffix()), vec![bv, index, word]);
+                self.throwing_call(
+                    None,
+                    &format!("zap_deque_set_{}", elem.val_suffix()),
+                    vec![bv, index, word],
+                );
                 Ok(())
             }
             Ty::Struct(sid) => {
@@ -21648,20 +21734,27 @@ impl<'a> FnLower<'a> {
                 let cur = self.new_value(d.ty());
                 // `a[i] OP= v`: an out-of-range slot raises a catchable
                 // `IndexError` on either the read or the write (#1566).
-                self.throwing_call(Some(cur), &format!("zap_array_get_{}", d.suffix()), vec![view, last]);
+                self.throwing_call(
+                    Some(cur),
+                    &format!("zap_array_get_{}", d.suffix()),
+                    vec![view, last],
+                );
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, d.ty(), rhs, rt)?;
                 if rty.int_width().is_none() && !rty.is_float() {
                     return Err(err("array element assignment requires a numeric scalar"));
                 }
                 let res = self.coerce(res, rty, d.ty());
-                self.throwing_call(None, &format!("zap_array_set_{}", d.suffix()), vec![view, last, res]);
+                self.throwing_call(
+                    None,
+                    &format!("zap_array_set_{}", d.suffix()),
+                    vec![view, last, res],
+                );
                 Ok(())
             }
             Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
                 let (iv, it) = self.expr(index)?;
-                let (cur, ty) =
-                    self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
+                let (cur, ty) = self.call_dunder(sid, "__getitem__", vec![(bv, bty), (iv, it)])?;
                 let (rhs, rt) = self.expr(value)?;
                 let (res, rty) = self.aug_combine(op, cur, ty, rhs, rt)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (res, rty)])?;
@@ -21891,7 +21984,11 @@ impl<'a> FnLower<'a> {
                 let expected = self.elem_read_ty(elem);
                 let v = self.coerce(v, vt, expected);
                 let word = self.deque_item_word(v, expected, elem);
-                self.throwing_call(None, &format!("zap_deque_set_{}", elem.val_suffix()), vec![bv, index, word]);
+                self.throwing_call(
+                    None,
+                    &format!("zap_deque_set_{}", elem.val_suffix()),
+                    vec![bv, index, word],
+                );
                 Ok(())
             }
             Ty::Struct(sid) => {

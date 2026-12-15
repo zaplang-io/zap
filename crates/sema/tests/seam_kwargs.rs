@@ -7141,3 +7141,24 @@ fn lzma_compress_unknown_keyword_rejected() {
         "ZAP4023",
     );
 }
+
+#[test]
+fn collections_parity_constructor_and_ordering_keywords_bind() {
+    assert_ok(
+        r#"
+import collections
+
+def zero() -> int64:
+    return 0
+
+def main():
+    auto deque_value = collections.deque[str](["a"], maxlen=3)
+    auto defaults = collections.defaultdict[str, int64](base={"a": 1}, factory=zero)
+    auto ordered = collections.OrderedDict[str, int64](items=[("a", 1)])
+    ordered.move_to_end(key="a", last=False)
+    ordered.popitem(last=False)
+    auto chain = collections.ChainMap({"a": 1})
+    auto child = chain.new_child(first={"b": 2})
+"#,
+    );
+}

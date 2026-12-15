@@ -145,6 +145,7 @@ def main():
     exercise_ordered_endpoints()
     exercise_mapping_protocol()
     exercise_chain_map()
+    exercise_multisets()
 
 struct IndexAccess:
     list[str] trace
@@ -226,10 +227,18 @@ def make_counter_group() -> list[collections.Counter[str]]:
     return []
 
 def exercise_nested_defaults():
-    collections.defaultdict[str, collections.Counter[str]] counters = collections.defaultdict(make_counter)
-    collections.defaultdict[str, collections.OrderedDict[str, int64]] ordered = collections.defaultdict(make_ordered)
-    collections.defaultdict[str, collections.defaultdict[str, int64]] defaults = collections.defaultdict(make_defaultdict)
-    collections.defaultdict[str, list[collections.Counter[str]]] groups = collections.defaultdict(make_counter_group)
+    collections.defaultdict[str, collections.Counter[str]] counters = collections.defaultdict(
+        make_counter,
+    )
+    collections.defaultdict[str, collections.OrderedDict[str, int64]] ordered = collections.defaultdict(
+        make_ordered,
+    )
+    collections.defaultdict[str, collections.defaultdict[str, int64]] defaults = collections.defaultdict(
+        make_defaultdict,
+    )
+    collections.defaultdict[str, list[collections.Counter[str]]] groups = collections.defaultdict(
+        make_counter_group,
+    )
     counters["a"].add("b")
     ordered["a"]["b"] = 2
     defaults["a"]["b"] += 3
@@ -256,7 +265,9 @@ def exercise_collection_rendering():
     assert str(d) == "defaultdict(<factory>, {'a': 42})"
 
 def exercise_ordered_endpoints():
-    collections.OrderedDict[str, int64] d = collections.OrderedDict([("a", 1), ("b", 2), ("a", 3), ("c", 4)])
+    collections.OrderedDict[str, int64] d = collections.OrderedDict(
+        [("a", 1), ("b", 2), ("a", 3), ("c", 4)],
+    )
     assert d.keys() == ["a", "b", "c"]
     d.move_to_end("c", last=False)
     assert d.keys() == ["c", "a", "b"]
@@ -327,12 +338,14 @@ def exercise_mapping_protocol():
     auto dcopy = d.copy()
     assert dcopy == d
     del dcopy["c"]
-    assert "c" in d and not ("c" in dcopy)
+    assert "c" in d and not "c" in dcopy
     assert dcopy.pop("b") == 3
     dcopy.clear()
     assert dcopy["a"] == 0
 
-    collections.OrderedDict[str, int64] o = collections.OrderedDict([("a", 1), ("b", 2)])
+    collections.OrderedDict[str, int64] o = collections.OrderedDict(
+        [("a", 1), ("b", 2)],
+    )
     assert list(o) == ["a", "b"]
     assert o.get("missing").is_none()
     assert o.get("b").unwrap_or(0) == 2
@@ -356,7 +369,7 @@ def exercise_chain_map():
     assert chain["b"] == 2
     assert dict(chain) == {"a": 3, "b": 2}
     assert len(chain) == 2 and len(chain.maps) == 2
-    assert "b" in chain and not ("c" in chain)
+    assert "b" in chain and not "c" in chain
     assert sorted(chain) == ["a", "b"]
     defaults["c"] = 4
     assert chain["c"] == 4
@@ -385,3 +398,36 @@ def exercise_chain_map():
     collections.deque[str] q = collections.deque[str]()
     q.append("alias")
     assert q.pop() == "alias"
+
+def exercise_multisets():
+    auto letters = collections.Counter("abca")
+    list[char] input = list("abca")
+    assert letters[input[0]] == 2
+    collections.Counter[int64] from_set = collections.Counter({1, 2, 3})
+    auto from_generator = collections.Counter((x for x in [1, 1, 2]))
+    assert from_set[1] == 1 and from_generator[1] == 2
+
+    collections.Counter[str] a = collections.Counter(["a", "a", "b"])
+    collections.Counter[str] b = collections.Counter(["a", "c"])
+    assert a.get("absent", -7) == -7
+    assert a.get("a", -7) == 2
+    assert not a <= b and not a >= b
+    assert (a & b)["a"] == 1
+    assert len(a & b) == 1
+    auto joined = a | b
+    assert joined > a and a < joined
+    assert joined["c"] == 1 and joined["a"] == 2
+    a.update(b)
+    a.update({"b": 2})
+    a.update({"c", "d"})
+    a.subtract(b)
+    a.subtract(["a", "b"])
+    a.subtract({"a": 3})
+    assert a["a"] == -2 and a["b"] == 2
+    assert (+a)["a"] == 0 and (-a)["a"] == 2
+    assert len(-a) == 1
+    auto alias = a
+    a += b
+    assert alias == a and not "a" in alias
+    a -= b
+    assert alias == a and not "c" in alias

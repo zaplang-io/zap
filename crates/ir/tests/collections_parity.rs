@@ -48,7 +48,9 @@ def main():
     assert!(lex.is_empty(), "{lex:?}");
     let (_, errors) = lower_module(&module);
     assert!(
-        errors.iter().any(|error| error.message.contains("__setitem__")),
+        errors
+            .iter()
+            .any(|error| error.message.contains("__setitem__")),
         "{errors:?}"
     );
 }
@@ -93,6 +95,8 @@ def zero() -> int64:
 
 def main():
     list[str] names = ["sample"]
+    list[int64] numbers = [1, 2]
+    dict[int64, int64] counts = {1: 2}
     Box[str] box = Box(values=names)
     collections.Counter[str] counter = collections.Counter(["a"])
     collections.defaultdict[str, int64] defaults = collections.defaultdict(zero)
@@ -102,6 +106,9 @@ def main():
         "box.add(value=1)",
         "box.add([1])",
         "int64 number = box.first()",
+        "counter.update(numbers)",
+        r#"counter.update("ab")"#,
+        "counter.update(counts)",
         "counter.add(1)",
         "print(1 in counter)",
         "print(counter.get(1))",
@@ -113,7 +120,9 @@ def main():
         assert!(lex.is_empty(), "{bad}: {lex:?}");
         let (_, errors) = lower_module(&module);
         assert!(
-            errors.iter().any(|error| matches!(error.code.to_string().as_str(), "ZAP4001" | "ZAP4021")),
+            errors
+                .iter()
+                .any(|error| matches!(error.code.to_string().as_str(), "ZAP4001" | "ZAP4021")),
             "{bad}: {errors:?}"
         );
     }
@@ -137,4 +146,9 @@ def main():
     assert large == 3
 "#,
     );
+}
+
+#[test]
+fn standalone_deque_maxlen_requests_optional_layout() {
+    lower_ok("def main():\n    auto d = deque[int64]()\n    assert d.maxlen.is_none()\n");
 }

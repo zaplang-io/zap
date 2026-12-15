@@ -1192,6 +1192,19 @@ fn opt_type_eq(a: Option<&Type>, b: Option<&Type>) -> bool {
     }
 }
 
+fn positional_call(name: &str, value: Expr, span: Span) -> Expr {
+    Expr::Call {
+        callee: Box::new(Expr::Name(name.into(), span)),
+        args: vec![Arg {
+            name: None,
+            value,
+            spread: ArgSpread::None,
+            span,
+        }],
+        span,
+    }
+}
+
 /// Structural equality of two concrete types (primitive aliases canonicalized).
 fn type_eq(a: &Type, b: &Type) -> bool {
     match (a, b) {
@@ -1529,8 +1542,7 @@ impl Mono<'_> {
             Type::Named { name, args, .. } => {
                 // Inferred substitutions can come directly from a nested
                 // declaration (for example a factory's return type).
-                let name = zapc_syntax::seam::seam_generic_bare_type(name)
-                    .unwrap_or(name.as_str());
+                let name = zapc_syntax::seam::seam_generic_bare_type(name).unwrap_or(name.as_str());
                 if args.is_empty() {
                     canon_prim(name).to_string()
                 } else {
@@ -1683,8 +1695,7 @@ impl Mono<'_> {
             Type::Named { name, args, span } => {
                 // Inferred substitutions can come directly from a nested
                 // declaration (for example a factory's return type).
-                let name = zapc_syntax::seam::seam_generic_bare_type(name)
-                    .unwrap_or(name.as_str());
+                let name = zapc_syntax::seam::seam_generic_bare_type(name).unwrap_or(name.as_str());
                 // Rename arguments first: a nested generic instance becomes its
                 // mangled zero-arg name, whose `mangle_type` equals the concrete
                 // form's, so the outer mangle key is stable either way.
@@ -5646,11 +5657,43 @@ impl Mono<'_> {
         // `Optional.None` (or any inference-ambiguous argument) pins its type
         // argument from the callee the way a `return` does from the return type.
         let arg_expected = self.call_arg_expected(callee, args);
+        let ctor = match callee {
+            Expr::Index { base, .. } => base.as_ref(),
+            _ => callee,
+        };
+        let counter_ctor = matches!(ctor, Expr::Name(name, _) if name == "new_counter");
         let mut nargs = Vec::with_capacity(args.len());
         let mut argpairs = Vec::with_capacity(args.len());
         for (i, a) in args.iter().enumerate() {
             let exp = arg_expected.get(i).and_then(|t| t.as_ref());
-            let (v, cty) = self.rewrite_expr(&a.value, env, exp)?;
+            let (mut v, mut cty) = if counter_ctor {
+                if let Expr::GenExp {
+                    elem,
+                    clauses,
+                    span,
+                } = &a.value
+                {
+                    self.rewrite_expr(
+                        &Expr::ListComp {
+                            elem: elem.clone(),
+                            clauses: clauses.clone(),
+                            span: *span,
+                        },
+                        env,
+                        exp,
+                    )?
+                } else {
+                    self.rewrite_expr(&a.value, env, exp)?
+                }
+            } else {
+                self.rewrite_expr(&a.value, env, exp)?
+            };
+            if counter_ctor && !matches!(&cty, CTy::Ty(Type::Named {name, ..}) if name == "list") {
+                if let CTy::Ty(item) = self.iter_elem(&cty) {
+                    cty = CTy::Ty(self.named("list", vec![item]));
+                }
+                v = positional_call("list", v, a.span);
+            }
             argpairs.push((a.name.clone(), cty));
             nargs.push(Arg {
                 name: a.name.clone(),
@@ -5664,8 +5707,11 @@ impl Mono<'_> {
             let elem = match expected.map(|ty| self.apply_subst(ty)) {
                 Some(Type::Named { name, args, .. }) if name == "deque" => args.into_iter().next(),
                 _ => None,
-            }.or_else(|| {
-                let (None, first) = argpairs.first()? else { return None };
+            }
+            .or_else(|| {
+                let (None, first) = argpairs.first()? else {
+                    return None;
+                };
                 match self.iter_elem(first) {
                     CTy::Ty(ty) => Some(ty),
                     _ => None,
@@ -5675,13 +5721,18 @@ impl Mono<'_> {
                 return Err(err("cannot infer deque element type, use deque[T]()"));
             };
             if let Some(index) = self.ctor_subscript_from_types(std::slice::from_ref(&elem), span) {
-                return Ok((Expr::Call {
-                    callee: Box::new(Expr::Index {
-                        base: Box::new(callee.clone()), index: Box::new(index), span,
-                    }),
-                    args: nargs,
-                    span,
-                }, CTy::Ty(self.named("deque", vec![elem]))));
+                return Ok((
+                    Expr::Call {
+                        callee: Box::new(Expr::Index {
+                            base: Box::new(callee.clone()),
+                            index: Box::new(index),
+                            span,
+                        }),
+                        args: nargs,
+                        span,
+                    },
+                    CTy::Ty(self.named("deque", vec![elem])),
+                ));
             }
         }
         // Generic enum variant construction: `G.Variant(...)` or
@@ -5803,6 +5854,59 @@ impl Mono<'_> {
             }
             // Ordinary method call `recv.m(args)`.
             let (bexpr, bcty) = self.rewrite_expr(base, env, None)?;
+            let mut method_name = variant.clone();
+            if let CTy::Ty(Type::Named {
+                name,
+                args: owner_args,
+                ..
+            }) = &bcty
+            {
+                if name == "CounterMap"
+                    && matches!(variant.as_str(), "update" | "subtract")
+                    && nargs.len() == 1
+                {
+                    let (label, arg_ty) = &argpairs[0];
+                    let arg = &mut nargs[0];
+                    if !matches!(label.as_deref(), Some("key" | "n")) {
+                        let same_key = match (owner_args.first(), arg_ty) {
+                            (Some(key), CTy::Ty(arg)) => type_eq(key, arg),
+                            _ => false,
+                        };
+                        if variant == "update" || !same_key {
+                            match arg_ty {
+                                CTy::Ty(Type::Named { name, .. }) if name == "CounterMap" => {
+                                    method_name = format!("{variant}_counter");
+                                    arg.name = None;
+                                }
+                                CTy::Ty(Type::Named { name, .. }) if name == "dict" => {
+                                    method_name = format!("{variant}_counts");
+                                    arg.name = None;
+                                }
+                                _ if variant == "update"
+                                    || matches!(self.iter_elem(arg_ty), CTy::Ty(_))
+                                    || matches!(arg.value, Expr::GenExp { .. }) =>
+                                {
+                                    if variant == "subtract" {
+                                        method_name = "subtract_items".into();
+                                    }
+                                    if !matches!(arg_ty, CTy::Ty(Type::Named { name, .. }) if name == "list")
+                                    {
+                                        arg.value =
+                                            positional_call("list", arg.value.clone(), arg.span);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if variant == "get"
+                    && nargs.len() == 1
+                    && self.find_method(name, "get_optional").is_some()
+                {
+                    method_name = "get_optional".into();
+                }
+            }
             // Built-in `dict.get(key) -> Optional[V]` (ticket #281): a safe read.
             // Lowering sees only the lossy element *kind* (ptr vs scalar), never
             // the precise value type, so it cannot pick the right `Optional$V`
@@ -5911,13 +6015,13 @@ impl Mono<'_> {
                 }
             }
             let ret = match &bcty {
-                CTy::Ty(bt) => self.method_ret(bt, variant),
+                CTy::Ty(bt) => self.method_ret(bt, &method_name),
                 _ => CTy::Unknown,
             };
             let node = Expr::Call {
                 callee: Box::new(Expr::Attr {
                     base: Box::new(bexpr),
-                    name: variant.clone(),
+                    name: method_name,
                     span: *aspan,
                 }),
                 args: nargs,
@@ -6056,7 +6160,14 @@ impl Mono<'_> {
                                 args: nargs,
                                 span,
                             };
-                            return Ok((node, if g == "deque" { CTy::Ty(self.named(g, cargs)) } else { CTy::Unknown }));
+                            return Ok((
+                                node,
+                                if g == "deque" {
+                                    CTy::Ty(self.named(g, cargs))
+                                } else {
+                                    CTy::Unknown
+                                },
+                            ));
                         }
                     }
                 }
@@ -6135,7 +6246,7 @@ impl Mono<'_> {
         env: &mut Env,
         expected: Option<&Type>,
     ) -> Result<(Expr, CTy), LowerError> {
-        if name == "maxlen" {
+        if name == "maxlen" && self.genums.contains_key("Optional") {
             let payload = self.named("int64", Vec::new());
             self.request("Optional", &[payload]);
         }

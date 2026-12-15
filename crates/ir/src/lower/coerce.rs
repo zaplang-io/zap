@@ -479,17 +479,21 @@ impl<'a> FnLower<'a> {
         if let Ty::Struct(sid) = t {
             if let Some(name) = self.ctx.names.get(sid as usize) {
                 let bool_fn = format!("{name}____bool__");
-                if self.sigs.get(&bool_fn).is_some_and(|(params, ret)| {
-                    params.as_slice() == [t] && *ret == Ty::I1
-                }) {
+                if self
+                    .sigs
+                    .get(&bool_fn)
+                    .is_some_and(|(params, ret)| params.as_slice() == [t] && *ret == Ty::I1)
+                {
                     let result = self.new_value(Ty::I1);
                     self.throwing_call(Some(result), &bool_fn, vec![v]);
                     return result;
                 }
                 let len_fn = format!("{name}____len__");
-                if let Some((_, ty)) = self.sigs.get(&len_fn).filter(|(params, ret)| {
-                    params.as_slice() == [t] && ret.int_width().is_some()
-                }) {
+                if let Some((_, ty)) = self
+                    .sigs
+                    .get(&len_fn)
+                    .filter(|(params, ret)| params.as_slice() == [t] && ret.int_width().is_some())
+                {
                     let ty = *ty;
                     let len = self.new_value(ty);
                     self.throwing_call(Some(len), &len_fn, vec![v]);

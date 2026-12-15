@@ -342,7 +342,7 @@ interface Add:
 | `& \| ^ << >>` | `__and__ __or__ __xor__ __lshift__ __rshift__` |
 | `-a +a ~a` | `__neg__ __pos__ __invert__` |
 | `== !=` | `__eq__` (`!=` derived) |
-| `< <= > >=` | `__cmp__(self, other) -> int` (all four derived) |
+| `< <= > >=` | `__lt__ __le__ __gt__ __ge__`, with `__cmp__(self, other) -> int` as the total-order fallback |
 | `a[i]` / `a[i]=v` / `del a[i]` | `__getitem__ __setitem__ __delitem__` |
 | `x in a` / `len(a)` / `if a:` | `__contains__ __len__ __bool__` |
 | `a(args)` | `__call__` |
@@ -351,8 +351,13 @@ interface Add:
 
 (`__iter__` / `for x in a` is the iteration protocol, a separate decision.)
 
-- **Single-method ordering.** Only `__cmp__` (returning −/0/+) is written; the
-  four relational operators derive from it, and `!=` derives from `__eq__`.
+- **Ordering.** `__cmp__` (returning −/0/+) supplies all four relational
+  operators. Rich comparison dunders support partial orders such as Counter
+  inclusion. `!=` derives from `__eq__`.
+- **Truthiness.** Use `__bool__` if present, then compare `__len__` to zero.
+- **Indexed updates.** `a[i] OP= b` evaluates `a` and `i` once, reads
+  through `__getitem__`, applies the operator, and stores through
+  `__setitem__`. `del a[i]` dispatches to `__delitem__`.
 - **`@derive` is the common case (D-0036).** `@derive(Eq, Ord, Hash, Repr)`
   generates these dunders field-by-field, zero hand-written operators:
 

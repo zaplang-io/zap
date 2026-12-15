@@ -183,7 +183,12 @@ struct DequePayload:
 value struct DequeValue:
     str name
 
-def enqueue_payloads(deque[DequePayload] refs, deque[DequeValue] values, deque[list[str]] lists, deque[Optional[int64]] options):
+def enqueue_payloads(
+    deque[DequePayload] refs,
+    deque[DequeValue] values,
+    deque[list[str]] lists,
+    deque[Optional[int64]] options,
+):
     refs.append(DequePayload(name=str(17)))
     DequeValue value = DequeValue(name=str(23))
     values.append(value)

@@ -126,6 +126,11 @@ impl<'a> FnLower<'a> {
         if matches!(from, Ty::Py) || matches!(to, Ty::Py) {
             return true;
         }
+        if matches!(to, Ty::Struct(sid) if sid == self.ctx.any_sid || self.ctx.iid_of_fat_sid(sid).is_some())
+            || (from == Ty::Bigint && to.is_float())
+        {
+            return true;
+        }
         // The one scalar -> pointer conversion `coerce` performs: a numeric
         // value widened into a boxed `bigint`/`complex`.
         if matches!(to, Ty::Bigint | Ty::Complex) && (from.int_width().is_some() || from.is_float())
@@ -137,6 +142,30 @@ impl<'a> FnLower<'a> {
         // an enum tag, a float) fed into a pointer parameter (a `str`, a struct,
         // any collection) — or the reverse — is the #1103 confusion.
         from.is_ptr() == to.is_ptr()
+    }
+
+    /// A monomorphized receiver carries the precise types of container and
+    /// nominal arguments. Passing a different layout behind the same pointer
+    /// would reinterpret the contents inside the callee.
+    pub(super) fn specialized_arg_compatible(&self, from: Ty, to: Ty) -> bool {
+        if from == to || matches!(from, Ty::Py) || matches!(to, Ty::Py) {
+            return true;
+        }
+        if !self.arg_repr_compatible(from, to) {
+            return false;
+        }
+        match to {
+            Ty::List(_)
+            | Ty::VarTuple(_)
+            | Ty::Dict(..)
+            | Ty::Set(_)
+            | Ty::Deque(_)
+            | Ty::Heap(_)
+            | Ty::OSet(_) => false,
+            Ty::Struct(sid) => sid == self.ctx.any_sid || self.ctx.iid_of_fat_sid(sid).is_some(),
+            Ty::Ptr => false,
+            _ => true,
+        }
     }
 
     pub(super) fn call_dunder(
@@ -201,9 +230,18 @@ impl<'a> FnLower<'a> {
             // (e.g. an `i64` index fed into a `str`/pointer key slot) is a clean
             // `ZAP4021` type error — the same code a normal argument/parameter
             // mismatch produces — instead of a silent `coerce` word reinterpret.
-            if matches!(dunder, "__getitem__" | "__setitem__" | "__delitem__" | "__contains__")
-                && (!self.arg_repr_compatible(vt, target)
-                    || (vt.is_ptr() && target == Ty::Ptr && vt != Ty::Ptr && !matches!(vt, Ty::Py)))
+            if matches!(
+                dunder,
+                "__getitem__"
+                    | "__setitem__"
+                    | "__delitem__"
+                    | "__contains__"
+                    | "__lt__"
+                    | "__le__"
+                    | "__gt__"
+                    | "__ge__"
+            ) && (!self.arg_repr_compatible(vt, target)
+                || (vt.is_ptr() && target == Ty::Ptr && vt != Ty::Ptr && !matches!(vt, Ty::Py)))
             {
                 return Err(LowerError {
                     code: zapc_diag::ErrorCode::ZAP4021,
@@ -226,6 +264,9 @@ impl<'a> FnLower<'a> {
             Some(self.new_value(ret))
         };
         self.throwing_call(dest, &mangled, argvals);
+        if let Some(value) = dest.filter(|_| tyname.contains('$')) {
+            self.specialized_results.insert(value);
+        }
         let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
         Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
     }

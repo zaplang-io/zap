@@ -3749,7 +3749,9 @@ impl Checker {
             // rejected. Channels are invariant (`assignable` has no channel arm),
             // so they are untouched too.
             (Ty::List(a), Ty::List(b)) => self.coercible(a, b),
-            (Ty::Deque(a), Ty::Deque(b)) => a == b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown),
+            (Ty::Deque(a), Ty::Deque(b)) => {
+                a == b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown)
+            }
             // Key positions now admit a `Hashable`-refining interface key with a
             // concrete conformer coercing in (#2300, `coercible_key`); every
             // non-`Hashable` key type still matches exactly (keys stay exact).
@@ -10809,7 +10811,11 @@ impl Checker {
         }
         if matches!(op, BinOp::Add) && matches!((l, r), (Ty::Deque(_), Ty::Deque(_))) {
             if !self.coercible(r, l) {
-                self.error(ErrorCode::ZAP4021, "cannot concatenate deques with different element types".into(), span);
+                self.error(
+                    ErrorCode::ZAP4021,
+                    "cannot concatenate deques with different element types",
+                    span,
+                );
             }
             return l.clone();
         }
@@ -11696,6 +11702,20 @@ impl Checker {
             //    right: defer to the built-in arithmetic rules.
             return None;
         }
+        let rich_order = match op {
+            Lt => "__lt__",
+            Le => "__le__",
+            Gt => "__gt__",
+            Ge => "__ge__",
+            _ => "",
+        };
+        if !rich_order.is_empty() {
+            if let Some(sig) = self.lookup_dunder(l, rich_order) {
+                if self.forward_accepts(&sig, r) {
+                    return Some(Ty::Bool);
+                }
+            }
+        }
         // Equality / relational (D-0047). The result is always `bool`, but the
         // operator is reflected the same way as arithmetic (#1198): the left
         // operand owns it by name; otherwise the RIGHT operand's reflected
@@ -12300,6 +12320,43 @@ impl Checker {
             }
         }
         let callee = desugared.as_ref().unwrap_or(callee);
+        let ctor = match callee {
+            Expr::Index { base, .. } => base.as_ref(),
+            _ => callee,
+        };
+        let mut counter_args = Vec::new();
+        if matches!(ctor, Expr::Name(name, _) if name == "new_counter") {
+            counter_args = args.to_vec();
+            for arg in &mut counter_args {
+                if !matches!(arg.value, Expr::List(..)) {
+                    let ty = self.infer(&arg.value);
+                    if self.iterable_elem(&ty).is_none() || matches!(ty, Ty::Dict(..)) {
+                        self.error(
+                            ErrorCode::ZAP4021,
+                            "Counter() expects an iterable of keys",
+                            expr_span(&arg.value),
+                        );
+                        return Ty::Unknown;
+                    }
+                    let span = expr_span(&arg.value);
+                    arg.value = Expr::Call {
+                        callee: Box::new(Expr::Name("list".into(), span)),
+                        args: vec![Arg {
+                            name: None,
+                            value: arg.value.clone(),
+                            spread: ArgSpread::None,
+                            span,
+                        }],
+                        span,
+                    };
+                }
+            }
+        }
+        let args = if counter_args.is_empty() {
+            args
+        } else {
+            &counter_args
+        };
         // `reflect.<fn>(...)` — a comptime reflection builtin (E2/E3 surface,
         // #1298): `reflect.type_info(T)` (whose argument is a TYPE, not a value),
         // `reflect.field(value, comptime i)`, `reflect.has_override(...)`. The
@@ -14205,7 +14262,12 @@ impl Checker {
                                 // `sorted(bytes)` sorts the byte values ascending
                                 // into a fresh `list[int64]` (#1355).
                                 Ty::Bytes => result = Ty::List(Box::new(Ty::Int64)),
-                                Ty::Named(name) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap") => {
+                                Ty::Named(name)
+                                    if matches!(
+                                        name.as_str(),
+                                        "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"
+                                    ) =>
+                                {
                                     if let Some(sig) = self.lookup_dunder(&at, "keys") {
                                         result = sig.ret;
                                     }
@@ -14775,6 +14837,7 @@ impl Checker {
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
                                 | Ty::Heap(_)
+                                | Ty::Deque(_)
                                 | Ty::Dict(_, _)
                                 | Ty::Set(_)
                                 // A numeric array renders via the Display protocol
@@ -14820,6 +14883,7 @@ impl Checker {
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
                                 | Ty::Heap(_)
+                                | Ty::Deque(_)
                                 | Ty::Dict(_, _)
                                 | Ty::Set(_)
                                 // A numeric array renders via the Display protocol
@@ -15052,11 +15116,19 @@ impl Checker {
                         );
                     }
                     let at = self.infer(&args[0].value);
-                    if matches!(&at, Ty::Named(name) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap")) {
-                        if let Some(FnSig { ret: Ty::List(pair), .. }) = self.lookup_dunder(&at, "items") {
+                    if matches!(&at, Ty::Named(name) if matches!(name.as_str(), "CounterMap" | "DefaultDict" | "OrderedMap" | "ChainMap"))
+                    {
+                        if let Some(FnSig {
+                            ret: Ty::List(pair),
+                            ..
+                        }) = self.lookup_dunder(&at, "items")
+                        {
                             if let Ty::Tuple(pair) = *pair {
                                 if let [key, value] = pair.as_slice() {
-                                    return Ty::Dict(Box::new(key.clone()), Box::new(value.clone()));
+                                    return Ty::Dict(
+                                        Box::new(key.clone()),
+                                        Box::new(value.clone()),
+                                    );
                                 }
                             }
                         }
@@ -15187,7 +15259,13 @@ impl Checker {
                         let at = self.infer(&a.value);
                         if !matches!(
                             at,
-                            Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Deque(_) | Ty::Unknown | Ty::Py
+                            Ty::Str
+                                | Ty::Char
+                                | Ty::Bool
+                                | Ty::Heap(_)
+                                | Ty::Deque(_)
+                                | Ty::Unknown
+                                | Ty::Py
                         ) && self.struct_info(&at).is_none()
                             && !at.is_numeric()
                             && !self.is_decimal(&at)
@@ -15195,10 +15273,7 @@ impl Checker {
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
-                                format!(
-                                    "bool() cannot convert a value of type {}",
-                                    at.display()
-                                ),
+                                format!("bool() cannot convert a value of type {}", at.display()),
                                 expr_span(&a.value),
                             );
                         }
@@ -16820,7 +16895,16 @@ impl Checker {
             // the built-in int64 bitwise rule. Args stay inferred but otherwise
             // unconstrained, matching the loose arity behavior other receiver paths
             // rely on. An unknown method keeps the former loose `Unknown` fallback.
-            let name = if name == "get" && args.len() == 1
+            if matches!(&bt, Ty::Named(owner) if owner == "CounterMap")
+                && matches!(name.as_str(), "update" | "subtract")
+            {
+                for arg in args {
+                    self.infer(&arg.value);
+                }
+                return Ty::Unit;
+            }
+            let name = if name == "get"
+                && args.len() == 1
                 && self.lookup_dunder(&bt, "get_optional").is_some()
             {
                 "get_optional"
@@ -18156,19 +18240,42 @@ impl Checker {
                         if matches!(elem, Ty::Unknown) {
                             elem = item;
                         } else if !self.coercible(&item, &elem) {
-                            self.error(ErrorCode::ZAP4021, format!("deque expects elements of type {}, found {}", elem.display(), item.display()), expr_span(&arg.value));
+                            self.error(
+                                ErrorCode::ZAP4021,
+                                format!(
+                                    "deque expects elements of type {}, found {}",
+                                    elem.display(),
+                                    item.display()
+                                ),
+                                expr_span(&arg.value),
+                            );
                         }
                     } else {
-                        self.error(ErrorCode::ZAP5103, "deque() first argument must be iterable".into(), expr_span(&arg.value));
+                        self.error(
+                            ErrorCode::ZAP5103,
+                            "deque() first argument must be iterable",
+                            expr_span(&arg.value),
+                        );
                     }
                 }
                 None | Some("maxlen") if !bound => {
                     bound = true;
-                    if !at.is_int() && !matches!(at, Ty::Unknown) && !matches!(arg.value, Expr::None(_)) {
-                        self.error(ErrorCode::ZAP5101, "deque() maxlen must be an integer or None".into(), expr_span(&arg.value));
+                    if !at.is_int()
+                        && !matches!(at, Ty::Unknown)
+                        && !matches!(arg.value, Expr::None(_))
+                    {
+                        self.error(
+                            ErrorCode::ZAP5101,
+                            "deque() maxlen must be an integer or None",
+                            expr_span(&arg.value),
+                        );
                     }
                 }
-                _ => self.error(ErrorCode::ZAP5102, "deque() takes one iterable and one optional maxlen".into(), expr_span(&arg.value)),
+                _ => self.error(
+                    ErrorCode::ZAP5102,
+                    "deque() takes one iterable and one optional maxlen",
+                    expr_span(&arg.value),
+                ),
             }
         }
         let ty = Ty::Deque(Box::new(elem));
@@ -18254,10 +18361,18 @@ impl Checker {
                     let ty = self.infer(&arg.value);
                     let item = self.iter_element(&ty, expr_span(&arg.value));
                     if !self.coercible(&item, elem) {
-                        self.error(ErrorCode::ZAP4021, format!("deque.{name}() expects elements of type {}", elem.display()), span);
+                        self.error(
+                            ErrorCode::ZAP4021,
+                            format!("deque.{name}() expects elements of type {}", elem.display()),
+                            span,
+                        );
                     }
                 } else {
-                    self.error(ErrorCode::ZAP4025, format!("deque.{name}() takes one argument"), span);
+                    self.error(
+                        ErrorCode::ZAP4025,
+                        format!("deque.{name}() takes one argument"),
+                        span,
+                    );
                 }
                 Ty::Unit
             }
@@ -18278,7 +18393,11 @@ impl Checker {
             }
             "count" | "remove" if args.len() == 1 => {
                 check_val(self, &args[0]);
-                if name == "count" { Ty::Int64 } else { Ty::Unit }
+                if name == "count" {
+                    Ty::Int64
+                } else {
+                    Ty::Unit
+                }
             }
             "clear" => {
                 if !args.is_empty() {

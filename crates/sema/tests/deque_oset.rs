@@ -175,7 +175,16 @@ fn old_oset_module_api_is_gone() {
 #[test]
 fn deque_iterable_constructor_and_operators() {
     assert_ok("def f():\n    deque[int64] q = deque()\n    auto a = deque([1, 2], maxlen=2)\n    q.extend(a)\n    q[-1] = 4\n    del q[0]\n    int64 size = q.maxlen.unwrap_or(0)\n    auto b = 2 * (q + a)\n    bool has = 4 in b\n");
-    assert_code("def f():\n    auto d = deque[int64]([\"wrong\"])\n", "ZAP4021");
-    assert_code("def f():\n    auto d = deque[int64]()\n    d.extend([\"wrong\"])\n", "ZAP4021");
-    assert_code("def f():\n    auto d = deque[int64]()\n    d.rotate(\"wrong\")\n", "ZAP4025");
+    assert_code(
+        "def f():\n    auto d = deque[int64]([\"wrong\"])\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f():\n    auto d = deque[int64]()\n    d.extend([\"wrong\"])\n",
+        "ZAP4021",
+    );
+    assert_code(
+        "def f():\n    auto d = deque[int64]()\n    d.rotate(\"wrong\")\n",
+        "ZAP4025",
+    );
 }

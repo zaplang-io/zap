@@ -247,6 +247,16 @@ impl<'a> FnLower<'a> {
                 }
             }
             Lt | Le | Gt | Ge => {
+                let rich_order = match op {
+                    Lt => "__lt__",
+                    Le => "__le__",
+                    Gt => "__gt__",
+                    Ge => "__ge__",
+                    _ => unreachable!(),
+                };
+                if self.struct_has_dunder(sid, rich_order) {
+                    return self.call_dunder(sid, rich_order, vec![(l, lt), (r, rt)]);
+                }
                 // `a < b` -> `a.__cmp__(b) < 0`. Left `__cmp__` by name wins; else
                 // reflected `__rcmp__` on the right (`b.__rcmp__(a)`, which returns
                 // the sign of `a <=> b`, so the derivation is identical), #1198.
@@ -1295,7 +1305,9 @@ impl<'a> FnLower<'a> {
 
         if matches!(op, Add) && matches!((lt, rt), (Ty::Deque(_), Ty::Deque(_))) {
             if lt != rt {
-                return Err(err("cannot concatenate deques with different element types"));
+                return Err(err(
+                    "cannot concatenate deques with different element types",
+                ));
             }
             let dest = self.new_value(lt);
             self.throwing_call(Some(dest), "zap_deque_concat", vec![l, r]);

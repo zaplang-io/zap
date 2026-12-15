@@ -5545,9 +5545,9 @@ struct CounterMap[K]:
     def __len__(self) -> int64:
         return len(self.counts)
 
-    # get(key) — the count of `key`, or 0 (the `dict.get(k, 0)` tally idiom).
-    def get(self, K key) -> int64:
-        return self.counts.get(key, 0)
+    # get(key, fallback=0) is read-only.
+    def get(self, K key, int64 fallback = 0) -> int64:
+        return self.counts.get(key, fallback)
 
     # add(key, n=1) — increment the count of `key` by `n` (Counter[key] += n).
     def add(self, K key, int64 n = 1):
@@ -5563,6 +5563,24 @@ struct CounterMap[K]:
     def update(self, list[K] items):
         for it in items:
             self.counts[it] = self.counts.get(it, 0) + 1
+
+    def update_counts(self, dict[K, int64] mapping):
+        for key, count in mapping.items():
+            self.add(key, count)
+
+    def update_counter(self, CounterMap[K] other):
+        self.update_counts(other.counts)
+
+    def subtract_items(self, list[K] items):
+        for key in items:
+            self.subtract(key)
+
+    def subtract_counts(self, dict[K, int64] mapping):
+        for key, count in mapping.items():
+            self.subtract(key, count)
+
+    def subtract_counter(self, CounterMap[K] other):
+        self.subtract_counts(other.counts)
 
     # total() — the sum of all counts (Python 3.10+ Counter.total()).
     def total(self) -> int64:
@@ -5675,6 +5693,73 @@ struct CounterMap[K]:
             if v < 0 and not (k in self.counts):
                 d[k] = 0 - v
         return CounterMap(counts=d)
+
+    def __and__(self, CounterMap[K] other) -> CounterMap[K]:
+        dict[K, int64] result = {}
+        for key, count in self.counts.items():
+            int64 combined = min(count, other.counts.get(key, 0))
+            if combined > 0:
+                result[key] = combined
+        return CounterMap(counts=result)
+
+    def __or__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = +self
+        for key, count in other.counts.items():
+            if count > result.counts.get(key, 0):
+                result.counts[key] = count
+        return result
+
+    def __pos__(self) -> CounterMap[K]:
+        dict[K, int64] result = {}
+        for key, count in self.counts.items():
+            if count > 0:
+                result[key] = count
+        return CounterMap(counts=result)
+
+    def __neg__(self) -> CounterMap[K]:
+        dict[K, int64] result = {}
+        for key, count in self.counts.items():
+            if count < 0:
+                result[key] = 0 - count
+        return CounterMap(counts=result)
+
+    def __le__(self, CounterMap[K] other) -> bool:
+        for key, count in self.counts.items():
+            if count > other.counts.get(key, 0):
+                return False
+        for key, count in other.counts.items():
+            if self.counts.get(key, 0) > count:
+                return False
+        return True
+
+    def __lt__(self, CounterMap[K] other) -> bool:
+        return self.__le__(other) and not self.__eq__(other)
+
+    def __ge__(self, CounterMap[K] other) -> bool:
+        return other.__le__(self)
+
+    def __gt__(self, CounterMap[K] other) -> bool:
+        return other.__lt__(self)
+
+    def __iadd__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self + other
+        self.counts = result.counts
+        return self
+
+    def __isub__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self - other
+        self.counts = result.counts
+        return self
+
+    def __iand__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self & other
+        self.counts = result.counts
+        return self
+
+    def __ior__(self, CounterMap[K] other) -> CounterMap[K]:
+        auto result = self | other
+        self.counts = result.counts
+        return self
 
 # Build a Counter from an iterable (the `collections.Counter(items)` surface) or
 # empty (`collections.Counter()` — `items` defaults to the empty list, element
@@ -6724,7 +6809,8 @@ pub fn with_prelude(module: &Module) -> Module {
     // hidden in the literal's text (re-parsed only at lowering), so also inject
     // for any program that uses a dict (#498). Either way only the generic
     // `Optional[T]` enum is added, and an unused injection emits no code.
-    let optional_only = !full && (references_implicit_optional(module) || uses_dict(module));
+    let optional_only =
+        !full && (references_implicit_optional(module) || uses_implicit_optional_container(module));
     // The operator-capability interfaces (#1199) are injected only when a type
     // parameter is actually bounded by one (`[T: RMul[f64, T]]`). The trigger is
     // a PRECISE structural scan of bounds — not a Debug-substring needle — so a
@@ -6848,14 +6934,14 @@ pub fn with_prelude(module: &Module) -> Module {
     }
 }
 
-/// Does `module` use a `dict` in any form (typed binding/param/field, literal,
-/// or comprehension)? Used to make `Optional[T]` available for `dict.get`'s
-/// implicit `Optional[V]` result (#498). Like [`references_prelude`], this is a
-/// coarse scan over the AST's `Debug`; a false positive only injects the unused
-/// generic, which emits no code.
-fn uses_dict(module: &Module) -> bool {
+/// Recognize built-in container uses with optional-valued accessors, including
+/// access inside an f-string field that is reparsed in later passes.
+fn uses_implicit_optional_container(module: &Module) -> bool {
     let dbg = format!("{module:?}");
-    dbg.contains("\"dict\"") || dbg.contains("Dict(") || dbg.contains("DictComp")
+    dbg.contains("\"dict\"")
+        || dbg.contains("Dict(")
+        || dbg.contains("DictComp")
+        || (dbg.contains("deque") && dbg.contains("maxlen"))
 }
 
 struct Parser {

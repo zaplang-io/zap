@@ -244,6 +244,11 @@ built-in generic collection *types* — `deque[T]` / `oset[T]`, alongside
 scalar and ordered value-struct lists. Keyed and indexed sequence searches
 emit the probe loop as ZIR so they can call user methods and closures.
 
+The `collections` mapping types use generic Zap prelude structs. The bare and
+module-qualified deque constructors lower to the same typed ring buffer. The
+native deque operations live in `crates/codegen/src/runtime/deque.inc.c`;
+the deque descriptor traces live reference slots in logical ring order.
+
 The FFT seam shares parameter binding through `seam_sigs.rs`.
 `runtime/fft.inc.c` validates axes and shapes, marshals arrays, and handles
 frequency bins and shifts. `zapfft.cpp` links as an optional native object
