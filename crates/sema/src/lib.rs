@@ -198,7 +198,37 @@ fn subst_ty(ty: &Ty, subst: &HashMap<&str, &Ty>) -> Ty {
             name.clone(),
             args.iter().map(|a| subst_ty(a, subst)).collect(),
         ),
+        // A function type substitutes in its parameters and result (#2071), so a
+        // generic `fn(T) -> U` parameter types a lambda once `T` is known.
+        Ty::Func(sig) => Ty::Func(Box::new(subst_fn_sig(sig, subst))),
         _ => ty.clone(),
+    }
+}
+
+/// Does `ty` mention one of the type parameters `generics` as a bare name?
+fn ty_mentions_tyvar(ty: &Ty, generics: &[String]) -> bool {
+    match ty {
+        Ty::Named(n) => generics.iter().any(|g| g == n),
+        Ty::List(e)
+        | Ty::Set(e)
+        | Ty::Heap(e)
+        | Ty::Deque(e)
+        | Ty::OSet(e)
+        | Ty::Chan(e)
+        | Ty::AtomicArray(e)
+        | Ty::ContextVar(e)
+        | Ty::VarTuple(e)
+        | Ty::Optional(e)
+        | Ty::TypeVal(e) => ty_mentions_tyvar(e, generics),
+        Ty::Dict(k, v) => ty_mentions_tyvar(k, generics) || ty_mentions_tyvar(v, generics),
+        Ty::Tuple(xs) | Ty::Iface(_, xs) => xs.iter().any(|x| ty_mentions_tyvar(x, generics)),
+        Ty::Func(sig) => {
+            sig.params
+                .iter()
+                .any(|p| ty_mentions_tyvar(&p.ty, generics))
+                || ty_mentions_tyvar(&sig.ret, generics)
+        }
+        _ => false,
     }
 }
 
@@ -283,6 +313,16 @@ fn collect_tyvar_pairs_inner(
         // earlier, so `aty` here is a concrete non-`Optional` value type.)
         (Ty::Optional(p), _) => {
             collect_tyvar_pairs_inner(p, aty, generics, from_type_value, out);
+        }
+        // A function argument binds the type parameters of a function-typed
+        // parameter through its parameter and result types (#2071). A callable
+        // that returns nothing has result type `Unit`, so it binds `T` in
+        // `fn() -> T` to the unit type `None`.
+        (Ty::Func(p), Ty::Func(a)) if p.params.len() == a.params.len() => {
+            for (pp, ap) in p.params.iter().zip(a.params.iter()) {
+                collect_tyvar_pairs_inner(&pp.ty, &ap.ty, generics, from_type_value, out);
+            }
+            collect_tyvar_pairs_inner(&p.ret, &a.ret, generics, from_type_value, out);
         }
         _ => {}
     }
@@ -1348,6 +1388,54 @@ fn is_exception_type(name: &str) -> bool {
             | "fs.SameFileError"
             | "fs.SpecialFileError"
     )
+}
+
+/// The direct parent of a built-in exception class (#2070), mirroring the
+/// runtime's `zap_exception_parent` (zaprt.c) so the checker agrees with what
+/// `except` catches. `BaseException` is the root (`None`).
+fn builtin_exception_parent(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "BaseException" => return None,
+        "Exception" | "Cancelled" => "BaseException",
+        "ValueError" | "TypeError" | "LookupError" | "ArithmeticError" | "RuntimeError"
+        | "StopIteration" | "ExceptionGroup" | "ScopeTimeout" | "AssertionError" | "EOFError"
+        | "MemoryError" | "OSError" | "NullReferenceError" | "AttributeError" | "zlib.error" => {
+            "Exception"
+        }
+        "IndexError" | "KeyError" => "LookupError",
+        "FileNotFoundError"
+        | "ResponseTooLargeError"
+        | "FileExistsError"
+        | "PermissionError"
+        | "IsADirectoryError"
+        | "NotADirectoryError"
+        | "TimeoutError"
+        | "HTTPError"
+        | "ConnectionError"
+        | "gaierror"
+        | "tls.SSLError"
+        | "ItimerError"
+        | "signal.ItimerError"
+        | "gzip.BadGzipFile"
+        | "fs.SameFileError"
+        | "fs.SpecialFileError" => "OSError",
+        "tls.SSLCertVerificationError"
+        | "tls.SSLEOFError"
+        | "tls.SSLWantReadError"
+        | "tls.SSLWantWriteError" => "tls.SSLError",
+        "BrokenPipeError"
+        | "ConnectionAbortedError"
+        | "ConnectionRefusedError"
+        | "ConnectionResetError" => "ConnectionError",
+        "RegexError"
+        | "linalg.LinAlgError"
+        | "crypto.InvalidTag"
+        | "StatisticsError"
+        | "statistics.StatisticsError" => "ValueError",
+        "BrokenBarrierError" => "RuntimeError",
+        "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
+        _ => return None,
+    })
 }
 
 /// The head type name a `raise` operand constructs or names, if it is a simple
@@ -3694,7 +3782,60 @@ impl Checker {
         }
     }
 
+    /// Is `name` an exception class — a built-in exception or a user
+    /// `@exception` struct (#2070)?
+    fn is_exception_name(&self, name: &str) -> bool {
+        self.exception_types.contains(name)
+            || (is_exception_type(name) && !self.user_types.contains(name))
+    }
+
+    /// The direct parent class of exception `name` (#2070): its declared
+    /// `@exception(Parent)` edge, `Exception` for a user exception without one,
+    /// or the built-in hierarchy.
+    fn exception_parent(&self, name: &str) -> Option<String> {
+        if self.exception_types.contains(name) {
+            return Some(
+                self.exception_parents
+                    .get(name)
+                    .map_or_else(|| "Exception".to_string(), |(p, _)| p.clone()),
+            );
+        }
+        builtin_exception_parent(name).map(str::to_string)
+    }
+
+    /// Is exception class `sub` the class `sup` or one of its subclasses?
+    fn exception_is_subclass(&self, sub: &str, sup: &str) -> bool {
+        let mut cur = sub.to_string();
+        // Bounded: a family cycle is reported separately (ZAP5138).
+        for _ in 0..64 {
+            if cur == sup {
+                return true;
+            }
+            match self.exception_parent(&cur) {
+                Some(p) => cur = p,
+                None => return false,
+            }
+        }
+        false
+    }
+
     fn coercible(&self, from: &Ty, to: &Ty) -> bool {
+        // Exception values (#2070): a subclass value is usable where its base
+        // class is expected (`Exception err = ValueError("bad")`), and — for
+        // compatibility with code written when a handler bound only the
+        // message — an exception value is usable where a `str` is expected,
+        // standing for its message.
+        if let Ty::Named(a) = from {
+            if self.is_exception_name(a) {
+                match to {
+                    Ty::Named(b) if self.is_exception_name(b) => {
+                        return self.exception_is_subclass(a, b);
+                    }
+                    Ty::Str => return true,
+                    _ => {}
+                }
+            }
+        }
         // Function values: when BOTH sides are a concrete `Ty::Func`, require
         // exact signature compatibility (`fn_sigs_compatible`) rather than the
         // universally-permissive `assignable` rule. Two concrete function types
@@ -5359,7 +5500,28 @@ impl Checker {
                     .map(|e| self.resolve_type_scoped(e, iname, generics))
                     .collect(),
             ),
-            Type::Func { .. } => self.resolve_type(t),
+            // A function type keeps its type parameters too (#2071), so a
+            // `fn() -> T` / `fn(T) -> U` parameter can bind them from a function
+            // or lambda argument.
+            Type::Func { params, ret, .. } => {
+                let params = params
+                    .iter()
+                    .map(|p| ParamInfo {
+                        name: String::new(),
+                        ty: self.resolve_type_scoped(p, iname, generics),
+                        has_default: false,
+                        variadic: false,
+                        kwargs: false,
+                        keyword_only: false,
+                        positional_only: false,
+                    })
+                    .collect();
+                let ret = ret
+                    .as_ref()
+                    .map(|r| self.resolve_type_scoped(r, iname, generics))
+                    .unwrap_or(Ty::Unit);
+                Ty::Func(Box::new(FnSig { params, ret }))
+            }
         }
     }
 
@@ -5728,6 +5890,17 @@ impl Checker {
                 "float32" | "f32" => Ty::Float32,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                // The unit type (#2071): `-> None`, `fn() -> None`, and a type
+                // parameter bound from a function that returns nothing.
+                "None" => Ty::Unit,
+                // A built-in exception class used as a value type (#2070): an
+                // exception object that can be stored, passed and raised again.
+                name if args.is_empty()
+                    && is_exception_type(name)
+                    && !self.user_types.contains(name) =>
+                {
+                    Ty::Named(name.to_string())
+                }
                 "bytes" => Ty::Bytes,
                 // Mutable growable byte buffer (#1385), the mutable sibling of `bytes`.
                 "bytearray" => Ty::ByteArray,
@@ -6243,6 +6416,8 @@ impl Checker {
                 "bigint" => Ty::Bigint,
                 "complex" => Ty::Complex,
                 other if self.user_types.contains(other) => Ty::Named(other.to_string()),
+                // An exception value element (#2070): `channel[Exception](1)`.
+                other if self.is_exception_name(other) => Ty::Named(other.to_string()),
                 _ => Ty::Unknown,
             },
             _ => Ty::Unknown,
@@ -9472,6 +9647,7 @@ impl Checker {
                 | Ty::Bool
                 | Ty::Unknown
                 | Ty::Py
+                | Ty::Unit
                 | Ty::Named(_)
                 | Ty::Tuple(_)
                 | Ty::List(_)
@@ -12148,6 +12324,8 @@ impl Checker {
             Ty::TlsHandle(_) => true,
             _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
+            // An exception value (#2070) is the runtime exception object.
+            Ty::Named(n) if self.is_exception_name(n) => true,
             Ty::Named(n) => self.structs.get(n).is_some_and(|s| !s.is_value),
             _ => false,
         }
@@ -13293,7 +13471,11 @@ impl Checker {
             match fname.as_str() {
                 name if is_exception_type(name) => {
                     self.check_builtin_exception_constructor(name, args, span);
-                    return Ty::Unknown;
+                    // An exception object (#2070), raised or kept as a value.
+                    if self.user_types.contains(name) {
+                        return Ty::Unknown;
+                    }
+                    return Ty::Named(name.to_string());
                 }
                 "sum" => {
                     // Reduction over an iterable -> scalar (#1284). The result is
@@ -14829,6 +15011,7 @@ impl Checker {
                                 | Ty::Bool
                                 | Ty::Unknown
                                 | Ty::Py
+                | Ty::Unit
                                 | Ty::Named(_)
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
@@ -14874,6 +15057,7 @@ impl Checker {
                                 | Ty::Bool
                                 | Ty::Unknown
                                 | Ty::Py
+                | Ty::Unit
                                 | Ty::Named(_)
                                 | Ty::Tuple(_)
                                 | Ty::List(_)
@@ -15900,6 +16084,21 @@ impl Checker {
                     // (which rejects the tier-1 case); the *runtime* refinement of
                     // an `Any`-boxed enum value is a deferred #2190 follow-up that
                     // needs a per-enum descriptor representation decision.
+                    // An exception value against an exception class (#2070) is a
+                    // genuine runtime test of the object's dynamic class (a value
+                    // held as `Exception` may be a `ValueError`), answered by the
+                    // runtime's exception hierarchy — never folded.
+                    if let Ty::Named(rn) = &recv {
+                        if self.is_exception_name(rn) {
+                            if let Some(ast_ty) = expr_type_arg(&args[1].value) {
+                                if let Ty::Named(tn) = self.resolve_type(&ast_ty) {
+                                    if self.is_exception_name(&tn) {
+                                        return Ty::Bool;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !recv_dynamic {
                         if let Ty::Named(rn) = &recv {
                             if self.enums.contains_key(rn) {
@@ -16970,6 +17169,12 @@ impl Checker {
                 // preserves the method-chain operator typing this path drives
                 // `&`/`|`/`~` dispatch off the returned struct from.
                 let bound_ret = if matches!(&bt, Ty::Named(_)) {
+                    self.refine_generic_lambda_tys(
+                        &key,
+                        args,
+                        &mut positional_tys,
+                        &mut keyword_tys,
+                    );
                     self.check_generic_arg_consistency(&key, &positional_tys, &keyword_tys)
                 } else {
                     None
@@ -17070,6 +17275,12 @@ impl Checker {
                     // `sig.ret` only when the method is generic AND the substitution
                     // produced a concrete type, so a non-generic enum method and a
                     // generic one whose return did not bind keep `sig.ret`.
+                    self.refine_generic_lambda_tys(
+                        &key,
+                        args,
+                        &mut positional_tys,
+                        &mut keyword_tys,
+                    );
                     let bound_ret =
                         self.check_generic_arg_consistency(&key, &positional_tys, &keyword_tys);
                     return match bound_ret {
@@ -19077,6 +19288,7 @@ impl Checker {
         // callee is generic, the bound type parameters substitute into the result
         // type (`option(int64, default=1)` yields `int64`, not `Unknown`); a
         // non-generic call keeps the erased `sig.ret`.
+        self.refine_generic_lambda_tys(fname, args, &mut positional_tys, &mut keyword_tys);
         self.check_generic_arg_consistency(fname, &positional_tys, &keyword_tys)
             .unwrap_or_else(|| sig.ret.clone())
     }
@@ -19109,6 +19321,135 @@ impl Checker {
     /// callee is generic, `None` otherwise (the caller keeps the erased
     /// `sig.ret`). A type parameter the arguments did not bind is substituted to
     /// `Unknown`, so an un-inferable generic return stays permissive.
+    /// Type the `lambda` arguments of a call to the generic `key` (#2071). A
+    /// lambda is untyped on the surface and otherwise infers `Unknown`, so a
+    /// generic `fn() -> T` parameter could never bind `T` from one. The
+    /// non-lambda arguments bind what they can first; each lambda whose declared
+    /// parameter is a function type whose parameter types are then fully known
+    /// has its body inferred with those parameters in scope, and its type
+    /// `fn(P…) -> R` (`R` = `Unit` when the body returns nothing) replaces the
+    /// `Unknown` in `positional_tys` / `keyword_tys`, so the consistency pass
+    /// binds `T` and types the call's result. Lambdas are processed left to
+    /// right, each feeding the next (`map(lambda x: str(x), xs)` → `U = str`).
+    fn refine_generic_lambda_tys(
+        &mut self,
+        key: &str,
+        args: &[Arg],
+        positional_tys: &mut [(Ty, Span)],
+        keyword_tys: &mut [(String, Ty, Span)],
+    ) {
+        if !args.iter().any(|a| matches!(a.value, Expr::Lambda { .. })) {
+            return;
+        }
+        let Some(info) = self.generic_fns.get(key) else {
+            return;
+        };
+        let generics = info.generics.clone();
+        let params = info.params.clone();
+        // (declared parameter type, slot in positional_tys / keyword_tys).
+        enum Slot {
+            Pos(usize),
+            Kw(usize),
+        }
+        let mut slots: Vec<(Option<Ty>, Slot)> = Vec::with_capacity(args.len());
+        let (mut pi, mut ki) = (0usize, 0usize);
+        for a in args {
+            match &a.name {
+                None => {
+                    slots.push((params.get(pi).map(|(_, t)| t.clone()), Slot::Pos(pi)));
+                    pi += 1;
+                }
+                Some(n) => {
+                    let pty = params
+                        .iter()
+                        .find(|(pn, _)| pn == n)
+                        .map(|(_, t)| t.clone());
+                    slots.push((pty, Slot::Kw(ki)));
+                    ki += 1;
+                }
+            }
+        }
+        let arg_ty = |slot: &Slot, pos: &[(Ty, Span)], kw: &[(String, Ty, Span)]| match slot {
+            Slot::Pos(i) => pos.get(*i).map(|(t, _)| t.clone()),
+            Slot::Kw(i) => kw.get(*i).map(|(_, t, _)| t.clone()),
+        };
+        let mut subst: HashMap<String, Ty> = HashMap::new();
+        let bind = |subst: &mut HashMap<String, Ty>, pty: &Ty, aty: &Ty| {
+            let mut pairs = Vec::new();
+            collect_tyvar_pairs(pty, aty, &generics, &mut pairs);
+            for (g, sub, _) in pairs {
+                subst.entry(g).or_insert(sub);
+            }
+        };
+        for (i, a) in args.iter().enumerate() {
+            if matches!(a.value, Expr::Lambda { .. }) {
+                continue;
+            }
+            if let (Some(pty), Some(aty)) = (
+                &slots[i].0,
+                arg_ty(&slots[i].1, positional_tys, keyword_tys),
+            ) {
+                bind(&mut subst, pty, &aty);
+            }
+        }
+        for (i, a) in args.iter().enumerate() {
+            let Expr::Lambda {
+                params: lparams,
+                body,
+                span: lspan,
+            } = &a.value
+            else {
+                continue;
+            };
+            let Some(Ty::Func(decl)) = &slots[i].0 else {
+                continue;
+            };
+            if decl.params.len() != lparams.len() {
+                continue;
+            }
+            let full: HashMap<&str, &Ty> = subst.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            let ptys: Vec<Ty> = decl.params.iter().map(|p| subst_ty(&p.ty, &full)).collect();
+            if ptys.iter().any(|t| ty_mentions_tyvar(t, &generics)) {
+                continue;
+            }
+            self.push_scope();
+            for (n, t) in lparams.iter().zip(ptys.iter()) {
+                self.declare_param(n, t.clone(), *lspan);
+            }
+            let bt = self.infer(body);
+            self.pop_scope();
+            if matches!(bt, Ty::Unknown | Ty::Py) {
+                continue;
+            }
+            let ret = match bt {
+                Ty::UntypedInt => Ty::Int64,
+                Ty::UntypedFloat => Ty::Float64,
+                other => other,
+            };
+            let aty = Ty::Func(Box::new(FnSig {
+                params: lparams
+                    .iter()
+                    .zip(ptys)
+                    .map(|(n, ty)| ParamInfo {
+                        name: n.clone(),
+                        ty,
+                        has_default: false,
+                        variadic: false,
+                        kwargs: false,
+                        keyword_only: false,
+                        positional_only: false,
+                    })
+                    .collect(),
+                ret,
+            }));
+            bind(&mut subst, &Ty::Func(decl.clone()), &aty);
+            match slots[i].1 {
+                Slot::Pos(j) => positional_tys[j].0 = aty,
+                Slot::Kw(j) => keyword_tys[j].1 = aty,
+            }
+        }
+    }
+
     fn check_generic_arg_consistency(
         &mut self,
         fname: &str,

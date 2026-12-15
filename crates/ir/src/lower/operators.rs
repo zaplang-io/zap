@@ -714,6 +714,43 @@ impl<'a> FnLower<'a> {
             return Ok((d, Ty::I1));
         }
 
+        // Exception values (#2070). Two exception values compare by identity
+        // (Python: an exception defines no `__eq__`). In every other operation an
+        // exception value stands for its message string — `"bad" in e`,
+        // `"x: " + e`, `e == "bad"` — so handlers written when the binding was
+        // the message keep working.
+        let (l_exc, r_exc) = (
+            self.exc_view_class(lt).is_some(),
+            self.exc_view_class(rt).is_some(),
+        );
+        if (l_exc || r_exc) && matches!(op, Add | Mul | Mod | Eq | Ne | Lt | Le | Gt | Ge | In) {
+            if l_exc && r_exc && matches!(op, Eq | Ne) {
+                let d = self.new_value(Ty::I1);
+                self.emit(Inst::ICmp {
+                    dest: d,
+                    pred: if matches!(op, Eq) {
+                        CmpPred::Eq
+                    } else {
+                        CmpPred::Ne
+                    },
+                    lhs: l,
+                    rhs: r,
+                });
+                return Ok((d, Ty::I1));
+            }
+            let (l, lt) = if l_exc {
+                (self.exc_message(l), Ty::Ptr)
+            } else {
+                (l, lt)
+            };
+            let (r, rt) = if r_exc {
+                (self.exc_message(r), Ty::Ptr)
+            } else {
+                (r, rt)
+            };
+            return self.binop(op, l, lt, r, rt);
+        }
+
         if zapc_sema_types::decimal_promotes_integer(op) {
             if let Some((l, r, sid)) = self.promote_decimal_pair(l, lt, r, rt) {
                 return self.struct_binop(op, sid, l, r, Ty::Struct(sid));

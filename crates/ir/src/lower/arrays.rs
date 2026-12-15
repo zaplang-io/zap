@@ -1476,7 +1476,7 @@ impl<'a> FnLower<'a> {
                 "zap_array_sort_inplace",
                 vec![recv, axis_val, stable_v],
             );
-            return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+            return Ok((self.iconst(NONE_TY, 0), NONE_TY));
         }
         let flatten_v = self.iconst(Ty::I64, i64::from(flatten));
         let out_dtype = if is_argsort { Dtype::I64 } else { d };
@@ -1650,7 +1650,7 @@ impl<'a> FnLower<'a> {
                         "zap_array_partition_inplace",
                         vec![recv, karr, axisv],
                     );
-                    Ok((self.iconst(Ty::I32, 0), Ty::I32))
+                    Ok((self.iconst(NONE_TY, 0), NONE_TY))
                 } else {
                     let out = Ty::Array(d, ndim);
                     let dest = self.new_value(out);

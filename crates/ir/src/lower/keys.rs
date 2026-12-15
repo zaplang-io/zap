@@ -112,6 +112,13 @@ impl<'a> FnLower<'a> {
             // structural `__hash__`/`__eq__` on demand (tag switch + per-variant
             // payload fold) and route it through the fn-key path, like a tuple.
             self.enum_key_fns(sid)?
+        } else if let Some(class) = self.exc_view_class(Ty::Struct(sid)) {
+            // An exception value (#2070) is not a dict key / set member yet: it
+            // would hash by identity, which needs a synthesized identity key
+            // function (tracked as a follow-up).
+            return Err(err(format!(
+                "an exception value ('{class}') cannot be a dict key or set member yet"
+            )));
         } else {
             let name = self.ctx.names[sid as usize].clone();
             let hashn = format!("{name}__{}", "__hash__");

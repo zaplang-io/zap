@@ -1,0 +1,20 @@
+ValueError bad
+ValueError v1
+KeyError k1
+AppError app
+DbError d
+ValueError('v2')
+4
+boom 42 boom#42
+43 boom#43
+True
+family 503 DbError
+remote users 503
+kept RuntimeError inner
+second <- first
+BAD True True 3 True
+msg: bad
+f-string bad
+bad
+no failure
+True

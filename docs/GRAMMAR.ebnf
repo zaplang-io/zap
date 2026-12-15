@@ -469,7 +469,17 @@ type_name     ::= IDENT { "." IDENT }         (* `Point`, or module-qualified
                                                  as `sync.Mutex`, and the bundled
                                                  queue type is
                                                  `queue.BlockingQueue[T]`. *)
-                | TYPE_KEYWORD ;              (* int64, list, dict, array, ... *)
+                | TYPE_KEYWORD                (* int64, list, dict, array, ... *)
+                | "None" ;                    (* the unit type (#2071,
+                                                 decisions/lang/2071-unit-type-and-lambda-inference.md):
+                                                 its one value is `None`. `-> None`
+                                                 is the same as no return
+                                                 annotation and `fn() -> None` the
+                                                 same type as `fn()`; a generic
+                                                 `T` bound from a function that
+                                                 returns nothing is `None`. A
+                                                 local declaration may start with
+                                                 it (`None x = f()`). *)
 tuple_type    ::= "(" [ type { "," type } ] ")" ;
 func_type     ::= [ "fn" ] "(" [ type { "," type } ] ")" "->" type
                 | "fn" "(" [ type { "," type } ] ")" ;
@@ -482,7 +492,8 @@ func_type     ::= [ "fn" ] "(" [ type { "," type } ] ")" "->" type
                      `(A, B) -> R` is the signature written inside a C FFI
                      `cfn[(A, B) -> R]` (FFI-6 / #546); it is unambiguous because a
                      tuple_type is never followed by "->". A bare "fn(...)" with no
-                     "->" is a void-returning function value. *)
+                     "->" is a void-returning function value, the same type as
+                     "fn(...) -> None" (#2071). *)
 
 (* ---------- Statements ---------- *)
 

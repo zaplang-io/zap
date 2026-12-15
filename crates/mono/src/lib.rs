@@ -4565,14 +4565,55 @@ impl Mono<'_> {
                     cty,
                 ))
             }
-            Expr::Lambda { params, body, span } => Ok((
-                Expr::Lambda {
-                    params: params.clone(),
-                    body: Box::new(self.rw(body, env)?),
-                    span: *span,
-                },
-                CTy::Unknown,
-            )),
+            Expr::Lambda { params, body, span } => {
+                // The lambda's parameters are typed from an expected function
+                // type of the same arity (a typed sink, or a generic callee's
+                // parameter once its known type arguments are substituted), and
+                // its body is rewritten with them in scope so nested generic
+                // calls infer. The lambda's own type is then `fn(P…) -> R` with
+                // `R` the body's type, or `fn(P…)` when the body returns nothing
+                // (#2071), which lets a generic `fn(P…) -> T` parameter bind `T`.
+                let hint: Option<&[Type]> = match expected {
+                    Some(Type::Func { params: eps, .. }) if eps.len() == params.len() => {
+                        Some(eps.as_slice())
+                    }
+                    _ => None,
+                };
+                env.push();
+                for (i, p) in params.iter().enumerate() {
+                    let c = hint.map_or(CTy::Unknown, |h| CTy::Ty(h[i].clone()));
+                    env.declare(p, c);
+                }
+                let (nbody, bcty) = self.rewrite_expr(body, env, None)?;
+                let void = self.expr_returns_nothing(body, env);
+                env.pop();
+                let ptys: Option<Vec<Type>> = if params.is_empty() {
+                    Some(Vec::new())
+                } else {
+                    hint.map(<[Type]>::to_vec)
+                };
+                let cty = match (ptys, void, bcty) {
+                    (Some(ps), true, _) => CTy::Ty(Type::Func {
+                        params: ps,
+                        ret: None,
+                        span: *span,
+                    }),
+                    (Some(ps), false, CTy::Ty(rt)) => CTy::Ty(Type::Func {
+                        params: ps,
+                        ret: Some(Box::new(rt)),
+                        span: *span,
+                    }),
+                    _ => CTy::Unknown,
+                };
+                Ok((
+                    Expr::Lambda {
+                        params: params.clone(),
+                        body: Box::new(nbody),
+                        span: *span,
+                    },
+                    cty,
+                ))
+            }
             Expr::Yield { value, span } => Ok((
                 Expr::Yield {
                     value: match value {
@@ -4701,10 +4742,39 @@ fn unify(decl: &Type, actual: &Type, ps: &[String], out: &mut HashMap<String, Ty
                         unify(d, a, ps, out);
                     }
                 }
-                if let (Some(d), Some(a)) = (dr, ar) {
-                    unify(d, a, ps, out);
+                match (dr, ar) {
+                    (Some(d), Some(a)) => unify(d, a, ps, out),
+                    // A callable that returns nothing (`fn()`) passed where
+                    // `fn() -> T` is expected binds `T` to the unit type `None`
+                    // (#2071), so one generic API accepts both kinds of task.
+                    (Some(d), None) => unify(d, &none_type(d.span()), ps, out),
+                    _ => {}
                 }
             }
+        }
+    }
+}
+
+/// The unit type `None` as a type (#2071).
+fn none_type(span: Span) -> Type {
+    Type::Named {
+        name: "None".to_string(),
+        args: Vec::new(),
+        span,
+    }
+}
+
+/// Does `t` mention any of the type parameters `ps` (as a bare name)?
+fn mentions_tparam(t: &Type, ps: &[String]) -> bool {
+    match t {
+        Type::Named { name, args, .. } => {
+            (args.is_empty() && ps.iter().any(|p| p == name))
+                || args.iter().any(|a| mentions_tparam(a, ps))
+        }
+        Type::Tuple { elems, .. } => elems.iter().any(|e| mentions_tparam(e, ps)),
+        Type::Func { params, ret, .. } => {
+            params.iter().any(|p| mentions_tparam(p, ps))
+                || ret.as_deref().is_some_and(|r| mentions_tparam(r, ps))
         }
     }
 }
@@ -5133,6 +5203,134 @@ impl Mono<'_> {
             ret: f.ret.clone().map(Box::new),
             span,
         })
+    }
+
+    /// Is `e` a call that returns nothing — a call to a non-generic function or
+    /// method declared without a return type (or `-> None`), to a local
+    /// function value of type `fn(…)`, or to `print`? Used to type a lambda
+    /// whose body returns nothing as `fn(…)` (#2071). Anything not recognized
+    /// is "not known to be void", so inference never binds `None` by guess.
+    fn expr_returns_nothing(&self, e: &Expr, env: &Env) -> bool {
+        let is_unit = |r: &Option<Type>| match r {
+            None => true,
+            Some(Type::Named { name, args, .. }) => name == "None" && args.is_empty(),
+            _ => false,
+        };
+        let Expr::Call { callee, .. } = e else {
+            return false;
+        };
+        match callee.as_ref() {
+            Expr::Name(g, _) => match env.lookup(g) {
+                Some(CTy::Ty(Type::Func { ret, .. })) => is_unit(&ret.map(|b| *b)),
+                Some(_) => false,
+                None => {
+                    if g == "print" {
+                        return true;
+                    }
+                    if let Some(f) = self.gfuncs.get(g.as_str()) {
+                        return is_unit(&f.ret);
+                    }
+                    self.func_ret.get(g.as_str()).is_some_and(is_unit)
+                }
+            },
+            Expr::Attr { base, name, .. } => {
+                let owner = match base.as_ref() {
+                    Expr::Name(b, _) => match env.lookup(b) {
+                        Some(CTy::Ty(Type::Named { name: owner, .. })) => owner,
+                        _ => return false,
+                    },
+                    _ => return false,
+                };
+                self.find_method(&owner, name)
+                    .is_some_and(|m| m.generics.is_empty() && is_unit(&m.ret))
+            }
+            _ => false,
+        }
+    }
+
+    /// Re-type the lambda arguments of a call to the generic `f` (#2071). The
+    /// non-lambda arguments are unified first; each lambda whose declared
+    /// parameter is a function type is then rewritten with that type — its
+    /// parameter types substituted with what is already known — as its expected
+    /// type, so its body is typed with its parameters in scope and its own type
+    /// `fn(P…) -> R` takes part in inference (`T` from `lambda: square(n)`, `U`
+    /// from `lambda x: str(x)` once `T` is known). Lambdas are processed left to
+    /// right, each one's result feeding the next. A lambda whose parameter types
+    /// still mention an unbound type parameter is left as it was.
+    #[allow(clippy::too_many_arguments)]
+    fn refine_lambda_args(
+        &mut self,
+        f: &Function,
+        owner_subst: &HashMap<String, Type>,
+        skip_self: bool,
+        args: &[Arg],
+        nargs: &mut [Arg],
+        argpairs: &mut [(Option<String>, CTy)],
+        env: &mut Env,
+    ) -> Result<(), LowerError> {
+        if !args.iter().any(|a| matches!(a.value, Expr::Lambda { .. })) {
+            return Ok(());
+        }
+        let tparams: Vec<String> = f.generics.iter().map(|g| g.name.clone()).collect();
+        let vparams: Vec<(String, Type)> = f
+            .params
+            .iter()
+            .filter(|p| !(skip_self && p.name == "self"))
+            .filter_map(|p| {
+                p.ty.as_ref()
+                    .map(|t| (p.name.clone(), subst_with(t, owner_subst)))
+            })
+            .collect();
+        // The declared parameter type of each argument slot.
+        let mut decls: Vec<Option<Type>> = Vec::with_capacity(args.len());
+        let mut pos = 0usize;
+        for a in args {
+            let d = match &a.name {
+                Some(n) => vparams
+                    .iter()
+                    .find(|(pn, _)| pn == n)
+                    .map(|(_, t)| t.clone()),
+                None => {
+                    let d = vparams.get(pos).map(|(_, t)| t.clone());
+                    pos += 1;
+                    d
+                }
+            };
+            decls.push(d);
+        }
+        let mut map: HashMap<String, Type> = HashMap::new();
+        for (i, (_, cty)) in argpairs.iter().enumerate() {
+            if matches!(args[i].value, Expr::Lambda { .. }) {
+                continue;
+            }
+            if let (Some(d), CTy::Ty(actual)) = (&decls[i], cty) {
+                unify(d, actual, &tparams, &mut map);
+            }
+        }
+        for i in 0..args.len() {
+            if !matches!(args[i].value, Expr::Lambda { .. }) {
+                continue;
+            }
+            let Some(Type::Func { params, ret, span }) = &decls[i] else {
+                continue;
+            };
+            let ps: Vec<Type> = params.iter().map(|p| subst_with(p, &map)).collect();
+            if ps.iter().any(|p| mentions_tparam(p, &tparams)) {
+                continue;
+            }
+            let hint = Type::Func {
+                params: ps,
+                ret: ret.clone(),
+                span: *span,
+            };
+            let (v, cty) = self.rewrite_expr(&args[i].value, env, Some(&hint))?;
+            if let (Some(d), CTy::Ty(actual)) = (&decls[i], &cty) {
+                unify(d, actual, &tparams, &mut map);
+            }
+            nargs[i].value = v;
+            argpairs[i].1 = cty;
+        }
+        Ok(())
     }
 
     fn infer_fn_targs(
@@ -5848,6 +6046,15 @@ impl Mono<'_> {
                         let tparams: Vec<String> =
                             method.generics.iter().map(|g| g.name.clone()).collect();
                         let owner_subst = self.subst_map(&owner, &owner_args);
+                        self.refine_lambda_args(
+                            method,
+                            &owner_subst,
+                            true,
+                            args,
+                            &mut nargs,
+                            &mut argpairs,
+                            env,
+                        )?;
                         let targs = self.infer_fn_targs(
                             method,
                             &owner_subst,
@@ -5915,6 +6122,7 @@ impl Mono<'_> {
             if let Some(f) = self.gfuncs.get(g).copied() {
                 let tparams: Vec<String> = f.generics.iter().map(|p| p.name.clone()).collect();
                 let empty = HashMap::new();
+                self.refine_lambda_args(f, &empty, false, args, &mut nargs, &mut argpairs, env)?;
                 let targs = self.infer_fn_targs(
                     f,
                     &empty,
@@ -5943,6 +6151,21 @@ impl Mono<'_> {
                 CTy::Ty(self.named(g, Vec::new()))
             } else if let Some(Some(rt)) = self.func_ret.get(g) {
                 CTy::Ty(self.apply_subst(&rt.clone()))
+            } else if !self.func_ret.contains_key(g) && env.lookup(g).is_none() {
+                // A built-in conversion / query whose result type does not depend
+                // on its argument, so a lambda body such as `str(x)` or `len(xs)`
+                // types its result (#2071). Shadowed names never reach here.
+                match g.as_str() {
+                    "str" | "repr" | "ascii" | "chr" | "hex" | "oct" | "bin" | "format" => {
+                        CTy::Ty(self.named("str", Vec::new()))
+                    }
+                    "int" | "len" | "ord" | "hash" | "id" => {
+                        CTy::Ty(self.named("int64", Vec::new()))
+                    }
+                    "float" => CTy::Ty(self.named("float64", Vec::new())),
+                    "bool" | "isinstance" | "callable" => CTy::Ty(self.named("bool", Vec::new())),
+                    _ => CTy::Unknown,
+                }
             } else {
                 CTy::Unknown
             };

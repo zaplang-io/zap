@@ -11,6 +11,17 @@ impl<'a> FnLower<'a> {
         if from == to {
             return v;
         }
+        // Exception values (#2070): a subclass value used as a base-class value
+        // is the same object; an exception value where a `str` is expected
+        // stands for its message (compatibility with message-only handlers).
+        if self.exc_view_class(from).is_some() {
+            if to == Ty::Ptr {
+                return self.exc_message(v);
+            }
+            if self.exc_view_class(to).is_some() {
+                return self.retype_ptr(v, to);
+            }
+        }
         if to == Ty::Bigint {
             let d = self.new_value(Ty::Bigint);
             if from.int_width().is_some() {
@@ -474,6 +485,11 @@ impl<'a> FnLower<'a> {
             if let Some(fields) = self.plain_tuple_fields(sid) {
                 return self.iconst(Ty::I1, i64::from(!fields.is_empty()));
             }
+        }
+        // An exception value (#2070) is always truthy (Python: an exception
+        // object defines neither `__bool__` nor `__len__`).
+        if self.exc_view_class(t).is_some() {
+            return self.iconst(Ty::I1, 1);
         }
         // Truthiness overloading on user structs (D-0047): `if a:` / `not a` /
         // `a and b` call `a.__bool__()` when defined. A struct with no `__bool__`

@@ -16,7 +16,7 @@
 
 use zapc_syntax::ast::{self, Expr};
 
-use super::{err, FnLower, LowerError};
+use super::{err, FnLower, LowerError, NONE_TY};
 use crate::ir::*;
 
 impl<'a> FnLower<'a> {
@@ -225,7 +225,7 @@ impl<'a> FnLower<'a> {
             Some(self.new_value(ret))
         };
         self.throwing_call(dest, &mangled, argvals);
-        let rv = dest.unwrap_or_else(|| self.iconst(Ty::I32, 0));
-        Ok((rv, if ret == Ty::Void { Ty::I32 } else { ret }))
+        let rv = dest.unwrap_or_else(|| self.iconst(NONE_TY, 0));
+        Ok((rv, if ret == Ty::Void { NONE_TY } else { ret }))
     }
 }

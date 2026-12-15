@@ -91,11 +91,12 @@ fn typed_catch_reads_string_and_int_fields() {
         2,
         "each `failure.<field>` read must load the payload off the exception"
     );
-    // The message binding is still materialized (the catch binds the message
-    // string, unchanged), so a message read is still present.
-    assert!(
-        calls_to(&insts, "zap_exception_message") >= 1,
-        "the catch must still bind the message string (Option A, unchanged)"
+    // Since #2070 the catch binds the exception OBJECT (not its message), so no
+    // message is read when the handler only reads typed fields.
+    assert_eq!(
+        calls_to(&insts, "zap_exception_message"),
+        0,
+        "the catch binds the exception object (#2070), not the message string"
     );
     // The two typed reads plus the message-field derivation at the raise site
     // are ordinary struct field reads.

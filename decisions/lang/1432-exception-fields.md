@@ -11,6 +11,12 @@ superseded-by:
 
 # Structured fields on package-defined exceptions
 
+> **Amended by [2070](2070-first-class-exceptions.md):** `except E as e` now
+> binds the exception object rather than its message string. Everything this
+> decision promised still holds — `print(e)` / `str(e)` render the message, the
+> binding still reads as its message wherever text is expected, and `e.<field>`
+> reads the payload — but the binding itself is a first-class exception value.
+
 **Status:** Locked
 
 ## Decision

@@ -84,6 +84,7 @@ impl<'a> FnLower<'a> {
                     Ok(())
                 } else if let Expr::Attr { base, name, span } = target {
                     let (bv, bty) = self.expr(base)?;
+                    let (bv, bty) = self.exc_field_target(bv, bty);
                     let Ty::Struct(sid) = bty else {
                         return Err(err("field assignment on a non-struct value"));
                     };
@@ -252,7 +253,13 @@ impl<'a> FnLower<'a> {
                         // lowered against the return type (I#163) — this is how a
                         // function builds and returns a closure over its locals.
                         let v = if ret == Ty::Void {
-                            self.expr(e)?.0
+                            // `return None` in a function that returns nothing
+                            // (`-> None`, #2071) is a bare `return`.
+                            if matches!(e, Expr::None(_)) {
+                                self.iconst(crate::lower::NONE_TY, 0)
+                            } else {
+                                self.expr(e)?.0
+                            }
                         } else {
                             self.expr_coerced(e, ret, zapc_diag::ErrorCode::ZAP4003)?
                         };
@@ -268,7 +275,13 @@ impl<'a> FnLower<'a> {
                         // (Python order).
                         self.run_cleanups(0)?;
                         if !self.terminated() {
-                            self.set_term(Term::Ret(Some(v)));
+                            // In a function that returns nothing, `return f()`
+                            // (with `f` returning nothing — the unit `None`
+                            // value, #2071, e.g. a generic `-> T` with
+                            // `T = None`) evaluates the expression for its
+                            // effect and returns no value.
+                            let rv = if ret == Ty::Void { None } else { Some(v) };
+                            self.set_term(Term::Ret(rv));
                         }
                     }
                     None => {
@@ -495,6 +508,7 @@ impl<'a> FnLower<'a> {
             }
             Expr::Attr { base, name, .. } => {
                 let (bv, bty) = self.expr(base)?;
+                let (bv, bty) = self.exc_field_target(bv, bty);
                 let Ty::Struct(sid) = bty else {
                     return Err(err("field assignment on a non-struct value"));
                 };
@@ -1019,30 +1033,6 @@ impl<'a> FnLower<'a> {
         });
     }
 
-    fn lower_builtin_raise(
-        &mut self,
-        name: &str,
-        type_id: i64,
-        args: &[ast::Arg],
-        cause: Option<&Expr>,
-    ) -> Result<(), LowerError> {
-        if args.len() != 1 || args[0].name.is_some() {
-            return Err(err(format!("{name}() takes one positional message")));
-        }
-        let (message, ty) = self.expr(&args[0].value)?;
-        if ty != Ty::Ptr {
-            return Err(err(format!("{name}() message must be a str")));
-        }
-        let id = self.iconst(Ty::I64, type_id);
-        let exc = self.new_value(Ty::Ptr);
-        self.emit(Inst::Call {
-            dest: Some(exc),
-            func: "zap_exception_new".to_string(),
-            args: vec![id, message],
-        });
-        self.finish_raise(exc, cause)
-    }
-
     /// `raise EXPR` begins unwinding with a typed exception value. Raising a
     /// string uses the compatibility `zap_panic` entry, which wraps it in the
     /// base `Exception` type.
@@ -1090,70 +1080,20 @@ impl<'a> FnLower<'a> {
             });
             return self.finish_raise(exc, cause);
         }
-        if let Expr::Call { callee, args, .. } = e {
-            if let Expr::Attr { base, name, .. } = callee.as_ref() {
-                if let Expr::Name(module, _) = base.as_ref() {
-                    let namespace = self
-                        .ctx
-                        .module_aliases
-                        .get(module)
-                        .map_or(module.as_str(), String::as_str);
-                    if namespace == "statistics"
-                        && name == "StatisticsError"
-                        && self.lookup(module).is_none()
-                    {
-                        let qualified = "statistics.StatisticsError";
-                        let type_id =
-                            exception_type_id_name(qualified).expect("built-in exception id");
-                        return self.lower_builtin_raise(qualified, type_id, args, cause);
-                    }
-                }
-            }
-            if let Expr::Name(name, _) = callee.as_ref() {
-                let custom_exception = self.ctx.ids.contains_key(name)
-                    && !self.ctx.enums.contains_key(name)
-                    && !self.sigs.contains_key(name);
-                // A package-defined `@exception` struct (#1432,
-                // decisions/lang/1432-exception-fields.md). Construct the real
-                // struct instance with the ordinary constructor machinery
-                // (positional + keyword arguments, declared defaults, and the
-                // `@validate`/`@range` field checks), so its declared fields —
-                // of any type, including `Optional[T]` — are preserved. Derive
-                // the exception's message (for `str(e)` and the uncaught
-                // diagnostic) from the struct's message field, then attach the
-                // instance to the exception object as a typed payload that a
-                // later `except E as e` reads fields off (`e.error`,
-                // `e.status`) without parsing the message. A raise with a
-                // single positional message keeps working — it simply sets the
-                // one field — so every #1278 message-only exception is
-                // unchanged. A built-in exception name keeps the dedicated
-                // message-only path below.
-                if custom_exception {
-                    if let Some(&sid) = self.ctx.ids.get(name) {
-                        let type_id = custom_exception_type_id(name);
-                        let (payload, _) = self.construct(sid, args)?;
-                        let message = self.exception_message_value(sid, payload);
-                        let id = self.iconst(Ty::I64, type_id);
-                        let exc = self.new_value(Ty::Ptr);
-                        self.emit(Inst::Call {
-                            dest: Some(exc),
-                            func: "zap_exception_new".to_string(),
-                            args: vec![id, message],
-                        });
-                        self.emit(Inst::Call {
-                            dest: None,
-                            func: "zap_exception_set_payload".to_string(),
-                            args: vec![exc, payload],
-                        });
-                        return self.finish_raise(exc, cause);
-                    }
-                }
-                if let Some(type_id) = exception_type_id_name(name) {
-                    return self.lower_builtin_raise(name, type_id, args, cause);
-                }
-            }
+        // `raise ValueError("m")` / `raise statistics.StatisticsError("m")` /
+        // `raise MyErr("m", 3)`: build the exception object (an `@exception`
+        // struct carries its constructed payload, #1432) and raise it.
+        if let Some((exc, _)) = self.build_exception_ctor(e, true)? {
+            return self.finish_raise(exc, cause);
         }
         let (v, vt) = self.expr(e)?;
+        // `raise err` on an exception value (#2070) — a caught `except E as e`
+        // binding, a stored exception, a `Future`'s failure — re-raises the SAME
+        // object: its type, `@exception` fields and cause are unchanged, so it is
+        // caught by the same `except` clauses as the original.
+        if self.exc_view_class(vt).is_some() {
+            return self.finish_raise(v, cause);
+        }
         if vt != Ty::Ptr {
             return Err(err(
                 "raise currently expects a str value (the exception message)",
@@ -1209,7 +1149,7 @@ impl<'a> FnLower<'a> {
     /// exception object's `message` slot, so `str(e)`, `print(e)`, and the
     /// uncaught diagnostic are identical to a message-only raise — the typed
     /// fields are additive and read off the payload, never the message.
-    fn exception_message_value(&mut self, sid: u32, payload: Value) -> Value {
+    pub(super) fn exception_message_value(&mut self, sid: u32, payload: Value) -> Value {
         let fields = &self.ctx.fields[sid as usize];
         let msg_idx = fields
             .iter()
@@ -1247,7 +1187,15 @@ impl<'a> FnLower<'a> {
                 return Ok(self.load(obj_slot, Ty::Ptr));
             }
         }
+        // An exception constructor (`from ValueError("x")`) or exception value
+        // (#2070) is the cause object itself.
+        if let Some((obj, _)) = self.build_exception_ctor(cause, false)? {
+            return Ok(obj);
+        }
         let (cv, ct) = self.expr(cause)?;
+        if self.exc_view_class(ct).is_some() {
+            return Ok(cv);
+        }
         if ct != Ty::Ptr {
             return Err(err(
                 "raise ... from <cause>: the cause must be a caught exception or a str message",
@@ -2407,15 +2355,30 @@ impl<'a> FnLower<'a> {
             self.position(matched);
             self.push_scope();
             if let Some(bind) = &clause.binding {
-                let message = self.new_value(Ty::Ptr);
-                self.emit(Inst::Call {
-                    dest: Some(message),
-                    func: "zap_exception_message".to_string(),
-                    args: vec![exc],
-                });
-                let slot = self.alloca(Ty::Ptr);
-                self.store(slot, message);
-                self.declare(bind, slot, Ty::Ptr);
+                // `except E as e` binds the caught exception OBJECT (#2070), typed
+                // as an exception value of the clause's class: it can be stored,
+                // passed, returned and raised again unchanged (`raise e` keeps its
+                // type, fields and cause). Rendering it (`print(e)`, `str(e)`, an
+                // f-string) gives its message, and it coerces to `str` where a
+                // `str` is expected, so message-only handlers are unchanged. A
+                // multi-class clause binds `Exception`; a bare `except:` binds
+                // `BaseException`.
+                let class = match &clause.ty {
+                    Some(ast::Type::Named { name, args, .. })
+                        if args.is_empty()
+                            && (self.ctx.exception_structs.contains(name)
+                                || exception_type_id_name(name).is_some()) =>
+                    {
+                        name.clone()
+                    }
+                    Some(_) => "Exception".to_string(),
+                    None => "BaseException".to_string(),
+                };
+                let vty = self.exc_view_ty(&class);
+                let bound = self.retype_ptr(exc, vty);
+                let slot = self.alloca(vty);
+                self.store(slot, bound);
+                self.declare(bind, slot, vty);
                 // Stash the exception *object* under a scoped, non-typable key so
                 // `e.cause` and `raise ... from e` can reach the real exception
                 // (its type id and chain), not just the message string (#604).
@@ -2595,15 +2558,12 @@ impl<'a> FnLower<'a> {
                 // group object is stashed under the non-typable key so
                 // `eg.exceptions` can iterate the real sub-exceptions (#605),
                 // exactly as `e.cause` reaches the stashed object (#604).
-                let message = self.new_value(Ty::Ptr);
-                self.emit(Inst::Call {
-                    dest: Some(message),
-                    func: "zap_exception_message".to_string(),
-                    args: vec![matched],
-                });
-                let slot = self.alloca(Ty::Ptr);
-                self.store(slot, message);
-                self.declare(bind, slot, Ty::Ptr);
+                // The sub-group is an exception value too (#2070).
+                let vty = self.exc_view_ty("ExceptionGroup");
+                let bound = self.retype_ptr(matched, vty);
+                let slot = self.alloca(vty);
+                self.store(slot, bound);
+                self.declare(bind, slot, vty);
                 let obj_slot = self.alloca(Ty::Ptr);
                 self.store(obj_slot, matched);
                 self.declare(&exc_obj_key(bind), obj_slot, Ty::Ptr);
@@ -4120,7 +4080,10 @@ impl<'a> FnLower<'a> {
                     // mismatch is a representation error — same rule as a list
                     // literal element.
                     let actual = list_elem_kind(et, &s.ctx.nested)?;
-                    if actual != k && !s.conforms_to_iface_elem(et, k, actual) {
+                    if actual != k
+                        && !s.conforms_to_iface_elem(et, k, actual)
+                        && !s.exc_elem_compatible(et, k)
+                    {
                         return Err(err(format!(
                             "list element expects `{}`, found `{}`",
                             s.render_ty(&s.elem_ty(k)),
