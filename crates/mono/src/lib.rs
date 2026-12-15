@@ -1527,6 +1527,10 @@ impl Mono<'_> {
     fn mangle_type(&self, t: &Type) -> String {
         match t {
             Type::Named { name, args, .. } => {
+                // Inferred substitutions can come directly from a nested
+                // declaration (for example a factory's return type).
+                let name = zapc_syntax::seam::seam_generic_bare_type(name)
+                    .unwrap_or(name.as_str());
                 if args.is_empty() {
                     canon_prim(name).to_string()
                 } else {
@@ -1677,6 +1681,10 @@ impl Mono<'_> {
     fn rename_type(&mut self, t: &Type) -> Type {
         match t {
             Type::Named { name, args, span } => {
+                // Inferred substitutions can come directly from a nested
+                // declaration (for example a factory's return type).
+                let name = zapc_syntax::seam::seam_generic_bare_type(name)
+                    .unwrap_or(name.as_str());
                 // Rename arguments first: a nested generic instance becomes its
                 // mangled zero-arg name, whose `mangle_type` equals the concrete
                 // form's, so the outer mangle key is stable either way.
@@ -1696,7 +1704,7 @@ impl Mono<'_> {
                     }
                 } else {
                     Type::Named {
-                        name: name.clone(),
+                        name: name.to_string(),
                         args: rargs,
                         span: *span,
                     }

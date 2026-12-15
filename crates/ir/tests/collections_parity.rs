@@ -52,3 +52,24 @@ def main():
         "{errors:?}"
     );
 }
+
+#[test]
+fn inferred_defaultdict_specializes_qualified_factory_returns() {
+    lower_ok(
+        r#"
+import collections
+
+def counter() -> collections.Counter[str]:
+    return collections.Counter()
+
+def nested_list() -> list[collections.Counter[str]]:
+    return []
+
+def main():
+    collections.defaultdict[str, collections.Counter[str]] counts = collections.defaultdict(counter)
+    counts["x"].add("y")
+    collections.defaultdict[str, list[collections.Counter[str]]] groups = collections.defaultdict(nested_list)
+    groups["x"].append(counter())
+"#,
+    );
+}

@@ -140,6 +140,7 @@ def main():
     assert od["one"] == 0
     exercise_augmented_index()
     exercise_truthiness()
+    exercise_nested_defaults()
 
 struct IndexAccess:
     list[str] trace
@@ -207,3 +208,30 @@ def exercise_truthiness():
     o["a"] = 0
     q.append(0)
     assert bool(c) and bool(d) and bool(o) and bool(q)
+
+def make_counter() -> collections.Counter[str]:
+    return collections.Counter()
+
+def make_ordered() -> collections.OrderedDict[str, int64]:
+    return collections.OrderedDict()
+
+def make_defaultdict() -> collections.defaultdict[str, int64]:
+    return collections.defaultdict(zero)
+
+def make_counter_group() -> list[collections.Counter[str]]:
+    return []
+
+def exercise_nested_defaults():
+    collections.defaultdict[str, collections.Counter[str]] counters = collections.defaultdict(make_counter)
+    collections.defaultdict[str, collections.OrderedDict[str, int64]] ordered = collections.defaultdict(make_ordered)
+    collections.defaultdict[str, collections.defaultdict[str, int64]] defaults = collections.defaultdict(make_defaultdict)
+    collections.defaultdict[str, list[collections.Counter[str]]] groups = collections.defaultdict(make_counter_group)
+    counters["a"].add("b")
+    ordered["a"]["b"] = 2
+    defaults["a"]["b"] += 3
+    groups["a"].append(counters["a"])
+    assert counters["a"]["b"] == 1
+    assert ordered["a"]["b"] == 2
+    assert defaults["a"]["b"] == 3
+    assert groups["a"][0]["b"] == 1
+    assert len(counters["independent"]) == 0
