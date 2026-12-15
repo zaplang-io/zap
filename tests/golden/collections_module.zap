@@ -431,7 +431,8 @@ def exercise_multisets():
     a += b
     assert alias == a and not "a" in alias
     a -= b
-    assert alias == a and not "c" in alias
+    assert alias == a and alias["c"] == 1 and alias["b"] == 2 and alias["d"] == 1
+    assert not "a" in alias and len(alias) == 3
 
 # --- #1753 review follow-ups -------------------------------------------------
 
@@ -447,6 +448,7 @@ struct Tally:
         self.trace.append("set")
         self.counts[key] = value
 
+@shareable
 struct FactoryLog:
     int64 calls
 
