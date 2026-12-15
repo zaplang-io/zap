@@ -13065,6 +13065,13 @@ impl<'a> FnLower<'a> {
                     return Err(err("reversed() takes exactly one positional list argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
+                if let Ty::Struct(sid) = vt {
+                    if self.ctx.names.get(sid as usize).is_some_and(|owner| {
+                        self.sigs.contains_key(&format!("{owner}____reversed__"))
+                    }) {
+                        return self.call_dunder(sid, "__reversed__", vec![(v, vt)]);
+                    }
+                }
                 let (v, vt) = self.snapshot_heap_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("reversed() expects a list"));

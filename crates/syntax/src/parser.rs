@@ -5684,99 +5684,155 @@ def new_defaultdict[K, V](fn() -> V factory) -> DefaultDict[K, V]:
     dict[K, V] d = {}
     return DefaultDict(store=d, factory=factory)
 
-# OrderedDict[K, V] — an insertion-ordered map. Because the built-in `dict`
-# iteration order is unspecified and per-run seeded (D-0235), this is a genuine
-# capability gap, NOT redundant: it composes the built-in `dict` (O(1) lookup)
-# with a `list[K]` recording insertion order (the same compose-from-existing
-# trick that shipped `oset`). `keys`/`values`/`items` iterate in insertion
-# order; re-assigning an existing key keeps its original position (Python).
+# Both ends and each entry are reachable directly. The linked order uses slot
+# indices, leaving key identity and lookup to the typed dictionaries.
+struct OrderedLink[K]:
+    K key
+    int64 prev
+    int64 next
+
 struct OrderedMap[K, V]:
     dict[K, V] store
-    list[K] order
+    dict[K, int64] positions
+    dict[int64, OrderedLink[K]] links
+    list[int64] available
+    int64 head
+    int64 tail
 
     def __repr__(self) -> str:
         if len(self.store) == 0:
             return "OrderedDict()"
         str text = "OrderedDict({"
         str separator = ""
-        for key in self.order:
+        for key in self.keys():
             text += separator + repr(key) + ": " + repr(self.store[key])
             separator = ", "
         return text + "})"
 
-    # d[key] — the stored value. A missing key reads as the built-in dict's
-    # zero/default word today (a real KeyError is a language-wide follow-up,
-    # #22); use `get(key, fallback)` for an explicit default. Unlike defaultdict
-    # this never inserts.
     def __getitem__(self, K key) -> V:
         return self.store[key]
 
-    # d[key] = value — insert or update, preserving first-insertion position.
     def __setitem__(self, K key, V val):
-        if not (key in self.store):
-            self.order.append(key)
+        if not (key in self.positions):
+            int64 index = len(self.links)
+            if len(self.available) > 0:
+                index = self.available.pop()
+            OrderedLink[K] node = OrderedLink(key=key, prev=-1, next=-1)
+            self.links[index] = node
+            self.positions[key] = index
+            self.link(index, True)
         self.store[key] = val
 
-    # `key in d` — membership.
     def __contains__(self, K key) -> bool:
         return key in self.store
 
-    # len(d) — the number of entries.
     def __len__(self) -> int64:
         return len(self.store)
 
-    # get(key, fallback) — the stored value or `fallback` (never raises).
     def get(self, K key, V fallback) -> V:
         return self.store.get(key, fallback)
 
-    # keys() — the keys in insertion order (a fresh list; the internal order
-    # list is not exposed).
     def keys(self) -> list[K]:
         list[K] out = []
-        for k in self.order:
-            out.append(k)
+        int64 index = self.head
+        while index >= 0:
+            OrderedLink[K] node = self.links[index]
+            out.append(node.key)
+            index = node.next
         return out
 
-    # values() — the values in insertion order.
+    def __reversed__(self) -> list[K]:
+        list[K] out = []
+        int64 index = self.tail
+        while index >= 0:
+            OrderedLink[K] node = self.links[index]
+            out.append(node.key)
+            index = node.prev
+        return out
+
     def values(self) -> list[V]:
         list[V] out = []
-        for k in self.order:
-            out.append(self.store[k])
+        for key in self.keys():
+            out.append(self.store[key])
         return out
 
-    # items() — the (key, value) pairs in insertion order.
     def items(self) -> list[(K, V)]:
         list[(K, V)] out = []
-        for k in self.order:
-            out.append((k, self.store[k]))
+        for key in self.keys():
+            out.append((key, self.store[key]))
         return out
 
-    # delete(key) — remove `key` if present, compacting the order list (O(n)).
+    def __eq__(self, OrderedMap[K, V] other) -> bool:
+        return self.keys() == other.keys() and self.store == other.store
+
+    def unlink(self, int64 index):
+        OrderedLink[K] node = self.links[index]
+        if node.prev < 0:
+            self.head = node.next
+        else:
+            OrderedLink[K] previous = self.links[node.prev]
+            previous.next = node.next
+        if node.next < 0:
+            self.tail = node.prev
+        else:
+            OrderedLink[K] following = self.links[node.next]
+            following.prev = node.prev
+
+    def link(self, int64 index, bool last):
+        OrderedLink[K] node = self.links[index]
+        if self.head < 0:
+            node.prev = -1
+            node.next = -1
+            self.head = index
+            self.tail = index
+        elif last:
+            OrderedLink[K] tail = self.links[self.tail]
+            tail.next = index
+            node.prev = self.tail
+            node.next = -1
+            self.tail = index
+        else:
+            OrderedLink[K] head = self.links[self.head]
+            head.prev = index
+            node.prev = -1
+            node.next = self.head
+            self.head = index
+
     def delete(self, K key):
-        if key in self.store:
-            del self.store[key]
-            list[K] keep = []
-            for k in self.order:
-                if not (k == key):
-                    keep.append(k)
-            self.order = keep
+        int64 index = self.positions[key]
+        self.unlink(index)
+        del self.links[index]
+        del self.positions[key]
+        del self.store[key]
+        self.available.append(index)
 
-    # move_to_end(key) — move an existing `key` to the most-recent position
-    # (Python's OrderedDict.move_to_end(last=True)). A no-op if absent.
-    def move_to_end(self, K key):
-        if key in self.store:
-            list[K] keep = []
-            for k in self.order:
-                if not (k == key):
-                    keep.append(k)
-            keep.append(key)
-            self.order = keep
+    def move_to_end(self, K key, bool last = True):
+        int64 index = self.positions[key]
+        if (last and index == self.tail) or (not last and index == self.head):
+            return
+        self.unlink(index)
+        self.link(index, last)
 
-# Build an empty OrderedDict (`collections.OrderedDict()`).
-def new_ordered_dict[K, V]() -> OrderedMap[K, V]:
+    def popitem(self, bool last = True) -> (K, V):
+        int64 index = self.head
+        if last:
+            index = self.tail
+        if index < 0:
+            raise KeyError("OrderedDict is empty")
+        K key = self.links[index].key
+        V value = self.store[key]
+        self.delete(key)
+        return (key, value)
+
+def new_ordered_dict[K, V](list[(K, V)] items = []) -> OrderedMap[K, V]:
     dict[K, V] d = {}
-    list[K] ks = []
-    return OrderedMap(store=d, order=ks)
+    dict[K, int64] positions = {}
+    dict[int64, OrderedLink[K]] links = {}
+    list[int64] available = []
+    OrderedMap[K, V] result = OrderedMap(store=d, positions=positions, links=links, available=available, head=-1, tail=-1)
+    for key, value in items:
+        result[key] = value
+    return result
 ";
 
 /// The operator-capability interfaces (D-0047 / #1199): each binary operator is

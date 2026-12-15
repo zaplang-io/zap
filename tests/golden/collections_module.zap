@@ -142,6 +142,7 @@ def main():
     exercise_truthiness()
     exercise_nested_defaults()
     exercise_collection_rendering()
+    exercise_ordered_endpoints()
 
 struct IndexAccess:
     list[str] trace
@@ -251,3 +252,39 @@ def exercise_collection_rendering():
     assert str(d) == "defaultdict(<factory>, {})"
     d["a"] = 42
     assert str(d) == "defaultdict(<factory>, {'a': 42})"
+
+def exercise_ordered_endpoints():
+    collections.OrderedDict[str, int64] d = collections.OrderedDict([("a", 1), ("b", 2), ("a", 3), ("c", 4)])
+    assert d.keys() == ["a", "b", "c"]
+    d.move_to_end("c", last=False)
+    assert d.keys() == ["c", "a", "b"]
+    d.move_to_end("c", last=False)
+    assert reversed(d) == ["b", "a", "c"]
+    assert d.popitem(last=False) == ("c", 4)
+    assert d.popitem() == ("b", 2)
+    assert d.keys() == ["a"]
+    d.move_to_end("a")
+    assert d.popitem() == ("a", 3)
+    d["new"] = 5
+    assert d.keys() == ["new"]
+    try:
+        d.move_to_end("missing")
+        assert False
+    except KeyError:
+        pass
+    try:
+        d.delete("missing")
+        assert False
+    except KeyError:
+        pass
+    try:
+        print(d["missing"])
+        assert False
+    except KeyError:
+        pass
+    d.delete("new")
+    try:
+        d.popitem()
+        assert False
+    except KeyError:
+        pass

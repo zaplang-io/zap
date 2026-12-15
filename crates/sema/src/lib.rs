@@ -14068,6 +14068,9 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
+                    if let Some(sig) = self.lookup_dunder(&t, "__reversed__") {
+                        return sig.ret;
+                    }
                     match t {
                         Ty::List(e) | Ty::Heap(e) => return Ty::List(e),
                         Ty::Unknown => return Ty::Unknown,
