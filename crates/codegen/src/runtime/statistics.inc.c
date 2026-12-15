@@ -302,99 +302,82 @@ double zap_stats_median_high(void *lp, int64_t is_float) {
     return r;
 }
 
-/* mode(xs): the first value with the maximal count, in first-appearance order
- * (Python's `mode` returns the first mode encountered). Empty raises. O(n^2)
- * over distinct values — fine for the scalar-list use the module targets. */
-double zap_stats_mode(void *lp, int64_t is_float) {
-    ZapList *l = (ZapList *)lp;
-    int64_t n = l->len;
-    if (n < 1) {
-        zap_stats_err("statistics.mode(): no data points");
+/* Count at the first occurrence index, using an open-addressed index of
+ * previously seen values. Keeping the counts in input order preserves ties
+ * independently of the hash table's layout. Each NaN occurrence is distinct. */
+static int64_t *zap_stats_counts(ZapList *l, int64_t is_float, int64_t *maximum) {
+    size_t n = (size_t)l->len;
+    size_t capacity = 1;
+    while (capacity / 2 < n && capacity <= SIZE_MAX / 2) {
+        capacity *= 2;
     }
-    double best_val = zap_stats_at(l, 0, is_float);
-    int64_t best_count = 0;
-    for (int64_t i = 0; i < n; i++) {
-        double vi = zap_stats_at(l, i, is_float);
-        int is_first = 1;
-        for (int64_t k = 0; k < i; k++) {
-            if (zap_stats_at(l, k, is_float) == vi) {
-                is_first = 0;
-                break;
+    if (capacity / 2 < n || capacity > SIZE_MAX / sizeof(size_t)) {
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
+                        zap_str_new("statistics: out of memory", 25));
+    }
+    size_t *indices = calloc(capacity, sizeof(*indices));
+    int64_t *counts = calloc(n, sizeof(*counts));
+    if (!indices || !counts) {
+        free(indices);
+        free(counts);
+        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
+                        zap_str_new("statistics: out of memory", 25));
+    }
+    *maximum = 0;
+    for (size_t i = 0; i < n; i++) {
+        double value = zap_stats_at(l, (int64_t)i, is_float);
+        size_t first = i;
+        if (!isnan(value)) {
+            /* Equal zeros hash to the same slot, but the original sign is
+             * retained in the output by using the first occurrence. */
+            uint64_t hash = zap_hash_i64(zap_f64_bits(value == 0.0 ? 0.0 : value));
+            size_t slot = (size_t)hash & (capacity - 1);
+            while (indices[slot] &&
+                   zap_stats_at(l, (int64_t)(indices[slot] - 1), is_float) != value) {
+                slot = (slot + 1) & (capacity - 1);
             }
-        }
-        if (!is_first) {
-            continue; /* count each distinct value once, at its first index */
-        }
-        int64_t count = 0;
-        for (int64_t k = 0; k < n; k++) {
-            if (zap_stats_at(l, k, is_float) == vi) {
-                count++;
+            if (!indices[slot]) {
+                indices[slot] = i + 1;
             }
+            first = indices[slot] - 1;
         }
-        if (count > best_count) { /* strict: ties keep the earlier-seen value */
-            best_count = count;
-            best_val = vi;
+        if (++counts[first] > *maximum) {
+            *maximum = counts[first];
         }
     }
-    return best_val;
+    free(indices);
+    return counts;
 }
 
-/* multimode(xs): every value tied for the maximal count, in first-appearance
- * order. Empty input yields an empty list (Python parity; does NOT raise). */
+double zap_stats_mode(void *lp, int64_t is_float) {
+    ZapList *l = (ZapList *)lp;
+    if (l->len < 1) {
+        zap_stats_err("statistics.mode(): no data points");
+    }
+    int64_t maximum;
+    int64_t *counts = zap_stats_counts(l, is_float, &maximum);
+    int64_t first = 0;
+    while (counts[first] != maximum) {
+        first++;
+    }
+    free(counts);
+    return zap_stats_at(l, first, is_float);
+}
+
 void *zap_stats_multimode(void *lp, int64_t is_float) {
     ZapList *l = (ZapList *)lp;
-    int64_t n = l->len;
     void *out = zap_list_new();
-    if (n < 1) {
+    if (l->len == 0) {
         return out;
     }
-    /* first pass: the maximal count over distinct values */
-    int64_t best_count = 0;
-    for (int64_t i = 0; i < n; i++) {
-        double vi = zap_stats_at(l, i, is_float);
-        int is_first = 1;
-        for (int64_t k = 0; k < i; k++) {
-            if (zap_stats_at(l, k, is_float) == vi) {
-                is_first = 0;
-                break;
-            }
-        }
-        if (!is_first) {
-            continue;
-        }
-        int64_t count = 0;
-        for (int64_t k = 0; k < n; k++) {
-            if (zap_stats_at(l, k, is_float) == vi) {
-                count++;
-            }
-        }
-        if (count > best_count) {
-            best_count = count;
+    int64_t maximum;
+    int64_t *counts = zap_stats_counts(l, is_float, &maximum);
+    for (int64_t i = 0; i < l->len; i++) {
+        if (counts[i] == maximum) {
+            zap_list_push_f64(out, zap_stats_at(l, i, is_float));
         }
     }
-    /* second pass: collect first-occurrence values whose count == best_count */
-    for (int64_t i = 0; i < n; i++) {
-        double vi = zap_stats_at(l, i, is_float);
-        int is_first = 1;
-        for (int64_t k = 0; k < i; k++) {
-            if (zap_stats_at(l, k, is_float) == vi) {
-                is_first = 0;
-                break;
-            }
-        }
-        if (!is_first) {
-            continue;
-        }
-        int64_t count = 0;
-        for (int64_t k = 0; k < n; k++) {
-            if (zap_stats_at(l, k, is_float) == vi) {
-                count++;
-            }
-        }
-        if (count == best_count) {
-            zap_list_push_f64(out, vi);
-        }
-    }
+    free(counts);
     return out;
 }
 

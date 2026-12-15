@@ -7,7 +7,7 @@
 //! StatisticsError-equivalent (`ValueError`) on empty / invalid input, so the
 //! calls route through [`FnLower::throwing_call`] (via `call_ret(.., true)`) to
 //! stay catchable (the "raising runtime calls need throwing_call" rule);
-//! `multimode`, which never raises, uses a plain call.
+//! `multimode` can raise if its counting table cannot be allocated.
 //!
 //! `multimode` / `quantiles` return a freshly-built `list[float64]`;
 //! `linear_regression` assembles a `(slope, intercept)` tuple from two component
@@ -104,7 +104,7 @@ fn lower(
                 true,
             )))
         }
-        // `multimode(xs)` -> list[float64]; never raises (empty -> []).
+        // `multimode(xs)` -> list[float64] (empty -> []).
         "multimode" => {
             let arg = args
                 .first()
@@ -115,7 +115,7 @@ fn lower(
                 "zap_stats_multimode",
                 vec![v, flag],
                 Ty::List(Elem::F64),
-                false,
+                true,
             )))
         }
         // Spread with an optional centre: `(list, is_float, has_centre, centre)`.

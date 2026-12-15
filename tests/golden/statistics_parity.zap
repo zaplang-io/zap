@@ -35,8 +35,23 @@ def optional_centres(Optional[float64] centre, float64 expected):
     assert statistics.variance([1, 2, 3], xbar=centre) == expected
 
 
+def mode_counts():
+    list[int] increasing = []
+    for i in range(80000):
+        increasing.append(i)
+    assert statistics.mode(increasing) == 0.0
+    auto modes = statistics.multimode(increasing)
+    assert len(modes) == 80000
+    assert modes[0] == 0.0
+    assert modes[-1] == 79999.0
+    assert statistics.mode([9, 3, 3, 9]) == 9.0
+    assert statistics.multimode([9, 3, 3, 9, 4]) == [9.0, 3.0]
+    assert statistics.multimode([-0.0, 2.0, 0.0]) == [0.0]
+
+
 def main():
     supplied_centres()
+    mode_counts()
     optional_centres(None, 1.0)
     optional_centres(Some(0.0), 7.0)
     assert statistics.pvariance([1, 1], mu=None) == 0.0
