@@ -3553,7 +3553,10 @@ struct FuturesThreadPoolExecutor:
             if self._shutdown:
                 raise RuntimeError(\"cannot schedule new futures after shutdown\")
             self._work.append(job)
-            if self._idle == 0 and self._workers < self._max_workers:
+            # Start a worker while queued tasks outnumber the workers waiting
+            # for work (`_idle` counts workers blocked in `wait`, including one
+            # already woken that has not taken its task yet), up to the bound.
+            if len(self._work) > self._idle and self._workers < self._max_workers:
                 self._workers += 1
                 spawn detached __futures_worker(self)
             self._cond.notify_all()
