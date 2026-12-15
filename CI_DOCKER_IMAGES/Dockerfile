@@ -74,6 +74,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-dev \
         pkg-config \
         zlib1g-dev \
+        libbz2-dev \
+        liblzma-dev \
         libssl-dev \
         libzstd-dev \
         libffi-dev \
