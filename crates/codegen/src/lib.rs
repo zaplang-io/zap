@@ -5239,8 +5239,24 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
     /// strips the prefix back off (`zap_prof_frame_name`). Not emitted for the
     /// JIT (MCJIT resolves nothing through it, and re-emitted REPL modules would
     /// collide on it) nor off Linux (`backtrace_symbols` is the glibc path).
+    ///
+    /// It also marks the function `nobuiltin`. LLVM's optimizer recognizes C
+    /// library functions by NAME + prototype, regardless of linkage, and
+    /// rewrites calls to them (LibCallSimplifier, MemoryBuiltins, …): a Zap
+    /// `def strlen(str s) -> int64` has the C `strlen` prototype (`i64(ptr)`),
+    /// so `-O2` constant-folded `strlen("four")` over the ZapStr object's bytes
+    /// (#2454, box-observed). `nobuiltin` on the callee makes every direct call
+    /// site non-builtin (`CallBase::isNoBuiltin` consults the called function)
+    /// while leaving inlining and ordinary optimization intact.
     fn make_program_fn_private(&self, fv: FunctionValue<'ctx>, zap_name: &str) {
         fv.set_linkage(inkwell::module::Linkage::Internal);
+        let nobuiltin = Attribute::get_named_enum_kind_id("nobuiltin");
+        if nobuiltin != 0 {
+            fv.add_attribute(
+                AttributeLoc::Function,
+                self.ctx.create_enum_attribute(nobuiltin, 0),
+            );
+        }
         if self.jit {
             return;
         }

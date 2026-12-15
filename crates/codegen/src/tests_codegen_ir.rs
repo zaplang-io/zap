@@ -130,6 +130,61 @@ fn aot_program_functions_have_internal_linkage_2454() {
 }
 
 #[test]
+fn program_functions_are_nobuiltin_2454() {
+    // LLVM recognizes C library functions by name + prototype regardless of
+    // linkage: a Zap `def strlen(str s) -> int64` is `i64(ptr)`, exactly C
+    // `strlen`, and `-O2` folded `strlen("four")` over the ZapStr object bytes.
+    // Every program function carries `nobuiltin` so no call to it is treated
+    // as a library builtin; `main` is never called and needs no attribute.
+    let src = "\
+def strlen(str s) -> int64:
+    return -len(s)
+
+def main():
+    print(strlen(\"four\"))
+";
+    for (triple, jit) in [
+        (LINUX_X86, false),
+        ("aarch64-apple-darwin", false),
+        (LINUX_X86, true),
+    ] {
+        let ir = llvm_ir_for(src, triple, jit);
+        let line = define_line(&ir, "strlen");
+        let group = line
+            .split_whitespace()
+            .find(|t| t.starts_with('#'))
+            .unwrap_or_else(|| panic!("{triple}: @strlen has no attribute group: {line}"));
+        let attrs = ir
+            .lines()
+            .find(|l| l.starts_with(&format!("attributes {group} = ")))
+            .unwrap_or_else(|| panic!("{triple}: no `attributes {group}` in:\n{ir}"));
+        assert!(attrs.contains("nobuiltin"), "{triple} jit={jit}: {attrs}");
+    }
+}
+
+#[cfg(feature = "gc-immix")]
+#[test]
+fn optimized_libc_named_function_is_not_folded_as_builtin_2454() {
+    // The end-to-end shape of the box failure, at the IR level: after the real
+    // -O2 pipeline, `strlen("four")` must still compute the Zap result (-4),
+    // never a C-strlen fold of the string object's bytes.
+    let ir = optimized_llvm_ir(
+        "def strlen(str s) -> int64:\n    return -len(s)\n\
+         def main():\n    print(strlen(\"four\"))\n",
+    );
+    let main = ir
+        .split("\ndefine ")
+        .find(|f| f.contains("@main("))
+        .unwrap_or_else(|| panic!("no main in:\n{ir}"));
+    // Either the Zap body was inlined and folded to the Zap answer (-4), or the
+    // call survives as a call to the Zap function — never a C-strlen fold.
+    assert!(
+        main.contains("i64 -4") || main.contains("@strlen("),
+        "strlen(\"four\") was not computed by the Zap function:\n{main}"
+    );
+}
+
+#[test]
 fn aot_multiversion_dispatcher_and_clones_are_internal_2454() {
     // The dispatcher carries the user's public name (`getenv`), so it is as
     // private as any other program function; its clones are internal too.

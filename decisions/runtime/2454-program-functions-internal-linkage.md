@@ -41,6 +41,15 @@ Every program function **except `main`** — user and prelude `def`s, methods,
 public name** — is emitted with **internal linkage**, in AOT and JIT alike (the JIT
 additionally keeps `__repl_entry_N` external, as before).
 
+Every program function is also marked **`nobuiltin`**. LLVM recognizes C library
+functions by *name + prototype* regardless of linkage and rewrites calls to them
+(LibCallSimplifier, MemoryBuiltins, …). A Zap `def strlen(str s) -> int64` lowers to
+`i64(ptr)` — exactly C `strlen` — and on the box `-O2` constant-folded
+`strlen("four")` to `1` (C `strlen` over the ZapStr object's bytes) once the
+linkage crash was gone. `nobuiltin` on the callee makes every direct call non-builtin
+(`CallBase::isNoBuiltin` consults the called function) without inhibiting inlining
+(checked with `opt-18 -O2`: the body still inlines and folds to the Zap answer).
+
 So the profiler (#78) and fatal-signal backtrace (#77) — which symbolicate through
 glibc `backtrace_symbols`, i.e. `.dynsym` only — keep printing Zap names, an AOT
 **Linux** build also emits, per program function, an **external alias**
@@ -79,6 +88,9 @@ None besides `main`:
   change, for no gain over internal linkage + alias.
 - **Internal linkage without aliases — rejected.** It would silently regress the
   default build's profiler/backtrace symbol names to `module(+0x…)`.
+- **`"no-builtins"` on every program function (clang's `-fno-builtin`) — rejected.**
+  It would also stop LLVM from optimizing the *runtime's* genuine `memcpy`/`memset`
+  calls emitted inside program code; `nobuiltin` on the callee is targeted.
 - **A deny-list of libc names — rejected.** Unbounded (every `.so` the program links
   brings its own namespace) and still wrong for unlisted names.
 
