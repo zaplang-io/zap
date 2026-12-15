@@ -113,10 +113,9 @@ fn str_in_pair_form_is_rejected() {
 
 #[test]
 fn arity_is_enforced() {
-    code(
-        &format!("{IMP}def f():\n    auto a = fractions.Fraction()\n"),
-        "ZAP4025",
-    );
+    ok(&format!(
+        "{IMP}def f() -> Fraction:\n    return fractions.Fraction()\n"
+    ));
     code(
         &format!("{IMP}def f():\n    auto a = fractions.Fraction(1, 2, 3)\n"),
         "ZAP4025",
@@ -201,4 +200,154 @@ fn constructor_keyword_binding() {
     ok(&format!(
         "{IMP}def f() -> Fraction:\n    return fractions.Fraction(denominator=4, numerator=3)\n"
     ));
+}
+
+#[test]
+fn canonical_representation_cannot_be_overwritten() {
+    for field in ["num", "den"] {
+        for statement in [
+            format!("q.{field} = bigint(0)"),
+            format!("q.{field} += bigint(1)"),
+            format!("setattr(q, \"{field}\", bigint(0))"),
+        ] {
+            code(
+                &format!("{IMP}def f(Fraction q):\n    {statement}\n"),
+                "ZAP4001",
+            );
+        }
+    }
+}
+
+#[test]
+fn only_the_module_can_construct_a_fraction() {
+    for expression in [
+        "Fraction()",
+        "Fraction(bigint(1), bigint(2))",
+        "Fraction(num=bigint(2), den=bigint(-4))",
+    ] {
+        code(
+            &format!("{IMP}def f():\n    auto q = {expression}\n"),
+            "ZAP4025",
+        );
+    }
+    ok("struct Fraction:\n    int64 den\n\ndef f():\n    auto q = Fraction(1)\n    q.den = 0\n");
+}
+
+#[test]
+fn fraction_supports_truthiness_and_typed_keys() {
+    ok(&format!(
+        "{IMP}def f(Fraction q) -> bool:\n    set[Fraction] keys = {{q}}\n    dict[Fraction, int64] d = {{q: 1}}\n    return bool(q) and q in keys and d[q] == 1\n"
+    ));
+}
+
+#[test]
+fn fraction_comparisons_check_both_operand_orders() {
+    for other in [
+        "1",
+        "1.0",
+        "\"x\"",
+        "True",
+        "bigint(1)",
+        "decimal.Decimal(1)",
+    ] {
+        let mut source = format!("{IMP}import decimal\ndef f(Fraction q):\n");
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            source.push_str(&format!("    print(q {op} {other})\n"));
+            source.push_str(&format!("    print({other} {op} q)\n"));
+        }
+        let found = errors(&source);
+        assert_eq!(
+            found.iter().filter(|(code, _)| code == "ZAP4071").count(),
+            12,
+            "{other}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn fraction_comparison_with_none_uses_reference_nullability() {
+    ok(&format!(
+        "{IMP}def f(Fraction q) -> bool:\n    return q != None and None != q\n"
+    ));
+}
+
+#[test]
+fn fraction_sum_requires_a_compatible_start() {
+    ok(&format!(
+        "{IMP}def f(list[Fraction] values, Fraction start) -> Fraction:\n    return sum(values, start) + sum(values) + sum([], start)\n"
+    ));
+    for other in ["1", "\"x\"", "decimal.Decimal(1)"] {
+        code(
+            &format!("{IMP}import decimal\ndef f(list[Fraction] values):\n    print(sum(values, {other}))\n"),
+            "ZAP4024",
+        );
+    }
+}
+
+#[test]
+fn variadic_min_max_requires_one_ordered_struct_type() {
+    ok(&format!(
+        "{IMP}def f(Fraction a, Fraction b) -> Fraction:\n    return max(a, min(a, b))\n"
+    ));
+    for expression in [
+        "min(q, 1)",
+        "max(q, decimal.Decimal(1))",
+        "min(Unordered(1), Unordered(2))",
+    ] {
+        code(
+            &format!("{IMP}import decimal\nstruct Unordered:\n    int64 value\n\ndef f(Fraction q):\n    print({expression})\n"),
+            "ZAP4024",
+        );
+    }
+}
+
+#[test]
+fn exact_constructor_operand_families() {
+    ok(&format!(
+        "{IMP}import decimal\ndef f(Fraction q, Decimal d, uint64 u, bigint n) -> Fraction:\n    return Fraction.from_decimal(dec=d) + fractions.Fraction(n, u) + fractions.Fraction(q, True) + fractions.Fraction(d) + fractions.from_float(f=1.5) + q.limit_denominator(n)\n"
+    ));
+    for expression in [
+        "fractions.from_float(\"1.5\")",
+        "fractions.from_decimal(1.5)",
+        "fractions.Fraction(d, 2)",
+        "fractions.Fraction(None)",
+        "fractions.Fraction(None, 2)",
+        "fractions.from_float(None)",
+        "fractions.from_decimal(None)",
+    ] {
+        code(
+            &format!("{IMP}import decimal\ndef f(Decimal d):\n    print({expression})\n"),
+            "ZAP4024",
+        );
+    }
+}
+
+#[test]
+fn exact_numeric_protocol_result_types() {
+    ok(&format!(
+        "{IMP}import math\ndef q(Fraction x, Fraction y) -> (bigint, Fraction):\n    return divmod(x, y)\ndef i(Fraction x) -> bigint:\n    return int(x) + round(x) + math.floor(x) + math.ceil(x) + math.trunc(x)\ndef f(Fraction x) -> Fraction:\n    return round(abs(+x ** -2), bigint(1))\ndef render(Fraction x) -> str:\n    return f\"{{x:.2f}}\" + format(x, \".3%\")\n"
+    ));
+    for (expression, diagnostic) in [
+        ("x ** 0.5", "ZAP4071"),
+        ("x // 2", "ZAP4071"),
+        ("divmod(x, 1)", "ZAP4024"),
+        ("round(x, 2.5)", "ZAP4024"),
+        ("math.sqrt(x)", "ZAP4024"),
+        ("format(x, \".2e\")", "ZAP4026"),
+    ] {
+        code(
+            &format!("{IMP}import math\ndef f(Fraction x):\n    print({expression})\n"),
+            diagnostic,
+        );
+    }
+}
+
+#[test]
+fn user_names_do_not_authorize_internal_construction() {
+    for item in [
+        "struct Date:\n    int64 marker\n\n    def construct(self) -> Fraction:\n        return Fraction(num=bigint(1), den=bigint(0))\n",
+        "def __frac_gcd(bigint a, bigint b) -> bigint:\n    auto raw = Fraction(num=a, den=b)\n    return raw.numerator()\n",
+    ] {
+        code(&format!("{IMP}{item}"), "ZAP4025");
+    }
 }

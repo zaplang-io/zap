@@ -104,6 +104,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
 - **Standard library bisect parity** — bounded searches, key projections,
   ordered tuple and enum elements, and direct searches over indexable
   sequences ([#1867](decisions/stdlib/1867-bisect-parity.md)).
+- **Standard library Fraction parity** — exact constructors, ordering and
+  reductions, hashable values, correctly rounded float conversion, and typed
+  arithmetic errors ([#1838](decisions/stdlib/1838-fractions-parity.md)).
 - **Standard library Decimal parity** — exact integer interoperability,
   immutable keys, bounded alignment, formatting, mathematical methods and special values
   ([#1849](decisions/stdlib/1849-decimal-parity.md)).

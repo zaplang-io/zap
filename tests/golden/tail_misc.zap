@@ -2,8 +2,11 @@
 # one compile+link+run cycle. Banner `== case: <stem> ==` localizes a diff.
 # Strategy: bin-packed (no symbol rename).
 
+import bisect
 import crypto
+import decimal
 import fractions
+import math
 import random
 
 # === case: assert_catch ===
@@ -166,21 +169,289 @@ def c4_main():
     print("done")
 
 # === case: fractions_module ===
-# Golden fixture: the `fractions` module (#982, epic #966) — the exact rational
-# `Fraction` type. A rational over the prelude `bigint` (numerator + positive
-# denominator) kept ALWAYS in lowest terms with a normalized sign, so it is pure
-# prelude Zap with no runtime C. The headline guarantee is exactness:
-# `Fraction(1, 3) + Fraction(1, 3) + Fraction(1, 3) == Fraction(1)` (binary
-# float cannot). `+ - * /` are exact; dividing by a zero fraction raises
-# `ValueError`. Construction is from two ints, one int, or a str ("3/4" ratio /
-# "0.25" decimal) — a float argument is a compile error. Every expected value
-# here is cross-checked against CPython's `fractions.Fraction`.
-#
-# Divergences exercised: no implicit int -> Fraction promotion for operators
-# (mix via Fraction(k)); a signed denominator in a ratio literal is rejected
-# (like CPython).
+# Fraction arithmetic, construction and protocols share this fixture.
+# The positive cases exercise exact values and binary64 boundaries. Typed
+# arithmetic errors and malformed Fraction text take separate exception paths.
+
+def c5_parse():
+    assert fractions.Fraction("\u00a0\r-1_000 \t/ 4_0\n\u3000") == fractions.Fraction(-25)
+    assert fractions.Fraction("+1_2.3_4E-0_2") == fractions.Fraction(617, 5000)
+    assert fractions.Fraction(".5") == fractions.Fraction(1, 2)
+    assert fractions.Fraction("12.") == fractions.Fraction(12)
+    assert fractions.Fraction("1e+10000") * fractions.Fraction("1e-10000") == fractions.Fraction(1)
+    for text in ["", " ", ".", "+", "e1", "1e", "1e+", "1e2e3", "1e+_2", "1e18446744073709551616", "1e18446744073709551617", "1e9223372036854775808", "1e10001", "1e-10001", ".1e-10000", "1e-9223372036854775808", "_1", "1_", "1__0", "1_.2", "1._2", "1_ / 2", "1/_2", "1 2", "1/ +2", "1/ -2", "1//2", "1/2/3", "/2", "1/", "１/２"]:
+        try:
+            auto parsed = fractions.Fraction(text)
+            assert False, "invalid Fraction text was accepted"
+        except ValueError:
+            pass
+
+def c5_truth_and_hash():
+    auto zero = fractions.Fraction(0, -3)
+    auto half = fractions.Fraction(1, 2)
+    auto large = fractions.Fraction("-18446744073709551617/3")
+    auto equivalent = fractions.Fraction("-36893488147419103234/6")
+    assert not bool(zero)
+    assert not zero
+    assert bool(half) and bool(large)
+    assert not (zero and half)
+    assert zero or large
+    assert (1 if zero else 2) == 2
+    if zero:
+        assert False
+    while zero:
+        assert False
+    if large:
+        assert True
+    else:
+        assert False
+    auto same_half = fractions.Fraction(-2, -4)
+    assert half.__hash__() == same_half.__hash__()
+    assert large.__hash__() == equivalent.__hash__()
+    assert zero.__hash__() == fractions.Fraction(0).__hash__()
+    set[Fraction] keys = {half, same_half, large, equivalent, zero}
+    assert len(keys) == 3
+    assert fractions.Fraction("2/4") in keys
+    assert fractions.Fraction(3, 4) not in keys
+    dict[Fraction, int64] values = {large: 1, half: 2, zero: 3}
+    values[equivalent] = 4
+    assert len(values) == 3
+    assert values[large] == 4 and values[same_half] == 2 and values[fractions.Fraction(0)] == 3
+
+struct FractionPriority:
+    int64 priority
+    str tag
+
+    def __cmp__(self, FractionPriority other) -> int64:
+        return self.priority - other.priority
+
+def c5_ordering():
+    auto low = fractions.Fraction(1)
+    auto high = fractions.Fraction("100000000000000000001/100000000000000000000")
+    auto negative = -high
+    list[Fraction] xs = [high, negative, low, low]
+    assert sorted(xs) == [negative, low, low, high]
+    assert sorted(xs, reverse=True) == [high, low, low, negative]
+    xs.sort(reverse=True)
+    assert xs[0] == high and xs[3] == negative
+    assert min(xs) == negative and max(xs) == high
+    assert min(high, low, negative) == negative and max(low, high) == high
+    auto queue = heap[Fraction](xs)
+    assert queue.pop() == negative and queue.pop() == low
+    assert queue.pop() == low and queue.pop() == high
+    xs.sort()
+    assert bisect.bisect_left(xs, low) == 1
+    assert bisect.bisect_right(xs, low) == 3
+    bisect.insort(xs, high)
+    assert xs[3] == high and xs[4] == high
+    auto one = decimal.Decimal("1.0000000000000000000")
+    auto next = decimal.Decimal("1.0000000000000000001")
+    auto decimals = heap[Decimal]([next, one])
+    assert decimals.pop() == one
+    assert bisect.bisect_right([one, next], one) == 1
+    auto first = FractionPriority(1, "first")
+    auto second = FractionPriority(1, "second")
+    auto third = FractionPriority(2, "third")
+    assert min(first, second, third).tag == "first"
+    assert max(first, second).tag == "first"
+    auto tagged = [third, second, first]
+    tagged.sort()
+    assert tagged[0].tag == "second"
+    assert bisect.bisect_right(tagged, first) == 2
+    auto tagged_heap = heap[FractionPriority](tagged)
+    assert tagged_heap.pop().priority == 1
+
+def c5_closest():
+    assert fractions.Fraction(-1, 2).limit_denominator(1) == fractions.Fraction(-1)
+    assert fractions.Fraction(-3, 2).limit_denominator(1) == fractions.Fraction(-2)
+    assert fractions.Fraction(1, 2).limit_denominator(1) == fractions.Fraction(0)
+    for n in range(-7, 8):
+        for d in range(1, 8):
+            auto target = fractions.Fraction(n, d)
+            for bound in range(1, 5):
+                auto best = fractions.Fraction(n // d)
+                auto distance = c5_distance(best, target)
+                for q in range(1, bound + 1):
+                    int64 floor = n * q // d
+                    for p in range(floor, floor + 2):
+                        auto candidate = fractions.Fraction(p, q)
+                        auto delta = c5_distance(candidate, target)
+                        if delta < distance or delta == distance and (candidate.denominator() < best.denominator() or candidate.denominator() == best.denominator() and candidate < best):
+                            best = candidate
+                            distance = delta
+                assert target.limit_denominator(bound) == best
+    for cap in [0, -1]:
+        try:
+            auto value = fractions.Fraction(1, 2).limit_denominator(cap)
+            assert False
+        except ValueError:
+            pass
+
+def c5_distance(Fraction left, Fraction right) -> Fraction:
+    if left < right:
+        return right - left
+    return left - right
+
+def c5_float_rounding():
+    auto one = fractions.Fraction(1)
+    auto big = fractions.Fraction("1e400")
+    assert ((big + one) / big).to_float() == 1.0
+    assert fractions.Fraction(12345678901234567, 100).to_float() == 123456789012345.67
+    assert fractions.Fraction("9007199254740993/9007199254740992").to_float() == 1.0
+    assert fractions.Fraction("9007199254740995/9007199254740992").to_float() == 1.0000000000000004
+    auto smallest = fractions.Fraction("5e-324")
+    assert smallest.to_float() == 5e-324
+    auto tiny = fractions.Fraction("1e-400")
+    assert tiny.to_float() == 0.0
+    assert math.copysign(1.0, (-tiny).to_float()) == -1.0
+    assert fractions.Fraction("1.7976931348623157e308").to_float() == math.ldexp(9007199254740991.0, 971)
+    for out_of_range in [big, -big, fractions.Fraction("1.7976931348623159e308")]:
+        try:
+            auto value = out_of_range.to_float()
+            assert False
+        except OverflowError:
+            pass
+
+def c5_constructors():
+    auto zero = fractions.Fraction()
+    auto one = fractions.Fraction(True)
+    assert zero == fractions.Fraction(False)
+    assert zero == fractions.Fraction(denominator=3)
+    assert one == fractions.Fraction(1)
+    assert fractions.Fraction(numerator="3/4", denominator=None) == fractions.Fraction(3, 4)
+    auto original = fractions.Fraction("123456789012345678901234567890/7")
+    assert original == fractions.Fraction(original.numerator(), original.denominator())
+    assert original == fractions.Fraction(original)
+    assert fractions.Fraction(100000000000000000000, 3) == fractions.Fraction("100000000000000000000/3")
+    uint64 high = uint64(bigint("18446744073709551615"))
+    assert fractions.Fraction(high, uint8(2)) == fractions.Fraction("18446744073709551615/2")
+    assert fractions.Fraction(int8(-7), int16(2)) == fractions.Fraction(-7, 2)
+    assert fractions.Fraction(int32(3), uint32(4)) == fractions.Fraction(3, 4)
+    assert fractions.Fraction(usize(4), uint16(3)) == fractions.Fraction(4, 3)
+    assert fractions.Fraction(int64(-7), True) == fractions.Fraction(-7)
+    assert fractions.Fraction(one, fractions.Fraction(2, 3)) == fractions.Fraction(3, 2)
+    assert fractions.Fraction(fractions.Fraction(2, 3), 2) == fractions.Fraction(1, 3)
+    assert original.limit_denominator(bigint(10)) == original
+    auto input = decimal.Decimal("-1.50")
+    assert fractions.Fraction(input) == fractions.Fraction(-3, 2)
+    assert fractions.from_decimal(dec=input) == fractions.Fraction(input)
+    assert Fraction.from_decimal(dec=decimal.Decimal("1e40")) == fractions.Fraction("1e40")
+    assert Fraction.from_float(f=0.1) == fractions.Fraction("3602879701896397/36028797018963968")
+    assert fractions.from_float(f=-1.5) == fractions.Fraction(-3, 2)
+    assert fractions.from_float(high) == fractions.Fraction(high)
+    assert fractions.from_float(-0.0) == zero
+    auto subnormal = math.ldexp(1.0, -1074)
+    auto min_binary = fractions.from_float(subnormal)
+    assert min_binary.to_float() == subnormal
+    assert (min_binary / fractions.Fraction(2)).to_float() == 0.0
+    assert (-min_binary / fractions.Fraction(2)).to_float() == 0.0
+    assert math.copysign(1.0, (-min_binary / fractions.Fraction(2)).to_float()) == -1.0
+    assert (min_binary * fractions.Fraction(3, 2)).to_float() == math.ldexp(2.0, -1074)
+    auto max_binary = fractions.from_float(math.ldexp(9007199254740991.0, 971))
+    auto overflow_midpoint = max_binary + fractions.from_float(math.ldexp(1.0, 970))
+    assert (overflow_midpoint - one).to_float() == max_binary.to_float()
+    try:
+        auto q = overflow_midpoint.to_float()
+        assert False
+    except OverflowError:
+        pass
+    try:
+        auto q = fractions.from_float(math.inf)
+        assert False
+    except OverflowError:
+        pass
+    try:
+        auto q = fractions.from_decimal(decimal.Decimal("Infinity"))
+        assert False
+    except OverflowError:
+        pass
+    try:
+        auto q = fractions.from_float(math.nan)
+        assert False
+    except ValueError:
+        pass
+    try:
+        auto q = fractions.Fraction(decimal.Decimal("NaN"))
+        assert False
+    except ValueError:
+        pass
+
+def c5_numeric():
+    auto a = fractions.Fraction(-7, 2)
+    auto one = fractions.Fraction(1)
+    auto zero = fractions.Fraction(0)
+    auto third = fractions.Fraction(1, 3)
+    assert a ** 2 == fractions.Fraction(49, 4)
+    assert a ** (-3) == fractions.Fraction(-8, 343)
+    assert zero ** 0 == one
+    assert third ** bigint(3) == fractions.Fraction(1, 27)
+    assert a // one == bigint(-4)
+    assert a % one == fractions.Fraction(1, 2)
+    assert one // a == bigint(-1)
+    assert one % a == fractions.Fraction(-5, 2)
+    auto quotient, remainder = divmod(a, one)
+    assert quotient == bigint(-4) and remainder == fractions.Fraction(1, 2)
+    assert abs(a) == -a and abs(zero) == zero and +a == a
+    assert float(a) == -3.5 and float(zero) == 0.0
+    assert int(a) == bigint(-3) and int(third) == bigint(0)
+    assert math.floor(a) == bigint(-4) and math.ceil(a) == bigint(-3)
+    assert math.trunc(a) == bigint(-3) and math.ceil(third) == bigint(1)
+    assert round(a) == bigint(-4)
+    assert round(fractions.Fraction(-5, 2)) == bigint(-2)
+    assert round(fractions.Fraction(5, 2)) == bigint(2)
+    assert round(fractions.Fraction(7, 2)) == bigint(4)
+    assert round(a, 1) == a and round(third, 2) == fractions.Fraction(33, 100)
+    assert round(fractions.Fraction(15), -1) == fractions.Fraction(20)
+    assert round(fractions.Fraction(-25), bigint(-1)) == fractions.Fraction(-20)
+    assert one.is_integer() and zero.is_integer() and not a.is_integer()
+    auto n, d = a.as_integer_ratio()
+    assert n == bigint(-7) and d == bigint(2)
+    assert a.real() == a and a.imag() == bigint(0) and a.conjugate() == a
+    auto large = fractions.Fraction("100000000000000000001/2")
+    assert int(large) == bigint("50000000000000000000")
+    assert math.ceil(large) == bigint("50000000000000000001")
+    assert round(large) == int(large)
+    assert format(large, ",.2F") == "50,000,000,000,000,000,000.50"
+    assert format(a, ".2f") == "-3.50" and f"{a:.2f}" == "-3.50"
+    assert format(third, "f") == "0.333333"
+    assert format(third, ".1%") == "33.3%"
+    assert format(fractions.Fraction(2675, 1000), ".2f") == "2.68"
+    assert format(fractions.Fraction("-0.0001"), ".2f") == "-0.00"
+    assert format(a, "") == "-7/2"
+    try:
+        auto result = zero ** (-1)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = a // zero
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = a % zero
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = divmod(a, zero)
+        assert False
+    except ZeroDivisionError:
+        pass
+    try:
+        auto result = round(a, bigint("100000000000000000000"))
+        assert False
+    except ValueError:
+        pass
 
 def c5_main():
+    c5_numeric()
+    c5_constructors()
+    c5_closest()
+    c5_float_rounding()
+    c5_ordering()
+    c5_parse()
+    c5_truth_and_hash()
     # --- auto-reduction to lowest terms ---
     print("reduce", str(fractions.Fraction(2, 4)), str(fractions.Fraction(100, 25)))
 
@@ -228,6 +499,7 @@ def c5_main():
     # --- comparisons: ordering + equality with an int-valued fraction ---
     print("cmp", str(a < b), str(a <= b), str(b > a), str(b >= a))
     print("eq", str(fractions.Fraction(6, 3) == fractions.Fraction(2)), str(a != b))
+    assert a != None and None != a
     print("cmp_neg", str(fractions.Fraction(-1, 2) < fractions.Fraction(0, 1)))
 
     # --- accessors ---
@@ -260,18 +532,30 @@ def c5_main():
     for x in xs:
         total = total + x
     print("list_total", str(total))
+    list[Fraction] empty = []
+    assert sum(xs) == total
+    assert sum(empty) == fractions.Fraction(0)
+    assert sum(xs, fractions.Fraction(1, 3)) == fractions.Fraction(4, 3)
+    assert sum(empty, third) == third
+    assert sum([], third) == third
+    assert sum([fractions.Fraction(-7, 2), third]) == fractions.Fraction(-19, 6)
 
-    # --- exception paths (flat model: all map to ValueError) ---
+    # --- typed arithmetic and syntax errors ---
     try:
         auto z = fractions.Fraction(1, 0)
         print("unreached")
-    except ValueError:
+    except ZeroDivisionError:
         print("caught_zeroden")
     try:
         auto dz = fractions.Fraction(1, 2) / fractions.Fraction(0)
         print("unreached")
-    except ValueError:
+    except ArithmeticError:
         print("caught_divzero")
+    try:
+        auto z = fractions.Fraction("0/0")
+        print("unreached")
+    except ZeroDivisionError:
+        print("caught_zero_ratio")
     try:
         auto bad = fractions.Fraction("1.2.3")
         print("unreached")

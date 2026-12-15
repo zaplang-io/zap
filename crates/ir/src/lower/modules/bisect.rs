@@ -129,7 +129,7 @@ fn lower_list_fast(
         Elem::F64 => ("f64", None),
         // `str` and `bytes` are both byte-comparable `ZapStr` words (#1074).
         Elem::Ptr | Elem::Bytes => ("ptr", None),
-        Elem::Struct(sid) if lowerer.struct_has_dunder(sid, "__cmp__") => {
+        Elem::Struct(sid) if lowerer.has_struct_order(sid) => {
             ("fn", Some(lowerer.cmp_fn_addr(sid)))
         }
         Elem::Struct(sid) => {

@@ -1052,6 +1052,12 @@ while conversion of NaN raises `ValueError`. `round(d)` returns a half-even `big
 a Decimal at the requested scale. See the
 [Decimal methods and bounds](decisions/stdlib/1849-decimal-parity.md).
 
+For the immutable rational `Fraction` type, `int(f)` truncates to `bigint`,
+`float(f)` rounds the exact quotient to binary64, and `bool(f)` is false
+exactly at zero. `round(f)` returns a half-even `bigint`. With an explicit place
+count, `round(f, ndigits)` returns a Fraction.
+[Fraction methods and bounds](decisions/stdlib/1838-fractions-parity.md).
+
 > `len(s)` currently returns the **byte** length (it equals the codepoint count
 > for ASCII). A codepoint-based `len(str)` is pending the `str`/`bytes`
 > representation split (#284). The reachable byte view for byte-level work (e.g.
