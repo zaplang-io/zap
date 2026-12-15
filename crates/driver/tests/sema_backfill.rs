@@ -50,11 +50,12 @@ fn module_constant_math_inf_infers_with_sema_types() {
 
 #[test]
 fn builtin_len_return_infers_with_sema_types() {
-    // #1132: a built-in free-function call's return type.
+    // #1132: a built-in free-function call's return type. (`sum`, which the
+    // monomorphizer does not model; `len` is modelled since #2071.)
     sema_types_close_the_gap(
         "def main():\n\
         \x20   list[int64] xs = [1, 2, 3]\n\
-        \x20   auto value = Optional.Some(len(xs))\n\
+        \x20   auto value = Optional.Some(sum(xs))\n\
         \x20   print(value.is_some())\n",
     );
 }
