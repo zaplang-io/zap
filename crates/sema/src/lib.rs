@@ -1140,6 +1140,8 @@ const BUILTINS: &[&str] = &[
     // exception raised when an AEAD decryption fails authentication, mirroring
     // `cryptography.exceptions.InvalidTag`. Nameable in `except`.
     "crypto.InvalidTag",
+    "StatisticsError",
+    "statistics.StatisticsError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1312,6 +1314,8 @@ fn is_exception_type(name: &str) -> bool {
             // #1950: `crypto.InvalidTag` (⊂ ValueError) — AEAD authentication
             // failure, mirroring cryptography.exceptions.InvalidTag.
             | "crypto.InvalidTag"
+            | "StatisticsError"
+            | "statistics.StatisticsError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -12219,6 +12223,26 @@ impl Checker {
         }
     }
 
+    fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
+        if args.len() != 1 || args[0].name.is_some() {
+            self.error(
+                ErrorCode::ZAP4025,
+                format!("{name}() takes one positional message"),
+                span,
+            );
+        }
+        for a in args {
+            let at = self.infer(&a.value);
+            if !matches!(at, Ty::Str | Ty::Unknown) {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    format!("{name}() message must be str, found {}", at.display()),
+                    expr_span(&a.value),
+                );
+            }
+        }
+    }
+
     fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Ty {
         // Module-qualified construction of a seam-exposed prelude generic —
         // `concurrent.Queue[T](...)` / `concurrent.Queue(...)` — is front-end
@@ -12573,6 +12597,14 @@ impl Checker {
                     } else {
                         module_name
                     };
+                    if module_name == "statistics" && name == "StatisticsError" {
+                        self.check_builtin_exception_constructor(
+                            "statistics.StatisticsError",
+                            args,
+                            span,
+                        );
+                        return Ty::Unknown;
+                    }
                     if let Some(ty) =
                         modules::check_builtin_module_call(self, &module_name, name, args, span)
                     {
@@ -13192,23 +13224,7 @@ impl Checker {
         if let Expr::Name(fname, _) = callee {
             match fname.as_str() {
                 name if is_exception_type(name) => {
-                    if args.len() != 1 || args[0].name.is_some() {
-                        self.error(
-                            ErrorCode::ZAP4025,
-                            format!("{name}() takes one positional message"),
-                            span,
-                        );
-                    }
-                    for a in args {
-                        let at = self.infer(&a.value);
-                        if !matches!(at, Ty::Str | Ty::Unknown) {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!("{name}() message must be str, found {}", at.display()),
-                                expr_span(&a.value),
-                            );
-                        }
-                    }
+                    self.check_builtin_exception_constructor(name, args, span);
                     return Ty::Unknown;
                 }
                 "sum" => {

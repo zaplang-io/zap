@@ -28,6 +28,11 @@
    type checking. except gzip.BadGzipFile: uses the qualified exception type.
    See decisions/stdlib/2091-gzip-parity.md.
 
+   Statistics (#1824) uses ordinary calls and keyword binding, for example
+   statistics.mean(data=range(1, 6)) and statistics.variance(data, xbar=None).
+   except statistics.StatisticsError: uses the qualified exception rule.
+   See decisions/stdlib/1824-statistics-parity.md.
+
    Logging (#1897) uses qualified calls and ordinary method calls.
    logging.basicConfig(level=logging.INFO) binds keyword-only configuration.
    logger.info("connected to %s", host) uses the existing argument list,

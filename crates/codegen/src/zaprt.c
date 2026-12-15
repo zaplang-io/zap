@@ -1304,6 +1304,7 @@ enum {
      * `except crypto.InvalidTag` distinguishes it from a bad key/nonce length —
      * which stays a plain `ValueError`). Raised by the AEAD open path. */
     ZAP_EXC_INVALID_TAG = 49,
+    ZAP_EXC_STATISTICS_ERROR = 50,
 };
 
 void *zap_exception_new(int64_t type_id, void *message) {
@@ -1461,7 +1462,7 @@ static int64_t zap_exception_parent(int64_t type_id) {
     case ZAP_EXC_CONNECTION_REFUSED_ERROR: case ZAP_EXC_CONNECTION_RESET_ERROR:
         return ZAP_EXC_CONNECTION_ERROR;
     case ZAP_EXC_REGEX_ERROR: case ZAP_EXC_LINALG_ERROR:
-    case ZAP_EXC_INVALID_TAG:
+    case ZAP_EXC_INVALID_TAG: case ZAP_EXC_STATISTICS_ERROR:
         return ZAP_EXC_VALUE_ERROR;
     case ZAP_EXC_BROKEN_BARRIER_ERROR: return ZAP_EXC_RUNTIME_ERROR;
     case ZAP_EXC_ZERO_DIVISION_ERROR: case ZAP_EXC_OVERFLOW_ERROR:
@@ -14796,7 +14797,10 @@ __attribute__((constructor)) static void zap_gc_register_statics(void) {
 #include "runtime/random_python.inc.c"
 /* statistics (#980, D-0243): descriptive stats over scalar lists. Included
  * after math_random so it reuses the ZapList/ZapStr helpers and libm, and the
- * Shewchuk-sum pattern from `zap_math_fsum`. */
+ * Shewchuk-sum pattern from `zap_math_fsum`. The exact-arithmetic bignum helpers
+ * are a self-contained fragment (stdint/math only) and come first so
+ * `statistics.inc.c` sees `ZapStatsInt` and friends. */
+#include "runtime/statistics_exact.inc.c"
 #include "runtime/statistics.inc.c"
 /* NumPy-compatible bit-exact PCG64 `Generator` surface (#930/#931, D-0189).
  * Included here, after the ZapArray helpers (array construction/access) and the

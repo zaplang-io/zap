@@ -1,38 +1,102 @@
-//! `statistics` module — lowering facet (#980, D-0243, epic #966).
-//!
-//! Each function lowers to a single backing `zap_stats_*` runtime call over the
-//! list handle (a `ptr`) plus an `is_float` `i64` flag (1 when the element words
-//! are `f64` bits, 0 when they are `int64` words) so one C kernel serves both a
-//! `list[float64]` and a `list[int64]`. Every kernel can raise the
-//! StatisticsError-equivalent (`ValueError`) on empty / invalid input, so the
-//! calls route through [`FnLower::throwing_call`] (via `call_ret(.., true)`) to
-//! stay catchable (the "raising runtime calls need throwing_call" rule);
-//! `multimode`, which never raises, uses a plain call.
-//!
-//! `multimode` / `quantiles` return a freshly-built `list[float64]`;
-//! `linear_regression` assembles a `(slope, intercept)` tuple from two component
-//! calls (the `math.modf`/`frexp` build pattern).
-
+//! Lower statistics over the normal iteration protocol to list-based kernels.
+//! Scalar selections get an index from the kernel and use the typed list
+//! getter. All kernels route through throwing_call for catchable errors.
 use zapc_syntax::ast;
 
 use super::support::call_ret;
 use super::ModuleLower;
 use crate::ir::*;
-use crate::lower::{err, FnLower, LowerError};
+use crate::lower::{err, gen_opt_is_none, gen_opt_payload, optional_layout, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "statistics",
     lower,
 };
 
-/// Lower a numeric-list argument to `(list_ptr, is_float_flag)`: the handle
-/// value and an `i64` 1/0 selecting the element read. A non-list type (ruled
-/// out by sema) defaults to the integer read.
+/// Pass lists and frozen tuples through directly. Materialize other iterable
+/// kinds once, using the language's normal iteration protocol.
+fn data_list(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Elem), LowerError> {
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    match ty {
+        Ty::List(elem) | Ty::VarTuple(elem) => Ok((value, elem)),
+        Ty::Struct(sid) if lowerer.plain_tuple_fields(sid).is_some() => {
+            lowerer.tuple_to_iter_list(value, sid)
+        }
+        _ => {
+            let (list, ty) = lowerer.lower_list_from_iterable_value(value, ty)?;
+            let Ty::List(elem) = ty else {
+                return Err(err("statistics expects an iterable"));
+            };
+            Ok((list, elem))
+        }
+    }
+}
+
 fn list_and_flag(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Value), LowerError> {
-    let (v, t) = lowerer.expr(&arg.value)?;
-    let is_float = matches!(t, Ty::List(Elem::F64));
-    let flag = lowerer.iconst(Ty::I64, if is_float { 1 } else { 0 });
-    Ok((v, flag))
+    let (list, elem) = data_list(lowerer, arg)?;
+    if !matches!(elem, Elem::I64 | Elem::Bool | Elem::F64) {
+        return Err(err("statistics expects an iterable of real numbers"));
+    }
+    let flag = lowerer.iconst(Ty::I64, i64::from(elem == Elem::F64));
+    Ok((list, flag))
+}
+
+fn lower_centre(
+    lowerer: &mut FnLower,
+    arg: Option<&ast::Arg>,
+) -> Result<(Value, Value, Value), LowerError> {
+    let unused_word = lowerer.iconst(Ty::I64, 0);
+    let Some(arg) = arg.filter(|arg| !matches!(arg.value, ast::Expr::None(_))) else {
+        return Ok((unused_word, lowerer.fconst(Ty::F64, 0.0), unused_word));
+    };
+    let (value, ty) = lowerer.expr(&arg.value)?;
+    let Some(layout) = optional_layout(lowerer.ctx, ty) else {
+        if !ty.is_float() && (ty == Ty::I1 || ty.int_width().is_none()) {
+            return Err(err(
+                "statistics centre must be a real number or Optional[float64]",
+            ));
+        }
+        if ty.is_float() {
+            return Ok((
+                lowerer.iconst(Ty::I64, 1),
+                lowerer.coerce(value, ty, Ty::F64),
+                unused_word,
+            ));
+        }
+        let kind = if ty.is_unsigned() { 3 } else { 2 };
+        return Ok((
+            lowerer.iconst(Ty::I64, kind),
+            lowerer.fconst(Ty::F64, 0.0),
+            lowerer.coerce(value, ty, Ty::I64),
+        ));
+    };
+
+    let is_none = gen_opt_is_none(lowerer, &layout, value);
+    let has_centre = lowerer.new_value(Ty::I64);
+    let zero = lowerer.iconst(Ty::I64, 0);
+    let one = lowerer.iconst(Ty::I64, 1);
+    lowerer.emit(Inst::Select {
+        dest: has_centre,
+        cond: is_none,
+        a: zero,
+        b: one,
+    });
+    let centre_slot = lowerer.alloca(Ty::F64);
+    let default = lowerer.fconst(Ty::F64, 0.0);
+    lowerer.store(centre_slot, default);
+    let some_bb = lowerer.new_block();
+    let end_bb = lowerer.new_block();
+    lowerer.set_term(Term::BrIf {
+        cond: is_none,
+        then_bb: end_bb,
+        else_bb: some_bb,
+    });
+    lowerer.position(some_bb);
+    let centre = gen_opt_payload(lowerer, &layout, value);
+    lowerer.store(centre_slot, centre);
+    lowerer.set_term(Term::Br(end_bb));
+    lowerer.position(end_bb);
+    Ok((has_centre, lowerer.load(centre_slot, Ty::F64), unused_word))
 }
 
 fn lower(
@@ -42,8 +106,7 @@ fn lower(
 ) -> Result<Option<(Value, Ty)>, LowerError> {
     match method {
         // Means + order statistics: `zap_stats_<method>(list, is_float) -> f64`.
-        "mean" | "fmean" | "geometric_mean" | "harmonic_mean" | "median" | "median_low"
-        | "median_high" | "mode" => {
+        "mean" | "fmean" | "geometric_mean" | "harmonic_mean" | "median" => {
             let arg = args
                 .first()
                 .ok_or_else(|| err(format!("statistics.{method} missing its list argument")))?;
@@ -56,37 +119,56 @@ fn lower(
                 true,
             )))
         }
-        // `multimode(xs)` -> list[float64]; never raises (empty -> []).
-        "multimode" => {
+        "mode" | "multimode" | "median_low" | "median_high" => {
             let arg = args
                 .first()
-                .ok_or_else(|| err("statistics.multimode missing its list argument"))?;
-            let (v, flag) = list_and_flag(lowerer, arg)?;
-            Ok(Some(call_ret(
+                .ok_or_else(|| err(format!("statistics.{method} missing data")))?;
+            let (list, elem) = data_list(lowerer, arg)?;
+            // Matches the runtime's ZAP_SORT_* tags.
+            let kind = lowerer.iconst(
+                Ty::I64,
+                match elem {
+                    Elem::I64 | Elem::Bool | Elem::Char => 0,
+                    Elem::Ptr | Elem::Bytes => 1,
+                    Elem::F64 => 2,
+                    _ => {
+                        return Err(err(format!(
+                            "statistics.{method} does not support this element type"
+                        )))
+                    }
+                },
+            );
+            let symbol = format!("zap_stats_{method}");
+            if method == "multimode" {
+                return Ok(Some(call_ret(
+                    lowerer,
+                    &symbol,
+                    vec![list, kind],
+                    Ty::List(elem),
+                    true,
+                )));
+            }
+            let (index, _) = call_ret(lowerer, &symbol, vec![list, kind], Ty::I64, true);
+            let (value, _) = call_ret(
                 lowerer,
-                "zap_stats_multimode",
-                vec![v, flag],
-                Ty::List(Elem::F64),
+                &format!("zap_list_get_{}", elem.val_suffix()),
+                vec![list, index],
+                lowerer.elem_ty(elem),
                 false,
-            )))
+            );
+            Ok(Some(lowerer.narrow_read_elem(value, elem)))
         }
-        // Spread with an optional centre: `(list, is_float, has_centre, centre)`.
+        // Spread receives the centre kind with separate float and integer lanes.
         "variance" | "pvariance" | "stdev" | "pstdev" => {
             let arg = args
                 .first()
                 .ok_or_else(|| err(format!("statistics.{method} missing its list argument")))?;
             let (v, flag) = list_and_flag(lowerer, arg)?;
-            let (has_c, centre) = match args.get(1) {
-                Some(a) => {
-                    let (cv, ct) = lowerer.expr(&a.value)?;
-                    (lowerer.iconst(Ty::I64, 1), lowerer.coerce(cv, ct, Ty::F64))
-                }
-                None => (lowerer.iconst(Ty::I64, 0), lowerer.fconst(Ty::F64, 0.0)),
-            };
+            let (has_c, centre, centre_word) = lower_centre(lowerer, args.get(1))?;
             Ok(Some(call_ret(
                 lowerer,
                 &format!("zap_stats_{method}"),
-                vec![v, flag, has_c, centre],
+                vec![v, flag, has_c, centre, centre_word],
                 Ty::F64,
                 true,
             )))
@@ -100,7 +182,18 @@ fn lower(
             let nq = match args.get(1) {
                 Some(a) => {
                     let (nv, nt) = lowerer.expr(&a.value)?;
-                    lowerer.coerce(nv, nt, Ty::I64)
+                    if nt == Ty::U64 {
+                        call_ret(
+                            lowerer,
+                            "zap_math_checked_u64_as_i64",
+                            vec![nv],
+                            Ty::I64,
+                            true,
+                        )
+                        .0
+                    } else {
+                        lowerer.coerce(nv, nt, Ty::I64)
+                    }
                 }
                 None => lowerer.iconst(Ty::I64, 4),
             };

@@ -296,6 +296,16 @@ def main():
 Use `Fraction.from_float(f=…)` to preserve a binary float's exact value. See
 [Fraction construction and arithmetic](decisions/stdlib/1838-fractions-parity.md).
 
+### Descriptive statistics
+
+`statistics` accepts homogeneous numeric iterables for means, spread,
+quantiles, covariance, correlation, and linear regression. Use
+`statistics.mean(data=range(1, 6))` or
+`statistics.pvariance([1, 2, 3], mu=0)`. Mode and the low and high medians
+return the original element type, including strings. Invalid data raises
+`statistics.StatisticsError`, which inherits from `ValueError`.
+See the [statistics decision](decisions/stdlib/1824-statistics-parity.md).
+
 ### Priority queues
 
 Use `heap[T]` for a min-heap, or pass `cmp="max"` for a max-heap. Tuples order

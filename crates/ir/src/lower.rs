@@ -16561,6 +16561,25 @@ impl<'a> FnLower<'a> {
     /// mirroring [`Self::lower_set_from_iterable`] but appending (no key fns) and
     /// using the list element-kind / store-boxing the list literal uses.
     fn lower_list_from_iterable(&mut self, iterable: &Expr) -> Result<(Value, Ty), LowerError> {
+        self.collect_list(|lowerer, push| lowerer.iterate(iterable, push))
+    }
+
+    /// Collect an iterable that has already been evaluated once.
+    fn lower_list_from_iterable_value(
+        &mut self,
+        value: Value,
+        ty: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        self.collect_list(|lowerer, push| lowerer.iterate_value(value, ty, push))
+    }
+
+    fn collect_list(
+        &mut self,
+        drive: impl FnOnce(
+            &mut Self,
+            &mut dyn FnMut(&mut Self, Value, Ty) -> Result<(), LowerError>,
+        ) -> Result<(), LowerError>,
+    ) -> Result<(Value, Ty), LowerError> {
         let list = self.new_value(Ty::List(Elem::I64));
         self.emit(Inst::Call {
             dest: Some(list),
@@ -16568,7 +16587,7 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         let elem: std::cell::Cell<Option<Elem>> = std::cell::Cell::new(None);
-        self.iterate(iterable, |s, v, t| {
+        drive(self, &mut |s, v, t| {
             let ek = match elem.get() {
                 Some(e) => {
                     if list_elem_kind(t, &s.ctx.nested)? != e {
@@ -23743,6 +23762,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
         // zap_exception_parent.
         "crypto.InvalidTag" => 49,
+        "StatisticsError" | "statistics.StatisticsError" => 50,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

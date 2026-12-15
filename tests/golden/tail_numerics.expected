@@ -413,7 +413,7 @@ fmean 2.5 0.1
 hmean_exact 2.0
 median 2.0 2.5
 median_lohi 2.0 3.0 2.0 2.0
-mode 3.0 1.0 5.0 1.0
+mode 3.0 1.0 5 1.0
 multimode_ties [1.0, 2.0]
 multimode_all [1.0, 2.0, 3.0]
 multimode_empty []
@@ -438,9 +438,6 @@ mode_empty
 variance_one
 stdev_one
 geomean_nonpos
-geomean_zero
-hmean_nonpos
-quantiles_one
 quantiles_n0
 quantiles_method
 cov_one
