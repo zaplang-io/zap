@@ -302,8 +302,14 @@ Use `Fraction.from_float(f=…)` to preserve a binary float's exact value. See
 quantiles, covariance, correlation, and linear regression. Use
 `statistics.mean(data=range(1, 6))` or
 `statistics.pvariance([1, 2, 3], mu=0)`. Mode and the low and high medians
-return the original element type, including strings. Invalid data raises
-`statistics.StatisticsError`, which inherits from `ValueError`.
+return the original element type, including strings. `Fraction` and `Decimal`
+data keep their type through the arithmetic and selection reductions (exact for
+`Fraction`, active-context for `Decimal`). The module also offers
+`median_grouped`, weighted `fmean` / `harmonic_mean`, ranked `correlation`, a
+named `linear_regression` result (`.slope` / `.intercept`, still unpackable),
+the `NormalDist` distribution object, and kernel density estimation
+(`kde` / `kde_random`). Invalid data raises `statistics.StatisticsError`, which
+inherits from `ValueError`.
 See the [statistics decision](decisions/stdlib/1824-statistics-parity.md).
 
 ### Priority queues

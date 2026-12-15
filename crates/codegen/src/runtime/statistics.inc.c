@@ -39,6 +39,19 @@ static double *zap_stats_copy(ZapList *l, int64_t is_float, int64_t *n_out) {
     return buf;
 }
 
+/* Widen a numeric list (int64 words or f64 bits) into a fresh list[float64],
+ * so the pure-Zap #1828 helpers (median_grouped, weighted means, ranked
+ * correlation) and the Fraction/Decimal float conversions receive one uniform
+ * element type regardless of the input's int-vs-float flag. */
+void *zap_stats_f64_list(void *lp, int64_t is_float) {
+    ZapList *l = (ZapList *)lp;
+    void *out = zap_list_new();
+    for (int64_t i = 0; i < l->len; i++) {
+        zap_list_push_f64(out, zap_stats_at(l, i, is_float));
+    }
+    return out;
+}
+
 /* Shewchuk exact summation over a double buffer (same algorithm as
  * `zap_math_fsum`): the result is the correctly-rounded sum. Used by `fmean`
  * so it rounds the sum before dividing (unlike `mean`). The

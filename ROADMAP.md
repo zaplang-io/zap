@@ -108,8 +108,11 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   reductions, hashable values, correctly rounded float conversion, and typed
   arithmetic errors ([#1838](decisions/stdlib/1838-fractions-parity.md)).
 - **Standard library statistics parity** — typed iterable inputs, original
-  element types for selections, more accurate reductions, and a catchable
-  `StatisticsError` ([#1824](decisions/stdlib/1824-statistics-parity.md)).
+  element types for selections, more accurate reductions, a catchable
+  `StatisticsError`, `Fraction` / `Decimal` input, weighted means, grouped
+  median, ranked correlation, a named regression result, `NormalDist`, and
+  kernel density estimation
+  ([#1824](decisions/stdlib/1824-statistics-parity.md)).
 - **Standard library Decimal parity** — exact integer interoperability,
   immutable keys, bounded alignment, formatting, mathematical methods and special values
   ([#1849](decisions/stdlib/1849-decimal-parity.md)).

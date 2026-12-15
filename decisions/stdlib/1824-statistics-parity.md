@@ -90,6 +90,65 @@ Mode counts use a hash table in expected linear time. Ties keep
 first-appearance order. Low and high medians use the shared stable sort and
 leave the input intact.
 
-`Fraction` and `Decimal` input, weighted means, grouped medians, ranked
-correlation, a named regression result, `NormalDist`, and kernel density
-estimation remain tracked by the epic.
+## Fraction and Decimal input (#1827)
+
+The arithmetic and selection reductions accept homogeneous `list[Fraction]` and
+`list[Decimal]` and return the matching type: `mean`, `median`, `median_low`,
+`median_high`, `variance`, `pvariance`, `mode`, `multimode`, and `harmonic_mean`.
+`Fraction` results are exact (reduced rationals); `Decimal` results follow the
+active decimal context (28-digit `ROUND_HALF_EVEN` default). `stdev`/`pstdev`
+over `Fraction` return `float64` (CPython rounds the square root of the exact
+variance); over `Decimal` they return a `Decimal` via the context square root.
+`fmean` and `geometric_mean` convert either type to `float64`. Mixing `Fraction`
+and `Decimal` in one list, or with real numbers, is a type error. The empty,
+single-point and zero-variance edge cases raise `StatisticsError` as for real
+data. These exact reductions are pure-Zap (`crates/syntax/src/stats_prelude.zap`)
+over the `Fraction`/`Decimal` operators, so they inherit their exactness.
+
+## Weighted means, grouped median, ranked correlation, named regression (#1828)
+
+- `median_grouped(data, interval=1.0)` interpolates the median of grouped data.
+- `fmean(data, weights=None)` and `harmonic_mean(data, weights=None)` take an
+  optional equal-length `weights` list. A length mismatch raises
+  `StatisticsError` (catchable as `ValueError`); a non-positive weighted sum, a
+  zero weight-sum, or a negative value raises `StatisticsError`.
+- `correlation(x, y, *, method='linear')` adds `'ranked'` (Spearman), averaging
+  tied ranks; an unknown method raises `ValueError`.
+- `linear_regression(...)` returns a `LinearRegression` value with `.slope` and
+  `.intercept`, and it still unpacks as `(slope, intercept)` so existing programs
+  keep compiling. A named value struct now destructures by its declared field
+  order, which is the enabling language mechanism for this result.
+
+## NormalDist (#1829)
+
+`NormalDist(mu=0.0, sigma=1.0)` is a pure-Zap value object bound by the seam.
+Members: read-only `mean`/`median`/`mode`/`stdev`/`variance`; the associated
+constructor `NormalDist.from_samples(data)`; `pdf`/`cdf`/`inv_cdf`/`zscore`/
+`overlap`/`quantiles`/`samples`; scalar `+ - * /`, distribution `+ -`, unary
+`+ -`, `==`, hashing and `repr`. `inv_cdf` ports CPython's Wichura AS 241
+rational approximation. A negative `sigma`, `from_samples` with fewer than two
+values, `pdf`/`cdf`/`zscore` with `sigma == 0`, and `inv_cdf` with `p` outside
+`0 < p < 1` raise `StatisticsError`. Dividing a constant by a distribution or
+multiplying two distributions is a type error. `samples(seed=...)` is
+deterministic within Zap but does not reproduce CPython's stream (D-0056).
+
+Zap spells the class method `NormalDist.from_samples(data)` (a type-associated
+constructor) rather than CPython's `statistics.NormalDist.from_samples(data)`.
+
+## Kernel density estimation (#1830)
+
+`kde(data, h, kernel='normal', *, cumulative=False)` returns a density (or
+cumulative) estimator `fn(float64) -> float64`; `kde_random(data, h,
+kernel='normal', *, seed=None)` returns a zero-argument sampler. Every CPython
+3.13 kernel is supported: `normal`/`gauss`, `logistic`, `sigmoid`,
+`rectangular`/`uniform`, `triangular`, `parabolic`/`epanechnikov`,
+`quartic`/`biweight`, `triweight`, `cosine`. Empty data, `h <= 0` and an unknown
+kernel raise `StatisticsError`. The sampler is deterministic within Zap but does
+not reproduce CPython's stream (D-0056).
+
+## Transcendental results
+
+`NormalDist`'s `cdf`/`pdf`/`inv_cdf`/`overlap`/`quantiles` and `kde` call the
+platform `libm` (`erf`, `exp`, `log`, `sqrt`), so their last-bit results can
+differ across platforms. The goldens compare these with `math.isclose`; exact
+integer, `Fraction` and `Decimal` results are compared exactly.

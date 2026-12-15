@@ -367,12 +367,15 @@ impl<'a> FnLower<'a> {
                 let Ty::Struct(sid) = ty else {
                     return Err(err("cannot destructure a non-tuple value"));
                 };
-                let field_tys = self
-                    .ctx
-                    .tuples
-                    .borrow()
-                    .fields(sid)
-                    .ok_or_else(|| err("cannot destructure a non-tuple value"))?;
+                // A fixed tuple reads its interned field types; a named struct
+                // (e.g. the `LinearRegression` regression result, #1828) falls
+                // back to its declared field types so it unpacks in field order.
+                let field_tys = self.ctx.tuples.borrow().fields(sid).unwrap_or_else(|| {
+                    self.ctx.fields[sid as usize]
+                        .iter()
+                        .map(|(_, ty)| *ty)
+                        .collect()
+                });
                 self.lower_bind_tuple(elems, val, sid, &field_tys, is_decl)
             }
         }

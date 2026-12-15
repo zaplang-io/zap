@@ -28,6 +28,9 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     }
     // `multimode(list, kind) -> list[T]` (ptr).
     cg.declare_rt("zap_stats_multimode", &[p.into(), i.into()], Some(p.into()));
+    // `f64_list(list, is_float) -> list[float64]` (ptr): widen a numeric list so
+    // the pure-Zap #1827/#1828 helpers take one uniform element type.
+    cg.declare_rt("zap_stats_f64_list", &[p.into(), i.into()], Some(p.into()));
     // Spread: `(list, is_float, centre_kind, centre_real, centre_word) -> f64`.
     for name in [
         "zap_stats_variance",

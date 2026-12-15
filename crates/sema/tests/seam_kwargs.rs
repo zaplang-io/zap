@@ -4391,6 +4391,132 @@ fn statistics_too_many_args_rejected() {
 }
 
 // ---------------------------------------------------------------------------
+// statistics epic finish (#1827/#1828/#1829/#1830): NormalDist, kde /
+// kde_random, median_grouped, weighted means, ranked correlation.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn statistics_normaldist_keywords_bind_and_reorder() {
+    // `mu` / `sigma` bind by name and reorder; both default.
+    assert_ok(&prog(
+        "    auto a = statistics.NormalDist(mu=100.0, sigma=15.0)\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = statistics.NormalDist(sigma=15.0, mu=100.0)\n",
+    ));
+    assert_ok(&prog("    auto c = statistics.NormalDist(sigma=2.0)\n"));
+    assert_ok(&prog("    auto d = statistics.NormalDist()\n"));
+    assert_ok(&prog("    auto e = statistics.NormalDist(100.0, 15.0)\n"));
+}
+
+#[test]
+fn statistics_normaldist_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto a = statistics.NormalDist(mean=1.0)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn statistics_kde_keywords_and_defaults() {
+    // `h` binds by name; `kernel` / `cumulative` default and skip holes.
+    assert_ok(&prog(
+        "    auto f = statistics.kde([1.0, 2.0, 3.0], h=1.5)\n",
+    ));
+    assert_ok(&prog(
+        "    auto g = statistics.kde([1.0, 2.0, 3.0], 1.5, cumulative=True)\n",
+    ));
+    assert_ok(&prog(
+        "    auto h = statistics.kde(data=[1, 2, 3], h=1.5, kernel=\"logistic\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto r = statistics.kde_random([1.0, 2.0], 1.5, seed=7)\n",
+    ));
+}
+
+#[test]
+fn statistics_kde_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto f = statistics.kde([1.0, 2.0], h=1.0, bw=2.0)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn statistics_median_grouped_interval_keyword() {
+    assert_ok(&prog(
+        "    auto a = statistics.median_grouped([1, 2, 2, 3])\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = statistics.median_grouped([1, 2, 2, 3], interval=2.0)\n",
+    ));
+    assert_ok(&prog(
+        "    auto c = statistics.median_grouped(data=[1.0, 2.0], interval=1.0)\n",
+    ));
+}
+
+#[test]
+fn statistics_weighted_means_keyword_binds() {
+    assert_ok(&prog(
+        "    auto a = statistics.fmean([85.0, 92.0], weights=[0.2, 0.8])\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = statistics.harmonic_mean([40.0, 60.0], weights=[5.0, 30.0])\n",
+    ));
+    // An int weight list is accepted.
+    assert_ok(&prog(
+        "    auto c = statistics.harmonic_mean([40.0, 60.0], weights=[5, 30])\n",
+    ));
+}
+
+#[test]
+fn statistics_correlation_method_keyword() {
+    assert_ok(&prog(
+        "    auto a = statistics.correlation([1.0, 2.0, 3.0], [1.0, 4.0, 9.0], method=\"ranked\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = statistics.correlation([1.0, 2.0], [1.0, 2.0], method=\"linear\")\n",
+    ));
+    assert_code(
+        &prog("    auto c = statistics.correlation([1.0, 2.0], [1.0, 2.0], bogus=\"ranked\")\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn statistics_exact_numeric_inputs_keep_type() {
+    // Fraction/Decimal data keeps its type through the arithmetic + selection
+    // reductions (#1827); stdev over Fraction rounds to float64.
+    assert_ok(
+        "import fractions\n\
+         def f():\n\
+         \x20   auto xs = [fractions.Fraction(1, 2), fractions.Fraction(1, 3)]\n\
+         \x20   fractions.Fraction m = statistics.mean(xs)\n\
+         \x20   fractions.Fraction v = statistics.variance(xs)\n\
+         \x20   fractions.Fraction md = statistics.median(xs)\n\
+         \x20   float64 s = statistics.stdev(xs)\n",
+    );
+    assert_ok(
+        "import decimal\n\
+         def f():\n\
+         \x20   auto xs = [decimal.Decimal(\"0.5\"), decimal.Decimal(\"0.25\")]\n\
+         \x20   decimal.Decimal m = statistics.mean(xs)\n\
+         \x20   decimal.Decimal s = statistics.stdev(xs)\n",
+    );
+}
+
+#[test]
+fn statistics_linear_regression_named_result_unpacks() {
+    // `.slope` / `.intercept` and tuple unpacking both work (#1828).
+    assert_ok(&prog(
+        "    auto fit = statistics.linear_regression([1.0, 2.0, 3.0], [2.0, 4.0, 6.0])\n\
+         \x20   float64 sl = fit.slope\n\
+         \x20   float64 ic = fit.intercept\n\
+         \x20   auto s2, i2 = fit\n",
+    ));
+}
+
+// ---------------------------------------------------------------------------
 // decimal (#981, #981) — the two seam constructors bind their single value by
 // keyword. (The Decimal arithmetic / quantize / div surface is prelude-struct
 // methods, so their keyword arguments ride method_param_info, not the seam.)

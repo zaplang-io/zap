@@ -239,9 +239,26 @@ static void test_selection_and_errors(void) {
     EXPECT_ERROR(ZAP_EXC_STATISTICS_ERROR, zap_stats_harmonic_mean(WORDS(F(INFINITY), F(INFINITY)), 1));
 }
 
+/* The #1827/#1828 widening helper: an int list and a float list both become a
+ * fresh list[float64] with identical double values. */
+static void test_f64_list(void) {
+    ZapList *ints = zap_stats_f64_list(WORDS(1, 2, 3), 0);
+    assert(ints->len == 3);
+    assert(zap_f64_from_bits(ints->data[0]) == 1.0);
+    assert(zap_f64_from_bits(ints->data[2]) == 3.0);
+    ZapList *flts = zap_stats_f64_list(WORDS(F(1.5), F(-2.5)), 1);
+    assert(flts->len == 2);
+    assert(zap_f64_from_bits(flts->data[0]) == 1.5);
+    assert(zap_f64_from_bits(flts->data[1]) == -2.5);
+    ZapList empty = {.len = 0, .data = NULL};
+    ZapList *widened_empty = zap_stats_f64_list(&empty, 1);
+    assert(widened_empty->len == 0);
+}
+
 int main(void) {
     test_exact_rounding();
     test_extremes();
     test_selection_and_errors();
+    test_f64_list();
     return 0;
 }

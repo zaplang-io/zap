@@ -444,6 +444,60 @@ cov_one
 cov_mismatch
 corr_constant
 linreg_constant
+== case: statistics_parity_finish ==
+nd_cdf_ok
+nd_invcdf_ok
+nd_pdf_ok
+nd_zscore 2.0
+nd_overlap_ok
+nd_quantiles_ok
+NormalDist(mu=210.0, sigma=30.0)
+nd_eq True
+nd_variance 225.0
+nd_from_samples_ok
+nd_samples 3 True
+nd_neg_sigma
+nd_zero_sigma_cdf
+nd_invcdf_oob
+kde_normal_ok
+kde_logistic_ok
+kde_sigmoid_ok
+kde_rectangular_ok
+kde_triangular_ok
+kde_parabolic_ok
+kde_quartic_ok
+kde_triweight_ok
+kde_cosine_ok
+kde_cdf_normal_ok
+kde_cdf_cosine_ok
+kde_random_det True
+kde_empty
+kde_badh
+kde_badkernel
+median_grouped_ok
+fmean_weighted_ok
+hmean_weighted_ok
+corr_ranked_ok
+corr_ranked_tie_ok
+linreg 2.0 0.0
+linreg_unpack 2.0 0.0
+mg_empty
+fmean_wlen
+hmean_neg
+corr_badmethod
+frac_mean 13/21
+frac_pvar 170/441
+frac_var 67/108
+frac_median 8/21
+frac_stdev_ok
+frac_hmean 15/101
+frac_mode 1/2
+frac_mmode 1 1/2
+frac_mean_empty
+dec_mean 0.5625
+dec_var 0.02604166666666666666666666667
+dec_stdev 0.1613743060919757035491360583
+dec_median 2.0
 == case: unsigned_index ==
 99
 20

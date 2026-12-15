@@ -5630,12 +5630,30 @@ interface RCmp[L]:
 /// the user has already defined (so a program may still declare its own type of
 /// that name without a duplicate-definition error).
 pub fn prelude_items() -> Vec<crate::ast::Item> {
-    prelude_items_with_gzip(true)
+    prelude_items_with_opts(true, true)
 }
 
-fn prelude_items_with_gzip(gzip: bool) -> Vec<crate::ast::Item> {
-    let gzip_source = gzip.then(|| format!("{PRELUDE_SRC}\n{}", include_str!("gzip_file.zap")));
-    let (mut module, perrs, lerrs) = parse_str(gzip_source.as_deref().unwrap_or(PRELUDE_SRC));
+/// The pure-Zap `statistics` surface (#1824: NormalDist, LinearRegression, kde /
+/// kde_random, and the Fraction/Decimal + weighted/grouped/ranked `__stats_*`
+/// helpers). Kept in a separate un-escaped `.zap` source — like `gzip_file.zap`
+/// — and concatenated after [`PRELUDE_SRC`] only when a `statistics` needle
+/// matches ([`references_prelude`]), so a program that never touches the module
+/// is byte-for-byte unchanged. It leans on the `Fraction`/`Decimal` value
+/// structs and the `math`/`random`/`statistics` seams, all of which the full
+/// prelude injection makes available.
+pub const STATS_PRELUDE_SRC: &str = include_str!("stats_prelude.zap");
+
+fn prelude_items_with_opts(gzip: bool, stats: bool) -> Vec<crate::ast::Item> {
+    let mut source = PRELUDE_SRC.to_string();
+    if gzip {
+        source.push('\n');
+        source.push_str(include_str!("gzip_file.zap"));
+    }
+    if stats {
+        source.push('\n');
+        source.push_str(STATS_PRELUDE_SRC);
+    }
+    let (mut module, perrs, lerrs) = parse_str(&source);
     for item in &mut module.items {
         if let crate::ast::Item::Struct(s) = item {
             s.is_prelude = true;
@@ -5763,7 +5781,7 @@ pub fn signal_is_reserved(number: i64) -> bool {
 /// or scope-option key) — `"gc"` matches `Name("gc")` but not `Name("gc_total")`.
 /// A rare false positive (e.g. a string literal `"gc"`) only injects two unused
 /// declarations, which emit no code; it never changes observable behaviour.
-fn references_prelude(module: &Module) -> (bool, bool) {
+fn references_prelude(module: &Module) -> (bool, bool, bool) {
     const NEEDLES: &[&str] = &[
         "\"Signal\"",
         "\"MemStats\"",
@@ -6024,7 +6042,18 @@ fn references_prelude(module: &Module) -> (bool, bool) {
     ]
     .iter()
     .any(|needle| dbg.contains(needle));
-    (gzip || NEEDLES.iter().any(|n| dbg.contains(n)), gzip)
+    // The pure-Zap `statistics` surface (#1824): concatenated only for a program
+    // that names the module (so `statistics.NormalDist`/`kde`/`kde_random` and
+    // the Fraction/Decimal/weighted paths all trigger it) or a `NormalDist` /
+    // `LinearRegression` type directly. Kept out of every other compile.
+    let stats = ["\"statistics\"", "\"NormalDist\"", "\"LinearRegression\""]
+        .iter()
+        .any(|needle| dbg.contains(needle));
+    (
+        gzip || stats || NEEDLES.iter().any(|n| dbg.contains(n)),
+        gzip,
+        stats,
+    )
 }
 
 /// Some built-in methods and exception attributes produce Optional without
@@ -6183,7 +6212,7 @@ pub fn with_prelude(module: &Module) -> Module {
     // its interface are present for sema/lowering. Inert while the prelude
     // registers no derivable (the default today).
     let wants_json_derive = references_prelude_derivable(module);
-    let (references_prelude, gzip) = references_prelude(module);
+    let (references_prelude, gzip, stats) = references_prelude(module);
     let full = references_prelude || wants_json_derive;
     // `dict.get(key) -> Optional[V]` produces an `Optional` without the program
     // ever naming it. `references_implicit_optional` catches a parsed `.get(...)`
@@ -6226,7 +6255,7 @@ pub fn with_prelude(module: &Module) -> Module {
             span: module.span,
         };
     }
-    let prelude = prelude_items_with_gzip(gzip);
+    let prelude = prelude_items_with_opts(gzip, stats);
     // Prelude *type* names the user has redefined (#689). A user type of the same
     // name shadows the prelude's (handled by the `Some(n)` arm below), but a
     // prelude helper *function* that references the shadowed type — e.g.
