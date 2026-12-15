@@ -144,6 +144,7 @@ def main():
     exercise_collection_rendering()
     exercise_ordered_endpoints()
     exercise_mapping_protocol()
+    exercise_chain_map()
 
 struct IndexAccess:
     list[str] trace
@@ -346,3 +347,41 @@ def exercise_mapping_protocol():
     assert list(ocopy) == ["c"]
     ocopy.clear()
     assert len(ocopy) == 0
+
+def exercise_chain_map():
+    dict[str, int64] defaults = {"a": 1, "b": 2}
+    dict[str, int64] overrides = {"a": 3}
+    auto chain = collections.ChainMap(overrides, defaults)
+    assert chain["a"] == 3
+    assert chain["b"] == 2
+    assert dict(chain) == {"a": 3, "b": 2}
+    assert len(chain) == 2 and len(chain.maps) == 2
+    assert "b" in chain and not ("c" in chain)
+    assert sorted(chain) == ["a", "b"]
+    defaults["c"] = 4
+    assert chain["c"] == 4
+    chain["a"] = 5
+    assert overrides["a"] == 5 and defaults["a"] == 1
+    del chain["a"]
+    assert chain["a"] == 1
+    try:
+        del chain["b"]
+        assert False
+    except KeyError:
+        pass
+    try:
+        print(chain["missing"])
+        assert False
+    except KeyError:
+        pass
+    auto child = chain.new_child()
+    child["b"] = 8
+    assert chain["b"] == 2 and child["b"] == 8
+    assert child.parents["b"] == 2
+    collections.ChainMap[str, int64] empty = collections.ChainMap()
+    assert len(empty) == 0 and len(empty.maps) == 1
+    empty["first"] = 9
+    assert len(empty.parents) == 0
+    collections.deque[str] q = collections.deque[str]()
+    q.append("alias")
+    assert q.pop() == "alias"

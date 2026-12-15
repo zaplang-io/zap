@@ -69,6 +69,8 @@ pub const SEAM_GENERIC_CTORS: &[(&str, &str, &str, &str)] = &[
     // match Python; the backing prelude structs are renamed so `Counter` does
     // not collide with `concurrent.Counter` (D-0078) and so the whole set is
     // uniform.
+    ("collections", "deque", "deque", "deque"),
+    ("collections", "ChainMap", "new_chain_map", "ChainMap"),
     ("collections", "Counter", "new_counter", "CounterMap"),
     (
         "collections",

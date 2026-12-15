@@ -5953,6 +5953,88 @@ def new_ordered_dict[K, V](list[(K, V)] items = []) -> OrderedMap[K, V]:
     for key, value in items:
         result[key] = value
     return result
+
+# ChainMap holds live references to its input dictionaries. Lookup walks from
+# the first layer to the last; all mutations through the view target layer zero.
+struct ChainMap[K, V]:
+    list[dict[K, V]] maps
+
+    def __getitem__(self, K key) -> V:
+        for layer in self.maps:
+            if key in layer:
+                return layer[key]
+        raise KeyError(repr(key))
+
+    def __setitem__(self, K key, V value):
+        self.maps[0][key] = value
+
+    def __delitem__(self, K key):
+        dict[K, V] first = self.maps[0]
+        if not (key in first):
+            raise KeyError(repr(key))
+        del first[key]
+
+    def __contains__(self, K key) -> bool:
+        for layer in self.maps:
+            if key in layer:
+                return True
+        return False
+
+    def __len__(self) -> int64:
+        return len(self.keys())
+
+    def get(self, K key, V fallback) -> V:
+        for layer in self.maps:
+            if key in layer:
+                return layer[key]
+        return fallback
+
+    def get_optional(self, K key) -> Optional[V]:
+        for layer in self.maps:
+            if key in layer:
+                return layer.get(key)
+        return None
+
+    def keys(self) -> list[K]:
+        # Python scans the layers from last to first when iterating keys.
+        # Within each layer Zap's ordinary dict iteration order applies.
+        set[K] seen = set[K]()
+        list[K] keys = []
+        for layer in reversed(self.maps):
+            for key in layer:
+                if not (key in seen):
+                    seen.add(key)
+                    keys.append(key)
+        return keys
+
+    def __iter__(self) -> CollectionKeyIterator[K]:
+        return CollectionKeyIterator(entries=self.keys(), position=0)
+
+    def items(self) -> list[(K, V)]:
+        list[(K, V)] entries = []
+        for key in self.keys():
+            entries.append((key, self[key]))
+        return entries
+
+    def new_child(self, dict[K, V] first = {}) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = [first]
+        layers.extend(self.maps)
+        return ChainMap(maps=layers)
+
+    @property
+    def parents(self) -> ChainMap[K, V]:
+        list[dict[K, V]] layers = self.maps[1:]
+        if len(layers) == 0:
+            dict[K, V] empty = {}
+            layers.append(empty)
+        return ChainMap(maps=layers)
+
+def new_chain_map[K, V](dict[K, V]... maps) -> ChainMap[K, V]:
+    if len(maps) == 0:
+        dict[K, V] empty = {}
+        maps.append(empty)
+    return ChainMap(maps=maps)
+
 ";
 
 /// The operator-capability interfaces (D-0047 / #1199): each binary operator is
