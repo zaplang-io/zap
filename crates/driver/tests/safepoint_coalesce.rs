@@ -38,8 +38,9 @@ use std::process::Command;
 
 /// A GC-free, call-free tight loop in a NAMED function (`spin`), so the loop — and
 /// its back-edge safepoint poll — lands in `spin`'s own disassembly region rather
-/// than being inlined anonymously into `main`. User functions are external in the
-/// AOT path, so `spin` survives the `-O2` pipeline standalone. This is the
+/// than being inlined anonymously into `main`. User functions are module-private
+/// (#2454) but on Linux carry the exported `__zap.fn.spin` symbolication alias,
+/// which keeps `spin` standalone through the `-O2` pipeline. This is the
 /// `loop_sum` / `perf.rs` `tight_loop` shape the issue disassembled.
 const HOT_LOOP_SRC: &str = "\
 def spin(int64 n) -> int64:
@@ -135,12 +136,18 @@ fn nm_symbols(bin: &std::path::Path) -> std::collections::HashSet<String> {
 
 /// The disassembly lines of the function whose label is `<sym>:`, from the label
 /// up to (not including) the next `<...>:` function label. Empty if not found.
+///
+/// A Zap program function is module-private and, on Linux, also carries the
+/// exported symbolication alias `__zap.fn.<sym>` at the same address
+/// (zaplang-io/zap#2454); objdump prefers the global symbol when labelling, so
+/// the function may be headed by either name.
 fn fn_region<'a>(disasm: &'a str, sym: &str) -> Vec<&'a str> {
     let label = format!("<{sym}>:");
+    let alias_label = format!("<__zap.fn.{sym}>:");
     let mut out = Vec::new();
     let mut inside = false;
     for line in disasm.lines() {
-        if line.contains(&label) {
+        if line.contains(&label) || line.contains(&alias_label) {
             inside = true;
             continue;
         }

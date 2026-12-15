@@ -341,6 +341,13 @@ it (§7) — before touching any Zap object.
 **FFI-6 (#546) ships the non-capturing surface; FFI-6a (#2259) adds capturing
 closures.** Both are **Experimental**.
 
+A `cfn` is the **only** way C reaches Zap code: program functions are emitted with
+internal linkage (#2454, `decisions/runtime/2454-program-functions-internal-linkage.md`),
+so there is no by-name export of a Zap `def` to C, and a `def` named like a C
+symbol (`read`, `open`, `strcmp`, …) neither captures the runtime's libc calls nor
+interposes the symbol for linked shared libraries. Passing such a `def` as a `cfn`
+works as usual — the trampoline's address is taken, not its name.
+
 ```zap
 extern "c":
     # A C library that stores a callback + an opaque userdata token.

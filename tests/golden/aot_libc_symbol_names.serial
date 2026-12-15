@@ -1,0 +1,1 @@
+# zaplang-io/zap#2454: spawns a loopback TLS peer (net + scheduler) — conservative lane (see common/mod.rs).

@@ -1,0 +1,28 @@
+== case: direct_calls ==
+42
+6
+6
+-4
+43
+== case: ffi_callback ==
+36
+18
+== case: function_values ==
+100
+15
+8
+[1, 2, 3]
+== case: multiversion ==
+0
+30
+328350
+== case: openssl_dial ==
+True
+== case: runtime_file_io ==
+True
+70007
+== case: runtime_strings ==
+12
+HELLO, WORLD
+a, bb, ccc
+12345|3.5

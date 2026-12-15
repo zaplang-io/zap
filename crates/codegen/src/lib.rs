@@ -738,6 +738,14 @@ pub(crate) fn build_llvm_module<'ctx>(
     Ok((llmod, tm))
 }
 
+/// Name prefix of the external symbolication alias each (internal-linkage)
+/// program function gets on an AOT Linux build (zaplang-io/zap#2454): a Zap
+/// function `f` is the module-private `f` plus the exported alias `__zap.fn.f`.
+/// The `.` makes it impossible for any C symbol to share the name. MUST stay in
+/// lockstep with `ZAP_PROF_SYM_PREFIX` in `runtime/profile.inc.c`, which strips
+/// it when printing folded profile frames.
+pub const PROGRAM_SYMBOL_ALIAS_PREFIX: &str = "__zap.fn.";
+
 /// Compile an AST module to a native executable (object + `cc` link).
 /// The Zap C runtime, compiled and linked with each program.
 const RUNTIME_C: &str = include_str!("zaprt.c");
@@ -5152,17 +5160,28 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
                 }
             };
             let fv = self.module.add_function(&f.name, fnty, None);
-            // REPL JIT (I#252): a session re-emits its accumulated `def`/`type`
-            // declarations into every entry module so each entry type-checks and
-            // links against them. Those re-emitted definitions would collide as
-            // duplicate external symbols across the MCJIT's accumulated modules,
-            // so give every function internal linkage except the symbols the
-            // engine looks up by name — `main` (whole-program smoke tests) and
-            // the per-entry `__repl_entry_N` thunk. Each module then carries its
-            // own private copy, callable within that module. No effect on the
-            // AOT path (`jit` is false there).
-            if self.jit && !f.is_main && !f.name.starts_with("__repl_entry_") {
-                fv.set_linkage(inkwell::module::Linkage::Internal);
+            // Every program function except the process entry is module-private
+            // (zaplang-io/zap#2454). The only symbols looked up BY NAME from
+            // outside the module are `main` (the C entry point / JIT smoke tests)
+            // and, under the REPL JIT (I#252), the per-entry `__repl_entry_N`
+            // thunk; everything else is reached by a direct call or a taken
+            // address (`FuncAddr`, `$cfn` FFI trampolines), which internal
+            // linkage keeps working.
+            //
+            // AOT: a Zap name is an arbitrary identifier, so with external
+            // linkage a user `def read(...)`/`open`/`write`/`getenv` became the
+            // executable's global `read`, which (a) the static linker bound the
+            // C runtime's own libc calls to, and (b) interposed the libc symbol
+            // for calls from shared libraries (OpenSSL's `open()` landed in Zap
+            // code and crashed). Hidden visibility would only fix (b) — the
+            // runtime is linked into the same image — so internal linkage it is.
+            // See decisions/runtime/2454-program-functions-internal-linkage.md.
+            //
+            // JIT: a session re-emits its accumulated `def`/`type` declarations
+            // into every entry module; internal linkage also keeps those
+            // re-emitted definitions from colliding across the MCJIT's modules.
+            if !f.is_main && !(self.jit && f.name.starts_with("__repl_entry_")) {
+                self.make_program_fn_private(fv, &f.name);
             }
             // `@multiversion` clone (#944, epic #139): stamp the tier's LLVM
             // `target-features` so the backend may use the wider ISA in this
@@ -5204,6 +5223,66 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
         }
         self.emit_multiversion_dispatchers(m)?;
         Ok(())
+    }
+
+    /// Give a program function internal linkage so its Zap name can never
+    /// capture or interpose a same-named C symbol (zaplang-io/zap#2454), and —
+    /// on an AOT Linux build — publish an external ALIAS under
+    /// [`PROGRAM_SYMBOL_ALIAS_PREFIX`]`<name>`.
+    ///
+    /// The alias exists only for symbolication: the default AOT link passes
+    /// `-rdynamic`, and glibc's `backtrace_symbols` (the CPU profiler's offline
+    /// folded-stack names, ticket #78, and the fatal-signal backtrace, ticket #77)
+    /// resolves addresses through `.dynsym` alone, where an internal symbol never
+    /// appears. A `.` cannot occur in a C identifier, so the alias name can
+    /// never collide with — or be interposed by — any C symbol. The profiler
+    /// strips the prefix back off (`zap_prof_frame_name`). Not emitted for the
+    /// JIT (MCJIT resolves nothing through it, and re-emitted REPL modules would
+    /// collide on it) nor off Linux (`backtrace_symbols` is the glibc path).
+    ///
+    /// It also marks the function `nobuiltin`. LLVM's optimizer recognizes C
+    /// library functions by NAME + prototype, regardless of linkage, and
+    /// rewrites calls to them (LibCallSimplifier, MemoryBuiltins, …): a Zap
+    /// `def strlen(str s) -> int64` has the C `strlen` prototype (`i64(ptr)`),
+    /// so `-O2` constant-folded `strlen("four")` over the ZapStr object's bytes
+    /// (#2454, box-observed). `nobuiltin` on the callee makes every direct call
+    /// site non-builtin (`CallBase::isNoBuiltin` consults the called function)
+    /// while leaving inlining and ordinary optimization intact.
+    fn make_program_fn_private(&self, fv: FunctionValue<'ctx>, zap_name: &str) {
+        fv.set_linkage(inkwell::module::Linkage::Internal);
+        let nobuiltin = Attribute::get_named_enum_kind_id("nobuiltin");
+        if nobuiltin != 0 {
+            fv.add_attribute(
+                AttributeLoc::Function,
+                self.ctx.create_enum_attribute(nobuiltin, 0),
+            );
+        }
+        if self.jit {
+            return;
+        }
+        let triple = self.module.get_triple();
+        if !triple.as_str().to_string_lossy().contains("linux") {
+            return;
+        }
+        use inkwell::types::AsTypeRef;
+        use inkwell::values::AsValueRef;
+        let alias = format!("{PROGRAM_SYMBOL_ALIAS_PREFIX}{zap_name}");
+        let Ok(cname) = std::ffi::CString::new(alias) else {
+            return;
+        };
+        // SAFETY: `module`, the function's type and the aliasee are all live
+        // LLVM objects owned by `self.ctx`; `cname` outlives the call (LLVM
+        // copies the name). An alias in address space 0 to a function defined
+        // in the same module is always well-formed IR.
+        unsafe {
+            inkwell::llvm_sys::core::LLVMAddAlias2(
+                self.module.as_mut_ptr(),
+                fv.get_type().as_type_ref(),
+                0,
+                fv.as_value_ref(),
+                cname.as_ptr(),
+            );
+        }
     }
 
     /// Stamp a `@multiversion` clone's LLVM `target-features` + `noinline` for
@@ -5274,6 +5353,10 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             let disp = self
                 .module
                 .add_function(&g.public_name, sig_fn.get_type(), None);
+            // The dispatcher carries the user's public name, so it must be as
+            // private as any other program function (#2454): a `@multiversion
+            // def getenv` must not capture the runtime's libc `getenv` calls.
+            self.make_program_fn_private(disp, &g.public_name);
             // The dispatcher is a plain forwarding stub, but a clone can raise a
             // Zap exception that must unwind THROUGH it; give it an unwind table
             // like every ordinary function (the #845 / LTO lesson — a frame
