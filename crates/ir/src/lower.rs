@@ -22435,9 +22435,7 @@ impl<'a> FnLower<'a> {
                 let key_elem = elem_kind(ret, &self.ctx.nested)?;
                 let param = self.ordering_key_param(sig_idx, elem, fname)?;
                 if let Elem::Struct(sid) = key_elem {
-                    if self.plain_tuple_fields(sid).is_some()
-                        || self.struct_has_dunder(sid, "__cmp__")
-                    {
+                    if self.plain_tuple_fields(sid).is_some() || self.has_struct_order(sid) {
                         let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
                         let cmpfn = self.heap_cmp_addr(sid)?;
                         return Ok((SortPlan::ByCmp { keys, cmpfn }, reverse));
@@ -22457,9 +22455,7 @@ impl<'a> FnLower<'a> {
                 // is threaded into `zap_list_sort_cmp` — exactly how a struct-keyed
                 // dict hands its `__hash__`/`__eq__` to the runtime.
                 if let Elem::Struct(sid) = elem {
-                    if self.plain_tuple_fields(sid).is_some()
-                        || self.struct_has_dunder(sid, "__cmp__")
-                    {
+                    if self.plain_tuple_fields(sid).is_some() || self.has_struct_order(sid) {
                         let cmpfn = self.heap_cmp_addr(sid)?;
                         return Ok((SortPlan::ByCmp { keys: lst, cmpfn }, reverse));
                     }
@@ -22660,7 +22656,7 @@ impl<'a> FnLower<'a> {
                 });
             }
             Elem::Struct(sid) => {
-                if !self.struct_has_dunder(sid, "__cmp__") {
+                if !self.has_struct_order(sid) {
                     let what = self
                         .ctx
                         .names
@@ -23317,6 +23313,18 @@ impl<'a> FnLower<'a> {
         self.sigs.contains_key(&mangled)
     }
 
+    /// Whether this method can order two elements of the same struct type.
+    fn has_struct_order(&self, sid: u32) -> bool {
+        let Some(name) = self.ctx.names.get(sid as usize) else {
+            return false;
+        };
+        self.sigs
+            .get(&format!("{name}____cmp__"))
+            .is_some_and(|(params, ret)| {
+                params.as_slice() == [Ty::Struct(sid), Ty::Struct(sid)] && *ret == Ty::I64
+            })
+    }
+
     /// Take the address of struct `sid`'s `__cmp__` (D-0047) as a comparator
     /// function pointer (`int64 __cmp__(void *a, void *b)` → -1/0/+1), to thread
     /// into an ordered-collection runtime that orders the struct by it:
@@ -23325,7 +23333,7 @@ impl<'a> FnLower<'a> {
     /// `{name}____cmp__` — the type's mangled `__cmp__` method — handed to the
     /// runtime exactly as a struct-keyed dict hands its `__hash__`/`__eq__`. A
     /// `FuncAddr` result is GC-rooted as a code pointer by codegen's `inst_dest`.
-    /// The caller must have checked `struct_has_dunder(sid, "__cmp__")`.
+    /// The caller must have checked `has_struct_order(sid)`.
     fn cmp_fn_addr(&mut self, sid: u32) -> Value {
         let name = self.ctx.names[sid as usize].clone();
         let sym = format!("{name}____cmp__");
@@ -23366,12 +23374,12 @@ impl<'a> FnLower<'a> {
     /// The comparator callback for tuple or named heap elements.
     fn heap_cmp_addr(&mut self, sid: u32) -> Result<Value, LowerError> {
         if self.plain_tuple_fields(sid).is_none() {
-            if self.struct_has_dunder(sid, "__cmp__") {
+            if self.has_struct_order(sid) {
                 return Ok(self.cmp_fn_addr(sid));
             }
             let name = self.render_ty(&Ty::Struct(sid));
             return Err(err(format!(
-                "heap needs an ordered element: add @derive(Ord) to '{name}' (or define __cmp__)"
+                "heap needs an ordered element: add @derive(Ord) to '{name}' or define __cmp__(self, {name} other) -> int64"
             )));
         }
         let sym = format!("$heap_tuple_cmp${sid}");
@@ -23428,7 +23436,7 @@ impl<'a> FnLower<'a> {
                     self.set_term(Term::Br(done));
                     self.position(done);
                     self.load(result, Ty::I64)
-                } else if self.struct_has_dunder(sid, "__cmp__") {
+                } else if self.has_struct_order(sid) {
                     let cmp = self.new_value(Ty::I64);
                     let name = &self.ctx.names[sid as usize];
                     self.throwing_call(Some(cmp), &format!("{name}____cmp__"), vec![a, b]);

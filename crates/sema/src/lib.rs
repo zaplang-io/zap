@@ -11862,6 +11862,12 @@ impl Checker {
             .map(|s| s.ret.clone())
     }
 
+    fn has_same_type_order(&self, ty: &Ty) -> bool {
+        self.lookup_dunder(ty, "__cmp__").is_some_and(|sig| {
+            sig.ret == Ty::Int64 && sig.params.len() == 2 && sig.params[1].ty == *ty
+        })
+    }
+
     /// Resolve an operator through a bounded type parameter (#1199). If
     /// `operand` is a value of a type parameter `T` whose bound (or a refined
     /// supertype of it) declares `dunder`, and that dunder's operand parameter
@@ -13435,7 +13441,7 @@ impl Checker {
                         let tys: Vec<Ty> =
                             positionals.iter().map(|a| self.infer(&a.value)).collect();
                         let first = &tys[0];
-                        if self.forward_dunder_ret(first, "__cmp__", first) == Some(Ty::Int64)
+                        if self.has_same_type_order(first)
                             && tys.iter().all(|t| t == first || *t == Ty::Unknown)
                         {
                             return first.clone();
@@ -13539,7 +13545,7 @@ impl Checker {
                         self.infer(&ka.value);
                     } else if !(orderable(&elem_ty)
                         || matches!(seq_ty, Ty::Heap(_)) && modules::heap::is_orderable(&elem_ty))
-                        && self.lookup_dunder(&elem_ty, "__cmp__").is_none()
+                        && !self.has_same_type_order(&elem_ty)
                     {
                         // An ordered value struct — one that provides `__cmp__`
                         // via `@derive(Ord)` or hand-written (D-0047) — is
