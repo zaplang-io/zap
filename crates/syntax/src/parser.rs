@@ -6021,7 +6021,6 @@ struct ChainMap[K, V]:
         layers.extend(self.maps)
         return ChainMap(maps=layers)
 
-    @property
     def parents(self) -> ChainMap[K, V]:
         list[dict[K, V]] layers = self.maps[1:]
         if len(layers) == 0:

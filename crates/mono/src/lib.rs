@@ -5660,6 +5660,30 @@ impl Mono<'_> {
             });
         }
 
+        if matches!(callee, Expr::Name(name, _) if name == "deque") {
+            let elem = match expected.map(|ty| self.apply_subst(ty)) {
+                Some(Type::Named { name, args, .. }) if name == "deque" => args.into_iter().next(),
+                _ => None,
+            }.or_else(|| {
+                let (None, first) = argpairs.first()? else { return None };
+                match self.iter_elem(first) {
+                    CTy::Ty(ty) => Some(ty),
+                    _ => None,
+                }
+            });
+            let Some(elem) = elem else {
+                return Err(err("cannot infer deque element type, use deque[T]()"));
+            };
+            if let Some(index) = self.ctor_subscript_from_types(std::slice::from_ref(&elem), span) {
+                return Ok((Expr::Call {
+                    callee: Box::new(Expr::Index {
+                        base: Box::new(callee.clone()), index: Box::new(index), span,
+                    }),
+                    args: nargs,
+                    span,
+                }, CTy::Ty(self.named("deque", vec![elem]))));
+            }
+        }
         // Generic enum variant construction: `G.Variant(...)` or
         // `G[args].Variant(...)`.
         if let Expr::Attr {
@@ -6032,7 +6056,7 @@ impl Mono<'_> {
                                 args: nargs,
                                 span,
                             };
-                            return Ok((node, CTy::Unknown));
+                            return Ok((node, if g == "deque" { CTy::Ty(self.named(g, cargs)) } else { CTy::Unknown }));
                         }
                     }
                 }
@@ -6111,6 +6135,10 @@ impl Mono<'_> {
         env: &mut Env,
         expected: Option<&Type>,
     ) -> Result<(Expr, CTy), LowerError> {
+        if name == "maxlen" {
+            let payload = self.named("int64", Vec::new());
+            self.request("Optional", &[payload]);
+        }
         if matches!(name, "errno" | "filename" | "filename2" | "strerror") {
             if let Some(SemaTy::Optional(inner)) = self.types.type_at(span) {
                 let payload = match inner.as_ref() {

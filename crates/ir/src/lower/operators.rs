@@ -1293,6 +1293,28 @@ impl<'a> FnLower<'a> {
             return self.ordered_seq_cmp(op, dl, le, dr, re, "zap_oset_len", "zap_oset_get");
         }
 
+        if matches!(op, Add) && matches!((lt, rt), (Ty::Deque(_), Ty::Deque(_))) {
+            if lt != rt {
+                return Err(err("cannot concatenate deques with different element types"));
+            }
+            let dest = self.new_value(lt);
+            self.throwing_call(Some(dest), "zap_deque_concat", vec![l, r]);
+            return Ok((dest, lt));
+        }
+        if matches!(op, Mul) {
+            let repeat = match (lt, rt) {
+                (Ty::Deque(_), t) if t.int_width().is_some() => Some((l, lt, r, rt)),
+                (t, Ty::Deque(_)) if t.int_width().is_some() => Some((r, rt, l, lt)),
+                _ => None,
+            };
+            if let Some((deque, ty, count, count_ty)) = repeat {
+                let count = self.coerce_index(count, count_ty);
+                let dest = self.new_value(ty);
+                self.throwing_call(Some(dest), "zap_deque_repeat", vec![deque, count]);
+                return Ok((dest, ty));
+            }
+        }
+
         // Structural `deque` equality (#1328): order-sensitive, length-sensitive,
         // element-wise (Python `collections.deque` semantics), rather than pointer
         // identity.
@@ -1379,6 +1401,12 @@ impl<'a> FnLower<'a> {
             }
         }
 
+        if let Ty::Deque(elem) = rt {
+            if matches!(op, In) {
+                let snapshot = self.deque_snapshot(r, elem);
+                return self.binop(op, l, lt, snapshot, Ty::List(elem));
+            }
+        }
         // Operator overloading on user structs (D-0047): `a op b` desugars to the
         // matching dunder method, resolved like any struct method call. `in`
         // dispatches on the right operand (`x in a` -> `a.__contains__(x)`); every

@@ -3197,7 +3197,7 @@ impl<'a> FnLower<'a> {
         // the homogeneous tuple into a `list[T]` and reduce that, reusing the
         // list element-type classification and reduction loop below — rather than
         // the struct iterator protocol (a tuple has no `__next__`).
-        let (v, vt) = self.snapshot_heap_operand(v, vt);
+        let (v, vt) = self.snapshot_list_operand(v, vt);
         let (v, vt) = match vt {
             Ty::Struct(sid) if self.plain_tuple_fields(sid).is_some() => {
                 let (list, elem) = self.tuple_to_iter_list(v, sid)?;
@@ -4962,7 +4962,7 @@ impl<'a> FnLower<'a> {
             ));
         }
         let (lst, lty) = self.expr(&args[0].value)?;
-        let (lst, lty) = self.snapshot_heap_operand(lst, lty);
+        let (lst, lty) = self.snapshot_list_operand(lst, lty);
         let Ty::List(elem) = lty else {
             return Err(err("enumerate() expects a list"));
         };
@@ -5181,7 +5181,7 @@ impl<'a> FnLower<'a> {
         let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len());
         for a in args {
             let (v, t) = self.expr(&a.value)?;
-            let (v, t) = self.snapshot_heap_operand(v, t);
+            let (v, t) = self.snapshot_list_operand(v, t);
             let Ty::List(e) = t else {
                 return Err(err("zip() expects list arguments"));
             };

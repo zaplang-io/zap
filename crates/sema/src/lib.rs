@@ -3749,6 +3749,7 @@ impl Checker {
             // rejected. Channels are invariant (`assignable` has no channel arm),
             // so they are untouched too.
             (Ty::List(a), Ty::List(b)) => self.coercible(a, b),
+            (Ty::Deque(a), Ty::Deque(b)) => a == b || matches!(**a, Ty::Unknown) || matches!(**b, Ty::Unknown),
             // Key positions now admit a `Hashable`-refining interface key with a
             // concrete conformer coercing in (#2300, `coercible_key`); every
             // non-`Hashable` key type still matches exactly (keys stay exact).
@@ -10535,6 +10536,12 @@ impl Checker {
                         }
                     }
                 }
+                if matches!(b, Ty::Deque(_)) && name == "maxlen" {
+                    return Ty::Optional(Box::new(Ty::Int64));
+                }
+                if name == "parents" && matches!(&b, Ty::Named(n) if n == "ChainMap") {
+                    return b;
+                }
                 // A struct field read yields the field's declared type (#1337).
                 // Before this, a value-position field read fell through to
                 // `Unknown`, so a type mismatch flowing through a field —
@@ -10800,6 +10807,20 @@ impl Checker {
                 };
             }
         }
+        if matches!(op, BinOp::Add) && matches!((l, r), (Ty::Deque(_), Ty::Deque(_))) {
+            if !self.coercible(r, l) {
+                self.error(ErrorCode::ZAP4021, "cannot concatenate deques with different element types".into(), span);
+            }
+            return l.clone();
+        }
+        if matches!(op, BinOp::Mul) {
+            if matches!(l, Ty::Deque(_)) && r.is_int() {
+                return l.clone();
+            }
+            if matches!(r, Ty::Deque(_)) && l.is_int() {
+                return r.clone();
+            }
+        }
         match op {
             // `@` matrix multiply (#509, PEP 465) is defined only for arrays,
             // which type loosely (Unknown) here; a user struct's `__matmul__` is
@@ -11029,7 +11050,7 @@ impl Checker {
                 }
             }
             In | NotIn => {
-                if let Ty::Heap(elem) = r {
+                if let Ty::Heap(elem) | Ty::Deque(elem) = r {
                     if !self.coercible(l, elem) {
                         self.error(
                             ErrorCode::ZAP4021,
@@ -13018,45 +13039,8 @@ impl Checker {
                 }
                 return Ty::Heap(Box::new(elem));
             }
-            // Deque construction `deque[T]()` / `deque[T](maxlen=n)` (#983). The
-            // element type `T` is the subscript; the only accepted argument is the
-            // keyword `maxlen`, an integer bound (Python `collections.deque`).
             if matches!(base.as_ref(), Expr::Name(n, _) if n == "deque") {
-                let elem = self.chan_elem_from_expr(index);
-                for a in args {
-                    let at = self.infer(&a.value);
-                    match a.name.as_deref() {
-                        Some("maxlen") => {
-                            if !matches!(at, Ty::Int64 | Ty::UntypedInt | Ty::Unknown) {
-                                self.error(
-                                    ErrorCode::ZAP5101,
-                                    format!(
-                                        "deque[T](maxlen=...) bound must be an integer, found {}",
-                                        at.display()
-                                    ),
-                                    expr_span(&a.value),
-                                );
-                            }
-                        }
-                        Some(other) => self.error(
-                            ErrorCode::ZAP5102,
-                            format!(
-                                "deque[T](...) has no keyword argument '{other}' (only 'maxlen')"
-                            ),
-                            expr_span(&a.value),
-                        ),
-                        None => self.error(
-                            ErrorCode::ZAP5103,
-                            "deque[T](...) takes only the keyword argument 'maxlen' \
-                             (e.g. maxlen=8)"
-                                .to_string(),
-                            expr_span(&a.value),
-                        ),
-                    }
-                }
-                let ty = Ty::Deque(Box::new(elem));
-                self.check_numeric_container_value(&ty, span);
-                return ty;
+                return self.check_deque_ctor(args, Some(self.chan_elem_from_expr(index)), span);
             }
             // Ordered-set construction `oset[T]()` / `oset[T](iterable)` (#983):
             // an insertion-ordered set, mirroring `set[T]()` but preserving first-
@@ -13244,6 +13228,7 @@ impl Checker {
                     self.check_builtin_exception_constructor(name, args, span);
                     return Ty::Unknown;
                 }
+                "deque" => return self.check_deque_ctor(args, None, span),
                 "sum" => {
                     // Reduction over an iterable -> scalar (#1284). The result is
                     // the iterable's element type, so `sum(list[int64])` is an
@@ -13501,7 +13486,7 @@ impl Checker {
                     }
                     let seq_ty = self.infer(&positionals[0].value);
                     let elem_ty = match &seq_ty {
-                        Ty::List(e) | Ty::Heap(e) => (**e).clone(),
+                        Ty::List(e) | Ty::Heap(e) | Ty::Deque(e) => (**e).clone(),
                         // A numeric array is an iterable (#2291); `min(a)`/`max(a)`
                         // reduce it to a loose scalar, exactly as the pre-#2291
                         // `Unknown` array did (the ZIR computes the real scalar).
@@ -14072,7 +14057,7 @@ impl Checker {
                         return sig.ret;
                     }
                     match t {
-                        Ty::List(e) | Ty::Heap(e) => return Ty::List(e),
+                        Ty::List(e) | Ty::Heap(e) | Ty::Deque(e) => return Ty::List(e),
                         Ty::Unknown => return Ty::Unknown,
                         other => {
                             self.error(
@@ -14216,7 +14201,7 @@ impl Checker {
                         if a.name.is_none() {
                             match &at {
                                 Ty::List(_) => result = at.clone(),
-                                Ty::Heap(elem) => result = Ty::List(elem.clone()),
+                                Ty::Heap(elem) | Ty::Deque(elem) => result = Ty::List(elem.clone()),
                                 // `sorted(bytes)` sorts the byte values ascending
                                 // into a fresh `list[int64]` (#1355).
                                 Ty::Bytes => result = Ty::List(Box::new(Ty::Int64)),
@@ -18158,6 +18143,39 @@ impl Checker {
     ///   `clear()`                      (-> unit)
     /// Iteration (`for x in d`), `len(d)`, and `d[i]` are handled on the general
     /// paths; `maxlen` is set at construction.
+    fn check_deque_ctor(&mut self, args: &[Arg], expected: Option<Ty>, span: Span) -> Ty {
+        let mut elem = expected.unwrap_or(Ty::Unknown);
+        let mut iterable = false;
+        let mut bound = false;
+        for arg in args {
+            let at = self.infer(&arg.value);
+            match arg.name.as_deref() {
+                None if !iterable && !bound => {
+                    iterable = true;
+                    if let Some(item) = self.iterable_elem(&at) {
+                        if matches!(elem, Ty::Unknown) {
+                            elem = item;
+                        } else if !self.coercible(&item, &elem) {
+                            self.error(ErrorCode::ZAP4021, format!("deque expects elements of type {}, found {}", elem.display(), item.display()), expr_span(&arg.value));
+                        }
+                    } else {
+                        self.error(ErrorCode::ZAP5103, "deque() first argument must be iterable".into(), expr_span(&arg.value));
+                    }
+                }
+                None | Some("maxlen") if !bound => {
+                    bound = true;
+                    if !at.is_int() && !matches!(at, Ty::Unknown) && !matches!(arg.value, Expr::None(_)) {
+                        self.error(ErrorCode::ZAP5101, "deque() maxlen must be an integer or None".into(), expr_span(&arg.value));
+                    }
+                }
+                _ => self.error(ErrorCode::ZAP5102, "deque() takes one iterable and one optional maxlen".into(), expr_span(&arg.value)),
+            }
+        }
+        let ty = Ty::Deque(Box::new(elem));
+        self.check_numeric_container_value(&ty, span);
+        ty
+    }
+
     fn check_deque_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
@@ -18230,6 +18248,37 @@ impl Checker {
                     check_index(self, &args[0]);
                 }
                 elem.clone()
+            }
+            "extend" | "extendleft" => {
+                if let [arg] = args {
+                    let ty = self.infer(&arg.value);
+                    let item = self.iter_element(&ty, expr_span(&arg.value));
+                    if !self.coercible(&item, elem) {
+                        self.error(ErrorCode::ZAP4021, format!("deque.{name}() expects elements of type {}", elem.display()), span);
+                    }
+                } else {
+                    self.error(ErrorCode::ZAP4025, format!("deque.{name}() takes one argument"), span);
+                }
+                Ty::Unit
+            }
+            "rotate" if args.len() <= 1 => {
+                if let Some(arg) = args.first() {
+                    check_index(self, arg);
+                }
+                Ty::Unit
+            }
+            "copy" if args.is_empty() => Ty::Deque(Box::new(elem.clone())),
+            "reverse" if args.is_empty() => Ty::Unit,
+            "index" if (1..=3).contains(&args.len()) => {
+                check_val(self, &args[0]);
+                for arg in &args[1..] {
+                    check_index(self, arg);
+                }
+                Ty::Int64
+            }
+            "count" | "remove" if args.len() == 1 => {
+                check_val(self, &args[0]);
+                if name == "count" { Ty::Int64 } else { Ty::Unit }
             }
             "clear" => {
                 if !args.is_empty() {

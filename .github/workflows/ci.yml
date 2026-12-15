@@ -938,6 +938,9 @@ jobs:
           gcc -std=c11 -O2 -Wall -Wextra -Werror \
             crates/codegen/tests/zapheap_test.c -o zapheap_test.exe
           ./zapheap_test.exe
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            crates/codegen/tests/zapdeque_test.c -o zapdeque_test.exe
+          ./zapdeque_test.exe
 
       - name: Run the statistics runtime contract
         shell: msys2 {0}

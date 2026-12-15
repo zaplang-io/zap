@@ -152,6 +152,7 @@ def main():
     check_tuple_items()
     check_deque_index_and_repr()
     check_deque_element_types()
+    check_extended_deque()
 
 def check_deque_index_and_repr():
     auto d = deque[str](maxlen=2)
@@ -206,3 +207,57 @@ def check_deque_element_types():
     flags.append(True)
     flags.append(flags[0])
     assert flags.pop() and flags.pop()
+
+def check_extended_deque():
+    deque[int64] q = deque()
+    assert q.maxlen.is_none()
+    q.extend(range(3))
+    q.extendleft([3, 4])
+    assert list(q) == [4, 3, 0, 1, 2]
+    q.rotate()
+    assert list(q) == [2, 4, 3, 0, 1]
+    q.rotate(-6)
+    q.reverse()
+    assert list(q) == [2, 1, 0, 3, 4]
+    assert 3 in q and 8 not in q
+    assert q.index(3, -3, -1) == 3
+    q[-1] = 3
+    assert q.count(3) == 2
+    q.remove(3)
+    assert list(q) == [2, 1, 0, 3]
+    del q[-1]
+    assert list(q) == [2, 1, 0]
+    assert sum(q) == 3 and min(q) == 0 and max(q) == 2
+    assert sorted(q) == [0, 1, 2] and reversed(q) == [0, 1, 2]
+
+    auto bounded = deque([1, 2, 3], maxlen=2)
+    assert bounded.maxlen.unwrap_or(-1) == 2
+    assert list(bounded) == [2, 3]
+    assert list(bounded + deque([4])) == [3, 4]
+    assert list(3 * bounded) == [2, 3]
+    assert list(bounded * 0) == []
+    auto copied = bounded.copy()
+    copied.extend(copied)
+    copied.extendleft([4, 5, 6])
+    assert list(copied) == [6, 5]
+    assert list(bounded) == [2, 3]
+    try:
+        bounded[4] = 99
+        assert False
+    except IndexError:
+        pass
+    try:
+        del bounded[-3]
+        assert False
+    except IndexError:
+        pass
+    try:
+        q.remove(99)
+        assert False
+    except ValueError:
+        pass
+    try:
+        q.index(2, 1)
+        assert False
+    except ValueError:
+        pass

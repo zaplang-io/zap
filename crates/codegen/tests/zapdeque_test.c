@@ -108,9 +108,42 @@ static void test_wrapped_index(void) {
     assert(zap_deque_get_f64(floats, -1) == 0.5);
 }
 
+static void test_mutation_and_copy(void) {
+    void *d = zap_deque_bounded(4, DEQUE_ELEM_I64);
+    for (int64_t i = 0; i < 6; ++i) zap_deque_append_i64(d, i);
+    zap_deque_rotate(d, INT64_MIN);
+    assert(zap_deque_get_i64(d, 0) == 2);
+    zap_deque_rotate(d, -1);
+    assert(zap_deque_get_i64(d, 0) == 3);
+    assert(zap_deque_get_i64(d, -1) == 2);
+    zap_deque_del(d, 1);
+    zap_deque_set_i64(d, -1, 7);
+    zap_deque_reverse(d);
+    assert(zap_deque_get_i64(d, 0) == 7);
+    assert(zap_deque_get_i64(d, -1) == 3);
+    void *copy = zap_deque_copy(d);
+    assert(zap_deque_popleft_i64(copy) == 7);
+    assert(zap_deque_len(d) == 3 && zap_deque_len(copy) == 2);
+    void *joined = zap_deque_concat(d, copy);
+    assert(zap_deque_len(joined) == 4);
+    assert(zap_deque_get_i64(joined, -2) == 5);
+    void *repeat = zap_deque_repeat(d, INT64_MAX);
+    assert(zap_deque_len(repeat) == 4);
+    assert(zap_deque_get_i64(repeat, 0) == 3);
+    assert(zap_deque_get_i64(repeat, 1) == 7);
+    assert(zap_deque_len(zap_deque_repeat(d, -2)) == 0);
+    if (!setjmp(thrown)) {
+        zap_deque_del(d, -4);
+        assert(0);
+    }
+    assert(exception == ZAP_EXC_INDEX_ERROR);
+    assert(zap_deque_len(d) == 3);
+}
+
 int main(void) {
     test_limits();
     test_wrapped_index();
+    test_mutation_and_copy();
     while (allocation_count) free(allocations[--allocation_count]);
     return 0;
 }

@@ -11398,6 +11398,14 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 let (bv, bty) = self.expr(base)?;
+                if matches!(bty, Ty::Deque(_)) && name == "maxlen" {
+                    return self.lower_deque_maxlen(bv);
+                }
+                if let Ty::Struct(sid) = bty {
+                    if name == "parents" && self.ctx.names.get(sid as usize).is_some_and(|n| n.starts_with("ChainMap$")) {
+                        return self.call_dunder(sid, "parents", vec![(bv, bty)]);
+                    }
+                }
                 // `t.name` on a `Type` handle (#1730): read the `$desc` word and
                 // ask the runtime for the type's human name (`ZapTypeDesc.name`,
                 // #1726). Intercepted before the generic struct-field path, since
@@ -12084,6 +12092,7 @@ impl<'a> FnLower<'a> {
                         (keys, elem)
                     }
                     Ty::Heap(elem) => (self.heap_snapshot(lst, elem), elem),
+                    Ty::Deque(elem) => (self.deque_snapshot(lst, elem), elem),
                     Ty::List(elem) => {
                         let copy = self.new_value(Ty::List(elem));
                         self.emit(Inst::Call {
@@ -13039,7 +13048,7 @@ impl<'a> FnLower<'a> {
                 }
                 let is_all = fname == "all";
                 let (v, vt) = self.expr(&args[0].value)?;
-                let (v, vt) = self.snapshot_heap_operand(v, vt);
+                let (v, vt) = self.snapshot_list_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("any()/all() expects a list"));
                 };
@@ -13079,7 +13088,7 @@ impl<'a> FnLower<'a> {
                         return self.call_dunder(sid, "__reversed__", vec![(v, vt)]);
                     }
                 }
-                let (v, vt) = self.snapshot_heap_operand(v, vt);
+                let (v, vt) = self.snapshot_list_operand(v, vt);
                 let Ty::List(elem) = vt else {
                     return Err(err("reversed() expects a list"));
                 };
@@ -18300,9 +18309,10 @@ impl<'a> FnLower<'a> {
     }
 
     /// Builtins with list-backed implementations can read a heap snapshot.
-    fn snapshot_heap_operand(&mut self, value: Value, ty: Ty) -> (Value, Ty) {
+    fn snapshot_list_operand(&mut self, value: Value, ty: Ty) -> (Value, Ty) {
         match ty {
             Ty::Heap(elem) => (self.heap_snapshot(value, elem), Ty::List(elem)),
+            Ty::Deque(elem) => (self.deque_snapshot(value, elem), Ty::List(elem)),
             _ => (value, ty),
         }
     }
@@ -18832,23 +18842,20 @@ impl<'a> FnLower<'a> {
     ) -> Result<(Value, Ty), LowerError> {
         let ety = resolve_ty(&expr_to_type(elem_expr)?, &self.ctx.tyenv())?;
         let elem = value_elem_kind(ety, &self.ctx.nested)?;
-        let mut maxlen: Option<Value> = None;
+        let mut iterable = None;
+        let mut maxlen = None;
         for a in args {
             match a.name.as_deref() {
-                Some("maxlen") => {
-                    let (m, mt) = self.expr(&a.value)?;
-                    maxlen = Some(self.coerce(m, mt, Ty::I64));
+                None if iterable.is_none() && maxlen.is_none() => {
+                    iterable = Some(self.expr_collection_context(&a.value, Ty::List(elem))?);
                 }
-                Some(other) => {
-                    return Err(err(format!(
-                        "deque[T](...) has no keyword argument '{other}' (only 'maxlen')"
-                    )))
+                None | Some("maxlen") if maxlen.is_none() => {
+                    if !matches!(a.value, Expr::None(_)) {
+                        let (value, ty) = self.expr(&a.value)?;
+                        maxlen = Some(self.coerce_index(value, ty));
+                    }
                 }
-                None => {
-                    return Err(err(
-                        "deque[T](...) takes only the keyword argument 'maxlen' (e.g. maxlen=8)",
-                    ))
-                }
+                _ => return Err(err("deque() takes an iterable and an optional maxlen")),
             }
         }
         let kind = self.iconst(Ty::I64, deque_elem_tag(elem));
@@ -18860,6 +18867,9 @@ impl<'a> FnLower<'a> {
                 func: "zap_deque_new".to_string(),
                 args: vec![kind],
             }),
+        }
+        if let Some((src, ty)) = iterable {
+            self.extend_deque(d, elem, src, ty, false)?;
         }
         Ok((d, Ty::Deque(elem)))
     }
@@ -18923,6 +18933,44 @@ impl<'a> FnLower<'a> {
                 self.throwing_call(Some(d), &format!("zap_deque_get_{suffix}"), vec![recv, i]);
                 Ok(self.narrow_read_elem(d, elem))
             }
+            "extend" | "extendleft" => {
+                let [arg] = args else {
+                    return Err(err(format!("deque.{name}() takes one iterable")));
+                };
+                let (src, ty) = self.expr_collection_context(&arg.value, Ty::List(elem))?;
+                self.extend_deque(recv, elem, src, ty, name == "extendleft")?;
+                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+            }
+            "count" | "index" | "remove" => {
+                let snapshot = self.deque_snapshot(recv, elem);
+                let operation = if name == "remove" { "index" } else { name };
+                let (result, ty) = self.lower_list_method(snapshot, elem, operation, args)?;
+                if name == "remove" {
+                    self.throwing_call(None, "zap_deque_del", vec![recv, result]);
+                    return Ok((self.iconst(Ty::I32, 0), Ty::I32));
+                }
+                Ok((result, ty))
+            }
+            "copy" | "reverse" if args.is_empty() => {
+                if name == "copy" {
+                    let ty = Ty::Deque(elem);
+                    let dest = self.new_value(ty);
+                    self.throwing_call(Some(dest), "zap_deque_copy", vec![recv]);
+                    return Ok((dest, ty));
+                }
+                self.emit(Inst::Call { dest: None, func: "zap_deque_reverse".into(), args: vec![recv] });
+                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+            }
+            "rotate" if args.len() <= 1 => {
+                let n = if let Some(arg) = args.first() {
+                    let (v, ty) = self.expr(&arg.value)?;
+                    self.coerce_index(v, ty)
+                } else {
+                    self.iconst(Ty::I64, 1)
+                };
+                self.emit(Inst::Call { dest: None, func: "zap_deque_rotate".into(), args: vec![recv, n] });
+                Ok((self.iconst(Ty::I32, 0), Ty::I32))
+            }
             "clear" => {
                 if !args.is_empty() {
                     return Err(err("clear() takes no arguments"));
@@ -18939,6 +18987,47 @@ impl<'a> FnLower<'a> {
                  popleft, get, insert, clear)"
             ))),
         }
+    }
+
+    fn extend_deque(&mut self, recv: Value, elem: Elem, src: Value, ty: Ty, left: bool) -> Result<(), LowerError> {
+        let end = if left { "appendleft" } else { "append" };
+        let function = format!("zap_deque_{end}_{}", elem.val_suffix());
+        self.iterate_value(src, ty, |s, value, actual| {
+            s.check_index_value(actual, elem, true)?;
+            let expected = s.elem_read_ty(elem);
+            let value = s.coerce(value, actual, expected);
+            let word = s.deque_item_word(value, expected, elem);
+            s.throwing_call(None, &function, vec![recv, word]);
+            Ok(())
+        })
+    }
+
+    fn lower_deque_maxlen(&mut self, deque: Value) -> Result<(Value, Ty), LowerError> {
+        let sid = *self.ctx.ids.get("Optional$int64")
+            .ok_or_else(|| err("missing Optional[int64] layout for deque.maxlen"))?;
+        let ty = Ty::Struct(sid);
+        let opt = optional_layout(self.ctx, ty)
+            .ok_or_else(|| err("invalid Optional[int64] layout for deque.maxlen"))?;
+        let raw = self.new_value(Ty::I64);
+        self.emit(Inst::Call { dest: Some(raw), func: "zap_deque_maxlen".into(), args: vec![deque] });
+        let unbounded = self.new_block();
+        let bounded = self.new_block();
+        let done = self.new_block();
+        let result = self.alloca(ty);
+        let minus_one = self.iconst(Ty::I64, -1);
+        let is_unbounded = self.new_value(Ty::I1);
+        self.emit(Inst::ICmp { dest: is_unbounded, pred: CmpPred::Eq, lhs: raw, rhs: minus_one });
+        self.set_term(Term::BrIf { cond: is_unbounded, then_bb: unbounded, else_bb: bounded });
+        self.position(unbounded);
+        let none = gen_opt_none(self, &opt);
+        self.store(result, none);
+        self.set_term(Term::Br(done));
+        self.position(bounded);
+        let some = gen_opt_some(self, &opt, raw);
+        self.store(result, some);
+        self.set_term(Term::Br(done));
+        self.position(done);
+        Ok((self.load(result, ty), ty))
     }
 
     fn lower_deque_item(&mut self, item: &Expr, elem: Elem) -> Result<Value, LowerError> {
@@ -21374,6 +21463,13 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
+            Ty::Deque(elem) => {
+                let (index, ty) = self.expr(index)?;
+                let index = self.coerce_index(index, ty);
+                let word = self.lower_deque_item(value, elem)?;
+                self.throwing_call(None, &format!("zap_deque_set_{}", elem.val_suffix()), vec![bv, index, word]);
+                Ok(())
+            }
             Ty::Struct(sid) => {
                 // A fixed tuple is immutable (#2059): `t[i] = v` is rejected
                 // cleanly rather than dispatching to a non-existent `__setitem__`
@@ -21775,6 +21871,16 @@ impl<'a> FnLower<'a> {
                 );
                 Ok(())
             }
+            Ty::Deque(elem) => {
+                let (index, ty) = self.expr(index)?;
+                let index = self.coerce_index(index, ty);
+                self.check_index_value(vt, elem, true)?;
+                let expected = self.elem_read_ty(elem);
+                let v = self.coerce(v, vt, expected);
+                let word = self.deque_item_word(v, expected, elem);
+                self.throwing_call(None, &format!("zap_deque_set_{}", elem.val_suffix()), vec![bv, index, word]);
+                Ok(())
+            }
             Ty::Struct(sid) => {
                 let (iv, it) = self.expr(index)?;
                 self.call_dunder(sid, "__setitem__", vec![(bv, bty), (iv, it), (v, vt)])?;
@@ -21822,6 +21928,12 @@ impl<'a> FnLower<'a> {
                 // A float key canonicalizes + NaN-rejects in the runtime (#803), so
                 // `del d[k]` may raise a catchable ValueError on a NaN key.
                 self.key_rt_call(None, format!("zap_dict_del_{}", kk.key_suffix()), cargs, kk);
+                Ok(())
+            }
+            Ty::Deque(_) => {
+                let (index, ty) = self.expr(index)?;
+                let index = self.coerce_index(index, ty);
+                self.throwing_call(None, "zap_deque_del", vec![bv, index]);
                 Ok(())
             }
             Ty::Struct(sid) if !self.ctx.tuples.borrow().is_tuple(sid) => {
@@ -22868,7 +22980,7 @@ impl<'a> FnLower<'a> {
         let mut lists: Vec<(Value, Elem)> = Vec::with_capacity(args.len() - 1);
         for (a, param) in args[1..].iter().zip(&sig.params) {
             let (lv, lt) = self.expr(&a.value)?;
-            let (lv, lt) = self.snapshot_heap_operand(lv, lt);
+            let (lv, lt) = self.snapshot_list_operand(lv, lt);
             let Ty::List(e) = lt else {
                 return Err(err("map() expects lists or heaps"));
             };
@@ -23003,7 +23115,7 @@ impl<'a> FnLower<'a> {
             ));
         };
         let (lv, lt) = self.expr(&args[1].value)?;
-        let (lv, lt) = self.snapshot_heap_operand(lv, lt);
+        let (lv, lt) = self.snapshot_list_operand(lv, lt);
         let Ty::List(elem) = lt else {
             return Err(err("filter() expects a list or heap"));
         };
@@ -23104,7 +23216,7 @@ impl<'a> FnLower<'a> {
             }
         }
         let (xs, xt) = self.expr(seq)?;
-        let (xs, xt) = self.snapshot_heap_operand(xs, xt);
+        let (xs, xt) = self.snapshot_list_operand(xs, xt);
         let Ty::List(elem) = xt else {
             return Err(err("min()/max() iterable form expects a list"));
         };

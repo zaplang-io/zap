@@ -55,4 +55,13 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_deque_get_f64", &[p.into(), i.into()], Some(f.into()));
     cg.declare_rt("zap_deque_clear", &[p.into()], None);
     cg.declare_rt("zap_deque_items", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_deque_set_i64", &[p.into(), i.into(), i.into()], None);
+    cg.declare_rt("zap_deque_set_ptr", &[p.into(), i.into(), p.into()], None);
+    cg.declare_rt("zap_deque_set_f64", &[p.into(), i.into(), f.into()], None);
+    cg.declare_rt("zap_deque_del", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_deque_rotate", &[p.into(), i.into()], None);
+    cg.declare_rt("zap_deque_reverse", &[p.into()], None);
+    cg.declare_rt("zap_deque_copy", &[p.into()], Some(p.into()));
+    cg.declare_rt("zap_deque_concat", &[p.into(), p.into()], Some(p.into()));
+    cg.declare_rt("zap_deque_repeat", &[p.into(), i.into()], Some(p.into()));
 }

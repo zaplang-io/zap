@@ -212,3 +212,112 @@ void *zap_deque_items(void *dp) {
     return out;
 }
 
+
+static int64_t zap_deque_checked_index(ZapDeque *d, int64_t index) {
+    if (index < 0) index += d->len;
+    if (index < 0 || index >= d->len) {
+        const char message[] = "deque index out of range";
+        zap_panic_typed(ZAP_EXC_INDEX_ERROR, zap_str_new(message, sizeof(message) - 1));
+    }
+    return index;
+}
+
+static void zap_deque_set_word(ZapDeque *d, int64_t index, int64_t word) {
+    index = zap_deque_checked_index(d, index);
+    d->data[(d->head + index) % d->cap] = word;
+}
+
+void zap_deque_set_i64(void *d, int64_t i, int64_t v) {
+    zap_deque_set_word(d, i, v);
+}
+void zap_deque_set_f64(void *d, int64_t i, double v) {
+    zap_deque_set_word(d, i, zap_f64_bits(v));
+}
+void zap_deque_set_ptr(void *d, int64_t i, void *v) {
+    zap_deque_set_word(d, i, (int64_t)(intptr_t)v);
+}
+
+void zap_deque_del(void *dp, int64_t index) {
+    ZapDeque *d = dp;
+    index = zap_deque_checked_index(d, index);
+    if (index < d->len / 2) {
+        for (int64_t i = index; i > 0; --i) {
+            d->data[(d->head + i) % d->cap] = d->data[(d->head + i - 1) % d->cap];
+        }
+        zap_deque_popleft_word(d);
+    } else {
+        for (int64_t i = index; i + 1 < d->len; ++i) {
+            d->data[(d->head + i) % d->cap] = d->data[(d->head + i + 1) % d->cap];
+        }
+        zap_deque_pop_word(d);
+    }
+}
+
+void zap_deque_reverse(void *dp) {
+    ZapDeque *d = dp;
+    for (int64_t i = 0; i < d->len / 2; ++i) {
+        int64_t left = (d->head + i) % d->cap;
+        int64_t right = (d->head + d->len - i - 1) % d->cap;
+        int64_t word = d->data[left];
+        d->data[left] = d->data[right];
+        d->data[right] = word;
+    }
+}
+
+void zap_deque_rotate(void *dp, int64_t places) {
+    ZapDeque *d = dp;
+    if (d->len <= 1) return;
+    places %= d->len;
+    if (places > d->len / 2) places -= d->len;
+    if (places < -d->len / 2) places += d->len;
+    while (places > 0) {
+        zap_deque_appendleft_word(d, zap_deque_pop_word(d));
+        --places;
+    }
+    while (places < 0) {
+        zap_deque_append_word(d, zap_deque_popleft_word(d));
+        ++places;
+    }
+}
+
+static ZapDeque *zap_deque_empty_like(ZapDeque *d) {
+    ZapDeque *out = zap_deque_new(d->kind);
+    out->maxlen = d->maxlen;
+    return out;
+}
+
+static void zap_deque_append_ring(ZapDeque *dst, const ZapDeque *src) {
+    for (int64_t i = 0; i < src->len; ++i) {
+        zap_deque_append_word(dst, src->data[(src->head + i) % src->cap]);
+    }
+}
+
+void *zap_deque_copy(void *dp) {
+    ZapDeque *d = dp;
+    ZapDeque *copy = zap_deque_empty_like(d);
+    zap_deque_append_ring(copy, d);
+    return copy;
+}
+
+void *zap_deque_concat(void *lhs, void *rhs) {
+    ZapDeque *copy = zap_deque_copy(lhs);
+    zap_deque_append_ring(copy, rhs);
+    return copy;
+}
+
+void *zap_deque_repeat(void *dp, int64_t count) {
+    ZapDeque *d = dp;
+    ZapDeque *out = zap_deque_empty_like(d);
+    if (d->len == 0 || count <= 0) return out;
+    if (d->maxlen >= 0) {
+        int64_t whole = d->maxlen / d->len + (d->maxlen % d->len != 0);
+        if (count > whole) count = whole;
+    } else if (count > (INT64_MAX / (int64_t)sizeof(int64_t)) / d->len) {
+        const char message[] = "repeated deque is too large";
+        zap_panic_typed(ZAP_EXC_MEMORY_ERROR, zap_str_new(message, sizeof(message) - 1));
+    }
+    for (int64_t i = 0; i < count; ++i) {
+        zap_deque_append_ring(out, d);
+    }
+    return out;
+}
