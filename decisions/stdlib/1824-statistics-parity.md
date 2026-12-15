@@ -1,0 +1,93 @@
+---
+title: Descriptive statistics compatibility
+status: Proposed
+issue: 1824
+pr: 2451
+date: 2026-12-15
+domain: stdlib
+supersedes:
+superseded-by:
+---
+
+# Descriptive statistics compatibility
+
+Epic [#1824](https://github.com/zaplang-io/zap/issues/1824) updates D-0243.
+The reference behavior is CPython 3.13.3.
+
+## Signatures and input types
+
+```zap
+import statistics
+
+
+def main():
+    print(statistics.mean(data=range(1, 6)))
+    print(statistics.variance([1, 2, 3], xbar=None))
+    print(statistics.pvariance([1, 2, 3], mu=0))
+    print(statistics.multimode(["red", "blue", "red"]))
+```
+
+- Arithmetic reductions accept homogeneous iterables of signed machine
+  integers, `float64`, or `bool`. Booleans contribute zero or one. Lists,
+  homogeneous tuples, sets, ranges, generators, and other typed iterators
+  use the same numeric contract. The paired reductions consume each input
+  in iteration order and require equal lengths.
+- Arithmetic and interpolated quantiles return `float64` values. Regression
+  keeps the `(slope, intercept)` tuple. `mode`, `median_low`, and
+  `median_high` return `T`, and `multimode` returns `list[T]`. These
+  selections support signed integers, `float64`, `str`, `bytes`, `bool`,
+  and `char`. Iteration over a string yields codepoints as `char`.
+- Use `data=` for a one-input operation. Zap also accepts `x=` and `y=`
+  for paired operations, whose operands are positional-only in Python.
+  Existing `xs=` and `ys=` spellings remain aliases. Optional tuning
+  parameters remain keyword-capable, including `xbar`, `mu`, `n`,
+  `method`, and `proportional`.
+- A centre takes a real machine scalar, `None`, or `Optional[float64]`.
+  An omitted or empty centre computes the mean. A supplied centre measures
+  deviation about exactly that point. Centres reject `bool`. Quantile
+  count takes a machine integer, quantile method takes `str`, and
+  regression's `proportional` takes `bool`.
+
+## Errors and edge cases
+
+`statistics.StatisticsError` and `StatisticsError` name the same exception.
+It inherits from `ValueError`, preserving existing handlers. Allocation
+failures and numeric overflow use their corresponding runtime exceptions.
+Empty data raises `StatisticsError` except for `multimode`, which returns
+an empty list. Quantiles repeat a single datum at every cut. Zap validates
+the method even for one datum.
+
+Geometric and harmonic means accept zero and reject negative data. Zap
+continues validating harmonic-mean input after seeing zero, so a subsequent
+negative value still raises. Geometric mean returns NaN for a sample
+containing both zero and positive infinity. NaN propagates through the means
+except when a zero contributes the harmonic-mean result. Mode counting
+treats each NaN occurrence as distinct. Signed zeros count together and the
+first selected element retains its sign.
+
+## Numeric behavior
+
+Mean and inferred-centre spread accumulate exact binary moments. The final
+binary64 conversion rounds ties to even. Standard deviation rounds the square
+root of the exact variance, so it can represent a result whose variance
+overflows or underflows. Finite variance above the binary64 range raises
+`OverflowError`. Non-finite variance follows the sign of its infinite input
+when the infinity signs agree, with NaN for NaN input or opposing infinities.
+Standard deviation propagates NaN and returns positive infinity for
+infinite spread rather than CPython's incidental `AttributeError`.
+
+Harmonic mean sums the binary64 reciprocals exactly and rounds the quotient
+once. Ordinary float covariance, Pearson correlation, and regression use
+CPython's rounded centres and accurately rounded products. Integer and
+extreme-scale paired inputs use exact centred moments, preserving distinct
+integer values and representable results. An explicit centre uses its original
+integer or binary64 value. The outputs of `fmean` retain the existing
+Shewchuk sum followed by division.
+
+Mode counts use a hash table in expected linear time. Ties keep
+first-appearance order. Low and high medians use the shared stable sort and
+leave the input intact.
+
+`Fraction` and `Decimal` input, weighted means, grouped medians, ranked
+correlation, a named regression result, `NormalDist`, and kernel density
+estimation remain tracked by the epic.

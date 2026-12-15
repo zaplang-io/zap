@@ -1,19 +1,6 @@
-//! `statistics` module — sema facet (#980, D-0243, epic #966).
-//!
-//! The ergonomic scalar-list descriptive-statistics surface (Python
-//! `statistics`). Every function takes a numeric list — `list[float64]` OR
-//! `list[int64]` (an integer list is read element-wise and promoted to `float`
-//! at the runtime boundary) — and returns `float64`, except `multimode` /
-//! `quantiles`, which return `list[float64]`, and `linear_regression`, which
-//! returns a `(float64, float64)` tuple `(slope, intercept)`.
-//!
-//! All results are `float` (D-0243): unlike Python, `median_low`/`median_high`/
-//! `mode` return the selected element's `float` value rather than the input
-//! type — the module keeps one static return type. Empty / invalid input raises
-//! `ValueError` (the StatisticsError-equivalent — Python's `StatisticsError`
-//! subclasses `ValueError`). Built on list iteration + `math`, NOT on the
-//! numeric-array reductions (#505).
-
+//! Scalar descriptive statistics over homogeneous iterables (D-0243, #1824).
+//! Arithmetic returns float64. Selection retains the iterable's element type;
+//! linear regression retains its (slope, intercept) tuple.
 use zapc_diag::ErrorCode;
 use zapc_syntax::ast::{Arg, Expr};
 use zapc_syntax::span::Span;

@@ -1,8 +1,9 @@
 /* Finite binary64 values are integers in units of 2^-1074. The largest
  * significand in those units takes 2098 bits. With at most INT64_MAX samples,
- * the squared-moment and midpoint intermediates take fewer than 4324 bits.
+ * the three-factor regression intercept and rounding intermediates take
+ * fewer than 6490 bits.
  * Base-2^32 limbs keep rounding independent of long double and __int128. */
-enum { ZAP_STATS_LIMBS = 144, ZAP_STATS_UNIT = 1074 };
+enum { ZAP_STATS_LIMBS = 208, ZAP_STATS_UNIT = 1074 };
 typedef struct {
     uint32_t word[ZAP_STATS_LIMBS];
     unsigned len;

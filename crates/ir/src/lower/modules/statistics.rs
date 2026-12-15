@@ -1,18 +1,6 @@
-//! `statistics` module — lowering facet (#980, D-0243, epic #966).
-//!
-//! Each function lowers to a single backing `zap_stats_*` runtime call over the
-//! list handle (a `ptr`) plus an `is_float` `i64` flag (1 when the element words
-//! are `f64` bits, 0 when they are `int64` words) so one C kernel serves both a
-//! `list[float64]` and a `list[int64]`. Every kernel can raise the
-//! StatisticsError-equivalent (`ValueError`) on empty / invalid input, so the
-//! calls route through [`FnLower::throwing_call`] (via `call_ret(.., true)`) to
-//! stay catchable (the "raising runtime calls need throwing_call" rule);
-//! `multimode` can raise if its counting table cannot be allocated.
-//!
-//! `multimode` / `quantiles` return a freshly-built `list[float64]`;
-//! `linear_regression` assembles a `(slope, intercept)` tuple from two component
-//! calls (the `math.modf`/`frexp` build pattern).
-
+//! Lower statistics over the normal iteration protocol to list-based kernels.
+//! Scalar selections get an index from the kernel and use the typed list
+//! getter. All kernels route through throwing_call for catchable errors.
 use zapc_syntax::ast;
 
 use super::support::call_ret;
@@ -56,9 +44,10 @@ fn list_and_flag(lowerer: &mut FnLower, arg: &ast::Arg) -> Result<(Value, Value)
 fn lower_centre(
     lowerer: &mut FnLower,
     arg: Option<&ast::Arg>,
-) -> Result<(Value, Value), LowerError> {
+) -> Result<(Value, Value, Value), LowerError> {
+    let unused_word = lowerer.iconst(Ty::I64, 0);
     let Some(arg) = arg.filter(|arg| !matches!(arg.value, ast::Expr::None(_))) else {
-        return Ok((lowerer.iconst(Ty::I64, 0), lowerer.fconst(Ty::F64, 0.0)));
+        return Ok((unused_word, lowerer.fconst(Ty::F64, 0.0), unused_word));
     };
     let (value, ty) = lowerer.expr(&arg.value)?;
     let Some(layout) = optional_layout(lowerer.ctx, ty) else {
@@ -67,9 +56,18 @@ fn lower_centre(
                 "statistics centre must be a real number or Optional[float64]",
             ));
         }
+        if ty.is_float() {
+            return Ok((
+                lowerer.iconst(Ty::I64, 1),
+                lowerer.coerce(value, ty, Ty::F64),
+                unused_word,
+            ));
+        }
+        let kind = if ty.is_unsigned() { 3 } else { 2 };
         return Ok((
-            lowerer.iconst(Ty::I64, 1),
-            lowerer.coerce(value, ty, Ty::F64),
+            lowerer.iconst(Ty::I64, kind),
+            lowerer.fconst(Ty::F64, 0.0),
+            lowerer.coerce(value, ty, Ty::I64),
         ));
     };
 
@@ -98,7 +96,7 @@ fn lower_centre(
     lowerer.store(centre_slot, centre);
     lowerer.set_term(Term::Br(end_bb));
     lowerer.position(end_bb);
-    Ok((has_centre, lowerer.load(centre_slot, Ty::F64)))
+    Ok((has_centre, lowerer.load(centre_slot, Ty::F64), unused_word))
 }
 
 fn lower(
@@ -160,17 +158,17 @@ fn lower(
             );
             Ok(Some(lowerer.narrow_read_elem(value, elem)))
         }
-        // Spread with an optional centre: `(list, is_float, has_centre, centre)`.
+        // Spread receives the centre kind with separate float and integer lanes.
         "variance" | "pvariance" | "stdev" | "pstdev" => {
             let arg = args
                 .first()
                 .ok_or_else(|| err(format!("statistics.{method} missing its list argument")))?;
             let (v, flag) = list_and_flag(lowerer, arg)?;
-            let (has_c, centre) = lower_centre(lowerer, args.get(1))?;
+            let (has_c, centre, centre_word) = lower_centre(lowerer, args.get(1))?;
             Ok(Some(call_ret(
                 lowerer,
                 &format!("zap_stats_{method}"),
-                vec![v, flag, has_c, centre],
+                vec![v, flag, has_c, centre, centre_word],
                 Ty::F64,
                 true,
             )))

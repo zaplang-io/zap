@@ -1,14 +1,5 @@
-//! `statistics` module — runtime-symbol declarations (#980, D-0243, epic #966).
-//!
-//! The ergonomic scalar-list descriptive-statistics surface (Python
-//! `statistics`). Every kernel takes a `ZapList[T]` handle (`ptr`) plus an
-//! `is_float` `i64` flag selecting how each element word is read as a `double`
-//! (0 = int64 word, 1 = f64 bits); results are `f64`, except `multimode` /
-//! `quantiles` which return a freshly-built `list[float64]` (`ptr`). The spread
-//! functions carry an optional centre (`has_xbar`/`has_mu` + value); the
-//! two-list relationships take a per-list `is_float` flag. See the "statistics"
-//! section of `runtime/statistics.inc.c`.
-
+//! Native statistics kernel signatures. Numeric lists pass an is_float word
+//! flag; selection kernels pass a sort-kind tag and return an index or list.
 use inkwell::AddressSpace;
 
 use super::Cg;
@@ -37,7 +28,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     }
     // `multimode(list, kind) -> list[T]` (ptr).
     cg.declare_rt("zap_stats_multimode", &[p.into(), i.into()], Some(p.into()));
-    // Spread: `(list, is_float, has_centre, centre) -> f64`.
+    // Spread: `(list, is_float, centre_kind, centre_real, centre_word) -> f64`.
     for name in [
         "zap_stats_variance",
         "zap_stats_pvariance",
@@ -46,7 +37,7 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     ] {
         cg.declare_rt(
             name,
-            &[p.into(), i.into(), i.into(), f.into()],
+            &[p.into(), i.into(), i.into(), f.into(), i.into()],
             Some(f.into()),
         );
     }

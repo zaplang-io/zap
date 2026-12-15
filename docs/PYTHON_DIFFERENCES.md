@@ -325,6 +325,19 @@ Beyond the language itself, a few standard-library functions deviate from their
 closest CPython equivalent. This section is new and deliberately partial — a
 fuller stdlib-parity triage is planned, which may move or prune smaller entries.
 
+### Descriptive statistics
+
+The arithmetic functions return `float64` and accept homogeneous iterables
+of machine signed integers, `float64`, or `bool`. The selection functions
+preserve the element type. Strings iterate as `char` values. The module
+accepts Zap's historical `xs=` and `ys=` keywords as aliases. Zap validates
+every harmonic-mean input for negatives, including values after a zero.
+Variance preserves non-finite inputs as in CPython, while standard deviation
+propagates NaN and uses positive infinity for infinite spread. The regression
+result remains an unpackable two-element tuple.
+See the [statistics decision](../decisions/stdlib/1824-statistics-parity.md).
+
+
 ### `bisect` (#1867)
 
 Passing `hi=-1` selects the sequence length in Zap and in CPython's

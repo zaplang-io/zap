@@ -171,6 +171,13 @@ The dispatch thread on POSIX and the console callback on Windows share the
 runtime's subscription table and nonblocking channel delivery.
 
 The `os` and `fs` facets share lowering for metadata and directory traversal.
+The `statistics` front end checks types in the sema facet and lowers supported
+iterables through the ordinary iteration protocol. Native kernels use list
+words and the shared stable sorting helpers. The exact byte-width-independent
+arithmetic lives in [the statistics runtime](../crates/codegen/src/runtime/statistics_exact.inc.c).
+The C tests exercise native kernels and the merged `tail_numerics` fixture covers
+the compiler and exception unwinder end to end.
+
 [The system runtime fragment](../crates/codegen/src/runtime/os_fs.inc.c)
 validates length-prefixed strings before passing them to native APIs and
 snapshots OS error details into the exception object. The ordinary catch

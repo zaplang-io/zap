@@ -367,6 +367,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        path: "runtime/statistics_exact.inc.c",
+        text: include_str!("runtime/statistics_exact.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/json.inc.c",
         text: include_str!("runtime/json.inc.c"),
         in_tu: true,

@@ -16565,7 +16565,11 @@ impl<'a> FnLower<'a> {
     }
 
     /// Collect an iterable that has already been evaluated once.
-    fn lower_list_from_iterable_value(&mut self, value: Value, ty: Ty) -> Result<(Value, Ty), LowerError> {
+    fn lower_list_from_iterable_value(
+        &mut self,
+        value: Value,
+        ty: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
         self.collect_list(|lowerer, push| lowerer.iterate_value(value, ty, push))
     }
 

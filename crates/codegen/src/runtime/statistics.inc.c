@@ -1,20 +1,19 @@
-/* ===========================================================================
- * statistics — descriptive statistics over scalar lists (#980, D-0243, epic
- * #966). The ergonomic scalar-list surface Python's `statistics` provides;
- * built on plain `ZapList` iteration + libm (`sqrt`/`exp`/`log`), NOT on the
- * numeric-array reductions (#505).
- *
- * Element surface (D-0243): every function takes a `list[float64]` OR a
- * `list[int64]`. An `is_float` flag (1 = words are f64 bits, 0 = int64 words)
- * selects how each element word is read as a `double`; results are always
- * `float64` (`multimode`/`quantiles` return `list[float64]`). Empty / invalid
- * input raises `ValueError` (Python's `StatisticsError` is a `ValueError`
- * subclass; Zap's exception model is flat, so `ValueError` is the equivalent).
- * ======================================================================== */
-
-/* Raise the StatisticsError-equivalent (ValueError) with a fixed message. */
+/* Scalar descriptive statistics over materialized iterable data.
+ * Numeric lists carry an is_float flag for int64 / binary64 words.
+ * Selection uses the runtime's sort-kind tags and keeps the original words.
+ * Invalid statistical inputs raise StatisticsError, a subtype of ValueError. */
+/* Raise a catchable statistics domain error with a fixed message. */
 static void zap_stats_err(const char *m) {
     zap_panic_typed(ZAP_EXC_STATISTICS_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
+/* The exact finite result can round outside the binary64 range. */
+static double zap_stats_checked_result(double result) {
+    if (isinf(result)) {
+        const char *message = "statistics: result does not fit in float64";
+        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(message, (int64_t)strlen(message)));
+    }
+    return result;
 }
 
 /* Read the i-th element word of `l` as a double (int64 word, or f64 bits). */
@@ -40,27 +39,9 @@ static double *zap_stats_copy(ZapList *l, int64_t is_float, int64_t *n_out) {
     return buf;
 }
 
-/* Neumaier (improved Kahan) compensated summation — accurate for the internal
- * mean / sum-of-squares without the full fsum partial-set machinery. */
-static double zap_stats_neumaier(const double *a, int64_t n) {
-    double sum = 0.0;
-    double comp = 0.0; /* running compensation for lost low-order bits */
-    for (int64_t i = 0; i < n; i++) {
-        double x = a[i];
-        double t = sum + x;
-        if (fabs(sum) >= fabs(x)) {
-            comp += (sum - t) + x;
-        } else {
-            comp += (x - t) + sum;
-        }
-        sum = t;
-    }
-    return sum + comp;
-}
-
 /* Shewchuk exact summation over a double buffer (same algorithm as
  * `zap_math_fsum`): the result is the correctly-rounded sum. Used by `fmean`
- * so it is exact where the plain `mean` (Neumaier) may differ by a ULP. The
+ * so it rounds the sum before dividing (unlike `mean`). The
  * final reduction sums the non-overlapping partials from the top with the
  * half-even correction, so (like `math.fsum`, #1772) the result is correctly
  * rounded, not merely a smallest-first re-sum. A non-finite summand yields the
@@ -277,8 +258,7 @@ double zap_stats_harmonic_mean(void *lp, int64_t is_float) {
         }
         return value;
     }
-    double sum = 0.0;
-    double correction = 0.0;
+    ZapStatsInt sum = {0};
     int have_zero = 0, have_nan = 0, have_overflow = 0;
     for (int64_t i = 0; i < n; i++) {
         double x = zap_stats_at(l, i, is_float);
@@ -290,14 +270,20 @@ double zap_stats_harmonic_mean(void *lp, int64_t is_float) {
         if (x == 0.0 || !isfinite(x) || have_overflow) {
             continue;
         }
-        double term = 1.0 / x;
-        double next = sum + term;
-        if (!isfinite(next)) {
+        double reciprocal;
+        if (is_float) {
+            reciprocal = 1.0 / x;
+        } else {
+            ZapStatsInt one = zap_stats_uint(1);
+            ZapStatsInt value = zap_stats_uint((uint64_t)l->data[i]);
+            reciprocal = zap_stats_round(&one, &value, 0, 0);
+        }
+        if (!isfinite(reciprocal)) {
             have_overflow = 1;
             continue;
         }
-        correction += fabs(sum) >= fabs(term) ? (sum - next) + term : (term - next) + sum;
-        sum = next;
+        ZapStatsInt term = zap_stats_real_word(zap_f64_bits(reciprocal));
+        zap_stats_add(&sum, &term);
     }
     if (have_zero) {
         return 0.0;
@@ -305,10 +291,14 @@ double zap_stats_harmonic_mean(void *lp, int64_t is_float) {
     if (have_nan) {
         return NAN;
     }
-    if (!have_overflow && sum == 0.0) {
+    if (have_overflow) {
+        return 0.0;
+    }
+    if (!sum.len) {
         zap_stats_err("statistics.harmonic_mean(): reciprocal sum must be positive");
     }
-    return have_overflow ? 0.0 : (double)n / (sum + correction);
+    ZapStatsInt count = zap_stats_uint((uint64_t)n);
+    return zap_stats_checked_result(zap_stats_round(&count, &sum, ZAP_STATS_UNIT, 0));
 }
 
 /* --- order statistics ----------------------------------------------------- */
@@ -470,14 +460,24 @@ void *zap_stats_multimode(void *lp, int64_t kind) {
 /* Exact squared deviations in units of 2^-2148. With an inferred centre
  * the numerator is n*sum(x*x) - sum(x)^2 and the divisor includes n.
  * With an explicit centre it is sum(x*x) - 2*c*sum(x) + n*c*c. */
-static double zap_stats_spread(ZapList *l, int64_t is_float, int64_t has_c, double c,
+enum { ZAP_STATS_NO_CENTRE, ZAP_STATS_FLOAT_CENTRE,
+       ZAP_STATS_SIGNED_CENTRE, ZAP_STATS_UNSIGNED_CENTRE };
+
+static double zap_stats_spread(ZapList *l, int64_t is_float, int64_t centre_kind,
+                               double real_centre, uint64_t centre_word,
                                int sample, int take_root, const char *empty) {
     int64_t n = l->len;
     if (n <= sample) {
         zap_stats_err(empty);
     }
     ZapStatsMoments moments = zap_stats_moments(l, is_float, 1);
-    if (has_c && (!isfinite(c) || !isfinite(moments.special))) {
+    if (centre_kind && (!isfinite(real_centre) || !isfinite(moments.special))) {
+        double c = real_centre;
+        if (centre_kind == ZAP_STATS_SIGNED_CENTRE) {
+            c = (double)(int64_t)centre_word;
+        } else if (centre_kind == ZAP_STATS_UNSIGNED_CENTRE) {
+            c = (double)centre_word;
+        }
         double total = 0.0;
         for (int64_t i = 0; i < n; i++) {
             double d = zap_stats_at(l, i, is_float) - c;
@@ -491,8 +491,16 @@ static double zap_stats_spread(ZapList *l, int64_t is_float, int64_t has_c, doub
     ZapStatsInt count = zap_stats_uint((uint64_t)n);
     ZapStatsInt denominator = zap_stats_uint((uint64_t)(n - sample));
     ZapStatsInt numerator = moments.squares;
-    if (has_c) {
-        ZapStatsInt centre = zap_stats_real_word(zap_f64_bits(c));
+    if (centre_kind) {
+        ZapStatsInt centre;
+        if (centre_kind == ZAP_STATS_SIGNED_CENTRE) {
+            centre = zap_stats_integer_word((int64_t)centre_word);
+        } else if (centre_kind == ZAP_STATS_UNSIGNED_CENTRE) {
+            ZapStatsInt value = zap_stats_uint(centre_word);
+            centre = zap_stats_shift(&value, ZAP_STATS_UNIT);
+        } else {
+            centre = zap_stats_real_word(zap_f64_bits(real_centre));
+        }
         ZapStatsInt cross = zap_stats_mul(&centre, &moments.sum);
         cross.sign = -cross.sign;
         zap_stats_add(&numerator, &cross);
@@ -507,31 +515,31 @@ static double zap_stats_spread(ZapList *l, int64_t is_float, int64_t has_c, doub
         zap_stats_add(&numerator, &square);
         denominator = zap_stats_mul(&count, &denominator);
     }
-    double result = zap_stats_round(&numerator, &denominator, -2 * ZAP_STATS_UNIT, take_root);
-    if (isinf(result)) {
-        const char *message = "statistics: result does not fit in float64";
-        zap_panic_typed(ZAP_EXC_OVERFLOW_ERROR, zap_str_new(message, (int64_t)strlen(message)));
-    }
-    return result;
+    return zap_stats_checked_result(
+        zap_stats_round(&numerator, &denominator, -2 * ZAP_STATS_UNIT, take_root));
 }
 
-double zap_stats_variance(void *lp, int64_t is_float, int64_t has_xbar, double xbar) {
-    return zap_stats_spread(lp, is_float, has_xbar, xbar, 1, 0,
+double zap_stats_variance(void *lp, int64_t is_float, int64_t centre_kind, double xbar,
+                            uint64_t centre_word) {
+    return zap_stats_spread(lp, is_float, centre_kind, xbar, centre_word, 1, 0,
                            "statistics.variance(): at least two data points required");
 }
 
-double zap_stats_pvariance(void *lp, int64_t is_float, int64_t has_mu, double mu) {
-    return zap_stats_spread(lp, is_float, has_mu, mu, 0, 0,
+double zap_stats_pvariance(void *lp, int64_t is_float, int64_t centre_kind, double mu,
+                            uint64_t centre_word) {
+    return zap_stats_spread(lp, is_float, centre_kind, mu, centre_word, 0, 0,
                            "statistics.pvariance(): no data points");
 }
 
-double zap_stats_stdev(void *lp, int64_t is_float, int64_t has_xbar, double xbar) {
-    return zap_stats_spread(lp, is_float, has_xbar, xbar, 1, 1,
+double zap_stats_stdev(void *lp, int64_t is_float, int64_t centre_kind, double xbar,
+                            uint64_t centre_word) {
+    return zap_stats_spread(lp, is_float, centre_kind, xbar, centre_word, 1, 1,
                            "statistics.stdev(): at least two data points required");
 }
 
-double zap_stats_pstdev(void *lp, int64_t is_float, int64_t has_mu, double mu) {
-    return zap_stats_spread(lp, is_float, has_mu, mu, 0, 1,
+double zap_stats_pstdev(void *lp, int64_t is_float, int64_t centre_kind, double mu,
+                            uint64_t centre_word) {
+    return zap_stats_spread(lp, is_float, centre_kind, mu, centre_word, 0, 1,
                            "statistics.pstdev(): no data points");
 }
 
@@ -539,7 +547,7 @@ double zap_stats_pstdev(void *lp, int64_t is_float, int64_t has_mu, double mu) {
 
 /* quantiles(xs, n, method): the n-1 cut points dividing the sorted data into n
  * equal groups. `method` is "exclusive" (default) or "inclusive" (CPython's two
- * methods). Needs >= 2 points and n >= 1; an unknown method raises. Returns a
+ * methods). Needs >= 1 point and n >= 1; an unknown method raises. Returns a
  * `list[float64]` of length n-1 (empty when n == 1). */
 void *zap_stats_quantiles(void *lp, int64_t is_float, int64_t nq, void *method_sp) {
     ZapList *l = (ZapList *)lp;
@@ -599,202 +607,204 @@ void *zap_stats_quantiles(void *lp, int64_t is_float, int64_t nq, void *method_s
     return out;
 }
 
-/* --- relationships (two lists) -------------------------------------------- */
+/* --- relationships -------------------------------------------------------- */
 
-/* Shared setup for covariance/correlation/linear_regression: validate equal,
- * >= 2 lengths and materialize both lists. Caller frees *bx and *by. */
-static int64_t zap_stats_pair(ZapList *x, int64_t fx, ZapList *y, int64_t fy,
-                              const char *who, double **bx, double **by) {
+typedef struct {
+    ZapStatsInt xx, yy, xy;
+    ZapStatsInt sx, sy;
+    double xbar, ybar;
+    int exact_centre, nonfinite;
+} ZapStatsPair;
+
+static void zap_stats_check_pair(const ZapList *x, const ZapList *y,
+                                 const char *mismatch, const char *too_short) {
     if (x->len != y->len) {
-        if (strcmp(who, "covariance") == 0) {
-            zap_stats_err("statistics.covariance(): both inputs must be the same length");
-        } else if (strcmp(who, "correlation") == 0) {
-            zap_stats_err("statistics.correlation(): both inputs must be the same length");
-        } else {
-            zap_stats_err("statistics.linear_regression(): both inputs must be the same length");
-        }
+        zap_stats_err(mismatch);
     }
     if (x->len < 2) {
-        if (strcmp(who, "covariance") == 0) {
-            zap_stats_err("statistics.covariance(): at least two data points required");
-        } else if (strcmp(who, "correlation") == 0) {
-            zap_stats_err("statistics.correlation(): at least two data points required");
+        zap_stats_err(too_short);
+    }
+}
+
+/* For ordinary binary64 samples use CPython's rounded fsum centre and
+ * rounded deviations, then round each dot product once. For integer input
+ * or extreme-scale floats use exact raw moments, so distinct integers
+ * stay distinct and neither squaring nor centring loses a finite result. */
+static ZapStatsPair zap_stats_pair_moments(ZapList *x, int64_t fx,
+                                         ZapList *y, int64_t fy, int proportional) {
+    ZapStatsPair pair = {0};
+    pair.exact_centre = !fx || !fy;
+    int constant_x = 1, constant_y = 1;
+    for (int64_t i = 0; i < x->len; i++) {
+        double a = zap_stats_at(x, i, fx);
+        double b = zap_stats_at(y, i, fy);
+        constant_x &= a == zap_stats_at(x, 0, fx);
+        constant_y &= b == zap_stats_at(y, 0, fy);
+        if (!isfinite(a) || !isfinite(b)) {
+            pair.nonfinite = 1;
+            return pair;
+        }
+        if (fabs(a) > 0x1p450 || fabs(b) > 0x1p450 ||
+            (a != 0.0 && fabs(a) < 0x1p-450) || (b != 0.0 && fabs(b) < 0x1p-450)) {
+            pair.exact_centre = 1;
+        }
+    }
+
+    if (!proportional && (constant_x || constant_y)) {
+        pair.exact_centre = 1;
+    }
+    ZapStatsInt count = zap_stats_uint((uint64_t)x->len);
+    if (!proportional && !pair.exact_centre) {
+        int64_t n;
+        double *bx = zap_stats_copy(x, fx, &n);
+        pair.xbar = zap_stats_fsum(bx, n) / (double)n;
+        free(bx);
+        double *by = zap_stats_copy(y, fy, &n);
+        pair.ybar = zap_stats_fsum(by, n) / (double)n;
+        free(by);
+    }
+    for (int64_t i = 0; i < x->len; i++) {
+        ZapStatsInt a, b;
+        if (pair.exact_centre) {
+            a = fx ? zap_stats_real_word(x->data[i]) : zap_stats_integer_word(x->data[i]);
+            b = fy ? zap_stats_real_word(y->data[i]) : zap_stats_integer_word(y->data[i]);
+            if (!proportional) {
+                zap_stats_add(&pair.sx, &a);
+                zap_stats_add(&pair.sy, &b);
+            }
         } else {
-            zap_stats_err("statistics.linear_regression(): at least two data points required");
+            a = zap_stats_real_word(zap_f64_bits(zap_stats_at(x, i, fx) - pair.xbar));
+            b = zap_stats_real_word(zap_f64_bits(zap_stats_at(y, i, fy) - pair.ybar));
+        }
+        ZapStatsInt xx = zap_stats_mul(&a, &a);
+        ZapStatsInt yy = zap_stats_mul(&b, &b);
+        ZapStatsInt xy = zap_stats_mul(&a, &b);
+        zap_stats_add(&pair.xx, &xx);
+        zap_stats_add(&pair.yy, &yy);
+        zap_stats_add(&pair.xy, &xy);
+    }
+    if (pair.exact_centre && !proportional) {
+        ZapStatsInt *sums[] = {&pair.xx, &pair.yy, &pair.xy};
+        const ZapStatsInt *left[] = {&pair.sx, &pair.sy, &pair.sx};
+        const ZapStatsInt *right[] = {&pair.sx, &pair.sy, &pair.sy};
+        for (unsigned i = 0; i < 3; i++) {
+            *sums[i] = zap_stats_mul(&count, sums[i]);
+            ZapStatsInt offset = zap_stats_mul(left[i], right[i]);
+            offset.sign = -offset.sign;
+            zap_stats_add(sums[i], &offset);
         }
     }
-    int64_t n;
-    *bx = zap_stats_copy(x, fx, &n);
-    int64_t n2;
-    *by = zap_stats_copy(y, fy, &n2);
-    return n;
+    return pair;
 }
 
-/* covariance(xs, ys): sample covariance, sum((xi-xbar)(yi-ybar)) / (n-1). */
 double zap_stats_covariance(void *xp, int64_t fx, void *yp, int64_t fy) {
-    ZapList *x = (ZapList *)xp;
-    ZapList *y = (ZapList *)yp;
-    double *bx;
-    double *by;
-    int64_t n = zap_stats_pair(x, fx, y, fy, "covariance", &bx, &by);
-    double xbar = zap_stats_neumaier(bx, n) / (double)n;
-    double ybar = zap_stats_neumaier(by, n) / (double)n;
-    double *prod = (double *)malloc((size_t)n * sizeof(double));
-    if (prod == NULL) {
-        free(bx);
-        free(by);
-        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
-                        zap_str_new("statistics: out of memory", 26));
+    ZapList *x = xp;
+    ZapList *y = yp;
+    zap_stats_check_pair(x, y, "statistics.covariance(): both inputs must be the same length",
+                         "statistics.covariance(): at least two data points required");
+    ZapStatsPair pair = zap_stats_pair_moments(x, fx, y, fy, 0);
+    if (pair.nonfinite) {
+        return NAN;
     }
-    for (int64_t i = 0; i < n; i++) {
-        prod[i] = (bx[i] - xbar) * (by[i] - ybar);
+    ZapStatsInt divisor = zap_stats_uint((uint64_t)(x->len - 1));
+    if (pair.exact_centre) {
+        ZapStatsInt count = zap_stats_uint((uint64_t)x->len);
+        divisor = zap_stats_mul(&divisor, &count);
+        return zap_stats_round(&pair.xy, &divisor, -2 * ZAP_STATS_UNIT, 0);
     }
-    double sxy = zap_stats_neumaier(prod, n);
-    free(bx);
-    free(by);
-    free(prod);
-    return sxy / (double)(n - 1);
+    ZapStatsInt one = zap_stats_uint(1);
+    return zap_stats_round(&pair.xy, &one, -2 * ZAP_STATS_UNIT, 0) / (double)(x->len - 1);
 }
 
-/* Pearson's coefficient is invariant under positive rescaling of either
- * input. Powers of two avoid changing normal significands. */
-static void zap_stats_normalize(double *values, int64_t n) {
-    double largest = 0.0;
-    for (int64_t i = 0; i < n; i++) {
-        if (!isfinite(values[i])) {
-            return;
-        }
-        largest = fmax(largest, fabs(values[i]));
+/* Correct the square root's residual without rounding the product twice.
+ * Power-of-two scaling also keeps the product in range on all hosts. */
+static double zap_stats_sqrtprod(double a, double b) {
+    int ax, bx;
+    double am = frexp(a, &ax);
+    double bm = frexp(b, &bx);
+    int exponent = ax + bx;
+    if (exponent % 2 != 0) {
+        am *= 2.0;
+        exponent--;
     }
-    if (largest == 0.0) {
-        return;
-    }
-    int exponent;
-    frexp(largest, &exponent);
-    for (int64_t i = 0; i < n; i++) {
-        values[i] = scalbn(values[i], -exponent);
-    }
+    double root = sqrt(am * bm);
+    double error = fma(am, bm, -(root * root)) - fma(root, root, -(root * root));
+    return scalbn(root + error / (2.0 * root), exponent / 2);
 }
 
-/* correlation(xs, ys): Pearson's correlation coefficient in [-1, 1]. A constant
- * input (zero variance) raises, as in Python. */
 double zap_stats_correlation(void *xp, int64_t fx, void *yp, int64_t fy) {
-    ZapList *x = (ZapList *)xp;
-    ZapList *y = (ZapList *)yp;
-    double *bx;
-    double *by;
-    int64_t n = zap_stats_pair(x, fx, y, fy, "correlation", &bx, &by);
-    zap_stats_normalize(bx, n);
-    zap_stats_normalize(by, n);
-    double xbar = zap_stats_neumaier(bx, n) / (double)n;
-    double ybar = zap_stats_neumaier(by, n) / (double)n;
-    double *pxy = (double *)malloc((size_t)n * sizeof(double));
-    double *pxx = (double *)malloc((size_t)n * sizeof(double));
-    double *pyy = (double *)malloc((size_t)n * sizeof(double));
-    if (pxy == NULL || pxx == NULL || pyy == NULL) {
-        free(bx);
-        free(by);
-        free(pxy);
-        free(pxx);
-        free(pyy);
-        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
-                        zap_str_new("statistics: out of memory", 26));
+    ZapList *x = xp;
+    ZapList *y = yp;
+    zap_stats_check_pair(x, y, "statistics.correlation(): both inputs must be the same length",
+                         "statistics.correlation(): at least two data points required");
+    ZapStatsPair pair = zap_stats_pair_moments(x, fx, y, fy, 0);
+    if (pair.nonfinite) {
+        return NAN;
     }
-    for (int64_t i = 0; i < n; i++) {
-        double dx = bx[i] - xbar;
-        double dy = by[i] - ybar;
-        pxy[i] = dx * dy;
-        pxx[i] = dx * dx;
-        pyy[i] = dy * dy;
-    }
-    double sxy = zap_stats_neumaier(pxy, n);
-    double sxx = zap_stats_neumaier(pxx, n);
-    double syy = zap_stats_neumaier(pyy, n);
-    free(bx);
-    free(by);
-    free(pxy);
-    free(pxx);
-    free(pyy);
-    double denom = sqrt(sxx * syy);
-    if (denom == 0.0) {
+    if (!pair.xx.len || !pair.yy.len) {
         zap_stats_err("statistics.correlation(): at least one of the inputs is constant");
     }
-    double r = sxy / denom;
-    if (r > 1.0) {
-        r = 1.0;
-    } else if (r < -1.0) {
-        r = -1.0;
+    int x_scale = ZAP_STATS_UNIT, y_scale = ZAP_STATS_UNIT;
+    if (pair.exact_centre) {
+        x_scale = zap_stats_bits(&pair.xx) / 2;
+        y_scale = zap_stats_bits(&pair.yy) / 2;
     }
-    return r;
+    ZapStatsInt one = zap_stats_uint(1);
+    double sxx = zap_stats_round(&pair.xx, &one, -2 * x_scale, 0);
+    double syy = zap_stats_round(&pair.yy, &one, -2 * y_scale, 0);
+    double sxy = zap_stats_round(&pair.xy, &one, -x_scale - y_scale, 0);
+    double r = sxy / zap_stats_sqrtprod(sxx, syy);
+    return r > 1.0 ? 1.0 : r < -1.0 ? -1.0 : r;
 }
 
-/* Compute the least-squares line y = slope*x + intercept. With `proportional`
- * the line passes through the origin (intercept 0, slope = sum(xy)/sum(xx)).
- * A vertical / constant-x fit (zero denominator) raises. */
+/* Compute the least-squares line y = slope*x + intercept. */
 static void zap_stats_linreg(ZapList *x, int64_t fx, ZapList *y, int64_t fy,
-                             int64_t proportional, double *slope_out,
-                             double *intercept_out) {
-    double *bx;
-    double *by;
-    int64_t n = zap_stats_pair(x, fx, y, fy, "linear_regression", &bx, &by);
-    double sxy;
-    double sxx;
-    double xbar = 0.0;
-    double ybar = 0.0;
-    double *pxy = (double *)malloc((size_t)n * sizeof(double));
-    double *pxx = (double *)malloc((size_t)n * sizeof(double));
-    if (pxy == NULL || pxx == NULL) {
-        free(bx);
-        free(by);
-        free(pxy);
-        free(pxx);
-        zap_panic_typed(ZAP_EXC_RUNTIME_ERROR,
-                        zap_str_new("statistics: out of memory", 26));
+                             int64_t proportional, double *slope, double *intercept) {
+    zap_stats_check_pair(x, y, "statistics.linear_regression(): both inputs must be the same length",
+                         "statistics.linear_regression(): at least two data points required");
+    ZapStatsPair pair = zap_stats_pair_moments(x, fx, y, fy, proportional != 0);
+    if (pair.nonfinite) {
+        *slope = NAN;
+        *intercept = proportional ? 0.0 : NAN;
+        return;
     }
-    if (proportional) {
-        for (int64_t i = 0; i < n; i++) {
-            pxy[i] = bx[i] * by[i];
-            pxx[i] = bx[i] * bx[i];
-        }
-    } else {
-        xbar = zap_stats_neumaier(bx, n) / (double)n;
-        ybar = zap_stats_neumaier(by, n) / (double)n;
-        for (int64_t i = 0; i < n; i++) {
-            double dx = bx[i] - xbar;
-            pxy[i] = dx * (by[i] - ybar);
-            pxx[i] = dx * dx;
-        }
-    }
-    sxy = zap_stats_neumaier(pxy, n);
-    sxx = zap_stats_neumaier(pxx, n);
-    free(bx);
-    free(by);
-    free(pxy);
-    free(pxx);
-    if (sxx == 0.0) {
+    if (!pair.xx.len) {
         zap_stats_err("statistics.linear_regression(): x is constant");
     }
-    double slope = sxy / sxx;
-    *slope_out = slope;
-    *intercept_out = proportional ? 0.0 : (ybar - slope * xbar);
+    if (pair.exact_centre) {
+        *slope = zap_stats_round(&pair.xy, &pair.xx, 0, 0);
+        if (proportional) {
+            *intercept = 0.0;
+        } else {
+            ZapStatsInt numerator = zap_stats_mul(&pair.sy, &pair.xx);
+            ZapStatsInt product = zap_stats_mul(&pair.xy, &pair.sx);
+            product.sign = -product.sign;
+            zap_stats_add(&numerator, &product);
+            ZapStatsInt count = zap_stats_uint((uint64_t)x->len);
+            ZapStatsInt denominator = zap_stats_mul(&pair.xx, &count);
+            *intercept = zap_stats_round(&numerator, &denominator, -ZAP_STATS_UNIT, 0);
+        }
+    } else {
+        ZapStatsInt one = zap_stats_uint(1);
+        double xy = zap_stats_round(&pair.xy, &one, -2 * ZAP_STATS_UNIT, 0);
+        double xx = zap_stats_round(&pair.xx, &one, -2 * ZAP_STATS_UNIT, 0);
+        *slope = xy / xx;
+        /* CPython rounds both the multiplication and subtraction. */
+        volatile double fitted_mean = *slope * pair.xbar;
+        *intercept = proportional ? 0.0 : pair.ybar - fitted_mean;
+    }
 }
 
-/* linear_regression slope / intercept — two entry points assembled into the
- * (slope, intercept) tuple in lowering (the modf/frexp build pattern). Each
- * recomputes the fit; acceptable for the scalar-list sizes this targets. */
 double zap_stats_linreg_slope(void *xp, int64_t fx, void *yp, int64_t fy,
                               int64_t proportional) {
-    double slope;
-    double intercept;
-    zap_stats_linreg((ZapList *)xp, fx, (ZapList *)yp, fy, proportional, &slope,
-                     &intercept);
+    double slope, intercept;
+    zap_stats_linreg(xp, fx, yp, fy, proportional, &slope, &intercept);
     return slope;
 }
+
 double zap_stats_linreg_intercept(void *xp, int64_t fx, void *yp, int64_t fy,
                                   int64_t proportional) {
-    double slope;
-    double intercept;
-    zap_stats_linreg((ZapList *)xp, fx, (ZapList *)yp, fy, proportional, &slope,
-                     &intercept);
+    double slope, intercept;
+    zap_stats_linreg(xp, fx, yp, fy, proportional, &slope, &intercept);
     return intercept;
 }
