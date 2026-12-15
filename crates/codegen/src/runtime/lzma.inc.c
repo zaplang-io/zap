@@ -67,7 +67,15 @@ void *zap_lzma_decompress(void *data_) {
             return r;
         }
         free(out);
-        if (rc == LZMA_BUF_ERROR && cap < (SIZE_MAX / 2)) {
+        /* LZMA_BUF_ERROR is ambiguous: it means EITHER the output buffer was too
+         * small OR the input is truncated/corrupt. Only grow-and-retry when the
+         * output buffer was actually filled to the brim (out_pos == cap), which
+         * is the genuine "need more room" signal; otherwise the decoder stopped
+         * early on malformed input and growing the buffer would loop until malloc
+         * fails (a spurious MemoryError on corrupt data). A truncated stream that
+         * happens to fill exactly `cap` costs at most one extra grow before
+         * out_pos < cap settles it. */
+        if (rc == LZMA_BUF_ERROR && out_pos == cap && cap < (SIZE_MAX / 2)) {
             cap *= 2;
             continue;
         }
