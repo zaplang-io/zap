@@ -5554,12 +5554,14 @@ struct CounterMap[K]:
         return self.counts.keys()
 
     # most_common(n) — the (key, count) pairs ordered by count DESCENDING; `n`
-    # omitted (or < 0) returns all. The ordering among EQUAL counts is
+    # omitted returns all, and n <= 0 returns none. The ordering among EQUAL counts is
     # unspecified (D-0235). Sorted with a manual insertion sort by count so no
     # Ord capability is required of `K` (keys are only hashed/compared for
     # equality by the dict, never ordered).
-    def most_common(self, int64 n = 0 - 1) -> list[(K, int64)]:
+    def most_common(self, int64 n = 9223372036854775807) -> list[(K, int64)]:
         list[(K, int64)] pairs = []
+        if n <= 0:
+            return pairs
         for k, v in self.counts.items():
             pairs.append((k, v))
         int64 i = 1
@@ -5571,7 +5573,7 @@ struct CounterMap[K]:
                 j = j - 1
             pairs[j + 1] = cur
             i = i + 1
-        if n < 0:
+        if n >= len(pairs):
             return pairs
         list[(K, int64)] out = []
         int64 taken = 0
@@ -5595,30 +5597,24 @@ struct CounterMap[K]:
     def __add__(self, CounterMap[K] other) -> CounterMap[K]:
         dict[K, int64] d = {}
         for k, v in self.counts.items():
-            if v > 0:
-                d[k] = v
+            int64 count = v + other.counts.get(k, 0)
+            if count > 0:
+                d[k] = count
         for k, v in other.counts.items():
-            int64 sum = d.get(k, 0) + v
-            if sum > 0:
-                d[k] = sum
-            else:
-                if k in d:
-                    del d[k]
+            if v > 0 and not (k in self.counts):
+                d[k] = v
         return CounterMap(counts=d)
 
     # self - other — subtract counts, keeping only strictly-positive results.
     def __sub__(self, CounterMap[K] other) -> CounterMap[K]:
         dict[K, int64] d = {}
         for k, v in self.counts.items():
-            if v > 0:
-                d[k] = v
+            int64 count = v - other.counts.get(k, 0)
+            if count > 0:
+                d[k] = count
         for k, v in other.counts.items():
-            int64 diff = d.get(k, 0) - v
-            if diff > 0:
-                d[k] = diff
-            else:
-                if k in d:
-                    del d[k]
+            if v < 0 and not (k in self.counts):
+                d[k] = 0 - v
         return CounterMap(counts=d)
 
 # Build a Counter from an iterable (the `collections.Counter(items)` surface) or

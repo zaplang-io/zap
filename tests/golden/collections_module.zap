@@ -91,3 +91,32 @@ def main():
     print("od_del", len(od), od.keys()[0], od.keys()[1])
     print("od_get", od.get("missing", 0 - 1), od.get("one", 0))
     print("od_in", "two" in od, "three" in od)
+
+    # A signed count survives until the operation has combined both operands.
+    collections.Counter[str] left = collections.Counter()
+    collections.Counter[str] right = collections.Counter()
+    left["a"] = -2
+    left["unchanged"] = 4
+    left["negative"] = -5
+    left["zero"] = 0
+    right["a"] = 5
+    right["b"] = 3
+    right["c"] = -7
+    right["negative"] = 2
+    auto signed_sum = left + right
+    assert signed_sum["a"] == 3
+    assert signed_sum["b"] == 3
+    assert signed_sum["unchanged"] == 4
+    assert len(signed_sum) == 3
+    right["a"] = -5
+    auto signed_diff = left - right
+    assert signed_diff["a"] == 3
+    assert signed_diff["c"] == 7
+    assert signed_diff["unchanged"] == 4
+    assert len(signed_diff) == 3
+    assert left["a"] == -2
+    assert right["a"] == -5
+    assert len(left.most_common(-1)) == 0
+    assert len(left.most_common(0)) == 0
+    assert len(left.most_common()) == 4
+    assert len(left.most_common(100)) == 4
