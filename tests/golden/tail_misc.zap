@@ -193,8 +193,41 @@ def c5_parse():
         except ValueError:
             pass
 
+def c5_truth_and_hash():
+    auto zero = fractions.Fraction(0, -3)
+    auto half = fractions.Fraction(1, 2)
+    auto large = fractions.Fraction("-18446744073709551617/3")
+    auto equivalent = fractions.Fraction("-36893488147419103234/6")
+    assert not bool(zero)
+    assert not zero
+    assert bool(half) and bool(large)
+    assert not (zero and half)
+    assert zero or large
+    assert (1 if zero else 2) == 2
+    if zero:
+        assert False
+    while zero:
+        assert False
+    if large:
+        assert True
+    else:
+        assert False
+    auto same_half = fractions.Fraction(-2, -4)
+    assert half.__hash__() == same_half.__hash__()
+    assert large.__hash__() == equivalent.__hash__()
+    assert zero.__hash__() == fractions.Fraction(0).__hash__()
+    set[Fraction] keys = {half, same_half, large, equivalent, zero}
+    assert len(keys) == 3
+    assert fractions.Fraction("2/4") in keys
+    assert fractions.Fraction(3, 4) not in keys
+    dict[Fraction, int64] values = {large: 1, half: 2, zero: 3}
+    values[equivalent] = 4
+    assert len(values) == 3
+    assert values[large] == 4 and values[same_half] == 2 and values[fractions.Fraction(0)] == 3
+
 def c5_main():
     c5_parse()
+    c5_truth_and_hash()
     # --- auto-reduction to lowest terms ---
     print("reduce", str(fractions.Fraction(2, 4)), str(fractions.Fraction(100, 25)))
 

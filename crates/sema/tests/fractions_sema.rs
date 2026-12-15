@@ -233,3 +233,10 @@ fn only_the_module_can_construct_a_fraction() {
     }
     ok("struct Fraction:\n    int64 den\n\ndef f():\n    auto q = Fraction(1)\n    q.den = 0\n");
 }
+
+#[test]
+fn fraction_supports_truthiness_and_typed_keys() {
+    ok(&format!(
+        "{IMP}def f(Fraction q) -> bool:\n    set[Fraction] keys = {{q}}\n    dict[Fraction, int64] d = {{q: 1}}\n    return bool(q) and q in keys and d[q] == 1\n"
+    ));
+}

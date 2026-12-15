@@ -33,7 +33,15 @@ fn fraction_sid(lowerer: &FnLower) -> Result<u32, LowerError> {
         .ids
         .get("Fraction")
         .copied()
+        .filter(|id| lowerer.ctx.prelude_ids.contains(id))
         .ok_or_else(|| err("Fraction struct unavailable (built-in prelude missing)"))
+}
+
+impl FnLower<'_> {
+    pub(crate) fn fraction_receiver(&self, ty: Ty) -> Option<u32> {
+        let sid = fraction_sid(self).ok()?;
+        (ty == Ty::Struct(sid)).then_some(sid)
+    }
 }
 
 fn lower(

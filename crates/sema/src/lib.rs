@@ -15131,6 +15131,7 @@ impl Checker {
                             Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
                         ) && !at.is_numeric()
                             && !self.is_decimal(&at)
+                            && !self.is_fraction(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,

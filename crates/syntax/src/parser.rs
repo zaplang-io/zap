@@ -2331,6 +2331,13 @@ struct Fraction:
         # is value equality.
         return self.num == other.num and self.den == other.den
 
+    def __bool__(self) -> bool:
+        return self.num != bigint(0)
+
+    def __hash__(self) -> int64:
+        # Canonical components give every equal Fraction the same text and hash.
+        return self.__str__().__hash__()
+
     def numerator(self) -> bigint:
         return self.num
 

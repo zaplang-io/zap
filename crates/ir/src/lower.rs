@@ -13467,8 +13467,8 @@ impl<'a> FnLower<'a> {
                     return Err(err("bool() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
-                    return self.call_dunder(sid, "__bool__", vec![(v, vt)]);
+                if self.decimal_receiver(vt).is_some() || self.fraction_receiver(vt).is_some() {
+                    return Ok((self.truthy(v, vt), Ty::I1));
                 }
                 return Ok((self.value_to_bool(v, vt)?, Ty::I1));
             }
