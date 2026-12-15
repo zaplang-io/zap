@@ -28,6 +28,11 @@
    type checking. except gzip.BadGzipFile: uses the qualified exception type.
    See decisions/stdlib/2091-gzip-parity.md.
 
+   Statistics (#1824) uses ordinary calls and keyword binding, for example
+   statistics.mean(data=range(1, 6)) and statistics.variance(data, xbar=None).
+   except statistics.StatisticsError: uses the qualified exception rule.
+   See decisions/stdlib/1824-statistics-parity.md.
+
    Logging (#1897) uses qualified calls and ordinary method calls.
    logging.basicConfig(level=logging.INFO) binds keyword-only configuration.
    logger.info("connected to %s", host) uses the existing argument list,
@@ -1015,7 +1020,15 @@ atom          ::= literal
                      `Decimal.from_float(f=expr)`. `Decimal` is the bare
                      annotation. `quantize(exp=expr, rounding=expr)` takes
                      Python's keyword names. The ordinary arithmetic operators
-                     permit exact promotion from integers to Decimal. *)
+                     permit exact promotion from integers to Decimal. Decimal numeric format specs
+                     accept `f F e E g G n %` and a comma for grouping.
+                     The grammar has no underscore grouping flag. *)
+                  (* Exact Fraction uses the same ordinary call productions
+                     (#1838). Use fractions.Fraction(numerator, denominator),
+                     including keyword forms and omitted values, or the
+                     explicit from_float(f) and from_decimal(dec) conversions.
+                     Fraction is the bare annotation. Numeric format specs
+                     on Fraction accept f F %, with comma grouping. *)
                   (* `getattr(p, "f")` / `setattr(p, "f", v)` / `hasattr(p, "f")`
                      with a compile-time-CONSTANT string-literal name on a plain
                      (non-`@reflect`) struct (plain calls, no new grammar —

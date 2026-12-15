@@ -21,7 +21,7 @@ fn is_bisect_comparable(checker: &Checker, ty: &Ty) -> bool {
             .all(|field| is_bisect_comparable(checker, field)),
         Ty::Named(name) => {
             checker.enums.get(name).is_some_and(|en| !en.is_sum)
-                || checker.forward_dunder_ret(ty, "__cmp__", ty) == Some(Ty::Int64)
+                || checker.has_same_type_order(ty)
                 || checker.bound_dunder_sig(ty, ty, "__cmp__").is_some()
         }
         _ => checker.primitive_satisfies_capability(ty, "Comparable"),

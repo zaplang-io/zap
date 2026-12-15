@@ -5,13 +5,22 @@
 
 use zapc_syntax::ast;
 
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower {
     name: "decimal",
     lower,
+};
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "decimal",
+    lower: |lowerer, name| {
+        zapc_syntax::seam_sigs::DECIMAL_ROUNDING_MODES
+            .contains(&name)
+            .then(|| (lowerer.strconst(name), Ty::Ptr))
+    },
 };
 
 /// The id of the prelude `Decimal` struct (injected when a program names the
@@ -79,6 +88,19 @@ fn lower(
     method: &str,
     args: &[ast::Arg],
 ) -> Result<Option<(Value, Ty)>, LowerError> {
+    if method == "_eval" {
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, expected) in
+            args.iter()
+                .zip([Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::Ptr, Ty::I64, Ty::Ptr])
+        {
+            let (value, actual) = lowerer.expr(&arg.value)?;
+            values.push(lowerer.coerce(value, actual, expected));
+        }
+        let dest = lowerer.new_value(Ty::Ptr);
+        lowerer.throwing_call(Some(dest), "zap_decimal_eval", values);
+        return Ok(Some((dest, Ty::Ptr)));
+    }
     if !matches!(method, "Decimal" | "from_float") {
         return Ok(None);
     }

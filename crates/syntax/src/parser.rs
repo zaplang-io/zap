@@ -1736,57 +1736,78 @@ struct Decompress:
         )
 
 # Decimal — exact base-10 arithmetic (#981, #981, epic #966). A reference
-# struct over the arbitrary-precision `bigint`: value = coeff * 10**exp, the sign
-# carried by `coeff`. Built by the `decimal` module (`decimal.Decimal(str|int)` /
-# `decimal.from_float`), never lossily from a float literal. `+ - *` are exact;
-# `/` (`__truediv__` / `.div`) rounds to a per-call precision; rounding modes are
-# string tags (\"ROUND_HALF_EVEN\" default, the full GDAS set). No Inf/NaN, no
-# signed zero (documented divergences). Pure prelude Zap — no runtime C.
+# struct over an arbitrary-precision coefficient with a base-10 exponent.
+# Nonzero finite values carry their sign in the coefficient. Special values
+# and zero carry a separate sign. Finite +, - and * are exact.
 struct Decimal:
     bigint coeff
     int64 exp
+    str special = \"\"
+    bool negative = False
 
     def __add__(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"add\", other)
         int64 te = self.exp
         if other.exp < te:
             te = other.exp
         bigint a = __dec_at(self, te)
         bigint b = __dec_at(other, te)
-        return Decimal(coeff=a + b, exp=te)
+        return __dec_make(a + b, te, self.is_zero() and other.is_zero() and self.negative and other.negative)
 
     def __sub__(self, Decimal other) -> Decimal:
-        return self.__add__(other.__neg__())
+        if not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"subtract\", other)
+        return self.__add__(other.copy_negate())
 
     def __neg__(self) -> Decimal:
-        return Decimal(coeff=bigint(0) - self.coeff, exp=self.exp)
+        if not self.is_finite():
+            return __dec_math(self, \"minus\", 28, \"ROUND_HALF_EVEN\")
+        if self.is_zero():
+            return self.copy_abs()
+        return self.copy_negate()
 
     def __pos__(self) -> Decimal:
+        if not self.is_finite():
+            return __dec_math(self, \"plus\", 28, \"ROUND_HALF_EVEN\")
+        if self.is_zero():
+            return self.copy_abs()
         return self
 
     def __abs__(self) -> Decimal:
-        return Decimal(coeff=__dec_abs_coeff(self.coeff), exp=self.exp)
+        if not self.is_finite():
+            return __dec_math(self, \"abs\", 28, \"ROUND_HALF_EVEN\")
+        return self.copy_abs()
 
     def __floordiv__(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            return __dec_native(self, \"divide_int\", other)
         return self.__divmod__(other)[0]
 
     def __mod__(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            return __dec_native(self, \"remainder\", other)
         return self.__divmod__(other)[1]
 
     def __divmod__(self, Decimal other) -> (Decimal, Decimal):
-        if other.is_zero():
-            raise ValueError(\"decimal: division by zero\")
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            auto remainder = __dec_native(self, \"remainder\", other)
+            return (__dec_native(self, \"divide_int\", other), remainder)
         int64 target = min(self.exp, other.exp)
         bigint a = __dec_abs_coeff(__dec_at(self, target))
         bigint b = __dec_abs_coeff(__dec_at(other, target))
         bigint q = a // b
         bigint r = a % b
-        if (self.coeff < bigint(0)) != (other.coeff < bigint(0)):
+        bool neg_q = self.is_signed() != other.is_signed()
+        if neg_q:
             q = bigint(0) - q
-        if self.coeff < bigint(0):
+        if self.is_signed():
             r = bigint(0) - r
-        return (Decimal(coeff=q, exp=0), Decimal(coeff=r, exp=target))
+        return (__dec_make(q, 0, neg_q), __dec_make(r, target, self.is_signed()))
 
     def remainder_near(self, Decimal other) -> Decimal:
+        if not self.is_finite() or not other.is_finite() or other.is_zero():
+            return __dec_native(self, \"remainder_near\", other)
         auto pair = self.__divmod__(other)
         auto remainder = pair[1]
         bigint b = __dec_abs_coeff(__dec_at(other, remainder.exp))
@@ -1798,12 +1819,28 @@ struct Decimal:
         return Decimal(coeff=remainder.coeff - b, exp=remainder.exp)
 
     def __pow__(self, Decimal other) -> Decimal:
+        if self.is_zero() or not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"power\", other)
         return __dec_power(self, other)
 
     def __mul__(self, Decimal other) -> Decimal:
-        return __dec_make(self.coeff * other.coeff, self.exp + other.exp)
+        if not self.is_finite() or not other.is_finite():
+            return __dec_native(self, \"multiply\", other)
+        return __dec_make(self.coeff * other.coeff, self.exp + other.exp, self.is_signed() != other.is_signed())
 
     def __cmp__(self, Decimal other) -> int64:
+        if self.is_nan() or other.is_nan():
+            raise ValueError(\"decimal: NaN is unordered\")
+        if self.is_infinite():
+            if other.is_infinite() and self.negative == other.negative:
+                return 0
+            if self.negative:
+                return -1
+            return 1
+        if other.is_infinite():
+            if other.negative:
+                return 1
+            return -1
         if self.coeff <= bigint(0) and other.coeff >= bigint(0):
             if self.is_zero() and other.is_zero():
                 return 0
@@ -1832,9 +1869,19 @@ struct Decimal:
         return 0
 
     def __eq__(self, Decimal other) -> bool:
+        if self.is_snan() or other.is_snan():
+            raise ValueError(\"decimal: signaling NaN\")
+        if self.is_qnan() or other.is_qnan():
+            return False
         return self.__cmp__(other) == 0
 
     def __hash__(self) -> int64:
+        if self.is_snan():
+            raise TypeError(\"decimal: signaling NaN is unhashable\")
+        if self.is_qnan():
+            return id(self).__hash__()
+        if self.is_infinite():
+            return self.__float__().__hash__()
         if self.is_zero():
             return (0).__hash__()
         str full = str(self.coeff)
@@ -1855,19 +1902,25 @@ struct Decimal:
         return __dec_divide(self, other, 28, \"ROUND_HALF_EVEN\")
 
     def quantize(self, Decimal exp, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        if not self.is_finite() or not exp.is_finite():
+            return __dec_math(self, \"quantize\", 28, rounding, str(exp))
         return __dec_quantize(self, exp.exp, rounding)
 
     def to_integral_value(self, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        if not self.is_finite():
+            return __dec_math(self, \"integral\", 28, rounding)
         if self.exp >= 0:
             __dec_check_mode(rounding)
             return self
         return __dec_quantize(self, 0, rounding)
 
     def exponent(self) -> int64:
+        if not self.is_finite():
+            raise ValueError(\"decimal: nonfinite values have no integer exponent\")
         return self.exp
 
     def is_zero(self) -> bool:
-        return self.coeff == bigint(0)
+        return self.is_finite() and self.coeff == bigint(0)
 
     def __bool__(self) -> bool:
         return not self.is_zero()
@@ -1878,6 +1931,10 @@ struct Decimal:
         return int(self.to_bigint())
 
     def to_bigint(self) -> bigint:
+        if self.is_infinite():
+            raise OverflowError(\"decimal: cannot convert Infinity to an integer\")
+        if self.is_nan():
+            raise ValueError(\"decimal: cannot convert NaN to an integer\")
         if self.is_zero():
             return bigint(0)
         if self.exp >= 0:
@@ -1890,6 +1947,12 @@ struct Decimal:
         return mag
 
     def __float__(self) -> float:
+        if self.is_snan():
+            raise ValueError(\"decimal: cannot convert signaling NaN to float\")
+        if self.is_qnan():
+            if self.negative:
+                return -math.nan
+            return math.nan
         return float(self.__str__())
 
     def __round__(self) -> bigint:
@@ -1901,8 +1964,10 @@ struct Decimal:
         return __dec_quantize(self, -int(ndigits), \"ROUND_HALF_EVEN\")
 
     def normalize(self) -> Decimal:
+        if not self.is_finite():
+            return __dec_math(self, \"normalize\", 28, \"ROUND_HALF_EVEN\")
         if self.is_zero():
-            return __decimal_from_int(bigint(0))
+            return __dec_make(bigint(0), 0, self.negative)
         str full = str(self.coeff)
         str digits = full.rstrip(\"0\")
         return __dec_make(bigint(digits), self.exp + len(full) - len(digits))
@@ -1911,9 +1976,13 @@ struct Decimal:
         return __dec_to_str(self, True)
 
     def adjusted(self) -> int64:
+        if not self.is_finite():
+            return 0
         return self.exp + __dec_ndigits(self.coeff) - 1
 
     def as_tuple(self) -> (int64, tuple[int64], int64):
+        if not self.is_finite():
+            raise ValueError(\"decimal: nonfinite tuple exponents are not integers\")
         int64 sign = 0
         if self.is_signed():
             sign = 1
@@ -1941,9 +2010,13 @@ struct Decimal:
         return self.to_integral_value(rounding)
 
     def compare(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"compare\", other)
         return __decimal_from_int(bigint(self.__cmp__(other)))
 
     def compare_signal(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            raise ValueError(\"decimal: NaN is unordered\")
         return self.compare(other)
 
     def compare_total(self, Decimal other) -> Decimal:
@@ -1953,16 +2026,22 @@ struct Decimal:
         return self.copy_abs().compare_total(other.copy_abs())
 
     def min(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"min\", other)
         if __dec_total_order(self, other) <= 0:
             return self
         return other
 
     def max(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"max\", other)
         if __dec_total_order(self, other) >= 0:
             return self
         return other
 
     def min_mag(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"min_mag\", other)
         int64 magnitudes = self.copy_abs().__cmp__(other.copy_abs())
         if magnitudes == 0:
             return self.min(other)
@@ -1971,6 +2050,8 @@ struct Decimal:
         return other
 
     def max_mag(self, Decimal other) -> Decimal:
+        if self.is_nan() or other.is_nan():
+            return __dec_native(self, \"max_mag\", other)
         int64 magnitudes = self.copy_abs().__cmp__(other.copy_abs())
         if magnitudes == 0:
             return self.max(other)
@@ -1979,24 +2060,42 @@ struct Decimal:
         return other
 
     def same_quantum(self, Decimal other) -> bool:
+        if not self.is_finite() or not other.is_finite():
+            return (self.is_nan() and other.is_nan()) or (self.is_infinite() and other.is_infinite())
         return self.exp == other.exp
 
     def copy_abs(self) -> Decimal:
-        return self.__abs__()
+        if self.is_signed():
+            return self.copy_negate()
+        return self
 
     def copy_negate(self) -> Decimal:
-        return self.__neg__()
+        if self.coeff == bigint(0):
+            return Decimal(coeff=self.coeff, exp=self.exp, special=self.special, negative=not self.negative)
+        return Decimal(coeff=bigint(0) - self.coeff, exp=self.exp)
 
     def copy_sign(self, Decimal other) -> Decimal:
         if self.is_signed() == other.is_signed():
             return self
-        return self.__neg__()
+        return self.copy_negate()
 
     def is_signed(self) -> bool:
-        return self.coeff < bigint(0)
+        return self.negative or self.coeff < bigint(0)
 
     def is_finite(self) -> bool:
-        return True
+        return self.special == \"\"
+
+    def is_nan(self) -> bool:
+        return self.is_qnan() or self.is_snan()
+
+    def is_qnan(self) -> bool:
+        return self.special.startswith(\"NaN\")
+
+    def is_snan(self) -> bool:
+        return self.special.startswith(\"sNaN\")
+
+    def is_infinite(self) -> bool:
+        return self.special == \"Infinity\"
 
     def is_canonical(self) -> bool:
         return True
@@ -2010,6 +2109,27 @@ struct Decimal:
     def radix(self) -> Decimal:
         return __decimal_from_int(bigint(10))
 
+    def sqrt(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"sqrt\", prec, rounding)
+
+    def exp(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"exp\", prec, rounding)
+
+    def ln(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"ln\", prec, rounding)
+
+    def log10(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"log10\", prec, rounding)
+
+    def logb(self, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"logb\", prec, rounding)
+
+    def fma(self, Decimal other, Decimal third, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"fma\", prec, rounding, str(other), str(third))
+
+    def scaleb(self, Decimal other, int64 prec=28, str rounding=\"ROUND_HALF_EVEN\") -> Decimal:
+        return __dec_math(self, \"scaleb\", prec, rounding, str(other))
+
     def __str__(self) -> str:
         return __dec_to_str(self)
 
@@ -2017,7 +2137,19 @@ struct Decimal:
         return \"Decimal('\" + __dec_to_str(self) + \"')\"
 
 
+def __dec_math(Decimal value, str op, int64 prec, str rounding, str other=\"\", str third=\"\") -> Decimal:
+    # Rounded operations can return subnormals down to Emin - prec + 1.
+    auto result = decimal._eval(op, __dec_to_str(value), other, third, prec, rounding)
+    return __dec_parse(result, -1000000000 - (prec - 1))
+
+
+def __dec_native(Decimal value, str op, Decimal other) -> Decimal:
+    return __dec_math(value, op, 28, \"ROUND_HALF_EVEN\", str(other))
+
+
 def __dec_total_order(Decimal a, Decimal b) -> int64:
+    if not a.is_finite() or not b.is_finite() or (a.is_zero() and b.is_zero()):
+        return __dec_native(a, \"compare_total\", b).to_int()
     int64 value_order = a.__cmp__(b)
     if value_order != 0 or a.exp == b.exp:
         return value_order
@@ -2034,10 +2166,11 @@ def __dec_gcd(bigint a, bigint b) -> bigint:
     return a
 
 
-def __dec_make(bigint coeff, int64 exp) -> Decimal:
-    if exp < -1000000000 or exp > 1000000000:
-        raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
-    return Decimal(coeff=coeff, exp=exp)
+def __dec_make(bigint coeff, int64 exp, bool negative=False) -> Decimal:
+    # The smallest supported quantum uses Emin=-1000000000 and prec=10000.
+    if exp < -1000009999 or exp > 1000000000:
+        raise ValueError(\"decimal: result exponent outside the supported range\")
+    return Decimal(coeff=coeff, exp=exp, negative=negative and coeff == bigint(0))
 
 
 def __dec_pow10(int64 k) -> bigint:
@@ -2080,9 +2213,12 @@ def __decimal_from_float(float f) -> Decimal:
 
 
 def __decimal_parse(str raw) -> Decimal:
+    return __dec_parse(raw, -1000000000)
+
+
+def __dec_parse(str raw, int64 min_exp) -> Decimal:
     # Python whitespace is recognized only at the original input boundary.
-    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
-    str s = raw.strip(whitespace).replace(\"_\", \"\")
+    str s = __strip_numeric_whitespace(raw).replace(\"_\", \"\")
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"decimal: empty string\")
@@ -2091,6 +2227,19 @@ def __decimal_parse(str raw) -> Decimal:
     if s[k:k + 1] == \"+\" or s[k:k + 1] == \"-\":
         neg = s[k:k + 1] == \"-\"
         k = k + 1
+    str text = s[k:m].lower()
+    if text == \"inf\" or text == \"infinity\":
+        return Decimal(coeff=bigint(0), exp=0, special=\"Infinity\", negative=neg)
+    if text.startswith(\"nan\") or text.startswith(\"snan\"):
+        str kind = \"NaN\"
+        int64 offset = 3
+        if text.startswith(\"snan\"):
+            kind = \"sNaN\"
+            offset = 4
+        str payload = text[offset:len(text)]
+        if payload != \"\" and not payload.isdigit():
+            raise ValueError(\"decimal: invalid NaN payload\")
+        return Decimal(coeff=bigint(0), exp=0, special=kind + payload.lstrip(\"0\"), negative=neg)
     int64 start = k
     int64 frac = 0
     bool seen_dot = False
@@ -2126,8 +2275,8 @@ def __decimal_parse(str raw) -> Decimal:
             str c = s[k:k + 1]
             if not c.isdigit():
                 raise ValueError(\"decimal: invalid exponent\")
-            if expv > (1000000000 + frac) // 10:
-                raise ValueError(\"decimal: exponent outside [-1000000000, 1000000000]\")
+            if expv > (0 - min_exp + frac) // 10:
+                raise ValueError(\"decimal: input exponent outside the supported range\")
             expv = expv * 10 + int(c)
             edig = True
             k = k + 1
@@ -2137,7 +2286,10 @@ def __decimal_parse(str raw) -> Decimal:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
-    return __dec_make(coeff, expv - frac)
+    int64 exp = expv - frac
+    if exp < min_exp or exp > 1000000000:
+        raise ValueError(\"decimal: input exponent outside the supported range\")
+    return __dec_make(coeff, exp, neg)
 
 
 def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, bool neg_flag, str mode) -> bool:
@@ -2182,8 +2334,10 @@ def __dec_round_inc(bigint kept, bigint dropped, bigint divisor10, bool sticky, 
 
 def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
     __dec_check_mode(rounding)
+    if not d.is_finite():
+        return __dec_math(d, \"quantize\", 28, rounding, str(__dec_make(bigint(1), target)))
     if d.is_zero() or target <= d.exp:
-        return __dec_make(__dec_at(d, target), target)
+        return __dec_make(__dec_at(d, target), target, d.is_signed())
     int64 extra = target - d.exp
     bool neg_flag = d.coeff < bigint(0)
     bigint mag = __dec_abs_coeff(d.coeff)
@@ -2200,7 +2354,7 @@ def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
         kept = kept + bigint(1)
     if neg_flag:
         kept = bigint(0) - kept
-    return __dec_make(kept, target)
+    return __dec_make(kept, target, neg_flag)
 
 
 # Integral powers are exact, with the standard per-call division defaults for
@@ -2208,13 +2362,7 @@ def __dec_quantize(Decimal d, int64 target, str rounding) -> Decimal:
 # the exact root comparison at 28 digits; no intermediate binary float.
 def __dec_power(Decimal base, Decimal exponent) -> Decimal:
     if exponent.is_zero():
-        if base.is_zero():
-            raise ValueError(\"decimal: zero to the zero power\")
         return __decimal_from_int(bigint(1))
-    if base.is_zero():
-        if exponent.coeff < bigint(0):
-            raise ValueError(\"decimal: zero to a negative power\")
-        return __decimal_from_int(bigint(0))
     bigint numerator = exponent.coeff
     bigint denominator = bigint(1)
     if exponent.exp > 0:
@@ -2286,11 +2434,11 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
     __dec_check_mode(rounding)
     if prec < 1 or prec > 10000:
         raise ValueError(\"decimal: division precision must be in [1, 10000]\")
-    if den.coeff == bigint(0):
-        raise ValueError(\"decimal: division by zero\")
-    if num.coeff == bigint(0):
-        return __dec_make(bigint(0), num.exp - den.exp)
-    bool neg_flag = (num.coeff < bigint(0)) != (den.coeff < bigint(0))
+    if not num.is_finite() or not den.is_finite() or den.is_zero():
+        return __dec_math(num, \"divide\", prec, rounding, str(den))
+    bool neg_flag = num.is_signed() != den.is_signed()
+    if num.is_zero():
+        return __dec_make(bigint(0), num.exp - den.exp, neg_flag)
     bigint a = __dec_abs_coeff(num.coeff)
     bigint b = __dec_abs_coeff(den.coeff)
     int64 e0 = num.exp - den.exp
@@ -2330,16 +2478,16 @@ def __dec_divide(Decimal num, Decimal den, int64 prec, str rounding) -> Decimal:
             resexp = resexp + 1
     if neg_flag:
         kept = bigint(0) - kept
-    return __dec_make(kept, resexp)
+    return __dec_make(kept, resexp, neg_flag)
 
 
 def __dec_to_str(Decimal d, bool engineering=False) -> str:
     str sign = \"\"
-    bigint mag = d.coeff
-    if d.coeff < bigint(0):
+    if d.is_signed():
         sign = \"-\"
-        mag = bigint(0) - mag
-    str digits = str(mag)
+    if not d.is_finite():
+        return sign + d.special
+    str digits = str(__dec_abs_coeff(d.coeff))
     int64 nd = len(digits)
     int64 adj = d.exp + (nd - 1)
     str body = \"\"
@@ -2379,15 +2527,10 @@ def __dec_to_str(Decimal d, bool engineering=False) -> str:
     return sign + body
 
 
-# Fraction — exact rational arithmetic (#982, epic #966). A reference struct
-# over the arbitrary-precision `bigint`: value = num / den, ALWAYS stored in
-# lowest terms with a normalized sign (den > 0; zero is 0/1). Built by the
-# `fractions` module (`fractions.Fraction(num, den)` / `Fraction(int)` /
-# `Fraction(str)` such as \"3/4\" or \"0.25\"), never lossily from a float literal.
-# `+ - * /` are exact; division by a zero fraction raises `ValueError`. Pure
-# prelude Zap over `bigint` — no runtime C. Operators are Fraction-on-Fraction:
-# Zap performs no implicit int -> Fraction promotion (a documented divergence
-# from Python, matching `Decimal`), so mix with an int via `Fraction(k)`.
+# Exact immutable rational over bigint, normalized to a positive denominator.
+# Construction and explicit conversions use the fractions seam. Mixed rational
+# operators require explicit construction of the other operand. Integral powers
+# use a bigint exponent. See decisions/stdlib/1838-fractions-parity.md.
 struct Fraction:
     bigint num
     bigint den
@@ -2405,8 +2548,29 @@ struct Fraction:
         return __frac_make(self.num * other.num, self.den * other.den)
 
     def __truediv__(self, Fraction other) -> Fraction:
-        # a/b / c/d = a*d / b*c; a zero divisor drives den to 0 -> ValueError.
+        # a/b / c/d = a*d / b*c; a zero divisor drives den to 0.
         return __frac_make(self.num * other.den, self.den * other.num)
+
+    def __pos__(self) -> Fraction:
+        return self
+
+    def __abs__(self) -> Fraction:
+        return __frac_abs(self)
+
+    def __pow__(self, bigint exponent) -> Fraction:
+        if exponent < bigint(0):
+            return __frac_make(self.den ** -exponent, self.num ** -exponent)
+        return Fraction(num=self.num ** exponent, den=self.den ** exponent)
+
+    def __floordiv__(self, Fraction other) -> bigint:
+        return (self.num * other.den) // (self.den * other.num)
+
+    def __mod__(self, Fraction other) -> Fraction:
+        return self.__divmod__(other)[1]
+
+    def __divmod__(self, Fraction other) -> (bigint, Fraction):
+        bigint quotient = self // other
+        return (quotient, self - __fraction_from_int(quotient) * other)
 
     def __cmp__(self, Fraction other) -> int64:
         # den > 0 for both, so cross-multiplication preserves the sign.
@@ -2423,29 +2587,114 @@ struct Fraction:
         # is value equality.
         return self.num == other.num and self.den == other.den
 
+    def __bool__(self) -> bool:
+        return self.num != bigint(0)
+
+    def __hash__(self) -> int64:
+        # Canonical components give every equal Fraction the same text and hash.
+        return self.__str__().__hash__()
+
     def numerator(self) -> bigint:
         return self.num
 
     def denominator(self) -> bigint:
         return self.den
 
-    def to_float(self) -> float64:
-        return float(self.num) / float(self.den)
+    def as_integer_ratio(self) -> (bigint, bigint):
+        return (self.num, self.den)
 
-    def limit_denominator(self, int64 max_denominator=1000000) -> Fraction:
-        # Closest fraction to self with denominator at most `max_denominator`,
-        # via the continued-fraction convergents (CPython's algorithm). Work on
-        # the magnitude so `//` only ever sees non-negative operands, then
-        # reapply the sign.
-        if max_denominator < 1:
-            raise ValueError(\"fractions: max_denominator must be at least 1\")
-        bigint maxd = bigint(max_denominator)
-        if self.den <= maxd:
-            return self
-        bool neg = self.num < bigint(0)
+    def is_integer(self) -> bool:
+        return self.den == bigint(1)
+
+    def real(self) -> Fraction:
+        return self
+
+    def imag(self) -> bigint:
+        return bigint(0)
+
+    def conjugate(self) -> Fraction:
+        return self
+
+    def __floor__(self) -> bigint:
+        return self.num // self.den
+
+    def __ceil__(self) -> bigint:
+        return -((-self.num) // self.den)
+
+    def to_bigint(self) -> bigint:
+        if self.num < bigint(0):
+            return self.__ceil__()
+        return self.__floor__()
+
+    def __round__(self) -> bigint:
+        return __frac_round_ratio(self.num, self.den)
+
+    def __round_places(self, bigint ndigits) -> Fraction:
+        if ndigits < bigint(-10000) or ndigits > bigint(10000):
+            raise ValueError(\"fractions: round places must be in [-10000, 10000]\")
+        int64 places = int(ndigits)
+        if places >= 0:
+            bigint scale = __frac_pow10(places)
+            return __frac_make(__frac_round_ratio(self.num * scale, self.den), scale)
+        bigint unit = __frac_pow10(-places)
+        return __fraction_from_int(__frac_round_ratio(self.num, self.den * unit) * unit)
+
+    def __fixed_text(self, int64 places) -> str:
+        bigint q = __frac_round_ratio(self.num * __frac_pow10(places), self.den)
+        str coeff = str(q)
+        if q == bigint(0) and self.num < bigint(0):
+            coeff = \"-0\"
+        return coeff + \"e-\" + str(places)
+
+    def __float__(self) -> float64:
+        return self.to_float()
+
+    def to_float(self) -> float64:
+        # Locate the exponent of the exact quotient. Clamp to the normal
+        # exponent floor so subnormals use the fixed quantum 2**-1074.
+        if self.num == bigint(0):
+            return 0.0
         bigint n = self.num
-        if neg:
-            n = bigint(0) - n
+        bool negative = n < bigint(0)
+        if negative:
+            n = -n
+        if n >= self.den * __frac_pow2(1024):
+            raise OverflowError(\"fractions: quotient exceeds float64 range\")
+        int64 low = -1022
+        int64 high = 1024
+        while high - low > 1:
+            int64 mid = (low + high) // 2
+            bool at_least = False
+            if mid < 0:
+                at_least = n * __frac_pow2(-mid) >= self.den
+            else:
+                at_least = n >= self.den * __frac_pow2(mid)
+            if at_least:
+                low = mid
+            else:
+                high = mid
+        int64 shift = 52 - low
+        bigint d = self.den
+        if shift >= 0:
+            n = n * __frac_pow2(shift)
+        else:
+            d = d * __frac_pow2(-shift)
+        bigint significand = __frac_round_ratio(n, d)
+        if low == 1023 and significand == bigint(9007199254740992):
+            raise OverflowError(\"fractions: rounded quotient exceeds float64 range\")
+        float64 rounded = math.ldexp(float(significand), -shift)
+        if negative:
+            return -rounded
+        return rounded
+
+    def limit_denominator(self, bigint max_denominator=1000000) -> Fraction:
+        # Use signed floor quotients so a half-way tie between integers
+        # selects the smaller integer, including on the negative side.
+        if max_denominator < bigint(1):
+            raise ValueError(\"fractions: max_denominator must be at least 1\")
+        if self.den <= max_denominator:
+            return self
+        bigint n = self.num
         bigint d = self.den
         bigint p0 = bigint(0)
         bigint q0 = bigint(1)
@@ -2454,7 +2703,7 @@ struct Fraction:
         while True:
             bigint a = n // d
             bigint q2 = q0 + a * q1
-            if q2 > maxd:
+            if q2 > max_denominator:
                 break
             bigint np1 = p0 + a * p1
             p0 = p1
@@ -2465,20 +2714,14 @@ struct Fraction:
             bigint nd = n - a * d
             n = nn
             d = nd
-        bigint k = (maxd - q0) // q1
+        bigint k = (max_denominator - q0) // q1
         Fraction bound1 = __frac_make(p0 + k * p1, q0 + k * q1)
         Fraction bound2 = __frac_make(p1, q1)
-        Fraction target = self
-        if neg:
-            target = Fraction(num=bigint(0) - self.num, den=self.den)
-        Fraction diff1 = __frac_abs(bound1.__sub__(target))
-        Fraction diff2 = __frac_abs(bound2.__sub__(target))
-        Fraction chosen = bound1
-        if diff2.__cmp__(diff1) <= 0:
-            chosen = bound2
-        if neg:
-            return Fraction(num=bigint(0) - chosen.num, den=chosen.den)
-        return chosen
+        Fraction diff1 = __frac_abs(bound1 - self)
+        Fraction diff2 = __frac_abs(bound2 - self)
+        if diff2 <= diff1:
+            return bound2
+        return bound1
 
     def __str__(self) -> str:
         if self.den == bigint(1):
@@ -2506,21 +2749,29 @@ def __frac_abs(Fraction f) -> Fraction:
     return f
 
 
+def __frac_pow2(int64 k) -> bigint:
+    return bigint(2) ** bigint(k)
+
+
+def __frac_round_ratio(bigint n, bigint d) -> bigint:
+    # Round to the nearest integer. A positive denominator means floor
+    # division leaves a positive remainder even for a negative numerator.
+    bigint q = n // d
+    bigint twice = bigint(2) * (n - q * d)
+    if twice > d or (twice == d and q % bigint(2) != bigint(0)):
+        return q + bigint(1)
+    return q
+
+
 def __frac_pow10(int64 k) -> bigint:
-    bigint r = bigint(1)
-    bigint ten = bigint(10)
-    int64 i = 0
-    while i < k:
-        r = r * ten
-        i = i + 1
-    return r
+    return bigint(10) ** bigint(k)
 
 
 def __frac_make(bigint n, bigint d) -> Fraction:
     # Normalize to lowest terms with den > 0, zero as 0/1. A zero denominator
-    # raises (throwing lowering -> catchable ValueError).
+    # raises a catchable arithmetic error.
     if d == bigint(0):
-        raise ValueError(\"fractions: denominator must not be zero\")
+        raise ZeroDivisionError(\"fractions: denominator must not be zero\")
     bigint num = n
     bigint den = d
     if den < bigint(0):
@@ -2535,12 +2786,35 @@ def __frac_make(bigint n, bigint d) -> Fraction:
     return Fraction(num=num // g, den=den // g)
 
 
-def __fraction_from_int(int64 i) -> Fraction:
-    return Fraction(num=bigint(i), den=bigint(1))
+def __fraction_from_int(bigint i) -> Fraction:
+    return Fraction(num=i, den=bigint(1))
 
 
-def __fraction_from_pair(int64 n, int64 d) -> Fraction:
-    return __frac_make(bigint(n), bigint(d))
+def __fraction_from_decimal(Decimal dec) -> Fraction:
+    auto n, d = dec.as_integer_ratio()
+    return __frac_make(n, d)
+
+
+def __fraction_from_float(float64 value) -> Fraction:
+    if math.isnan(value):
+        raise ValueError(\"fractions: cannot convert NaN to Fraction\")
+    if math.isinf(value):
+        raise OverflowError(\"fractions: cannot convert infinity to Fraction\")
+    if value == 0.0:
+        return __fraction_from_int(bigint(0))
+    auto mantissa, exponent = math.frexp(value)
+    # Move the exact binary64 significand into an integer. The correction
+    # accounts for the same power of two on the other side of the ratio.
+    bigint numerator = bigint(math.ldexp(mantissa, 53))
+    int64 shift = exponent - 53
+    if shift >= 0:
+        return __fraction_from_int(numerator * __frac_pow2(shift))
+    return __frac_make(numerator, __frac_pow2(-shift))
+
+
+def __strip_numeric_whitespace(str raw) -> str:
+    str whitespace = \" \\t\\n\\r\\x0b\\x0c\\x1c\\x1d\\x1e\\x1f\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\"
+    return raw.strip(whitespace)
 
 
 def __frac_parse_int(str s) -> bigint:
@@ -2616,6 +2890,8 @@ def __frac_parse_decimal(str s) -> Fraction:
             if not c.isdigit():
                 raise ValueError(\"fractions: invalid exponent\")
             expv = expv * 10 + int(c)
+            if expv > 10000:
+                raise ValueError(\"fractions: exponent magnitude exceeds 10000\")
             edig = True
             k = k + 1
         if not edig:
@@ -2624,6 +2900,8 @@ def __frac_parse_decimal(str s) -> Fraction:
             expv = 0 - expv
     if neg:
         coeff = bigint(0) - coeff
+    if frac > expv + 10000:
+        raise ValueError(\"fractions: decimal scale exceeds 10000\")
     int64 e = expv - frac
     if e >= 0:
         return __frac_make(coeff * __frac_pow10(e), bigint(1))
@@ -2631,19 +2909,18 @@ def __frac_parse_decimal(str s) -> Fraction:
 
 
 def __fraction_parse(str raw) -> Fraction:
-    # Strip surrounding ASCII whitespace.
-    int64 n0 = len(raw)
-    int64 i = 0
-    while i < n0 and (raw[i:i + 1] == \" \" or raw[i:i + 1] == \"\\t\"):
-        i = i + 1
-    int64 j = n0
-    while j > i and (raw[j - 1:j] == \" \" or raw[j - 1:j] == \"\\t\"):
-        j = j - 1
-    str s = raw[i:j]
+    str s = __strip_numeric_whitespace(raw)
     int64 m = len(s)
     if m == 0:
         raise ValueError(\"fractions: empty string\")
-    # A ratio `num/den` (both plain signed integers), or a decimal literal.
+    # A separator is legal only between two digits, in every component.
+    for i in range(m):
+        if s[i:i + 1] == \"_\":
+            if i == 0 or i + 1 == m or not s[i - 1:i].isdigit() or not s[i + 1:i + 2].isdigit():
+                raise ValueError(\"fractions: underscore must separate digits\")
+    s = s.replace(\"_\", \"\")
+    m = len(s)
+    # A ratio `num/den` or a decimal literal.
     int64 slash = 0 - 1
     int64 p = 0
     while p < m:
@@ -2652,12 +2929,12 @@ def __fraction_parse(str raw) -> Fraction:
             break
         p = p + 1
     if slash >= 0:
-        str dens = s[slash + 1:m]
+        str dens = __strip_numeric_whitespace(s[slash + 1:m])
         # Like CPython: a sign is allowed only on the numerator; the
         # denominator of a `num/den` ratio is unsigned.
         if len(dens) > 0 and (dens[0:1] == \"+\" or dens[0:1] == \"-\"):
             raise ValueError(\"fractions: signed denominator in ratio literal\")
-        bigint pn = __frac_parse_int(s[0:slash])
+        bigint pn = __frac_parse_int(__strip_numeric_whitespace(s[0:slash]))
         bigint pd = __frac_parse_int(dens)
         return __frac_make(pn, pd)
     return __frac_parse_decimal(s)
@@ -2759,6 +3036,8 @@ def __json_dump(JsonValue v, list[str] out):
         case JsonValue.Float(f):
             out.append(json._f64_str(f))
         case JsonValue.Decimal(d):
+            if not d.is_finite():
+                raise ValueError(\"json.dumps: decimal value must be finite\")
             out.append(__dec_to_str(d))
         case JsonValue.Str(s):
             out.append(json._escape(s))

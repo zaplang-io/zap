@@ -40,6 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-dev \
         pkg-config \
         zlib1g-dev \
+        libbz2-dev \
+        liblzma-dev \
         libssl-dev \
         libzstd-dev \
         libffi-dev \
@@ -105,6 +107,8 @@ ENV DEBIAN_FRONTEND=noninteractive
 #   * libgc-dev          — `-lgc` for the conservative Boehm collector + gc.h.
 #   * libpcre2-dev       — `-lpcre2-8` + pcre2.h (regex runtime, #23).
 #   * zlib1g-dev         — `-lz` + zlib.h (zlib/gzip modules, #106).
+#   * libbz2-dev         — `-lbz2` + bzlib.h (bz2 module / bztar, #2441).
+#   * liblzma-dev        — `-llzma` + lzma.h (lzma module / xztar, #2441).
 #   * libssl-dev         — `-lssl -lcrypto` + openssl headers (tls/https, #147).
 #   * python3-dev        — libpython + <Python.h> for CPython embedding (#27).
 #   * pkg-config         — how the compiler discovers the libpython flags.
@@ -122,6 +126,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgc-dev \
         libpcre2-dev \
         zlib1g-dev \
+        libbz2-dev \
+        liblzma-dev \
         libssl-dev \
         python3-dev \
         pkg-config \

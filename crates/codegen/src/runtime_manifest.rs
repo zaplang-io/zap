@@ -111,6 +111,166 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
     // by zaprt.c at its original position (order is semantic). Inline `include_str!`
     // keeps "add a fragment" to two edits: a row here + the `#include` in zaprt.c.
     RuntimeFile {
+        path: "runtime/decimal_engine.inc.c",
+        text: include_str!("runtime/decimal_engine.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/basearith.c",
+        text: include_str!("../../../third_party/mpdecimal/basearith.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/basearith.h",
+        text: include_str!("../../../third_party/mpdecimal/basearith.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/bits.h",
+        text: include_str!("../../../third_party/mpdecimal/bits.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/constants.c",
+        text: include_str!("../../../third_party/mpdecimal/constants.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/constants.h",
+        text: include_str!("../../../third_party/mpdecimal/constants.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/context.c",
+        text: include_str!("../../../third_party/mpdecimal/context.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/convolute.c",
+        text: include_str!("../../../third_party/mpdecimal/convolute.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/convolute.h",
+        text: include_str!("../../../third_party/mpdecimal/convolute.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/crt.c",
+        text: include_str!("../../../third_party/mpdecimal/crt.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/crt.h",
+        text: include_str!("../../../third_party/mpdecimal/crt.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/difradix2.c",
+        text: include_str!("../../../third_party/mpdecimal/difradix2.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/difradix2.h",
+        text: include_str!("../../../third_party/mpdecimal/difradix2.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/fnt.c",
+        text: include_str!("../../../third_party/mpdecimal/fnt.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/fnt.h",
+        text: include_str!("../../../third_party/mpdecimal/fnt.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/fourstep.c",
+        text: include_str!("../../../third_party/mpdecimal/fourstep.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/fourstep.h",
+        text: include_str!("../../../third_party/mpdecimal/fourstep.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/io.c",
+        text: include_str!("../../../third_party/mpdecimal/io.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/io.h",
+        text: include_str!("../../../third_party/mpdecimal/io.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/mpalloc.c",
+        text: include_str!("../../../third_party/mpdecimal/mpalloc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/mpalloc.h",
+        text: include_str!("../../../third_party/mpdecimal/mpalloc.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/mpdecimal.c",
+        text: include_str!("../../../third_party/mpdecimal/mpdecimal.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/mpdecimal.h",
+        text: include_str!("../../../third_party/mpdecimal/mpdecimal.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/mpsignal.c",
+        text: include_str!("../../../third_party/mpdecimal/mpsignal.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/numbertheory.c",
+        text: include_str!("../../../third_party/mpdecimal/numbertheory.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/numbertheory.h",
+        text: include_str!("../../../third_party/mpdecimal/numbertheory.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/sixstep.c",
+        text: include_str!("../../../third_party/mpdecimal/sixstep.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/sixstep.h",
+        text: include_str!("../../../third_party/mpdecimal/sixstep.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/transpose.c",
+        text: include_str!("../../../third_party/mpdecimal/transpose.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/transpose.h",
+        text: include_str!("../../../third_party/mpdecimal/transpose.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/typearith.h",
+        text: include_str!("../../../third_party/mpdecimal/typearith.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "mpdecimal/umodarith.h",
+        text: include_str!("../../../third_party/mpdecimal/umodarith.h"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/array.inc.c",
         text: include_str!("runtime/array.inc.c"),
         in_tu: true,
@@ -204,6 +364,11 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
     RuntimeFile {
         path: "runtime/statistics.inc.c",
         text: include_str!("runtime/statistics.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        path: "runtime/statistics_exact.inc.c",
+        text: include_str!("runtime/statistics_exact.inc.c"),
         in_tu: true,
     },
     RuntimeFile {

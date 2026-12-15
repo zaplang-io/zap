@@ -63,6 +63,10 @@ pub enum Align {
 /// A parsed format spec: `[[fill]align][sign][#][0][width][.precision][type]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FormatSpec {
+    /// Source spelling used by the Decimal formatter.
+    pub source: String,
+    /// Comma-separated groups of digits.
+    pub grouping: bool,
     pub fill: char,
     pub align: Option<Align>,
     /// `'+'`, `'-'` (default) or `' '`.
@@ -80,6 +84,8 @@ pub struct FormatSpec {
 impl Default for FormatSpec {
     fn default() -> FormatSpec {
         FormatSpec {
+            source: String::new(),
+            grouping: false,
             fill: ' ',
             align: None,
             sign: '-',
@@ -109,7 +115,10 @@ pub fn parse_format_spec(spec: &str) -> Result<FormatSpec, String> {
     let chars: Vec<char> = spec.chars().collect();
     let n = chars.len();
     let mut i = 0;
-    let mut out = FormatSpec::default();
+    let mut out = FormatSpec {
+        source: spec.to_string(),
+        ..FormatSpec::default()
+    };
 
     let is_align = |c: char| matches!(c, '<' | '>' | '^' | '=');
     let align_of = |c: char| match c {
@@ -161,6 +170,11 @@ pub fn parse_format_spec(spec: &str) -> Result<FormatSpec, String> {
         out.width = Some(w.parse().map_err(|_| "width is too large".to_string())?);
     }
 
+    if i < n && chars[i] == ',' {
+        out.grouping = true;
+        i += 1;
+    }
+
     // [.precision]
     if i < n && chars[i] == '.' {
         i += 1;
@@ -181,7 +195,10 @@ pub fn parse_format_spec(spec: &str) -> Result<FormatSpec, String> {
     // [type]
     if i < n {
         let t = chars[i];
-        if FormatSpec::is_int_type(t) || FormatSpec::is_float_type(t) || t == 's' {
+        if FormatSpec::is_int_type(t)
+            || FormatSpec::is_float_type(t)
+            || matches!(t, 's' | '%' | 'n')
+        {
             out.ty = Some(t);
             i += 1;
         } else {

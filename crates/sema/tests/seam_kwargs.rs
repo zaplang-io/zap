@@ -4171,7 +4171,7 @@ fn fs_temp_file_methods_and_with_typecheck() {
 
 #[test]
 fn statistics_list_keyword_binds() {
-    // The single-list functions name their list `xs`.
+    // `data` is canonical. Existing `xs` calls remain valid.
     assert_ok(&prog("    auto a = statistics.mean(xs=[1.0, 2.0, 3.0])\n"));
     assert_ok(&prog(
         "    auto b = statistics.median(xs=[1.0, 2.0, 3.0])\n",
@@ -4190,9 +4190,35 @@ fn statistics_int_lists_accepted() {
 #[test]
 fn statistics_unknown_keyword_rejected() {
     assert_code(
-        &prog("    auto a = statistics.mean(data=[1.0, 2.0])\n"),
+        &prog("    auto a = statistics.mean(values=[1.0, 2.0])\n"),
         "ZAP4023",
     );
+}
+
+#[test]
+fn statistics_accepts_iterables_and_data_keywords() {
+    for call in [
+        "mean(data=(1, 2, 3))",
+        "median({1, 2, 3})",
+        "geometric_mean(range(1, 4))",
+        "variance(data=iter([1, 2, 3]))",
+        "fmean(x * 2 for x in [1, 2, 3])",
+        "mean([True, False])",
+        "quantiles(method=\"inclusive\", data=(1.0, 2.0))",
+        "covariance(y=range(3), x=(1, 2, 3))",
+    ] {
+        assert_ok(&prog(&format!("    auto a = statistics.{call}\n")));
+    }
+    for (call, code) in [
+        ("mean(data=1)", "ZAP4024"),
+        ("mean(data=None)", "ZAP4024"),
+        ("mean((1, \"two\"))", "ZAP4024"),
+        ("mean(iter([\"one\"]))", "ZAP4024"),
+        ("mean(data=[1], xs=[2])", "ZAP4023"),
+        ("covariance(x=[1, 2], xs=[1, 2], y=[1, 2])", "ZAP4023"),
+    ] {
+        assert_code(&prog(&format!("    auto a = statistics.{call}\n")), code);
+    }
 }
 
 #[test]
@@ -4202,6 +4228,37 @@ fn statistics_non_numeric_list_rejected() {
         &prog("    auto a = statistics.mean([\"a\", \"b\"])\n"),
         "ZAP4024",
     );
+}
+
+#[test]
+fn statistics_selection_preserves_element_type() {
+    assert_ok(&prog(
+        "    int64 lo = statistics.median_low(data=[1, 2])\n\
+         \x20   str hi = statistics.median_high((\"a\", \"b\"))\n\
+         \x20   list[str] modes = statistics.multimode([\"a\", \"b\"])\n\
+         \x20   char most = statistics.mode(\"abba\")\n\
+         \x20   bool selected = statistics.mode([True, False])\n",
+    ));
+    for method in ["mode", "multimode", "median_low", "median_high"] {
+        assert_code(
+            &prog(&format!("    auto a = statistics.{method}([[1], [2]])\n")),
+            "ZAP4024",
+        );
+    }
+}
+
+#[test]
+fn statistics_error_supports_bare_and_qualified_constructors() {
+    assert_ok(&prog(
+        "    try:\n\
+         \x20       raise statistics.StatisticsError(\"bad data\")\n\
+         \x20   except StatisticsError:\n\
+         \x20       pass\n\
+         \x20   try:\n\
+         \x20       raise StatisticsError(\"bad data\")\n\
+         \x20   except ValueError:\n\
+         \x20       pass\n",
+    ));
 }
 
 #[test]
@@ -4220,6 +4277,48 @@ fn statistics_spread_optional_centre_keyword() {
     assert_ok(&prog(
         "    auto e = statistics.pstdev([1.0, 2.0], mu=1.5)\n",
     ));
+}
+
+#[test]
+fn statistics_scalar_arguments_are_type_checked() {
+    for (call, code) in [
+        ("variance([1.0, 2.0], xbar=True)", "ZAP4022"),
+        ("variance([1.0, 2.0], \"x\")", "ZAP4021"),
+        ("pvariance([1, 2], mu=[1])", "ZAP4022"),
+        ("stdev([1, 2], xbar=False)", "ZAP4022"),
+        ("pstdev([1, 2], [1.0])", "ZAP4021"),
+        ("quantiles([1, 2], n=2.5)", "ZAP4022"),
+        ("quantiles([1, 2], 2.5)", "ZAP4021"),
+        ("quantiles([1, 2], n=True)", "ZAP4022"),
+        ("quantiles([1, 2], n=None)", "ZAP4022"),
+        ("quantiles([1, 2], n=\"4\")", "ZAP4022"),
+        ("quantiles([1, 2], method=7)", "ZAP4022"),
+        ("quantiles([1, 2], 4, 7)", "ZAP4021"),
+        (
+            "linear_regression([1, 2], [2, 4], proportional=\"no\")",
+            "ZAP4022",
+        ),
+        ("linear_regression([1, 2], [2, 4], 1)", "ZAP4021"),
+    ] {
+        assert_code(&prog(&format!("    auto a = statistics.{call}\n")), code);
+    }
+}
+
+#[test]
+fn statistics_centres_accept_none_and_optional_float() {
+    for (method, keyword) in [
+        ("variance", "xbar"),
+        ("pvariance", "mu"),
+        ("stdev", "xbar"),
+        ("pstdev", "mu"),
+    ] {
+        assert_ok(&prog(&format!(
+            "    Optional[float64] centre = Optional.Some(0.0)\n\
+             \x20   auto a = statistics.{method}([1, 2], {keyword}=centre)\n\
+             \x20   auto b = statistics.{method}([1, 2], None)\n\
+             \x20   auto c = statistics.{method}([1, 2], {keyword}=None)\n"
+        )));
+    }
 }
 
 #[test]
@@ -4344,6 +4443,19 @@ fn decimal_div_integral_and_extrema_bind_keywords() {
 }
 
 #[test]
+fn decimal_math_methods_accept_named_precision_and_rounding() {
+    assert_ok("import decimal\ndef f(Decimal d):\n    print(d.sqrt(rounding=decimal.ROUND_UP, prec=3), d.exp(prec=8), d.ln(prec=8), d.log10(prec=8), d.logb(prec=8))\n    print(d.fma(third=d, other=d, prec=5), d.scaleb(other=d, prec=4))\n");
+    assert_code(
+        "import decimal\ndef f(Decimal d):\n    print(d.sqrt(prec=\"5\"))\n",
+        "ZAP4022",
+    );
+    assert_code(
+        "import decimal\ndef f(Decimal d):\n    print(d.fma(third=3, other=d))\n",
+        "ZAP4022",
+    );
+}
+
+#[test]
 fn decimal_constructor_unknown_keyword_rejected() {
     assert_code(
         "import decimal\ndef f():\n    auto a = decimal.Decimal(val=\"1.50\")\n",
@@ -4378,6 +4490,16 @@ fn fractions_constructor_keyword_binds() {
     assert_ok(
         "import fractions\ndef f():\n    auto a = fractions.Fraction(denominator=4, numerator=3)\n",
     );
+}
+
+#[test]
+fn fractions_conversion_keywords_bind() {
+    assert_ok("import decimal\nimport fractions\ndef f():\n    auto a = fractions.from_float(f=0.1)\n    auto b = Fraction.from_decimal(dec=decimal.Decimal(\"0.1\"))\n    auto c = fractions.Fraction(denominator=7)\n");
+    assert_code(
+        "import fractions\ndef f():\n    auto a = fractions.from_float(value=1.5)\n",
+        "ZAP4023",
+    );
+    assert_code("import decimal\nimport fractions\ndef f():\n    auto a = fractions.from_decimal(value=decimal.Decimal(1))\n", "ZAP4023");
 }
 
 #[test]

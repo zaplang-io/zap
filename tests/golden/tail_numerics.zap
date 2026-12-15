@@ -3,6 +3,8 @@
 # Strategy: bin-packed (no symbol rename).
 
 import decimal
+import fractions
+import json
 import datetime
 import time
 import fs
@@ -417,7 +419,7 @@ def c2_main():
     try:
         auto dz = decimal.Decimal(1) / decimal.Decimal(0)
         print("unreached")
-    except ValueError:
+    except ZeroDivisionError:
         print("caught_divzero")
     try:
         auto bm = decimal.Decimal("1").quantize(decimal.Decimal("0.1"), "ROUND_BOGUS")
@@ -439,7 +441,7 @@ def c2_main():
         decimal.Decimal("\t 1_000.5\n"),
         decimal.Decimal("\u00a0+_12e_+0_1\u3000"),
     )
-    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity"]:
+    for literal in ["", " _ ", "1 2", "1e+", "١٢", "Infinity42"]:
         try:
             print(decimal.Decimal(literal))
         except ValueError:
@@ -464,7 +466,7 @@ def c2_main():
     auto written_negative_zero = decimal.Decimal("-0E+3")
     auto divided_negative_zero = decimal.Decimal("-0.00") / decimal.Decimal(2)
     print(
-        "decimal unsigned zero",
+        "decimal signed zero",
         str(written_negative_zero),
         str(divided_negative_zero),
         written_negative_zero.is_signed(),
@@ -571,7 +573,8 @@ def c2_main():
         decimal.Decimal("0.00") ** decimal.Decimal(2),
         decimal.Decimal("0E+5") ** decimal.Decimal("0.5"),
     )
-    for op in ["//", "%", "divmod", "near", "negative power", "zero power", "fractional power"]:
+    print("decimal zero negative power", decimal.Decimal(0) ** decimal.Decimal(-1))
+    for op in ["//", "%", "divmod", "near", "zero power", "fractional power"]:
         try:
             auto one = decimal.Decimal(1)
             auto z = decimal.Decimal(0)
@@ -583,14 +586,37 @@ def c2_main():
                 print(divmod(one, z))
             elif op == "near":
                 print(one.remainder_near(z))
-            elif op == "negative power":
-                print(z ** (-one))
             elif op == "zero power":
                 print(z ** z)
             else:
                 print((-one) ** decimal.Decimal("0.5"))
+        except ZeroDivisionError:
+            print("caught decimal zero divisor", op)
         except ValueError:
             print("caught decimal operator", op)
+
+    auto named_rounding = [
+        decimal.ROUND_HALF_EVEN,
+        decimal.ROUND_HALF_UP,
+        decimal.ROUND_HALF_DOWN,
+        decimal.ROUND_DOWN,
+        decimal.ROUND_UP,
+        decimal.ROUND_FLOOR,
+        decimal.ROUND_CEILING,
+        decimal.ROUND_05UP,
+    ]
+    print("decimal rounding constants", named_rounding)
+    print(
+        "decimal named rounding",
+        decimal.Decimal("2.5").quantize(
+            exp=decimal.Decimal(1),
+            rounding=decimal.ROUND_HALF_UP,
+        ),
+    )
+    try:
+        print(decimal.Decimal(1).div(decimal.Decimal("0.00")))
+    except ArithmeticError:
+        print("caught decimal division as arithmetic error")
 
     # The reduced denominator is 256 at the limit and 320 for 0.003125.
     auto power_base = decimal.Decimal(27)
@@ -781,6 +807,283 @@ def c2_main():
     except ValueError:
         print("caught exact integral mode")
 
+    # #1858: exact reductions and stable sorting retain the first equal value.
+    auto items = [
+        decimal.Decimal("2.00"),
+        decimal.Decimal("-1.0"),
+        decimal.Decimal("2.0"),
+        decimal.Decimal("3"),
+    ]
+    list[Decimal] empty = []
+    print(
+        "decimal sums",
+        sum(items),
+        sum(items, 3),
+        sum(empty),
+        sum([], decimal.Decimal("4.00")),
+    )
+    print("decimal positive exponent sum", sum([decimal.Decimal("1E+2")]))
+    print(
+        "decimal extrema",
+        min(items),
+        max(items),
+        max(items[0], items[2]),
+        min(items[0], items[2]),
+        min(empty, default=decimal.Decimal("4.00")),
+        max([], default=decimal.Decimal("5.00")),
+    )
+    print("decimal sorted", sorted(items), sorted(items, reverse=True))
+    items.sort(reverse=True)
+    print("decimal sort in place", items)
+    print("decimal sort keys", sorted(["2.00", "2.0", "-3"], key=decimal_sort_key))
+    try:
+        print(min(empty))
+    except ValueError:
+        print("caught empty decimal minimum")
+
+    print(
+        "decimal exact operators",
+        decimal.Decimal("123456789012345678901234567890") + 1,
+    )
+    print(
+        "decimal explicit precision",
+        decimal.Decimal(1).div(decimal.Decimal(3), prec=3),
+    )
+    auto amount_format = decimal.Decimal("1234.5")
+    print(
+        "decimal fixed formats",
+        f"{amount_format:.2f}",
+        f"{decimal.Decimal('1234567.891'):,.2F}",
+        f"{amount_format:.2n}",
+    )
+    print(
+        "inline prelude formats",
+        f"{decimal.Decimal(2):.1f}",
+        f"{fractions.Fraction(1, 2)}",
+    )
+    print(
+        "decimal exact formats",
+        f"{decimal.Decimal('0.1234'):.1%}",
+        f"{decimal.Decimal('12345'):.3e}",
+        f"{decimal.Decimal('0.0012345'):.3G}",
+    )
+    print(
+        "decimal format padding",
+        f"{decimal.Decimal('-12.345'):0=10.2f}",
+        f"{amount_format:*^12.2f}",
+        f"{amount_format:+.2f}",
+    )
+    print(
+        "decimal format large",
+        format(decimal.Decimal("123456789123456789123456.005"), ",.2f"),
+    )
+    print(
+        "decimal format ties",
+        format(decimal.Decimal("1.015"), ".2f"),
+        format(decimal.Decimal("0"), ".2E"),
+    )
+    try:
+        print(format(decimal.Decimal("1E+1000000000"), ".2f"))
+    except ValueError:
+        print("caught decimal format size")
+    auto tiny_format = decimal.Decimal("-1E-1000000000")
+    try:
+        print(format(tiny_format, "f"))
+    except ValueError:
+        print("caught decimal fractional expansion")
+    print(
+        "decimal bounded tiny formats",
+        f"{tiny_format:.2f}",
+        f"{tiny_format:.2%}",
+        f"{tiny_format:e}",
+    )
+
+    auto two = decimal.Decimal(2)
+    auto ten = decimal.Decimal(10)
+    print(
+        "decimal elementary",
+        two.sqrt(),
+        decimal.Decimal(1).exp(),
+        ten.ln(),
+        decimal.Decimal(1000).log10(),
+    )
+    print(
+        "decimal explicit math precision",
+        two.sqrt(prec=3),
+        two.sqrt(prec=3, rounding=decimal.ROUND_UP),
+        ten.ln(prec=4),
+        decimal.Decimal(1).exp(prec=4),
+    )
+    print(
+        "decimal fused math",
+        two.fma(other=decimal.Decimal(3), third=decimal.Decimal(1)),
+        decimal.Decimal("9.999").fma(
+            decimal.Decimal("9.999"),
+            decimal.Decimal("-99.980001"),
+            prec=3,
+        ),
+    )
+    print(
+        "decimal scale math",
+        decimal.Decimal("1.5").scaleb(other=two),
+        decimal.Decimal("0.00123").logb(),
+        decimal.Decimal("0.0000").sqrt(),
+    )
+    auto exp_tiny = decimal.Decimal(-2500000000)
+    auto dec_tiny = decimal.Decimal("1E-1000000000")
+    auto subnormal = dec_tiny.scaleb(-two)
+    print(
+        "decimal underflow",
+        exp_tiny.exp(),
+        exp_tiny.exp(prec=3, rounding=decimal.ROUND_DOWN),
+        exp_tiny.exp(prec=3, rounding=decimal.ROUND_UP),
+        (-dec_tiny).scaleb(decimal.Decimal(-50)),
+        dec_tiny.scaleb(decimal.Decimal(-10020), prec=10000).exponent(),
+    )
+    print("decimal subnormal", subnormal, subnormal.exponent(), subnormal + subnormal)
+    try:
+        print((-exp_tiny).exp())
+    except OverflowError:
+        print("caught decimal math overflow")
+    for op in ["sqrt", "ln", "log10", "scaleb", "precision", "rounding"]:
+        try:
+            auto negative = decimal.Decimal(-1)
+            if op == "sqrt":
+                print(negative.sqrt())
+            elif op == "ln":
+                print(negative.ln())
+            elif op == "log10":
+                print(negative.log10())
+            elif op == "scaleb":
+                print(two.scaleb(decimal.Decimal("1.5")))
+            elif op == "precision":
+                print(two.sqrt(prec=0))
+            else:
+                print(two.sqrt(rounding="invalid"))
+        except ValueError:
+            print("caught decimal math", op)
+
+    auto nan = decimal.Decimal("-nAn00042")
+    auto snan = decimal.Decimal("sNaN007")
+    auto inf = decimal.Decimal("+Inf")
+    auto neginf = decimal.Decimal("-iNfInItY")
+    auto negzero = decimal.Decimal("-0.00")
+    auto zerod = decimal.Decimal("0.0")
+    print(
+        "decimal special values",
+        nan,
+        snan,
+        inf,
+        neginf,
+        decimal.from_float(math.inf),
+        decimal.from_float(math.nan),
+    )
+    print(
+        "decimal classification",
+        nan.is_qnan(),
+        nan.is_nan(),
+        snan.is_snan(),
+        snan.is_finite(),
+        inf.is_infinite(),
+        neginf.is_signed(),
+        negzero.is_zero(),
+        bool(nan),
+        bool(inf),
+    )
+    print(
+        "decimal zero signs",
+        negzero + negzero,
+        negzero + zerod,
+        negzero * decimal.Decimal(2),
+        negzero / decimal.Decimal(-2),
+        negzero.normalize(),
+        negzero.as_tuple(),
+    )
+    print(
+        "decimal zero copies",
+        zerod.copy_negate(),
+        negzero.copy_abs(),
+        zerod.copy_sign(neginf),
+        negzero.sqrt(),
+        decimal.Decimal("-0.01").quantize(exp=decimal.Decimal(1)),
+    )
+    print(
+        "decimal special arithmetic",
+        inf + two,
+        neginf - two,
+        inf * -two,
+        two / inf,
+        two // inf,
+        two % inf,
+        neginf.exp(),
+        zerod.ln(),
+    )
+    print(
+        "decimal special ordering",
+        nan == nan,
+        nan != nan,
+        neginf < two,
+        inf > two,
+        negzero == zerod,
+        negzero.compare_total(zerod),
+        nan.compare(two),
+        two.max(nan),
+    )
+    print(
+        "decimal special formatting",
+        f"{inf:+8F}",
+        f"{nan:>8f}",
+        repr(snan),
+        neginf.to_eng_string(),
+    )
+    print(
+        "decimal special scale",
+        inf.same_quantum(neginf),
+        nan.same_quantum(snan),
+        zerod.same_quantum(inf),
+    )
+    dict[Decimal, int64] nan_keys = {nan: 23}
+    print(
+        "decimal quiet NaN keys",
+        nan_keys[nan],
+        decimal.Decimal("-NaN42") in nan_keys,
+    )
+
+    for op in ["signaling arithmetic", "signaling equality", "unordered comparison", "infinite difference", "infinite product", "zero over zero", "invalid quantize", "nonfinite tuple", "nonfinite JSON"]:
+        try:
+            if op == "signaling arithmetic":
+                print(snan + two)
+            elif op == "signaling equality":
+                print(snan == nan)
+            elif op == "unordered comparison":
+                print(nan < two)
+            elif op == "infinite difference":
+                print(inf - inf)
+            elif op == "infinite product":
+                print(inf * zerod)
+            elif op == "zero over zero":
+                print(zerod / negzero)
+            elif op == "invalid quantize":
+                print(inf.quantize(exp=decimal.Decimal(1)))
+            elif op == "nonfinite tuple":
+                print(nan.as_tuple())
+            else:
+                print(json.dumps(JsonValue.Decimal(inf)))
+        except ValueError:
+            print("caught decimal special", op)
+
+    try:
+        print(int(inf))
+    except OverflowError:
+        print("caught infinite integer conversion")
+
+    try:
+        print(snan.__hash__())
+    except TypeError:
+        print("caught signaling NaN hash")
+
+def decimal_sort_key(str value) -> Decimal:
+    return decimal.Decimal(value)
 
 # === case: divide_by_zero_caught ===
 # Golden fixture: integer divide-by-zero raised inside `try` is caught by
@@ -1172,12 +1475,8 @@ def c18_main():
 # === case: statistics_module ===
 # Golden fixture: the `statistics` module (#980, D-0243, epic #966) — the
 # ergonomic scalar-list descriptive-statistics surface (Python `statistics`).
-# Exactly-representable results are asserted by value; irrational / sqrt / log
-# results go through `math.isclose` so the golden is deterministic across
-# platforms. Every result is `float` (D-0243): an int-list input still yields a
-# float (e.g. `mode([5, 5, 5, 1])` -> `5.0`). The raising paths (empty / invalid
-# input -> the StatisticsError-equivalent `ValueError`) are exercised through
-# `try`/`except`. Floats print as the shortest round-trip decimal.
+# Compatibility coverage for #1824. The existing printed checks are followed
+# by assertions for typed errors, iterable input, and binary64 edge cases.
 
 def c19_main():
     # --- means (exact where representable) ---
@@ -1205,7 +1504,7 @@ def c19_main():
         statistics.median_high([1.0, 2.0, 3.0]),
     )
     # mode returns the first value with the maximal count (first-appearance order
-    # on a tie); an int list still yields a float.
+    # on a tie), retaining the input element type.
     print(
         "mode",
         statistics.mode([1.0, 1.0, 2.0, 3.0, 3.0, 3.0]),
@@ -1295,21 +1594,6 @@ def c19_main():
     except ValueError:
         print("geomean_nonpos")
     try:
-        auto b5 = statistics.geometric_mean([0.0, 1.0])
-        print(b5)
-    except ValueError:
-        print("geomean_zero")
-    try:
-        auto b6 = statistics.harmonic_mean([1.0, 0.0])
-        print(b6)
-    except ValueError:
-        print("hmean_nonpos")
-    try:
-        auto b7 = statistics.quantiles([1.0])
-        print(b7)
-    except ValueError:
-        print("quantiles_one")
-    try:
         auto b8 = statistics.quantiles([1.0, 2.0], n=0)
         print(b8)
     except ValueError:
@@ -1339,6 +1623,301 @@ def c19_main():
         print(b13)
     except ValueError:
         print("linreg_constant")
+    c19_supplied_centres()
+    c19_extreme_values()
+    c19_accurate_values()
+    c19_mode_counts()
+    c19_selection_types()
+    c19_statistics_errors_and_edges()
+    c19_iterable_data()
+    c19_optional_centres(None, 1.0)
+    c19_optional_centres(Optional.Some(0.0), 7.0)
+    assert statistics.pvariance([1, 1], mu=None) == 0.0
+    assert statistics.stdev([1, 2, 3], None) == 1.0
+    assert statistics.pstdev([1, 1], None) == 0.0
+
+
+def c19_supplied_centres():
+    auto floats = [1.0, 2.0, 3.0]
+    auto ints = [1, 2, 3]
+    assert statistics.variance(floats, xbar=0.0) == 7.0
+    assert statistics.stdev(floats, xbar=0.0) == math.sqrt(7.0)
+    assert statistics.pvariance(floats, mu=0.0) == 14.0 / 3.0
+    assert math.isclose(statistics.pstdev(floats, mu=0.0), math.sqrt(14.0 / 3.0))
+    assert statistics.variance(ints, 0) == 7.0
+    assert statistics.stdev(ints, 0) == math.sqrt(7.0)
+    assert statistics.pvariance(ints, 0) == 14.0 / 3.0
+    assert math.isclose(statistics.pstdev(ints, 0), math.sqrt(14.0 / 3.0))
+    assert statistics.variance(floats, 2.0) == statistics.variance(floats)
+    assert statistics.stdev(ints, 2) == statistics.stdev(ints)
+    assert statistics.pvariance(floats, 2.0) == statistics.pvariance(floats)
+    assert statistics.pstdev(ints, 2) == statistics.pstdev(ints)
+    assert statistics.pvariance([5], 0.0) == 25.0
+    assert statistics.pstdev([5.0], -1.0) == 6.0
+    try:
+        print(statistics.variance([5], 0.0))
+        assert False
+    except ValueError:
+        pass
+    try:
+        print(statistics.stdev([5.0], 0.0))
+        assert False
+    except ValueError:
+        pass
+
+
+def c19_optional_centres(Optional[float64] centre, float64 expected):
+    assert statistics.variance([1, 2, 3], xbar=centre) == expected
+
+
+def c19_mode_counts():
+    list[int] increasing = []
+    for i in range(80000):
+        increasing.append(i)
+    assert statistics.mode(increasing) == 0
+    auto modes = statistics.multimode(increasing)
+    assert len(modes) == 80000
+    assert modes[0] == 0
+    assert modes[-1] == 79999
+    assert statistics.mode([9, 3, 3, 9]) == 9
+    assert statistics.multimode([9, 3, 3, 9, 4]) == [9, 3]
+    assert statistics.multimode([-0.0, 2.0, 0.0]) == [0.0]
+
+
+def c19_iterable_data():
+    assert statistics.mean(data=(1, 2, 3)) == 2.0
+    assert statistics.mean(xs={1, 2, 3}) == 2.0
+    assert statistics.mean(data=range(1, 10, 2)) == 5.0
+    auto xs = [1.0, 2.0, 3.0]
+    assert statistics.fmean((x * 2.0 for x in xs)) == 4.0
+    auto iterator = iter([4, 5, 6])
+    assert next(iterator) == 4
+    assert statistics.mean(iterator) == 5.5
+    assert statistics.mean([True, False, True]) == 2.0 / 3.0
+    assert statistics.covariance(x=(1, 2, 3), y=range(2, 8, 2)) == 2.0
+    try:
+        print(statistics.mean(iter(range(0))))
+        assert False
+    except ValueError:
+        pass
+
+
+def c19_selection_types():
+    auto ids = [1700000000000000001, 1700000000000000002, 1700000000000000002, 7, 7, 7]
+    int64 most = statistics.mode(ids)
+    assert most == 7
+    list[int64] tied = statistics.multimode((1700000000000000001, 1700000000000000002))
+    assert tied == [1700000000000000001, 1700000000000000002]
+    int64 low = statistics.median_low([1700000000000000002, 1700000000000000001])
+    assert low == 1700000000000000001
+    assert statistics.median_high(ids) == 1700000000000000001
+    str word = statistics.mode(["red", "blue", "r" + "ed"])
+    assert word == "red"
+    assert statistics.median_low(["é", "b", "a", "c"]) == "b"
+    assert statistics.median_high(["é", "b", "a", "c"]) == "c"
+    assert statistics.median_low(("c", "a", "b")) == "b"
+    assert statistics.multimode(["b", "a", "b", "a", "c"]) == ["b", "a"]
+    assert statistics.multimode("aabbbbccddddeeffffgg") == list("bdf")
+    assert statistics.mode([False, True, True])
+    assert not statistics.median_low([True, False])
+    assert statistics.median_high([True, False])
+    assert statistics.mode([b"b", b"a", b"b"]) == b"b"
+    assert statistics.median_low([b"b", b"a"]) == b"a"
+    assert statistics.median_high([b"b", b"a"]) == b"b"
+    list[str] empty = []
+    assert len(statistics.multimode(empty)) == 0
+
+
+def c19_statistics_errors_and_edges():
+    list[float64] empty = []
+    assert statistics.quantiles([5.0]) == [5.0, 5.0, 5.0]
+    assert statistics.quantiles([5], method="inclusive", n=2) == [5.0]
+    assert len(statistics.quantiles([5], n=1)) == 0
+    assert statistics.harmonic_mean([0.0, 1.0]) == 0.0
+    assert statistics.geometric_mean([0.0, 1.0]) == 0.0
+    assert math.isnan(statistics.harmonic_mean([math.nan, 1.0]))
+    assert math.isnan(statistics.geometric_mean([math.nan, 1.0]))
+    assert math.isnan(statistics.mode([math.nan, 1.0]))
+    auto most = statistics.multimode([1.0, math.nan, math.nan])
+    assert len(most) == 3
+    assert most[0] == 1.0
+    assert math.isnan(most[1])
+    assert math.isnan(most[2])
+    try:
+        print(statistics.mean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.fmean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.geometric_mean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.harmonic_mean(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.median(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.median_low(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.median_high(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.mode(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.variance([1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.stdev([1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.pvariance(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.pstdev(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.quantiles(empty))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.quantiles([1, 2], n=0))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.quantiles([1, 2], method="invalid"))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.covariance([1], [1, 2]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.correlation([1, 1], [1, 2]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.linear_regression([1, 1], [1, 2]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.geometric_mean([0, -1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        print(statistics.harmonic_mean([0, -1]))
+        assert False
+    except statistics.StatisticsError:
+        pass
+    try:
+        raise statistics.StatisticsError("test")
+    except StatisticsError:
+        pass
+    try:
+        raise StatisticsError("test")
+    except ValueError:
+        pass
+
+
+def c19_extreme_values():
+    assert statistics.mean([math.inf, 1.0]) == math.inf
+    assert statistics.mean([-math.inf, 1.0]) == -math.inf
+    assert math.isnan(statistics.mean([math.inf, -math.inf]))
+    assert math.isnan(statistics.mean([math.nan, 5.0]))
+    assert statistics.mean([1e308, 1e308]) == 1e308
+    assert statistics.mean([1e308, 3.0, -1e308]) == 1.0
+    assert statistics.geometric_mean([math.inf, 1.0]) == math.inf
+    assert math.isnan(statistics.geometric_mean([0.0, math.inf]))
+    assert statistics.harmonic_mean([1e-320, 1.0]) == 0.0
+    assert statistics.harmonic_mean([1e-320]) == 1e-320
+    assert statistics.harmonic_mean([math.inf, 1.0]) == 2.0
+    assert statistics.variance([math.inf, 1.0]) == math.inf
+    assert statistics.pvariance([-math.inf, 1.0]) == -math.inf
+    assert math.isnan(statistics.stdev([math.nan, 1.0]))
+    assert statistics.pstdev([-math.inf, 1.0]) == math.inf
+    assert statistics.stdev([1e200, -1e200]) == 1.414213562373095e200
+    assert statistics.pstdev([1e200, -1e200]) == 1e200
+    assert statistics.stdev([1e-200, 2e-200]) == 7.071067811865475e-201
+    assert statistics.pstdev([1e-200, 2e-200]) == 5e-201
+    assert math.isclose(
+        statistics.correlation([1e100, 2e100, 3e100], [1e100, 2e100, 3e100]),
+        1.0,
+    )
+    assert math.isclose(
+        statistics.correlation([1e-100, 2e-100, 3e-100], [3e-100, 2e-100, 1e-100]),
+        -1.0,
+    )
+    try:
+        print(statistics.variance([1e200, -1e200]))
+        assert False
+    except OverflowError:
+        pass
+    try:
+        print(statistics.pvariance([1e200, -1e200]))
+        assert False
+    except OverflowError:
+        pass
+
+
+def c19_accurate_values():
+    assert statistics.mean([0.1, 0.2, 0.3]) == 0.2
+    assert statistics.mean([1.1, 2.2, 3.3]) == 2.2
+    assert statistics.harmonic_mean([40.0, 60.0]) == 48.0
+    assert statistics.pvariance([1.1, 2.2, 3.3]) == 0.8066666666666664
+    assert statistics.variance([0.1, 0.2, 0.4]) == 0.023333333333333334
+    assert statistics.stdev([0.1, 0.2, 0.4]) == 0.15275252316519466
+    auto slope, intercept = statistics.linear_regression(
+        [0.1, 0.2, 0.4],
+        [0.1, 0.2, 0.3],
+    )
+    assert slope == 0.6428571428571428
+    assert intercept == 0.04999999999999999
+    auto large = [1152921504606846976, 1152921504606846977, 1152921504606846978]
+    assert statistics.variance(large) == 1.0
+    assert statistics.pvariance(large, mu=1152921504606846977) == 2.0 / 3.0
+    uint64 exact_centre = 1152921504606846977
+    assert statistics.variance(large, xbar=exact_centre) == 1.0
+    assert statistics.stdev(large) == 1.0
+    assert statistics.covariance(large, [1, 2, 3]) == 1.0
+    assert statistics.covariance(large, large) == 1.0
+    assert statistics.correlation(large, [3, 2, 1]) == -1.0
+    auto large_slope, large_intercept = statistics.linear_regression(large, [1, 2, 3])
+    assert large_slope == 1.0
+    assert large_intercept == -1152921504606846976.0
 
 # === case: unsigned_index ===
 # Golden fixture: integer and unsigned subscript indices (#552 follow-up).

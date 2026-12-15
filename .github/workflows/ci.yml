@@ -917,6 +917,20 @@ jobs:
           g++ fft_runtime.o fft_backend.o -o zapfft_test.exe
           ./zapfft_test.exe
 
+      - name: Run the Decimal runtime contract
+        shell: msys2 {0}
+        run: |
+          set -eux
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir "$scratch/runtime"
+          cp crates/codegen/src/runtime/decimal_engine.inc.c "$scratch/runtime/"
+          cp -R third_party/mpdecimal "$scratch/"
+          # Use the same optimization level as the exception harness above.
+          gcc -std=c11 -O0 -I"$scratch" \
+            crates/codegen/tests/zapdecimal_test.c -lm -o "$scratch/zapdecimal_test.exe"
+          "$scratch/zapdecimal_test.exe"
+
       - name: Run the heap runtime contract
         shell: msys2 {0}
         run: |
@@ -924,6 +938,14 @@ jobs:
           gcc -std=c11 -O2 -Wall -Wextra -Werror \
             crates/codegen/tests/zapheap_test.c -o zapheap_test.exe
           ./zapheap_test.exe
+
+      - name: Run the statistics runtime contract
+        shell: msys2 {0}
+        run: |
+          set -eux
+          gcc -std=c11 -O2 -Wall -Wextra -Werror \
+            crates/codegen/tests/zapstatistics_test.c -lm -o zapstatistics_test.exe
+          ./zapstatistics_test.exe
 
   # Windows front-end crates (ticket #199 / A5). BEST-EFFORT (`continue-on-error`):
   # the portable compiler crates (syntax/sema/ir/mono/pkg/driver; no LLVM, no C

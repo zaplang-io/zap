@@ -46,43 +46,6 @@ mod modules;
 /// to the existing built-in handling.
 pub use modules::is_builtin_module;
 
-/// The names of every compiler-internal (prelude-origin) function and type, as
-/// `(function names, type names)`. A function whose name is in the first set, or
-/// a method whose receiver type is in the second, is trusted to call the
-/// underscore-prefixed internal module seam primitives (`json._lex_*`, etc.);
-/// user code is not (#1799). Computed once from the parsed prelude — the user
-/// cannot inject items into [`zapc_syntax::parser::PRELUDE_SRC`], so membership
-/// is a sound, forgery-resistant proxy for "this body ships inside the compiler".
-///
-/// A library/bundled module that legitimately needs the seam would drive it
-/// through this same prelude code (the public `json.loads`/`json.dumps`/
-/// `json.scan` surface, which is exactly what the library `@derive(Json)` codec
-/// and the bundled `serde` module use), so no bundled code names the seam
-/// directly today.
-fn prelude_internal_names() -> &'static (HashSet<String>, HashSet<String>) {
-    static NAMES: std::sync::OnceLock<(HashSet<String>, HashSet<String>)> =
-        std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut fns = HashSet::new();
-        let mut types = HashSet::new();
-        for item in zapc_syntax::parser::prelude_items() {
-            match item {
-                Item::Function(f) => {
-                    fns.insert(f.name);
-                }
-                Item::Struct(s) => {
-                    types.insert(s.name);
-                }
-                Item::Enum(e) => {
-                    types.insert(e.name);
-                }
-                _ => {}
-            }
-        }
-        (fns, types)
-    })
-}
-
 /// A type-checking diagnostic with its stable [`ErrorCode`] and the offending
 /// source span.
 ///
@@ -357,6 +320,23 @@ fn collect_alias_refs(
     }
 }
 
+/// Retain the boundary between injected and user items while resolving target
+/// conditionals, which may insert or remove top-level items.
+fn expand_prelude(module: &Module) -> (Module, usize) {
+    let mut expanded = zapc_syntax::parser::with_prelude(module);
+    let boundary = expanded.items.len() - module.items.len();
+    let mut source = Module {
+        items: expanded.items.split_off(boundary),
+        span: module.span,
+    };
+    let target = zapc_syntax::cfg::Target::host();
+    zapc_syntax::cfg::resolve_cfg(&mut expanded, &target);
+    zapc_syntax::cfg::resolve_cfg(&mut source, &target);
+    let prelude_count = expanded.items.len();
+    expanded.items.extend(source.items);
+    (expanded, prelude_count)
+}
+
 /// Type-check a module, returning any errors.
 pub fn check(module: &Module) -> Vec<TypeError> {
     analyze(module).0
@@ -365,15 +345,7 @@ pub fn check(module: &Module) -> Vec<TypeError> {
 /// Type-check a module, returning `(errors, warnings)`. Warnings are non-fatal
 /// diagnostics (e.g. the `Eq`-without-`Hash` dict/set key warning, D-0047).
 pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
-    // Prepend the built-in prelude (`Signal` enum, `MemStats` struct) so the
-    // signals surface reuses ordinary enum/struct type-checking (ticket #77).
-    let mut module = zapc_syntax::parser::with_prelude(module);
-    // Resolve compile-time `when target.*` conditional compilation (I#139,
-    // D-0079) before any checking, so dead arms are never type-checked against a
-    // target they were not written for. The driver resolves against the active
-    // `--target` first; here (e.g. the LSP path) the host target is used, and
-    // the re-resolve is a no-op on an already-resolved module.
-    zapc_syntax::cfg::resolve_cfg(&mut module, &zapc_syntax::cfg::Target::host());
+    let (module, prelude_count) = expand_prelude(module);
     let module = &module;
     let mut c = Checker::new();
     c.collect_types(module);
@@ -386,7 +358,7 @@ pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
     c.check_scoped(module);
     c.check_exceptions();
     c.check_reflect(module);
-    c.check_module(module);
+    c.check_module(module, prelude_count);
     (c.errors, c.warnings)
 }
 
@@ -403,8 +375,7 @@ pub fn analyze(module: &Module) -> (Vec<TypeError>, Vec<TypeError>) {
 /// The prelude is prepended exactly as in [`analyze`] (diagnostic parity); its
 /// items carry no expression bodies, so they contribute no facts.
 pub fn analyze_queryable(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, AnalysisFacts) {
-    let mut module = zapc_syntax::parser::with_prelude(module);
-    zapc_syntax::cfg::resolve_cfg(&mut module, &zapc_syntax::cfg::Target::host());
+    let (module, prelude_count) = expand_prelude(module);
     let module = &module;
     let mut c = Checker::new();
     c.analysis = Some(AnalysisFacts::default());
@@ -418,7 +389,7 @@ pub fn analyze_queryable(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, An
     c.check_scoped(module);
     c.check_exceptions();
     c.check_reflect(module);
-    c.check_module(module);
+    c.check_module(module, prelude_count);
     let facts = c.analysis.take().unwrap_or_default();
     (c.errors, c.warnings, facts)
 }
@@ -497,8 +468,7 @@ impl Reflector {
 /// populated checker alive behind the [`Reflector`] instead of discarding it.
 /// The prelude is prepended exactly as in [`analyze`].
 pub fn analyze_reflect(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, Reflector) {
-    let mut module = zapc_syntax::parser::with_prelude(module);
-    zapc_syntax::cfg::resolve_cfg(&mut module, &zapc_syntax::cfg::Target::host());
+    let (module, prelude_count) = expand_prelude(module);
     let module = &module;
     let mut c = Checker::new();
     c.collect_types(module);
@@ -511,7 +481,7 @@ pub fn analyze_reflect(module: &Module) -> (Vec<TypeError>, Vec<TypeError>, Refl
     c.check_scoped(module);
     c.check_exceptions();
     c.check_reflect(module);
-    c.check_module(module);
+    c.check_module(module, prelude_count);
     let errors = std::mem::take(&mut c.errors);
     let warnings = std::mem::take(&mut c.warnings);
     (errors, warnings, Reflector { checker: c })
@@ -877,7 +847,7 @@ struct Checker {
     /// them — they take raw cursor/handle values and bypass the public API's
     /// invariants (#1799). The prelude DOM builders / `JsonScanner` that drive
     /// the seam are prelude-origin, so they stay allowed. Set in
-    /// [`Self::check_function`] from [`prelude_internal_names`].
+    /// [`Self::check_function`] for compiler-injected items.
     in_internal_fn: bool,
     errors: Vec<TypeError>,
     /// Non-fatal diagnostics (e.g. `Eq`-without-`Hash` used as a dict/set key,
@@ -1174,6 +1144,8 @@ const BUILTINS: &[&str] = &[
     // exception raised when an AEAD decryption fails authentication, mirroring
     // `cryptography.exceptions.InvalidTag`. Nameable in `except`.
     "crypto.InvalidTag",
+    "StatisticsError",
+    "statistics.StatisticsError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1351,6 +1323,8 @@ fn is_exception_type(name: &str) -> bool {
             // #1950: `crypto.InvalidTag` (⊂ ValueError) — AEAD authentication
             // failure, mirroring cryptography.exceptions.InvalidTag.
             | "crypto.InvalidTag"
+            | "StatisticsError"
+            | "statistics.StatisticsError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -7349,9 +7323,7 @@ impl Checker {
         val_ty: &Ty,
         val_span: Span,
     ) -> Ty {
-        if sname == "Decimal"
-            && self.reject_decimal_field_store(&Ty::Named(sname.to_string()), field, name_span)
-        {
+        if self.reject_exact_number_field_store(&Ty::Named(sname.to_string()), field, name_span) {
             return Ty::Unit;
         }
         if is_value {
@@ -7494,7 +7466,7 @@ impl Checker {
 
     // --- checking ---
 
-    fn check_module(&mut self, module: &Module) {
+    fn check_module(&mut self, module: &Module, prelude_count: usize) {
         self.push_scope();
         // Python imports (D-0012): bind each imported module's name to a Python
         // handle type in module scope so references like `np.array(...)` resolve
@@ -7522,9 +7494,8 @@ impl Checker {
             .collect();
         // Stdlib import aliases (#2078): a non-arch `import <stdlib> as <alias>`
         // binds `<alias>` to the module, so `<alias>.member` dispatches to the
-        // canonical module name. Only aliased stdlib imports survive the linker
-        // (D-0081), and the arch family is handled by `arch_imports` above, so it
-        // is excluded here to avoid a redundant entry.
+        // canonical module name. Bare imports also survive the linker for
+        // prelude discovery (#2445). `arch_imports` handles the arch family.
         self.module_aliases.clear();
         for item in &module.items {
             if let Item::Import(Import::Module {
@@ -7622,16 +7593,17 @@ impl Checker {
                 }
             }
         }
-        for item in &module.items {
+        for (index, item) in module.items.iter().enumerate() {
+            let is_internal = index < prelude_count;
             match item {
-                Item::Function(f) => self.check_function(f, None),
+                Item::Function(f) => self.check_function(f, None, is_internal),
                 Item::Struct(s) => {
                     let params: Vec<String> = s.generics.iter().map(|g| g.name.clone()).collect();
                     self.validate_bound_arity(&s.generics);
                     self.enclosing_type_bounds = self.type_param_bounds(&s.generics, &params);
                     self.enclosing_type_params = params;
                     for m in &s.methods {
-                        self.check_function(m, Some(&s.name));
+                        self.check_function(m, Some(&s.name), is_internal);
                     }
                     self.enclosing_type_bounds = Vec::new();
                     self.enclosing_type_params = Vec::new();
@@ -7673,7 +7645,7 @@ impl Checker {
                     self.enclosing_type_bounds = self.type_param_bounds(&e.generics, &params);
                     self.enclosing_type_params = params;
                     for m in &e.methods {
-                        self.check_function(m, Some(&e.name));
+                        self.check_function(m, Some(&e.name), is_internal);
                     }
                     self.enclosing_type_bounds = Vec::new();
                     self.enclosing_type_params = Vec::new();
@@ -7824,7 +7796,7 @@ impl Checker {
         }
     }
 
-    fn check_function(&mut self, f: &Function, self_ty: Option<&str>) {
+    fn check_function(&mut self, f: &Function, self_ty: Option<&str>, is_internal: bool) {
         for p in &f.params {
             if let Some(t) = &p.ty {
                 self.check_numeric_container_type(t);
@@ -7889,13 +7861,6 @@ impl Checker {
         // method-lowering gap rather than anything generator-specific (EnumDef).
         let is_gen = genanalysis::is_generator(f);
         let saved_in_gen = std::mem::replace(&mut self.in_generator, is_gen);
-        // A compiler-internal (prelude-origin) body may drive the internal module
-        // seam primitives (#1799): either a prelude free function, or a method of
-        // a prelude struct/enum (e.g. `JsonScanner.__next__`). User code is not
-        // trusted — a `json._lex_*` call there is rejected as an unknown function.
-        let (internal_fns, internal_types) = prelude_internal_names();
-        let is_internal =
-            internal_fns.contains(&f.name) || self_ty.is_some_and(|t| internal_types.contains(t));
         let saved_internal = std::mem::replace(&mut self.in_internal_fn, is_internal);
         if is_gen {
             // Only a *free* `main` is the entry point; a method named `main` is
@@ -9252,17 +9217,18 @@ impl Checker {
         }
     }
 
-    fn reject_decimal_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
-        if matches!(field, "coeff" | "exp") && self.is_decimal(ty) {
+    fn reject_exact_number_field_store(&mut self, ty: &Ty, field: &str, span: Span) -> bool {
+        let readonly = (self.is_decimal(ty)
+            && matches!(field, "coeff" | "exp" | "special" | "negative"))
+            || (self.is_fraction(ty) && matches!(field, "num" | "den"));
+        if readonly {
             self.error(
                 ErrorCode::ZAP4001,
-                format!("Decimal.{field} is read-only"),
+                format!("{}.{field} is read-only", ty.display()),
                 span,
             );
-            true
-        } else {
-            false
         }
+        readonly
     }
 
     fn reject_readonly_property_store(&mut self, target: &Expr) -> bool {
@@ -9270,7 +9236,7 @@ impl Checker {
             return false;
         };
         let base_ty = self.infer(base);
-        if self.reject_decimal_field_store(&base_ty, name, *span) {
+        if self.reject_exact_number_field_store(&base_ty, name, *span) {
             return true;
         }
         if modules::crypto::hash_attr(name).is_some() && modules::crypto::is_hash(&base_ty) {
@@ -9510,10 +9476,51 @@ impl Checker {
 
     /// Validate a format spec's presentation type against the value type.
     fn check_spec_type(&mut self, spec: &FormatSpec, ty: &Ty, span: Span) {
-        let Some(t) = spec.ty else { return };
         if matches!(ty, Ty::Unknown | Ty::Py) {
             return;
         }
+        if self.is_decimal(ty) {
+            if spec.alt
+                || spec
+                    .ty
+                    .is_some_and(|t| !FormatSpec::is_float_type(t) && !matches!(t, '%' | 'n'))
+            {
+                self.error(
+                    ErrorCode::ZAP4026,
+                    "invalid numeric format specification for Decimal",
+                    span,
+                );
+            }
+            return;
+        }
+        if self.is_fraction(ty) {
+            if spec.precision.is_some_and(|precision| precision > 10000) {
+                self.error(
+                    ErrorCode::ZAP4026,
+                    "Fraction format precision exceeds 10000",
+                    span,
+                );
+                return;
+            }
+            if spec.source.is_empty() || matches!(spec.ty, Some('f' | 'F' | '%')) && !spec.alt {
+                return;
+            }
+            self.error(
+                ErrorCode::ZAP4026,
+                "Fraction formatting supports an empty spec or f, F and % presentation",
+                span,
+            );
+            return;
+        }
+        if spec.grouping || matches!(spec.ty, Some('%' | 'n')) {
+            self.error(
+                ErrorCode::ZAP4026,
+                "grouping, '%' and 'n' presentation require Decimal",
+                span,
+            );
+            return;
+        }
+        let Some(t) = spec.ty else { return };
         let ok = if FormatSpec::is_int_type(t) {
             // Integer presentation accepts integers, chars and bools.
             ty.is_int() || matches!(ty, Ty::Char | Ty::Bool)
@@ -11488,6 +11495,11 @@ impl Checker {
             && self.struct_info(ty).is_some_and(|s| s.is_prelude)
     }
 
+    fn is_fraction(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Named(name) if name == "Fraction")
+            && self.struct_info(ty).is_some_and(|s| s.is_prelude)
+    }
+
     fn decimal_integer_pair(&self, l: &Ty, r: &Ty) -> Option<Ty> {
         if (self.is_decimal(l) && r.is_int()) || (l.is_int() && self.is_decimal(r)) {
             Some(Ty::Named("Decimal".to_string()))
@@ -11825,6 +11837,12 @@ impl Checker {
             .into_iter()
             .find(|s| self.forward_accepts(s, operand))
             .map(|s| s.ret.clone())
+    }
+
+    fn has_same_type_order(&self, ty: &Ty) -> bool {
+        self.lookup_dunder(ty, "__cmp__").is_some_and(|sig| {
+            sig.ret == Ty::Int64 && sig.params.len() == 2 && sig.params[1].ty == *ty
+        })
     }
 
     /// Resolve an operator through a bounded type parameter (#1199). If
@@ -12214,6 +12232,26 @@ impl Checker {
         }
     }
 
+    fn check_builtin_exception_constructor(&mut self, name: &str, args: &[Arg], span: Span) {
+        if args.len() != 1 || args[0].name.is_some() {
+            self.error(
+                ErrorCode::ZAP4025,
+                format!("{name}() takes one positional message"),
+                span,
+            );
+        }
+        for a in args {
+            let at = self.infer(&a.value);
+            if !matches!(at, Ty::Str | Ty::Unknown) {
+                self.error(
+                    ErrorCode::ZAP4024,
+                    format!("{name}() message must be str, found {}", at.display()),
+                    expr_span(&a.value),
+                );
+            }
+        }
+    }
+
     fn check_call(&mut self, callee: &Expr, args: &[Arg], span: Span) -> Ty {
         // Module-qualified construction of a seam-exposed prelude generic —
         // `concurrent.Queue[T](...)` / `concurrent.Queue(...)` — is front-end
@@ -12560,9 +12598,22 @@ impl Checker {
                         && self.sigs.contains_key("__decimal_from_int")
                     {
                         "decimal".to_string()
+                    } else if tyname == "Fraction"
+                        && matches!(name.as_str(), "from_float" | "from_decimal")
+                        && self.is_fraction(&Ty::Named(tyname.clone()))
+                    {
+                        "fractions".to_string()
                     } else {
                         module_name
                     };
+                    if module_name == "statistics" && name == "StatisticsError" {
+                        self.check_builtin_exception_constructor(
+                            "statistics.StatisticsError",
+                            args,
+                            span,
+                        );
+                        return Ty::Unknown;
+                    }
                     if let Some(ty) =
                         modules::check_builtin_module_call(self, &module_name, name, args, span)
                     {
@@ -13182,23 +13233,7 @@ impl Checker {
         if let Expr::Name(fname, _) = callee {
             match fname.as_str() {
                 name if is_exception_type(name) => {
-                    if args.len() != 1 || args[0].name.is_some() {
-                        self.error(
-                            ErrorCode::ZAP4025,
-                            format!("{name}() takes one positional message"),
-                            span,
-                        );
-                    }
-                    for a in args {
-                        let at = self.infer(&a.value);
-                        if !matches!(at, Ty::Str | Ty::Unknown) {
-                            self.error(
-                                ErrorCode::ZAP4024,
-                                format!("{name}() message must be str, found {}", at.display()),
-                                expr_span(&a.value),
-                            );
-                        }
-                    }
+                    self.check_builtin_exception_constructor(name, args, span);
                     return Ty::Unknown;
                 }
                 "sum" => {
@@ -13283,7 +13318,10 @@ impl Checker {
                                 }
                             }
                             if let Some(st) = &start_ty {
-                                if !matches!(st, Ty::Unknown) && !self.coercible(st, &s) {
+                                if !matches!(st, Ty::Unknown)
+                                    && !self.coercible(st, &s)
+                                    && !(self.is_decimal(&s) && st.is_int())
+                                {
                                     self.error(
                                         ErrorCode::ZAP4024,
                                         format!(
@@ -13391,12 +13429,18 @@ impl Checker {
                         };
                         let tys: Vec<Ty> =
                             positionals.iter().map(|a| self.infer(&a.value)).collect();
+                        let first = &tys[0];
+                        if self.has_same_type_order(first)
+                            && tys.iter().all(|t| t == first || *t == Ty::Unknown)
+                        {
+                            return first.clone();
+                        }
                         if let Some(bad) = tys.iter().find(|t| !numeric_scalar(t)) {
                             self.error(
                                 ErrorCode::ZAP4024,
                                 format!(
-                                    "{fname}() takes numeric scalar arguments (int, \
-                                     uint, or float), got {} (str/bigint are follow-ups)",
+                                    "{fname}() takes numeric scalar arguments (int, uint, or float) \
+                                     or values of one type with __cmp__; got {}",
                                     bad.display()
                                 ),
                                 span,
@@ -13490,7 +13534,7 @@ impl Checker {
                         self.infer(&ka.value);
                     } else if !(orderable(&elem_ty)
                         || matches!(seq_ty, Ty::Heap(_)) && modules::heap::is_orderable(&elem_ty))
-                        && self.lookup_dunder(&elem_ty, "__cmp__").is_none()
+                        && !self.has_same_type_order(&elem_ty)
                     {
                         // An ordered value struct — one that provides `__cmp__`
                         // via `@derive(Ord)` or hand-written (D-0047) — is
@@ -13513,6 +13557,11 @@ impl Checker {
                         // The default (returned for an empty list) must be
                         // assignable to the element type.
                         let dt = self.infer(&da.value);
+                        if elem_ty == Ty::Unknown
+                            && matches!(&positionals[0].value, Expr::List(items, _) if items.is_empty())
+                        {
+                            return dt;
+                        }
                         if !matches!(elem_ty, Ty::Unknown)
                             && !assignable(&dt, &elem_ty)
                             && !matches!(dt, Ty::Unknown)
@@ -13745,7 +13794,7 @@ impl Checker {
                         return Ty::Unknown;
                     }
                     let t = self.infer(&args[0].value);
-                    if self.is_decimal(&t) {
+                    if self.is_decimal(&t) || self.is_fraction(&t) {
                         if let Some(a) = args.get(1) {
                             let nt = self.infer(&a.value);
                             if !nt.is_int() && nt != Ty::Unknown {
@@ -15014,6 +15063,7 @@ impl Checker {
                         && (!at.is_numeric() || matches!(at, Ty::Complex))
                         && !self.is_tier1_enum(&at)
                         && !self.is_decimal(&at)
+                        && !self.is_fraction(&at)
                     {
                         self.error(
                             ErrorCode::ZAP4024,
@@ -15021,7 +15071,7 @@ impl Checker {
                             expr_span(&args[0].value),
                         );
                     }
-                    if args.len() == 1 && self.is_decimal(&at) {
+                    if args.len() == 1 && (self.is_decimal(&at) || self.is_fraction(&at)) {
                         return Ty::Bigint;
                     }
                     return Ty::Int64;
@@ -15042,6 +15092,7 @@ impl Checker {
                         if !matches!(at, Ty::Str | Ty::Bool | Ty::Unknown | Ty::Py)
                             && (!at.is_numeric() || matches!(at, Ty::Complex))
                             && !self.is_decimal(&at)
+                            && !self.is_fraction(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -15069,6 +15120,7 @@ impl Checker {
                             Ty::Str | Ty::Char | Ty::Bool | Ty::Heap(_) | Ty::Unknown | Ty::Py
                         ) && !at.is_numeric()
                             && !self.is_decimal(&at)
+                            && !self.is_fraction(&at)
                         {
                             self.error(
                                 ErrorCode::ZAP4024,
@@ -16291,10 +16343,18 @@ impl Checker {
                         // type that is not a registered struct (rare) keeps the
                         // former loose behaviour.
                         if let Some(info) = self.structs.get(fname).cloned() {
-                            if fname == "Decimal" && info.is_prelude && !self.in_internal_fn {
+                            if matches!(fname.as_str(), "Decimal" | "Fraction")
+                                && info.is_prelude
+                                && !self.in_internal_fn
+                            {
+                                let module = if fname == "Decimal" {
+                                    "decimal"
+                                } else {
+                                    "fractions"
+                                };
                                 self.error(
                                     ErrorCode::ZAP4025,
-                                    "construct Decimal with decimal.Decimal()",
+                                    format!("construct {fname} with {module}.{fname}()"),
                                     span,
                                 );
                                 for arg in args {

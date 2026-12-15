@@ -75,7 +75,7 @@ fn lower(
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
         // json.dumps(v) -> str: call the prelude serializer.
-        "dumps" => call_ret(lowerer, "__json_dumps", a, Ty::Ptr, false),
+        "dumps" => call_ret(lowerer, "__json_dumps", a, Ty::Ptr, true),
         // Tokenizer cursor primitives.
         // The lexer cursor handle is an opaque GC pointer sema types as `bytes`;
         // the IR agrees (`Ty::Bytes`) for sema/IR type consistency now that

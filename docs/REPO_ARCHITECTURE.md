@@ -59,6 +59,11 @@ build/test on any host. Only `zapc_codegen` needs LLVM.
   `check` ([sema/lib.rs:92](../crates/sema/src/lib.rs)),
   `lower_module` ([ir/lower.rs:404](../crates/ir/src/lower.rs)); `mono` runs at
   the top of `lower_module`.
+- The module linker retains stdlib imports for alias resolution and prelude
+  discovery. This also covers a module used only in an f-string replacement
+  field, which sema and lowering parse from the literal's contents (#2445).
+  The REPL re-emits each item from a grouped import as a complete declaration
+  when it compiles a later entry.
 - Backend entry points: the `Backend` trait and
   `build_executable` ([codegen/lib.rs](../crates/codegen/src/lib.rs)); `jit.rs`
   provides an in-process JIT (used by the REPL/playground). `compile_object`
@@ -166,6 +171,13 @@ The dispatch thread on POSIX and the console callback on Windows share the
 runtime's subscription table and nonblocking channel delivery.
 
 The `os` and `fs` facets share lowering for metadata and directory traversal.
+The `statistics` front end checks types in the sema facet and lowers supported
+iterables through the ordinary iteration protocol. Native kernels use list
+words and the shared stable sorting helpers. The exact byte-width-independent
+arithmetic lives in [the statistics runtime](../crates/codegen/src/runtime/statistics_exact.inc.c).
+The C tests exercise native kernels and the merged `tail_numerics` fixture covers
+the compiler and exception unwinder end to end.
+
 [The system runtime fragment](../crates/codegen/src/runtime/os_fs.inc.c)
 validates length-prefixed strings before passing them to native APIs and
 snapshots OS error details into the exception object. The ordinary catch
@@ -244,6 +256,21 @@ the integer to a `bigint` coefficient with zero exponent. Keys use value equalit
 and a scale-independent hash. The existing bigint runtime supplies arithmetic,
 so this surface requires no platform-specific decimal library.
 [Decimal parity decision](../decisions/stdlib/1849-decimal-parity.md).
+
+Decimal numeric formatting passes the exact decimal digits to the vendored
+libmpdec engine. The static runtime enables the engine when the lowered
+program references it. The interactive runtime includes it directly.
+Both use libmpdec's 64-bit configuration. The 32-bit WASM runtime has a separate
+porting item. [WASM target decision](../decisions/runtime/200-wasm-target-subset.md).
+[Vendored libmpdec](../third_party/mpdecimal/README.md).
+
+Fraction normalization, arithmetic, and binary64 rounding use the bigint
+runtime through prelude methods. The seam binds named constructors and
+conversions. Fixed-point formatting passes a coefficient rounded by exact
+integer division to the shared Decimal formatter. Collection ordering uses
+the element's validated comparison method, and the checker reserves the
+raw field constructor for compiler-injected code.
+[Fraction compatibility decision](../decisions/stdlib/1838-fractions-parity.md).
 
 The random seam selects its Python-style or NumPy signature before binding
 keywords. Its nominal handles carry GC-owned, pointer-free runtime state.

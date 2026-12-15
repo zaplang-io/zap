@@ -183,6 +183,7 @@ pub(crate) struct ModuleConst {
 /// The registered modules that expose compile-time constants (ticket #98). Add
 /// a module: expose `pub(super) const MODULE_CONST: ModuleConst` and append it.
 pub(crate) const CONST_MODULES: &[ModuleConst] = &[
+    decimal::MODULE_CONST,
     math::MODULE_CONST,
     time::MODULE_CONST,
     logging::MODULE_CONST,
@@ -249,7 +250,7 @@ pub(crate) fn check_builtin_module_call(
                 params,
                 args,
                 span,
-                matches!(module, "os" | "fs" | "logging" | "sys"),
+                matches!(module, "os" | "fs" | "logging" | "sys" | "statistics"),
             );
             &bound[..]
         }
@@ -573,7 +574,10 @@ fn expect_arg_types<'a>(
             continue;
         };
         let keyword = arg.name.as_deref();
-        if keyword.is_some_and(|name| params.and_then(|p| p.get(index)) != Some(&name)) {
+        if keyword.is_some_and(|name| {
+            params.and_then(|p| zapc_syntax::seam_sigs::seam_param_index(module, method, p, name))
+                != Some(index)
+        }) {
             // The binder already diagnosed an invalid keyword or missing slot.
             continue;
         }

@@ -1169,33 +1169,33 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     ("math", "dist", &["p", "q"]),
     ("math", "sumprod", &["p", "q"]),
     // ---- statistics (#980, D-0243): descriptive stats over a scalar list ----
-    // Means + order statistics take one list; the list arg is named `xs`.
-    ("statistics", "mean", &["xs"]),
-    ("statistics", "fmean", &["xs"]),
-    ("statistics", "geometric_mean", &["xs"]),
-    ("statistics", "harmonic_mean", &["xs"]),
-    ("statistics", "median", &["xs"]),
-    ("statistics", "median_low", &["xs"]),
-    ("statistics", "median_high", &["xs"]),
-    ("statistics", "mode", &["xs"]),
-    ("statistics", "multimode", &["xs"]),
+    // Means + order statistics take one list; the iterable arg is named `data`.
+    ("statistics", "mean", &["data"]),
+    ("statistics", "fmean", &["data"]),
+    ("statistics", "geometric_mean", &["data"]),
+    ("statistics", "harmonic_mean", &["data"]),
+    ("statistics", "median", &["data"]),
+    ("statistics", "median_low", &["data"]),
+    ("statistics", "median_high", &["data"]),
+    ("statistics", "mode", &["data"]),
+    ("statistics", "multimode", &["data"]),
     // Spread with an optional trailing centre (`xbar`/`mu`), left absent when
     // omitted (filled in lowering) — no interior hole, so no default row.
-    ("statistics", "variance", &["xs", "xbar"]),
-    ("statistics", "pvariance", &["xs", "mu"]),
-    ("statistics", "stdev", &["xs", "xbar"]),
-    ("statistics", "pstdev", &["xs", "mu"]),
-    // quantiles(xs, n=4, method='exclusive'): `n` sits before the trailing
-    // `method`, so it carries a SeamDefault::Int(4) below for `quantiles(xs,
+    ("statistics", "variance", &["data", "xbar"]),
+    ("statistics", "pvariance", &["data", "mu"]),
+    ("statistics", "stdev", &["data", "xbar"]),
+    ("statistics", "pstdev", &["data", "mu"]),
+    // quantiles(data, n=4, method='exclusive'): `n` sits before the trailing
+    // `method`, so it carries a SeamDefault::Int(4) below for `quantiles(data,
     // method='inclusive')`. `method` is trailing (defaulted in lowering).
-    ("statistics", "quantiles", &["xs", "n", "method"]),
+    ("statistics", "quantiles", &["data", "n", "method"]),
     // Two-list relationships; `proportional` is a trailing optional.
-    ("statistics", "covariance", &["xs", "ys"]),
-    ("statistics", "correlation", &["xs", "ys"]),
+    ("statistics", "covariance", &["x", "y"]),
+    ("statistics", "correlation", &["x", "y"]),
     (
         "statistics",
         "linear_regression",
-        &["xs", "ys", "proportional"],
+        &["x", "y", "proportional"],
     ),
     // ---- Decimal constructors (#981, #1856) ----
     // Omitting value constructs zero. Both names bind keywords; the
@@ -1212,6 +1212,8 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // prelude-struct methods (kwargs via method_param_info, I#481), not seam
     // functions, so they carry no rows here.
     ("fractions", "Fraction", &["numerator", "denominator"]),
+    ("fractions", "from_float", &["f"]),
+    ("fractions", "from_decimal", &["dec"]),
     // ---- net (ticket #104): plaintext TCP over opaque socket handles ----
     // The two bounded dials use `deadline_ns` for the absolute monotonic-ns
     // budget (#1158, settling the name #559/#1138 reserved).
@@ -1634,6 +1636,7 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    ("fractions", "Fraction", "numerator", SeamDefault::Int("0")),
     // hmac.new(key, msg=None, digestmod) (#1947): `msg` is an interior optional,
     // so `hmac.new(key, digestmod="sha256")` fills it with an empty initial
     // message (equivalent to Python's msg=None — no bytes fed at construction).
@@ -2157,6 +2160,18 @@ pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
     ("url", "parse", "scheme", SeamDefault::Str("")),
 ];
 
+/// The shared spelling of the decimal rounding constants and their string tags.
+pub const DECIMAL_ROUNDING_MODES: &[&str] = &[
+    "ROUND_HALF_EVEN",
+    "ROUND_HALF_UP",
+    "ROUND_HALF_DOWN",
+    "ROUND_DOWN",
+    "ROUND_UP",
+    "ROUND_FLOOR",
+    "ROUND_CEILING",
+    "ROUND_05UP",
+];
+
 /// Normalize the originally documented quantize argument to the Python spelling.
 pub fn decimal_quantize_keyword(name: &str) -> &str {
     if name == "exemplar" {
@@ -2298,6 +2313,9 @@ pub fn random_generator_option(method: &str, name: &str) -> bool {
 pub fn seam_param_index(module: &str, method: &str, params: &[&str], name: &str) -> Option<usize> {
     let name = match (module, method, name) {
         ("random", "seed", "n") => "a",
+        ("statistics", "covariance" | "correlation" | "linear_regression", "xs") => "x",
+        ("statistics", "covariance" | "correlation" | "linear_regression", "ys") => "y",
+        ("statistics", _, "xs") => "data",
         _ => name,
     };
     params.iter().position(|p| *p == name)

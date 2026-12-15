@@ -701,7 +701,7 @@ enum SortPlan {
     /// Order ordered-value-struct elements by their `__cmp__` comparator
     /// (D-0047) via `zap_list_sort_cmp`. `cmpfn` is the address of the element
     /// type's `__cmp__`, handed to the runtime as a comparator (#2329).
-    ByCmp { cmpfn: Value },
+    ByCmp { keys: Value, cmpfn: Value },
 }
 
 /// One construction-time field validation constraint (`@validate`/`@range`,
@@ -11791,6 +11791,11 @@ impl<'a> FnLower<'a> {
                         && self.sigs.contains_key("__decimal_from_int")
                     {
                         "decimal".to_string()
+                    } else if tyname == "Fraction"
+                        && matches!(name.as_str(), "from_float" | "from_decimal")
+                        && self.sigs.contains_key("__fraction_from_int")
+                    {
+                        "fractions".to_string()
                     } else {
                         module_name
                     };
@@ -11911,6 +11916,11 @@ impl<'a> FnLower<'a> {
                 } else {
                     None
                 };
+                if matches!(&args[0].value, Expr::List(items, _) if items.is_empty()) {
+                    if let Some((_, Ty::Struct(_))) = start {
+                        return Ok(start.expect("a struct start was checked"));
+                    }
+                }
                 // An `array[T]` sums through its dedicated runtime reduction. A
                 // start value is not supported on the array path.
                 if let Ty::Array(d, _) = vt {
@@ -12541,6 +12551,30 @@ impl<'a> FnLower<'a> {
                     .iter()
                     .map(|a| self.expr(&a.value))
                     .collect::<Result<_, _>>()?;
+                if let Ty::Struct(sid) = operands[0].1 {
+                    let ty = Ty::Struct(sid);
+                    if operands.iter().any(|&(_, operand_ty)| operand_ty != ty) {
+                        return Err(err("min()/max() needs values of one ordered struct type"));
+                    }
+                    let mut best = operands[0].0;
+                    for &(candidate, _) in &operands[1..] {
+                        let (left, right) = if is_max {
+                            (best, candidate)
+                        } else {
+                            (candidate, best)
+                        };
+                        let better = self.emit_order_lt(left, right, Elem::Struct(sid))?;
+                        let next = self.new_value(ty);
+                        self.emit(Inst::Select {
+                            dest: next,
+                            cond: better,
+                            a: candidate,
+                            b: best,
+                        });
+                        best = next;
+                    }
+                    return Ok((best, ty));
+                }
                 // The common type is uniform across the call (sema forbids mixing
                 // signed and unsigned): float if any operand is a float, else a
                 // 64-bit int whose signedness any unsigned operand selects.
@@ -12813,7 +12847,10 @@ impl<'a> FnLower<'a> {
                     ));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
+                if let Some(sid) = self
+                    .decimal_receiver(vt)
+                    .or_else(|| self.fraction_receiver(vt))
+                {
                     if let Some(arg) = args.get(1) {
                         let (digits, ty) = self.expr(&arg.value)?;
                         let digits = self.coerce(digits, ty, Ty::Bigint);
@@ -13381,7 +13418,10 @@ impl<'a> FnLower<'a> {
                     return Ok((d, Ty::I64));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
+                if let Some(sid) = self
+                    .decimal_receiver(vt)
+                    .or_else(|| self.fraction_receiver(vt))
+                {
                     return self.call_dunder(sid, "to_bigint", vec![(v, vt)]);
                 }
                 if vt == Ty::Ptr {
@@ -13401,7 +13441,10 @@ impl<'a> FnLower<'a> {
                     return Err(err("float() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
+                if let Some(sid) = self
+                    .decimal_receiver(vt)
+                    .or_else(|| self.fraction_receiver(vt))
+                {
                     return self.call_dunder(sid, "__float__", vec![(v, vt)]);
                 }
                 if vt == Ty::Ptr {
@@ -13422,8 +13465,8 @@ impl<'a> FnLower<'a> {
                     return Err(err("bool() takes exactly one argument"));
                 }
                 let (v, vt) = self.expr(&args[0].value)?;
-                if let Some(sid) = self.decimal_receiver(vt) {
-                    return self.call_dunder(sid, "__bool__", vec![(v, vt)]);
+                if self.decimal_receiver(vt).is_some() || self.fraction_receiver(vt).is_some() {
+                    return Ok((self.truthy(v, vt), Ty::I1));
                 }
                 return Ok((self.value_to_bool(v, vt)?, Ty::I1));
             }
@@ -16496,6 +16539,25 @@ impl<'a> FnLower<'a> {
     /// mirroring [`Self::lower_set_from_iterable`] but appending (no key fns) and
     /// using the list element-kind / store-boxing the list literal uses.
     fn lower_list_from_iterable(&mut self, iterable: &Expr) -> Result<(Value, Ty), LowerError> {
+        self.collect_list(|lowerer, push| lowerer.iterate(iterable, push))
+    }
+
+    /// Collect an iterable that has already been evaluated once.
+    fn lower_list_from_iterable_value(
+        &mut self,
+        value: Value,
+        ty: Ty,
+    ) -> Result<(Value, Ty), LowerError> {
+        self.collect_list(|lowerer, push| lowerer.iterate_value(value, ty, push))
+    }
+
+    fn collect_list(
+        &mut self,
+        drive: impl FnOnce(
+            &mut Self,
+            &mut dyn FnMut(&mut Self, Value, Ty) -> Result<(), LowerError>,
+        ) -> Result<(), LowerError>,
+    ) -> Result<(Value, Ty), LowerError> {
         let list = self.new_value(Ty::List(Elem::I64));
         self.emit(Inst::Call {
             dest: Some(list),
@@ -16503,7 +16565,7 @@ impl<'a> FnLower<'a> {
             args: vec![],
         });
         let elem: std::cell::Cell<Option<Elem>> = std::cell::Cell::new(None);
-        self.iterate(iterable, |s, v, t| {
+        drive(self, &mut |s, v, t| {
             let ek = match elem.get() {
                 Some(e) => {
                     if list_elem_kind(t, &s.ctx.nested)? != e {
@@ -22278,8 +22340,8 @@ impl<'a> FnLower<'a> {
             SortPlan::ByKeyWord { keys, kind } => {
                 self.throwing_call(None, "zap_list_sort_by", vec![lst, keys, kind, reverse]);
             }
-            SortPlan::ByCmp { cmpfn } => {
-                self.throwing_call(None, "zap_list_sort_cmp", vec![lst, cmpfn, reverse]);
+            SortPlan::ByCmp { keys, cmpfn } => {
+                self.throwing_call(None, "zap_list_sort_cmp", vec![lst, keys, cmpfn, reverse]);
             }
         }
     }
@@ -22367,11 +22429,16 @@ impl<'a> FnLower<'a> {
                     )));
                 };
                 let ret = self.ctx.fn_sigs.borrow().get(sig_idx).ret;
-                let kind = orderable_kind(
-                    elem_kind(ret, &self.ctx.nested)?,
-                    "the sort key's return value",
-                )?;
+                let key_elem = elem_kind(ret, &self.ctx.nested)?;
                 let param = self.ordering_key_param(sig_idx, elem, fname)?;
+                if let Elem::Struct(sid) = key_elem {
+                    if self.plain_tuple_fields(sid).is_some() || self.has_struct_order(sid) {
+                        let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
+                        let cmpfn = self.heap_cmp_addr(sid)?;
+                        return Ok((SortPlan::ByCmp { keys, cmpfn }, reverse));
+                    }
+                }
+                let kind = orderable_kind(key_elem, "the sort key's return value")?;
                 let keys = self.build_key_list(lst, elem, kv, sig_idx, param, ret)?;
                 SortPlan::ByKeyWord {
                     keys,
@@ -22385,11 +22452,9 @@ impl<'a> FnLower<'a> {
                 // is threaded into `zap_list_sort_cmp` — exactly how a struct-keyed
                 // dict hands its `__hash__`/`__eq__` to the runtime.
                 if let Elem::Struct(sid) = elem {
-                    if self.plain_tuple_fields(sid).is_some()
-                        || self.struct_has_dunder(sid, "__cmp__")
-                    {
+                    if self.plain_tuple_fields(sid).is_some() || self.has_struct_order(sid) {
                         let cmpfn = self.heap_cmp_addr(sid)?;
-                        return Ok((SortPlan::ByCmp { cmpfn }, reverse));
+                        return Ok((SortPlan::ByCmp { keys: lst, cmpfn }, reverse));
                     }
                     // A NAMED value struct with no `__cmp__`: point at the fix
                     // (derive or define it) rather than only the `key=` escape
@@ -22588,7 +22653,7 @@ impl<'a> FnLower<'a> {
                 });
             }
             Elem::Struct(sid) => {
-                if !self.struct_has_dunder(sid, "__cmp__") {
+                if !self.has_struct_order(sid) {
                     let what = self
                         .ctx
                         .names
@@ -22885,6 +22950,14 @@ impl<'a> FnLower<'a> {
         key: Option<&Expr>,
         default: Option<&Expr>,
     ) -> Result<(Value, Ty), LowerError> {
+        if let Some(default) = default {
+            if matches!(seq, Expr::List(items, _) if items.is_empty()) {
+                if let Some(key) = key {
+                    self.expr(key)?;
+                }
+                return self.expr(default);
+            }
+        }
         let (xs, xt) = self.expr(seq)?;
         let (xs, xt) = self.snapshot_heap_operand(xs, xt);
         let Ty::List(elem) = xt else {
@@ -23237,6 +23310,18 @@ impl<'a> FnLower<'a> {
         self.sigs.contains_key(&mangled)
     }
 
+    /// Whether this method can order two elements of the same struct type.
+    fn has_struct_order(&self, sid: u32) -> bool {
+        let Some(name) = self.ctx.names.get(sid as usize) else {
+            return false;
+        };
+        self.sigs
+            .get(&format!("{name}____cmp__"))
+            .is_some_and(|(params, ret)| {
+                params.as_slice() == [Ty::Struct(sid), Ty::Struct(sid)] && *ret == Ty::I64
+            })
+    }
+
     /// Take the address of struct `sid`'s `__cmp__` (D-0047) as a comparator
     /// function pointer (`int64 __cmp__(void *a, void *b)` → -1/0/+1), to thread
     /// into an ordered-collection runtime that orders the struct by it:
@@ -23245,7 +23330,7 @@ impl<'a> FnLower<'a> {
     /// `{name}____cmp__` — the type's mangled `__cmp__` method — handed to the
     /// runtime exactly as a struct-keyed dict hands its `__hash__`/`__eq__`. A
     /// `FuncAddr` result is GC-rooted as a code pointer by codegen's `inst_dest`.
-    /// The caller must have checked `struct_has_dunder(sid, "__cmp__")`.
+    /// The caller must have checked `has_struct_order(sid)`.
     fn cmp_fn_addr(&mut self, sid: u32) -> Value {
         let name = self.ctx.names[sid as usize].clone();
         let sym = format!("{name}____cmp__");
@@ -23286,12 +23371,12 @@ impl<'a> FnLower<'a> {
     /// The comparator callback for tuple or named heap elements.
     fn heap_cmp_addr(&mut self, sid: u32) -> Result<Value, LowerError> {
         if self.plain_tuple_fields(sid).is_none() {
-            if self.struct_has_dunder(sid, "__cmp__") {
+            if self.has_struct_order(sid) {
                 return Ok(self.cmp_fn_addr(sid));
             }
             let name = self.render_ty(&Ty::Struct(sid));
             return Err(err(format!(
-                "heap needs an ordered element: add @derive(Ord) to '{name}' (or define __cmp__)"
+                "heap needs an ordered element: add @derive(Ord) to '{name}' or define __cmp__(self, {name} other) -> int64"
             )));
         }
         let sym = format!("$heap_tuple_cmp${sid}");
@@ -23348,7 +23433,7 @@ impl<'a> FnLower<'a> {
                     self.set_term(Term::Br(done));
                     self.position(done);
                     self.load(result, Ty::I64)
-                } else if self.struct_has_dunder(sid, "__cmp__") {
+                } else if self.has_struct_order(sid) {
                     let cmp = self.new_value(Ty::I64);
                     let name = &self.ctx.names[sid as usize];
                     self.throwing_call(Some(cmp), &format!("{name}____cmp__"), vec![a, b]);
@@ -23655,11 +23740,12 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         // cryptography.exceptions.InvalidTag). Must match the zaprt.c enum +
         // zap_exception_parent.
         "crypto.InvalidTag" => 49,
+        "StatisticsError" | "statistics.StatisticsError" => 50,
         // #1796: `UnicodeDecodeError` ⊂ ValueError (strict text-decode fault);
         // #1791: `UnsupportedOperation` ⊂ ValueError (wrong-direction file op).
         // Must match the zaprt.c enum + zap_exception_parent.
-        "UnicodeDecodeError" => 50,
-        "UnsupportedOperation" | "io.UnsupportedOperation" => 51,
+        "UnicodeDecodeError" => 51,
+        "UnsupportedOperation" | "io.UnsupportedOperation" => 52,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

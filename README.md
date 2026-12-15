@@ -259,7 +259,8 @@ See [threading compatibility](decisions/stdlib/2037-threading-parity.md).
 
 ### Exact decimal arithmetic
 
-Use the immutable `Decimal` type for base-10 amounts and calculations.
+Use the immutable `Decimal` type for exact base-10 amounts and calculations.
+Decimal supports signed zero, infinities, and quiet and signaling NaN.
 
 ```zap
 import decimal
@@ -273,6 +274,37 @@ def main():
 Integers of every width mix exactly with Decimal values. Division uses a
 per-call precision and rounding mode. See the
 [Decimal API and limits](decisions/stdlib/1849-decimal-parity.md).
+Numeric formatting such as `f"{total:,.2f}"` rounds the exact decimal digits.
+Rounded operations return subnormals or signed zero on underflow. Fixed-point
+formatting caps exponent-driven padding at 10,000 places.
+
+### Exact rational arithmetic
+
+Use `Fraction` when a result should stay an exact ratio, for example when
+adding thirds. Fractions work as dictionary keys and can be sorted without
+converting to float.
+
+```zap
+import fractions
+
+def main():
+    auto third = fractions.Fraction(1, 3)
+    print(sum([third, third, third]))  # 1
+    print(format(third, ".2f"))        # 0.33
+```
+
+Use `Fraction.from_float(f=…)` to preserve a binary float's exact value. See
+[Fraction construction and arithmetic](decisions/stdlib/1838-fractions-parity.md).
+
+### Descriptive statistics
+
+`statistics` accepts homogeneous numeric iterables for means, spread,
+quantiles, covariance, correlation, and linear regression. Use
+`statistics.mean(data=range(1, 6))` or
+`statistics.pvariance([1, 2, 3], mu=0)`. Mode and the low and high medians
+return the original element type, including strings. Invalid data raises
+`statistics.StatisticsError`, which inherits from `ValueError`.
+See the [statistics decision](decisions/stdlib/1824-statistics-parity.md).
 
 ### Priority queues
 

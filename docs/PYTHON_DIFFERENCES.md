@@ -325,6 +325,19 @@ Beyond the language itself, a few standard-library functions deviate from their
 closest CPython equivalent. This section is new and deliberately partial — a
 fuller stdlib-parity triage is planned, which may move or prune smaller entries.
 
+### Descriptive statistics
+
+The arithmetic functions return `float64` and accept homogeneous iterables
+of machine signed integers, `float64`, or `bool`. The selection functions
+preserve the element type. Strings iterate as `char` values. The module
+accepts Zap's historical `xs=` and `ys=` keywords as aliases. Zap validates
+every harmonic-mean input for negatives, including values after a zero.
+Variance preserves non-finite inputs as in CPython, while standard deviation
+propagates NaN and uses positive infinity for infinite spread. The regression
+result remains an unpackable two-element tuple.
+See the [statistics decision](../decisions/stdlib/1824-statistics-parity.md).
+
+
 ### `bisect` (#1867)
 
 Passing `hi=-1` selects the sequence length in Zap and in CPython's
@@ -552,26 +565,41 @@ variate on every call. `SystemRandom` uses the OS CSPRNG and raises `RuntimeErro
 
 ### `decimal.Decimal` (#981, #1849)
 
-Finite Decimal values use an exact bigint coefficient and are immutable.
+Decimal values are immutable. Finite values use an exact bigint coefficient.
 Signed, unsigned and arbitrary-precision integers mix exactly with Decimal.
 The constructor takes zero or one argument and accepts Decimal and integer
 values, plus text with surrounding whitespace and ignored underscores.
 
-- **Explicit rounding.** `+ - *` are exact. Division takes `prec` and
+- **Explicit rounding.** `+ - *` are exact, including coefficients longer than
+  the default division precision. Zap uses per-operation parameters; Python
+  applies the active arithmetic context. Zap exposes no context managers,
+  mutable trap configuration, or status flags (#1864). Division takes `prec` and
   `rounding` per call. `quantize(exp=…, rounding=…)` and integral methods take a
-  rounding tag. The eight `ROUND_*` names are passed as strings. `round` uses
+  rounding tag. The eight `decimal.ROUND_*` constants contain their existing string tags. `round` uses
   half-even. `to_integral_exact` uses the same rounding as
   `to_integral_value` because Zap has no context flags or traps.
-- **Finite values and unsigned zero.** Parsing an infinity or NaN, passing an
-  unknown rounding tag, or dividing by zero raises `ValueError`. Zero is false
-  and preserves the preferred exponent when divided. Its sign is always
-  unsigned, including under `copy_sign`.
-- **Resource limits.** The stored exponent range is −1,000,000,000 through
-  1,000,000,000. Alignment that materializes a power of ten is limited to
+- **Special values.** Decimal recognizes NaN, signaling NaN, infinities, and
+  signed zero. The sign of a zero and its exponent are available through
+  formatting and `as_tuple()`. Invalid operations raise `ValueError` and
+  division-by-zero signals raise `ZeroDivisionError`. Nonfinite `as_tuple()`
+  raises `ValueError` because its exponent slot is statically `int64`.
+  JSON serialization rejects nonfinite Decimal numbers. Like CPython, Zap
+  hashes quiet NaNs by object identity. Zap uses its stable `id()` registry,
+  so the numeric hash is implementation-specific.
+- **Resource limits.** Decimal text accepts stored exponents from −1,000,000,000
+  through 1,000,000,000. Rounded operations can return subnormals and signed
+  zeros with exponents as low as −1,000,000,000 minus `prec - 1`. Underflow
+  follows the call's rounding mode, and overflow raises `OverflowError`.
+  Alignment that materializes a power of ten is limited to
   10,000 decimal places and division precision to 1 through 10,000. Out-of-range
   inputs raise `ValueError`. Fractional powers round to 28 digits within the
   bounds in the decision. Comparisons work across distant exponents without
   expanding them.
+- **Numeric grouping.** A comma in `format()` or an f-string groups Decimal
+  digits only. Integer and binary-float formatting reject grouping, and the
+  format grammar rejects an underscore grouping flag. Decimal width, precision,
+  and exponent-driven fixed-point padding are limited to 10,000 places. An
+  explicit fractional precision allows small values to round to a short result.
 - **Conversions.** `Decimal.from_float(f)` and `decimal.from_float(f)` convert
   binary float through its shortest round-trip string. Integer arguments to
   either spelling stay exact. Passing a float to the main constructor is a
@@ -584,38 +612,42 @@ values, plus text with surrounding whitespace and ignored underscores.
   returns a plain `(int64, tuple[int64], int64)` carrying sign, digits and
   exponent. Zap uses ordinary constructor call syntax.
 
-See the [finite Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
+See the [Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
 
 ### `fractions.Fraction` (#982)
 
-Zap's exact rational `Fraction` matches CPython's `fractions.Fraction` for
-reduction to lowest terms, sign normalization (denominator always `> 0`, zero as
-`0/1`), exact `+ - * /`, comparisons, `limit_denominator`, and `str()` rendering
-(verified against CPython across a battery of construction, arithmetic,
-comparison and `limit_denominator` cases). It deliberately differs in a few
-places:
+Zap normalizes every Fraction to a reduced ratio with a positive denominator.
+The [Fraction compatibility decision](../decisions/stdlib/1838-fractions-parity.md)
+records exact arithmetic, ordering, rounding, and the typed exception behavior.
 
-- **No implicit `int → Fraction` promotion for operators.** CPython evaluates
-  `Fraction(1, 2) + 1` (the `int` is promoted). Zap's operator dispatch is
-  type-first — it dispatches on the left operand and does not coerce the right —
-  so mix an `int` in by constructing a `Fraction`: `Fraction(1, 2) +
-  Fraction(1)`. (The same model as `Decimal`.)
-- **Construction from a `float` is a compile error.** CPython's `Fraction(0.1)`
-  adopts the exact binary expansion (`3602879701896397/36028797018963968`). Zap
-  rejects a float argument (`ZAP4024`) and steers to the `str` form, so
-  `Fraction("0.1")` is exactly `1/10` — the value the author meant. There is no
-  `from_float` classmethod; a decimal `str` is the exact path.
-- **A signed denominator in a ratio literal is rejected.** Like CPython's own
-  grammar (the numerator may carry a sign, the denominator is digits only),
-  `Fraction("1/-2")` raises `ValueError`; write `Fraction("-1/2")`.
-- **`numerator` / `denominator` are methods, not properties**, and return
-  `bigint` (arbitrary precision), not Python `int` — Zap has no properties.
-- **Flat exception model.** CPython's `ZeroDivisionError` (a zero denominator, or
-  dividing by a zero `Fraction`) and the `ValueError` of a malformed string both
-  surface as Zap's `ValueError` (Zap has no exception subclassing — the
-  `statistics` / `decimal` precedent).
-- **No `Fraction` literal.** There is no rational literal syntax; construct via
-  `fractions.Fraction(...)`.
+- Zap compares and performs binary rational arithmetic with Fraction operands.
+  Convert other operands explicitly. In particular, `f == 1` is a compile
+  error, and `f == None` follows the reference null check.
+- A direct float argument to `Fraction` is a compile error. Use
+  `fractions.from_float(f=…)` to convert the exact binary value or a string to
+  construct the intended decimal ratio. `fractions.from_decimal(dec=…)`
+  converts a finite Decimal exactly. Both conversions have type-qualified
+  spellings as well.
+- Fraction text uses ASCII digits. CPython also accepts Unicode decimal
+  digits. Zap accepts Unicode boundary whitespace, whitespace around the
+  ratio slash and single underscores between digits. The written exponent and
+  effective decimal scale are bounded to `[-10000, 10000]`. The sign on a text
+  ratio belongs to the numerator.
+- `numerator()`, `denominator()`, `real()` and `imag()` are methods.
+  Integer conversions, floors, ceilings, and rounded integral values return
+  `bigint`. Construct through `fractions.Fraction(…)`. There is no rational
+  literal syntax. An empty typed `sum(list[Fraction])` returns Fraction zero.
+- Powers take integral exponents compatible with `bigint`. For other
+  exponents, convert explicitly to float. Explicit rounding places are bounded
+  to `[-10000, 10000]`.
+- The empty format spec gives rational text. Fixed-point `f` / `F` and
+  percentage `%` support exact rounding, comma grouping, sign and padding
+  with at most 10,000 fractional places. CPython also provides scientific and
+  general presentation, underscore grouping, alternate form, and alignment
+  options for the default rational presentation.
+- A zero denominator or divisor raises `ZeroDivisionError`, catchable as
+  `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
+  catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
 ### `json` numbers (#1806)
 

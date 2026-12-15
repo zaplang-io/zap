@@ -1016,6 +1016,30 @@ impl<'a> FnLower<'a> {
         });
     }
 
+    fn lower_builtin_raise(
+        &mut self,
+        name: &str,
+        type_id: i64,
+        args: &[ast::Arg],
+        cause: Option<&Expr>,
+    ) -> Result<(), LowerError> {
+        if args.len() != 1 || args[0].name.is_some() {
+            return Err(err(format!("{name}() takes one positional message")));
+        }
+        let (message, ty) = self.expr(&args[0].value)?;
+        if ty != Ty::Ptr {
+            return Err(err(format!("{name}() message must be a str")));
+        }
+        let id = self.iconst(Ty::I64, type_id);
+        let exc = self.new_value(Ty::Ptr);
+        self.emit(Inst::Call {
+            dest: Some(exc),
+            func: "zap_exception_new".to_string(),
+            args: vec![id, message],
+        });
+        self.finish_raise(exc, cause)
+    }
+
     /// `raise EXPR` begins unwinding with a typed exception value. Raising a
     /// string uses the compatibility `zap_panic` entry, which wraps it in the
     /// base `Exception` type.
@@ -1064,6 +1088,24 @@ impl<'a> FnLower<'a> {
             return self.finish_raise(exc, cause);
         }
         if let Expr::Call { callee, args, .. } = e {
+            if let Expr::Attr { base, name, .. } = callee.as_ref() {
+                if let Expr::Name(module, _) = base.as_ref() {
+                    let namespace = self
+                        .ctx
+                        .module_aliases
+                        .get(module)
+                        .map_or(module.as_str(), String::as_str);
+                    if namespace == "statistics"
+                        && name == "StatisticsError"
+                        && self.lookup(module).is_none()
+                    {
+                        let qualified = "statistics.StatisticsError";
+                        let type_id =
+                            exception_type_id_name(qualified).expect("built-in exception id");
+                        return self.lower_builtin_raise(qualified, type_id, args, cause);
+                    }
+                }
+            }
             if let Expr::Name(name, _) = callee.as_ref() {
                 let custom_exception = self.ctx.ids.contains_key(name)
                     && !self.ctx.enums.contains_key(name)
@@ -1104,21 +1146,7 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 if let Some(type_id) = exception_type_id_name(name) {
-                    if args.len() != 1 || args[0].name.is_some() {
-                        return Err(err(format!("{name}() takes one positional message")));
-                    }
-                    let (message, ty) = self.expr(&args[0].value)?;
-                    if ty != Ty::Ptr {
-                        return Err(err(format!("{name}() message must be a str")));
-                    }
-                    let id = self.iconst(Ty::I64, type_id);
-                    let exc = self.new_value(Ty::Ptr);
-                    self.emit(Inst::Call {
-                        dest: Some(exc),
-                        func: "zap_exception_new".to_string(),
-                        args: vec![id, message],
-                    });
-                    return self.finish_raise(exc, cause);
+                    return self.lower_builtin_raise(name, type_id, args, cause);
                 }
             }
         }
@@ -3201,6 +3229,23 @@ impl<'a> FnLower<'a> {
         // the first element (an empty iterable with no start raises ValueError —
         // there is no additive identity for an arbitrary struct). An empty
         // iterable WITH a start reduces to the start.
+        if let Some(sid) = self.fraction_receiver(elem_ty) {
+            let start = start.unwrap_or_else(|| {
+                let zero = self.iconst(Ty::I64, 0);
+                let seed = self.fraction_from_integer(zero, Ty::I64, sid);
+                (seed, elem_ty)
+            });
+            return self.lower_sum_struct(v, vt, sid, elem_ty, Some(start));
+        }
+        if let Some(sid) = self.decimal_receiver(elem_ty) {
+            let (seed, ty) = start.unwrap_or_else(|| (self.iconst(Ty::I64, 0), Ty::I64));
+            let seed = if ty == elem_ty {
+                seed
+            } else {
+                self.decimal_from_integer(seed, ty, sid)
+            };
+            return self.lower_sum_struct(v, vt, sid, elem_ty, Some((seed, elem_ty)));
+        }
         if let Ty::Struct(asid) = elem_ty {
             if self.struct_has_dunder(asid, "__add__") {
                 return self.lower_sum_struct(v, vt, asid, elem_ty, start);

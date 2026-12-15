@@ -92,7 +92,7 @@ add_scale 3.75
 sub 3.90
 sub_neg -2
 mul_scale 2.2500
-mul_zero 0.00
+mul_zero -0.00
 div_exact 0.5 0.25
 div_ten 0.1
 div_third_28 0.3333333333333333333333333333
@@ -136,8 +136,8 @@ caught decimal input
 caught decimal input
 decimal truth True False
 decimal and/or False True True
-zero quotient 0.00 0E+3 0E+3 0.0000
-decimal unsigned zero 0E+3 0.00 False False
+zero quotient -0.00 0E+3 0E+3 0.0000
+decimal signed zero -0E+3 -0.00 True True
 integral exponent 1E+3 -1.2E+2 0E+2 0
 ROUND_HALF_EVEN 2 -2
 ROUND_HALF_UP 3 -3
@@ -175,17 +175,20 @@ decimal quotients -2 1.0 -2 1.0 1.0
 decimal quotients -2 -1.0 -2 -1.0 -1.0
 decimal quotients 2 -1.0 2 -1.0 -1.0
 decimal quotients 0 0.00 0 0.00 0.00
-decimal quotients 0 0.00 0 0.00 0.00
+decimal quotients -0 0.00 -0 0.00 0.00
 decimal unary and augmented -2.50 2.50 1.00
 decimal powers 1024 -3.375000 0.125 1.581138830084189665999446772 0.5000000000000000000000000000 0.2000000000000000000000000000
 decimal zero powers 0 0
-caught decimal operator //
+decimal zero negative power Infinity
+caught decimal zero divisor //
 caught decimal operator %
 caught decimal operator divmod
 caught decimal operator near
-caught decimal operator negative power
 caught decimal operator zero power
 caught decimal operator fractional power
+decimal rounding constants ['ROUND_HALF_EVEN', 'ROUND_HALF_UP', 'ROUND_HALF_DOWN', 'ROUND_DOWN', 'ROUND_UP', 'ROUND_FLOOR', 'ROUND_CEILING', 'ROUND_05UP']
+decimal named rounding 3
+caught decimal division as arithmetic error
 fractional power at limit 1.012957594166283246792504708
 caught fractional power limit 0.003125
 caught fractional power limit 0.3333333333
@@ -218,9 +221,60 @@ decimal repr methods 0.000001 0.000001 -6 (0, (1,), -6) (1, 1000000)
 decimal repr methods 1.03E-7 103E-9 -7 (0, (1, 0, 3), -9) (103, 1000000000)
 decimal compare methods -1 0 1 -1 1 True False
 decimal extrema methods 1.00 1.0 1.0 -1.0
-decimal sign methods 1.00 -1.0 -1.0 0.000 True False True True 10
+decimal sign methods 1.00 -1.0 -1.0 -0.000 True False True True 10
 decimal integral methods -2 3 2.68
 caught exact integral mode
+decimal sums 6.00 9.00 0 4.00
+decimal positive exponent sum 100
+decimal extrema -1.0 3 2.00 2.00 4.00 5.00
+decimal sorted [Decimal('-1.0'), Decimal('2.00'), Decimal('2.0'), Decimal('3')] [Decimal('3'), Decimal('2.00'), Decimal('2.0'), Decimal('-1.0')]
+decimal sort in place [Decimal('3'), Decimal('2.00'), Decimal('2.0'), Decimal('-1.0')]
+decimal sort keys ['-3', '2.00', '2.0']
+caught empty decimal minimum
+decimal exact operators 123456789012345678901234567891
+decimal explicit precision 0.333
+decimal fixed formats 1234.50 1,234,567.89 1.2e+3
+inline prelude formats 2.0 1/2
+decimal exact formats 12.3% 1.234e+4 0.00123
+decimal format padding -000012.34 **1234.50*** +1234.50
+decimal format large 123,456,789,123,456,789,123,456.00
+decimal format ties 1.02 0.00E+2
+caught decimal format size
+caught decimal fractional expansion
+decimal bounded tiny formats -0.00 -0.00% -1e-1000000000
+decimal elementary 1.414213562373095048801688724 2.718281828459045235360287471 2.302585092994045684017991455 3
+decimal explicit math precision 1.41 1.42 2.303 2.718
+decimal fused math 7 0.000000
+decimal scale math 1.5E+2 -3 0.00
+decimal underflow 0E-1000000027 0E-1000000002 1E-1000000002 -0E-1000000027 -1000009999
+decimal subnormal 1E-1000000002 -1000000002 2E-1000000002
+caught decimal math overflow
+caught decimal math sqrt
+caught decimal math ln
+caught decimal math log10
+caught decimal math scaleb
+caught decimal math precision
+caught decimal math rounding
+decimal special values -NaN42 sNaN7 Infinity -Infinity Infinity NaN
+decimal classification True True True False True True True True True
+decimal zero signs -0.00 0.00 -0.00 0.00 -0 (1, (0,), -2)
+decimal zero copies -0.0 0.00 -0.0 -0.0 -0
+decimal special arithmetic Infinity -Infinity -Infinity 0E-1000026 0 2 0 -Infinity
+decimal special ordering False True True True True -1 -NaN42 2
+decimal special formatting +Infinity   -NaN42 Decimal('sNaN7') -Infinity
+decimal special scale True True False
+decimal quiet NaN keys 23 False
+caught decimal special signaling arithmetic
+caught decimal special signaling equality
+caught decimal special unordered comparison
+caught decimal special infinite difference
+caught decimal special infinite product
+caught decimal special zero over zero
+caught decimal special invalid quantize
+caught decimal special nonfinite tuple
+caught decimal special nonfinite JSON
+caught infinite integer conversion
+caught signaling NaN hash
 == case: divide_by_zero_caught ==
 before
 caught div
@@ -359,7 +413,7 @@ fmean 2.5 0.1
 hmean_exact 2.0
 median 2.0 2.5
 median_lohi 2.0 3.0 2.0 2.0
-mode 3.0 1.0 5.0 1.0
+mode 3.0 1.0 5 1.0
 multimode_ties [1.0, 2.0]
 multimode_all [1.0, 2.0, 3.0]
 multimode_empty []
@@ -384,9 +438,6 @@ mode_empty
 variance_one
 stdev_one
 geomean_nonpos
-geomean_zero
-hmean_nonpos
-quantiles_one
 quantiles_n0
 quantiles_method
 cov_one

@@ -39,7 +39,9 @@ governing decision. `★` = status banner added in the 2026-11-16 consistency pa
 
 | Governing (newer) | What it changes | Affected (older) |
 |---|---|---|
-| [#1849](decisions/stdlib/1849-decimal-parity.md) | Finite Decimal compatibility, exact integer promotion, immutable keys and bounded alignment | [#981](decisions/stdlib/981-decimal-exact-base10.md) |
+| [#1838](decisions/stdlib/1838-fractions-parity.md) | Fraction compatibility, canonical representation, exact rounding and typed errors | [#982](decisions/stdlib/982-fractions-exact-rational.md) |
+| [#1824](decisions/stdlib/1824-statistics-parity.md) | Statistics iterable inputs, typed selections and errors, and exact arithmetic | D-0243 |
+| [#1849](decisions/stdlib/1849-decimal-parity.md) | Decimal compatibility, exact integer promotion, immutable keys, bounded alignment and special values | [#981](decisions/stdlib/981-decimal-exact-base10.md) |
 | [#1814](decisions/stdlib/1814-random-parity.md) | Python-style random calls and instances, typed PCG64 overloads, and value-safe selection | D-0056, D-0133, D-0189 |
 | [#1881](decisions/stdlib/1881-time-parity.md) | Time clocks, sleep validation, durations, and calendar parity | D-0056 |
 | [#1897](decisions/stdlib/1897-logging-parity.md) | Typed logging, logger hierarchy, handlers, records, and configuration | D-0056 |
@@ -2300,7 +2302,9 @@ visibility is already Stable).
   `build_executable` path. AOT stays a single LLVM module, so the [[D-0080]]
   JIT internal-linkage behavior (REPL MCJIT only) is not involved and
   monomorphized generics keep working. Separate-object linking is rejected for
-  v1 (would commit a cross-object symbol ABI).
+  v1 (would commit a cross-object symbol ABI). The merged AST keeps built-in
+  imports for alias resolution and prelude discovery, including for stdlib calls
+  that occur only inside f-string fields (#2445).
 - **Staging.** Stage A = intra-project local modules (closes the #283 repro);
   Stage B = cross-package dependency imports via `zenv` (reuses Stage A; most
   coupled to D-0052/D-0027). No IR-schema or runtime-ABI boundary is touched; no
@@ -12575,6 +12579,10 @@ Golden: `tests/golden/fs_temp_file` (write/flush/close_, delete-on-close vs
 prefix/suffix/dir, and the catchable create-error path).
 
 ## D-0243 — stdlib `statistics`: descriptive statistics over scalar lists (#980 / epic #966)
+
+> Amended by [#1824](decisions/stdlib/1824-statistics-parity.md) for iterable
+> inputs, typed selection results, exceptions, and numeric behavior. The
+> original decision is recorded below.
 
 **Context.** Zap had NumPy-style reductions over numeric **arrays** (#505) but no
 ergonomic scalar-list `statistics` surface — a quick `mean`/`median`/`stdev` over
