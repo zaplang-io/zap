@@ -240,3 +240,34 @@ fn fraction_supports_truthiness_and_typed_keys() {
         "{IMP}def f(Fraction q) -> bool:\n    set[Fraction] keys = {{q}}\n    dict[Fraction, int64] d = {{q: 1}}\n    return bool(q) and q in keys and d[q] == 1\n"
     ));
 }
+
+#[test]
+fn fraction_comparisons_check_both_operand_orders() {
+    for other in [
+        "1",
+        "1.0",
+        "\"x\"",
+        "True",
+        "bigint(1)",
+        "decimal.Decimal(1)",
+    ] {
+        let mut source = format!("{IMP}import decimal\ndef f(Fraction q):\n");
+        for op in ["==", "!=", "<", "<=", ">", ">="] {
+            source.push_str(&format!("    print(q {op} {other})\n"));
+            source.push_str(&format!("    print({other} {op} q)\n"));
+        }
+        let found = errors(&source);
+        assert_eq!(
+            found.iter().filter(|(code, _)| code == "ZAP4071").count(),
+            12,
+            "{other}: {found:?}"
+        );
+    }
+}
+
+#[test]
+fn fraction_comparison_with_none_uses_reference_nullability() {
+    ok(&format!(
+        "{IMP}def f(Fraction q) -> bool:\n    return q != None and None != q\n"
+    ));
+}

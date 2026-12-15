@@ -275,6 +275,7 @@ def c5_main():
     # --- comparisons: ordering + equality with an int-valued fraction ---
     print("cmp", str(a < b), str(a <= b), str(b > a), str(b >= a))
     print("eq", str(fractions.Fraction(6, 3) == fractions.Fraction(2)), str(a != b))
+    assert a != None and None != a
     print("cmp_neg", str(fractions.Fraction(-1, 2) < fractions.Fraction(0, 1)))
 
     # --- accessors ---
