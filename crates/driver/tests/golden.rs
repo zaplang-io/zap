@@ -7,6 +7,9 @@
 //!
 //! - `*.exit` — the expected process exit code (default `0`, i.e. success).
 //! - `*.stderr` — a substring that must appear in the program's stderr.
+//! - `*.run_timeout` — raise the RUN-phase ceiling (seconds; default 60) for a
+//!   program whose own wall-clock timeouts sit near it even in the conservative
+//!   lane (zaplang-io/zap#1113). See `common::run_timeout_for`.
 //!
 //! The end-to-end run (`golden_programs_match`) requires the `llvm` feature
 //! (and an LLVM toolchain); run it in the dev container with
@@ -235,7 +238,7 @@ fn golden_programs_match() {
     // and linking are timed separately and generously (see `compile_then_run`),
     // so a `cc`/`ld` slowdown on a loaded runner no longer masquerades as a hang
     // (zaplang-io/zap#1113).
-    let per_test = std::time::Duration::from_secs(60);
+    let default_per_test = std::time::Duration::from_secs(60);
     let bin = env!("CARGO_BIN_EXE_zapc");
     run_e2e_parallel(zap_fixtures(), |zap| {
         // A fixture quarantined on this architecture (see `skipped_on_this_arch`)
@@ -264,6 +267,10 @@ fn golden_programs_match() {
         // program hang. The `*.env` sidecar — e.g. `MAXPROCS=1` to pin the
         // preemption golden to one worker M (ticket #172) — applies to both phases.
         let envs = parse_env_sidecar(&zap.with_extension("env"), None);
+        // #1113: an optional `<fixture>.run_timeout` sidecar raises the RUN
+        // ceiling for a program whose own wall-clock timeouts sit near the 60s
+        // default even in the conservative lane (e.g. tls_sensitive, 120s reads).
+        let per_test = common::run_timeout_for(zap, default_per_test);
         let (status, stdout, stderr) = compile_then_run(bin, zap, &envs, per_test);
 
         let got = String::from_utf8_lossy(&stdout);
