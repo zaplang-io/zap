@@ -20,7 +20,11 @@ def c0_peer(net.Listener listener, channel[int64] release):
 def c0_main():
     auto listener = net.listen("127.0.0.1", 0)
     auto port = net.port(listener)
-    auto release = channel[int64]()
+    # #2453: buffered (cap 1) so `release <- 1` below never blocks if the peer
+    # is still parked in net.recv — under load the 100ms dial budget can fire
+    # before the ClientHello byte is sent, leaving the peer's recv(1) with no
+    # byte; an unbuffered send then deadlocked (c0_main hung the whole golden).
+    auto release = channel[int64](1)
     spawn c0_peer(listener, release)
     auto timed_out = False
     try:
