@@ -603,39 +603,38 @@ See the [Decimal decision](../decisions/stdlib/1849-decimal-parity.md).
 
 ### `fractions.Fraction` (#982)
 
-Zap's exact rational `Fraction` matches CPython's `fractions.Fraction` for
-reduction to lowest terms, sign normalization (denominator always `> 0`, zero as
-`0/1`), exact `+ - * /`, comparisons, `limit_denominator`, and `str()` rendering
-(verified against CPython across a battery of construction, arithmetic,
-comparison and `limit_denominator` cases). It deliberately differs in a few
-places:
+Zap normalizes every Fraction to a reduced ratio with a positive denominator.
+The [Fraction compatibility decision](../decisions/stdlib/1838-fractions-parity.md)
+records exact arithmetic, ordering, rounding, and the typed exception behavior.
 
-- **No implicit `int → Fraction` promotion for operators.** CPython evaluates
-  `Fraction(1, 2) + 1` (the `int` is promoted). Zap's operator dispatch is
-  type-first — it dispatches on the left operand and does not coerce the right —
-  so mix an `int` in by constructing a `Fraction`: `Fraction(1, 2) +
-  Fraction(1)`. (The same model as `Decimal`.)
-- **Construction from a `float` is a compile error.** CPython's `Fraction(0.1)`
-  adopts the exact binary expansion (`3602879701896397/36028797018963968`). Zap
-  rejects a float argument (`ZAP4024`) and steers to the `str` form, so
-  `Fraction("0.1")` is exactly `1/10` — the value the author meant. There is no
-  `from_float` classmethod; a decimal `str` is the exact path.
-- Fraction text accepts ASCII digits, Unicode boundary whitespace, whitespace
-  around the slash and single underscores between digits. CPython also accepts
-  Unicode decimal digits. Zap raises `ValueError` when the written exponent or
-  effective decimal scale lies outside `[-10000, 10000]`.
-- **A signed denominator in a ratio literal is rejected.** Like CPython's own
-  grammar (the numerator may carry a sign, the denominator is digits only),
-  `Fraction("1/-2")` raises `ValueError`; write `Fraction("-1/2")`.
-- **`numerator` / `denominator` are methods, not properties**, and return
-  `bigint` (arbitrary precision), not Python `int` — Zap has no properties.
+- Zap compares and performs binary rational arithmetic with Fraction operands.
+  Convert other operands explicitly. In particular, `f == 1` is a compile
+  error, and `f == None` follows the reference null check.
+- A direct float argument to `Fraction` is a compile error. Use
+  `fractions.from_float(f=…)` to convert the exact binary value or a string to
+  construct the intended decimal ratio. `fractions.from_decimal(dec=…)`
+  converts a finite Decimal exactly. Both conversions have type-qualified
+  spellings as well.
+- Fraction text uses ASCII digits. CPython also accepts Unicode decimal
+  digits. Zap accepts Unicode boundary whitespace, whitespace around the
+  ratio slash and single underscores between digits. The written exponent and
+  effective decimal scale are bounded to `[-10000, 10000]`. The sign on a text
+  ratio belongs to the numerator.
+- `numerator()`, `denominator()`, `real()` and `imag()` are methods.
+  Integer conversions, floors, ceilings, and rounded integral values return
+  `bigint`. Construct through `fractions.Fraction(…)`. There is no rational
+  literal syntax. An empty typed `sum(list[Fraction])` returns Fraction zero.
+- Powers take integral exponents compatible with `bigint`. For other
+  exponents, convert explicitly to float. Explicit rounding places are bounded
+  to `[-10000, 10000]`.
+- The empty format spec gives rational text. Fixed-point `f` / `F` and
+  percentage `%` support exact rounding, comma grouping, sign and padding
+  with at most 10,000 fractional places. CPython also provides scientific and
+  general presentation, underscore grouping, alternate form, and alignment
+  options for the default rational presentation.
 - A zero denominator or divisor raises `ZeroDivisionError`, catchable as
-  `ArithmeticError`. Malformed strings raise `ValueError`. Migrate a
-  `ValueError` handler that relied on catching a zero denominator or divisor.
-- The canonical representation is read-only. Construct values with
-  `fractions.Fraction(...)`.
-- **No `Fraction` literal.** There is no rational literal syntax; construct via
-  `fractions.Fraction(...)`.
+  `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
+  catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
 ### `json` numbers (#1806)
 

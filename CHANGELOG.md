@@ -29,6 +29,12 @@ The `sys` parity updates (#1888) add argument forwarding, process and compiler
 attributes, shared buffered input, explicit flushing, and the optional and
 text exit forms. Protected coroutine stacks prevent out-of-bounds stack writes.
 
+Fraction compatibility (#1838) adds immutable keys, exact sums and ordering,
+checked text parsing, correctly rounded float conversion, expanded exact
+constructors, rounding and fixed-point formatting. Zero denominators and
+divisors now raise `ZeroDivisionError`. Existing `ValueError` handlers for those
+cases need to catch `ZeroDivisionError` or `ArithmeticError`.
+
 The Decimal follow-up adds exact numeric formatting, including grouped fixed
 point and percent output (#1860), rounded mathematical methods (#1861),
 and quiet and signaling NaN, infinities, and signed zero (#1865).

@@ -6,16 +6,16 @@ pr:
 date: 2026-11-19
 domain: stdlib
 supersedes:
-superseded-by:
+superseded-by: 1838
 ---
 
 # stdlib `fractions` — exact rational `Fraction`, software over `bigint`
 
 **Status:** Locked
 
-The zero-division exception changed in #1845. Zero denominators and divisors
-now raise `ZeroDivisionError`, which is catchable as `ArithmeticError`.
-The exception mapping below describes the original release.
+The [Fraction compatibility decision](1838-fractions-parity.md) governs the
+current constructors, errors, numeric protocols, and representation access.
+This record describes the original release.
 
 ## Decision
 

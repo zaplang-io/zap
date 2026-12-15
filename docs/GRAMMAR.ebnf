@@ -1017,8 +1017,13 @@ atom          ::= literal
                      Python's keyword names. The ordinary arithmetic operators
                      permit exact promotion from integers to Decimal. Decimal numeric format specs
                      accept `f F e E g G n %` and a comma for grouping.
-                     Grouping is Decimal-only. The grammar has no underscore
-                     grouping flag. *)
+                     The grammar has no underscore grouping flag. *)
+                  (* Exact Fraction uses the same ordinary call productions
+                     (#1838). Use fractions.Fraction(numerator, denominator),
+                     including keyword forms and omitted values, or the
+                     explicit from_float(f) and from_decimal(dec) conversions.
+                     Fraction is the bare annotation. Numeric format specs
+                     on Fraction accept f F %, with comma grouping. *)
                   (* `getattr(p, "f")` / `setattr(p, "f", v)` / `hasattr(p, "f")`
                      with a compile-time-CONSTANT string-literal name on a plain
                      (non-`@reflect`) struct (plain calls, no new grammar —

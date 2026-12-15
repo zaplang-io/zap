@@ -278,6 +278,24 @@ Numeric formatting such as `f"{total:,.2f}"` rounds the exact decimal digits.
 Rounded operations return subnormals or signed zero on underflow. Fixed-point
 formatting caps exponent-driven padding at 10,000 places.
 
+### Exact rational arithmetic
+
+Use `Fraction` when a result should stay an exact ratio, for example when
+adding thirds. Fractions work as dictionary keys and can be sorted without
+converting to float.
+
+```zap
+import fractions
+
+def main():
+    auto third = fractions.Fraction(1, 3)
+    print(sum([third, third, third]))  # 1
+    print(format(third, ".2f"))        # 0.33
+```
+
+Use `Fraction.from_float(f=…)` to preserve a binary float's exact value. See
+[Fraction construction and arithmetic](decisions/stdlib/1838-fractions-parity.md).
+
 ### Priority queues
 
 Use `heap[T]` for a min-heap, or pass `cmp="max"` for a max-heap. Tuples order
