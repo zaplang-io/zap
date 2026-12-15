@@ -442,6 +442,8 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "gzip.BadGzipFile",
     "fs.SameFileError",
     "fs.SpecialFileError",
+    "UnicodeDecodeError",
+    "UnsupportedOperation",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -474,11 +476,82 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "ConnectionAbortedError"
         | "ConnectionRefusedError"
         | "ConnectionResetError" => "ConnectionError",
-        "RegexError" | "linalg.LinAlgError" | "crypto.InvalidTag" | "StatisticsError" => {
-            "ValueError"
-        }
+        "RegexError"
+        | "linalg.LinAlgError"
+        | "crypto.InvalidTag"
+        | "StatisticsError"
+        | "UnicodeDecodeError"
+        | "UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" => "RuntimeError",
         "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
         _ => "Exception",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every built-in exception type id the lowering knows is listed in
+    /// `BUILTIN_EXCEPTION_NAMES`, so its parent chain is known (#2070). A new
+    /// built-in exception added to `exception_type_id_name` without updating
+    /// the hierarchy table fails here.
+    #[test]
+    fn every_builtin_exception_id_is_in_the_hierarchy_table() {
+        for n in BUILTIN_EXCEPTION_NAMES {
+            assert!(exception_type_id_name(n).is_some(), "{n} has no id");
+        }
+        let probe = [
+            "UnicodeDecodeError",
+            "io.UnsupportedOperation",
+            "statistics.StatisticsError",
+            "signal.ItimerError",
+        ];
+        for n in probe {
+            let id = exception_type_id_name(n).unwrap();
+            assert!(
+                builtin_exception_name_of_id(id).is_some(),
+                "{n} ({id}) missing"
+            );
+        }
+        for id in 1..1024 {
+            let known = BUILTIN_EXCEPTION_NAMES
+                .iter()
+                .any(|n| exception_type_id_name(n) == Some(id));
+            if !known {
+                assert!(
+                    builtin_exception_parent_id(id).is_none(),
+                    "id {id} has a parent but no name"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchy_matches_the_runtime() {
+        let under = |c: &str, a: &str| {
+            let (mut id, want) = (
+                exception_type_id_name(c).unwrap(),
+                exception_type_id_name(a).unwrap(),
+            );
+            for _ in 0..16 {
+                if id == want {
+                    return true;
+                }
+                match builtin_exception_parent_id(id) {
+                    Some(p) => id = p,
+                    None => return false,
+                }
+            }
+            false
+        };
+        assert!(under("UnicodeDecodeError", "ValueError"));
+        assert!(under("io.UnsupportedOperation", "ValueError"));
+        assert!(under("KeyError", "LookupError"));
+        assert!(under("ConnectionResetError", "OSError"));
+        assert!(under("tls.SSLEOFError", "OSError"));
+        assert!(under("ZeroDivisionError", "Exception"));
+        assert!(!under("Cancelled", "Exception"));
+        assert!(under("Cancelled", "BaseException"));
+    }
 }

@@ -1431,7 +1431,10 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "linalg.LinAlgError"
         | "crypto.InvalidTag"
         | "StatisticsError"
-        | "statistics.StatisticsError" => "ValueError",
+        | "statistics.StatisticsError"
+        | "UnicodeDecodeError"
+        | "UnsupportedOperation"
+        | "io.UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" => "RuntimeError",
         "ZeroDivisionError" | "OverflowError" => "ArithmeticError",
         _ => return None,
@@ -31630,6 +31633,27 @@ def main():
                 "import signal\ndef wrong(Signal sig) -> int64:\n    return 0\ndef main():\n    {call}\n",
             );
             assert!(!errors(&src).is_empty(), "{src}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod exception_hierarchy_2070_tests {
+    use super::{builtin_exception_parent, is_exception_type, BUILTINS};
+
+    /// Every built-in exception name the checker knows has a parent in the
+    /// #2070 hierarchy table (only `BaseException` is a root), so a newly added
+    /// built-in exception cannot silently fall outside `Exception`.
+    #[test]
+    fn every_builtin_exception_has_a_parent() {
+        for name in BUILTINS.iter().copied().filter(|n| is_exception_type(n)) {
+            if name == "BaseException" {
+                assert!(builtin_exception_parent(name).is_none());
+                continue;
+            }
+            let parent = builtin_exception_parent(name)
+                .unwrap_or_else(|| panic!("built-in exception {name} has no parent"));
+            assert!(is_exception_type(parent), "{name} -> {parent}");
         }
     }
 }
