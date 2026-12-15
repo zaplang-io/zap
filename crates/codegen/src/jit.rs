@@ -297,6 +297,10 @@ fn build_runtime_dylib() -> Result<(PathBuf, PathBuf), String> {
         .arg("-lm")
         .arg("-lpcre2-8")
         .arg("-lz")
+        // #2441: the JIT compiles the full runtime (no ZAP_NO_* gates), so
+        // bz2.inc.c / lzma.inc.c reference libbz2 / liblzma — link them here too.
+        .arg("-lbz2")
+        .arg("-llzma")
         .arg("-lssl")
         .arg("-lcrypto")
         .arg("-lpthread");

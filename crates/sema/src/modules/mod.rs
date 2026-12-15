@@ -91,6 +91,8 @@ pub(super) mod sync;
 pub(crate) mod sys;
 mod threading;
 pub(crate) use threading::is_threading_wrapper;
+mod bz2;
+mod lzma;
 mod time;
 mod tls;
 mod url;
@@ -144,6 +146,8 @@ pub(crate) const MODULES: &[ModuleCheck] = &[
     argparse::MODULE,
     bisect::MODULE,
     heap::MODULE,
+    bz2::MODULE,
+    lzma::MODULE,
     zlib::MODULE,
     gzip::MODULE,
     sync::MODULE,

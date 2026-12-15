@@ -1,10 +1,11 @@
 # Merged golden (zaplang-io/zap#2432, #2206 Tier-3 convention): the bundled
 # `shutil` archive orchestration over `tarfile` + `zipfile` — make_archive /
-# unpack_archive round-trips for every supported format, the format registries,
-# traversal rejection through the unpack path, and the unavailable-format errors
-# (unknown + the deferred bztar/xztar, #2441). POSIX-friendly; the end-to-end
-# suite runs on Linux + ARM. Each case prints only its `== case: <stem> ==`
-# banner, so `.expected` is the sorted banner list.
+# unpack_archive round-trips for every supported format (zip, tar, gztar, and the
+# #2441 bztar / xztar), the format registries, traversal rejection through the
+# unpack path, and the unknown-format error. POSIX-friendly; the end-to-end suite
+# runs on Linux + ARM. Each case prints only its `== case: <stem> ==` banner, so
+# `.expected` is the banner list. NOTE: bztar/xztar need libbz2/liblzma in the CI
+# toolchain image (#2441) to link.
 
 import shutil
 import tarfile
@@ -19,18 +20,18 @@ def _src_tree(str root) -> str:
     return root + "/src"
 
 # === case: c0_formats ===
-# The archive / unpack format registries report exactly the three available
-# formats (bztar / xztar deliberately absent, #2441), as (name, description).
+# The archive / unpack format registries report every available format
+# (bztar / xztar included since #2441), as (name, description).
 def c0_formats():
     list[str] anames = []
     for nm, desc in shutil.get_archive_formats():
         assert desc != ""
         anames.append(nm)
-    assert anames == ["gztar", "tar", "zip"]
+    assert anames == ["bztar", "gztar", "tar", "xztar", "zip"]
     list[str] unames = []
     for nm, desc in shutil.get_unpack_formats():
         unames.append(nm)
-    assert unames == ["gztar", "tar", "zip"]
+    assert unames == ["bztar", "gztar", "tar", "xztar", "zip"]
 
 # === case: c1_gztar ===
 # gztar = tar piped through gzip; make_archive then unpack_archive round-trips.
@@ -71,13 +72,12 @@ def c3_traversal():
     assert raised
 
 # === case: c4_unavailable ===
-# The deferred bztar/xztar and any unknown format raise a catchable ArchiveError
-# from both make_archive and unpack_archive; detection also fails cleanly for an
-# unrecognized extension.
+# An unknown format raises a catchable ArchiveError from make_archive; detection
+# also fails cleanly for an unrecognized extension.
 def c4_unavailable():
     str d = fs.mkdtemp()
     _src_tree(d)
-    for fmt in ["bztar", "xztar", "7zip"]:
+    for fmt in ["7zip", "rar"]:
         auto raised = False
         try:
             shutil.make_archive(d + "/x", fmt, root_dir=d + "/src")
@@ -103,6 +103,30 @@ def c5_zip():
     assert fs.read_file(d + "/out/a.txt") == "alpha"
     assert fs.read_file(d + "/out/sub/b.txt") == "beta"
 
+# === case: c6_bztar ===
+# bztar = tar piped through bzip2 (#2441); make_archive then unpack round-trips.
+def c6_bztar():
+    str d = fs.mkdtemp()
+    _src_tree(d)
+    str path = shutil.make_archive(d + "/backup", "bztar", root_dir=d + "/src")
+    assert path == d + "/backup.tar.bz2"
+    assert fs.exists(path)
+    shutil.unpack_archive(path, extract_dir=d + "/out")
+    assert fs.read_file(d + "/out/a.txt") == "alpha"
+    assert fs.read_file(d + "/out/sub/b.txt") == "beta"
+
+# === case: c7_xztar ===
+# xztar = tar piped through lzma/xz (#2441); make_archive then unpack round-trips.
+def c7_xztar():
+    str d = fs.mkdtemp()
+    _src_tree(d)
+    str path = shutil.make_archive(d + "/backup", "xztar", root_dir=d + "/src")
+    assert path == d + "/backup.tar.xz"
+    assert fs.exists(path)
+    shutil.unpack_archive(path, extract_dir=d + "/out")
+    assert fs.read_file(d + "/out/a.txt") == "alpha"
+    assert fs.read_file(d + "/out/sub/b.txt") == "beta"
+
 def main():
     print("== case: c0_formats ==")
     c0_formats()
@@ -116,3 +140,7 @@ def main():
     c4_unavailable()
     print("== case: c5_zip ==")
     c5_zip()
+    print("== case: c6_bztar ==")
+    c6_bztar()
+    print("== case: c7_xztar ==")
+    c7_xztar()

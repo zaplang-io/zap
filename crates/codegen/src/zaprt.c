@@ -14861,6 +14861,8 @@ static const char *zap_log_task_name(void) {
 #include "runtime/csv.inc.c"
 #include "runtime/yaml.inc.c"
 #include "runtime/zlib.inc.c"
+#include "runtime/bz2.inc.c"
+#include "runtime/lzma.inc.c"
 static Waiter *threading_q_pop(Waiter **head, Waiter **tail);
 static void threading_coready(Waiter *w);
 typedef enum {

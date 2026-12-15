@@ -1427,22 +1427,27 @@ CPython:
   archive. Streaming is a future refinement.
 - **`tarfile`:** POSIX `ustar` with **GNU** `L`/`K` long-name/long-link records
   (not PAX) for names/links over 100 bytes; entry types regular/dir/symlink;
-  hard links and other special types are read-skipped; `:gz` modes via `gzip`;
-  `:bz2`/`:xz` raise (no bzip2/lzma, #2441). Mode and mtime round-trip.
+  hard links and other special types are read-skipped; `:gz` modes via `gzip`,
+  `:bz2` via the `bz2` module (libbz2) and `:xz` via `lzma` (liblzma) (#2441).
+  Mode and mtime round-trip.
 - **`zipfile`:** STORE + DEFLATE; CRC-32 validated on read; Unix mode round-trips
   via `external_attr`. **mtime is not preserved** — entries carry a fixed
   1980-01-01 MS-DOS timestamp (DOS time is 2-second, zoneless). **zip64 is
   deferred** — entries/offsets > 4 GiB or > 65535 members raise a catchable
   `BadZipFile`. `writestr(arcname, str)` takes text (UTF-8); raw bytes use
   `writebytes(arcname, bytes)` (Zap has no str/bytes overload).
-- **`shutil`:** formats `zip`, `tar`, `gztar`. **`bztar` / `xztar` are deferred**
-  (#2441 — no bzip2/lzma compressor): they are omitted from
-  `get_archive_formats` / `get_unpack_formats` and raise a catchable
-  `ArchiveError` if requested. `get_*_formats()` return `list[(name,
-  description)]` (CPython's `get_unpack_formats` also lists each format's
-  extensions; Zap v1 returns the name/description pair).
-  `register_archive_format` / `register_unpack_format` (custom registries) are
-  not provided in this first cut.
+- **`shutil`:** formats `zip`, `tar`, `gztar`, and (since #2441) `bztar`
+  (tar+bzip2) and `xztar` (tar+lzma) — all in `get_archive_formats` /
+  `get_unpack_formats`. `get_*_formats()` return `list[(name, description)]`
+  (CPython's `get_unpack_formats` also lists each format's extensions; Zap v1
+  returns the name/description pair). `register_archive_format` /
+  `register_unpack_format` (custom registries) are not provided in this first cut.
+- **`bz2` / `lzma` (#2441).** One-shot `bz2.compress(data, compresslevel=9)` /
+  `bz2.decompress(data)` and `lzma.compress(data, preset=6)` / `lzma.decompress(
+  data)`, over libbz2 / liblzma. Divergences: a corrupt / truncated stream raises
+  `ValueError` (not CPython's `OSError` / `lzma.LZMAError`); v1 is one-shot only
+  (no `BZ2Compressor` / `LZMAFile` streaming objects, no `bz2.open`); a bz2 buffer
+  over 4 GiB is unsupported (libbz2's 32-bit one-shot API).
 - **Security (all extract paths).** `extract` / `extractall` / `unpack_archive`
   reject any member whose resolved path escapes the destination (`..`
   traversal, absolute names, drive-letter names) and any tar symlink whose

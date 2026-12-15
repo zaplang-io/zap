@@ -6981,3 +6981,41 @@ fn fs_temporary_file_binary_keyword() {
     assert_ok(&prog("    auto t = fs.temporary_file(binary=False)\n"));
     assert_ok(&prog("    auto t = fs.temporary_file()\n"));
 }
+
+// ---------------------------------------------------------------------------
+// #2441 — bz2 / lzma one-shot codecs. `compresslevel` / `preset` are trailing
+// optionals, bindable positionally or by keyword.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bz2_compress_level_keyword() {
+    assert_ok(&prog(
+        "    auto c = bz2.compress(b\"hi\", compresslevel=1)\n",
+    ));
+    assert_ok(&prog("    auto c = bz2.compress(b\"hi\")\n"));
+    assert_ok(&prog("    auto c = bz2.compress(b\"hi\", 9)\n"));
+    assert_ok(&prog("    auto d = bz2.decompress(b\"hi\")\n"));
+}
+
+#[test]
+fn bz2_compress_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto c = bz2.compress(b\"hi\", level=1)\n"),
+        "ZAP4023",
+    );
+}
+
+#[test]
+fn lzma_compress_preset_keyword() {
+    assert_ok(&prog("    auto c = lzma.compress(b\"hi\", preset=0)\n"));
+    assert_ok(&prog("    auto c = lzma.compress(b\"hi\")\n"));
+    assert_ok(&prog("    auto d = lzma.decompress(b\"hi\")\n"));
+}
+
+#[test]
+fn lzma_compress_unknown_keyword_rejected() {
+    assert_code(
+        &prog("    auto c = lzma.compress(b\"hi\", level=0)\n"),
+        "ZAP4023",
+    );
+}

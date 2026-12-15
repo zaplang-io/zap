@@ -282,6 +282,18 @@ pub(crate) static RUNTIME_FRAGMENTS: &[RuntimeFile] = &[
         in_tu: true,
     },
     RuntimeFile {
+        // #2441: bzip2 (libbz2) one-shot compress/decompress, gated by ZAP_NO_BZ2.
+        path: "runtime/bz2.inc.c",
+        text: include_str!("runtime/bz2.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
+        // #2441: xz/lzma (liblzma) one-shot compress/decompress, gated by ZAP_NO_LZMA.
+        path: "runtime/lzma.inc.c",
+        text: include_str!("runtime/lzma.inc.c"),
+        in_tu: true,
+    },
+    RuntimeFile {
         path: "runtime/sync.inc.c",
         text: include_str!("runtime/sync.inc.c"),
         in_tu: true,

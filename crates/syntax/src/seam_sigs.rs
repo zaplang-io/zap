@@ -80,6 +80,13 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // is epic #2091, out of scope for #2100).
     ("zlib", "compress", &["data", "level", "wbits"]),
     ("zlib", "decompress", &["data", "wbits", "bufsize"]),
+    // #2441: bz2 / lzma one-shot. `compresslevel` / `preset` are trailing
+    // optionals (no SeamDefault needed, like zlib.compress's `wbits`), so
+    // `bz2.compress(data)` and `bz2.compress(data, compresslevel=1)` both bind.
+    ("bz2", "compress", &["data", "compresslevel"]),
+    ("bz2", "decompress", &["data"]),
+    ("lzma", "compress", &["data", "preset"]),
+    ("lzma", "decompress", &["data"]),
     ("zlib", "crc32", &["data", "value"]),
     ("zlib", "adler32", &["data", "value"]),
     ("zlib", "crc32_combine", &["crc1", "crc2", "len2"]),

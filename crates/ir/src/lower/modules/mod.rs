@@ -21,6 +21,7 @@ mod arch;
 mod argparse;
 mod base64;
 mod bisect;
+mod bz2;
 mod concurrent;
 pub(super) mod crypto;
 mod datetime;
@@ -40,6 +41,7 @@ mod io;
 mod json;
 mod linalg;
 pub(super) mod logging;
+mod lzma;
 mod math;
 mod net;
 mod os;
@@ -110,6 +112,8 @@ pub(super) const MODULES: &[ModuleLower] = &[
     argparse::MODULE,
     bisect::MODULE,
     heap::MODULE,
+    bz2::MODULE,
+    lzma::MODULE,
     zlib::MODULE,
     gzip::MODULE,
     sync::MODULE,
