@@ -1952,7 +1952,7 @@ def read_line(channel[str] done):
     done <- io.readline(sys.stdin())
 
 def main():
-    list[bytes] readers = [sys.stdin()]
+    list[LineReader] readers = [sys.stdin()]
     assert io.readline(readers[0]) == "first\n"
     gc.collect()
     gc.collect()
