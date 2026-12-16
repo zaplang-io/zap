@@ -414,6 +414,74 @@ fn sys_metadata_streams_and_exit_lower_without_llvm() {
     }
 }
 
+#[test]
+fn io_epic_1790_surface_lowers_without_llvm() {
+    // stdlib(io) epic #1790: every new io entry point reaches its runtime symbol
+    // (a missing declare_rt / lowering arm fails only on the LLVM legs, so pin
+    // the lowering here on the always-on host leg).
+    for (fixture, symbols) in [
+        (
+            "io_seek_truncate.zap",
+            &[
+                "zap_io_file_truncate",
+                "zap_io_file_seekable",
+                "zap_io_file_readable",
+                "zap_io_file_writable",
+                "zap_io_file_seek",
+                "zap_os_lseek",
+                "zap_os_ftruncate",
+                "__zap_open_fd",
+            ][..],
+        ),
+        (
+            "io_open_modes.zap",
+            &[
+                "__zap_open",
+                "__zap_open_fd",
+                "zap_io_file_open",
+                "zap_io_open",
+            ][..],
+        ),
+        (
+            "io_writer_safety.zap",
+            &[
+                "invoke @zap_io_writer_new",
+                "zap_io_writer_closed",
+                "zap_io_file_check_enter",
+                "zap_io_writer_close",
+            ][..],
+        ),
+        (
+            "io_line_reader_close.zap",
+            &[
+                "invoke @zap_io_reader_open",
+                "zap_io_reader_close_",
+                "zap_io_reader_closed",
+            ][..],
+        ),
+        // #1801: every plain print checks the stdout error flag afterwards.
+        (
+            "io_broken_pipe.zap",
+            &["zap_print_check", "zap_print_options"][..],
+        ),
+    ] {
+        let output = zap()
+            .arg("ir")
+            .arg(golden_dir().join(fixture))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{fixture}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let ir = String::from_utf8(output.stdout).unwrap();
+        for symbol in symbols {
+            assert!(ir.contains(symbol), "{fixture} missed {symbol}");
+        }
+    }
+}
+
 // --- LLVM-only: the real compile/run path. ---
 
 #[cfg(feature = "codegen")]

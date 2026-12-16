@@ -7496,3 +7496,128 @@ fn collections_parity_positional_only_arguments_reject_keywords() {
         assert_code(&format!("{prefix}{body}"), want);
     }
 }
+
+// ---- stdlib(io) epic #1790: #1792 positioning, #1793 open() surface ----------
+
+#[test]
+fn io_open_mode_defaults_and_binds_by_name() {
+    // #1793: io.open's mode is optional (defaults to "r", padded in lowering).
+    assert_ok(&prog("    int64 fd = io.open(\"/tmp/x\")\n"));
+    assert_ok(&prog("    int64 fd = io.open(path=\"/tmp/x\")\n"));
+    assert_ok(&prog("    int64 fd = io.open(\"/tmp/x\", mode=\"xb\")\n"));
+    assert_ok(&prog(
+        "    int64 fd = io.open(mode=\"r+\", path=\"/tmp/x\")\n",
+    ));
+    assert_code(&prog("    int64 fd = io.open()\n"), "ZAP4025");
+    assert_code(
+        &prog("    int64 fd = io.open(\"/tmp/x\", \"r\", \"extra\")\n"),
+        "ZAP4025",
+    );
+    assert_code(
+        &prog("    int64 fd = io.open(\"/tmp/x\", flags=\"r\")\n"),
+        "ZAP4023",
+    );
+    // the argument types are checked (#1785 for io.open)
+    assert_code(&prog("    int64 fd = io.open(5)\n"), "ZAP4021");
+    assert_code(&prog("    int64 fd = io.open(\"/tmp/x\", 1)\n"), "ZAP4021");
+}
+
+#[test]
+fn io_seek_tell_truncate_keywords() {
+    // #1792: raw-descriptor positioning; `whence` is optional.
+    assert_ok(&prog("    int64 p = io.seek(3, 0)\n"));
+    assert_ok(&prog("    int64 p = io.seek(3, 0, io.SEEK_END)\n"));
+    assert_ok(&prog("    int64 p = io.seek(fd=3, offset=4)\n"));
+    assert_ok(&prog(
+        "    int64 p = io.seek(whence=io.SEEK_CUR, offset=-1, fd=3)\n",
+    ));
+    assert_ok(&prog(
+        "    int64 p = io.seek(3, offset=2, whence=io.SEEK_SET)\n",
+    ));
+    assert_ok(&prog("    int64 p = io.tell(fd=3)\n"));
+    assert_ok(&prog("    int64 p = io.tell(3)\n"));
+    assert_ok(&prog("    int64 p = io.truncate(fd=3, size=0)\n"));
+    assert_ok(&prog("    int64 p = io.truncate(size=10, fd=3)\n"));
+    assert_ok(&prog("    int64 p = io.truncate(3, 10)\n"));
+    assert_code(&prog("    int64 p = io.seek(fd=3, pos=4)\n"), "ZAP4023");
+    assert_code(
+        &prog("    int64 p = io.seek(fd=3, offset=4, how=0)\n"),
+        "ZAP4023",
+    );
+    assert_code(&prog("    int64 p = io.tell(descriptor=3)\n"), "ZAP4023");
+    assert_code(
+        &prog("    int64 p = io.truncate(fd=3, length=0)\n"),
+        "ZAP4023",
+    );
+    assert_code(&prog("    int64 p = io.seek(3)\n"), "ZAP4025");
+    assert_code(&prog("    int64 p = io.truncate(3)\n"), "ZAP4025");
+    assert_code(&prog("    int64 p = io.tell()\n"), "ZAP4025");
+    assert_code(&prog("    int64 p = io.seek(\"3\", 0)\n"), "ZAP4021");
+    assert_code(&prog("    int64 p = io.seek(3, \"0\")\n"), "ZAP4021");
+    assert_code(&prog("    int64 p = io.tell(\"3\")\n"), "ZAP4021");
+    assert_code(&prog("    int64 p = io.truncate(3, 1.5)\n"), "ZAP4021");
+}
+
+#[test]
+fn io_seek_constants_are_int64() {
+    assert_ok(&prog(
+        "    int64 a = io.SEEK_SET\n    int64 b = io.SEEK_CUR\n    int64 c = io.SEEK_END\n    \
+         int64 d = io.DEFAULT_BUFFER_SIZE\n",
+    ));
+    assert_code(&prog("    int64 a = io.SEEK_MIDDLE\n"), "ZAP3003");
+}
+
+#[test]
+fn open_builtin_full_cpython_signature() {
+    // #1793: open(file, mode, buffering, encoding, errors, newline, closefd),
+    // every parameter positional-or-keyword in CPython's order.
+    for call in [
+        "open(\"/tmp/x\")",
+        "open(\"/tmp/x\", \"rb\")",
+        "open(\"/tmp/x\", mode=\"w\")",
+        "open(file=\"/tmp/x\")",
+        "open(path=\"/tmp/x\")",
+        "open(mode=\"x\", file=\"/tmp/x\")",
+        "open(\"/tmp/x\", \"r\", -1)",
+        "open(\"/tmp/x\", \"r\", 1, \"utf-8\")",
+        "open(\"/tmp/x\", \"r\", -1, \"utf-8\", \"strict\", \"\\n\")",
+        "open(\"/tmp/x\", \"r\", -1, \"utf-8\", \"strict\", None, True)",
+        "open(\"/tmp/x\", buffering=0, mode=\"rb\")",
+        "open(\"/tmp/x\", encoding=None, errors=None, newline=None)",
+        "open(\"/tmp/x\", closefd=True)",
+        "open(3)",
+        "open(3, \"w\", closefd=False)",
+        "open(file=3, mode=\"rb\")",
+    ] {
+        assert_ok(&prog(&format!("    auto f = {call}\n")));
+    }
+}
+
+#[test]
+fn open_builtin_rejects_bad_arguments() {
+    assert_code(&prog("    auto f = open()\n"), "ZAP4025");
+    assert_code(&prog("    auto f = open(mode=\"r\")\n"), "ZAP4025");
+    assert_code(
+        &prog("    auto f = open(\"/x\", \"r\", -1, \"utf-8\", \"strict\", None, True, 1)\n"),
+        "ZAP4025",
+    );
+    assert_code(&prog("    auto f = open(\"/x\", opener=1)\n"), "ZAP4023");
+    assert_code(&prog("    auto f = open(\"/x\", flags=\"r\")\n"), "ZAP4023");
+    assert_code(
+        &prog("    auto f = open(\"/x\", \"r\", mode=\"w\")\n"),
+        "ZAP4023",
+    );
+    assert_code(&prog("    auto f = open(\"/x\", file=\"/y\")\n"), "ZAP4023");
+    assert_code(&prog("    auto f = open(1.5)\n"), "ZAP4024");
+    assert_code(&prog("    auto f = open(\"/x\", 1)\n"), "ZAP4024");
+    assert_code(
+        &prog("    auto f = open(\"/x\", buffering=\"big\")\n"),
+        "ZAP4024",
+    );
+    assert_code(&prog("    auto f = open(\"/x\", closefd=1)\n"), "ZAP4024");
+    assert_code(&prog("    auto f = open(\"/x\", encoding=8)\n"), "ZAP4024");
+    assert_code(
+        &prog("    auto f = open(\"/x\", \"r\", \"utf-8\")\n"),
+        "ZAP4024",
+    );
+}

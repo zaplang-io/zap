@@ -13715,7 +13715,13 @@ static void zap_signal_shutdown(void) {
  * the built-in default handlers, unless the runtime is built -DZAP_NO_DEFAULT_SIGNALS
  * (opt-out, D-0058). A user `notify`/`@on_signal` for one of these signals later
  * wins (fan-out suppresses the default — see zap_sig_dispatch). */
+void zap_io_process_init(void); /* os_fs.inc.c: SIGPIPE ignore + exit flush (#1801) */
+
 void zap_signal_init(void) {
+    /* #1801 / #1800: the I/O policy (SIGPIPE ignored so a broken pipe raises
+     * BrokenPipeError; stdout/stderr/io.writer flushed at exit) is not a
+     * diagnostic default, so -DZAP_NO_DEFAULT_SIGNALS does not turn it off. */
+    zap_io_process_init();
 #ifndef ZAP_NO_DEFAULT_SIGNALS
     if (zap_signal_ensure() != 0) {
         return;

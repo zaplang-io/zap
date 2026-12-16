@@ -159,6 +159,10 @@ static void zap_sys_fail_errno_paths(const char *op, int err, const char *path,
     case EACCES: case EPERM: type_id = ZAP_EXC_PERMISSION_ERROR; break;
     case EISDIR: type_id = ZAP_EXC_IS_A_DIRECTORY_ERROR; break;
     case ENOTDIR: type_id = ZAP_EXC_NOT_A_DIRECTORY_ERROR; break;
+#ifdef EPIPE
+    /* #1801: a write to a pipe or socket whose reader has gone. */
+    case EPIPE: type_id = ZAP_EXC_BROKEN_PIPE_ERROR; break;
+#endif
     default: type_id = ZAP_EXC_OS_ERROR; break;
     }
     const char *detail = strerror(err);
@@ -190,6 +194,121 @@ static void zap_sys_fail_errno(const char *op, int err) {
 static void zap_sys_fail_path(const char *op, int err, const char *path) {
     zap_sys_fail_errno_paths(op, err, path, NULL);
 }
+
+/* --- #1801 / #1800: process-wide I/O policy ---------------------------------
+ *
+ * SIGPIPE. Like CPython, the program prologue (zap_io_process_init, called from
+ * zap_signal_init) sets SIGPIPE to SIG_IGN when it still has the default
+ * disposition. A write to a pipe or socket whose reader has gone then fails
+ * with EPIPE, which every write path raises as a catchable BrokenPipeError (an
+ * OSError) instead of the process dying from signal 13. A user
+ * signal.notify(SIGPIPE) / @on_signal installs its own handler over the
+ * ignore, so it keeps working. Children start with the default disposition:
+ * posix_spawn gets POSIX_SPAWN_SETSIGDEF for SIGPIPE, the exec* family resets
+ * SIG_DFL just before replacing the image (restoring the ignore if exec fails),
+ * and os.system spawns its shell the same way. An ignore that was inherited
+ * from the parent is left alone (zap_sigpipe_ignored stays 0).
+ *
+ * Exit. An atexit hook flushes stdout, stderr and every queued io.writer at a
+ * normal return from main, at sys.exit and after an uncaught exception (all
+ * reach exit()). A failed flush exits with status 120, CPython's status for a
+ * failed flush at interpreter shutdown. os._exit skips it, as in CPython. */
+static int zap_sigpipe_ignored;
+static int zap_io_writer_flush_for_exit(void);
+
+static void zap_io_exit_flush(void) {
+    int failed = zap_output(1, NULL, 1) != 0;
+    if (zap_output(2, NULL, 1) != 0) {
+        failed = 1;
+    }
+    if (zap_io_writer_flush_for_exit()) {
+        failed = 1;
+    }
+    if (failed) {
+        _exit(120);
+    }
+}
+
+void zap_io_process_init(void) {
+    static int done;
+    if (done) {
+        return;
+    }
+    done = 1;
+#if defined(ZAP_PLATFORM_POSIX)
+    struct sigaction current;
+    if (sigaction(SIGPIPE, NULL, &current) == 0 && !(current.sa_flags & SA_SIGINFO) &&
+        current.sa_handler == SIG_DFL) {
+        struct sigaction ignore;
+        memset(&ignore, 0, sizeof ignore);
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        if (sigaction(SIGPIPE, &ignore, NULL) == 0) {
+            zap_sigpipe_ignored = 1;
+        }
+    }
+#endif
+    (void)atexit(zap_io_exit_flush);
+}
+
+/* print() error check (#1801): plain print writes through C stdout, whose
+ * buffer reaches the descriptor at unpredictable points. After each print the
+ * lowering calls this; a failed write (EPIPE on a closed pipe, ENOSPC, ...)
+ * raises at that print, catchable as OSError / BrokenPipeError. */
+void zap_print_check(void) {
+    if (!ferror(stdout)) {
+        return;
+    }
+    int error = errno ? errno : EIO;
+    clearerr(stdout);
+    zap_sys_fail_errno("print", error);
+}
+
+#if defined(ZAP_PLATFORM_POSIX)
+/* Spawn attributes that give the child the default SIGPIPE disposition when
+ * this process ignores it. Returns 1 when `attr` was initialised (the caller
+ * passes it and destroys it), 0 when no attributes are needed. */
+static int zap_spawn_sigattr(posix_spawnattr_t *attr) {
+    if (!zap_sigpipe_ignored || posix_spawnattr_init(attr) != 0) {
+        return 0;
+    }
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGPIPE);
+    if (posix_spawnattr_setsigdefault(attr, &defaults) != 0 ||
+        posix_spawnattr_setflags(attr, POSIX_SPAWN_SETSIGDEF) != 0) {
+        posix_spawnattr_destroy(attr);
+        return 0;
+    }
+    return 1;
+}
+
+/* exec*: reset an ignore this process installed to SIG_DFL just before the
+ * image is replaced. Returns 1 when it changed the disposition; the caller
+ * then calls zap_exec_sigpipe_restore if exec returns (it failed). */
+static int zap_exec_sigpipe_default(void) {
+    struct sigaction current;
+    if (!zap_sigpipe_ignored || sigaction(SIGPIPE, NULL, &current) != 0 ||
+        (current.sa_flags & SA_SIGINFO) || current.sa_handler != SIG_IGN) {
+        return 0;
+    }
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    return sigaction(SIGPIPE, &dfl, NULL) == 0;
+}
+
+static void zap_exec_sigpipe_restore(int changed) {
+    if (changed) {
+        struct sigaction ignore;
+        memset(&ignore, 0, sizeof ignore);
+        ignore.sa_handler = SIG_IGN;
+        sigemptyset(&ignore.sa_mask);
+        (void)sigaction(SIGPIPE, &ignore, NULL);
+    }
+}
+#endif
 
 /* Raise a typed error that carries one or two paths but no failing-syscall errno
  * (#2016): the `shutil` copy error leaves `fs.SameFileError` /
@@ -808,30 +927,112 @@ void *zap_sys_executable(void) {
     return NULL;
 }
 
+/* O_CLOEXEC equivalent (#2035: mkstemp returns a close-on-exec fd; #1793: so
+ * does io.open) — a child from exec* must not inherit it, matching CPython's
+ * non-inheritable descriptors (PEP 446). POSIX O_CLOEXEC where available;
+ * Windows _O_NOINHERIT; 0 if neither exists. */
+#if defined(ZAP_PLATFORM_WINDOWS)
+#define ZAP_O_CLOEXEC _O_NOINHERIT
+#elif defined(O_CLOEXEC)
+#define ZAP_O_CLOEXEC O_CLOEXEC
+#else
+#define ZAP_O_CLOEXEC 0
+#endif
+
 /* --- io: fd-based file I/O -------------------------------------------------- */
 
-/* io.open(path, mode) -> fd. Modes mirror C stdio: r r+ w w+ a a+. */
+/* A parsed open() mode (#1793), CPython's rules: exactly one of r / w / a / x,
+ * optionally '+' (update), and at most one of 'b' / 't'; no character twice and
+ * nothing else. */
+typedef struct {
+    char base;  /* 'r', 'w', 'a' or 'x' */
+    int plus;   /* '+' present           */
+    int binary; /* 'b' present           */
+} ZapOpenMode;
+
+static void zap_io_bad_mode(const char *op, const char *why, const char *mode) {
+    char m[160];
+    if (why) {
+        snprintf(m, sizeof m, "%s", why);
+    } else {
+        snprintf(m, sizeof m, "invalid mode: '%.64s'", mode);
+    }
+    zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, op, m);
+}
+
+static ZapOpenMode zap_io_parse_mode(const char *mode, const char *op) {
+    ZapOpenMode m = {0, 0, 0};
+    int seen_t = 0;
+    unsigned seen = 0; /* bit per accepted character */
+    const char *chars = "rwaxbt+";
+    if (!*mode) {
+        zap_io_bad_mode(op, NULL, mode);
+    }
+    for (const char *p = mode; *p; p++) {
+        const char *at = strchr(chars, *p);
+        if (!at) {
+            zap_io_bad_mode(op, NULL, mode);
+        }
+        unsigned bit = 1u << (unsigned)(at - chars);
+        if (seen & bit) {
+            zap_io_bad_mode(op, NULL, mode);
+        }
+        seen |= bit;
+        switch (*p) {
+        case 'r':
+        case 'w':
+        case 'a':
+        case 'x':
+            if (m.base) {
+                zap_io_bad_mode(op, "must have exactly one of create/read/write/append mode", mode);
+            }
+            m.base = *p;
+            break;
+        case '+':
+            m.plus = 1;
+            break;
+        case 'b':
+            m.binary = 1;
+            break;
+        default: /* 't' */
+            seen_t = 1;
+            break;
+        }
+    }
+    if (m.binary && seen_t) {
+        zap_io_bad_mode(op, "can't have text and binary mode at once", mode);
+    }
+    if (!m.base) {
+        zap_io_bad_mode(op, "must have exactly one of create/read/write/append mode", mode);
+    }
+    return m;
+}
+
+/* The open(2) flags for a parsed mode. */
+static int zap_io_mode_oflags(ZapOpenMode m) {
+    int rw = m.plus ? O_RDWR : (m.base == 'r' ? O_RDONLY : O_WRONLY);
+    switch (m.base) {
+    case 'w':
+        return rw | O_CREAT | O_TRUNC;
+    case 'a':
+        return rw | O_CREAT | O_APPEND;
+    case 'x':
+        return rw | O_CREAT | O_EXCL;
+    default:
+        return rw;
+    }
+}
+
+/* io.open(path, mode="r") -> fd (#1793). Modes follow open(): r / w / a / x,
+ * optional '+', optional 'b' or 't' (no effect on a raw descriptor beyond
+ * O_BINARY on Windows). 'x' creates exclusively and raises FileExistsError when
+ * the path exists. A new file is 0666 reduced by the umask and every fd is
+ * close-on-exec, like the File object's open. */
 int64_t zap_io_open(void *path_, void *mode_) {
     const char *path = zap_sys_cstr((const ZapStr *)path_, "io.open");
     const char *mode = zap_sys_cstr((const ZapStr *)mode_, "io.open");
-    int flags;
-    if (strcmp(mode, "r") == 0) {
-        flags = O_RDONLY;
-    } else if (strcmp(mode, "r+") == 0) {
-        flags = O_RDWR;
-    } else if (strcmp(mode, "w") == 0) {
-        flags = O_WRONLY | O_CREAT | O_TRUNC;
-    } else if (strcmp(mode, "w+") == 0) {
-        flags = O_RDWR | O_CREAT | O_TRUNC;
-    } else if (strcmp(mode, "a") == 0) {
-        flags = O_WRONLY | O_CREAT | O_APPEND;
-    } else if (strcmp(mode, "a+") == 0) {
-        flags = O_RDWR | O_CREAT | O_APPEND;
-    } else {
-        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "io.open", "invalid mode (want one of: r r+ w w+ a a+)");
-        return -1; /* unreachable */
-    }
-    int fd = open(path, flags | ZAP_O_BINARY, 0644);
+    ZapOpenMode m = zap_io_parse_mode(mode, "io.open");
+    int fd = open(path, zap_io_mode_oflags(m) | ZAP_O_BINARY | ZAP_O_CLOEXEC, 0666);
     if (fd < 0) {
         zap_sys_fail_path("io.open", errno, path);
     }
@@ -872,6 +1073,7 @@ int64_t zap_io_write(int64_t fd, void *data_) {
     if (fd < 0 || fd > INT_MAX) {
         zap_sys_fail_errno("io.write", EBADF);
     }
+    zap_order_after_stdout(fd);
     ZapPipeGuard guard;
     int error = zap_pipe_guard_begin(&guard, fd);
     if (!error) {
@@ -884,10 +1086,16 @@ int64_t zap_io_write(int64_t fd, void *data_) {
     return s->len;
 }
 
-/* io.close(fd). */
+static int zap_io_writers_flush_fd(int64_t fd);
+
+/* io.close(fd). Queued io.writer bytes for `fd` are written first (#1800). */
 void zap_io_close(int64_t fd) {
+    int pending = zap_io_writers_flush_fd(fd);
     if (close((int)fd) != 0) {
         zap_sys_fail_errno("io.close", errno);
+    }
+    if (pending) {
+        zap_sys_fail_errno("io.close", pending);
     }
 }
 
@@ -1315,17 +1523,6 @@ static void zap_temp_fill6(char *slot) {
     }
 }
 
-/* O_CLOEXEC equivalent for temp descriptors (#2035: mkstemp returns a
- * close-on-exec fd — a child from exec* must not inherit it, matching CPython).
- * POSIX O_CLOEXEC where available; Windows _O_NOINHERIT; 0 if neither exists
- * (the descriptor is then merely inheritable, as before). */
-#if defined(ZAP_PLATFORM_WINDOWS)
-#define ZAP_O_CLOEXEC _O_NOINHERIT
-#elif defined(O_CLOEXEC)
-#define ZAP_O_CLOEXEC O_CLOEXEC
-#else
-#define ZAP_O_CLOEXEC 0
-#endif
 
 /* Create a unique file `<dir>/<prefix>XXXXXX<suffix>` with O_EXCL (never
  * clobbers an existing name), returning its fd (open read+write, close-on-exec)
@@ -4435,7 +4632,12 @@ static void *zap_proc_run_impl(const char *op, void *cmd_arg, const ZapDict *env
     char **built = zap_proc_build_envp(env);
     char **envp = built ? built : environ;
     pid_t pid = 0;
-    int rc = posix_spawnp(&pid, cargv[0], &fa, NULL, cargv, envp);
+    posix_spawnattr_t spawn_attr;
+    int has_spawn_attr = zap_spawn_sigattr(&spawn_attr);
+    int rc = posix_spawnp(&pid, cargv[0], &fa, has_spawn_attr ? &spawn_attr : NULL, cargv, envp);
+    if (has_spawn_attr) {
+        posix_spawnattr_destroy(&spawn_attr);
+    }
     pthread_mutex_unlock(&zap_os_env_lock);
     posix_spawn_file_actions_destroy(&fa);
     zap_proc_free_envp(built);
@@ -4757,7 +4959,12 @@ int64_t zap_popen_spawn(void *argv_list, void *env, void *cwd, int64_t flags) {
     char **built = zap_proc_build_envp((const ZapDict *)env);
     char **envp = built ? built : environ;
     pid_t pid = 0;
-    int rc = posix_spawnp(&pid, cargv[0], &fa, NULL, cargv, envp);
+    posix_spawnattr_t spawn_attr;
+    int has_spawn_attr = zap_spawn_sigattr(&spawn_attr);
+    int rc = posix_spawnp(&pid, cargv[0], &fa, has_spawn_attr ? &spawn_attr : NULL, cargv, envp);
+    if (has_spawn_attr) {
+        posix_spawnattr_destroy(&spawn_attr);
+    }
     pthread_mutex_unlock(&zap_os_env_lock);
     posix_spawn_file_actions_destroy(&fa);
     zap_proc_free_envp(built);
@@ -5440,7 +5647,13 @@ typedef struct {
     int32_t pos;  /* index of next unread byte in buf */
     int32_t eof;  /* 1 once read() has reported end-of-input */
     int32_t mode; /* ZAP_IO_MODE_FD / ZAP_IO_MODE_CB */
-    void *cb;     /* CB mode: the malloc'd zap_io_cbreader; NULL for FD */
+    /* #1807: 1 when the reader opened `fd` itself (fs.open_reader) and so must
+     * release it: on close_, when a read reaches end of file, or when the
+     * collector finalizes an abandoned handle. A borrowed fd (io.reader(fd))
+     * stays open; the caller owns it. */
+    int32_t owned;
+    int32_t closed; /* #1807: 1 once close_ ran; a later read raises ValueError */
+    void *cb;       /* CB mode: the malloc'd zap_io_cbreader; NULL for FD */
     char buf[ZAP_IO_RBUF];
 } zap_io_reader;
 
@@ -5473,7 +5686,58 @@ void *zap_io_reader_new(int64_t fd) {
     r->pos = 0;
     r->eof = 0;
     r->mode = ZAP_IO_MODE_FD;
+    r->owned = 0;
+    r->closed = 0;
     r->cb = NULL;
+    return h;
+}
+
+/* #1807: release an owned reader's descriptor exactly once. */
+static void zap_io_reader_release(zap_io_reader *r) {
+    if (r->mode == ZAP_IO_MODE_FD && r->owned && r->fd >= 0) {
+        (void)close((int)r->fd);
+        r->fd = -1;
+        r->owned = 0;
+    }
+}
+
+/* Allocate an io handle that OWNS a descriptor and is finalized by the
+ * collector (#1807). The payload keeps the ZapStr layout ({len, data}) the
+ * `bytes`-typed handle surface and the *_of() checks expect, but it is
+ * allocated under its own pointer-free descriptor rather than the generic
+ * string descriptor: Immix evacuates only generic atomic buffers and strings,
+ * so a handle under this descriptor never moves and the finalizer registry's
+ * address stays valid. */
+static const ZapTypeDesc zap_desc_io_owned_reader = {
+    (int64_t)(sizeof(int64_t) + sizeof(zap_io_reader)), ZAP_TD_ATOMIC, 0, NULL, 0, NULL};
+
+/* Collector finalizer for an owned reader that was dropped without close_
+ * (an early `break` out of `for line in fs.open_reader(p)`), so an abandoned
+ * reader does not keep its descriptor until process exit. */
+static void zap_io_reader_finalize(void *obj, void *cd) {
+    (void)cd;
+    zap_io_reader *r = (zap_io_reader *)(void *)((ZapStr *)obj)->data;
+    zap_io_reader_release(r);
+}
+
+/* fs.open_reader(path) -> handle (#1807): open `path` read-only and wrap the
+ * descriptor in a reader that OWNS it. Unlike io.reader(fd), whose fd belongs to
+ * the caller, this reader closes its descriptor on close_ / `with` exit, when a
+ * read reaches end of file, or when the collector finalizes it. */
+void *zap_io_reader_open(void *path_) {
+    int64_t fd = zap_io_open(path_, zap_str_new("r", 1));
+    ZapStr *h = (ZapStr *)zap_obj(&zap_desc_io_owned_reader);
+    h->len = (int64_t)sizeof(zap_io_reader);
+    zap_io_reader *r = (zap_io_reader *)(void *)h->data;
+    r->fd = fd;
+    r->fill = 0;
+    r->pos = 0;
+    r->eof = 0;
+    r->mode = ZAP_IO_MODE_FD;
+    r->owned = 1;
+    r->closed = 0;
+    r->cb = NULL;
+    zap_gc_register_finalizer(h, zap_io_reader_finalize, NULL);
     return h;
 }
 
@@ -5507,6 +5771,8 @@ void *zap_io_reader_new_cb(zap_io_fill_fn fill_cb, zap_io_fin_fn fin_cb, void *c
     r->pos = 0;
     r->eof = 0;
     r->mode = ZAP_IO_MODE_CB;
+    r->owned = 0;
+    r->closed = 0;
     r->cb = cr;
     return h;
 }
@@ -5519,6 +5785,39 @@ void zap_io_reader_close(void *h_) {
     if (r->mode == ZAP_IO_MODE_CB && r->cb) {
         zap_io_cbreader_finish((zap_io_cbreader *)r->cb);
     }
+}
+
+/* LineReader.close_() (#1807): mark the reader closed (a later read raises
+ * ValueError) and release what it owns: the descriptor fs.open_reader opened,
+ * or a callback backend. A borrowed fd (io.reader(fd)) is left open for its
+ * owner. Idempotent. The process-wide stdin reader is never closed. */
+void zap_io_reader_close_(void *h_) {
+    zap_io_reader *r = zap_io_reader_of(h_);
+    if (r == &zap_stdin_reader || r->closed) {
+        return;
+    }
+    r->closed = 1;
+    r->fill = 0;
+    r->pos = 0;
+    if (r->mode == ZAP_IO_MODE_CB && r->cb) {
+        zap_io_cbreader_finish((zap_io_cbreader *)r->cb);
+    }
+    zap_io_reader_release(r);
+}
+
+int64_t zap_io_reader_closed(void *h_) {
+    return zap_io_reader_of(h_)->closed ? 1 : 0;
+}
+
+/* A read entry point on a closed reader raises ValueError, like CPython's
+ * "I/O operation on closed file". */
+static zap_io_reader *zap_io_reader_open_of(void *h_) {
+    zap_io_reader *r = zap_io_reader_of(h_);
+    if (r->closed) {
+        const char *m = "I/O operation on closed file";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    return r;
 }
 
 /* Return the buffered count, zero for EOF, or a negative errno. The shared
@@ -5542,6 +5841,13 @@ static int32_t zap_io_reader_fill(zap_io_reader *r) {
     /* A terminal EOF (for example Ctrl-D) ends this read. The next call
      * can read another line from the same terminal. */
     r->eof = got == 0 && (r != &zap_stdin_reader || !zap_io_isatty(r->fd));
+    /* #1807: an owned reader (fs.open_reader) gives its descriptor back as soon
+     * as it reaches end of file, so `for line in fs.open_reader(p):` in a loop
+     * never accumulates descriptors. End of file is then sticky for it. */
+    if (got == 0 && r->owned) {
+        zap_io_reader_release(r);
+        r->eof = 1;
+    }
     return r->fill;
 }
 
@@ -5646,7 +5952,7 @@ static void *zap_stdin_read_once(int64_t n) {
 
 /* io.readline retains the newline. An empty string identifies EOF. */
 void *zap_io_readline(void *h_) {
-    zap_io_reader *r = zap_io_reader_of(h_);
+    zap_io_reader *r = zap_io_reader_open_of(h_);
     if (r->mode == ZAP_IO_MODE_CB) {
         return zap_io_cbreader_readline((zap_io_cbreader *)r->cb);
     }
@@ -5654,7 +5960,7 @@ void *zap_io_readline(void *h_) {
 }
 
 void *zap_io_readall(void *h_) {
-    zap_io_reader *r = zap_io_reader_of(h_);
+    zap_io_reader *r = zap_io_reader_open_of(h_);
     if (r->mode == ZAP_IO_MODE_CB) {
         return zap_io_cbreader_readall((zap_io_cbreader *)r->cb);
     }
@@ -5662,10 +5968,10 @@ void *zap_io_readall(void *h_) {
 }
 
 void *zap_io_readn(void *h_, int64_t n) {
+    zap_io_reader *r = zap_io_reader_open_of(h_);
     if (n <= 0) {
         return zap_str_new("", 0);
     }
-    zap_io_reader *r = zap_io_reader_of(h_);
     if (r->mode == ZAP_IO_MODE_CB) {
         return zap_io_cbreader_readn((zap_io_cbreader *)r->cb, n);
     }
@@ -5677,10 +5983,10 @@ void *zap_io_readn(void *h_, int64_t n) {
  * never moved across the read — the HTTP chunked uploader (#2366) relies on this
  * to pump an io reader into the socket without the reader handle going stale. */
 int64_t zap_io_readn_into(void *h_, char *dst, int64_t cap) {
+    zap_io_reader *r = zap_io_reader_open_of(h_);
     if (cap <= 0) {
         return 0;
     }
-    zap_io_reader *r = zap_io_reader_of(h_);
     size_t len = 0;
     if (r->mode == ZAP_IO_MODE_CB) {
         zap_io_cbreader *cr = (zap_io_cbreader *)r->cb;
@@ -5767,7 +6073,25 @@ static void zap_io_writer_enqueue(ZapPendingWrite *p) {
     zap_pending_writes = p;
 }
 
+/* #1800: a writer over a descriptor that cannot be written reports it at
+ * construction, not at the first flush: a closed or invalid fd raises OSError
+ * (EBADF) and a read-only one raises io.UnsupportedOperation. POSIX reads the
+ * access mode with F_GETFL; Windows has no portable access-mode query, so there
+ * the failure still surfaces at the first flush. */
 void *zap_io_writer_new(int64_t fd) {
+    if (fd < 0 || fd > INT_MAX) {
+        zap_sys_fail_errno("io.writer", EBADF);
+    }
+#if defined(ZAP_PLATFORM_POSIX)
+    int fl = fcntl((int)fd, F_GETFL);
+    if (fl < 0) {
+        zap_sys_fail_errno("io.writer", errno);
+    }
+    if ((fl & O_ACCMODE) == O_RDONLY) {
+        const char *m = "io.writer: File not open for writing";
+        zap_panic_typed(ZAP_EXC_UNSUPPORTED_OPERATION, zap_str_new(m, (int64_t)strlen(m)));
+    }
+#endif
     ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_writer));
     zap_io_writer *w = (zap_io_writer *)(void *)h->data;
     w->fd = fd;
@@ -5788,6 +6112,7 @@ static int zap_io_write_fd(int64_t fd, const char *s, size_t len, size_t *offset
     if (fd < 0 || fd > INT_MAX) {
         return EBADF;
     }
+    zap_order_after_stdout(fd);
     ZapPipeGuard guard;
     int error = zap_pipe_guard_begin(&guard, fd);
     if (!error) {
@@ -5938,6 +6263,30 @@ void zap_io_writer_flush(void *h_) {
     }
 }
 
+/* Drop a writer's queued bytes without writing them. Called once its fd is
+ * closed: the descriptor number may be reused by an unrelated open, so the
+ * exit-time flush must never write stale bytes to it. */
+static void zap_io_writer_discard(zap_io_writer *w) {
+    zap_np_lock(&zap_pending_writes_mu);
+    ZapPendingWrite *p = zap_io_writer_pending(w);
+    if (p) {
+        if (p->prev) {
+            p->prev->next = p->next;
+        } else {
+            zap_pending_writes = p->next;
+        }
+        if (p->next) {
+            p->next->prev = p->prev;
+        }
+    }
+    zap_np_unlock(&zap_pending_writes_mu);
+    free(p);
+}
+
+/* #1800: close_ ALWAYS releases the descriptor, like CPython's
+ * BufferedWriter.close: when the final flush fails the fd is still closed, the
+ * unsent bytes are dropped (never retried against a reused fd number), and the
+ * flush error is raised afterwards. A later close_ is a no-op. */
 void zap_io_writer_close(void *h_) {
     zap_io_writer *w = zap_io_writer_of(h_);
     pthread_mutex_t *mu = zap_io_writer_lock(w);
@@ -5946,18 +6295,72 @@ void zap_io_writer_close(void *h_) {
         return;
     }
     int error = zap_io_writer_drain(w);
-    if (!error) {
-        w->closed = 1;
-        if (w->fd < 0 || w->fd > INT_MAX) {
-            error = EBADF;
-        } else if (close((int)w->fd) != 0) {
-            error = errno;
-        }
+    w->closed = 1;
+    zap_io_writer_discard(w);
+    int close_error = 0;
+    if (w->fd < 0 || w->fd > INT_MAX) {
+        close_error = EBADF;
+    } else if (close((int)w->fd) != 0) {
+        close_error = errno;
     }
     zap_np_unlock(mu);
+    if (!error) {
+        error = close_error;
+    }
     if (error) {
         zap_sys_fail_errno("io.writer", error);
     }
+}
+
+/* Writer.closed() / the `with` entry check (#1800). A pure query. */
+int64_t zap_io_writer_closed(void *h_) {
+    zap_io_writer *w = zap_io_writer_of(h_);
+    pthread_mutex_t *mu = zap_io_writer_lock(w);
+    int closed = w->closed;
+    zap_np_unlock(mu);
+    return closed ? 1 : 0;
+}
+
+/* Before io.close_fd / os.close releases `fd`, write out every writer's queued
+ * bytes for it (#1800): once the number is reused by another open, the
+ * exit-time flush would otherwise deliver them to the wrong file. A record that
+ * cannot be written is dropped with the descriptor. Returns the first error. */
+static int zap_io_writers_flush_fd(int64_t fd) {
+    if (fd < 0 || fd > INT_MAX) {
+        return 0;
+    }
+    zap_io_writer key = {.fd = fd, .closed = 0, .id = 0};
+    pthread_mutex_t *mu = zap_io_writer_lock(&key);
+    int first = 0;
+    for (;;) {
+        zap_np_lock(&zap_pending_writes_mu);
+        ZapPendingWrite *p = zap_pending_writes;
+        while (p && p->fd != (int)fd) {
+            p = p->next;
+        }
+        if (p) {
+            if (p->prev) {
+                p->prev->next = p->next;
+            } else {
+                zap_pending_writes = p->next;
+            }
+            if (p->next) {
+                p->next->prev = p->prev;
+            }
+        }
+        zap_np_unlock(&zap_pending_writes_mu);
+        if (!p) {
+            break;
+        }
+        size_t offset = 0;
+        int error = zap_io_write_fd(p->fd, p->data, p->len, &offset);
+        if (error && !first) {
+            first = error;
+        }
+        free(p);
+    }
+    zap_np_unlock(mu);
+    return first;
 }
 
 /* --- io: unified file object (#1791 #1796 #1798 #1794) ---------------------
@@ -5988,6 +6391,7 @@ void zap_io_writer_close(void *h_) {
 #define ZAP_FILE_WRITE 2
 #define ZAP_FILE_APPEND 4
 #define ZAP_FILE_BINARY 8
+#define ZAP_FILE_NOCLOSE 16 /* #1793: open(fd, closefd=False) leaves the fd open */
 
 #define ZAP_ENC_UTF8 0
 #define ZAP_ENC_ASCII 1
@@ -6015,6 +6419,31 @@ typedef struct {
     int32_t swallow_lf; /* universal NL: a '\r' emitted a '\n'; swallow next '\n' */
     char buf[ZAP_IO_RBUF];
 } zap_io_file;
+
+/* A File owns its descriptor (#1807 / #1800): a File dropped without close_
+ * releases it when the collector finalizes the handle, as CPython closes an
+ * unreferenced file object. The handle keeps the ZapStr layout but lives under
+ * its own pointer-free descriptor so Immix never evacuates it (the finalizer
+ * registry is keyed on its address). Writes are write-through, so nothing is
+ * lost by closing here. */
+static const ZapTypeDesc zap_desc_io_file = {
+    (int64_t)(sizeof(int64_t) + sizeof(zap_io_file)), ZAP_TD_ATOMIC, 0, NULL, 0, NULL};
+
+static void zap_io_file_finalize(void *obj, void *cd) {
+    (void)cd;
+    zap_io_file *f = (zap_io_file *)(void *)((ZapStr *)obj)->data;
+    if (!f->closed && !(f->flags & ZAP_FILE_NOCLOSE) && f->fd >= 0 && f->fd <= INT_MAX) {
+        f->closed = 1;
+        (void)close((int)f->fd);
+    }
+}
+
+static ZapStr *zap_io_file_alloc(void) {
+    ZapStr *h = (ZapStr *)zap_obj(&zap_desc_io_file);
+    h->len = (int64_t)sizeof(zap_io_file);
+    zap_gc_register_finalizer(h, zap_io_file_finalize, NULL);
+    return h;
+}
 
 static zap_io_file *zap_io_file_of(void *handle) {
     ZapStr *h = handle;
@@ -6372,77 +6801,79 @@ static int zap_io_parse_nlmode(void *newline_, const char *op) {
     return ZAP_NL_UNIVERSAL; /* unreachable */
 }
 
-/* io._file_open(path, mode, encoding, errors, newline) -> handle.
- * `mode` is the stdio-style string (r/w/a with optional + and b). encoding /
- * errors / newline are str or the empty string for "use the default". */
-void *zap_io_file_open(void *path_, void *mode_, void *encoding_, void *errors_,
-                       void *newline_) {
-    const char *path = zap_sys_cstr((const ZapStr *)path_, "open");
+/* io._file_open(path, fd, mode, buffering, encoding, errors, newline, closefd)
+ * -> handle (#1791, #1793). `fd < 0` opens `path`; `fd >= 0` wraps that open
+ * descriptor instead (open(fd, ...), CPython's integer `file` form), in which
+ * case `closefd` false leaves the descriptor open on close_. `mode` follows
+ * CPython: exactly one of r / w / a / x, optional '+', optional 'b' or 't'; 'x'
+ * creates exclusively (FileExistsError when the path exists). `buffering` is
+ * validated like CPython (0 is binary-only) — every value is honoured because
+ * writes are write-through. encoding / errors / newline are str ("" / the
+ * newline sentinel select the defaults). */
+void *zap_io_file_open(void *path_, int64_t fd_in, void *mode_, int64_t buffering,
+                       void *encoding_, void *errors_, void *newline_, int64_t closefd) {
     const char *mode = zap_sys_cstr((const ZapStr *)mode_, "open");
-    int flags = 0;
+    ZapOpenMode m = zap_io_parse_mode(mode, "open");
     int fflags = 0;
-    int base = -1;
-    int plus = 0;
-    for (const char *p = mode; *p; p++) {
-        switch (*p) {
-        case 'r':
-            base = 'r';
-            break;
-        case 'w':
-            base = 'w';
-            break;
-        case 'a':
-            base = 'a';
-            break;
-        case '+':
-            plus = 1;
-            break;
-        case 'b':
-            fflags |= ZAP_FILE_BINARY;
-            break;
-        case 't':
-            break; /* text is the default */
-        default:
-            base = -2;
-            break;
-        }
+    if (m.binary) {
+        fflags |= ZAP_FILE_BINARY;
     }
-    if (base == 'r') {
-        flags = plus ? O_RDWR : O_RDONLY;
-        fflags |= plus ? (ZAP_FILE_READ | ZAP_FILE_WRITE) : ZAP_FILE_READ;
-    } else if (base == 'w') {
-        flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC;
-        fflags |= plus ? (ZAP_FILE_READ | ZAP_FILE_WRITE) : ZAP_FILE_WRITE;
-    } else if (base == 'a') {
-        flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND;
-        fflags |= ZAP_FILE_APPEND | (plus ? (ZAP_FILE_READ | ZAP_FILE_WRITE) : ZAP_FILE_WRITE);
+    if (m.plus) {
+        fflags |= ZAP_FILE_READ | ZAP_FILE_WRITE;
     } else {
-        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "open",
-                           "invalid mode (want r/w/a with optional + and b)");
-        return NULL; /* unreachable */
+        fflags |= m.base == 'r' ? ZAP_FILE_READ : ZAP_FILE_WRITE;
+    }
+    if (m.base == 'a') {
+        fflags |= ZAP_FILE_APPEND;
+    }
+    if (buffering == 0 && !m.binary) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "open", "can't have unbuffered text I/O");
+    }
+    if (fd_in < 0 && !closefd) {
+        zap_sys_fail_typed(ZAP_EXC_VALUE_ERROR, "open", "Cannot use closefd=False with file name");
+    }
+    if (!closefd) {
+        fflags |= ZAP_FILE_NOCLOSE;
     }
     int enc = zap_io_parse_enc(encoding_, "open");
     int errs = zap_io_parse_errs(errors_, "open");
     int nlmode = zap_io_parse_nlmode(newline_, "open");
-    /* #2018: a new file is 0666 reduced by the umask; #1794: close-on-exec so a
-     * child process never inherits the descriptor. */
-    int fd = open(path, flags | ZAP_O_BINARY | ZAP_O_CLOEXEC, 0666);
-    if (fd < 0) {
-        zap_sys_fail_path("open", errno, path);
+    const char *path = NULL;
+    int fd;
+    if (fd_in >= 0) {
+        if (fd_in > INT_MAX) {
+            zap_sys_fail_errno("open", EBADF);
+        }
+        fd = (int)fd_in;
+        struct stat fst;
+        if (fstat(fd, &fst) != 0) {
+            zap_sys_fail_errno("open", errno);
+        }
+    } else {
+        path = zap_sys_cstr((const ZapStr *)path_, "open");
+        /* #2018: a new file is 0666 reduced by the umask; #1794: close-on-exec so
+         * a child process never inherits the descriptor. */
+        fd = open(path, zap_io_mode_oflags(m) | ZAP_O_BINARY | ZAP_O_CLOEXEC, 0666);
+        if (fd < 0) {
+            zap_sys_fail_path("open", errno, path);
+        }
     }
     /* #1794: opening a directory raises IsADirectoryError from open, not at the
      * first read. */
     struct stat st;
     if (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) {
-        close(fd);
+        if (fd_in < 0) {
+            close(fd);
+        }
         zap_sys_fail_errno_paths("open", EISDIR, path, NULL);
     }
     /* #1794: a / a+ start positioned at end of file for reads. O_APPEND already
-     * forces writes to the end on every platform. */
-    if ((fflags & ZAP_FILE_APPEND) && (fflags & ZAP_FILE_READ)) {
+     * forces writes to the end on every platform; a wrapped descriptor is moved
+     * to its end too (it may lack O_APPEND), as CPython's FileIO does. */
+    if ((fflags & ZAP_FILE_APPEND) && ((fflags & ZAP_FILE_READ) || fd_in >= 0)) {
         lseek(fd, 0, SEEK_END);
     }
-    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_file));
+    ZapStr *h = zap_io_file_alloc();
     zap_io_file *f = (zap_io_file *)(void *)h->data;
     f->fd = fd;
     f->flags = fflags;
@@ -6460,7 +6891,7 @@ void *zap_io_file_open(void *path_, void *mode_, void *encoding_, void *errors_,
  * file constructors, whose fd comes from mkstemp (O_RDWR). `binary` selects the
  * raw-bytes surface; text wrapping uses the utf-8 / strict / universal defaults. */
 void *zap_io_file_wrap_fd(int64_t fd, int64_t binary) {
-    ZapStr *h = zap_str_alloc((int64_t)sizeof(zap_io_file));
+    ZapStr *h = zap_io_file_alloc();
     zap_io_file *f = (zap_io_file *)(void *)h->data;
     f->fd = fd;
     f->flags = ZAP_FILE_READ | ZAP_FILE_WRITE | (binary ? ZAP_FILE_BINARY : 0);
@@ -6605,9 +7036,25 @@ int64_t zap_io_file_write_bytes(void *h_, void *data_) {
     return s->len;
 }
 
+/* #1792: whence is io.SEEK_SET (0) / SEEK_CUR (1) / SEEK_END (2); anything
+ * else is a ValueError, and an absolute (SEEK_SET) seek to a negative position
+ * is a ValueError ("negative seek position"), both as in CPython. A relative
+ * seek before the start of the file fails in lseek with EINVAL -> OSError, and
+ * seeking a pipe / terminal fails with ESPIPE -> OSError. Seeking past the end
+ * is allowed; a later write there leaves a zero-filled gap. */
 int64_t zap_io_file_seek(void *h_, int64_t offset, int64_t whence) {
     zap_io_file *f = zap_io_file_of(h_);
     zap_io_file_check_open(f);
+    if (whence < 0 || whence > 2) {
+        char m[96];
+        snprintf(m, sizeof m, "invalid whence (%lld, should be 0, 1 or 2)", (long long)whence);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (whence == 0 && offset < 0) {
+        char m[64];
+        snprintf(m, sizeof m, "negative seek position %lld", (long long)offset);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
     int w = whence == 1 ? SEEK_CUR : (whence == 2 ? SEEK_END : SEEK_SET);
     /* A pending SEEK_CUR must account for the buffered read-ahead that has not
      * been handed to the caller yet. */
@@ -6636,6 +7083,68 @@ int64_t zap_io_file_tell(void *h_) {
     return (int64_t)p - unread;
 }
 
+/* File.truncate(size=None) (#1792). Resize the file to `size` bytes, or to
+ * the current position when `at_pos` is set (size=None). A negative size fails
+ * in ftruncate with EINVAL -> OSError, as in CPython. The stream position is
+ * unchanged,
+ * as in CPython; buffered read-ahead is discarded (it may describe bytes that no
+ * longer exist) and the descriptor is repositioned to the logical offset.
+ * Writes are write-through, so nothing is pending. Needs a writable file. */
+int64_t zap_io_file_truncate(void *h_, int64_t size, int64_t at_pos) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    if (!(f->flags & ZAP_FILE_WRITE)) {
+        zap_io_file_unsupported("File not open for writing");
+    }
+    off_t raw = lseek((int)f->fd, 0, SEEK_CUR);
+    if (raw < 0) {
+        zap_sys_fail_errno("io.truncate", errno);
+    }
+    off_t logical = raw - (off_t)(f->fill - f->pos);
+    if (at_pos) {
+        size = (int64_t)logical;
+    } else if (size < 0) {
+        zap_sys_fail_errno("io.truncate", EINVAL);
+    }
+#if defined(ZAP_PLATFORM_WINDOWS)
+    int rc = _chsize_s((int)f->fd, size);
+    if (rc != 0) {
+        zap_sys_fail_errno("io.truncate", rc);
+    }
+#else
+    if (ftruncate((int)f->fd, (off_t)size) != 0) {
+        zap_sys_fail_errno("io.truncate", errno);
+    }
+#endif
+    f->fill = 0;
+    f->pos = 0;
+    if (lseek((int)f->fd, logical, SEEK_SET) < 0) {
+        zap_sys_fail_errno("io.truncate", errno);
+    }
+    return size;
+}
+
+/* File.seekable() / readable() / writable() (#1792). A closed file raises
+ * ValueError (CPython). seekable asks the descriptor: a pipe, FIFO, socket or
+ * terminal is not seekable. */
+int64_t zap_io_file_seekable(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    return lseek((int)f->fd, 0, SEEK_CUR) < 0 ? 0 : 1;
+}
+
+int64_t zap_io_file_readable(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    return (f->flags & ZAP_FILE_READ) ? 1 : 0;
+}
+
+int64_t zap_io_file_writable(void *h_) {
+    zap_io_file *f = zap_io_file_of(h_);
+    zap_io_file_check_open(f);
+    return (f->flags & ZAP_FILE_WRITE) ? 1 : 0;
+}
+
 void zap_io_file_flush(void *h_) {
     zap_io_file *f = zap_io_file_of(h_);
     zap_io_file_check_open(f);
@@ -6648,9 +7157,18 @@ void zap_io_file_close(void *h_) {
         return;
     }
     f->closed = 1;
+    if (f->flags & ZAP_FILE_NOCLOSE) {
+        return; /* open(fd, closefd=False): the descriptor stays with its owner */
+    }
     if (close((int)f->fd) != 0) {
         zap_sys_fail_errno("io.close", errno);
     }
+}
+
+/* File.__enter__ check (#1800): entering `with` on a closed file raises
+ * ValueError, as CPython's IOBase.__enter__ does. */
+void zap_io_file_check_enter(void *h_) {
+    zap_io_file_check_open(zap_io_file_of(h_));
 }
 
 int64_t zap_io_file_closed(void *h_) {
@@ -8261,8 +8779,12 @@ int64_t zap_os_write(int64_t fd, void *data_) { return zap_io_write(fd, data_); 
 
 /* os.close(fd). */
 void zap_os_close(int64_t fd) {
+    int pending = zap_io_writers_flush_fd(fd);
     if (close((int)fd) != 0) {
         zap_sys_fail_errno("os.close", errno);
+    }
+    if (pending) {
+        zap_sys_fail_errno("os.close", pending);
     }
 }
 
@@ -8628,6 +9150,32 @@ void zap_os_abort(void) { abort(); }
  * disturb the process module's per-pid Popen reaping. */
 int64_t zap_os_system(void *cmd_) {
     const char *cmd = zap_sys_cstr((const ZapStr *)cmd_, "os.system");
+#if defined(ZAP_PLATFORM_POSIX)
+    /* #1801: system() would hand the shell (and everything it runs) the
+     * SIGPIPE ignore this process installed, and a shell cannot undo an ignore
+     * it inherited. Spawn `/bin/sh -c cmd` with the default disposition
+     * instead; the result is the same wait status system() returns. */
+    posix_spawnattr_t spawn_attr;
+    if (zap_spawn_sigattr(&spawn_attr)) {
+        char *argv[] = {(char *)"sh", (char *)"-c", (char *)cmd, NULL};
+        pid_t pid = 0;
+        pthread_mutex_lock(&zap_os_env_lock);
+        int rc = posix_spawn(&pid, "/bin/sh", NULL, &spawn_attr, argv, environ);
+        pthread_mutex_unlock(&zap_os_env_lock);
+        posix_spawnattr_destroy(&spawn_attr);
+        if (rc != 0) {
+            return (int64_t)(127 << 8); /* what system() reports for a shell that cannot run */
+        }
+        int status = 0;
+        pid_t got;
+        zap_enter_blocking();
+        do {
+            got = waitpid(pid, &status, 0);
+        } while (got < 0 && errno == EINTR);
+        zap_leave_blocking();
+        return got < 0 ? -1 : (int64_t)status;
+    }
+#endif
     zap_enter_blocking();
     int rc = system(cmd);
     zap_leave_blocking();
@@ -8671,7 +9219,12 @@ int64_t zap_os_posix_spawn(void *path_, void *argv_, void *env_) {
     char **built = zap_proc_build_envp((const ZapDict *)env_);
     char **envp = built ? built : environ;
     pid_t pid = 0;
-    int rc = posix_spawn(&pid, path, NULL, NULL, cargv, envp);
+    posix_spawnattr_t spawn_attr;
+    int has_spawn_attr = zap_spawn_sigattr(&spawn_attr);
+    int rc = posix_spawn(&pid, path, NULL, has_spawn_attr ? &spawn_attr : NULL, cargv, envp);
+    if (has_spawn_attr) {
+        posix_spawnattr_destroy(&spawn_attr);
+    }
     pthread_mutex_unlock(&zap_os_env_lock);
     zap_proc_free_envp(built);
     free(cargv);
@@ -8698,8 +9251,10 @@ void zap_os_execv(void *path_, void *argv_) {
     int64_t n = 0;
     char **cargv = zap_os_spawn_argv(argv_, "os.execv", &n);
     pthread_mutex_lock(&zap_os_env_lock);
+    int sigpipe_changed = zap_exec_sigpipe_default();
     execv(path, cargv);
     int e = errno;
+    zap_exec_sigpipe_restore(sigpipe_changed);
     pthread_mutex_unlock(&zap_os_env_lock);
     free(cargv);
     zap_sys_fail_errno("os.execv", e);
@@ -8716,8 +9271,10 @@ void zap_os_execvp(void *file_, void *argv_) {
     int64_t n = 0;
     char **cargv = zap_os_spawn_argv(argv_, "os.execvp", &n);
     pthread_mutex_lock(&zap_os_env_lock);
+    int sigpipe_changed = zap_exec_sigpipe_default();
     execvp(file, cargv);
     int e = errno;
+    zap_exec_sigpipe_restore(sigpipe_changed);
     pthread_mutex_unlock(&zap_os_env_lock);
     free(cargv);
     zap_sys_fail_errno("os.execvp", e);
@@ -8736,8 +9293,10 @@ void zap_os_execve(void *path_, void *argv_, void *env_) {
     pthread_mutex_lock(&zap_os_env_lock);
     char **built = zap_proc_build_envp((const ZapDict *)env_);
     char **envp = built ? built : environ;
+    int sigpipe_changed = zap_exec_sigpipe_default();
     execve(path, cargv, envp);
     int e = errno;
+    zap_exec_sigpipe_restore(sigpipe_changed);
     pthread_mutex_unlock(&zap_os_env_lock);
     zap_proc_free_envp(built);
     free(cargv);

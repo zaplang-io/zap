@@ -197,6 +197,7 @@ pub(crate) const CONST_MODULES: &[ModuleConst] = &[
     tls::MODULE_CONST,
     signal::MODULE_CONST,
     concurrent::MODULE_CONST,
+    io::MODULE_CONST,
 ];
 
 /// Whether `name` is a compiler-known built-in (stdlib) module — one registered

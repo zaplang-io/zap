@@ -1,15 +1,45 @@
-//! `io` module — lowering facet (ticket #97, D-0056). Files are raw int64 fds.
+//! `io` module — lowering facet (ticket #97, D-0056). Raw int64 fds plus the
+//! flat entry points behind the prelude `File` / `Writer` / `LineReader` objects.
 
 use zapc_syntax::ast;
 
 use super::support::{
-    call_bool, call_ret, call_void, line_reader_wrap, lower_args, writer_new_wrap,
+    call_bool, call_bool_throwing, call_ret, call_void, line_reader_wrap, lower_args,
+    writer_new_wrap,
 };
-use super::ModuleLower;
+use super::{ModuleConst, ModuleLower};
 use crate::ir::*;
 use crate::lower::{err, FnLower, LowerError};
 
 pub(super) const MODULE: ModuleLower = ModuleLower { name: "io", lower };
+
+pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
+    name: "io",
+    lower: const_lower,
+};
+
+/// `io.SEEK_SET` / `SEEK_CUR` / `SEEK_END` (#1792) are the C-standard 0 / 1 / 2
+/// (the same values as `os.SEEK_*`); `io.DEFAULT_BUFFER_SIZE` (#1811) is the
+/// 8 KiB read buffer of `File` and `io.reader` (`ZAP_IO_RBUF` in the runtime).
+fn const_lower(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
+    let v = match name {
+        "SEEK_SET" => 0,
+        "SEEK_CUR" => 1,
+        "SEEK_END" => 2,
+        "DEFAULT_BUFFER_SIZE" => 8192,
+        _ => return None,
+    };
+    Some((lowerer.iconst(Ty::I64, v), Ty::I64))
+}
+
+fn str_const(lowerer: &mut FnLower, bytes: &[u8]) -> Value {
+    let d = lowerer.new_value(Ty::Ptr);
+    lowerer.emit(Inst::StrConst {
+        dest: d,
+        bytes: bytes.to_vec(),
+    });
+    d
+}
 
 fn lower(
     lowerer: &mut FnLower,
@@ -37,9 +67,37 @@ fn lower(
         let fd = lowerer.coerce(fd, ft, Ty::I64);
         return Ok(Some(writer_new_wrap(lowerer, fd)?));
     }
-    let a = lower_args(lowerer, args)?;
+    let mut a = lower_args(lowerer, args)?;
     Ok(Some(match method {
-        "open" => call_ret(lowerer, "zap_io_open", a, Ty::I64, true),
+        // io.open(path, mode="r") (#1793). The seam binder leaves an omitted
+        // trailing mode absent, so pad it here for the fixed 2-word runtime call.
+        "open" => {
+            if a.len() == 1 {
+                a.push(str_const(lowerer, b"r"));
+            }
+            call_ret(lowerer, "zap_io_open", a, Ty::I64, true)
+        }
+        // Raw-descriptor positioning (#1792): the os.lseek / os.ftruncate
+        // runtime, under the io spelling. A pipe or terminal raises OSError.
+        "seek" => {
+            if a.len() == 2 {
+                let set = lowerer.iconst(Ty::I64, 0);
+                a.push(set);
+            }
+            call_ret(lowerer, "zap_os_lseek", a, Ty::I64, true)
+        }
+        "tell" => {
+            let zero = lowerer.iconst(Ty::I64, 0);
+            let cur = lowerer.iconst(Ty::I64, 1);
+            a.push(zero);
+            a.push(cur);
+            call_ret(lowerer, "zap_os_lseek", a, Ty::I64, true)
+        }
+        "truncate" => {
+            let size = a[1];
+            call_void(lowerer, "zap_os_ftruncate", a, true);
+            (size, Ty::I64)
+        }
         "read" => call_ret(lowerer, "zap_io_read", a, Ty::Ptr, true),
         "write" => call_ret(lowerer, "zap_io_write", a, Ty::I64, true),
         "close_fd" => call_void(lowerer, "zap_io_close", a, true),
@@ -66,6 +124,12 @@ fn lower(
         "_writer_write" => call_ret(lowerer, "zap_io_writer_write", a, Ty::I64, true),
         "_writer_flush" => call_void(lowerer, "zap_io_writer_flush", a, true),
         "_writer_close" => call_void(lowerer, "zap_io_writer_close", a, true),
+        // #1800: Writer.closed() / the closed-writer `with` check. The handle
+        // check can raise TypeError, so it is a throwing query.
+        "_writer_closed" => call_bool_throwing(lowerer, "zap_io_writer_closed", a),
+        // #1807: LineReader.close_() / closed().
+        "_reader_close" => call_void(lowerer, "zap_io_reader_close_", a, true),
+        "_reader_closed" => call_bool_throwing(lowerer, "zap_io_reader_closed", a),
         // Unified file object (#1791 #1796 #1798 #1794). All do I/O and can raise
         // (open failure, decode fault, closed-file / wrong-direction op, I/O
         // error), so they are throwing calls — except `_file_closed`, a pure
@@ -81,6 +145,13 @@ fn lower(
         "_file_tell" => call_ret(lowerer, "zap_io_file_tell", a, Ty::I64, true),
         "_file_flush" => call_void(lowerer, "zap_io_file_flush", a, true),
         "_file_close" => call_void(lowerer, "zap_io_file_close", a, true),
+        // #1792: truncate + the capability queries (a closed file raises
+        // ValueError, so all are throwing). #1800: the `with` entry check.
+        "_file_truncate" => call_ret(lowerer, "zap_io_file_truncate", a, Ty::I64, true),
+        "_file_seekable" => call_bool_throwing(lowerer, "zap_io_file_seekable", a),
+        "_file_readable" => call_bool_throwing(lowerer, "zap_io_file_readable", a),
+        "_file_writable" => call_bool_throwing(lowerer, "zap_io_file_writable", a),
+        "_file_check_enter" => call_void(lowerer, "zap_io_file_check_enter", a, true),
         "_file_closed" => call_bool(lowerer, "zap_io_file_closed", a),
         "_file_fileno" => call_ret(lowerer, "zap_io_file_fileno", a, Ty::I64, true),
         "_file_isatty" => call_bool(lowerer, "zap_io_file_isatty", a),

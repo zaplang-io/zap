@@ -666,18 +666,25 @@ fn repr_ascii_base_builtin_codes() {
 
 #[test]
 fn open_builtin_codes() {
-    // open(path, mode="r", *, encoding, errors, newline) -> File (#1791, super-
-    // seding #1388). It is a BUILT-IN (not a prelude `def open`, whose global
-    // `open` symbol would interpose libc `open()` — see PRELUDE_SRC / sema
-    // BUILTINS), so it uses the built-in diagnostics: wrong positional arity ->
-    // ZAP4025, a wrong-typed argument (positional or keyword) -> ZAP4024, and an
-    // unknown keyword -> ZAP4023.
+    // open(file, mode="r", buffering=-1, encoding, errors, newline, closefd)
+    // -> File (#1791 superseding #1388; #1793 CPython's full signature). It is a
+    // BUILT-IN (not a prelude `def open`, whose global `open` symbol would
+    // interpose libc `open()` — see PRELUDE_SRC / sema BUILTINS), so it uses the
+    // built-in diagnostics: wrong positional arity -> ZAP4025, a wrong-typed
+    // argument (positional or keyword) -> ZAP4024, and an unknown keyword ->
+    // ZAP4023.
     assert_code("def main():\n    auto f = open()\n", "ZAP4025");
     assert_code(
-        "def main():\n    auto f = open(\"a\", \"w\", \"x\")\n",
+        "def main():\n    auto f = open(\"a\", \"r\", -1, \"utf-8\", \"strict\", None, True, 0)\n",
         "ZAP4025",
     );
-    assert_code("def main():\n    auto f = open(1)\n", "ZAP4024");
+    // the third positional is `buffering` (an int) since #1793
+    assert_code(
+        "def main():\n    auto f = open(\"a\", \"w\", \"x\")\n",
+        "ZAP4024",
+    );
+    // an int `file` wraps a descriptor (#1793); a float is neither
+    assert_code("def main():\n    auto f = open(1.5)\n", "ZAP4024");
     assert_code("def main():\n    auto f = open(\"a\", 2)\n", "ZAP4024");
     assert_code(
         "def main():\n    auto f = open(\"a\", bogus=\"x\")\n",
@@ -697,7 +704,11 @@ fn open_builtin_codes() {
          \x20   auto b = open(\"out.log\", \"w\")\n\
          \x20   b.close_()\n\
          \x20   auto c = open(\"u.txt\", mode=\"r\", encoding=\"ascii\", errors=\"replace\")\n\
-         \x20   c.close_()\n",
+         \x20   c.close_()\n\
+         \x20   auto d = open(3, \"rb\", 0, closefd=False)\n\
+         \x20   d.close_()\n\
+         \x20   auto e = open(\"u.txt\", \"x\", -1, \"utf-8\", \"strict\", None, True)\n\
+         \x20   e.close_()\n",
     );
     assert!(ok.ok, "unexpected diagnostics: {:?}", ok.diagnostics);
 }

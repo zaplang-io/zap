@@ -27,6 +27,8 @@ pub(crate) fn declare_rt(cg: &mut Cg) {
     cg.declare_rt("zap_sys_stdout", &[], Some(p.into()));
     cg.declare_rt("zap_sys_stderr", &[], Some(p.into()));
     cg.declare_rt("zap_print_options", &[i.into(), p.into(), i.into()], None);
+    // #1801: raise a failed plain-print write (stdout error flag) at the print.
+    cg.declare_rt("zap_print_check", &[], None);
     cg.declare_rt("zap_sys_flush", &[p.into()], None);
     cg.declare_rt("zap_sys_write", &[p.into(), p.into()], Some(i.into()));
     // Hidden line input (#1684): getpass(prompt: str) -> str. Throwing (OSError

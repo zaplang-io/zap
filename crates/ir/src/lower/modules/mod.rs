@@ -160,6 +160,7 @@ pub(super) const CONST_MODULES: &[ModuleConst] = &[
     tls::MODULE_CONST,
     signal::MODULE_CONST,
     concurrent::MODULE_CONST,
+    io::MODULE_CONST,
 ];
 
 /// Lower a built-in `signal`/`gc`/`runtime`-style module call, or return

@@ -90,6 +90,17 @@ static int zap_write_all(int fd, const char *data, size_t len) {
     return zap_write_remaining(fd, data, len, &offset);
 }
 
+/* #1803: a write that bypasses C stdout but lands on fd 1 or fd 2 (a raw
+ * io.write, an io.writer drain, a stderr write when both streams share one
+ * pipe or file) first pushes out what print has buffered in stdout, so the
+ * bytes appear in program order. A failure here belongs to stdout and stays
+ * on its error flag for the next print to report. */
+static void zap_order_after_stdout(int64_t fd) {
+    if (fd == 1 || fd == 2) {
+        (void)fflush(stdout);
+    }
+}
+
 /* Use C stdio for standard outputs so buffered print and explicit fd/stream
  * operations see the same pending bytes. Ordinary descriptors are unbuffered. */
 static int zap_output(int fd, const ZapStr *text, int flush) {
@@ -97,6 +108,9 @@ static int zap_output(int fd, const ZapStr *text, int flush) {
     int error = zap_pipe_guard_begin(&guard, fd);
     if (error) {
         return error;
+    }
+    if (fd == 2 && text && text->len > 0) {
+        zap_order_after_stdout(fd);
     }
     FILE *stream = fd == 1 ? stdout : fd == 2 ? stderr : NULL;
     if (!stream) {

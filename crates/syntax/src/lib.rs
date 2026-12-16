@@ -119,3 +119,27 @@ pub const BUILTIN_SHAREABLE_TYPES: &[&str] = &[
     // readable/bindable from any coroutine, so it may back a module global.
     "ContextVar",
 ];
+
+/// The parameters of the `open(...)` built-in in CPython's positional order
+/// (#1791, #1793): `open(file, mode="r", buffering=-1, encoding="utf-8",
+/// errors="strict", newline=None, closefd=True)`. Shared by the sema check and
+/// the lowering so both bind positional and keyword arguments identically.
+pub const OPEN_BUILTIN_PARAMS: [&str; 7] = [
+    "file",
+    "mode",
+    "buffering",
+    "encoding",
+    "errors",
+    "newline",
+    "closefd",
+];
+
+/// The parameter slot a keyword binds to in `open(...)`. `path` is accepted as a
+/// synonym for `file` (the keyword spelling before #1793). `opener` is not
+/// provided (no Zap function value can stand in for CPython's fd opener).
+pub fn open_builtin_param(name: &str) -> Option<usize> {
+    if name == "path" {
+        return Some(0);
+    }
+    OPEN_BUILTIN_PARAMS.iter().position(|p| *p == name)
+}

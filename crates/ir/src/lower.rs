@@ -12500,6 +12500,11 @@ impl<'a> FnLower<'a> {
                     }
                 }
                 self.emit(Inst::Print { args: vals });
+                // #1801: plain print writes through C stdout, whose buffer can
+                // reach a closed pipe (or a full disk) during this print. Check
+                // the stream's error flag and raise the failure here, catchable
+                // as OSError / BrokenPipeError, instead of losing it.
+                self.throwing_call(None, "zap_print_check", vec![]);
                 return Ok((self.iconst(NONE_TY, 0), NONE_TY));
             }
             if fname == "input" {
@@ -12525,90 +12530,80 @@ impl<'a> FnLower<'a> {
                 return Ok((dest, Ty::Ptr));
             }
             if fname == "open" {
-                // open(path, mode="r", *, encoding="utf-8", errors="strict",
-                // newline=None) -> File (#1791). A built-in, NOT a prelude
-                // `def open`: a top-level prelude function named `open` is
-                // emitted as a global `open` symbol that interposes libc
-                // `open()`, so any program that links OpenSSL (or otherwise
-                // opens a file in C) crashes when its call lands in Zap's `open`.
-                // Instead desugar to the prelude factory
-                // `__zap_open(path, mode, encoding, errors, newline)` (same
-                // delegation pattern as `zlib.compressobj` -> `__zlib_compressobj`),
-                // which wraps the `io._file_open` fd in a `File`. The factory can
-                // raise (failed open / bad option), so the call is throwing.
-                let mut path: Option<Value> = None;
-                let mut mode: Option<Value> = None;
-                let mut encoding: Option<Value> = None;
-                let mut errors: Option<Value> = None;
-                let mut newline: Option<Value> = None;
+                // open(file, mode="r", buffering=-1, encoding="utf-8",
+                // errors="strict", newline=None, closefd=True) -> File (#1791,
+                // #1793). A built-in, NOT a prelude `def open`: a top-level
+                // prelude function named `open` is emitted as a global `open`
+                // symbol that interposes libc `open()`, so any program that
+                // links OpenSSL (or otherwise opens a file in C) crashes when its
+                // call lands in Zap's `open`. Instead desugar to the prelude
+                // factory `__zap_open(path, ...)` — or `__zap_open_fd(fd, ...)`
+                // for an int `file` — (same delegation pattern as
+                // `zlib.compressobj` -> `__zlib_compressobj`), which wraps the
+                // `io._file_open` handle in a `File`. Arguments bind exactly as
+                // the sema check binds them (zapc_syntax::OPEN_BUILTIN_PARAMS);
+                // the factory can raise (failed open / bad option), so the call
+                // is throwing.
+                let mut slots: [Option<(Value, Ty)>; 7] = [None; 7];
+                let mut positional = 0usize;
                 for a in args {
-                    let (v, _) = self.expr(&a.value)?;
-                    match a.name.as_deref() {
+                    let index = match a.name.as_deref() {
                         None => {
-                            if path.is_none() {
-                                path = Some(v);
-                            } else if mode.is_none() {
-                                mode = Some(v);
-                            } else {
-                                return Err(err(
-                                    "open() takes at most two positional arguments (path[, mode])",
-                                ));
-                            }
+                            positional += 1;
+                            positional - 1
                         }
-                        Some("path") => path = Some(v),
-                        Some("mode") => mode = Some(v),
-                        Some("encoding") => encoding = Some(v),
-                        Some("errors") => errors = Some(v),
-                        Some("newline") => newline = Some(v),
-                        Some(other) => {
-                            return Err(err(format!("open() has no keyword argument '{other}'")));
-                        }
+                        Some(name) => zapc_syntax::open_builtin_param(name).ok_or_else(|| {
+                            err(format!("open() has no keyword argument '{name}'"))
+                        })?,
+                    };
+                    if index >= slots.len() {
+                        return Err(err("open() takes at most 7 positional arguments"));
                     }
+                    // encoding / errors / newline = None mean the default.
+                    if matches!(index, 3..=5) && matches!(a.value, ast::Expr::None(_)) {
+                        continue;
+                    }
+                    slots[index] = Some(self.expr(&a.value)?);
                 }
-                let path = path.ok_or_else(|| err("open() requires a path argument"))?;
-                let mode = match mode {
-                    Some(v) => v,
-                    None => {
-                        let d = self.new_value(Ty::Ptr);
-                        self.emit(Inst::StrConst {
-                            dest: d,
-                            bytes: b"r".to_vec(),
-                        });
-                        d
-                    }
+                let strc = |s: &mut Self, bytes: &[u8]| -> Value {
+                    let d = s.new_value(Ty::Ptr);
+                    s.emit(Inst::StrConst {
+                        dest: d,
+                        bytes: bytes.to_vec(),
+                    });
+                    d
                 };
-                let encoding = match encoding {
-                    Some(v) => v,
-                    None => {
-                        let d = self.new_value(Ty::Ptr);
-                        self.emit(Inst::StrConst {
-                            dest: d,
-                            bytes: b"utf-8".to_vec(),
-                        });
-                        d
-                    }
+                let (file, file_ty) =
+                    slots[0].ok_or_else(|| err("open() requires a file argument"))?;
+                let by_fd = matches!(file_ty, Ty::I8 | Ty::I16 | Ty::I32 | Ty::I64);
+                let file = if by_fd {
+                    self.coerce(file, file_ty, Ty::I64)
+                } else {
+                    file
                 };
-                let errors = match errors {
-                    Some(v) => v,
-                    None => {
-                        let d = self.new_value(Ty::Ptr);
-                        self.emit(Inst::StrConst {
-                            dest: d,
-                            bytes: b"strict".to_vec(),
-                        });
-                        d
-                    }
+                let mode = match slots[1] {
+                    Some((v, _)) => v,
+                    None => strc(self, b"r"),
                 };
-                let newline = match newline {
-                    Some(v) => v,
-                    None => {
-                        let d = self.new_value(Ty::Ptr);
-                        self.emit(Inst::StrConst {
-                            dest: d,
-                            bytes: b"__zap_newline_default__".to_vec(),
-                        });
-                        d
-                    }
+                let buffering = match slots[2] {
+                    Some((v, t)) => self.coerce(v, t, Ty::I64),
+                    None => self.iconst(Ty::I64, -1),
+                };
+                let encoding = match slots[3] {
+                    Some((v, _)) => v,
+                    None => strc(self, b"utf-8"),
+                };
+                let errors = match slots[4] {
+                    Some((v, _)) => v,
+                    None => strc(self, b"strict"),
+                };
+                let newline = match slots[5] {
+                    Some((v, _)) => v,
+                    None => strc(self, b"__zap_newline_default__"),
+                };
+                let closefd = match slots[6] {
+                    Some((v, t)) => self.coerce(v, t, Ty::I1),
+                    None => self.iconst(Ty::I1, 1),
                 };
                 let sid = self
                     .ctx
@@ -12619,8 +12614,8 @@ impl<'a> FnLower<'a> {
                 let dest = self.new_value(Ty::Struct(sid));
                 self.throwing_call(
                     Some(dest),
-                    "__zap_open",
-                    vec![path, mode, encoding, errors, newline],
+                    if by_fd { "__zap_open_fd" } else { "__zap_open" },
+                    vec![file, mode, buffering, encoding, errors, newline, closefd],
                 );
                 return Ok((dest, Ty::Struct(sid)));
             }
