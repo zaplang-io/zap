@@ -1,0 +1,73 @@
+a,b
+1,2
+a,b
+1,2
+empty getvalue=''
+empty read=''
+empty readline=''
+empty tell=0 lines=0
+read 2='hé'
+tell after 2=2
+seek end=13
+from 6='wörld'
+read negative=' ✓'
+read all='héllo wörld ✓'
+read at end=''
+write returns chars=2
+after append='héllo wörld ✓ü€'
+overwrite='abXYef'
+tell after overwrite=4
+overwrite past end='abXY1234'
+seek past end=5
+padded='ab\x00\x00\x00Z'
+padded length=6
+truncate()=2
+after truncate()='ab'
+tell after truncate=2
+truncate(10)=10
+not extended='ab'
+truncate(1)=1
+shorter='a'
+truncate(None)=2
+truncate(-1): ValueError: Negative size value -1
+seek(-1): ValueError: Negative seek position -1
+seek(1, CUR): OSError
+seek(-1, END): OSError
+seek(0, 3): ValueError: Invalid whence (3, should be 0, 1 or 2)
+seek(0, CUR)=0 seek(0, END)=3
+readline(1)='l'
+rest of line='1\n'
+readline='l2\n'
+readline at eof='last'
+readlines count=3 last='last'
+readlines(hint=3) count=2
+writelines='A\nB\n2\nlast'
+newline=None value='a\nb\nc\n'
+newline=None lines='a\n''b\n''c\n'
+newline=empty value='a\r\nb\rc\n'
+newline=empty lines='a\r\n''b\r''c\n'
+newline=LF value='a\r\nb\rc\n'
+newline=LF lines='a\r\n''b\rc\n'
+newline=CR value='a\r\rb\rc\r'
+newline=CR lines='a\r''\r''b\r''c\r'
+newline=CRLF value='a\r\r\nb\rc\r\n'
+newline=CRLF lines='a\r\r\n''b\rc\r\n'
+write newline=None='x\ny\nz\n'
+write newline=None tell=6
+bad newline: ValueError
+initial_value=='kw'
+printed='one 2 3.5\ntwo!x-y\n'
+capabilities readable=True writable=True seekable=True isatty=False
+closed in with=False
+closed=True
+flush after close: ok
+read after close: ValueError: I/O operation on closed file
+getvalue after close: ValueError
+write after close: ValueError
+seek after close: ValueError
+tell after close: ValueError
+readable after close: ValueError
+with after close: ValueError
+iterate after close: ValueError
+big tell=10000 len=10000
+done

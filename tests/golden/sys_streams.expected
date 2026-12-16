@@ -2,5 +2,8 @@ hello
 world
 abcde
 wrote-5
-invalid stream
-stdin is read-only
+stdout fileno=1 stderr fileno=2
+writable=True readable=False seekable=False closed=False
+héllo
+write count=6
+raw bytes

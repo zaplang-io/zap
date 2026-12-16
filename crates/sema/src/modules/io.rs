@@ -4,8 +4,9 @@
 use zapc_syntax::ast::Arg;
 use zapc_syntax::span::Span;
 
-use super::{expect_argc, expect_typed_args, ModuleCheck, ModuleConst};
+use super::{expect_typed_args, expect_typed_choices, ModuleCheck, ModuleConst};
 use crate::{Checker, Ty};
+use zapc_sema_types::IoHandleKind;
 
 pub(super) const MODULE: ModuleCheck = ModuleCheck { name: "io", check };
 
@@ -24,7 +25,33 @@ fn const_ty(name: &str) -> Option<Ty> {
     }
 }
 
+const READER: Ty = Ty::IoHandle(IoHandleKind::Reader);
+const WRITER: Ty = Ty::IoHandle(IoHandleKind::Writer);
+const FILE: Ty = Ty::IoHandle(IoHandleKind::File);
+const SBUF: Ty = Ty::IoHandle(IoHandleKind::StringBuffer);
+const BBUF: Ty = Ty::IoHandle(IoHandleKind::BytesBuffer);
+
+fn named(name: &str) -> Ty {
+    Ty::Named(name.to_string())
+}
+
+/// A reader argument (#1805): the opaque `io.Reader` handle, or a `LineReader`
+/// (which `sys.stdin()` / `io.lines` / `fs.open_reader` return); the lowering
+/// reads the handle out of the struct.
+fn reader_choice() -> Vec<Ty> {
+    vec![READER, named("LineReader")]
+}
+
 fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Option<Ty> {
+    // #1805: the flat `io._*` entry points behind the prelude objects take raw
+    // handles and are not part of the user surface. Outside a prelude body they
+    // do not exist (the registry then reports "module 'io' has no function"),
+    // the json / xml / uuid convention.
+    if method.starts_with('_') && !checker.in_internal_fn {
+        return None;
+    }
+    let reader = reader_choice();
+    let str_or_bytes: &[Ty] = &[Ty::Str, Ty::Bytes];
     Some(match method {
         // io.open(path, mode="r") -> fd (#1793: the mode defaults to "r", as the
         // `open` built-in's does; r / w / a / x with optional + and b / t).
@@ -65,147 +92,297 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         // io.read(fd, n) -> str
         "read" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                2,
+                &[Ty::Int64, Ty::Int64],
+                span,
+            );
             Ty::Str
         }
-        // io.write(fd, data) -> int64 (bytes written)
+        // io.write(fd, data) -> int64 (bytes written); data is str or bytes.
         "write" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_choices(
+                checker,
+                "io",
+                method,
+                args,
+                2,
+                &[&[Ty::Int64], str_or_bytes],
+                span,
+            );
             Ty::Int64
         }
         // `close` is a reserved keyword (channel close), so the fd close is
         // spelled `io.close_fd`.
         "close_fd" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Int64], span);
             Ty::Unit
         }
         // io.isatty(fd) -> bool (#1685): is `fd` a terminal? A pure query that
         // never raises — an invalid or redirected fd simply reads as false.
         "isatty" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Int64], span);
             Ty::Bool
         }
-        // Buffered line-oriented input (#969, D-0212). `reader(fd)` returns an
-        // opaque handle (a `bytes` value wrapping a pointer-free reader state,
-        // the crypto-streaming pattern); the read methods take that handle.
-        // io.reader(fd) -> reader
+        // Buffered line-oriented input (#969, D-0212). io.reader(fd) returns the
+        // opaque `io.Reader` handle (#1805: no longer `bytes`); the read
+        // functions take it, or a `LineReader`.
         "reader" => {
-            expect_argc(checker, "io", method, args, 1, span);
-            Ty::Bytes
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Int64], span);
+            READER
         }
         // io.readline(reader) -> str (line incl. trailing '\n'; "" at EOF)
-        "readline" => {
-            expect_argc(checker, "io", method, args, 1, span);
+        "readline" | "readall" => {
+            expect_typed_choices(checker, "io", method, args, 1, &[&reader], span);
             Ty::Str
         }
-        // io.readall(reader) -> str (rest of the stream)
-        "readall" => {
-            expect_argc(checker, "io", method, args, 1, span);
-            Ty::Str
-        }
-        // io.readn(reader, n) -> str (up to n bytes; "" once drained). As with
-        // `io.read(fd, n)`, the count flows positionally and coerces to i64.
+        // io.readn(reader, n) -> str (up to n bytes; "" once drained).
         "readn" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_choices(
+                checker,
+                "io",
+                method,
+                args,
+                2,
+                &[&reader, &[Ty::Int64]],
+                span,
+            );
             Ty::Str
         }
-        // io.lines(reader) -> LineReader (#1031, D-0223). Wrap a buffered reader
-        // handle in the prelude `LineReader` so `for line in io.lines(r)` streams
-        // lines through the D-0048 iterator protocol. The raw `io.reader` /
-        // `io.readline` surface is unchanged.
+        // io.lines(reader) -> LineReader (#1031, D-0223): `for line in
+        // io.lines(r)` streams lines through the D-0048 iterator protocol.
         "lines" => {
-            expect_argc(checker, "io", method, args, 1, span);
-            Ty::Named("LineReader".to_string())
+            expect_typed_choices(checker, "io", method, args, 1, &[&reader], span);
+            named("LineReader")
         }
-        // Buffered writer / file-object (#1071, D-0240) — the write twin of the
-        // #969 reader. `writer(fd)` wraps an open, writable fd in the prelude
-        // `Writer` struct (field 0 = the opaque `bytes` handle). The object's
-        // methods (`write`/`flush`/`close`/`__enter__`/`__exit__`) delegate to
-        // the flat `_writer_*` entry points below.
-        // io.writer(fd) -> Writer
+        // io.writer(fd) -> Writer (#1071, D-0240).
         "writer" => {
-            expect_argc(checker, "io", method, args, 1, span);
-            Ty::Named("Writer".to_string())
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Int64], span);
+            named("Writer")
         }
-        // --- Flat runtime entry points (used by the prelude `Writer`) --------
-        // io._writer_write(handle, data) -> int64 (bytes written)
+        // In-memory streams (#1809): io.StringIO(initial_value="", newline="\n")
+        // and io.BytesIO(initial_bytes=b""). `newline` may be None (universal).
+        "StringIO" => {
+            if let [_, nl] = args {
+                if matches!(nl.value, zapc_syntax::ast::Expr::None(_)) {
+                    expect_typed_args(checker, "io", method, &args[..1], 0, &[Ty::Str], span);
+                    return Some(named("StringIO"));
+                }
+            }
+            expect_typed_args(checker, "io", method, args, 0, &[Ty::Str, Ty::Str], span);
+            named("StringIO")
+        }
+        "BytesIO" => {
+            expect_typed_args(checker, "io", method, args, 0, &[Ty::Bytes], span);
+            named("BytesIO")
+        }
+        // --- Flat runtime entry points (prelude-only, #1805) -----------------
         "_writer_write" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_args(checker, "io", method, args, 2, &[WRITER, Ty::Str], span);
             Ty::Int64
         }
-        // io._writer_flush(handle) / io._writer_close(handle)
         "_writer_flush" | "_writer_close" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[WRITER], span);
             Ty::Unit
         }
-        // io._writer_closed(handle) -> bool (#1800): Writer.closed() and the
-        // closed-writer `with` check.
         "_writer_closed" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[WRITER], span);
             Ty::Bool
         }
-        // LineReader close / query (#1807).
         "_reader_close" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[READER], span);
             Ty::Unit
         }
         "_reader_closed" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[READER], span);
             Ty::Bool
         }
-        // --- Unified file object (#1791 #1796 #1798 #1794) ------------------
-        // Flat entry points backing the prelude `File` struct. `_file_open`
-        // builds the native handle from (path, mode, encoding, errors, newline);
-        // the read/write/seek/tell/close ops take that handle. Text reads return
-        // `str` (validated, newline-translated); `_file_read_bytes` returns
-        // `bytes` (raw); the writers return the count written.
-        // io._file_open(path, fd, mode, buffering, encoding, errors, newline,
-        // closefd) -> handle (#1793): `fd` >= 0 wraps an open descriptor.
+        "_reader_read" | "_reader_readline" => {
+            expect_typed_args(checker, "io", method, args, 2, &[READER, Ty::Int64], span);
+            Ty::Str
+        }
         "_file_open" => {
-            expect_argc(checker, "io", method, args, 8, span);
-            Ty::Bytes
-        }
-        // File.truncate (#1792): (handle, size, at_position) -> new size.
-        "_file_truncate" => {
-            expect_argc(checker, "io", method, args, 3, span);
-            Ty::Int64
-        }
-        // File.seekable / readable / writable (#1792).
-        "_file_seekable" | "_file_readable" | "_file_writable" => {
-            expect_argc(checker, "io", method, args, 1, span);
-            Ty::Bool
-        }
-        // File.__enter__ closed check (#1800).
-        "_file_check_enter" => {
-            expect_argc(checker, "io", method, args, 1, span);
-            Ty::Unit
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                8,
+                &[
+                    Ty::Str,
+                    Ty::Int64,
+                    Ty::Str,
+                    Ty::Int64,
+                    Ty::Str,
+                    Ty::Str,
+                    Ty::Str,
+                    Ty::Bool,
+                ],
+                span,
+            );
+            FILE
         }
         "_file_read" | "_file_readline" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_args(checker, "io", method, args, 2, &[FILE, Ty::Int64], span);
             Ty::Str
         }
         "_file_read_bytes" => {
-            expect_argc(checker, "io", method, args, 2, span);
+            expect_typed_args(checker, "io", method, args, 2, &[FILE, Ty::Int64], span);
             Ty::Bytes
         }
-        "_file_write" | "_file_write_bytes" => {
-            expect_argc(checker, "io", method, args, 2, span);
+        "_file_write" => {
+            expect_typed_args(checker, "io", method, args, 2, &[FILE, Ty::Str], span);
+            Ty::Int64
+        }
+        "_file_write_bytes" => {
+            expect_typed_args(checker, "io", method, args, 2, &[FILE, Ty::Bytes], span);
             Ty::Int64
         }
         "_file_seek" => {
-            expect_argc(checker, "io", method, args, 3, span);
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                3,
+                &[FILE, Ty::Int64, Ty::Int64],
+                span,
+            );
+            Ty::Int64
+        }
+        "_file_truncate" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                3,
+                &[FILE, Ty::Int64, Ty::Bool],
+                span,
+            );
             Ty::Int64
         }
         "_file_tell" | "_file_fileno" => {
-            expect_argc(checker, "io", method, args, 1, span);
+            expect_typed_args(checker, "io", method, args, 1, &[FILE], span);
             Ty::Int64
         }
-        "_file_flush" | "_file_close" => {
-            expect_argc(checker, "io", method, args, 1, span);
+        "_file_flush" | "_file_close" | "_file_check_enter" => {
+            expect_typed_args(checker, "io", method, args, 1, &[FILE], span);
             Ty::Unit
         }
-        "_file_closed" | "_file_isatty" => {
-            expect_argc(checker, "io", method, args, 1, span);
+        "_file_closed" | "_file_isatty" | "_file_seekable" | "_file_readable"
+        | "_file_writable" => {
+            expect_typed_args(checker, "io", method, args, 1, &[FILE], span);
+            Ty::Bool
+        }
+        // StringIO (#1809): positions are code points.
+        "_sio_new" => {
+            expect_typed_args(checker, "io", method, args, 2, &[Ty::Str, Ty::Str], span);
+            SBUF
+        }
+        "_sio_read" | "_sio_readline" => {
+            expect_typed_args(checker, "io", method, args, 2, &[SBUF, Ty::Int64], span);
+            Ty::Str
+        }
+        "_sio_write" => {
+            expect_typed_args(checker, "io", method, args, 2, &[SBUF, Ty::Str], span);
+            Ty::Int64
+        }
+        "_sio_seek" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                3,
+                &[SBUF, Ty::Int64, Ty::Int64],
+                span,
+            );
+            Ty::Int64
+        }
+        "_sio_truncate" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                3,
+                &[SBUF, Ty::Int64, Ty::Bool],
+                span,
+            );
+            Ty::Int64
+        }
+        "_sio_tell" => {
+            expect_typed_args(checker, "io", method, args, 1, &[SBUF], span);
+            Ty::Int64
+        }
+        "_sio_getvalue" => {
+            expect_typed_args(checker, "io", method, args, 1, &[SBUF], span);
+            Ty::Str
+        }
+        "_sio_close" | "_sio_check" => {
+            expect_typed_args(checker, "io", method, args, 1, &[SBUF], span);
+            Ty::Unit
+        }
+        "_sio_closed" => {
+            expect_typed_args(checker, "io", method, args, 1, &[SBUF], span);
+            Ty::Bool
+        }
+        // BytesIO (#1809): positions are bytes.
+        "_bio_new" => {
+            expect_typed_args(checker, "io", method, args, 1, &[Ty::Bytes], span);
+            BBUF
+        }
+        "_bio_read" | "_bio_readline" => {
+            expect_typed_args(checker, "io", method, args, 2, &[BBUF, Ty::Int64], span);
+            Ty::Bytes
+        }
+        "_bio_write" => {
+            expect_typed_args(checker, "io", method, args, 2, &[BBUF, Ty::Bytes], span);
+            Ty::Int64
+        }
+        "_bio_seek" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                3,
+                &[BBUF, Ty::Int64, Ty::Int64],
+                span,
+            );
+            Ty::Int64
+        }
+        "_bio_truncate" => {
+            expect_typed_args(
+                checker,
+                "io",
+                method,
+                args,
+                3,
+                &[BBUF, Ty::Int64, Ty::Bool],
+                span,
+            );
+            Ty::Int64
+        }
+        "_bio_tell" => {
+            expect_typed_args(checker, "io", method, args, 1, &[BBUF], span);
+            Ty::Int64
+        }
+        "_bio_getvalue" => {
+            expect_typed_args(checker, "io", method, args, 1, &[BBUF], span);
+            Ty::Bytes
+        }
+        "_bio_close" | "_bio_check" => {
+            expect_typed_args(checker, "io", method, args, 1, &[BBUF], span);
+            Ty::Unit
+        }
+        "_bio_closed" => {
+            expect_typed_args(checker, "io", method, args, 1, &[BBUF], span);
             Ty::Bool
         }
         _ => return None,

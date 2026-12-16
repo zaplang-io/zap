@@ -1345,7 +1345,7 @@ def __threading_local[T]() -> ThreadLocal[T]:
 # but the caller keeps (and closes) the descriptor. Any read after close_()
 # raises ValueError; `with` on a closed reader raises ValueError.
 struct LineReader:
-    bytes _h
+    io.Reader _h
 
     def __iter__(self) -> LineReader:
         return self
@@ -1355,6 +1355,14 @@ struct LineReader:
         if line == \"\":
             return (\"\", False)
         return (line, True)
+
+    # The TextReader surface (#1811). The reader is byte-level: `size` counts
+    # bytes, and the result is the UTF-8 text read so far.
+    def read(self, int64 size = -1) -> str:
+        return io._reader_read(self._h, size)
+
+    def readline(self, int64 size = -1) -> str:
+        return io._reader_readline(self._h, size)
 
     def close_(self):
         io._reader_close(self._h)
@@ -1386,7 +1394,7 @@ struct LineReader:
 # `with` on a closed writer raises ValueError; queued bytes are written at exit
 # (normal return, sys.exit, uncaught exception) even if close_ is never called.
 struct Writer:
-    bytes _h
+    io.WriterHandle _h
 
     def write(self, str data) -> int64:
         return io._writer_write(self._h, data)
@@ -1421,7 +1429,7 @@ struct Writer:
 # scope exit (even on unwind) via the D-0069 protocol, and `for line in f:`
 # streams text lines through the D-0048 iterator protocol.
 struct File:
-    bytes _h
+    io.FileHandle _h
     str name
     str mode
 
@@ -1444,7 +1452,9 @@ struct File:
                 break
             out.append(line)
             total = total + len(line)
-            if hint >= 0 and total >= hint:
+            # CPython: hint <= 0 reads everything; otherwise stop once the
+            # total EXCEEDS the hint (TextIOWrapper / IOBase.readlines).
+            if hint > 0 and total > hint:
                 break
         return out
 
@@ -1525,6 +1535,262 @@ struct File:
     def __exit__(self):
         io._file_close(self._h)
 
+# Stream interfaces (#1811). Zap interfaces are structural: any struct with
+# these methods conforms, so a function can take \"somewhere to write\" without
+# knowing whether it is a File, a Writer, sys.stdout(), a StringIO or a user
+# type. print(file=...) accepts an int fd or any TextWriter. Text streams carry
+# `str`; binary streams carry `bytes` through `read_bytes` / `write_bytes` (the
+# File object's binary surface, also provided by BytesIO and
+# SpooledTemporaryFile). Python's IOBase / RawIOBase / BufferedIOBase /
+# TextIOBase class hierarchy is deliberately not reproduced.
+interface TextWriter:
+    def write(self, str data) -> int64
+    def flush(self)
+
+interface TextReader:
+    def read(self, int64 size) -> str
+    def readline(self, int64 size) -> str
+
+interface BinaryWriter:
+    def write_bytes(self, bytes data) -> int64
+    def flush(self)
+
+interface BinaryReader:
+    def read_bytes(self, int64 size) -> bytes
+
+# StdStream — sys.stdout() / sys.stderr() (#1805, #1811): a TextWriter over the
+# process's standard output streams, sharing print's buffer (writes appear in
+# program order with print). `write` returns the number of characters written.
+# Not closable: Zap never closes the standard streams.
+struct StdStream:
+    io.StdHandle _h
+
+    def write(self, str data) -> int64:
+        sys._write(self._h, data)
+        return len(data)
+
+    def write_bytes(self, bytes data) -> int64:
+        return sys._write(self._h, data)
+
+    def flush(self):
+        sys._flush(self._h)
+
+    def fileno(self) -> int64:
+        return sys._fileno(self._h)
+
+    def isatty(self) -> bool:
+        return io.isatty(sys._fileno(self._h))
+
+    def readable(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return False
+
+    def closed(self) -> bool:
+        return False
+
+# StringIO — an in-memory text stream (#1809), CPython's io.StringIO: built by
+# io.StringIO(initial_value=\"\", newline=\"\\n\"). Positions count characters.
+# newline=None translates \"\\r\\n\" and \"\\r\" to \"\\n\" on write; \"\\r\" / \"\\r\\n\"
+# translate \"\\n\" on write; \"\" ends lines at any of \"\\n\" / \"\\r\" / \"\\r\\n\".
+# truncate never extends; seeking past the end and writing pads with \"\\0\";
+# nonzero cur / end relative seeks raise OSError. After close_() every operation
+# raises ValueError (flush excepted, as in CPython). A TextWriter and a
+# TextReader, so it works with print(file=buf).
+struct StringIO:
+    io.StringBuffer _h
+
+    def read(self, int64 size = -1) -> str:
+        return io._sio_read(self._h, size)
+
+    def readline(self, int64 size = -1) -> str:
+        return io._sio_readline(self._h, size)
+
+    def readlines(self, int64 hint = -1) -> list[str]:
+        auto out = list[str]()
+        int64 total = 0
+        while True:
+            auto line = io._sio_readline(self._h, -1)
+            if line == \"\":
+                break
+            out.append(line)
+            total = total + len(line)
+            # CPython's StringIO stops once the total EXCEEDS the hint.
+            if hint > 0 and total > hint:
+                break
+        return out
+
+    def write(self, str s) -> int64:
+        return io._sio_write(self._h, s)
+
+    def writelines(self, list[str] lines):
+        for line in lines:
+            io._sio_write(self._h, line)
+
+    def seek(self, int64 pos, int64 whence = 0) -> int64:
+        return io._sio_seek(self._h, pos, whence)
+
+    def tell(self) -> int64:
+        return io._sio_tell(self._h)
+
+    def truncate(self, Optional[int64] size = None) -> int64:
+        match size:
+            case Optional.Some(n):
+                return io._sio_truncate(self._h, n, False)
+            case _:
+                return io._sio_truncate(self._h, 0, True)
+
+    def getvalue(self) -> str:
+        return io._sio_getvalue(self._h)
+
+    def flush(self):
+        pass
+
+    def close_(self):
+        io._sio_close(self._h)
+
+    def closed(self) -> bool:
+        return io._sio_closed(self._h)
+
+    def readable(self) -> bool:
+        io._sio_check(self._h)
+        return True
+
+    def writable(self) -> bool:
+        io._sio_check(self._h)
+        return True
+
+    def seekable(self) -> bool:
+        io._sio_check(self._h)
+        return True
+
+    def isatty(self) -> bool:
+        io._sio_check(self._h)
+        return False
+
+    def __iter__(self) -> StringIO:
+        io._sio_check(self._h)
+        return self
+
+    def __next__(self) -> (str, bool):
+        auto line = io._sio_readline(self._h, -1)
+        if line == \"\":
+            return (\"\", False)
+        return (line, True)
+
+    def __enter__(self) -> StringIO:
+        io._sio_check(self._h)
+        return self
+
+    def __exit__(self):
+        io._sio_close(self._h)
+
+# BytesIO — an in-memory binary stream (#1809), CPython's io.BytesIO: built by
+# io.BytesIO(initial_bytes=b\"\"). Positions count bytes; relative seeks clamp at
+# 0; truncate never extends; writing past the end pads with zero bytes.
+# read_bytes / write_bytes alias read / write so a BytesIO is a BinaryReader /
+# BinaryWriter like a binary File. getbuffer() and readinto() are not
+# provided (Zap has no memoryview; read() returns a fresh bytes).
+struct BytesIO:
+    io.BytesBuffer _h
+
+    def read(self, int64 size = -1) -> bytes:
+        return io._bio_read(self._h, size)
+
+    def read1(self, int64 size = -1) -> bytes:
+        return io._bio_read(self._h, size)
+
+    def read_bytes(self, int64 size = -1) -> bytes:
+        return io._bio_read(self._h, size)
+
+    def readline(self, int64 size = -1) -> bytes:
+        return io._bio_readline(self._h, size)
+
+    def readlines(self, int64 hint = -1) -> list[bytes]:
+        auto out = list[bytes]()
+        int64 total = 0
+        while True:
+            auto line = io._bio_readline(self._h, -1)
+            if len(line) == 0:
+                break
+            out.append(line)
+            total = total + len(line)
+            if hint > 0 and total >= hint:
+                break
+        return out
+
+    def write(self, bytes b) -> int64:
+        return io._bio_write(self._h, b)
+
+    def write_bytes(self, bytes b) -> int64:
+        return io._bio_write(self._h, b)
+
+    def writelines(self, list[bytes] lines):
+        for line in lines:
+            io._bio_write(self._h, line)
+
+    def seek(self, int64 pos, int64 whence = 0) -> int64:
+        return io._bio_seek(self._h, pos, whence)
+
+    def tell(self) -> int64:
+        return io._bio_tell(self._h)
+
+    def truncate(self, Optional[int64] size = None) -> int64:
+        match size:
+            case Optional.Some(n):
+                return io._bio_truncate(self._h, n, False)
+            case _:
+                return io._bio_truncate(self._h, 0, True)
+
+    def getvalue(self) -> bytes:
+        return io._bio_getvalue(self._h)
+
+    def flush(self):
+        io._bio_check(self._h)
+
+    def close_(self):
+        io._bio_close(self._h)
+
+    def closed(self) -> bool:
+        return io._bio_closed(self._h)
+
+    def readable(self) -> bool:
+        io._bio_check(self._h)
+        return True
+
+    def writable(self) -> bool:
+        io._bio_check(self._h)
+        return True
+
+    def seekable(self) -> bool:
+        io._bio_check(self._h)
+        return True
+
+    def isatty(self) -> bool:
+        io._bio_check(self._h)
+        return False
+
+    def __iter__(self) -> BytesIO:
+        io._bio_check(self._h)
+        return self
+
+    def __next__(self) -> (bytes, bool):
+        auto line = io._bio_readline(self._h, -1)
+        if len(line) == 0:
+            return (b\"\", False)
+        return (line, True)
+
+    def __enter__(self) -> BytesIO:
+        io._bio_check(self._h)
+        return self
+
+    def __exit__(self):
+        io._bio_close(self._h)
+
 # __zap_open — the factory behind the `open(...)` BUILT-IN (#1791). `open` is a
 # built-in rather than a prelude `def open` on purpose: a top-level prelude
 # function named `open` is emitted as a global `open` symbol that interposes
@@ -1565,7 +1831,7 @@ def __zap_open_fd(int64 fd, str mode, int64 buffering, str encoding, str errors,
 # with-exit after an explicit close_ is a harmless no-op. `with fs.temp_file()
 # as t:` auto-closes (and auto-deletes) on scope exit, even on unwind (D-0069).
 struct TempFile:
-    bytes _h
+    io.FileHandle _h
     str name
     bool _delete
 

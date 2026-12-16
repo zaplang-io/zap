@@ -66,6 +66,65 @@ pub enum NetHandleKind {
     Reader,
 }
 
+/// The distinct kinds of opaque `io` handle (#1805), modelled on
+/// [`NetHandleKind`] (#1977). The buffered reader, the buffered writer, the file
+/// object, the standard-output tokens and the in-memory buffers were all typed
+/// `bytes`, so a wrong value type-checked and the runtime read it as its own C
+/// struct (`io.readline(b"abc")` read 3 bytes as an 8 KiB reader;
+/// `for line in sys.stdin()` iterated the reader's internal bytes). Each kind is
+/// now a distinct opaque GC reference: passing `bytes` or the wrong kind is a
+/// compile error and a handle cannot be indexed, sliced, printed, measured or
+/// iterated as data. Sema-only: the `io` / `sys` lowering facets still emit the
+/// one GC pointer word (`Ty::Bytes` at the IR level).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IoHandleKind {
+    /// A buffered line reader over a descriptor or callback (`io.reader(fd)`,
+    /// the `http` streaming bodies, `sys.stdin`'s reader). Spelled `io.Reader`.
+    Reader,
+    /// The queued-writer handle inside the prelude `Writer`. Spelled
+    /// `io.WriterHandle`.
+    Writer,
+    /// The file handle inside the prelude `File` / `TempFile`. Spelled
+    /// `io.FileHandle`.
+    File,
+    /// The stdout / stderr token inside the prelude `StdStream`. Spelled
+    /// `io.StdHandle`.
+    Std,
+    /// The text buffer inside the prelude `StringIO` (#1809). Spelled
+    /// `io.StringBuffer`.
+    StringBuffer,
+    /// The byte buffer inside the prelude `BytesIO` (#1809). Spelled
+    /// `io.BytesBuffer`.
+    BytesBuffer,
+}
+
+impl IoHandleKind {
+    /// The source spelling (`io.Reader`, …).
+    pub fn spelling(self) -> &'static str {
+        match self {
+            IoHandleKind::Reader => "io.Reader",
+            IoHandleKind::Writer => "io.WriterHandle",
+            IoHandleKind::File => "io.FileHandle",
+            IoHandleKind::Std => "io.StdHandle",
+            IoHandleKind::StringBuffer => "io.StringBuffer",
+            IoHandleKind::BytesBuffer => "io.BytesBuffer",
+        }
+    }
+
+    /// The kind a source spelling names, if any.
+    pub fn from_spelling(name: &str) -> Option<IoHandleKind> {
+        Some(match name {
+            "io.Reader" => IoHandleKind::Reader,
+            "io.WriterHandle" => IoHandleKind::Writer,
+            "io.FileHandle" => IoHandleKind::File,
+            "io.StdHandle" => IoHandleKind::Std,
+            "io.StringBuffer" => IoHandleKind::StringBuffer,
+            "io.BytesBuffer" => IoHandleKind::BytesBuffer,
+            _ => return None,
+        })
+    }
+}
+
 /// The distinct kinds of opaque `tls` handle (#2013), modelled on
 /// [`NetHandleKind`] (#1977). TLS contexts, listeners and connections were all
 /// typed `bytes`, so a wrong object or argument reached the runtime unchecked
@@ -353,6 +412,11 @@ pub enum Ty {
     /// `tls.Conn` / `tls.Context` / `tls.Listener` (resolved in `resolve_type`),
     /// but it never bridges into monomorphization (`to_ast_type` returns `None`).
     TlsHandle(TlsHandleKind),
+    /// A GC-managed opaque `io` handle (#1805): see [`IoHandleKind`]. Like
+    /// [`Ty::NetHandle`] it is sema-only (one GC pointer word at the IR level),
+    /// spellable as `io.Reader` / `io.FileHandle` / … and never bridges into
+    /// monomorphization.
+    IoHandle(IoHandleKind),
     /// A **raw, non-GC C pointer** `cptr[T]` (C FFI, FFI-2 / #542,
     /// `docs/design/c-ffi.md` §4): the Zap spelling of a C `T*`. Unlike every Zap
     /// reference type (`str`, collections, structs, …) it is **not** a GC-managed
@@ -655,6 +719,7 @@ impl Ty {
             Ty::TlsHandle(TlsHandleKind::Listener) => "tls.Listener".into(),
             Ty::TlsHandle(TlsHandleKind::Object) => "tls.SSLObject".into(),
             Ty::TlsHandle(TlsHandleKind::MemBio) => "tls.MemBio".into(),
+            Ty::IoHandle(kind) => kind.spelling().into(),
             // C FFI types (#542) print as their Zap source spellings.
             Ty::CPtr(t) => format!("cptr[{}]", t.display()),
             Ty::CStr => "cstr".into(),
@@ -821,6 +886,8 @@ impl Ty {
             // `tls.Context` / `tls.Listener`, but like the socket handles they
             // must never bridge into monomorphization, so they fail closed here.
             Ty::TlsHandle(_) => return None,
+            // The opaque io handles (#1805) likewise never bridge.
+            Ty::IoHandle(_) => return None,
             // C FFI types (#542) bridge back to their source annotations for
             // fidelity. A `cptr[T]` whose pointee cannot bridge fails closed like
             // any other composite element.
@@ -1132,6 +1199,11 @@ pub fn assignable(from: &Ty, to: &Ty) -> bool {
     // or any other concrete type, and the three kinds (`tls.Conn` / `tls.Context`
     // / `tls.Listener`) are not assignable across kinds.
     if matches!(from, Ty::TlsHandle(_)) || matches!(to, Ty::TlsHandle(_)) {
+        return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
+    }
+    // An `io` handle (#1805) follows the same rule: only the same kind (admitted
+    // by `from == to` above) or an erased `Unknown` slot; never `bytes`.
+    if matches!(from, Ty::IoHandle(_)) || matches!(to, Ty::IoHandle(_)) {
         return matches!(from, Ty::Unknown) || matches!(to, Ty::Unknown);
     }
     // Numeric arrays (#2291, RFC #2290). This is the ONLY place #2291 adds a new

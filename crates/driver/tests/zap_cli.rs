@@ -464,6 +464,60 @@ fn io_epic_1790_surface_lowers_without_llvm() {
             "io_broken_pipe.zap",
             &["zap_print_check", "zap_print_options"][..],
         ),
+        // #1809: the in-memory streams.
+        (
+            "io_stringio.zap",
+            &[
+                "zap_io_sio_new",
+                "zap_io_sio_read",
+                "zap_io_sio_readline",
+                "zap_io_sio_write",
+                "zap_io_sio_seek",
+                "zap_io_sio_tell",
+                "zap_io_sio_truncate",
+                "zap_io_sio_getvalue",
+                "zap_io_sio_close",
+                "zap_io_sio_check",
+                "zap_io_sio_closed",
+            ][..],
+        ),
+        (
+            "io_bytesio.zap",
+            &[
+                "zap_io_bio_new",
+                "zap_io_bio_read",
+                "zap_io_bio_readline",
+                "zap_io_bio_write",
+                "zap_io_bio_seek",
+                "zap_io_bio_tell",
+                "zap_io_bio_truncate",
+                "zap_io_bio_getvalue",
+                "zap_io_bio_close",
+                "zap_io_bio_check",
+                "zap_io_bio_closed",
+            ][..],
+        ),
+        // #1811 / #1805: print(file=<object>) calls the object's write / flush
+        // (directly, or through the itable for a TextWriter value), and the
+        // StdStream / LineReader delegates reach their runtime symbols.
+        (
+            "io_stream_interface.zap",
+            &[
+                "@StringIO__write",
+                "@Upper__write",
+                "@Upper__flush",
+                "@Writer__write",
+                "@StdStream__write",
+                "ifacecall",
+                "zap_sys_stream_fileno",
+                "zap_io_reader_read",
+                "zap_io_reader_readline_n",
+            ][..],
+        ),
+        (
+            "sys_streams.zap",
+            &["zap_sys_stream_fileno", "zap_sys_write"][..],
+        ),
     ] {
         let output = zap()
             .arg("ir")

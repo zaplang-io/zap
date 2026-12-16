@@ -2,7 +2,9 @@
 
 use zapc_syntax::ast;
 
-use super::support::{call_bool, call_ret, call_void, lower_args};
+use super::support::{
+    call_bool, call_ret, call_void, line_reader_wrap, lower_args, stream_handle, wrap_handle,
+};
 use super::ModuleLower;
 use crate::ir::*;
 use crate::lower::{FnLower, LowerError};
@@ -31,9 +33,21 @@ fn attribute(lowerer: &mut FnLower, name: &str) -> Option<(Value, Ty)> {
         "argv" => call_ret(lowerer, "zap_sys_argv", vec![], Ty::List(Elem::Ptr), false),
         "platform" => call_ret(lowerer, "zap_sys_platform", vec![], Ty::Ptr, false),
         "executable" => call_ret(lowerer, "zap_sys_executable", vec![], Ty::Ptr, true),
-        "stdin" => call_ret(lowerer, "zap_sys_stdin", vec![], Ty::Bytes, false),
-        "stdout" => call_ret(lowerer, "zap_sys_stdout", vec![], Ty::Bytes, false),
-        "stderr" => call_ret(lowerer, "zap_sys_stderr", vec![], Ty::Bytes, false),
+        // #1805 / #1811: stream objects. stdin wraps the shared stdin reader
+        // in a LineReader; stdout / stderr wrap their token in a StdStream.
+        "stdin" => {
+            let (h, _) = call_ret(lowerer, "zap_sys_stdin", vec![], Ty::Bytes, false);
+            return line_reader_wrap(lowerer, h).ok();
+        }
+        "stdout" | "stderr" => {
+            let func = if name == "stdout" {
+                "zap_sys_stdout"
+            } else {
+                "zap_sys_stderr"
+            };
+            let (h, _) = call_ret(lowerer, func, vec![], Ty::Bytes, false);
+            return wrap_handle(lowerer, "StdStream", h).ok();
+        }
         _ => return None,
     })
 }
@@ -120,15 +134,35 @@ fn lower(
     if matches!(method, "argv" | "platform" | "stdin" | "stdout" | "stderr") {
         return Ok(attribute(lowerer, method));
     }
+    // sys.write(stream, data) / sys.flush(stream) take a StdStream (#1805):
+    // read its token out of field 0 for the runtime.
+    if matches!(method, "write" | "flush") {
+        let mut vals = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let (v, t) = lowerer.expr(&a.value)?;
+            vals.push(if i == 0 {
+                stream_handle(lowerer, v, t)
+            } else {
+                v
+            });
+        }
+        return Ok(Some(if method == "write" {
+            call_ret(lowerer, "zap_sys_write", vals, Ty::I64, true)
+        } else {
+            call_void(lowerer, "zap_sys_flush", vals, true)
+        }));
+    }
     let a = lower_args(lowerer, args)?;
     Ok(Some(match method {
+        // StdStream delegates (#1811), prelude-only.
+        "_write" => call_ret(lowerer, "zap_sys_write", a, Ty::I64, true),
+        "_flush" => call_void(lowerer, "zap_sys_flush", a, true),
+        "_fileno" => call_ret(lowerer, "zap_sys_stream_fileno", a, Ty::I64, true),
         // CPU-feature introspection (#943, epic #139). `cpu_has(name)` returns a
         // C int64 0/1 normalized to i1 via call_bool; the others are infallible.
         "cpu_has" => call_bool(lowerer, "zap_sys_cpu_has", a),
         "cpu_source" => call_ret(lowerer, "zap_sys_cpu_source", a, Ty::Ptr, false),
         "cpu_sve_vl" => call_ret(lowerer, "zap_sys_cpu_sve_vl", a, Ty::I64, false),
-        "flush" => call_void(lowerer, "zap_sys_flush", a, true),
-        "write" => call_ret(lowerer, "zap_sys_write", a, Ty::I64, true),
         _ => return Ok(None),
     }))
 }

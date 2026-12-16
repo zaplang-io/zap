@@ -1092,6 +1092,12 @@ pub const SEAM_METHOD_SIGS: &[(&str, &str, &[&str])] = &[
     // internal (called only by the prelude `Writer`), so — like the threading
     // `_*` delegates — they get no row and stay positional.
     ("io", "writer", &["fd"]),
+    // #1809: in-memory streams, CPython's io.StringIO(initial_value="",
+    // newline="\n") and io.BytesIO(initial_bytes=b""). Trailing optionals are
+    // padded in the lowering; StringIO's interior `initial_value` has a default
+    // below so `io.StringIO(newline=None)` binds.
+    ("io", "StringIO", &["initial_value", "newline"]),
+    ("io", "BytesIO", &["initial_bytes"]),
     // ---- signal (ticket #77): subscribe to a Signal ----
     ("signal", "notify", &["sig"]),
     // ---- math (ticket #98): scalar transcendentals + 2/3-arg forms ----
@@ -1655,6 +1661,8 @@ pub fn is_omitted_seam_expr(expr: &crate::ast::Expr) -> bool {
 /// interior hole the binder rejects the call as before. Only interior optionals
 /// need an entry — a trailing optional is simply left absent when omitted.
 pub const SEAM_METHOD_DEFAULTS: &[(&str, &str, &str, SeamDefault)] = &[
+    // #1809: io.StringIO(newline=...) without an initial value.
+    ("io", "StringIO", "initial_value", SeamDefault::Str("")),
     ("fractions", "Fraction", "numerator", SeamDefault::Int("0")),
     // hmac.new(key, msg=None, digestmod) (#1947): `msg` is an interior optional,
     // so `hmac.new(key, digestmod="sha256")` fills it with an empty initial

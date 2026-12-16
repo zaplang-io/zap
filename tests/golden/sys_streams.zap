@@ -15,7 +15,7 @@ def get_max_index(int64 limit = sys.maxsize) -> int64:
     return limit
 
 def main():
-    list[bytes] streams = [sys.stdout(), sys.stderr()]
+    list[StdStream] streams = [sys.stdout(), sys.stderr()]
     gc.collect()
     gc.collect()
     auto out = streams[0]
@@ -27,14 +27,18 @@ def main():
     if n == 5:
         sys.write(out, "wrote-5\n")
     assert sys.write(out, b"") == 0
-    try:
-        sys.write(b"not a stream", "correct payload")
-    except TypeError:
-        print("invalid stream")
-    try:
-        sys.write(sys.stdin(), "wrong direction")
-    except TypeError:
-        print("stdin is read-only")
+    # #1805: a non-stream or the read-only stdin is now a COMPILE error
+    # (crates/sema/tests/io_streams_1805.rs), not a runtime TypeError.
+    # #1811: the streams are objects with the TextWriter surface.
+    print(
+        "stdout fileno=" + str(out.fileno()) + " stderr fileno=" + str(streams[1].fileno()),
+    )
+    print(
+        "writable=" + str(out.writable()) + " readable=" + str(out.readable()) + " seekable=" + str(out.seekable()) + " closed=" + str(out.closed()),
+    )
+    print("write count=" + str(out.write("héllo\n")))
+    out.flush()
+    sys.stdout().write_bytes(b"raw bytes\n")
     assert system.platform == sys.platform()
     list[str] args = system.argv
     int64 count = len(args)

@@ -1,0 +1,50 @@
+empty getvalue=b''
+empty read=b''
+empty tell=0 lines=0
+read(2)=b'he'
+read1(2)=b'll'
+readline()=b'o\n'
+readline(2)=b'wo'
+tell=8
+seek(-2, END)=9
+read()=b'ld'
+read at end=b''
+read(-1)=b'hello\nworld'
+read_bytes(3)=b'hel'
+seek(1, CUR)=4
+seek(-100, CUR)=0
+seek(-100, END)=0
+seek(-1): ValueError: negative seek value -1
+seek(0, 3): ValueError: invalid whence (3, should be 0, 1 or 2)
+write=2
+overwrite=b'abXYef'
+write past end=4
+extended=b'abXY1234'
+seek(20)=20
+zero filled=b'abXY1234\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00!'
+length=21
+writelines=b'!-a-b'
+write empty=0
+truncate()=2
+after truncate()=b'ab'
+tell=2
+truncate(10)=10
+not extended=b'ab'
+truncate(None)=2
+truncate(-1): ValueError: negative size value -1
+readlines count=4 blank=b'\n' last=b'last'
+readlines(3) count=1
+iterated bytes=11
+raw readline=b'\x00\xff\n'
+raw rest=b'\x80'
+initial_bytes==b'kw'
+capabilities readable=True writable=True seekable=True isatty=False
+closed=True
+read after close: ValueError: I/O operation on closed file.
+flush after close: ValueError
+getvalue after close: ValueError
+write after close: ValueError
+seek after close: ValueError
+with after close: ValueError
+big tell=40000 len=40000
+done

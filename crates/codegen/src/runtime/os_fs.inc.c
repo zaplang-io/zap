@@ -7189,6 +7189,534 @@ int64_t zap_io_file_isatty(void *h_) {
     return zap_io_isatty(f->fd);
 }
 
+/* --- io.StringIO / io.BytesIO (#1809) ---------------------------------------
+ *
+ * In-memory streams behind the prelude `StringIO` / `BytesIO` objects. The data
+ * lives in a malloc'd buffer (never a GC object, so the collector neither
+ * traces nor moves it); the handle is a small pointer-free object under its own
+ * type descriptor (never evacuated) whose finalizer frees the buffer when the
+ * stream is collected without close_. CPython semantics throughout:
+ *
+ *  - StringIO positions count CODE POINTS (the buffer holds UCS-4), so
+ *    seek / tell / read(n) / truncate(n) are character based. `newline`
+ *    selects the write translation and the readline terminator exactly as
+ *    CPython's StringIO does: None translates "\r\n" / "\r" to "\n" on write;
+ *    "" and "\n" do not translate ("" ends a line at "\n", "\r" or "\r\n");
+ *    "\r" / "\r\n" translate "\n" on write and end lines at that terminator.
+ *    Seeking past the end and writing pads with U+0000. Nonzero cur / end
+ *    relative seeks are OSError; a negative absolute seek is ValueError.
+ *  - BytesIO positions count bytes; relative seeks may go anywhere >= 0
+ *    (clamped at 0); a negative absolute seek is ValueError; writing past the
+ *    end pads with zero bytes.
+ *  - truncate never extends either stream and leaves the position alone.
+ *  - Every operation on a closed stream raises ValueError, except flush on a
+ *    closed StringIO (CPython allows it) and the closed() query.
+ */
+#define ZAP_SIO_NL_NONE 0  /* newline=None                 */
+#define ZAP_SIO_NL_EMPTY 1 /* newline=""                   */
+#define ZAP_SIO_NL_LF 2    /* newline="\n" (the default)   */
+#define ZAP_SIO_NL_CR 3    /* newline="\r"                 */
+#define ZAP_SIO_NL_CRLF 4  /* newline="\r\n"               */
+
+typedef struct {
+    uint32_t *buf; /* malloc'd code points */
+    int64_t len, cap, pos;
+    int32_t closed;
+    int32_t nl;
+} zap_sio;
+
+typedef struct {
+    unsigned char *buf; /* malloc'd bytes */
+    int64_t len, cap, pos;
+    int32_t closed;
+    int32_t pad;
+} zap_bio;
+
+static const ZapTypeDesc zap_desc_io_sio = {
+    (int64_t)(sizeof(int64_t) + sizeof(zap_sio)), ZAP_TD_ATOMIC, 0, NULL, 0, NULL};
+static const ZapTypeDesc zap_desc_io_bio = {
+    (int64_t)(sizeof(int64_t) + sizeof(zap_bio)), ZAP_TD_ATOMIC, 0, NULL, 0, NULL};
+
+static void zap_sio_finalize(void *obj, void *cd) {
+    (void)cd;
+    zap_sio *t = (zap_sio *)(void *)((ZapStr *)obj)->data;
+    free(t->buf);
+    t->buf = NULL;
+}
+
+static void zap_bio_finalize(void *obj, void *cd) {
+    (void)cd;
+    zap_bio *b = (zap_bio *)(void *)((ZapStr *)obj)->data;
+    free(b->buf);
+    b->buf = NULL;
+}
+
+static void zap_mem_closed_fail(void) {
+    const char *m = "I/O operation on closed file.";
+    zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+}
+
+static zap_sio *zap_sio_of(void *h_, int check) {
+    ZapStr *h = h_;
+    if (!h || h->len != (int64_t)sizeof(zap_sio)) {
+        zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, "io.StringIO", "expected a StringIO buffer");
+    }
+    zap_sio *t = (zap_sio *)(void *)h->data;
+    if (check && t->closed) {
+        /* CPython's StringIO message has no trailing period (BytesIO's does). */
+        const char *m = "I/O operation on closed file";
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    return t;
+}
+
+static zap_bio *zap_bio_of(void *h_, int check) {
+    ZapStr *h = h_;
+    if (!h || h->len != (int64_t)sizeof(zap_bio)) {
+        zap_sys_fail_typed(ZAP_EXC_TYPE_ERROR, "io.BytesIO", "expected a BytesIO buffer");
+    }
+    zap_bio *b = (zap_bio *)(void *)h->data;
+    if (check && b->closed) {
+        zap_mem_closed_fail();
+    }
+    return b;
+}
+
+static void zap_sio_reserve(zap_sio *t, int64_t need) {
+    if (need <= t->cap) {
+        return;
+    }
+    int64_t cap = t->cap ? t->cap : 16;
+    while (cap < need) {
+        if (cap > INT64_MAX / 2) {
+            zap_sys_oom("io.StringIO");
+        }
+        cap *= 2;
+    }
+    uint32_t *nb = (uint32_t *)realloc(t->buf, (size_t)cap * sizeof(uint32_t));
+    if (!nb) {
+        zap_sys_oom("io.StringIO");
+    }
+    t->buf = nb;
+    t->cap = cap;
+}
+
+static void zap_bio_reserve(zap_bio *b, int64_t need) {
+    if (need <= b->cap) {
+        return;
+    }
+    int64_t cap = b->cap ? b->cap : 64;
+    while (cap < need) {
+        if (cap > INT64_MAX / 2) {
+            zap_sys_oom("io.BytesIO");
+        }
+        cap *= 2;
+    }
+    unsigned char *nb = (unsigned char *)realloc(b->buf, (size_t)cap);
+    if (!nb) {
+        zap_sys_oom("io.BytesIO");
+    }
+    b->buf = nb;
+    b->cap = cap;
+}
+
+/* Decode the next code point of a validated UTF-8 str. */
+static uint32_t zap_sio_next_cp(const unsigned char *s, int64_t n, int64_t *i) {
+    unsigned char c = s[*i];
+    if (c < 0x80) {
+        *i += 1;
+        return c;
+    }
+    int extra = c >= 0xF0 ? 3 : (c >= 0xE0 ? 2 : 1);
+    uint32_t cp = c & (0x3F >> extra);
+    int64_t k = *i + 1;
+    for (int e = 0; e < extra && k < n; e++, k++) {
+        cp = (cp << 6) | (s[k] & 0x3F);
+    }
+    *i = k;
+    return cp;
+}
+
+/* Encode code points [from, to) as a UTF-8 str. */
+static void *zap_sio_encode(const zap_sio *t, int64_t from, int64_t to) {
+    if (to <= from) {
+        return zap_str_new("", 0);
+    }
+    size_t cap = (size_t)(to - from) * 4;
+    char *out = (char *)malloc(cap);
+    if (!out) {
+        zap_sys_oom("io.StringIO");
+    }
+    size_t n = 0;
+    for (int64_t i = from; i < to; i++) {
+        uint32_t cp = t->buf[i];
+        if (cp < 0x80) {
+            out[n++] = (char)cp;
+        } else if (cp < 0x800) {
+            out[n++] = (char)(0xC0 | (cp >> 6));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        } else if (cp < 0x10000) {
+            out[n++] = (char)(0xE0 | (cp >> 12));
+            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[n++] = (char)(0xF0 | (cp >> 18));
+            out[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[n++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    void *r = zap_str_new(out, (int64_t)n);
+    free(out);
+    return r;
+}
+
+/* Write `cps` (already translated) at the position, padding a gap with U+0000. */
+static void zap_sio_put(zap_sio *t, const uint32_t *cps, int64_t n) {
+    int64_t end = t->pos + n;
+    zap_sio_reserve(t, end > t->len ? end : t->len);
+    if (t->pos > t->len) {
+        memset(t->buf + t->len, 0, (size_t)(t->pos - t->len) * sizeof(uint32_t));
+        t->len = t->pos;
+    }
+    if (n > 0) {
+        memcpy(t->buf + t->pos, cps, (size_t)n * sizeof(uint32_t));
+    }
+    t->pos = end;
+    if (end > t->len) {
+        t->len = end;
+    }
+}
+
+/* Translate per the newline mode and write. Returns the INPUT character count
+ * (CPython's StringIO.write return value). */
+static int64_t zap_sio_write_text(zap_sio *t, const ZapStr *s) {
+    const unsigned char *d = (const unsigned char *)s->data;
+    int64_t n = s->len;
+    uint32_t *tmp = (uint32_t *)malloc((size_t)(n * 2 + 1) * sizeof(uint32_t));
+    if (!tmp) {
+        zap_sys_oom("io.StringIO");
+    }
+    int64_t count = 0, m = 0, i = 0;
+    while (i < n) {
+        uint32_t cp = zap_sio_next_cp(d, n, &i);
+        count++;
+        if (t->nl == ZAP_SIO_NL_NONE && cp == '\r') {
+            tmp[m++] = '\n';
+            if (i < n && d[i] == '\n') {
+                i++;
+                count++;
+            }
+        } else if (t->nl == ZAP_SIO_NL_CR && cp == '\n') {
+            tmp[m++] = '\r';
+        } else if (t->nl == ZAP_SIO_NL_CRLF && cp == '\n') {
+            tmp[m++] = '\r';
+            tmp[m++] = '\n';
+        } else {
+            tmp[m++] = cp;
+        }
+    }
+    zap_sio_put(t, tmp, m);
+    free(tmp);
+    return count;
+}
+
+/* io.StringIO(initial_value, newline) -> handle. `newline` is the sentinel
+ * "__zap_newline_default__" for None, else "", "\n", "\r" or "\r\n". The
+ * initial value is written as if by write() and the position reset to 0. */
+void *zap_io_sio_new(void *initial_, void *newline_) {
+    const ZapStr *nl = (const ZapStr *)newline_;
+    int mode;
+    if (nl->len == 23 && memcmp(nl->data, "__zap_newline_default__", 23) == 0) {
+        mode = ZAP_SIO_NL_NONE;
+    } else if (nl->len == 0) {
+        mode = ZAP_SIO_NL_EMPTY;
+    } else if (nl->len == 1 && nl->data[0] == '\n') {
+        mode = ZAP_SIO_NL_LF;
+    } else if (nl->len == 1 && nl->data[0] == '\r') {
+        mode = ZAP_SIO_NL_CR;
+    } else if (nl->len == 2 && nl->data[0] == '\r' && nl->data[1] == '\n') {
+        mode = ZAP_SIO_NL_CRLF;
+    } else {
+        char m[96];
+        snprintf(m, sizeof m, "illegal newline value: '%.32s'", nl->data);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+        return NULL;
+    }
+    ZapStr *h = (ZapStr *)zap_obj(&zap_desc_io_sio);
+    h->len = (int64_t)sizeof(zap_sio);
+    zap_sio *t = (zap_sio *)(void *)h->data;
+    memset(t, 0, sizeof *t);
+    t->nl = mode;
+    zap_gc_register_finalizer(h, zap_sio_finalize, NULL);
+    zap_sio_write_text(t, (const ZapStr *)initial_);
+    t->pos = 0;
+    return h;
+}
+
+void *zap_io_sio_read(void *h_, int64_t size) {
+    zap_sio *t = zap_sio_of(h_, 1);
+    int64_t from = t->pos < t->len ? t->pos : t->len;
+    int64_t to = size < 0 || size > t->len - from ? t->len : from + size;
+    if (t->pos < t->len) {
+        t->pos = to;
+    }
+    return zap_sio_encode(t, from, to);
+}
+
+void *zap_io_sio_readline(void *h_, int64_t size) {
+    zap_sio *t = zap_sio_of(h_, 1);
+    if (t->pos >= t->len) {
+        return zap_str_new("", 0);
+    }
+    int64_t from = t->pos, limit = size < 0 ? t->len : from + size;
+    if (limit > t->len) {
+        limit = t->len;
+    }
+    int64_t i = from;
+    while (i < limit) {
+        uint32_t c = t->buf[i++];
+        if (t->nl == ZAP_SIO_NL_EMPTY) {
+            if (c == '\n') {
+                break;
+            }
+            if (c == '\r') {
+                if (i < limit && t->buf[i] == '\n') {
+                    i++;
+                }
+                break;
+            }
+        } else if (t->nl == ZAP_SIO_NL_CR) {
+            if (c == '\r') {
+                break;
+            }
+        } else if (t->nl == ZAP_SIO_NL_CRLF) {
+            if (c == '\r' && i < limit && t->buf[i] == '\n') {
+                i++;
+                break;
+            }
+        } else if (c == '\n') {
+            break;
+        }
+    }
+    t->pos = i;
+    return zap_sio_encode(t, from, i);
+}
+
+int64_t zap_io_sio_write(void *h_, void *data_) {
+    zap_sio *t = zap_sio_of(h_, 1);
+    return zap_sio_write_text(t, (const ZapStr *)data_);
+}
+
+int64_t zap_io_sio_seek(void *h_, int64_t pos, int64_t whence) {
+    zap_sio *t = zap_sio_of(h_, 1);
+    char m[96];
+    if (whence < 0 || whence > 2) {
+        snprintf(m, sizeof m, "Invalid whence (%lld, should be 0, 1 or 2)", (long long)whence);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (whence == 0 && pos < 0) {
+        snprintf(m, sizeof m, "Negative seek position %lld", (long long)pos);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (whence != 0 && pos != 0) {
+        snprintf(m, sizeof m, "Can't do nonzero %s-relative seeks", whence == 1 ? "cur" : "end");
+        zap_sys_fail_typed(ZAP_EXC_OS_ERROR, "io.StringIO", m);
+    }
+    if (whence == 0) {
+        t->pos = pos;
+    } else if (whence == 2) {
+        t->pos = t->len;
+    }
+    return t->pos;
+}
+
+int64_t zap_io_sio_tell(void *h_) {
+    return zap_sio_of(h_, 1)->pos;
+}
+
+int64_t zap_io_sio_truncate(void *h_, int64_t size, int64_t at_pos) {
+    zap_sio *t = zap_sio_of(h_, 1);
+    if (at_pos) {
+        size = t->pos;
+    } else if (size < 0) {
+        char m[64];
+        snprintf(m, sizeof m, "Negative size value %lld", (long long)size);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (size < t->len) {
+        t->len = size;
+    }
+    return size;
+}
+
+void *zap_io_sio_getvalue(void *h_) {
+    zap_sio *t = zap_sio_of(h_, 1);
+    return zap_sio_encode(t, 0, t->len);
+}
+
+void zap_io_sio_close(void *h_) {
+    zap_sio *t = zap_sio_of(h_, 0);
+    t->closed = 1;
+    free(t->buf);
+    t->buf = NULL;
+    t->len = t->cap = 0;
+}
+
+void zap_io_sio_check(void *h_) {
+    (void)zap_sio_of(h_, 1);
+}
+
+int64_t zap_io_sio_closed(void *h_) {
+    return zap_sio_of(h_, 0)->closed ? 1 : 0;
+}
+
+/* io.BytesIO(initial_bytes) -> handle, positioned at 0. */
+void *zap_io_bio_new(void *initial_) {
+    const ZapStr *init = (const ZapStr *)initial_;
+    ZapStr *h = (ZapStr *)zap_obj(&zap_desc_io_bio);
+    h->len = (int64_t)sizeof(zap_bio);
+    zap_bio *b = (zap_bio *)(void *)h->data;
+    memset(b, 0, sizeof *b);
+    zap_gc_register_finalizer(h, zap_bio_finalize, NULL);
+    if (init->len > 0) {
+        zap_bio_reserve(b, init->len);
+        memcpy(b->buf, init->data, (size_t)init->len);
+        b->len = init->len;
+    }
+    return h;
+}
+
+void *zap_io_bio_read(void *h_, int64_t size) {
+    zap_bio *b = zap_bio_of(h_, 1);
+    if (b->pos >= b->len) {
+        return zap_str_new("", 0);
+    }
+    int64_t from = b->pos;
+    int64_t to = size < 0 || size > b->len - from ? b->len : from + size;
+    b->pos = to;
+    return zap_str_new((const char *)b->buf + from, to - from);
+}
+
+void *zap_io_bio_readline(void *h_, int64_t size) {
+    zap_bio *b = zap_bio_of(h_, 1);
+    if (b->pos >= b->len) {
+        return zap_str_new("", 0);
+    }
+    int64_t from = b->pos, limit = size < 0 ? b->len : from + size;
+    if (limit > b->len) {
+        limit = b->len;
+    }
+    int64_t i = from;
+    while (i < limit) {
+        if (b->buf[i++] == '\n') {
+            break;
+        }
+    }
+    b->pos = i;
+    return zap_str_new((const char *)b->buf + from, i - from);
+}
+
+int64_t zap_io_bio_write(void *h_, void *data_) {
+    zap_bio *b = zap_bio_of(h_, 1);
+    const ZapStr *d = (const ZapStr *)data_;
+    if (d->len == 0) {
+        return 0;
+    }
+    int64_t end = b->pos + d->len;
+    zap_bio_reserve(b, end > b->len ? end : b->len);
+    if (b->pos > b->len) {
+        memset(b->buf + b->len, 0, (size_t)(b->pos - b->len));
+    }
+    memcpy(b->buf + b->pos, d->data, (size_t)d->len);
+    b->pos = end;
+    if (end > b->len) {
+        b->len = end;
+    }
+    return d->len;
+}
+
+int64_t zap_io_bio_seek(void *h_, int64_t pos, int64_t whence) {
+    zap_bio *b = zap_bio_of(h_, 1);
+    char m[96];
+    if (whence < 0 || whence > 2) {
+        snprintf(m, sizeof m, "invalid whence (%lld, should be 0, 1 or 2)", (long long)whence);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (whence == 0 && pos < 0) {
+        snprintf(m, sizeof m, "negative seek value %lld", (long long)pos);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    int64_t base = whence == 0 ? 0 : (whence == 1 ? b->pos : b->len);
+    int64_t np = base + pos;
+    b->pos = np < 0 ? 0 : np;
+    return b->pos;
+}
+
+int64_t zap_io_bio_tell(void *h_) {
+    return zap_bio_of(h_, 1)->pos;
+}
+
+int64_t zap_io_bio_truncate(void *h_, int64_t size, int64_t at_pos) {
+    zap_bio *b = zap_bio_of(h_, 1);
+    if (at_pos) {
+        size = b->pos;
+    } else if (size < 0) {
+        char m[64];
+        snprintf(m, sizeof m, "negative size value %lld", (long long)size);
+        zap_panic_typed(ZAP_EXC_VALUE_ERROR, zap_str_new(m, (int64_t)strlen(m)));
+    }
+    if (size < b->len) {
+        b->len = size;
+    }
+    return size;
+}
+
+void *zap_io_bio_getvalue(void *h_) {
+    zap_bio *b = zap_bio_of(h_, 1);
+    return zap_str_new((const char *)(b->buf ? b->buf : (unsigned char *)""), b->len);
+}
+
+void zap_io_bio_close(void *h_) {
+    zap_bio *b = zap_bio_of(h_, 0);
+    b->closed = 1;
+    free(b->buf);
+    b->buf = NULL;
+    b->len = b->cap = 0;
+}
+
+void zap_io_bio_check(void *h_) {
+    (void)zap_bio_of(h_, 1);
+}
+
+int64_t zap_io_bio_closed(void *h_) {
+    return zap_bio_of(h_, 0)->closed ? 1 : 0;
+}
+
+/* LineReader.read(size) / readline(size) (#1811): the TextReader surface over
+ * an io.Reader. read: size < 0 reads to the end; readline: size >= 0 caps the
+ * bytes returned. A closed reader raises ValueError. */
+void *zap_io_reader_read(void *h_, int64_t size) {
+    if (size < 0) {
+        return zap_io_readall(h_);
+    }
+    return zap_io_readn(h_, size);
+}
+
+void *zap_io_reader_readline_n(void *h_, int64_t size) {
+    if (size < 0) {
+        return zap_io_readline(h_);
+    }
+    zap_io_reader *r = zap_io_reader_open_of(h_);
+    if (size == 0) {
+        return zap_str_new("", 0);
+    }
+    if (r->mode == ZAP_IO_MODE_CB) {
+        return zap_io_cbreader_readline((zap_io_cbreader *)r->cb);
+    }
+    return zap_io_read_fd(r, ZAP_READ_LINE, size, 0, "io.readline");
+}
+
 /* Decode a whole byte buffer to a validated `str` using the shared io text model
  * (#2433): the `enc` codec, the `errs` policy, and universal-newline translation
  * per `nlmode`. Raises UnicodeDecodeError under the strict policy on invalid
@@ -8408,6 +8936,11 @@ int64_t zap_sys_write(void *stream, void *data_) {
         zap_sys_fail_errno("sys.write", error);
     }
     return data->len;
+}
+
+/* StdStream.fileno() (#1811): 1 for sys.stdout(), 2 for sys.stderr(). */
+int64_t zap_sys_stream_fileno(void *stream) {
+    return zap_sys_output_fd(stream, "sys.stdout.fileno");
 }
 
 void zap_sys_flush(void *stream) {
