@@ -146,6 +146,47 @@ def exclusive_members():
     assert q.parse_args(["-vv", "--verbose"]).get_count("verbose") == 3
 
 
+def check_argument_error(ArgumentParser parser, list[str] argv, str message):
+    auto caught = False
+    try:
+        parser.parse_args(argv)
+    except argparse.ArgumentError as err:
+        assert str(err) == message
+        caught = True
+    assert caught
+
+
+def detailed_parse_errors():
+    auto p = argparse.ArgumentParser(prog="p")
+    p.add_argument("--n", type="int")
+    p.add_argument("--mode", choices=["a", "b"])
+    p.add_argument("--src", required=True)
+    p.add_argument("dst")
+    auto g = p.add_mutually_exclusive_group()
+    g.add_argument("--x", action="store_true")
+    g.add_argument("--y", action="store_true")
+    check_argument_error(p, ["--n", "q"], "argument --n: invalid int value: 'q'")
+    check_argument_error(p, ["--mode", "c"], "argument --mode: invalid choice: 'c' (choose from 'a', 'b')")
+    check_argument_error(p, [], "the following arguments are required: --src, dst")
+    check_argument_error(p, ["--x", "--y"], "argument --y: not allowed with argument --x")
+    auto q = argparse.ArgumentParser(prog="q")
+    q.add_argument("--foobar", action="store_true")
+    q.add_argument("--foobaz", action="store_true")
+    check_argument_error(q, ["--foob"], "ambiguous option: --foob could match --foobar, --foobaz")
+    check_argument_error(q, ["--bogus", "extra"], "unrecognized arguments: --bogus extra")
+    auto r = argparse.ArgumentParser(prog="r")
+    auto group = r.add_mutually_exclusive_group(required=True)
+    group.add_argument("-x", "--xray", action="store_true")
+    group.add_argument("--yellow", action="store_true")
+    check_argument_error(r, [], "one of the arguments -x/--xray --yellow is required")
+    auto caught = False
+    try:
+        r.error(message="invalid combination")
+    except ValueError as err:
+        caught = isinstance(err, argparse.ArgumentError) and str(err) == "invalid combination"
+    assert caught
+
+
 def main():
     required_positional_decl()
     required_subparser()
@@ -155,3 +196,4 @@ def main():
     mx_conflict()
     invalid_declarations()
     exclusive_members()
+    detailed_parse_errors()

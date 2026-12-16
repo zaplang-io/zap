@@ -24411,6 +24411,7 @@ fn exception_type_id_name(name: &str) -> Option<i64> {
         "concurrent.InvalidStateError" => 54,
         "concurrent.BrokenExecutor" => 55,
         "concurrent.BrokenThreadPool" => 56,
+        "argparse.ArgumentError" => 57,
         // #1992: `http.HTTPError` ⊂ OSError — HTTP protocol faults (bad status
         // line, malformed/truncated body, invalid framing), urllib URLError-style.
         "HTTPError" => 33,

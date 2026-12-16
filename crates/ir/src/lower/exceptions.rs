@@ -448,6 +448,7 @@ const BUILTIN_EXCEPTION_NAMES: &[&str] = &[
     "concurrent.InvalidStateError",
     "concurrent.BrokenExecutor",
     "concurrent.BrokenThreadPool",
+    "argparse.ArgumentError",
 ];
 
 /// The direct parent class of a built-in exception (by name), mirroring the
@@ -484,6 +485,7 @@ fn builtin_exception_parent_name(name: &str) -> Option<&'static str> {
         | "linalg.LinAlgError"
         | "crypto.InvalidTag"
         | "StatisticsError"
+        | "argparse.ArgumentError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation" => "ValueError",
         "BrokenBarrierError" | "concurrent.BrokenExecutor" => "RuntimeError",
@@ -551,6 +553,8 @@ mod tests {
             false
         };
         assert!(under("UnicodeDecodeError", "ValueError"));
+        assert!(under("argparse.ArgumentError", "ValueError"));
+        assert!(!under("ValueError", "argparse.ArgumentError"));
         assert!(under("io.UnsupportedOperation", "ValueError"));
         assert!(under("KeyError", "LookupError"));
         assert!(under("ConnectionResetError", "OSError"));

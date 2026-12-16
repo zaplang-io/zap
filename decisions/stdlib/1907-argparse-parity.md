@@ -107,6 +107,14 @@ sections disappear. Help fields include `%(prog)s`, `%(default)s`,
 for a literal percent. Default formatting collapses whitespace. Raw
 formatting preserves it. Rows retain the fixed two-space layout.
 
+## Parse errors (#1920)
+
+`argparse.ArgumentError` derives from `ValueError` and covers parse failures.
+Messages identify the argument, invalid value, choices, ambiguity candidates,
+missing required declarations, or conflicting group member as applicable.
+Applications can call `parser.error(message)` to raise the same type.
+The parser has no process-exiting `exit` method. Applications own exit status.
+
 ## Parser configuration and inheritance (#1914)
 
 `inherit(parent)` copies declarations, remaps exclusive-group indices, and

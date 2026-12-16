@@ -1199,6 +1199,7 @@ const BUILTINS: &[&str] = &[
     "crypto.InvalidTag",
     "StatisticsError",
     "statistics.StatisticsError",
+    "argparse.ArgumentError",
     // #2014: the TLS error subtree (CPython ssl model), module-qualified like
     // `zlib.error` / `linalg.LinAlgError`. `tls.SSLError` ⊂ OSError;
     // `tls.SSLCertVerificationError` / `tls.SSLEOFError` ⊂ `tls.SSLError`.
@@ -1383,6 +1384,7 @@ fn is_exception_type(name: &str) -> bool {
             | "crypto.InvalidTag"
             | "StatisticsError"
             | "statistics.StatisticsError"
+            | "argparse.ArgumentError"
             // #2014: the TLS error subtree (⊂ OSError), module-qualified like the
             // above — `tls.SSLError` and its `tls.SSLCertVerificationError` /
             // `tls.SSLEOFError` leaves, mirroring CPython's ssl module.
@@ -1454,6 +1456,7 @@ fn builtin_exception_parent(name: &str) -> Option<&'static str> {
         | "crypto.InvalidTag"
         | "StatisticsError"
         | "statistics.StatisticsError"
+        | "argparse.ArgumentError"
         | "UnicodeDecodeError"
         | "UnsupportedOperation"
         | "io.UnsupportedOperation" => "ValueError",

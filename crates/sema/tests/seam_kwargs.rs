@@ -3071,6 +3071,18 @@ fn argparse_subparser_configuration_binds_keywords() {
     );
 }
 
+#[test]
+fn argparse_error_constructs_and_catches_a_value_error() {
+    assert_ok(&prog(
+        "    auto p = argparse.ArgumentParser()\n    try:\n        p.error(message=\"invalid\")\n    \
+         except argparse.ArgumentError as err:\n        ValueError base = err\n",
+    ));
+    assert_code(
+        &prog("    auto p = argparse.ArgumentParser()\n    p.error(detail=\"invalid\")\n"),
+        "ZAP4023",
+    );
+}
+
 // ---------------------------------------------------------------------------
 // xml — DOM parse / serialize / construct.
 // ---------------------------------------------------------------------------
