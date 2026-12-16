@@ -64,6 +64,9 @@ mod coerce;
 /// Collection-key hash/eq machinery lives in lower/keys.rs (#1134).
 mod keys;
 
+// Built-in `set` mutation and set-algebra methods (#2480).
+mod sets;
+
 /// Value → repr / display rendering lives in lower/repr.rs (#1134).
 mod repr;
 
@@ -1005,6 +1008,13 @@ struct InterfaceLow {
     supertypes: Vec<String>,
 }
 
+fn iface_info_name(ifaces: &[InterfaceLow], iid: u32) -> String {
+    ifaces
+        .get(iid as usize)
+        .map(|i| i.name.clone())
+        .unwrap_or_default()
+}
+
 /// One interface method slot (D-0016): its name (used to resolve a call and to
 /// name the implementor's `Struct__method` in the itable) and its ZIR signature
 /// (excluding `self`), used to coerce arguments and to type the dispatch.
@@ -1013,6 +1023,11 @@ struct IfaceMethodLow {
     name: String,
     params: Vec<Ty>,
     ret: Ty,
+    /// Parameter names / defaults (excluding `self`), parallel to `params`, so
+    /// a dynamically dispatched call binds keyword arguments by name and fills
+    /// omitted defaults (D-0038) like a direct method call. Empty for the
+    /// compiler-synthesized capability interfaces.
+    pinfo: Vec<ParamInfo>,
 }
 
 impl StructCtx {
@@ -1920,10 +1935,22 @@ pub fn lower_module_opts_with_types_located(
                             .as_ref()
                             .map(|t| resolve_ret_ty(t, &tyenv).unwrap_or(Ty::Void))
                             .unwrap_or(Ty::Void);
+                        let pinfo = m
+                            .params
+                            .iter()
+                            .filter(|p| p.name != "self")
+                            .map(|p| ParamInfo {
+                                name: p.name.clone(),
+                                default: p.default.clone(),
+                                variadic: p.variadic,
+                                kwargs: p.kwargs,
+                            })
+                            .collect();
                         IfaceMethodLow {
                             name: m.name.clone(),
                             params,
                             ret,
+                            pinfo,
                         }
                     })
                     .collect();
@@ -1967,6 +1994,7 @@ pub fn lower_module_opts_with_types_located(
                             name: "__eq__".to_string(),
                             params: vec![Ty::Ptr],
                             ret: Ty::I1,
+                            pinfo: Vec::new(),
                         }],
                         vec![],
                     ),
@@ -1975,6 +2003,7 @@ pub fn lower_module_opts_with_types_located(
                             name: "__hash__".to_string(),
                             params: vec![],
                             ret: Ty::I64,
+                            pinfo: Vec::new(),
                         }],
                         vec!["Equatable".to_string()],
                     ),
@@ -1983,6 +2012,7 @@ pub fn lower_module_opts_with_types_located(
                             name: "__cmp__".to_string(),
                             params: vec![Ty::Ptr],
                             ret: Ty::I64,
+                            pinfo: Vec::new(),
                         }],
                         vec!["Equatable".to_string()],
                     ),
@@ -15762,14 +15792,30 @@ impl<'a> FnLower<'a> {
             })? as u32;
         // Clone the slot signature (ends the borrow of `self.ctx`).
         let msig = self.ctx.interfaces[iid as usize].methods[method as usize].clone();
-        let mut argvals = Vec::with_capacity(args.len());
-        for (i, a) in args.iter().enumerate() {
-            let (v, vt) = self.expr(&a.value)?;
-            let target = *msig.params.get(i).unwrap_or(&vt);
-            let v = self.coerce(v, vt, target);
-            let v = self.copy_for_pass(v, target, &a.value);
-            argvals.push(v);
-        }
+        // Keyword arguments bind by name and omitted defaults are filled
+        // (D-0038), exactly as for a direct method call: before #2479 the
+        // dispatch passed the written arguments positionally, so `s.sh(1,
+        // b="B", a="A")` swapped `a` and `b` and an omitted default produced a
+        // call with too few arguments (an invalid LLVM module).
+        let plannable = msig.pinfo.len() == msig.params.len()
+            && !msig.pinfo.iter().any(|p| p.variadic || p.kwargs)
+            && (args.iter().any(|a| a.name.is_some()) || args.len() < msig.params.len());
+        let argvals = if plannable {
+            let fname = format!("{}.{name}", iface_info_name(&self.ctx.interfaces, iid));
+            let plan = plan_call_args(&fname, &msig.pinfo, args)?;
+            let ptys = msig.params.clone();
+            self.lower_plan_argvals(&plan, &msig.pinfo, args, false, |i| ptys.get(i).copied())?
+        } else {
+            let mut argvals = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                let (v, vt) = self.expr(&a.value)?;
+                let target = *msig.params.get(i).unwrap_or(&vt);
+                let v = self.coerce(v, vt, target);
+                let v = self.copy_for_pass(v, target, &a.value);
+                argvals.push(v);
+            }
+            argvals
+        };
         let dest = if msig.ret == Ty::Void {
             None
         } else {
@@ -17352,9 +17398,16 @@ impl<'a> FnLower<'a> {
                 });
                 Ok((self.iconst(NONE_TY, 0), NONE_TY))
             }
-            other => Err(err(format!(
-                "set has no method '{other}' (supported: add, reserve)"
-            ))),
+            other => match self.lower_set_method_2480(recv, elem, other, args)? {
+                Some(r) => Ok(r),
+                None => Err(err(format!(
+                    "set has no method '{other}' (supported: add, reserve, remove, \
+                     discard, pop, clear, copy, update, union, intersection, \
+                     difference, symmetric_difference, intersection_update, \
+                     difference_update, symmetric_difference_update, issubset, \
+                     issuperset, isdisjoint)"
+                ))),
+            },
         }
     }
 
@@ -24629,6 +24682,8 @@ pub fn null_reference_error_message(
     // `of '{owner}'` / `on '{owner}'` is appended only when the owner is known;
     // the field'd sites drop their whole clause if even the field is unknown
     // (defensive — codegen supplies the field for those sites).
+    // An internal synchronization type names its source spelling (#2478).
+    let owner = owner.map(|o| zapc_syntax::seam::sync_source_name(o).unwrap_or(o));
     let owner_of = |prep: &str| match owner {
         Some(o) => format!(" {prep} '{o}'"),
         None => String::new(),

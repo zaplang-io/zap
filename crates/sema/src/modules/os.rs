@@ -232,11 +232,15 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         "listdir" => (Ty::List(Box::new(Ty::Str)), &[Ty::Str], 0),
         // os.stat(path, follow_symlinks=True) / os.lstat(path) (#1781): one
         // snapshot syscall; the optional trailing bool selects stat vs lstat.
-        "stat" => (Ty::Named("Stat".to_owned()), &[Ty::Str, Ty::Bool], 1),
-        "lstat" => (Ty::Named("Stat".to_owned()), &[Ty::Str], 1),
-        "fstat" => (Ty::Named("Stat".to_owned()), &[Ty::Int64], 1),
+        "stat" => (
+            Ty::Named("Stat".to_owned(), vec![]),
+            &[Ty::Str, Ty::Bool],
+            1,
+        ),
+        "lstat" => (Ty::Named("Stat".to_owned(), vec![]), &[Ty::Str], 1),
+        "fstat" => (Ty::Named("Stat".to_owned(), vec![]), &[Ty::Int64], 1),
         "scandir" => (
-            Ty::List(Box::new(Ty::Named("DirEntry".to_owned()))),
+            Ty::List(Box::new(Ty::Named("DirEntry".to_owned(), vec![]))),
             &[Ty::Str],
             0,
         ),
@@ -265,9 +269,13 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         // and return int64 (0 when indeterminable; Zap has no None scalar).
         "cpu_count" | "process_cpu_count" => (Ty::Int64, &[], 0),
         "urandom" => (Ty::Bytes, &[Ty::Int64], 1),
-        "uname" => (Ty::Named("UnameResult".to_owned()), &[], 0),
+        "uname" => (Ty::Named("UnameResult".to_owned(), vec![]), &[], 0),
         // os.get_terminal_size(fd=1): the fd is an optional trailing int64.
-        "get_terminal_size" => (Ty::Named("TerminalSize".to_owned()), &[Ty::Int64], 0),
+        "get_terminal_size" => (
+            Ty::Named("TerminalSize".to_owned(), vec![]),
+            &[Ty::Int64],
+            0,
+        ),
         _ => return None,
     };
     expect_typed_args(checker, "os", method, args, min, types, span);

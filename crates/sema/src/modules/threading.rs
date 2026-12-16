@@ -195,7 +195,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 } else if let Some(lock) = args.first() {
                     let ty = checker.infer(&lock.value);
                     match &ty {
-                        Ty::Named(name)
+                        Ty::Named(name, _)
                             if matches!(name.as_str(), "Lock" | "RLock")
                                 && checker.structs.get(name).is_some_and(|s| s.is_prelude) => {}
                         Ty::Unknown => {}
@@ -216,7 +216,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             _ => expect_argc(checker, "threading", method, args, 0, span),
         }
-        return Some(Ty::Named(method.to_string()));
+        return Some(Ty::Named(method.to_string(), vec![]));
     }
     match method {
         "Barrier" | "Timer" => {
@@ -255,7 +255,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     check_seconds(checker, timeout, "timeout", true);
                 }
             }
-            Some(Ty::Named(method.to_string()))
+            Some(Ty::Named(method.to_string(), vec![]))
         }
         "current_thread" | "main_thread" | "enumerate" | "_current" | "_load_main"
         | "_enumerate" => {
@@ -268,7 +268,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
                 return Some(Ty::Unknown);
             }
-            let thread = Ty::Named("Thread".to_string());
+            let thread = Ty::Named("Thread".to_string(), vec![]);
             if matches!(method, "enumerate" | "_enumerate") {
                 Some(Ty::List(Box::new(thread)))
             } else {

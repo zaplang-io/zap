@@ -742,7 +742,7 @@ mod engine {
         fn auto_print_for(&self, ty: &Ty, new_decls: &[DeclInfo]) -> AutoPrint {
             match ty {
                 Ty::Unit | Ty::Unknown => AutoPrint::None,
-                Ty::Named(name) => {
+                Ty::Named(name, _) => {
                     let displayable = self.displayable.contains(name)
                         || new_decls
                             .iter()

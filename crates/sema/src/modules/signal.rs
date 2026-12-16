@@ -26,11 +26,11 @@ pub(super) const MODULE_CONST: ModuleConst = ModuleConst {
 };
 
 fn disposition() -> Ty {
-    Ty::Named(DISPOSITION.into())
+    Ty::Named(DISPOSITION.into(), vec![])
 }
 
 fn signal() -> Ty {
-    Ty::Named("Signal".into())
+    Ty::Named("Signal".into(), vec![])
 }
 
 fn expect(checker: &mut Checker, arg: &Arg, expected: Ty) {

@@ -19,7 +19,7 @@ fn is_bisect_comparable(checker: &Checker, ty: &Ty) -> bool {
         Ty::Tuple(fields) => fields
             .iter()
             .all(|field| is_bisect_comparable(checker, field)),
-        Ty::Named(name) => {
+        Ty::Named(name, _) => {
             checker.enums.get(name).is_some_and(|en| !en.is_sum)
                 || checker.has_same_type_order(ty)
                 || checker.bound_dunder_sig(ty, ty, "__cmp__").is_some()

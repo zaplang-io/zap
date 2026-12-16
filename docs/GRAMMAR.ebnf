@@ -454,12 +454,21 @@ import_item   ::= dotted_name [ "as" IDENT ] ;
 type          ::= named_type
                 | tuple_type
                 | func_type ;
-named_type    ::= type_name [ type_args ] ;   (* `list[int64]`, `dict[str, V]`;
+named_type    ::= type_name [ type_args ]     (* `list[int64]`, `dict[str, V]`;
                                                  a module-qualified *generic*
                                                  seam type is also constructible
                                                  through its module —
                                                  `concurrent.Queue[T]()` sugar for
-                                                 `new_queue[T]()`, I#996/D-0202 *)
+                                                 `new_queue[T]()`, I#996/D-0202.
+                                                 A generic struct/enum instance
+                                                 `Box[int64]` is a distinct type
+                                                 per argument list (#2476). *)
+                | "tuple" "[" type "," "..." "]" ;
+                  (* Python's spelling of the variadic `tuple[T]` (#1461, #2477).
+                     `tuple[A, B, ...]` with two or more type arguments (and no
+                     `...`) is the fixed tuple_type `(A, B, ...)`; `...` anywhere
+                     else in type_args is a parse error (ZAP2010). See
+                     decisions/lang/2477-multi-argument-tuple-type.md. *)
 type_name     ::= IDENT { "." IDENT }         (* `Point`, or module-qualified
                                                  `mod.Type` (I#283/D-0081); a seam
                                                  generic head `concurrent.Queue`

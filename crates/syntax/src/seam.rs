@@ -208,16 +208,22 @@ pub fn desugar_seam_ctor_callee(callee: &Expr) -> Option<Expr> {
 }
 
 /// Implementation names for the opaque synchronization types.
+///
+/// Each is an unspellable internal name (`$SyncMutex`, #2478): the prelude
+/// source declares the backing structs as `SyncMutex`, … and
+/// [`prelude_internal_type`] renames those identifier tokens before the prelude
+/// is parsed, so a user type named `SyncMutex` is an ordinary user type and
+/// never hijacks a `sync.Mutex` annotation inside the prelude.
 pub fn sync_type(name: &str) -> Option<&'static str> {
     Some(match name {
-        "sync.Mutex" => "SyncMutex",
-        "sync.RWMutex" => "SyncRWMutex",
-        "sync.WaitGroup" => "SyncWaitGroup",
-        "sync.Once" => "SyncOnce",
-        "sync.RLock" => "SyncRLock",
-        "sync.Event" => "SyncEvent",
-        "sync.Semaphore" => "SyncSemaphore",
-        "sync.Condition" => "SyncCondition",
+        "sync.Mutex" => "$SyncMutex",
+        "sync.RWMutex" => "$SyncRWMutex",
+        "sync.WaitGroup" => "$SyncWaitGroup",
+        "sync.Once" => "$SyncOnce",
+        "sync.RLock" => "$SyncRLock",
+        "sync.Event" => "$SyncEvent",
+        "sync.Semaphore" => "$SyncSemaphore",
+        "sync.Condition" => "$SyncCondition",
         _ => return None,
     })
 }
@@ -225,15 +231,54 @@ pub fn sync_type(name: &str) -> Option<&'static str> {
 pub fn is_sync_type(name: &str) -> bool {
     matches!(
         name,
-        "SyncMutex"
-            | "SyncWaitGroup"
-            | "SyncOnce"
-            | "SyncRLock"
-            | "SyncEvent"
-            | "SyncSemaphore"
-            | "SyncCondition"
-            | "SyncRWMutex"
+        "$SyncMutex"
+            | "$SyncWaitGroup"
+            | "$SyncOnce"
+            | "$SyncRLock"
+            | "$SyncEvent"
+            | "$SyncSemaphore"
+            | "$SyncCondition"
+            | "$SyncRWMutex"
     )
+}
+
+/// The source spelling of an internal synchronization type (`$SyncMutex` →
+/// `sync.Mutex`), for diagnostics (#2478). `None` for any other name.
+pub fn sync_source_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "$SyncMutex" => "sync.Mutex",
+        "$SyncRWMutex" => "sync.RWMutex",
+        "$SyncWaitGroup" => "sync.WaitGroup",
+        "$SyncOnce" => "sync.Once",
+        "$SyncRLock" => "sync.RLock",
+        "$SyncEvent" => "sync.Event",
+        "$SyncSemaphore" => "sync.Semaphore",
+        "$SyncCondition" => "sync.Condition",
+        "$SyncReadGuard" => "sync.RWMutex read guard",
+        "$SyncWriteGuard" => "sync.RWMutex write guard",
+        _ => return None,
+    })
+}
+
+/// The prelude-internal type names that are renamed to an unspellable `$Name`
+/// when the prelude source is tokenized (#2478): the opaque synchronization
+/// handles and the `RWMutex` guards. The prelude spells them as ordinary
+/// identifiers (`SyncMutex`); a user program never can, so a user type of the
+/// same name stays distinct. `Some("$SyncMutex")` for `"SyncMutex"`, else `None`.
+pub fn prelude_internal_type(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "SyncMutex" => "$SyncMutex",
+        "SyncRWMutex" => "$SyncRWMutex",
+        "SyncWaitGroup" => "$SyncWaitGroup",
+        "SyncOnce" => "$SyncOnce",
+        "SyncRLock" => "$SyncRLock",
+        "SyncEvent" => "$SyncEvent",
+        "SyncSemaphore" => "$SyncSemaphore",
+        "SyncCondition" => "$SyncCondition",
+        "SyncReadGuard" => "$SyncReadGuard",
+        "SyncWriteGuard" => "$SyncWriteGuard",
+        _ => return None,
+    })
 }
 
 /// Opaque logging types nameable in callback signatures and annotations.

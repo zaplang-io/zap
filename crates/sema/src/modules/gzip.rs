@@ -37,7 +37,7 @@ fn expect_string(checker: &mut Checker, method: &str, name: &str, arg: &Arg) {
 }
 
 fn check_stream(checker: &mut Checker, ty: &Ty, arg: &Arg) {
-    if !checker.coercible(ty, &Ty::Named("GzipStream".into())) {
+    if !checker.coercible(ty, &Ty::Named("GzipStream".into(), vec![])) {
         checker.error(
             ErrorCode::ZAP4024,
             format!(
@@ -121,6 +121,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             }
             Some(Ty::Named(
                 if text { "GzipTextFile" } else { "GzipFile" }.into(),
+                vec![],
             ))
         }
         "GzipFile" => {
@@ -153,7 +154,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
             if let Some(mtime) = non_none(args, 4) {
                 expect_int(checker, "gzip", method, "mtime", mtime);
             }
-            Some(Ty::Named("GzipFile".into()))
+            Some(Ty::Named("GzipFile".into(), vec![]))
         }
         "_codec_new" | "_codec_read" | "_codec_write" | "_codec_member_name" => Some(Ty::Bytes),
         "_codec_done" | "_codec_needs_input" => Some(Ty::Bool),

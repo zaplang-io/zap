@@ -44,7 +44,7 @@ pub(super) const MODULE_CONST: super::ModuleConst = super::ModuleConst {
     name: "concurrent",
     const_ty: |name| match name {
         "FIRST_COMPLETED" | "FIRST_EXCEPTION" | "ALL_COMPLETED" => {
-            Some(Ty::Named("FuturesReturnWhen".to_string()))
+            Some(Ty::Named("FuturesReturnWhen".to_string(), vec![]))
         }
         _ => None,
     },
@@ -114,7 +114,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                 );
                 return Some(Ty::Unknown);
             }
-            Some(Ty::Named("Counter".to_string()))
+            Some(Ty::Named("Counter".to_string(), vec![]))
         }
         // Coroutines already run in parallel on the M:N scheduler with no
         // interpreter lock, so a process pool has no throughput role, and Zap

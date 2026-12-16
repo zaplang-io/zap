@@ -192,7 +192,7 @@ fn classify_iterable(t: &Ty) -> ElemClass {
                 ElemClass::NonNumeric(elems[0].clone())
             }
         }
-        Ty::Named(n) if n == "$genexpr" => ElemClass::Unknown,
+        Ty::Named(n, _) if n == "$genexpr" => ElemClass::Unknown,
         _ => ElemClass::NotIterable,
     }
 }

@@ -7693,7 +7693,18 @@ fn prelude_items_with_opts(gzip: bool, stats: bool) -> Vec<crate::ast::Item> {
         source.push('\n');
         source.push_str(STATS_PRELUDE_SRC);
     }
-    let (mut module, perrs, lerrs) = parse_str(&source);
+    // The prelude-internal synchronization types are renamed to unspellable
+    // `$Name`s at the token level (#2478), so a user type named `SyncMutex`
+    // never resolves a `sync.Mutex` annotation inside the prelude.
+    let (mut tokens, lerrs) = tokenize(&source);
+    for t in &mut tokens {
+        if let TokenKind::Ident(n) = &mut t.kind {
+            if let Some(internal) = crate::seam::prelude_internal_type(n) {
+                *n = internal.to_string();
+            }
+        }
+    }
+    let (mut module, perrs) = parse_with_source(tokens, &source);
     for item in &mut module.items {
         if let crate::ast::Item::Struct(s) = item {
             s.is_prelude = true;
@@ -11176,13 +11187,38 @@ impl Parser {
             }
         }
         let mut args = Vec::new();
+        // `tuple[T, ...]` (#2477): Python's spelling of the variadic tuple. The
+        // `...` is accepted only as the second and last argument of `tuple`.
+        let mut variadic_ellipsis = false;
         if self.eat(&TokenKind::LBracket) {
             if !self.is(&TokenKind::RBracket) {
                 loop {
-                    let before = self.pos;
-                    args.push(self.parse_type());
-                    if self.pos == before {
-                        self.bump(); // ensure progress
+                    if self.is(&TokenKind::Ellipsis) {
+                        let espan = self.peek_span();
+                        self.bump();
+                        if name == "tuple" && args.len() == 1 && !variadic_ellipsis {
+                            variadic_ellipsis = true;
+                        } else {
+                            self.error_at(
+                                espan,
+                                ErrorCode::ZAP2010,
+                                "`...` is only allowed as `tuple[T, ...]` (the variadic tuple)",
+                            );
+                        }
+                    } else {
+                        let before = self.pos;
+                        args.push(self.parse_type());
+                        if self.pos == before {
+                            self.bump(); // ensure progress
+                        }
+                        if variadic_ellipsis {
+                            let aspan = args.last().unwrap().span();
+                            self.error_at(
+                                aspan,
+                                ErrorCode::ZAP2010,
+                                "`tuple[T, ...]` takes no type argument after `...`",
+                            );
+                        }
                     }
                     if !self.eat(&TokenKind::Comma) {
                         break;
@@ -11190,6 +11226,19 @@ impl Parser {
                 }
             }
             self.expect(&TokenKind::RBracket, "']'");
+        }
+        // `tuple[A, B, ...]` with two or more type arguments is the FIXED
+        // heterogeneous tuple `(A, B, ...)`, Python's meaning (#2477). Before
+        // #2477 every argument after the first was silently dropped, so
+        // `tuple[str, int64]` resolved to the variadic `tuple[str]` (#1461). The
+        // one-argument `tuple[T]` (and its Python spelling `tuple[T, ...]`)
+        // stays the variadic tuple. Desugared here, once, so sema, mono and IR
+        // lowering all see the one `Type::Tuple` form.
+        if name == "tuple" && args.len() >= 2 && !variadic_ellipsis {
+            return Type::Tuple {
+                elems: args,
+                span: self.span_from(start),
+            };
         }
         Type::Named {
             name,
