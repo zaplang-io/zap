@@ -3433,6 +3433,12 @@ typedef struct {
     void *eqfn;
     uint8_t key_ptr; /* keys are GC pointers (str/struct) */
     uint8_t val_ptr; /* values are GC pointers */
+    /* Tombstoned slots left by `del d[k]`. Counted with `len` against the load
+     * factor so a probe always meets an EMPTY slot: without it, rounds of
+     * insert/delete of distinct keys turned every EMPTY slot into a tombstone
+     * and the next probe for a missing key looped forever (found with #2480).
+     * A rehash drops every tombstone. */
+    int64_t tombs;
 } ZapDict;
 
 /* SoA region accessors. Each RE-READS `d->buf` and `d->cap`, so if a KEY_FN
@@ -3460,6 +3466,7 @@ void *zap_dict_new(void) {
     d->buf = NULL;
     d->hashfn = NULL;
     d->eqfn = NULL;
+    d->tombs = 0;
     return d;
 }
 
@@ -4103,10 +4110,21 @@ static void zap_dict_resize_to(ZapDict *d, int64_t ncap) {
     }
     d->buf = nbuf;
     d->cap = ncap;
+    d->tombs = 0;
 }
 
+/* Grow when the live entries alone pass the load factor; otherwise the table is
+ * full of tombstones from deletes, and a rehash at the same capacity reclaims
+ * them all. */
 static void zap_dict_resize(ZapDict *d) {
-    int64_t ncap = d->cap < 8 ? 8 : d->cap * 2;
+    int64_t ncap;
+    if (d->cap < 8) {
+        ncap = 8;
+    } else if ((d->len + 1) * 4 >= d->cap * 3 / 2) {
+        ncap = d->cap * 2;
+    } else {
+        ncap = d->cap;
+    }
     zap_dict_resize_to(d, ncap);
 }
 
@@ -4125,7 +4143,8 @@ void zap_dict_reserve(void *dp, int64_t n) {
 
 static void zap_dict_set(void *dp, int64_t key, int keykind, int64_t val) {
     ZapDict *d = (ZapDict *)dp;
-    if (d->cap == 0 || (d->len + 1) * 4 >= d->cap * 3) { /* load factor 0.75 */
+    /* load factor 0.75, counting tombstones so a probe always terminates */
+    if (d->cap == 0 || (d->len + d->tombs + 1) * 4 >= d->cap * 3) {
         zap_dict_resize(d);
     }
     /* Compute the hash (KEY_FN runs the user `__hash__`, which may relocate the
@@ -4160,6 +4179,7 @@ static void zap_dict_set(void *dp, int64_t key, int keykind, int64_t val) {
     }
     if (tomb >= 0) {
         j = tomb;
+        d->tombs--;
     }
     zap_d_tags(d)[j] = t;
     zap_d_keys(d)[j] = key;
@@ -4580,6 +4600,7 @@ static void zap_dict_del(void *dp, int64_t key, int keykind) {
             zap_d_keys(d)[j] = 0;            /* clear referents so GC can reclaim */
             zap_d_vals(d)[j] = 0;
             d->len--;
+            d->tombs++;
             return;
         }
         if (tags[j] == t) {
@@ -4766,6 +4787,7 @@ void *zap_dict_copy(void *sp) {
     d->buf = nbuf;
     d->cap = s->cap;
     d->len = s->len;
+    d->tombs = s->tombs;
     return d;
 }
 

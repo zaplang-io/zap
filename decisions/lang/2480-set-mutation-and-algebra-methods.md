@@ -46,6 +46,10 @@ The operator forms (`|`, `&`, `-`, `^`) are not part of this decision (#2487).
   on the shadow stack. No runtime routine holds a fresh GC object across a user
   `__hash__` / `__eq__` callback. Struct, tuple and exception members use the
   same key functions as `add` and `in`.
+- `dict` had the same flaw: `del d[k]` tombstones were never counted, so
+  rounds of insert/delete of distinct keys turned every empty slot into a
+  tombstone, and the next probe for a missing key looped forever. The dict now
+  counts tombstones against its load factor and rehashes in place, like the set.
 - A self-aliased call is well-defined because it iterates a snapshot:
   `s.difference_update(s)` and `s.symmetric_difference_update(s)` empty `s`.
 

@@ -32,6 +32,12 @@ arguments (`subst_iface_sig`).
   resolved against the interface. Any other receiver form was untyped, and its
   unknown methods were not even ZAP4080.
 
+- Lowering binds the same way. A dynamically dispatched call assembles its
+  arguments with the method's parameter names and defaults (`plan_call_args`),
+  like a direct method call. Before, it passed the written arguments
+  positionally: `s.sh(1, b="B", a="A")` swapped `a` and `b` at run time, and an
+  omitted defaulted parameter produced an invalid LLVM module.
+
 ## Rationale
 
 Sema only inferred these arguments, so `s.sh("x")` for `def sh(self, int64 n)`

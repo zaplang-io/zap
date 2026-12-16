@@ -4,6 +4,23 @@
 # unspecified (#1066), so every set is printed through `sorted(list(...))`.
 import gc
 
+# === case: dict_tombstones_2480 ===
+# Rounds of insert/delete of distinct keys reuse tombstones and rehash in
+# place; before, every empty slot became a tombstone and the next probe for a
+# missing key never terminated (found while adding set deletion, #2480).
+
+def c7_main():
+    dict[int64, int64] d = {}
+    for i in range(200000):
+        d[i] = i
+        del d[i]
+    print(len(d), 5 in d)
+    dict[str, int64] m = {"keep": 1}
+    for i in range(50000):
+        m[str(i)] = i
+        del m[str(i)]
+    print(len(m), m["keep"])
+
 # === case: generic_instance_2476 ===
 # A generic struct / enum instance carries its type arguments: field reads,
 # method results and method arguments are typed through them, and a field
@@ -88,6 +105,20 @@ struct C1Holder:
     def go(self) -> str:
         return self.inner.sh(1, tag="field-")
 
+interface C1Kw:
+    def kw(self, int64 n, str a = "da", str b = "db") -> str
+
+struct C1K:
+    int64 z
+
+    def kw(self, int64 n, str a = "da", str b = "db") -> str:
+        return f"{n}:{a}:{b}"
+
+def c1_kw(C1Kw k):
+    print(k.kw(1, b="B", a="A"))
+    print(k.kw(2))
+    print(k.kw(4, b="y"))
+
 def c1_via(C1Sh s) -> str:
     return s.sh(2)
 
@@ -106,6 +137,7 @@ def c1_main():
     print(c1_feed(C1IntSink(2)))
     print(C1Holder(C1S(30)).go())
     print(c1_mk().sh(4, tag="call-"))
+    c1_kw(C1K(0))
 
 # === case: set_algebra_2480 ===
 # The named set algebra: new-set forms take any number of iterable operands;
@@ -309,6 +341,8 @@ def c6_main():
     print(spans["x"][1] - spans["x"][0])
 
 def main():
+    print("== case: dict_tombstones_2480 ==")
+    c7_main()
     print("== case: generic_instance_2476 ==")
     c0_main()
     print("== case: iface_args_2479 ==")

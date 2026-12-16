@@ -1,3 +1,6 @@
+== case: dict_tombstones_2480 ==
+0 False
+1 1
 == case: generic_instance_2476 ==
 2
 6 [6, 6]
@@ -11,6 +14,9 @@ bound-23
 42
 field-31
 call-104
+1:A:B
+2:da:db
+4:da:y
 == case: set_algebra_2480 ==
 [1, 2, 3, 4, 5] [1, 2, 3, 4] [1, 2, 3, 4, 5, 9, 20, 21]
 [3, 4] [4]
