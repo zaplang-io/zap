@@ -60,30 +60,6 @@ pub struct TypeError {
     pub span: Span,
 }
 
-/// Whether `t` is a fixed-width numeric type — a concrete machine integer
-/// (`int32`/`int64`/`uint8..64`/`usize`) or float (`float32`/`float64`) (#1452).
-/// This is exactly the set of payload types into which a `bigint` is NOT
-/// implicitly convertible, mirroring IR lowering's `check_numeric_payload`
-/// (`to.int_width().is_some() || to.is_float()`): `bigint`, `complex`, and the
-/// untyped literals are excluded, so `Optional[bigint]`/`Optional[complex]` stay
-/// accepted.
-fn is_fixed_width_numeric(t: &Ty) -> bool {
-    matches!(
-        t,
-        Ty::Int8
-            | Ty::Int16
-            | Ty::Int32
-            | Ty::Int64
-            | Ty::Uint8
-            | Ty::Uint16
-            | Ty::Uint32
-            | Ty::Uint64
-            | Ty::Usize
-            | Ty::Float32
-            | Ty::Float64
-    )
-}
-
 /// A compile-time-constant non-negative integer index, if `e` is one (used for
 /// tuple element access `t[k]`, D-0049). Only integer literals (with an optional
 /// unary `+`) are constant folds here; a negative or non-literal index is not a
@@ -673,6 +649,10 @@ struct Checker {
     /// generic functions are recorded; a non-generic call never consults it.
     generic_fns: HashMap<String, GenericFnInfo>,
     user_types: HashSet<String>,
+    /// The type names the *source* program declares (not the injected
+    /// prelude), recorded in `check_module` (#2473): a source type named like a
+    /// prelude type shadows it and drops every prelude item built on it.
+    source_type_names: HashSet<String>,
     /// Registered enums (tier-1 and tier-3), keyed by type name.
     enums: HashMap<String, EnumInfo>,
     /// Names of enums declared with type parameters (`enum Box[T]: …`). Gates
@@ -2350,6 +2330,7 @@ impl Checker {
             with_head: None,
             generic_fns: HashMap::new(),
             user_types: HashSet::new(),
+            source_type_names: HashSet::new(),
             enums: HashMap::new(),
             generic_enums: HashSet::new(),
             structs: HashMap::new(),
@@ -3557,7 +3538,22 @@ impl Checker {
             // clean compile error rather than a codegen crash.
             self.coercible(from, to) && self.is_boxable_primitive_key(from)
         } else {
-            assignable(from, to)
+            assignable(from, to) || self.exception_upcast(from, to)
+        }
+    }
+
+    /// An exception value used where a value of one of its base classes is
+    /// expected (#2070) — the one implicit upcast collection keys and members
+    /// admit (#2462): `ValueError` into a `set[Exception]` / `dict[Exception, _]`
+    /// key / `list[Exception]` element is the same runtime object.
+    fn exception_upcast(&self, from: &Ty, to: &Ty) -> bool {
+        match (from, to) {
+            (Ty::Named(a), Ty::Named(b)) => {
+                self.is_exception_name(a)
+                    && self.is_exception_name(b)
+                    && self.exception_is_subclass(a, b)
+            }
+            _ => false,
         }
     }
 
@@ -3971,24 +3967,18 @@ impl Checker {
             // `assignable` (reject on a differing payload, #1452), never by
             // re-wrapping into `Some(Some(..))`.
             //
-            // The wrap stays deliberately PERMISSIVE on the bare payload — it is
-            // NOT a widening check. IR lowering (`opt_payload_source`/`gen_opt_some`)
-            // wraps and coerces a bare `str`/`float`/narrowing-numeric payload into
-            // `Some`, so those are accepted end-to-end and must type-clean here too.
-            // The one exception is the locked #1379 reject, mirrored from lowering's
-            // `check_numeric_payload`: a bare `bigint` is not implicitly convertible
-            // to a fixed-width-numeric payload (`int*`/`float*`/`uint*`/`usize`), so
-            // reject it at sema as well — matching the already-rejected direct
-            // `int64 x = <bigint>`. A bare `bigint` into `Optional[bigint]` (or a
-            // bare `Optional`/`Optional.None`, payload `Unknown`) is still fine.
-            (from, to) if Self::is_optional_ty(to) && !Self::is_optional_ty(from) => {
-                if *from == Ty::Bigint {
-                    if let Ty::Optional(payload) = to {
-                        return !is_fixed_width_numeric(payload);
-                    }
-                }
-                true
-            }
+            // The bare payload must itself be coercible to `T` (#2468): the wrap
+            // is `Some(T)` of a value that would bind to a plain `T` slot, so a
+            // `str` into `Optional[int64]` is rejected exactly like
+            // `int64 x = "w"` (before, any bare value was admitted and lowering
+            // stored the `str` pointer as the `int64` payload). The same rule
+            // covers the locked #1379 reject — a bare `bigint` into a fixed-width
+            // numeric payload — because `bigint` is not coercible to `int64`. A
+            // bare `Optional` annotation (payload `Unknown`) still takes anything.
+            (from, to) if Self::is_optional_ty(to) && !Self::is_optional_ty(from) => match to {
+                Ty::Optional(payload) => self.coercible(from, payload),
+                _ => true,
+            },
             _ => false,
         }
     }
@@ -5741,8 +5731,13 @@ impl Checker {
                     let gen_name = genanalysis::gen_state_name(&f.name);
                     self.register_generator_iter_type(&gen_name);
                     if let Some(sig) = self.sigs.get_mut(&f.name) {
-                        sig.ret = Ty::Named(gen_name);
+                        sig.ret = Ty::Named(gen_name.clone());
                     }
+                    // A generic generator (#2460): the generic call surface's
+                    // un-erased return is the generator's iterator too, or
+                    // `check_generic_arg_consistency` would substitute into the
+                    // declared (unit) return and type the call as `None`.
+                    self.set_generic_generator_ret(&f.name, gen_name);
                 }
                 // Struct method generators (I#429): a `self`-bearing method whose
                 // body `yield`s is a generator too (this is the paginator shape
@@ -5759,9 +5754,10 @@ impl Checker {
                         self.register_generator_iter_type(&gen_name);
                         if let Some(info) = self.structs.get_mut(name) {
                             if let Some(sig) = info.methods.get_mut(&m.name) {
-                                sig.ret = Ty::Named(gen_name);
+                                sig.ret = Ty::Named(gen_name.clone());
                             }
                         }
+                        self.set_generic_generator_ret(&format!("{name}.{}", m.name), gen_name);
                     }
                 }
                 // Enum method generators (I#449): a `self`-bearing method on a
@@ -5782,13 +5778,23 @@ impl Checker {
                         self.register_generator_iter_type(&gen_name);
                         if let Some(info) = self.enums.get_mut(name) {
                             if let Some(sig) = info.methods.get_mut(&m.name) {
-                                sig.ret = Ty::Named(gen_name);
+                                sig.ret = Ty::Named(gen_name.clone());
                             }
                         }
+                        self.set_generic_generator_ret(&format!("{name}.{}", m.name), gen_name);
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Point a generic generator's recorded call surface (`generic_fns`, keyed
+    /// `name` or `"Type.method"`) at its synthetic iterator type (#2460). A
+    /// non-generic generator has no entry, so this is a no-op for it.
+    fn set_generic_generator_ret(&mut self, key: &str, gen_name: String) {
+        if let Some(info) = self.generic_fns.get_mut(key) {
+            info.ret = Ty::Named(gen_name);
         }
     }
 
@@ -7682,6 +7688,17 @@ impl Checker {
     // --- checking ---
 
     fn check_module(&mut self, module: &Module, prelude_count: usize) {
+        self.source_type_names = module
+            .items
+            .iter()
+            .skip(prelude_count)
+            .filter_map(|it| match it {
+                Item::Struct(s) => Some(s.name.clone()),
+                Item::Enum(e) => Some(e.name.clone()),
+                Item::Interface(i) => Some(i.name.clone()),
+                _ => None,
+            })
+            .collect();
         self.push_scope();
         // Python imports (D-0012): bind each imported module's name to a Python
         // handle type in module scope so references like `np.array(...)` resolve
@@ -11334,6 +11351,35 @@ impl Checker {
 
     /// The struct type behind a `Ty`, if it is a user struct (not an enum, which
     /// is also `Ty::Named`).
+    /// A positional argument landing on a keyword-only parameter (after the
+    /// bare `*`, I#496) is ZAP4029 — for methods exactly as for free functions
+    /// (#2469). `idx` is the index into `sig.params` the argument binds to (for a
+    /// method, the argument index plus one for the implicit `self`). Returns
+    /// whether the argument was rejected, so the caller skips its type check.
+    fn reject_keyword_only_positional(
+        &mut self,
+        sig: &FnSig,
+        idx: usize,
+        callee: &str,
+        span: Span,
+    ) -> bool {
+        let Some(p) = sig.params.get(idx) else {
+            return false;
+        };
+        if !p.keyword_only {
+            return false;
+        }
+        self.error(
+            ErrorCode::ZAP4029,
+            format!(
+                "parameter '{}' of '{}' is keyword-only and must be passed by name ('{}=...')",
+                p.name, callee, p.name
+            ),
+            span,
+        );
+        true
+    }
+
     fn struct_info(&self, t: &Ty) -> Option<&StructInfo> {
         if let Ty::Named(n) = t {
             // #2215: a `Ty::Named(n)` whose `n` is an in-scope (bounded) type
@@ -12608,27 +12654,48 @@ impl Checker {
                 // Only a factory that is missing because a *user* type took the
                 // backing type's name is a collision; a built-in factory such
                 // as `collections.deque` → `deque` is never in the tables.
-                let shadowed = match m.as_ref() {
+                // The factory may also be missing because a user type shadows
+                // a prelude type it depends on *indirectly* (#2473): a user
+                // `struct FuturesFuture` drops the executor factory that builds
+                // one. Name the colliding user types instead of the internal
+                // factory.
+                let direct = match m.as_ref() {
                     Expr::Name(module, _) => {
                         zapc_syntax::seam::seam_generic_bare_type(&format!("{module}.{ty}"))
-                            .is_some_and(|bare| self.user_types.contains(bare))
+                            .filter(|bare| self.user_types.contains(*bare))
                     }
-                    _ => false,
+                    _ => None,
                 };
-                if shadowed
+                let mut colliding: Vec<&String> = self
+                    .source_type_names
+                    .iter()
+                    .filter(|n| zapc_syntax::parser::prelude_type_names().contains(*n))
+                    .collect();
+                colliding.sort();
+                if (direct.is_some() || !colliding.is_empty())
                     && !self.sigs.contains_key(fname)
                     && !self.generic_fns.contains_key(fname)
                     && !self.structs.contains_key(fname)
                 {
                     if let Expr::Name(module, _) = m.as_ref() {
-                        self.error(
-                            ErrorCode::ZAP3003,
+                        let message = if let Some(bare) = direct {
                             format!(
-                                "{module}.{ty} is unavailable: a user type named '{ty}' \
+                                "{module}.{ty} is unavailable: a user type named '{bare}' \
                                  shadows the built-in '{module}.{ty}' type; rename the user type"
-                            ),
-                            span,
-                        );
+                            )
+                        } else {
+                            let names = colliding
+                                .iter()
+                                .map(|n| format!("'{n}'"))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!(
+                                "{module}.{ty} is unavailable: the user type {names} shadows \
+                                 a built-in type that '{module}.{ty}' is built on; rename the \
+                                 user type"
+                            )
+                        };
+                        self.error(ErrorCode::ZAP3003, message, span);
                         for a in args {
                             self.infer(&a.value);
                         }
@@ -16942,6 +17009,22 @@ impl Checker {
                         let receiver = if is_iface { None } else { Some(tn.as_str()) };
                         let ret = match self.iface_method(&iname, name) {
                             Some(sig) => {
+                                // A keyword-only parameter of an interface method
+                                // cannot be filled positionally (#2469); the
+                                // interface signature carries `self` first.
+                                let key = format!("{iname}.{name}");
+                                for (pidx, a) in args
+                                    .iter()
+                                    .filter(|a| a.name.is_none() && a.spread == ArgSpread::None)
+                                    .enumerate()
+                                {
+                                    self.reject_keyword_only_positional(
+                                        &sig,
+                                        pidx + 1,
+                                        &key,
+                                        expr_span(&a.value),
+                                    );
+                                }
                                 self.subst_iface_sig(&iname, &bound_args, receiver, &sig)
                                     .ret
                             }
@@ -17337,6 +17420,11 @@ impl Checker {
                             keyword_tys.push((n.to_string(), at, aspan));
                         }
                         None => {
+                            if self.reject_keyword_only_positional(&sig, pidx + 1, &key, aspan) {
+                                positional_tys.push((at, aspan));
+                                pidx += 1;
+                                continue;
+                            }
                             if let Some(p) = sig.params.get(pidx + 1) {
                                 if !p.variadic && !p.kwargs && !self.coercible(&at, &p.ty) {
                                     self.error(
@@ -17448,6 +17536,12 @@ impl Checker {
                                 // parameter is a fixed positional one (never the
                                 // variadic/`**kwargs` collector), so arity stays
                                 // loose and an extra argument is not flagged.
+                                if self.reject_keyword_only_positional(&sig, pidx + 1, &key, aspan)
+                                {
+                                    positional_tys.push((at, aspan));
+                                    pidx += 1;
+                                    continue;
+                                }
                                 if let Some(p) = sig.params.get(pidx + 1) {
                                     if !p.variadic && !p.kwargs && !self.coercible(&at, &p.ty) {
                                         self.error(
@@ -18925,7 +19019,10 @@ impl Checker {
     fn check_list_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Option<Ty> {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
-            if !assignable(&vt, elem) && !matches!(vt, Ty::Unknown) {
+            if !assignable(&vt, elem)
+                && !s.exception_upcast(&vt, elem)
+                && !matches!(vt, Ty::Unknown)
+            {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!("list[{}] element has type {}", elem.display(), vt.display()),
@@ -19133,7 +19230,10 @@ impl Checker {
     fn check_oset_method(&mut self, name: &str, args: &[Arg], elem: &Ty, span: Span) -> Ty {
         let check_val = |s: &mut Self, a: &Arg| {
             let vt = s.infer(&a.value);
-            if !assignable(&vt, elem) && !matches!(vt, Ty::Unknown) {
+            if !assignable(&vt, elem)
+                && !s.exception_upcast(&vt, elem)
+                && !matches!(vt, Ty::Unknown)
+            {
                 s.error(
                     ErrorCode::ZAP4024,
                     format!("oset[{}] element has type {}", elem.display(), vt.display()),
@@ -27101,23 +27201,38 @@ def main():
     }
 
     #[test]
-    fn sema_optional_bare_payload_stays_permissive() {
-        // Behaviour parity: the #1265 bare-payload wrap is NOT a widening check —
-        // lowering accepts a bare `str`/`float64` payload and a narrowing bare
-        // numeric into an `Optional[T]` (they wrap into `Some` and coerce), so
-        // sema must keep accepting them. Only the locked `bigint`-into-fixed-width
-        // case rejects. A bare `bigint` into an `Optional[bigint]` is fine.
+    fn sema_optional_bare_payload_must_be_coercible_to_the_payload() {
+        // #2468: the #1265 bare-payload wrap is `Some(T)` of a value that would
+        // bind to a plain `T` slot. A value that is not coercible to `T` — a
+        // `str`/`float64` into `Optional[int64]`, a narrowing `int64` into
+        // `Optional[int32]` — is rejected exactly like the unwrapped binding
+        // (`int64 x = "w"`), instead of lowering storing it as the payload.
+        rejects_4001(
+            "def main():\n    \
+             str s = \"hi\"\n    \
+             Optional[int64] x = s\n    \
+             print(x.is_some())\n",
+        );
+        rejects_4001(
+            "def main():\n    \
+             float64 f = 1.5\n    \
+             Optional[int64] x = f\n    \
+             print(x.is_some())\n",
+        );
+        rejects_4001(
+            "def main():\n    \
+             int64 n = 5\n    \
+             Optional[int32] x = n\n    \
+             print(x.is_some())\n",
+        );
+        // Every value coercible to `T` still wraps: a widening int, an untyped
+        // literal into a float payload, a `bigint` into `Optional[bigint]`.
         ok("def main():\n    \
-            str s = \"hi\"\n    \
-            Optional[int64] x = s\n    \
+            int32 n = 5\n    \
+            Optional[int64] x = n\n    \
             print(x.is_some())\n");
         ok("def main():\n    \
-            float64 f = 1.5\n    \
-            Optional[int64] x = f\n    \
-            print(x.is_some())\n");
-        ok("def main():\n    \
-            int64 n = 5\n    \
-            Optional[int32] x = n\n    \
+            Optional[float64] x = 5\n    \
             print(x.is_some())\n");
         ok("def main():\n    \
             bigint g = 9223372036854775808\n    \

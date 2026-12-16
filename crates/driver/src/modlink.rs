@@ -680,19 +680,38 @@ impl<'t> Loader<'t> {
                     .collect();
             }
             let own = top_level_symbols(&m.ast);
-            // `import concurrent.futures as <alias>` (#2072): resolve the alias in
-            // the rewriter, so `<alias>.X` reaches the flat `concurrent.X` surface
-            // (seam constructors and qualified exception types included).
-            let futures_alias: Option<String> = m.ast.items.iter().find_map(|it| match it {
-                Item::Import(Import::Module {
-                    path,
-                    alias: Some(a),
-                    ..
-                }) if path == "concurrent.futures" => Some(a.clone()),
-                _ => None,
-            });
+            // Built-in stdlib import aliases (#2078, #2466): resolve `<alias>.X`
+            // to `<module>.X` in the rewriter, so an alias reaches seam
+            // constructors, seam annotation types and qualified exception types
+            // exactly like the module name. `import concurrent.futures as cf`
+            // aliases the flat `concurrent` surface (#2072). Only a single-segment
+            // module path is rewritten (a dotted builtin path keeps its alias).
+            let stdlib_aliases: HashMap<String, String> = m
+                .ast
+                .items
+                .iter()
+                .filter_map(|it| match it {
+                    Item::Import(Import::Module {
+                        path,
+                        alias: Some(a),
+                        ..
+                    }) => {
+                        if path == "concurrent.futures" {
+                            Some((a.clone(), "concurrent".to_string()))
+                        } else if !path.contains('.')
+                            && zapc_syntax::arch::arch_submodule(path).is_none()
+                            && zapc_sema::is_builtin_module(path)
+                        {
+                            Some((a.clone(), path.clone()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
             let mut rw = rewrite::Rewriter {
-                futures_alias: futures_alias.as_deref(),
+                stdlib_aliases: &stdlib_aliases,
                 prefix: &m.prefix,
                 own: &own,
                 aliases: &aliases,

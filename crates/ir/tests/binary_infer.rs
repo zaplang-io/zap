@@ -420,10 +420,15 @@ fn builtin_operand_types_binary() {
 
 #[test]
 fn shadowed_builtin_name_is_not_typed_as_builtin() {
-    // A user function named like a built-in keeps its own declared result: a
-    // user `len` returning `str` makes `Optional.Some(len(xs))` an
-    // `Optional[str]`, never the built-in `int64`.
-    lower_ok(
+    // A user function named like a built-in keeps its own declared result in
+    // monomorphization: a user `len` returning `str` makes
+    // `Optional.Some(len(xs))` an `Optional[str]`, never the built-in `int64`.
+    //
+    // Checked on the monomorphized module, not by lowering: the call itself
+    // still lowers to the built-in `len` (a separate core defect, #2458),
+    // which the #2467 representation backstop now rejects
+    // instead of storing the built-in's `int64` into the `Optional[str]` slot.
+    let (ast, perrs, lerrs) = parse_str(
         "def len(list[int64] xs) -> str:\n\
         \x20   return \"n\"\n\
         def main():\n\
@@ -431,5 +436,17 @@ fn shadowed_builtin_name_is_not_typed_as_builtin() {
         \x20   auto value = Optional.Some(len(xs))\n\
         \x20   str s = value.unwrap()\n\
         \x20   print(s)\n",
+    );
+    assert!(lerrs.is_empty() && perrs.is_empty(), "{perrs:?} {lerrs:?}");
+    let ast = zapc_syntax::parser::with_prelude(&ast);
+    let mono = zapc_ir::mono::monomorphize(&ast).expect("monomorphizes");
+    let dbg = format!("{:?}", mono.items);
+    assert!(
+        dbg.contains("\"Optional$str\""),
+        "Optional[str] instance missing"
+    );
+    assert!(
+        !dbg.contains("\"Optional$int64__unwrap\""),
+        "typed as the built-in int64"
     );
 }

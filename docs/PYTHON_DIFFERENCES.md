@@ -196,7 +196,7 @@ Zap → note*.
 |---|---|---|---|
 | Use a module member | `from math import sqrt` then `sqrt(x)` | `import math` then `math.sqrt(x)` | Always qualified; see Part A. |
 | Alias | `import numpy as np` | `import a.b as np` | Last path segment is the default name. |
-| Stdlib alias keeps the original name | `import math as m` hides `math` | `import math as m` binds `m` **and** leaves `math` usable | A stdlib module resolves by its literal name with no import at all (I#70/I#121), so an alias *adds* a binding rather than hiding the original (#2078, decisions/lang/2078). The alias target still wins when it collides: `import math as os` makes `os` mean `math`. |
+| Stdlib alias keeps the original name | `import math as m` hides `math` | `import math as m` binds `m` **and** leaves `math` usable | A stdlib module resolves by its literal name with no import at all (I#70/I#121), so an alias *adds* a binding rather than hiding the original (#2078, decisions/lang/2078). The alias target still wins when it collides: `import math as os` makes `os` mean `math`. The alias reaches every module-qualified spelling — constructors (`c.Queue()`), annotation types (`c.Future[int64]`) and `except st.StatisticsError` (#2466). |
 | CPython interop | *(n/a)* | `import python "numpy" as np` | Explicit interop import (D-0012). |
 
 ### Concurrency
@@ -238,7 +238,7 @@ Python models data with classes; Zap uses nominal `struct` / `enum` /
 | Record | `class P: ...` / `@dataclass` | `struct P:` / `value struct P:` | Reference vs. value semantics (D-0023/D-0051); value structs allow C-style bitfields (D-0068). |
 | Abstract type | `class Shape(ABC):` / `Protocol` | `interface Shape:` | Structural, satisfied implicitly, checked at compile time (D-0016). |
 | Sum type | `class`/`enum.Enum` + subclasses | data-carrying `enum` + `match` | Tier-1 constants and tier-3 named-payload variants; exhaustive `match` (D-0018/D-0046). |
-| Optional | `Optional[T]` / `None` | `Optional[T]` (prelude enum) | `None` is the empty variant (D-0064/D-0065). |
+| Optional | `Optional[T]` / `None` | `Optional[T]` (prelude enum) | `None` is the empty variant (D-0064/D-0065). A bare value lifts to `Some(value)` only when it fits `T` (`Optional[int64] x = 5`; a `str` or a float is a compile error, #2468), the rule a Python type checker applies. |
 
 ### Functions and decorators
 
@@ -309,10 +309,11 @@ These read and behave as in Python and need no translation:
   `ValueError("m")` builds one without raising. **Divergences:** an exception
   value also stands for its message wherever text is expected (`str s = e`,
   `"x" in e`, `e.startswith(...)`, `e == "msg"`) — compatibility with the
-  earlier message-only binding; `.cause` is the cause's message; `repr(e)`
-  names the static class (`Exception('m')` for a `ValueError` held as
-  `Exception`); two exception values compare by identity with `==` as in
-  Python, but an exception cannot yet be a dict key or set member.
+  earlier message-only binding; `.cause` is the cause's message. As in Python,
+  `repr(e)` names the dynamic class (`ValueError('m')` for a `ValueError` held
+  as `Exception`, #2463), and two exception values compare and hash by identity,
+  so an exception is a dict key or set member (#2462). `e in <collection>` tests
+  the value; only `e in "text"` reads the message.
 - **`concurrent.futures`** (#2072–#2076) — available as `import
   concurrent.futures` (or the flat `concurrent.X`). **Divergences:** `submit`
   takes a closure (`ex.submit(lambda: f(x, y))`, no `*args`/`**kwargs`);

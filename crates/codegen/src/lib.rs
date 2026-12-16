@@ -3323,6 +3323,14 @@ impl<'a, 'ctx> Cg<'a, 'ctx> {
             &[i64t.into(), i64t.into()],
             None,
         );
+        // User `@exception` display-name registration (#2463), emitted beside
+        // the family edges, and the dynamic class-name accessor `repr(e)` uses.
+        self.declare_rt(
+            "zap_exception_register_name",
+            &[i64t.into(), ptr.into()],
+            None,
+        );
+        self.declare_rt("zap_exception_type_name", &[ptr.into()], Some(ptr.into()));
         // Explicit `raise ... from <cause>` chaining (#604, D-0103): set the
         // cause slot before raising, and read the cause's message for the Zap
         // `<caught>.cause` attribute.

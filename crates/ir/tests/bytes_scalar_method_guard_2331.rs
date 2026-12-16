@@ -69,7 +69,10 @@ fn scalar_and_float_unknown_method_is_a_clean_error() {
         "def main():\n    auto z = (5).bit_length()\n",
         "def main():\n    auto z = (3.5).is_integer()\n",
         "def main():\n    bool b = True\n    auto z = b.bit_count()\n",
-        "def main():\n    char c = 'a'\n    auto z = c.upper()\n",
+        // `'a'` is a `str` literal in Zap; build a real `char` so this case
+        // exercises the char receiver (the old `char c = 'a'` was ill-typed and
+        // is now rejected at the binding by the #2467 representation check).
+        "def main():\n    char c = char(97)\n    auto z = c.upper()\n",
     ] {
         lower_err(src, "non-struct");
     }

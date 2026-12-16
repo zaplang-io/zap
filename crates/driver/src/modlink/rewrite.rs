@@ -35,9 +35,14 @@ pub(super) struct Rewriter<'a> {
     pub aliases: &'a HashMap<String, &'a ModuleFacts>,
     pub file: &'a str,
     pub diags: &'a mut Vec<ModDiag>,
-    /// The alias of an `import concurrent.futures as <alias>` (#2072): every
-    /// `<alias>.X` (value or type) is rewritten to `concurrent.X`.
-    pub futures_alias: Option<&'a str>,
+    /// Built-in stdlib import aliases, `alias -> module` (#2078, #2466): every
+    /// `<alias>.X` (value, type, `except` type) not shadowed by a local is
+    /// rewritten to `<module>.X`, so an alias reaches every place the module
+    /// name does — seam constructors (`c.Queue()`), seam annotation types
+    /// (`c.Queue[int64]`), and qualified exception types — not only module
+    /// function calls. `import concurrent.futures as cf` maps `cf` to
+    /// `concurrent` (#2072).
+    pub stdlib_aliases: &'a HashMap<String, String>,
 }
 
 impl Rewriter<'_> {
@@ -600,14 +605,14 @@ impl Rewriter<'_> {
                     **base = Expr::Name("concurrent".to_string(), sp);
                     return;
                 }
-                let alias_hit = match (self.futures_alias, base.as_ref()) {
-                    (Some(alias), Expr::Name(a, sp)) if a == alias && !locals.contains(a) => {
-                        Some(*sp)
+                let alias_hit = match base.as_ref() {
+                    Expr::Name(a, sp) if !locals.contains(a) => {
+                        self.stdlib_aliases.get(a).map(|m| (m.clone(), *sp))
                     }
                     _ => None,
                 };
-                if let Some(sp) = alias_hit {
-                    **base = Expr::Name("concurrent".to_string(), sp);
+                if let Some((module, sp)) = alias_hit {
+                    **base = Expr::Name(module, sp);
                     return;
                 }
                 // Cross-module qualified access `alias.member`. Decide before
@@ -770,9 +775,9 @@ impl Rewriter<'_> {
                         *name = flat;
                     }
                 }
-                if let Some(alias) = self.futures_alias {
-                    if let Some(rest) = name.strip_prefix(&format!("{alias}.")) {
-                        *name = format!("concurrent.{rest}");
+                if let Some((first, rest)) = name.split_once('.') {
+                    if let Some(module) = self.stdlib_aliases.get(first) {
+                        *name = format!("{module}.{rest}");
                     }
                 }
                 if let Some((first, rest)) = name.split_once('.') {

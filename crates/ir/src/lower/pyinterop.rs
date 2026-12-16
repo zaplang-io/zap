@@ -144,11 +144,58 @@ impl<'a> FnLower<'a> {
         from.is_ptr() == to.is_ptr()
     }
 
+    /// A coercion that `coerce` cannot perform without changing what the bits
+    /// mean (#2467): a scalar (`int64`, `float64`, `bool`, a tier-1 enum tag)
+    /// into a pointer slot (`str`, a struct, a collection) or the reverse, or
+    /// one generic struct instance into another (`Box[int64]` into a
+    /// `Box[str]` slot). `coerce` is infallible and passes such a value through
+    /// unchanged, so reaching it is a silent miscompile; every typed coercion
+    /// site (`expr_coerced*`) rejects it instead. Sema rejects these pairs for
+    /// concrete types, so only a value whose type sema could not see (an erased
+    /// generic) arrives here.
+    pub(super) fn representation_mismatch(&self, from: Ty, to: Ty) -> bool {
+        if from == to {
+            return false;
+        }
+        // A raw C pointer (#542) is physically a pointer: a Zap reference
+        // handed to a `cptr` parameter (`ffi.out(x)`) or a `cptr` read back is
+        // the FFI boundary's own conversion, not a reinterpretation.
+        if (to == Ty::CPtr && from.is_ptr()) || (from == Ty::CPtr && to.is_ptr()) {
+            return false;
+        }
+        if !self.arg_repr_compatible(from, to) {
+            return true;
+        }
+        let (Ty::Struct(a), Ty::Struct(b)) = (from, to) else {
+            return false;
+        };
+        let name = |sid: u32| self.ctx.names.get(sid as usize).map(String::as_str);
+        match (name(a), name(b)) {
+            (Some(x), Some(y)) => match (x.split_once('$'), y.split_once('$')) {
+                // Two instances of one generic struct with different type
+                // arguments. (`Optional` instances have their own payload check,
+                // #1407, which names the payloads.)
+                (Some((bx, _)), Some((by, _))) => {
+                    bx == by && bx != "Optional" && self.exc_view_class(from).is_none()
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// A monomorphized receiver carries the precise types of container and
     /// nominal arguments. Passing a different layout behind the same pointer
     /// would reinterpret the contents inside the callee.
     pub(super) fn specialized_arg_compatible(&self, from: Ty, to: Ty) -> bool {
         if from == to || matches!(from, Ty::Py) || matches!(to, Ty::Py) {
+            return true;
+        }
+        // An exception value (#2070) stands for its message where a `str` is
+        // expected, and is its base class where a base class is expected.
+        if self.exc_view_class(from).is_some()
+            && (to == Ty::Ptr || self.exc_view_class(to).is_some())
+        {
             return true;
         }
         if !self.arg_repr_compatible(from, to) {
