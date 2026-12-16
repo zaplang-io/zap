@@ -4889,9 +4889,10 @@ struct Argument:
     bool is_list
     int64 order
     bool has_default
+    str metavar_override
 
     def _copy_at(self, int64 order, int64 group) -> Argument:
-        return Argument(name=self.name, alias=self.alias, dest=self.dest, metavar=self.metavar, optional=self.optional, is_flag=self.is_flag, store_val=self.store_val, kind=self.kind, default_raw=self.default_raw, required=self.required, has_choices=self.has_choices, choices=self.choices, help=self.help, hidden=self.hidden, mx_group=group, group_title=self.group_title, action=self.action, nargs=self.nargs, const_val=self.const_val, version=self.version, is_list=self.is_list, order=order, has_default=self.has_default)
+        return Argument(name=self.name, alias=self.alias, dest=self.dest, metavar=self.metavar, optional=self.optional, is_flag=self.is_flag, store_val=self.store_val, kind=self.kind, default_raw=self.default_raw, required=self.required, has_choices=self.has_choices, choices=self.choices, help=self.help, hidden=self.hidden, mx_group=group, group_title=self.group_title, action=self.action, nargs=self.nargs, const_val=self.const_val, version=self.version, is_list=self.is_list, order=order, has_default=self.has_default, metavar_override=self.metavar_override)
 
 # The handle returned by `add_subparsers()`; `add_parser` registers a nested
 # parser on the owning parent and hands it back for independent configuration.
@@ -5119,7 +5120,7 @@ struct ArgumentParser:
                 mv = dest.upper()
             else:
                 mv = dest
-        Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist, order=self._next_order, has_default=default != \"\" or (self._has_argdefault and not is_flag))
+        Argument a = Argument(name=name, alias=alias, dest=dest, metavar=mv, optional=optional, is_flag=is_flag, store_val=storev, kind=kind, default_raw=dflt, required=required, has_choices=len(choices) > 0, choices=choices, help=help, hidden=hidden, mx_group=mx, group_title=group, action=action, nargs=nargs, const_val=const_value, version=version, is_list=islist, order=self._next_order, has_default=default != \"\" or (self._has_argdefault and not is_flag), metavar_override=metavar)
         self._next_order = self._next_order + 1
         if optional:
             self._register_option(a)
@@ -5225,9 +5226,8 @@ struct ArgumentParser:
     # A titled help section; arguments added to it parse as normal top-level
     # arguments. `description` (#1713 B3) now renders under the heading.
     def add_argument_group(self, str title=\"\", str description=\"\") -> ArgumentGroup:
-        if description != \"\":
-            self._group_titles.append(title)
-            self._group_descs.append(description)
+        self._group_titles.append(title)
+        self._group_descs.append(description)
         return ArgumentGroup(_p=self, _title=title, _desc=description)
 
     # The registered description for help group `title`, or \"\".
@@ -5660,7 +5660,7 @@ struct ArgumentParser:
         auto alias = \"\"
         if len(names) > 1:
             alias = names[1]
-        return Argument(name=names[0], alias=alias, dest=\"help\", metavar=\"\", optional=True, is_flag=False, store_val=False, kind=\"str\", default_raw=\"\", required=False, has_choices=False, choices=[], help=\"show this help message and exit\", hidden=False, mx_group=-1, group_title=\"\", action=\"help\", nargs=\"\", const_val=\"\", version=\"\", is_list=False, order=-1, has_default=False)
+        return Argument(name=names[0], alias=alias, dest=\"help\", metavar=\"\", optional=True, is_flag=False, store_val=False, kind=\"str\", default_raw=\"\", required=False, has_choices=False, choices=[], help=\"show this help message and exit\", hidden=False, mx_group=-1, group_title=\"\", action=\"help\", nargs=\"\", const_val=\"\", version=\"\", is_list=False, order=-1, has_default=False, metavar_override=\"\")
 
     # Exact option spellings win over abbreviations and short clusters.
     def _resolve_option(self, str name) -> int64:
@@ -6210,17 +6210,19 @@ struct ArgumentParser:
     def format_help(self) -> str:
         list[str] lines = []
         auto prog = self.prog
+        auto declared = self._ordered_args()
         # Lead with the shared synopsis so `format_usage` and `format_help`
         # never drift (#1710).
         lines.append(self.format_usage())
-        if self.description != \"\":
+        auto description = self._format_text(__argparse_interp(self.description, \"\", prog))
+        if description != \"\":
             lines.append(\"\")
-            lines.append(self._format_text(__argparse_interp(self.description, \"\", prog)))
+            lines.append(description)
         # Count the visible positionals so a positionals-only section made up
         # entirely of hidden arguments emits no heading (#1702).
         auto vis_pos = 0
         for a in self._pos:
-            if not a.hidden:
+            if not a.hidden and a.group_title == \"\":
                 vis_pos = vis_pos + 1
         if vis_pos > 0 or (self._has_sub and self._sub_title == \"\"):
             lines.append(\"\")
@@ -6231,44 +6233,49 @@ struct ArgumentParser:
                         self._append_sub_help(lines)
                 else:
                     Argument a = self._positional_at(slot)
-                    if not a.hidden:
-                        lines.append(__argparse_help_row(a.metavar, __argparse_interp(a.help, a.default_raw, prog)))
-        lines.append(\"\")
-        lines.append(\"options:\")
+                    if not a.hidden and a.group_title == \"\":
+                        self._append_argument_help(lines, a)
+        list[str] option_rows = []
         if len(self._help_spellings()) > 0:
-            Argument help_arg = self._option_at(len(self._opts))
-            auto header = help_arg.name
-            if help_arg.alias != \"\":
-                header = header + \", \" + help_arg.alias
-            lines.append(__argparse_help_row(header, help_arg.help))
+            self._append_argument_help(option_rows, self._option_at(len(self._opts)))
         for a in self._opts:
             if a.group_title == \"\" and not a.hidden:
-                lines.append(__argparse_help_row(__argparse_opt_display(a), __argparse_interp(a.help, a.default_raw, prog)))
-        # A group heading is emitted once, at its first VISIBLE member, so a
-        # group with only hidden members contributes no heading and hidden
-        # members never shift the order of the visible rows (#1702). A group
-        # description (#1713 B3) is emitted right under its heading.
-        for a in self._opts:
-            if a.group_title != \"\" and not a.hidden and __argparse_first_in_group(self, a):
-                lines.append(\"\")
-                lines.append(a.group_title + \":\")
-                auto gd = self._group_description(a.group_title)
-                if gd != \"\":
-                    lines.append(\"  \" + gd)
-                for b in self._opts:
-                    if b.group_title == a.group_title and not b.hidden:
-                        lines.append(__argparse_help_row(__argparse_opt_display(b), __argparse_interp(b.help, b.default_raw, prog)))
+                self._append_argument_help(option_rows, a)
+        if len(option_rows) > 0:
+            lines.append(\"\")
+            lines.append(\"options:\")
+            for row in option_rows:
+                lines.append(row)
+
+        list[str] rendered = []
+        for title in self._group_titles:
+            if title != \"\" and title not in rendered:
+                rendered.append(title)
+                list[str] rows = []
+                for a in declared:
+                    if a.group_title == title and not a.hidden:
+                        self._append_argument_help(rows, a)
+                if len(rows) > 0:
+                    lines.append(\"\")
+                    lines.append(title + \":\")
+                    auto description = self._format_text(__argparse_interp(self._group_description(title), \"\", prog))
+                    if description != \"\":
+                        lines.append(\"  \" + description)
+                    for row in rows:
+                        lines.append(row)
         # A titled subparsers block (#1713 G11) is its own section.
         if self._has_sub and self._sub_title != \"\":
             lines.append(\"\")
             lines.append(self._sub_title + \":\")
-            if self._sub_desc != \"\":
-                lines.append(\"  \" + self._sub_desc)
+            auto description = self._format_text(__argparse_interp(self._sub_desc, \"\", prog))
+            if description != \"\":
+                lines.append(\"  \" + description)
             self._append_sub_help(lines)
         # The epilog closes the message (#1713 G15).
-        if self.epilog != \"\":
+        auto epilog = self._format_text(__argparse_interp(self.epilog, \"\", prog))
+        if epilog != \"\":
             lines.append(\"\")
-            lines.append(self._format_text(__argparse_interp(self.epilog, \"\", prog)))
+            lines.append(epilog)
         auto out = \"\"
         auto first = True
         for ln in lines:
@@ -6278,6 +6285,29 @@ struct ArgumentParser:
             else:
                 out = out + \"\\n\" + ln
         return out
+
+    def _append_argument_help(self, list[str] lines, Argument a):
+        auto text = a.help
+        if text == \"\" and a.action == \"version\":
+            text = \"show program's version number and exit\"
+        auto defval = self.get_default(a.dest)
+        if defval == \"\" and not a.has_default and a.dest not in self._defaults:
+            defval = \"None\"
+        auto kind = a.kind
+        if kind == \"str\":
+            kind = \"None\"
+        auto metavar = a.metavar_override
+        if metavar == \"\":
+            metavar = \"None\"
+        dict[str, str] fields = {
+            \"prog\": self.prog, \"default\": defval, \"dest\": a.dest,
+            \"type\": kind, \"metavar\": metavar, \"choices\": \", \".join(a.choices),
+        }
+        text = self._format_text(__argparse_interpolate(text, fields))
+        auto label = a.metavar
+        if a.optional:
+            label = __argparse_opt_display(a)
+        lines.append(__argparse_help_row(label, text))
 
     # Print `format_usage()` to stdout (#1713 G19 companion; mirrors CPython's
     # `print_usage`). No trailing synopsis state is changed.
@@ -6458,12 +6488,6 @@ def __argparse_nargs_disp(str mv, str nargs) -> str:
         return s
     return mv
 
-# Does an argument consume no value when displayed (#1713 G4)?
-def __argparse_zero_disp(Argument a) -> bool:
-    if a.is_flag:
-        return True
-    return a.action == \"store_const\" or a.action == \"append_const\" or a.action == \"count\" or a.action == \"version\"
-
 # One option's token in the usage line. A required optional is shown without
 # brackets, as CPython does (#1713).
 def __argparse_usage_body(Argument a, bool grouped) -> str:
@@ -6471,17 +6495,17 @@ def __argparse_usage_body(Argument a, bool grouped) -> str:
         if grouped and a.nargs == \"?\":
             return a.metavar
         return __argparse_nargs_disp(a.metavar, a.nargs)
-    if __argparse_zero_disp(a):
+    if __argparse_zero_action(a.action):
         return a.name
     return a.name + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
 
 def __argparse_opt_display(Argument a) -> str:
     auto head = a.name
     if a.alias != \"\":
-        head = a.alias + \", \" + a.name
-    if __argparse_zero_disp(a):
+        head = a.name + \", \" + a.alias
+    if __argparse_zero_action(a.action):
         return head
-    return head + \" \" + a.metavar
+    return head + \" \" + __argparse_nargs_disp(a.metavar, a.nargs)
 
 # A two-column help row (\"  <head>  <help>\"), or just the head when no help.
 def __argparse_help_row(str head, str help) -> str:
@@ -6489,25 +6513,36 @@ def __argparse_help_row(str head, str help) -> str:
         return \"  \" + head
     return \"  \" + head + \"  \" + help
 
-# Is `a` the first-declared VISIBLE member of its (non-empty) help group? Used
-# to emit each group heading exactly once, in declaration order, anchored to the
-# first non-hidden member so a leading hidden member does not claim the heading
-# and an all-hidden group is skipped entirely (#1702).
-def __argparse_first_in_group(ArgumentParser p, Argument a) -> bool:
-    for b in p._opts:
-        if b.group_title == a.group_title and not b.hidden:
-            return b.name == a.name
-    return False
+# Interpolate known placeholders without interpreting inserted values.
+def __argparse_interpolate(str text, dict[str, str] fields) -> str:
+    auto out = \"\"
+    auto offset = 0
+    while offset < len(text):
+        auto percent = text[offset:].find(\"%\")
+        if percent < 0:
+            return out + text[offset:]
+        auto mark = offset + percent
+        out = out + text[offset:mark]
+        offset = mark + 1
+        if text[offset:offset + 1] == \"%\":
+            out = out + \"%\"
+            offset = offset + 1
+        elif text[offset:offset + 1] == \"(\":
+            auto end = text[offset + 1:].find(\")s\")
+            if end >= 0:
+                auto close = offset + 1 + end
+                auto field = text[offset + 1:close]
+                if field in fields:
+                    out = out + fields[field]
+                    offset = close + 2
+                    continue
+            out = out + \"%\"
+        else:
+            out = out + \"%\"
+    return out
 
-# The `{name,alias,...}` choice list for a parser's subcommands (#1713 G11):
-# primary names first, then every alias, in declaration order.
-# Interpolate the two help/description placeholders CPython supports (#1713
-# G16): `%(default)s` and `%(prog)s`. Done by plain substring replacement.
 def __argparse_interp(str text, str default, str prog) -> str:
-    auto s = text
-    s = s.replace(\"%(default)s\", default)
-    s = s.replace(\"%(prog)s\", prog)
-    return s
+    return __argparse_interpolate(text, {\"default\": default, \"prog\": prog})
 
 # collections (#972, epic #966) — Python-`collections` conveniences, each a
 # generic prelude struct over the built-in capability-typed `dict`/`list`

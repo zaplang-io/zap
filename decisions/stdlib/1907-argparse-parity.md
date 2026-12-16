@@ -98,6 +98,15 @@ destinations. Explicit metavars and choice sets keep their spelling.
 Mutually exclusive groups appear as `[a | b]` when optional and `(a | b)`
 when required. Suppressed members are omitted.
 
+## Help body (#1919)
+
+Help retains option spellings in declaration order, renders value arities,
+and places grouped options and positionals in their named sections. Empty
+sections disappear. Help fields include `%(prog)s`, `%(default)s`,
+`%(dest)s`, `%(type)s`, `%(metavar)s`, and `%(choices)s`. Use `%%`
+for a literal percent. Default formatting collapses whitespace. Raw
+formatting preserves it. Rows retain the fixed two-space layout.
+
 ## Parser configuration and inheritance (#1914)
 
 `inherit(parent)` copies declarations, remaps exclusive-group indices, and

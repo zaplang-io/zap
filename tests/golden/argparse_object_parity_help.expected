@@ -16,7 +16,7 @@ usage: git [-h] [--retries RETRIES] [--verbose] CMD ...
 
 options:
   -h, --help  show this help message and exit
-  -v, --verbose  loud
+  --verbose, -v  loud
 
 network:
   connection options

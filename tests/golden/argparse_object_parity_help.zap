@@ -37,6 +37,29 @@ def child_configuration():
     assert q.format_usage() == "usage: q [-h] CMD ..."
 
 
+def help_content():
+    auto p = argparse.ArgumentParser(prog="p", description="  A   tool  ")
+    p.add_argument("-o", "--out", help="out %(dest)s %(type)s 100%% %%(prog)s")
+    p.add_argument("--w", nargs="?", help="maybe")
+    p.add_argument("--two", nargs="+", metavar="T")
+    p.add_argument("-V", alias="--version", action="version", version="1.0")
+    auto net = p.add_argument_group("net", "  network   tools ")
+    net.add_argument("port", type="int", help="the %(type)s port")
+    auto text = p.format_help()
+    assert "\nA tool\n" in text
+    assert "-o, --out OUT  out out None 100% %(prog)s" in text
+    assert "--w [W]  maybe" in text
+    assert "--two T [T ...]" in text
+    assert "-V, --version  show program's version number and exit" in text
+    assert "net:\n  network tools\n  port  the int port" in text
+    assert "positional arguments:" not in text
+    auto q = argparse.ArgumentParser(prog="q")
+    q.set_add_help(False)
+    q.add_argument("x")
+    q.add_argument("--hidden", hidden=True)
+    assert q.format_help() == "usage: q x\n\npositional arguments:\n  x"
+
+
 def main():
     auto p = argparse.ArgumentParser(
         prog="prog",
@@ -68,3 +91,4 @@ def main():
     subs.add_parser("test")
     print(g.format_help())
     child_configuration()
+    help_content()
