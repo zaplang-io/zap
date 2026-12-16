@@ -370,3 +370,59 @@ fn stdout_paths_keep_program_order_through_a_pipe() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stderr), "e\nf\ng\nk\n");
 }
+
+#[test]
+fn stdin_iterates_lines_and_stream_objects_keep_order() {
+    // #1805: `for line in sys.stdin()` yields lines (it used to iterate the
+    // reader handle's internal bytes); #1811: the stdout / stderr objects and
+    // print(file=<object>) share print's ordering.
+    let dir = scratch("stdin_lines");
+    let exe = build(
+        &dir,
+        "stdin_lines",
+        r#"import io
+import sys
+
+def main():
+    int64 n = 0
+    for line in sys.stdin():
+        n = n + 1
+        print(repr(line))
+        if n == 2:
+            break
+    print(repr(sys.stdin().readline()))
+    for line in io.lines(sys.stdin()):
+        print("rest " + repr(line))
+    print(repr(io.readline(sys.stdin())))
+    auto out = sys.stdout()
+    auto err = sys.stderr()
+    print("p1")
+    out.write("w1\n")
+    print("p2", file=out)
+    err.write("e1\n")
+    print("e2", file=err, flush=True)
+    print("p3", file=1)
+    print("p4", end="")
+"#,
+    );
+    let log = dir.join("both.log");
+    let file = std::fs::File::create(&log).unwrap();
+    let mut child = Command::new(&exe)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(file.try_clone().unwrap()))
+        .stderr(Stdio::from(file))
+        .spawn()
+        .expect("run stdin_lines");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"first\nsecond\nthird\n\nlast-no-newline")
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "'first\\n'\n'second\\n'\n'third\\n'\nrest '\\n'\nrest 'last-no-newline'\n''\n\
+         p1\nw1\np2\ne1\ne2\np3\np4"
+    );
+}

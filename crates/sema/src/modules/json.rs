@@ -198,7 +198,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     &args[0],
                     "load stream",
                     &[
-                        Ty::Bytes,
+                        Ty::IoHandle(zapc_sema_types::IoHandleKind::Reader),
                         Ty::Named("File".to_string(), vec![]),
                         Ty::Named("TempFile".to_string(), vec![]),
                         Ty::Named("LineReader".to_string(), vec![]),

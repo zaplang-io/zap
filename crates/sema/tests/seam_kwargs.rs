@@ -7769,6 +7769,11 @@ fn json_stream_and_prefix_keywords() {
     ));
     assert_code(&prog("    json.load(path=\"data.json\")\n"), "ZAP4023");
     assert_code(&prog("    json.load(fp=1)\n"), "ZAP4024");
+    // A reader is the typed `io.Reader` handle (#1805), never arbitrary bytes.
+    assert_ok(&prog(
+        "    auto dom = json.load(io.reader(0), parse_float=\"decimal\")\n    json.dump(dom, io.writer(1), indent=2)\n",
+    ));
+    assert_code(&prog("    json.load(b\"[1]\")\n"), "ZAP4024");
     assert_code(
         &prog("    json.dump(JsonValue.Null, fp=\"path\")\n"),
         "ZAP4024",
@@ -7810,4 +7815,38 @@ fn json_native_values_use_the_same_keywords_and_reject_unsupported_types() {
             "ZAP4023",
         );
     }
+}
+
+#[test]
+fn io_stringio_bytesio_keywords() {
+    // #1809: io.StringIO(initial_value="", newline="\n") / io.BytesIO(initial_bytes=b"").
+    assert_ok(&prog("    auto s = io.StringIO(initial_value=\"x\")\n"));
+    assert_ok(&prog("    auto s = io.StringIO(newline=\"\")\n"));
+    assert_ok(&prog("    auto s = io.StringIO(newline=None)\n"));
+    assert_ok(&prog(
+        "    auto s = io.StringIO(newline=\"\\r\\n\", initial_value=\"x\")\n",
+    ));
+    assert_ok(&prog("    auto s = io.StringIO(\"x\", newline=\"\\r\")\n"));
+    assert_ok(&prog(
+        "    auto s = io.StringIO()\n    auto t = io.StringIO(\"x\", \"\\n\")\n",
+    ));
+    assert_ok(&prog(
+        "    auto b = io.BytesIO(initial_bytes=b\"x\")\n    auto c = io.BytesIO()\n",
+    ));
+    assert_code(
+        &prog("    auto s = io.StringIO(initial=\"x\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto s = io.StringIO(newlines=\"\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto b = io.BytesIO(initial=b\"x\")\n"),
+        "ZAP4023",
+    );
+    assert_code(
+        &prog("    auto s = io.StringIO(\"a\", initial_value=\"b\")\n"),
+        "ZAP4023",
+    );
 }

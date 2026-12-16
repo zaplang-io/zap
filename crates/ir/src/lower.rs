@@ -3426,6 +3426,9 @@ fn resolve_ty(t: &ast::Type, env: &TyEnv) -> Result<Ty, LowerError> {
             "tls.Conn" | "tls.Context" | "tls.Listener" | "tls.SSLObject" | "tls.MemBio" => {
                 Ok(Ty::Bytes)
             }
+            // The `io` handles (#1805) are the same single GC pointer word.
+            "io.Reader" | "io.WriterHandle" | "io.FileHandle" | "io.StdHandle"
+            | "io.StringBuffer" | "io.BytesBuffer" => Ok(Ty::Bytes),
             "range" => Ok(Ty::Range),
             // A borrowed `strview` (#1082) lowers to a by-value tuple
             // `(backing: str, byte_off: int64, byte_len: int64)`. Reusing the
@@ -12435,13 +12438,23 @@ impl<'a> FnLower<'a> {
                     let mut end_v: Option<Value> = None;
                     let mut file_v: Option<Value> = None;
                     let mut flush_v: Option<Value> = None;
+                    let mut file_obj: Option<(Value, Ty)> = None;
                     for a in args {
                         if let Some(name) = &a.name {
                             let (v, vt) = self.expr(&a.value)?;
                             match name.as_str() {
                                 "sep" => sep_v = Some(v),
                                 "end" => end_v = Some(v),
-                                "file" => file_v = Some(self.coerce(v, vt, Ty::I64)),
+                                // #1811: an int fd, or a TextWriter object
+                                // (written through its own `write`).
+                                "file" => {
+                                    file_v = Some(if matches!(vt, Ty::Struct(_)) {
+                                        file_obj = Some((v, vt));
+                                        v
+                                    } else {
+                                        self.coerce(v, vt, Ty::I64)
+                                    })
+                                }
                                 "flush" => flush_v = Some(self.coerce(v, vt, Ty::I64)),
                                 _ => return Err(err("print() got an unexpected keyword argument")),
                             }
@@ -12501,6 +12514,34 @@ impl<'a> FnLower<'a> {
                         acc = concat(self, acc, v);
                     }
                     acc = concat(self, acc, end);
+                    if let Some((obj, Ty::Struct(sid))) = file_obj {
+                        // print(..., file=writer) (#1811): one `writer.write(text)`
+                        // call, then `writer.flush()` when flush=True — so a
+                        // buffered writer's own buffer orders the output.
+                        self.call_writer_method(obj, sid, "write", vec![acc])?;
+                        if let Some(f) = flush_v {
+                            let then_b = self.new_block();
+                            let done_b = self.new_block();
+                            let cond = self.new_value(Ty::I1);
+                            let zero = self.iconst(Ty::I64, 0);
+                            self.emit(Inst::ICmp {
+                                dest: cond,
+                                pred: CmpPred::Ne,
+                                lhs: f,
+                                rhs: zero,
+                            });
+                            self.set_term(Term::BrIf {
+                                cond,
+                                then_bb: then_b,
+                                else_bb: done_b,
+                            });
+                            self.position(then_b);
+                            self.call_writer_method(obj, sid, "flush", vec![])?;
+                            self.set_term(Term::Br(done_b));
+                            self.position(done_b);
+                        }
+                        return Ok((self.iconst(NONE_TY, 0), NONE_TY));
+                    }
                     let fd = file_v.unwrap_or_else(|| self.iconst(Ty::I64, 1));
                     let flush = flush_v.unwrap_or_else(|| self.iconst(Ty::I64, 0));
                     self.throwing_call(None, "zap_print_options", vec![fd, acc, flush]);
@@ -15778,6 +15819,69 @@ impl<'a> FnLower<'a> {
     /// from the fat pointer's itable and calls it with `data` as `self`. The
     /// callee's signature is the interface's declared one, so arguments are
     /// coerced to the interface method's parameter types.
+    /// Call `name` on a writer object for `print(file=...)` (#1811): a concrete
+    /// struct calls its `<Struct>__<name>` method directly; an interface value
+    /// (a `TextWriter`) dispatches through its itable. `args` are already
+    /// lowered (the rendered text for `write`, none for `flush`).
+    fn call_writer_method(
+        &mut self,
+        recv: Value,
+        sid: u32,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<(), LowerError> {
+        if let Some(iid) = self.ctx.iid_of_fat_sid(sid) {
+            let method = self.ctx.interfaces[iid as usize]
+                .methods
+                .iter()
+                .position(|m| m.name == name)
+                .ok_or_else(|| err(format!("print(file=...) target has no method '{name}'")))?
+                as u32;
+            let ret = self.ctx.interfaces[iid as usize].methods[method as usize].ret;
+            let dest = if ret == Ty::Void {
+                None
+            } else {
+                Some(self.new_value(ret))
+            };
+            if let Some(&lp) = self.landing_pads.last() {
+                self.used_lps.insert(lp);
+                self.emit(Inst::IfaceInvoke {
+                    dest,
+                    iface: recv,
+                    iid,
+                    method,
+                    args,
+                    unwind: lp,
+                });
+            } else {
+                self.emit(Inst::IfaceCall {
+                    dest,
+                    iface: recv,
+                    iid,
+                    method,
+                    args,
+                });
+            }
+            return Ok(());
+        }
+        let mangled = format!("{}__{}", self.ctx.names[sid as usize], name);
+        let ret = self
+            .sigs
+            .get(&mangled)
+            .map(|sig| sig.1)
+            .ok_or_else(|| err(format!("print(file=...) target has no method '{name}'")))?;
+        let dest = if ret == Ty::Void {
+            None
+        } else {
+            Some(self.new_value(ret))
+        };
+        let mut all = Vec::with_capacity(args.len() + 1);
+        all.push(recv);
+        all.extend(args);
+        self.throwing_call(dest, &mangled, all);
+        Ok(())
+    }
+
     fn lower_iface_call(
         &mut self,
         iface: Value,

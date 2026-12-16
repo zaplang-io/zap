@@ -1337,7 +1337,7 @@ positional and option members together in an exclusive-group synopsis.
 When a parser inherits another parser's arguments, each parser owns its
 automatic help. Use
 `print_help(file=sys.stderr)` or `print_usage(file=sys.stderr)` to direct
-output to stderr. The old flat `argparse` functions are a compatibility
+output to stderr; any `TextWriter` (a `File`, a `StringIO`) works too. The old flat `argparse` functions are a compatibility
 surface. [ArgumentParser parity decisions](../decisions/stdlib/1907-argparse-parity.md)
 
 ### Process arguments (`sys.argv`, #1893)
@@ -1404,6 +1404,31 @@ more input from the same terminal.
 `print` output is delivered first. Both explicit flushing paths raise
 `OSError` on a failed flush. Other descriptors passed to `print(file=fd)`
 use unbuffered descriptor output. Zap uses file descriptors for `print(file=...)`.
+
+### Stream objects, interfaces and in-memory streams (#1805, #1809, #1811)
+
+- **Streams are typed, not `bytes`** (#1805, decisions/stdlib/1805-typed-io-handles.md).
+  `sys.stdin()` is a `LineReader`, `sys.stdout()` / `sys.stderr()` are
+  `StdStream` objects (a TextWriter with `write`, `write_bytes`, `flush`,
+  `fileno`), and `io.reader(fd)` returns an opaque `io.Reader`. They are
+  functions (`sys.stdout()`), not module attributes, and `StdStream` is not
+  closable. Zap never closes the standard streams.
+- **Interfaces instead of the `IOBase` hierarchy** (#1811,
+  decisions/stdlib/1811-stream-interfaces.md). `TextWriter`, `TextReader`,
+  `BinaryWriter` and `BinaryReader` are small structural interfaces;
+  `RawIOBase` / `BufferedIOBase` / `TextIOBase` and the `FileIO` /
+  `BufferedReader` / `BufferedWriter` / `BufferedRandom` / `BufferedRWPair` /
+  `TextIOWrapper` classes are not provided. Binary streams use `read_bytes` /
+  `write_bytes` (a struct cannot overload `write` on `str` and `bytes`).
+  `print(file=...)` accepts an int fd or any `TextWriter`. Interface methods
+  have no defaults, so `r.read(-1)` reads everything through a `TextReader`.
+  `LineReader.read(n)` / `readline(n)` count bytes.
+- **`io.StringIO` / `io.BytesIO`** (#1809, decisions/stdlib/1809-stringio-bytesio.md)
+  follow CPython 3.13, including positions in characters (StringIO) or bytes
+  (BytesIO), every StringIO newline mode, zero fill past the end, and
+  non-extending `truncate`. `close` is spelled `close_` and `closed` is a method.
+  **Not provided:** `BytesIO.getbuffer()` (no `memoryview`), `readinto()`, and a
+  `bytearray` initial value (pass `bytes(b)`).
 
 ### Output order and broken pipes (#1801, #1803; decisions/stdlib/1801-broken-pipe-and-output-order.md)
 

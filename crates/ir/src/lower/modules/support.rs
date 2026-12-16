@@ -148,7 +148,7 @@ pub(super) fn line_reader_wrap(lowerer: &mut FnLower, h: Value) -> Result<(Value
 
 /// Resolve a prelude struct id by name (the user may have shadowed it, but the
 /// prelude injects it whenever the triggering surface is referenced).
-fn prelude_sid(lowerer: &FnLower, name: &str) -> Result<u32, LowerError> {
+pub(super) fn prelude_sid(lowerer: &FnLower, name: &str) -> Result<u32, LowerError> {
     lowerer.ctx.ids.get(name).copied().ok_or_else(|| {
         err(format!(
             "{name} struct unavailable (built-in prelude missing)"
@@ -321,4 +321,42 @@ pub(super) fn build_pair(lowerer: &mut FnLower, a: Value, at: Ty, b: Value, bt: 
         val: b,
     });
     (dest, Ty::Struct(sid))
+}
+
+/// Wrap an opaque handle `h` in a freshly constructed prelude struct `name`
+/// whose field 0 is the handle (`StdStream`, `StringIO`, `BytesIO`, … — #1805,
+/// #1809, #1811). The new struct roots the handle.
+pub(super) fn wrap_handle(
+    lowerer: &mut FnLower,
+    name: &str,
+    h: Value,
+) -> Result<(Value, Ty), LowerError> {
+    let sid = prelude_sid(lowerer, name)?;
+    let dest = lowerer.new_value(Ty::Struct(sid));
+    lowerer.emit(Inst::StructNew { dest, sid });
+    lowerer.emit(Inst::FieldSet {
+        base: dest,
+        sid,
+        idx: 0,
+        val: h,
+    });
+    Ok((dest, Ty::Struct(sid)))
+}
+
+/// The opaque handle behind a stream argument (#1805): a prelude stream struct
+/// (`LineReader`, `StdStream`, …) carries it in field 0; a raw handle value is
+/// already the handle.
+pub(super) fn stream_handle(lowerer: &mut FnLower, v: Value, t: Ty) -> Value {
+    if let Ty::Struct(sid) = t {
+        let h = lowerer.new_value(Ty::Bytes);
+        lowerer.emit(Inst::FieldGet {
+            dest: h,
+            base: v,
+            sid,
+            idx: 0,
+        });
+        h
+    } else {
+        v
+    }
 }

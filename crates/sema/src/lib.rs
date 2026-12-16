@@ -6459,6 +6459,10 @@ impl Checker {
                 "tls.Listener" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Listener),
                 "tls.SSLObject" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::Object),
                 "tls.MemBio" => Ty::TlsHandle(zapc_sema_types::TlsHandleKind::MemBio),
+                // The opaque `io` handles (#1805): `io.Reader`, `io.FileHandle`, …
+                other if zapc_sema_types::IoHandleKind::from_spelling(other).is_some() => {
+                    Ty::IoHandle(zapc_sema_types::IoHandleKind::from_spelling(other).unwrap())
+                }
                 "pyobject" => Ty::Py,
                 // The universal `Any` type (#1724, ADR
                 // `decisions/lang/1724-any-type.md`). A reserved builtin type name
@@ -10964,6 +10968,15 @@ impl Checker {
                         );
                         Ty::Unknown
                     }
+                    // An `io` handle (#1805) is not a byte buffer either.
+                    Ty::IoHandle(kind) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!("an {} handle cannot be indexed", kind.spelling()),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
                     // A `tls` handle (#2013) is likewise not a byte buffer: it was
                     // typed `bytes`, so indexing it read a byte of the raw
                     // `ZapTls` / `ZapTlsListener` / `ZapTlsCtx` struct.
@@ -11039,6 +11052,15 @@ impl Checker {
                         self.error(
                             ErrorCode::ZAP4024,
                             "a net socket handle cannot be sliced".to_string(),
+                            *span,
+                        );
+                        Ty::Unknown
+                    }
+                    // An `io` handle (#1805) is not a byte buffer either.
+                    Ty::IoHandle(kind) => {
+                        self.error(
+                            ErrorCode::ZAP4024,
+                            format!("an {} handle cannot be sliced", kind.spelling()),
                             *span,
                         );
                         Ty::Unknown
@@ -13089,6 +13111,8 @@ impl Checker {
             // A `tls` handle (#2013) is likewise a GC-managed reference with
             // identity semantics.
             Ty::TlsHandle(_) => true,
+            // An `io` handle (#1805) likewise.
+            Ty::IoHandle(_) => true,
             _ if modules::random::is_random_instance(t) => true,
             _ if Self::is_optional_ty(t) => true,
             // An exception value (#2070) is the runtime exception object.
@@ -15349,11 +15373,24 @@ impl Checker {
                                     }
                                 }
                                 "file" => {
-                                    if !t.is_int() && !matches!(t, Ty::Unknown) {
+                                    // #1811: an int fd, or any TextWriter (a
+                                    // struct with `write(str)` and `flush()`:
+                                    // File, Writer, sys.stdout(), StringIO,
+                                    // a user type, or a TextWriter value).
+                                    let writer = match &t {
+                                        Ty::Named(n, _) => {
+                                            n == "TextWriter"
+                                                || self.conforms(n, "TextWriter").is_ok()
+                                        }
+                                        Ty::Iface(n, _) => n == "TextWriter",
+                                        _ => false,
+                                    };
+                                    if !t.is_int() && !writer && !matches!(t, Ty::Unknown) {
                                         self.error(
                                             ErrorCode::ZAP4024,
                                             format!(
-                                                "print() file= must be an int fd, found {}",
+                                                "print() file= must be an int fd or a \
+                                                 TextWriter (write(str) and flush()), found {}",
                                                 t.display()
                                             ),
                                             expr_span(&a.value),
@@ -15400,7 +15437,8 @@ impl Checker {
                                 ),
                                 expr_span(&a.value),
                             );
-                        } else if matches!(t, Ty::NetHandle(_) | Ty::TlsHandle(_)) {
+                        } else if matches!(t, Ty::NetHandle(_) | Ty::TlsHandle(_) | Ty::IoHandle(_))
+                        {
                             // A `net` socket handle (#1977) or a `tls` handle
                             // (#2013) has no textual form: printing it previously
                             // rendered the raw `ZapSock` / `ZapTls` bytes as if
@@ -15763,7 +15801,7 @@ impl Checker {
                         // handle as `bytes` and returned the raw struct byte
                         // length. `len` is otherwise permissive (any value ->
                         // int64), so reject the handles explicitly.
-                        if matches!(at, Ty::NetHandle(_) | Ty::TlsHandle(_))
+                        if matches!(at, Ty::NetHandle(_) | Ty::TlsHandle(_) | Ty::IoHandle(_))
                             || modules::sync::is_handle(self, &at)
                         {
                             self.error(
