@@ -36,12 +36,15 @@ fn iface_calls(f: &Func) -> Vec<Vec<Value>> {
 
 /// The string constant a value was defined from, if any.
 fn str_of(f: &Func, v: Value) -> Option<String> {
-    f.blocks.iter().flat_map(|b| b.insts.iter()).find_map(|i| match i {
-        Inst::StrConst { dest, bytes } if *dest == v => {
-            Some(String::from_utf8_lossy(bytes).into_owned())
-        }
-        _ => None,
-    })
+    f.blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .find_map(|i| match i {
+            Inst::StrConst { dest, bytes } if *dest == v => {
+                Some(String::from_utf8_lossy(bytes).into_owned())
+            }
+            _ => None,
+        })
 }
 
 const LIB: &str = "\
