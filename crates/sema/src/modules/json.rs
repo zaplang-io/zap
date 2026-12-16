@@ -52,6 +52,61 @@ fn check_type(checker: &mut Checker, arg: &Arg, name: &str, types: &[Ty]) {
     }
 }
 
+fn unsupported_value(checker: &Checker, ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Unknown
+        | Ty::Str
+        | Ty::Char
+        | Ty::Bool
+        | Ty::Float32
+        | Ty::Float64
+        | Ty::Bigint
+        | Ty::Int8
+        | Ty::Int16
+        | Ty::Int32
+        | Ty::Int64
+        | Ty::Uint8
+        | Ty::Uint16
+        | Ty::Uint32
+        | Ty::Uint64
+        | Ty::Usize => None,
+        Ty::UntypedInt | Ty::UntypedFloat => None,
+        Ty::Optional(t) | Ty::List(t) | Ty::VarTuple(t) => unsupported_value(checker, t),
+        Ty::Tuple(elems) => elems.iter().find_map(|t| unsupported_value(checker, t)),
+        Ty::Dict(k, v) if matches!(k.as_ref(), Ty::Str | Ty::Unknown) => {
+            unsupported_value(checker, v)
+        }
+        Ty::Dict(k, _) => Some(format!("dictionary key {}", k.display())),
+        Ty::Named(name) if matches!(name.as_str(), "JsonValue" | "Decimal") => None,
+        Ty::Named(name)
+            if checker
+                .struct_info(ty)
+                .is_some_and(|s| s.methods.contains_key("to_json"))
+                || checker
+                    .enums
+                    .get(name)
+                    .is_some_and(|e| e.methods.contains_key("to_json") || e.derives_json) =>
+        {
+            None
+        }
+        _ => Some(ty.display()),
+    }
+}
+
+fn check_value(checker: &mut Checker, arg: &Arg) {
+    if matches!(arg.value, zapc_syntax::ast::Expr::None(_)) {
+        return;
+    }
+    let ty = checker.infer(&arg.value);
+    if let Some(unsupported) = unsupported_value(checker, &ty) {
+        checker.error(
+            ErrorCode::ZAP4024,
+            format!("json cannot encode {unsupported}"),
+            expr_span(&arg.value),
+        );
+    }
+}
+
 fn check_format(checker: &mut Checker, args: &[Arg]) {
     for (index, arg) in args.iter().enumerate() {
         match index {
@@ -163,12 +218,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
         }
         "dump" => {
             if (2..=6).contains(&args.len()) {
-                check_type(
-                    checker,
-                    &args[0],
-                    "value",
-                    &[Ty::Named("JsonValue".to_string())],
-                );
+                check_value(checker, &args[0]);
                 check_type(
                     checker,
                     &args[1],
@@ -224,12 +274,7 @@ fn check(checker: &mut Checker, method: &str, args: &[Arg], span: Span) -> Optio
                     span,
                 );
             } else {
-                check_type(
-                    checker,
-                    &args[0],
-                    "value",
-                    &[Ty::Named("JsonValue".to_string(), vec![])],
-                );
+                check_value(checker, &args[0]);
                 check_format(checker, &args[1..]);
             }
             Some(Ty::Str)

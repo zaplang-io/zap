@@ -881,7 +881,7 @@ fn encoders_unknown_keyword_rejected() {
 
 #[test]
 fn json_yaml_keyword_and_unknown() {
-    // json.dumps/yaml.dump take a JsonValue (produced by loads/load).
+    // Both writers accept the JsonValue returned by their parser.
     assert_ok(&prog(
         "    auto jv = json.loads(s=\"42\")\n    auto s = json.dumps(v=jv)\n",
     ));
@@ -7778,4 +7778,36 @@ fn json_stream_and_prefix_keywords() {
         &prog("    json.raw_decode(\"123\", idx=\"0\")\n"),
         "ZAP4024",
     );
+}
+
+#[test]
+fn json_native_values_use_the_same_keywords_and_reject_unsupported_types() {
+    for call in [
+        "json.dumps(v=None)",
+        "json.dumps(v=({\"a\": [1, 2]}, True), indent=0)",
+        "json.dumps(sort_keys=True, v={\"a\": [1, 2]})",
+        "json.dumps(v=[1, 2], ensure_ascii=False)",
+    ] {
+        assert_ok(&prog(&format!("    str rendered = {call}\n")));
+    }
+    for call in [
+        "json.dumps({1: \"value\"})",
+        "json.dumps(({1, 2}, 3))",
+        "json.dumps(b\"data\")",
+        "json.dumps([b\"data\"])",
+    ] {
+        assert_code(&prog(&format!("    str rendered = {call}\n")), "ZAP4024");
+    }
+    for keyword in ["default", "skipkeys", "cls"] {
+        assert_code(
+            &prog(&format!("    json.dumps(1, {keyword}=True)\n")),
+            "ZAP4023",
+        );
+    }
+    for keyword in ["object_hook", "object_pairs_hook", "cls"] {
+        assert_code(
+            &prog(&format!("    json.loads(\"1\", {keyword}=True)\n")),
+            "ZAP4023",
+        );
+    }
 }

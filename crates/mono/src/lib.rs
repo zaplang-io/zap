@@ -1206,6 +1206,28 @@ fn opt_type_eq(a: Option<&Type>, b: Option<&Type>) -> bool {
     }
 }
 
+fn json_variant(name: &str, value: Option<Expr>, span: Span) -> Expr {
+    let callee = Expr::Attr {
+        base: Box::new(Expr::Name("JsonValue".to_string(), span)),
+        name: name.to_string(),
+        span,
+    };
+    if let Some(value) = value {
+        Expr::Call {
+            callee: Box::new(callee),
+            args: vec![Arg {
+                name: None,
+                value,
+                spread: ArgSpread::None,
+                span,
+            }],
+            span,
+        }
+    } else {
+        callee
+    }
+}
+
 fn positional_call(name: &str, value: Expr, span: Span) -> Expr {
     Expr::Call {
         callee: Box::new(Expr::Name(name.into(), span)),
@@ -1661,10 +1683,33 @@ impl Mono<'_> {
         }
     }
 
+    fn func_instance_name(&self, func: &str, args: &[Type]) -> String {
+        // JSON adapts both fixed and variable-length tuples. Encode the type
+        // tree boundaries so differently nested tuples cannot share an adapter.
+        fn json_type_key(ty: &Type) -> String {
+            let (head, children) = match ty {
+                Type::Named { name, args, .. } => (canon_prim(name), args),
+                Type::Tuple { elems, .. } => ("fixed_tuple", elems),
+                Type::Func { .. } => return "function".to_string(),
+            };
+            let mut key = format!("{}${head}${}", head.len(), children.len());
+            for child in children {
+                key.push('$');
+                key.push_str(&json_type_key(child));
+            }
+            key
+        }
+
+        match args {
+            [ty] if func == "__json_native" => format!("{func}${}", json_type_key(ty)),
+            _ => self.mangle_name(func, args),
+        }
+    }
+
     /// Record a generic free-function instantiation `f[args]` (I#161) and return
     /// its specialized, mangled symbol. The args must already be concrete.
     fn request_func(&mut self, func: &str, args: &[Type]) -> String {
-        let mangled = self.mangle_name(func, args);
+        let mangled = self.func_instance_name(func, args);
         if self.requested_funcs.insert(mangled.clone()) {
             self.func_worklist.push((func.to_string(), args.to_vec()));
         }
@@ -2739,6 +2784,32 @@ impl<'a> Mono<'a> {
         None
     }
 
+    fn json_tuple_adapter(&mut self, template: &Function, elems: &[Type]) -> Function {
+        let span = template.span;
+        let items = elems
+            .iter()
+            .enumerate()
+            .map(|(i, ty)| {
+                let instance = self.request_func("__json_native", std::slice::from_ref(ty));
+                positional_call(
+                    &instance,
+                    Expr::Index {
+                        base: Box::new(Expr::Name("value".to_string(), span)),
+                        index: Box::new(Expr::Int(i.to_string(), span)),
+                        span,
+                    },
+                    span,
+                )
+            })
+            .collect();
+        let mut f = template.clone();
+        f.body.stmts = vec![Stmt::Return {
+            value: Some(json_variant("Array", Some(Expr::List(items, span)), span)),
+            span,
+        }];
+        f
+    }
+
     /// Emit the specialized body of a generic free function `func[args]` (I#161):
     /// substitute its type parameters, rewrite the body, and record it under its
     /// mangled symbol.
@@ -2748,9 +2819,30 @@ impl<'a> Mono<'a> {
             .get(func)
             .copied()
             .ok_or_else(|| err(format!("'{func}' is not a generic function")))?;
+        let tuple_adapter = match args {
+            [Type::Tuple { elems, .. }] if func == "__json_native" => {
+                Some(self.json_tuple_adapter(f, elems))
+            }
+            [Type::Named {
+                name, args: elems, ..
+            }] if func == "__json_native" && name == "tuple" => {
+                let span = f.span;
+                let list = self.named("list", elems.clone());
+                let adapter = self.request_func(func, &[list]);
+                let copy = positional_call("list", Expr::Name("value".to_string(), span), span);
+                let mut f = f.clone();
+                f.body.stmts = vec![Stmt::Return {
+                    value: Some(positional_call(&adapter, copy, span)),
+                    span,
+                }];
+                Some(f)
+            }
+            _ => None,
+        };
+        let f = tuple_adapter.as_ref().unwrap_or(f);
         // Enforce any interface bounds on the function's type parameters (I#164).
         self.check_bounds(&format!("function '{func}'"), &f.generics, args)?;
-        let mangled = self.mangle_name(func, args);
+        let mangled = self.func_instance_name(func, args);
         let mut subst = HashMap::new();
         for (p, a) in f.generics.iter().zip(args.iter()) {
             subst.insert(p.name.clone(), a.clone());
@@ -6020,6 +6112,40 @@ impl Mono<'_> {
                 spread: a.spread,
                 span: a.span,
             });
+        }
+
+        if matches!(callee, Expr::Attr { base, name, .. }
+            if matches!(base.as_ref(), Expr::Name(module, _) if module == "json" && env.lookup(module).is_none())
+                && matches!(name.as_str(), "dump" | "dumps"))
+        {
+            if let Some((i, _)) = nargs
+                .iter()
+                .enumerate()
+                .find(|(i, a)| a.name.as_deref() == Some("v") || (*i == 0 && a.name.is_none()))
+            {
+                let at = nargs[i].span;
+                let value = &mut nargs[i].value;
+                let cty = &argpairs[i].1;
+                match (cty, &*value) {
+                    (_, Expr::None(at)) => *value = json_variant("Null", None, *at),
+                    (_, Expr::List(items, at)) if items.is_empty() => {
+                        *value = json_variant("Array", Some(value.clone()), *at);
+                    }
+                    (_, Expr::Dict(items, at)) if items.is_empty() => {
+                        *value = json_variant("Object", Some(value.clone()), *at);
+                    }
+                    (CTy::Ty(Type::Named { name, .. }), _) if name == "JsonValue" => {}
+                    (CTy::Ty(ty), _) => {
+                        let instance = self.request_func("__json_native", std::slice::from_ref(ty));
+                        *value = positional_call(&instance, value.clone(), at);
+                    }
+                    (CTy::Unknown, _) => {
+                        // Earlier type errors keep their own diagnostics. If this is
+                        // a DOM expression the lowerer still sees its original type.
+                    }
+                    (CTy::NoneLit, _) => unreachable!("None literal has no other AST form"),
+                }
+            }
         }
 
         if matches!(callee, Expr::Name(name, _) if name == "deque") {

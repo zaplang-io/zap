@@ -699,6 +699,14 @@ records exact arithmetic, ordering, rounding, and the typed exception behavior.
   `ArithmeticError`. Migrate any existing `ValueError` handler that relied on
   catching a zero denominator or divisor. Malformed literals raise `ValueError`.
 
+### Encoding native JSON values (#1810)
+
+`json.dumps` and `json.dump` accept common statically typed Zap values,
+including tuples and records with `@derive(Json)`. Dictionaries require
+string keys. Unsupported types fail at compile time. The reflection and
+callable options from Python's dynamic codec have no public counterpart.
+See the [native encoding decision](../decisions/stdlib/1810-json-native-values.md).
+
 ### JSON values (#1812)
 
 Decoded values have a fixed `JsonValue` type. Accessors return the

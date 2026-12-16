@@ -523,7 +523,7 @@ double zap_json_lex_float(void *h) {
  * `_lex_next` and here is seen via the updated `src`, never a dangling interior
  * pointer — #1799). The builder feeds this to `bigint(text)` for an exact
  * integer of any size, or to `Decimal(text)` for an exact fraction. The token
- * was validated by `zap_json_document_valid`, so it is a well-formed JSON
+ * was validated by `zap_json_open`, so it is a well-formed JSON
  * number. */
 void *zap_json_lex_num(void *h) {
     ZapJsonLex *lx = (ZapJsonLex *)h;
@@ -587,7 +587,7 @@ void *zap_json_lex_str(void *h) {
                     }
                     if (cp >= 0xD800 && cp <= 0xDFFF) {
                         /* A lone surrogate would encode as invalid WTF-8. The
-                         * pre-validator (zap_json_document_valid) pairs every high
+                         * pre-validator (zap_json_open) pairs every high
                          * surrogate and rejects lone surrogates, so this is
                          * unreachable for a validated document; raise a catchable
                          * error rather than emit malformed UTF-8 if the cursor is

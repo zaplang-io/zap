@@ -3319,7 +3319,7 @@ def __json_value(bytes c, int64 k, bool exact) -> JsonValue:
     return JsonValue.Null
 
 # The DOM builders assume `_lex_new` already validated a complete document
-# (zap_json_document_valid), so a well-formed array always closes with EndArray
+# (zap_json_open), so a well-formed array always closes with EndArray
 # and a well-formed object with EndObject. The explicit End (token 0) guard below
 # is defence-in-depth: without it a truncated array (e.g. `[1,`) would spin
 # forever re-reading End at EOF. It raises a catchable error instead.
@@ -3484,6 +3484,44 @@ def __json_dumps_fmt(JsonValue v, bool pretty, str indent, str item_separator, s
 
 def __json_dumps(JsonValue v) -> str:
     return __json_dumps_fmt(v, False, \"\", \",\", \":\", False, False)
+
+# Native encoding adapts the statically known input to the same DOM writer.
+# The monomorphizer expands a fixed tuple by position because its types can vary.
+def __json_native[T](T value) -> JsonValue:
+    if reflect.type_info(T).name == \"JsonValue\":
+        return value
+    elif reflect.type_info(T).name == \"str\":
+        return JsonValue.Str(value)
+    elif reflect.type_info(T).name == \"char\":
+        return JsonValue.Str(str(value))
+    elif reflect.type_info(T).name == \"bool\":
+        return JsonValue.Bool(value)
+    elif reflect.type_info(T).name == \"float64\" or reflect.type_info(T).name == \"float32\":
+        return JsonValue.Float(float64(value))
+    elif reflect.type_info(T).name == \"Decimal\":
+        return JsonValue.Decimal(value)
+    elif reflect.type_info(T).name == \"int64\" or reflect.type_info(T).name == \"int32\" or reflect.type_info(T).name == \"int16\" or reflect.type_info(T).name == \"int8\":
+        return JsonValue.Int(bigint(value))
+    elif reflect.type_info(T).name == \"uint64\" or reflect.type_info(T).name == \"uint32\" or reflect.type_info(T).name == \"uint16\" or reflect.type_info(T).name == \"uint8\" or reflect.type_info(T).name == \"usize\":
+        return JsonValue.Int(bigint(value))
+    elif reflect.type_info(T).name == \"bigint\":
+        return JsonValue.Int(value)
+    elif reflect.type_info(T).kind.name == \"optional\":
+        if value.is_some():
+            return __json_native[reflect.type_info(T).inner](value.unwrap())
+        return JsonValue.Null
+    elif reflect.type_info(T).kind.name == \"list\" or reflect.type_info(T).kind.name == \"tuple\":
+        list[JsonValue] items = []
+        for item in value:
+            items.append(__json_native[reflect.type_info(T).elem](item))
+        return JsonValue.Array(items)
+    elif reflect.type_info(T).kind.name == \"dict\":
+        dict[str, JsonValue] items = {}
+        for k, v in value.items():
+            items[k] = __json_native[reflect.type_info(T).value](v)
+        return JsonValue.Object(items)
+    else:
+        return json.loads(value.to_json())
 
 def __json_indent(int64 width) -> str:
     return \" \" * max(0, width)

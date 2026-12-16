@@ -113,6 +113,9 @@ Once the IR schema and runtime ABI are frozen, these run concurrently:
   ownership ([#1793](decisions/lang/1793-open-modes-signature.md),
   [#1801](decisions/stdlib/1801-broken-pipe-and-output-order.md)). The typed
   stream model (#1805, #1811) and `StringIO` / `BytesIO` (#1809) follow.
+- **Standard library JSON parity** (#1795) — strict encoding, positioned
+  decode errors, formatting, native values, DOM operations, and stream and
+  prefix APIs. See the [JSON contract](design/0010-json.md#2-dynamic-dom--jsonvalue).
 - **Standard library bisect parity** — bounded searches, key projections,
   ordered tuple and enum elements, and direct searches over indexable
   sequences ([#1867](decisions/stdlib/1867-bisect-parity.md)).

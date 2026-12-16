@@ -1173,7 +1173,45 @@ def check_json_dom():
     except TypeError:
         pass
 
+@derive(Json)
+struct NativeJsonRecord:
+    str label
+    Optional[int64] missing
+
+def check_json_native_values():
+    assert json.dumps(None) == "null"
+    assert json.dumps(True) == "true"
+    assert json.dumps(3) == "3"
+    assert json.dumps(uint64(18446744073709551615)) == "18446744073709551615"
+    assert json.dumps(bigint("340282366920938463463374607431768211456")) == "340282366920938463463374607431768211456"
+    assert json.dumps(2.5) == "2.5"
+    assert json.dumps(float32(2.5)) == "2.5"
+    assert json.dumps("é", ensure_ascii=True) == "\"\\u00e9\""
+    assert json.dumps([]) == "[]" and json.dumps({}) == "{}"
+    Optional[int64] absent = None
+    Optional[int64] present = Optional.Some(4)
+    assert json.dumps([absent, present]) == "[null,4]"
+    assert json.dumps({"b": [1,2], "a": [3]}, sort_keys=True) == "{\"a\":[3],\"b\":[1,2]}"
+    auto mixed = (1, "é", (True, [3.5]))
+    assert json.dumps(v=mixed, ensure_ascii=True) == "[1,\"\\u00e9\",[true,[3.5]]]"
+    list[(int64, str)] pairs = [(1, "a"), (2, "b")]
+    assert json.dumps(pairs) == "[[1,\"a\"],[2,\"b\"]]"
+    tuple[int64] homogeneous = tuple([1, 2])
+    assert json.dumps(homogeneous) == "[1,2]"
+    auto record = NativeJsonRecord(label="café", missing=None)
+    assert json.dumps(record, indent=2, ensure_ascii=True) == "{\n  \"label\": \"caf\\u00e9\"\n}"
+    with fs.temp_file() as fp:
+        json.dump({"count": 3}, fp)
+        fp.seek(0)
+        assert fp.read() == "{\"count\":3}"
+    try:
+        json.dumps([float("nan")])
+        assert False
+    except ValueError:
+        pass
+
 def main():
+    check_json_native_values()
     check_json_dom()
     check_json_streams()
     check_json_formatting()

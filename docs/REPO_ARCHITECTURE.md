@@ -282,6 +282,14 @@ module-qualified deque constructors lower to the same typed ring buffer. The
 native deque operations live in `crates/codegen/src/runtime/deque.inc.c`;
 the deque descriptor traces live reference slots in logical ring order.
 
+The JSON cursor and validator are in `crates/codegen/src/runtime/json.inc.c`.
+The cursor traces its source and stores byte offsets. The validator checks
+complete and prefix documents and builds typed errors with character positions.
+DOM construction, equality, and formatting live in the Zap prelude. Native
+arguments are specialized to the DOM in `crates/mono/src/lib.rs`. The JSON
+seam selects typed stream adapters and shares the renderer for strings and
+streams. The separate `zapc_json` crate serves toolchain internals.
+
 The FFT seam shares parameter binding through `seam_sigs.rs`.
 `runtime/fft.inc.c` validates axes and shapes, marshals arrays, and handles
 frequency bins and shifts. `zapfft.cpp` links as an optional native object
