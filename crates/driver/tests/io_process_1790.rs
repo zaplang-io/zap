@@ -219,7 +219,12 @@ def main():
         matches!(status.code(), Some(1) | Some(120)),
         "uncaught: {status:?} {stderr}"
     );
-    assert!(stderr.contains("BrokenPipeError"), "uncaught: {stderr}");
+    // Zap's uncaught-exception report is "Uncaught exception: <message>" (it
+    // does not name the class), and the message is the EPIPE description.
+    assert!(
+        stderr.contains("Uncaught exception: print: Broken pipe"),
+        "uncaught: {stderr}"
+    );
 }
 
 #[test]
